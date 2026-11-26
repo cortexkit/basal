@@ -1,0 +1,179 @@
+//! Every word a flow approval card's structured members show. The person reads
+//! these on the phone and the desktop, so each phrase names what the flow does
+//! in plain words; `structure.rs` decides which facts appear, this file only
+//! says them.
+
+use super::structure::{Event, Key, Op, Runs, Schedule, Sink};
+
+/// The manifest's placeholder for the module chosen when the flow is set up.
+const CHOSEN_MODULE: &str = "$params.module";
+/// The manifest's placeholder for the agent that installed the flow.
+const SELF_AGENT: &str = "$self";
+
+pub(super) fn label(key: &Key) -> String {
+    match key {
+        Key::Runs => "Runs".into(),
+        Key::Reads => "Can read".into(),
+        Key::ChangesData => "Can change".into(),
+        Key::Undeclared => "Can call".into(),
+        Key::Sinks => "Notifies".into(),
+        Key::Setup(parameter) if parameter == "module" => "Can be set up for".into(),
+        Key::Setup(parameter) => format!("Choices for {parameter}"),
+        Key::Script => "Script".into(),
+    }
+}
+
+pub(super) fn none() -> String {
+    "Nothing".into()
+}
+
+pub(super) fn and_more(count: usize) -> String {
+    format!("and {count} more")
+}
+
+pub(super) fn against(version: Option<i64>) -> String {
+    match version {
+        Some(version) => format!("version {version}, which you approved"),
+        None => "the version you approved".into(),
+    }
+}
+
+fn module(name: &str) -> String {
+    if name == CHOSEN_MODULE {
+        "the chosen module".into()
+    } else {
+        name.to_owned()
+    }
+}
+
+/// `15m` → `every 15 minutes`, `1h` → `every hour`. An interval in any other
+/// form is shown as written.
+fn interval(raw: &str) -> String {
+    let split = raw.find(|c: char| !c.is_ascii_digit()).unwrap_or(raw.len());
+    let (count, unit) = raw.split_at(split);
+    let unit = match unit {
+        "s" => "second",
+        "m" => "minute",
+        "h" => "hour",
+        "d" => "day",
+        _ => return format!("every {raw}"),
+    };
+    match count.parse::<u64>() {
+        Ok(1) => format!("every {unit}"),
+        Ok(count) => format!("every {count} {unit}s"),
+        Err(_) => format!("every {raw}"),
+    }
+}
+
+/// The schedule as a lowercase phrase, so it can follow other words.
+fn schedule(schedule: &Schedule) -> String {
+    let zone = if schedule.timezone.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", schedule.timezone)
+    };
+    if let Some(value) = &schedule.interval {
+        interval(value)
+    } else if let Some(cron) = &schedule.cron {
+        format!("on the schedule `{cron}`{zone}")
+    } else if let Some(at) = &schedule.at {
+        format!("once, at {at}{zone}")
+    } else {
+        "on a schedule".into()
+    }
+}
+
+fn event(event: &Event) -> String {
+    format!(
+        "when {} sends its {} event",
+        module(&event.module),
+        event.name
+    )
+}
+
+fn capitalized(text: String) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => text,
+    }
+}
+
+pub(super) fn runs(runs: &Runs) -> Vec<String> {
+    let events = runs
+        .events
+        .iter()
+        .map(event)
+        .collect::<Vec<_>>()
+        .join(", or ");
+    let mut parts = Vec::new();
+    match (&runs.schedule, events.is_empty()) {
+        (Some(value), false) => {
+            parts.push(format!("{events}, and {} as a backup", schedule(value)))
+        }
+        (Some(value), true) => parts.push(schedule(value)),
+        (None, false) => parts.push(events),
+        (None, true) => {}
+    }
+    if runs.manual {
+        parts.push(if parts.is_empty() {
+            "only when started by hand".into()
+        } else {
+            "also when started by hand".into()
+        });
+    }
+    parts.into_iter().map(capitalized).collect()
+}
+
+pub(super) fn op(op: &Op) -> String {
+    format!("{} on {}", op.name, module(&op.module))
+}
+
+pub(super) fn sink(sink: &Sink) -> String {
+    let target = match (&sink.agent, &sink.room) {
+        (Some(agent), _) if agent == SELF_AGENT => "This agent".to_owned(),
+        (Some(agent), _) => agent.clone(),
+        (None, Some(room)) => format!("The room {room}"),
+        (None, None) => "Its owner".to_owned(),
+    };
+    let how = match sink.delivery.as_deref() {
+        Some("wake") => ", waking it",
+        Some("ride") => ", with its next message",
+        Some("silent") => ", quietly",
+        _ => "",
+    };
+    let through = if sink.break_through {
+        ", even during do-not-disturb"
+    } else {
+        ""
+    };
+    format!("{target}{how}{through}")
+}
+
+pub(super) fn script_changed() -> String {
+    "New version. The source view shows it.".into()
+}
+
+pub(super) fn script_unverified() -> String {
+    "Prefrontal couldn't load the approved version's script, so it can't say whether the script changed. The source view shows this version.".into()
+}
+
+pub(super) fn missing_event(event: &Event, backup: Option<&Schedule>) -> String {
+    // Module ids stay as written; only the placeholder phrase is capitalized.
+    let who = if event.module == CHOSEN_MODULE {
+        "The chosen module".to_owned()
+    } else {
+        event.module.clone()
+    };
+    match backup {
+        Some(backup) => format!(
+            "{who} doesn't send its {} event yet, so for now this flow runs only {}.",
+            event.name,
+            schedule(backup)
+        ),
+        None => format!(
+            "{who} doesn't send its {} event yet, so this flow won't run until it does.",
+            event.name
+        ),
+    }
+}

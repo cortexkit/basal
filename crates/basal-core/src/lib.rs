@@ -40,6 +40,7 @@ pub mod agent_move;
 pub mod attribution;
 
 pub mod authorize;
+pub mod card_render;
 pub mod cards;
 pub mod channel;
 pub mod classify_cost;

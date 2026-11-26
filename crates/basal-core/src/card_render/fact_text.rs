@@ -1,0 +1,322 @@
+//! Plain-text renderers for flow and package approval card facts.
+//!
+//! The phone shows each fact as a label and a short phrase, so every renderer
+//! reads one manifest or Basal field and returns human text, never JSON.
+//! A renderer returns `None` when its field is absent or empty, and the card
+//! then leaves that row out instead of showing a placeholder.
+
+use serde_json::Value;
+
+/// Names the agent a grant points at, in words the operator recognises.
+pub(super) fn agent(raw: &str) -> String {
+    match raw {
+        "$self" => "this agent".into(),
+        "$audience" => "an agent in that audience, chosen per write".into(),
+        other => other.into(),
+    }
+}
+
+/// Upper-cases the first letter so a value reads as a phrase on its own row.
+pub(super) fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// Upper-cases a leading "this agent" or "an agent" phrase, and leaves a
+/// value that starts with an agent id as written, since ids are case-sensitive.
+fn capitalize_phrase(text: &str) -> String {
+    if text.starts_with("this agent") || text.starts_with("an agent") {
+        capitalize(text)
+    } else {
+        text.into()
+    }
+}
+
+/// A scalar shown as written: strings without quotes, numbers and booleans
+/// as their digits or words. Empty strings, lists, objects and null are absent.
+pub(super) fn scalar(value: Option<&Value>) -> Option<String> {
+    match value? {
+        Value::String(text) if !text.trim().is_empty() => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        Value::Bool(flag) => Some(if *flag { "yes" } else { "no" }.into()),
+        _ => None,
+    }
+}
+
+/// Any manifest value as plain words, for bounds this module has no
+/// dedicated phrase for. Lists are joined with commas and objects become
+/// `key value` pairs, so nothing is hidden and nothing reads as JSON.
+fn words(value: &Value) -> String {
+    match value {
+        Value::Array(items) => items.iter().map(words).collect::<Vec<_>>().join(", "),
+        Value::Object(fields) => fields
+            .iter()
+            .map(|(key, value)| format!("{key} {}", words(value)))
+            .collect::<Vec<_>>()
+            .join(", "),
+        Value::Null => "none".into(),
+        other => scalar(Some(other)).unwrap_or_default(),
+    }
+}
+
+fn agents_of(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(agent)
+        .collect()
+}
+
+/// `sinks`: who receives the flow's digests and whether a digest may wake them.
+pub(super) fn digests(sinks: Option<&Value>) -> Option<String> {
+    let lines = sinks?
+        .as_array()?
+        .iter()
+        .filter(|sink| sink["kind"] != "wait" && sink["kind"] != "room")
+        .map(|sink| {
+            let who = agent(sink["agent"].as_str().unwrap_or("an unnamed agent"));
+            let delivery = match sink["digest_max"].as_str() {
+                Some("wake") => "may wake it".to_string(),
+                Some("piggyback") => "delivered with its next turn".to_string(),
+                Some("silent") => "kept silent, never wakes it".to_string(),
+                Some(other) => format!("delivery {other}"),
+                None => "delivery not stated".to_string(),
+            };
+            let breaks = if sink["break_through"].as_bool() == Some(true) {
+                ", may break through quiet hours"
+            } else {
+                ""
+            };
+            format!("{who}, {delivery}{breaks}")
+        })
+        .collect::<Vec<_>>();
+    (!lines.is_empty()).then(|| capitalize_phrase(&lines.join("; ")))
+}
+
+/// A list of agent names, such as `status` or `board_read`.
+pub(super) fn agents(list: Option<&Value>) -> Option<String> {
+    let names = agents_of(list?);
+    (!names.is_empty()).then(|| capitalize_phrase(&names.join(", ")))
+}
+
+/// `claims`: which agent's idle time the flow may claim.
+pub(super) fn claims(claims: Option<&Value>) -> Option<String> {
+    let lines = claims?
+        .as_array()?
+        .iter()
+        .map(|claim| {
+            let who = agent(claim["agent"].as_str().unwrap_or("an unnamed agent"));
+            match claim["source_kind"].as_str() {
+                Some("idleness") => format!("{who}, when it is idle"),
+                Some(kind) => format!("{who}, {kind}"),
+                None => who,
+            }
+        })
+        .collect::<Vec<_>>();
+    (!lines.is_empty()).then(|| capitalize_phrase(&lines.join("; ")))
+}
+
+/// `facts`: whose facts the flow may read, and whether private text is included.
+pub(super) fn facts_access(facts: Option<&Value>) -> Option<String> {
+    let facts = facts?;
+    let targets = facts.get("targets")?;
+    if targets
+        .as_array()
+        .is_some_and(|targets| targets.iter().any(|target| target == "$audience"))
+    {
+        return Some("Facts for every agent (global audience); private text is not granted".into());
+    }
+    let names = agents_of(targets);
+    if names.is_empty() {
+        return None;
+    }
+    let names = names.join(", ");
+    Some(if facts["text"].as_bool() == Some(true) {
+        format!("Facts and private text for {names}")
+    } else {
+        format!("Facts for {names}; private text is not granted")
+    })
+}
+
+/// `board`: which board lanes the flow may post to.
+pub(super) fn board(lanes: Option<&Value>) -> Option<String> {
+    let lines = lanes?
+        .as_array()?
+        .iter()
+        .map(|lane| {
+            let who = agent(lane["agent"].as_str().unwrap_or("an unnamed agent"));
+            match lane["title"].as_str() {
+                Some(title) => format!("{who}, lane {title}"),
+                None => who,
+            }
+        })
+        .collect::<Vec<_>>();
+    (!lines.is_empty()).then(|| capitalize_phrase(&lines.join("; ")))
+}
+/// Splits a manifest duration such as `15m` or `1d` into a count and a unit.
+fn duration(raw: &str) -> Option<(u64, &'static str)> {
+    let split = raw.find(|c: char| !c.is_ascii_digit())?;
+    let count = raw[..split].parse().ok()?;
+    let unit = match &raw[split..] {
+        "ms" => "millisecond",
+        "s" => "second",
+        "m" => "minute",
+        "h" => "hour",
+        "d" => "day",
+        "w" => "week",
+        _ => return None,
+    };
+    Some((count, unit))
+}
+
+/// `15m` as `15 minutes`, `1d` as `1 day`; anything else as written.
+pub(super) fn span(raw: &str) -> String {
+    match duration(raw) {
+        Some((1, unit)) => format!("1 {unit}"),
+        Some((count, unit)) => format!("{count} {unit}s"),
+        None => raw.into(),
+    }
+}
+/// `1d` as `day`, `12h` as `12 hours`, for phrases like "per day".
+fn per(raw: &str) -> String {
+    match duration(raw) {
+        Some((1, unit)) => unit.into(),
+        _ => span(raw),
+    }
+}
+
+/// `llm.token_cap`: the token budget, such as `1234 tokens per day`.
+pub(super) fn token_limit(cap: Option<&Value>) -> Option<String> {
+    let cap = cap?;
+    if let Some(tokens) = cap.as_u64() {
+        return Some(format!("{tokens} tokens"));
+    }
+    let tokens = cap.get("tokens")?.as_u64()?;
+    Some(match cap["window"].as_str() {
+        Some(window) => format!("{tokens} tokens per {}", per(window)),
+        None => format!("{tokens} tokens"),
+    })
+}
+
+/// `llm.max_output`: the most tokens one model reply may produce.
+pub(super) fn output_limit(max: Option<&Value>) -> Option<String> {
+    Some(format!("{} tokens per reply", max?.as_u64()?))
+}
+
+/// Basal's warnings as sentences. Basal sends a warning as `{code, detail}`,
+/// where `detail` is the readable text and `code` only names its kind, so the
+/// detail is read first. A `detail` may hold one line per case, such as one
+/// line per operating system, and each line becomes its own sentence. An entry
+/// that is not text still shows, so a warning is never silently dropped.
+pub(super) fn warnings(warnings: &Value) -> Option<String> {
+    let entries: Vec<&Value> = match warnings {
+        Value::Array(items) => items.iter().collect(),
+        Value::Null => Vec::new(),
+        other => vec![other],
+    };
+    let sentences = entries
+        .into_iter()
+        .flat_map(|entry| {
+            let text = entry
+                .as_str()
+                .or_else(|| entry.get("detail").and_then(Value::as_str))
+                .or_else(|| entry.get("message").and_then(Value::as_str));
+            match text {
+                None => vec!["Basal reported a warning that is not plain text.".into()],
+                Some(text) => text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(|line| match line.ends_with(['.', '!', '?']) {
+                        true => capitalize(line),
+                        false => format!("{}.", capitalize(line)),
+                    })
+                    .collect(),
+            }
+        })
+        .collect::<Vec<_>>();
+    (!sentences.is_empty()).then(|| sentences.join(" "))
+}
+
+/// Basal's dry-run token counts, such as `7 output tokens`.
+pub(super) fn token_usage(usage: &Value) -> Option<String> {
+    let counts = usage
+        .as_object()?
+        .iter()
+        .filter_map(|(kind, count)| Some(format!("{} {kind} tokens", count.as_u64()?)))
+        .collect::<Vec<_>>();
+    (!counts.is_empty()).then(|| counts.join(" and "))
+}
+/// One template parameter's type and bounds, such as `Text up to 4096 bytes`.
+pub(super) fn parameter(declaration: &Value) -> String {
+    let fields = declaration.as_object();
+    let field = |key: &str| declaration.get(key);
+    let list = |key: &str, joiner: &str| {
+        field(key)
+            .and_then(Value::as_array)
+            .map(|items| items.iter().map(words).collect::<Vec<_>>().join(joiner))
+    };
+    let known = |keys: &[&str]| {
+        fields.is_some_and(|fields| {
+            fields
+                .keys()
+                .all(|key| key == "type" || keys.contains(&key.as_str()))
+        })
+    };
+    let range = |noun: &str, show: &dyn Fn(&Value) -> String| match (field("min"), field("max")) {
+        (Some(min), Some(max)) => format!("{noun} from {} to {}", show(min), show(max)),
+        (Some(min), None) => format!("{noun} of at least {}", show(min)),
+        (None, Some(max)) => format!("{noun} of at most {}", show(max)),
+        (None, None) => capitalize(noun),
+    };
+    let duration_words = |value: &Value| value.as_str().map(span).unwrap_or_else(|| words(value));
+    let rendered = match field("type").and_then(Value::as_str) {
+        Some("string") if known(&["max_bytes"]) => Some(match field("max_bytes") {
+            Some(max) => format!("Text up to {} bytes", words(max)),
+            None => "Text".into(),
+        }),
+        Some("integer") if known(&["min", "max"]) => Some(range("A whole number", &words)),
+        Some("duration") if known(&["min", "max"]) => Some(range("A duration", &duration_words)),
+        Some("enum") if known(&["values"]) => list("values", ", ").map(|v| format!("One of: {v}")),
+        Some("path") if known(&["under"]) => {
+            list("under", " or ").map(|v| format!("A path under {v}"))
+        }
+        Some("repo") if known(&["under"]) => {
+            list("under", " or ").map(|v| format!("A repository under {v}"))
+        }
+        Some("url") if known(&["hosts"]) => list("hosts", " or ").map(|v| format!("A URL on {v}")),
+        Some("timestamp") if known(&["max_ahead"]) => Some(match field("max_ahead") {
+            Some(ahead) => format!("A time at most {} ahead", duration_words(ahead)),
+            None => "A time".into(),
+        }),
+        _ => None,
+    };
+    rendered.unwrap_or_else(|| {
+        // A type or bound this card has no phrase for is still shown in full.
+        let kind = field("type").map(words).unwrap_or_else(|| "unknown".into());
+        let bounds = fields
+            .into_iter()
+            .flatten()
+            .filter(|(key, _)| key.as_str() != "type")
+            .map(|(key, value)| format!("{key} {}", words(value)))
+            .collect::<Vec<_>>();
+        if bounds.is_empty() {
+            format!("Type {kind}")
+        } else {
+            format!("Type {kind}; {}", bounds.join("; "))
+        }
+    })
+}
+
+/// A template limit such as `max_lifetime`, as `At most 3` or `Up to 7 days`.
+pub(super) fn template_limit(value: &Value) -> String {
+    match value {
+        Value::String(text) => format!("Up to {}", span(text)),
+        other => format!("At most {}", words(other)),
+    }
+}

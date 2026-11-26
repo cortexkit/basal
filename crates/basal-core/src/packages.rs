@@ -160,11 +160,8 @@ fn check_registration(
     manifest: &Manifest,
     hash: &[u8],
 ) -> Result<(), PackageError> {
-    let has_earlier_version = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM package_versions WHERE package=?1 AND version<?2)",
-        params![manifest.id, manifest.version],
-        |row| row.get(0),
-    )?;
+    let has_earlier_version =
+        crate::card_render::earlier_package_version(conn, &manifest.id, manifest.version)?;
     manifest
         .check_version_text(has_earlier_version)
         .map_err(|error| PackageError::Install(InstallError::Manifest(error)))?;
@@ -189,7 +186,11 @@ impl Runtime {
         }
         let hash = code_hash(script, text);
         if let Err(error) = manifest.check_for_intake(crate::manifest::IntakeKind::Package) {
-            if crate::manifest::is_prefrontal_name_error(&error)
+            if (crate::manifest::is_prefrontal_name_error(&error)
+                || matches!(
+                    error,
+                    crate::manifest::ManifestError::ApprovalTextTooLong { .. }
+                ))
                 && self
                     .store()
                     .read(|conn| get(conn, &manifest.id, manifest.version))?

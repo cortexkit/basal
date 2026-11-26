@@ -30,7 +30,8 @@ fn approval_text_lengths_count_unicode_scalars() {
     for (field, max) in [("explanation", 1500), ("changes", 600)] {
         for len in [1, max] {
             let mut value = manifest();
-            value[field] = json!("🦀".repeat(len));
+            let text = if field == "changes" { "é" } else { "🦀" }.repeat(len);
+            value[field] = json!(text);
             let parsed = Manifest::parse(&value.to_string()).unwrap();
             assert_eq!(
                 if field == "explanation" {
@@ -38,7 +39,7 @@ fn approval_text_lengths_count_unicode_scalars() {
                 } else {
                     parsed.changes
                 },
-                Some("🦀".repeat(len))
+                Some(text)
             );
         }
         let mut value = manifest();

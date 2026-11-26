@@ -1,0 +1,360 @@
+//! Consent presentation for immutable flow and package versions. Filing owns
+//! the attempt, route and storage; rendering does not read or write either.
+
+mod fact_text;
+mod facts;
+mod structure;
+mod templates;
+mod words;
+
+use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::dry_run_text::DryRunText;
+use crate::ids::{code_hash, hex};
+use crate::manifest::{MAX_CHANGES_BYTES, ManifestError};
+
+pub const CARD_TEXT: &str = "consent-card-text/v1";
+pub const CARD_EXPLANATIONS: &str = "consent-card-explanations/v1";
+const NO_EXPIRY: &str = "consent-no-expiry/v1";
+pub const APPROVAL_EXPIRY_MS: i64 = 24 * 60 * 60 * 1000;
+
+#[derive(Debug)]
+pub struct RenderError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl std::fmt::Display for RenderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for RenderError {}
+
+impl RenderError {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Version<'a> {
+    /// Exact bytes of the version already validated and recorded by intake.
+    pub manifest_json: &'a str,
+    pub script: &'a str,
+}
+
+/// Read the previous approval and existence of older versions from the same
+/// store snapshot. A declined or pending version still makes this an update,
+/// but is not a baseline for the comparison.
+#[derive(Default)]
+pub struct History<'a> {
+    pub has_earlier_version: bool,
+    pub approved: Option<Version<'a>>,
+}
+
+/// Unlike the comparison baseline, this lookup deliberately ignores state.
+pub fn earlier_flow_version(conn: &Connection, id: &str, version: u32) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM installs WHERE flow_id=?1 AND version<?2)",
+        params![id, version],
+        |row| row.get(0),
+    )
+}
+
+pub fn earlier_package_version(
+    conn: &Connection,
+    id: &str,
+    version: u32,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM package_versions WHERE package=?1 AND version<?2)",
+        params![id, version],
+        |row| row.get(0),
+    )
+}
+
+pub struct CardInput<'a> {
+    pub version: Version<'a>,
+    pub history: History<'a>,
+    pub attempt: u32,
+    pub install_id: &'a str,
+    /// The actual provider selected by the filer, not a capability from an
+    /// arbitrary module in the catalog.
+    pub provider: &'a str,
+    pub catalog: &'a [Value],
+}
+
+pub enum Author<'a> {
+    Operator,
+    Local,
+    Scope {
+        reference: &'a str,
+        verified_name: &'a str,
+    },
+}
+
+/// Secret statements already checked by the filer against this attempt. Their
+/// bytes must be passed on without re-encoding.
+#[derive(Serialize)]
+pub struct SecretStatement<'a> {
+    pub request_id: &'a str,
+    pub statement_b64url: &'a str,
+}
+
+pub struct FlowDetails<'a> {
+    pub author: Author<'a>,
+    pub session_ref: Option<&'a str>,
+    pub audience_name: Option<&'a str>,
+    pub workspace_name_error: Option<&'a str>,
+    pub room_titles: &'a [&'a str],
+    pub deferred_digest_agents: &'a [&'a str],
+    /// Intake validation warnings, in provider `{code, detail}` form.
+    pub warnings: &'a Value,
+    pub dry_run_summary: &'a Value,
+    pub token_usage: &'a Value,
+    pub dry_run_text: Option<&'a DryRunText>,
+    pub secrets: &'a [SecretStatement<'a>],
+}
+
+#[derive(Serialize)]
+struct Fact {
+    label: String,
+    value: String,
+}
+
+#[derive(Serialize)]
+struct Preview {
+    label: &'static str,
+    text: String,
+}
+
+#[derive(Serialize)]
+struct Comparison {
+    against: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+    rows: Vec<ComparisonRow>,
+}
+
+#[derive(Serialize)]
+struct ComparisonRow {
+    label: String,
+    change: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    before: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    after: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Capabilities {
+    rows: Vec<Fact>,
+}
+
+#[derive(Default, Serialize)]
+struct Presentation {
+    title: String,
+    prompt: String,
+    facts: Vec<Fact>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    explanation: Option<Preview>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    changes: Option<Preview>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warnings: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    comparison: Option<Comparison>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capabilities: Option<Capabilities>,
+}
+
+/// Returns the complete parameters for `consent.request`, not its RPC envelope.
+pub fn flow(input: &CardInput<'_>, details: &FlowDetails<'_>) -> Result<Value, RenderError> {
+    render(input, Some(details))
+}
+
+/// Packages and templates use the same package approval card.
+pub fn package(input: &CardInput<'_>) -> Result<Value, RenderError> {
+    render(input, None)
+}
+
+/// Match a capability only on the selected provider's daemon catalog entry.
+pub fn provider_advertises(catalog: &[Value], provider: &str, capability: &str) -> bool {
+    catalog.iter().any(|entry| {
+        entry["module_id"].as_str() == Some(provider)
+            && entry
+                .pointer("/capabilities/provides")
+                .and_then(Value::as_array)
+                .is_some_and(|caps| caps.iter().any(|cap| cap.as_str() == Some(capability)))
+    })
+}
+
+#[derive(Deserialize)]
+struct Identity {
+    id: String,
+    version: u32,
+    #[serde(default = "first_epoch")]
+    state_epoch: u32,
+}
+
+fn first_epoch() -> u32 {
+    1
+}
+
+fn stored_manifest(text: &str) -> Result<(Identity, Value), RenderError> {
+    // Existing versions can use old manifest shapes. The renderer needs their
+    // exact bytes and identity, not a second intake decision.
+    let invalid = |error: serde_json::Error| {
+        RenderError::new("elicitation_invalid_request", error.to_string())
+    };
+    let raw = serde_json::from_str(text).map_err(invalid)?;
+    let identity = Identity::deserialize(&raw).map_err(invalid)?;
+    Ok((identity, raw))
+}
+
+fn render(input: &CardInput<'_>, flow: Option<&FlowDetails<'_>>) -> Result<Value, RenderError> {
+    let version = &input.version;
+    let (manifest, raw) = stored_manifest(version.manifest_json)?;
+    let prior = input
+        .history
+        .approved
+        .as_ref()
+        .map(|version| stored_manifest(version.manifest_json))
+        .transpose()?;
+    let update = input.history.has_earlier_version || prior.is_some();
+    if update
+        && let Some(note) = raw["changes"].as_str()
+        && note.len() > MAX_CHANGES_BYTES
+    {
+        return Err(RenderError::new(
+            "approval_text_too_long",
+            ManifestError::ApprovalTextTooLong {
+                field: "changes",
+                bytes: note.len(),
+                cap: MAX_CHANGES_BYTES,
+            }
+            .to_string(),
+        ));
+    }
+
+    let id = &manifest.id;
+    let number = manifest.version;
+    let hash = hex(&code_hash(version.script, version.manifest_json));
+    let explanation = raw["explanation"]
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .or_else(|| raw["purpose"].as_str().filter(|text| !text.is_empty()));
+    let mut presentation = Presentation {
+        facts: facts::manifest_facts(&raw, &hash, flow)?,
+        explanation: explanation.map(|text| Preview {
+            label: "What it does",
+            text: text.into(),
+        }),
+        ..Presentation::default()
+    };
+    structure::attach(
+        &mut presentation,
+        &raw,
+        version.script,
+        update,
+        prior.as_ref().map(|(_, raw)| raw),
+        input.history.approved.as_ref().map(|prior| prior.script),
+        input.catalog,
+    );
+
+    let reset = prior
+        .as_ref()
+        .is_some_and(|(prior, _)| prior.state_epoch != manifest.state_epoch);
+    let mut card = json!({"version":number,"code_hash":hash,"script":version.script,"manifest_json":version.manifest_json});
+    let mut binding = json!({"version":number,"code_hash":hash,"attempt":input.attempt});
+    let (kind, target, dedup_key, approve, decline) = if let Some(flow) = flow {
+        binding["flow_id"] = json!(id);
+        card["flow_id"] = json!(id);
+        card["author"] = match &flow.author {
+            Author::Operator => json!({"operator":true}),
+            Author::Local => json!({"local":true}),
+            Author::Scope { reference, .. } => json!({"scope":reference}),
+        };
+        card["placement"] = raw["placement"].clone();
+        card["warnings"] = flow.warnings.clone();
+        card["dry_run_summary"] = flow.dry_run_summary.clone();
+        card["token_usage"] = flow.token_usage.clone();
+        if !flow.secrets.is_empty() {
+            card["flow_identity"] = json!({"flow_id":id,"version":number,"code_hash":hash,"install_id":input.install_id});
+            card["secrets"] = json!(flow.secrets);
+        }
+        facts::observed(&mut presentation.facts, flow);
+        if reset {
+            facts::reset(&mut presentation.facts, raw["template"].is_object());
+        }
+        facts::delivery(&mut presentation.facts, flow.deferred_digest_agents);
+        (
+            "flow_install",
+            "flow",
+            format!("flow_install:{id}:{number}:{}:{hash}", input.attempt),
+            "approve",
+            "decline",
+        )
+    } else {
+        binding["package"] = json!(id);
+        card["package"] = json!(id);
+        if reset {
+            facts::reset(&mut presentation.facts, true);
+        }
+        facts::package_runs_as(&mut presentation.facts);
+        (
+            "package",
+            "package",
+            format!("package:{id}:{number}:{hash}"),
+            "allow",
+            "deny",
+        )
+    };
+
+    let advertised = |capability| provider_advertises(input.catalog, input.provider, capability);
+    if !advertised(CARD_EXPLANATIONS) {
+        presentation.explanation = None;
+        presentation.changes = None;
+    }
+    let mut params = json!(presentation);
+    params[kind] = card;
+    params["kind"] = json!(kind);
+    params["options"] = json!([
+        {"id":approve,"label":"Approve","effect":"grant"},
+        {"id":decline,"label":"Decline","effect":"decline"},
+    ]);
+    params["default"] = json!(decline);
+    params["urgency"] = json!("normal");
+    params["on_expiry"] = json!("deny");
+    params["late_execution"] = json!("notify_only");
+    params["material_damage"] = json!(flow.is_none());
+    params["args_digest"] = json!(hash);
+    params["dedup_key"] = json!(dedup_key);
+    params["binding"] = binding;
+    params["target"] = json!({"kind":target,"label":format!("{id} v{number}")});
+    if !flow.is_some_and(|details| !details.secrets.is_empty())
+        && !(input.provider == "cingulate" && advertised(NO_EXPIRY))
+    {
+        params["expires_in_ms"] = json!(APPROVAL_EXPIRY_MS);
+    }
+    if let Some(session) = flow.and_then(|details| details.session_ref) {
+        params["session_ref"] = json!(session);
+    }
+    if advertised(CARD_TEXT) {
+        params["source"] = json!({"language":"javascript","text":version.script});
+        if let Some(text) = flow.and_then(|details| details.dry_run_text) {
+            params["dry_run_text"] = json!(text);
+        }
+    }
+    Ok(params)
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,509 @@
+use super::words;
+use super::{Capabilities, Comparison, ComparisonRow, Fact, Presentation, Preview};
+use crate::manifest::MAX_CHANGES_BYTES;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Schedule {
+    pub interval: Option<String>,
+    pub cron: Option<String>,
+    pub at: Option<String>,
+    pub timezone: String,
+    pub missed: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Event {
+    pub module: String,
+    pub name: String,
+    pub version: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(super) struct Runs {
+    pub schedule: Option<Schedule>,
+    pub events: BTreeSet<Event>,
+    pub manual: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Op {
+    pub module: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Sink {
+    pub kind: Option<String>,
+    pub agent: Option<String>,
+    pub room: Option<String>,
+    pub delivery: Option<String>,
+    pub break_through: bool,
+}
+
+/// Approval facts contain no display text. Catalog declarations determine effects,
+/// and missing declarations remain unknown rather than being inferred from names.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(super) struct FlowCardFacts {
+    pub runs: Runs,
+    pub reads: BTreeSet<Op>,
+    pub changes_data: BTreeSet<Op>,
+    pub undeclared: BTreeSet<Op>,
+    pub setup_modules: BTreeMap<String, BTreeSet<String>>,
+    pub sinks: BTreeSet<Sink>,
+    pub script_hash: Option<String>,
+    pub missing_events: BTreeSet<Event>,
+}
+
+const ROW_LABEL_MAX_BYTES: usize = 64;
+const ROW_TEXT_MAX_BYTES: usize = 1200;
+const WARNING_MAX_BYTES: usize = 300;
+const COMPARISON_AGAINST_MAX_BYTES: usize = 120;
+const MAX_ROWS: usize = 24;
+const INDIVIDUAL_WARNINGS: usize = 3;
+
+fn string(value: &Value, key: &str) -> Option<String> {
+    value[key].as_str().map(str::to_owned)
+}
+
+fn catalog_module<'a>(catalog: &'a [Value], module: &str) -> Option<&'a Value> {
+    catalog.iter().find(|entry| {
+        ["module_id", "id"].iter().any(|key| {
+            entry[*key]
+                .as_str()
+                .is_some_and(|id| canonical_module(id) == canonical_module(module))
+        })
+    })
+}
+
+fn canonical_module(id: &str) -> &str {
+    if id == "prefrontal-core" {
+        basal_host::core_identity::CORE_MODULE
+    } else {
+        id
+    }
+}
+
+fn op_kind<'a>(catalog: &'a [Value], module: &str, op: &str) -> Option<&'a str> {
+    catalog_module(catalog, module)?["roles"]
+        .as_array()?
+        .iter()
+        .filter(|role| role["role"] == "management_surface")
+        .flat_map(|role| role["operations"].as_array().into_iter().flatten())
+        .find(|operation| operation["name"].as_str() == Some(op))?
+        .get("kind")?
+        .as_str()
+}
+
+impl FlowCardFacts {
+    pub(super) fn extract(manifest: &Value, script: Option<&str>, catalog: &[Value]) -> Self {
+        let mut facts = Self {
+            script_hash: script.map(|script| blake3::hash(script.as_bytes()).to_hex().to_string()),
+            ..Self::default()
+        };
+        // Older templates select a module in the script and list literal modules
+        // in `ops`. Show the allowed choices even when no op uses `$params.module`.
+        if manifest["params"]["module"]["type"] == "enum" {
+            facts.module_choices(manifest, "$params.module");
+        }
+        let trigger = &manifest["trigger"];
+        facts.runs.schedule = trigger.get("schedule").map(|schedule| Schedule {
+            interval: string(schedule, "interval"),
+            cron: string(schedule, "cron"),
+            at: string(schedule, "at"),
+            timezone: string(schedule, "tz").unwrap_or_else(|| "UTC".into()),
+            missed: string(schedule, "missed").unwrap_or_else(|| "once".into()),
+        });
+        facts.runs.manual = trigger["manual"].as_bool() == Some(true);
+        for event in trigger["events"].as_array().into_iter().flatten() {
+            let event = Event {
+                module: string(event, "module").unwrap_or_default(),
+                name: string(event, "name").unwrap_or_default(),
+                version: event["version"].as_i64().unwrap_or_default(),
+            };
+            for module in facts.module_choices(manifest, &event.module) {
+                let declared = catalog_module(catalog, &module)
+                    .and_then(|entry| entry["events"].as_array())
+                    .is_some_and(|events| {
+                        events.iter().any(|declaration| {
+                            declaration["name"].as_str() == Some(&event.name)
+                                && declaration["version"].as_i64() == Some(event.version)
+                        })
+                    });
+                if !declared {
+                    facts.missing_events.insert(Event {
+                        module,
+                        ..event.clone()
+                    });
+                }
+            }
+            facts.runs.events.insert(event);
+        }
+        for op in manifest["ops"].as_array().into_iter().flatten() {
+            let op = Op {
+                module: string(op, "module").unwrap_or_default(),
+                name: string(op, "op").unwrap_or_default(),
+            };
+            let choices = facts.module_choices(manifest, &op.module);
+            let mut kinds = choices
+                .iter()
+                .map(|module| op_kind(catalog, module, &op.name));
+            let kind = kinds
+                .next()
+                .flatten()
+                .filter(|kind| kinds.all(|other| other == Some(*kind)));
+            match kind {
+                Some("query") => &mut facts.reads,
+                Some("mutate") => &mut facts.changes_data,
+                _ => &mut facts.undeclared,
+            }
+            .insert(op);
+        }
+        for sink in manifest["sinks"].as_array().into_iter().flatten() {
+            facts.sinks.insert(Sink {
+                kind: string(sink, "kind"),
+                agent: string(sink, "agent"),
+                room: string(sink, "room_id"),
+                delivery: string(sink, "digest_max"),
+                break_through: sink["break_through"].as_bool() == Some(true),
+            });
+        }
+        facts
+    }
+
+    fn module_choices(&mut self, manifest: &Value, module: &str) -> BTreeSet<String> {
+        if let Some(parameter) = module.strip_prefix("$params.") {
+            let declaration = &manifest["params"][parameter];
+            if declaration["type"] == "enum" {
+                let choices: BTreeSet<_> = declaration["values"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+                self.setup_modules.insert(parameter.into(), choices.clone());
+                return choices;
+            }
+            return BTreeSet::new();
+        }
+        BTreeSet::from([module.into()])
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Key {
+    Runs,
+    Reads,
+    ChangesData,
+    Undeclared,
+    Sinks,
+    Setup(String),
+    Script,
+}
+
+#[derive(PartialEq, Eq)]
+enum Scalar {
+    Runs(Runs),
+    Modules(BTreeSet<String>),
+}
+
+impl Scalar {
+    fn words(&self) -> Vec<String> {
+        match self {
+            Self::Runs(runs) => words::runs(runs),
+            Self::Modules(modules) => modules.iter().cloned().collect(),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Member {
+    Op(Op),
+    Sink(Sink),
+}
+
+impl Member {
+    fn words(&self) -> String {
+        match self {
+            Self::Op(op) => words::op(op),
+            Self::Sink(sink) => words::sink(sink),
+        }
+    }
+}
+
+enum Content {
+    Scalar(Scalar),
+    Set(BTreeSet<Member>),
+    Script(Option<String>),
+}
+
+impl FlowCardFacts {
+    fn content(&self) -> BTreeMap<Key, Content> {
+        let mut content = BTreeMap::from([
+            (Key::Runs, Content::Scalar(Scalar::Runs(self.runs.clone()))),
+            (
+                Key::Reads,
+                Content::Set(self.reads.iter().cloned().map(Member::Op).collect()),
+            ),
+            (
+                Key::ChangesData,
+                Content::Set(self.changes_data.iter().cloned().map(Member::Op).collect()),
+            ),
+            (
+                Key::Sinks,
+                Content::Set(self.sinks.iter().cloned().map(Member::Sink).collect()),
+            ),
+            (Key::Script, Content::Script(self.script_hash.clone())),
+        ]);
+        if !self.undeclared.is_empty() {
+            content.insert(
+                Key::Undeclared,
+                Content::Set(self.undeclared.iter().cloned().map(Member::Op).collect()),
+            );
+        }
+        for (parameter, modules) in &self.setup_modules {
+            content.insert(
+                Key::Setup(parameter.clone()),
+                Content::Scalar(Scalar::Modules(modules.clone())),
+            );
+        }
+        content
+    }
+}
+
+fn clean(text: &str, newline: bool) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() && !(newline && c == '\n') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+// Each item is a sentence or a list member. Drop whole items, including an
+// individually oversized item, so truncation never leaves half a claim behind.
+fn bounded(items: &[String], max: usize, newline: bool) -> String {
+    let items: Vec<_> = items
+        .iter()
+        .map(|item| clean(item, newline))
+        .filter(|item| !item.is_empty())
+        .collect();
+    if items.is_empty() {
+        return words::none();
+    }
+    let separator = if newline { "\n" } else { "; " };
+    let joined = items.join(separator);
+    if joined.len() <= max {
+        return joined;
+    }
+    let mut kept = Vec::new();
+    for item in &items {
+        let remaining = items.len() - kept.len() - 1;
+        let mut candidate = kept.clone();
+        candidate.push(item.as_str());
+        let mut value = candidate.join(separator);
+        if remaining > 0 {
+            value.push_str(separator);
+            value.push_str(&words::and_more(remaining));
+        }
+        if value.len() > max {
+            break;
+        }
+        kept.push(item.as_str());
+    }
+    let remaining = items.len() - kept.len();
+    let mut result = kept.join(separator);
+    if !result.is_empty() {
+        result.push_str(separator);
+    }
+    result.push_str(&words::and_more(remaining));
+    result
+}
+
+fn row(
+    key: &Key,
+    change: &str,
+    before: Option<Vec<String>>,
+    after: Option<Vec<String>>,
+) -> ComparisonRow {
+    ComparisonRow {
+        label: bounded(&[words::label(key)], ROW_LABEL_MAX_BYTES, false),
+        change: change.into(),
+        before: before.map(|items| bounded(&items, ROW_TEXT_MAX_BYTES, true)),
+        after: after.map(|items| bounded(&items, ROW_TEXT_MAX_BYTES, true)),
+    }
+}
+
+fn compare(prior: &FlowCardFacts, current: &FlowCardFacts) -> Vec<ComparisonRow> {
+    let prior = prior.content();
+    let current = current.content();
+    let keys: BTreeSet<_> = prior.keys().chain(current.keys()).collect();
+    let mut rows = Vec::new();
+    for key in keys {
+        match (prior.get(key), current.get(key)) {
+            (Some(Content::Scalar(before)), Some(Content::Scalar(after))) if before != after => {
+                rows.push(row(
+                    key,
+                    "changed",
+                    Some(before.words()),
+                    Some(after.words()),
+                ));
+            }
+            (None, Some(Content::Scalar(after))) => {
+                rows.push(row(key, "added", None, Some(after.words())))
+            }
+            (Some(Content::Scalar(before)), None) => {
+                rows.push(row(key, "removed", Some(before.words()), None))
+            }
+            (None, Some(Content::Set(after))) => rows.push(row(
+                key,
+                "added",
+                None,
+                Some(after.iter().map(Member::words).collect()),
+            )),
+            (Some(Content::Set(before)), None) => rows.push(row(
+                key,
+                "removed",
+                Some(before.iter().map(Member::words).collect()),
+                None,
+            )),
+            (Some(Content::Set(before)), Some(Content::Set(after))) => {
+                let removed: Vec<_> = before.difference(after).map(Member::words).collect();
+                let added: Vec<_> = after.difference(before).map(Member::words).collect();
+                if !removed.is_empty() {
+                    rows.push(row(key, "removed", Some(removed), None));
+                }
+                if !added.is_empty() {
+                    rows.push(row(key, "added", None, Some(added)));
+                }
+            }
+            (Some(Content::Script(Some(before))), Some(Content::Script(Some(after))))
+                if before != after =>
+            {
+                rows.push(row(
+                    key,
+                    "changed",
+                    None,
+                    Some(vec![words::script_changed()]),
+                ));
+            }
+            // The approved script couldn't be read back, so the card can't claim
+            // the script is the same.
+            (Some(Content::Script(None)), Some(Content::Script(Some(_)))) => {
+                rows.push(row(
+                    key,
+                    "changed",
+                    None,
+                    Some(vec![words::script_unverified()]),
+                ));
+            }
+            _ => {}
+        }
+    }
+    rows.truncate(MAX_ROWS);
+    rows
+}
+
+pub(super) fn attach(
+    card: &mut Presentation,
+    manifest: &Value,
+    script: &str,
+    update: bool,
+    prior: Option<&Value>,
+    prior_script: Option<&str>,
+    catalog: &[Value],
+) {
+    let facts = FlowCardFacts::extract(manifest, Some(script), catalog);
+    let mut warnings: Vec<_> = facts
+        .missing_events
+        .iter()
+        .map(|event| {
+            bounded(
+                &[words::missing_event(event, facts.runs.schedule.as_ref())],
+                WARNING_MAX_BYTES,
+                false,
+            )
+        })
+        .collect();
+    if warnings.len() > INDIVIDUAL_WARNINGS + 1 {
+        let rest = warnings.split_off(INDIVIDUAL_WARNINGS);
+        warnings.push(bounded(&rest, WARNING_MAX_BYTES, false));
+    }
+    card.warnings = (!warnings.is_empty()).then_some(warnings);
+    let note = manifest["changes"]
+        .as_str()
+        .filter(|note| {
+            !note.is_empty()
+                && note.len() <= MAX_CHANGES_BYTES
+                && note.chars().all(|c| !c.is_control() || c == '\n')
+        })
+        .map(str::to_owned);
+    if let Some(prior) = prior {
+        let rows = compare(
+            &FlowCardFacts::extract(prior, prior_script, catalog),
+            &facts,
+        );
+        if !rows.is_empty() {
+            card.comparison = Some(Comparison {
+                against: bounded(
+                    &[words::against(prior["version"].as_i64())],
+                    COMPARISON_AGAINST_MAX_BYTES,
+                    false,
+                ),
+                note: note.clone(),
+                rows,
+            });
+        }
+    } else {
+        let rows = facts
+            .content()
+            .into_iter()
+            .filter_map(|(key, content)| {
+                let items = match content {
+                    Content::Scalar(value) => value.words(),
+                    Content::Set(items) => items.iter().map(Member::words).collect(),
+                    Content::Script(_) => return None,
+                };
+                Some(Fact {
+                    label: bounded(&[words::label(&key)], ROW_LABEL_MAX_BYTES, false),
+                    value: bounded(&items, ROW_TEXT_MAX_BYTES, true),
+                })
+            })
+            .take(MAX_ROWS)
+            .collect();
+        card.capabilities = Some(Capabilities { rows });
+    }
+    let name = manifest["title"]
+        .as_str()
+        .filter(|title| {
+            (1..=crate::manifest::MAX_TITLE_CHARS).contains(&title.chars().count())
+                && !title.chars().any(char::is_control)
+                && title.trim() == *title
+        })
+        .map_or_else(
+            || {
+                manifest["id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .replace(['-', '_'], " ")
+            },
+            |title| format!("“{title}”"),
+        );
+    (card.title, card.prompt) = if update {
+        (
+            "Flow update".into(),
+            format!("Update {name} to version {}?", manifest["version"]),
+        )
+    } else {
+        ("New flow".into(), format!("Install {name}?"))
+    };
+    card.changes = note.filter(|_| update).map(|text| Preview {
+        label: "What changed",
+        text,
+    });
+}

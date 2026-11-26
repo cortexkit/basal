@@ -1,0 +1,248 @@
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::manifest::Audience;
+
+use super::{Author, Fact, FlowDetails, RenderError, fact_text, templates};
+
+pub(super) fn manifest_facts(
+    raw: &Value,
+    hash: &str,
+    flow: Option<&FlowDetails<'_>>,
+) -> Result<Vec<Fact>, RenderError> {
+    let mut facts = Vec::new();
+    push(&mut facts, "Code hash", hash.to_owned());
+    if let Some(audience) = Option::<Audience>::deserialize(&raw["audience"])
+        .map_err(|err| RenderError::new("elicitation_invalid_request", err.to_string()))?
+    {
+        let name = flow.and_then(|details| details.audience_name);
+        let text = match audience {
+            Audience::Global {} => {
+                "every agent in every workspace (global); explicit operator choice".into()
+            }
+            Audience::Workspace { id } => {
+                let name = name.unwrap_or(&id);
+                let suffix = if flow.is_some_and(|details| details.workspace_name_error.is_some()) {
+                    " (name unavailable)"
+                } else {
+                    ""
+                };
+                format!("every agent in workspace {name}{suffix}")
+            }
+            Audience::Agent { id } => format!("agent {}", name.unwrap_or(&id)),
+        };
+        push(&mut facts, "Audience", text);
+        let delegates = raw["ops"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|op| op["for_target"] == "delegate")
+            .map(|op| {
+                format!(
+                    "{} {}",
+                    op["module"].as_str().unwrap_or_default(),
+                    op["op"].as_str().unwrap_or_default(),
+                )
+            })
+            .collect::<Vec<_>>();
+        if !delegates.is_empty() {
+            push(
+                &mut facts,
+                "Can act as each agent in the audience for",
+                delegates.join(", "),
+            );
+        }
+        let max_targets = raw["max_targets"].as_u64().unwrap_or(64);
+        push(
+            &mut facts,
+            "Acts for at most",
+            format!("{max_targets} agents per run"),
+        );
+    }
+    push(
+        &mut facts,
+        if flow.is_some() { "Flow" } else { "Package" },
+        fact_text::scalar(raw.get("id")),
+    );
+    push(&mut facts, "Version", fact_text::scalar(raw.get("version")));
+    if let Some(providers) = raw["private_content_providers"]
+        .as_array()
+        .and_then(|entries| {
+            entries
+                .iter()
+                .map(Value::as_str)
+                .collect::<Option<Vec<_>>>()
+        })
+        .filter(|providers| !providers.is_empty())
+    {
+        push(
+            &mut facts,
+            "May send private content to",
+            providers.join(", "),
+        );
+    }
+    push(
+        &mut facts,
+        "Runs on",
+        fact_text::scalar(raw.get("placement")),
+    );
+    push(
+        &mut facts,
+        "Sends digests to",
+        fact_text::digests(raw.get("sinks")),
+    );
+    if raw["sinks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|sink| sink["kind"] == "wait")
+    {
+        push(
+            &mut facts,
+            "Waits",
+            "Can mark your board waits on this flow as met or failed".to_owned(),
+        );
+    }
+    for (label, value) in [
+        ("Can set status for", fact_text::agents(raw.get("status"))),
+        ("Can claim", fact_text::claims(raw.get("claims"))),
+        ("Can read", fact_text::facts_access(raw.get("facts"))),
+        ("Can post to board", fact_text::board(raw.get("board"))),
+        (
+            "Can read board of",
+            fact_text::agents(raw.get("board_read")),
+        ),
+    ] {
+        push(&mut facts, label, value);
+    }
+    for event in raw["trigger"]["events"].as_array().into_iter().flatten() {
+        if let Some(value) = event_conditions(event) {
+            push(&mut facts, "Event trigger", value);
+        }
+    }
+    // Old stored manifests can still carry these grants. Keep their facts
+    // visible even though intake no longer accepts the grants for new bytes.
+    push(
+        &mut facts,
+        "Token limit",
+        fact_text::token_limit(raw.pointer("/llm/token_cap")),
+    );
+    push(
+        &mut facts,
+        "Output limit",
+        fact_text::output_limit(raw.pointer("/llm/max_output")),
+    );
+    templates::append_facts(raw, &mut facts)?;
+    if let Some(flow) = flow {
+        let author = match &flow.author {
+            Author::Operator => "operator".into(),
+            Author::Local => "unverified local caller".into(),
+            Author::Scope { verified_name, .. } => format!("{verified_name} (verified)"),
+        };
+        push(&mut facts, "Author", author);
+        push(&mut facts, "Warnings", fact_text::warnings(flow.warnings));
+        push(
+            &mut facts,
+            "Dry run tokens",
+            fact_text::token_usage(flow.token_usage),
+        );
+    }
+    Ok(facts)
+}
+
+pub(super) fn observed(facts: &mut Vec<Fact>, details: &FlowDetails<'_>) {
+    push(
+        facts,
+        "Workspace name (core-observed)",
+        details.workspace_name_error.map(str::to_owned),
+    );
+    for room in details.room_titles {
+        push(facts, "Room sink", format!("Posts in #{room}"));
+    }
+}
+
+pub(super) fn delivery(facts: &mut Vec<Fact>, deferred_agents: &[&str]) {
+    for agent in deferred_agents {
+        push(
+            facts,
+            "Delivery (core-observed)",
+            format!("{agent}: digest items wait for an OpenCode or Pi residence"),
+        );
+    }
+}
+
+pub(super) fn reset(facts: &mut Vec<Fact>, has_instances: bool) {
+    let value = if has_instances {
+        "Upgrading clears stored values for every instance whose epoch differs."
+    } else {
+        "Upgrading clears this flow's stored values."
+    };
+    push(facts, "Upgrade warning", value.to_owned());
+}
+
+pub(super) fn package_runs_as(facts: &mut Vec<Fact>) {
+    push(facts, "Runs as", "This flow runs as each agent whose persona lists it. Agent-scoped grants apply to this agent's own data only.".to_owned());
+}
+
+fn push(facts: &mut Vec<Fact>, label: &str, value: impl Into<Option<String>>) {
+    if let Some(value) = value.into() {
+        facts.push(Fact {
+            label: label.into(),
+            value,
+        });
+    }
+}
+
+// Runs rows show the event name but not its filters. Keep a separate fact only
+// when the filter narrows which notices run the flow.
+fn event_conditions(event: &Value) -> Option<String> {
+    let filters = event["match"]
+        .as_object()
+        .filter(|filters| !filters.is_empty())?;
+    let name = safe_event_text(event["name"].as_str()?);
+    let module = safe_event_text(event["module"].as_str()?);
+    let mut filters: Vec<_> = filters.iter().collect();
+    filters.sort_by_key(|(key, _)| *key);
+    let conditions = filters
+        .into_iter()
+        .map(|(key, value)| {
+            let key = safe_event_text(key);
+            let pattern = value.as_str();
+            let parameter = pattern.and_then(|pattern| pattern.strip_prefix("$params."));
+            if parameter.is_some_and(|name| {
+                !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            }) {
+                format!("{key} (set per instance)")
+            } else {
+                let operator = if pattern.is_some_and(|pattern| pattern.contains('*')) {
+                    "matches"
+                } else {
+                    "is"
+                };
+                let pattern = pattern.map_or_else(|| value.to_string(), str::to_owned);
+                format!("{key} {operator} {}", safe_event_text(&pattern))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" and ");
+    Some(format!("{name} from {module}: runs only when {conditions}"))
+}
+
+fn safe_event_text(value: &str) -> String {
+    const EVENT_TEXT_MAX_CHARS: usize = 256;
+    let mut text = String::new();
+    let mut chars = value.chars();
+    for c in chars.by_ref().take(EVENT_TEXT_MAX_CHARS) {
+        match c {
+            '\n' => text.push_str("\\n"),
+            '\r' => text.push_str("\\r"),
+            '\t' => text.push_str("\\t"),
+            c if c.is_control() => text.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => text.push(c),
+        }
+    }
+    if chars.next().is_some() {
+        text.push('…');
+    }
+    text
+}

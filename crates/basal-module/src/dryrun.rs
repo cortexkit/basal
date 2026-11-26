@@ -301,6 +301,7 @@ impl DryRunner {
             | basal_core::manifest::ManifestError::ExplanationRequired
             | basal_core::manifest::ManifestError::ChangesRequired
             | basal_core::manifest::ManifestError::ChangesOnFirstVersion
+            | basal_core::manifest::ManifestError::ApprovalTextTooLong { .. }
             | basal_core::manifest::ManifestError::Notice { .. }
             | basal_core::manifest::ManifestError::Pack { .. }
             | basal_core::manifest::ManifestError::AudiencePlaceholderWithoutAudience

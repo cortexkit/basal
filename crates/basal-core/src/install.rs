@@ -1142,11 +1142,8 @@ pub fn check_version_text(
     conn: &Connection,
     manifest: &Manifest,
 ) -> std::result::Result<(), InstallError> {
-    let has_earlier_version = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM installs WHERE flow_id=?1 AND version<?2)",
-        params![manifest.id, manifest.version],
-        |row| row.get(0),
-    )?;
+    let has_earlier_version =
+        crate::card_render::earlier_flow_version(conn, &manifest.id, manifest.version)?;
     manifest
         .check_version_text(has_earlier_version)
         .map_err(InstallError::Manifest)
@@ -1848,7 +1845,7 @@ fn decide<T>(
 
 impl Runtime {
     /// Re-sending an exact historical version does not submit new bytes for
-    /// approval. Only retired module names and grants can take this path.
+    /// approval. Retired module names, grants and older byte limits can differ.
     pub fn parse_install_manifest(
         &self,
         script: &str,
@@ -1867,7 +1864,11 @@ impl Runtime {
             Ok(manifest) => return Ok((manifest, None)),
             Err(error)
                 if crate::manifest::is_prefrontal_name_error(&error)
-                    || error == crate::manifest::ManifestError::LlmGrantRemoved =>
+                    || matches!(
+                        error,
+                        crate::manifest::ManifestError::LlmGrantRemoved
+                            | crate::manifest::ManifestError::ApprovalTextTooLong { .. }
+                    ) =>
             {
                 error
             }

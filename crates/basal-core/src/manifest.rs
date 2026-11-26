@@ -33,6 +33,8 @@ pub const MAX_TITLE_CHARS: usize = 80;
 pub const MAX_EXPLANATION_CHARS: usize = 1500;
 /// The longest version-change explanation, in Unicode scalar values.
 pub const MAX_CHANGES_CHARS: usize = 600;
+/// The wire limit for the author's change note on an approval card.
+pub const MAX_CHANGES_BYTES: usize = 1200;
 /// Bounds of the per-run wall-clock deadline.
 pub const MIN_DEADLINE_MS: i64 = 1_000;
 pub const MAX_DEADLINE_MS: i64 = 24 * 3_600_000;
@@ -572,6 +574,11 @@ pub enum ManifestError {
     ExplanationRequired,
     ChangesRequired,
     ChangesOnFirstVersion,
+    ApprovalTextTooLong {
+        field: &'static str,
+        bytes: usize,
+        cap: usize,
+    },
     SecretsRequireFlowInstall,
     LlmGrantRemoved,
     Pack {
@@ -639,6 +646,9 @@ impl std::fmt::Display for ManifestError {
                 f,
                 "remove `changes`: basal has no earlier stored version to compare against. Describe what the flow does in `explanation` instead."
             ),
+            Self::ApprovalTextTooLong { field, bytes, cap } => {
+                write!(f, "{field}: {bytes} bytes exceeds the approval card limit of {cap}")
+            }
             Self::Notice { reason, .. } => write!(f, "sinks.notice: {reason}"),
             Self::SecretsRequireFlowInstall => write!(
                 f,
@@ -1089,6 +1099,13 @@ impl Manifest {
         check_approval_text("explanation", explanation, MAX_EXPLANATION_CHARS)?;
         if let Some(changes) = &self.changes {
             check_approval_text("changes", changes, MAX_CHANGES_CHARS)?;
+            if changes.len() > MAX_CHANGES_BYTES {
+                return Err(ManifestError::ApprovalTextTooLong {
+                    field: "changes",
+                    bytes: changes.len(),
+                    cap: MAX_CHANGES_BYTES,
+                });
+            }
         }
         if matches!(kind, IntakeKind::Package) {
             self.check_package_secret_eligibility()?;
