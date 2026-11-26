@@ -25,7 +25,9 @@ use crate::{
     runs::Lease,
     runtime::{ActivationEnd, Config, Shared},
 };
-use basal_host::{CallClass, CallRequest, Dispatched, HostOutcome, InstallStatus, TransportError};
+#[cfg(test)]
+use basal_host::InstallStatus;
+use basal_host::{CallClass, CallRequest, Dispatched, HostOutcome, TransportError};
 use basal_proto::{
     ActivationRequest, CallKind, HostCall, JsonText, Primitive, Profile, Settlement,
 };
@@ -369,69 +371,7 @@ impl run_driver::Services for Services {
         rt.store().read(|c| crate::run_removal::removed(c, live))
     }
     fn install(&self, live: &LiveRun) -> Result<Gate> {
-        let rt = self.runtime()?;
-        if self.removed(live)? {
-            return Ok(Gate::Removed);
-        }
-        let revoked = rt
-            .store()
-            .read(|c| crate::install::revocation(c, &live.flow_id, live.flow_version))?;
-        if let Some(detail) = revoked {
-            return Ok(Gate::Revoked {
-                cause: crate::gate::RevokeCause::AlreadyRevoked,
-                detail,
-            });
-        }
-        if rt.config.install_gate == crate::gate::InstallGate::Off {
-            return Ok(Gate::Open);
-        }
-        let identity = rt
-            .store()
-            .read(|c| sql::identity(c, &live.run_id))?
-            .ok_or_else(|| CoreError::NoSuchRun(live.run_id.clone()))?;
-        match rt.core_install_status(&live.flow_id, live.flow_version) {
-            Ok(InstallStatus::Active { code_hash, scope })
-                if code_hash == crate::ids::hex(&identity.code_hash) =>
-            {
-                rt.configure_flow_version(&live.flow_id, live.flow_version, scope);
-                rt.clear_backoff(&live.run_id);
-                Ok(Gate::Open)
-            }
-            Ok(InstallStatus::Held { .. }) | Err(_) => {
-                rt.back_off(&live.run_id)?;
-                Ok(Gate::Deferred)
-            }
-            Ok(status) => {
-                let cause = match &status {
-                    InstallStatus::Active { code_hash, .. } => {
-                        crate::gate::RevokeCause::HashMismatch {
-                            core: code_hash.clone(),
-                            run: crate::ids::hex(&identity.code_hash),
-                        }
-                    }
-                    InstallStatus::Unknown => crate::gate::RevokeCause::Unknown,
-                    _ => crate::gate::RevokeCause::Revoked,
-                };
-                let detail = match status {
-                    InstallStatus::Active { code_hash, .. } => format!(
-                        "core reports code hash {}; pinned code hash {}",
-                        code_hash.chars().take(128).collect::<String>(),
-                        crate::ids::hex(&identity.code_hash)
-                    ),
-                    _ => "core no longer approves the pinned install".into(),
-                };
-                rt.store().write(|tx| {
-                    crate::install::revoke(
-                        tx,
-                        &live.flow_id,
-                        live.flow_version,
-                        &detail,
-                        rt.config.clock.now_ms(),
-                    )
-                })?;
-                Ok(Gate::Revoked { cause, detail })
-            }
-        }
+        self.runtime()?.check_install_gate(live)
     }
     fn prepare(&self, live: &LiveRun, call: &HostCall, view: &PrepareView) -> Result<Prepared> {
         let rt = self.runtime()?;
@@ -1368,7 +1308,7 @@ impl Runtime {
         }
         if let Some(retry_in) = self.gate_wait(id) {
             return Ok(Err(ActivationEnd::Deferred {
-                detail: "waiting for core install status".into(),
+                detail: "waiting for local install gate".into(),
                 retry_in,
             }));
         }
@@ -1439,7 +1379,7 @@ impl Runtime {
                 self.shared.staged_owners.lock().unwrap().remove(id);
                 match other {
                     Ok(run_driver::Claim::Deferred) => Ok(Err(ActivationEnd::Deferred {
-                        detail: "waiting for core install status".into(),
+                        detail: "waiting for local install gate".into(),
                         retry_in: self.gate_wait(id).unwrap_or(self.config.install_gate_retry),
                     })),
                     Ok(

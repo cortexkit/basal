@@ -113,11 +113,11 @@ pub struct Config {
     /// The scheduler's settings, used when an approval plans the fires a
     /// replaced schedule owed, and by [`Runtime::scheduler`].
     pub schedule: crate::schedule::SchedulerConfig,
-    /// Whether every activation first asks core whether it still stands
-    /// behind the run's flow version (see [`crate::gate`]).
+    /// Whether the install gate requires a configured head scope (see
+    /// [`crate::gate`]). Local approval is always required.
     pub install_gate: crate::gate::InstallGate,
-    /// How long a run waits to be checked again after core gave its gate no
-    /// answer. Each further unanswered check doubles it, up to
+    /// How long a deferred run waits for its next install gate check.
+    /// Each further deferral doubles it, up to
     /// `install_gate_retry_max`.
     pub install_gate_retry: Duration,
     pub install_gate_retry_max: Duration,
@@ -254,8 +254,9 @@ pub(crate) struct Shared {
     pub(crate) source: Option<Arc<dyn WorkerSource>>,
 
     pub(crate) flow_routes: Mutex<()>,
-    /// Runs whose install gate got no answer from core, with when they may
-    /// be checked again. In memory: a restart checks every run at once.
+    pub(crate) flow_head_slots: crate::gate::HeadSlots,
+    /// Deferred runs and when they may be checked again. In memory: a restart
+    /// checks every run at once.
     pub(crate) gate_backoff: Mutex<HashMap<String, crate::gate::Backoff>>,
     pub(crate) install_holds: Mutex<HashMap<(String, u32), crate::gate::InstallHold>>,
     event_scope_warnings: Mutex<EventScopeWarnings>,
@@ -487,6 +488,7 @@ impl Runtime {
             source,
 
             flow_routes: Mutex::new(()),
+            flow_head_slots: Default::default(),
             gate_backoff: Mutex::new(HashMap::new()),
             install_holds: Mutex::new(HashMap::new()),
             event_scope_warnings: Mutex::new(EventScopeWarnings::default()),

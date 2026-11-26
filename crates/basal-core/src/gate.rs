@@ -1,42 +1,24 @@
-//! The install gate: before every activation, core is asked whether it
-//! still stands behind the run's flow version.
+//! Activation checks the run's pinned version against Basal's records, before
+//! handing anything to a worker. Approval of newer code does not invalidate
+//! a previously approved version. A revocation or hash mismatch cancels the
+//! run; an incomplete import, missing approval, hold, or unconfigured head
+//! slot defers it with backoff. Trigger admission is independent of this check.
 //!
-//! When the operator revokes a flow version in core, core refuses that
-//! version's sink writes and sends basal a verified revocation hint. Before every
-//! activation (a run's first, and every resume after a suspension or a
-//! restart) the activation asks core's `flow.install_status` through the
-//! host, and goes on only when core answers `active` with the code hash of
-//! the exact code the run is about to execute. Otherwise:
-//!
-//! - `revoked`, or `unknown` (every run's version is one basal approved, and
-//!   core keeps every version it approved until it is revoked), or `active`
-//!   with another code hash: core does not stand behind this code. The
-//!   version is recorded as revoked in basal's store with the reason, so it
-//!   is never activated again ([`crate::install::revoke`], which also leaves
-//!   the flow with no approved version and disabled by core when it was the
-//!   approved one), and the run is cancelled. Calls it already dispatched
-//!   keep their obligations, as for every cancel.
-//! - No answer (core unreachable, a timeout, a refusal, a reply that does not
-//!   decode): fail closed. Nothing is activated and the run is neither failed
-//!   nor cancelled: it goes back to `pending` and is not offered again until
-//!   a backoff passes, doubling with each unanswered check, so a core outage
-//!   delays runs but never loses one, never runs one unapproved, and never
-//!   turns into a loop of questions.
-//! - `held`: core approved the version but cannot currently confirm it may
-//!   run. Use the same backoff as an unanswered check, without revoking the
-//!   version. A later active reply opens the gate automatically.
-//!
-//! The check runs after the activation's lease is taken and before the
-//! worker is handed anything. A verified push can record revocation during an
-//! activation: later dispatch attempts are refused, including local calls.
-//! Attempts authorized before that record may still be sent and settle.
-//! No revocation polling runs while idle; this gate also covers missed pushes.
+//! Dispatch also checks revocation, which can land during an activation.
+//! Calls authorized before revocation keep their obligations, as for every
+//! cancel.
 
+use std::collections::HashSet;
+use std::sync::Mutex;
 use std::time::Duration;
 
-use crate::error::Result;
+use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::runtime::Runtime;
+use crate::{
+    CoreError, Result, Runtime,
+    run_driver::Gate,
+    run_store_sql::{self as sql, LiveRun},
+};
 
 /// The last confirmed temporary hold for a flow version. It is observational
 /// runtime state, not a disable or a failed run, and is cleared by a non-held
@@ -48,19 +30,18 @@ pub struct InstallHold {
     pub since_ms: Option<i64>,
 }
 
-/// Whether activations ask core first.
+/// Whether activations require a configured flow head slot, in addition to
+/// local approval and import readiness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallGate {
-    /// Ask core before every activation. Production always runs with this.
+    /// Require the head slot. Production always runs with this.
     Core,
-    /// Never ask. Only for a runtime whose flows were not approved through
-    /// core and that can write no sink: the dry run's runtime over its own
-    /// throwaway store (its host captures every sink write and sends none),
-    /// and tests whose subject is not the gate.
+    /// Skip only the head slot check. The dry run captures sink writes rather
+    /// than sending them, and tests can run without a daemon.
     Off,
 }
 
-/// Why core no longer stands behind a run's version.
+/// Why a run's version cannot activate again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RevokeCause {
     /// The instance was removed from the agent it belonged to (the agent's
@@ -71,19 +52,25 @@ pub enum RevokeCause {
     Revoked,
     /// Core holds no install of a version basal approved.
     Unknown,
-    /// Core approved other code under this version than the run would
-    /// execute: basal and core disagree about what was approved.
+    /// The run's pinned hash differs from the version's stored hash.
+    /// `core` is the diagnostic field for the expected hash.
     HashMismatch { core: String, run: String },
-    /// An earlier check already recorded the version as revoked.
+    /// This version or its parent is already recorded as revoked.
     AlreadyRevoked,
 }
 
-/// A run whose gate got no answer, and when it may be checked again.
+/// Configured head slots for the current process. The scope publisher that
+/// registers flow scopes with the daemon will record a slot only after
+/// configuring its accepted route, and clear the slot when the scope ends.
+/// A fresh runtime has no configured slots.
+pub(crate) type HeadSlots = Mutex<HashSet<(String, u32)>>;
+
+/// A deferred run and when its gate may be checked again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Backoff {
     /// On the runtime's clock (`Config::clock`), which tests set by hand.
     pub(crate) retry_at_ms: i64,
-    /// Consecutive unanswered checks.
+    /// Consecutive checks that deferred the run.
     failures: u32,
 }
 
@@ -92,6 +79,58 @@ fn millis(d: Duration) -> i64 {
 }
 
 impl Runtime {
+    pub(crate) fn check_install_gate(&self, live: &LiveRun) -> Result<Gate> {
+        let mut gate = self.store().read(|c| local_gate(c, live))?;
+        if matches!(gate, Gate::Open)
+            && self.config.install_gate != InstallGate::Off
+            && !self
+                .shared
+                .flow_head_slots
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&(live.flow_id.clone(), live.flow_version))
+        {
+            gate = Gate::Deferred;
+        }
+        match &gate {
+            Gate::Deferred => {
+                self.back_off(&live.run_id)?;
+            }
+            Gate::Revoked {
+                cause: RevokeCause::HashMismatch { .. },
+                detail,
+            } => {
+                self.store().write(|tx| {
+                    crate::install::revoke(
+                        tx,
+                        &live.flow_id,
+                        live.flow_version,
+                        detail,
+                        self.config.clock.now_ms(),
+                    )
+                })?;
+            }
+            _ => self.clear_backoff(&live.run_id),
+        }
+        Ok(gate)
+    }
+
+    /// Simulates a configured slot without starting a scope publisher.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_flow_head_ready(&self, flow: &str, version: u32, ready: bool) {
+        let mut slots = self
+            .shared
+            .flow_head_slots
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let key = (flow.to_owned(), version);
+        if ready {
+            slots.insert(key);
+        } else {
+            slots.remove(&key);
+        }
+    }
+
     pub fn install_hold(&self, flow: &str, version: u32) -> Option<InstallHold> {
         self.shared
             .install_holds
@@ -169,7 +208,7 @@ impl Runtime {
         Ok((status, approval))
     }
 
-    /// How long `run_id` still waits before its gate may ask core again,
+    /// How long `run_id` still waits before its gate may be checked again,
     /// if it waits at all.
     pub(crate) fn gate_wait(&self, run_id: &str) -> Option<Duration> {
         let now = self.config.clock.now_ms();
@@ -184,8 +223,8 @@ impl Runtime {
         (left > 0).then(|| Duration::from_millis(u64::try_from(left).unwrap_or(0)))
     }
 
-    /// Records one more unanswered check and returns how long the run now
-    /// waits: `install_gate_retry`, doubled for each earlier unanswered
+    /// Records one more deferred check and returns how long the run now
+    /// waits: `install_gate_retry`, doubled for each earlier deferred
     /// check in a row, at most `install_gate_retry_max`.
     pub(crate) fn back_off(&self, run_id: &str) -> Result<Duration> {
         let now = self.config.clock.now_ms();
@@ -230,6 +269,82 @@ impl Runtime {
             .unwrap_or_else(|p| p.into_inner())
             .remove(run_id);
     }
+}
+
+fn local_gate(conn: &Connection, live: &LiveRun) -> Result<Gate> {
+    if crate::run_removal::removed(conn, live)? {
+        return Ok(Gate::Removed);
+    }
+    let imported = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM meta WHERE key='approvals_import_done' AND value='1')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )?;
+    if !imported {
+        return Ok(Gate::Deferred);
+    }
+
+    let flow = &live.flow_id;
+    let version = live.flow_version;
+    if let Some(detail) = crate::install::revocation(conn, flow, version)? {
+        return Ok(Gate::Revoked {
+            cause: RevokeCause::AlreadyRevoked,
+            detail,
+        });
+    }
+    let package: Option<String> =
+        conn.query_row("SELECT package FROM flows WHERE flow_id=?1", [flow], |r| {
+            r.get(0)
+        })?;
+    let stored = if let Some(package) = package {
+        // The current instance may have advanced, but this run still depends
+        // on the parent version that supplied its snapshot.
+        conn.query_row(
+            "SELECT v.code_hash,
+                    COALESCE(a.state='approved' AND a.catalog_held=0 AND a.code_hash=v.code_hash, 0),
+                    COALESCE(a.state='revoked', 0)
+             FROM package_versions v LEFT JOIN package_approvals a USING(package, version)
+             WHERE v.package=?1 AND v.version=?2",
+            params![package, version],
+            |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?)),
+        )
+        .optional()?
+    } else {
+        // Stale pending cards can also leave a row marked superseded. Only
+        // rows that were actually approved may resume under an old version.
+        conn.query_row(
+            "SELECT code_hash,
+                    state='approved' OR (state='superseded' AND approved_at IS NOT NULL), 0
+             FROM installs WHERE flow_id=?1 AND version=?2",
+            params![flow, version],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+    };
+    let Some((hash, approved, parent_revoked)) = stored else {
+        return Ok(Gate::Deferred);
+    };
+    if parent_revoked {
+        return Ok(Gate::Revoked {
+            cause: RevokeCause::AlreadyRevoked,
+            detail: format!("parent version {version} is revoked"),
+        });
+    }
+    let identity = sql::identity(conn, &live.run_id)?
+        .ok_or_else(|| CoreError::NoSuchRun(live.run_id.clone()))?;
+    if hash != identity.code_hash {
+        let stored = crate::ids::hex(&hash);
+        let run = crate::ids::hex(&identity.code_hash);
+        let detail = format!("stored code hash {stored}; pinned code hash {run}");
+        return Ok(Gate::Revoked {
+            cause: RevokeCause::HashMismatch { core: stored, run },
+            detail,
+        });
+    }
+    if !approved || crate::agent_move::flow_held(conn, flow)? {
+        return Ok(Gate::Deferred);
+    }
+    Ok(Gate::Open)
 }
 
 #[cfg(test)]

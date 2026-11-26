@@ -167,6 +167,7 @@ impl Fixture {
         unsent: bool,
     ) -> Lease {
         self.pending(id);
+        self.approve(id);
         let lease = self.rt.staged_claim(id).unwrap().unwrap();
         self.rt
             .fixture_append(
@@ -611,6 +612,8 @@ fn retention_prunes_old_history_but_keeps_live_obligations_and_card_episodes() {
     .unwrap();
     f.rt.config.clock.set(365 * 24 * 60 * 60 * 1000);
     f.rt.store().write(|tx|{
+  // Treat the attribution event emitted when the fixture approved the flow as already published.
+  tx.execute("UPDATE outbox SET bus_published_at=0 WHERE flow_id='flow' AND kind='attribution.fact'",[])?;
   for id in ["old","live"]{tx.execute("INSERT INTO quarantine(run_id,position,settlement,value,payload_hash,reason,at) VALUES(?1,0,'rejected','null',zeroblob(32),'unknown_call',0)",[id])?;tx.execute("INSERT INTO audit(at,actor,action,run_id,detail) VALUES(0,'operator','cancel',?1,'')",[id])?;}
   tx.execute("INSERT INTO outbox(at,kind,flow_id,body,delivered_at) VALUES(0,'delivered','flow','{}',0),(0,'pending','flow','{}',NULL)",[])?;
   tx.execute("INSERT INTO schedule_dropped(flow_id,trigger_id,due_ms,payload,reason,at) VALUES('flow','old',0,'null','disabled',0)",[])?;
@@ -1184,6 +1187,7 @@ fn script_dedup_frees_only_the_last_retained_reference() {
 fn invalid_call_payload_does_not_publish_identity_or_change_counters() {
     let f = Fixture::new(100);
     f.pending("run");
+    f.approve("run");
     let _activation = f.rt.fixture_activation("run").unwrap();
     let mut identity = CallIdentity::new(
         basal_proto::HostCall {

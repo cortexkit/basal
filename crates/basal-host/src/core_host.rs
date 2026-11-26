@@ -480,9 +480,8 @@ impl Host for CoreHost {
         flow_id: &str,
         version: u32,
     ) -> Result<(InstallStatus, Option<InstallApproval>), TransportError> {
-        // A refusal is no answer either: whatever core refused (a route
-        // that is not `reserved:basal`, a malformed request), it did not say
-        // it stands behind the version.
+        // Legacy control-plane callers still use this lookup. Run activation
+        // checks Basal's own records and does not use this reply.
         let reply = self
             .transport
             .management(
