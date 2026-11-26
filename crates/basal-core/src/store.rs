@@ -12,7 +12,7 @@ use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 
 use crate::error::{CoreError, Result};
-use crate::schema::{MIGRATIONS, NAMESPACE};
+use crate::schema::{FRESH_BOOTSTRAP, INSTANCE_ID_BACKFILL, MIGRATIONS, NAMESPACE};
 
 /// How hard a commit tries to reach stable storage.
 ///
@@ -103,7 +103,14 @@ impl Store {
     /// single-writer lease, sets the durability pragmas and applies the
     /// schema.
     pub fn open(path: impl AsRef<Path>, durability: Durability) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
+        Self::open_with_bootstrap_hook(path.as_ref(), durability, || Ok(()))
+    }
+
+    fn open_with_bootstrap_hook(
+        path: &Path,
+        durability: Durability,
+        after_bootstrap: impl FnOnce() -> Result<()>,
+    ) -> Result<Self> {
         let descriptor = StorageDescriptor {
             module_id: "basal".into(),
             storage_namespace: "core".into(),
@@ -142,16 +149,49 @@ impl Store {
             #[cfg(any(test, feature = "test-support"))]
             write_transactions: std::sync::atomic::AtomicU64::new(0),
         };
-        let fresh = store.read(|c| {
-            Ok(c.query_row(
-                "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='meta')",
-                [],
-                |r| r.get::<_, bool>(0),
-            )?)
-        })?;
-        store.fresh = fresh;
-        if fresh {
+        let has_meta = store.read(|c| Ok(has_table(c, "meta")?))?;
+        if has_meta {
+            // A store killed after bootstrap but before open finished still
+            // gets the fresh run-log initialization path.
+            store.fresh = store.read(|c| {
+                Ok(c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM meta WHERE key='approvals_import_done' AND value='1')
+                         AND NOT EXISTS(SELECT 1 FROM meta WHERE key='store_id')",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })?;
+        } else {
+            // An empty version ledger may survive a crash before the first
+            // migration. Only a recorded version makes missing meta an error.
+            let version = store
+                .inner
+                .migrate(NAMESPACE, &[])
+                .map_err(backend)?
+                .recorded;
+            if version != 0 {
+                return Err(CoreError::Corrupt(format!(
+                    "schema version {version} has no meta table"
+                )));
+            }
+            store.fresh = true;
             crate::run_cutover::initialize_pages(&store)?;
+            store
+                .inner
+                .migrate(NAMESPACE, &[FRESH_BOOTSTRAP])
+                .map_err(backend)?;
+            after_bootstrap()?;
+        }
+        let before_backfill = MIGRATIONS.partition_point(|m| m.version < INSTANCE_ID_BACKFILL);
+        let outcome = store
+            .inner
+            .migrate(NAMESPACE, &MIGRATIONS[..before_backfill])
+            .map_err(backend)?;
+        if outcome.recorded < INSTANCE_ID_BACKFILL {
+            store
+                .inner
+                .with_conn(stage_instance_work)
+                .map_err(backend)?;
         }
         let outcome = store
             .inner
@@ -322,5 +362,119 @@ impl Store {
     #[cfg(any(test, feature = "test-support"))]
     pub fn write_transactions_for_test(&self) -> u64 {
         self.write_transactions.load(Ordering::Relaxed)
+    }
+}
+
+fn has_table(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+        [name],
+        |row| row.get(0),
+    )
+}
+
+fn stage_instance_work(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TEMP TABLE approval_instance_work (
+             flow_id TEXT NOT NULL, version INTEGER NOT NULL, PRIMARY KEY (flow_id,version)
+         );",
+    )?;
+    // The schema migrator runs before run-log recovery. While runs still
+    // exists (including a partial conversion), it holds the legacy source.
+    let work = if has_table(conn, "runs")? {
+        "SELECT r.flow_id,r.flow_version FROM runs r JOIN flows f USING(flow_id)
+         WHERE f.package IS NOT NULL AND r.flow_version > 0
+           AND (r.state IN ('pending','running','suspended','needs_reconcile') OR EXISTS (
+               SELECT 1 FROM journal j WHERE j.run_id=r.run_id AND j.settlement IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM mailbox m WHERE m.run_id=j.run_id AND m.position=j.position)
+                 AND NOT EXISTS (SELECT 1 FROM quarantine q WHERE q.run_id=j.run_id AND q.position=j.position
+                                     AND q.reason='run_cancelled')
+           ))"
+    } else {
+        "SELECT r.flow_id,r.flow_version FROM live_runs r JOIN flows f USING(flow_id)
+         WHERE f.package IS NOT NULL AND r.flow_version > 0
+         UNION
+         SELECT r.flow_id,r.flow_version FROM obligations o JOIN run_history r USING(run_id)
+         JOIN flows f USING(flow_id)
+         WHERE f.package IS NOT NULL AND r.flow_version > 0 AND o.state<>'settled'"
+    };
+    conn.execute_batch(&format!(
+        "INSERT OR IGNORE INTO approval_instance_work {work};"
+    ))
+}
+
+#[cfg(test)]
+mod approval_migrations {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn v1_migration_sql_is_unchanged() {
+        let original = include_str!("run_cutover/initial_schema_v1.sql");
+        assert_eq!(MIGRATIONS[0].version, 1);
+        assert_eq!(MIGRATIONS[0].statements.as_bytes(), original.as_bytes());
+        assert!(FRESH_BOOTSTRAP.statements.starts_with(original));
+        assert_eq!(
+            crate::ids::hex(&Sha256::digest(original)),
+            "c011b6dd880790a732595ae7aebe824aa573d0c1ed9a6736ca6ab697b5edeec3",
+        );
+    }
+
+    #[test]
+    fn fresh_bootstrap_survives_both_commit_windows() {
+        let path = std::env::temp_dir().join(format!(
+            "basal-approval-bootstrap-{}-{}",
+            std::process::id(),
+            system_now_ms(),
+        ));
+        let db = path.join("store.db");
+        {
+            let inner = open_sqlite(&StorageDescriptor {
+                module_id: "basal".into(),
+                storage_namespace: "core".into(),
+                isolation: Isolation::Module,
+                backend: StorageBackend::Sqlite {
+                    path: db.to_string_lossy().into_owned(),
+                },
+            })
+            .unwrap();
+            // Only the shared version ledger committed, not the meta table.
+            assert_eq!(inner.migrate(NAMESPACE, &[]).unwrap().recorded, 0);
+            assert!(!inner.with_conn(|conn| has_table(conn, "meta")).unwrap());
+        }
+        // Stop the real opener just after v1 commits, before any later migration.
+        assert!(matches!(
+            Store::open_with_bootstrap_hook(&db, Durability::default(), || Err(CoreError::Cut)),
+            Err(CoreError::Cut)
+        ));
+        {
+            let conn = Connection::open(&db).unwrap();
+            assert!(has_table(&conn, "meta").unwrap());
+            assert!(!has_table(&conn, "flows").unwrap());
+            assert_import_done(&conn);
+        }
+        let store = Store::open(&db, Durability::default()).unwrap();
+        assert!(store.is_fresh());
+        store
+            .read(|conn| {
+                assert_import_done(conn);
+                assert!(has_table(conn, "flows")?);
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    fn assert_import_done(conn: &Connection) {
+        let done: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key='approvals_import_done'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(done.as_deref(), Some("1"));
     }
 }
