@@ -803,6 +803,7 @@ fn second_review_agent(fake: &Fake) -> Caller {
     Caller::Agent {
         agent_id: "ag_synapse".into(),
         scope_ref: "second-review-scope".into(),
+        scope_kind: subc_protocol::scope::ScopeKind::Head,
     }
 }
 

@@ -290,6 +290,7 @@ pub fn agent(name: &str) -> Caller {
     Caller::Agent {
         agent_id: name.to_owned(),
         scope_ref: format!("scope-of-{name}"),
+        scope_kind: subc_protocol::scope::ScopeKind::Head,
     }
 }
 

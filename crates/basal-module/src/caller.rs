@@ -78,9 +78,12 @@ pub enum Caller {
     Core,
     /// Another daemon-attested module on an unscoped route.
     Module { module_id: String },
-    /// An agent, by the `agent_id` its session scope carries, and that
-    /// scope's `scope_ref` exactly as the daemon stamped it.
-    Agent { agent_id: String, scope_ref: String },
+    /// An agent identified by an owner-authorized prefrontal scope.
+    Agent {
+        agent_id: String,
+        scope_ref: String,
+        scope_kind: ScopeKind,
+    },
     /// Anyone else: an unverified route, or a route whose
     /// principal the daemon did not record. Refused by every op that names
     /// a caller.
@@ -88,6 +91,17 @@ pub enum Caller {
 }
 
 impl Caller {
+    pub(crate) fn installing_head(&self) -> Option<&str> {
+        match self {
+            Self::Agent {
+                agent_id,
+                scope_kind: ScopeKind::Head,
+                ..
+            } => Some(agent_id),
+            _ => None,
+        }
+    }
+
     /// A short label for logs and refusals.
     pub fn label(&self) -> String {
         match self {
@@ -139,6 +153,7 @@ pub fn from_route(principal: Option<&Principal>, scope: Option<&ScopeStamp>) -> 
             (Some(agent), true) if !agent.is_empty() => Caller::Agent {
                 agent_id: agent.clone(),
                 scope_ref: scope.scope_ref.clone(),
+                scope_kind: scope.kind,
             },
             _ => Caller::Other(format!(
                 "a scope of {} without a vouched agent",
@@ -430,7 +445,8 @@ mod tests {
             ),
             Caller::Agent {
                 agent_id: "SYNAPSE".into(),
-                scope_ref: "s-1".into()
+                scope_ref: "s-1".into(),
+                scope_kind: ScopeKind::Head,
             }
         );
         // An agent id nobody vouched for is not an identity.

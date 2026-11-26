@@ -1,11 +1,177 @@
-//! Confirmation of core's install decisions and durable pending-card rechecks.
+//! Local install policy and reconciliation of legacy install cards.
 
+use basal_host::install_settings::{
+    InstallMode, InstallSettings, WorkspaceAuthority, WorkspaceCheck,
+};
 use basal_host::{InstallApproval, InstallStatus};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 
 use crate::cards::CardRecord;
+use crate::manifest::{Audience, Manifest, TargetAuthority};
 use crate::{CoreError, Result, Runtime, install};
+
+/// Operator choices carried over from prefrontal with its version approvals.
+pub const IMPORTED_INSTALL_SETTINGS_KEY: &str = "flow_install_policy";
+
+pub struct PolicyIntake {
+    installer: String,
+    daemon: Option<InstallSettings>,
+    workspace: Option<(String, WorkspaceCheck)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rule {
+    SelfInstall,
+    Workspace,
+}
+
+impl Rule {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::SelfInstall => "self",
+            Self::Workspace => "workspace",
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct PolicyDecision {
+    pub(crate) rule: Option<Rule>,
+    pub(crate) facts: Vec<Value>,
+}
+
+impl PolicyDecision {
+    fn fail(&mut self, guard: &str, reason: &str) {
+        self.facts
+            .push(json!({"label":format!("Failed guard: {guard}"), "value":reason}));
+    }
+}
+
+impl PolicyIntake {
+    /// Capture the daemon view and any network evidence before SQLite takes
+    /// its writer. The transaction reads the imported layer itself, so it
+    /// cannot miss policy committed by the import in the meantime.
+    pub fn read(
+        manifest: &Manifest,
+        installer: &str,
+        daemon: Option<InstallSettings>,
+        authority: &dyn WorkspaceAuthority,
+    ) -> Self {
+        let workspace = match (&manifest.audience, &daemon) {
+            (Some(Audience::Workspace { id }), Some(settings))
+                if settings.workspace != Some(InstallMode::Ask)
+                    && !manifest.secrets.as_ref().is_some_and(|s| !s.is_empty()) =>
+            {
+                Some((id.clone(), authority.verify(installer, id)))
+            }
+            _ => None,
+        };
+        Self {
+            installer: installer.into(),
+            daemon,
+            workspace,
+        }
+    }
+
+    pub(crate) fn decide(
+        &self,
+        conn: &Connection,
+        manifest: &Manifest,
+        author: &str,
+    ) -> Result<PolicyDecision> {
+        let mut decision = PolicyDecision::default();
+        if self.installer != author || manifest.secrets.as_ref().is_some_and(|s| !s.is_empty()) {
+            return Ok(decision);
+        }
+        let Some(daemon) = &self.daemon else {
+            return Ok(decision);
+        };
+        let imported: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key=?1",
+                [IMPORTED_INSTALL_SETTINGS_KEY],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let imported: InstallSettings =
+            match imported.as_deref().map(serde_json::from_str).transpose() {
+                Ok(settings) => settings.unwrap_or_default(),
+                Err(_) => {
+                    decision.fail("settings", "imported install settings unreadable");
+                    return Ok(decision);
+                }
+            };
+        let self_install = daemon
+            .self_install
+            .or(imported.self_install)
+            .unwrap_or(InstallMode::Allow);
+        let workspace = daemon
+            .workspace
+            .or(imported.workspace)
+            .unwrap_or(InstallMode::Ask);
+        let hosts = daemon
+            .net_hosts
+            .as_deref()
+            .or(imported.net_hosts.as_deref())
+            .unwrap_or_default();
+        if manifest
+            .net
+            .as_ref()
+            .is_some_and(|net| net.fetch.iter().any(|grant| !hosts.contains(&grant.host)))
+        {
+            decision.fail(
+                "net_hosts",
+                "every net.fetch[].host must exactly match flow_install.net_hosts",
+            );
+        }
+        if matches!(
+            manifest.audience,
+            Some(Audience::Workspace { .. } | Audience::Global {})
+        ) && manifest
+            .ops
+            .iter()
+            .any(|op| op.for_target == Some(TargetAuthority::Delegate))
+        {
+            decision.fail(
+                "delegation",
+                "workspace/global for_target: delegate can act as other agents",
+            );
+        }
+        let rule = match &manifest.audience {
+            Some(Audience::Agent { id })
+                if id == &self.installer && self_install == InstallMode::Allow =>
+            {
+                Some(Rule::SelfInstall)
+            }
+            Some(Audience::Workspace { id }) if workspace == InstallMode::Allow => {
+                match &self.workspace {
+                    Some((verified_id, WorkspaceCheck::Verified { project }))
+                        if verified_id == id && !project.is_empty() =>
+                    {
+                        Some(Rule::Workspace)
+                    }
+                    Some((checked_id, WorkspaceCheck::Refused(reason))) if checked_id == id => {
+                        decision.fail("workspace_membership", reason);
+                        None
+                    }
+                    _ => {
+                        decision.fail(
+                            "workspace_membership",
+                            "installing head's workspace membership was not resolved",
+                        );
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        if decision.facts.is_empty() && !install::fixed_recipients(manifest) {
+            decision.rule = rule;
+        }
+        Ok(decision)
+    }
+}
 
 const FIRST_CHECK_RETRY_MS: i64 = 30_000;
 const MAX_CHECK_RETRY_MS: i64 = 15 * 60_000;

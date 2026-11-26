@@ -72,6 +72,7 @@ pub struct Module {
     /// Serialize card preparation and sends, without holding the store writer
     /// during side effects. Answers can settle an attempt while a send waits.
     pub(crate) install_filing: Mutex<()>,
+    pub(crate) install_settings: Arc<basal_host::install_settings::DaemonInstallSettings>,
     pub engine: Engine,
     pub dry: DryRunner,
     pub consent: Arc<dyn Consent>,
@@ -98,6 +99,13 @@ pub(crate) struct PreparedStore {
 }
 
 impl Module {
+    #[cfg(feature = "test-support")]
+    pub fn install_settings_for_test(
+        &self,
+    ) -> &basal_host::install_settings::DaemonInstallSettings {
+        &self.install_settings
+    }
+
     /// Revoke flow execution before any transport closure or child kill can
     /// manufacture a failed activation or a rejected provider result.
     pub(crate) fn stop_execution(&self) {
@@ -296,6 +304,7 @@ impl Module {
             flow_transport: hosts.transport,
             flow_tool_serial: Mutex::new(()),
             install_filing: Mutex::new(()),
+            install_settings: Arc::default(),
             engine,
             dry,
             consent: hosts.consent,

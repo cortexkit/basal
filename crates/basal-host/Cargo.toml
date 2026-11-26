@@ -41,6 +41,7 @@ serde.workspace = true
 # Checks a Broca run event's body against the digest its bus message carries.
 sha2.workspace = true
 subc-client-rs.workspace = true
+subc-jsonc = "=0.1.5"
 subc-protocol.workspace = true
 # The catalog watch sleeps between reopen attempts and is stopped through a
 # Notify, so it names the features it uses rather than inheriting them.

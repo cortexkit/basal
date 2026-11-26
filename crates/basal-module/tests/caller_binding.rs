@@ -154,6 +154,7 @@ fn a_flow_id_in_the_bind_stamp_decodes_without_changing_agent_identity() {
         Caller::Agent {
             agent_id: OWNER.into(),
             scope_ref: "scope-with-flow".into(),
+            scope_kind: ScopeKind::Head,
         }
     );
 }
@@ -167,6 +168,7 @@ fn an_owner_authorized_core_scope_names_the_agent_and_its_scope() {
         Caller::Agent {
             agent_id: OWNER.into(),
             scope_ref: scope_ref_of(1),
+            scope_kind: ScopeKind::Head,
         }
     );
 
@@ -530,6 +532,7 @@ fn an_agent_cannot_act_on_a_flow_it_does_not_own() {
         Caller::Agent {
             agent_id: "ALF".into(),
             scope_ref: scope_ref_of(2),
+            scope_kind: ScopeKind::Head,
         }
     );
 

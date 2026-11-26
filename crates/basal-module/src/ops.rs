@@ -905,10 +905,24 @@ impl Module {
             author,
             loop_override: p.loop_override,
         };
-        let installed = if matches!(caller, Caller::Operator) {
-            self.rt.install(&request)
+        let (installed, policy_facts) = if let Some(installer) = caller.installing_head() {
+            let policy = basal_core::install_policy::PolicyIntake::read(
+                &manifest,
+                installer,
+                self.install_settings.read(),
+                &basal_host::install_settings::EntorhinalWorkspaceAuthority(
+                    self.flow_transport.clone(),
+                ),
+            );
+            self.rt.install_with_policy(&request, &policy)
+        } else if matches!(caller, Caller::Operator) {
+            self.rt
+                .install(&request)
+                .map(|installed| (installed, Vec::new()))
         } else {
-            self.rt.install_for_owner(&request)
+            self.rt
+                .install_for_owner(&request)
+                .map(|installed| (installed, Vec::new()))
         }
         .map_err(|e| match e {
             InstallError::NotOwner { ref flow_id, .. } => {
@@ -917,7 +931,7 @@ impl Module {
             _ => self.install_error(e),
         })?;
 
-        self.install_card(caller, &manifest, &request, installed)
+        self.install_card(caller, &manifest, &request, installed, policy_facts)
     }
 
     fn install_card(
@@ -926,6 +940,7 @@ impl Module {
         manifest: &Manifest,
         request: &InstallRequest,
         installed: basal_core::Installed,
+        policy_facts: Vec<Value>,
     ) -> OpResult {
         let _filing = self
             .install_filing
@@ -959,6 +974,9 @@ impl Module {
                 dry_run,
             });
             fields["wire_author"] = card_author(caller)?;
+            if !policy_facts.is_empty() {
+                fields["policy_facts"] = json!(policy_facts);
+            }
             filing = self
                 .rt
                 .begin_install_filing(kind, id, version, &provider, &fields)
@@ -1055,6 +1073,7 @@ impl Module {
             Caller::Agent {
                 scope_ref,
                 agent_id,
+                ..
             } => card_render::Author::Scope {
                 reference: scope_ref,
                 verified_name: agent_id,
@@ -1092,8 +1111,14 @@ impl Module {
             dry_run_text: Some(&dry_run_text),
             secrets: &secrets,
         };
-        let params = card_render::flow(&stored.render(attempt, catalog), &details)
+        let mut params = card_render::flow(&stored.render(attempt, catalog), &details)
             .map_err(|e| OpError::new(e.code, e.message))?;
+        if let (Some(facts), Some(policy_facts)) = (
+            params["facts"].as_array_mut(),
+            fields["policy_facts"].as_array(),
+        ) {
+            facts.extend_from_slice(policy_facts);
+        }
         Ok((params, statements))
     }
 
@@ -1217,7 +1242,21 @@ impl Module {
         }
         let (state, card, outcome, approval, install_id) = match filing {
             Filing::Approved { card, approval } => {
-                ("approved", card, "approved", Some(approval), None)
+                let install_id = if kind == InstallKind::Flow && approval["kind"] == "policy" {
+                    self.rt
+                        .store()
+                        .read(|conn| {
+                            Ok(conn.query_row(
+                                "SELECT install_id FROM installs WHERE flow_id=?1 AND version=?2",
+                                rusqlite::params![id, version],
+                                |row| row.get::<_, Option<String>>(0),
+                            )?)
+                        })
+                        .map_err(|e| self.core_error(e))?
+                } else {
+                    None
+                };
+                ("approved", card, "approved", Some(approval), install_id)
             }
             Filing::Declined(card) => ("declined", Some(card), "declined", None, None),
             Filing::Filed(attempt) => (

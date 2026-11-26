@@ -1967,7 +1967,8 @@ impl Runtime {
         &self,
         request: &InstallRequest,
     ) -> std::result::Result<Installed, InstallError> {
-        self.install_with_owner_check(request, false)
+        self.install_with_owner_check(request, false, None)
+            .map(|(installed, _)| installed)
     }
 
     /// Installs on behalf of a non-operator who may only change their own flows.
@@ -1975,14 +1976,27 @@ impl Runtime {
         &self,
         request: &InstallRequest,
     ) -> std::result::Result<Installed, InstallError> {
-        self.install_with_owner_check(request, true)
+        self.install_with_owner_check(request, true, None)
+            .map(|(installed, _)| installed)
+    }
+
+    /// Record new bytes and apply any local policy approval in the same
+    /// transaction. Reinstalling stored bytes follows the existing approval
+    /// and card state instead of applying the policy again.
+    pub fn install_with_policy(
+        &self,
+        request: &InstallRequest,
+        policy: &crate::install_policy::PolicyIntake,
+    ) -> std::result::Result<(Installed, Vec<serde_json::Value>), InstallError> {
+        self.install_with_owner_check(request, true, Some(policy))
     }
 
     fn install_with_owner_check(
         &self,
         request: &InstallRequest,
         require_owner: bool,
-    ) -> std::result::Result<Installed, InstallError> {
+        policy: Option<&crate::install_policy::PolicyIntake>,
+    ) -> std::result::Result<(Installed, Vec<serde_json::Value>), InstallError> {
         let cap = basal_proto::MAX_SCRIPT_BYTES;
         if request.script.len() > cap {
             return Err(InstallError::ScriptTooLarge {
@@ -1997,13 +2011,24 @@ impl Runtime {
                 .read(|conn| Ok(check_install_owner(conn, &manifest.id, &request.author)))??;
         }
         if let Some(code_hash) = stored_hash {
-            return Ok(Installed {
-                flow_id: manifest.id,
-                version: manifest.version,
-                code_hash,
-                warnings: Vec::new(),
-                new: false,
-            });
+            let facts = match policy {
+                Some(policy) => {
+                    self.store()
+                        .read(|c| policy.decide(c, &manifest, &request.author))?
+                        .facts
+                }
+                None => Vec::new(),
+            };
+            return Ok((
+                Installed {
+                    flow_id: manifest.id,
+                    version: manifest.version,
+                    code_hash,
+                    warnings: Vec::new(),
+                    new: false,
+                },
+                facts,
+            ));
         }
         // Parse/intake errors precede version text, immutable-byte conflicts
         // and stale versions; all precede catalog/provider validation. These
@@ -2018,13 +2043,36 @@ impl Runtime {
             request.loop_override,
         )?;
         let now = self.config().clock.now_ms();
-        decide(self, |tx| {
+        let mut approved = false;
+        let outcome = decide(self, |tx| {
             if require_owner {
                 check_install_owner(tx, &manifest.id, &request.author)?;
             }
             check_install(tx, &manifest, request)?;
-            record(tx, &manifest, request, validation, now)
-        })
+            let decision = match policy {
+                Some(policy) => policy.decide(tx, &manifest, &request.author)?,
+                None => Default::default(),
+            };
+            let installed = record(tx, &manifest, request, validation, now)?;
+            if let Some(rule) = decision.rule.filter(|_| installed.new) {
+                approve(
+                    tx,
+                    &installed.flow_id,
+                    installed.version,
+                    &installed.code_hash,
+                    ("policy", ApprovalProvenance::Policy(rule.as_str())),
+                    ApprovalProof::Other,
+                    now,
+                    &self.config().schedule,
+                )?;
+                approved = true;
+            }
+            Ok((installed, decision.facts))
+        })?;
+        if approved {
+            self.release_unused_flow_routes_for(&manifest.id)?;
+        }
+        Ok(outcome)
     }
 
     /// Approves an installed version, bound to its code hash. New triggers

@@ -169,6 +169,7 @@ impl Computer {
         Caller::Agent {
             agent_id: AGENT.into(),
             scope_ref: "scope-1".into(),
+            scope_kind: subc_protocol::scope::ScopeKind::Head,
         }
     }
 }

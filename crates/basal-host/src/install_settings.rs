@@ -1,0 +1,338 @@
+//! Daemon-managed defaults and operator overrides for flow installs.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex, OnceLock};
+use subc_client_rs::config::*;
+
+use crate::transport::Transport;
+
+const SETTINGS: [&str; 3] = [
+    "/flow_install/self",
+    "/flow_install/workspace",
+    "/flow_install/net_hosts",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallMode {
+    Allow,
+    Ask,
+}
+
+/// One layer of settings. An empty host list is an override, not absence.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct InstallSettings {
+    #[serde(rename = "self", skip_serializing_if = "Option::is_none")]
+    pub self_install: Option<InstallMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<InstallMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub net_hosts: Option<Vec<String>>,
+}
+
+/// A successful read with no overrides differs from an unavailable read.
+#[derive(Default)]
+pub struct DaemonInstallSettings(Mutex<Option<InstallSettings>>);
+
+impl DaemonInstallSettings {
+    pub fn read(&self) -> Option<InstallSettings> {
+        basal_proto::util::lock(&self.0).clone()
+    }
+
+    pub fn unavailable(&self) {
+        *basal_proto::util::lock(&self.0) = None;
+    }
+
+    pub fn apply(&self, settings: InstallSettings) {
+        *basal_proto::util::lock(&self.0) = Some(settings);
+    }
+
+    /// The daemon view includes schema defaults. Only user-sourced values
+    /// override an imported choice.
+    pub fn apply_view(&self, view: &ConfigView) -> Result<(), String> {
+        if view.project_id.is_some() {
+            return Ok(());
+        }
+        let result = (|| {
+            let mut overrides = serde_json::Map::new();
+            for path in SETTINGS {
+                match view.sources.get(path) {
+                    Some(Layer::Default) => {}
+                    Some(Layer::User) => {
+                        let value = view
+                            .effective
+                            .pointer(path)
+                            .filter(|value| !value.is_null())
+                            .ok_or_else(|| format!("managed setting {path} is missing"))?;
+                        overrides.insert(
+                            path.trim_start_matches("/flow_install/").into(),
+                            value.clone(),
+                        );
+                    }
+                    _ => {
+                        return Err(format!(
+                            "managed setting {path} has no user or default source"
+                        ));
+                    }
+                }
+            }
+            serde_json::from_value(Value::Object(overrides)).map_err(|e| e.to_string())
+        })();
+        match result {
+            Ok(settings) => {
+                self.apply(settings);
+                Ok(())
+            }
+            Err(error) => {
+                self.unavailable();
+                Err(error)
+            }
+        }
+    }
+}
+
+fn settings_schema() -> Value {
+    json!({
+        "$schema":"https://json-schema.org/draft/2020-12/schema",
+        "title":"Basal", "type":"object", "unevaluatedProperties":false,
+        "properties":{"flow_install":{
+            "type":"object", "unevaluatedProperties":false,
+            "properties":{
+                "self":{"type":"string", "enum":["allow","ask"], "default":"allow",
+                    "description":"Whether a head can install for its own agent without a card.",
+                    "x-ck-apply":"live", "x-ck-layers":["user"]},
+                "workspace":{"type":"string", "enum":["allow","ask"], "default":"ask",
+                    "description":"Whether a live project head can install for its project's workspace without a card.",
+                    "x-ck-apply":"live", "x-ck-layers":["user"]},
+                "net_hosts":{"type":"array", "items":{"type":"string", "description":"An exact host name.", "x-ck-required":true}, "default":[],
+                    "description":"Exact net.fetch hosts eligible for installation without a card.",
+                    "x-ck-apply":"live", "x-ck-layers":["user"]}
+            }
+        }}
+    })
+}
+
+pub fn declaration(user_file: &str) -> ConfigDeclareRequest {
+    ConfigDeclareRequest::new(settings_schema(), user_file, vec![])
+}
+
+pub fn review(request: ConfigReviewRequest) -> ConfigReviewReply {
+    match review_settings(request) {
+        Ok(fields) => ConfigReviewReply::new(fields, vec![]),
+        Err(refusal) => ConfigReviewReply::new(vec![], vec![refusal]),
+    }
+}
+
+fn review_settings(request: ConfigReviewRequest) -> Result<Vec<FieldChange>, ConfigReviewRefusal> {
+    static SCHEMA: OnceLock<Schema> = OnceLock::new();
+    let schema =
+        SCHEMA.get_or_init(|| Schema::new(settings_schema()).expect("valid Basal settings schema"));
+    let layers = request
+        .layers
+        .iter()
+        .filter_map(|layer| {
+            layer.bytes.as_deref().map(|bytes| {
+                let kind = layer.layer.known_layer().ok_or_else(|| {
+                    ConfigReviewRefusal::new(
+                        "layer_forbidden",
+                        vec![String::new()],
+                        vec!["unknown settings layer".into()],
+                    )
+                })?;
+                let value = std::str::from_utf8(bytes)
+                    .ok()
+                    .and_then(|text| subc_jsonc::jsonc_to_json(text).ok())
+                    .and_then(|text| serde_json::from_str(&text).ok())
+                    .ok_or_else(|| {
+                        ConfigReviewRefusal::new(
+                            "value_invalid",
+                            vec![String::new()],
+                            vec!["settings must be valid JSONC".into()],
+                        )
+                    })?;
+                Ok(LayerValue::new(kind, value))
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let tuple = schema
+        .review_tuple(&layers, &ValidationContext::new("basal", None))
+        .map_err(|refusal| {
+            let code = serde_json::to_value(refusal.code).expect("refusal code serializes");
+            ConfigReviewRefusal::new(
+                code.as_str().expect("refusal code is a string"),
+                vec![refusal.path],
+                vec!["value does not meet the install settings schema".into()],
+            )
+        })?;
+    Ok(SETTINGS
+        .into_iter()
+        .filter_map(|path| {
+            let old = request
+                .base
+                .as_ref()
+                .and_then(|view| view.effective.pointer(path))
+                .unwrap_or(&Value::Null);
+            let new = tuple.effective.pointer(path).unwrap_or(&Value::Null);
+            let old_source = request
+                .base
+                .as_ref()
+                .and_then(|view| view.sources.get(path))
+                .copied()
+                .unwrap_or(Layer::Default);
+            let new_source = tuple.sources.get(path).copied().unwrap_or(Layer::Default);
+            if old == new && old_source == new_source {
+                return None;
+            }
+            let mut change = FieldChange::new(
+                "basal",
+                path,
+                RecordedValue::new(old.clone()),
+                RecordedValue::new(new.clone()),
+                ApplyKind::Live,
+            );
+            change.old_source = old_source;
+            change.new_source = new_source;
+            Some(change)
+        })
+        .collect())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceCheck {
+    Verified { project: String },
+    Refused(String),
+}
+
+pub trait WorkspaceAuthority: Send + Sync {
+    fn verify(&self, installer: &str, workspace: &str) -> WorkspaceCheck;
+}
+
+pub struct EntorhinalWorkspaceAuthority(pub Arc<dyn Transport>);
+
+impl WorkspaceAuthority for EntorhinalWorkspaceAuthority {
+    fn verify(&self, installer: &str, workspace: &str) -> WorkspaceCheck {
+        match self
+            .0
+            .management("entorhinal", "agent.fleet_identity", json!({}))
+        {
+            Ok(reply) => check_workspace(reply, installer, workspace),
+            Err(_) => WorkspaceCheck::Refused(
+                "workspace membership unavailable: fleet identity read failed".into(),
+            ),
+        }
+    }
+}
+
+fn check_workspace(reply: Value, installer: &str, workspace: &str) -> WorkspaceCheck {
+    #[derive(Deserialize)]
+    struct Placement {
+        id: String,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Agent {
+        agent_id: String,
+        role: Option<String>,
+        project: Option<Placement>,
+        workspace: Option<Placement>,
+    }
+    #[derive(Deserialize)]
+    struct Fleet {
+        agents: Vec<Agent>,
+    }
+
+    let refused = |reason: &str| WorkspaceCheck::Refused(reason.into());
+    let Ok(fleet) = serde_json::from_value::<Fleet>(reply) else {
+        return refused("workspace membership unavailable: invalid fleet identity reply");
+    };
+    let mut rows = fleet
+        .agents
+        .into_iter()
+        .filter(|agent| agent.agent_id == installer);
+    let Some(agent) = rows.next() else {
+        return refused("installer is absent from the live agent list");
+    };
+    if rows.next().is_some() {
+        return refused("workspace membership unavailable: duplicate installer rows");
+    }
+    let Some(project) = agent.project.filter(|project| !project.id.is_empty()) else {
+        return refused("installer has no live project head placement");
+    };
+    if agent.role.as_deref() != Some("head")
+        || !agent.workspace.is_some_and(|entry| entry.id == workspace)
+    {
+        return refused("installer is not a live head of a project in this workspace");
+    }
+    WorkspaceCheck::Verified {
+        project: project.id,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_settings_review_tracks_sources_even_when_values_equal_defaults() {
+        let layer = ConfigLayerSnapshot::file(
+            "basal",
+            ConfigLayer::User,
+            "/isolated/basal.jsonc",
+            Some(
+                br#"{ // Explicit default and an empty list are both overrides.
+                "flow_install": {"self":"allow", "net_hosts":[],},
+            }"#
+                .to_vec(),
+            ),
+        );
+        let baseline = ConfigView::new(
+            1,
+            json!({"flow_install":{"self":"allow","workspace":"ask","net_hosts":[]}}),
+            SETTINGS
+                .into_iter()
+                .map(|path| (path.into(), Layer::Default))
+                .collect(),
+            vec![],
+            ConfigStatus::Active,
+        );
+        let result =
+            review_settings(ConfigReviewRequest::new(1, vec![layer], Some(baseline))).unwrap();
+        assert_eq!(result.len(), 2);
+        assert!(
+            result
+                .iter()
+                .all(|field| field.old_source == Layer::Default && field.new_source == Layer::User)
+        );
+    }
+
+    #[test]
+    fn install_settings_applies_only_user_values_and_clears_on_invalid_view() {
+        let mut view = ConfigView::new(
+            1,
+            json!({"flow_install":{"self":"allow","workspace":"allow","net_hosts":[]}}),
+            [Layer::Default, Layer::User, Layer::User]
+                .into_iter()
+                .zip(SETTINGS)
+                .map(|(source, path)| (path.into(), source))
+                .collect(),
+            vec![],
+            ConfigStatus::Active,
+        );
+        let settings = DaemonInstallSettings::default();
+        assert!(settings.read().is_none());
+        settings.apply_view(&view).unwrap();
+        assert_eq!(
+            settings.read(),
+            Some(InstallSettings {
+                self_install: None,
+                workspace: Some(InstallMode::Allow),
+                net_hosts: Some(vec![]),
+            })
+        );
+        view.effective["flow_install"]["workspace"] = json!("not-a-mode");
+        assert!(settings.apply_view(&view).is_err());
+        assert!(settings.read().is_none());
+    }
+}

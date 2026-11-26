@@ -131,6 +131,9 @@ fn serve() -> ExitCode {
     let daemon_capabilities = Arc::new(basal_host::subc_catalog::DaemonCapabilities::default());
     let catalog_capabilities = daemon_capabilities.clone();
     let startup_store_path_cell = store_path_cell.clone();
+    let install_settings_file =
+        std::path::PathBuf::from(cortexkit_store_types::resolve_config_home())
+            .join("cortexkit/basal.jsonc");
     let handler = BasalHandler::new(
         Box::new(move |store_path| {
             let _ = configured_store.set(store_path.clone());
@@ -174,6 +177,18 @@ fn serve() -> ExitCode {
         Ok(())
     }))
     .with_event_reader(event_transport);
+    let handler = match install_settings_file
+        .to_str()
+        .filter(|_| install_settings_file.is_absolute())
+    {
+        Some(path) => handler.with_install_settings_file(path.into()),
+        None => {
+            tracing::warn!(
+                "managed install settings need an absolute UTF-8 config home; installs will ask"
+            );
+            handler
+        }
+    };
     match run(handler, scope_connection, attach_transport) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

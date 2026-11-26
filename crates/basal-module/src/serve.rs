@@ -177,6 +177,8 @@ pub struct BasalHandler {
     event_transport: Arc<Option<Arc<dyn basal_host::transport::Transport>>>,
     initialized: Arc<std::sync::atomic::AtomicBool>,
     daemon_capabilities: Arc<basal_host::subc_catalog::DaemonCapabilities>,
+    install_settings: Arc<basal_host::install_settings::DaemonInstallSettings>,
+    install_settings_file: Option<String>,
     tool_foreground: Duration,
     on_store_failure: Arc<OnStoreFailure>,
     startup: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
@@ -232,6 +234,8 @@ impl BasalHandler {
             event_transport: Arc::new(None),
             initialized: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             daemon_capabilities: Arc::new(basal_host::subc_catalog::DaemonCapabilities::default()),
+            install_settings: Arc::default(),
+            install_settings_file: None,
             tool_foreground: Duration::from_secs(25),
             on_store_failure: Arc::new(Box::new(crate::fatal::exit_after_store_failure)),
             startup: Arc::new(Mutex::new(None)),
@@ -240,6 +244,11 @@ impl BasalHandler {
             drain_on_connection_end: true,
             drain_overran: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    pub fn with_install_settings_file(mut self, path: String) -> Self {
+        self.install_settings_file = Some(path);
+        self
     }
 
     /// Keep the module running when a connection ends, so a test can serve
@@ -562,6 +571,7 @@ fn start(path: PathBuf, handler: &BasalHandler) {
         ready,
         phase,
         event_transport,
+        install_settings,
         on_store_failure,
         ..
     } = handler.clone();
@@ -596,7 +606,7 @@ fn start(path: PathBuf, handler: &BasalHandler) {
             }
         };
         match started {
-            Ok(module) => {
+            Ok(mut module) => {
                 let mut phase = lock(&phase);
                 if matches!(*phase, Phase::Stopped) {
                     drop(phase);
@@ -612,6 +622,7 @@ fn start(path: PathBuf, handler: &BasalHandler) {
                         Some(module.consent.clone()),
                     ));
                 }
+                module.install_settings = install_settings;
                 let module = Arc::new(module);
                 module.fatal.when_raised(move |why| on_store_failure(why));
                 module.engine.spawn_loop();
@@ -796,6 +807,7 @@ impl ModuleHandler for BasalHandler {
     }
 
     async fn on_connection_end(&self, end: ConnectionEnd) {
+        self.install_settings.unavailable();
         if !self.drain_on_connection_end {
             return;
         }
@@ -804,6 +816,47 @@ impl ModuleHandler for BasalHandler {
         // returns, so code after serve never runs on that path.
         tracing::info!(?end, "daemon connection ended; stopping basal");
         self.drain().await;
+    }
+
+    fn config_declaration(&self) -> Option<subc_client_rs::config::ConfigDeclareRequest> {
+        self.install_settings_file
+            .as_deref()
+            .map(basal_host::install_settings::declaration)
+    }
+
+    async fn config_review(
+        &self,
+        request: subc_client_rs::config::ConfigReviewRequest,
+    ) -> subc_client_rs::config::ConfigReviewReply {
+        basal_host::install_settings::review(request)
+    }
+
+    async fn config_apply(
+        &self,
+        view: subc_client_rs::config::ConfigView,
+    ) -> Result<(), Vec<String>> {
+        self.install_settings
+            .apply_view(&view)
+            .map_err(|reason| vec![reason])
+    }
+
+    async fn on_config_state(&self, state: subc_client_rs::config::ConfigState) {
+        use subc_client_rs::config::ConfigState;
+        match state {
+            ConfigState::Active(_) | ConfigState::Pending(_) | ConfigState::Unstamped(_) => {}
+            _ => {
+                self.install_settings.unavailable();
+                tracing::warn!(
+                    status = state.as_str(),
+                    "daemon install settings unavailable"
+                );
+            }
+        }
+    }
+
+    async fn on_config_error(&self, error: subc_client_rs::config::ConfigError) {
+        self.install_settings.unavailable();
+        tracing::warn!(%error, "cannot read daemon install settings");
     }
 
     async fn on_hello_ack(&self, ack: &ModuleHelloAckBody) {

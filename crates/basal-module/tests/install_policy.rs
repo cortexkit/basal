@@ -11,6 +11,7 @@ use basal_core::{InstallGate, InstallRequest, NoHooks, Store, install};
 use basal_host::cingulate_consent::CingulateConsent;
 use basal_host::core_consent::{CoreConsent, decode_install_outcome};
 use basal_host::core_host::CoreHost;
+use basal_host::install_settings::{InstallMode, InstallSettings};
 use basal_host::routing::{ModuleOpsHost, RoutingHost};
 use basal_host::subc_catalog::SubcCatalog;
 use basal_host::transport::{Transport, WireError};
@@ -19,6 +20,8 @@ use basal_module::caller::Caller;
 use basal_module::module::Hosts;
 use rusqlite::params;
 use serde_json::{Value, json};
+use subc_protocol::Principal;
+use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
 use wire::Fake;
 
 const FLOW: &str = "policy-flow";
@@ -29,7 +32,293 @@ fn head() -> Caller {
     Caller::Agent {
         agent_id: "ag_synapse".into(),
         scope_ref: wire::LIVE_SYNAPSE_SCOPES[0].into(),
+        scope_kind: subc_protocol::scope::ScopeKind::Head,
     }
+}
+
+fn stamped_installer(agent: &str, kind: ScopeKind) -> Caller {
+    let scope = ScopeStamp::new(
+        Principal::Reserved {
+            module_id: "prefrontal".into(),
+        },
+        wire::LIVE_SYNAPSE_SCOPES[0],
+        1,
+        kind,
+    )
+    .with_owner_authorized(true)
+    .with_attributes(ScopeAttributes::new().with_agent_id(Some(agent.into())));
+    basal_module::caller::from_route(Some(&Principal::Direct), Some(&scope))
+}
+
+fn local_policy_manifest(id: &str, audience: Value) -> Value {
+    let mut value: Value = serde_json::from_str(&audience_manifest(audience)).unwrap();
+    value["id"] = json!(id);
+    value
+}
+
+fn local_policy_install(f: &common::Fixture, caller: &Caller, manifest: &Value) -> Value {
+    install_audience(f, caller, &manifest.to_string()).unwrap()
+}
+
+#[test]
+fn local_policy_approves_attested_head_with_stable_id_and_no_card() {
+    let f = common::fixture(
+        "local-policy-self",
+        common::Options {
+            dry_run_max_fires: Some(0),
+            ..Default::default()
+        },
+    );
+    f.module
+        .install_settings_for_test()
+        .apply(InstallSettings::default());
+    let caller = stamped_installer("SYNAPSE", ScopeKind::Head);
+    let manifest = local_policy_manifest("self-flow", json!({"kind":"agent","id":"SYNAPSE"}));
+    let reply = local_policy_install(&f, &caller, &manifest);
+    assert_eq!(reply["outcome"], "approved");
+    assert_eq!(reply["new"], true);
+    assert_eq!(reply["approval"], json!({"kind":"policy","rule":"self"}));
+    assert_eq!(reply["card_id"], Value::Null);
+    let stored: String = f.module.rt.store().read(|conn| Ok(conn.query_row(
+        "SELECT install_id FROM installs WHERE flow_id='self-flow' AND version=1 AND state='approved'", [], |row| row.get(0),
+    )?)).unwrap();
+    assert!(!stored.is_empty());
+    assert_eq!(reply["install_id"], stored);
+    assert!(f.module.rt.cards("self-flow").unwrap().is_empty());
+    assert!(f.consent.cards().is_empty());
+
+    f.module.install_settings_for_test().unavailable();
+    let repeat = local_policy_install(&f, &caller, &manifest);
+    assert_eq!(repeat["outcome"], "approved");
+    assert_eq!(repeat["new"], false);
+    assert_eq!(repeat["install_id"], stored);
+    assert!(f.consent.cards().is_empty());
+}
+
+#[test]
+fn local_policy_other_callers_and_card_only_manifests_ask() {
+    let f = common::fixture(
+        "local-policy-ask",
+        common::Options {
+            dry_run_max_fires: Some(0),
+            ..Default::default()
+        },
+    );
+    f.module
+        .install_settings_for_test()
+        .apply(InstallSettings::default());
+    let audience = json!({"kind":"agent","id":"SYNAPSE"});
+    let install = |caller: &Caller, manifest: Value| {
+        let reply = f.module.handle(caller, "flow.install", json!({"script":SCRIPT,"manifest":manifest.to_string(),"author":if matches!(caller, Caller::Operator) { Some("SYNAPSE") } else { None }})).unwrap();
+        assert_eq!(reply["outcome"], "card_raised", "{caller:?}, {manifest}");
+    };
+    for (id, caller) in [
+        (
+            "worker-flow",
+            stamped_installer("SYNAPSE", ScopeKind::Worker),
+        ),
+        (
+            "ephemeral-flow",
+            stamped_installer("SYNAPSE", ScopeKind::Ephemeral),
+        ),
+        ("operator-flow", Caller::Operator),
+        ("local-flow", Caller::Local),
+        ("dev-app-flow", Caller::DevOperatorApp),
+    ] {
+        install(&caller, local_policy_manifest(id, audience.clone()));
+    }
+    let caller = stamped_installer("SYNAPSE", ScopeKind::Head);
+    let mut fixed = local_policy_manifest("fixed-flow", audience.clone());
+    fixed["sinks"][0] = json!({"kind":"room","room_id":"rm_fleet"});
+    install(&caller, fixed);
+    install(
+        &caller,
+        local_policy_manifest("global-flow", json!({"kind":"global"})),
+    );
+    f.module.install_settings_for_test().unavailable();
+    install(&caller, local_policy_manifest("unavailable-flow", audience));
+    assert_eq!(f.consent.cards().len(), 8);
+}
+
+#[test]
+fn local_policy_precedence_is_per_setting_and_hosts_match_exactly() {
+    let f = common::fixture(
+        "local-policy-precedence",
+        common::Options {
+            dry_run_max_fires: Some(0),
+            ..Default::default()
+        },
+    );
+    let settings = f.module.install_settings_for_test();
+    let caller = stamped_installer("SYNAPSE", ScopeKind::Head);
+    let with_host = |id, host| {
+        let mut value = local_policy_manifest(id, json!({"kind":"agent","id":"SYNAPSE"}));
+        value["net"] = json!({"fetch":[{"host":host}]});
+        value
+    };
+    settings.apply(InstallSettings::default());
+    assert_eq!(
+        local_policy_install(&f, &caller, &with_host("default-host", "example.com"))["outcome"],
+        "card_raised"
+    );
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO meta(key,value) VALUES(?1,?2)",
+                params![
+                    basal_core::install_policy::IMPORTED_INSTALL_SETTINGS_KEY,
+                    r#"{"self":"ask","workspace":"allow","net_hosts":["example.com"]}"#,
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        local_policy_install(&f, &caller, &with_host("imported-ask", "example.com"))["outcome"],
+        "card_raised"
+    );
+    settings.apply(InstallSettings {
+        self_install: Some(InstallMode::Allow),
+        ..Default::default()
+    });
+    assert_eq!(
+        local_policy_install(&f, &caller, &with_host("daemon-allow", "example.com"))["outcome"],
+        "approved"
+    );
+    assert_eq!(
+        local_policy_install(&f, &caller, &with_host("not-a-suffix", "sub.example.com"))["outcome"],
+        "card_raised"
+    );
+    settings.apply(InstallSettings {
+        self_install: Some(InstallMode::Allow),
+        net_hosts: Some(vec![]),
+        ..Default::default()
+    });
+    assert_eq!(
+        local_policy_install(&f, &caller, &with_host("empty-override", "example.com"))["outcome"],
+        "card_raised"
+    );
+    let card = f.module.rt.cards("empty-override").unwrap().pop().unwrap();
+    let fields: Value = serde_json::from_str(&card.card).unwrap();
+    assert_eq!(
+        fields["policy_facts"][0]["label"],
+        "Failed guard: net_hosts"
+    );
+}
+
+struct FleetWire(
+    std::sync::Mutex<Option<Value>>,
+    std::sync::atomic::AtomicUsize,
+);
+
+impl Transport for FleetWire {
+    fn catalog(&self) -> Result<Value, WireError> {
+        unreachable!()
+    }
+
+    fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
+        unreachable!()
+    }
+
+    fn management(&self, module: &str, op: &str, params: Value) -> Result<Value, WireError> {
+        basal_core::run_store::lock_order::assert_lock_free();
+        assert_eq!(
+            (module, op, params),
+            ("entorhinal", "agent.fleet_identity", json!({}))
+        );
+        self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| WireError::NeverSent("fleet unavailable".into()))
+    }
+}
+
+#[test]
+fn local_policy_workspace_requires_live_placed_head_before_writer() {
+    use sha2::{Digest, Sha256};
+    const BYTES: &[u8] = include_bytes!("fixtures/entorhinal-fleet-identity-v1.3.json");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(BYTES)),
+        "b28ebd11a1a03b214c2f64b8f779c634a9a8d5016773e7a8e2d06b27871db6be"
+    );
+    let capture: Value = serde_json::from_slice(BYTES).unwrap();
+    let live = capture[0]["reply"]["result"].clone();
+    let wire = Arc::new(FleetWire(
+        std::sync::Mutex::new(Some(live.clone())),
+        Default::default(),
+    ));
+    let catalog = basal_host::MockCatalog::standard();
+    for id in ["served-workspace", "other-workspace"] {
+        catalog.add_workspace(id);
+    }
+    let consent = basal_host::MockConsent::new();
+    let f = common::fixture(
+        "local-policy-workspace",
+        common::Options {
+            hosts: Some(Hosts {
+                transport: wire.clone(),
+                catalog: Arc::new(catalog),
+                consent: Arc::new(consent.clone()),
+                host: Arc::new(basal_host::mock::MockHost::new()),
+                hooks: Arc::new(NoHooks),
+            }),
+            dry_run_max_fires: Some(0),
+            ..Default::default()
+        },
+    );
+    let head = stamped_installer("agent_0000000000000001", ScopeKind::Head);
+    let assistant = stamped_installer("agent_0000000000000002", ScopeKind::Head);
+    let workspace = |id, wid| local_policy_manifest(id, json!({"kind":"workspace","id":wid}));
+    let install = |caller, manifest| local_policy_install(&f, caller, &manifest);
+    let settings = f.module.install_settings_for_test();
+    settings.apply(InstallSettings::default());
+    assert_eq!(
+        install(&head, workspace("workspace-default", "served-workspace"))["outcome"],
+        "card_raised"
+    );
+    settings.apply(InstallSettings {
+        workspace: Some(InstallMode::Allow),
+        ..Default::default()
+    });
+    let approved = install(&head, workspace("workspace-live", "served-workspace"));
+    assert_eq!(
+        approved["approval"],
+        json!({"kind":"policy","rule":"workspace"})
+    );
+    assert_eq!(approved["outcome"], "approved");
+    let mut delegated = workspace("workspace-delegated", "served-workspace");
+    delegated["ops"][0]["for_target"] = json!("delegate");
+    assert_eq!(install(&head, delegated)["outcome"], "card_raised");
+    assert_eq!(
+        install(&head, workspace("workspace-mismatch", "other-workspace"))["outcome"],
+        "card_raised"
+    );
+    let mut with_placed_assistant = live.clone();
+    let first = &live["agents"][0];
+    with_placed_assistant["agents"][1]["project"] = first["project"].clone();
+    with_placed_assistant["agents"][1]["workspace"] = first["workspace"].clone();
+    *wire.0.lock().unwrap() = Some(with_placed_assistant);
+    assert_eq!(
+        install(
+            &assistant,
+            workspace("workspace-assistant", "served-workspace")
+        )["outcome"],
+        "card_raised"
+    );
+    *wire.0.lock().unwrap() = None;
+    assert_eq!(
+        install(
+            &head,
+            workspace("workspace-unavailable", "served-workspace")
+        )["outcome"],
+        "card_raised"
+    );
+    assert_eq!(wire.1.load(std::sync::atomic::Ordering::Relaxed), 6);
+    assert_eq!(consent.cards().len(), 5);
 }
 
 fn manifest(id: &str, version: u32) -> String {

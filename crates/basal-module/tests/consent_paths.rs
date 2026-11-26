@@ -995,6 +995,32 @@ fn direct_install(rig: &Rig, id: &str, secrets: bool) -> Result<Value, basal_mod
 }
 
 #[test]
+fn local_policy_secret_install_requires_a_card_even_with_an_allowed_host() {
+    let rig = Rig::with_install(true);
+    rig.m()
+        .install_settings_for_test()
+        .apply(basal_host::install_settings::InstallSettings {
+            net_hosts: Some(vec!["x.test".into()]),
+            ..Default::default()
+        });
+    let manifest = json!({"id":"self-secret","version":1,"explanation":"Checks consent for a self install with a vault grant.",
+        "purpose":"Secret review","trigger":{"schedule":{"interval":"1h"}},
+        "audience":{"kind":"agent","id":"SYNAPSE"},"net":{"fetch":[{"host":"x.test","methods":["GET"]}]},
+        "secrets":[{"name":"key","target":{"scheme":"https","host":"x.test","path":"/repos/a"},"methods":["GET"]}]});
+    let reply = rig
+        .m()
+        .handle(
+            &common::agent("SYNAPSE"),
+            "flow.install",
+            json!({"script":"return 1;","manifest":manifest.to_string()}),
+        )
+        .unwrap();
+    assert_eq!(reply["outcome"], "card_raised");
+    assert_eq!(rig.wire.calls("secret.request_flow_approval").len(), 1);
+    assert_eq!(rig.wire.calls_to("cingulate", "consent.request").len(), 1);
+}
+
+#[test]
 fn install_cards_settle_exact_bytes_and_reinstall_in_outcome_order() {
     let rig = Rig::with_install(true);
     let grant = direct_install(&rig, "grant", false).unwrap();

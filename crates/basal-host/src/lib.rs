@@ -33,6 +33,7 @@ pub mod core_identity;
 pub mod door;
 pub mod flow_refusal;
 pub mod flow_scope;
+pub mod install_settings;
 #[cfg(any(test, feature = "test-support"))]
 pub mod mock;
 pub mod routing;
