@@ -71,31 +71,24 @@ pub(crate) fn retire_approved(tx: &Transaction<'_>, flow: &str, now: i64) -> Res
 }
 
 impl Runtime {
-    /// Retire an unconfirmed identity only after core reports no install/card.
-    /// The status probe holds no database lock; the write then atomically
-    /// rechecks the card's eligibility.
+    /// End an attempt only when local evidence shows it never filed. A send
+    /// in flight or one with an unknown outcome can still grant this identity.
     pub fn abandon_prepared_secret_install(
         &self,
         flow: &str,
         version: u32,
         install_id: &str,
     ) -> Result<bool> {
-        let eligible = self.store().read(|connection| Ok(connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM install_cards WHERE flow_id=?1 AND version=?2 AND state='pending' AND attempt IS NULL AND install_id=?3)",
-            params![flow,version,install_id], |row| row.get::<_, bool>(0))?))?;
-        if !eligible
-            || !self
-                .shared
-                .host
-                .install_status(flow, version)
-                .is_ok_and(|status| matches!(status, basal_host::InstallStatus::Unknown))
-        {
-            return Ok(false);
-        }
         let changed = self.store().write(|tx| {
-            let changed = tx.execute("UPDATE install_cards SET install_id=NULL,attempt=NULL WHERE flow_id=?1 AND version=?2 AND state='pending' AND attempt IS NULL AND install_id=?3", params![flow,version,install_id])?;
-            if changed != 1 { return Ok(false); }
-            enqueue_install(tx, flow, install_id, version, true, false, self.config().clock.now_ms())?;
+            let now = self.config().clock.now_ms();
+            let changed = tx.execute("UPDATE install_cards SET state='withdrawn',decided_by='basal',decided_at=?4,request=NULL,statements=NULL,statements_expires_at_ms=NULL,send_result='never_sent' WHERE flow_id=?1 AND version=?2 AND state='pending' AND install_id=?3 AND sending=0 AND (request IS NULL OR send_result='never_sent')", params![flow,version,install_id,now])?;
+            if changed != 1 {
+                // Supersession can close a card while a vault call is in
+                // flight. Repeat the old-id cleanup if it already ran.
+                let closed_before_send: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM install_cards WHERE flow_id=?1 AND version=?2 AND install_id=?3 AND state='stale' AND request IS NULL)", params![flow,version,install_id], |row| row.get(0))?;
+                if !closed_before_send { return Ok(false); }
+            }
+            end_attempt(tx, flow, version, install_id, now)?;
             Ok(true)
         })?;
         if changed {
@@ -202,4 +195,26 @@ impl Runtime {
             )?)
         })
     }
+}
+
+/// Keep cleanup pinned to the ended identity, even after a new card or grant
+/// exists. `installs` points at the identity reserved for the next attempt.
+pub(crate) fn end_attempt(
+    tx: &Transaction<'_>,
+    flow: &str,
+    version: u32,
+    install_id: &str,
+    now: i64,
+) -> Result<()> {
+    let manifest: String = tx.query_row(
+        "SELECT manifest FROM installs WHERE flow_id=?1 AND version=?2",
+        params![flow, version],
+        |row| row.get(0),
+    )?;
+    if crate::stored_secret::has_secrets(&manifest, flow, version) {
+        enqueue_install(tx, flow, install_id, version, true, false, now)?;
+    }
+    tx.execute("UPDATE installs SET install_id=?4 WHERE flow_id=?1 AND version=?2 AND install_id=?3 AND state='validated' AND revoked_at IS NULL",
+        params![flow,version,install_id,crate::cards::mint_install_id()?])?;
+    Ok(())
 }

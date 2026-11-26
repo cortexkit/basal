@@ -588,7 +588,7 @@ fn retirement_fails_through_the_terminal_transition_and_blocks_approval_reenable
         .unwrap();
     assert_eq!(
         f.rt.flow("flow").unwrap().unwrap().disabled_by.as_deref(),
-        Some(crate::install::CORE_ACTOR)
+        Some(crate::install::BASAL_ACTOR)
     );
     assert_eq!(f.rt.run("run").unwrap().ended_at, Some(100));
     f.approve("run");

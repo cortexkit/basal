@@ -260,6 +260,16 @@ fn store_findings_with(
 ) -> basal_core::Result<Vec<Finding>> {
     store.read(|conn| {
         let mut findings = Vec::new();
+        findings.extend(aggregate(conn,
+            "SELECT answer_error_at,provider,flow_id,version,answer_error FROM install_cards WHERE answer_error_at>=?1
+             UNION ALL SELECT answer_error_at,provider,package,version,answer_error FROM package_cards WHERE answer_error_at>=?1
+             UNION ALL SELECT answer_error_at,consent_path,NULL,NULL,answer_error FROM decision_answer_cursors WHERE answer_error_at>=?1
+             ORDER BY 1,2,3,4",
+            [now.saturating_sub(window)],
+            finding("consent_answer", "cards", "warn", "Basal could not apply one or more consent answers.",
+                "An unapproved install remains pending; inspect its card before installing again."),
+            |r| { let at: i64 = r.get(0)?; Ok((at, json!({"at_ms":at,"provider":r.get::<_,Option<String>>(1)?,
+                "subject":r.get::<_,Option<String>>(2)?,"version":r.get::<_,Option<u32>>(3)?,"code":r.get::<_,String>(4)?}))) }, None)?);
         let staged: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='live_runs')", [], |r| r.get(0))?;
         if staged {
             findings.extend(aggregate(conn,

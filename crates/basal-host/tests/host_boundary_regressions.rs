@@ -157,7 +157,10 @@ fn core_dispatch_does_not_fall_back_to_prefrontal_core() {
     assert_eq!(*wire.calls.lock().unwrap(), ["catalog", "catalog"]);
 }
 #[derive(Default)]
-struct Sink(Mutex<Vec<DecisionAnswer>>);
+struct Sink {
+    answers: Mutex<Vec<DecisionAnswer>>,
+    pages: Mutex<Vec<(i64, Option<String>)>>,
+}
 fn cingulate() -> DecisionPath {
     DecisionPath::Consent("cingulate".into())
 }
@@ -168,17 +171,30 @@ impl DecisionSink for Sink {
     fn has_open_cards_on(&self, _: &DecisionPath) -> Result<bool, SinkError> {
         Ok(true)
     }
+    fn save_answer_page(
+        &self,
+        path: &DecisionPath,
+        cursor: i64,
+        finding: Option<&str>,
+    ) -> Result<(), SinkError> {
+        assert_eq!(*path, cingulate());
+        self.pages
+            .lock()
+            .unwrap()
+            .push((cursor, finding.map(str::to_owned)));
+        Ok(())
+    }
     fn decide(&self, _: &DecisionEvent) -> Result<(), SinkError> {
         panic!("install decisions must not arrive on the answer feed")
     }
     fn answer_on(&self, path: &DecisionPath, answer: &DecisionAnswer) -> Result<(), SinkError> {
         assert_eq!(*path, cingulate());
-        self.0.lock().unwrap().push(answer.clone());
+        self.answers.lock().unwrap().push(answer.clone());
         Ok(())
     }
 }
 #[test]
-fn bad_answer_does_not_block_later_valid_decisions_or_acknowledge_the_bad_one() {
+fn bad_answer_is_reported_and_acked_alongside_later_valid_decisions() {
     let wire = Arc::new(Wire::default());
     wire.pages.lock().unwrap().push_back(json!({"cursor":2,"records":[
         {"state":"unknown","flow_decision":{}},
@@ -187,15 +203,15 @@ fn bad_answer_does_not_block_later_valid_decisions_or_acknowledge_the_bad_one() 
     let sink = Arc::new(Sink::default());
     let consent = CoreConsent::new(wire.clone());
     consent.attach(sink.clone());
-    assert!(consent.poll_once().is_err());
-    assert_eq!(sink.0.lock().unwrap().len(), 1);
-    assert!(
-        !wire
-            .calls
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|op| op == "consent.ack")
+    consent.poll_once().unwrap();
+    assert_eq!(sink.answers.lock().unwrap().len(), 1);
+    assert_eq!(
+        *sink.pages.lock().unwrap(),
+        [(2, Some("undecodable_decision_answer".into()))]
+    );
+    assert_eq!(
+        *wire.calls.lock().unwrap(),
+        ["consent.answers", "consent.ack"]
     );
 }
 #[test]

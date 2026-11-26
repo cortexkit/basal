@@ -519,11 +519,11 @@ fn install_raises_one_card_per_version_and_its_decision_approves_or_rejects() {
     assert_eq!(fields["code"]["script"], SCRIPT);
     assert_eq!(fields["dry_run_summary"]["window"]["kind"], "events");
 
-    // Installing the same version again raises the same card again (a raise
-    // the consent plane lost is retried this way) and shows one card.
+    // Installing the same version again returns the filed card without
+    // resending it. Only a send with an unknown outcome needs another try.
     let again = install(&f, &owner, SCRIPT, &events_manifest(FLOW));
     assert_eq!(again["card_id"], reply["card_id"]);
-    assert_eq!(f.consent.raise_count(&card_id), 2);
+    assert_eq!(f.consent.raise_count(&card_id), 1);
     assert_eq!(f.consent.cards().len(), 1);
     assert!(
         f.module
@@ -558,7 +558,7 @@ fn install_raises_one_card_per_version_and_its_decision_approves_or_rejects() {
     );
     assert!(f.module.rt.outbox().expect("outbox").is_empty());
 
-    // A rejected version is not approved, and installing it again does not
+    // A declined version is not approved, and installing it again does not
     // raise it again.
     let second = install(&f, &owner, SCRIPT, &v2());
     let second_card = second["card_id"].as_str().expect("card").to_owned();
@@ -576,7 +576,7 @@ fn install_raises_one_card_per_version_and_its_decision_approves_or_rejects() {
         Some(1)
     );
     let again = install(&f, &owner, SCRIPT, &v2());
-    assert_eq!(again["state"], "rejected");
+    assert_eq!(again["state"], "declined");
     assert_eq!(f.consent.raise_count(&second_card), 1);
 }
 

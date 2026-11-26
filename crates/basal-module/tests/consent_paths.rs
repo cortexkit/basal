@@ -13,6 +13,7 @@ use basal_host::{
     DisabledReason, MockCatalog, UnknownReason,
 };
 use basal_module::module::Hosts;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -35,9 +36,13 @@ struct Plane {
 #[derive(Default)]
 struct State {
     listed: bool,
+    install_listed: bool,
     calls: Vec<(String, String, Value)>,
     planes: BTreeMap<String, Plane>,
     fail_request: bool,
+    fail_install: Option<WireError>,
+    wrong_statement_install: bool,
+    prepared: BTreeMap<String, String>,
     fail_ack: bool,
     page_size: usize,
 }
@@ -88,20 +93,64 @@ impl Wire {
 
 impl Transport for Wire {
     fn catalog(&self) -> Result<Value, WireError> {
-        Ok(if self.0.lock().unwrap().listed {
-            json!({"modules":[{"module_id":PROVIDER,"capabilities":{"provides":["consent/v1"]}}]})
-        } else {
-            json!({"modules":[]})
-        })
+        basal_core::run_store::lock_order::assert_lock_free();
+        let state = self.0.lock().unwrap();
+        let mut modules = Vec::new();
+        if state.listed {
+            modules.push(json!({"module_id":PROVIDER,"capabilities":{"provides":["consent/v1"]}}));
+        }
+        if state.install_listed {
+            modules
+                .push(json!({"module_id":"cingulate","capabilities":{"provides":["consent/v1"]}}));
+        }
+        Ok(json!({"modules":modules}))
     }
     fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
         panic!("no worker or tool execution is needed")
     }
     fn management(&self, provider: &str, method: &str, params: Value) -> Result<Value, WireError> {
+        basal_core::run_store::lock_order::assert_lock_free();
         let mut state = self.0.lock().unwrap();
         state
             .calls
             .push((provider.into(), method.into(), params.clone()));
+        if method == "secret.request_flow_approval" {
+            assert_eq!(provider, "claustrum");
+            let request_id = "01HF7YAT000000000000000001";
+            let mut flow = params["flow"].clone();
+            state.prepared.insert(
+                flow["install_id"].as_str().unwrap().into(),
+                request_id.into(),
+            );
+            if state.wrong_statement_install {
+                flow["install_id"] = json!("another-install");
+            }
+            let expires = common::T0 + 60_000;
+            let statement = json!({"v":"ck-secret-flow-statement/v3","request_id":request_id,"flow":flow,
+                "member_id":"fed-computer:22222222222222222222222222222222","request_expires_at_ms":expires,
+                "durations":["version"],"secret":{"incarnation":"00000000000000000000000000000149","kind":"agent_api_key","name":"key"},
+                "use":{"location":"header:X-Api-Key","rules":[{"host":"x.test","path_prefix":"/repos/a","methods":["GET"]}]}});
+            return Ok(json!({"status":"approval_required","request_id":request_id,
+                "statement_b64url":URL_SAFE_NO_PAD.encode(statement.to_string()),"expires_at_ms":expires}));
+        }
+        if method == "secret.revoke_flow_grants" {
+            assert_eq!(provider, "claustrum");
+            state
+                .prepared
+                .remove(params["flow_install_id"].as_str().unwrap());
+            return Ok(json!({"status":"revoked","grants":0}));
+        }
+        let install_error = if method == "consent.request" && provider == "cingulate" {
+            state.fail_install.take()
+        } else {
+            None
+        };
+        if matches!(
+            install_error,
+            Some(WireError::NeverSent(_) | WireError::Refused { .. })
+        ) {
+            return Err(install_error.unwrap());
+        }
         let fail_request = std::mem::take(&mut state.fail_request);
         let fail_ack = if method.ends_with(".ack") {
             std::mem::take(&mut state.fail_ack)
@@ -140,7 +189,9 @@ impl Transport for Wire {
                 card["elicitation_id"] = json!(id);
                 card["state"] = json!("pending");
                 plane.cards.insert(id.clone(), card);
-                if fail_request {
+                if let Some(error) = install_error {
+                    Err(error)
+                } else if fail_request {
                     Err(WireError::Unknown("accepted but reply lost".into()))
                 } else {
                     Ok(json!({"elicitation_id":id}))
@@ -206,8 +257,12 @@ struct Rig {
 
 impl Rig {
     fn new() -> Self {
+        Self::with_install(false)
+    }
+
+    fn with_install(install_listed: bool) -> Self {
         let dir = common::scratch("consent-paths");
-        let config = basal_module::module::ModuleConfig {
+        let mut config = basal_module::module::ModuleConfig {
             store_path: dir.join("basal.db"),
             durability: basal_core::Durability::throwaway(),
             runtime: basal_core::Config {
@@ -220,6 +275,10 @@ impl Rig {
             dry_run: basal_module::dryrun::DryRunConfig::new(dir.join("dry")),
         };
         let wire = Arc::new(Wire::default());
+        if install_listed {
+            config.dry_run.max_fires = 0;
+            wire.0.lock().unwrap().install_listed = true;
+        }
         let consent = Arc::new(CingulateConsent::new(wire.clone()));
         let mut rig = Self {
             module: None,
@@ -232,13 +291,27 @@ impl Rig {
         rig
     }
     fn start(&mut self) {
+        let catalog = Arc::new(MockCatalog::standard());
+        let host: Arc<dyn basal_host::Host> = if self.wire.0.lock().unwrap().install_listed {
+            Arc::new(basal_host::routing::RoutingHost::new(
+                Arc::new(basal_host::routing::ModuleOpsHost::new(
+                    self.wire.clone(),
+                    Arc::new(basal_host::subc_catalog::SubcCatalog::new(
+                        self.wire.clone(),
+                    )),
+                )),
+                Arc::new(MockHost::new()),
+            ))
+        } else {
+            Arc::new(MockHost::new())
+        };
         self.module = Some(
             basal_module::module::Module::start(
                 self.config.clone(),
                 Hosts {
                     transport: Arc::new(basal_module::unconfigured::UnconfiguredTransport),
-                    host: Arc::new(MockHost::new()),
-                    catalog: Arc::new(MockCatalog::standard()),
+                    host,
+                    catalog,
                     consent: self.consent.clone(),
                     hooks: Arc::new(basal_core::NoHooks),
                 },
@@ -699,7 +772,7 @@ fn paged_cursor_is_durable_and_empty_withdrawal_pages_are_acked() {
 }
 
 #[test]
-fn poison_page_is_not_acked_and_other_path_still_progresses() {
+fn malformed_answer_leaves_a_finding_and_does_not_block_either_path() {
     let rig = Rig::new();
     rig.reenable("other");
     rig.select_path("other", DecisionPath::Consent(OTHER.into()));
@@ -721,25 +794,34 @@ fn poison_page_is_not_acked_and_other_path_still_progresses() {
         .unwrap()
         .answers[0]
         .1["flow_decision"] = json!({});
-    assert!(rig.consent.poll_once().is_err());
+    rig.consent.poll_once().unwrap();
     assert_eq!(rig.record("other").state, CardState::Applied);
     assert_eq!(rig.record("valid").state, CardState::Applied);
     assert_eq!(rig.record("poison").state, CardState::Open);
-    assert!(rig.wire.calls_to(PROVIDER, "consent.ack").is_empty());
+    assert_eq!(rig.wire.acked(PROVIDER), 2);
     assert_eq!(rig.wire.acked(OTHER), 1);
     assert_eq!(
         rig.m()
             .rt
             .decision_answer_cursor(&DecisionPath::Consent(PROVIDER.into()))
             .unwrap(),
-        0
+        2
     );
-    let mut state = rig.wire.0.lock().unwrap();
-    let plane = state.planes.get_mut(PROVIDER).unwrap();
-    plane.answers[0].1 = plane.cards["el_1"].clone();
-    drop(state);
+    let diagnostics = rig
+        .m()
+        .handle(
+            &basal_module::caller::Caller::Operator,
+            "diagnostics.findings",
+            json!({}),
+        )
+        .unwrap();
+    assert!(
+        diagnostics
+            .to_string()
+            .contains("undecodable_decision_answer")
+    );
     rig.consent.poll_once().unwrap();
-    assert_eq!(rig.audit("flow.reenable"), 3);
+    assert_eq!(rig.audit("flow.reenable"), 2);
 }
 
 #[test]
@@ -863,7 +945,7 @@ fn old_context_and_recorded_superseded_ids_cannot_answer_an_outstanding_revision
 }
 
 #[test]
-fn failed_final_ack_is_retried_from_the_durable_cursor_when_a_card_opens() {
+fn failed_final_ack_is_retried_before_another_card_opens() {
     let mut rig = Rig::new();
     rig.wire.listed(true);
     rig.reenable("modern");
@@ -879,21 +961,16 @@ fn failed_final_ack_is_retried_from_the_durable_cursor_when_a_card_opens() {
             .unwrap(),
         1
     );
-    // After a restart with no open card nothing is read or acknowledged: the
-    // provider keeps the page, and the durable cursor covers it.
+    // The saved cursor needs its ack even when no card survives the restart.
     rig.restart();
-    let sent = rig.wire.0.lock().unwrap().calls.len();
     rig.consent.poll_once().unwrap();
-    assert_eq!(rig.wire.0.lock().unwrap().calls.len(), sent);
-    assert_eq!(rig.wire.acked(PROVIDER), 0);
-    // The next card on that provider acknowledges the durable cursor before
-    // reading, so the applied answer is never read again.
+    assert_eq!(rig.wire.acked(PROVIDER), 1);
     rig.reenable("next");
     rig.pass();
     rig.consent.poll_once().unwrap();
     assert_eq!(
         rig.wire.calls_to(PROVIDER, "consent.ack")[1..],
-        [json!({"cursor":1}), json!({"cursor":1})]
+        [json!({"cursor":1})]
     );
     assert_eq!(
         rig.wire.calls("consent.answers").last().unwrap().1,
@@ -901,4 +978,402 @@ fn failed_final_ack_is_retried_from_the_durable_cursor_when_a_card_opens() {
     );
     assert_eq!(rig.wire.acked(PROVIDER), 1);
     assert_eq!(rig.audit("flow.reenable"), 1);
+}
+
+fn direct_install(rig: &Rig, id: &str, secrets: bool) -> Result<Value, basal_module::ops::OpError> {
+    let mut manifest = json!({"id":id,"version":1,"explanation":"Checks install consent and settlement.",
+        "purpose":"Install consent test","trigger":{"schedule":{"interval":"1h"}}});
+    if secrets {
+        manifest["net"] = json!({"fetch":[{"host":"x.test","methods":["GET"]}]});
+        manifest["secrets"] = json!([{"name":"key","target":{"scheme":"https","host":"x.test","path":"/repos/a"},"methods":["GET"]}]);
+    }
+    rig.m().handle(
+        &basal_module::caller::Caller::Operator,
+        "flow.install",
+        json!({"script":"return 1;","manifest":manifest.to_string()}),
+    )
+}
+
+#[test]
+fn install_cards_settle_exact_bytes_and_reinstall_in_outcome_order() {
+    let rig = Rig::with_install(true);
+    let grant = direct_install(&rig, "grant", false).unwrap();
+    let decline = direct_install(&rig, "decline", false).unwrap();
+    let expire = direct_install(&rig, "expire", false).unwrap();
+    let refuse = direct_install(&rig, "refuse", false).unwrap();
+    assert_eq!(grant["outcome"], "card_raised");
+    assert_eq!(
+        direct_install(&rig, "grant", false).unwrap()["install_id"],
+        grant["install_id"]
+    );
+    assert_eq!(rig.wire.calls("consent.request").len(), 4);
+    rig.wire.settle("cingulate", "el_1", Some("approve"));
+    rig.wire.settle("cingulate", "el_2", Some("decline"));
+    rig.wire.settle("cingulate", "el_3", None);
+    rig.wire
+        .0
+        .lock()
+        .unwrap()
+        .planes
+        .get_mut("cingulate")
+        .unwrap()
+        .cards
+        .get_mut("el_4")
+        .unwrap()["binding"]["code_hash"] = json!("another-binding");
+    rig.wire.settle("cingulate", "el_4", Some("approve"));
+    // Provider pages may contain records the reader cannot decode.
+    {
+        let mut state = rig.wire.0.lock().unwrap();
+        let plane = state.planes.get_mut("cingulate").unwrap();
+        plane.cursor += 1;
+        plane
+            .answers
+            .push((plane.cursor, json!({"eligibility":"undecodable"})));
+    }
+    rig.consent.poll_once().unwrap();
+    assert_eq!(rig.wire.acked("cingulate"), 5);
+    assert_eq!(rig.wire.calls("consent.ack").len(), 1);
+    let approved = direct_install(&rig, "grant", false).unwrap();
+    assert_eq!(approved["code_hash"], grant["code_hash"]);
+    assert_eq!(approved["outcome"], "approved");
+    assert_eq!(approved["approval"], json!({"kind":"card"}));
+    assert_eq!(approved["new"], false);
+    assert_eq!(
+        direct_install(&rig, "decline", false).unwrap()["outcome"],
+        "declined"
+    );
+    assert_eq!(
+        rig.m().rt.cards("decline").unwrap()[0]
+            .install_id
+            .as_deref(),
+        decline["install_id"].as_str()
+    );
+    for (id, prior, state) in [("expire", expire, "expired"), ("refuse", refuse, "refused")] {
+        assert_eq!(rig.m().rt.cards(id).unwrap()[0].state.as_str(), state);
+        let refiled = direct_install(&rig, id, false).unwrap();
+        assert_eq!(refiled["outcome"], "card_raised");
+        assert_eq!(refiled["attempt"], 2);
+        assert_ne!(refiled["install_id"], prior["install_id"]);
+    }
+    // A delayed settlement for the expired attempt cannot approve attempt 2.
+    rig.wire.settle("cingulate", "el_3", Some("approve"));
+    rig.consent.poll_once().unwrap();
+    assert_eq!(
+        rig.m().rt.cards("expire").unwrap()[0].state.as_str(),
+        "pending"
+    );
+    let diagnostics = rig
+        .m()
+        .handle(
+            &basal_module::caller::Caller::Operator,
+            "diagnostics.findings",
+            json!({}),
+        )
+        .unwrap();
+    assert!(diagnostics.to_string().contains("binding_mismatch"));
+    assert!(
+        diagnostics
+            .to_string()
+            .contains("undecodable_consent_answer")
+    );
+}
+
+#[test]
+fn first_install_never_sent_cleans_vault_but_timeout_keeps_exact_attempt() {
+    let rig = Rig::with_install(true);
+    rig.wire.0.lock().unwrap().fail_install = Some(WireError::NeverSent("no route".into()));
+    let error = direct_install(&rig, "vault", true).unwrap_err();
+    assert_eq!(error.code, "consent_unavailable");
+    assert_eq!(error.detail.unwrap()["retryable"], true);
+    let old_id = rig.wire.calls("secret.request_flow_approval")[0].1["flow"]["install_id"].clone();
+    assert!(rig.wire.0.lock().unwrap().prepared.is_empty());
+    assert_eq!(
+        rig.wire.calls("secret.revoke_flow_grants")[0].1["flow_install_id"],
+        old_id
+    );
+    let card = rig.m().rt.cards("vault").unwrap().pop().unwrap();
+    assert_eq!(card.state.as_str(), "withdrawn");
+
+    rig.wire.0.lock().unwrap().fail_install =
+        Some(WireError::TimedOut("accepted but reply lost".into()));
+    assert_eq!(
+        direct_install(&rig, "vault", true).unwrap_err().code,
+        "consent_unavailable"
+    );
+    let request = &rig.wire.calls("consent.request")[1].1;
+    let new_id = &request["flow_install"]["flow_identity"]["install_id"];
+    assert_ne!(*new_id, old_id);
+    assert_eq!(request["binding"]["attempt"], 2);
+    rig.m().rt.config().clock.advance(120_000);
+    rig.wire.0.lock().unwrap().fail_install =
+        Some(WireError::NeverSent("resend did not leave".into()));
+    assert_eq!(
+        direct_install(&rig, "vault", true).unwrap_err().code,
+        "consent_unavailable"
+    );
+    assert_eq!(rig.wire.calls("secret.request_flow_approval").len(), 2);
+    assert_eq!(rig.wire.calls("secret.revoke_flow_grants").len(), 1);
+    assert_eq!(rig.wire.calls("consent.request")[2].1, *request);
+    let refiled = direct_install(&rig, "vault", true).unwrap();
+    assert_eq!(refiled["install_id"], *new_id);
+    assert_eq!(rig.wire.calls("consent.request")[3].1, *request);
+    rig.wire.settle("cingulate", "el_1", Some("approve"));
+    rig.consent.poll_once().unwrap();
+    assert_eq!(
+        direct_install(&rig, "vault", true).unwrap()["outcome"],
+        "approved"
+    );
+    assert!(
+        rig.wire
+            .0
+            .lock()
+            .unwrap()
+            .prepared
+            .contains_key(new_id.as_str().unwrap())
+    );
+}
+
+#[test]
+fn different_vault_install_identity_refuses_without_filing() {
+    let rig = Rig::with_install(true);
+    rig.wire.0.lock().unwrap().wrong_statement_install = true;
+    assert_eq!(
+        direct_install(&rig, "vault", true).unwrap_err().code,
+        "secret_statement_mismatch"
+    );
+    assert!(rig.wire.calls("consent.request").is_empty());
+    assert!(rig.wire.0.lock().unwrap().prepared.is_empty());
+}
+
+#[test]
+fn install_ack_debt_survives_restart_after_last_card_settles() {
+    let mut rig = Rig::with_install(true);
+    direct_install(&rig, "grant", false).unwrap();
+    rig.wire.settle("cingulate", "el_1", Some("approve"));
+    rig.wire.0.lock().unwrap().fail_ack = true;
+    assert!(rig.consent.poll_once().is_err());
+    assert_eq!(rig.wire.acked("cingulate"), 0);
+    assert_eq!(
+        direct_install(&rig, "grant", false).unwrap()["outcome"],
+        "approved"
+    );
+    rig.restart();
+    rig.consent.poll_once().unwrap();
+    assert_eq!(rig.wire.acked("cingulate"), 1);
+    assert_eq!(rig.wire.calls("consent.ack").len(), 2);
+    rig.consent.poll_once().unwrap();
+    assert_eq!(rig.wire.calls("consent.ack").len(), 2);
+}
+
+#[test]
+fn one_page_applies_both_package_versions_and_a_decision_with_the_install_answer() {
+    let rig = Rig::with_install(true);
+    rig.reenable("paused");
+    rig.pass();
+    let decision_id = rig.record("paused").elicitation_id.unwrap();
+    let install = direct_install(&rig, "plain", false).unwrap();
+    let mut package_ids = Vec::new();
+    for version in [1, 2] {
+        let mut manifest = json!({"id":"package","version":version,"purpose":"Render the package card","explanation":"Package settlement is durable.","trigger":{"schedule":{"interval":"1h"}}});
+        if version == 2 {
+            manifest["changes"] = json!("Change the package version.");
+        }
+        let manifest = manifest.to_string();
+        let script = "return 1;";
+        let hash = basal_core::ids::code_hash(script, &manifest);
+        rig.m().rt.store().write(|tx| {
+            tx.execute("INSERT INTO package_versions(package,version,manifest,script,code_hash,registered_at) VALUES('package',?1,?2,?3,?4,0)", rusqlite::params![version,manifest,script,hash.as_slice()])?;
+            tx.execute("INSERT INTO package_approvals(package,version,code_hash) VALUES('package',?1,?2)", rusqlite::params![version,hash.as_slice()])?;
+            Ok(())
+        }).unwrap();
+        package_ids.push(
+            rig.m()
+                .file_package_card("package", version, &hash, true)
+                .unwrap()["install_id"]
+                .clone(),
+        );
+    }
+    rig.wire
+        .settle("cingulate", &decision_id, Some(decisions::REENABLE));
+    rig.wire.settle("cingulate", "el_4", Some("allow"));
+    rig.wire.settle("cingulate", "el_3", Some("allow"));
+    rig.wire.settle("cingulate", "el_2", Some("approve"));
+    rig.consent.poll_once().unwrap();
+    assert_eq!(rig.wire.acked("cingulate"), 4);
+    assert_eq!(rig.wire.calls("consent.ack").len(), 1);
+    assert_eq!(rig.record("paused").state, CardState::Applied);
+    assert_eq!(
+        direct_install(&rig, "plain", false).unwrap()["code_hash"],
+        install["code_hash"]
+    );
+    rig.m().rt.store().read(|conn| {
+        let rows: Vec<String> = conn.prepare("SELECT install_id FROM package_approvals WHERE state='approved' AND approval_kind='card' ORDER BY version")?.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+        assert_eq!(json!(rows), json!(package_ids));
+        let created: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM flows WHERE flow_id='package')", [], |row| row.get(0))?;
+        assert!(!created);
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn install_answer_page_retries_a_failed_commit_without_a_second_settlement() {
+    let rig = Rig::with_install(true);
+    direct_install(&rig, "grant", false).unwrap();
+    rig.wire.settle("cingulate", "el_1", Some("approve"));
+    rig.m().rt.store().write(|tx| {
+        tx.execute_batch("CREATE TRIGGER reject_approval BEFORE UPDATE OF state ON installs WHEN NEW.state='approved' BEGIN SELECT RAISE(ABORT,'forced approval failure'); END")?;
+        Ok(())
+    }).unwrap();
+    assert!(rig.consent.poll_once().is_err());
+    assert_eq!(rig.wire.acked("cingulate"), 0);
+    assert_eq!(
+        rig.m().rt.cards("grant").unwrap()[0].state.as_str(),
+        "pending"
+    );
+    rig.m()
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute_batch("DROP TRIGGER reject_approval")?;
+            Ok(())
+        })
+        .unwrap();
+    rig.consent.poll_once().unwrap();
+    assert_eq!(rig.wire.acked("cingulate"), 1);
+    assert_eq!(
+        direct_install(&rig, "grant", false).unwrap()["outcome"],
+        "approved"
+    );
+}
+
+#[test]
+fn install_replay_skips_the_card_byte_limit_for_stored_approved_bytes() {
+    let rig = Rig::with_install(true);
+    let script = "return 1;";
+    let manifest = json!({"id":"legacy-approved","version":2,"purpose":"Legacy approval", "explanation":"An older approved flow.",
+        "trigger":{"schedule":{"interval":"1h"}},"changes":"🛠".repeat(400)}).to_string();
+    let hash = basal_core::ids::code_hash(script, &manifest);
+    rig.m().rt.store().write(|tx| {
+        tx.execute("INSERT INTO flows(flow_id,approved_version,created_at) VALUES('legacy-approved',2,0)", [])?;
+        tx.execute("INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,state,installed_at,approved_at,approval_ref,approval_kind)
+            VALUES('legacy-approved',2,?1,?2,?3,'operator','approved',0,1,'legacy-card','card')", rusqlite::params![hash.as_slice(),manifest,script])?;
+        Ok(())
+    }).unwrap();
+    let reply = rig
+        .m()
+        .handle(
+            &basal_module::caller::Caller::Operator,
+            "flow.install",
+            json!({"script":script,"manifest":manifest}),
+        )
+        .unwrap();
+    assert_eq!(reply["outcome"], "approved");
+    assert_eq!(reply["new"], false);
+    assert!(rig.wire.calls("consent.request").is_empty());
+}
+
+#[test]
+fn install_approval_requires_card_proof_independently_of_import_provenance() {
+    use basal_core::install::{ApprovalProof, ApprovalProvenance, approve};
+    let rig = Rig::with_install(true);
+    direct_install(&rig, "vault", true).unwrap();
+    let hash = rig.m().rt.cards("vault").unwrap()[0].code_hash;
+    rig.m()
+        .rt
+        .store()
+        .write(|tx| {
+            let approve_with = |proof| {
+                approve(
+                    tx,
+                    "vault",
+                    1,
+                    &hash,
+                    ("import", ApprovalProvenance::Import),
+                    proof,
+                    common::T0,
+                    &Default::default(),
+                )
+            };
+            assert!(
+                approve_with(ApprovalProof::Other)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("secrets require explicit card")
+            );
+            assert_eq!(
+                basal_core::install::flow(tx, "vault")?
+                    .unwrap()
+                    .approved_version,
+                None
+            );
+            approve_with(ApprovalProof::Card).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        direct_install(&rig, "vault", true).unwrap()["approval"],
+        json!({"kind":"import"})
+    );
+}
+
+#[test]
+fn install_accepts_a_delayed_grant_after_the_vault_statement_expires() {
+    let rig = Rig::with_install(true);
+    rig.wire.0.lock().unwrap().fail_install = Some(WireError::TimedOut("reply lost".into()));
+    assert_eq!(
+        direct_install(&rig, "vault", true).unwrap_err().code,
+        "consent_unavailable"
+    );
+    // The provider accepted the grant before expiry, but basal has not read it.
+    rig.wire.settle("cingulate", "el_1", Some("approve"));
+    rig.m().rt.config().clock.advance(120_000);
+    rig.wire.0.lock().unwrap().fail_install = Some(WireError::Refused {
+        code: "elicitation_expired".into(),
+        message: "the resend's vault statement expired".into(),
+    });
+    assert_eq!(
+        direct_install(&rig, "vault", true).unwrap_err().code,
+        "consent_unavailable"
+    );
+    let requests = rig.wire.calls("consent.request");
+    assert_eq!(requests[0], requests[1]);
+    assert_eq!(rig.wire.calls("secret.request_flow_approval").len(), 1);
+    assert!(rig.wire.calls("secret.revoke_flow_grants").is_empty());
+    rig.consent.poll_once().unwrap();
+    assert_eq!(
+        direct_install(&rig, "vault", true).unwrap()["outcome"],
+        "approved"
+    );
+}
+
+#[test]
+fn install_resends_a_sending_mark_found_after_restart() {
+    let mut rig = Rig::with_install(true);
+    rig.wire.0.lock().unwrap().fail_install = Some(WireError::TimedOut("reply lost".into()));
+    assert_eq!(
+        direct_install(&rig, "vault", true).unwrap_err().code,
+        "consent_unavailable"
+    );
+    rig.m()
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE install_cards SET sending=1,send_result=NULL WHERE flow_id='vault'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    rig.restart();
+    rig.wire.0.lock().unwrap().fail_install = Some(WireError::NeverSent("consent down".into()));
+    assert_eq!(
+        direct_install(&rig, "vault", true).unwrap_err().code,
+        "consent_unavailable"
+    );
+    assert_eq!(rig.wire.calls("secret.request_flow_approval").len(), 1);
+    assert!(rig.wire.calls("secret.revoke_flow_grants").is_empty());
+    let requests = rig.wire.calls("consent.request");
+    assert_eq!(requests[0], requests[1]);
+    assert_eq!(direct_install(&rig, "vault", true).unwrap()["attempt"], 1);
 }

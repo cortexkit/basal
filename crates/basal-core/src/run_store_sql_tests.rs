@@ -296,7 +296,7 @@ fn production_open_keeps_the_legacy_schema_and_meta() {
         })
         .unwrap();
     assert!(!dir.join("run-log").exists());
-    assert_eq!(MIGRATIONS.last().unwrap().version, 55);
+    assert_eq!(MIGRATIONS.last().unwrap().version, 59);
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -1037,4 +1037,31 @@ fn settled_receipts_share_history_and_late_settlement_moves_atomically() {
     assert!(prune_history(&tx, "run").unwrap());
     tx.commit().unwrap();
     assert_eq!(obligation(&conn, "run", 7).unwrap(), None);
+}
+
+#[test]
+fn consent_filing_migration_preserves_cards_and_owes_existing_cursor_ack() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    for migration in MIGRATIONS.iter().filter(|migration| migration.version < 59) {
+        conn.execute_batch(migration.statements).unwrap();
+    }
+    conn.execute_batch("INSERT INTO flows(flow_id,created_at) VALUES('existing',1);
+        INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,loop_override,state,installed_at,install_id)
+          VALUES('existing',1,zeroblob(32),'{}','return 1;','operator',0,'validated',1,'original');
+        INSERT INTO install_cards(card_id,flow_id,version,code_hash,author,card,state,created_at,attempt,install_id)
+          VALUES('card:existing','existing',1,zeroblob(32),'operator','{}','pending',1,3,'original');
+        INSERT INTO decision_answer_cursors(consent_path,cursor) VALUES('consent:cingulate',17);").unwrap();
+    conn.execute_batch(MIGRATIONS.last().unwrap().statements)
+        .unwrap();
+    let migrated: (i64, String, Option<String>) = conn
+        .query_row(
+            "SELECT attempt,install_id,provider FROM install_cards WHERE card_id='card:existing'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(migrated, (3, "original".into(), None));
+    let cursor: (i64, bool) = conn.query_row("SELECT cursor,ack_pending FROM decision_answer_cursors WHERE consent_path='consent:cingulate'", [],
+        |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
+    assert_eq!(cursor, (17, true));
 }

@@ -1,6 +1,4 @@
-//! Install requests go to core, which owns their cards and durable approval.
-//! Install change events prompt basal to read install status from core.
-//! Operator decision cards use the consent provider and deliver their answers
+//! Install and operator decision cards use the consent provider, which delivers answers
 //! to an attached [`DecisionSink`] until accepted, including after a restart.
 
 #[cfg(any(test, feature = "test-support"))]
@@ -284,10 +282,49 @@ pub trait DecisionSink: Send + Sync {
         Ok(())
     }
 
+    fn ack_pending(&self, _path: &DecisionPath) -> Result<bool, SinkError> {
+        Ok(true)
+    }
+
+    fn answer_acked(&self, _path: &DecisionPath, _cursor: i64) -> Result<(), SinkError> {
+        Ok(())
+    }
+
+    fn save_answer_page(
+        &self,
+        path: &DecisionPath,
+        cursor: i64,
+        _finding: Option<&str>,
+    ) -> Result<(), SinkError> {
+        self.save_answer_cursor(path, cursor)
+    }
+
+    /// Returns false when no stored attempt recognizes this answer.
+    fn answer_install_on(
+        &self,
+        _path: &DecisionPath,
+        _answer: &InstallAnswer,
+    ) -> Result<bool, SinkError> {
+        Ok(false)
+    }
+
+    /// A retention tombstone has no binding and can never authorize approval.
+    fn expire_install_on(
+        &self,
+        _path: &DecisionPath,
+        _elicitation_id: &str,
+    ) -> Result<bool, SinkError> {
+        Ok(false)
+    }
+
     /// After retention, the feed supplies only the settled card's id, not its
     /// body or historical choice. Close that id on this path without an action.
     fn expire_on(&self, _path: &DecisionPath, _id: &str) -> Result<(), SinkError> {
         Err(SinkError("decision retention handling unavailable".into()))
+    }
+
+    fn expire_record_on(&self, path: &DecisionPath, id: &str) -> Result<bool, SinkError> {
+        self.expire_on(path, id).map(|()| true)
     }
 
     fn decide(&self, decision: &DecisionEvent) -> Result<(), SinkError>;
@@ -296,6 +333,47 @@ pub trait DecisionSink: Send + Sync {
     /// error means it was not recorded; the provider keeps it and delivers it
     /// again.
     fn answer_on(&self, path: &DecisionPath, answer: &DecisionAnswer) -> Result<(), SinkError>;
+
+    fn answer_decision_record_on(
+        &self,
+        path: &DecisionPath,
+        answer: &DecisionAnswer,
+    ) -> Result<bool, SinkError> {
+        self.answer_on(path, answer).map(|()| true)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallKind {
+    Flow,
+    Package,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallChoice {
+    Approved,
+    Declined,
+    Expired,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallAnswer {
+    pub kind: InstallKind,
+    pub elicitation_id: String,
+    pub dedup_key: Option<String>,
+    pub subject: String,
+    pub version: u32,
+    pub code_hash: String,
+    pub binding: serde_json::Value,
+    pub attempt: u32,
+    pub choice: InstallChoice,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PreparedStatement {
+    pub request_id: String,
+    pub statement_b64url: String,
+    pub expires_at_ms: i64,
 }
 
 /// Core's synchronous disposition of an install request. A policy reply is
@@ -318,7 +396,38 @@ pub enum InstallOutcome {
 pub trait Consent: Send + Sync {
     /// Asks core to authorize an install, by card or by policy. Reusing a card
     /// id is idempotent. Policy replies still require status confirmation.
-    fn raise(&self, card: &InstallCard) -> Result<InstallOutcome, ConsentError>;
+    fn raise(&self, _card: &InstallCard) -> Result<InstallOutcome, ConsentError> {
+        Err(ConsentError::Unavailable(
+            "legacy install consent unavailable".into(),
+        ))
+    }
+
+    /// The catalog snapshot used for the selected install provider's capabilities.
+    fn install_catalog(&self) -> Result<(String, Vec<serde_json::Value>), ConsentError> {
+        Err(ConsentError::Unavailable(
+            "no install consent provider".into(),
+        ))
+    }
+
+    fn prepare_install_statement(
+        &self,
+        _flow: &serde_json::Value,
+        _secret: &serde_json::Value,
+    ) -> Result<PreparedStatement, ConsentError> {
+        Err(ConsentError::Unavailable("no vault configured".into()))
+    }
+
+    /// Preserves the distinction between a never-sent request and an unknown outcome.
+    fn file_install(
+        &self,
+        _provider: &str,
+        _request: &serde_json::Value,
+        _local_card: &InstallCard,
+    ) -> Result<String, crate::transport::WireError> {
+        Err(crate::transport::WireError::NeverSent(
+            "no install consent provider".into(),
+        ))
+    }
 
     /// The `consent/v1` provider a new decision card is raised on. The runtime
     /// records it before sending, so even a lost reply leaves the card owned
@@ -370,6 +479,8 @@ struct State {
     raises: BTreeMap<String, usize>,
     /// Decisions made and not yet accepted by the sink.
     undelivered: Vec<DecisionEvent>,
+    install_answers: BTreeMap<String, InstallAnswer>,
+    undelivered_install_answers: Vec<InstallAnswer>,
     /// Decision cards by deduplication key, with their elicitation ids.
     decision_cards: BTreeMap<String, (String, DecisionCard)>,
     withdrawn: Vec<String>,
@@ -443,11 +554,19 @@ impl MockConsent {
             if !state.cards.contains_key(card_id) {
                 return false;
             }
-            state.undelivered.push(DecisionEvent {
-                card_id: card_id.to_owned(),
-                decision,
-                decided_by: decided_by.to_owned(),
-            });
+            if let Some(mut answer) = state.install_answers.get(card_id).cloned() {
+                answer.choice = match decision {
+                    CardDecision::Approve => InstallChoice::Approved,
+                    CardDecision::Reject => InstallChoice::Declined,
+                };
+                state.undelivered_install_answers.push(answer);
+            } else {
+                state.undelivered.push(DecisionEvent {
+                    card_id: card_id.to_owned(),
+                    decision,
+                    decided_by: decided_by.to_owned(),
+                });
+            }
         }
         self.redeliver();
         true
@@ -500,12 +619,13 @@ impl MockConsent {
     /// Delivers every decision not yet accepted. A sink error leaves it for
     /// the next attempt.
     pub fn redeliver(&self) {
-        let (sink, due, answers) = {
+        let (sink, due, answers, installs) = {
             let state = self.lock();
             (
                 state.sink.clone(),
                 state.undelivered.clone(),
                 state.undelivered_answers.clone(),
+                state.undelivered_install_answers.clone(),
             )
         };
         let Some(sink) = sink else {
@@ -529,11 +649,69 @@ impl MockConsent {
                 }
             }
         }
+        for answer in installs {
+            if sink.answer_install_on(&Self::path(), &answer).is_ok() {
+                let mut state = self.lock();
+                if let Some(i) = state
+                    .undelivered_install_answers
+                    .iter()
+                    .position(|a| *a == answer)
+                {
+                    state.undelivered_install_answers.remove(i);
+                }
+            }
+        }
     }
 }
 
 #[cfg(any(test, feature = "test-support"))]
 impl Consent for MockConsent {
+    fn install_catalog(&self) -> Result<(String, Vec<serde_json::Value>), ConsentError> {
+        Ok((Self::PROVIDER.into(), Vec::new()))
+    }
+
+    fn file_install(
+        &self,
+        provider: &str,
+        request: &serde_json::Value,
+        local_card: &InstallCard,
+    ) -> Result<String, crate::transport::WireError> {
+        use crate::transport::WireError;
+        assert_eq!(provider, Self::PROVIDER);
+        self.raise(local_card)
+            .map_err(|error| WireError::NeverSent(error.to_string()))?;
+        let binding = request["binding"].clone();
+        let attempt = u32::try_from(
+            binding["attempt"]
+                .as_u64()
+                .expect("install request attempt"),
+        )
+        .expect("valid attempt");
+        let id = format!("mock-install:{}:{}", local_card.card_id, attempt);
+        self.lock().install_answers.insert(
+            local_card.card_id.clone(),
+            InstallAnswer {
+                kind: if request["kind"] == "package" {
+                    InstallKind::Package
+                } else {
+                    InstallKind::Flow
+                },
+                elicitation_id: id.clone(),
+                dedup_key: request["dedup_key"].as_str().map(str::to_owned),
+                subject: local_card.flow_id.clone(),
+                version: local_card.version,
+                code_hash: binding["code_hash"]
+                    .as_str()
+                    .expect("binding code hash")
+                    .into(),
+                binding,
+                attempt,
+                choice: InstallChoice::Approved,
+            },
+        );
+        Ok(id)
+    }
+
     fn withdraw_decision_on(
         &self,
         path: &DecisionPath,

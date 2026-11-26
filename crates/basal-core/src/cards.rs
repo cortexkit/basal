@@ -1,13 +1,13 @@
 //! Install cards: the consent step between installing a version and
 //! approving it.
 //!
-//! `flow.install` validates a version, records it, runs its capture-only dry
-//! run and asks core to authorize it. Core's card identity (flow, version and
-//! attempt) is saved when core replies. Decision hints cause a status read,
-//! never an approval on their own. The local request id still binds the exact
-//! bytes, and approval and card settlement commit in the same transaction.
+//! The attempt and its install identity are recorded before filing a card.
+//! Approval and card settlement commit in the same transaction.
 
+use basal_host::consent::{InstallAnswer, InstallChoice, InstallKind, PreparedStatement};
+use basal_host::transport::WireError;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde_json::{Value, json};
 
 use crate::error::{CoreError, Result};
 use crate::install::{self, InstallError};
@@ -17,8 +17,7 @@ use crate::schedule::SchedulerConfig;
 /// Where a card stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CardState {
-    /// Install request saved locally; no approval or rejection yet. The request
-    /// is not a confirmed consent card until core replies `card_raised`.
+    /// Install request saved locally; no approval or rejection yet.
     Pending,
     /// Approved: the version it shows is the flow's approved version (or was,
     /// until a newer one was approved).
@@ -26,6 +25,8 @@ pub enum CardState {
     Rejected,
     Declined,
     Expired,
+    Refused,
+    Withdrawn,
     /// An approval that arrived after a newer version of the flow had
     /// already been approved. Approving it would roll the flow back, so it
     /// changed nothing.
@@ -40,6 +41,8 @@ impl CardState {
             Self::Rejected => "rejected",
             Self::Declined => "declined",
             Self::Expired => "expired",
+            Self::Refused => "refused",
+            Self::Withdrawn => "withdrawn",
             Self::Stale => "stale",
         }
     }
@@ -51,6 +54,8 @@ impl CardState {
             "rejected" => Ok(Self::Rejected),
             "declined" => Ok(Self::Declined),
             "expired" => Ok(Self::Expired),
+            "refused" => Ok(Self::Refused),
+            "withdrawn" => Ok(Self::Withdrawn),
             "stale" => Ok(Self::Stale),
             other => Err(CoreError::Corrupt(format!("card state {other:?}"))),
         }
@@ -73,8 +78,7 @@ pub struct CardRecord {
     pub rejected_reason: Option<String>,
     pub disposition: Option<String>,
     pub decided_by: Option<String>,
-    /// The attempt number core returned with this flow id and version. Together
-    /// they identify the displayed install card; absent before a card reply.
+    /// The attempt number for this version. Absent on legacy unfiled cards.
     pub attempt: Option<i64>,
     /// Stable request identity. Legacy rows acquire one before being resent.
     pub install_id: Option<String>,
@@ -171,9 +175,25 @@ pub fn record(
     now_ms: i64,
 ) -> Result<CardRecord> {
     let id = card_id(flow_id, version, code_hash);
+    let install_id = || -> Result<String> {
+        let current: Option<String> = tx.query_row(
+            "SELECT install_id FROM installs WHERE flow_id=?1 AND version=?2",
+            params![flow_id, version],
+            |row| row.get(0),
+        )?;
+        if let Some(current) = current {
+            return Ok(current);
+        }
+        let minted = mint_install_id()?;
+        tx.execute(
+            "UPDATE installs SET install_id=?3 WHERE flow_id=?1 AND version=?2",
+            params![flow_id, version, minted],
+        )?;
+        Ok(minted)
+    };
     if let Some(mut existing) = load(tx, &id)? {
         if existing.install_id.is_none() {
-            let install_id = mint_install_id()?;
+            let install_id = install_id()?;
             tx.execute(
                 "UPDATE install_cards SET install_id=?2 WHERE card_id=?1",
                 params![id, install_id],
@@ -182,7 +202,7 @@ pub fn record(
         }
         return Ok(existing);
     }
-    let install_id = mint_install_id()?;
+    let install_id = install_id()?;
     tx.execute(
         "INSERT INTO install_cards (card_id, flow_id, version, code_hash, author, card, state, \
          created_at, install_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?8)",
@@ -200,7 +220,7 @@ pub fn record(
     load(tx, &id)?.ok_or_else(|| CoreError::Store(format!("card {id} vanished after insert")))
 }
 
-fn mint_install_id() -> Result<String> {
+pub(crate) fn mint_install_id() -> Result<String> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes)
         .map_err(|e| CoreError::Store(format!("install id entropy unavailable: {e}")))?;
@@ -232,7 +252,8 @@ pub fn decide(
             &card.flow_id,
             card.version,
             &card.code_hash,
-            card_id,
+            (card_id, install::ApprovalProvenance::Card),
+            install::ApprovalProof::Card,
             now_ms,
             schedule,
         ) {
@@ -317,5 +338,567 @@ impl Runtime {
                 "the card decision produced no outcome".into(),
             )))
         })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FilingAttempt {
+    pub kind: InstallKind,
+    pub card: CardRecord,
+    pub attempt: u32,
+    pub install_id: String,
+    pub provider: String,
+    pub request: Option<Value>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Filing {
+    Approved {
+        card: Option<CardRecord>,
+        approval: Value,
+    },
+    Declined(CardRecord),
+    Filed(FilingAttempt),
+    Send(FilingAttempt),
+    New,
+}
+
+fn table(kind: InstallKind) -> (&'static str, &'static str) {
+    match kind {
+        InstallKind::Flow => ("install_cards", "flow_id"),
+        InstallKind::Package => ("package_cards", "package"),
+    }
+}
+
+fn card_for(
+    conn: &Connection,
+    kind: InstallKind,
+    id: &str,
+    version: u32,
+) -> Result<Option<CardRecord>> {
+    let (table, key) = table(kind);
+    // `from_row` reads the subject identically for a flow and for a package.
+    let columns = COLUMNS.replace("flow_id", key);
+    conn.query_row(
+        &format!("SELECT {columns} FROM {table} WHERE {key}=?1 AND version=?2"),
+        params![id, version],
+        from_row,
+    )
+    .optional()?
+    .transpose()
+}
+
+#[derive(Debug)]
+struct VersionFiling {
+    hash: [u8; 32],
+    author: String,
+    install_id: Option<String>,
+    approval: Option<Value>,
+    head: Option<u32>,
+    revoked: bool,
+}
+
+fn version_filing(
+    conn: &Connection,
+    kind: InstallKind,
+    id: &str,
+    version: u32,
+) -> std::result::Result<VersionFiling, InstallError> {
+    let sql = match kind {
+        InstallKind::Flow => {
+            "SELECT i.code_hash,i.author,i.install_id,i.approval_kind,i.approval_rule,\
+            f.approved_version,i.revoked_at IS NOT NULL,i.state='approved' OR i.approved_at IS NOT NULL, i.state='superseded' \
+            FROM installs i JOIN flows f USING(flow_id) WHERE i.flow_id=?1 AND i.version=?2"
+        }
+        InstallKind::Package => {
+            "SELECT code_hash,'operator',install_id,approval_kind,approval_rule,\
+            (SELECT MAX(p.version) FROM package_approvals p WHERE p.package=a.package AND p.state='approved'),\
+            state='revoked',state='approved',0 FROM package_approvals a WHERE package=?1 AND version=?2"
+        }
+    };
+    let row = conn
+        .query_row(sql, params![id, version], |row| {
+            let approved = row.get::<_, bool>(7)?;
+            let superseded = row.get::<_, bool>(8)?;
+            let head = row.get::<_, Option<u32>>(5)?;
+            let hash: Vec<u8> = row.get(0)?;
+            let author = row.get(1)?;
+            let install_id = row.get(2)?;
+            let approval_kind: Option<String> = row.get(3)?;
+            let approval_rule: Option<String> = row.get(4)?;
+            let revoked = row.get(6)?;
+            Ok(crate::model::digest(hash).map(|hash| VersionFiling {
+                hash,
+                author,
+                install_id,
+                approval: approved.then(|| match approval_kind.as_deref() {
+                    Some("policy") => json!({"kind":"policy","rule":approval_rule}),
+                    Some("card") => json!({"kind":"card"}),
+                    Some("import") => json!({"kind":"import"}),
+                    _ => json!({"kind":"unknown"}),
+                }),
+                head: head.or(superseded.then_some(version)),
+                revoked,
+            }))
+        })
+        .optional()?
+        .ok_or_else(|| InstallError::NoSuchVersion {
+            flow_id: id.into(),
+            version,
+        })??;
+    Ok(row)
+}
+
+fn filing(
+    conn: &Connection,
+    kind: InstallKind,
+    id: &str,
+    version: u32,
+) -> std::result::Result<Filing, InstallError> {
+    let stored = version_filing(conn, kind, id, version)?;
+    if stored.revoked {
+        return Err(InstallError::Revoked {
+            flow_id: id.into(),
+            version,
+        });
+    }
+    let record = card_for(conn, kind, id, version)?;
+    if let Some(approval) = stored.approval {
+        return Ok(Filing::Approved {
+            card: record,
+            approval,
+        });
+    }
+    if let Some(approved) = stored.head.filter(|head| *head >= version) {
+        return Err(InstallError::StaleVersion {
+            flow_id: id.into(),
+            version,
+            approved,
+        });
+    }
+    let Some(card) = record else {
+        return Ok(Filing::New);
+    };
+    if card.state == CardState::Declined
+        || (card.state == CardState::Rejected && card.rejected_reason.is_none())
+    {
+        return Ok(Filing::Declined(card));
+    }
+    if card.state != CardState::Pending {
+        return Ok(Filing::New);
+    }
+    let (table, key) = table(kind);
+    let (provider, request, sending, sent): (Option<String>, Option<String>, bool, Option<String>) = conn.query_row(
+        &format!("SELECT provider,request,sending,send_result FROM {table} WHERE {key}=?1 AND version=?2"),
+        params![id, version], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    let (Some(provider), Some(request), Some(attempt), Some(install_id)) =
+        (provider, request, card.attempt, card.install_id.clone())
+    else {
+        return Ok(Filing::New);
+    };
+    let attempt = FilingAttempt {
+        kind,
+        card,
+        attempt: u32::try_from(attempt)
+            .map_err(|_| CoreError::Corrupt("install attempt out of range".into()))?,
+        install_id,
+        provider,
+        request: Some(
+            serde_json::from_str(&request).map_err(|e| CoreError::Corrupt(e.to_string()))?,
+        ),
+    };
+    Ok(match (sending, sent.as_deref()) {
+        (false, Some("filed")) => Filing::Filed(attempt),
+        (false, Some("never_sent" | "refused")) => Filing::New,
+        _ => Filing::Send(attempt),
+    })
+}
+
+impl Runtime {
+    pub fn install_filing(
+        &self,
+        kind: InstallKind,
+        id: &str,
+        version: u32,
+    ) -> std::result::Result<Filing, InstallError> {
+        self.store()
+            .read(|conn| Ok(filing(conn, kind, id, version)))?
+    }
+
+    /// Reserve the attempt before work that could prepare a vault grant. A
+    /// pending attempt without a stored request was interrupted before filing.
+    pub fn begin_install_filing(
+        &self,
+        kind: InstallKind,
+        id: &str,
+        version: u32,
+        provider: &str,
+        card_text: &Value,
+    ) -> std::result::Result<Filing, InstallError> {
+        let now = self.config().clock.now_ms();
+        let (table, key) = table(kind);
+        self.store().write(|tx| {
+            let current = match filing(tx, kind, id, version) {
+                Ok(current) => current,
+                Err(InstallError::Store(error)) => return Err(error),
+                Err(error) => return Ok(Err(error)),
+            };
+            if !matches!(current, Filing::New) {
+                return Ok(Ok(current));
+            }
+            let old = card_for(tx, kind, id, version)?;
+            let mut stored = version_filing(tx, kind, id, version).map_err(|e| CoreError::Corrupt(e.to_string()))?;
+            if kind == InstallKind::Flow
+                && let Some(old_id) = old.as_ref().and_then(|card| card.install_id.as_deref())
+                && (stored.install_id.as_deref() == Some(old_id) || stored.install_id.is_none())
+            {
+                crate::secret_revocation::end_attempt(tx, id, version, old_id, now)?;
+                stored = version_filing(tx, kind, id, version).map_err(|e| CoreError::Corrupt(e.to_string()))?;
+            }
+            let install_id = match stored.install_id {
+                Some(id) => id,
+                None => {
+                    let install_id = mint_install_id()?;
+                    let sql = match kind {
+                        InstallKind::Flow => "UPDATE installs SET install_id=?3 WHERE flow_id=?1 AND version=?2",
+                        InstallKind::Package => "UPDATE package_approvals SET install_id=?3 WHERE package=?1 AND version=?2",
+                    };
+                    tx.execute(sql, params![id, version, install_id])?;
+                    install_id
+                }
+            };
+            let attempt = old.as_ref().and_then(|card| card.attempt).unwrap_or(0).checked_add(1)
+                .and_then(|attempt| u32::try_from(attempt).ok())
+                .ok_or_else(|| CoreError::Corrupt("install attempt overflow".into()))?;
+            let card_id = card_id(id, version, &stored.hash);
+            tx.execute(&format!("INSERT INTO {table}({key},version,card_id,code_hash,author,card,state,created_at,attempt,install_id,provider) \
+                 VALUES(?1,?2,?3,?4,?5,?6,'pending',?7,?8,?9,?10) \
+                 ON CONFLICT({key},version) DO UPDATE SET card=excluded.card,state='pending',created_at=excluded.created_at,\
+                 attempt=excluded.attempt,install_id=excluded.install_id,provider=excluded.provider,\
+                 decided_by=NULL,decided_at=NULL,rejected_reason=NULL,disposition=NULL,request_id=NULL,dedup_key=NULL,\
+                 binding=NULL,request=NULL,statements=NULL,statements_expires_at_ms=NULL,sending=0,send_result=NULL"),
+                params![id,version,card_id,stored.hash.as_slice(),stored.author,card_text.to_string(),now,attempt,install_id,provider])?;
+            if kind == InstallKind::Flow {
+                tx.execute("UPDATE install_cards SET retry_at=NULL,retry_failures=NULL,checked_at=NULL WHERE flow_id=?1 AND version=?2", params![id,version])?;
+            } else {
+                tx.execute("UPDATE package_approvals SET attempt=?3 WHERE package=?1 AND version=?2",params![id,version,attempt])?;
+            }
+            let card = card_for(tx, kind, id, version)?.ok_or_else(|| CoreError::Corrupt("recorded install card missing".into()))?;
+            Ok(Ok(Filing::Send(FilingAttempt {kind, card, attempt, install_id, provider: provider.into(), request: None})))
+        })?
+    }
+
+    pub fn store_install_request(
+        &self,
+        attempt: &FilingAttempt,
+        request: &Value,
+        statements: &[PreparedStatement],
+    ) -> Result<bool> {
+        let (table, key) = table(attempt.kind);
+        let dedup = request["dedup_key"]
+            .as_str()
+            .ok_or_else(|| CoreError::Invalid("install request has no dedup key".into()))?;
+        let expires = statements
+            .iter()
+            .map(|statement| statement.expires_at_ms)
+            .min();
+        let statements = serde_json::to_string(statements)
+            .map_err(|error| CoreError::Invalid(error.to_string()))?;
+        self.store().write(|tx| {
+            if !current_attempt(tx, attempt)? {
+                return Ok(false);
+            }
+            Ok(tx.execute(&format!("UPDATE {table} SET dedup_key=?5,binding=?6,request=?7,statements=?8,statements_expires_at_ms=?9 \
+                WHERE {key}=?1 AND version=?2 AND attempt=?3 AND install_id=?4 AND request IS NULL"),
+                params![attempt.card.flow_id,attempt.card.version,attempt.attempt,attempt.install_id,dedup,request["binding"].to_string(),request.to_string(),statements,expires])? == 1)
+        })
+    }
+
+    /// Marks and returns the persisted request. An existing mark is proof of
+    /// possible delivery, not proof that the previous process sent nothing.
+    pub fn mark_install_sending(&self, attempt: &FilingAttempt) -> Result<Option<Value>> {
+        let (table, key) = table(attempt.kind);
+        self.store().write(|tx| {
+            if !current_attempt(tx, attempt)? {
+                return Ok(None);
+            }
+            tx.query_row(&format!("UPDATE {table} SET send_result=CASE WHEN sending=1 THEN 'unknown' ELSE send_result END,sending=1 \
+                WHERE {key}=?1 AND version=?2 AND attempt=?3 AND install_id=?4 AND request IS NOT NULL AND send_result IS NOT 'filed' RETURNING request"),
+                params![attempt.card.flow_id,attempt.card.version,attempt.attempt,attempt.install_id], |row| row.get::<_,String>(0))
+                .optional()?.map(|raw| serde_json::from_str(&raw).map_err(|error| CoreError::Corrupt(error.to_string()))).transpose()
+        })
+    }
+
+    pub fn finish_install_send(
+        &self,
+        attempt: &FilingAttempt,
+        result: &std::result::Result<String, WireError>,
+    ) -> Result<bool> {
+        let (table, key) = table(attempt.kind);
+        let now = self.config().clock.now_ms();
+        let (sent, request_id) = match result {
+            Ok(id) => ("filed", Some(id.as_str())),
+            Err(WireError::NeverSent(_)) => ("never_sent", None),
+            Err(error) if error.refusal_code().is_some() => ("refused", None),
+            Err(_) => ("unknown", None),
+        };
+        let ended = self.store().write(|tx| {
+            if !current_attempt(tx, attempt)? { return Ok(false); }
+            // A resend's refusal (for example, when its vault statements have
+            // expired) cannot disprove a card already accepted on an earlier send.
+            let actual = tx.query_row(&format!("UPDATE {table} SET sending=0,send_result=CASE WHEN send_result='unknown' AND ?5<>'filed' THEN 'unknown' ELSE ?5 END,request_id=?6 \
+                WHERE {key}=?1 AND version=?2 AND attempt=?3 AND install_id=?4 AND sending=1 RETURNING send_result"),
+                params![attempt.card.flow_id,attempt.card.version,attempt.attempt,attempt.install_id,sent,request_id],
+                |row| row.get::<_,String>(0)).optional()?;
+            if let Some("never_sent" | "refused") = actual.as_deref() {
+                let state = if sent == "refused" { "refused" } else { "withdrawn" };
+                finish_attempt(tx, attempt.kind, &attempt.card, state, None, now)?;
+                return Ok(true);
+            }
+            Ok(false)
+        })?;
+        self.shared.signal.bump();
+        Ok(ended)
+    }
+}
+
+fn current_attempt(conn: &Connection, attempt: &FilingAttempt) -> Result<bool> {
+    let (cards, key) = table(attempt.kind);
+    let (versions, pending) = match attempt.kind {
+        InstallKind::Flow => ("installs", "v.state='validated' AND v.revoked_at IS NULL"),
+        InstallKind::Package => ("package_approvals", "v.state='pending'"),
+    };
+    Ok(conn.query_row(&format!("SELECT EXISTS(SELECT 1 FROM {cards} c JOIN {versions} v USING({key},version) \
+        WHERE c.{key}=?1 AND c.version=?2 AND c.attempt=?3 AND c.install_id=?4 AND c.state='pending' AND {pending} \
+        AND c.install_id=v.install_id AND c.code_hash=v.code_hash)"),
+        params![attempt.card.flow_id,attempt.card.version,attempt.attempt,attempt.install_id], |row| row.get(0))?)
+}
+
+fn finish_attempt(
+    tx: &Transaction<'_>,
+    kind: InstallKind,
+    card: &CardRecord,
+    state: &str,
+    answer_error: Option<&str>,
+    now: i64,
+) -> Result<()> {
+    let (table, key) = table(kind);
+    tx.execute(&format!("UPDATE {table} SET state=?3,decided_at=?4,decided_by='basal',sending=0,\
+        request=NULL,statements=NULL,statements_expires_at_ms=NULL,answer_error=COALESCE(?5,answer_error),\
+        answer_error_at=CASE WHEN ?5 IS NOT NULL THEN ?4 ELSE answer_error_at END WHERE {key}=?1 AND version=?2"),
+        params![card.flow_id,card.version,state,now,answer_error])?;
+    if kind == InstallKind::Flow
+        && let Some(id) = &card.install_id
+    {
+        crate::secret_revocation::end_attempt(tx, &card.flow_id, card.version, id, now)?;
+    }
+    Ok(())
+}
+
+/// An exported card or an answer can approve a package version without
+/// materializing a flow or touching any instance's schedule.
+pub fn approve_package(
+    tx: &Transaction<'_>,
+    package: &str,
+    version: u32,
+    hash: &[u8; 32],
+    provenance: (&str, install::ApprovalProvenance<'_>),
+    proof: install::ApprovalProof,
+) -> Result<bool> {
+    let kind = match (proof, provenance.1) {
+        (install::ApprovalProof::Card, install::ApprovalProvenance::Card) => "card",
+        (install::ApprovalProof::Card, install::ApprovalProvenance::Import) => "import",
+        _ => return Err(CoreError::Invalid("packages require card proof".into())),
+    };
+    Ok(tx.execute("UPDATE package_approvals SET state='approved',approval_ref=?4,approval_kind=?5,approval_rule=NULL \
+        WHERE package=?1 AND version=?2 AND code_hash=?3 AND state='pending'",
+        params![package,version,hash.as_slice(),provenance.0,kind])? == 1)
+}
+
+fn matched_card(
+    conn: &Connection,
+    provider: &str,
+    answer: &InstallAnswer,
+) -> Result<Option<CardRecord>> {
+    let (table, key) = table(answer.kind);
+    let columns = COLUMNS.replace("flow_id", key);
+    let found = conn
+        .query_row(
+            &format!(
+                "SELECT {columns} FROM {table} WHERE provider=?1 AND \
+        (request_id=?2 OR dedup_key=?3) ORDER BY request_id IS ?2 DESC LIMIT 1"
+            ),
+            params![provider, answer.elicitation_id, answer.dedup_key],
+            from_row,
+        )
+        .optional()?
+        .transpose()?;
+    if found.is_some() {
+        return Ok(found);
+    }
+    // If the provider omits the dedup key, recover the subject from the body
+    // and verify the stored binding. A supplied but retired key can only
+    // identify an older answer to ignore, never authorize the current attempt.
+    let found = conn
+        .query_row(
+            &format!("SELECT {columns} FROM {table} WHERE provider=?1 AND {key}=?2 AND version=?3"),
+            params![provider, answer.subject, answer.version],
+            from_row,
+        )
+        .optional()?
+        .transpose()?;
+    Ok(found.filter(|card| {
+        crate::ids::hex(&card.code_hash) == answer.code_hash
+            && (answer.dedup_key.is_none() || card.attempt > Some(i64::from(answer.attempt)))
+    }))
+}
+
+fn matched_open_attempt(
+    conn: &Connection,
+    provider: &str,
+    answer: &InstallAnswer,
+    card: &CardRecord,
+) -> Result<Option<String>> {
+    if card.state != CardState::Pending || card.attempt != Some(i64::from(answer.attempt)) {
+        return Ok(None);
+    }
+    let Some(install_id) = card.install_id.as_deref() else {
+        return Ok(None);
+    };
+    let attempt = FilingAttempt {
+        kind: answer.kind,
+        card: card.clone(),
+        attempt: answer.attempt,
+        install_id: install_id.into(),
+        provider: provider.into(),
+        request: None,
+    };
+    if !current_attempt(conn, &attempt)? {
+        return Ok(None);
+    }
+    let (table, key) = table(answer.kind);
+    Ok(conn.query_row(&format!("SELECT binding FROM {table} WHERE {key}=?1 AND version=?2 AND provider=?3 AND (sending=1 OR send_result IN ('filed','unknown'))"),
+        params![card.flow_id,card.version,provider], |row| row.get::<_,Option<String>>(0)).optional()?.flatten())
+}
+
+fn equal_binding(binding: &str, card: &CardRecord, answer: &InstallAnswer) -> Result<bool> {
+    let stored = serde_json::from_str::<Value>(binding)
+        .map_err(|error| CoreError::Corrupt(error.to_string()))?;
+    Ok(stored == answer.binding
+        && card.flow_id == answer.subject
+        && card.version == answer.version
+        && crate::ids::hex(&card.code_hash) == answer.code_hash)
+}
+
+impl Runtime {
+    /// A crash before storing the request could have left one or more grants
+    /// prepared in the vault. No such attempt can have sent a consent card.
+    pub fn recover_unprepared_install_attempts(&self) -> Result<()> {
+        self.store().write(|tx| {
+            let now = self.config().clock.now_ms();
+            for kind in [InstallKind::Flow, InstallKind::Package] {
+                let (table, key) = table(kind);
+                let columns = COLUMNS.replace("flow_id", key);
+                let records = tx.prepare(&format!("SELECT {columns} FROM {table} WHERE provider IS NOT NULL AND state='pending' AND request IS NULL AND sending=0"))?
+                    .query_map([], from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+                for record in records {
+                    finish_attempt(tx, kind, &record?, "withdrawn", None, now)?;
+                }
+            }
+            Ok(())
+        })?;
+        self.shared.signal.bump();
+        Ok(())
+    }
+
+    pub fn expire_install_on(
+        &self,
+        path: &basal_host::DecisionPath,
+        elicitation_id: &str,
+    ) -> Result<bool> {
+        let basal_host::DecisionPath::Consent(provider) = path;
+        let now = self.config().clock.now_ms();
+        self.store().write(|tx| {
+            for table in ["install_cards", "package_cards"] {
+                if tx.execute(&format!("UPDATE {table} SET answer_error=COALESCE(answer_error,'retained_answer_has_no_binding'), \
+                    answer_error_at=COALESCE(answer_error_at,?3) WHERE provider=?1 AND request_id=?2"), params![provider,elicitation_id,now])? != 0 {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+    }
+
+    pub fn answer_install_on(
+        &self,
+        path: &basal_host::DecisionPath,
+        answer: &InstallAnswer,
+    ) -> Result<bool> {
+        let basal_host::DecisionPath::Consent(provider) = path;
+        let (table, key) = table(answer.kind);
+        let now = self.config().clock.now_ms();
+        let initial = self
+            .store()
+            .read(|conn| matched_card(conn, provider, answer))?;
+        let Some(initial) = initial else {
+            return Ok(false);
+        };
+        let targets =
+            if answer.kind == InstallKind::Flow && answer.choice == InstallChoice::Approved {
+                self.store().read(|conn| {
+                    let binding = matched_open_attempt(conn, provider, answer, &initial)?;
+                    if let Some(binding) = binding
+                        && equal_binding(&binding, &initial, answer)?
+                    {
+                        return crate::grant_loss::retirement_lookups(
+                            conn,
+                            &initial.flow_id,
+                            initial.version,
+                        );
+                    }
+                    Ok(Default::default())
+                })?
+            } else {
+                Default::default()
+            };
+        let resolved = crate::grant_loss::resolve_agents(self.catalog(), &targets);
+        let (matched, changed, approved) = self.store().write(|tx| {
+            let Some(card) = matched_card(tx, provider, answer)? else { return Ok((false, false, false)); };
+            let Some(binding) = matched_open_attempt(tx, provider, answer, &card)? else { return Ok((true, false, false)); };
+            if !equal_binding(&binding, &card, answer)? {
+                finish_attempt(tx, answer.kind, &card, "refused", Some("binding_mismatch"), now)?;
+                return Ok((true, true, false));
+            }
+            if answer.choice != InstallChoice::Approved {
+                let state = if answer.choice == InstallChoice::Declined { "declined" } else { "expired" };
+                finish_attempt(tx, answer.kind, &card, state, None, now)?;
+                return Ok((true, true, false));
+            }
+            let provenance = (answer.elicitation_id.as_str(), install::ApprovalProvenance::Card);
+            match answer.kind {
+                InstallKind::Flow => match install::approve_with_resolved_agents(tx, &card.flow_id, card.version, &card.code_hash, provenance, install::ApprovalProof::Card, now, &self.config().schedule, &resolved) {
+                    Ok(_) => {}
+                    Err(InstallError::StaleVersion { .. } | InstallError::Revoked { .. }) => return Ok((true, false, false)),
+                    Err(InstallError::Store(error)) => return Err(error),
+                    Err(error) => return Err(CoreError::Corrupt(error.to_string())),
+                },
+                InstallKind::Package => {
+                    if !approve_package(tx, &card.flow_id, card.version, &card.code_hash, provenance, install::ApprovalProof::Card)? {
+                        return Ok((true, false, false));
+                    }
+                }
+            }
+            tx.execute(&format!("UPDATE {table} SET state='approved',decided_by='basal',decided_at=?3,sending=0,send_result='filed',request_id=?4 WHERE {key}=?1 AND version=?2"),
+                params![card.flow_id,card.version,now,answer.elicitation_id])?;
+            Ok((true, true, true))
+        })?;
+        if changed {
+            self.shared.signal.bump();
+        }
+        if approved && answer.kind == InstallKind::Flow {
+            self.release_unused_flow_routes_for(&initial.flow_id)?;
+        }
+        Ok(matched)
     }
 }

@@ -20,7 +20,7 @@ struct CardCheck {
 
 pub(crate) fn next_card_check_at(conn: &Connection) -> Result<Option<i64>> {
     Ok(conn.query_row(
-        "SELECT MIN(retry_at) FROM install_cards WHERE state='pending'",
+        "SELECT MIN(retry_at) FROM install_cards WHERE state='pending' AND provider IS NULL",
         [],
         |r| r.get(0),
     )?)
@@ -28,7 +28,7 @@ pub(crate) fn next_card_check_at(conn: &Connection) -> Result<Option<i64>> {
 
 pub(crate) fn mark_install_cards_due(tx: &Transaction<'_>, flow: &str, now: i64) -> Result<()> {
     tx.execute(
-        "UPDATE install_cards SET retry_at=?2 WHERE flow_id=?1 AND state='pending' AND retry_at IS NOT ?2",
+        "UPDATE install_cards SET retry_at=?2 WHERE flow_id=?1 AND state='pending' AND provider IS NULL AND retry_at IS NOT ?2",
         params![flow, now],
     )?;
     Ok(())
@@ -49,6 +49,7 @@ pub fn approval(conn: &Connection, flow_id: &str, version: Option<u32>) -> Resul
     Ok(Some(match kind.as_deref() {
         Some("policy") => json!({"kind":"policy", "rule":rule}),
         Some("card") => json!({"kind":"card"}),
+        Some("import") => json!({"kind":"import"}),
         _ => json!({"kind":"unknown"}),
     }))
 }
@@ -146,7 +147,7 @@ impl Runtime {
         let schedule = &self.config().schedule;
         let mut superseded = false;
         let result = self.store().write(|tx| {
-            let eligible: bool = tx.query_row("SELECT state='validated' AND revoked_at IS NULL AND NOT EXISTS (SELECT 1 FROM install_cards c WHERE c.flow_id=i.flow_id AND c.version=i.version AND c.state<>'pending') FROM installs i WHERE flow_id=?1 AND version=?2", params![flow_id, version], |r| r.get(0))?;
+            let eligible: bool = tx.query_row("SELECT state='validated' AND revoked_at IS NULL AND NOT EXISTS (SELECT 1 FROM install_cards c WHERE c.flow_id=i.flow_id AND c.version=i.version AND (c.state<>'pending' OR c.provider IS NOT NULL)) FROM installs i WHERE flow_id=?1 AND version=?2", params![flow_id, version], |r| r.get(0))?;
             if !eligible {
                 return Ok(());
             }
@@ -178,7 +179,12 @@ impl Runtime {
             // Approving the exact bytes also transfers ownership, initializes
             // schedules and clears a core-imposed disable. Commit those changes
             // with provenance and card settlement, so a crash cannot split them.
-            match install::approve(tx, flow_id, version, hash, &reference, now, schedule) {
+            let (provenance, proof) = match &approval {
+                Some(InstallApproval::Policy { rule }) => (install::ApprovalProvenance::Policy(rule), install::ApprovalProof::Other),
+                Some(InstallApproval::Card) => (install::ApprovalProvenance::Card, install::ApprovalProof::Card),
+                None => (install::ApprovalProvenance::Unknown, install::ApprovalProof::Other),
+            };
+            match install::approve(tx, flow_id, version, hash, (&reference, provenance), proof, now, schedule) {
                 Ok(_) => {}
                 Err(install::InstallError::StaleVersion { approved, .. }) => {
                     if approved > version {
@@ -192,12 +198,6 @@ impl Runtime {
                 Err(install::InstallError::Store(error)) => return Err(error),
                 Err(other) => return Err(CoreError::Invalid(other.to_string())),
             }
-            let (kind, rule) = match &approval {
-                Some(InstallApproval::Policy { rule }) => ("policy", Some(rule.as_str())),
-                Some(InstallApproval::Card) => ("card", None),
-                None => ("unknown", None),
-            };
-            tx.execute("UPDATE installs SET approval_kind=?3, approval_rule=?4, install_check_error=NULL WHERE flow_id=?1 AND version=?2", params![flow_id, version, kind, rule])?;
             tx.execute("UPDATE install_cards SET state='approved', decided_by=?3, decided_at=?4, retry_at=NULL, retry_failures=NULL WHERE flow_id=?1 AND version=?2 AND state='pending'", params![flow_id, version, reference, now])?;
             Ok(())
         });
@@ -256,7 +256,7 @@ impl Runtime {
                 "WITH pending AS (
                     SELECT card_id, flow_id, version, retry_at, checked_at,
                            MAX(version) OVER (PARTITION BY flow_id) AS newest
-                    FROM install_cards WHERE state='pending'
+                     FROM install_cards WHERE state='pending' AND provider IS NULL
                 ), due AS (
                     SELECT card_id, flow_id, ROW_NUMBER() OVER (
                         PARTITION BY flow_id ORDER BY (version=newest) DESC, checked_at, version
@@ -284,7 +284,7 @@ impl Runtime {
             let claimed = tx
                 .query_row(
                     "UPDATE install_cards SET retry_at=NULL, checked_at=?2
-                     WHERE card_id=?1 AND state='pending'
+                     WHERE card_id=?1 AND state='pending' AND provider IS NULL
                        AND (retry_at<=?2 OR (NOT ?3 AND retry_at IS NULL))
                      RETURNING created_at, COALESCE(retry_failures,0)",
                     params![id, now, due_only],
@@ -354,7 +354,7 @@ impl Runtime {
             Ok((InstallStatus::Pending { .. }, _)) => {
                 if check.failures > 0 {
                     self.store().write(|tx| {
-                        tx.execute("UPDATE install_cards SET retry_failures=NULL WHERE card_id=?1 AND state='pending' AND attempt IS ?2 AND checked_at=?3",
+                        tx.execute("UPDATE install_cards SET retry_failures=NULL WHERE card_id=?1 AND state='pending' AND provider IS NULL AND attempt IS ?2 AND checked_at=?3",
                             params![card.card_id, card.attempt, check.checked_at])?;
                         Ok(())
                     })?;
@@ -393,7 +393,7 @@ impl Runtime {
         let committed = self.store().write(|tx| {
             let changed = tx.execute(
                 "UPDATE install_cards SET retry_at=COALESCE(retry_at,?4), retry_failures=?5
-                 WHERE card_id=?1 AND state='pending' AND attempt IS ?2 AND checked_at=?3",
+                 WHERE card_id=?1 AND state='pending' AND provider IS NULL AND attempt IS ?2 AND checked_at=?3",
                 params![card.card_id, card.attempt, check.checked_at, retry_at, failures],
             )?;
             if changed > 0 && let Some(error) = error {
@@ -416,7 +416,7 @@ impl Runtime {
     ) -> Result<bool> {
         let now = self.config().clock.now_ms();
         let settled = self.store().write(|tx| {
-            let changed = tx.execute("UPDATE install_cards SET state=?2, decided_by='core:card', decided_at=?3, rejected_reason=?5, disposition=?6, retry_at=NULL, retry_failures=NULL WHERE card_id=?1 AND state='pending' AND attempt IS ?4", params![card.card_id, state, now, card.attempt, rejected_reason.as_deref(), disposition.as_deref()])?;
+            let changed = tx.execute("UPDATE install_cards SET state=?2, decided_by='core:card', decided_at=?3, rejected_reason=?5, disposition=?6, retry_at=NULL, retry_failures=NULL WHERE card_id=?1 AND state='pending' AND provider IS NULL AND attempt IS ?4", params![card.card_id, state, now, card.attempt, rejected_reason.as_deref(), disposition.as_deref()])?;
             if changed == 0 { return Ok(false); }
             crate::secret_revocation::enqueue(tx, &card.flow_id, Some(card.version), false, now)?;
             tx.execute("UPDATE installs SET install_check_error=NULL WHERE flow_id=?1 AND version=?2", params![card.flow_id, card.version])?;
@@ -437,7 +437,8 @@ impl Runtime {
                 "SELECT i.flow_id,i.version,i.code_hash,c.card_id FROM installs i
                  LEFT JOIN install_cards c USING(flow_id,version)
                  WHERE i.state='validated' AND i.revoked_at IS NULL
-                   AND (c.card_id IS NULL OR c.state='pending')
+                   AND c.provider IS NULL
+                   AND (c.state='pending' OR (c.card_id IS NULL AND i.install_id IS NULL))
                  ORDER BY i.flow_id,i.version DESC",
             )?;
             Ok(stmt

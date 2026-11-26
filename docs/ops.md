@@ -151,38 +151,43 @@ Params:
 ```json
 {"script":"string","manifest":"string","author?":"string|null","loop_override?":"boolean"}
 ```
-`manifest` is the exact manifest text, not a JSON object; its bytes enter the code hash. `author` defaults to the caller (operator defaults to `operator`); agents can author only for themselves and local callers only as `local:unverified`. Local callers share the unverified author identity `local:unverified`, cannot replace another author's flow, and must declare at least one digest sink so core can route the approval card. Only the operator can set `loop_override` true (bypassing the loop-install refusal).
+`manifest` is the exact manifest text, not a JSON object; its bytes enter the code hash. `author` defaults to the caller (operator defaults to `operator`); agents can author only for themselves and local callers only as `local:unverified`. Local callers share the unverified author identity `local:unverified`, cannot replace another author's flow, and must declare at least one digest sink, which names an agent or audience that can receive the flow's digest messages. Only the operator can set `loop_override` true to bypass the check for mutations that can trigger the same flow.
 
 Reply:
 ```json
-{"flow_id":"string","version":"integer","code_hash":"string","card_id":"string|null","attempt":"integer|null","state":"pending|approved|declined|expired|rejected|stale","new":"boolean","warnings":"any","dry_run":"any","approval?":{"kind":"policy","rule":"string"}}
+{"flow_id":"string","version":"integer","code_hash":"string","card_id":"string|null","attempt":"integer|null","state":"pending|approved|declined","outcome":"card_raised|approved|declined","new":"boolean","warnings":"any","dry_run":"any","install_id?":"string","approval?":{"kind":"card|policy|import|unknown","rule?":"string"}}
 ```
-`warnings` is an array of warning objects (`kind`, `module`, `op`, all strings), or null if unavailable. `dry_run` has the same summary shape documented below for `flow.dry_run`, or `{error: string}` if the capture failed, or null if unavailable.
+`warnings` is an array of warning objects or null if unavailable. `dry_run` is the
+capture summary described under `flow.dry_run`, `{error: string}` if the capture
+failed, or null if unavailable.
 
-Installation records a version and asks prefrontal to authorize it through `flow.install_request`, with a `flow_install` consent body containing the exact code, manifest and attested author. Core owns the install record and files its card through cingulate when available, otherwise through its own provider. basal never sends install cards directly to cingulate. The reply `outcome: card_raised` names `flow_id`, `version` and `attempt`, not an elicitation id; basal saves that triple. A reply of any other shape is not accepted. Decision cards (`flow_decision`, including `grant_lost`) use the catalogued consent provider and its answer feed.
+Basal binds approval to the exact script and manifest bytes and files install
+cards directly on Cingulate. `card_raised` returns the durable `install_id` and
+attempt. `approved` returns the stored approval provenance; it does not raise
+another card. `declined` is final for those bytes; a new version can ask again.
+Repeating an approved install, including a superseded version that was never
+revoked, returns `new: false`. A revoked version cannot be reinstalled, and a
+never-approved version older than the approved version cannot raise a card.
 
-When core's daemon catalog entry advertises `flow-install-id/v1`, basal sends `flow_install.install_id` in `flow.install_request`, beside `flow_id`, `version` and `code_hash` inside `flow_install`. Otherwise the key is omitted. Basal mints 16 bytes from OS entropy, encodes them as 32 lowercase hexadecimal characters (within core's 1–64 character `[A-Za-z0-9_-]` alphabet), and saves the id with the local install card in the same transaction. Each new local card gets a new id. Retrying a pending card whose request may still be live, including after a lost reply, reuses its stored id; core assigns `attempt` only in its reply, so basal does not mint ids from attempt numbers. Existing cards without an id acquire one transactionally before their next request is sent. Core binds an id to the exact flow, version and code hash and refuses its reuse for a different install.
+The `flow` tool's file reads remain bounded to 1 MiB of script and 64 KiB of
+manifest. It verifies each returned digest before installing the exact bytes.
+It does not fall back to reading local files when an exact read fails.
 
-For a manifest with `secrets`, core must advertise `flow-install-secrets/v1` or
-the install returns `install_secrets_unsupported`. Basal first makes one unscoped,
-`reserved:basal` call per declaration to `claustrum secret.request_flow_approval`
-with `{name, flow:{flow_id,version,code_hash,install_id}, target, methods?}`.
-These calls happen without a SQLite write lock. Vault request ids and statement
-bytes are relayed unchanged as `flow_install.secrets:
-[{request_id,statement_b64url}]`, beside the same `install_id`. A retry reuses
-the stored identity and the vault's idempotent live request. Core checks each
-statement's flow binding and may return `secret_statement_mismatch`.
+For a manifest with `secrets`, Basal calls `claustrum secret.request_flow_approval`
+with `{name, flow:{flow_id,version,code_hash,install_id}, target, methods?}` once
+per declaration, without holding the SQLite write lock. It checks each
+statement's install identity and request id before filing and refuses
+`secret_statement_mismatch` if they differ. The vault's statement bytes are
+filed unchanged. Approving a version that declares secrets requires a card grant for those exact bytes; an install policy cannot approve it.
 
-Vault `invalid_params`, `limit_exceeded`, `not_found` and
-`secret_setup_incomplete` fail installation with that code; `pending_limit`,
-`store_error` and unavailable routes fail once with `detail.retryable: true`.
-Basal never loops or sends a partial install. Secret versions require a card
-answer and cannot be approved through policy, live or recovered. An active
-secret version becomes approved locally only when core explicitly reports
-`approval.kind: card`; missing provenance leaves the version pending, records
-an `install_checks` reason and logs a warning once for that reason. Basal declares
-`flow-identity-scopes/v1` so the daemon includes all installed-flow identity
-attributes when describing a scope for vault use; it never constructs a stamp.
+An unavailable vault or Cingulate returns `consent_unavailable` with
+`detail.retryable: true`; install again to retry. If the card may have reached
+Cingulate, retrying sends the exact same attempt and prepared statements, even
+after their expiry. A grant accepted on time still approves the matched version
+if its answer arrives late. A definitely unsent, expired or refused attempt
+ends; the next flow attempt uses a new `install_id`. Basal does not retry
+interactive filing in the background. Secret cleanup is pinned to the old id,
+so it cannot affect a later attempt.
 
 Secret cleanup is durable best-effort work in the outbox. A declined,
 expired, rejected or stale pending install card enqueues a version-specific

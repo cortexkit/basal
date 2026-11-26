@@ -1,12 +1,11 @@
-//! Decision cards go only to a catalogued `consent/v1` provider; install cards
-//! stay on prefrontal. A stored card keeps its provider for updates,
+//! Decision and install cards go to consent providers. A stored card keeps its provider for updates,
 //! withdrawals and answers even if the daemon catalog later changes. With no
 //! provider in the catalog a new card stays pending and is raised again later.
+#[cfg(any(test, feature = "test-support"))]
+use crate::InstallOutcome;
 use crate::core_consent::{CoreConsent, decision_request, error};
 use crate::transport::Transport;
-use crate::{
-    Consent, ConsentError, DecisionCard, DecisionPath, DecisionSink, InstallCard, InstallOutcome,
-};
+use crate::{Consent, ConsentError, DecisionCard, DecisionPath, DecisionSink, InstallCard};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -37,6 +36,28 @@ impl CingulateConsent {
 }
 
 impl Consent for CingulateConsent {
+    fn install_catalog(&self) -> Result<(String, Vec<serde_json::Value>), ConsentError> {
+        self.core.install_catalog()
+    }
+
+    fn prepare_install_statement(
+        &self,
+        flow: &serde_json::Value,
+        secret: &serde_json::Value,
+    ) -> Result<crate::consent::PreparedStatement, ConsentError> {
+        self.core.prepare_install_statement(flow, secret)
+    }
+
+    fn file_install(
+        &self,
+        provider: &str,
+        request: &serde_json::Value,
+        local_card: &InstallCard,
+    ) -> Result<String, crate::transport::WireError> {
+        self.core.file_install(provider, request, local_card)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     fn raise(&self, card: &InstallCard) -> Result<InstallOutcome, ConsentError> {
         self.core.raise(card)
     }

@@ -481,7 +481,7 @@ impl Runtime {
                 let changed = tx.execute("UPDATE flow_grant_losses SET state='restored' WHERE flow_id=?1 AND provider=?2 AND grant_key=?3 AND revision=?4 AND state='polling'", params![loss.flow_id,loss.provider,loss.grant,loss.revision])?;
                 if changed == 0 { return Ok(()); }
                 let remaining: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM flow_grant_losses WHERE flow_id=?1 AND state IN ('polling','stopped'))", [&loss.flow_id], |r| r.get(0))?;
-                if !remaining && install::flow(tx, &loss.flow_id)?.is_some_and(|f| f.disabled_by.as_deref()==Some(install::CORE_ACTOR) && f.disabled_reason.as_deref()==Some("grant_lost")) {
+                if !remaining && install::flow(tx, &loss.flow_id)?.is_some_and(|f| f.disabled_by.as_deref().is_some_and(install::basal_disable) && f.disabled_reason.as_deref()==Some("grant_lost")) {
                     install::enable(tx, &loss.flow_id, now).map_err(|e| CoreError::Invalid(e.to_string()))?;
                 }
                 crate::decisions::close_stale_grants(tx, &loss.flow_id, now)?;

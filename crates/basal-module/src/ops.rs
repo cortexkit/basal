@@ -20,8 +20,7 @@
 //! The operator is the daemon-attested `reserved:callosum`; a local caller
 //! is an unscoped `direct` key-holder, which any local process can be (see
 //! [`crate::caller`]). A local caller may ask to install because the install
-//! decision is made by core's install policy or by the operator's consent card,
-//! never by the local caller.
+//! still requires approval; the local caller does not authorize the version.
 //! Everything else the operator alone may do refuses it with
 //! `operator_attestation_required`, so it can tell that it reached an
 //! operator action without the daemon's attestation.
@@ -36,10 +35,12 @@
 
 use std::time::Duration;
 
-use basal_core::cards::CardState;
+use basal_core::card_render;
+use basal_core::cards::{Filing, FilingAttempt};
 use basal_core::manifest::{Manifest, ManifestError, duration_ms};
 use basal_core::{Actor, CoreError, InstallError, InstallRequest, Resolution};
-use basal_host::{ConsentError, HostOutcome, InstallCard, InstallOutcome};
+use basal_host::consent::{InstallKind, PreparedStatement};
+use basal_host::{ConsentError, HostOutcome, InstallCard};
 use basal_proto::{JsonText, Settlement};
 use rusqlite::OptionalExtension;
 use serde::Deserialize;
@@ -115,6 +116,60 @@ impl std::fmt::Display for OpError {
 }
 
 pub type OpResult = Result<Value, OpError>;
+
+fn consent_unavailable(message: &str) -> OpError {
+    OpError::new(
+        "consent_unavailable",
+        format!("{message}; install again to retry"),
+    )
+    .with_detail(Some(json!({"retryable":true})))
+}
+
+fn consent_refusal(error: ConsentError) -> OpError {
+    match error {
+        ConsentError::Secret { code, retryable } => {
+            OpError::new(&code, "vault approval is required before installation")
+                .with_detail(Some(json!({"retryable":retryable})))
+        }
+        other => consent_unavailable(&other.to_string()),
+    }
+}
+
+struct CardVersions {
+    manifest: String,
+    script: String,
+    earlier: bool,
+    approved: Option<(String, String)>,
+}
+
+impl CardVersions {
+    fn render<'a>(
+        &'a self,
+        attempt: &'a FilingAttempt,
+        catalog: &'a [Value],
+    ) -> card_render::CardInput<'a> {
+        card_render::CardInput {
+            version: card_render::Version {
+                manifest_json: &self.manifest,
+                script: &self.script,
+            },
+            history: card_render::History {
+                has_earlier_version: self.earlier,
+                approved: self
+                    .approved
+                    .as_ref()
+                    .map(|(manifest, script)| card_render::Version {
+                        manifest_json: manifest,
+                        script,
+                    }),
+            },
+            attempt: attempt.attempt,
+            install_id: &attempt.install_id,
+            provider: &attempt.provider,
+            catalog,
+        }
+    }
+}
 
 fn invalid_params(e: impl std::fmt::Display) -> OpError {
     OpError::new("invalid_params", e.to_string())
@@ -827,12 +882,13 @@ impl Module {
                 if owners.iter().any(|o| o != LOCAL_AUTHOR) {
                     return Err(Self::install_owner_refusal(caller, &manifest.id));
                 }
-                // Core needs a declared digest sink to route a local install's
-                // approval card, whether the target is static or audience-wide.
+                // Local authors are unverified. Their flow must declare
+                // where it can deliver digests, either to a named agent or
+                // to its declared audience.
                 if manifest.digest_sinks().next().is_none() {
                     return Err(OpError::new(
                         "local_install_needs_digest_sink",
-                        "a local caller's flow must declare at least one digest sink: core routes its install card through the first sink's agent",
+                        "a local caller's flow must declare at least one digest sink",
                     ));
                 }
                 LOCAL_AUTHOR.to_owned()
@@ -871,225 +927,331 @@ impl Module {
         request: &InstallRequest,
         installed: basal_core::Installed,
     ) -> OpResult {
-        let existing = self
+        let _filing = self
+            .install_filing
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let id = &installed.flow_id;
+        let version = installed.version;
+        let kind = InstallKind::Flow;
+        let mut filing = self
             .rt
-            .cards(&installed.flow_id)
-            .map_err(|e| self.core_error(e))?
-            .into_iter()
-            .find(|c| c.version == installed.version);
-        let record = match existing {
-            Some(card) => self
-                .rt
-                .record_card(
-                    &card.flow_id,
-                    card.version,
-                    &card.code_hash,
-                    &card.author,
-                    &card.card,
-                )
-                .map_err(|e| self.core_error(e))?,
-            None => {
-                let now = self.rt.config().clock.now_ms();
-                let dry_run = match self.dry.run_install(
+            .install_filing(kind, id, version)
+            .map_err(|e| self.install_error(e))?;
+        if matches!(filing, Filing::New) {
+            let (provider, catalog) = self.consent.install_catalog().map_err(consent_refusal)?;
+            let dry_run = self
+                .dry
+                .run_install(
                     request,
                     Mode::Capture,
                     &DryTrigger::Schedule { window: None },
-                    now,
-                ) {
-                    Ok(summary) => summary,
-                    // The card says the dry run failed rather than holding
-                    // the install back: the operator decides with that known.
-                    Err(e) => json!({ "error": e.to_string() }),
-                };
-                let mut fields = card::fields(&CardInput {
-                    manifest,
-                    script: &request.script,
-                    manifest_text: &request.manifest,
-                    author: &request.author,
-                    installed: &installed,
-                    catalog: self.catalog.as_ref(),
-                    dry_run,
-                });
-                fields["wire_author"] = card_author(caller)?;
-                self.rt
-                    .record_card(
-                        &installed.flow_id,
-                        installed.version,
-                        &installed.code_hash,
-                        &request.author,
-                        &fields.to_string(),
-                    )
-                    .map_err(|e| self.core_error(e))?
-            }
-        };
-        let fields: Value = serde_json::from_str(&record.card).unwrap_or(Value::Null);
-        self.raise_install_card(caller, record, fields, installed.new)
-    }
-
-    fn raise_install_card(
-        &self,
-        caller: &Caller,
-        mut record: basal_core::cards::CardRecord,
-        fields: Value,
-        new: bool,
-    ) -> OpResult {
-        if record.state == CardState::Pending {
-            // Raised every time the version is installed while undecided: a
-            // raise that was lost (the consent plane was down) is retried by
-            // installing again, and the card id makes it one card.
-            //
-            // The card is raised in the name of whoever installs now, not of
-            // whoever installed first: an agent's author is the scope of its
-            // current route, and the scope a stored card names may have
-            // ended since, which core would refuse on every retry.
-            let mut raised_fields = fields.clone();
-            raised_fields["wire_author"] = card_author(caller)?;
-            raised_fields["install_id"] = json!(record.install_id);
-            let raised = self.consent.raise(&InstallCard {
-                card_id: record.card_id.clone(),
-                flow_id: record.flow_id.clone(),
-                version: record.version,
-                fields: raised_fields,
+                    self.rt.config().clock.now_ms(),
+                )
+                .unwrap_or_else(|e| json!({"error": e.to_string()}));
+            let mut fields = card::fields(&CardInput {
+                manifest,
+                script: &request.script,
+                manifest_text: &request.manifest,
+                author: &request.author,
+                installed: &installed,
+                catalog: self.catalog.as_ref(),
+                dry_run,
             });
-            match raised {
-                Ok(InstallOutcome::CardRaised {
-                    flow_id,
-                    version,
-                    attempt,
-                }) => {
-                    if flow_id != record.flow_id || version != record.version {
-                        return Err(OpError::new(
-                            "consent_unavailable",
-                            "core's install reply names another flow version",
-                        ));
+            fields["wire_author"] = card_author(caller)?;
+            filing = self
+                .rt
+                .begin_install_filing(kind, id, version, &provider, &fields)
+                .map_err(|e| self.install_error(e))?;
+            if let Filing::Send(attempt) = &filing
+                && attempt.request.is_none()
+            {
+                let prepared = self.prepare_flow_card(caller, manifest, attempt, &catalog);
+                let (params, statements) = match prepared {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        self.abandon_flow_preparation(attempt)?;
+                        return Err(error);
                     }
-                    self.rt
-                        .confirm_install_card(&record.flow_id, record.version, attempt)
-                        .map_err(|e| self.core_error(e))?;
-                    record.attempt = Some(attempt);
-                }
-                Ok(InstallOutcome::ApprovedByPolicy { rule, code_hash }) => {
-                    if !self
-                        .rt
-                        .confirm_policy_install(
-                            &record.flow_id,
-                            record.version,
-                            &record.code_hash,
-                            &code_hash,
-                            &rule,
-                        )
-                        .map_err(|e| self.core_error(e))?
-                    {
-                        return Err(OpError::new(
-                            "install_policy_unconfirmed",
-                            "core's policy approval could not be confirmed; the version remains pending (see flow.health)",
-                        ));
-                    }
-                    record = self
-                        .rt
-                        .card(&record.card_id)
-                        .map_err(|e| self.core_error(e))?
-                        .ok_or_else(|| {
-                            OpError::new(
-                                "store_error",
-                                "the install request vanished after approval",
-                            )
-                        })?;
-                }
-                Err(e) => {
-                    let e = match e {
-                        ConsentError::InstallRefusedWithSecrets(cause) => {
-                            let install_id = record.install_id.as_deref().ok_or_else(|| {
-                                OpError::new(
-                                    "store_error",
-                                    "prepared secret install has no identity",
-                                )
-                            })?;
-                            if record.attempt.is_none()
-                                && self
-                                    .rt
-                                    .abandon_prepared_secret_install(
-                                        &record.flow_id,
-                                        record.version,
-                                        install_id,
-                                    )
-                                    .map_err(|error| self.core_error(error))?
-                            {
-                                self.rt
-                                    .drain_secret_revocations()
-                                    .map_err(|error| self.core_error(error))?;
-                            }
-                            *cause
-                        }
-                        other => other,
-                    };
-                    self.rt
-                        .record_install_check_error(&record.flow_id, record.version, &e.to_string())
-                        .map_err(|e| self.core_error(e))?;
-                    let code = match &e {
-                        ConsentError::InstallRefusedWithSecrets(_) => "consent_refused",
-                        ConsentError::Secret { code, retryable } => {
-                            return Err(OpError::new(
-                                code,
-                                "vault approval is required before installation",
-                            )
-                            .with_detail(Some(json!({"retryable":retryable}))));
-                        }
-                        ConsentError::Unavailable(_) => "consent_unavailable",
-                        ConsentError::Refused(_) => "consent_refused",
-                        // Core replied that the author is not authorized for
-                        // this install. This is not a lost reply: retry from
-                        // an agent session whose scope core recognizes as live.
-                        ConsentError::AuthorScope { code, .. } => {
-                            return Err(OpError::new(
-                                code,
-                                format!(
-                                    "version {} of {} is installed and its card {} recorded, but core refused the card's author: {e}; install again from a live agent session",
-                                    record.version, record.flow_id, record.card_id
-                                ),
-                            ));
-                        }
-                    };
-                    return Err(OpError::new(
-                        code,
-                        format!(
-                            "version {} of {} is installed and its card {} recorded, but the card could not be raised: {e}; install again to retry",
-                            record.version, record.flow_id, record.card_id
-                        ),
-                    ));
+                };
+                if !self
+                    .rt
+                    .store_install_request(attempt, &params, &statements)
+                    .map_err(|e| self.core_error(e))?
+                {
+                    self.abandon_flow_preparation(attempt)?;
                 }
             }
         }
-        self.install_reply(record, &fields, new)
+        self.finish_filing(
+            kind,
+            id,
+            version,
+            &installed.code_hash,
+            installed.new,
+            filing,
+        )
     }
 
-    fn install_reply(
+    fn abandon_flow_preparation(&self, attempt: &FilingAttempt) -> Result<(), OpError> {
+        self.rt
+            .abandon_prepared_secret_install(
+                &attempt.card.flow_id,
+                attempt.card.version,
+                &attempt.install_id,
+            )
+            .map_err(|e| self.core_error(e))?;
+        self.rt
+            .drain_secret_revocations()
+            .map_err(|e| self.core_error(e))
+    }
+
+    fn prepare_flow_card(
         &self,
-        record: basal_core::cards::CardRecord,
-        fields: &Value,
+        caller: &Caller,
+        manifest: &Manifest,
+        attempt: &FilingAttempt,
+        catalog: &[Value],
+    ) -> Result<(Value, Vec<PreparedStatement>), OpError> {
+        let card = &attempt.card;
+        let stored = self.card_versions(InstallKind::Flow, &card.flow_id, card.version)?;
+        let fields: Value = serde_json::from_str(&card.card)
+            .map_err(|e| self.core_error(CoreError::Corrupt(e.to_string())))?;
+        let flow = json!({"flow_id":card.flow_id,"version":card.version,"code_hash":code_hash_hex(&card.code_hash),"install_id":attempt.install_id});
+        let mut statements = Vec::new();
+        if manifest.secrets.as_ref().is_some_and(|s| !s.is_empty()) {
+            let raw: Value = serde_json::from_str(&stored.manifest)
+                .map_err(|e| self.core_error(CoreError::Corrupt(e.to_string())))?;
+            let declarations = raw["secrets"].as_array().ok_or_else(|| {
+                self.core_error(CoreError::Corrupt("stored secrets are not an array".into()))
+            })?;
+            for secret in declarations {
+                let statement = self
+                    .consent
+                    .prepare_install_statement(&flow, secret)
+                    .map_err(consent_refusal)?;
+                if statements
+                    .iter()
+                    .any(|s: &PreparedStatement| s.request_id == statement.request_id)
+                {
+                    return Err(OpError::new(
+                        "secret_statement_mismatch",
+                        "vault reused a request_id for this install",
+                    ));
+                }
+                statements.push(statement);
+            }
+        }
+        let secrets: Vec<_> = statements
+            .iter()
+            .map(|s| card_render::SecretStatement {
+                request_id: &s.request_id,
+                statement_b64url: &s.statement_b64url,
+            })
+            .collect();
+        let author = match caller {
+            Caller::Operator => card_render::Author::Operator,
+            Caller::Local | Caller::DevOperatorApp => card_render::Author::Local,
+            Caller::Agent {
+                scope_ref,
+                agent_id,
+            } => card_render::Author::Scope {
+                reference: scope_ref,
+                verified_name: agent_id,
+            },
+            _ => return Err(OpError::not_permitted("flow.install", caller)),
+        };
+        let (audience_name, workspace_name_error) = match &manifest.audience {
+            Some(basal_core::manifest::Audience::Workspace { id }) => {
+                match self.catalog.workspace_name(id) {
+                    Ok(name) => (name, None),
+                    Err(_) => (None, Some("workspace display name unavailable")),
+                }
+            }
+            _ => (None, None),
+        };
+        let warnings = json!(
+            fields["warnings"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|warning| json!({"code": warning["kind"], "detail": warning["text"]}))
+                .collect::<Vec<_>>()
+        );
+        let dry_run_text = basal_core::dry_run_text::render(manifest, &fields["dry_run_summary"]);
+        let details = card_render::FlowDetails {
+            author,
+            session_ref: None,
+            audience_name: audience_name.as_deref(),
+            workspace_name_error,
+            room_titles: &[],
+            deferred_digest_agents: &[],
+            warnings: &warnings,
+            dry_run_summary: &fields["dry_run_summary"],
+            token_usage: &json!({"window":"1d","fresh_input":0,"cache_write":0,"output":0,"cache_read":0}),
+            dry_run_text: Some(&dry_run_text),
+            secrets: &secrets,
+        };
+        let params = card_render::flow(&stored.render(attempt, catalog), &details)
+            .map_err(|e| OpError::new(e.code, e.message))?;
+        Ok((params, statements))
+    }
+
+    /// Files or resumes the card of a package version already recorded by registration.
+    pub fn file_package_card(
+        &self,
+        id: &str,
+        version: u32,
+        hash: &[u8; 32],
         new: bool,
     ) -> OpResult {
-        let approval = self
+        let _filing = self
+            .install_filing
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let kind = InstallKind::Package;
+        let mut filing = self
             .rt
-            .store()
-            .read(|c| {
-                basal_core::install_policy::approval(c, &record.flow_id, Some(record.version))
-            })
-            .map_err(|e| self.core_error(e))?;
-        let policy = approval.as_ref().is_some_and(|a| a["kind"] == "policy");
+            .install_filing(kind, id, version)
+            .map_err(|e| self.install_error(e))?;
+        if matches!(filing, Filing::New) {
+            let (provider, catalog) = self.consent.install_catalog().map_err(consent_refusal)?;
+            let stored = self.card_versions(kind, id, version)?;
+            filing = self
+                .rt
+                .begin_install_filing(kind, id, version, &provider, &Value::Null)
+                .map_err(|e| self.install_error(e))?;
+            if let Filing::Send(attempt) = &filing
+                && attempt.request.is_none()
+            {
+                let params = card_render::package(&stored.render(attempt, &catalog))
+                    .map_err(|e| OpError::new(e.code, e.message))?;
+                self.rt
+                    .store_install_request(attempt, &params, &[])
+                    .map_err(|e| self.core_error(e))?;
+            }
+        }
+        let mut reply = self.finish_filing(kind, id, version, hash, new, filing)?;
+        reply
+            .as_object_mut()
+            .expect("install reply is an object")
+            .remove("flow_id");
+        reply["package"] = json!(id);
+        Ok(reply)
+    }
+
+    fn card_versions(
+        &self,
+        kind: InstallKind,
+        id: &str,
+        version: u32,
+    ) -> Result<CardVersions, OpError> {
+        self.rt.store().read(|conn| {
+            let (current, prior, earlier) = match kind {
+                InstallKind::Flow => (
+                    "SELECT manifest,script FROM installs WHERE flow_id=?1 AND version=?2",
+                    "SELECT manifest,script FROM installs WHERE flow_id=?1 AND version<?2 AND state='approved' AND revoked_at IS NULL ORDER BY version DESC LIMIT 1",
+                    card_render::earlier_flow_version(conn, id, version)?,
+                ),
+                InstallKind::Package => (
+                    "SELECT manifest,script FROM package_versions WHERE package=?1 AND version=?2",
+                    "SELECT manifest,script FROM package_versions JOIN package_approvals USING(package,version) WHERE package=?1 AND version<?2 AND state='approved' ORDER BY version DESC LIMIT 1",
+                    card_render::earlier_package_version(conn, id, version)?,
+                ),
+            };
+            let (manifest, script) = conn.query_row(current, rusqlite::params![id,version], |r| Ok((r.get(0)?,r.get(1)?)))?;
+            let approved = conn.query_row(prior, rusqlite::params![id,version], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+            Ok(CardVersions { manifest, script, earlier, approved })
+        }).map_err(|e| self.core_error(e))
+    }
+
+    fn finish_filing(
+        &self,
+        kind: InstallKind,
+        id: &str,
+        version: u32,
+        hash: &[u8; 32],
+        new: bool,
+        mut filing: Filing,
+    ) -> OpResult {
+        if let Filing::Send(attempt) = &filing {
+            if let Some(request) = self
+                .rt
+                .mark_install_sending(attempt)
+                .map_err(|e| self.core_error(e))?
+            {
+                let local_card = InstallCard {
+                    card_id: attempt.card.card_id.clone(),
+                    flow_id: id.into(),
+                    version,
+                    fields: serde_json::from_str(&attempt.card.card)
+                        .map_err(|error| self.core_error(CoreError::Corrupt(error.to_string())))?,
+                };
+                let sent = self
+                    .consent
+                    .file_install(&attempt.provider, &request, &local_card);
+                let ended = self
+                    .rt
+                    .finish_install_send(attempt, &sent)
+                    .map_err(|e| self.core_error(e))?;
+                if let Err(error) = sent {
+                    if ended {
+                        self.rt
+                            .drain_secret_revocations()
+                            .map_err(|e| self.core_error(e))?;
+                    }
+                    return Err(if let Some(code) = error.refusal_code().filter(|_| ended) {
+                        OpError::new(
+                            "consent_refused",
+                            format!("Cingulate refused the install card: {code}"),
+                        )
+                    } else {
+                        consent_unavailable("Cingulate did not confirm the install card")
+                    });
+                }
+            }
+            filing = self
+                .rt
+                .install_filing(kind, id, version)
+                .map_err(|e| self.install_error(e))?;
+        }
+        let (state, card, outcome, approval, install_id) = match filing {
+            Filing::Approved { card, approval } => {
+                ("approved", card, "approved", Some(approval), None)
+            }
+            Filing::Declined(card) => ("declined", Some(card), "declined", None, None),
+            Filing::Filed(attempt) => (
+                "pending",
+                Some(attempt.card),
+                "card_raised",
+                None,
+                Some(attempt.install_id),
+            ),
+            Filing::Send(_) | Filing::New => {
+                return Err(consent_unavailable(
+                    "the install attempt changed before filing completed",
+                ));
+            }
+        };
+        let fields: Value = card
+            .as_ref()
+            .and_then(|c| serde_json::from_str(&c.card).ok())
+            .unwrap_or(Value::Null);
+        let policy = approval
+            .as_ref()
+            .is_some_and(|approval| approval["kind"] == "policy");
         let mut reply = json!({
-            "flow_id": record.flow_id,
-            "version": record.version,
-            "code_hash": code_hash_hex(&record.code_hash),
-            "card_id": if policy { Value::Null } else { json!(record.card_id) },
-            "state": record.state.as_str(),
-            "attempt": record.attempt,
-            "new": new,
-            "warnings": fields.get("warnings").cloned().unwrap_or(Value::Null),
-            "dry_run": fields.get("dry_run_summary").cloned().unwrap_or(Value::Null),
+            "flow_id": id, "version": version, "code_hash": code_hash_hex(hash),
+            "state": state, "outcome": outcome, "new": new,
+            "card_id": card.as_ref().filter(|_| !policy).map(|c| &c.card_id),
+            "attempt": card.as_ref().and_then(|c| c.attempt),
+            "warnings": fields["warnings"], "dry_run": fields["dry_run_summary"],
         });
-        if policy {
-            reply["approval"] = json!(approval);
+        if let Some(approval) = approval {
+            reply["approval"] = approval;
+        }
+        if let Some(install_id) = install_id {
+            reply["install_id"] = json!(install_id);
         }
         Ok(reply)
     }
@@ -1924,7 +2086,7 @@ fn disabled_kind(by: &str) -> &str {
         "operator"
     } else if by == basal_core::install::RUNTIME_ACTOR {
         "auto"
-    } else if by == basal_core::install::CORE_ACTOR {
+    } else if basal_core::install::basal_disable(by) {
         "core"
     } else {
         "owner"
