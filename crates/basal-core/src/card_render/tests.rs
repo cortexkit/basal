@@ -58,24 +58,35 @@ fn package_requests_match_real_handler_captures_byte_for_byte() {
     v2["sinks"][0]["digest_max"] = json!("wake");
     v2["template"] = json!({"fire_is_due":true});
     v2["changes"] = json!("Wakes the agent on review comments too.");
-    let catalog = [provider(true)];
-    for (manifest, prior, capture) in [
+    for (manifest, prior, has_card_text, capture) in [
         (
             legacy.clone(),
             None,
+            true,
             include_str!("../../../../test-vectors/flow-install-card-v1/legacy-package.json"),
         ),
         (
             v1.to_string(),
             None,
+            true,
             include_str!("../../../../test-vectors/flow-install-card-v1/package-v1.json"),
+        ),
+        (
+            v1.to_string(),
+            None,
+            false,
+            include_str!(
+                "../../../../test-vectors/flow-install-card-v1/package-v1.without-card-text.json"
+            ),
         ),
         (
             v2.to_string(),
             Some(legacy.as_str()),
+            true,
             include_str!("../../../../test-vectors/flow-install-card-v1/package-v2.json"),
         ),
     ] {
+        let catalog = [provider(has_card_text)];
         let mut input = input(&manifest, &catalog);
         input.version.script = PACKAGE_SCRIPT;
         input.history.approved = prior.map(|manifest_json| Version {
@@ -85,6 +96,158 @@ fn package_requests_match_real_handler_captures_byte_for_byte() {
         let rendered = package(&input).unwrap();
         assert_eq!(rendered, serde_json::from_str::<Value>(capture).unwrap());
         assert_eq!(serde_json::to_string(&rendered).unwrap(), capture);
+    }
+}
+
+#[test]
+fn flow_requests_match_real_handler_captures_byte_for_byte() {
+    const V1: &str = r#"{"explanation":"Reads the clock once an hour and changes nothing.","id":"review-flow","purpose":"Review the clock.","sinks":[{"agent":"ag_test","digest_max":"piggyback"}],"trigger":{"schedule":{"interval":"1h"}},"version":1}"#;
+    const V2: &str = r#"{"changes":"Checks twice as often and wakes the agent instead of adding context.","explanation":"Reads the clock twice an hour and changes nothing.","id":"review-flow","purpose":"Review the clock.","sinks":[{"agent":"ag_test","digest_max":"wake"}],"title":"Review the clock","trigger":{"schedule":{"interval":"30m"}},"version":2}"#;
+    // The synthetic input statement, re-encoded with the hash of the manifest below.
+    const STATEMENT: &str = "eyJkdXJhdGlvbnMiOlsidmVyc2lvbiJdLCJmbG93Ijp7ImNvZGVfaGFzaCI6IjUyZTk0Yjc3YjNiNTgyMGZlM2Q5YzFkYmFlYmE1YTg0Mjk3MjgzNzMwZTgxNTMyYTE0Y2EwZGIzMDIxZDdkY2MiLCJmbG93X2lkIjoic2VjcmV0LXNhbXBsZSIsImluc3RhbGxfaWQiOiJzZWNyZXRfc2FtcGxlX3YxIiwidmVyc2lvbiI6MX0sIm1lbWJlcl9pZCI6ImZlZC1jb21wdXRlcjppbGx1c3RyYXRpdmUiLCJyZXF1ZXN0X2V4cGlyZXNfYXRfbXMiOjIwMDAwMDAwMDAwMDAsInJlcXVlc3RfaWQiOiIwMUpCWjdYM1FLNU44UjJUNFY2VzlZME0xQSIsInNlY3JldCI6eyJpbmNhcm5hdGlvbiI6ImlsbHVzdHJhdGl2ZS1pbmNhcm5hdGlvbi0xIiwia2luZCI6ImFnZW50X2FwaV9rZXkiLCJuYW1lIjoia2V5In0sInVzZSI6eyJob3N0IjoieC50ZXN0IiwibG9jYXRpb24iOiJoZWFkZXI6WC1BcGktS2V5IiwibWV0aG9kcyI6WyJHRVQiXSwicGF0aF9wcmVmaXgiOiIvcmVwb3MvYSJ9LCJ2IjoiY2stc2VjcmV0LWZsb3ctc3RhdGVtZW50L3YxIn0";
+    let request: Value = serde_json::from_str(include_str!(
+        "../../../../test-vectors/flow-install-secrets-v1/install-request.json"
+    ))
+    .unwrap();
+    let original = &request["flow_install"];
+    let mut secret_manifest: Value =
+        serde_json::from_str(original["manifest_json"].as_str().unwrap()).unwrap();
+    secret_manifest["sinks"] = json!([{"agent":"ag_test","digest_max":"piggyback"}]);
+    let secret_manifest = secret_manifest.to_string();
+    assert_eq!(
+        hex(&code_hash("return 1;\n", &secret_manifest)),
+        "52e94b77b3b5820fe3d9c1dbaeba5a84297283730e81532a14ca0db3021d7dcc"
+    );
+    let secret = [SecretStatement {
+        request_id: "01JBZ7X3QK5N8R2T4V6W9Y0M1A",
+        statement_b64url: STATEMENT,
+    }];
+    let dry = DryRunText {
+        summary: "Reads nothing.".into(),
+        would: vec![],
+        problems: vec![],
+    };
+    let summary = json!({"stopped":"not_executed"});
+    let warnings = Value::Null;
+    let token_usage = Value::Null;
+    for (name, manifest, script, is_update, has_card_text, capture) in [
+        (
+            "new with text",
+            V1,
+            "return 1;",
+            false,
+            true,
+            include_str!(
+                "../../../../test-vectors/flow-install-card-v1/flow-new.with-card-text.json"
+            ),
+        ),
+        (
+            "new without text",
+            V1,
+            "return 1;",
+            false,
+            false,
+            include_str!(
+                "../../../../test-vectors/flow-install-card-v1/flow-new.without-card-text.json"
+            ),
+        ),
+        (
+            "update with text",
+            V2,
+            "return 2;",
+            true,
+            true,
+            include_str!(
+                "../../../../test-vectors/flow-install-card-v1/flow-update.with-card-text.json"
+            ),
+        ),
+        (
+            "update without text",
+            V2,
+            "return 2;",
+            true,
+            false,
+            include_str!(
+                "../../../../test-vectors/flow-install-card-v1/flow-update.without-card-text.json"
+            ),
+        ),
+        (
+            "secrets with text",
+            secret_manifest.as_str(),
+            "return 1;\n",
+            false,
+            true,
+            include_str!(
+                "../../../../test-vectors/flow-install-card-v1/flow-secrets.with-card-text.json"
+            ),
+        ),
+        (
+            "secrets without text",
+            secret_manifest.as_str(),
+            "return 1;\n",
+            false,
+            false,
+            include_str!(
+                "../../../../test-vectors/flow-install-card-v1/flow-secrets.without-card-text.json"
+            ),
+        ),
+    ] {
+        let is_secret = manifest == secret_manifest;
+        let mut catalog = vec![provider(has_card_text)];
+        if is_secret {
+            catalog[0]["capabilities"]["provides"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("flow-install-secrets/v1"));
+            catalog.push(json!({"module_id":"prefrontal","capabilities":{"provides":["flow-install-secrets/v1"]}}));
+        }
+        let mut input = input(manifest, &catalog);
+        input.version.script = script;
+        input.install_id = if is_secret {
+            "secret_sample_v1"
+        } else if is_update {
+            "install-review-flow-2"
+        } else {
+            "install-review-flow-1"
+        };
+        if is_update {
+            input.history = History {
+                has_earlier_version: true,
+                approved: Some(Version {
+                    manifest_json: V1,
+                    script: "return 1;",
+                }),
+            };
+        }
+        let details = FlowDetails {
+            // The handler fixture supplies its session independently of the request.
+            session_ref: Some("ses_test"),
+            warnings: if is_secret {
+                &original["warnings"]
+            } else {
+                &warnings
+            },
+            dry_run_summary: if is_secret {
+                &original["dry_run_summary"]
+            } else {
+                &summary
+            },
+            token_usage: if is_secret {
+                &original["token_usage"]
+            } else {
+                &token_usage
+            },
+            dry_run_text: Some(&dry),
+            secrets: if is_secret { &secret } else { &[] },
+            ..details()
+        };
+        let rendered = flow(&input, &details).unwrap();
+        assert_eq!(
+            rendered,
+            serde_json::from_str::<Value>(capture).unwrap(),
+            "{name}"
+        );
+        assert_eq!(serde_json::to_string(&rendered).unwrap(), capture, "{name}");
     }
 }
 
