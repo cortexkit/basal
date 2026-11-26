@@ -874,7 +874,8 @@ fn record_v3(store: &Store, approve: bool) {
                     FLOW,
                     3,
                     &installed.code_hash,
-                    "operator",
+                    ("operator", install::ApprovalProvenance::Card),
+                    install::ApprovalProof::Card,
                     common::T0,
                     &Default::default(),
                 )
@@ -1130,7 +1131,8 @@ fn startup_checks_every_undecided_card_and_pending_policy_once() {
                         "approved",
                         1,
                         &basal_core::ids::code_hash(SCRIPT, &manifest("approved", 1)),
-                        "old",
+                        ("old", install::ApprovalProvenance::Card),
+                        install::ApprovalProof::Card,
                         common::T0,
                         &Default::default(),
                     )

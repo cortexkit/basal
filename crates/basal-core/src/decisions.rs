@@ -858,7 +858,10 @@ impl Runtime {
     pub fn decision_paths(&self) -> Result<Vec<basal_host::DecisionPath>> {
         self.store().read(|c| {
             let mut paths = Vec::new();
-            let keys = c.prepare("SELECT DISTINCT consent_path FROM decision_cards WHERE consent_path IS NOT NULL UNION SELECT consent_path FROM decision_answer_cursors UNION SELECT consent_path FROM decision_withdrawals")?
+            let keys = c.prepare("SELECT consent_path FROM decision_cards WHERE consent_path IS NOT NULL
+               UNION SELECT consent_path FROM decision_answer_cursors UNION SELECT consent_path FROM decision_withdrawals
+               UNION SELECT 'consent:' || provider FROM install_cards WHERE provider IS NOT NULL
+               UNION SELECT 'consent:' || provider FROM package_cards WHERE provider IS NOT NULL")?
                 .query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
             for key in keys {
                 let path = basal_host::DecisionPath::from_key(&key)
@@ -870,10 +873,18 @@ impl Runtime {
     }
 
     pub fn has_open_cards_on(&self, path: &basal_host::DecisionPath) -> Result<bool> {
+        let basal_host::DecisionPath::Consent(provider) = path;
         self.store().read(|c| {
             Ok(c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM decision_cards WHERE state='open' AND consent_path=?1)",
-            [path.key()], |r| r.get(0),
+            "SELECT EXISTS(SELECT 1 FROM decision_cards WHERE state='open' AND consent_path=?1)
+              OR EXISTS(SELECT 1 FROM decision_answer_cursors WHERE consent_path=?1 AND ack_pending=1)
+              OR EXISTS(SELECT 1 FROM install_cards c JOIN installs v USING(flow_id,version)
+                  WHERE c.state='pending' AND c.provider=?2 AND v.revoked_at IS NULL AND v.state='validated'
+                    AND (c.sending=1 OR c.send_result IN ('filed','unknown')))
+              OR EXISTS(SELECT 1 FROM package_cards c JOIN package_approvals v USING(package,version)
+                  WHERE c.state='pending' AND c.provider=?2 AND v.state='pending'
+                    AND (c.sending=1 OR c.send_result IN ('filed','unknown')))",
+            params![path.key(),provider], |r| r.get(0),
         )?)
         })
     }
@@ -917,13 +928,43 @@ impl Runtime {
         path: &basal_host::DecisionPath,
         cursor: i64,
     ) -> Result<()> {
+        self.save_decision_answer_page(path, cursor, None)
+    }
+
+    pub fn save_decision_answer_page(
+        &self,
+        path: &basal_host::DecisionPath,
+        cursor: i64,
+        finding: Option<&str>,
+    ) -> Result<()> {
+        let now = self.config().clock.now_ms();
         self.store().write(|tx| {
-            tx.execute("INSERT INTO decision_answer_cursors(consent_path,cursor) VALUES (?1,?2) ON CONFLICT(consent_path) DO UPDATE SET cursor=MAX(cursor,excluded.cursor)", params![path.key(), cursor])?;
+            tx.execute("INSERT INTO decision_answer_cursors(consent_path,cursor,ack_pending,answer_error,answer_error_at)
+              VALUES (?1,?2,1,?3,CASE WHEN ?3 IS NOT NULL THEN ?4 END)
+              ON CONFLICT(consent_path) DO UPDATE SET cursor=excluded.cursor,ack_pending=1,
+                answer_error=COALESCE(excluded.answer_error,answer_error),
+                answer_error_at=COALESCE(excluded.answer_error_at,answer_error_at)
+              WHERE excluded.cursor>decision_answer_cursors.cursor", params![path.key(), cursor, finding, now])?;
             Ok(())
         })
     }
 
-    pub fn expire_decision_on(&self, path: &basal_host::DecisionPath, id: &str) -> Result<()> {
+    pub fn decision_ack_pending(&self, path: &basal_host::DecisionPath) -> Result<bool> {
+        self.store().read(|conn| Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM decision_answer_cursors WHERE consent_path=?1 AND ack_pending=1)", [path.key()], |row| row.get(0))?))
+    }
+
+    pub fn decision_answer_acked(
+        &self,
+        path: &basal_host::DecisionPath,
+        cursor: i64,
+    ) -> Result<()> {
+        self.store().write(|tx| {
+            tx.execute("UPDATE decision_answer_cursors SET ack_pending=0 WHERE consent_path=?1 AND cursor=?2", params![path.key(),cursor])?;
+            Ok(())
+        })
+    }
+
+    pub fn expire_decision_on(&self, path: &basal_host::DecisionPath, id: &str) -> Result<bool> {
         let now = self.config().clock.now_ms();
         if let Some(hosts) = &self.shared.staged_hosts {
             let card = self.store().read(|c| {
@@ -950,8 +991,9 @@ impl Runtime {
                     },
                 };
                 hosts.answer_decision(path, &answer, now)?;
+                return Ok(true);
             }
-            return Ok(());
+            return Ok(false);
         }
         self.store().write(|tx| {
             let Some(card) = first(
@@ -960,7 +1002,7 @@ impl Runtime {
                 params![id, path.key()],
             )?
             else {
-                return Ok(());
+                return Ok(false);
             };
             let answer = DecisionAnswer {
                 elicitation_id: id.into(),
@@ -978,7 +1020,7 @@ impl Runtime {
                 },
             };
             answer_on(tx, path, &answer, now)?;
-            Ok(())
+            Ok(true)
         })
     }
 

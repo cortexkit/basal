@@ -171,7 +171,7 @@ pub enum InstallError {
         flow_id: String,
         version: u32,
     },
-    /// Core no longer stands behind this version (see [`revoke`]); it can
+    /// Basal revoked this version (see [`revoke`]); it can
     /// never be approved again. Any edit is a new version.
     Revoked {
         flow_id: String,
@@ -1265,7 +1265,7 @@ pub fn record(
     }
     tx.execute(
         "INSERT INTO installs (flow_id, version, code_hash, manifest, script, author, \
-         loop_override, state, installed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'validated', ?8)",
+         loop_override, state, installed_at, install_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'validated', ?8, ?9)",
         params![
             flow_id,
             version_i64(version),
@@ -1274,7 +1274,8 @@ pub fn record(
             request.script,
             request.author,
             i64::from(request.loop_override),
-            now_ms
+            now_ms,
+            crate::cards::mint_install_id()?,
         ],
     )?;
     crate::classify_cost::record_install(tx, &flow_id, version, &tool_policies)?;
@@ -1344,15 +1345,33 @@ pub(crate) fn supersede_pending_card(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalProvenance<'a> {
+    Card,
+    Policy(&'a str),
+    Import,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalProof {
+    /// An exact version binding in a card answer or an exported card approval.
+    Card,
+    /// A permitted policy decision or a historical approval with no explicit card proof.
+    Other,
+}
+
 /// Approves an installed version whose code hash is `code_hash`. The
 /// previously approved version is superseded; runs already admitted under
 /// it keep running it.
+#[allow(clippy::too_many_arguments)]
 pub fn approve(
     tx: &Transaction,
     flow_id: &str,
     version: u32,
     code_hash: &[u8; 32],
-    approval_ref: &str,
+    provenance: (&str, ApprovalProvenance<'_>),
+    proof: ApprovalProof,
     now_ms: i64,
     schedule: &SchedulerConfig,
 ) -> std::result::Result<Option<Approval>, InstallError> {
@@ -1361,7 +1380,8 @@ pub fn approve(
         flow_id,
         version,
         code_hash,
-        approval_ref,
+        provenance,
+        proof,
         now_ms,
         schedule,
         &crate::grant_loss::ResolvedAgents::new(),
@@ -1369,25 +1389,27 @@ pub fn approve(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn approve_with_resolved_agents(
+pub(crate) fn approve_with_resolved_agents(
     tx: &Transaction,
     flow_id: &str,
     version: u32,
     code_hash: &[u8; 32],
-    approval_ref: &str,
+    provenance: (&str, ApprovalProvenance<'_>),
+    proof: ApprovalProof,
     now_ms: i64,
     schedule: &SchedulerConfig,
     resolved_agents: &crate::grant_loss::ResolvedAgents,
 ) -> std::result::Result<Option<Approval>, InstallError> {
-    let row: Option<(Vec<u8>, String, String, Option<i64>)> = tx
+    type VersionRow = (Vec<u8>, String, String, Option<i64>, String);
+    let row: Option<VersionRow> = tx
         .query_row(
-            "SELECT code_hash, state, author, revoked_at FROM installs \
+            "SELECT code_hash, state, author, revoked_at, manifest FROM installs \
              WHERE flow_id = ?1 AND version = ?2",
             params![flow_id, version_i64(version)],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
-    let Some((hash, state, author, revoked_at)) = row else {
+    let Some((hash, state, author, revoked_at, manifest)) = row else {
         return Err(InstallError::NoSuchVersion {
             flow_id: flow_id.to_owned(),
             version,
@@ -1424,24 +1446,47 @@ fn approve_with_resolved_agents(
                 .unwrap_or(version),
         });
     }
+    if proof != ApprovalProof::Card {
+        let parsed = Manifest::parse_stored(&manifest).map_err(InstallError::Manifest)?;
+        let reason = if parsed
+            .secrets
+            .as_ref()
+            .is_some_and(|secrets| !secrets.is_empty())
+        {
+            Some("secrets require explicit card approval provenance")
+        } else if matches!(parsed.audience, Some(crate::manifest::Audience::Global {})) {
+            Some("global audience requires a card approval")
+        } else if fixed_recipients(&parsed) {
+            Some("fixed recipients require a card approval")
+        } else if provenance.1 == ApprovalProvenance::Card {
+            Some("card provenance requires card proof")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            return Err(CoreError::Invalid(reason.into()).into());
+        }
+    }
     supersede_older_pending_cards(tx, flow_id, version, now_ms)?;
     crate::secret_revocation::retire_approved(tx, flow_id, now_ms)?;
     tx.execute(
         "UPDATE installs SET state = 'superseded' WHERE flow_id = ?1 AND state = 'approved'",
         [flow_id],
     )?;
+    let (reference, provenance) = provenance;
+    let (kind, rule) = match provenance {
+        ApprovalProvenance::Card => ("card", None),
+        ApprovalProvenance::Policy(rule) => ("policy", Some(rule)),
+        ApprovalProvenance::Import => ("import", None),
+        ApprovalProvenance::Unknown => ("unknown", None),
+    };
     tx.execute(
-        "UPDATE installs SET state = 'approved', approval_ref = ?3, approved_at = ?4, approval_kind='card', install_check_error=NULL \
+        "UPDATE installs SET state = 'approved', approval_ref = ?3, approved_at = ?4, approval_kind=?5, approval_rule=?6, install_check_error=NULL \
          WHERE flow_id = ?1 AND version = ?2",
-        params![flow_id, version_i64(version), approval_ref, now_ms],
-    )?;
-    let manifest: String = tx.query_row(
-        "SELECT manifest FROM installs WHERE flow_id=?1 AND version=?2",
-        params![flow_id, version],
-        |r| r.get(0),
+        params![flow_id, version_i64(version), reference, now_ms, kind, rule],
     )?;
     if crate::grant_loss::retirement_cleared_by(tx, flow_id, &author, &manifest, resolved_agents)? {
-        tx.execute("UPDATE flows SET agent_retirement=NULL, disabled_reason=CASE WHEN disabled_by='core' AND disabled_reason='agent_retired' THEN 'retirement_cleared' ELSE disabled_reason END WHERE flow_id=?1", [flow_id])?;
+        tx.execute("UPDATE flows SET agent_retirement=NULL, disabled_reason=CASE WHEN disabled_by IN ('basal','core') AND disabled_reason='agent_retired' THEN 'retirement_cleared' ELSE disabled_reason END WHERE flow_id=?1", [flow_id])?;
     }
     crate::grant_loss::clear(tx, flow_id, now_ms)?;
     let was_removed = crate::packages::removed(tx, flow_id)?;
@@ -1455,22 +1500,14 @@ fn approve_with_resolved_agents(
     )?;
     crate::attribution::flow_approved(tx, flow_id, old_owner.as_deref() != Some(&author), now_ms)?;
     let approval = schedule_approved(tx, flow_id, version, now_ms, schedule)?;
-    // When core revokes the approved version (see `revoke`), it disables the
-    // flow with core as the actor. That disable says only that core no longer
-    // stood behind the version approved at the time. In production an
-    // approval is a card answer or a confirmed policy decision from core,
-    // so approving a newer version means core stands behind the flow again,
-    // and the disable is cleared. A disable by anyone else (the operator,
-    // the owner, the runtime) was not about the approved version, so it
-    // stays. A flow is also disabled with core as the actor when core
-    // refuses a call involving a retired agent. That stop stays unless the
-    // new owner and manifest no longer involve the retired agent, as checked
-    // above; changing code alone cannot bring a retired agent back.
+    // Revocation stops the approved version, not its successor. Keep stops
+    // from the operator, owner or saturation guard, and keep retirement stops
+    // until the new owner and manifest no longer involve the retired agent.
     // An operator uninstall is also version-specific: a fresh approval brings
     // the flow back. An independent operator pause retains its original reason
     // and is not undone by approving code.
     if flow(tx, flow_id)?.is_some_and(|f| {
-        f.disabled_by.as_deref() == Some(CORE_ACTOR)
+        f.disabled_by.as_deref().is_some_and(basal_disable)
             && f.disabled_reason.as_deref() != Some("agent_retired")
     }) {
         enable(tx, flow_id, now_ms)?;
@@ -1487,6 +1524,26 @@ fn approve_with_resolved_agents(
     // is approved here; approval puts it back in its source's enable state.
     crate::agent_move::lift_move(tx, flow_id, now_ms)?;
     Ok(approval)
+}
+
+pub fn fixed_recipients(manifest: &Manifest) -> bool {
+    use crate::manifest::{AUDIENCE_TARGET, SinkGrant};
+    let fixed = |agent: &str| agent != AUDIENCE_TARGET;
+    manifest.sinks.iter().any(|sink| match sink {
+        SinkGrant::Digest(grant) => fixed(&grant.agent),
+        SinkGrant::Room(_) | SinkGrant::Notice(_) => true,
+        SinkGrant::Wait(_) => false,
+    }) || manifest
+        .status
+        .iter()
+        .chain(&manifest.board_read)
+        .any(|agent| fixed(agent))
+        || manifest.board.iter().any(|grant| fixed(&grant.agent))
+        || !manifest.claims.is_empty()
+        || manifest
+            .facts
+            .as_ref()
+            .is_some_and(|facts| facts.targets.iter().any(|agent| fixed(agent)))
 }
 
 /// Brings the flow's schedule in line with the version just approved, in
@@ -1587,12 +1644,10 @@ pub fn revocation(conn: &Connection, flow_id: &str, version: u32) -> Result<Opti
     Ok(reason.map(Option::unwrap_or_default))
 }
 
-/// Records that core no longer stands behind `version` of `flow_id`: the
-/// operator revoked it in core, core holds no install of it, or core
-/// approved other code under it. The version is never activated or
-/// approved again. If it is the flow's approved version, the flow is left
+/// Revokes `version` of `flow_id`. The version is never activated or approved
+/// again. If it is the flow's approved version, the flow is left
 /// with no approved version (so `flow.health` lists it as `unapproved`),
-/// and is disabled by core with `reason`, which stops its schedule and
+/// and is disabled by basal with `reason`, which stops its schedule and
 /// tells its owner as every disable does. Returns false when the version
 /// was already recorded as revoked (nothing is written then).
 /// Package instances only record the version's revocation: their enable state
@@ -1718,9 +1773,14 @@ pub fn is_disabled(conn: &Connection, flow_id: &str) -> Result<bool> {
 /// saturation) is recorded in `flows.disabled_by`.
 pub const RUNTIME_ACTOR: &str = "runtime";
 
-/// How a disable by core is recorded in `flows.disabled_by`: core no longer
-/// stands behind the flow's approved version (see [`revoke`]).
+/// How older stores recorded an approval-related disable.
 pub const CORE_ACTOR: &str = "core";
+/// How basal records an approval-related disable.
+pub const BASAL_ACTOR: &str = "basal";
+
+pub fn basal_disable(by: &str) -> bool {
+    matches!(by, BASAL_ACTOR | CORE_ACTOR)
+}
 
 /// How every operator disable begins in `flows.disabled_by`
 /// (`operator:<who>`).
@@ -1735,7 +1795,7 @@ pub enum Actor {
     Agent(String),
     /// The runtime itself, for sustained saturation.
     Runtime,
-    /// Core, which no longer stands behind the flow's approved version.
+    /// Basal, which no longer authorizes the flow's approved version.
     Core,
 }
 
@@ -1745,7 +1805,7 @@ impl Actor {
             Self::Operator(who) => format!("{OPERATOR_ACTOR_PREFIX}{who}"),
             Self::Agent(who) => format!("agent:{who}"),
             Self::Runtime => RUNTIME_ACTOR.to_owned(),
-            Self::Core => CORE_ACTOR.to_owned(),
+            Self::Core => BASAL_ACTOR.to_owned(),
         }
     }
 }
@@ -1798,7 +1858,7 @@ pub fn disable(
         // Other agent and runtime disables of a disabled flow change nothing.
         let takes_over = (matches!(actor, Actor::Operator(_))
             || (matches!(actor, Actor::Agent(_))
-                && record.disabled_by.as_deref() == Some(CORE_ACTOR)
+                && record.disabled_by.as_deref().is_some_and(basal_disable)
                 && record.disabled_reason.as_deref() == Some("grant_lost")))
             && !record.enabled
             && !record
@@ -1860,8 +1920,8 @@ impl Runtime {
         script: &str,
         text: &str,
     ) -> std::result::Result<(Manifest, Option<[u8; 32]>), InstallError> {
-        let error = match Manifest::parse_ordinary(text) {
-            Ok(manifest) => return Ok((manifest, None)),
+        let (manifest, intake_error) = match Manifest::parse_ordinary(text) {
+            Ok(manifest) => (manifest, None),
             Err(error)
                 if crate::manifest::is_prefrontal_name_error(&error)
                     || matches!(
@@ -1870,19 +1930,19 @@ impl Runtime {
                             | crate::manifest::ManifestError::ApprovalTextTooLong { .. }
                     ) =>
             {
-                error
+                let manifest = Manifest::parse_stored(text).map_err(|stored_error| {
+                    InstallError::Manifest(
+                        if error == crate::manifest::ManifestError::LlmGrantRemoved {
+                            error.clone()
+                        } else {
+                            stored_error
+                        },
+                    )
+                })?;
+                (manifest, Some(error))
             }
             Err(error) => return Err(InstallError::Manifest(error)),
         };
-        let manifest = Manifest::parse_stored(text).map_err(|stored_error| {
-            InstallError::Manifest(
-                if error == crate::manifest::ManifestError::LlmGrantRemoved {
-                    error.clone()
-                } else {
-                    stored_error
-                },
-            )
-        })?;
         let hash = code_hash(script, text);
         let exists = self.store().read(|conn| {
             Ok(conn.query_row(
@@ -1893,8 +1953,10 @@ impl Runtime {
         })?;
         if exists {
             Ok((manifest, Some(hash)))
-        } else {
+        } else if let Some(error) = intake_error {
             Err(InstallError::Manifest(error))
+        } else {
+            Ok((manifest, None))
         }
     }
 
@@ -1970,6 +2032,7 @@ impl Runtime {
     /// flow's schedule follows in the same commit: what happened to it is
     /// returned, `None` when the approved version has no schedule trigger
     /// (any schedule an earlier version had is removed).
+    #[cfg(any(test, feature = "test-support"))]
     pub fn approve(
         &self,
         flow_id: &str,
@@ -1994,7 +2057,8 @@ impl Runtime {
                 flow_id,
                 version,
                 code_hash,
-                approval_ref,
+                (approval_ref, ApprovalProvenance::Card),
+                ApprovalProof::Card,
                 now,
                 &schedule,
                 &resolved,
@@ -2216,8 +2280,9 @@ pub fn enable_as(
             };
             match record.disabled_by.as_deref() {
                 Some(by) if by == own => {}
-                Some(CORE_ACTOR)
-                    if record.disabled_reason.as_deref() == Some("grant_lost")
+                Some(by)
+                    if basal_disable(by)
+                        && record.disabled_reason.as_deref() == Some("grant_lost")
                         && !crate::grant_loss::has_polling(tx, flow_id)? => {}
                 _ => return Err(refused()),
             }

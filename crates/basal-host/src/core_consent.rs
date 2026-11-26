@@ -1,6 +1,5 @@
-//! Install cards go to prefrontal through `flow.install_request`. Decision
-//! cards are held by `consent/v1` providers, which retain answers until basal
-//! has durably applied every decision in a page.
+//! Consent providers retain answers until basal has durably applied the page.
+use crate::consent::{InstallAnswer, InstallChoice, InstallKind, PreparedStatement};
 use crate::transport::{Transport, WireError};
 use crate::{
     Consent, ConsentError, DecisionAnswer, DecisionCard, DecisionContext, DecisionKind,
@@ -820,36 +819,93 @@ fn poll(state: &State) -> Result<(), ConsentError> {
     problem.map_or(Ok(()), Err)
 }
 
-/// Applies one answer record from a provider's page. Keep poison records
-/// unacknowledged: the caller still applies independent valid decisions later
-/// in the page, and redelivery is safe because the sink commits by card
-/// identity. Discarding a malformed record could lose consent.
+fn install_answer(record: &Value) -> Option<InstallAnswer> {
+    let (kind, body, subject, grant, decline) = match record["kind"].as_str() {
+        Some("flow_install") => (
+            InstallKind::Flow,
+            &record["flow_install"],
+            "flow_id",
+            "approve",
+            "decline",
+        ),
+        Some("package") => (
+            InstallKind::Package,
+            &record["package"],
+            "package",
+            "allow",
+            "deny",
+        ),
+        _ => return None,
+    };
+    let binding = record.get("binding")?;
+    let choice = match (
+        record["state"].as_str()?,
+        record["answered_choice_id"].as_str(),
+    ) {
+        ("answered", Some(choice)) if choice == grant => InstallChoice::Approved,
+        ("answered", Some(choice)) if choice == decline => InstallChoice::Declined,
+        ("expired", _) if record["on_expiry"] == "deny" => InstallChoice::Expired,
+        _ => return None,
+    };
+    Some(InstallAnswer {
+        kind,
+        elicitation_id: record["elicitation_id"].as_str()?.into(),
+        dedup_key: record["dedup_key"].as_str().map(str::to_owned),
+        subject: body[subject].as_str()?.into(),
+        version: u32::try_from(body["version"].as_u64()?)
+            .ok()
+            .filter(|version| *version > 0)?,
+        code_hash: body["code_hash"]
+            .as_str()
+            .filter(|hash| crate::core_host::is_code_hash(hash))?
+            .into(),
+        binding: binding.clone(),
+        attempt: u32::try_from(binding["attempt"].as_u64()?)
+            .ok()
+            .filter(|attempt| *attempt > 0)?,
+        choice,
+    })
+}
+
+/// A bad record produces a finding, not a retry. Only a failure to durably
+/// apply a decodable record or to save the page keeps the cursor outstanding.
 fn apply_record(
     sink: &dyn DecisionSink,
     path: &DecisionPath,
     record: &Value,
-) -> Result<(), ConsentError> {
-    if record.get("flow_decision").is_none() {
-        if record["state"] == "expired" && record["settled_at"].is_i64() {
-            return sink
-                .expire_on(path, field(record, "elicitation_id")?)
-                .map_err(sink_error);
-        }
-        return Err(ConsentError::Unavailable(
-            "consent answer has no decision body".into(),
-        ));
+) -> Result<Option<&'static str>, ConsentError> {
+    if matches!(record["kind"].as_str(), Some("flow_install" | "package")) {
+        let Some(answer) = install_answer(record) else {
+            return Ok(Some("undecodable_install_answer"));
+        };
+        return Ok(
+            (!sink.answer_install_on(path, &answer).map_err(sink_error)?)
+                .then_some("unmatched_install_answer"),
+        );
     }
-    // The page stays unacknowledged until the sink has applied the answer.
-    let answer = decision_answer(record)?;
+    if record.get("flow_decision").is_none() {
+        if record["state"] == "expired"
+            && record["settled_at"].is_i64()
+            && let Some(id) = record["elicitation_id"].as_str()
+        {
+            let matched = sink.expire_install_on(path, id).map_err(sink_error)?
+                || sink.expire_record_on(path, id).map_err(sink_error)?;
+            return Ok((!matched).then_some("unmatched_consent_tombstone"));
+        }
+        return Ok(Some("undecodable_consent_answer"));
+    }
+    let Ok(answer) = decision_answer(record) else {
+        return Ok(Some("undecodable_decision_answer"));
+    };
     // Consent requester v1 forbids consent.report_execution for
     // flow_decision cards: these settle policy questions, not execution work.
-    if let Err(e) = sink.answer_on(path, &answer) {
-        return Err(ConsentError::Unavailable(format!(
+    let matched = sink.answer_decision_record_on(path, &answer).map_err(|e| {
+        ConsentError::Unavailable(format!(
             "applying the answer to {}: {e}",
             answer.elicitation_id
-        )));
-    }
-    Ok(())
+        ))
+    })?;
+    Ok((!matched).then_some("unmatched_decision_answer"))
 }
 
 fn sink_error(error: crate::SinkError) -> ConsentError {
@@ -878,8 +934,9 @@ fn poll_consent_pages(
     let mut since = sink.answer_cursor(path).map_err(sink_error)?;
     // The durable cursor covers only fully applied pages. Retrying its ack is
     // safe after a crash or a lost reply, including after the last card closed.
-    if since > 0 {
+    if since > 0 && sink.ack_pending(path).map_err(sink_error)? {
         ack_consent(state, provider, since)?;
+        sink.answer_acked(path, since).map_err(sink_error)?;
     }
     loop {
         let reply = state
@@ -904,9 +961,16 @@ fn poll_consent_pages(
             })
             .transpose()?;
         let mut problem = None;
+        let mut finding = None;
         for record in records {
-            if let Err(error) = apply_record(sink, path, record) {
-                problem.get_or_insert(error);
+            match apply_record(sink, path, record) {
+                Err(error) => {
+                    problem.get_or_insert(error);
+                }
+                Ok(Some(error)) => {
+                    finding.get_or_insert(error);
+                }
+                Ok(None) => {}
             }
         }
         if let Some(error) = problem {
@@ -915,11 +979,15 @@ fn poll_consent_pages(
         // An unchanged empty page must not open a write transaction just
         // because a duplicate pointer or a periodic poll woke the reader.
         if cursor != since {
-            sink.save_answer_cursor(path, cursor).map_err(sink_error)?;
+            sink.save_answer_page(path, cursor, finding)
+                .map_err(sink_error)?;
+            // The provider's cursor can also cover withdrawals and other owners.
+            ack_consent(state, provider, cursor)?;
+            sink.answer_acked(path, cursor).map_err(sink_error)?;
+        } else if cursor == 0 {
+            // Empty initial pages have no durable cursor to save.
+            ack_consent(state, provider, cursor)?;
         }
-        // An empty final page can cover withdrawals and other owners' rows.
-        // Only the provider's returned cursor is acknowledged, never a guess.
-        ack_consent(state, provider, cursor)?;
         since = cursor;
         if continuation.is_none() {
             return Ok(());
@@ -927,6 +995,110 @@ fn poll_consent_pages(
     }
 }
 impl Consent for CoreConsent {
+    fn install_catalog(&self) -> Result<(String, Vec<Value>), ConsentError> {
+        let catalog = self.state.transport.catalog().map_err(error)?;
+        let modules = catalog["modules"]
+            .as_array()
+            .ok_or_else(|| ConsentError::Unavailable("catalog modules missing".into()))?;
+        let provider = "cingulate";
+        if !modules.iter().any(|module| {
+            module["module_id"] == provider
+                && module["capabilities"]["provides"]
+                    .as_array()
+                    .is_some_and(|caps| caps.iter().any(|cap| cap == "consent/v1"))
+        }) {
+            return Err(ConsentError::Unavailable(
+                "Cingulate does not advertise consent/v1".into(),
+            ));
+        }
+        Ok((provider.into(), modules.clone()))
+    }
+
+    fn prepare_install_statement(
+        &self,
+        flow: &Value,
+        secret: &Value,
+    ) -> Result<PreparedStatement, ConsentError> {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        let mut request = json!({"name":secret["name"],"flow":flow,"target":secret["target"]});
+        if let Some(methods) = secret.get("methods") {
+            request["methods"] = methods.clone();
+        }
+        let reply = self
+            .state
+            .transport
+            .management("claustrum", "secret.request_flow_approval", request)
+            .map_err(|failure| match failure.refusal_code() {
+                Some(code) => ConsentError::Secret {
+                    code: code.into(),
+                    retryable: !matches!(
+                        code,
+                        "invalid_params"
+                            | "limit_exceeded"
+                            | "not_found"
+                            | "secret_setup_incomplete"
+                    ),
+                },
+                None => ConsentError::Unavailable("vault did not return a flow statement".into()),
+            })?;
+        let malformed =
+            || ConsentError::Unavailable("vault returned an unreadable flow statement".into());
+        if reply["status"] != "approval_required" {
+            return Err(malformed());
+        }
+        let request_id = reply["request_id"].as_str().ok_or_else(malformed)?;
+        let statement_b64url = reply["statement_b64url"].as_str().ok_or_else(malformed)?;
+        let expires_at_ms = reply["expires_at_ms"].as_i64().ok_or_else(malformed)?;
+        let bytes = URL_SAFE_NO_PAD
+            .decode(statement_b64url)
+            .map_err(|_| malformed())?;
+        let statement: Value = serde_json::from_slice(&bytes).map_err(|_| malformed())?;
+        if !matches!(
+            statement["v"].as_str(),
+            Some(
+                "ck-secret-flow-statement/v1"
+                    | "ck-secret-flow-statement/v2"
+                    | "ck-secret-flow-statement/v3"
+            )
+        ) || !statement["flow"].is_object()
+            || !statement["request_id"].is_string()
+        {
+            return Err(malformed());
+        }
+        if statement["flow"] != *flow || statement["request_id"] != request_id {
+            return Err(ConsentError::Secret {
+                code: "secret_statement_mismatch".into(),
+                retryable: false,
+            });
+        }
+        Ok(PreparedStatement {
+            request_id: request_id.into(),
+            statement_b64url: statement_b64url.into(),
+            expires_at_ms,
+        })
+    }
+
+    fn file_install(
+        &self,
+        provider: &str,
+        request: &Value,
+        _local_card: &InstallCard,
+    ) -> Result<String, WireError> {
+        // The caller has persisted the sending mark, so even a lost reply
+        // can wake the reader and be reconciled against that exact attempt.
+        self.raised();
+        let reply =
+            self.state
+                .transport
+                .management(provider, "consent.request", request.clone())?;
+        reply["elicitation_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| WireError::Unreadable("install card reply has no elicitation id".into()))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     fn raise(&self, card: &InstallCard) -> Result<InstallOutcome, ConsentError> {
         let dry_run_text = crate::core_host::core_provides(
             self.state.transport.as_ref(),

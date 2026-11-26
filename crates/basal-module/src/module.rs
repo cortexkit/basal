@@ -69,6 +69,9 @@ pub struct Module {
     pub(crate) codemode: crate::codemode::Codemode,
     pub(crate) flow_transport: Arc<dyn basal_host::transport::Transport>,
     pub(crate) flow_tool_serial: Mutex<()>,
+    /// Serialize card preparation and sends, without holding the store writer
+    /// during side effects. Answers can settle an attempt while a send waits.
+    pub(crate) install_filing: Mutex<()>,
     pub engine: Engine,
     pub dry: DryRunner,
     pub consent: Arc<dyn Consent>,
@@ -242,6 +245,8 @@ impl Module {
         .map_err(|e| format!("configuring recovered flow runtime: {e}"))?;
         rt.recover()
             .map_err(|e| format!("requeueing recovered flow runs: {e}"))?;
+        rt.recover_unprepared_install_attempts()
+            .map_err(|e| format!("recovering unsent install attempts: {e}"))?;
         let scheduler = rt
             .scheduler()
             .map_err(|e| format!("building scheduler: {e}"))?;
@@ -290,6 +295,7 @@ impl Module {
             codemode,
             flow_transport: hosts.transport,
             flow_tool_serial: Mutex::new(()),
+            install_filing: Mutex::new(()),
             engine,
             dry,
             consent: hosts.consent,
@@ -316,6 +322,38 @@ struct DecisionApplier {
 }
 
 impl DecisionSink for DecisionApplier {
+    fn ack_pending(&self, path: &basal_host::DecisionPath) -> Result<bool, SinkError> {
+        self.with_runtime(|rt| rt.decision_ack_pending(path))
+    }
+
+    fn answer_acked(&self, path: &basal_host::DecisionPath, cursor: i64) -> Result<(), SinkError> {
+        self.with_runtime(|rt| rt.decision_answer_acked(path, cursor))
+    }
+
+    fn save_answer_page(
+        &self,
+        path: &basal_host::DecisionPath,
+        cursor: i64,
+        finding: Option<&str>,
+    ) -> Result<(), SinkError> {
+        self.with_runtime(|rt| rt.save_decision_answer_page(path, cursor, finding))
+    }
+
+    fn answer_install_on(
+        &self,
+        path: &basal_host::DecisionPath,
+        answer: &basal_host::consent::InstallAnswer,
+    ) -> Result<bool, SinkError> {
+        self.with_runtime(|rt| rt.answer_install_on(path, answer))
+    }
+
+    fn expire_install_on(
+        &self,
+        path: &basal_host::DecisionPath,
+        id: &str,
+    ) -> Result<bool, SinkError> {
+        self.with_runtime(|rt| rt.expire_install_on(path, id))
+    }
     fn decision_paths(&self) -> Result<Vec<basal_host::DecisionPath>, SinkError> {
         self.rt
             .lock()
@@ -361,13 +399,15 @@ impl DecisionSink for DecisionApplier {
     }
 
     fn expire_on(&self, path: &basal_host::DecisionPath, id: &str) -> Result<(), SinkError> {
-        self.rt
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .ok_or_else(|| SinkError("the module is stopped".into()))?
-            .expire_decision_on(path, id)
-            .map_err(|e| SinkError(e.to_string()))
+        self.expire_record_on(path, id).map(|_| ())
+    }
+
+    fn expire_record_on(
+        &self,
+        path: &basal_host::DecisionPath,
+        id: &str,
+    ) -> Result<bool, SinkError> {
+        self.with_runtime(|rt| rt.expire_decision_on(path, id))
     }
     fn decide(&self, event: &DecisionEvent) -> Result<(), SinkError> {
         let rt = self.rt.lock().unwrap_or_else(|p| p.into_inner());
@@ -423,6 +463,14 @@ impl DecisionSink for DecisionApplier {
         path: &basal_host::DecisionPath,
         answer: &DecisionAnswer,
     ) -> Result<(), SinkError> {
+        self.answer_decision_record_on(path, answer).map(|_| ())
+    }
+
+    fn answer_decision_record_on(
+        &self,
+        path: &basal_host::DecisionPath,
+        answer: &DecisionAnswer,
+    ) -> Result<bool, SinkError> {
         let rt = self.rt.lock().unwrap_or_else(|p| p.into_inner());
         let rt = rt
             .as_ref()
@@ -441,7 +489,7 @@ impl DecisionSink for DecisionApplier {
                     choice = ?answer.choice,
                     "decision card answer: {what}"
                 );
-                Ok(())
+                Ok(!matches!(answered, Answered::NoSuchCard))
             }
             Err(e) if is_storage(&e) => {
                 // The decision card's answer was not recorded: its provider keeps
@@ -455,9 +503,22 @@ impl DecisionSink for DecisionApplier {
                 // The answer cannot be applied (an option the card does not
                 // have): delivering it again would change nothing.
                 tracing::warn!(target: "consent", elicitation = %answer.elicitation_id, "decision answer refused: {e}");
-                Ok(())
+                Ok(false)
             }
         }
+    }
+}
+
+impl DecisionApplier {
+    fn with_runtime<T>(
+        &self,
+        apply: impl FnOnce(&Runtime) -> basal_core::Result<T>,
+    ) -> Result<T, SinkError> {
+        let rt = self.rt.lock().unwrap_or_else(|p| p.into_inner());
+        let rt = rt
+            .as_ref()
+            .ok_or_else(|| SinkError("the module is stopped".into()))?;
+        apply(rt).map_err(|error| SinkError(error.to_string()))
     }
 }
 

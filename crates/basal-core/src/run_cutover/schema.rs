@@ -412,6 +412,10 @@ INSERT OR IGNORE INTO package_tool_policies(package,version,module,op,policy)
         version: INSTANCE_ID_BACKFILL,
         statements: include_str!("flow_approvals_v58.sql"),
     },
+    Migration {
+        version: 59,
+        statements: include_str!("flow_approvals_v59.sql"),
+    },
 ];
 
 // A worker run (a codemode run asked for by a worker session, such as a mason,
