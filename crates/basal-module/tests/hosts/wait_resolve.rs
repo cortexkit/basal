@@ -132,7 +132,7 @@ fn wait_manifest_rejects_targeted_grants_and_missing_op_grant_at_install() {
                 )
                 .is_err()
         );
-        assert!(fake.calls("flow.install_request").is_empty());
+        assert!(fake.install_requests().is_empty());
     }
     let mut missing = m.clone();
     missing["sinks"] = json!([]);
@@ -153,7 +153,7 @@ fn wait_manifest_rejects_targeted_grants_and_missing_op_grant_at_install() {
             )
             .is_err()
     );
-    assert!(fake.calls("flow.install_request").is_empty());
+    assert!(fake.install_requests().is_empty());
     let mut duplicate = m;
     duplicate["sinks"] = json!([{"kind":"wait"},{"kind":"wait"}]);
     assert!(Manifest::parse(&duplicate.to_string()).is_err());
@@ -292,7 +292,7 @@ fn wait_script_stamps_met_and_failed_without_script_identity() {
     let run = common::admit(&f, "host-flow", "wait-script");
     f.module.engine.run_until_idle(50).unwrap();
     assert_eq!(f.module.rt.run(&run).unwrap().state, RunState::Succeeded);
-    let hash = fake.calls("flow.install_request")[0]["params"]["flow_install"]["code_hash"].clone();
+    let hash = fake.install_requests()[0]["flow_install"]["code_hash"].clone();
     let rows = f.module.rt.calls(&run).unwrap();
     let sent = fake.calls("sink.wait_resolve");
     assert_eq!(sent.len(), 2);
@@ -321,7 +321,7 @@ fn wait_script_stamps_met_and_failed_without_script_identity() {
     }
     assert_eq!(
         serde_json::from_str::<Value>(
-            fake.calls("flow.install_request")[0]["params"]["flow_install"]["manifest_json"]
+            fake.install_requests()[0]["flow_install"]["manifest_json"]
                 .as_str()
                 .unwrap()
         )

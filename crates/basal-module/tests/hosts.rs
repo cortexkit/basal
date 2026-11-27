@@ -259,6 +259,7 @@ fn manifest() -> Value {
     json!({"id":"host-flow","version":1,"explanation":"Reads facts and reports to Synapse for a test.","purpose":"Report facts to Synapse","trigger":{"schedule":{"interval":"1h"}},"sinks":[{"agent":"SYNAPSE","digest_max":"piggyback"}],"status":["SYNAPSE"],"facts":{"targets":["SYNAPSE"],"text":false},"ops":[{"module":"mock","op":"echo"},{"module":"mock","op":"post"},{"module":"mock","op":"send"}]})
 }
 fn hosts(f: Arc<Fake>, consent: Arc<CoreConsent>) -> Hosts {
+    f.list_consent_provider();
     let cat = Arc::new(SubcCatalog::new(f.clone()));
     Hosts {
         transport: Arc::new(basal_module::unconfigured::UnconfiguredTransport),
@@ -292,12 +293,38 @@ fn fixture_with_options(
     )
 }
 fn approve(f: &Fake, module: &basal_module::module::Module) {
-    let flow = f.calls("flow.install_request")[0]["params"]["flow_install"].clone();
-    f.enqueue(
-        "flow.install_status",
-        vec![Ok(
-            json!({"state":"active","code_hash":flow["code_hash"],"approval":{"kind":"card"}}),
-        )],
+    use basal_host::consent::{InstallAnswer, InstallChoice, InstallKind};
+
+    let request = f.install_requests().remove(0);
+    let flow = request["flow_install"]["flow_id"].as_str().unwrap();
+    let version = request["flow_install"]["version"]
+        .as_u64()
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let record = f.settle_install(flow, version, Some("approve"));
+    assert!(
+        module
+            .rt
+            .answer_install_on(
+                &cingulate(),
+                &InstallAnswer {
+                    kind: InstallKind::Flow,
+                    elicitation_id: record["elicitation_id"].as_str().unwrap().into(),
+                    dedup_key: Some(record["dedup_key"].as_str().unwrap().into()),
+                    subject: flow.into(),
+                    version,
+                    code_hash: record["flow_install"]["code_hash"].as_str().unwrap().into(),
+                    binding: record["binding"].clone(),
+                    attempt: record["binding"]["attempt"]
+                        .as_u64()
+                        .unwrap()
+                        .try_into()
+                        .unwrap(),
+                    choice: InstallChoice::Approved,
+                }
+            )
+            .unwrap()
     );
     module.engine.pass().unwrap();
 }
@@ -415,7 +442,7 @@ fn unreadable_tool_provider_metadata_refuses_install_and_names_provider() {
         assert_eq!(error.code, "tool_contract_unreadable");
         assert!(error.message.contains("mock.send"), "{error}");
         assert!(f.module.rt.flow("host-flow").unwrap().is_none());
-        assert!(fake.calls("flow.install_request").is_empty());
+        assert!(fake.install_requests().is_empty());
     }
 }
 /// The caller basal decides for a route under core's owner-authorized
@@ -452,19 +479,29 @@ fn install_card_is_byte_exact_and_scope_comes_from_the_route_stamp() {
             json!({"script":script,"manifest":m}),
         )
         .unwrap();
-    let sent = fake.calls("flow.install_request")[0]["params"].clone();
+    let sent = fake.install_requests().remove(0);
     let hash = basal_module::card::code_hash_hex(&basal_core::ids::code_hash(script, &m));
     assert_eq!(sent["args_digest"], hash);
     assert_eq!(sent["flow_install"]["code_hash"], hash);
     assert_eq!(sent["flow_install"]["manifest_json"], m);
     assert_eq!(sent["flow_install"]["script"], script);
-    // The author is the scope ref the daemon stamped on the route, and the
-    // request names no session: core takes both agent and session from its
-    // own record of that scope.
+    // The author is the scope ref the daemon stamped, not a session supplied by the installer.
     assert_eq!(sent["flow_install"]["author"], json!({ "scope": stamped }));
     assert!(sent.get("session_ref").is_none(), "{sent:#}");
-    assert_eq!(sent["facts"], json!([]));
-    assert_eq!(sent["dedup_key"], "flow_install:host-flow:1");
+    assert!(
+        sent["facts"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"label":"Code hash","value":hash}))
+    );
+    assert_eq!(
+        sent["dedup_key"],
+        format!("flow_install:host-flow:1:1:{hash}")
+    );
+    assert_eq!(
+        sent["binding"],
+        json!({"flow_id":"host-flow","version":1,"code_hash":hash,"attempt":1})
+    );
     assert_eq!(
         sent["options"],
         json!([{"id":"approve","label":"Approve","effect":"grant"},{"id":"decline","label":"Decline","effect":"decline"}])
@@ -483,7 +520,7 @@ fn install_card_is_byte_exact_and_scope_comes_from_the_route_stamp() {
     let mut m = manifest();
     m["id"] = json!("operator-flow");
     common::install(&f, &Caller::Operator, script, &m);
-    let operator = fake.calls("flow.install_request")[1]["params"].clone();
+    let operator = fake.install_requests().remove(1);
     assert!(operator.get("session_ref").is_none());
     assert_eq!(operator["flow_install"]["author"], json!({"operator":true}));
     assert_eq!(
@@ -532,9 +569,9 @@ fn board_read_install_request_preserves_manifest_bytes_and_hash() {
         )
         .unwrap();
     assert_eq!(reply["state"], "pending");
-    let calls = fake.calls("flow.install_request");
+    let calls = fake.install_requests();
     assert_eq!(calls.len(), 1);
-    let install = &calls[0]["params"]["flow_install"];
+    let install = &calls[0]["flow_install"];
     assert_eq!(install["manifest_json"], manifest);
     let parsed: Value = serde_json::from_str(install["manifest_json"].as_str().unwrap()).unwrap();
     assert_eq!(parsed["board_read"], json!(["$audience"]));
@@ -550,56 +587,78 @@ fn board_read_install_request_preserves_manifest_bytes_and_hash() {
 }
 
 #[test]
-fn install_request_carries_dry_run_text_only_when_core_lists_the_capability() {
-    use basal_host::InstallCard;
-    use basal_host::core_consent::{FLOW_INSTALL_DRY_RUN_TEXT_V1, request};
-    let fake = Fake::new();
-    let consent = Arc::new(CoreConsent::new(fake.clone()));
-    let f = worker_fixture(fake.clone(), consent, "dry-run-text");
+fn install_request_carries_dry_run_text_only_when_cingulate_lists_the_capability() {
+    use basal_core::card_render::CARD_TEXT;
+
     let script = "return 1;\n";
-    // The request an older core receives: built from the card as recorded.
-    let unchanged = |flow: &str| {
-        let card = f.module.rt.cards(flow).unwrap().remove(0);
-        let fields: Value = serde_json::from_str(&card.card).unwrap();
-        let sent = request(&InstallCard {
-            card_id: card.card_id,
-            flow_id: card.flow_id,
-            version: card.version,
-            fields: fields.clone(),
-        })
-        .unwrap();
-        (sent, fields)
+    let capture = |card_text| {
+        let fake = Fake::new().with_consent_provider();
+        // Prefrontal's capability cannot opt a Cingulate request in.
+        set_core_capability(&fake, CARD_TEXT, true);
+        if card_text {
+            let mut catalog = fake.catalog.lock().unwrap();
+            let provider = catalog["modules"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|module| module["module_id"] == wire::CONSENT)
+                .unwrap();
+            provider["capabilities"]["provides"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(CARD_TEXT));
+        }
+        let consent = Arc::new(CoreConsent::new(fake.clone()));
+        let f = worker_fixture(fake.clone(), consent, "dry-run-text");
+        common::install(&f, &Caller::Operator, script, &manifest());
+        let fields: Value =
+            serde_json::from_str(&f.module.rt.cards("host-flow").unwrap()[0].card).unwrap();
+        assert!(fields["dry_run_text"]["summary"].is_string(), "{fields:#}");
+        let mut sent = fake.install_requests().remove(0);
+        assert_eq!(
+            sent["flow_install"]["dry_run_summary"],
+            fields["dry_run_summary"]
+        );
+        // Each capture runs in a new store and gets fresh run IDs. Compare
+        // every other field across the captures.
+        let runs = sent["flow_install"]["dry_run_summary"]["runs"]
+            .as_array_mut()
+            .unwrap();
+        assert_eq!(runs.len(), 10);
+        for run in runs {
+            assert!(
+                run.as_object_mut()
+                    .unwrap()
+                    .remove("run_id")
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .starts_with("run-")
+            );
+        }
+        (sent, fields["dry_run_text"].clone())
     };
-
-    set_core_capability(&fake, FLOW_INSTALL_DRY_RUN_TEXT_V1, false);
-    common::install(&f, &Caller::Operator, script, &manifest());
-    let without = fake.calls("flow.install_request")[0]["params"].clone();
-    let (expected, fields) = unchanged("host-flow");
-    assert_eq!(without, expected, "exactly the request an older core takes");
-    assert!(without["flow_install"].get("dry_run_text").is_none());
-    // The card holds the text either way; only the request is gated.
-    assert!(fields["dry_run_text"]["summary"].is_string(), "{fields:#}");
-
-    set_core_capability(&fake, FLOW_INSTALL_DRY_RUN_TEXT_V1, true);
-    let mut m = manifest();
-    m["id"] = json!("text-flow");
-    common::install(&f, &Caller::Operator, script, &m);
-    let mut with = fake.calls("flow.install_request")[1]["params"].clone();
-    let (expected, fields) = unchanged("text-flow");
-    let text = with["flow_install"]
+    let (without, _) = capture(false);
+    let (mut with, expected_text) = capture(true);
+    assert!(without.get("dry_run_text").is_none());
+    assert!(without.get("source").is_none());
+    let text = with
         .as_object_mut()
         .unwrap()
         .remove("dry_run_text")
-        .expect("dry_run_text is sent when core lists the capability");
-    assert_eq!(text, fields["dry_run_text"]);
+        .expect("card text is advertised");
+    assert_eq!(
+        with.as_object_mut().unwrap().remove("source"),
+        Some(json!({"language":"javascript","text":script}))
+    );
+    assert_eq!(text, expected_text);
     assert_eq!(
         text["summary"],
         "In the last 24 hours it would have run 24 times, every hour; the dry run tried the newest 10."
     );
     assert_eq!(text["would"], json!([]));
     assert_eq!(text["problems"], json!([]));
-    // Apart from the text, the request is unchanged, raw summary included.
-    assert_eq!(with, expected);
+    assert_eq!(with, without);
     assert!(with["flow_install"]["dry_run_summary"]["runs"].is_array());
 }
 
@@ -612,12 +671,12 @@ fn card_author_is_scope_operator_or_local_and_nothing_else() {
     let f = fixture(fake.clone(), consent, "card-local");
     let script = "return 1;\n";
 
-    // A local caller's card reaches core as {"local": true} with no session,
-    // and core's fake accepts it because the flow declares a digest sink.
+    // A local caller's card reaches Cingulate with no session and with
+    // the local author form. Its flow must declare a digest sink.
     common::install(&f, &Caller::Local, script, &manifest());
-    let calls = fake.calls("flow.install_request");
+    let calls = fake.install_requests();
     assert_eq!(calls.len(), 1);
-    let local = &calls[0]["params"];
+    let local = &calls[0];
     assert_eq!(local["flow_install"]["author"], json!({ "local": true }));
     assert!(local.get("session_ref").is_none(), "{local:#}");
 
@@ -634,7 +693,7 @@ fn card_author_is_scope_operator_or_local_and_nothing_else() {
         r.map_err(|e| e.code),
         Err("local_install_needs_digest_sink".to_owned())
     );
-    assert_eq!(fake.calls("flow.install_request").len(), 1, "nothing sent");
+    assert_eq!(fake.install_requests().len(), 1, "nothing sent");
 
     // The consent host sends only the three author forms core accepts
     // (operator, scope, local), and never a session_ref, even when the
@@ -679,58 +738,60 @@ fn card_author_is_scope_operator_or_local_and_nothing_else() {
 }
 
 #[test]
-fn core_refusing_the_author_scope_is_a_clear_install_error() {
+fn cingulate_refusal_is_a_clear_install_error_and_retry_uses_the_new_author_scope() {
     let fake = Fake::new();
     let consent = Arc::new(CoreConsent::new(fake.clone()));
     let f = fixture(fake.clone(), consent, "card-scope-refused");
     let script = "return 1;\n";
-    let install_as = |caller: &Caller| {
+    let install_as = |scope| {
         f.module.handle(
-            caller,
+            &agent_on_scope("ag_synapse", scope),
             "flow.install",
             json!({ "script": script, "manifest": manifest().to_string() }),
         )
     };
 
-    // Core's records: a scope that has ended, and one with no agent.
-    for (scope_ref, agent, live) in [
-        ("scope-gone", Some("ag_synapse"), false),
-        ("scope-agentless", None, true),
-    ] {
-        fake.scopes.lock().unwrap().insert(
-            scope_ref.into(),
-            wire::CoreScope {
-                agent: agent.map(str::to_owned),
-                live,
-            },
-        );
-    }
-    // Core answers with a refusal of the scope: the install fails with core's
-    // refusal code as its error code, not as a consent outage or a lost
-    // reply. The version stays installed.
-    for (scope_ref, code) in [
-        ("scope-gone", "flow_install_scope_ended"),
-        ("scope-nobody-minted", "flow_install_scope_unknown"),
-        ("scope-agentless", "flow_install_scope_unknown"),
-    ] {
-        let r = install_as(&agent_on_scope("ag_synapse", scope_ref));
-        let e = r.expect_err("refused");
-        assert_eq!(e.code, code, "{scope_ref}: {e:?}");
-        assert!(e.message.contains("live agent session"), "{e:?}");
-    }
-    assert_eq!(f.module.rt.cards("host-flow").unwrap().len(), 1);
-
-    // Installing again from a route under a live scope sends the existing
-    // card with that live scope as its author, rather than the ended scope
-    // recorded when the card was first created.
-    let reply = install_as(&agent_on_scope("ag_synapse", "scope-live")).expect("raised");
-    assert_eq!(reply["state"], "pending");
-    let calls = fake.calls("flow.install_request");
-    let last = &calls.last().expect("sent")["params"];
-    assert_eq!(
-        last["flow_install"]["author"],
-        json!({ "scope": "scope-live" })
+    fake.enqueue(
+        "consent.request",
+        vec![Err(WireError::Refused {
+            code: "elicitation_requester_refused".into(),
+            message: "provider details".into(),
+        })],
     );
+    let error = install_as("scope-first").expect_err("refused");
+    assert_eq!(error.code, "consent_refused");
+    assert!(error.message.contains("elicitation_requester_refused"));
+    assert!(!error.message.contains("provider details"));
+    let cards = f.module.rt.cards("host-flow").unwrap();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].state, basal_core::cards::CardState::Refused);
+    assert_eq!(
+        f.module
+            .rt
+            .flow("host-flow")
+            .unwrap()
+            .unwrap()
+            .approved_version,
+        None
+    );
+
+    // A definitive refusal ends the attempt, but not the stored version.
+    let reply = install_as("scope-live").expect("raised");
+    assert_eq!(reply["state"], "pending");
+    assert_eq!(reply["attempt"], 2);
+    assert_eq!(reply["card_id"], cards[0].card_id);
+    let calls = fake.install_requests();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls[0]["flow_install"]["author"],
+        json!({"scope":"scope-first"})
+    );
+    assert_eq!(
+        calls[1]["flow_install"]["author"],
+        json!({"scope":"scope-live"})
+    );
+    assert_ne!(calls[0]["dedup_key"], calls[1]["dedup_key"]);
+    assert!(fake.calls("flow.install_request").is_empty());
 }
 
 #[derive(Default)]
@@ -807,7 +868,8 @@ fn routing_host_runs_install_decision_facts_ops_and_sinks_end_to_end() {
         "const a=await facts('SYNAPSE'); const b=await ops.call('mock','echo',{n:2}); await sink.digest('SYNAPSE',{title:'facts',body:'unknown'},'piggyback'); const s=await sink.status('SYNAPSE','ready'); return {state:a.activity.state.status,n:b.n,status:s.disposition};",
         &manifest(),
     );
-    approve(&fake, &f.module);
+    fake.settle_install("host-flow", 1, Some("approve"));
+    consent.poll_once().unwrap();
     let run = common::admit(&f, "host-flow", "one");
     f.module.engine.run_until_idle(50).unwrap();
     let done = f.module.rt.run(&run).unwrap();
@@ -838,12 +900,6 @@ fn stored_prefrontal_approval_dispatches_without_changing_manifest_bytes() {
         assert_eq!(tx.execute("UPDATE install_tool_policies SET module='prefrontal-core' WHERE flow_id='rename' AND op='board.read'", [])?, 1);
         Ok(())
     }).unwrap();
-    fake.enqueue(
-        "flow.install_status",
-        vec![Ok(
-            json!({"state":"active","code_hash":basal_proto::util::hex(&hash)}),
-        )],
-    );
     fake.enqueue("board.read", vec![Ok(json!({"read":true}))]);
     let run = common::admit(&f, "rename", "after-cut");
     f.module.engine.run_until_idle(50).unwrap();
@@ -854,6 +910,8 @@ fn stored_prefrontal_approval_dispatches_without_changing_manifest_bytes() {
     assert_eq!(fake.calls_to("prefrontal", "board.read").len(), 1);
     assert!(fake.calls_to("prefrontal-core", "board.read").is_empty());
     assert!(fake.calls("flow.install_request").is_empty());
+    assert!(fake.calls("flow.install_status").is_empty());
+    assert!(fake.install_requests().is_empty());
 }
 
 #[test]
@@ -1444,7 +1502,7 @@ fn sink_reply_missing_fields_and_wrong_types_are_unknown_outcomes() {
 #[test]
 fn operator_keyed_tools_retry_but_unfenceable_tools_do_not() {
     use basal_host::CallClass;
-    let fake = Fake::new();
+    let fake = Fake::new().with_consent_provider();
     let consent = Arc::new(CoreConsent::new(fake.clone()));
     let catalog = Arc::new(SubcCatalog::new(fake.clone()));
     let ops = Arc::new(
@@ -1513,47 +1571,40 @@ fn operator_keyed_tools_retry_but_unfenceable_tools_do_not() {
 }
 
 #[test]
-fn consent_refusal_codes_and_unknown_transport_are_typed() {
-    use basal_host::{ConsentError, InstallCard};
-    let fake = Fake::new();
+fn cingulate_install_refusals_and_transport_certainty_are_typed() {
+    use basal_host::InstallCard;
+    let fake = Fake::new().with_consent_provider();
     let consent = CoreConsent::new(fake.clone());
     let card = InstallCard {
         card_id: "card:f:v1:0123456789abcdef".into(),
         flow_id: "f".into(),
         version: 1,
-        fields: json!({"purpose":"Purpose","wire_author":{"operator":true},"code_hash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","code":{"script":"return 1;","manifest":"{\"id\":\"f\",\"version\":1}"},"placement":"machine:local","warnings":[],"dry_run_summary":{},"token_cap":null,"token_window":null}),
+        fields: json!({}),
     };
-    for code in [
-        "elicitation_requester_refused",
-        "flow_install_hash_mismatch",
-        "flow_install_manifest_mismatch",
-        "flow_install_unknown_agent",
-        "flow_install_claim_unsupported",
-        "elicitation_invalid_request",
-        "elicitation_unknown_kind",
+    let request = json!({"kind":"flow_install","dedup_key":"test-card","binding":{"flow_id":"f","version":1,"attempt":1}});
+    for (code, message) in [
+        ("elicitation_requester_refused", "requester not admitted"),
+        ("elicitation_invalid_request", "invalid envelope"),
+        ("elicitation_unknown_kind", "kind not available"),
     ] {
-        fake.enqueue(
-            "flow.install_request",
-            vec![Err(WireError::Refused {
-                code: code.into(),
-                message: "reason".into(),
-            })],
-        );
+        let refusal = WireError::Refused {
+            code: code.into(),
+            message: message.into(),
+        };
+        fake.enqueue("consent.request", vec![Err(refusal.clone())]);
         assert_eq!(
-            consent.raise(&card),
-            Err(ConsentError::Refused(format!("{code}: reason")))
+            consent.file_install(wire::CONSENT, &request, &card),
+            Err(refusal)
         );
     }
     for e in [
         WireError::Unknown("lost".into()),
         WireError::NeverSent("not written".into()),
     ] {
-        fake.enqueue("flow.install_request", vec![Err(e)]);
-        assert!(matches!(
-            consent.raise(&card),
-            Err(ConsentError::Unavailable(_))
-        ));
+        fake.enqueue("consent.request", vec![Err(e.clone())]);
+        assert_eq!(consent.file_install(wire::CONSENT, &request, &card), Err(e));
     }
+    assert!(fake.calls("flow.install_request").is_empty());
 }
 
 struct ChangeCatalogAfterIntent(Arc<Fake>);

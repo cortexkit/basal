@@ -34,6 +34,8 @@ pub struct DecisionCards {
     pub cards: Vec<(String, String, Vec<Value>)>,
     /// Open cards by dedup key, as an index into `cards`.
     pub open: BTreeMap<String, usize>,
+    install_cards: BTreeMap<String, Value>,
+    next_install: usize,
     /// Answers not yet acknowledged, with their cursor.
     pub answers: Vec<(i64, Value)>,
     pub cursor: i64,
@@ -48,13 +50,17 @@ impl Fake {
     /// Lists [`CONSENT`] in the catalog as a `consent/v1` provider, so new
     /// decision cards are raised on it.
     pub fn with_consent_provider(self: Arc<Self>) -> Arc<Self> {
-        self.catalog.lock().unwrap()["modules"]
-            .as_array_mut()
-            .unwrap()
-            .push(
+        self.list_consent_provider();
+        self
+    }
+    pub fn list_consent_provider(&self) {
+        let mut catalog = self.catalog.lock().unwrap();
+        let modules = catalog["modules"].as_array_mut().unwrap();
+        if !modules.iter().any(|module| module["module_id"] == CONSENT) {
+            modules.push(
                 json!({"module_id":CONSENT,"capabilities":{"provides":["consent/v1"]},"roles":[]}),
             );
-        self
+        }
     }
     pub fn new() -> Arc<Self> {
         let f = Arc::new(Self::default());
@@ -174,6 +180,11 @@ impl Fake {
             "agent.list" => Ok(
                 json!({"agents":[{"agent_id":"ag_synapse","name":"SYNAPSE","name_version":1,"tag":"synapse","labels":[],"role":"head","project_id":"pj-synapse","workspace_id":"synapse","sleep":false,"wake_policy_version":1,"reachability":{"state":"unknown"},"created_at":0,"residence":{"machine_id":"local","harness":"opencode","address_json":{"version":1,"server":"local","session":"ses-author"},"residence_epoch":1,"residence_state":"live"}}]}),
             ),
+            "consent.request"
+                if matches!(params["kind"].as_str(), Some("flow_install" | "package")) =>
+            {
+                self.install_card_request(params)
+            }
             "consent.request" => self.flow_decision_request(params),
             "flow.install_request" => flow_install_request(&self.scopes.lock().unwrap(), params),
             "flow.install_status" => install_status(&self.installs.lock().unwrap(), params),
@@ -187,6 +198,9 @@ impl Fake {
                 if let Some(index) = index {
                     decisions.open.retain(|_, open| *open != index);
                 }
+                decisions
+                    .install_cards
+                    .retain(|_, card| card["elicitation_id"] != params["elicitation_id"]);
                 Ok(json!({"state":"withdrawn","elicitation_id":params["elicitation_id"]}))
             }
             // Every unacknowledged answer after `since`, in one page.
@@ -700,6 +714,57 @@ fn check_flow_decision(params: &Value) -> Result<(), (&'static str, String)> {
 }
 
 impl Fake {
+    fn install_card_request(&self, params: &Value) -> Result<Value, WireError> {
+        if *self.requester.lock().unwrap() != BASAL {
+            return Err(WireError::Refused {
+                code: "elicitation_requester_refused".into(),
+                message: "only reserved:basal may raise install cards".into(),
+            });
+        }
+        let key = params["dedup_key"]
+            .as_str()
+            .filter(|_| params["binding"].is_object() && params.get("flow_decision").is_none());
+        let Some(key) = key else {
+            return Err(WireError::Refused {
+                code: "elicitation_invalid_request".into(),
+                message: "install cards require a binding and dedup key".into(),
+            });
+        };
+        let mut cards = self.decisions.lock().unwrap();
+        if let Some(existing) = cards.install_cards.get(key) {
+            return Ok(json!({"elicitation_id": existing["elicitation_id"]}));
+        }
+        cards.next_install += 1;
+        let id = format!("el_install_{}", cards.next_install);
+        let mut card = params.clone();
+        card["elicitation_id"] = json!(id);
+        cards.install_cards.insert(key.into(), card);
+        Ok(json!({"elicitation_id": id}))
+    }
+
+    pub fn settle_install(&self, flow: &str, version: u32, choice: Option<&str>) -> Value {
+        let mut cards = self.decisions.lock().unwrap();
+        let key = cards
+            .install_cards
+            .iter()
+            .find(|(_, card)| {
+                let body = &card[card["kind"].as_str().unwrap()];
+                (body["flow_id"] == flow || body["package"] == flow) && body["version"] == version
+            })
+            .map(|(key, _)| key.clone())
+            .expect("open install card");
+        let mut answer = cards.install_cards.remove(&key).unwrap();
+        if let Some(choice) = choice {
+            answer["state"] = json!("answered");
+            answer["answered_choice_id"] = json!(choice);
+        } else {
+            answer["state"] = json!("expired");
+        }
+        drop(cards);
+        self.deliver(answer.clone());
+        answer
+    }
+
     /// The provider taking a `flow_decision` request: refused unless the
     /// requester is basal and the request passes the contract's checks; under the key of a
     /// card still open, that card is updated and keeps its id; otherwise a
@@ -826,6 +891,14 @@ impl Fake {
             .iter()
             .filter(|(destination, v)| destination == module && v["method"] == op)
             .map(|(_, v)| v.clone())
+            .collect()
+    }
+
+    pub fn install_requests(&self) -> Vec<Value> {
+        self.calls_to(CONSENT, "consent.request")
+            .into_iter()
+            .map(|mut call| call["params"].take())
+            .filter(|params| matches!(params["kind"].as_str(), Some("flow_install" | "package")))
             .collect()
     }
 }
