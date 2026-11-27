@@ -7,7 +7,7 @@ use basal_host::consent::{Consent, DecisionSink};
 use basal_host::transport::WireError;
 use basal_host::{
     CardDecision, Catalog, ConsentError, EventDecl, InstallCard, MockCatalog, MockConsent, OpDecl,
-    mock::MockHost,
+    OpKind, mock::MockHost,
 };
 use basal_module::module::Hosts;
 
@@ -494,4 +494,619 @@ fn observation_rejects_model_tag_on_an_ordinary_policy() {
             }),
         )
     });
+}
+
+fn person() -> Value {
+    persona(json!({"kind":"person"}))
+}
+
+fn declare(f: &Fixture, module: &str, op: &str, kind: OpKind) {
+    f.catalog.set_op(
+        module,
+        op,
+        OpDecl {
+            kind: Some(kind),
+            cause_echo: false,
+            shell_capable: false,
+        },
+    );
+}
+
+fn register_persona(f: &Fixture, m: &Value) -> Value {
+    f.module
+        .handle(
+            &Caller::Core,
+            "package.register",
+            register_args(SCRIPT, m, person()),
+        )
+        .unwrap_or_else(|err| panic!("manifest {m}: {err:?}"))
+}
+
+#[test]
+fn register_approves_board_tidy_with_own_agent_audience_targets() {
+    let f = setup("persona-board-tidy");
+    let m: Value = serde_json::from_str(include_str!(
+        "../../../../templates/board-tidy/manifest.json"
+    ))
+    .unwrap();
+    for grant in m["ops"].as_array().unwrap() {
+        declare(
+            &f,
+            grant["module"].as_str().unwrap(),
+            grant["op"].as_str().unwrap(),
+            OpKind::Query,
+        );
+    }
+    let reply = register_persona(&f, &m);
+    assert_eq!(reply["state"], "approved");
+    assert_eq!(reply["approval"], json!({"kind":"persona"}));
+    assert_eq!(
+        reply["persona"],
+        json!({"approved":true,"reason":null,"grew":[],"card":"none"})
+    );
+    assert_eq!(reply["card_id"], Value::Null);
+    assert_eq!(count(&f, "package_cards"), 0);
+    assert!(f.consent.cards().is_empty());
+}
+
+#[test]
+fn register_files_cards_for_each_reachable_bound_violation() {
+    let f = setup("persona-bound-cards");
+    let cost = json!({"per_run":0.1,"usd":1.0,"window":"1h"});
+    let audience = json!({"kind":"global"});
+    declare(&f, "prefrontal", "board.read", OpKind::Query);
+    f.catalog.set_tool_contract(
+        "mock",
+        "echo",
+        json!({
+            "capabilities":["llm.classify/v1"],"modes":["flow"],"input_schema":{"type":"object"}
+        }),
+    );
+    let cases = [
+        (
+            "bound_op_model_tool",
+            json!({"ops":[{"module":"mock","op":"echo"}],"model_cost_usd":cost}),
+        ),
+        ("bound_model_cost", json!({"model_cost_usd":cost})),
+        (
+            "bound_op_for_target",
+            json!({"audience":audience,"ops":[{"module":"mock","op":"send","for_target":"delegate"}]}),
+        ),
+        (
+            "bound_net",
+            json!({"net":{"fetch":[{"host":"example.com"}]}}),
+        ),
+        ("bound_fs_write", json!({"fs":{"write":[f.dir]}})),
+        ("bound_fs_read", json!({"fs":{"read":[f.dir]}})),
+        (
+            "bound_private_content_providers",
+            json!({"private_content_providers":["example-provider"]}),
+        ),
+        (
+            "bound_claims",
+            json!({"claims":[{"agent":"$self","source_kind":"example"}]}),
+        ),
+        (
+            "bound_facts",
+            json!({"audience":audience,"facts":{"targets":["$audience"]}}),
+        ),
+        (
+            "bound_sink_room",
+            json!({"audience":{"kind":"agent","id":"$self"},"sinks":[{"kind":"room","room_id":"rm_fleet"}]}),
+        ),
+        (
+            "bound_sink_target",
+            json!({"audience":audience,"sinks":[{"agent":"$audience","digest_max":"silent"}]}),
+        ),
+        (
+            "bound_break_through",
+            json!({"sinks":[{"agent":"$self","digest_max":"wake","break_through":true}]}),
+        ),
+        (
+            "bound_board_target",
+            json!({"audience":audience,"board":[{"agent":"$audience","title":"My work"}]}),
+        ),
+        (
+            "bound_status_target",
+            json!({"audience":audience,"status":["$audience"]}),
+        ),
+        (
+            "bound_board_read_target",
+            json!({"audience":audience,"board_read":["$audience"],"ops":[{"module":"prefrontal","op":"board.read"}]}),
+        ),
+        ("bound_audience", json!({"audience":audience})),
+        ("bound_max_targets", json!({"max_targets":1})),
+        (
+            "bound_template",
+            json!({"params":{"count":{"type":"integer","min":1,"max":2}},"template":{"max_per_agent":1,"max_lifetime":"1h"}}),
+        ),
+    ];
+    let expected = cases.len();
+    for (reason, grants) in cases {
+        let mut m = package(&reason.replace('_', "-"));
+        m.as_object_mut()
+            .unwrap()
+            .extend(grants.as_object().unwrap().clone());
+        let reply = register_persona(&f, &m);
+        assert_eq!(reply["state"], "pending", "{m}");
+        assert_eq!(reply["outcome"], "card_raised", "{m}");
+        assert!(reply["card_id"].is_string(), "{m}");
+        assert_eq!(
+            reply["persona"],
+            json!({"approved":false,"reason":reason,"grew":[],"card":"filed"}),
+            "{m}"
+        );
+    }
+    assert_eq!(f.consent.cards().len(), expected);
+    for (code, grants) in [
+        (
+            "pack_runtime_unavailable",
+            json!({"destinations":[{"key":"main","kind":"room"}]}),
+        ),
+        ("package_names_agent", json!({"status":[OWNER]})),
+        (
+            "install_refused",
+            json!({"ops":[{"module":"mock","op":"not-declared"}]}),
+        ),
+        (
+            "model_cost_cap_required",
+            json!({"ops":[{"module":"mock","op":"echo"}]}),
+        ),
+    ] {
+        let mut m = package("persona-earlier-refusals");
+        m.as_object_mut()
+            .unwrap()
+            .extend(grants.as_object().unwrap().clone());
+        let err = f
+            .module
+            .handle(
+                &Caller::Core,
+                "package.register",
+                register_args(SCRIPT, &m, person()),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, code, "{m}: {err:?}");
+        if code == "install_refused" {
+            assert!(format!("{err:?}").contains("UnknownOp"));
+        }
+        assert_eq!(
+            err.detail.unwrap()["persona"],
+            json!({"approved":false,"reason":null,"grew":[],"card":"none"})
+        );
+    }
+    assert_eq!(count(&f, "package_versions"), expected as i64);
+    assert_eq!(f.consent.cards().len(), expected);
+}
+
+#[test]
+fn ensure_approves_an_unoffered_version_and_preserves_the_cached_reply() {
+    let f = setup("persona-ensure-unoffered");
+    let id = "persona-ensure-unoffered";
+    let mut m = package(id);
+    m["ops"] = json!([{"module":"mock","op":"echo"}]);
+    f.module
+        .rt
+        .register_package(SCRIPT, &m.to_string())
+        .unwrap();
+    let ensure = |args| f.module.handle(&Caller::Core, "flow.instance.ensure", args);
+    let plain = ensure_args(id);
+    let mut args = plain.clone();
+    args["persona"] = person();
+    let reply = ensure(args.clone()).unwrap();
+    assert_eq!(reply["approval"], json!({"kind":"persona"}));
+    assert_eq!(
+        reply["persona"],
+        json!({"approved":true,"reason":null,"grew":[],"card":"none"})
+    );
+    assert_eq!(ensure(plain.clone()).unwrap(), reply);
+    assert_eq!(count(&f, "package_cards"), 0);
+    for flow_id in [id, reply["flow_id"].as_str().unwrap()] {
+        let status = f
+            .module
+            .handle(
+                &Caller::Operator,
+                "flow.install_status",
+                json!({"flow_id":flow_id}),
+            )
+            .unwrap();
+        assert_eq!(status["state"], "active");
+        assert_eq!(status["approval"], json!({"kind":"persona"}));
+    }
+    let reads = f.catalog.tool_contract_reads();
+    f.catalog
+        .fail_op_lookup(Some(WireError::Unreadable("offline".into())));
+    let mut next_plain = plain;
+    next_plain["generation"] = json!(2);
+    let next = ensure(next_plain).unwrap();
+    assert_eq!(next["approval"], json!({"kind":"persona"}));
+    assert!(next.get("persona").is_none());
+    args["generation"] = json!(2);
+    assert_eq!(ensure(args.clone()).unwrap(), next);
+    args["persona"]["source"] = json!({"kind":"module","module":"wrong"});
+    assert_eq!(
+        ensure(args.clone()).unwrap_err().code,
+        "persona_source_mismatch"
+    );
+    args["generation"] = json!(3);
+    args["persona"] = person();
+    assert_eq!(ensure(args).unwrap()["persona"], reply["persona"]);
+    assert_eq!(f.catalog.tool_contract_reads(), reads);
+}
+
+#[test]
+fn ensure_pending_card_refusals_carry_the_stored_persona_reason() {
+    let f = setup("persona-ensure-card");
+    let id = "persona-ensure-card";
+    let m = package(id);
+    let reply = f
+        .module
+        .handle(
+            &Caller::Core,
+            "package.register",
+            json!({"script":SCRIPT,"manifest":m.to_string()}),
+        )
+        .unwrap();
+    let card = reply["card_id"].as_str().unwrap();
+    let mut args = ensure_args(id);
+    args["persona"] = person();
+    let ensure = |args| f.module.handle(&Caller::Core, "flow.instance.ensure", args);
+    let error = ensure(args.clone()).unwrap_err();
+    assert_eq!(error.code, "version_pending");
+    assert_eq!(
+        error.detail.unwrap(),
+        json!({"retryable":true,"persona":{
+            "approved":false,"reason":"persona_card_exists","grew":[],"card":"none"
+        }})
+    );
+    assert!(f.consent.decide(card, CardDecision::Reject, "operator"));
+    let error = ensure(args).unwrap_err();
+    assert_eq!(error.code, "version_not_approved");
+    assert_eq!(
+        error.detail.unwrap(),
+        json!({"persona":{
+            "approved":false,"reason":"persona_card_exists","grew":[],"card":"none"
+        }})
+    );
+    assert!(ensure(ensure_args(id)).unwrap_err().detail.is_none());
+    assert_eq!(count(&f, "instance_generations"), 0);
+}
+
+#[test]
+fn final_package_versions_omit_persona_including_a_drift_held_reregister() {
+    let f = setup("persona-final");
+    for (id, state, bound) in [
+        ("persona-drift-held", "declined", true),
+        ("persona-final-declined", "declined", false),
+        ("persona-final-revoked", "revoked", false),
+    ] {
+        let m = package(id);
+        if bound {
+            register_persona(&f, &m);
+        } else {
+            f.module
+                .rt
+                .register_package(SCRIPT, &m.to_string())
+                .unwrap();
+        }
+        f.module.rt.store().write(|tx| {
+            tx.execute("UPDATE package_approvals SET state=?2,approval_kind=NULL,approval_rule=NULL WHERE package=?1", [id, state])?;
+            if bound {
+                tx.execute("UPDATE package_personas SET reason='bound_op_unresolved' WHERE package=?1", [id])?;
+            }
+            Ok(())
+        }).unwrap();
+        let mut args = ensure_args(id);
+        args["persona"] = person();
+        let ensure = f
+            .module
+            .handle(&Caller::Core, "flow.instance.ensure", args)
+            .unwrap_err();
+        let register = f.module.handle(
+            &Caller::Core,
+            "package.register",
+            register_args(SCRIPT, &m, person()),
+        );
+        match state {
+            "declined" => {
+                assert_eq!(ensure.code, "version_not_approved");
+                let register = register.unwrap();
+                assert_eq!(register["state"], "declined");
+                assert!(register.get("persona").is_none());
+            }
+            "revoked" => {
+                assert_eq!(ensure.code, "version_revoked");
+                let register = register.unwrap_err();
+                assert_eq!(register.code, "version_revoked");
+                assert!(
+                    register
+                        .detail
+                        .as_ref()
+                        .and_then(|d| d.get("persona"))
+                        .is_none()
+                );
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            ensure
+                .detail
+                .as_ref()
+                .and_then(|d| d.get("persona"))
+                .is_none()
+        );
+    }
+    assert_eq!(count(&f, "package_personas"), 1);
+    assert_eq!(count(&f, "package_cards"), 0);
+}
+
+#[test]
+fn ensure_attaches_to_an_imported_version_without_observation_and_rejects_other_ids() {
+    let f = setup("persona-attach-import");
+    let id = "persona-attach-import";
+    let mut m = package(id);
+    m["ops"] = json!([{"module":"mock","op":"send"}]);
+    f.module
+        .rt
+        .register_package(SCRIPT, &m.to_string())
+        .unwrap();
+    f.module.rt.store().write(|tx| {
+        tx.execute("UPDATE package_approvals SET state='approved',approval_kind='import' WHERE package=?1", [id])?;
+        Ok(())
+    }).unwrap();
+    let ensure = |args| f.module.handle(&Caller::Core, "flow.instance.ensure", args);
+    let mut args = ensure_args(id);
+    args["generation"] = json!(2);
+    let plain = ensure(args.clone()).unwrap();
+    args["persona"] = person();
+    args["generation"] = json!(1);
+    assert_eq!(ensure(args.clone()).unwrap_err().code, "generation_stale");
+    args["generation"] = json!(2);
+    assert_eq!(ensure(args.clone()).unwrap(), plain);
+    assert_eq!(count(&f, "package_personas"), 0);
+    let reads = f.catalog.tool_contract_reads();
+    f.catalog
+        .fail_op_lookup(Some(WireError::Unreadable("offline".into())));
+    args["generation"] = json!(3);
+    let attached = ensure(args.clone()).unwrap();
+    assert!(attached.get("approval").is_none());
+    assert_eq!(
+        attached["persona"],
+        json!({"approved":false,"reason":null,"grew":[],"card":"none"})
+    );
+    args["generation"] = json!(4);
+    args["persona"]["source"] = json!({"kind":"agent","agent_id":OWNER});
+    args["persona"]["digest"] = json!("b".repeat(64));
+    assert_eq!(
+        ensure(args.clone()).unwrap()["persona"],
+        attached["persona"]
+    );
+    args["generation"] = json!(5);
+    args["persona"]["id"] = json!("another");
+    let conflict = ensure(args).unwrap_err();
+    assert_eq!(conflict.code, "persona_conflict");
+    assert_eq!(conflict.detail.unwrap()["persona"], attached["persona"]);
+    assert_eq!(f.catalog.tool_contract_reads(), reads);
+    f.module
+        .rt
+        .store()
+        .read(|conn| {
+            let row: (String, String, String, Option<String>) = conn.query_row(
+                "SELECT persona_id,digest,source,op_kinds FROM package_personas WHERE package=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+            assert_eq!(
+                row,
+                (
+                    "test.persona-1".into(),
+                    "a".repeat(64),
+                    "{\"kind\":\"person\"}".into(),
+                    None
+                )
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn next_version(m: &Value) -> Value {
+    let mut next = m.clone();
+    next["version"] = json!(2);
+    next["changes"] = json!("Revises the package grants.");
+    next
+}
+
+#[test]
+fn register_reports_the_exact_sorted_growth_and_accepts_identical_grants() {
+    let f = setup("persona-growth");
+    let digest = |cap| json!([{"agent":"$self","digest_max":cap}]);
+    let op = json!([{"module":"mock","op":"echo"}]);
+    let cases = [
+        (
+            "adds-op",
+            json!({}),
+            json!({"ops":op}),
+            json!([{"kind":"op_added","item":"mock.echo"}]),
+        ),
+        (
+            "louder",
+            json!({"sinks":digest("piggyback")}),
+            json!({"sinks":digest("wake")}),
+            json!([{"kind":"digest_louder","item":"wake"}]),
+        ),
+        (
+            "first-digest",
+            json!({}),
+            json!({"sinks":digest("wake")}),
+            json!([{"kind":"sink_added","item":"digest"}]),
+        ),
+        (
+            "adds-target",
+            json!({}),
+            json!({"status":["$self"],"board":[{"agent":"$self","title":"Work"}]}),
+            json!([
+                {"kind":"target_added","item":"board"},{"kind":"target_added","item":"status"}
+            ]),
+        ),
+        (
+            "adds-many",
+            json!({"sinks":digest("piggyback")}),
+            json!({"ops":op,"sinks":digest("wake"),"status":["$self"]}),
+            json!([
+                {"kind":"digest_louder","item":"wake"},{"kind":"op_added","item":"mock.echo"},{"kind":"target_added","item":"status"}
+            ]),
+        ),
+        (
+            "mutates",
+            json!({"ops":op}),
+            json!({"ops":op}),
+            json!([{"kind":"op_mutate","item":"mock.echo"}]),
+        ),
+        (
+            "identical",
+            json!({"ops":op,"sinks":digest("wake")}),
+            json!({}),
+            json!([]),
+        ),
+    ];
+    for (name, before, after, grew) in cases {
+        let mut m = package(&format!("persona-growth-{name}"));
+        m.as_object_mut()
+            .unwrap()
+            .extend(before.as_object().unwrap().clone());
+        assert_eq!(
+            register_persona(&f, &m)["approval"],
+            json!({"kind":"persona"})
+        );
+        let mut next = next_version(&m);
+        next.as_object_mut()
+            .unwrap()
+            .extend(after.as_object().unwrap().clone());
+        if name == "mutates" {
+            declare(&f, "mock", "echo", OpKind::Mutate);
+        }
+        let reply = register_persona(&f, &next);
+        if name == "mutates" {
+            declare(&f, "mock", "echo", OpKind::Query);
+        }
+        if name == "identical" {
+            assert_eq!(reply["approval"], json!({"kind":"persona"}));
+            assert_eq!(
+                reply["persona"],
+                json!({"approved":true,"reason":null,"grew":[],"card":"none"})
+            );
+        } else {
+            assert_eq!(reply["state"], "pending");
+            assert_eq!(
+                reply["persona"],
+                json!({"approved":false,"reason":"persona_grew","grew":grew,"card":"filed"}),
+                "{name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn register_treats_retained_mutation_as_growth_over_unobserved_baselines() {
+    let f = setup("persona-growth-unobserved");
+    for (id, is_template, retain) in [
+        ("import-baseline", false, true),
+        ("template-baseline", true, true),
+        ("import-removed-op", false, false),
+        ("template-removed-op", true, false),
+    ] {
+        let mut m = package(id);
+        m["ops"] = json!([{"module":"mock","op":"send"}]);
+        let mut next = next_version(&m);
+        if is_template {
+            m["params"] = json!({"count":{"type":"integer","min":1,"max":2}});
+            m["template"] = json!({"max_per_agent":1,"max_lifetime":"1h"});
+            let reply = register_persona(&f, &m);
+            assert_eq!(reply["persona"]["reason"], "bound_template");
+            assert!(f.consent.decide(
+                reply["card_id"].as_str().unwrap(),
+                CardDecision::Approve,
+                "operator"
+            ));
+        } else {
+            f.module
+                .rt
+                .register_package(SCRIPT, &m.to_string())
+                .unwrap();
+            f.module.rt.store().write(|tx| {
+                tx.execute("UPDATE package_approvals SET state='approved',approval_kind='import' WHERE package=?1", [id])?;
+                Ok(())
+            }).unwrap();
+        }
+        if !retain {
+            next.as_object_mut().unwrap().remove("ops");
+        }
+        let status = &register_persona(&f, &next)["persona"];
+        if retain {
+            assert_eq!(
+                status,
+                &json!({"approved":false,"reason":"persona_grew","grew":[{"kind":"op_mutate","item":"mock.send"}],"card":"filed"})
+            );
+        } else {
+            assert_eq!(
+                status,
+                &json!({"approved":true,"reason":null,"grew":[],"card":"none"})
+            );
+        }
+    }
+}
+
+#[test]
+fn ensure_uses_source_bound_growth_then_card_reason_precedence() {
+    let f = setup("persona-reason-order");
+    for (reason, source, bound_fails, grows) in [
+        (
+            "persona_source_agent",
+            json!({"kind":"agent","agent_id":OWNER}),
+            true,
+            true,
+        ),
+        ("bound_net", json!({"kind":"person"}), true, true),
+        ("persona_grew", json!({"kind":"person"}), false, true),
+        (
+            "persona_card_exists",
+            json!({"kind":"person"}),
+            false,
+            false,
+        ),
+    ] {
+        let id = format!("reason-{}", reason.replace('_', "-"));
+        let first = package(&id);
+        assert_eq!(register_persona(&f, &first)["state"], "approved");
+        let mut next = next_version(&first);
+        if bound_fails {
+            next["net"] = json!({"fetch":[{"host":"example.com"}]});
+        }
+        if grows {
+            next["ops"] = json!([{"module":"mock","op":"echo"}]);
+        }
+        let filed = f
+            .module
+            .handle(
+                &Caller::Core,
+                "package.register",
+                json!({"script":SCRIPT,"manifest":next.to_string()}),
+            )
+            .unwrap();
+        assert!(filed["card_id"].is_string());
+        let err = f.module.handle(&Caller::Core, "flow.instance.ensure", json!({
+            "package":id,"version":2,"agent_id":OWNER,"generation":1,"persona":persona(source)
+        })).unwrap_err();
+        assert_eq!(err.code, "version_pending");
+        let grew = if grows {
+            json!([{"kind":"op_added","item":"mock.echo"}])
+        } else {
+            json!([])
+        };
+        assert_eq!(
+            err.detail.unwrap()["persona"],
+            json!({"approved":false,"reason":reason,"grew":grew,"card":"none"})
+        );
+    }
+    assert_eq!(count(&f, "instance_generations"), 0);
 }

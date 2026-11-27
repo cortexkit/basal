@@ -34,6 +34,10 @@ pub enum PackageError {
         owner: String,
     },
     PersonaConflict(PersonaStatus),
+    PersonaRefused {
+        refusal: Box<PackageError>,
+        status: Option<PersonaStatus>,
+    },
     Install(InstallError),
     Store(CoreError),
 }
@@ -42,6 +46,26 @@ fn refused(code: &'static str) -> PackageError {
     PackageError::Refused {
         code,
         current: None,
+    }
+}
+
+fn with_persona_status(
+    conn: &Connection,
+    package: &str,
+    version: u32,
+    refusal: PackageError,
+) -> PackageError {
+    match refusal {
+        PackageError::Store(_)
+        | PackageError::OwnedByOtherModule { .. }
+        | PackageError::PersonaConflict(_) => refusal,
+        _ => match persona_admission::status(conn, package, version) {
+            Ok(status) => PackageError::PersonaRefused {
+                refusal: Box::new(refusal),
+                status,
+            },
+            Err(error) => error.into(),
+        },
     }
 }
 
@@ -200,6 +224,15 @@ pub fn get(conn: &Connection, package: &str, version: u32) -> crate::Result<Opti
     .transpose()
 }
 
+fn stored_manifest(
+    conn: &Connection,
+    package: &str,
+    version: u32,
+) -> Result<Manifest, PackageError> {
+    let stored = get(conn, package, version)?.ok_or_else(|| refused("not_found"))?;
+    Manifest::parse_stored(&stored.manifest).map_err(|e| CoreError::Corrupt(e.to_string()).into())
+}
+
 pub(crate) fn approved(conn: &Connection, flow_id: &str) -> crate::Result<Option<Approved>> {
     let pair = conn.query_row(
         "SELECT package, approved_version FROM flows WHERE flow_id=?1 AND package IS NOT NULL AND approved_version IS NOT NULL AND removed=0 AND NOT EXISTS (SELECT 1 FROM instance_revocations r WHERE r.flow_id=flows.flow_id AND r.version=flows.approved_version)",
@@ -352,14 +385,14 @@ fn decide<T>(
 }
 
 fn generation(
-    tx: &Transaction,
+    conn: &Connection,
     package: &str,
     agent: &str,
     incoming: i64,
     op: &str,
     version: Option<u32>,
 ) -> Result<Option<Value>, PackageError> {
-    let row = tx.query_row(
+    let row = conn.query_row(
         "SELECT generation, operation, version, reply FROM instance_generations WHERE package=?1 AND agent_id=?2",
         params![package, agent], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<u32>>(2)?, r.get::<_, String>(3)?)),
     ).optional()?;
@@ -631,16 +664,25 @@ impl Runtime {
             if let Some(persona) = persona {
                 caller.check_persona_source(persona)?;
             }
-            if let Some(catalog) = catalog {
-                catalog.validate(&manifest)?;
-            }
-            let (new, needs_validation) = registration_needs_validation(
-                conn,
-                &manifest,
-                &hash,
-                intake_error.as_ref(),
-                catalog,
-            )?;
+            let validate = || {
+                if let Some(catalog) = catalog {
+                    catalog.validate(&manifest)?;
+                }
+                registration_needs_validation(
+                    conn,
+                    &manifest,
+                    &hash,
+                    intake_error.as_ref(),
+                    catalog,
+                )
+            };
+            let (new, needs_validation) = validate().map_err(|error| {
+                if persona.is_some() {
+                    with_persona_status(conn, &manifest.id, manifest.version, error)
+                } else {
+                    error
+                }
+            })?;
             Ok((new, needs_validation, unowned))
         };
         let (new, needs_validation, unowned) = self.store().read(|conn| Ok(check(conn)))??;
@@ -815,14 +857,69 @@ impl Runtime {
         agent: &str,
         incoming: i64,
     ) -> Result<Value, PackageError> {
-        self.store().read(|conn| {
-            Ok(check_instance_owner(conn, package, caller).and_then(|()| {
-                match version_refusal(conn, package, version, true)? {
-                    Some(code) => Err(refused(code)),
-                    None => Ok(()),
+        self.ensure_instance_with_persona(caller, package, version, agent, incoming, None)
+    }
+
+    pub fn ensure_instance_with_persona(
+        &self,
+        caller: PackageReconciler<'_>,
+        package: &str,
+        version: u32,
+        agent: &str,
+        incoming: i64,
+        persona: Option<&Persona>,
+    ) -> Result<Value, PackageError> {
+        self.ensure_instance_inner(
+            caller,
+            (package, version),
+            agent,
+            incoming,
+            persona,
+            #[cfg(test)]
+            || {},
+        )
+    }
+
+    fn ensure_instance_inner(
+        &self,
+        caller: PackageReconciler<'_>,
+        (package, version): (&str, u32),
+        agent: &str,
+        incoming: i64,
+        persona: Option<&Persona>,
+        #[cfg(test)] before_commit: impl FnOnce(),
+    ) -> Result<Value, PackageError> {
+        let preflight = |conn: &Connection| -> Result<_, PackageError> {
+            check_instance_owner(conn, package, caller)?;
+            if let Some(persona) = persona {
+                PackageRegistrar::Reconciler(caller).check_persona_source(persona)?;
+                if let Some(code) = version_refusal(conn, package, version, true)?
+                    && persona_admission::status(conn, package, version)?.is_none()
+                {
+                    return Err(PackageError::PersonaRefused {
+                        refusal: Box::new(refused(code)),
+                        status: None,
+                    });
                 }
-            }))
-        })??;
+                // A resend or rejected generation cannot write a persona record.
+                // The writer still checks generation and current version state.
+                match generation(conn, package, agent, incoming, "ensure", Some(version)) {
+                    Ok(None) => return stored_manifest(conn, package, version).map(Some),
+                    Err(PackageError::Store(e)) => return Err(e.into()),
+                    Ok(Some(_)) | Err(_) => {}
+                }
+            } else if let Some(code) = version_refusal(conn, package, version, true)? {
+                return Err(refused(code));
+            }
+            Ok(None)
+        };
+        let prepared = self
+            .store()
+            .read(|conn| Ok(preflight(conn)))??
+            .as_ref()
+            .map(|manifest| persona_admission::prepare(self, manifest, None))
+            .transpose()?
+            .flatten();
         use crate::agent_retirement as identity;
         let seen = identity::before_read(self, agent)?;
         // The catalog may page core's agent list over the network. Resolve it
@@ -833,8 +930,28 @@ impl Runtime {
             .catalog()
             .agent_id(agent)
             .map(|id| id.as_deref() == Some(agent));
+        #[cfg(test)]
+        before_commit();
         let commit = |tx: &Transaction<'_>, reconfirmed| {
             check_instance_owner(tx, package, caller)?;
+            let cached = if persona.is_some() {
+                generation(tx, package, agent, incoming, "ensure", Some(version))?
+            } else {
+                None
+            };
+            let mut manifest = None;
+            let status = if let Some(persona) = persona.filter(|_| cached.is_none()) {
+                // A version that stays pending still records why. This does not
+                // consume the generation: an ensure can retry after approval.
+                let stored = stored_manifest(tx, package, version)?;
+                let transition = persona_admission::transition(tx, &stored, persona, prepared)?;
+                let status =
+                    transition.apply(tx, &stored, persona, self.config().clock.now_ms())?;
+                manifest = Some(stored);
+                status
+            } else {
+                None
+            };
             if let Some(code) = version_refusal(tx, package, version, true)? {
                 return Err(refused(code));
             }
@@ -856,13 +973,18 @@ impl Runtime {
             if install::revocation(tx, &id, version)?.is_some() {
                 return Err(refused("version_revoked"));
             }
-            if let Some(reply) = generation(tx, package, agent, incoming, "ensure", Some(version))?
-            {
+            let cached = if persona.is_some() {
+                cached
+            } else {
+                generation(tx, package, agent, incoming, "ensure", Some(version))?
+            };
+            if let Some(reply) = cached {
                 return Ok(reply);
             }
-            let p = get(tx, package, version)?.ok_or_else(|| refused("not_found"))?;
-            let manifest = Manifest::parse_stored(&p.manifest)
-                .map_err(|e| CoreError::Corrupt(e.to_string()))?;
+            let manifest = match manifest {
+                Some(manifest) => manifest,
+                None => stored_manifest(tx, package, version)?,
+            };
             if manifest.params.is_some() {
                 return Err(refused("package_has_params"));
             }
@@ -897,8 +1019,6 @@ impl Runtime {
             // A same-version generation changes only ordering and removal.
             // In particular, a disabled schedule must not be reset by a resend.
             if previous != Some(version) {
-                let manifest = Manifest::parse_stored(&p.manifest)
-                    .map_err(|e| CoreError::Corrupt(e.to_string()))?;
                 if let Some(spec) = manifest.trigger.schedule {
                     let now = jiff::Timestamp::from_millisecond(self.config().clock.now_ms())
                         .map_err(|e| CoreError::Invalid(e.to_string()))?;
@@ -926,8 +1046,14 @@ impl Runtime {
                     .map_err(|e| CoreError::Invalid(e.to_string()))?;
                 schedule::table::enable(tx, &id, now)?;
             }
-            let reply =
+            let mut reply =
                 json!({"flow_id":id,"generation":incoming,"new":new,"previous_version":previous});
+            if persona_admission::approved(tx, package, version)? {
+                reply["approval"] = json!({"kind":"persona"});
+            }
+            if let Some(status) = status {
+                reply["persona"] = json!(status);
+            }
             record_generation(
                 tx,
                 package,
@@ -946,6 +1072,12 @@ impl Runtime {
             |r| refused(r.code()),
             |tx, reconfirmed| match commit(tx, reconfirmed) {
                 Err(PackageError::Store(error)) => Err(error),
+                Err(refusal) if persona.is_some() => {
+                    match with_persona_status(tx, package, version, refusal) {
+                        PackageError::Store(error) => Err(error),
+                        refusal => Ok(Err(refusal)),
+                    }
+                }
                 outcome => Ok(outcome),
             },
         )?;

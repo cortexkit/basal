@@ -17,12 +17,12 @@ struct Existing {
     status: PersonaStatus,
 }
 
-fn existing(conn: &Connection, manifest: &Manifest) -> crate::Result<Option<Existing>> {
+fn existing(conn: &Connection, package: &str, version: u32) -> crate::Result<Option<Existing>> {
     let row = conn.query_row(
         "SELECT a.state,p.persona_id,a.approval_kind='policy' AND a.approval_rule='persona',p.reason,p.grew
          FROM package_approvals a LEFT JOIN package_personas p USING(package,version)
          WHERE package=?1 AND version=?2",
-        params![manifest.id, manifest.version],
+        params![package, version],
         |r| Ok((r.get(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<bool>>(2)?,r.get(3)?,r.get::<_,Option<String>>(4)?)),
     ).optional()?;
     row.map(|(state, id, approved, reason, grew)| {
@@ -35,6 +35,28 @@ fn existing(conn: &Connection, manifest: &Manifest) -> crate::Result<Option<Exis
         Ok(Existing { state, id, status })
     })
     .transpose()
+}
+
+pub(super) fn status(
+    conn: &Connection,
+    package: &str,
+    version: u32,
+) -> crate::Result<Option<PersonaStatus>> {
+    Ok(match existing(conn, package, version)? {
+        Some(row) if matches!(row.state.as_str(), "declined" | "revoked") => None,
+        Some(row) => Some(row.status),
+        None => Some(PersonaStatus::default()),
+    })
+}
+
+pub(super) fn approved(conn: &Connection, package: &str, version: u32) -> crate::Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM package_approvals a JOIN package_personas p USING(package,version)
+         WHERE a.package=?1 AND a.version=?2 AND a.state='approved'
+         AND a.approval_kind='policy' AND a.approval_rule='persona')",
+        params![package, version],
+        |row| row.get(0),
+    )?)
 }
 
 fn decode_stored<T: serde::de::DeserializeOwned>(value: Option<&str>) -> crate::Result<Option<T>> {
@@ -172,7 +194,9 @@ pub(super) fn prepare(
     manifest: &Manifest,
     new_policies: Option<&ToolPolicies>,
 ) -> Result<Option<Prepared>, PackageError> {
-    let current = rt.store().read(|conn| existing(conn, manifest))?;
+    let current = rt
+        .store()
+        .read(|conn| existing(conn, &manifest.id, manifest.version))?;
     if current.is_some_and(|row| row.state != "pending" || row.id.is_some()) {
         return Ok(None);
     }
@@ -248,7 +272,7 @@ pub(super) fn transition(
     persona: &Persona,
     prepared: Option<Prepared>,
 ) -> Result<Transition, PackageError> {
-    if let Some(row) = existing(tx, manifest)? {
+    if let Some(row) = existing(tx, &manifest.id, manifest.version)? {
         if matches!(row.state.as_str(), "declined" | "revoked") {
             return Ok(Transition::Omit);
         }

@@ -46,7 +46,7 @@ use std::{
 use basal_core::card_render;
 use basal_core::cards::{Filing, FilingAttempt};
 use basal_core::manifest::{Manifest, ManifestError, duration_ms};
-use basal_core::packages::{CatalogPinState, PackageReconciler, PackageRegistrar};
+use basal_core::packages::{CatalogPinState, PackageError, PackageReconciler, PackageRegistrar};
 use basal_core::persona::{Persona, PersonaSource, PersonaStatus};
 use basal_core::switch_refile::{Refile, Subject};
 use basal_core::{Actor, CoreError, InstallError, InstallRequest, Resolution};
@@ -169,13 +169,19 @@ fn decode_persona<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Pers
 }
 
 fn persona_refusal(mut error: OpError, status: PersonaStatus) -> OpError {
-    if error.code != "version_revoked" {
-        let detail = error.detail.get_or_insert_with(|| json!({}));
-        if detail.get("persona").is_none() {
-            detail["persona"] = json!(status);
-        }
+    let detail = error.detail.get_or_insert_with(|| json!({}));
+    if detail.get("persona").is_none() {
+        detail["persona"] = json!(status);
     }
     error
+}
+
+fn add_persona_if_sent(error: OpError, sent: bool) -> OpError {
+    if sent {
+        persona_refusal(error, PersonaStatus::default())
+    } else {
+        error
+    }
 }
 
 fn consent_unavailable(message: &str) -> OpError {
@@ -811,7 +817,7 @@ impl Module {
         let result = match method {
             "package.register" => {
                 let sent_persona = params.get("persona").is_some();
-                let result = (|| {
+                let (registrar, p) = (|| {
                     let registrar = if *caller == Caller::Operator {
                         PackageRegistrar::Operator
                     } else {
@@ -827,43 +833,41 @@ impl Module {
                         }
                     }
                     let p: Register = serde_json::from_value(params).map_err(invalid_params)?;
-                    let registered = self
-                        .rt
-                        .register_package_with_persona(
-                            registrar,
-                            &p.script,
-                            &p.manifest,
-                            p.catalog.as_ref(),
-                            p.persona.as_ref(),
-                        )
-                        .map_err(|e| self.package_error(e))?;
-                    self.rt
-                        .recheck_moved_flows_after(None, Some(&registered.package));
-                    let filing = self.file_package_card_inner(
-                        &registered.package,
-                        registered.version,
-                        &registered.code_hash,
-                        registered.new,
-                        registered.validated_for_card,
-                    );
-                    let Some(mut status) = registered.persona else {
-                        return filing;
-                    };
-                    match filing {
-                        Ok(mut reply) => {
-                            if !reply["card_id"].is_null() {
-                                status.card = "filed";
-                            }
-                            reply["persona"] = json!(status);
-                            Ok(reply)
+                    Ok((registrar, p))
+                })()
+                .map_err(|error| add_persona_if_sent(error, sent_persona))?;
+                let registered = self
+                    .rt
+                    .register_package_with_persona(
+                        registrar,
+                        &p.script,
+                        &p.manifest,
+                        p.catalog.as_ref(),
+                        p.persona.as_ref(),
+                    )
+                    .map_err(|e| self.package_request_error(e, sent_persona))?;
+                self.rt
+                    .recheck_moved_flows_after(None, Some(&registered.package));
+                let filing = self.file_package_card_inner(
+                    &registered.package,
+                    registered.version,
+                    &registered.code_hash,
+                    registered.new,
+                    registered.validated_for_card,
+                );
+                let Some(mut status) = registered.persona else {
+                    return filing;
+                };
+                return match filing {
+                    Ok(mut reply) => {
+                        if !reply["card_id"].is_null() {
+                            status.card = "filed";
                         }
-                        Err(error) => Err(persona_refusal(error, status)),
+                        reply["persona"] = json!(status);
+                        Ok(reply)
                     }
-                })();
-                return if sent_persona {
-                    result.map_err(|error| persona_refusal(error, PersonaStatus::default()))
-                } else {
-                    result
+                    Err(error) if error.code == "version_revoked" => Err(error),
+                    Err(error) => Err(persona_refusal(error, status)),
                 };
             }
             "package.get" => {
@@ -874,32 +878,38 @@ impl Module {
                 self.rt.get_package(&p.package, p.version)
             }
             "flow.instance.ensure" => {
-                let reconciler = reconciler()?;
-                if params.get("persona").is_some() {
-                    self.require_approvals_import()?;
-                }
-                let p: Ensure = serde_json::from_value(params).map_err(invalid_params)?;
-                self.rt
-                    .check_package_instance_owner(reconciler, &p.package)
-                    .map_err(|e| self.package_error(e))?;
-                if let Some(persona) = &p.persona {
-                    PackageRegistrar::Reconciler(reconciler)
-                        .check_persona_source(persona)
+                let sent_persona = params.get("persona").is_some();
+                let (reconciler, p) = (|| {
+                    let reconciler = reconciler()?;
+                    if sent_persona {
+                        self.require_approvals_import()?;
+                    }
+                    let p: Ensure = serde_json::from_value(params).map_err(invalid_params)?;
+                    self.rt
+                        .check_package_instance_owner(reconciler, &p.package)
                         .map_err(|e| self.package_error(e))?;
-                }
-                self.refuse_moving(&p.agent_id)?;
-                let ensured = self.rt.ensure_instance_as(
+                    if let Some(persona) = &p.persona {
+                        PackageRegistrar::Reconciler(reconciler)
+                            .check_persona_source(persona)
+                            .map_err(|e| self.package_error(e))?;
+                    }
+                    self.refuse_moving(&p.agent_id)?;
+                    Ok((reconciler, p))
+                })()
+                .map_err(|error| add_persona_if_sent(error, sent_persona))?;
+                let ensured = self.rt.ensure_instance_with_persona(
                     reconciler,
                     &p.package,
                     p.version,
                     &p.agent_id,
                     p.generation,
+                    p.persona.as_ref(),
                 );
                 if ensured.is_ok() {
                     // A moved instance of this package may be approvable now.
                     self.rt.recheck_moved_flows_after(None, Some(&p.package));
                 }
-                ensured
+                return ensured.map_err(|e| self.package_request_error(e, sent_persona));
             }
             "flow.instance.remove" => {
                 let reconciler = reconciler()?;
@@ -953,25 +963,35 @@ impl Module {
         Ok(json!({"applied": applied}))
     }
 
-    fn package_error(&self, e: basal_core::packages::PackageError) -> OpError {
+    fn package_request_error(&self, error: PackageError, sent_persona: bool) -> OpError {
+        let fallback = sent_persona && !matches!(error, PackageError::PersonaRefused { .. });
+        add_persona_if_sent(self.package_error(error), fallback)
+    }
+
+    fn package_error(&self, e: PackageError) -> OpError {
         match e {
-            basal_core::packages::PackageError::Install(e) => {
-                self.install_filer.filing_error(InstallKind::Package, e)
-            }
-            basal_core::packages::PackageError::Store(e) => self.core_error(e),
-            basal_core::packages::PackageError::OwnedByOtherModule { owner } => OpError::new(
+            PackageError::Install(e) => self.install_filer.filing_error(InstallKind::Package, e),
+            PackageError::Store(e) => self.core_error(e),
+            PackageError::OwnedByOtherModule { owner } => OpError::new(
                 "package_owned_by_other_module",
                 format!("the package is owned by {owner}"),
             )
             .with_detail(Some(json!({"owner": owner}))),
-            basal_core::packages::PackageError::PersonaConflict(status) => persona_refusal(
+            PackageError::PersonaConflict(status) => persona_refusal(
                 OpError::new(
                     "persona_conflict",
                     "the version is bound to a different persona",
                 ),
                 status,
             ),
-            basal_core::packages::PackageError::Refused { code, current } => OpError::new(
+            PackageError::PersonaRefused { refusal, status } => {
+                let error = self.package_error(*refusal);
+                match status {
+                    Some(status) => persona_refusal(error, status),
+                    None => error,
+                }
+            }
+            PackageError::Refused { code, current } => OpError::new(
                 code,
                 current.map_or_else(
                     || code.to_owned(),

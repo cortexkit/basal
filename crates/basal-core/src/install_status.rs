@@ -74,9 +74,12 @@ fn package_status(
 ) -> Result<Option<Value>> {
     let stored = conn
         .query_row(
-            "SELECT a.code_hash,a.state,a.approval_kind,a.approval_rule,c.state,c.rejected_reason,
+            "SELECT a.code_hash,a.state,
+                CASE WHEN a.approval_kind='policy' AND a.approval_rule='persona' AND p.persona_id IS NOT NULL
+                    THEN 'persona' ELSE a.approval_kind END,a.approval_rule,c.state,c.rejected_reason,
                 a.version,a.catalog_held,a.catalog_values,a.catalog,a.install_id
          FROM package_approvals a LEFT JOIN package_cards c USING(package,version)
+         LEFT JOIN package_personas p USING(package,version)
          WHERE a.package=?1 AND (?2 IS NULL OR a.version=?2)
          ORDER BY (a.state='approved') DESC,a.version DESC LIMIT 1",
             params![package, version],

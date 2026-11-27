@@ -1,6 +1,10 @@
 use std::sync::Arc;
 
-use basal_host::{MockCatalog, mock::MockHost};
+use basal_host::{
+    DecisionPath, MockCatalog,
+    consent::{InstallAnswer, InstallChoice},
+    mock::MockHost,
+};
 
 use super::*;
 use crate::runtime_authorization_regressions::TestRuntime;
@@ -117,6 +121,116 @@ fn growth_is_recomputed_when_the_approved_baseline_changes_before_decide() {
 }
 
 #[test]
+fn ensure_recomputes_growth_when_the_approved_baseline_changes_before_commit() {
+    let f = TestRuntime::new();
+    let rt = &f.rt;
+    rt.register_package_with_persona(
+        REGISTRAR,
+        SCRIPT,
+        &manifest(1, &["echo", "fail"]),
+        None,
+        Some(&persona()),
+    )
+    .unwrap();
+    rt.register_package(SCRIPT, &manifest(2, &["echo"]))
+        .unwrap();
+    rt.register_package(SCRIPT, &manifest(3, &["echo", "fail"]))
+        .unwrap();
+    let error = rt
+        .ensure_instance_inner(
+            PackageReconciler::Core,
+            (PACKAGE, 3),
+            "SYNAPSE",
+            1,
+            Some(&persona()),
+            || rt.approve_package_fixture(PACKAGE, 2).unwrap(),
+        )
+        .unwrap_err();
+    assert!(matches!(error, PackageError::PersonaRefused {
+        refusal, status: Some(status),
+    } if matches!(*refusal, PackageError::Refused { code: "version_pending", .. })
+        && !status.approved && status.reason.as_deref() == Some("persona_grew")
+        && json!(status.grew) == json!([{"kind":"op_added","item":"mock.fail"}])));
+    assert!(matches!(
+        rt.install_filing(InstallKind::Package, PACKAGE, 3).unwrap(),
+        Filing::New
+    ));
+    assert_eq!(
+        rt.store()
+            .read(|conn| Ok(conn.query_row(
+                "SELECT COUNT(*) FROM instance_generations",
+                [],
+                |r| r.get::<_, u32>(0),
+            )?))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn ensure_cannot_approve_a_card_declined_before_send_completion() {
+    let f = TestRuntime::new();
+    let rt = &f.rt;
+    rt.register_package(SCRIPT, &manifest(1, &["echo"]))
+        .unwrap();
+    let Filing::Send(attempt) = rt
+        .begin_install_filing(InstallKind::Package, PACKAGE, 1, "cingulate", &Value::Null)
+        .unwrap()
+    else {
+        panic!("expected a reserved unsent card");
+    };
+    let binding = json!({"package":PACKAGE});
+    assert!(
+        rt.store_install_request(
+            &attempt,
+            &json!({"binding":binding,"dedup_key":"pkg-test"}),
+            &[]
+        )
+        .unwrap()
+    );
+    assert!(rt.mark_install_sending(&attempt).unwrap().is_some());
+    assert!(
+        rt.answer_install_on(
+            &DecisionPath::Consent("cingulate".into()),
+            &InstallAnswer {
+                kind: InstallKind::Package,
+                elicitation_id: "declined-card".into(),
+                dedup_key: Some("pkg-test".into()),
+                subject: PACKAGE.into(),
+                version: 1,
+                code_hash: hex(&attempt.card.code_hash),
+                binding,
+                attempt: attempt.attempt,
+                choice: InstallChoice::Declined,
+            }
+        )
+        .unwrap()
+    );
+    let error = rt
+        .ensure_instance_with_persona(
+            PackageReconciler::Core,
+            PACKAGE,
+            1,
+            "SYNAPSE",
+            1,
+            Some(&persona()),
+        )
+        .unwrap_err();
+    assert!(matches!(error, PackageError::PersonaRefused {
+        refusal, status: Some(status),
+    } if matches!(*refusal, PackageError::Refused { code: "version_not_approved", .. })
+        && !status.approved && status.reason.as_deref() == Some("persona_card_exists")));
+    rt.store().read(|conn| {
+        let stored: (String, String, Option<String>) = conn.query_row(
+            "SELECT a.state,c.state,c.send_result FROM package_approvals a JOIN package_cards c USING(package,version)
+             WHERE a.package=?1 AND a.version=1", [PACKAGE], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+        )?;
+        assert_eq!(stored, ("pending".into(), "declined".into(), None));
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
 fn stored_pending_version_with_prepared_unsent_card_approves_and_withdraws() {
     let f = TestRuntime::new();
     let rt = &f.rt;
@@ -147,4 +261,12 @@ fn stored_pending_version_with_prepared_unsent_card_approves_and_withdraws() {
     assert_eq!(approval, json!({"kind":"persona"}));
     assert_eq!(card.state, cards::CardState::Withdrawn);
     assert_eq!(card.decided_by.as_deref(), Some("basal"));
+    rt.store().read(|conn| {
+        let state: String = conn.query_row(
+            "SELECT json_extract(body,'$.state') FROM flow_version_event_outbox WHERE flow_id=?1 AND version=1",
+            [PACKAGE], |r| r.get(0),
+        )?;
+        assert_eq!(state, "active");
+        Ok(())
+    }).unwrap();
 }
