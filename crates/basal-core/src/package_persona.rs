@@ -1,0 +1,375 @@
+//! Catalog observations and the store-only persona transition for package versions.
+
+use basal_host::OpKind;
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde::{Deserialize, Serialize};
+
+use super::{PackageError, approval_events, refused};
+use crate::classify_cost::{ToolPolicies, ToolPolicy, is_model_tool};
+use crate::persona::{Growth, OpKinds, OpObservation, Persona, PersonaSource, PersonaStatus};
+use crate::{CoreError, Manifest, Runtime};
+
+const CATALOG_UNAVAILABLE: &str = "persona_catalog_unavailable";
+
+struct Existing {
+    state: String,
+    id: Option<String>,
+    status: PersonaStatus,
+}
+
+fn existing(conn: &Connection, manifest: &Manifest) -> crate::Result<Option<Existing>> {
+    let row = conn.query_row(
+        "SELECT a.state,p.persona_id,a.approval_kind='policy' AND a.approval_rule='persona',p.reason,p.grew
+         FROM package_approvals a LEFT JOIN package_personas p USING(package,version)
+         WHERE package=?1 AND version=?2",
+        params![manifest.id, manifest.version],
+        |r| Ok((r.get(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<bool>>(2)?,r.get(3)?,r.get::<_,Option<String>>(4)?)),
+    ).optional()?;
+    row.map(|(state, id, approved, reason, grew)| {
+        let status = PersonaStatus {
+            approved: state == "approved" && approved == Some(true) && id.is_some(),
+            reason,
+            grew: decode_stored(grew.as_deref())?.unwrap_or_default(),
+            ..PersonaStatus::default()
+        };
+        Ok(Existing { state, id, status })
+    })
+    .transpose()
+}
+
+fn decode_stored<T: serde::de::DeserializeOwned>(value: Option<&str>) -> crate::Result<Option<T>> {
+    value
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|e| CoreError::Corrupt(e.to_string()))
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredOp {
+    module: String,
+    op: String,
+    kind: StoredKind,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StoredKind {
+    Query,
+    Mutate,
+}
+
+struct Baseline {
+    version: u32,
+    hash: Vec<u8>,
+    manifest: String,
+    kinds: Option<String>,
+}
+
+fn baseline(conn: &Connection, next: &Manifest) -> crate::Result<Option<Baseline>> {
+    Ok(conn
+        .query_row(
+            "SELECT a.version,v.code_hash,v.manifest,p.op_kinds
+         FROM package_approvals a JOIN package_versions v USING(package,version)
+         LEFT JOIN package_personas p USING(package,version)
+         WHERE a.package=?1 AND a.version<?2 AND a.state='approved'
+         ORDER BY a.version DESC LIMIT 1",
+            params![next.id, next.version],
+            |r| {
+                Ok(Baseline {
+                    version: r.get(0)?,
+                    hash: r.get(1)?,
+                    manifest: r.get(2)?,
+                    kinds: r.get(3)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+impl Baseline {
+    fn identity(&self) -> (u32, &[u8]) {
+        (self.version, &self.hash)
+    }
+
+    fn growth(&self, next: &Manifest, kinds: &OpKinds) -> crate::Result<Vec<Growth>> {
+        let prev = Manifest::parse_stored(&self.manifest)
+            .map_err(|e| CoreError::Corrupt(e.to_string()))?;
+        let prev_kinds = decode_stored::<Vec<StoredOp>>(self.kinds.as_deref())?.map(|ops| {
+            ops.into_iter()
+                .map(|op| {
+                    let kind = match op.kind {
+                        StoredKind::Query => OpKind::Query,
+                        StoredKind::Mutate => OpKind::Mutate,
+                    };
+                    (
+                        (op.module, op.op),
+                        OpObservation::Resolved {
+                            kind,
+                            model_tool: false,
+                        },
+                    )
+                })
+                .collect()
+        });
+        Ok(crate::persona::persona_growth(
+            &prev,
+            prev_kinds.as_ref(),
+            next,
+            kinds,
+        ))
+    }
+}
+
+fn growth(prev: Option<&Baseline>, next: &Manifest, kinds: &OpKinds) -> crate::Result<Vec<Growth>> {
+    Ok(prev
+        .map(|prev| prev.growth(next, kinds))
+        .transpose()?
+        .unwrap_or_default())
+}
+
+pub(super) struct Prepared {
+    bound: Option<&'static str>,
+    observed: Option<ObservedGrowth>,
+}
+
+struct ObservedGrowth {
+    kinds: OpKinds,
+    baseline: Option<Baseline>,
+    grew: Vec<Growth>,
+}
+
+fn observe_ops(
+    rt: &Runtime,
+    manifest: &Manifest,
+) -> Result<OpKinds, basal_host::transport::WireError> {
+    let catalog = rt.catalog();
+    let snapshot = catalog.request_snapshot();
+    let catalog = snapshot.as_deref().unwrap_or(catalog);
+    let mut kinds = OpKinds::new();
+    for grant in &manifest.ops {
+        let key = (grant.module.clone(), grant.op.clone());
+        let observation = match catalog
+            .lookup_op(&key.0, &key.1)?
+            .and_then(|decl| decl.kind)
+        {
+            None => OpObservation::Unresolved,
+            Some(kind) => {
+                let model_tool = catalog
+                    .tool_contract(&key.0, &key.1)?
+                    .as_ref()
+                    .is_some_and(is_model_tool);
+                OpObservation::Resolved { kind, model_tool }
+            }
+        };
+        kinds.insert(key, observation);
+    }
+    Ok(kinds)
+}
+
+/// Observe the catalog only for a new or still-unbound pending version.
+pub(super) fn prepare(
+    rt: &Runtime,
+    manifest: &Manifest,
+    new_policies: Option<&ToolPolicies>,
+) -> Result<Option<Prepared>, PackageError> {
+    let current = rt.store().read(|conn| existing(conn, manifest))?;
+    if current.is_some_and(|row| row.state != "pending" || row.id.is_some()) {
+        return Ok(None);
+    }
+    if manifest.params.is_some() || manifest.template.is_some() {
+        let bound = crate::persona::persona_bound(manifest, &OpKinds::new())
+            .err()
+            .map(|v| v.code);
+        return Ok(Some(Prepared {
+            bound,
+            observed: None,
+        }));
+    }
+
+    let kinds = observe_ops(rt, manifest).map_err(|_| refused(CATALOG_UNAVAILABLE))?;
+    if kinds
+        .values()
+        .any(|observation| *observation == OpObservation::Unresolved)
+    {
+        return Err(refused(CATALOG_UNAVAILABLE));
+    }
+    let bound = crate::persona::persona_bound(manifest, &kinds)
+        .err()
+        .map(|v| v.code);
+    let prev = rt.store().read(|conn| -> crate::Result<_> {
+        for ((module, op), observation) in &kinds {
+            if !matches!(observation, OpObservation::Resolved { model_tool: true, .. }) {
+                continue;
+            }
+            let ordinary = if let Some(policies) = new_policies {
+                policies.get(&(module.clone(), op.clone())) == Some(&ToolPolicy::Ordinary)
+            } else {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM package_tool_policies
+                     WHERE package=?1 AND version=?2 AND module=?3 AND op=?4 AND policy='ordinary')",
+                    params![manifest.id, manifest.version, module, op], |r| r.get(0),
+                )?
+            };
+            if ordinary {
+                return Ok(Err(refused(CATALOG_UNAVAILABLE)));
+            }
+        }
+        Ok(Ok(baseline(conn, manifest)?))
+    })??;
+    let grew = growth(prev.as_ref(), manifest, &kinds)?;
+    Ok(Some(Prepared {
+        bound,
+        observed: Some(ObservedGrowth {
+            kinds,
+            baseline: prev,
+            grew,
+        }),
+    }))
+}
+
+pub(super) enum Transition {
+    Omit,
+    Existing(PersonaStatus),
+    Attach {
+        status: PersonaStatus,
+        kinds: Option<OpKinds>,
+    },
+}
+
+// Use the same predicate to check whether a card is safe to withdraw and to
+// withdraw it. An in-flight send or an ambiguous result may already be visible to the operator.
+const UNSENT_CARD: &str = "answer_error IS NULL AND sending=0 AND
+    (send_result IS NULL OR send_result IN ('never_sent','refused'))";
+
+/// Plan the transition before writing, so a refusal cannot commit a partial registration.
+pub(super) fn transition(
+    tx: &Transaction,
+    manifest: &Manifest,
+    persona: &Persona,
+    prepared: Option<Prepared>,
+) -> Result<Transition, PackageError> {
+    if let Some(row) = existing(tx, manifest)? {
+        if matches!(row.state.as_str(), "declined" | "revoked") {
+            return Ok(Transition::Omit);
+        }
+        if let Some(id) = row.id {
+            return if id == persona.id {
+                Ok(Transition::Existing(row.status))
+            } else {
+                Err(PackageError::PersonaConflict(row.status))
+            };
+        }
+        if row.state == "approved" {
+            return Ok(Transition::Attach {
+                status: PersonaStatus::default(),
+                kinds: None,
+            });
+        }
+    }
+
+    let Prepared { bound, observed } = prepared.ok_or_else(|| refused(CATALOG_UNAVAILABLE))?;
+    let (kinds, grew) = match observed {
+        None => (None, Vec::new()),
+        Some(ObservedGrowth {
+            kinds,
+            baseline: before,
+            mut grew,
+        }) => {
+            let current = baseline(tx, manifest)?;
+            if current.as_ref().map(Baseline::identity) != before.as_ref().map(Baseline::identity) {
+                grew = growth(current.as_ref(), manifest, &kinds)?;
+            }
+            (Some(kinds), grew)
+        }
+    };
+    let source_reason = match persona.source {
+        PersonaSource::Module { .. } | PersonaSource::Person {} => None,
+        PersonaSource::Catalog { .. } => Some("persona_source_unverified"),
+        PersonaSource::Agent { .. } => Some("persona_source_agent"),
+    };
+    let mut reason = source_reason
+        .or(bound)
+        .or_else(|| (!grew.is_empty()).then_some("persona_grew"));
+    if reason.is_none() {
+        let reached: bool = tx.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM package_cards WHERE package=?1 AND version=?2
+             AND NOT (state IN ('pending','withdrawn','refused') AND {UNSENT_CARD}))"
+            ),
+            params![manifest.id, manifest.version],
+            |r| r.get(0),
+        )?;
+        if reached {
+            reason = Some("persona_card_exists");
+        }
+    }
+    Ok(Transition::Attach {
+        status: PersonaStatus {
+            approved: reason.is_none(),
+            reason: reason.map(str::to_owned),
+            grew,
+            ..PersonaStatus::default()
+        },
+        kinds,
+    })
+}
+
+impl Transition {
+    pub(super) fn apply(
+        self,
+        tx: &Transaction,
+        manifest: &Manifest,
+        persona: &Persona,
+        now: i64,
+    ) -> crate::Result<Option<PersonaStatus>> {
+        let (status, kinds) = match self {
+            Self::Omit => return Ok(None),
+            Self::Existing(status) => return Ok(Some(status)),
+            Self::Attach { status, kinds } => (status, kinds),
+        };
+        let kinds = kinds.map(|kinds| {
+            let ops: Vec<_> = kinds
+                .into_iter()
+                .filter_map(|((module, op), observation)| {
+                    let kind = match observation {
+                        OpObservation::Resolved {
+                            kind: OpKind::Query,
+                            ..
+                        } => StoredKind::Query,
+                        OpObservation::Resolved {
+                            kind: OpKind::Mutate,
+                            ..
+                        } => StoredKind::Mutate,
+                        OpObservation::Unresolved => return None,
+                    };
+                    Some(StoredOp { module, op, kind })
+                })
+                .collect();
+            serde_json::json!(ops).to_string()
+        });
+        let grew = (!status.grew.is_empty()).then(|| serde_json::json!(status.grew).to_string());
+        tx.execute(
+            "INSERT INTO package_personas(package,version,persona_id,digest,source,op_kinds,reason,grew)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![manifest.id, manifest.version, persona.id, persona.digest,
+                serde_json::json!(persona.source).to_string(), kinds, status.reason, grew],
+        )?;
+        if status.approved {
+            tx.execute(
+                "UPDATE package_approvals SET state='approved',approval_kind='policy',approval_rule='persona'
+                 WHERE package=?1 AND version=?2 AND state='pending'",
+                params![manifest.id, manifest.version],
+            )?;
+            tx.execute(
+                &format!(
+                    "UPDATE package_cards SET state='withdrawn',decided_by='basal',decided_at=?3,
+                 request=NULL,statements=NULL,statements_expires_at_ms=NULL,send_result='never_sent'
+                 WHERE package=?1 AND version=?2 AND state='pending' AND {UNSENT_CARD}"
+                ),
+                params![manifest.id, manifest.version, now],
+            )?;
+            approval_events(tx, &manifest.id, manifest.version, now)?;
+        }
+        Ok(Some(status))
+    }
+}

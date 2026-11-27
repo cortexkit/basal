@@ -39,10 +39,11 @@ fn concurrent_first_registrations_commit_one_owner_and_refuse_the_loser() {
             let ready = ready.clone();
             calls.push(scope.spawn(move || {
                 let caller = PackageRegistrar::Reconciler(caller);
-                let result = rt.register_package_inner(caller, "return 1;", text, None, || {
-                    ready.send(()).unwrap();
-                    may_decide.recv_timeout(timeout).unwrap();
-                });
+                let result =
+                    rt.register_package_inner(caller, "return 1;", text, None, None, || {
+                        ready.send(()).unwrap();
+                        may_decide.recv_timeout(timeout).unwrap();
+                    });
                 (caller.owner_label(), result)
             }));
         }

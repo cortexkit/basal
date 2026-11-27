@@ -10,11 +10,19 @@ use crate::cards::{self, Filing};
 use crate::ids::{code_hash, hex};
 use crate::install::{self, Approved};
 use crate::manifest::Manifest;
+use crate::persona::{Persona, PersonaSource, PersonaStatus};
 use crate::schedule::{self, ScheduledFlow};
 use crate::{CoreError, InstallError, Runtime};
 
 const INSTANCE_SUFFIX_BYTES: usize = 16;
 const MAX_PACKAGE_ID_BYTES: usize = crate::manifest::MAX_FLOW_ID_BYTES - 1 - INSTANCE_SUFFIX_BYTES;
+
+#[path = "package_persona.rs"]
+mod persona_admission;
+
+#[cfg(test)]
+#[path = "package_persona_tests.rs"]
+mod persona_tests;
 
 #[derive(Debug)]
 pub enum PackageError {
@@ -25,6 +33,7 @@ pub enum PackageError {
     OwnedByOtherModule {
         owner: String,
     },
+    PersonaConflict(PersonaStatus),
     Install(InstallError),
     Store(CoreError),
 }
@@ -60,6 +69,21 @@ pub enum PackageRegistrar<'a> {
 }
 
 impl PackageRegistrar<'_> {
+    pub fn check_persona_source(self, persona: &Persona) -> Result<(), PackageError> {
+        let matches_source = match &persona.source {
+            PersonaSource::Module { module } => {
+                self.owner_label().strip_prefix("reserved:") == Some(module.as_str())
+            }
+            PersonaSource::Person {} => matches!(self, Self::Reconciler(PackageReconciler::Core)),
+            PersonaSource::Catalog { .. } | PersonaSource::Agent { .. } => true,
+        };
+        if matches_source {
+            Ok(())
+        } else {
+            Err(refused("persona_source_mismatch"))
+        }
+    }
+
     fn owner_label(self) -> String {
         match self {
             Self::Reconciler(PackageReconciler::Core) => CORE_PRINCIPAL.into(),
@@ -131,6 +155,7 @@ pub struct Registration {
     pub code_hash: [u8; 32],
     pub new: bool,
     pub validated_for_card: bool,
+    pub persona: Option<PersonaStatus>,
 }
 
 impl From<CoreError> for PackageError {
@@ -555,11 +580,23 @@ impl Runtime {
         text: &str,
         catalog: Option<&CatalogRegistration>,
     ) -> Result<Registration, PackageError> {
+        self.register_package_with_persona(caller, script, text, catalog, None)
+    }
+
+    pub fn register_package_with_persona(
+        &self,
+        caller: PackageRegistrar<'_>,
+        script: &str,
+        text: &str,
+        catalog: Option<&CatalogRegistration>,
+        persona: Option<&Persona>,
+    ) -> Result<Registration, PackageError> {
         self.register_package_inner(
             caller,
             script,
             text,
             catalog,
+            persona,
             #[cfg(test)]
             || {},
         )
@@ -571,6 +608,7 @@ impl Runtime {
         script: &str,
         text: &str,
         catalog: Option<&CatalogRegistration>,
+        persona: Option<&Persona>,
         #[cfg(test)] before_decide: impl FnOnce(),
     ) -> Result<Registration, PackageError> {
         if script.len() > basal_proto::MAX_SCRIPT_BYTES {
@@ -590,6 +628,9 @@ impl Runtime {
             .err();
         let check = |conn: &Connection| -> Result<_, PackageError> {
             let unowned = caller.check_owner(conn, &manifest.id)?;
+            if let Some(persona) = persona {
+                caller.check_persona_source(persona)?;
+            }
             if let Some(catalog) = catalog {
                 catalog.validate(&manifest)?;
             }
@@ -603,23 +644,46 @@ impl Runtime {
             Ok((new, needs_validation, unowned))
         };
         let (new, needs_validation, unowned) = self.store().read(|conn| Ok(check(conn)))??;
-        let registration = |new, validated_for_card| Registration {
+        let registration = |new, validated_for_card, persona| Registration {
             package: manifest.id.clone(),
             version: manifest.version,
             code_hash: hash,
             new,
             validated_for_card,
+            persona,
         };
-        let validation = needs_validation
+        let validated_for_card = if persona.is_some() {
+            new
+        } else {
+            needs_validation
+        };
+        let validation = validated_for_card
             .then(|| self.validate_package_catalog(&manifest))
             .transpose()?;
-        if !new && !unowned {
-            return Ok(registration(false, needs_validation));
+        if persona.is_none() && !new && !unowned {
+            return Ok(registration(false, validated_for_card, None));
         }
+        let prepared = if persona.is_some() {
+            persona_admission::prepare(
+                self,
+                &manifest,
+                validation.as_ref().map(|v| &v.tool_policies),
+            )?
+        } else {
+            None
+        };
         #[cfg(test)]
         before_decide();
         decide(self, |tx| {
             let (new, _, unowned) = check(tx)?;
+            let transition = persona
+                .map(|persona| {
+                    Ok::<_, PackageError>((
+                        persona,
+                        persona_admission::transition(tx, &manifest, persona, prepared)?,
+                    ))
+                })
+                .transpose()?;
             if new {
                 let (install_id, values) = match catalog {
                     Some(catalog) => (
@@ -646,7 +710,12 @@ impl Runtime {
                     params![manifest.id, caller.owner_label()],
                 )?;
             }
-            Ok(registration(new, needs_validation))
+            let status = if let Some((persona, transition)) = transition {
+                transition.apply(tx, &manifest, persona, self.config().clock.now_ms())?
+            } else {
+                None
+            };
+            Ok(registration(new, validated_for_card, status))
         })
     }
 

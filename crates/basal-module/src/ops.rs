@@ -47,6 +47,7 @@ use basal_core::card_render;
 use basal_core::cards::{Filing, FilingAttempt};
 use basal_core::manifest::{Manifest, ManifestError, duration_ms};
 use basal_core::packages::{CatalogPinState, PackageReconciler, PackageRegistrar};
+use basal_core::persona::{Persona, PersonaSource, PersonaStatus};
 use basal_core::switch_refile::{Refile, Subject};
 use basal_core::{Actor, CoreError, InstallError, InstallRequest, Resolution};
 use basal_host::consent::{InstallKind, PreparedStatement};
@@ -126,6 +127,56 @@ impl std::fmt::Display for OpError {
 }
 
 pub type OpResult = Result<Value, OpError>;
+
+fn decode_persona<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Persona>, D::Error> {
+    let persona = Persona::deserialize(de)?;
+    let valid_name = |text: &str| {
+        (1..=64).contains(&text.len())
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+    };
+    let valid_source = match &persona.source {
+        PersonaSource::Module { module } => valid_name(module),
+        PersonaSource::Catalog {
+            catalog_install_id,
+            publisher,
+        } => valid_name(catalog_install_id) && valid_name(publisher),
+        PersonaSource::Person {} => true,
+        PersonaSource::Agent { agent_id } => phone_flows::stable_agent_id(agent_id),
+    };
+    if !valid_source {
+        return Err(serde::de::Error::custom("invalid persona source"));
+    }
+    if !(1..=64).contains(&persona.id.len())
+        || !persona.id.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-')
+        })
+    {
+        return Err(serde::de::Error::custom("invalid persona id"));
+    }
+    if persona.digest.len() != 64
+        || !persona
+            .digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(serde::de::Error::custom(
+            "persona digest must be 64 lowercase hex bytes",
+        ));
+    }
+    Ok(Some(persona))
+}
+
+fn persona_refusal(mut error: OpError, status: PersonaStatus) -> OpError {
+    if error.code != "version_revoked" {
+        let detail = error.detail.get_or_insert_with(|| json!({}));
+        if detail.get("persona").is_none() {
+            detail["persona"] = json!(status);
+        }
+    }
+    error
+}
 
 fn consent_unavailable(message: &str) -> OpError {
     OpError::new(
@@ -731,6 +782,8 @@ impl Module {
             script: String,
             manifest: String,
             catalog: Option<basal_core::packages::CatalogRegistration>,
+            #[serde(default, deserialize_with = "decode_persona")]
+            persona: Option<Persona>,
         }
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -745,6 +798,8 @@ impl Module {
             version: u32,
             agent_id: String,
             generation: i64,
+            #[serde(default, deserialize_with = "decode_persona")]
+            persona: Option<Persona>,
         }
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -755,34 +810,61 @@ impl Module {
         }
         let result = match method {
             "package.register" => {
-                let registrar = if *caller == Caller::Operator {
-                    PackageRegistrar::Operator
+                let sent_persona = params.get("persona").is_some();
+                let result = (|| {
+                    let registrar = if *caller == Caller::Operator {
+                        PackageRegistrar::Operator
+                    } else {
+                        PackageRegistrar::Reconciler(reconciler()?)
+                    };
+                    self.require_approvals_import()?;
+                    if let Some(catalog) = params.get("catalog") {
+                        if *caller != Caller::Core {
+                            return Err(invalid_params("only core may supply catalog"));
+                        }
+                        if catalog.is_null() {
+                            return Err(invalid_params("catalog must be an object"));
+                        }
+                    }
+                    let p: Register = serde_json::from_value(params).map_err(invalid_params)?;
+                    let registered = self
+                        .rt
+                        .register_package_with_persona(
+                            registrar,
+                            &p.script,
+                            &p.manifest,
+                            p.catalog.as_ref(),
+                            p.persona.as_ref(),
+                        )
+                        .map_err(|e| self.package_error(e))?;
+                    self.rt
+                        .recheck_moved_flows_after(None, Some(&registered.package));
+                    let filing = self.file_package_card_inner(
+                        &registered.package,
+                        registered.version,
+                        &registered.code_hash,
+                        registered.new,
+                        registered.validated_for_card,
+                    );
+                    let Some(mut status) = registered.persona else {
+                        return filing;
+                    };
+                    match filing {
+                        Ok(mut reply) => {
+                            if !reply["card_id"].is_null() {
+                                status.card = "filed";
+                            }
+                            reply["persona"] = json!(status);
+                            Ok(reply)
+                        }
+                        Err(error) => Err(persona_refusal(error, status)),
+                    }
+                })();
+                return if sent_persona {
+                    result.map_err(|error| persona_refusal(error, PersonaStatus::default()))
                 } else {
-                    PackageRegistrar::Reconciler(reconciler()?)
+                    result
                 };
-                self.require_approvals_import()?;
-                if let Some(catalog) = params.get("catalog") {
-                    if *caller != Caller::Core {
-                        return Err(invalid_params("only core may supply catalog"));
-                    }
-                    if catalog.is_null() {
-                        return Err(invalid_params("catalog must be an object"));
-                    }
-                }
-                let p: Register = serde_json::from_value(params).map_err(invalid_params)?;
-                let registered = self
-                    .rt
-                    .register_package_as(registrar, &p.script, &p.manifest, p.catalog.as_ref())
-                    .map_err(|e| self.package_error(e))?;
-                self.rt
-                    .recheck_moved_flows_after(None, Some(&registered.package));
-                return self.file_package_card_inner(
-                    &registered.package,
-                    registered.version,
-                    &registered.code_hash,
-                    registered.new,
-                    registered.validated_for_card,
-                );
             }
             "package.get" => {
                 if *caller != Caller::Core {
@@ -793,10 +875,18 @@ impl Module {
             }
             "flow.instance.ensure" => {
                 let reconciler = reconciler()?;
+                if params.get("persona").is_some() {
+                    self.require_approvals_import()?;
+                }
                 let p: Ensure = serde_json::from_value(params).map_err(invalid_params)?;
                 self.rt
                     .check_package_instance_owner(reconciler, &p.package)
                     .map_err(|e| self.package_error(e))?;
+                if let Some(persona) = &p.persona {
+                    PackageRegistrar::Reconciler(reconciler)
+                        .check_persona_source(persona)
+                        .map_err(|e| self.package_error(e))?;
+                }
                 self.refuse_moving(&p.agent_id)?;
                 let ensured = self.rt.ensure_instance_as(
                     reconciler,
@@ -874,6 +964,13 @@ impl Module {
                 format!("the package is owned by {owner}"),
             )
             .with_detail(Some(json!({"owner": owner}))),
+            basal_core::packages::PackageError::PersonaConflict(status) => persona_refusal(
+                OpError::new(
+                    "persona_conflict",
+                    "the version is bound to a different persona",
+                ),
+                status,
+            ),
             basal_core::packages::PackageError::Refused { code, current } => OpError::new(
                 code,
                 current.map_or_else(
@@ -891,6 +988,7 @@ impl Module {
                                 | "identity_unavailable"
                                 | "version_pending"
                                 | "version_unregistered"
+                                | "persona_catalog_unavailable"
                         )
                         .then(|| json!({"retryable": true}))
                     }),
@@ -1645,13 +1743,13 @@ impl InstallFiler {
             .as_ref()
             .and_then(|c| serde_json::from_str(&c.card).ok())
             .unwrap_or(Value::Null);
-        let policy = approval
-            .as_ref()
-            .is_some_and(|approval| approval["kind"] == "policy");
+        let no_card = approval.as_ref().is_some_and(|approval| {
+            matches!(approval["kind"].as_str(), Some("policy" | "persona"))
+        });
         let mut reply = json!({
             "flow_id": id, "version": version, "code_hash": code_hash_hex(hash),
             "state": state, "outcome": outcome, "new": new,
-            "card_id": card.as_ref().filter(|_| !policy).map(|c| &c.card_id),
+            "card_id": card.as_ref().filter(|_| !no_card).map(|c| &c.card_id),
             "attempt": card.as_ref().and_then(|c| c.attempt),
             "warnings": fields["warnings"], "dry_run": fields["dry_run_summary"],
         });

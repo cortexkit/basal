@@ -7,6 +7,49 @@ use serde::{Deserialize, Serialize};
 
 use crate::manifest::{AUDIENCE_TARGET, Audience, DigestAction, Manifest, default_max_targets};
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Persona {
+    pub id: String,
+    pub digest: String,
+    pub source: PersonaSource,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PersonaSource {
+    Module {
+        module: String,
+    },
+    Catalog {
+        catalog_install_id: String,
+        publisher: String,
+    },
+    Person {},
+    Agent {
+        agent_id: String,
+    },
+}
+
+#[derive(Debug, Serialize)]
+pub struct PersonaStatus {
+    pub approved: bool,
+    pub reason: Option<String>,
+    pub grew: Vec<Growth>,
+    pub card: &'static str,
+}
+
+impl Default for PersonaStatus {
+    fn default() -> Self {
+        Self {
+            approved: false,
+            reason: None,
+            grew: Vec::new(),
+            card: "none",
+        }
+    }
+}
+
 /// Observations keyed by the structured (module, op) grant, not a dotted name.
 pub type OpKinds = BTreeMap<(String, String), OpObservation>;
 

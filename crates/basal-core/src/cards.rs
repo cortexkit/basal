@@ -414,9 +414,12 @@ fn version_filing(
         }
         InstallKind::Package => {
             // Package versions are approved independently, with no head.
-            "SELECT code_hash,'operator',install_id,approval_kind,approval_rule,\
+            "SELECT code_hash,'operator',install_id,
+             CASE WHEN approval_kind='policy' AND approval_rule='persona' AND EXISTS (
+                 SELECT 1 FROM package_personas p WHERE p.package=a.package AND p.version=a.version
+             ) THEN 'persona' ELSE approval_kind END,approval_rule,\
              NULL,state='revoked',state='approved',0,state='declined',attempt \
-            FROM package_approvals WHERE package=?1 AND version=?2"
+             FROM package_approvals a WHERE package=?1 AND version=?2"
         }
     };
     let row = conn
@@ -437,6 +440,7 @@ fn version_filing(
                 author,
                 install_id,
                 approval: approved.then(|| match approval_kind.as_deref() {
+                    Some("persona") => json!({"kind":"persona"}),
                     Some("policy") => json!({"kind":"policy","rule":approval_rule}),
                     Some("card") => json!({"kind":"card"}),
                     Some("import") => json!({"kind":"import"}),

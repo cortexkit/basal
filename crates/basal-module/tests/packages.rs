@@ -1,6 +1,8 @@
 mod common;
 #[path = "packages/ownership.rs"]
 mod ownership;
+#[path = "packages/persona.rs"]
+mod persona;
 
 use basal_core::{Actor, packages::instance_id};
 use basal_module::caller::Caller;

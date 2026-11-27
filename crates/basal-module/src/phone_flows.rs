@@ -211,7 +211,7 @@ fn decode<T: serde::de::DeserializeOwned + Default>(params: Value) -> Result<T, 
     }
 }
 
-fn stable_agent_id(id: &str) -> bool {
+pub(super) fn stable_agent_id(id: &str) -> bool {
     id.strip_prefix("agent_").is_some_and(|suffix| {
         !suffix.is_empty()
             && suffix

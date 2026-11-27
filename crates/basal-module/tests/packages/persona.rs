@@ -1,0 +1,497 @@
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+
+use basal_host::consent::{Consent, DecisionSink};
+use basal_host::transport::WireError;
+use basal_host::{
+    CardDecision, Catalog, ConsentError, EventDecl, InstallCard, MockCatalog, MockConsent, OpDecl,
+    mock::MockHost,
+};
+use basal_module::module::Hosts;
+
+use super::*;
+
+const SCRIPT: &str = "return 1;";
+
+fn persona(source: Value) -> Value {
+    json!({"id":"test.persona-1", "digest":"a".repeat(64), "source":source})
+}
+
+fn package(id: &str) -> Value {
+    json!({"id":id,"version":1,"purpose":"Check persona registration.",
+        "explanation":"Runs on a timer for the agent assigned to this package.",
+        "trigger":{"schedule":{"interval":"15m"}}})
+}
+
+fn register_args(script: &str, manifest: &Value, persona: Value) -> Value {
+    json!({"script":script,"manifest":manifest.to_string(),"persona":persona})
+}
+
+fn ensure_args(id: &str) -> Value {
+    json!({"package":id,"version":1,"agent_id":OWNER,"generation":1})
+}
+
+fn no_registration(f: &Fixture) {
+    for table in [
+        "package_versions",
+        "package_approvals",
+        "package_tool_policies",
+        "package_personas",
+        "package_owners",
+        "package_cards",
+    ] {
+        assert_eq!(count(f, table), 0, "{table}");
+    }
+}
+
+#[test]
+fn strict_shape_and_stamped_source_precede_writes() {
+    let f = setup("persona-admission");
+    let id = "persona-admission";
+    let manifest = package(id);
+    let mut malformed = vec![
+        Value::Null,
+        json!([]),
+        persona(json!({"kind":"person","module":"prefrontal"})),
+        persona(json!({"kind":"catalog","catalog_install_id":"x","publisher":"no space"})),
+        persona(json!({"kind":"module","module":""})),
+        persona(json!({"kind":"agent","agent_id":"agent_"})),
+        persona(json!({"kind":"agent","agent_id":"agent_x","publisher":"y"})),
+    ];
+    let mut p = persona(json!({"kind":"person"}));
+    p["id"] = json!("Uppercase");
+    malformed.push(p);
+    let mut p = persona(json!({"kind":"person"}));
+    p["digest"] = json!("A".repeat(64));
+    malformed.push(p);
+    let mut p = persona(json!({"kind":"person"}));
+    p["unasked"] = json!(true);
+    malformed.push(p);
+    for persona in malformed {
+        let reg = f
+            .module
+            .handle(
+                &Caller::Core,
+                "package.register",
+                register_args(SCRIPT, &manifest, persona.clone()),
+            )
+            .unwrap_err();
+        let mut ensure = ensure_args(id);
+        ensure["persona"] = persona.clone();
+        let ensured = f
+            .module
+            .handle(&Caller::Core, "flow.instance.ensure", ensure)
+            .unwrap_err();
+        assert_eq!(reg.code, "invalid_params", "{persona}");
+        assert_eq!(ensured.code, "invalid_params", "{persona}");
+    }
+
+    let module = Caller::Module {
+        module_id: "magic-context".into(),
+    };
+    let person = persona(json!({"kind":"person"}));
+    let wrong_module = persona(json!({"kind":"module","module":"magic-context"}));
+    for (caller, persona) in [
+        (&Caller::Core, wrong_module.clone()),
+        (&module, person.clone()),
+    ] {
+        let refused = f
+            .module
+            .handle(
+                caller,
+                "package.register",
+                register_args(SCRIPT, &manifest, persona),
+            )
+            .unwrap_err();
+        assert_eq!(refused.code, "persona_source_mismatch");
+        assert_eq!(refused.detail.unwrap()["persona"]["approved"], false);
+    }
+    let mut ensure = ensure_args(id);
+    ensure["persona"] = wrong_module;
+    assert_eq!(
+        f.module
+            .handle(&Caller::Core, "flow.instance.ensure", ensure)
+            .unwrap_err()
+            .code,
+        "persona_source_mismatch"
+    );
+    no_registration(&f);
+    assert_eq!(count(&f, "instance_generations"), 0);
+}
+
+#[test]
+fn module_source_approves_and_ensure_can_admit_a_run() {
+    let f = setup("persona-approved");
+    for (id, module, caller) in [
+        ("persona-core", "prefrontal", Caller::Core),
+        (
+            "persona-mc",
+            "magic-context",
+            Caller::Module {
+                module_id: "magic-context".into(),
+            },
+        ),
+    ] {
+        let mut m = package(id);
+        m["ops"] = json!([{"module":"mock","op":"send"},{"module":"mock","op":"echo"}]);
+        let source = json!({"kind":"module","module":module});
+        let request_persona = persona(source.clone());
+        let reply = f
+            .module
+            .handle(
+                &caller,
+                "package.register",
+                register_args(SCRIPT, &m, request_persona.clone()),
+            )
+            .unwrap();
+        assert_eq!(reply["state"], "approved");
+        assert_eq!(reply["approval"], json!({"kind":"persona"}));
+        assert_eq!(reply["card_id"], Value::Null);
+        assert_eq!(
+            reply["persona"],
+            json!({"approved":true,"reason":null,"grew":[],"card":"none"})
+        );
+        f.module.rt.store().read(|conn| {
+            let (state, approval, rule, id, digest, stored_source, kinds): (String, String, String, String, String, String, String) = conn.query_row(
+                "SELECT state,approval_kind,approval_rule,persona_id,digest,source,op_kinds
+                 FROM package_approvals JOIN package_personas USING(package,version) WHERE package=?1", [id],
+                |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)))?;
+            assert_eq!([state.as_str(), approval.as_str(), rule.as_str()], ["approved", "policy", "persona"]);
+            assert_eq!(id, request_persona["id"]);
+            assert_eq!(digest, request_persona["digest"]);
+            assert_eq!(serde_json::from_str::<Value>(&stored_source).unwrap(), source);
+            assert_eq!(serde_json::from_str::<Value>(&kinds).unwrap(), json!([
+                {"module":"mock","op":"echo","kind":"query"},
+                {"module":"mock","op":"send","kind":"mutate"},
+            ]));
+            Ok(())
+        }).unwrap();
+        let mut ensure = ensure_args(id);
+        ensure["persona"] = request_persona;
+        let ensured = f
+            .module
+            .handle(&caller, "flow.instance.ensure", ensure)
+            .unwrap();
+        let flow = ensured["flow_id"].as_str().unwrap();
+        let run = f
+            .module
+            .rt
+            .admit_trigger(flow, "persona-test", basal_proto::JsonText::null())
+            .unwrap();
+        assert!(
+            matches!(run, basal_core::Admission::Admitted { .. }),
+            "{run:?}"
+        );
+    }
+    assert_eq!(count(&f, "package_cards"), 0);
+    assert!(f.consent.cards().is_empty());
+}
+
+#[derive(Default)]
+struct CaptureCard(Mutex<Vec<Value>>);
+
+impl Consent for CaptureCard {
+    fn install_catalog(&self) -> Result<(String, Vec<Value>), ConsentError> {
+        Ok((
+            "cingulate".into(),
+            vec![json!({"module_id":"cingulate","capabilities":{"provides":[
+                "consent/v1", basal_core::card_render::CARD_EXPLANATIONS, basal_core::card_render::CARD_TEXT
+            ]}})],
+        ))
+    }
+
+    fn file_install(&self, _: &str, request: &Value, _: &InstallCard) -> Result<String, WireError> {
+        self.0.lock().unwrap().push(request.clone());
+        Ok("card-1".into())
+    }
+
+    fn attach(&self, _: Arc<dyn DecisionSink>) {}
+}
+
+fn hosts(catalog: Arc<dyn Catalog>, consent: Arc<dyn Consent>) -> Hosts {
+    Hosts {
+        transport: Arc::new(basal_module::unconfigured::UnconfiguredTransport),
+        host: Arc::new(MockHost::new()),
+        catalog,
+        consent,
+        hooks: Arc::new(basal_core::NoHooks),
+    }
+}
+
+#[test]
+fn catalog_source_files_the_existing_package_card_bytes_and_conflict_preserves_them() {
+    let consent = Arc::new(CaptureCard::default());
+    let f = fixture(
+        "persona-card-catalog",
+        Options {
+            hosts: Some(hosts(Arc::new(MockCatalog::standard()), consent.clone())),
+            ..Options::default()
+        },
+    );
+    let id = "persona-card-catalog";
+    let mut m = package(id);
+    m["params"] = json!({"count":{"type":"integer","min":1,"max":2}});
+    m["template"] = json!({"max_per_agent":1,"max_lifetime":"1h"});
+    let plain = json!({"script":SCRIPT,"manifest":m.to_string()});
+    let mut request = plain.clone();
+    request["persona"] = persona(json!({
+        "kind":"catalog","catalog_install_id":"id:10","publisher":"Publisher.1"
+    }));
+    let reply = f
+        .module
+        .handle(&Caller::Core, "package.register", request.clone())
+        .unwrap();
+    assert_eq!(
+        reply["persona"],
+        json!({"approved":false,"reason":"persona_source_unverified","grew":[],"card":"filed"})
+    );
+    let plain_consent = Arc::new(CaptureCard::default());
+    let plain_store = fixture(
+        "plain-card-catalog",
+        Options {
+            hosts: Some(hosts(
+                Arc::new(MockCatalog::standard()),
+                plain_consent.clone(),
+            )),
+            ..Options::default()
+        },
+    );
+    let plain_reply = plain_store
+        .module
+        .handle(&Caller::Core, "package.register", plain)
+        .unwrap();
+    assert!(plain_reply.get("persona").is_none());
+    assert_eq!(
+        serde_json::to_string(&consent.0.lock().unwrap()[0]).unwrap(),
+        serde_json::to_string(&plain_consent.0.lock().unwrap()[0]).unwrap()
+    );
+    f.module
+        .rt
+        .store()
+        .read(|conn| {
+            let reason: String = conn.query_row(
+                "SELECT reason FROM package_personas WHERE package=?1",
+                [id],
+                |r| r.get(0),
+            )?;
+            assert_eq!(reason, "persona_source_unverified");
+            Ok(())
+        })
+        .unwrap();
+
+    let mut conflict = request.clone();
+    conflict["script"] = json!("return 2;");
+    assert_eq!(
+        f.module
+            .handle(&Caller::Core, "package.register", conflict)
+            .unwrap_err()
+            .code,
+        "package_version_conflict"
+    );
+    let unchanged = f
+        .module
+        .handle(&Caller::Core, "package.register", request)
+        .unwrap();
+    assert_eq!(unchanged["card_id"], reply["card_id"]);
+    assert_eq!(unchanged["state"], "pending");
+    assert_eq!(unchanged["code_hash"], reply["code_hash"]);
+    assert_eq!(consent.0.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn agent_source_files_a_card_and_preserves_the_original_source_on_resend() {
+    let f = setup("persona-agent-card");
+    let m = package("persona-agent-card");
+    let first = persona(json!({"kind":"agent","agent_id":OWNER}));
+    let reply = f
+        .module
+        .handle(
+            &Caller::Core,
+            "package.register",
+            register_args(SCRIPT, &m, first),
+        )
+        .unwrap();
+    assert_eq!(
+        reply["persona"],
+        json!({"approved":false,"reason":"persona_source_agent","grew":[],"card":"filed"})
+    );
+    let mut second = persona(json!({"kind":"person"}));
+    second["digest"] = json!("b".repeat(64));
+    let resend = f
+        .module
+        .handle(
+            &Caller::Core,
+            "package.register",
+            register_args(SCRIPT, &m, second.clone()),
+        )
+        .unwrap();
+    assert_eq!(resend["persona"], reply["persona"]);
+    assert_eq!(resend["card_id"], reply["card_id"]);
+    second["id"] = json!("different");
+    let conflict = f
+        .module
+        .handle(
+            &Caller::Core,
+            "package.register",
+            register_args(SCRIPT, &m, second),
+        )
+        .unwrap_err();
+    assert_eq!(conflict.code, "persona_conflict");
+    assert_eq!(
+        conflict.detail.unwrap()["persona"]["reason"],
+        "persona_source_agent"
+    );
+    assert_eq!(count(&f, "package_personas"), 1);
+    assert_eq!(f.consent.cards().len(), 1);
+}
+
+#[test]
+fn template_uses_only_intake_lookup_and_requires_card_approval() {
+    let f = setup("persona-template");
+    let mut m = package("persona-template");
+    m["params"] = json!({"m":{"type":"enum","values":["mock"]}});
+    m["ops"] = json!([{"module":"$params.m","op":"echo"}]);
+    m["template"] = json!({"max_per_agent":1,"max_lifetime":"1h"});
+    let reply = f
+        .module
+        .handle(
+            &Caller::Core,
+            "package.register",
+            register_args(SCRIPT, &m, persona(json!({"kind":"person"}))),
+        )
+        .unwrap();
+    assert_eq!(reply["persona"]["reason"], "bound_template");
+    assert_eq!(reply["persona"]["card"], "filed");
+    assert_eq!(
+        f.catalog.tool_contract_reads(),
+        vec![("mock".into(), "echo".into())]
+    );
+    f.module
+        .rt
+        .store()
+        .read(|conn| {
+            let (kinds, reason): (Option<String>, String) = conn.query_row(
+                "SELECT op_kinds,reason FROM package_personas WHERE package='persona-template'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(kinds, None);
+            assert_eq!(reason, "bound_template");
+            Ok(())
+        })
+        .unwrap();
+    let instantiate = || {
+        f.module.handle(&Caller::Core, "flow.instantiate", json!({
+        "template":"persona-template","version":1,"agent_id":OWNER,"params":{"m":"mock"},"expires_in":"1h"
+    }))
+    };
+    assert_eq!(instantiate().unwrap_err().code, "version_pending");
+    assert!(f.consent.decide(
+        reply["card_id"].as_str().unwrap(),
+        CardDecision::Approve,
+        "operator"
+    ));
+    assert!(instantiate().is_ok());
+}
+
+struct TwoSnapshots {
+    validation: Arc<MockCatalog>,
+    observation: Arc<MockCatalog>,
+    count: AtomicUsize,
+}
+
+impl Catalog for TwoSnapshots {
+    fn request_snapshot(&self) -> Option<Arc<dyn Catalog>> {
+        Some(match self.count.fetch_add(1, Ordering::SeqCst) {
+            0 => self.validation.clone(),
+            1 => self.observation.clone(),
+            _ => panic!("registration acquired an extra snapshot"),
+        })
+    }
+
+    fn event(&self, _: &str, _: &str, _: u32) -> Option<EventDecl> {
+        unreachable!()
+    }
+    fn op(&self, _: &str, _: &str) -> Option<OpDecl> {
+        unreachable!()
+    }
+    fn agent_known(&self, _: &str) -> Result<bool, WireError> {
+        unreachable!()
+    }
+    fn agent_id(&self, _: &str) -> Result<Option<String>, WireError> {
+        unreachable!()
+    }
+    fn resolve_agents(&self, _: &[&str]) -> Result<Vec<Option<String>>, WireError> {
+        unreachable!()
+    }
+}
+
+fn register_between_snapshots(change: impl FnOnce(&MockCatalog)) {
+    let validation = Arc::new(MockCatalog::standard());
+    let observation = Arc::new(MockCatalog::standard());
+    change(&observation);
+    let catalog = Arc::new(TwoSnapshots {
+        validation,
+        observation,
+        count: AtomicUsize::new(0),
+    });
+    let consent = Arc::new(MockConsent::new());
+    let f = fixture(
+        "persona-snapshot",
+        Options {
+            hosts: Some(hosts(catalog.clone(), consent.clone())),
+            ..Options::default()
+        },
+    );
+    let mut manifest = package("persona-snapshot");
+    manifest["ops"] = json!([{"module":"mock","op":"echo"}]);
+    let err = f
+        .module
+        .handle(
+            &Caller::Core,
+            "package.register",
+            register_args(SCRIPT, &manifest, persona(json!({"kind":"person"}))),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "persona_catalog_unavailable");
+    assert_eq!(err.detail.unwrap()["retryable"], true);
+    assert_eq!(catalog.count.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        catalog.validation.tool_contract_reads(),
+        vec![("mock".into(), "echo".into())]
+    );
+    no_registration(&f);
+    assert!(consent.cards().is_empty());
+}
+
+#[test]
+fn observation_rejects_provider_error_and_removed_or_kindless_op() {
+    register_between_snapshots(|c| c.fail_op_lookup(Some(WireError::Unreadable("offline".into()))));
+    register_between_snapshots(|c| c.remove_op("mock", "echo"));
+    register_between_snapshots(|c| {
+        c.set_op(
+            "mock",
+            "echo",
+            OpDecl {
+                kind: None,
+                cause_echo: false,
+                shell_capable: false,
+            },
+        )
+    });
+}
+
+#[test]
+fn observation_rejects_model_tag_on_an_ordinary_policy() {
+    register_between_snapshots(|c| {
+        c.set_tool_contract(
+            "mock",
+            "echo",
+            json!({
+                "capabilities":["llm.classify/v1"],"modes":["flow"],"input_schema":{"type":"object"}
+            }),
+        )
+    });
+}
