@@ -429,7 +429,7 @@ pub enum TargetAuthority {
     Delegate,
 }
 
-fn default_max_targets() -> u32 {
+pub(crate) fn default_max_targets() -> u32 {
     64
 }
 
