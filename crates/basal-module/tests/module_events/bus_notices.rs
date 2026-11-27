@@ -538,7 +538,6 @@ async fn audit_install_timeout_retries_after_ack_without_a_second_notice() {
     drop(rt);
 
     let rt = with_host(&path, host.clone());
-    rt.recover_cardless_installs().unwrap();
     let engine = install_engine(&rt);
     rt.config().clock.set(30_999);
     engine.pass().unwrap();
@@ -599,7 +598,6 @@ fn audit_install_startup_timeout_backs_off_and_retries_on_engine_pass() {
     let rt = with_host(&dir.join("startup.db"), host.clone());
     let card = pending_card(&rt, 1);
     host.timeout.store(true, Ordering::SeqCst);
-    rt.recover_cardless_installs().unwrap();
     let engine = install_engine(&rt);
     engine.pass().unwrap();
     let mut now = 1000;
@@ -638,7 +636,7 @@ fn audit_install_startup_held_approves_matching_hash() {
         reason: "scope_stale".into(),
         stale_since_ms: Some(1),
     });
-    rt.recover_cardless_installs().unwrap();
+    install_engine(&rt).pass().unwrap();
     assert_eq!(
         rt.card(&held.card_id).unwrap().unwrap().state,
         CardState::Approved
@@ -661,7 +659,7 @@ fn audit_install_startup_revoked_settles_without_approval() {
     *host.status.lock().unwrap() = Some(InstallStatus::Revoked {
         code_hash: Some(basal_core::ids::hex(&revoked.code_hash)),
     });
-    rt.recover_cardless_installs().unwrap();
+    install_engine(&rt).pass().unwrap();
     let revoked = rt.card(&revoked.card_id).unwrap().unwrap();
     assert_eq!(revoked.state, CardState::Declined);
     assert_eq!(revoked.rejected_reason.as_deref(), Some("revoked"));

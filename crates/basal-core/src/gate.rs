@@ -20,9 +20,8 @@ use crate::{
     run_store_sql::{self as sql, LiveRun},
 };
 
-/// The last confirmed temporary hold for a flow version. It is observational
-/// runtime state, not a disable or a failed run, and is cleared by a non-held
-/// core reply. An unreachable core leaves the last confirmed hold visible.
+/// The current catalog hold on a package version. It does not change the
+/// flow's enable state and clears when the catalog confirms the pin again.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct InstallHold {
     pub reason: String,
@@ -139,80 +138,14 @@ impl Runtime {
     }
 
     pub fn install_hold(&self, flow: &str, version: u32) -> Option<InstallHold> {
-        self.shared
-            .install_holds
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&(flow.to_owned(), version))
-            .cloned()
-    }
-
-    pub(crate) fn observe_install_status(
-        &self,
-        flow: &str,
-        version: u32,
-        status: &basal_host::InstallStatus,
-    ) {
-        let mut holds = self
-            .shared
-            .install_holds
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let key = (flow.to_owned(), version);
-        let previous = holds.get(&key).cloned();
-        if let basal_host::InstallStatus::Held {
-            reason,
-            stale_since_ms,
-            ..
-        } = status
-        {
-            if holds.get(&key).is_none_or(|hold| hold.reason != *reason) {
-                tracing::info!(target: "install_gate", flow_id = flow, version, reason, "flow install held");
-            }
-            holds.insert(
-                key,
-                InstallHold {
-                    reason: reason.clone(),
-                    since_ms: *stale_since_ms,
-                },
-            );
-        } else {
-            holds.remove(&key);
-        }
-        let changed = previous.as_ref() != holds.get(&(flow.to_owned(), version));
-        drop(holds);
-        if changed {
-            self.store().overview_changes().publish();
-        }
-    }
-
-    pub(crate) fn core_install_status(
-        &self,
-        flow: &str,
-        version: u32,
-    ) -> std::result::Result<basal_host::InstallStatus, basal_host::TransportError> {
-        let status = self.shared.host.install_status(flow, version)?;
-        self.observe_install_status(flow, version, &status);
-        Ok(status)
-    }
-
-    pub(crate) fn core_install_status_with_approval(
-        &self,
-        flow: &str,
-        version: u32,
-    ) -> std::result::Result<
-        (
-            basal_host::InstallStatus,
-            Option<basal_host::InstallApproval>,
-        ),
-        basal_host::TransportError,
-    > {
-        let (status, approval) = self
-            .shared
-            .host
-            .install_status_with_approval(flow, version)?;
-        self.observe_install_status(flow, version, &status);
-        Ok((status, approval))
+        let status = self.install_status(flow, Some(version)).ok()?;
+        (status["state"] == "held").then(|| InstallHold {
+            reason: status["catalog"]["code"]
+                .as_str()
+                .unwrap_or("catalog_status_stale")
+                .to_owned(),
+            since_ms: status["catalog"]["stale_since_ms"].as_i64(),
+        })
     }
 
     /// How long `run_id` still waits before its gate may be checked again,

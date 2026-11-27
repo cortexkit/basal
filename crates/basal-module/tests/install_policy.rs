@@ -409,9 +409,8 @@ fn install_version(f: &common::Fixture, version: u32) -> Result<Value, basal_mod
     )
 }
 
-fn check_install_change(f: &common::Fixture, flow_id: &str) {
-    f.module.rt.install_changed(flow_id).unwrap();
-    f.module.rt.check_due_install_cards().unwrap();
+fn check_install_change(f: &common::Fixture, _flow_id: &str) {
+    f.module.engine.pass().unwrap();
 }
 
 fn policy_reply(hash: &str) -> Value {
@@ -451,7 +450,7 @@ fn assert_pending(f: &common::Fixture) {
 }
 
 #[test]
-fn declares_flow_install_policy_capability() {
+fn declares_flow_approvals_capability() {
     let manifest = basal_module::manifest::manifest();
     assert!(
         manifest
@@ -459,7 +458,7 @@ fn declares_flow_install_policy_capability() {
             .unwrap()
             .provides
             .iter()
-            .any(|cap| cap == "flow-install-policy/v1")
+            .any(|cap| cap == "flow-approvals/v1")
     );
 }
 
@@ -1599,7 +1598,7 @@ fn startup_rejected_install_status_settles_once_and_stays_settled() {
     assert_eq!(fake.calls("flow.install_status").len(), 1);
 
     // Startup recovery only asks about pending cards, even on another restart.
-    f.module.rt.recover_cardless_installs().unwrap();
+    f.module.engine.pass().unwrap();
     f.module.engine.run_until_idle(10).unwrap();
     assert_eq!(fake.calls("flow.install_status").len(), 1);
     assert!(f.module.rt.outbox().unwrap().is_empty());

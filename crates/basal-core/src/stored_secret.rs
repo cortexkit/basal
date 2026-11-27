@@ -65,11 +65,6 @@ pub(crate) fn has_secrets(text: &str, flow: &str, version: u32) -> bool {
     }
 }
 
-pub(crate) fn global_audience(text: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(text)
-        .is_ok_and(|value| value["audience"]["kind"] == "global")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

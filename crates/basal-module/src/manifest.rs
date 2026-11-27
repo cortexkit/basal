@@ -103,9 +103,9 @@ pub const OPERATIONS: &[(&str, ManagementOperationKind, &str)] = &[
         "Validate a flow version, run its capture-only dry run and raise its consent card; returns the pending install.",
     ),
     (
-        "flow.install_revoked",
-        ManagementOperationKind::Mutate,
-        "Verify a revocation hint with core and stop later calls on that version; prefrontal only, idempotent.",
+        "flow.install_status",
+        ManagementOperationKind::Query,
+        "Read the local approval state of a flow, package, template or instance version; prefrontal, Cerebellum and the operator only.",
     ),
     (
         "flow.dry_run",
@@ -215,7 +215,7 @@ pub fn manifest() -> ModuleManifest {
                 cortexkit_role_tool_provider::CALL_MODES_CAPABILITY.into(),
                 subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.into(),
                 cortexkit_role_tool_provider::SYSTEM_TEXT_DEFAULT.into(),
-                "flow-install-policy/v1".into(),
+                "flow-approvals/v1".into(),
                 cortexkit_role_agent_data::PROVIDES.into(),
                 // Lets the daemon admit flow-scoped routes to basal, so flows can
                 // read `diagnostics.findings`. The serving loop refuses a flow

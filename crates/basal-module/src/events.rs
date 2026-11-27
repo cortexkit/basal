@@ -461,14 +461,6 @@ fn decode_metadata(
     Ok(notice)
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct InstallChange {
-    flow_id: String,
-    #[serde(rename = "seq")]
-    _seq: std::num::NonZeroU64,
-}
-
 // A late-result wake only says "read the feed": the result itself comes from
 // `late_results`. The tool-provider crate's LateResultReady decoder ignores
 // unknown members; neither the call key nor the outcome settles a call without
@@ -586,7 +578,6 @@ async fn commit_batch_report(
     // admission on the blocking pool, while the async task sends progress acks.
     let mut commit = tokio::task::spawn_blocking(move || -> Result<(Report, usize), String> {
         let mut notices = Vec::new();
-        let mut install_changes = std::collections::BTreeSet::new();
         let mut malformed = 0;
         let mut card_settled = false;
         for m in &owned_messages {
@@ -636,27 +627,6 @@ async fn commit_batch_report(
                 {
                     continue;
                 }
-                if basal_host::core_identity::is_core_module(&subject.module)
-                    && subject.event == "flow_install_changed"
-                    && subject.version == 1
-                {
-                    match control_payload::<InstallChange>(m, rt.catalog()).and_then(|change| {
-                        if change.flow_id.is_empty() {
-                            Err("install change lacks flow_id".into())
-                        } else {
-                            Ok(change)
-                        }
-                    }) {
-                        Ok(change) => {
-                            install_changes.insert(change.flow_id);
-                        }
-                        Err(reason) => {
-                            malformed += 1;
-                            tracing::warn!(target: "events", subject=%m.subject, %reason, "refusing malformed install change before acknowledgement");
-                        }
-                    }
-                    continue;
-                }
             }
             // Parse the subject before decoding so a body error still leaves the event identity
             // available to check whether the malformed notice could matter to a consumer.
@@ -678,18 +648,10 @@ async fn commit_batch_report(
         if card_settled && let Some(consent) = &consent {
             consent.card_settled();
         }
-        if notices.is_empty() && install_changes.is_empty() {
+        if notices.is_empty() {
             return Ok((Report::default(), malformed));
         }
-        let install_changes: Vec<_> = install_changes.iter().map(String::as_str).collect();
-        let report = rt
-            .admit_events_with_install_changes(&notices, &install_changes)
-            .map_err(|e| e.to_string())?;
-        for flow in install_changes {
-            // Agent moves don't carry install cards to the destination, so
-            // schedule an approval check for those flows separately.
-            rt.recheck_moved_flows_after(Some(flow), None);
-        }
+        let report = rt.admit_events(&notices).map_err(|e| e.to_string())?;
         Ok((report, malformed))
     });
     let mut progress = tokio::time::interval_at(

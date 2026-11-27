@@ -1,7 +1,7 @@
 //! Store lost grant references and disable evidence. Read existing permissions
-//! on core-registered flow routes, and resume only the lost-grant pause when
-//! permission returns; this module never grants provider access.
-use basal_host::{InstallStatus, flow_refusal::FlowRefusal};
+//! on Basal's configured flow routes, and resume only the lost-grant pause
+//! when permission returns; this module never grants provider access.
+use basal_host::flow_refusal::FlowRefusal;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -496,78 +496,35 @@ impl Runtime {
         let Some(approved) = self.store().read(|c| install::approved(c, &loss.flow_id))? else {
             return Ok(false);
         };
-        if self.manages_flow_scopes() {
-            if approved.version != loss.version
-                || !self
-                    .shared
-                    .host
-                    .flow_head_configured(&basal_host::flow_scope::flow_route_key(
-                        &loss.flow_id,
-                        loss.version,
-                    ))
-            {
-                return Ok(false);
-            }
-            let flow = self.store().read(|c| install::flow(c, &loss.flow_id))?;
-            let agent = flow
-                .as_ref()
-                .and_then(|f| f.owner.as_deref())
-                .filter(|owner| {
-                    *owner != crate::decisions::OPERATOR_ACTOR && *owner != "local:unverified"
-                });
-            return Ok(self
+        if approved.version != loss.version
+            || self.install_status(&loss.flow_id, Some(loss.version))?["state"] != "active"
+            || !self
                 .shared
                 .host
-                .grant_would_ask(
+                .flow_head_configured(&basal_host::flow_scope::flow_route_key(
                     &loss.flow_id,
                     loss.version,
-                    agent,
-                    &loss.provider,
-                    &loss.grant,
-                )
-                .unwrap_or(false));
+                ))
+        {
+            return Ok(false);
         }
-        let expected = crate::ids::hex(&approved.code_hash);
-        match self.core_install_status(&loss.flow_id, loss.version) {
-            Ok(InstallStatus::Active {
-                code_hash,
-                scope: Some(scope),
-            }) if code_hash == expected => {
-                let flow = self.store().read(|c| install::flow(c, &loss.flow_id))?;
-                let agent = flow
-                    .as_ref()
-                    .and_then(|f| f.owner.as_deref())
-                    .filter(|owner| {
-                        *owner != crate::decisions::OPERATOR_ACTOR && *owner != "local:unverified"
-                    });
-                self.configure_flow_version(&loss.flow_id, loss.version, Some(scope));
-                self.release_unused_flow_routes_for(&loss.flow_id)?;
-                Ok(self
-                    .shared
-                    .host
-                    .grant_would_ask(
-                        &loss.flow_id,
-                        loss.version,
-                        agent,
-                        &loss.provider,
-                        &loss.grant,
-                    )
-                    .unwrap_or(false))
-            }
-            Ok(InstallStatus::Active { code_hash, .. }) if code_hash == expected => Ok(false),
-            Ok(InstallStatus::Held { .. }) => Ok(false),
-            Ok(_) => {
-                self.store().write(|tx| {
-                    if !eligible(tx, loss)? { return Ok(()); }
-                    install::revoke(tx, &loss.flow_id, loss.version, "grant restoration found install revoked or changed", self.config.clock.now_ms())?;
-                    tx.execute("UPDATE flow_grant_losses SET state='cleared',revision=revision+1 WHERE flow_id=?1 AND version=?2 AND state='polling'", params![loss.flow_id,loss.version])?;
-                    crate::decisions::close_stale_grants(tx, &loss.flow_id, self.config.clock.now_ms())?;
-                    Ok(())
-                })?;
-                self.release_unused_flow_routes_for(&loss.flow_id)?;
-                Ok(false)
-            }
-            Err(_) => Ok(false),
-        }
+        let flow = self.store().read(|c| install::flow(c, &loss.flow_id))?;
+        let agent = flow
+            .as_ref()
+            .and_then(|f| f.owner.as_deref())
+            .filter(|owner| {
+                *owner != crate::decisions::OPERATOR_ACTOR && *owner != "local:unverified"
+            });
+        Ok(self
+            .shared
+            .host
+            .grant_would_ask(
+                &loss.flow_id,
+                loss.version,
+                agent,
+                &loss.provider,
+                &loss.grant,
+            )
+            .unwrap_or(false))
     }
 }

@@ -445,7 +445,7 @@ impl Module {
             "events_get" => self.op_events_get(caller, params),
             "flow.revoked_install_ids" => self.op_revoked_install_ids(caller, params),
             "flow.install" => self.op_install(caller, params),
-            "flow.install_revoked" => self.op_install_revoked(caller, params),
+            "flow.install_status" => self.op_install_status(caller, params),
             "flow.dry_run" => self.op_dry_run(caller, params),
             "flow.health" => self.op_health(caller, params),
             "flow.overview" => self.op_overview(caller, params),
@@ -551,23 +551,6 @@ impl Module {
             Some(agent) => self.refuse_moving(&agent),
             None => Ok(()),
         }
-    }
-
-    /// Whether core's revocation hint names a flow whose agent moved away: the
-    /// flow lives on another computer now, whose basal reads its own
-    /// prefrontal, so the hint changes nothing here. While the agent is
-    /// moving the hint is refused `agent_moving`, and core sends it again.
-    fn revocation_for_moved_flow(&self, flow_id: &str) -> Result<bool, OpError> {
-        let tombstoned = self
-            .rt
-            .store()
-            .read(|c| basal_core::agent_move::tombstoned(c, flow_id))
-            .map_err(|e| self.core_error(e))?;
-        if tombstoned {
-            return Ok(true);
-        }
-        self.refuse_moving_flow(flow_id)?;
-        Ok(false)
     }
 
     fn owns(&self, agent: &str, flow_id: &str) -> Result<bool, OpError> {
@@ -781,6 +764,8 @@ impl Module {
                     .rt
                     .register_package_with_catalog(&p.script, &p.manifest, p.catalog.as_ref())
                     .map_err(|e| self.package_error(e))?;
+                self.rt
+                    .recheck_moved_flows_after(None, Some(&registered.package));
                 return self.file_package_card_inner(
                     &registered.package,
                     registered.version,
@@ -1645,44 +1630,28 @@ impl InstallFiler {
 }
 
 impl Module {
-    fn op_install_revoked(&self, caller: &Caller, params: Value) -> OpResult {
-        if !matches!(caller, Caller::Core) {
-            return Err(OpError::new(
-                "not_permitted",
-                format!(
-                    "flow.install_revoked is core-only; caller is {}",
-                    caller.label()
-                ),
-            ));
+    fn op_install_status(&self, caller: &Caller, params: Value) -> OpResult {
+        if !matches!(caller, Caller::Core | Caller::Operator)
+            && !matches!(caller, Caller::Module { module_id } if module_id == "cerebellum")
+        {
+            return Err(OpError::not_permitted("flow.install_status", caller));
         }
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Params {
             flow_id: String,
-            version: u32,
-            code_hash: String,
+            version: Option<u32>,
         }
         let p: Params = serde_json::from_value(params).map_err(invalid_params)?;
-        if p.flow_id.is_empty()
-            || p.version == 0
-            || p.code_hash.len() != 64
-            || !p
-                .code_hash
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
+        if p.flow_id.is_empty() || p.version == Some(0) {
             return Err(OpError::new(
                 "invalid_params",
-                "flow_id, positive version and lowercase SHA-256 code_hash are required",
+                "flow_id and, if supplied, a positive version are required",
             ));
         }
-        if self.revocation_for_moved_flow(&p.flow_id)? {
-            return Ok(json!({}));
-        }
         self.rt
-            .install_revoked(&p.flow_id, p.version, &p.code_hash)
-            .map_err(|e| self.core_error(e))?;
-        Ok(json!({}))
+            .install_status(&p.flow_id, p.version)
+            .map_err(|e| self.core_error(e))
     }
 
     // ---- flow.dry_run --------------------------------------------------
@@ -2508,9 +2477,8 @@ mod catalog_status_tests {
     use std::sync::Arc;
     use subc_protocol::scope::ScopeKind;
 
-    #[test]
-    fn catalog_status_requires_prefrontal_and_catalog_registration() {
-        let dir = basal_testkit::harness::scratch("catalog-status-op");
+    fn fixture(name: &str) -> (Module, std::path::PathBuf) {
+        let dir = basal_testkit::harness::scratch(name);
         let mut pool = PoolConfig::new(dir.join("unused-worker"), WorkerLaunch::Plain);
         pool.warm_spares = 0;
         let spawner = Arc::new(ProcessSpawner::new(&pool));
@@ -2533,6 +2501,12 @@ mod catalog_status_tests {
             spawner,
         )
         .unwrap();
+        (module, dir)
+    }
+
+    #[test]
+    fn catalog_status_requires_prefrontal_and_catalog_registration() {
+        let (module, dir) = fixture("catalog-status-op");
         let method = "package.catalog_status";
         let report = json!({"package":"watch","version":1,"state":"fresh","observed_at_ms":20});
         for caller in [
@@ -2590,6 +2564,140 @@ mod catalog_status_tests {
         assert_eq!(send(approval).unwrap_err().code, "invalid_params");
         assert_eq!(send(report.clone()).unwrap(), json!({"applied":true}));
         assert_eq!(send(report).unwrap(), json!({"applied":false}));
+        drop(module);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn catalog_status_round_trips_through_install_status_with_pinned_samples() {
+        let (module, dir) = fixture("install-status-wire");
+        let parse = |sample| serde_json::from_str::<Value>(sample).unwrap();
+        let bound = parse(include_str!(
+            "../../../test-vectors/flow-install-status-v1/bound.json"
+        ));
+        let held = parse(include_str!(
+            "../../../test-vectors/flow-install-status-v1/held.json"
+        ));
+        let revoked = parse(include_str!(
+            "../../../test-vectors/flow-install-status-v1/revoked.json"
+        ));
+        let unknown = parse(include_str!(
+            "../../../test-vectors/flow-install-status-v1/unknown.json"
+        ));
+        let pack = &bound["pack"];
+        let package = "example--hello-flow";
+        let catalog = serde_json::from_value(json!({
+            "install_id":pack["install_id"],"name":pack["name"],
+            "version":pack["version"],"abilities":pack["abilities"]
+        }))
+        .unwrap();
+        let manifest = json!({
+            "id":package,"version":3,"purpose":"Verify status projection",
+            "explanation":"Exercise status reads after local package registration.",
+            "trigger":{"schedule":{"interval":"1m"}}
+        });
+        module
+            .rt
+            .register_package_with_catalog("return 1;", &manifest.to_string(), Some(&catalog))
+            .unwrap();
+        // Only the hash is supplied by the sample's stored version. The
+        // registration, approval and every report use Basal's writing paths.
+        let hex = bound["code_hash"].as_str().unwrap();
+        let hash: Vec<_> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        module
+            .rt
+            .store()
+            .write(|tx| {
+                let immutable: String = tx.query_row(
+                    "SELECT sql FROM sqlite_schema WHERE name='package_versions_no_update'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                tx.execute_batch("DROP TRIGGER package_versions_no_update")?;
+                for table in ["package_versions", "package_approvals"] {
+                    tx.execute(
+                        &format!("UPDATE {table} SET code_hash=?1 WHERE package=?2 AND version=3"),
+                        rusqlite::params![hash, package],
+                    )?;
+                }
+                tx.execute_batch(&immutable)?;
+                Ok(())
+            })
+            .unwrap();
+        module.rt.approve_package_fixture(package, 3).unwrap();
+        let instance = module.rt.ensure_instance(package, 3, "ALF", 1).unwrap();
+        let instance = instance["flow_id"].as_str().unwrap();
+
+        let read = |caller: &Caller, flow, version| {
+            let mut p = json!({"flow_id":flow});
+            if let Some(version) = version {
+                p["version"] = json!(version);
+            }
+            module.handle(caller, "flow.install_status", p)
+        };
+        let assert_sample = |expected: &Value| {
+            for caller in [
+                Caller::Core,
+                Caller::Operator,
+                Caller::Module {
+                    module_id: "cerebellum".into(),
+                },
+            ] {
+                for id in [package, instance] {
+                    for version in [None, Some(3)] {
+                        assert_eq!(
+                            &read(&caller, id, version).unwrap(),
+                            expected,
+                            "{id} {version:?}"
+                        );
+                    }
+                }
+            }
+        };
+        for caller in [
+            Caller::Local,
+            Caller::DevOperatorApp,
+            Caller::Other("unverified".into()),
+            Caller::Module {
+                module_id: "another-module".into(),
+            },
+            Caller::Agent {
+                agent_id: "ALF".into(),
+                scope_ref: "head/alf".into(),
+                scope_kind: ScopeKind::Head,
+            },
+        ] {
+            assert_eq!(
+                read(&caller, package, None).unwrap_err(),
+                OpError::not_permitted("flow.install_status", &caller)
+            );
+        }
+        let send = |state, observed_at_ms, payload: Option<&Value>| {
+            let mut p = json!({"package":package,"version":3,"state":state,"observed_at_ms":observed_at_ms});
+            if let Some(catalog) = payload {
+                p["catalog"] = catalog.clone();
+            }
+            assert_eq!(
+                module
+                    .handle(&Caller::Core, "package.catalog_status", p)
+                    .unwrap(),
+                json!({"applied":true})
+            );
+        };
+        assert_sample(&bound);
+        send("stale", 100, Some(&held["catalog"]));
+        assert_sample(&held);
+        send("fresh", 101, None);
+        assert_sample(&bound);
+        send("revoked", 99, Some(&revoked["catalog"]));
+        assert_sample(&revoked);
+        for version in [None, Some(3)] {
+            assert_eq!(read(&Caller::Core, "missing", version).unwrap(), unknown);
+        }
+        assert_eq!(read(&Caller::Core, instance, Some(4)).unwrap(), unknown);
         drop(module);
         std::fs::remove_dir_all(dir).unwrap();
     }

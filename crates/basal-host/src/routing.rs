@@ -396,19 +396,4 @@ impl Host for RoutingHost {
     fn bind_fs_temps(&self, ledger: Arc<dyn crate::builtins::fs::TempLedger>) {
         self.builtins.bind_fs_temps(ledger);
     }
-    fn install_status(
-        &self,
-        flow_id: &str,
-        version: u32,
-    ) -> Result<crate::InstallStatus, TransportError> {
-        self.core.install_status(flow_id, version)
-    }
-
-    fn install_status_with_approval(
-        &self,
-        flow_id: &str,
-        version: u32,
-    ) -> Result<(crate::InstallStatus, Option<crate::InstallApproval>), TransportError> {
-        self.core.install_status_with_approval(flow_id, version)
-    }
 }

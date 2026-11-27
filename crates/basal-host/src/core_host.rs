@@ -2,8 +2,8 @@
 use crate::subc_catalog::CORE;
 use crate::transport::{Transport, WireError};
 use crate::{
-    CallClass, CallRequest, Dispatched, Host, HostOutcome, InstallApproval, InstallStatus,
-    TransportError, UnknownReason,
+    CallClass, CallRequest, Dispatched, Host, HostOutcome, InstallStatus, TransportError,
+    UnknownReason,
 };
 use basal_proto::{CallKind, JsonText, Primitive};
 use serde_json::{Value, json};
@@ -479,50 +479,6 @@ impl Host for CoreHost {
         }))
     }
     crate::live_host_services!();
-    fn install_status(&self, flow_id: &str, version: u32) -> Result<InstallStatus, TransportError> {
-        self.install_status_with_approval(flow_id, version)
-            .map(|(status, _)| status)
-    }
-    fn install_status_with_approval(
-        &self,
-        flow_id: &str,
-        version: u32,
-    ) -> Result<(InstallStatus, Option<InstallApproval>), TransportError> {
-        // Legacy control-plane callers still use this lookup. Run activation
-        // checks Basal's own records and does not use this reply.
-        let reply = self
-            .transport
-            .management(
-                CORE,
-                "flow.install_status",
-                json!({"flow_id": flow_id, "version": version}),
-            )
-            .map_err(|e| {
-                let detail = format!("flow.install_status: {e:?}");
-                match e.unknown_reason() {
-                    Some(reason) => TransportError::maybe_sent(reason, detail),
-                    None => TransportError::unsent(detail),
-                }
-            })?;
-        let decode = || -> Result<(InstallStatus, Option<InstallApproval>), String> {
-            let status = decode_install_status(&reply)?;
-            let approval = match reply.get("approval") {
-                None => None,
-                Some(value) if matches!(status, InstallStatus::Active { .. }) => {
-                    let approval: InstallApproval = serde_json::from_value(value.clone())
-                        .map_err(|e| format!("unreadable install approval: {e}"))?;
-                    if matches!(&approval, InstallApproval::Policy { rule } if rule.is_empty()) {
-                        return Err("empty policy rule".into());
-                    }
-                    Some(approval)
-                }
-                _ => return Err("only an active install may carry approval provenance".into()),
-            };
-            Ok((status, approval))
-        };
-        decode()
-            .map_err(|detail| TransportError::maybe_sent(UnknownReason::ReplyUnreadable, detail))
-    }
 }
 
 fn validate_wait_reply(value: Value) -> Result<Value, WireError> {

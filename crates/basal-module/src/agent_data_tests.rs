@@ -8,7 +8,7 @@ use std::sync::Arc;
 use basal_core::{Config, Durability, InstallRequest, NoHooks};
 use basal_host::door::FakeDoor;
 use basal_host::mock::MockHost;
-use basal_host::{InstallStatus, MockCatalog, MockConsent};
+use basal_host::{MockCatalog, MockConsent};
 use cortexkit_role_agent_data::Op;
 use cortexkit_role_agent_data::errors::{ErrorBody, RefusalCode, allowed_refusals};
 use serde_json::{Value, json};
@@ -38,7 +38,7 @@ impl Spawn for NoWorkers {
 
 struct Computer {
     module: Arc<Module>,
-    host: Arc<MockHost>,
+    consent: MockConsent,
     dir: std::path::PathBuf,
 }
 
@@ -52,7 +52,9 @@ impl Computer {
     fn new(tag: &str, door: &Arc<FakeDoor>) -> Self {
         let dir = basal_core::test_support::timestamp_scratch("agent-data", tag);
         std::fs::create_dir_all(&dir).unwrap();
-        let host = Arc::new(MockHost::new());
+        let catalog = MockCatalog::standard();
+        catalog.add_named_agent(AGENT, "Moved agent");
+        let consent = MockConsent::new();
         let mut pool = PoolConfig::new("missing", WorkerLaunch::Plain);
         pool.warm_spares = 0;
         let module = Module::start(
@@ -70,9 +72,9 @@ impl Computer {
             },
             Hosts {
                 transport: Arc::new(crate::unconfigured::UnconfiguredTransport),
-                host: host.clone(),
-                catalog: Arc::new(MockCatalog::standard()),
-                consent: Arc::new(MockConsent::new()),
+                host: Arc::new(MockHost::new()),
+                catalog: Arc::new(catalog),
+                consent: Arc::new(consent.clone()),
                 hooks: Arc::new(NoHooks),
             },
             Arc::new(NoWorkers),
@@ -81,7 +83,7 @@ impl Computer {
         module.agent_data.set_door(door.clone());
         Self {
             module: Arc::new(module),
-            host,
+            consent,
             dir,
         }
     }
@@ -569,26 +571,16 @@ fn a_two_flow_agent_moves_with_kv_history_and_its_queued_events_counted() {
     assert_eq!(b.sql("SELECT key||'='||value FROM kv"), ["count=4"]);
     assert_eq!(b.sql("SELECT run_id FROM run_history"), ["run-a-1"]);
 
-    // After activate: f-alpha's code is already active here, f-beta waits
-    // for a card, and nothing was approved without asking prefrontal.
-    let hex_of = |h: [u8; 32]| hex(&h);
-    b.host.set_install_status(
-        "f-alpha",
-        1,
-        Some(InstallStatus::Active {
-            code_hash: hex_of(alpha),
-            scope: None,
-        }),
-    );
-    b.host.set_install_status(
-        "f-beta",
-        1,
-        Some(InstallStatus::Pending {
-            code_hash: hex_of(beta),
-        }),
-    );
+    // Only the receiver's own approval makes either flow runnable.
+    b.module
+        .rt
+        .approve("f-alpha", 1, &alpha, "receiver-card")
+        .unwrap();
     let report = b.module.rt.check_due_moved_flows().unwrap();
-    assert_eq!(report.approved, ["f-alpha"]);
+    assert!(
+        report.approved.is_empty(),
+        "flow approval already lifted the move"
+    );
     assert_eq!(report.waiting, ["f-beta"]);
     assert_eq!(
         b.sql("SELECT flow_id||':'||state||':'||COALESCE(disabled_by,'-')||':'||COALESCE(approved_version,'-') FROM flows ORDER BY flow_id"),
@@ -607,23 +599,11 @@ fn a_two_flow_agent_moves_with_kv_history_and_its_queued_events_counted() {
             .waiting
             .is_empty()
     );
-    // The approval arrives later: the source's own disable comes back.
-    b.host.set_install_status(
-        "f-beta",
-        1,
-        Some(InstallStatus::Active {
-            code_hash: hex_of(beta),
-            scope: None,
-        }),
-    );
+    // The local approval restores the source's own disable state.
     b.module
         .rt
-        .recheck_moved_flows(Some("f-beta"), None)
+        .approve("f-beta", 1, &beta, "receiver-card")
         .unwrap();
-    assert_eq!(
-        b.module.rt.check_due_moved_flows().unwrap().approved,
-        ["f-beta"]
-    );
     assert_eq!(
         b.sql(
             "SELECT state||':'||disabled_by||':'||disabled_reason FROM flows WHERE flow_id='f-beta'"
@@ -689,24 +669,58 @@ fn a_two_flow_agent_moves_with_kv_history_and_its_queued_events_counted() {
 }
 
 #[test]
-fn an_unreachable_prefrontal_is_retried_with_a_growing_wait() {
+fn moved_instance_waits_for_its_parent_card_on_the_receiver() {
     let door = FakeDoor::new();
-    let a = Computer::new("unreachable-a", &door);
-    let b = Computer::new("unreachable-b", &door);
-    a.seed();
+    let a = Computer::new("parent-a", &door);
+    let b = Computer::new("parent-b", &door);
+    let manifest = json!({"id":"move-parent","version":1,"purpose":"Move a package instance",
+        "explanation":"Runs locally only once the receiving computer approves the parent.",
+        "trigger":{"schedule":{"interval":"1m"}}})
+    .to_string();
+    a.module
+        .rt
+        .register_approved_package_fixture("return 1;", &manifest)
+        .unwrap();
+    let instance = a
+        .module
+        .rt
+        .ensure_instance("move-parent", 1, AGENT, 1)
+        .unwrap();
+    let id = instance["flow_id"].as_str().unwrap();
     move_agent(&door, &a, &b, CUT);
-    // The mock's prefrontal answers nothing for these versions.
     let report = b.module.rt.check_due_moved_flows().unwrap();
-    assert_eq!(report.unreachable, ["f-alpha", "f-beta"]);
-    assert_eq!(b.sql("SELECT CAST(retries AS TEXT)||':'||CAST(retry_at-checked_at AS TEXT) FROM agent_move_pending ORDER BY flow_id"), ["1:2000", "1:2000"]);
-    // Not due yet: nothing is asked again.
+    assert_eq!(report.waiting, [id]);
     assert!(
         b.module
             .rt
             .check_due_moved_flows()
             .unwrap()
-            .unreachable
+            .waiting
             .is_empty()
+    );
+
+    let card = b
+        .module
+        .handle(
+            &Caller::Operator,
+            "package.register",
+            json!({
+                "script":"return 1;", "manifest":manifest
+            }),
+        )
+        .unwrap();
+    assert_eq!(b.module.rt.check_due_moved_flows().unwrap().waiting, [id]);
+    assert!(b.consent.decide(
+        card["card_id"].as_str().unwrap(),
+        basal_host::CardDecision::Approve,
+        "operator"
+    ));
+    assert_eq!(b.module.rt.check_due_moved_flows().unwrap().approved, [id]);
+    assert_eq!(b.sql("SELECT state FROM flows"), ["enabled"]);
+    assert_eq!(b.sql("SELECT state FROM schedules"), ["active"]);
+    assert_eq!(
+        b.module.rt.install_status(id, None).unwrap()["state"],
+        "active"
     );
 }
 
@@ -1132,10 +1146,10 @@ fn changes(a: &Computer) -> Vec<(&'static str, Caller, Value)> {
 }
 
 #[test]
-fn a_frozen_agents_flows_refuse_every_change_and_a_moved_agents_ignore_revocation_hints() {
+fn frozen_and_moved_agents_flows_refuse_every_change() {
     let door = FakeDoor::new();
     let a = Computer::new("frozen-writes", &door);
-    let (alpha, _) = a.seed();
+    a.seed();
     a.sample("source", "agent_data.prepare", CUT).unwrap();
     for (method, caller, params) in changes(&a) {
         let refused = a.module.handle(&caller, method, params).unwrap_err();
@@ -1146,12 +1160,6 @@ fn a_frozen_agents_flows_refuse_every_change_and_a_moved_agents_ignore_revocatio
             "{method}"
         );
     }
-    let revocation = json!({"flow_id":"f-alpha","version":1,"code_hash":hex(&alpha)});
-    let refused = a
-        .module
-        .handle(&Caller::Core, "flow.install_revoked", revocation.clone())
-        .unwrap_err();
-    assert_eq!(refused.code, "agent_moving");
     // Nothing changed the frozen rows: the cut still describes them.
     assert_eq!(
         a.sql("SELECT flow_id||':'||state||':'||removed FROM flows ORDER BY flow_id"),
@@ -1172,18 +1180,6 @@ fn a_frozen_agents_flows_refuse_every_change_and_a_moved_agents_ignore_revocatio
             "{method}"
         );
     }
-    let before = a.sql("SELECT flow_id||':'||COALESCE(approved_version,'-')||':'||removed_by FROM flows ORDER BY flow_id");
-    assert_eq!(
-        a.module
-            .handle(&Caller::Core, "flow.install_revoked", revocation)
-            .unwrap(),
-        json!({})
-    );
-    assert_eq!(
-        a.sql("SELECT flow_id||':'||COALESCE(approved_version,'-')||':'||removed_by FROM flows ORDER BY flow_id"),
-        before,
-        "a hint for a flow that lives elsewhere changes nothing"
-    );
 }
 
 #[test]

@@ -138,11 +138,7 @@ fn wire(watch: bool) -> Wire {
             let body: Value = serde_json::from_slice(&request.body).unwrap();
             let corr = request.header.corr;
             let reply = if request.header.channel != 0 {
-                let result = if body["method"] == "flow.install_status" {
-                    json!({"state":"unknown"})
-                } else {
-                    json!({"ok":true})
-                };
+                let result = json!({"ok":true});
                 Frame::build(
                     FrameType::Response,
                     Flags::new(false, Priority::Interactive, false),
@@ -275,15 +271,13 @@ fn requests_between_pushes_make_no_catalog_reads() {
 
 #[test]
 fn core_route_opens_without_a_catalog_read() {
-    use crate::Host;
-
     let wire = wire(false);
     let before = wire.daemon.lists.load(Ordering::SeqCst);
     assert_eq!(
-        crate::core_host::CoreHost::new(wire.transport.clone())
-            .install_status("flow", 1)
+        wire.transport
+            .management("prefrontal", "agent.list", json!({}))
             .unwrap(),
-        crate::InstallStatus::Unknown
+        json!({"ok":true})
     );
     let opens = wire.daemon.opens.lock().unwrap();
     assert_eq!(opens.len(), 1);
