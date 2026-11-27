@@ -171,7 +171,11 @@ pub fn catalog(arguments: Value) -> Result<Value, ErrorBody> {
     // tool outside the preset matches nothing rather than becoming invalid.
     let tools = select_by_capabilities(&request.params, &full_tools)?
         .into_iter()
-        .filter(|tool| request.preset.is_none() || tool.name == "codemode")
+        .filter(|tool| {
+            request.preset.is_none()
+                || tool.name == "codemode"
+                || (request.preset.as_deref() == Some("head") && tool.name == "flow")
+        })
         .cloned()
         .collect();
     let mut answer = CatalogAnswer::new(generation, "").with_tools(tools);
@@ -218,11 +222,9 @@ pub fn catalog(arguments: Value) -> Result<Value, ErrorBody> {
     serde_json::to_value(answer).map_err(|e| invalid("arguments", e.to_string()))
 }
 
-/// The session presets basal answers. Every session kind gets only codemode,
-/// with its system text: a program can call only its own session's tools, so
-/// a read-only session's programs stay read-only. `flow` is in the preset-less
-/// catalog only, because prefrontal relays it to heads itself and a second
-/// copy from a preset would collide with that one.
+/// Every session preset offers codemode, but only `head` also offers `flow`.
+/// A codemode program can call only its own session's tools, so programs in a
+/// read-only session stay read-only.
 const PRESETS: [&str; 3] = ["head", "worker", "reader"];
 
 fn check_preset(field: &str, preset: Option<&str>) -> Result<(), ErrorBody> {

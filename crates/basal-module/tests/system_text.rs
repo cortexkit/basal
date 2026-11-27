@@ -82,6 +82,40 @@ fn catalog_tool_bytes_are_unchanged_by_system_text_support() {
 }
 
 #[test]
+fn catalog_response_bytes_are_pinned_for_each_preset() {
+    // SHA-256 of each complete serialized catalog reply, including its tool definitions.
+    for (preset, expected_digest) in [
+        (
+            None,
+            "ae0a80096497467169d5a6d9ddcdfea43dea1736ffdf7067f945623a45f41adb",
+        ),
+        (
+            Some("head"),
+            "de37a8c1865e282903a5681e6eed0af45b64259de0e509d6c20c9ce039abd725",
+        ),
+        (
+            Some("worker"),
+            "1a350cbc807bf4918faa29008531a6df94796a5fcab71f1054c43d7c42410c21",
+        ),
+        (
+            Some("reader"),
+            "1a350cbc807bf4918faa29008531a6df94796a5fcab71f1054c43d7c42410c21",
+        ),
+    ] {
+        let mut request = json!({"params": {}});
+        if let Some(preset) = preset {
+            request["preset"] = json!(preset);
+        }
+        let answer = tool::catalog(request).unwrap();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(serde_json::to_vec(&answer).unwrap())),
+            expected_digest,
+            "preset: {preset:?}"
+        );
+    }
+}
+
+#[test]
 fn flow_only_catalog_has_empty_system_text_with_matching_digests() {
     let mut request = json!({
         "params":{"capabilities":["basal:flow.manage/v1"]},
@@ -184,7 +218,7 @@ fn preset_discovery_and_selected_system_text_match_the_session() {
     assert_eq!(default["presets"], json!(["head", "worker", "reader"]));
     let guidance = include_str!("../src/codemode_system_text.md");
     for (preset, names, text, digest) in [
-        ("head", json!(["codemode"]), guidance, TEXT_DIGEST),
+        ("head", json!(["codemode", "flow"]), guidance, TEXT_DIGEST),
         ("worker", json!(["codemode"]), guidance, TEXT_DIGEST),
         ("reader", json!(["codemode"]), guidance, TEXT_DIGEST),
     ] {
@@ -218,14 +252,11 @@ fn legacy_capability_filter_only_narrows_the_selected_preset() {
     assert_eq!(worker["system_text"]["tool_names"], json!([]));
     assert_eq!(worker["system_text"]["text"], "");
 
-    let head = tool::catalog(request(
-        "head",
-        json!(["basal:codemode/v1", "basal:flow.manage/v1"]),
-    ))
-    .unwrap();
+    let head = tool::catalog(request("head", json!(["basal:flow.manage/v1"]))).unwrap();
     assert_eq!(head["tools"].as_array().unwrap().len(), 1);
-    assert_eq!(head["tools"][0]["name"], "codemode");
-    assert_eq!(head["system_text"]["tool_names"], json!(["codemode"]));
+    assert_eq!(head["tools"][0]["name"], "flow");
+    assert_eq!(head["system_text"]["tool_names"], json!(["flow"]));
+    assert_eq!(head["system_text"]["text"], "");
 }
 
 #[test]
