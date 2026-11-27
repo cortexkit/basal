@@ -661,6 +661,28 @@ struct PendingPackage {
 }
 
 impl Import<'_, '_> {
+    fn package_identity(&self, p: &LocalPackage, exported_id: Option<&str>) -> Result<Match> {
+        let local_id = p.install_id.as_deref();
+        let identity = compare(self, local_id, exported_id)?;
+        if identity != Match::Different || p.state != "pending" {
+            return Ok(identity);
+        }
+        // Registration and filing are held during import, so a pending ID
+        // with no card naming it is only provisional. Do not replace an ID
+        // that already binds a card, even one closed before the import.
+        let card_uses_id: bool = self.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM package_cards WHERE install_id=?1)
+                OR EXISTS(SELECT 1 FROM install_cards WHERE install_id=?1)",
+            [local_id],
+            |r| r.get(0),
+        )?;
+        Ok(if card_uses_id {
+            Match::Different
+        } else {
+            Match::Same
+        })
+    }
+
     fn packages(&mut self, exports: &mut BTreeMap<(String, u32), Package>) -> Result<()> {
         let mut packages = BTreeMap::<String, (Option<u32>, Vec<PendingPackage>)>::new();
         for p in local_packages(self.tx)? {
@@ -675,6 +697,8 @@ impl Import<'_, '_> {
         for (id, (approved, pending)) in packages {
             let newest = pending.last().map(|p| p.version);
             for p in pending {
+                // A newer approval does not replace the version an instance
+                // already runs or supply proof for a separate exported approval.
                 if p.eligible
                     && (p.needs_card
                         || p.materialized
@@ -698,24 +722,16 @@ impl Import<'_, '_> {
         if mismatch {
             self.finding("package", id, v, "identity_mismatch");
         }
-        let mut collision = false;
-        let adoption =
-            if let Some(export_id) = matching.and_then(|e| e.version.install_id.as_deref()) {
-                collision = !matches!(
-                    compare(self, p.install_id.as_deref(), Some(export_id))?,
-                    Match::Same
-                );
-                if collision {
-                    self.finding("package", id, v, "install_id_mismatch");
-                    None
-                } else {
-                    Some(export_id.to_owned())
-                }
-            } else {
-                None
-            };
-        let install_id = match p.install_id.clone().or(adoption) {
-            Some(id) => id,
+        let exported_id = matching.and_then(|e| e.version.install_id.as_deref());
+        let id_mismatch = self.package_identity(p, exported_id)? != Match::Same;
+        if id_mismatch {
+            self.finding("package", id, v, "install_id_mismatch");
+        }
+        let install_id = match exported_id
+            .filter(|_| !id_mismatch)
+            .or(p.install_id.as_deref())
+        {
+            Some(id) => id.to_owned(),
             None => cards::mint_install_id()?,
         };
         let attempt = p.attempt.max(matching.and_then(|e| e.version.attempt));
@@ -776,7 +792,7 @@ impl Import<'_, '_> {
         let approved_there = state.is_some_and(State::approved);
         let card_proof =
             matching.is_some_and(|e| matches!(e.version.approval, Some(Approval::Card)));
-        if approved_there && card_proof && !collision {
+        if approved_there && card_proof && !id_mismatch {
             cards::approve_package(
                 self.tx,
                 id,
@@ -793,7 +809,7 @@ impl Import<'_, '_> {
             attempt,
             install_id,
             eligible: !mismatch
-                && (!collision || approved_there)
+                && (!id_mismatch || approved_there)
                 && p.card_state.as_deref() != Some("declined")
                 && !(p.card_state.as_deref() == Some("rejected") && p.refusal.is_none()),
             needs_card: approved_there,

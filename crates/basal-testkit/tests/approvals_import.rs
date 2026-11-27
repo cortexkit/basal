@@ -1,15 +1,23 @@
 mod common;
 
-use basal_core::Runtime;
 use basal_core::approvals_import::{Backoff, Outcome};
+use basal_core::packages::CatalogPinState;
+use basal_core::{ActivationEnd, Clock, Config, NoHooks, RunState, Runtime, Store};
 use basal_host::approvals_export::{ExportError, OP, Page, Record};
+use basal_host::consent::{InstallAnswer, InstallChoice, InstallKind};
+use basal_host::flow_scope::flow_route_key;
+use basal_host::mock::MockHost;
 use basal_host::transport::{Transport, WireError};
+use basal_host::{
+    CallClass, CallRequest, CompletionSink, DecisionPath, Dispatched, Host, TransportError,
+};
+use basal_proto::{CallKind, JsonText};
 use basal_testkit::harness::{World, test_manifest};
 use common::{query_i64, runtime, sql};
 use rusqlite::params;
 use serde_json::{Value, json};
-use std::collections::VecDeque;
-use std::sync::{Mutex, mpsc};
+use std::collections::{HashSet, VecDeque};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 const HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -551,7 +559,6 @@ fn import_keeps_held_package_watermark_and_refiles_materialized_pending_version(
     assert!(has_finding(&rt, "missing-pack", 1, "version_not_stored"));
     assert!(has_finding(&rt, "missing-pack", 2, "version_not_stored"));
     assert!(has_finding(&rt, "not-here", 1, "version_not_stored"));
-    use basal_core::packages::CatalogPinState;
     assert!(
         !rt.report_package_catalog_status("pack", 1, CatalogPinState::Fresh, 399, None)
             .unwrap()
@@ -582,6 +589,482 @@ fn import_keeps_held_package_watermark_and_refiles_materialized_pending_version(
     assert_eq!(
         query_i64(&rt, "SELECT COUNT(*) FROM flow_version_event_outbox"),
         0
+    );
+}
+
+#[test]
+fn import_adopts_exported_package_id_only_over_unbound_pending_id() {
+    let world = World::new("approvals-package-identity");
+    let rt = runtime(&world);
+    pending(&rt);
+    sql(&rt, "INSERT INTO package_versions(package,version,script,manifest,code_hash,registered_at)
+        VALUES ('pack',1,'return 1;','{}',zeroblob(32),1),('pack',2,'return 2;','{}',zeroblob(32),1),
+               ('pack',3,'return 3;','{}',zeroblob(32),1),('pack',4,'return 4;','{}',zeroblob(32),1);
+        INSERT INTO package_approvals(package,version,code_hash,install_id)
+            SELECT package,version,code_hash,'local-' || version FROM package_versions;
+        UPDATE package_approvals SET state='approved',approval_kind='card' WHERE version=2;
+        UPDATE package_approvals SET install_id=NULL WHERE version=4;
+        INSERT INTO package_cards(package,version,card_id,code_hash,author,card,state,created_at,attempt,install_id)
+            VALUES ('pack',3,'legacy',zeroblob(32),'ALF','{}','pending',1,2,'local-3');");
+    let card = json!({"kind":"card"});
+    assert_eq!(
+        one(
+            &rt,
+            vec![
+                policy(),
+                package("pack", 1, "active", "canonical-1", card.clone()),
+                package("pack", 2, "active", "canonical-2", card.clone()),
+                package("pack", 3, "active", "canonical-3", card.clone()),
+                package("pack", 4, "active", "local-2", card),
+            ],
+        ),
+        Outcome::Committed
+    );
+    assert_eq!(
+        cell(
+            &rt,
+            "SELECT install_id || ':' || state || ':' || approval_kind FROM package_approvals WHERE version=1"
+        ),
+        "canonical-1:approved:import"
+    );
+    assert_eq!(
+        cell(
+            &rt,
+            "SELECT install_id || ':' || state || ':' || approval_kind FROM package_approvals WHERE version=2"
+        ),
+        "local-2:approved:card"
+    );
+    assert_eq!(
+        cell(
+            &rt,
+            "SELECT install_id || ':' || state FROM package_approvals WHERE version=3"
+        ),
+        "local-3:pending"
+    );
+    assert_eq!(
+        cell(
+            &rt,
+            "SELECT install_id || ':' || state || ':' || attempt FROM package_cards"
+        ),
+        "local-3:withdrawn:4"
+    );
+    assert_eq!(
+        cell(
+            &rt,
+            "SELECT install_id || ':' || attempt FROM owed_card_refiles WHERE version=3"
+        ),
+        "local-3:5"
+    );
+    assert_eq!(
+        query_i64(
+            &rt,
+            "SELECT count(*) FROM package_approvals p JOIN owed_card_refiles o ON (p.package,p.version,p.install_id)=(o.id,o.version,o.install_id) WHERE p.version=4 AND p.state='pending' AND length(p.install_id)=32 AND o.attempt=5"
+        ),
+        1
+    );
+    assert!(!has_finding(&rt, "pack", 1, "install_id_mismatch"));
+    for version in [2, 3, 4] {
+        assert!(has_finding(&rt, "pack", version, "install_id_mismatch"));
+    }
+    assert_eq!(
+        query_i64(&rt, "SELECT count(*) FROM flow_version_event_outbox"),
+        0
+    );
+}
+
+#[test]
+fn import_settles_other_parent_states_and_keeps_the_refile_floor() {
+    let world = World::new("approvals-package-states");
+    let rt = runtime(&world);
+    pending(&rt);
+    sql(&rt, "INSERT INTO package_versions(package,version,script,manifest,code_hash,registered_at)
+        VALUES ('pack',1,'return 1;','{}',zeroblob(32),1),('pack',2,'return 2;','{}',zeroblob(32),1),
+               ('pack',3,'return 3;','{}',zeroblob(32),1),('pack',4,'return 4;','{}',zeroblob(32),1),
+               ('pack',5,'return 5;','{}',zeroblob(32),1),('pack',6,'return 6;','{}',zeroblob(32),1),
+               ('absent',1,'return 1;','{}',zeroblob(32),1);
+        INSERT INTO package_approvals(package,version,code_hash) SELECT package,version,code_hash FROM package_versions;");
+    let mut mismatch = package("pack", 5, "revoked", "other-bytes", Value::Null);
+    mismatch["code_hash"] = json!("11".repeat(32));
+    assert_eq!(
+        one(
+            &rt,
+            vec![
+                policy(),
+                package("pack", 2, "active", "pack-2", json!({"kind":"card"})),
+                package("pack", 3, "declined", "pack-3", Value::Null),
+                package("pack", 4, "active", "pack-4", Value::Null),
+                mismatch,
+                package("pack", 6, "pending", "pack-6", Value::Null),
+            ],
+        ),
+        Outcome::Committed
+    );
+    assert_eq!(
+        cell(
+            &rt,
+            "SELECT state FROM package_approvals WHERE package='pack' AND version=1"
+        ),
+        "pending"
+    );
+    assert_eq!(
+        cell(
+            &rt,
+            "SELECT state || ':' || install_id || ':' || attempt || ':' || catalog_observed_at_ms FROM package_approvals WHERE package='pack' AND version=3"
+        ),
+        "declined:pack-3:4:400"
+    );
+    assert_eq!(
+        cell(
+            &rt,
+            "SELECT state FROM package_approvals WHERE package='pack' AND version=5 AND catalog_values IS NULL AND attempt IS NULL"
+        ),
+        "pending"
+    );
+    assert_eq!(
+        cell(
+            &rt,
+            "SELECT group_concat(debt, ',') FROM (SELECT id || ':' || version || ':' || attempt AS debt FROM owed_card_refiles ORDER BY id,version)"
+        ),
+        "absent:1:1,pack:4:5,pack:6:5"
+    );
+    assert!(has_finding(&rt, "pack", 5, "identity_mismatch"));
+}
+
+const INSTANCE_OWNER: &str = "agent_47120287c700722b";
+const SIBLING_OWNER: &str = "agent_1234567890abcdef";
+// 2026-05-01T00:00:00Z, on a schedule interval boundary.
+const T0: i64 = 1_777_593_600_000;
+
+fn instance_config(clock: &Clock) -> Config {
+    Config {
+        clock: clock.clone(),
+        auto_resume: false,
+        ..common::config()
+    }
+}
+
+fn register_parent(rt: &Runtime, version: u32, scheduled: bool) -> Value {
+    let mut manifest = test_manifest();
+    manifest["id"] = json!("parent");
+    manifest["version"] = json!(version);
+    manifest["sinks"][0]["agent"] = json!("$self");
+    manifest["status"] = json!(["$self"]);
+    manifest["facts"]["targets"] = json!(["$self"]);
+    if scheduled {
+        manifest["trigger"] = json!({"schedule":{"interval":"1m"}});
+    }
+    basal_core::test_support::describe_test_upgrade(rt, &mut manifest, true);
+    rt.register_approved_package_fixture(
+        &format!("await sink.digest('$self', 'from v{version}'); return {version};"),
+        &manifest.to_string(),
+    )
+    .unwrap()["code_hash"]
+        .clone()
+}
+
+fn materialize(rt: &Runtime, version: u32, owner: &str) -> String {
+    rt.ensure_instance("parent", version, owner, i64::from(version))
+        .unwrap()["flow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn legacy_import_pending(rt: &Runtime) {
+    // Use real instance and run creation to seed snapshots and schedules.
+    // Then restore the parent approval rows and outboxes to upgrade state.
+    pending(rt);
+    sql(rt, "UPDATE package_approvals SET state='pending',install_id=NULL,approval_ref=NULL,approval_kind=NULL;
+        DELETE FROM flow_version_event_outbox;");
+}
+
+fn instance_id(rt: &Runtime, flow: &str, version: u32) -> String {
+    rt.store()
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT install_id FROM instance_install_ids WHERE flow_id=?1 AND version=?2",
+                params![flow, version],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap()
+}
+
+fn admit_instance(rt: &Runtime, flow: &str, trigger: &str) -> String {
+    rt.admit_trigger(flow, trigger, JsonText::null())
+        .unwrap()
+        .run_id()
+        .expect("instance run admitted")
+        .to_owned()
+}
+
+#[test]
+fn import_holds_a_legacy_schedule_until_card_and_newer_fresh_pin() {
+    let world = World::new("approvals-legacy-schedule");
+    world.catalog.add_agent(INSTANCE_OWNER);
+    let clock = Clock::manual(T0);
+    let rt = world
+        .runtime(Arc::new(NoHooks), instance_config(&clock))
+        .unwrap();
+    let hash = register_parent(&rt, 1, true);
+    let instance = materialize(&rt, 1, INSTANCE_OWNER);
+    let own_id = instance_id(&rt, &instance, 1);
+    legacy_import_pending(&rt);
+
+    let mut parent = package(
+        "parent",
+        1,
+        "held",
+        "catalog-parent",
+        json!({"kind":"policy","rule":"self"}),
+    );
+    parent["code_hash"] = hash.clone();
+    parent["hold"] = json!(true);
+    parent["catalog"] = json!({"state":"held","reason":"stale"});
+    assert_eq!(one(&rt, vec![policy(), parent]), Outcome::Committed);
+    assert_eq!(instance_id(&rt, &instance, 1), own_id);
+    assert_eq!(
+        rt.flow(&instance).unwrap().unwrap().approved_version,
+        Some(1)
+    );
+    assert_eq!(
+        query_i64(&rt, "SELECT count(*) FROM instance_revocations"),
+        0
+    );
+
+    clock.advance(60_000);
+    let tick = rt.scheduler().unwrap().tick().unwrap();
+    let [run] = tick.new_runs()[..] else {
+        panic!("expected one schedule fire: {tick:?}");
+    };
+    assert!(matches!(
+        rt.resume(run).unwrap(),
+        ActivationEnd::Deferred { .. }
+    ));
+    assert_eq!(rt.activation_count(run).unwrap(), 0);
+    assert!(
+        !rt.report_package_catalog_status("parent", 1, CatalogPinState::Fresh, 399, None)
+            .unwrap()
+    );
+
+    let binding = json!({"package":"parent","version":1,"code_hash":hash,"attempt":5});
+    rt.store().write(|tx| {
+        // Stand in for filing the owed card; settle it through the real answer path.
+        assert_eq!(tx.execute("INSERT INTO package_cards(package,version,card_id,code_hash,author,card,state,created_at,
+            attempt,install_id,provider,request_id,binding,request,send_result)
+            SELECT p.package,p.version,'new-card',p.code_hash,'operator','{}','pending',?1,o.attempt,o.install_id,
+                'cingulate','answered-card',?2,'{}','filed'
+            FROM package_approvals p JOIN owed_card_refiles o ON (o.id,o.version)=(p.package,p.version)",
+            params![clock.now_ms(),binding.to_string()])?, 1);
+        Ok(())
+    }).unwrap();
+    assert!(
+        rt.answer_install_on(
+            &DecisionPath::Consent("cingulate".into()),
+            &InstallAnswer {
+                kind: InstallKind::Package,
+                elicitation_id: "answered-card".into(),
+                dedup_key: None,
+                subject: "parent".into(),
+                version: 1,
+                code_hash: hash.as_str().unwrap().into(),
+                binding,
+                attempt: 5,
+                choice: InstallChoice::Approved,
+            }
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        cell(
+            &rt,
+            "SELECT install_id || ':' || state || ':' || approval_kind || ':' || catalog_held || ':' || catalog_observed_at_ms FROM package_approvals"
+        ),
+        "catalog-parent:approved:card:1:400"
+    );
+    clock.advance(1_000);
+    assert!(matches!(
+        rt.resume(run).unwrap(),
+        ActivationEnd::Deferred { .. }
+    ));
+    assert_eq!(rt.activation_count(run).unwrap(), 0);
+    assert!(world.mock.effects().is_empty());
+
+    assert!(
+        rt.report_package_catalog_status("parent", 1, CatalogPinState::Fresh, 401, None)
+            .unwrap()
+    );
+    clock.advance(2_000);
+    assert_eq!(common::result(&common::finish(&rt, &world, run)), json!(1));
+    assert_eq!(world.mock.effects().len(), 1);
+    let before_revocation = admit_instance(&rt, &instance, "before-revocation");
+    assert!(
+        rt.report_package_catalog_status("parent", 1, CatalogPinState::Revoked, 400, None)
+            .unwrap()
+    );
+    assert!(matches!(
+        rt.resume(&before_revocation).unwrap(),
+        ActivationEnd::Revoked { .. }
+    ));
+    assert_eq!(
+        rt.run(&before_revocation).unwrap().state,
+        RunState::Cancelled
+    );
+    assert_eq!(world.mock.effects().len(), 1);
+    assert_eq!(
+        rt.revoked_install_ids(None, 10).unwrap().unwrap(),
+        json!({"install_ids":["catalog-parent",own_id],"next":null})
+    );
+}
+
+struct RecordRoutes {
+    mock: MockHost,
+    flow: String,
+    retained: Mutex<HashSet<String>>,
+}
+
+impl Host for RecordRoutes {
+    fn classify(&self, kind: &CallKind) -> CallClass {
+        self.mock.classify(kind)
+    }
+
+    fn dispatch(&self, request: &CallRequest) -> Result<Dispatched, TransportError> {
+        self.mock.dispatch(request)
+    }
+
+    fn now_ms(&self) -> f64 {
+        self.mock.now_ms()
+    }
+
+    fn random(&self) -> f64 {
+        self.mock.random()
+    }
+
+    fn attach(&self, sink: Arc<dyn CompletionSink>) {
+        self.mock.attach(sink);
+    }
+
+    fn retain_flow_routes(&self, flow: &str, live: &HashSet<String>) {
+        if self.flow == flow {
+            self.retained.lock().unwrap().clone_from(live);
+        }
+    }
+}
+
+#[test]
+fn import_keeps_legacy_instance_ids_and_retains_live_older_route() {
+    let world = World::new("approvals-legacy-instances");
+    world.catalog.add_agent(INSTANCE_OWNER);
+    world.catalog.add_agent(SIBLING_OWNER);
+    let clock = Clock::manual(T0);
+    let config = instance_config(&clock);
+    let rt = world.runtime(Arc::new(NoHooks), config.clone()).unwrap();
+    let v1_hash = register_parent(&rt, 1, false);
+    let first = materialize(&rt, 1, INSTANCE_OWNER);
+    let sibling = materialize(&rt, 1, SIBLING_OWNER);
+    let old = admit_instance(&rt, &first, "live-v1");
+    let v2_hash = register_parent(&rt, 2, false);
+    assert_eq!(materialize(&rt, 2, INSTANCE_OWNER), first);
+    assert_eq!(materialize(&rt, 2, SIBLING_OWNER), sibling);
+    let ids = [
+        instance_id(&rt, &first, 1),
+        instance_id(&rt, &first, 2),
+        instance_id(&rt, &sibling, 1),
+        instance_id(&rt, &sibling, 2),
+    ];
+    assert_eq!(ids.iter().collect::<HashSet<_>>().len(), 4);
+    legacy_import_pending(&rt);
+    rt.store().write(|tx| {
+        tx.execute("INSERT INTO instance_revocations(flow_id,version,reason,revoked_at) VALUES (?1,1,'operator',?2)", params![sibling, T0])?;
+        Ok(())
+    }).unwrap();
+    let card = json!({"kind":"card"});
+    let mut v1 = package("parent", 1, "active", "parent-v1", card.clone());
+    v1["code_hash"] = v1_hash;
+    let mut v2 = package("parent", 2, "active", "parent-v2", card);
+    v2["code_hash"] = v2_hash;
+    let mut not_parent = record(&first, 1, "revoked", Some(&ids[0]), Value::Null);
+    not_parent["code_hash"] = json!("11".repeat(32));
+    assert_eq!(
+        one(
+            &rt,
+            vec![
+                policy(),
+                v2,
+                v1,
+                not_parent,
+                json!({"kind":"template_instance","instance_id":first,"template":"parent","version":1,"agent_id":INSTANCE_OWNER}),
+            ]
+        ),
+        Outcome::Committed
+    );
+    assert!(
+        !rt.approvals_import_diagnostics()
+            .unwrap()
+            .findings
+            .iter()
+            .any(|f| f.kind == "instance")
+    );
+    assert_eq!(
+        [
+            instance_id(&rt, &first, 1),
+            instance_id(&rt, &first, 2),
+            instance_id(&rt, &sibling, 1),
+            instance_id(&rt, &sibling, 2)
+        ],
+        ids
+    );
+    assert_eq!(
+        rt.revoked_install_ids(None, 10).unwrap().unwrap(),
+        json!({"install_ids":[ids[2]],"next":null})
+    );
+    assert_eq!(
+        query_i64(&rt, "SELECT count(*) FROM flow_version_event_outbox"),
+        0
+    );
+    drop(rt);
+
+    let host = Arc::new(RecordRoutes {
+        mock: world.mock.clone(),
+        flow: first.clone(),
+        retained: Mutex::default(),
+    });
+    let rt = Runtime::new(
+        Arc::new(Store::open(world.store_path(), world.durability).unwrap()),
+        host.clone(),
+        Arc::new(world.catalog.clone()),
+        Arc::new(NoHooks),
+        Some(world.source.clone()),
+        config,
+    )
+    .unwrap();
+    rt.recover().unwrap();
+    assert_eq!(
+        *host.retained.lock().unwrap(),
+        HashSet::from([flow_route_key(&first, 1), flow_route_key(&first, 2)])
+    );
+    assert_eq!(rt.run(&old).unwrap().flow_version, Some(1));
+    assert_eq!(common::result(&common::finish(&rt, &world, &old)), json!(1));
+
+    let cancelled = admit_instance(&rt, &first, "now-revoked");
+    let delivering = admit_instance(&rt, &sibling, "still-active");
+    assert!(
+        rt.store()
+            .write(|tx| basal_core::install::revoke(tx, &first, 2, "operator", T0))
+            .unwrap()
+    );
+    assert!(matches!(
+        rt.resume(&cancelled).unwrap(),
+        ActivationEnd::Revoked { .. }
+    ));
+    assert_eq!(
+        common::result(&common::finish(&rt, &world, &delivering)),
+        json!(2)
+    );
+    assert_eq!(world.mock.effects().len(), 2);
+    assert_eq!(
+        rt.revoked_install_ids(None, 10).unwrap().unwrap(),
+        json!({"install_ids":[ids[2],ids[1]],"next":null})
     );
 }
 
