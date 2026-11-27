@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use basal_core::{NoHooks, RunState};
+use basal_host::consent::CardDecision;
 use basal_host::mock::MockHost;
 use basal_host::{
     CallClass, CallRequest, CompletionSink, Dispatched, EventBody, EventDecl, EventOrigin, Host,
@@ -150,13 +151,14 @@ impl Test {
                 },
             );
         }
+        let consent = MockConsent::new();
         let f = fixture(
             TEMPLATE,
             Options {
                 hosts: Some(Hosts {
                     host: host.clone(),
                     catalog: Arc::new(catalog),
-                    consent: Arc::new(MockConsent::new()),
+                    consent: Arc::new(consent.clone()),
                     transport: Arc::new(basal_module::unconfigured::UnconfiguredTransport),
                     hooks: Arc::new(NoHooks),
                 }),
@@ -192,6 +194,13 @@ impl Test {
             let stored = f.module.rt.get_package(TEMPLATE, 1).unwrap();
             assert_eq!(stored["manifest"], MANIFEST);
             assert_eq!(stored["script"], SCRIPT);
+            assert_eq!(registered["outcome"], "card_raised");
+            assert!(consent.decide(
+                registered["card_id"].as_str().unwrap(),
+                CardDecision::Approve,
+                "operator",
+            ));
+            assert!(consent.undelivered().is_empty(), "the decision was applied");
             let instance = f.module.handle(&agent(OWNER), "flow.instantiate",
                 json!({"template":TEMPLATE,"version":1,"params":{"repo":repo},"expires_in":"365d"})).unwrap();
             assert_eq!(instance["agent_id"], OWNER);

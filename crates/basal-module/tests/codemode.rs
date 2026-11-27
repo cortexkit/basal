@@ -1446,6 +1446,7 @@ fn catalog_generation_tracks_content_and_schema_pins_refuse_changes() {
     use cortexkit_role_tool_provider::call::SchemaPin;
     let all = basal_module::tool::catalog(json!({"params":{}})).unwrap();
     let head = basal_module::tool::catalog(json!({"preset":"head","params":{}})).unwrap();
+    let worker = basal_module::tool::catalog(json!({"preset":"worker","params":{}})).unwrap();
     let digest = basal_module::tool::catalog(json!({"params":{},"digest_only":true})).unwrap();
     let names = |catalog: &Value| {
         catalog["tools"]
@@ -1456,12 +1457,15 @@ fn catalog_generation_tracks_content_and_schema_pins_refuse_changes() {
             .collect::<Vec<_>>()
     };
     assert_eq!(names(&all), ["codemode", "flow"]);
-    assert_eq!(names(&head), ["codemode"]);
+    assert_eq!(head["tools"], all["tools"]);
+    assert_eq!(names(&worker), ["codemode"]);
     assert_eq!(all["tools"][1]["result_format"], "tool-result/v1");
     assert_eq!(all["catalog_digest"], digest["catalog_digest"]);
     assert_eq!(all["generation"], digest["generation"]);
     assert_eq!(head["generation"], all["generation"]);
+    assert_eq!(worker["generation"], head["generation"]);
     assert_ne!(head["catalog_digest"], all["catalog_digest"]);
+    assert_ne!(worker["catalog_digest"], head["catalog_digest"]);
     let codemode = basal_module::tool::catalog_tool();
     let rig = rig("schema-pins", false);
     for (pin, code) in [

@@ -1861,7 +1861,7 @@ fn work_unsettled_vectors_are_pinned() {
     let sums = std::fs::read(dir.join("SHA256SUMS")).unwrap();
     assert_eq!(
         format!("{:x}", Sha256::digest(&sums)),
-        "c198f914f6288cfbf36f11077ee3cd9b3927a8c789c04202b21169e98cc726c2"
+        "f0a52e9eb05226bc33d3fe805911402e71171b56d0da1851d6f776f7243a3b68"
     );
     let entries: Vec<_> = String::from_utf8(sums)
         .unwrap()
@@ -1871,7 +1871,7 @@ fn work_unsettled_vectors_are_pinned() {
             (hash.to_owned(), file.to_owned())
         })
         .collect();
-    assert_eq!(entries.len(), 11);
+    assert_eq!(entries.len(), 13);
     // The vectors, SHA256SUMS and core's README, nothing else.
     assert_eq!(std::fs::read_dir(dir).unwrap().count(), entries.len() + 2);
     for (hash, file) in entries {
