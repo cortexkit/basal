@@ -15,19 +15,17 @@ use basal_host::{CallRequest, Dispatched, Host};
 use basal_proto::{CallKind, JsonText, Settlement};
 use basal_testkit::harness::{World, test_manifest, wait_until};
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use subc_protocol::{Principal, RouteTarget};
 
 #[derive(Default)]
 struct Wire {
-    installs: Mutex<std::collections::HashMap<u32, (String, RegisteredScope)>>,
+    head_slots: Mutex<BTreeSet<(String, u32)>>,
     stall: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     closed: Mutex<Vec<u64>>,
     retained: Mutex<Vec<String>>,
-    scope: Mutex<Option<RegisteredScope>>,
-    hash: Mutex<String>,
     routes: Mutex<ScopedRoutes<u64>>,
     opens: Mutex<Vec<FlowScope>>,
     calls: Mutex<Vec<(Option<u64>, String, Value)>>,
@@ -114,13 +112,7 @@ impl Transport for Wire {
         self.configure_flow(
             &key,
             Some(RegisteredScope {
-                // This fake core registers target scopes under its old name.
-                selector: FlowScope {
-                    owner: subc_protocol::Principal::Reserved {
-                        module_id: "prefrontal".into(),
-                    },
-                    ..scope.selector()
-                },
+                selector: scope.selector(),
                 targets,
             }),
         );
@@ -156,30 +148,7 @@ impl Transport for Wire {
         Ok(json!({"generation":1,"modules":modules,"subc_ops":[]}))
     }
     fn management(&self, module: &str, op: &str, params: Value) -> Result<Value, WireError> {
-        if op == "flow.install_status" {
-            let mut value = json!({"state":"active","code_hash":*self.hash.lock().unwrap()});
-            let install = self
-                .installs
-                .lock()
-                .unwrap()
-                .get(&(params["version"].as_u64().unwrap() as u32))
-                .cloned();
-            let scope = if let Some((hash, scope)) = install {
-                value["code_hash"] = json!(hash);
-                Some(scope)
-            } else {
-                self.scope.lock().unwrap().clone()
-            };
-            if let Some(scope) = scope {
-                value["scope"] = serde_json::to_value(&scope.selector).unwrap();
-                value["flow_scope_targets"] = json!(scope.targets);
-            }
-            self.calls
-                .lock()
-                .unwrap()
-                .push((None, module.into(), management_body(op, params)));
-            return Ok(value);
-        }
+        assert_ne!(op, "flow.install_status", "approval is local");
         if op == "sink.digest" {
             self.calls
                 .lock()
@@ -232,7 +201,7 @@ fn scope(epoch: u64) -> RegisteredScope {
     RegisteredScope {
         selector: FlowScope {
             owner: Principal::Reserved {
-                module_id: "prefrontal".into(),
+                module_id: "basal".into(),
             },
             scope_ref: "flow:flow-test".into(),
             epoch,
@@ -302,9 +271,6 @@ impl Fixture {
         let world = World::new(tag);
         let wire = Arc::new(Wire::default());
         *wire.keyed.lock().unwrap() = keyed;
-        if registered {
-            *wire.scope.lock().unwrap() = Some(scope(1));
-        }
         let clock = Clock::manual(1_000);
         let catalog = Arc::new(SubcCatalog::new(wire.clone()));
         let host = Arc::new(RoutingHost::new(
@@ -326,7 +292,13 @@ impl Fixture {
                 Some(world.source.clone()),
                 Config {
                     activation_deadline,
-                    install_gate: InstallGate::Core,
+                    // Without a registered route, these tests exercise the
+                    // dispatch refusal, not the earlier activation gate.
+                    install_gate: if registered {
+                        InstallGate::Core
+                    } else {
+                        InstallGate::Off
+                    },
                     clock: clock.clone(),
                     deferral_retry: Duration::from_millis(100),
                     auto_resume: false,
@@ -350,13 +322,39 @@ impl Fixture {
             .unwrap();
         rt.approve("flow-test", 1, &installed.code_hash, "approval")
             .unwrap();
-        *wire.hash.lock().unwrap() = basal_core::ids::hex(&installed.code_hash);
-        Self {
+        let fixture = Self {
             world,
             wire,
             clock,
             rt,
+        };
+        if registered {
+            fixture.configure_head("flow-test", 1, scope(1));
         }
+        fixture
+    }
+
+    fn configure_head(&self, flow: &str, version: u32, registered: RegisteredScope) {
+        self.wire
+            .configure_flow(&flow_route_key(flow, version), Some(registered));
+        self.wire
+            .head_slots
+            .lock()
+            .unwrap()
+            .insert((flow.into(), version));
+        self.rt.set_test_flow_head_ready(flow, version, true);
+    }
+
+    fn approved_hash(&self) -> String {
+        basal_core::ids::hex(
+            &self
+                .rt
+                .store()
+                .read(|c| basal_core::install::approved(c, "flow-test"))
+                .unwrap()
+                .unwrap()
+                .code_hash,
+        )
     }
     fn admit(&self, trigger: &str) -> String {
         self.rt
@@ -373,6 +371,7 @@ impl Fixture {
             clock,
             rt,
         } = self;
+        let install_gate = rt.config().install_gate;
         drop(rt);
         world.mock.detach();
         let catalog = Arc::new(SubcCatalog::new(wire.clone()));
@@ -395,7 +394,7 @@ impl Fixture {
                 Arc::new(NoHooks),
                 Some(world.source.clone()),
                 Config {
-                    install_gate: InstallGate::Core,
+                    install_gate,
                     clock: clock.clone(),
                     auto_resume: false,
                     ..Config::default()
@@ -405,6 +404,9 @@ impl Fixture {
             runtime.retain_detail_for_test().expect("rig inspection");
             runtime
         };
+        for (flow, version) in wire.head_slots.lock().unwrap().iter() {
+            rt.set_test_flow_head_ready(flow, *version, true);
+        }
         Self {
             world,
             wire,
@@ -514,11 +516,6 @@ fn live_calls_do_not_retire_flow_routes_until_the_run_ends() {
 }
 
 fn approve_second_version(f: &Fixture, shared: bool) {
-    f.wire
-        .installs
-        .lock()
-        .unwrap()
-        .insert(1, (f.wire.hash.lock().unwrap().clone(), scope(1)));
     let mut manifest = test_manifest();
     manifest.as_object_mut().unwrap().remove("llm");
     manifest["version"] = json!(2);
@@ -533,15 +530,9 @@ fn approve_second_version(f: &Fixture, shared: bool) {
             loop_override: false,
         })
         .unwrap();
-    f.wire.installs.lock().unwrap().insert(
-        2,
-        (
-            basal_core::ids::hex(&installed.code_hash),
-            scope(if shared { 1 } else { 2 }),
-        ),
-    );
     f.rt.approve("flow-test", 2, &installed.code_hash, "approval-2")
         .unwrap();
+    f.configure_head("flow-test", 2, scope(if shared { 1 } else { 2 }));
 }
 
 #[test]
@@ -561,10 +552,6 @@ fn v1_closing_dispatch_keeps_its_route_while_v2_scope_registers() {
             &[scope(1).selector]
         );
         approve_second_version(&f, shared);
-        f.wire.configure_flow(
-            &flow_route_key("flow-test", 2),
-            Some(scope(if shared { 1 } else { 2 })),
-        );
         assert!(f.wire.closed.lock().unwrap().is_empty());
         let cancel = {
             let rt = f.rt.clone();
@@ -634,8 +621,6 @@ fn needs_reconcile_v1_keeps_its_route_when_v2_scope_registers() {
     f.activate(&first);
     assert_eq!(f.rt.run(&first).unwrap().state, RunState::NeedsReconcile);
     approve_second_version(&f, false);
-    f.wire
-        .configure_flow(&flow_route_key("flow-test", 2), Some(scope(2)));
     let second = f.admit("v2");
     assert!(matches!(
         f.rt.resume(&second).unwrap(),
@@ -672,7 +657,7 @@ fn needs_reconcile_v1_keeps_its_route_when_v2_scope_registers() {
 }
 
 #[test]
-fn instance_provider_uses_the_selector_core_returns_for_its_flow_id() {
+fn instance_provider_uses_the_basal_slot_for_its_own_flow_id() {
     let f = Fixture::new("instance-scope", SCRIPT, true, true);
     let agent = "agent_47120287c700722b";
     f.world.catalog.add_named_agent(agent, "Renamable");
@@ -681,31 +666,36 @@ fn instance_provider_uses_the_selector_core_returns_for_its_flow_id() {
     m["sinks"][0]["agent"] = json!("$self");
     m["status"] = json!(["$self"]);
     m["facts"]["targets"] = json!(["$self"]);
-    let registered =
-        f.rt.register_approved_package_fixture(SCRIPT, &m.to_string())
-            .unwrap();
+    f.rt.register_approved_package_fixture(SCRIPT, &m.to_string())
+        .unwrap();
     let id = f.rt.ensure_instance("dark-wake", 1, agent, 1).unwrap()["flow_id"]
         .as_str()
         .unwrap()
         .to_owned();
     let mut returned = scope(17);
     returned.selector.scope_ref = format!("flow:{id}");
-    *f.wire.scope.lock().unwrap() = Some(returned.clone());
-    *f.wire.hash.lock().unwrap() = registered["code_hash"].as_str().unwrap().to_owned();
     let run =
         f.rt.admit_trigger(&id, "instance", JsonText::null())
             .unwrap()
             .run_id()
             .unwrap()
             .to_owned();
+    assert!(matches!(
+        f.rt.resume(&run).unwrap(),
+        ActivationEnd::Deferred { .. }
+    ));
+    assert!(f.wire.opens.lock().unwrap().is_empty());
+    f.configure_head(&id, 1, returned.clone());
+    f.clock.advance(1_000);
     f.activate(&run);
     assert_eq!(f.rt.run(&run).unwrap().state, RunState::Succeeded);
     assert_eq!(*f.wire.opens.lock().unwrap(), vec![returned.selector]);
     let calls = f.wire.calls.lock().unwrap();
-    assert!(calls.iter().any(|(route, _, body)| route.is_none()
-        && body["method"] == "flow.install_status"
-        && body["params"]["flow_id"] == id
-        && body["params"]["version"] == 1));
+    assert!(
+        !calls
+            .iter()
+            .any(|(_, _, body)| body["method"] == "flow.install_status")
+    );
     assert!(
         calls
             .iter()
@@ -793,7 +783,7 @@ fn only_the_uncaught_readiness_rejection_object_is_exempt_from_failures() {
 }
 
 #[test]
-fn module_ops_open_under_core_selector_and_reuse_across_runs() {
+fn module_ops_open_under_basal_selector_and_reuse_across_runs() {
     let f = Fixture::new("scope-reuse", SCRIPT, true, true);
     for trigger in ["first", "second"] {
         let run = f.admit(trigger);
@@ -825,7 +815,7 @@ fn new_epoch_or_ref_drops_the_old_route() {
             s
         }),
     ] {
-        *f.wire.scope.lock().unwrap() = Some(scope);
+        f.configure_head("flow-test", 1, scope);
         let run = f.admit(&n.to_string());
         f.activate(&run);
     }
@@ -981,15 +971,9 @@ fn flow_scope_required_from_multiple_targets_fails_unsent_without_retry() {
                 .unwrap();
             f.rt.approve("flow-test", 2, &installed.code_hash, "approval-2")
                 .unwrap();
-            *f.wire.hash.lock().unwrap() = basal_core::ids::hex(&installed.code_hash);
-            f.wire
-                .scope
-                .lock()
-                .unwrap()
-                .as_mut()
-                .unwrap()
-                .targets
-                .insert(module.into());
+            let mut registered = scope(2);
+            registered.targets.insert(module.into());
+            f.configure_head("flow-test", 2, registered);
         }
         let run = f.admit("one");
         f.activate(&run);
@@ -1078,7 +1062,7 @@ fn scope_close_follows_new_install_selector_without_reopening_the_old_route() {
     f.activate(&second);
     assert_eq!(f.rt.run(&second).unwrap().state, RunState::Suspended);
     assert_eq!(f.wire.opens.lock().unwrap().len(), 1);
-    *f.wire.scope.lock().unwrap() = Some(scope(2));
+    f.configure_head("flow-test", 1, scope(2));
     f.clock.set(1100);
     f.activate(&second);
     assert_eq!(f.rt.run(&second).unwrap().state, RunState::Succeeded);
@@ -1103,7 +1087,7 @@ fn consent_unavailable_waits_for_explicit_grant_and_names_provider_action() {
 }
 
 #[test]
-fn agent_retired_fails_and_core_disables_without_auto_disable_count() {
+fn agent_retired_fails_and_basal_disables_without_auto_disable_count() {
     let f = Fixture::new(
         "retired",
         "return await sink.digest('ALF',{title:'retired'});",
@@ -1114,7 +1098,7 @@ fn agent_retired_fails_and_core_disables_without_auto_disable_count() {
     assert_eq!(f.rt.run(&run).unwrap().state, RunState::Failed);
     let flow = f.rt.flow("flow-test").unwrap().unwrap();
     assert!(!flow.enabled);
-    assert_eq!(flow.disabled_by.as_deref(), Some("core"));
+    assert_eq!(flow.disabled_by.as_deref(), Some("basal"));
     assert_eq!(f.rt.flow_health().unwrap()[0].consecutive_failures, 0);
     assert!(f.rt.decision_cards().unwrap().is_empty());
     assert_eq!(f.sends(), 0);
@@ -1128,14 +1112,9 @@ fn unsupported_target_preflight_waits_then_rejects_without_sending() {
         true,
         true,
     );
-    f.wire
-        .scope
-        .lock()
-        .unwrap()
-        .as_mut()
-        .unwrap()
-        .targets
-        .clear();
+    let mut head = scope(1);
+    head.targets.clear();
+    f.configure_head("flow-test", 1, head);
     let run = f.admit("one");
     f.activate(&run);
     assert_eq!(f.rt.activation_count(&run).unwrap(), 1);
@@ -1251,8 +1230,9 @@ fn a_stalled_scope_activation_deadline_reaps_its_worker() {
         let mut manifest = test_manifest();
         manifest["id"] = json!("independent-flow");
         let spec = f.world.spec_with(&f.rt, "return 2;", &manifest).unwrap();
-        *f.wire.hash.lock().unwrap() =
-            basal_core::ids::hex(&basal_core::ids::code_hash(&spec.script, &spec.manifest));
+        let mut independent_head = scope(1);
+        independent_head.selector.scope_ref = "flow:independent-flow".into();
+        f.configure_head("independent-flow", 1, independent_head);
         let other = f.rt.admit(&spec).unwrap().run_id().unwrap().to_owned();
         let mut other_worker = f.world.source.spawn().expect("independent worker");
         let (finished, finish) = mpsc::channel();
@@ -1386,7 +1366,7 @@ fn board_read_uses_basal_route_with_journaled_approved_stamp() {
     let run = f.admit("board-carrier");
     f.activate(&run);
     let expected = json!({"limit":3,"cursor":"agent_0","stamp":{
-        "flow_id":"flow-test","flow_version":2,"code_hash":*f.wire.hash.lock().unwrap(),
+        "flow_id":"flow-test","flow_version":2,"code_hash":f.approved_hash(),
     }});
     assert_eq!(run_result(&f, &run), expected);
     let calls = f.wire.calls.lock().unwrap();
@@ -1520,7 +1500,7 @@ fn work_unsettled_vector(name: &str) -> Vec<u8> {
 fn as_vector_bytes(f: &Fixture, mut params: Value) -> Vec<u8> {
     assert_eq!(
         params["stamp"],
-        json!({"flow_id":"flow-test","flow_version":2,"code_hash":*f.wire.hash.lock().unwrap()})
+        json!({"flow_id":"flow-test","flow_version":2,"code_hash":f.approved_hash()})
     );
     params["stamp"] = json!({"flow_id":"flow-hygiene","flow_version":1,"code_hash":"0".repeat(64)});
     (serde_json::to_string_pretty(&params).unwrap() + "\n").into_bytes()
@@ -1705,7 +1685,9 @@ fn install_target_manifest(f: &Fixture, modify: impl FnOnce(&mut Value)) {
         .unwrap();
     f.rt.approve("flow-test", 2, &installed.code_hash, "approval")
         .unwrap();
-    *f.wire.hash.lock().unwrap() = basal_core::ids::hex(&installed.code_hash);
+    if f.rt.config().install_gate != InstallGate::Off {
+        f.configure_head("flow-test", 2, scope(2));
+    }
 }
 
 fn target_fixture(tag: &str, script: &str) -> Fixture {

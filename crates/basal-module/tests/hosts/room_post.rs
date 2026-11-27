@@ -426,7 +426,10 @@ fn room_grants_decode_and_install_only_for_an_agent_audience_with_stable_ids() {
             refused.contains(expected),
             "{what}: refusal {refused} does not mention {expected}"
         );
-        assert!(fake.install_requests().is_empty(), "{what} reached Cingulate");
+        assert!(
+            fake.install_requests().is_empty(),
+            "{what} reached Cingulate"
+        );
     }
     // A post with no room grant at all cannot be installed, and a room grant
     // needs no op line of its own.

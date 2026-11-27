@@ -1,7 +1,6 @@
 mod common;
 
 use basal_core::{ActivationEnd, Admission, Config, InstallGate, NoHooks, RunState};
-use basal_host::InstallStatus;
 use basal_proto::{CallKind, JsonText, Primitive};
 use basal_testkit::harness::{Point, Probe, World, test_manifest};
 use serde_json::{Value, json};
@@ -166,34 +165,33 @@ fn template_version_revocation_stops_only_that_version_and_keeps_registry() {
     let id = create(&rt, 1, "return params.note;");
     let original = rt.get_package("watch", 1).unwrap();
     let run = admit(&rt, &id, "revoked");
-    world.mock.set_install_status(
-        &id,
-        1,
-        Some(InstallStatus::Revoked {
-            code_hash: Some(original["code_hash"].as_str().unwrap().into()),
-        }),
+    assert!(
+        rt.store()
+            .write(|tx| basal_core::install::revoke(
+                tx,
+                &id,
+                1,
+                "operator revoked",
+                rt.config().clock.now_ms()
+            ))
+            .unwrap()
     );
     assert!(matches!(
         rt.resume(&run).unwrap(),
         ActivationEnd::Revoked { .. }
     ));
     assert_eq!(rt.get_package("watch", 1).unwrap(), original);
-    create(&rt, 1, "return params.note;");
+    assert!(matches!(
+        rt.instantiate("watch", 1, OWNER, &json!({"note":"remember"}), "1h"),
+        Err(basal_core::templates::TemplateError::Refused(refusal)) if refusal.code == "version_revoked"
+    ));
     assert_eq!(
         rt.admit_trigger(&id, "still-revoked", JsonText::null())
             .unwrap(),
         Admission::NotApproved
     );
     create(&rt, 2, "return params.note;");
-    let package = rt.get_package("watch", 2).unwrap();
-    world.mock.set_install_status(
-        &id,
-        2,
-        Some(InstallStatus::Active {
-            code_hash: package["code_hash"].as_str().unwrap().into(),
-            scope: None,
-        }),
-    );
+    rt.set_test_flow_head_ready(&id, 2, true);
     let run = admit(&rt, &id, "new-version");
     assert!(matches!(
         rt.resume(&run).unwrap(),
