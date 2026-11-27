@@ -35,6 +35,62 @@ fn persona() -> Persona {
 }
 
 #[test]
+fn persona_off_filing_fences_preparation_and_marking_but_not_completion() {
+    let f = TestRuntime::new();
+    let rt = &f.rt;
+    let persona = persona();
+    for (version, ops) in [(1, vec!["echo"]), (2, vec!["echo", "fail"])] {
+        rt.register_package_with_persona(
+            REGISTRAR,
+            SCRIPT,
+            &manifest(version, &ops),
+            None,
+            Some(&persona),
+        )
+        .unwrap();
+    }
+    let kind = InstallKind::Package;
+    let Filing::Send(attempt) = rt
+        .begin_install_filing(kind, PACKAGE, 2, "test", &Value::Null)
+        .unwrap()
+    else {
+        panic!("expected a reserved attempt");
+    };
+    let request = json!({"dedup_key":"test-attempt","binding":{}});
+    let switch = |on| {
+        assert_eq!(
+            rt.switch_persona(PACKAGE, &persona.id, on, "operator")
+                .unwrap(),
+            Some((true, 0))
+        );
+    };
+    switch(false);
+    assert!(matches!(
+        rt.begin_install_filing(kind, PACKAGE, 2, "test", &Value::Null)
+            .unwrap(),
+        Filing::DeferredPersonaOff { attempt: Some(1) }
+    ));
+    assert!(!rt.store_install_request(&attempt, &request, &[]).unwrap());
+    switch(true);
+    assert!(matches!(
+        rt.install_filing(kind, PACKAGE, 2).unwrap(),
+        Filing::Send(reserved) if reserved.attempt == attempt.attempt && reserved.request.is_none()
+    ));
+    assert!(rt.store_install_request(&attempt, &request, &[]).unwrap());
+    switch(false);
+    assert!(rt.mark_install_sending(&attempt).unwrap().is_none());
+    switch(true);
+    assert_eq!(rt.mark_install_sending(&attempt).unwrap(), Some(request));
+    switch(false);
+    rt.finish_install_send(&attempt, &Ok("request-1".into()))
+        .unwrap();
+    assert!(matches!(
+        rt.install_filing(kind, PACKAGE, 2).unwrap(),
+        Filing::Filed(filed) if filed.attempt == attempt.attempt
+    ));
+}
+
+#[test]
 fn committed_registration_recovers_after_a_cut_before_filing() {
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
         "../../target/scratch/persona-commit-{}",

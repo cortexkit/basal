@@ -526,5 +526,13 @@ fn kindless_grant_holds_the_version() {
         approval(&rig, id, 1).3.as_deref(),
         Some("bound_op_unresolved")
     );
+    let reply = module
+        .handle(
+            &Caller::Operator,
+            "flow.persona.switch",
+            json!({"package":id,"persona_id":person()["id"],"on":true}),
+        )
+        .unwrap();
+    assert_eq!(reply["cards"], json!([]));
     rig.assert_no_cards();
 }

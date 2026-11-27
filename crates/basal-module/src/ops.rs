@@ -208,6 +208,32 @@ struct CardVersions {
     approved: Option<(String, String)>,
 }
 
+// The sweep reports only versions still pending at its last read. A send by
+// this sweep is `filed`; a previously sent, undecided card is `card_raised`.
+// An already declined card is `declined`, a superseded version is `stale`,
+// and a concurrent off is `deferred_persona_off`. Failures keep their codes.
+enum PersonaCardOutcome {
+    Filed,
+    CardRaised,
+    Declined,
+    Stale,
+    DeferredPersonaOff,
+    Failed(String),
+}
+
+impl PersonaCardOutcome {
+    fn code(&self) -> &str {
+        match self {
+            Self::Filed => "filed",
+            Self::CardRaised => "card_raised",
+            Self::Declined => "declined",
+            Self::Stale => "stale",
+            Self::DeferredPersonaOff => "deferred_persona_off",
+            Self::Failed(code) => code,
+        }
+    }
+}
+
 pub(crate) struct InstallFiler {
     pub(crate) rt: basal_core::Runtime,
     pub(crate) dry: Arc<DryRunner>,
@@ -863,7 +889,9 @@ impl Module {
                 };
                 return match filing {
                     Ok(mut reply) => {
-                        if !reply["card_id"].is_null() {
+                        if reply["outcome"] == "deferred_persona_off" {
+                            status.card = "deferred_persona_off";
+                        } else if !reply["card_id"].is_null() {
                             status.card = "filed";
                         }
                         reply["persona"] = json!(status);
@@ -1288,6 +1316,81 @@ impl Module {
         reply["package"] = json!(id);
         Ok(reply)
     }
+
+    fn sweep_persona_cards(&self, package: &str, persona_id: &str) -> Result<Vec<Value>, OpError> {
+        let versions = self
+            .rt
+            .pending_persona_versions(package, persona_id)
+            .map_err(|e| self.core_error(e))?;
+        let mut cards = Vec::new();
+        for version in versions {
+            let outcome = self
+                .sweep_persona_version(package, persona_id, version)
+                .unwrap_or_else(|error| Some(PersonaCardOutcome::Failed(error.code)));
+            if let Some(outcome) = outcome {
+                cards.push(json!({"version":version,"outcome":outcome.code()}));
+            }
+        }
+        Ok(cards)
+    }
+
+    fn sweep_persona_version(
+        &self,
+        package: &str,
+        persona_id: &str,
+        version: u32,
+    ) -> Result<Option<PersonaCardOutcome>, OpError> {
+        let filer = &self.install_filer;
+        let _filing = basal_proto::util::lock(&filer.serial);
+        let pending = || {
+            self.rt
+                .pending_persona_version_is_stale(package, persona_id, version)
+                .map_err(|e| self.core_error(e))
+        };
+        match pending()? {
+            None => return Ok(None),
+            Some(true) => return Ok(Some(PersonaCardOutcome::Stale)),
+            Some(false) => {}
+        }
+
+        let outcome = (|| {
+            self.require_approvals_import()?;
+            let filing = filer.prepare_package_filing(
+                package,
+                version,
+                || {
+                    self.rt
+                        .validate_package_for_card(package, version)
+                        .map_err(|e| self.package_error(e))
+                },
+                None,
+            )?;
+            // Preparing a card may have waited on a provider while the package
+            // gained a newer approval or the visited version left pending.
+            match pending()? {
+                None => return Ok(None),
+                Some(true) => return Ok(Some(PersonaCardOutcome::Stale)),
+                Some(false) => {}
+            }
+            let (filing, sent_here) = filer.send_filing(filing, None)?;
+            Ok(match filing {
+                _ if sent_here => Some(PersonaCardOutcome::Filed),
+                Filing::Filed(_) => Some(PersonaCardOutcome::CardRaised),
+                Filing::Declined(_) => Some(PersonaCardOutcome::Declined),
+                Filing::DeferredPersonaOff { .. } => Some(PersonaCardOutcome::DeferredPersonaOff),
+                Filing::Approved { .. } => None,
+                Filing::New | Filing::Send(_) => {
+                    return Err(consent_unavailable(
+                        "the install attempt changed before filing completed",
+                    ));
+                }
+            })
+        })();
+        if pending()?.is_none() {
+            return Ok(None);
+        }
+        outcome
+    }
 }
 
 impl InstallFiler {
@@ -1608,16 +1711,26 @@ impl InstallFiler {
             .rt
             .install_filing(kind, id, version)
             .map_err(|e| self.filing_error(kind, e))?;
-        if matches!(filing, Filing::New) {
-            // A card that looked open during registration may have settled
-            // before filing. Validate before replacing it, not before a resend.
-            validate_new()?;
+        let new = matches!(filing, Filing::New);
+        if new || matches!(&filing, Filing::Send(attempt) if attempt.request.is_none()) {
+            if new {
+                // A card that looked open during registration may have settled
+                // before filing. Validate before replacing it, not before a resend.
+                validate_new()?;
+            }
             let (provider, catalog) = self.consent.install_catalog().map_err(consent_refusal)?;
             let stored = self.card_versions(kind, id, version)?;
-            filing = self.begin_filing(kind, id, version, &provider, &Value::Null, refile)?;
+            if new {
+                filing = self.begin_filing(kind, id, version, &provider, &Value::Null, refile)?;
+            }
             if let Filing::Send(attempt) = &filing
                 && attempt.request.is_none()
             {
+                if attempt.provider != provider {
+                    return Err(consent_unavailable(
+                        "the consent provider changed before filing",
+                    ));
+                }
                 let params = match card_render::package(&stored.render(attempt, &catalog)) {
                     Ok(params) => params,
                     Err(error) => {
@@ -1666,7 +1779,12 @@ impl InstallFiler {
         }).map_err(|e| self.core_error(e))
     }
 
-    fn send_filing(&self, mut filing: Filing, refile: Option<&Refile>) -> Result<Filing, OpError> {
+    fn send_filing(
+        &self,
+        mut filing: Filing,
+        refile: Option<&Refile>,
+    ) -> Result<(Filing, bool), OpError> {
+        let mut sent_here = false;
         if let Filing::Send(attempt) = &filing {
             let kind = attempt.kind;
             let id = &attempt.card.flow_id;
@@ -1711,13 +1829,14 @@ impl InstallFiler {
                         },
                     );
                 }
+                sent_here = true;
             }
             filing = self
                 .rt
                 .install_filing(kind, id, version)
                 .map_err(|e| self.filing_error(kind, e))?;
         }
-        Ok(filing)
+        Ok((filing, sent_here))
     }
 
     fn finish_filing(
@@ -1729,7 +1848,8 @@ impl InstallFiler {
         new: bool,
         filing: Filing,
     ) -> OpResult {
-        let filing = self.send_filing(filing, None)?;
+        let (filing, _) = self.send_filing(filing, None)?;
+        let mut deferred_attempt = None;
         let (state, card, outcome, approval, install_id) = match filing {
             Filing::Approved { card, approval } => {
                 let install_id = if kind == InstallKind::Flow && approval["kind"] == "policy" {
@@ -1756,6 +1876,10 @@ impl InstallFiler {
                 None,
                 Some(attempt.install_id),
             ),
+            Filing::DeferredPersonaOff { attempt } => {
+                deferred_attempt = attempt;
+                ("pending", None, "deferred_persona_off", None, None)
+            }
             Filing::Send(_) | Filing::New => {
                 return Err(consent_unavailable(
                     "the install attempt changed before filing completed",
@@ -1773,7 +1897,7 @@ impl InstallFiler {
             "flow_id": id, "version": version, "code_hash": code_hash_hex(hash),
             "state": state, "outcome": outcome, "new": new,
             "card_id": card.as_ref().filter(|_| !no_card).map(|c| &c.card_id),
-            "attempt": card.as_ref().and_then(|c| c.attempt),
+            "attempt": card.as_ref().and_then(|c| c.attempt).or(deferred_attempt),
             "warnings": fields["warnings"], "dry_run": fields["dry_run_summary"],
         });
         if let Some(approval) = approval {
@@ -2516,9 +2640,14 @@ impl Module {
                     ),
                 )
             })?;
+        let cards = if p.on {
+            self.sweep_persona_cards(&p.package, &p.persona_id)?
+        } else {
+            Vec::new()
+        };
         Ok(
             json!({"package":p.package,"persona_id":p.persona_id,"on":p.on,
-                  "changed":changed,"instances":instances,"cards":[]}),
+                  "changed":changed,"instances":instances,"cards":cards}),
         )
     }
 

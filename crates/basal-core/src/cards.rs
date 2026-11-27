@@ -361,6 +361,9 @@ pub enum Filing {
     Filed(FilingAttempt),
     Send(FilingAttempt),
     New,
+    DeferredPersonaOff {
+        attempt: Option<i64>,
+    },
 }
 
 fn table(kind: InstallKind) -> (&'static str, &'static str) {
@@ -495,27 +498,38 @@ pub(crate) fn filing(
     if stored.declined {
         return Ok(Filing::Declined(record));
     }
-    let Some(card) = record else {
-        return Ok(Filing::New);
+    if record.as_ref().is_some_and(|card| {
+        card.state == CardState::Declined
+            || (card.state == CardState::Rejected && card.rejected_reason.is_none())
+    }) {
+        return Ok(Filing::Declined(record));
+    }
+    let off = match kind {
+        InstallKind::Flow => None,
+        InstallKind::Package => crate::persona_off::version_is_off(conn, id, version)?,
     };
-    if card.state == CardState::Declined
-        || (card.state == CardState::Rejected && card.rejected_reason.is_none())
-    {
-        return Ok(Filing::Declined(Some(card)));
-    }
-    if card.state != CardState::Pending {
-        return Ok(Filing::New);
-    }
+    let defer = |filing| match filing {
+        Filing::New | Filing::Send(_) if off == Some(true) => Filing::DeferredPersonaOff {
+            attempt: stored.attempt,
+        },
+        other => other,
+    };
+    let Some(card) = record.filter(|card| card.state == CardState::Pending) else {
+        return Ok(defer(Filing::New));
+    };
     let (table, key) = table(kind);
     let (provider, request, sending, sent): (Option<String>, Option<String>, bool, Option<String>) = conn.query_row(
         &format!("SELECT provider,request,sending,send_result FROM {table} WHERE {key}=?1 AND version=?2"),
         params![id, version], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     )?;
-    let (Some(provider), Some(request), Some(attempt), Some(install_id)) =
-        (provider, request, card.attempt, card.install_id.clone())
+    let (Some(provider), Some(attempt), Some(install_id)) =
+        (provider, card.attempt, card.install_id.clone())
     else {
-        return Ok(Filing::New);
+        return Ok(defer(Filing::New));
     };
+    if request.is_none() && (off.is_none() || sending || sent.is_some()) {
+        return Ok(defer(Filing::New));
+    }
     let attempt = FilingAttempt {
         kind,
         card,
@@ -523,15 +537,15 @@ pub(crate) fn filing(
             .map_err(|_| CoreError::Corrupt("install attempt out of range".into()))?,
         install_id,
         provider,
-        request: Some(
-            serde_json::from_str(&request).map_err(|e| CoreError::Corrupt(e.to_string()))?,
-        ),
+        request: request
+            .map(|raw| serde_json::from_str(&raw).map_err(|e| CoreError::Corrupt(e.to_string())))
+            .transpose()?,
     };
-    Ok(match (sending, sent.as_deref()) {
+    Ok(defer(match (sending, sent.as_deref()) {
         (false, Some("filed")) => Filing::Filed(attempt),
         (false, Some("never_sent" | "refused")) => Filing::New,
         _ => Filing::Send(attempt),
-    })
+    }))
 }
 
 impl Runtime {
@@ -722,7 +736,8 @@ impl Runtime {
             Err(_) => ("unknown", None),
         };
         let ended = self.store().write(|tx| {
-            if !current_attempt(tx, attempt)? { return Ok(false); }
+            // A send marked before the persona was switched off still settles.
+            if !current_card_attempt(tx, attempt)? { return Ok(false); }
             // A resend's refusal (for example, when its vault statements have
             // expired) cannot disprove a card already accepted on an earlier send.
             let actual = tx.query_row(&format!("UPDATE {table} SET sending=0,send_result=CASE WHEN send_result='unknown' AND ?5<>'filed' THEN 'unknown' ELSE ?5 END,request_id=?6 \
@@ -750,6 +765,16 @@ impl Runtime {
 }
 
 pub(crate) fn current_attempt(conn: &Connection, attempt: &FilingAttempt) -> Result<bool> {
+    if attempt.kind == InstallKind::Package
+        && crate::persona_off::version_is_off(conn, &attempt.card.flow_id, attempt.card.version)?
+            == Some(true)
+    {
+        return Ok(false);
+    }
+    current_card_attempt(conn, attempt)
+}
+
+fn current_card_attempt(conn: &Connection, attempt: &FilingAttempt) -> Result<bool> {
     let (cards, key) = table(attempt.kind);
     let (versions, pending) = match attempt.kind {
         InstallKind::Flow => ("installs", "v.state='validated' AND v.revoked_at IS NULL"),
@@ -878,7 +903,8 @@ fn matched_open_attempt(
         provider: provider.into(),
         request: None,
     };
-    if !current_attempt(conn, &attempt)? {
+    // An answer to a sent card remains valid while the persona is off.
+    if !current_card_attempt(conn, &attempt)? {
         return Ok(None);
     }
     let (table, key) = table(answer.kind);
@@ -908,6 +934,13 @@ impl Runtime {
                     .query_map([], from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
                 for record in records {
                     let card = record?;
+                    if kind == InstallKind::Package
+                        && crate::persona_off::version_is_off(tx, &card.flow_id, card.version)?.is_some()
+                    {
+                        // Persona package cards prepare no vault grants. The filer
+                        // can resume the reservation without minting a new attempt.
+                        continue;
+                    }
                     finish_attempt(tx, kind, &card, "withdrawn", None, now)?;
                     crate::switch_refile::advance(tx, kind, &card)?;
                 }

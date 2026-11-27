@@ -1,4 +1,4 @@
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::{Result, Runtime, install};
 
@@ -16,6 +16,23 @@ pub(crate) fn instance_is_off(conn: &Connection, flow_id: &str) -> Result<bool> 
         [flow_id],
         |r| r.get(0),
     )?)
+}
+
+/// `None` means the version is not bound to a persona.
+pub(crate) fn version_is_off(
+    conn: &Connection,
+    package: &str,
+    version: u32,
+) -> Result<Option<bool>> {
+    Ok(conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM persona_off o
+             WHERE o.package=p.package AND o.persona_id=p.persona_id)
+             FROM package_personas p WHERE p.package=?1 AND p.version=?2",
+            params![package, version],
+            |r| r.get(0),
+        )
+        .optional()?)
 }
 
 fn pause_instance(tx: &Transaction, flow_id: &str, now: i64) -> Result<bool> {
@@ -109,6 +126,40 @@ fn resume_instances(tx: &Transaction, package: &str, persona_id: &str, now: i64)
 }
 
 impl Runtime {
+    pub fn pending_persona_versions(&self, package: &str, persona_id: &str) -> Result<Vec<u32>> {
+        self.store().read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT version FROM package_personas JOIN package_approvals USING(package,version)
+                 WHERE package=?1 AND persona_id=?2 AND state='pending' ORDER BY version",
+            )?;
+            Ok(stmt
+                .query_map(params![package, persona_id], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+
+    /// `None` means the version left the pending sweep; `Some(true)` means a
+    /// newer version of the package is already approved.
+    pub fn pending_persona_version_is_stale(
+        &self,
+        package: &str,
+        persona_id: &str,
+        version: u32,
+    ) -> Result<Option<bool>> {
+        self.store().read(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM package_approvals n
+                         WHERE n.package=p.package AND n.version>p.version AND n.state='approved')
+                     FROM package_approvals p JOIN package_personas USING(package,version)
+                     WHERE p.package=?1 AND persona_id=?2 AND p.version=?3 AND p.state='pending'",
+                    params![package, persona_id, version],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        })
+    }
+
     /// Switch a bound pair as an admitted operator. Returns whether the off
     /// record changed and how many instances were switched, or `None` for an
     /// unbound pair.
