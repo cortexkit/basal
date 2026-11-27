@@ -1,8 +1,9 @@
 //! Activation checks the run's pinned version against Basal's records, before
 //! handing anything to a worker. Approval of newer code does not invalidate
-//! a previously approved version. A revocation or hash mismatch cancels the
-//! run; an incomplete import, missing approval, hold, or unconfigured head
-//! slot defers it with backoff. Trigger admission is independent of this check.
+//! a previously approved version. Revocation, a hash mismatch, or a persona
+//! approval that lost a granted op cancels the run. An incomplete import,
+//! missing approval, catalog hold, or unconfigured head slot defers it with
+//! backoff. Trigger admission is independent of this check.
 //!
 //! Dispatch also checks revocation, which can land during an activation.
 //! Calls authorized before revocation keep their obligations, as for every
@@ -15,7 +16,7 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{
-    CoreError, Result, Runtime,
+    CoreError, Manifest, Result, Runtime,
     run_driver::Gate,
     run_store_sql::{self as sql, LiveRun},
 };
@@ -56,6 +57,16 @@ pub enum RevokeCause {
     HashMismatch { core: String, run: String },
     /// This version or its parent is already recorded as revoked.
     AlreadyRevoked,
+    /// A granted op no longer resolves for this persona-approved version.
+    PersonaBound,
+}
+
+const BOUND_OP_UNRESOLVED: &str = "bound_op_unresolved";
+
+struct PersonaPin {
+    package: String,
+    hash: Vec<u8>,
+    manifest: String,
 }
 
 /// Configured head slots for the current process. The scope publisher that
@@ -79,7 +90,18 @@ fn millis(d: Duration) -> i64 {
 
 impl Runtime {
     pub(crate) fn check_install_gate(&self, live: &LiveRun) -> Result<Gate> {
-        let mut gate = self.store().read(|c| local_gate(c, live))?;
+        let (mut gate, pin) = self.store().read(|c| {
+            let gate = local_gate(c, live)?;
+            let pin = if matches!(gate, Gate::Open) {
+                persona_pin(c, live)?
+            } else {
+                None
+            };
+            Ok((gate, pin))
+        })?;
+        if let Some(pin) = pin {
+            gate = self.check_persona_ops(live, &pin)?;
+        }
         if matches!(gate, Gate::Open)
             && self.config.install_gate != InstallGate::Off
             && (!self
@@ -119,6 +141,42 @@ impl Runtime {
             _ => self.clear_backoff(&live.run_id),
         }
         Ok(gate)
+    }
+
+    fn check_persona_ops(&self, live: &LiveRun, pin: &PersonaPin) -> Result<Gate> {
+        let manifest = Manifest::parse_stored(&pin.manifest)
+            .map_err(|err| CoreError::Corrupt(err.to_string()))?;
+        let catalog = self.catalog();
+        let snapshot = catalog.request_snapshot();
+        let catalog = snapshot.as_deref().unwrap_or(catalog);
+        let mut unresolved = false;
+        // An unreadable module takes precedence over drift, even if another
+        // module already reported a missing op. Tool policy stays as approved.
+        for grant in &manifest.ops {
+            match catalog.lookup_op(&grant.module, &grant.op) {
+                Ok(decl) => unresolved |= decl.and_then(|op| op.kind).is_none(),
+                Err(_) => return Ok(Gate::Deferred),
+            }
+        }
+        if !unresolved {
+            // A concurrent gate may have held the version during catalog lookup.
+            return self.store().read(|c| local_gate(c, live));
+        }
+        self.store().write(|tx| {
+            let changed = tx.execute(
+                "UPDATE package_approvals SET state='declined', approval_kind=NULL, approval_rule=NULL
+                 WHERE package=?1 AND version=?2 AND code_hash=?3
+                   AND state='approved' AND approval_kind='policy' AND approval_rule='persona'",
+                params![pin.package, live.flow_version, pin.hash],
+            )?;
+            if changed != 0 {
+                tx.execute(
+                    "UPDATE package_personas SET reason=?3 WHERE package=?1 AND version=?2",
+                    params![pin.package, live.flow_version, BOUND_OP_UNRESOLVED],
+                )?;
+            }
+            local_gate(tx, live)
+        })
     }
 
     /// Simulates a configured slot without starting a scope publisher.
@@ -211,6 +269,28 @@ impl Runtime {
     }
 }
 
+fn persona_pin(conn: &Connection, live: &LiveRun) -> Result<Option<PersonaPin>> {
+    // Only called after local_gate verified the package version's pinned hash.
+    Ok(conn
+        .query_row(
+            "SELECT v.package,v.code_hash,v.manifest
+             FROM flows f JOIN package_versions v ON f.package=v.package
+             JOIN package_approvals a ON a.package=v.package AND a.version=v.version
+             JOIN package_personas p ON p.package=v.package AND p.version=v.version
+             WHERE f.flow_id=?1 AND v.version=?2
+               AND a.state='approved' AND a.approval_kind='policy' AND a.approval_rule='persona'",
+            params![live.flow_id, live.flow_version],
+            |r| {
+                Ok(PersonaPin {
+                    package: r.get(0)?,
+                    hash: r.get(1)?,
+                    manifest: r.get(2)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
 fn local_gate(conn: &Connection, live: &LiveRun) -> Result<Gate> {
     if crate::run_removal::removed(conn, live)? {
         return Ok(Gate::Removed);
@@ -242,11 +322,13 @@ fn local_gate(conn: &Connection, live: &LiveRun) -> Result<Gate> {
         conn.query_row(
             "SELECT v.code_hash,
                     COALESCE(a.state='approved' AND a.catalog_held=0 AND a.code_hash=v.code_hash, 0),
-                    COALESCE(a.state='revoked', 0)
+                    COALESCE(a.state='revoked', 0),
+                    COALESCE(a.state='declined' AND a.code_hash=v.code_hash AND p.reason=?3, 0)
              FROM package_versions v LEFT JOIN package_approvals a USING(package, version)
+             LEFT JOIN package_personas p USING(package, version)
              WHERE v.package=?1 AND v.version=?2",
-            params![package, version],
-            |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?)),
+            params![package, version, BOUND_OP_UNRESOLVED],
+            |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?, r.get::<_, bool>(3)?)),
         )
         .optional()?
     } else {
@@ -254,14 +336,14 @@ fn local_gate(conn: &Connection, live: &LiveRun) -> Result<Gate> {
         // rows that were actually approved may resume under an old version.
         conn.query_row(
             "SELECT code_hash,
-                    state='approved' OR (state='superseded' AND approved_at IS NOT NULL), 0
+                    state='approved' OR (state='superseded' AND approved_at IS NOT NULL), 0, 0
              FROM installs WHERE flow_id=?1 AND version=?2",
             params![flow, version],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?
     };
-    let Some((hash, approved, parent_revoked)) = stored else {
+    let Some((hash, approved, parent_revoked, persona_held)) = stored else {
         return Ok(Gate::Deferred);
     };
     if parent_revoked {
@@ -279,6 +361,12 @@ fn local_gate(conn: &Connection, live: &LiveRun) -> Result<Gate> {
         return Ok(Gate::Revoked {
             cause: RevokeCause::HashMismatch { core: stored, run },
             detail,
+        });
+    }
+    if persona_held {
+        return Ok(Gate::Revoked {
+            cause: RevokeCause::PersonaBound,
+            detail: format!("persona-approved package version {version} grants an unresolved op"),
         });
     }
     if !approved || crate::agent_move::flow_held(conn, flow)? {

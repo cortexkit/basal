@@ -1371,7 +1371,6 @@ impl Runtime {
                             ),
                             _ => unreachable!(),
                         };
-                        let removed = cause == crate::gate::RevokeCause::Removed;
                         let mut terminal = Terminal::new(
                             live.clone(),
                             RunState::Cancelled,
@@ -1384,9 +1383,13 @@ impl Runtime {
                                 audit_actor: None,
                             }),
                         );
-                        if removed {
-                            terminal.error_kind = Some("removed".into());
-                        }
+                        terminal.error_kind = match cause {
+                            crate::gate::RevokeCause::Removed => Some("removed".into()),
+                            crate::gate::RevokeCause::PersonaBound => {
+                                Some("persona_bound_violation".into())
+                            }
+                            _ => None,
+                        };
                         terminal.error_detail = Some(detail.clone());
                         self.staged_driver(id)?.cancel(terminal)?;
                         Ok(Err(ActivationEnd::Revoked {

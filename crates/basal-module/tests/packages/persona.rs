@@ -13,6 +13,9 @@ use basal_module::module::Hosts;
 
 use super::*;
 
+#[path = "activation_drift.rs"]
+mod activation_drift;
+
 const SCRIPT: &str = "return 1;";
 
 fn persona(source: Value) -> Value {
