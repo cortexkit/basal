@@ -33,6 +33,12 @@ macro_rules! waits_vector {
     };
 }
 
+macro_rules! unsettled_vector {
+    ($name:literal) => {
+        include_str!(concat!("../../../test-vectors/work-unsettled-v1/", $name))
+    };
+}
+
 fn parse(text: &str) -> Value {
     serde_json::from_str(text).unwrap()
 }
@@ -362,7 +368,31 @@ fn package_registers_and_runs_with_only_owner_grants() {
         t.host.args("board.waits_on_me"),
         [json!({"stamp":stamp,"limit":16})]
     );
-    assert_eq!(t.host.args("work.unsettled"), [json!({"stamp":stamp})]);
+    let unsettled = t.host.args("work.unsettled");
+    assert_eq!(unsettled, [json!({"stamp":stamp})]);
+    // The agent-stamped capture pins the wire shape: a stamp-only body whose
+    // stamp echoes the route's agent alongside the flow-scoped identity.
+    let sample = parse(unsettled_vector!("request-agent-stamped.json"));
+    let mut outgoing_keys: Vec<_> = unsettled[0].as_object().unwrap().keys().cloned().collect();
+    outgoing_keys.sort();
+    let mut sample_keys: Vec<_> = sample.as_object().unwrap().keys().cloned().collect();
+    sample_keys.sort();
+    assert_eq!(outgoing_keys, sample_keys, "work.unsettled request shape");
+    let mut stamp_keys: Vec<_> = unsettled[0]["stamp"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    stamp_keys.sort();
+    let mut sample_stamp_keys: Vec<_> = sample["stamp"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    sample_stamp_keys.sort();
+    assert_eq!(stamp_keys, sample_stamp_keys, "work.unsettled stamp shape");
     assert!(t.run(NOW + 5 * MIN).is_empty());
 }
 
@@ -612,42 +642,44 @@ fn waits_on_me_caps_reads_without_clearing_the_last_complete_digest() {
     assert!(t.run(9002).is_empty());
 }
 
-fn own_work(sample: &str) -> Value {
-    // Replace these filtered global replies with the work-unsettled
-    // agent-stamped sample set when prefrontal publishes it.
+fn owner_work(sample: &str) -> Value {
     let reply = parse(sample);
-    let items: Vec<_> = reply["items"]
+    let items: Vec<Value> = reply["items"]
         .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|item| {
-            if item["agent_id"] != "ag_owner" {
-                return None;
-            }
-            let mut item = item.clone();
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|mut item| {
+            // Captures name ag_owner; retarget to this run's owner. The
+            // agent-stamped reply already lists only its route owner's
+            // deliveries, so no filtering is needed.
             item["agent_id"] = json!(OWNER);
-            Some(item)
+            item
         })
         .collect();
-    json!({"items":items})
+    let mut out = json!({"items": items});
+    if let Some(cursor) = reply.get("next_cursor") {
+        out["next_cursor"] = cursor.clone();
+    }
+    out
 }
 
 #[test]
 fn owner_deliveries_follow_empty_pages_and_keep_review_and_settlement_thresholds() {
     let mut t = Test::new(vec![board(OWNER, vec![])]);
-    let mut merged = own_work(include_str!(
-        "../../../test-vectors/work-unsettled-v1/reply-merged-blocked.json"
-    ));
-    let unmerged = own_work(include_str!(
-        "../../../test-vectors/work-unsettled-v1/reply-unmerged.json"
-    ));
-    let delivered = unmerged["items"][0]["delivered_at_ms"].as_u64().unwrap();
+    let mut merged = owner_work(unsettled_vector!("reply-merged-blocked.json"));
+    let mut unreviewed = owner_work(unsettled_vector!("reply-agent-stamped.json"));
+    // Retarget the capture clock to this test's timeline so the 30-minute
+    // review threshold shares one `now` with the merged settlement threshold;
+    // the sample's own delivered_at_ms is 5000.
+    unreviewed["items"][0]["delivered_at_ms"] = json!(9_200_000);
+    let delivered = unreviewed["items"][0]["delivered_at_ms"].as_u64().unwrap();
     let review = delivered + 30 * MIN;
     merged["next_cursor"] = json!("short-page");
     *t.host.unsettled.lock().unwrap() = vec![
         json!({"items":[],"next_cursor":"empty-page"}),
         merged,
-        unmerged,
+        unreviewed,
     ];
     assert!(t.run(review - 1).is_empty());
     let writes = t.run(review);
@@ -659,12 +691,12 @@ fn owner_deliveries_follow_empty_pages_and_keep_review_and_settlement_thresholds
     assert_eq!(writes.len(), 1);
     let entry = digest(&writes, "unreviewed_delivery");
     assert_eq!(entry["title"], "1 delivery is waiting for review.");
-    assert_eq!(item_ids(entry), ["wi_open_follow_up"]);
+    assert_eq!(item_ids(entry), ["wi_owner"]);
     assert!(
         entry["body"]
             .as_str()
             .unwrap()
-            .contains("delivered 30 min ago, unmerged")
+            .contains("delivered 30 min ago, not known merged (unknown)")
     );
     assert!(t.run(review + 20 * MIN - 2).is_empty());
     let writes = t.run(review + 20 * MIN - 1);
@@ -681,4 +713,47 @@ fn owner_deliveries_follow_empty_pages_and_keep_review_and_settlement_thresholds
             .contains("merged into main, unsettled 20 min")
     );
     assert!(t.run(review + 25 * MIN).is_empty());
+}
+
+#[test]
+fn agent_stamped_empty_page_with_cursor_is_followed() {
+    let mut t = Test::new(vec![board(OWNER, vec![])]);
+    let mut delivery = owner_work(unsettled_vector!("reply-agent-stamped.json"));
+    // The server already filters to the route owner's deliveries; an
+    // ownerless item and another agent's delivery must still be left out if
+    // they ever appear.
+    let mut other = delivery["items"][0].clone();
+    other["agent_id"] = json!("ag_other");
+    other["item_id"] = json!("wi_other");
+    let mut ownerless = delivery["items"][0].clone();
+    ownerless["agent_id"] = Value::Null;
+    ownerless["item_id"] = json!("wi_ownerless");
+    delivery["items"]
+        .as_array_mut()
+        .unwrap()
+        .extend([other, ownerless]);
+    let delivered = delivery["items"][0]["delivered_at_ms"].as_u64().unwrap();
+    let review = delivered + 30 * MIN;
+    *t.host.unsettled.lock().unwrap() =
+        vec![json!({"items":[],"next_cursor":"empty-page"}), delivery];
+    assert!(t.run(review - 1).is_empty());
+    let writes = t.run(review);
+    // An empty page can still carry next_cursor: the filter runs after page
+    // selection, so the flow must follow the cursor to the delivery.
+    let args = t.host.args("work.unsettled");
+    assert_eq!(args.len(), 2);
+    assert!(args[0].get("cursor").is_none());
+    assert_eq!(args[1]["cursor"], "empty-page");
+    assert_eq!(t.result["unsettled_scanned"].as_u64().unwrap(), 3);
+    assert_eq!(t.result["skipped_unsettled_unowned"].as_u64().unwrap(), 1);
+    assert_eq!(writes.len(), 1);
+    let entry = digest(&writes, "unreviewed_delivery");
+    assert_eq!(entry["title"], "1 delivery is waiting for review.");
+    assert_eq!(item_ids(entry), ["wi_owner"]);
+    assert!(
+        entry["body"]
+            .as_str()
+            .unwrap()
+            .contains("delivered 30 min ago, not known merged (unknown)")
+    );
 }
