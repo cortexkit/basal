@@ -40,7 +40,7 @@ pub fn setup(tag: &str) -> Fixture {
     template["sinks"][0]["agent"] = json!("$self");
     f.module
         .rt
-        .register_package("return 1;", &template.to_string())
+        .register_approved_package_fixture("return 1;", &template.to_string())
         .unwrap();
     f.module
         .rt

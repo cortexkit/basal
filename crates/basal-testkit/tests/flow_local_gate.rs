@@ -16,7 +16,6 @@ use basal_host::{
 use basal_proto::{CallKind, JsonText};
 use basal_testkit::harness::{World, test_manifest};
 use common::{admit, admit_trigger, query_i64, result, sql};
-use rusqlite::params;
 use serde_json::json;
 
 // 2026-05-01T00:00:00Z, on an interval boundary.
@@ -378,17 +377,8 @@ fn instance(rt: &Runtime, version: u32, script: &str) -> String {
     manifest["status"] = json!(["$self"]);
     manifest["facts"]["targets"] = json!(["$self"]);
     basal_core::test_support::describe_test_upgrade(rt, &mut manifest, true);
-    rt.register_package(script, &manifest.to_string()).unwrap();
-    // Seed the approval row directly; the gate does not depend on who filed
-    // the consent card or how the operator's approval arrived.
-    rt.store().write(|tx| {
-        tx.execute(
-            "INSERT INTO package_approvals(package,version,code_hash,state,approval_kind)
-             SELECT package,version,code_hash,'approved','card' FROM package_versions WHERE package=?1 AND version=?2",
-            params![PACKAGE, version],
-        )?;
-        Ok(())
-    }).unwrap();
+    rt.register_approved_package_fixture(script, &manifest.to_string())
+        .unwrap();
     rt.ensure_instance(PACKAGE, version, OWNER, i64::from(version))
         .unwrap()["flow_id"]
         .as_str()
@@ -503,4 +493,31 @@ fn instance_revocation_between_activations_cancels_only_its_run() {
         ),
         1
     );
+}
+
+#[test]
+fn instance_revocation_cancels_queued_work_but_keeps_sibling_delivery() {
+    let world = World::new("local-gate-instance-sibling");
+    let clock = Clock::manual(T0);
+    let rt = mock_runtime(&world, &clock);
+    let other = "agent_1234567890abcdef";
+    world.catalog.add_agent(other);
+    let first = instance(&rt, 1, "return 8;");
+    let sibling = rt.ensure_instance(PACKAGE, 1, other, 1).unwrap();
+    let sibling = sibling["flow_id"].as_str().unwrap();
+    let cancelled_run = admit_instance(&rt, &first, "before-revoke");
+    let sibling_run = admit_instance(&rt, sibling, "not-revoked");
+    rt.set_test_flow_head_ready(&first, 1, true);
+    rt.set_test_flow_head_ready(sibling, 1, true);
+
+    revoke(&rt, &first, 1);
+    assert!(
+        rt.admit_trigger(&first, "after-revoke", JsonText::null())
+            .unwrap()
+            .run_id()
+            .is_none()
+    );
+    cancelled(&rt, &cancelled_run, RevokeCause::AlreadyRevoked);
+    succeed(&rt, &sibling_run, 8);
+    assert_eq!(activations_sent(&world), 1);
 }

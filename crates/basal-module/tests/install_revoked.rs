@@ -225,13 +225,7 @@ fn template_and_package_instances_stop_every_call_family_without_changing_enable
                 m["params"] = json!({"note":{"type":"string","max_bytes":64}});
                 m["template"] = json!({"max_per_agent":2,"max_live":3,"max_lifetime":"1d"});
             }
-            f.module
-                .handle(
-                    &Caller::Operator,
-                    "package.register",
-                    json!({"script":script,"manifest":m.to_string()}),
-                )
-                .unwrap();
+            common::register_approved_package(&f, &script, &m);
             let reply = if template {
                 f.module.handle(&common::agent(OWNER), "flow.instantiate", json!({"template":"push-package","version":2,"params":{"note":"test"},"expires_in":"1h"})).unwrap()
             } else {

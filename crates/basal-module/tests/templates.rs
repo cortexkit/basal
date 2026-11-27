@@ -29,13 +29,7 @@ fn manifest() -> Value {
     m
 }
 fn register(f: &Fixture, m: &Value, script: &str) -> Value {
-    f.module
-        .handle(
-            &Caller::Operator,
-            "package.register",
-            json!({"script":script,"manifest":m.to_string()}),
-        )
-        .unwrap()
+    common::register_approved_package(f, script, m)
 }
 fn create(
     f: &Fixture,
@@ -317,7 +311,7 @@ fn instantiate_caller_version_and_reply_are_stamped_without_cards() {
             .handle(
                 &agent(OWNER),
                 "flow.instantiate",
-                json!({"template":"watch","params":{"note":"a"},"expires_in":"1h"})
+                json!({"template":"watch","version":"one","params":{"note":"a"},"expires_in":"1h"})
             )
             .unwrap_err()
             .code,
@@ -328,7 +322,7 @@ fn instantiate_caller_version_and_reply_are_stamped_without_cards() {
         create(&f, OWNER, json!({"note":"a"}), 99, "1h")
             .unwrap_err()
             .code,
-        "package_unknown"
+        "not_found"
     );
     let created=f.module.handle(&Caller::Operator,"flow.instantiate",json!({"template":"watch","version":1,"agent_id":OTHER,"params":{"note":"a"},"expires_in":"1h"})).unwrap();
     assert_eq!(created["agent_id"], OTHER);

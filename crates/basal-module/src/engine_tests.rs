@@ -438,7 +438,7 @@ fn template(rt: &Runtime) -> String {
     m["params"] = serde_json::json!({});
     m["template"] = serde_json::json!({"max_per_agent":1,"max_lifetime":"1h"});
     request.manifest = m.to_string();
-    rt.register_package(&request.script, &request.manifest)
+    rt.register_approved_package_fixture(&request.script, &request.manifest)
         .unwrap();
     rt.catalog().agent_id("BASAL").unwrap().unwrap()
 }

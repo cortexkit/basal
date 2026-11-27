@@ -676,7 +676,9 @@ fn instance_provider_uses_the_selector_core_returns_for_its_flow_id() {
     m["sinks"][0]["agent"] = json!("$self");
     m["status"] = json!(["$self"]);
     m["facts"]["targets"] = json!(["$self"]);
-    let registered = f.rt.register_package(SCRIPT, &m.to_string()).unwrap();
+    let registered =
+        f.rt.register_approved_package_fixture(SCRIPT, &m.to_string())
+            .unwrap();
     let id = f.rt.ensure_instance("dark-wake", 1, agent, 1).unwrap()["flow_id"]
         .as_str()
         .unwrap()

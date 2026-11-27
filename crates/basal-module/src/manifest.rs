@@ -60,7 +60,7 @@ pub const OPERATIONS: &[(&str, ManagementOperationKind, &str)] = &[
     (
         "flow.instantiate",
         ManagementOperationKind::Mutate,
-        "Create or extend a bounded template instance for the caller; operator may name its agent.",
+        "Create or extend a bounded instance of an approved template; omit version to use the newest approved, unheld one.",
     ),
     (
         "flow.instance.end",
@@ -70,7 +70,7 @@ pub const OPERATIONS: &[(&str, ManagementOperationKind, &str)] = &[
     (
         "package.register",
         ManagementOperationKind::Mutate,
-        "Register immutable package bytes; operator or core only.",
+        "Register immutable package bytes and ask for approval: card_raised, approved, or declined. Operator or core only; only core may supply catalog. Refusals include invalid_params, catalog_conflict, flow_id_taken, version_revoked, and retryable consent_unavailable.",
     ),
     (
         "package.get",
@@ -80,7 +80,7 @@ pub const OPERATIONS: &[(&str, ManagementOperationKind, &str)] = &[
     (
         "flow.instance.ensure",
         ManagementOperationKind::Mutate,
-        "Ensure an agent's package version, ordered by generation; core only.",
+        "Ensure an agent's approved package version, ordered by generation; core only. A pending version is retryable.",
     ),
     (
         "flow.instance.remove",

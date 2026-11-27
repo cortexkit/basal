@@ -16,7 +16,8 @@ fn register(rt: &Runtime, schedule: Option<Value>, script: &str) {
         m["params"]["time"] = json!({"type":"timestamp","max_ahead":"1h"});
         m["trigger"] = json!({"schedule":schedule});
     }
-    rt.register_package(script, &m.to_string()).unwrap();
+    rt.register_approved_package_fixture(script, &m.to_string())
+        .unwrap();
 }
 fn create(rt: &Runtime, values: Value, lifetime: &str) -> String {
     rt.instantiate("watch", 1, OWNER, &values, lifetime)
@@ -113,7 +114,8 @@ async fn rescheduled_outbox_survives_fire_commit_and_publish_ack_crashes() {
         m["template"] = json!({"max_per_agent":4,"max_lifetime":"1d"});
         m["sinks"] = json!([{"kind":"wait"}]);
         m["trigger"] = json!({"schedule":{"interval":"1m"}});
-        rt.register_package("return 1;", &m.to_string()).unwrap();
+        rt.register_approved_package_fixture("return 1;", &m.to_string())
+            .unwrap();
         let id = create(&rt, json!({"note":"rescheduled"}), "1h");
         assert_eq!(
             publish_outbox(&rt, &server.bus, "account").await.unwrap(),

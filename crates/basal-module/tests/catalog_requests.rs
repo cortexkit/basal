@@ -111,15 +111,12 @@ fn request(m: &Value) -> InstallRequest {
 fn validation_uses_one_typed_snapshot_and_next_request_observes_revocation() {
     let wire = Wire::new();
     let rt = runtime(&wire, "validation");
-    let m = manifest("snapshot-package");
+    let mut m = manifest("snapshot-package");
     rt.register_package("return 1;", &m.to_string()).unwrap();
     assert_eq!(wire.counts(), (1, 2), "all accepted grants still validate");
+    m["id"] = json!("snapshot-package-two");
     rt.register_package("return 1;", &m.to_string()).unwrap();
-    assert_eq!(
-        wire.counts(),
-        (1, 2),
-        "identical bytes still validate afresh"
-    );
+    assert_eq!(wire.counts(), (1, 2), "new package bytes validate afresh");
     let catalog = SubcCatalog::new(wire.clone());
     let frozen = catalog.request_snapshot().unwrap();
     wire.daemon.lock().unwrap()["generation"] = json!(2);
@@ -136,6 +133,7 @@ fn validation_uses_one_typed_snapshot_and_next_request_observes_revocation() {
             .unwrap()
             .is_none()
     );
+    m["id"] = json!("snapshot-package-three");
     let error = rt
         .register_package("return 1;", &m.to_string())
         .unwrap_err();

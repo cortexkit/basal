@@ -428,6 +428,7 @@ fn board_self_and_audience_targets_use_stable_ids_and_preserve_final_codes() {
                 "script":"return await sink.board.append('$self','work').catch(e => e.data.code);",
                 "manifest":m.to_string()
             })).unwrap();
+            f.module.rt.approve_package_fixture("host-flow", 1).unwrap();
             f.module
                 .handle(
                     &Caller::Core,

@@ -165,7 +165,7 @@ fn providers_op_reads_template_version_not_instance_params() {
     let first = f
         .module
         .rt
-        .register_package("return 1;", &m.to_string())
+        .register_approved_package_fixture("return 1;", &m.to_string())
         .unwrap();
     let instance = f
         .module
@@ -184,7 +184,7 @@ fn providers_op_reads_template_version_not_instance_params() {
     m["private_content_providers"] = json!(["openai"]);
     f.module
         .rt
-        .register_package("return 2;", &m.to_string())
+        .register_approved_package_fixture("return 2;", &m.to_string())
         .unwrap();
     let flow_id = &instance["flow_id"];
     assert_eq!(

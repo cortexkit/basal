@@ -213,6 +213,10 @@ impl Module {
             return OpError::new("store_failure", text);
         }
         match e {
+            InstallError::FlowIdTaken(id) => OpError::new(
+                "flow_id_taken",
+                format!("{id} is registered as a package or template"),
+            ),
             InstallError::Manifest(ref error @ ManifestError::ExplanationRequired) => {
                 OpError::new("explanation_required", error.to_string())
             }
@@ -625,7 +629,7 @@ impl Module {
         #[serde(deny_unknown_fields)]
         struct Params {
             template: String,
-            version: u32,
+            version: Option<u32>,
             params: Value,
             expires_in: String,
             #[serde(default)]
@@ -642,7 +646,7 @@ impl Module {
         };
         self.refuse_moving(agent)?;
         self.rt
-            .instantiate(&p.template, p.version, agent, &p.params, &p.expires_in)
+            .instantiate_selected(&p.template, p.version, agent, &p.params, &p.expires_in)
             .map_err(|e| self.template_error(e))
     }
 
@@ -688,6 +692,7 @@ impl Module {
         struct Register {
             script: String,
             manifest: String,
+            catalog: Option<basal_core::packages::CatalogRegistration>,
         }
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -712,15 +717,26 @@ impl Module {
         }
         let result = match method {
             "package.register" => {
-                let p: Register = serde_json::from_value(params).map_err(invalid_params)?;
-                let registered = self.rt.register_package(&p.script, &p.manifest);
-                if let Ok(reply) = &registered
-                    && let Some(package) = reply["package"].as_str()
-                {
-                    // A moved instance may have waited for this template version.
-                    self.rt.recheck_moved_flows_after(None, Some(package));
+                if let Some(catalog) = params.get("catalog") {
+                    if *caller != Caller::Core {
+                        return Err(invalid_params("only core may supply catalog"));
+                    }
+                    if catalog.is_null() {
+                        return Err(invalid_params("catalog must be an object"));
+                    }
                 }
-                registered
+                let p: Register = serde_json::from_value(params).map_err(invalid_params)?;
+                let registered = self
+                    .rt
+                    .register_package_with_catalog(&p.script, &p.manifest, p.catalog.as_ref())
+                    .map_err(|e| self.package_error(e))?;
+                return self.file_package_card_inner(
+                    &registered.package,
+                    registered.version,
+                    &registered.code_hash,
+                    registered.new,
+                    registered.validated_for_card,
+                );
             }
             "package.get" => {
                 let p: Get = serde_json::from_value(params).map_err(invalid_params)?;
@@ -746,8 +762,14 @@ impl Module {
             }
             _ => unreachable!(),
         };
-        result.map_err(|e| match e {
-            basal_core::packages::PackageError::Install(e) => self.install_error(e),
+        result.map_err(|e| self.package_error(e))
+    }
+
+    fn package_error(&self, e: basal_core::packages::PackageError) -> OpError {
+        match e {
+            basal_core::packages::PackageError::Install(e) => {
+                self.filing_error(InstallKind::Package, e)
+            }
             basal_core::packages::PackageError::Store(e) => self.core_error(e),
             basal_core::packages::PackageError::Refused { code, current } => OpError::new(
                 code,
@@ -760,11 +782,14 @@ impl Module {
                 current
                     .map(|current| json!({"current":current}))
                     .or_else(|| {
-                        (code == basal_host::catalog::AGENT_REGISTRY_UNAVAILABLE)
-                            .then(|| json!({"retryable": true}))
+                        matches!(
+                            code,
+                            basal_host::catalog::AGENT_REGISTRY_UNAVAILABLE | "version_pending"
+                        )
+                        .then(|| json!({"retryable": true}))
                     }),
             ),
-        })
+        }
     }
 
     // ---- flow.install --------------------------------------------------
@@ -835,6 +860,16 @@ impl Module {
                     .bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         }) {
+            if matches!(
+                caller,
+                Caller::Operator | Caller::Local | Caller::DevOperatorApp | Caller::Agent { .. }
+            ) && self
+                .rt
+                .package_registered(&manifest.id)
+                .map_err(|e| self.core_error(e))?
+            {
+                return Err(self.install_error(InstallError::FlowIdTaken(manifest.id)));
+            }
             return Err(OpError::new(
                 "flow_id_reserved",
                 format!("flow id {} is reserved for package instances", manifest.id),
@@ -1130,6 +1165,17 @@ impl Module {
         hash: &[u8; 32],
         new: bool,
     ) -> OpResult {
+        self.file_package_card_inner(id, version, hash, new, false)
+    }
+
+    fn file_package_card_inner(
+        &self,
+        id: &str,
+        version: u32,
+        hash: &[u8; 32],
+        new: bool,
+        validated_for_card: bool,
+    ) -> OpResult {
         let _filing = self
             .install_filing
             .lock()
@@ -1138,14 +1184,21 @@ impl Module {
         let mut filing = self
             .rt
             .install_filing(kind, id, version)
-            .map_err(|e| self.install_error(e))?;
+            .map_err(|e| self.filing_error(kind, e))?;
         if matches!(filing, Filing::New) {
+            // A card that looked open during registration may have settled
+            // before filing. Validate before replacing it, not before a resend.
+            if !validated_for_card {
+                self.rt
+                    .validate_package_for_card(id, version)
+                    .map_err(|e| self.package_error(e))?;
+            }
             let (provider, catalog) = self.consent.install_catalog().map_err(consent_refusal)?;
             let stored = self.card_versions(kind, id, version)?;
             filing = self
                 .rt
                 .begin_install_filing(kind, id, version, &provider, &Value::Null)
-                .map_err(|e| self.install_error(e))?;
+                .map_err(|e| self.filing_error(kind, e))?;
             if let Filing::Send(attempt) = &filing
                 && attempt.request.is_none()
             {
@@ -1163,6 +1216,13 @@ impl Module {
             .remove("flow_id");
         reply["package"] = json!(id);
         Ok(reply)
+    }
+
+    fn filing_error(&self, kind: InstallKind, error: InstallError) -> OpError {
+        if kind == InstallKind::Package && matches!(error, InstallError::Revoked { .. }) {
+            return OpError::new("version_revoked", error.to_string());
+        }
+        self.install_error(error)
     }
 
     fn card_versions(
@@ -1225,20 +1285,25 @@ impl Module {
                             .drain_secret_revocations()
                             .map_err(|e| self.core_error(e))?;
                     }
-                    return Err(if let Some(code) = error.refusal_code().filter(|_| ended) {
-                        OpError::new(
-                            "consent_refused",
-                            format!("Cingulate refused the install card: {code}"),
-                        )
-                    } else {
-                        consent_unavailable("Cingulate did not confirm the install card")
-                    });
+                    return Err(
+                        if let Some(code) = error
+                            .refusal_code()
+                            .filter(|_| ended && kind == InstallKind::Flow)
+                        {
+                            OpError::new(
+                                "consent_refused",
+                                format!("Cingulate refused the install card: {code}"),
+                            )
+                        } else {
+                            consent_unavailable("Cingulate did not confirm the install card")
+                        },
+                    );
                 }
             }
             filing = self
                 .rt
                 .install_filing(kind, id, version)
-                .map_err(|e| self.install_error(e))?;
+                .map_err(|e| self.filing_error(kind, e))?;
         }
         let (state, card, outcome, approval, install_id) = match filing {
             Filing::Approved { card, approval } => {
@@ -1258,7 +1323,7 @@ impl Module {
                 };
                 ("approved", card, "approved", Some(approval), install_id)
             }
-            Filing::Declined(card) => ("declined", Some(card), "declined", None, None),
+            Filing::Declined(card) => ("declined", card, "declined", None, None),
             Filing::Filed(attempt) => (
                 "pending",
                 Some(attempt.card),

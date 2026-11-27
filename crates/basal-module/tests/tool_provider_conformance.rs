@@ -41,9 +41,6 @@ struct MockCore {
     marker_root: std::path::PathBuf,
     files: Mutex<HashMap<String, Result<Value, WireError>>>,
     reads: Mutex<Vec<(subc_protocol::scope::ScopeSelector, String)>>,
-    approved: Mutex<HashMap<String, Option<u32>>>,
-    approval_capability: std::sync::atomic::AtomicBool,
-    approval_queries: Mutex<Vec<String>>,
     consent: MockConsent,
     action_gate: Mutex<Option<bool>>,
     action_entered: tokio::sync::Notify,
@@ -68,31 +65,15 @@ impl Transport for MockCore {
             .expect("unexpected AFT read")
     }
     fn catalog(&self) -> Result<Value, WireError> {
-        let mut catalog = json!({"modules":[{"module_id":"mock","capabilities":{"provides":["agent-run-scopes/v1"]},"roles":[{
+        Ok(
+            json!({"modules":[{"module_id":"mock","capabilities":{"provides":["agent-run-scopes/v1"]},"roles":[{
             "role":"tool_provider","identity_scope":[],"concurrency":"module_managed","emits_push":false,"sub_supervises":false,
-            "tools":[{"name":"write_marker","execution_mode":"mutating","schema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}]}]}]});
-        if self.approval_capability.load(Ordering::SeqCst) {
-            catalog["modules"].as_array_mut().unwrap().push(json!({"module_id":"prefrontal","capabilities":{"provides":[basal_host::transport::PACKAGE_APPROVED_VERSIONS_CAPABILITY]}}));
-        }
-        Ok(catalog)
+            "tools":[{"name":"write_marker","execution_mode":"mutating","schema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}]}]}]}),
+        )
     }
     fn management(&self, module: &str, op: &str, params: Value) -> Result<Value, WireError> {
         assert_eq!(module, "prefrontal");
         match op {
-            "package.approved_versions" => {
-                let package = params["package"].as_str().unwrap();
-                self.approval_queries.lock().unwrap().push(package.into());
-                let newest = self
-                    .approved
-                    .lock()
-                    .unwrap()
-                    .get(package)
-                    .copied()
-                    .flatten();
-                Ok(
-                    json!({"package":package,"versions":newest.into_iter().collect::<Vec<_>>(),"newest_approved":newest}),
-                )
-            }
             "codemode.run_scope.open" => {
                 let request: Open = serde_json::from_value(params).unwrap();
                 self.host.set_scope_description(Principal::Reserved { module_id:"prefrontal".into() },&request.run_id,Ok(serde_json::from_value(json!({

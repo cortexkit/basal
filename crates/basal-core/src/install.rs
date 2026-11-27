@@ -151,6 +151,7 @@ pub enum InstallError {
         op: String,
         reason: String,
     },
+    FlowIdTaken(String),
     /// This version exists with different code. Any edit is a new version.
     VersionExists {
         flow_id: String,
@@ -1174,6 +1175,7 @@ fn check_install(
     manifest: &Manifest,
     request: &InstallRequest,
 ) -> std::result::Result<(), InstallError> {
+    check_flow_id(conn, &manifest.id)?;
     check_version_text(conn, manifest)?;
     let existing: Option<Vec<u8>> = conn
         .query_row(
@@ -1208,6 +1210,13 @@ fn check_install(
     Ok(())
 }
 
+fn check_flow_id(conn: &Connection, flow_id: &str) -> std::result::Result<(), InstallError> {
+    if crate::packages::is_registered(conn, flow_id)? {
+        return Err(InstallError::FlowIdTaken(flow_id.to_owned()));
+    }
+    Ok(())
+}
+
 /// Records a validated version. Installing the identical version again is
 /// a no-op; the same version with other code, or a version not above the
 /// approved one, is refused.
@@ -1225,6 +1234,7 @@ pub fn record(
     let hash = code_hash(&request.script, &request.manifest);
     let flow_id = manifest.id.clone();
     let version = manifest.version;
+    check_flow_id(tx, &flow_id)?;
     tx.execute(
         "INSERT OR IGNORE INTO flows (flow_id, created_at) VALUES (?1, ?2)",
         params![flow_id, now_ms],
@@ -1650,8 +1660,10 @@ pub fn revocation(conn: &Connection, flow_id: &str, version: u32) -> Result<Opti
 /// and is disabled by basal with `reason`, which stops its schedule and
 /// tells its owner as every disable does. Returns false when the version
 /// was already recorded as revoked (nothing is written then).
-/// Package instances only record the version's revocation: their enable state
-/// is independent of approval, so selecting another version can admit work again.
+/// Revoking a package cascades to every instance that materialized the version.
+/// An instance loses its current approval and schedule only if they point to
+/// the revoked version. Its enable state is independent of approval, so
+/// materializing a different approved version can admit work again.
 pub fn revoke(
     tx: &Transaction,
     flow_id: &str,
@@ -1668,8 +1680,10 @@ pub fn revoke(
         .optional()?
         .flatten();
     if package.is_some() {
-        let changed = tx.execute("INSERT OR IGNORE INTO instance_revocations (flow_id,version,reason,revoked_at) VALUES (?1,?2,?3,?4)", params![flow_id,version,reason,now_ms])?;
-        return Ok(changed != 0);
+        return revoke_instance(tx, flow_id, version, reason, now_ms);
+    }
+    if crate::packages::is_registered(tx, flow_id)? {
+        return revoke_package(tx, flow_id, version, reason, now_ms);
     }
     let row: Option<(String, Option<i64>)> = tx
         .query_row(
@@ -1704,6 +1718,57 @@ pub fn revoke(
             Err(InstallError::Store(e)) => return Err(e),
             Err(e) => return Err(CoreError::Invalid(e.to_string())),
         }
+    }
+    Ok(true)
+}
+
+fn revoke_instance(
+    tx: &Transaction,
+    flow_id: &str,
+    version: u32,
+    reason: &str,
+    now_ms: i64,
+) -> Result<bool> {
+    let changed = tx.execute(
+        "INSERT OR IGNORE INTO instance_revocations (flow_id,version,reason,revoked_at) \
+         SELECT flow_id,version,?3,?4 FROM instance_install_ids WHERE flow_id=?1 AND version=?2",
+        params![flow_id, version, reason, now_ms],
+    )? != 0;
+    if tx.execute(
+        "UPDATE flows SET approved_version=NULL WHERE flow_id=?1 AND approved_version=?2",
+        params![flow_id, version],
+    )? != 0
+    {
+        let now = jiff::Timestamp::from_millisecond(now_ms)
+            .map_err(|e| CoreError::Invalid(e.to_string()))?;
+        crate::schedule::table::disable(tx, flow_id, now)?;
+    }
+    Ok(changed)
+}
+
+fn revoke_package(
+    tx: &Transaction,
+    package: &str,
+    version: u32,
+    reason: &str,
+    now_ms: i64,
+) -> Result<bool> {
+    let changed = tx.execute(
+        "UPDATE package_approvals SET state='revoked' WHERE package=?1 AND version=?2 AND state<>'revoked'",
+        params![package, version],
+    )? != 0;
+    if !changed {
+        return Ok(false);
+    }
+    let instances = tx
+        .prepare(
+            "SELECT i.flow_id FROM instance_install_ids i JOIN flows f USING(flow_id) \
+         WHERE f.package=?1 AND i.version=?2 ORDER BY i.flow_id",
+        )?
+        .query_map(params![package, version], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in instances {
+        revoke_instance(tx, &id, version, reason, now_ms)?;
     }
     Ok(true)
 }

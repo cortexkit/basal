@@ -16,7 +16,7 @@ use basal_host::{
     CallClass, CallRequest, CompletionSink, Dispatched, EventBody, EventDecl, EventOrigin, Host,
     HostOutcome, InstallStatus, MockCatalog, MockConsent, OpDecl, OpKind, TransportError,
 };
-use basal_module::{caller::Caller, module::Hosts};
+use basal_module::module::Hosts;
 use basal_proto::{CallKind, JsonText, Primitive};
 use common::{Fixture, Options, agent, fixture};
 use serde_json::{Value, json};
@@ -1207,11 +1207,8 @@ fn one_shot_helpers_deliver_before_a_deferred_resolution_and_await_it_before_end
             "params":{"note":{"type":"string","max_bytes":4096}},
             "template":{"max_per_agent":100,"max_lifetime":"365d"}});
         t.f.module
-            .handle(
-                &Caller::Operator,
-                "package.register",
-                json!({"script":script,"manifest":manifest.to_string()}),
-            )
+            .rt
+            .register_approved_package_fixture(&script, &manifest.to_string())
             .unwrap();
         let instance = t.create(
             "completion-helper",
@@ -1613,11 +1610,8 @@ fn digest_helper_bounds_escaped_note_long_metadata_and_links_on_every_platform()
             "template":{"max_per_agent":100,"max_lifetime":"365d"},
         });
         t.f.module
-            .handle(
-                &Caller::Operator,
-                "package.register",
-                json!({"script":script,"manifest":manifest.to_string()}),
-            )
+            .rt
+            .register_approved_package_fixture(&script, &manifest.to_string())
             .unwrap();
         let instance = t.create("digest-helper", json!({"note":note}));
         let run = t.run(&instance, "bounded-metadata");

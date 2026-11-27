@@ -326,6 +326,25 @@ pub fn install_approved(f: &Fixture, caller: &Caller, script: &str, manifest: &V
     reply["flow_id"].as_str().expect("flow id").to_owned()
 }
 
+pub fn register_approved_package(f: &Fixture, script: &str, manifest: &Value) -> Value {
+    let reply = f
+        .module
+        .handle(
+            &Caller::Core,
+            "package.register",
+            json!({"script": script, "manifest": manifest.to_string()}),
+        )
+        .unwrap();
+    if reply["outcome"] == "card_raised" {
+        assert!(f.consent.decide(
+            reply["card_id"].as_str().unwrap(),
+            CardDecision::Approve,
+            "operator"
+        ));
+    }
+    reply
+}
+
 /// Admits a trigger for an approved flow and returns its run.
 pub fn admit(f: &Fixture, flow: &str, trigger_id: &str) -> String {
     f.module

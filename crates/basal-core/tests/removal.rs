@@ -105,7 +105,8 @@ impl Fixture {
         )
         .unwrap();
         let manifest=json!({"id":"watch","version":1,"explanation":"Exercises the declared trigger and grants for a test, without additional effects.","purpose":"Fence removed template runs from replacements","trigger":{"schedule":{"interval":"1h"}},"ops":[{"module":"test","op":"query"}],"sinks":[{"agent":"$self","digest_max":"wake"}],"params":{},"template":{"max_per_agent":2,"max_lifetime":"1d"}}).to_string();
-        rt.register_package("return 7;", &manifest).unwrap();
+        rt.register_approved_package_fixture("return 7;", &manifest)
+            .unwrap();
         let flow = rt.instantiate("watch", 1, OWNER, &json!({}), "2h").unwrap()["flow_id"]
             .as_str()
             .unwrap()
@@ -451,7 +452,7 @@ fn live_dispatch_holds_route_and_secret_grant_but_closed_obligation_holds_only_r
         next["changes"] =
             json!("Changes the test behavior to exercise an upgrade while retaining its state.");
         f.rt()
-            .register_package("return 7;", &next.to_string())
+            .register_approved_package_fixture("return 7;", &next.to_string())
             .unwrap();
         f.rt()
             .instantiate("watch", 2, OWNER, &json!({}), "2h")

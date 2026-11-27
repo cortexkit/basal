@@ -408,7 +408,8 @@ fn template_instances_reset_independently_on_first_admission() {
     m["id"] = json!("watch");
     m["params"] = json!({"note":{"type":"string","max_bytes":32}});
     m["template"] = json!({"max_per_agent":2,"max_live":2,"max_lifetime":"1d"});
-    f.rt.register_package("return 1;", &m.to_string()).unwrap();
+    f.rt.register_approved_package_fixture("return 1;", &m.to_string())
+        .unwrap();
     let a =
         f.rt.instantiate("watch", 1, &agent, &json!({"note":"a"}), "1h")
             .unwrap();
@@ -424,7 +425,8 @@ fn template_instances_reset_independently_on_first_admission() {
         json!("Changes the test behavior to exercise an upgrade while retaining its state.");
     m["state_epoch"] = json!(2);
     let bytes = m.to_string();
-    f.rt.register_package("return 1;", &bytes).unwrap();
+    f.rt.register_approved_package_fixture("return 1;", &bytes)
+        .unwrap();
     f.rt.instantiate("watch", 2, &agent, &json!({"note":"a"}), "1h")
         .unwrap();
     f.rt.instantiate("watch", 2, &agent, &json!({"note":"b"}), "1h")

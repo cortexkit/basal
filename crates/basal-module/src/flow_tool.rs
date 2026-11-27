@@ -305,18 +305,6 @@ impl Module {
             params = serde_json::from_value(json!({"script":script,"manifest":manifest}))
                 .expect("install arguments");
         }
-        if action == "instantiate" && !params.contains_key("version") {
-            let package = params
-                .get("template")
-                .and_then(Value::as_str)
-                .ok_or_else(|| crate::tool::invalid("template", "expected a template name"))?;
-            let version = self
-                .flow_transport
-                .newest_approved_template_version(package)
-                .map_err(wire)?
-                .ok_or_else(|| ErrorBody::new("package_unknown", "no approved template version"))?;
-            params.insert("version".into(), json!(version));
-        }
         let result = self
             .handle(caller, method, Value::Object(params))
             .map_err(|error| {

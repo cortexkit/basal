@@ -550,11 +550,7 @@ fn phone_uninstall_ends_templates_but_refuses_core_packages() {
     let f = setup("phone-instances");
     let mut m = manifest("synthetic-package", None);
     m["sinks"][0]["agent"] = json!("$self");
-    op(
-        &f,
-        "package.register",
-        json!({"manifest":m.to_string(),"script":"return 1;"}),
-    );
+    common::register_approved_package(&f, "return 1;", &m);
     let instance = f
         .module
         .handle(
@@ -577,11 +573,7 @@ fn phone_uninstall_ends_templates_but_refuses_core_packages() {
     m["id"] = json!("synthetic-template");
     m["params"] = json!({"note":{"type":"string","max_bytes":100}});
     m["template"] = json!({"max_per_agent":2,"max_live":3,"max_lifetime":"1d"});
-    op(
-        &f,
-        "package.register",
-        json!({"manifest":m.to_string(),"script":"return 1;"}),
-    );
+    common::register_approved_package(&f, "return 1;", &m);
     let instance = f.module.handle(&agent(TARGET),"flow.instantiate",json!({"template":"synthetic-template","version":1,"params":{"note":"synthetic"},"expires_in":"1h"})).unwrap();
     let detail = op(&f, "flow.details", json!({"flow_id":instance["flow_id"]}));
     assert_eq!(detail["template"], "synthetic-template");

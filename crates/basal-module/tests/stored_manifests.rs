@@ -341,6 +341,17 @@ fn stored_prefrontal_template_reregisters_and_runs_a_new_instance() {
     let registration = f.module.rt.register_package(script, &template).unwrap();
     assert_eq!(registration["new"], false);
     assert_eq!(registration["code_hash"], basal_proto::util::hex(&hash));
+    let registered = f
+        .module
+        .handle(
+            &Caller::Core,
+            "package.register",
+            json!({"script":script,"manifest":template}),
+        )
+        .unwrap();
+    assert_eq!(registered["outcome"], "approved");
+    assert_eq!(registered["new"], false);
+    assert!(f.consent.cards().is_empty());
     assert!(
         f.module
             .rt

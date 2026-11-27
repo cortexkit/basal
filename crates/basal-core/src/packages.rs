@@ -1,9 +1,12 @@
 //! Immutable package bytes and generation-ordered persona instances.
 //! Instances share code, never state: all state remains keyed by flow id.
 
+use basal_host::consent::InstallKind;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::cards::{self, Filing};
 use crate::ids::{code_hash, hex};
 use crate::install::{self, Approved};
 use crate::manifest::Manifest;
@@ -28,6 +31,23 @@ fn refused(code: &'static str) -> PackageError {
         code,
         current: None,
     }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogRegistration {
+    install_id: String,
+    name: String,
+    version: String,
+    abilities: Vec<String>,
+}
+
+pub struct Registration {
+    pub package: String,
+    pub version: u32,
+    pub code_hash: [u8; 32],
+    pub new: bool,
+    pub validated_for_card: bool,
 }
 
 impl From<CoreError> for PackageError {
@@ -74,13 +94,85 @@ pub fn get(conn: &Connection, package: &str, version: u32) -> crate::Result<Opti
 
 pub(crate) fn approved(conn: &Connection, flow_id: &str) -> crate::Result<Option<Approved>> {
     let pair = conn.query_row(
-        "SELECT package, approved_version FROM flows WHERE flow_id=?1 AND package IS NOT NULL AND removed=0 AND NOT EXISTS (SELECT 1 FROM instance_revocations r WHERE r.flow_id=flows.flow_id AND r.version=flows.approved_version)",
+        "SELECT package, approved_version FROM flows WHERE flow_id=?1 AND package IS NOT NULL AND approved_version IS NOT NULL AND removed=0 AND NOT EXISTS (SELECT 1 FROM instance_revocations r WHERE r.flow_id=flows.flow_id AND r.version=flows.approved_version)",
         [flow_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)),
     ).optional()?;
     match pair {
         Some((p, v)) => get(conn, &p, v),
         None => Ok(None),
     }
+}
+
+pub(crate) fn is_registered(conn: &Connection, package: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM package_versions WHERE package=?1)",
+        [package],
+        |r| r.get(0),
+    )
+}
+
+pub(crate) fn newest_approved(conn: &Connection, package: &str) -> crate::Result<Option<u32>> {
+    Ok(conn.query_row(
+        "SELECT MAX(a.version) FROM package_approvals a JOIN package_versions v USING(package,version) \
+         WHERE a.package=?1 AND a.state='approved' AND a.catalog_held=0 AND a.code_hash=v.code_hash",
+        [package],
+        |r| r.get(0),
+    )?)
+}
+
+/// Check before the agent registry read and again under the store's write lock.
+pub(crate) fn version_refusal(
+    conn: &Connection,
+    package: &str,
+    version: u32,
+    allow_held: bool,
+) -> crate::Result<Option<&'static str>> {
+    let row = conn
+        .query_row(
+            "SELECT a.state, a.catalog_held, a.code_hash=v.code_hash, c.state, c.rejected_reason \
+         FROM package_versions v JOIN package_approvals a USING(package,version) \
+         LEFT JOIN package_cards c USING(package,version) WHERE v.package=?1 AND v.version=?2",
+            params![package, version],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, bool>(1)?,
+                    r.get::<_, bool>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    Ok(match row {
+        None => Some("not_found"),
+        Some((state, held, exact, card, reason)) => match state.as_str() {
+            "revoked" => Some("version_revoked"),
+            "approved" if exact && (allow_held || !held) => None,
+            "pending"
+                if exact
+                    && !matches!(card.as_deref(), Some("declined" | "expired"))
+                    && !(card.as_deref() == Some("rejected") && reason.is_none()) =>
+            {
+                Some("version_pending")
+            }
+            _ => Some("version_not_approved"),
+        },
+    })
+}
+
+pub(crate) fn materialize_version(tx: &Transaction, id: &str, version: u32) -> crate::Result<()> {
+    if !tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM instance_install_ids WHERE flow_id=?1 AND version=?2)",
+        params![id, version],
+        |r| r.get::<_, bool>(0),
+    )? {
+        tx.execute(
+            "INSERT INTO instance_install_ids(flow_id,version,install_id) VALUES (?1,?2,?3)",
+            params![id, version, cards::mint_install_id()?],
+        )?;
+    }
+    Ok(())
 }
 
 pub fn removed(conn: &Connection, flow_id: &str) -> crate::Result<bool> {
@@ -155,24 +247,175 @@ fn record_generation(
     Ok(())
 }
 
-fn check_registration(
-    conn: &Connection,
-    manifest: &Manifest,
-    hash: &[u8],
-) -> Result<(), PackageError> {
+fn check_new_version_text(conn: &Connection, manifest: &Manifest) -> Result<(), PackageError> {
     let has_earlier_version =
         crate::card_render::earlier_package_version(conn, &manifest.id, manifest.version)?;
     manifest
         .check_version_text(has_earlier_version)
-        .map_err(|error| PackageError::Install(InstallError::Manifest(error)))?;
-    if get(conn, &manifest.id, manifest.version)?.is_some_and(|p| p.code_hash.as_slice() != hash) {
-        return Err(refused("package_version_conflict"));
+        .map_err(|error| PackageError::Install(InstallError::Manifest(error)))
+}
+
+fn check_catalog(
+    conn: &Connection,
+    manifest: &Manifest,
+    catalog: &CatalogRegistration,
+    existing: bool,
+) -> Result<(), PackageError> {
+    let id = &catalog.install_id;
+    if existing {
+        let stored: (Option<String>, Option<String>) = conn.query_row(
+            "SELECT install_id,catalog_values FROM package_approvals WHERE package=?1 AND version=?2",
+            params![manifest.id, manifest.version],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        // Exported catalog values may use different JSON whitespace or key order.
+        let stored_values = stored
+            .1
+            .as_deref()
+            .map(serde_json::from_str::<Value>)
+            .transpose()
+            .map_err(|e| CoreError::Corrupt(e.to_string()))?;
+        if stored.0.as_ref() != Some(id) || stored_values.as_ref() != Some(&catalog.values()) {
+            return Err(refused("catalog_conflict"));
+        }
+    } else if conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM installs WHERE install_id=?1) \
+         OR EXISTS(SELECT 1 FROM package_approvals WHERE install_id=?1) \
+         OR EXISTS(SELECT 1 FROM instance_install_ids WHERE install_id=?1) \
+         OR EXISTS(SELECT 1 FROM revoked_install_ids WHERE install_id=?1)",
+        [id],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Err(refused("catalog_conflict"));
     }
     Ok(())
 }
 
+impl CatalogRegistration {
+    fn values(&self) -> Value {
+        json!({"name":self.name,"version":self.version,"abilities":self.abilities})
+    }
+
+    fn validate(&self, manifest: &Manifest) -> Result<(), PackageError> {
+        if self.install_id.is_empty()
+            || self.install_id.len() > 64
+            || !self
+                .install_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            || self.abilities.iter().any(|key| {
+                !manifest
+                    .abilities
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|ability| ability.key == *key)
+            })
+        {
+            return Err(refused("invalid_params"));
+        }
+        Ok(())
+    }
+}
+
+// A stored version skips intake (including old naming and text restrictions).
+// If it needs a new card, it still has to pass current catalog validation.
+fn registration_needs_validation(
+    conn: &Connection,
+    manifest: &Manifest,
+    hash: &[u8; 32],
+    intake_error: Option<&crate::manifest::ManifestError>,
+    catalog: Option<&CatalogRegistration>,
+) -> Result<(bool, bool), PackageError> {
+    let flow_exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM flows WHERE flow_id=?1)",
+        [&manifest.id],
+        |r| r.get(0),
+    )?;
+    if flow_exists {
+        return Err(refused("flow_id_taken"));
+    }
+    let existing = get(conn, &manifest.id, manifest.version)?;
+    let same_bytes = existing.as_ref().is_some_and(|p| &p.code_hash == hash);
+    if let Some(error) = intake_error
+        && !(same_bytes
+            && (crate::manifest::is_prefrontal_name_error(error)
+                || matches!(
+                    error,
+                    crate::manifest::ManifestError::ApprovalTextTooLong { .. }
+                )))
+    {
+        return Err(PackageError::Install(InstallError::Manifest(error.clone())));
+    }
+    if same_bytes {
+        if let Some(catalog) = catalog {
+            check_catalog(conn, manifest, catalog, true)?;
+        }
+        let filing = cards::filing(conn, InstallKind::Package, &manifest.id, manifest.version)
+            .map_err(PackageError::Install)?;
+        return Ok((false, matches!(filing, Filing::New)));
+    }
+    if manifest.agents().iter().any(|(_, agent)| *agent != "$self") {
+        return Err(refused("package_names_agent"));
+    }
+    check_new_version_text(conn, manifest)?;
+    if existing.is_some() {
+        return Err(refused("package_version_conflict"));
+    }
+    if let Some(catalog) = catalog {
+        check_catalog(conn, manifest, catalog, false)?;
+    }
+    Ok((true, true))
+}
+
 impl Runtime {
+    pub fn package_registered(&self, id: &str) -> crate::Result<bool> {
+        self.store().read(|conn| Ok(is_registered(conn, id)?))
+    }
+
+    pub fn validate_package_for_card(
+        &self,
+        package: &str,
+        version: u32,
+    ) -> Result<(), PackageError> {
+        let stored = self
+            .store()
+            .read(|conn| get(conn, package, version))?
+            .ok_or_else(|| refused("not_found"))?;
+        let manifest = Manifest::parse_stored(&stored.manifest)
+            .map_err(|e| CoreError::Corrupt(e.to_string()))?;
+        self.validate_package_catalog(&manifest)?;
+        Ok(())
+    }
+
+    fn validate_package_catalog(
+        &self,
+        manifest: &Manifest,
+    ) -> Result<install::Validation, PackageError> {
+        install::validate_inner(
+            manifest,
+            "operator",
+            self.catalog(),
+            &self.config().shell_denylist,
+            false,
+            true,
+        )
+        .map_err(PackageError::Install)
+    }
+
     pub fn register_package(&self, script: &str, text: &str) -> Result<Value, PackageError> {
+        let registration = self.register_package_with_catalog(script, text, None)?;
+        Ok(
+            json!({"package":registration.package,"version":registration.version,"code_hash":hex(&registration.code_hash),"new":registration.new}),
+        )
+    }
+
+    pub fn register_package_with_catalog(
+        &self,
+        script: &str,
+        text: &str,
+        catalog: Option<&CatalogRegistration>,
+    ) -> Result<Registration, PackageError> {
         if script.len() > basal_proto::MAX_SCRIPT_BYTES {
             return Err(PackageError::Install(InstallError::ScriptTooLarge {
                 bytes: script.len(),
@@ -184,47 +427,43 @@ impl Runtime {
         if manifest.id.len() > MAX_PACKAGE_ID_BYTES {
             return Err(refused("package_id_too_long"));
         }
+        if let Some(catalog) = catalog {
+            catalog.validate(&manifest)?;
+        }
         let hash = code_hash(script, text);
-        if let Err(error) = manifest.check_for_intake(crate::manifest::IntakeKind::Package) {
-            if (crate::manifest::is_prefrontal_name_error(&error)
-                || matches!(
-                    error,
-                    crate::manifest::ManifestError::ApprovalTextTooLong { .. }
-                ))
-                && self
-                    .store()
-                    .read(|conn| get(conn, &manifest.id, manifest.version))?
-                    .is_some_and(|version| version.code_hash.as_slice() == hash.as_slice())
-            {
-                return Ok(
-                    json!({"package":manifest.id,"version":manifest.version,"code_hash":hex(&hash),"new":false}),
-                );
-            }
-            return Err(PackageError::Install(InstallError::Manifest(error)));
+        let intake_error = manifest
+            .check_for_intake(crate::manifest::IntakeKind::Package)
+            .err();
+        let check = |conn: &Connection| {
+            registration_needs_validation(conn, &manifest, &hash, intake_error.as_ref(), catalog)
+        };
+        let (new, needs_validation) = self.store().read(|conn| Ok(check(conn)))??;
+        let registration = |new, validated_for_card| Registration {
+            package: manifest.id.clone(),
+            version: manifest.version,
+            code_hash: hash,
+            new,
+            validated_for_card,
+        };
+        if !needs_validation {
+            return Ok(registration(false, false));
         }
-        if manifest.agents().iter().any(|(_, agent)| *agent != "$self") {
-            return Err(refused("package_names_agent"));
+        let validation = self.validate_package_catalog(&manifest)?;
+        if !new {
+            return Ok(registration(false, true));
         }
-        // Local intake errors, missing version text, then immutable bytes take
-        // precedence over remote validation. Repeat state-dependent checks in
-        // the write transaction, but never make catalog calls under its lock.
-        self.store()
-            .read(|conn| Ok(check_registration(conn, &manifest, &hash)))??;
-        let validation = install::validate_inner(
-            &manifest,
-            "operator",
-            self.catalog(),
-            &self.config().shell_denylist,
-            false,
-            true,
-        )
-        .map_err(PackageError::Install)?;
         decide(self, |tx| {
-            check_registration(tx, &manifest, &hash)?;
-            let existing = get(tx, &manifest.id, manifest.version)?;
-            let new = existing.is_none();
+            let (new, _) = check(tx)?;
             if new {
+                let (install_id, values) = match catalog {
+                    Some(catalog) => (
+                        catalog.install_id.clone(),
+                        Some(catalog.values().to_string()),
+                    ),
+                    None => (cards::mint_install_id()?, None),
+                };
                 tx.execute("INSERT INTO package_versions (package,version,script,manifest,code_hash,registered_at) VALUES (?1,?2,?3,?4,?5,?6)", params![manifest.id,manifest.version,script,text,hash.as_slice(),self.config().clock.now_ms()])?;
+                tx.execute("INSERT INTO package_approvals(package,version,code_hash,install_id,catalog_values) VALUES (?1,?2,?3,?4,?5)", params![manifest.id,manifest.version,hash.as_slice(),install_id,values])?;
                 crate::classify_cost::record_package(
                     tx,
                     &manifest.id,
@@ -232,9 +471,7 @@ impl Runtime {
                     &validation.tool_policies,
                 )?;
             }
-            Ok(
-                json!({"package":manifest.id,"version":manifest.version,"code_hash":hex(&hash),"new":new}),
-            )
+            Ok(registration(new, true))
         })
     }
 
@@ -258,6 +495,12 @@ impl Runtime {
         agent: &str,
         incoming: i64,
     ) -> Result<Value, PackageError> {
+        if let Some(code) = self
+            .store()
+            .read(|conn| version_refusal(conn, package, version, true))?
+        {
+            return Err(refused(code));
+        }
         // The catalog may page core's agent list over the network. Resolve it
         // before holding the store's writer, so journal commits do not wait on core.
         // A failed read stays distinct from an answered read without the agent.
@@ -267,6 +510,9 @@ impl Runtime {
             .agent_id(agent)
             .map(|id| id.as_deref() == Some(agent));
         decide(self, |tx| {
+            if let Some(code) = version_refusal(tx, package, version, true)? {
+                return Err(refused(code));
+            }
             let id = instance_id(package, agent);
             let identity: Option<(Option<String>, Option<String>)> = tx
                 .query_row(
@@ -275,16 +521,19 @@ impl Runtime {
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            if identity.is_some_and(|(p, owner)| {
+            if is_registered(tx, &id)? || identity.as_ref().is_some_and(|(p, owner)| {
                 p.as_deref() != Some(package) || owner.as_deref() != Some(agent)
             }) {
                 return Err(refused("instance_id_conflict"));
+            }
+            if install::revocation(tx, &id, version)?.is_some() {
+                return Err(refused("version_revoked"));
             }
             if let Some(reply) = generation(tx, package, agent, incoming, "ensure", Some(version))?
             {
                 return Ok(reply);
             }
-            let p = get(tx, package, version)?.ok_or_else(|| refused("package_unknown"))?;
+            let p = get(tx, package, version)?.ok_or_else(|| refused("not_found"))?;
             let manifest = Manifest::parse_stored(&p.manifest)
                 .map_err(|e| CoreError::Corrupt(e.to_string()))?;
             if manifest.params.is_some() {
@@ -301,8 +550,6 @@ impl Runtime {
                 // core can resend the same generation once the registry answers.
                 Err(_) => return Err(refused(basal_host::catalog::AGENT_REGISTRY_UNAVAILABLE)),
             }
-            // The pointer remains even when approval is revoked, so removal
-            // and re-ensure can report the selected version without losing state.
             let previous: Option<u32> = tx
                 .query_row(
                     "SELECT approved_version FROM flows WHERE flow_id=?1",
@@ -311,10 +558,11 @@ impl Runtime {
                 )
                 .optional()?
                 .flatten();
-            let new = previous.is_none();
+            let new = identity.is_none();
             let was_removed = removed(tx, &id)?;
             liveness_changed = previous != Some(version) || was_removed;
             tx.execute("INSERT INTO flows (flow_id,owner,approved_version,created_at,package,first_approved_at) VALUES (?1,?2,?3,?4,?5,?4) ON CONFLICT(flow_id) DO UPDATE SET approved_version=excluded.approved_version,first_approved_at=COALESCE(flows.first_approved_at,excluded.first_approved_at),removed=0", params![id,agent,version,self.config().clock.now_ms(),package])?;
+            materialize_version(tx, &id, version)?;
             crate::attribution::flow_approved(tx, &id, false, self.config().clock.now_ms())?;
             // A same-version generation changes only ordering and removal.
             // In particular, a disabled schedule must not be reset by a resend.

@@ -22,6 +22,11 @@ pub fn seed_stored_version(
                 "INSERT INTO package_versions (package,version,script,manifest,code_hash,registered_at) VALUES (?1,?2,?3,?4,?5,?6)",
                 rusqlite::params![manifest.id, manifest.version, script, text, hash.as_slice(), rt.config().clock.now_ms()],
             )?;
+            tx.execute(
+                "INSERT INTO package_approvals(package,version,code_hash,install_id) VALUES (?1,?2,?3,?4)",
+                rusqlite::params![manifest.id, manifest.version, hash.as_slice(), crate::cards::mint_install_id()?],
+            )?;
+            approve_package_fixture(tx, &manifest.id, manifest.version, &hash)?;
             crate::classify_cost::record_package(tx, &manifest.id, manifest.version, &policies)
         })?;
     } else {
@@ -58,6 +63,48 @@ pub fn seed_stored_version(
         .map_err(|error| crate::CoreError::Invalid(error.to_string()))?;
     }
     Ok(hash)
+}
+
+fn approve_package_fixture(
+    tx: &rusqlite::Transaction,
+    id: &str,
+    version: u32,
+    hash: &[u8; 32],
+) -> crate::Result<()> {
+    crate::cards::approve_package(
+        tx,
+        id,
+        version,
+        hash,
+        ("fixture-card", crate::install::ApprovalProvenance::Card),
+        crate::install::ApprovalProof::Card,
+    )?;
+    Ok(())
+}
+
+impl crate::Runtime {
+    /// Registers and approves a package fixture for tests that exercise the
+    /// instance rather than the consent transport.
+    pub fn register_approved_package_fixture(
+        &self,
+        script: &str,
+        text: &str,
+    ) -> Result<serde_json::Value, crate::packages::PackageError> {
+        let row = self.register_package_with_catalog(script, text, None)?;
+        self.approve_package_fixture(&row.package, row.version)?;
+        Ok(
+            serde_json::json!({"package": row.package,"version": row.version,"code_hash":crate::ids::hex(&row.code_hash),"new": row.new}),
+        )
+    }
+
+    pub fn approve_package_fixture(&self, id: &str, version: u32) -> crate::Result<()> {
+        self.store().write(|tx| {
+            let stored = crate::packages::get(tx, id, version)?.ok_or_else(|| {
+                crate::CoreError::Invalid(format!("fixture has no {id} v{version}"))
+            })?;
+            approve_package_fixture(tx, id, version, &stored.code_hash)
+        })
+    }
 }
 
 /// Supplies version notes for synthetic upgrade fixtures using actual history,

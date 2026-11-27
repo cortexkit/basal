@@ -1,4 +1,5 @@
 use super::*;
+use basal_host::CardDecision;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
 
@@ -557,20 +558,22 @@ async fn all_flow_actions_reuse_ops_and_return_tool_result_v1() {
     operator.scope = None;
     operator.principal = "reserved:callosum".into();
     let operator = management(&subject, &live, &operator).await;
+    let mut cards = Vec::new();
     for version in [1, 2] {
         template["version"] = json!(version);
         if version > 1 {
             template["changes"] =
                 json!("Exercises explicit selection of the newer template version.");
         }
-        response(&operator, json!({"method":"package.register","params":{"script":"return 1;","manifest":template.to_string()}})).await;
+        let registered = response(&operator, json!({"method":"package.register","params":{"script":"return 1;","manifest":template.to_string()}})).await;
+        let card = registered["result"]["card_id"].as_str().unwrap();
+        cards.push(card.to_owned());
     }
-    live.core.approval_capability.store(true, Ordering::SeqCst);
-    live.core
-        .approved
-        .lock()
-        .unwrap()
-        .insert("watch".into(), Some(1));
+    assert!(
+        live.core
+            .consent
+            .decide(&cards[0], CardDecision::Approve, "operator")
+    );
     let instantiated = call(
         &route,
         json!({"action":"instantiate","template":"watch","params":{"note":"a"},"expires_in":"1h"}),
@@ -578,7 +581,7 @@ async fn all_flow_actions_reuse_ops_and_return_tool_result_v1() {
     .await;
     assert_eq!(
         instantiated["structuredContent"]["version"], 1,
-        "registered v2 has not been approved by core"
+        "registered v2 has not been approved"
     );
     let id = instantiated["structuredContent"]["flow_id"]
         .as_str()
@@ -589,39 +592,42 @@ async fn all_flow_actions_reuse_ops_and_return_tool_result_v1() {
         ended["content"][0]["text"],
         format!("Instance {id}: ended.")
     );
-    live.core.approval_capability.store(false, Ordering::SeqCst);
+    assert!(
+        live.core
+            .consent
+            .decide(&cards[1], CardDecision::Approve, "operator")
+    );
     let explicit = call(&route, json!({"action":"instantiate","template":"watch","version":2,"params":{"note":"b"},"expires_in":"1h"})).await;
     assert_eq!(explicit["structuredContent"]["version"], 2);
-    assert_eq!(*live.core.approval_queries.lock().unwrap(), ["watch"]);
     drop(live);
     subject.join_stopped().await;
     std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn instantiate_requires_capability_and_handles_no_approved_version() {
+async fn instantiate_without_version_refuses_when_no_local_approval_exists() {
     let root = common::scratch("flow-version");
     let subject = Subject::default();
     let live = subject.spawn(&root).await.unwrap();
     let route = content_route(&subject, &live, &stamp()).await;
     let args = json!({"action":"instantiate","template":"unknown","params":{},"expires_in":"1h"});
-    let error = refusal(&route, args.clone()).await;
-    assert_eq!(error.code, "version_required");
     assert_eq!(
-        error.message,
-        "Pass version; this core can't report approved template versions yet"
+        refusal(&route, args.clone()).await.code,
+        "version_not_approved"
     );
-    assert!(live.core.approval_queries.lock().unwrap().is_empty());
-    live.core.approval_capability.store(true, Ordering::SeqCst);
-    assert_eq!(refusal(&route, args.clone()).await.code, "package_unknown");
-    live.core
-        .approved
-        .lock()
-        .unwrap()
-        .insert("known-unapproved".into(), None);
+    let mut operator = stamp();
+    operator.scope = None;
+    operator.principal = "reserved:callosum".into();
+    let operator = management(&subject, &live, &operator).await;
+    let mut template = common::events_manifest("known-unapproved");
+    template["sinks"][0]["agent"] = json!("$self");
+    template["params"] = json!({});
+    template["template"] = json!({"max_per_agent":1,"max_lifetime":"1d"});
+    let registered = response(&operator, json!({"method":"package.register","params":{"script":"return 1;","manifest":template.to_string()}})).await;
+    assert_eq!(registered["result"]["outcome"], "card_raised");
     let mut known = args;
     known["template"] = json!("known-unapproved");
-    assert_eq!(refusal(&route, known).await.code, "package_unknown");
+    assert_eq!(refusal(&route, known).await.code, "version_not_approved");
     drop(live);
     subject.join_stopped().await;
     std::fs::remove_dir_all(root).unwrap();

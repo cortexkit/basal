@@ -125,7 +125,7 @@ The text uses plain language, not embedded JSON. Install replies identify the fl
 
 Install reads the script and manifest through the AFT file provider's `file.read_exact` operation. Core registers a short-lived `flow-read/…` scope for the call, and basal uses the scope owner (`reserved:prefrontal`), reference and epoch from the daemon's stamp to open the file-provider route. Relative paths resolve at your root in AFT, not basal's working directory. Basal verifies each returned SHA-256 digest and enforces 1 MiB for script and 64 KiB for manifest, then installs the exact UTF-8 bytes. A missing or incorrect read scope is `flow_read_scope_missing`, a changed digest is `flow_read_digest_mismatch`; there is no fallback to basal's own file access. AFT's `file_read_exact_*` refusals pass through unchanged.
 
-If `instantiate.version` is absent, basal asks core's `package.approved_versions` as `reserved:basal`, without borrowing the agent's scope. Core must advertise `package-approved-versions/v1`; otherwise the call returns `version_required` (pass an explicit version). An unknown template or one with no approved versions returns `package_unknown`. Explicit versions go to the operation unchanged; core's run gate still enforces approval and revocation at activation. Registration alone is not approval.
+If `instantiate.version` is absent, basal selects the newest approved, unheld version from its own records. If there is none, it refuses `version_not_approved`. Registration alone is not approval.
 
 Operations that check an agent against core's `agent.list` registry tell an absent agent apart from a registry that could not be read. When the registry answers without the agent, the operation keeps its final refusal (`agent_unknown`, or for install an `install_refused` naming `UnknownAgent`). When the read fails (core restarting, a timeout, an unreadable or ambiguous reply), `flow.instantiate`, `flow.install`, template `flow.dry_run` and `flow.instance.ensure` refuse with `agent_registry_unavailable` and detail `{"retryable":true}`, write nothing, and can be repeated unchanged. It is never a verdict that the agent does not exist. Basal reads the registry before taking its SQLite write lock.
 
@@ -133,13 +133,29 @@ An opaque top-level `call_key` deduplicates flow calls durably per carrier, boun
 
 ## flow.instantiate
 
-Creates or extends a bounded [template instance](templates.md), without raising an approval card. Agents act for themselves using their daemon-stamped identity. The attested operator and core must name the target `agent_id`. The management operation requires `version`; the `flow` tool resolves an omitted version as described above.
+Creates or extends a bounded [template instance](templates.md) of an approved version, without raising an approval card. Agents act for themselves using their daemon-stamped identity. The attested operator and core must name the target `agent_id`. An explicit version may be held; its runs wait until the hold clears.
 
 `flow.instantiate` parameters:
 ```json
-{"template":"string","version":"integer","params":"object","expires_in":"string","agent_id?":"string"}
+{"template":"string","version?":"integer","params":"object","expires_in":"string","agent_id?":"string"}
 ```
 Agents must not supply `agent_id`. Replies contain `flow_id`, `template`, `version`, `agent_id`, canonical `params`, `expires_at` (Unix milliseconds) and `new`. Same-value calls reuse the id, move its version and extend but never shorten expiry. [Templates](templates.md#refusals) specifies bounds, limits and refusal details.
+
+Both explicit-version `flow.instantiate` and `flow.instance.ensure` refuse `not_found` for an unknown version, `version_revoked` for a revoked version, and `version_not_approved` for a declined or expired version. A pending version refuses `version_pending` with `{"retryable":true}` before any agent registry call. No instance, generation or schedule changes until the named version is approved.
+
+## package.register
+
+Registers exact, immutable package or template bytes. The operator and core may register; only core may supply `catalog`.
+
+```json
+{"script":"string","manifest":"string","catalog?":{"install_id":"string","name":"string","version":"string","abilities":["string"]}}
+```
+
+The reply includes `package`, `version`, `code_hash`, `new`, and `outcome`: `card_raised` (with `install_id`), `approved`, or `declined`. A new version is pending and always asks for consent, even if policy would auto-approve a plain flow. Approval applies to that version only and does not create instances or schedules.
+
+`catalog.abilities` must name keys declared by the manifest, or the call refuses `invalid_params`. The catalog values and `install_id` are fixed by the first registration; basal mints the id if `catalog` is omitted. Supplying different catalog values on a repeat (including adding them later), or supplying an id already held by another version, refuses `catalog_conflict`. A package cannot use an installed flow's id, and `flow.install` cannot use a package's id; both refuse `flow_id_taken`.
+
+On a repeat with the same bytes, basal checks the catalog identity first, then refuses `version_revoked` for a revoked version or returns `approved` or `declined` without filing another card. A filed card is returned unchanged; if the send was not confirmed, basal resends the same attempt. An expired, refused, withdrawn or definitively unsent card can be refiled with the same registration id. If consent is unavailable, the version stays pending and the call refuses `consent_unavailable` with `{"retryable":true}`; repeat the registration to retry.
 
 ## flow.instance.end
 

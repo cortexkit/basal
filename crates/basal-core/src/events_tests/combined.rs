@@ -166,7 +166,7 @@ fn enum_module_instance_binds_event_and_authorizes_only_chosen_module() {
         findings(&f.catalog, module);
     }
     let request = template(&f);
-    f.rt.register_package(&request.script, &request.manifest)
+    f.rt.register_approved_package_fixture(&request.script, &request.manifest)
         .unwrap();
     let instance =
         f.rt.instantiate("diagnosis", 1, owner, &json!({"source":"synapse"}), "1d")
@@ -213,7 +213,7 @@ fn enum_module_event_runs_fetch_body_from_frozen_chosen_module() {
             findings(&f.catalog, module);
         }
         let request = template(&f);
-        f.rt.register_package(&request.script, &request.manifest)
+        f.rt.register_approved_package_fixture(&request.script, &request.manifest)
             .unwrap();
         let instance =
             f.rt.instantiate("diagnosis", 1, owner, &json!({"source":chosen}), "1d")

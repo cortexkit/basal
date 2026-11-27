@@ -214,6 +214,10 @@ impl Test {
             )
             .unwrap();
         assert_eq!(registered["package"], "docs-proposals");
+        f.module
+            .rt
+            .approve_package_fixture("docs-proposals", VERSION)
+            .unwrap();
         let stored = f.module.rt.get_package("docs-proposals", VERSION).unwrap();
         assert_eq!(stored["manifest"], MANIFEST);
         assert_eq!(stored["script"], SCRIPT);

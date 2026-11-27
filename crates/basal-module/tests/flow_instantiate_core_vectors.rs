@@ -48,7 +48,7 @@ fn setup(core: &Caller) -> Fixture {
             },
         },
     );
-    // Approval lives in core; basal registers the exact version core has selected.
+    // The fixture settles the card for the exact version core will request.
     // The samples instantiate version 1, so register a first version built from
     // the shipped manifest (which describes a later upgrade).
     let mut first: Value = serde_json::from_str(MANIFEST).unwrap();
@@ -64,6 +64,10 @@ fn setup(core: &Caller) -> Fixture {
         .unwrap();
     assert_eq!(registered["package"], "docs-proposals");
     assert_eq!(registered["version"], 1);
+    f.module
+        .rt
+        .approve_package_fixture("docs-proposals", 1)
+        .unwrap();
     f
 }
 

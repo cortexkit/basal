@@ -703,6 +703,15 @@ fn refused(code: &'static str, detail: Value) -> TemplateError {
     })
 }
 
+fn version_refused(code: &'static str) -> TemplateError {
+    let detail = if code == "version_pending" {
+        json!({"retryable": true})
+    } else {
+        Value::Null
+    };
+    refused(code, detail)
+}
+
 impl crate::Runtime {
     pub fn instantiate(
         &self,
@@ -712,11 +721,35 @@ impl crate::Runtime {
         values: &Value,
         expires_in: &str,
     ) -> Result<Value, TemplateError> {
+        self.instantiate_selected(template, Some(version), agent, values, expires_in)
+    }
+
+    pub fn instantiate_selected(
+        &self,
+        template: &str,
+        version: Option<u32>,
+        agent: &str,
+        values: &Value,
+        expires_in: &str,
+    ) -> Result<Value, TemplateError> {
+        use crate::packages;
         use rusqlite::{OptionalExtension, params};
-        let package = self
-            .store()
-            .read(|conn| crate::packages::get(conn, template, version))?
-            .ok_or_else(|| refused("package_unknown", Value::Null))?;
+        let explicit = version.is_some();
+        let (version, package) = self.store().read(|conn| {
+            let version = match version {
+                Some(version) => version,
+                None => match packages::newest_approved(conn, template)? {
+                    Some(version) => version,
+                    None => return Ok(Err(version_refused("version_not_approved"))),
+                },
+            };
+            if let Some(code) = packages::version_refusal(conn, template, version, explicit)? {
+                return Ok(Err(version_refused(code)));
+            }
+            Ok(packages::get(conn, template, version)?
+                .map(|package| (version, package))
+                .ok_or_else(|| version_refused("not_found")))
+        })??;
         let manifest = Manifest::parse_stored(&package.manifest)
             .map_err(|e| crate::CoreError::Corrupt(e.to_string()))?;
         if manifest.params.is_none() {
@@ -733,15 +766,24 @@ impl crate::Runtime {
         // runs here, before the store's write lock is taken below. A failed
         // read is not evidence that the agent is unknown: it is refused as
         // retryable, and only an answered read without the agent is final.
-        match self.catalog().agent_id(agent) {
-            Ok(Some(id)) if id == agent => {}
-            Ok(_) => return Err(refused("agent_unknown", Value::Null)),
-            Err(_) => {
-                return Err(refused(
+        let known_agent = self.catalog().agent_id(agent);
+        if !matches!(&known_agent, Ok(Some(id)) if id == agent) {
+            // A revoke that landed while the registry was being read takes
+            // precedence over the registry error, even on this no-write path.
+            if let Some(code) = self
+                .store()
+                .read(|conn| packages::version_refusal(conn, template, version, explicit))?
+            {
+                return Err(version_refused(code));
+            }
+            return Err(if known_agent.is_ok() {
+                refused("agent_unknown", Value::Null)
+            } else {
+                refused(
                     basal_host::catalog::AGENT_REGISTRY_UNAVAILABLE,
                     json!({"retryable": true}),
-                ));
-            }
+                )
+            });
         }
         let now = self.config().clock.now_ms();
         let values = validate_values(&manifest, values, now)?;
@@ -761,9 +803,17 @@ impl crate::Runtime {
         let stored = canonical_params(&values);
         let mut refusal = None;
         let reply = self.store().write(|tx| {
+            if let Some(code) = packages::version_refusal(tx, template, version, explicit)? {
+                refusal = Some(version_refused(code));
+                return Ok(Value::Null);
+            }
             let existing = tx.query_row("SELECT f.package,f.owner,f.approved_version,f.removed,t.params,t.expires_at FROM flows f LEFT JOIN template_instances t USING(flow_id) WHERE f.flow_id=?1", [&id], |r| Ok((r.get::<_,Option<String>>(0)?, r.get::<_,Option<String>>(1)?,r.get::<_,Option<u32>>(2)?,r.get::<_,bool>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<i64>>(5)?))).optional()?;
-            if existing.as_ref().is_some_and(|(p,o,_,_,values,_)| p.as_deref()!=Some(template) || o.as_deref()!=Some(agent) || values.as_deref()!=Some(&stored)) {
+            if packages::is_registered(tx, &id)? || existing.as_ref().is_some_and(|(p,o,_,_,values,_)| p.as_deref()!=Some(template) || o.as_deref()!=Some(agent) || values.as_deref()!=Some(&stored)) {
                 refusal = Some(refused("instance_id_conflict", Value::Null));
+                return Ok(Value::Null);
+            }
+            if crate::install::revocation(tx, &id, version)?.is_some() {
+                refusal = Some(version_refused("version_revoked"));
                 return Ok(Value::Null);
             }
             let reopen = existing.as_ref().is_some_and(|(_,_,_,removed,_,expiry)| *removed || expiry.is_some_and(|at| at <= now));
@@ -782,6 +832,7 @@ impl crate::Runtime {
             // the scheduler has not yet had a chance to observe the expiry.
             expire_schedules(tx, now)?;
             tx.execute("INSERT INTO flows (flow_id,owner,approved_version,created_at,package,first_approved_at) VALUES (?1,?2,?3,?4,?5,?4) ON CONFLICT(flow_id) DO UPDATE SET approved_version=excluded.approved_version,removed=0,first_approved_at=COALESCE(flows.first_approved_at,excluded.first_approved_at)", params![id,agent,version,now,template])?;
+            packages::materialize_version(tx, &id, version)?;
             tx.execute("INSERT INTO template_instances(flow_id,params,expires_at,grant_guards) VALUES (?1,?2,?3,?5) ON CONFLICT(flow_id) DO UPDATE SET expires_at=excluded.expires_at,grant_guards=excluded.grant_guards,incarnation=template_instances.incarnation+?4", params![id,stored,expiry,i64::from(reopen),grant_guards])?;
             crate::attribution::flow_approved(tx, &id, false, now)?;
             tx.execute("UPDATE template_instances SET expiry_notified=0 WHERE flow_id=?1 AND expires_at>?2", params![id,now])?;

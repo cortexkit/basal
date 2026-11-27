@@ -349,7 +349,7 @@ fn template_header_filter_binds_before_admission_and_keeps_redelivery_idempotent
     manifest["template"] = json!({"max_per_agent":10,"max_lifetime":"1d"});
     manifest["trigger"]["events"][0]["match"] = json!({"repo":"$params.repo"});
     request.manifest = manifest.to_string();
-    f.rt.register_package(&request.script, &request.manifest)
+    f.rt.register_approved_package_fixture(&request.script, &request.manifest)
         .unwrap();
     for pattern in ["".to_owned(), "x".repeat(257)] {
         assert!(matches!(
@@ -1448,7 +1448,7 @@ fn package_instance_first_approval_survives_version_changes() {
     let f = Fixture::new(60);
     f.catalog.add_agent("owner");
     let first = f.request("pkg");
-    f.rt.register_package(&first.script, &first.manifest)
+    f.rt.register_approved_package_fixture(&first.script, &first.manifest)
         .unwrap();
     let instance = f.rt.ensure_instance("pkg", 1, "owner", 1).unwrap()["flow_id"]
         .as_str()
@@ -1459,7 +1459,7 @@ fn package_instance_first_approval_survives_version_changes() {
     manifest["version"] = json!(2);
     manifest["changes"] =
         json!("Changes the test behavior to exercise an upgrade while retaining its state.");
-    f.rt.register_package("return 2;", &manifest.to_string())
+    f.rt.register_approved_package_fixture("return 2;", &manifest.to_string())
         .unwrap();
     f.rt.ensure_instance("pkg", 2, "owner", 2).unwrap();
     let first_approved: i64 =

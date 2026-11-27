@@ -357,7 +357,7 @@ pub enum Filing {
         card: Option<CardRecord>,
         approval: Value,
     },
-    Declined(CardRecord),
+    Declined(Option<CardRecord>),
     Filed(FilingAttempt),
     Send(FilingAttempt),
     New,
@@ -396,6 +396,7 @@ struct VersionFiling {
     approval: Option<Value>,
     head: Option<u32>,
     revoked: bool,
+    declined: bool,
 }
 
 fn version_filing(
@@ -407,13 +408,14 @@ fn version_filing(
     let sql = match kind {
         InstallKind::Flow => {
             "SELECT i.code_hash,i.author,i.install_id,i.approval_kind,i.approval_rule,\
-            f.approved_version,i.revoked_at IS NOT NULL,i.state='approved' OR i.approved_at IS NOT NULL, i.state='superseded' \
+            f.approved_version,i.revoked_at IS NOT NULL,i.state='approved' OR i.approved_at IS NOT NULL, i.state='superseded',0 \
             FROM installs i JOIN flows f USING(flow_id) WHERE i.flow_id=?1 AND i.version=?2"
         }
         InstallKind::Package => {
+            // Package versions are approved independently, with no head.
             "SELECT code_hash,'operator',install_id,approval_kind,approval_rule,\
-            (SELECT MAX(p.version) FROM package_approvals p WHERE p.package=a.package AND p.state='approved'),\
-            state='revoked',state='approved',0 FROM package_approvals a WHERE package=?1 AND version=?2"
+            NULL,state='revoked',state='approved',0,state='declined' \
+            FROM package_approvals WHERE package=?1 AND version=?2"
         }
     };
     let row = conn
@@ -427,6 +429,7 @@ fn version_filing(
             let approval_kind: Option<String> = row.get(3)?;
             let approval_rule: Option<String> = row.get(4)?;
             let revoked = row.get(6)?;
+            let declined = row.get(9)?;
             Ok(crate::model::digest(hash).map(|hash| VersionFiling {
                 hash,
                 author,
@@ -439,6 +442,7 @@ fn version_filing(
                 }),
                 head: head.or(superseded.then_some(version)),
                 revoked,
+                declined,
             }))
         })
         .optional()?
@@ -449,7 +453,7 @@ fn version_filing(
     Ok(row)
 }
 
-fn filing(
+pub(crate) fn filing(
     conn: &Connection,
     kind: InstallKind,
     id: &str,
@@ -476,13 +480,16 @@ fn filing(
             approved,
         });
     }
+    if stored.declined {
+        return Ok(Filing::Declined(record));
+    }
     let Some(card) = record else {
         return Ok(Filing::New);
     };
     if card.state == CardState::Declined
         || (card.state == CardState::Rejected && card.rejected_reason.is_none())
     {
-        return Ok(Filing::Declined(card));
+        return Ok(Filing::Declined(Some(card)));
     }
     if card.state != CardState::Pending {
         return Ok(Filing::New);

@@ -32,6 +32,14 @@ fn register_package(f: &common::Fixture, manifest: &str) {
             json!({"script": SCRIPT, "manifest": manifest}),
         )
         .expect("valid template manifest registers");
+    let manifest: Value = serde_json::from_str(manifest).unwrap();
+    f.module
+        .rt
+        .approve_package_fixture(
+            manifest["id"].as_str().unwrap(),
+            manifest["version"].as_u64().unwrap() as u32,
+        )
+        .unwrap();
 }
 
 fn install_flow_case(case: &Value) -> Value {

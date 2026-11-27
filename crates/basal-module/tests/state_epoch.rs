@@ -96,7 +96,7 @@ fn flow_epoch_list_health_and_dry_run_report_recorded_state() {
     package["state_epoch"] = json!(2);
     f.module
         .rt
-        .register_package("return 1;", &package.to_string())
+        .register_approved_package_fixture("return 1;", &package.to_string())
         .unwrap();
     let owner = f.module.rt.catalog().agent_id("SYNAPSE").unwrap().unwrap();
     let instance = f.module.rt.ensure_instance("values", 1, &owner, 1).unwrap();
@@ -154,15 +154,7 @@ fn template_dry_run_and_package_get_show_every_instance_epoch() {
     m["sinks"][0]["agent"] = json!("$self");
     m["params"] = json!({"note":{"type":"string","max_bytes":32}});
     m["template"] = json!({"max_per_agent":2,"max_live":2,"max_lifetime":"1d"});
-    let register = |m: &Value| {
-        f.module
-            .handle(
-                &Caller::Core,
-                "package.register",
-                json!({"script":"return 1;","manifest":m.to_string()}),
-            )
-            .unwrap()
-    };
+    let register = |m: &Value| common::register_approved_package(&f, "return 1;", m);
     register(&m);
     let get = |version| {
         f.module

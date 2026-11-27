@@ -12,7 +12,7 @@ use basal_host::{
     Consent, DecisionCard, DecisionContext, DecisionKind, DecisionOption, DecisionPath,
     DisabledReason, MockCatalog, UnknownReason,
 };
-use basal_module::module::Hosts;
+use basal_module::{caller::Caller, module::Hosts};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -1206,15 +1206,13 @@ fn one_page_applies_both_package_versions_and_a_decision_with_the_install_answer
         }
         let manifest = manifest.to_string();
         let script = "return 1;";
-        let hash = basal_core::ids::code_hash(script, &manifest);
-        rig.m().rt.store().write(|tx| {
-            tx.execute("INSERT INTO package_versions(package,version,manifest,script,code_hash,registered_at) VALUES('package',?1,?2,?3,?4,0)", rusqlite::params![version,manifest,script,hash.as_slice()])?;
-            tx.execute("INSERT INTO package_approvals(package,version,code_hash) VALUES('package',?1,?2)", rusqlite::params![version,hash.as_slice()])?;
-            Ok(())
-        }).unwrap();
         package_ids.push(
             rig.m()
-                .file_package_card("package", version, &hash, true)
+                .handle(
+                    &Caller::Core,
+                    "package.register",
+                    json!({"manifest":manifest,"script":script}),
+                )
                 .unwrap()["install_id"]
                 .clone(),
         );
@@ -1239,6 +1237,37 @@ fn one_page_applies_both_package_versions_and_a_decision_with_the_install_answer
         assert!(!created);
         Ok(())
     }).unwrap();
+}
+
+#[test]
+fn package_gate_timeout_resends_the_exact_registration_attempt() {
+    let rig = Rig::with_install(true);
+    let manifest = json!({"id":"package","version":1,"purpose":"File a package card","explanation":"A lost reply must not create a replacement card.","trigger":{"schedule":{"interval":"1h"}}}).to_string();
+    let register = || {
+        rig.m().handle(
+            &Caller::Core,
+            "package.register",
+            json!({"manifest":manifest,"script":"return 1;"}),
+        )
+    };
+    rig.wire.0.lock().unwrap().fail_install = Some(WireError::TimedOut("reply lost".into()));
+    assert_eq!(register().unwrap_err().code, "consent_unavailable");
+    let install_id: String = rig.m().rt.store().read(|conn| {
+        Ok(conn.query_row(
+            "SELECT a.install_id FROM package_approvals a JOIN package_cards c USING(package,version) \
+             WHERE a.package='package' AND a.version=1 AND a.install_id=c.install_id",
+            [],
+            |row| row.get(0),
+        )?)
+    }).unwrap();
+    let registered = register().unwrap();
+    assert_eq!(registered["outcome"], "card_raised");
+    assert_eq!(registered["attempt"], 1);
+    let file = rig.wire.calls("consent.request");
+    assert_eq!(file.len(), 2);
+    assert_eq!(file[0].1, file[1].1);
+    assert_eq!(registered["install_id"], install_id);
+    assert_eq!(file[0].1["binding"]["attempt"], 1);
 }
 
 #[test]

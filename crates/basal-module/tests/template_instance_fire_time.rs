@@ -18,13 +18,7 @@ fn setup(tag: &str) -> Fixture {
 }
 
 fn register(f: &Fixture, manifest: &Value, script: &str) {
-    f.module
-        .handle(
-            &Caller::Operator,
-            "package.register",
-            json!({"manifest":manifest.to_string(),"script":script}),
-        )
-        .unwrap();
+    common::register_approved_package(f, script, manifest);
 }
 
 fn recurring(interval: &str, version: u32) -> Value {

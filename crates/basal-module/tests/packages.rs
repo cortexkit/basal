@@ -29,13 +29,7 @@ fn manifest(version: u32) -> Value {
 fn register(f: &Fixture, version: u32) -> Value {
     let mut manifest = manifest(version);
     basal_core::test_support::describe_test_upgrade(&f.module.rt, &mut manifest, true);
-    f.module
-        .handle(
-            &Caller::Core,
-            "package.register",
-            json!({"script":"return 1;","manifest":manifest.to_string()}),
-        )
-        .unwrap()
+    common::register_approved_package(f, "return 1;", &manifest)
 }
 fn ensure(f: &Fixture, version: u32, generation: i64) -> Value {
     f.module.handle(&Caller::Core, "flow.instance.ensure", json!({"package":"dark-wake","version":version,"agent_id":OWNER,"generation":generation})).unwrap()
@@ -417,7 +411,7 @@ fn generations_resend_identical_replies_and_conflicts_record_nothing() {
             )
             .unwrap_err()
             .code,
-        "package_unknown"
+        "not_found"
     );
     assert_eq!(remove(&f, 8)["removed"], true);
 }
@@ -543,4 +537,312 @@ fn ensure_refuses_an_agent_absent_from_an_answered_registry_as_unknown() {
     }
     assert_eq!(count(&f, "flows"), 0);
     assert_eq!(count(&f, "instance_generations"), 0);
+}
+
+fn register_params(manifest: &Value) -> Value {
+    json!({"script": "return 1;", "manifest": manifest.to_string()})
+}
+
+#[test]
+fn package_gate_registers_catalog_identity_and_approves_versions_independently() {
+    let f = setup("package-gate-registration");
+    let v2 = manifest(2);
+    let mut params = register_params(&v2);
+    params["catalog"] =
+        json!({"install_id":"pin-one","name":"demo","version":"2.0.0","abilities":[]});
+    let call = |caller, params| f.module.handle(caller, "package.register", params);
+    assert_eq!(
+        call(&Caller::Operator, params.clone()).unwrap_err().code,
+        "invalid_params"
+    );
+    let mut bad_ability = params.clone();
+    bad_ability["catalog"]["abilities"] = json!(["not-declared"]);
+    assert_eq!(
+        call(&Caller::Core, bad_ability).unwrap_err().code,
+        "invalid_params"
+    );
+    assert_eq!(count(&f, "package_versions"), 0);
+    let first = call(&Caller::Core, params.clone()).unwrap();
+    assert_eq!(first["outcome"], "card_raised");
+    assert_eq!(first["install_id"], "pin-one");
+    assert_eq!(first["new"], true);
+    let card = first["card_id"].as_str().unwrap();
+    let repeat = call(&Caller::Core, params.clone()).unwrap();
+    assert_eq!(repeat["card_id"], card);
+    assert_eq!(repeat["new"], false);
+    assert_eq!(f.consent.raise_count(card), 1);
+    assert!(
+        f.consent
+            .decide(card, basal_host::CardDecision::Approve, "operator")
+    );
+    assert_eq!(
+        call(&Caller::Core, params.clone()).unwrap()["outcome"],
+        "approved"
+    );
+    let mut different = params.clone();
+    different["catalog"]["name"] = json!("another");
+    assert_eq!(
+        call(&Caller::Core, different).unwrap_err().code,
+        "catalog_conflict"
+    );
+
+    let mut v1 = v2;
+    v1["version"] = json!(1);
+    let mut duplicate = register_params(&v1);
+    duplicate["catalog"] = params["catalog"].clone();
+    assert_eq!(
+        call(&Caller::Core, duplicate.clone()).unwrap_err().code,
+        "catalog_conflict"
+    );
+    // An older version still gets its own decision after the newer version is approved.
+    let older = call(&Caller::Operator, register_params(&v1)).unwrap();
+    assert_eq!(older["outcome"], "card_raised");
+    assert_ne!(older["install_id"], first["install_id"]);
+    duplicate["catalog"]["install_id"] = older["install_id"].clone();
+    assert_eq!(
+        call(&Caller::Core, duplicate).unwrap_err().code,
+        "catalog_conflict"
+    );
+    assert!(f.consent.decide(
+        older["card_id"].as_str().unwrap(),
+        basal_host::CardDecision::Approve,
+        "operator"
+    ));
+    assert_eq!(
+        call(&Caller::Operator, register_params(&v1)).unwrap()["outcome"],
+        "approved"
+    );
+    assert_eq!(f.consent.raise_count(card), 1);
+    for table in ["flows", "installs", "schedules"] {
+        assert_eq!(count(&f, table), 0, "{table}");
+    }
+}
+
+#[test]
+fn package_gate_refiles_with_stable_identity_but_only_after_live_validation() {
+    let f = setup("package-gate-refile");
+    let mut m = manifest(1);
+    m["ops"] = json!([{"module":"prefrontal","op":"board.read"}]);
+    m["board_read"] = json!(["$self"]);
+    let declare = || {
+        f.catalog.set_op(
+            "prefrontal",
+            "board.read",
+            basal_host::OpDecl {
+                kind: Some(basal_host::OpKind::Query),
+                cause_echo: false,
+                shell_capable: false,
+            },
+        )
+    };
+    declare();
+    let register = || {
+        f.module
+            .handle(&Caller::Core, "package.register", register_params(&m))
+    };
+    f.consent.set_unavailable(true);
+    let error = register().unwrap_err();
+    assert_eq!(error.code, "consent_unavailable");
+    assert_eq!(error.detail, Some(json!({"retryable":true})));
+    let installation: String = f
+        .module
+        .rt
+        .store()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT install_id FROM package_approvals WHERE state='pending'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    f.consent.set_unavailable(false);
+    f.catalog.remove_op("prefrontal", "board.read");
+    assert!(register().unwrap_err().message.contains("UnknownOp"));
+    assert!(f.consent.cards().is_empty());
+    declare();
+    let retry = register().unwrap();
+    assert_eq!(retry["outcome"], "card_raised");
+    assert_eq!(retry["new"], false);
+    assert_eq!(retry["attempt"], 2);
+    assert_eq!(retry["install_id"], installation);
+    let card = retry["card_id"].as_str().unwrap();
+    f.catalog.remove_op("prefrontal", "board.read");
+    assert_eq!(register().unwrap()["outcome"], "card_raised");
+    assert!(
+        f.consent
+            .decide(card, basal_host::CardDecision::Reject, "operator")
+    );
+    assert_eq!(register().unwrap()["outcome"], "declined");
+    assert_eq!(f.consent.raise_count(card), 1);
+}
+
+#[test]
+fn package_gate_refuses_namespace_collisions_in_both_directions() {
+    let f = setup("package-gate-namespaces");
+    let flow = events_manifest("ordinary");
+    common::install(&f, &Caller::Operator, "return 1;", &flow);
+    let mut m = manifest(1);
+    m["id"] = json!("ordinary");
+    assert_eq!(
+        f.module
+            .handle(&Caller::Core, "package.register", register_params(&m))
+            .unwrap_err()
+            .code,
+        "flow_id_taken"
+    );
+    register(&f, 1);
+    assert_eq!(
+        f.module
+            .handle(
+                &Caller::Operator,
+                "flow.install",
+                register_params(&events_manifest("dark-wake"))
+            )
+            .unwrap_err()
+            .code,
+        "flow_id_taken"
+    );
+}
+
+#[test]
+fn package_gate_pending_versions_refuse_before_registry_and_leave_no_instance_work() {
+    let f = setup("package-gate-pending");
+    f.module
+        .handle(
+            &Caller::Core,
+            "package.register",
+            register_params(&manifest(1)),
+        )
+        .unwrap();
+    let mut template = manifest(1);
+    template["id"] = json!("templated");
+    template["params"] = json!({"note":{"type":"string","max_bytes":100}});
+    template["template"] = json!({"max_per_agent":1,"max_lifetime":"1h"});
+    f.module
+        .handle(
+            &Caller::Core,
+            "package.register",
+            register_params(&template),
+        )
+        .unwrap();
+    f.catalog
+        .fail_agent_registry(Some(basal_host::transport::WireError::NeverSent(
+            "registry offline".into(),
+        )));
+    for (method, params) in [
+        (
+            "flow.instance.ensure",
+            json!({"package":"dark-wake","version":1,"agent_id":OWNER,"generation":1}),
+        ),
+        (
+            "flow.instantiate",
+            json!({"template":"templated","version":1,"agent_id":OWNER,"params":{"note":"a"},"expires_in":"1h"}),
+        ),
+    ] {
+        let refused = f.module.handle(&Caller::Core, method, params).unwrap_err();
+        assert_eq!(refused.code, "version_pending");
+        assert_eq!(refused.detail, Some(json!({"retryable":true})));
+    }
+    for table in [
+        "flows",
+        "schedules",
+        "template_instances",
+        "template_event_outbox",
+        "instance_generations",
+        "instance_install_ids",
+        "outbox",
+    ] {
+        assert_eq!(count(&f, table), 0, "{table}");
+    }
+}
+
+#[test]
+fn package_gate_explicit_held_version_materializes_but_versionless_skips_it() {
+    let f = setup("package-gate-held");
+    let mut m = manifest(1);
+    m["params"] = json!({"note":{"type":"string","max_bytes":100}});
+    m["template"] = json!({"max_per_agent":2,"max_lifetime":"1h"});
+    common::register_approved_package(&f, "return 1;", &m);
+    m["version"] = json!(2);
+    m["changes"] = json!("A held revision used to verify explicit version selection.");
+    common::register_approved_package(&f, "return 1;", &m);
+    f.module.rt.store().write(|tx| {
+        tx.execute("UPDATE package_approvals SET catalog_held=1 WHERE package='dark-wake' AND version=2", [])?;
+        Ok(())
+    }).unwrap();
+    let latest = f.module.handle(&Caller::Core, "flow.instantiate", json!({"template":"dark-wake","agent_id":OWNER,"params":{"note":"a"},"expires_in":"1h"})).unwrap();
+    assert_eq!(latest["version"], 1);
+    let held = f.module.handle(&Caller::Core, "flow.instantiate", json!({"template":"dark-wake","version":2,"agent_id":OWNER,"params":{"note":"b"},"expires_in":"1h"})).unwrap();
+    assert_eq!(held["version"], 2);
+}
+
+#[test]
+fn package_gate_revocation_fences_current_instances_and_saved_replies_only_for_that_version() {
+    let f = setup("package-gate-revoke");
+    let other = "agent_1234567890abcdef";
+    f.catalog.add_agent(other);
+    for version in [1, 2] {
+        let mut m = manifest(version);
+        m["trigger"] = json!({"schedule":{"interval":"1h"}});
+        basal_core::test_support::describe_test_upgrade(&f.module.rt, &mut m, true);
+        common::register_approved_package(&f, "return 1;", &m);
+    }
+    let first = ensure(&f, 1, 1);
+    let id = first["flow_id"].as_str().unwrap();
+    ensure(&f, 2, 2);
+    let sibling = f
+        .module
+        .handle(
+            &Caller::Core,
+            "flow.instance.ensure",
+            json!({"package":"dark-wake","version":2,"agent_id":other,"generation":1}),
+        )
+        .unwrap();
+    let other = sibling["flow_id"].as_str().unwrap();
+    let rt = &f.module.rt;
+    assert_eq!(count(&f, "instance_install_ids"), 3);
+    let revoke = |flow, version| {
+        rt.store()
+            .write(|tx| {
+                basal_core::install::revoke(
+                    tx,
+                    flow,
+                    version,
+                    "test revoke",
+                    rt.config().clock.now_ms(),
+                )
+            })
+            .unwrap()
+    };
+    assert!(revoke(id, 1));
+    assert_eq!(rt.flow(id).unwrap().unwrap().approved_version, Some(2));
+    assert!(revoke(id, 2));
+    assert_eq!(rt.flow(id).unwrap().unwrap().approved_version, None);
+    assert_eq!(rt.flow(other).unwrap().unwrap().approved_version, Some(2));
+    let repeat = f
+        .module
+        .handle(
+            &Caller::Core,
+            "flow.instance.ensure",
+            json!({"package":"dark-wake","version":2,"agent_id":OWNER,"generation":2}),
+        )
+        .unwrap_err();
+    assert_eq!(repeat.code, "version_revoked");
+    assert!(revoke("dark-wake", 2));
+    assert_eq!(rt.flow(other).unwrap().unwrap().approved_version, None);
+    rt.store()
+        .read(|conn| {
+            for flow in [id, other] {
+                assert!(basal_core::install::revocation(conn, flow, 2)?.is_some());
+            }
+            let active: i64 = conn.query_row(
+                "SELECT count(*) FROM schedules WHERE state='active'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(active, 0);
+            Ok(())
+        })
+        .unwrap();
 }

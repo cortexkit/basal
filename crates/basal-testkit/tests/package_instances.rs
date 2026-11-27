@@ -33,7 +33,8 @@ fn runtime(world: &World, gate: InstallGate) -> basal_core::Runtime {
 fn ensure(rt: &basal_core::Runtime, script: &str, version: u32, generation: i64) -> String {
     let mut manifest = manifest(version);
     basal_core::test_support::describe_test_upgrade(rt, &mut manifest, true);
-    rt.register_package(script, &manifest.to_string()).unwrap();
+    rt.register_approved_package_fixture(script, &manifest.to_string())
+        .unwrap();
     rt.ensure_instance("dark-wake", version, OWNER, generation)
         .unwrap()["flow_id"]
         .as_str()
@@ -60,7 +61,8 @@ fn package_tool_policies_follow_the_runs_version_after_instance_upgrade() {
     );
     let mut m = manifest(1);
     m["model_cost_usd"] = json!({"per_run":0.30,"usd":1,"window":"1h"});
-    rt.register_package("return 1", &m.to_string()).unwrap();
+    rt.register_approved_package_fixture("return 1", &m.to_string())
+        .unwrap();
     let id = rt.ensure_instance("dark-wake", 1, OWNER, 1).unwrap()["flow_id"]
         .as_str()
         .unwrap()
@@ -71,7 +73,8 @@ fn package_tool_policies_follow_the_runs_version_after_instance_upgrade() {
     m["version"] = json!(2);
     m["changes"] =
         json!("Changes the test behavior to exercise an upgrade while retaining its state.");
-    rt.register_package("return 2", &m.to_string()).unwrap();
+    rt.register_approved_package_fixture("return 2", &m.to_string())
+        .unwrap();
     rt.ensure_instance("dark-wake", 2, OWNER, 2).unwrap();
     let reads = world.catalog.tool_contract_reads().len();
     rt.store()
@@ -315,6 +318,7 @@ struct WriterProbeCatalog {
     catalog: basal_host::MockCatalog,
     store_path: std::path::PathBuf,
     lookups: std::sync::atomic::AtomicUsize,
+    on_lookup: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl basal_host::Catalog for WriterProbeCatalog {
@@ -348,6 +352,9 @@ impl basal_host::Catalog for WriterProbeCatalog {
         );
         self.lookups
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(before_reply) = self.on_lookup.lock().unwrap().take() {
+            before_reply();
+        }
         self.catalog.agent_id(agent)
     }
     fn resolve_agents(
@@ -367,6 +374,7 @@ fn instance_agent_lookup_leaves_the_sqlite_writer_available() {
         catalog: world.catalog.clone(),
         store_path: world.store_path(),
         lookups: std::sync::atomic::AtomicUsize::new(0),
+        on_lookup: Default::default(),
     });
     let rt = {
         let runtime = basal_core::Runtime::new(
@@ -384,11 +392,92 @@ fn instance_agent_lookup_leaves_the_sqlite_writer_available() {
         runtime.retain_detail_for_test().expect("rig inspection");
         runtime
     };
-    rt.register_package("return 1;", &manifest(1).to_string())
+    rt.register_approved_package_fixture("return 1;", &manifest(1).to_string())
         .unwrap();
     let first = rt.ensure_instance("dark-wake", 1, OWNER, 1).unwrap();
     assert_eq!(rt.ensure_instance("dark-wake", 1, OWNER, 1).unwrap(), first);
     assert_eq!(catalog.lookups.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[test]
+fn package_gate_rechecks_eligibility_after_registry_read_before_instance_writes() {
+    let world = World::new("package-gate-revoke-during-lookup");
+    world.catalog.add_agent(OWNER);
+    let store = Arc::new(basal_core::Store::open(world.store_path(), world.durability).unwrap());
+    let catalog = Arc::new(WriterProbeCatalog {
+        catalog: world.catalog.clone(),
+        store_path: world.store_path(),
+        lookups: Default::default(),
+        on_lookup: Default::default(),
+    });
+    let rt = basal_core::Runtime::new(
+        store.clone(),
+        Arc::new(world.mock.clone()),
+        catalog.clone(),
+        Arc::new(NoHooks),
+        None,
+        Config {
+            auto_resume: false,
+            ..common::config()
+        },
+    )
+    .unwrap();
+    let mut package = manifest(1);
+    package["trigger"] = json!({"schedule":{"interval":"1h"}});
+    let mut template = package.clone();
+    template["id"] = json!("watch");
+    template["params"] = json!({});
+    template["template"] = json!({"max_per_agent":1,"max_lifetime":"1h"});
+    for m in [&package, &template] {
+        rt.register_approved_package_fixture("return 1;", &m.to_string())
+            .unwrap();
+    }
+    let configure_revoke = |package| {
+        let store = store.clone();
+        let now = rt.config().clock.now_ms();
+        *catalog.on_lookup.lock().unwrap() = Some(Box::new(move || {
+            assert!(
+                store
+                    .write(|tx| basal_core::install::revoke(tx, package, 1, "racing revoke", now))
+                    .unwrap()
+            );
+        }));
+    };
+    configure_revoke("watch");
+    let refused = rt
+        .instantiate("watch", 1, OWNER, &json!({}), "1h")
+        .unwrap_err();
+    assert!(
+        matches!(refused, basal_core::templates::TemplateError::Refused(e) if e.code == "version_revoked")
+    );
+    let first = rt.ensure_instance("dark-wake", 1, OWNER, 1).unwrap();
+    configure_revoke("dark-wake");
+    let refused = rt.ensure_instance("dark-wake", 1, OWNER, 1).unwrap_err();
+    assert!(matches!(
+        refused,
+        basal_core::packages::PackageError::Refused {
+            code: "version_revoked",
+            ..
+        }
+    ));
+    let id = first["flow_id"].as_str().unwrap();
+    assert_eq!(rt.flow(id).unwrap().unwrap().approved_version, None);
+    store
+        .read(|conn| {
+            for table in ["template_instances", "template_event_outbox"] {
+                let count: u32 =
+                    conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?;
+                assert_eq!(count, 0, "{table}");
+            }
+            let active: u32 = conn.query_row(
+                "SELECT count(*) FROM schedules WHERE state='active'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(active, 0);
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]
@@ -409,7 +498,7 @@ fn removed_instance_schedule_pauses_and_resumes_without_catch_up() {
         .unwrap();
     let mut m = manifest(1);
     m["trigger"] = json!({"schedule":{"interval":"15m"}});
-    rt.register_package("return trigger;", &m.to_string())
+    rt.register_approved_package_fixture("return trigger;", &m.to_string())
         .unwrap();
     let id = rt.ensure_instance("dark-wake", 1, OWNER, 1).unwrap()["flow_id"]
         .as_str()
@@ -488,7 +577,7 @@ fn removed_instance_schedule_pauses_and_resumes_without_catch_up() {
 fn generation_and_instance_changes_roll_back_together_and_survive_restart() {
     let world = World::new("pkg-atomic");
     let rt = runtime(&world, InstallGate::Off);
-    rt.register_package("return 1;", &manifest(1).to_string())
+    rt.register_approved_package_fixture("return 1;", &manifest(1).to_string())
         .unwrap();
     let id = basal_core::packages::instance_id("dark-wake", OWNER);
     rt.store().write(|tx| Ok(tx.execute_batch("CREATE TRIGGER fail_generation BEFORE INSERT ON instance_generations BEGIN SELECT RAISE(ABORT,'write failed'); END;")?)).unwrap();
@@ -522,7 +611,8 @@ fn schedules_and_resource_windows_stay_per_instance_across_changes() {
         let mut m = manifest(version);
         m["trigger"] = json!({"schedule":{"interval":"15m"}});
         basal_core::test_support::describe_test_upgrade(&rt, &mut m, true);
-        rt.register_package("return 1;", &m.to_string()).unwrap();
+        rt.register_approved_package_fixture("return 1;", &m.to_string())
+            .unwrap();
     }
     let id = rt.ensure_instance("dark-wake", 1, OWNER, 1).unwrap()["flow_id"]
         .as_str()
