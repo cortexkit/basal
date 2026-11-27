@@ -305,6 +305,10 @@ fn byte_ceiling_refuses_new_flow_and_package_but_exact_legacy_bytes_still_replay
     let mut value = manifest(2);
     value["changes"] = json!("🦀".repeat(301));
     let request = install_request(&value);
+    // A package may not share a flow's id, so its legacy row needs its own.
+    let mut package_value = value.clone();
+    package_value["id"] = json!("review-package");
+    let package_manifest = package_value.to_string();
     let expected = ManifestError::ApprovalTextTooLong {
         field: "changes",
         bytes: 1204,
@@ -322,15 +326,18 @@ fn byte_ceiling_refuses_new_flow_and_package_but_exact_legacy_bytes_still_replay
         matches!(fixture.rt.install(&request), Err(InstallError::Manifest(error)) if error == expected)
     );
     assert!(
-        matches!(fixture.rt.register_package(SCRIPT, &request.manifest), Err(crate::packages::PackageError::Install(InstallError::Manifest(error))) if error == expected)
+        matches!(fixture.rt.register_package(SCRIPT, &package_manifest), Err(crate::packages::PackageError::Install(InstallError::Manifest(error))) if error == expected)
     );
 
     let hash = code_hash(SCRIPT, &request.manifest);
+    let package_hash = code_hash(SCRIPT, &package_manifest);
     fixture.rt.store().write(|tx| {
         tx.execute("INSERT INTO flows(flow_id,created_at) VALUES('review-flow',0)", [])?;
         tx.execute("INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,loop_override,state,installed_at,approval_ref,approved_at) VALUES('review-flow',2,?1,?2,?3,'operator',0,'approved',0,'legacy',1)", params![hash.as_slice(), request.manifest, SCRIPT])?;
         tx.execute("UPDATE flows SET approved_version=2 WHERE flow_id='review-flow'", [])?;
-        tx.execute("INSERT INTO package_versions(package,version,script,manifest,code_hash,registered_at) VALUES('review-flow',2,?1,?2,?3,0)", params![SCRIPT, request.manifest, hash.as_slice()])?;
+        tx.execute("INSERT INTO package_versions(package,version,script,manifest,code_hash,registered_at) VALUES('review-package',2,?1,?2,?3,0)", params![SCRIPT, package_manifest, package_hash.as_slice()])?;
+        // The approval-records migration gives every stored version this row.
+        tx.execute("INSERT INTO package_approvals(package,version,code_hash) VALUES('review-package',2,?1)", params![package_hash.as_slice()])?;
         Ok(())
     }).unwrap();
     let flow = fixture.rt.install(&request).unwrap();
@@ -339,7 +346,7 @@ fn byte_ceiling_refuses_new_flow_and_package_but_exact_legacy_bytes_still_replay
     assert_eq!(
         fixture
             .rt
-            .register_package(SCRIPT, &request.manifest)
+            .register_package(SCRIPT, &package_manifest)
             .unwrap()["new"],
         false
     );
