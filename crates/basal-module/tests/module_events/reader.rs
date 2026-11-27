@@ -84,12 +84,7 @@ async fn reader_other_token_is_acked_silently_even_with_a_payload() {
         .await
         .unwrap();
     let mut consumer = bind(&server.bus, STREAM).await.unwrap();
-    // The fixture's flow approval also publishes basal's own attribution
-    // fact on the same durable; the reader counts it as a notice too.
-    let own: u64 = rt
-        .store()
-        .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM attribution_facts", [], |r| r.get(0))?))
-        .unwrap();
+    let own = fixture_publications(&rt);
     let health = wait_health(&reader, |h| h.notices == 1 + own).await;
     assert_eq!(health.malformed, 0);
     assert_eq!(health.admitted, 0);
@@ -435,7 +430,7 @@ async fn assert_genuine_follow_up(
 async fn reader_uses_broad_server_filter_instead_of_derived_account() {
     let server = Server::with_subject(Duration::from_secs(30), "ck.>").await;
     let (rt, transport) = fixture(&server).await;
-    let own = attribution_facts(&rt);
+    let own = fixture_publications(&rt);
     let reader = Reader::start(rt.clone(), transport.clone());
     let subject = "ck.account2.event.plexus.pull_request_review.v2";
     let key = format!("{:064x}", 1);
@@ -453,17 +448,20 @@ async fn reader_uses_broad_server_filter_instead_of_derived_account() {
     transport.assert_no_reader_provider_calls();
 }
 
-fn attribution_facts(rt: &Runtime) -> u64 {
-    rt.store()
-        .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM attribution_facts", [], |r| r.get(0))?))
-        .unwrap()
+fn fixture_publications(rt: &Runtime) -> u64 {
+    // Approving the fixture publishes an attribution fact and an approval
+    // event on the same durable; both count as notices.
+    rt.store().read(|c| Ok(c.query_row(
+        "SELECT (SELECT COUNT(*) FROM attribution_facts) + (SELECT COUNT(*) FROM flow_version_event_outbox)",
+        [], |r| r.get(0),
+    )?)).unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reader_accepts_in_filter_subjects_at_several_token_depths() {
     let server = Server::with_ack_wait(Duration::from_secs(30)).await;
     let (rt, transport) = fixture(&server).await;
-    let own = attribution_facts(&rt);
+    let own = fixture_publications(&rt);
     let reader = Reader::start(rt.clone(), transport.clone());
     server
         .publish(1, "ck.account.event.magic-context.docs_proposal.v1")
