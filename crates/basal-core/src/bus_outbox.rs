@@ -72,7 +72,9 @@ impl Runtime {
             let eligible = publishable();
             let mut stmt = c.prepare_cached(&format!(
                 "SELECT MIN(at) FROM (SELECT MIN(bus_retry_at) AS at FROM outbox WHERE {eligible} \
-                 UNION ALL SELECT MIN(retry_at) AS at FROM template_event_outbox WHERE published_at IS NULL)"
+                 UNION ALL SELECT MIN(retry_at) AS at FROM template_event_outbox WHERE published_at IS NULL
+                 UNION ALL SELECT (SELECT retry_at FROM flow_version_event_outbox
+                     WHERE published_at IS NULL ORDER BY position LIMIT 1))"
             ))?;
             Ok(stmt.query_row([], |r| r.get(0))?)
         })

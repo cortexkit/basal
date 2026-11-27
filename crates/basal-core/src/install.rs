@@ -16,6 +16,7 @@
 
 use basal_host::{Catalog, EventBody, OpKind};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde_json::{Value, json};
 
 use crate::authorize::ShellDenylist;
 use crate::error::{CoreError, Result};
@@ -1533,6 +1534,15 @@ pub(crate) fn approve_with_resolved_agents(
     // A flow that moved in from another computer waits disabled until code
     // is approved here; approval puts it back in its source's enable state.
     crate::agent_move::lift_move(tx, flow_id, now_ms)?;
+    if provenance != ApprovalProvenance::Import {
+        record_version_change(
+            tx,
+            VersionSource::Install,
+            (flow_id, version),
+            VersionChange::Active,
+            now_ms,
+        )?;
+    }
     Ok(approval)
 }
 
@@ -1654,6 +1664,76 @@ pub fn revocation(conn: &Connection, flow_id: &str, version: u32) -> Result<Opti
     Ok(reason.map(Option::unwrap_or_default))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum VersionSource {
+    Install,
+    Package,
+    Instance,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum VersionChange {
+    Active,
+    Revoked { publish: bool },
+}
+
+/// Use the identity of the changed version, not the flow's current pointer.
+pub(crate) fn record_version_change(
+    tx: &Transaction<'_>,
+    source: VersionSource,
+    id: (&str, u32),
+    change: VersionChange,
+    now: i64,
+) -> Result<()> {
+    let (flow, version) = id;
+    let (kind, select, assign) = match source {
+        VersionSource::Install => (
+            "flow",
+            "SELECT install_id,code_hash FROM installs WHERE flow_id=?1 AND version=?2",
+            "UPDATE installs SET install_id=?3 WHERE flow_id=?1 AND version=?2",
+        ),
+        VersionSource::Package => (
+            "package",
+            "SELECT install_id,code_hash FROM package_approvals WHERE package=?1 AND version=?2",
+            "UPDATE package_approvals SET install_id=?3 WHERE package=?1 AND version=?2",
+        ),
+        VersionSource::Instance => (
+            "flow",
+            "SELECT i.install_id,p.code_hash FROM instance_install_ids i JOIN flows f USING(flow_id) \
+             JOIN package_versions p ON p.package=f.package AND p.version=i.version \
+             WHERE i.flow_id=?1 AND i.version=?2",
+            "UPDATE instance_install_ids SET install_id=?3 WHERE flow_id=?1 AND version=?2",
+        ),
+    };
+    let (install_id, hash): (Option<String>, Vec<u8>) =
+        tx.query_row(select, params![flow, version], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+    let install_id = match install_id {
+        Some(id) => id,
+        None => {
+            // A legacy flow or parent may not have been assigned an identity yet.
+            let id = crate::cards::mint_install_id()?;
+            tx.execute(assign, params![flow, version, id])?;
+            id
+        }
+    };
+    let state = match change {
+        VersionChange::Active => "active",
+        VersionChange::Revoked { publish } => {
+            tx.execute(
+                "INSERT INTO revoked_install_ids(install_id) VALUES (?1) ON CONFLICT(install_id) DO NOTHING",
+                [&install_id],
+            )?;
+            if !publish {
+                return Ok(());
+            }
+            "revoked"
+        }
+    };
+    crate::template_events::enqueue_version(tx, id, (kind, &install_id, &hash), state, now)
+}
+
 /// Revokes `version` of `flow_id`. The version is never activated or approved
 /// again. If it is the flow's approved version, the flow is left
 /// with no approved version (so `flow.health` lists it as `unapproved`),
@@ -1671,6 +1751,29 @@ pub fn revoke(
     reason: &str,
     now_ms: i64,
 ) -> Result<bool> {
+    revoke_with_event(tx, flow_id, version, reason, now_ms, true)
+}
+
+/// The one-time import reconciles historical state and the refill list without
+/// presenting it to bus consumers as a new revocation.
+pub fn revoke_imported(
+    tx: &Transaction,
+    flow_id: &str,
+    version: u32,
+    reason: &str,
+    now_ms: i64,
+) -> Result<bool> {
+    revoke_with_event(tx, flow_id, version, reason, now_ms, false)
+}
+
+fn revoke_with_event(
+    tx: &Transaction,
+    flow_id: &str,
+    version: u32,
+    reason: &str,
+    now_ms: i64,
+    publish: bool,
+) -> Result<bool> {
     let package: Option<String> = tx
         .query_row(
             "SELECT package FROM flows WHERE flow_id=?1",
@@ -1680,10 +1783,10 @@ pub fn revoke(
         .optional()?
         .flatten();
     if package.is_some() {
-        return revoke_instance(tx, flow_id, version, reason, now_ms);
+        return revoke_instance(tx, flow_id, version, reason, now_ms, publish);
     }
     if crate::packages::is_registered(tx, flow_id)? {
-        return revoke_package(tx, flow_id, version, reason, now_ms);
+        return revoke_package(tx, flow_id, version, reason, now_ms, publish);
     }
     let row: Option<(String, Option<i64>)> = tx
         .query_row(
@@ -1719,6 +1822,13 @@ pub fn revoke(
             Err(e) => return Err(CoreError::Invalid(e.to_string())),
         }
     }
+    record_version_change(
+        tx,
+        VersionSource::Install,
+        (flow_id, version),
+        VersionChange::Revoked { publish },
+        now_ms,
+    )?;
     Ok(true)
 }
 
@@ -1728,6 +1838,7 @@ fn revoke_instance(
     version: u32,
     reason: &str,
     now_ms: i64,
+    publish: bool,
 ) -> Result<bool> {
     let changed = tx.execute(
         "INSERT OR IGNORE INTO instance_revocations (flow_id,version,reason,revoked_at) \
@@ -1743,6 +1854,15 @@ fn revoke_instance(
             .map_err(|e| CoreError::Invalid(e.to_string()))?;
         crate::schedule::table::disable(tx, flow_id, now)?;
     }
+    if changed {
+        record_version_change(
+            tx,
+            VersionSource::Instance,
+            (flow_id, version),
+            VersionChange::Revoked { publish },
+            now_ms,
+        )?;
+    }
     Ok(changed)
 }
 
@@ -1752,6 +1872,7 @@ fn revoke_package(
     version: u32,
     reason: &str,
     now_ms: i64,
+    publish: bool,
 ) -> Result<bool> {
     let changed = tx.execute(
         "UPDATE package_approvals SET state='revoked' WHERE package=?1 AND version=?2 AND state<>'revoked'",
@@ -1760,6 +1881,13 @@ fn revoke_package(
     if !changed {
         return Ok(false);
     }
+    record_version_change(
+        tx,
+        VersionSource::Package,
+        (package, version),
+        VersionChange::Revoked { publish },
+        now_ms,
+    )?;
     let instances = tx
         .prepare(
             "SELECT i.flow_id FROM instance_install_ids i JOIN flows f USING(flow_id) \
@@ -1768,9 +1896,49 @@ fn revoke_package(
         .query_map(params![package, version], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for id in instances {
-        revoke_instance(tx, &id, version, reason, now_ms)?;
+        revoke_instance(tx, &id, version, reason, now_ms, publish)?;
     }
     Ok(true)
+}
+
+impl Runtime {
+    /// Returns `None` while the one-time import can still add historical ids.
+    pub fn revoked_install_ids(&self, after: Option<&str>, limit: u16) -> Result<Option<Value>> {
+        if !(1..=200).contains(&limit) {
+            return Err(CoreError::Invalid("limit must be between 1 and 200".into()));
+        }
+        self.store().write(|tx| {
+            let imported = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM meta WHERE key='approvals_import_done' AND value='1')",
+                [], |r| r.get::<_, bool>(0),
+            )?;
+            if !imported {
+                return Ok(None);
+            }
+            let after = match after {
+                None => 0,
+                Some(token) => tx.query_row("SELECT seq FROM revoked_install_id_cursors WHERE token=?1", [token], |r| r.get(0))
+                    .optional()?.ok_or_else(|| CoreError::Invalid("after was not issued by basal".into()))?,
+            };
+            let mut stmt = tx.prepare_cached(
+                "SELECT seq,install_id FROM revoked_install_ids WHERE seq>?1 ORDER BY seq LIMIT ?2",
+            )?;
+            let mut page = stmt.query_map(params![after, i64::from(limit) + 1], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let next = if page.len() > usize::from(limit) {
+                page.pop();
+                let (seq, _) = page.last().expect("positive limit");
+                // Reuse the token for the same boundary across retries and restarts.
+                tx.execute("INSERT INTO revoked_install_id_cursors(seq) VALUES(?1) ON CONFLICT(seq) DO NOTHING", [seq])?;
+                Some(tx.query_row("SELECT token FROM revoked_install_id_cursors WHERE seq=?1", [seq], |r| r.get::<_, String>(0))?)
+            } else {
+                None
+            };
+            let ids: Vec<_> = page.into_iter().map(|(_, id)| id).collect();
+            Ok(Some(json!({"install_ids":ids,"next":next})))
+        })
+    }
 }
 
 /// A flow's enablement and ownership.

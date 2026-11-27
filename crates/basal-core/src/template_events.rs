@@ -13,6 +13,7 @@ pub const EVENTS: [&str; 5] = [
     "flow_instance_rescheduled",
 ];
 pub const BODY_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+pub const FLOW_VERSION_CHANGED: &str = "flow_version_changed";
 
 #[derive(Debug, Clone)]
 pub struct OutboxEvent {
@@ -21,11 +22,41 @@ pub struct OutboxEvent {
     pub event_name: String,
     pub agent_id: String,
     pub body: String,
+    version_key: Option<String>,
 }
 impl OutboxEvent {
     pub fn event_key(&self) -> String {
-        format!("{}:{}", self.flow_id, self.seq)
+        self.version_key
+            .clone()
+            .unwrap_or_else(|| format!("{}:{}", self.flow_id, self.seq))
     }
+}
+
+pub(crate) fn enqueue_version(
+    tx: &Transaction<'_>,
+    id: (&str, u32),
+    identity: (&str, &str, &[u8]),
+    state: &str,
+    now: i64,
+) -> Result<()> {
+    let (flow_id, version) = id;
+    let (kind, install_id, hash) = identity;
+    let hash = crate::model::digest(hash.to_vec())?;
+    let seq: i64 = tx.query_row(
+        "INSERT INTO flow_version_event_sequences(flow_id,version,seq) VALUES(?1,?2,1)
+         ON CONFLICT(flow_id,version) DO UPDATE SET seq=seq+1 RETURNING seq",
+        params![flow_id, version],
+        |r| r.get(0),
+    )?;
+    let body = json!({
+        "kind":kind, "flow_id":flow_id, "version":version, "code_hash":crate::ids::hex(&hash),
+        "install_id":install_id, "state":state, "at_ms":now, "seq":seq,
+    });
+    tx.execute(
+        "INSERT INTO flow_version_event_outbox(flow_id,version,seq,body,retry_at) VALUES(?1,?2,?3,?4,?5)",
+        params![flow_id, version, seq, body.to_string(), now],
+    )?;
+    Ok(())
 }
 
 pub(crate) fn next_fire_at_ms(
@@ -148,9 +179,14 @@ pub(crate) fn enqueue_rescheduled(tx: &Transaction<'_>, flow_id: &str, now: i64)
 }
 
 pub(crate) fn prune(tx: &Transaction<'_>, now: i64) -> Result<()> {
+    let cutoff = now.saturating_sub(BODY_RETENTION_MS);
     tx.execute(
         "DELETE FROM template_event_outbox WHERE published_at IS NOT NULL AND published_at<?1",
-        [now.saturating_sub(BODY_RETENTION_MS)],
+        [cutoff],
+    )?;
+    tx.execute(
+        "DELETE FROM flow_version_event_outbox WHERE published_at IS NOT NULL AND published_at<?1",
+        [cutoff],
     )?;
     Ok(())
 }
@@ -178,7 +214,7 @@ impl Runtime {
         let rows = self.store().read(|c| {
             let mut stmt = c.prepare("SELECT flow_id,seq,event_name,body FROM template_event_outbox WHERE published_at IS NULL AND retry_at<=?1 ORDER BY retry_at,flow_id,seq LIMIT ?2")?;
             Ok(stmt.query_map(params![now, limit as i64], |r| {
-                Ok(OutboxEvent {flow_id:r.get(0)?,seq:r.get(1)?,event_name:r.get(2)?,agent_id:String::new(),body:r.get(3)?})
+                Ok(OutboxEvent {flow_id:r.get(0)?,seq:r.get(1)?,event_name:r.get(2)?,agent_id:String::new(),body:r.get(3)?,version_key:None})
             })?.collect::<rusqlite::Result<Vec<_>>>()?)
         })?;
         rows.into_iter().map(|mut event| {
@@ -199,22 +235,70 @@ impl Runtime {
         }).collect()
     }
 
-    pub fn template_event_published(&self, event: &OutboxEvent) -> Result<()> {
+    pub fn pending_version_events(&self, limit: usize) -> Result<Vec<OutboxEvent>> {
+        let now = self.config().clock.now_ms();
+        self.store().read(|c| {
+            // Do not pass a backed-off row. A parent change must reach the bus
+            // before the instance changes written after it.
+            let mut stmt = c.prepare_cached(
+                "SELECT flow_id,seq,body,event_key,retry_at FROM flow_version_event_outbox
+                 WHERE published_at IS NULL ORDER BY position LIMIT ?1",
+            )?;
+            let mut rows = stmt.query([limit as i64])?;
+            let mut events = Vec::new();
+            while let Some(row) = rows.next()? {
+                if row.get::<_, i64>(4)? > now {
+                    break;
+                }
+                events.push(OutboxEvent {
+                    flow_id: row.get(0)?,
+                    seq: row.get(1)?,
+                    body: row.get(2)?,
+                    version_key: Some(row.get(3)?),
+                    event_name: FLOW_VERSION_CHANGED.into(),
+                    agent_id: String::new(),
+                });
+            }
+            Ok(events)
+        })
+    }
+
+    pub fn claim_check_event_published(&self, event: &OutboxEvent) -> Result<()> {
         self.store().write(|tx| {
-            tx.execute("UPDATE template_event_outbox SET published_at=?3 WHERE flow_id=?1 AND seq=?2 AND published_at IS NULL", params![event.flow_id,event.seq,self.config().clock.now_ms()])?;
+            let now = self.config().clock.now_ms();
+            if let Some(key) = &event.version_key {
+                tx.execute("UPDATE flow_version_event_outbox SET published_at=?2 WHERE event_key=?1 AND published_at IS NULL", params![key,now])?;
+            } else {
+                tx.execute("UPDATE template_event_outbox SET published_at=?3 WHERE flow_id=?1 AND seq=?2 AND published_at IS NULL", params![event.flow_id,event.seq,now])?;
+            }
             Ok(())
         })
     }
 
-    pub fn template_event_retry(&self, event: &OutboxEvent) -> Result<()> {
+    pub fn claim_check_event_retry(&self, event: &OutboxEvent) -> Result<()> {
+        if let Some(key) = &event.version_key {
+            return self.store().write(|tx| {
+                let attempts = tx.query_row(
+                    "SELECT attempts FROM flow_version_event_outbox WHERE event_key=?1",
+                    [key], |r| r.get(0),
+                )?;
+                tx.execute("UPDATE flow_version_event_outbox SET attempts=attempts+1,retry_at=?2 WHERE event_key=?1 AND published_at IS NULL",
+                    params![key,self.claim_check_retry_at(attempts)])?;
+                Ok(())
+            });
+        }
         self.retry_template_row(event).map(|_| ())
+    }
+
+    fn claim_check_retry_at(&self, attempts: u32) -> i64 {
+        let delay = (250i64 * (1i64 << attempts.min(7))).min(30_000);
+        self.config().clock.now_ms().saturating_add(delay)
     }
 
     fn retry_template_row(&self, event: &OutboxEvent) -> Result<bool> {
         self.store().write(|tx| {
             let attempts: u32 = tx.query_row("SELECT attempts FROM template_event_outbox WHERE flow_id=?1 AND seq=?2", params![event.flow_id,event.seq], |r|r.get(0))?;
-            let delay = (250i64 * (1i64 << attempts.min(7))).min(30_000);
-            tx.execute("UPDATE template_event_outbox SET attempts=attempts+1,retry_at=?3 WHERE flow_id=?1 AND seq=?2 AND published_at IS NULL", params![event.flow_id,event.seq,self.config().clock.now_ms().saturating_add(delay)])?;
+            tx.execute("UPDATE template_event_outbox SET attempts=attempts+1,retry_at=?3 WHERE flow_id=?1 AND seq=?2 AND published_at IS NULL", params![event.flow_id,event.seq,self.claim_check_retry_at(attempts)])?;
             Ok(attempts == 0)
         })
     }
@@ -222,12 +306,21 @@ impl Runtime {
     /// Authorization belongs to the module operation, before this lookup.
     /// Pending bodies are readable too: a notice can arrive before its ack is
     /// recorded locally, and a crash can leave that recording incomplete.
-    pub fn template_event_body(&self, event_key: &str) -> Result<Option<Value>> {
+    pub fn claim_check_event_body(
+        &self,
+        event_name: &str,
+        event_key: &str,
+    ) -> Result<Option<Value>> {
         self.store().read(|c| {
-            Ok(c.query_row("SELECT body,published_at,event_name FROM template_event_outbox WHERE flow_id||':'||seq=?1", [event_key], |r| {
+            let query = if event_name == FLOW_VERSION_CHANGED {
+                "SELECT body,published_at FROM flow_version_event_outbox WHERE event_key=?1 AND ?2='flow_version_changed'"
+            } else {
+                "SELECT body,published_at FROM template_event_outbox WHERE flow_id||':'||seq=?1 AND event_name=?2"
+            };
+            Ok(c.query_row(query, params![event_key, event_name], |r| {
                 let body: String = r.get(0)?;
                 let digest = format!("{:x}", Sha256::digest(body.as_bytes()));
-                Ok(json!({"body":body,"digest":digest,"event_key":event_key,"event_name":r.get::<_,String>(2)?,"published_at":r.get::<_,Option<i64>>(1)?}))
+                Ok(json!({"body":body,"digest":digest,"event_key":event_key,"event_name":event_name,"published_at":r.get::<_,Option<i64>>(1)?}))
             }).optional()?)
         })
     }

@@ -299,6 +299,48 @@ and acknowledged without reading status. A startup recheck covers missed
 events for pending cards; the activation gate and `flow.install_revoked` remain
 the backstops for settled installs.
 
+### Flow version change events
+
+Basal publishes `ck.<account>.event.basal.flow_version_changed.v1` when a
+version is approved or first revoked. Template and package changes carry
+`kind: "package"` and the parent's own install id. The parent's notice comes
+before the `kind: "flow"` notices of instance versions newly runnable or
+revoked by that change. A new instance version and a direct instance revoke
+also carry `kind: "flow"`. An instance already revoked on its own is not
+revoked again. Holds, supersession and import backfill publish no notice.
+
+The outbox commits with the version change. The notice has an empty payload,
+`flow_id` and `seq` headers, and event key `<flow_id>:<version>:<seq>`, with
+`seq` increasing for each version. Prefrontal can call
+`events_get {event_name: "flow_version_changed", event_key, version?: 1}`
+to retrieve the exact body bytes as a JSON string, with their SHA-256 digest,
+event name, event key and `published_at` timestamp (null before the bus ack
+is recorded). A wrong event name is indistinguishable from an unknown key.
+The decoded body is:
+
+```json
+{"kind":"flow|package","flow_id":"string","version":1,"code_hash":"64 lowercase hex digits","install_id":"string","state":"active|revoked","at_ms":0,"seq":1}
+```
+
+## flow.revoked_install_ids
+
+Prefrontal only. Params: `{after?, limit?}`; omit `after` for the first page.
+The default and maximum `limit` are 200. The reply is `{install_ids, next}`
+in revocation order, with `next: null` on the last page. A non-null `next`
+is an opaque cursor to pass as `after`. A cursor not issued by basal or a
+limit outside 1–200 returns `invalid_params`. Before the one-time approval
+import finishes, the op returns `import_pending` with `{"retryable":true}`.
+
+For a refill, first take a retained bus position (your cursor if it remains
+valid, otherwise the current position), then page the listing to `next: null`,
+then consume from that position. This replays revocations that landed during
+the refill, including those that missed its last page. Start over if the bus
+position expires before the refill finishes. A revocation enters the listing
+in the same transaction that records it.
+
+Pinned v1 samples for the notice, `events_get`, and refill are in
+[`test-vectors/flow-version-changed-v1/`](../test-vectors/flow-version-changed-v1/).
+
 ## flow.install_revoked
 
 Prefrontal-core only; every other caller receives `not_permitted`. Params are exactly:

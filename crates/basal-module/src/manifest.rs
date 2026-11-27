@@ -55,7 +55,12 @@ pub const OPERATIONS: &[(&str, ManagementOperationKind, &str)] = &[
     (
         "events_get",
         ManagementOperationKind::Query,
-        "Retrieve lifecycle body bytes by event key and name; prefrontal only.",
+        "Retrieve template lifecycle or flow_version_changed.v1 body bytes by event name and key; prefrontal only.",
+    ),
+    (
+        "flow.revoked_install_ids",
+        ManagementOperationKind::Query,
+        "Page revoked install ids in revocation order using an opaque cursor; prefrontal only. Retry import_pending after import.",
     ),
     (
         "flow.instantiate",
@@ -246,6 +251,10 @@ pub fn manifest() -> ModuleManifest {
                         "seq".into(),
                     ])
                 })
+                .chain(std::iter::once(
+                    EventDeclaration::new(basal_core::template_events::FLOW_VERSION_CHANGED, 1)
+                        .with_headers(vec!["flow_id".into(), "seq".into()]),
+                ))
                 .collect(),
         ))
         .provenance(Some(build_provenance()))

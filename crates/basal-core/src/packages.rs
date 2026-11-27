@@ -169,7 +169,41 @@ pub(crate) fn version_refusal(
     })
 }
 
-pub(crate) fn materialize_version(tx: &Transaction, id: &str, version: u32) -> crate::Result<()> {
+pub(crate) fn approval_events(
+    tx: &Transaction,
+    package: &str,
+    version: u32,
+    now: i64,
+) -> crate::Result<()> {
+    use install::{VersionChange::Active, VersionSource, record_version_change};
+
+    record_version_change(tx, VersionSource::Package, (package, version), Active, now)?;
+    if version_refusal(tx, package, version, false)?.is_some() {
+        return Ok(());
+    }
+    // Existing instances waited for the parent's approval. A materialized
+    // older version can still have work, but an ended or revoked one cannot.
+    let mut stmt = tx.prepare(
+        "SELECT i.flow_id FROM instance_install_ids i JOIN flows f USING(flow_id)
+         LEFT JOIN template_instances t USING(flow_id)
+         WHERE f.package=?1 AND i.version=?2 AND f.removed=0
+           AND (t.expires_at IS NULL OR t.expires_at>?3)
+           AND NOT EXISTS (SELECT 1 FROM instance_revocations r WHERE r.flow_id=i.flow_id AND r.version=i.version)
+         ORDER BY i.flow_id",
+    )?;
+    let ids = stmt.query_map(params![package, version, now], |r| r.get::<_, String>(0))?;
+    for id in ids {
+        record_version_change(tx, VersionSource::Instance, (&id?, version), Active, now)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn materialize_version(
+    tx: &Transaction,
+    id: &str,
+    version: u32,
+    now: i64,
+) -> crate::Result<()> {
     if !tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM instance_install_ids WHERE flow_id=?1 AND version=?2)",
         params![id, version],
@@ -178,6 +212,13 @@ pub(crate) fn materialize_version(tx: &Transaction, id: &str, version: u32) -> c
         tx.execute(
             "INSERT INTO instance_install_ids(flow_id,version,install_id) VALUES (?1,?2,?3)",
             params![id, version, cards::mint_install_id()?],
+        )?;
+        install::record_version_change(
+            tx,
+            install::VersionSource::Instance,
+            (id, version),
+            install::VersionChange::Active,
+            now,
         )?;
     }
     Ok(())
@@ -624,9 +665,10 @@ impl Runtime {
             let new = identity.is_none();
             let was_removed = removed(tx, &id)?;
             liveness_changed = previous != Some(version) || was_removed;
-            tx.execute("INSERT INTO flows (flow_id,owner,approved_version,created_at,package,first_approved_at) VALUES (?1,?2,?3,?4,?5,?4) ON CONFLICT(flow_id) DO UPDATE SET approved_version=excluded.approved_version,first_approved_at=COALESCE(flows.first_approved_at,excluded.first_approved_at),removed=0", params![id,agent,version,self.config().clock.now_ms(),package])?;
-            materialize_version(tx, &id, version)?;
-            crate::attribution::flow_approved(tx, &id, false, self.config().clock.now_ms())?;
+            let now = self.config().clock.now_ms();
+            tx.execute("INSERT INTO flows (flow_id,owner,approved_version,created_at,package,first_approved_at) VALUES (?1,?2,?3,?4,?5,?4) ON CONFLICT(flow_id) DO UPDATE SET approved_version=excluded.approved_version,first_approved_at=COALESCE(flows.first_approved_at,excluded.first_approved_at),removed=0", params![id,agent,version,now,package])?;
+            materialize_version(tx, &id, version, now)?;
+            crate::attribution::flow_approved(tx, &id, false, now)?;
             // A same-version generation changes only ordering and removal.
             // In particular, a disabled schedule must not be reset by a resend.
             if previous != Some(version) {

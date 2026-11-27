@@ -37,7 +37,12 @@ impl OverviewChanges {
         let dirty = self.dirty.clone();
         let outbox_dirty = self.outbox_dirty.clone();
         connection.update_hook(Some(move |_, database: &str, table: &str, _| {
-            if database == "main" && matches!(table, "outbox" | "template_event_outbox") {
+            if database == "main"
+                && matches!(
+                    table,
+                    "outbox" | "template_event_outbox" | "flow_version_event_outbox"
+                )
+            {
                 outbox_dirty.store(true, Ordering::Relaxed);
             }
             if database == "main"

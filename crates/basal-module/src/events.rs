@@ -757,17 +757,20 @@ async fn publish_outbox_pass(
 ) -> Result<usize, OutboxError> {
     let names = AccountNames::derive(account).map_err(|e| e.to_string())?;
     let stream = connection.stream(&names.streams().event);
-    let pending = rt.pending_template_events(BATCH)?;
+    let lifecycle = rt.pending_template_events(BATCH)?;
+    let versions = rt.pending_version_events(BATCH)?;
     let mut published = 0;
-    for event in pending {
+    for event in lifecycle.into_iter().chain(versions) {
         let subject = names
             .event_subject("basal", &event.event_name, 1)
             .map_err(|e| e.to_string())?;
-        let headers = BTreeMap::from([
+        let mut headers = BTreeMap::from([
             ("flow_id".into(), event.flow_id.clone()),
-            ("agent".into(), event.agent_id.clone()),
             ("seq".into(), event.seq.to_string()),
         ]);
+        if event.event_name != basal_core::template_events::FLOW_VERSION_CHANGED {
+            headers.insert("agent".into(), event.agent_id.clone());
+        }
         let receipt = stream
             .publish(
                 &subject,
@@ -779,11 +782,11 @@ async fn publish_outbox_pass(
         match receipt {
             Ok(receipt) => {
                 tracing::debug!(target: "events", event_key=%event.event_key(), duplicate=receipt.duplicate(), "lifecycle event acknowledged");
-                rt.template_event_published(&event)?;
+                rt.claim_check_event_published(&event)?;
                 published += 1;
             }
             Err(error) => {
-                rt.template_event_retry(&event)?;
+                rt.claim_check_event_retry(&event)?;
                 return Err(error.to_string().into());
             }
         }

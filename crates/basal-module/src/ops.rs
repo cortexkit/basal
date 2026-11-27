@@ -414,6 +414,7 @@ impl Module {
             "flow.instance.end" => self.op_end_instance(caller, params),
             "flow.instance.live" => self.op_live_instances(caller, params),
             "events_get" => self.op_events_get(caller, params),
+            "flow.revoked_install_ids" => self.op_revoked_install_ids(caller, params),
             "flow.install" => self.op_install(caller, params),
             "flow.install_revoked" => self.op_install_revoked(caller, params),
             "flow.dry_run" => self.op_dry_run(caller, params),
@@ -577,27 +578,43 @@ impl Module {
             version: u32,
         }
         let p: Params = serde_json::from_value(params).map_err(invalid_params)?;
-        // Lifecycle bodies have only a v1 representation. The reader sends an
+        // Claim-check bodies have only a v1 representation. The reader sends an
         // explicit version even for v1; never substitute v1 for another version.
         if p.version != 1 {
             return Err(invisible());
         }
-        let reply = self
-            .rt
-            .template_event_body(&p.event_key)
+        self.rt
+            .claim_check_event_body(&p.event_name, &p.event_key)
             .map_err(|e| self.core_error(e))?
-            .ok_or_else(invisible)?;
-        let expected = reply["event_name"].as_str().expect("stored event name");
-        if expected != p.event_name {
-            return Err(OpError::new(
-                "event_name_mismatch",
-                format!(
-                    "event_name mismatch: expected {expected}, got {}",
-                    p.event_name
-                ),
-            ));
+            .ok_or_else(invisible)
+    }
+
+    fn op_revoked_install_ids(&self, caller: &Caller, params: Value) -> OpResult {
+        const OP: &str = "flow.revoked_install_ids";
+        if *caller != Caller::Core {
+            return Err(OpError::not_permitted(OP, caller));
         }
-        Ok(reply)
+        fn page_size() -> u16 {
+            200
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Params {
+            after: Option<String>,
+            #[serde(default = "page_size")]
+            limit: u16,
+        }
+        let p: Params = serde_json::from_value(params).map_err(invalid_params)?;
+        self.rt
+            .revoked_install_ids(p.after.as_deref(), p.limit)
+            .map_err(|e| self.core_error(e))?
+            .ok_or_else(|| {
+                OpError::new(
+                    "import_pending",
+                    "retry after basal imports historical revocations",
+                )
+                .with_detail(Some(json!({"retryable":true})))
+            })
     }
 
     fn template_error(&self, error: basal_core::templates::TemplateError) -> OpError {

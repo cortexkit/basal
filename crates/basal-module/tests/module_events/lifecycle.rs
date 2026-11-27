@@ -45,12 +45,12 @@ async fn committed_outbox_survives_crash_before_publish() {
     assert_eq!(rt.live_instances().unwrap()["instances"][0]["flow_id"], id);
     assert_eq!(
         publish_outbox(&rt, &server.bus, "account").await.unwrap(),
-        2
+        4
     );
     assert!(rt.pending_template_events(32).unwrap().is_empty());
     let consumer = bind(&server.bus, STREAM).await.unwrap();
     let messages = pull(&consumer).await.unwrap();
-    assert_eq!(messages.len(), 2);
+    assert_eq!(messages.len(), 4);
     assert_eq!(
         messages[0]
             .headers
@@ -89,16 +89,18 @@ async fn duplicate_publish_receipt_settles_outbox_after_ack_crash() {
     let rt = runtime(&path);
     assert_eq!(
         publish_outbox(&rt, &server.bus, "account").await.unwrap(),
-        2
+        4
     );
     assert!(rt.pending_template_events(32).unwrap().is_empty());
     let stream = async_nats::jetstream::new(server.bus.client())
         .get_stream(STREAM)
         .await
         .unwrap();
-    assert_eq!(stream.cached_info().state.messages, 2);
+    assert_eq!(stream.cached_info().state.messages, 4);
     assert_eq!(
-        rt.template_event_body(&event.event_key()).unwrap().unwrap()["published_at"],
+        rt.claim_check_event_body(&event.event_name, &event.event_key())
+            .unwrap()
+            .unwrap()["published_at"],
         1000
     );
 }
@@ -119,7 +121,7 @@ async fn rescheduled_outbox_survives_fire_commit_and_publish_ack_crashes() {
         let id = create(&rt, json!({"note":"rescheduled"}), "1h");
         assert_eq!(
             publish_outbox(&rt, &server.bus, "account").await.unwrap(),
-            2
+            4
         );
         rt.config().clock.set(61_000);
         assert_eq!(rt.scheduler().unwrap().tick().unwrap().planned.len(), 1);
@@ -169,8 +171,11 @@ async fn rescheduled_outbox_survives_fire_commit_and_publish_ack_crashes() {
             .get_stream(STREAM)
             .await
             .unwrap();
-        assert_eq!(stream.cached_info().state.messages, 3);
-        let stored = rt.template_event_body(&event.event_key()).unwrap().unwrap();
+        assert_eq!(stream.cached_info().state.messages, 5);
+        let stored = rt
+            .claim_check_event_body(&event.event_name, &event.event_key())
+            .unwrap()
+            .unwrap();
         assert_eq!(stored["body"], event.body);
         assert_eq!(
             stored["digest"],
@@ -216,7 +221,7 @@ async fn unavailable_bus_retries_with_durable_backoff_and_loses_nothing() {
     .unwrap();
     assert_eq!(
         publish_outbox(&rt, &server.bus, "account").await.unwrap(),
-        2
+        4
     );
     assert!(rt.pending_template_events(32).unwrap().is_empty());
 }
@@ -289,7 +294,7 @@ async fn self_end_and_one_shot_publish_ended() {
         publish_outbox(&f.module.rt, &server.bus, "account")
             .await
             .unwrap(),
-        3
+        5
     );
     let g = common::fixture("lifecycle-one-shot", common::Options::with_worker());
     g.catalog.add_named_agent(OWNER, "Owner");
@@ -315,7 +320,7 @@ async fn self_end_and_one_shot_publish_ended() {
         publish_outbox(&g.module.rt, &server.bus, "account")
             .await
             .unwrap(),
-        3
+        5
     );
     let messages = pull(&bind(&server.bus, STREAM).await.unwrap())
         .await
@@ -363,11 +368,11 @@ async fn captured_lifecycle_notices_bodies_and_snapshot_match_vectors() {
         publish_outbox(&f.module.rt, &server.bus, "account")
             .await
             .unwrap(),
-        5
+        7
     );
     let consumer = bind(&server.bus, STREAM).await.unwrap();
     let messages = pull(&consumer).await.unwrap();
-    assert_eq!(messages.len(), 5);
+    assert_eq!(messages.len(), 7);
     assert_eq!(
         messages
             .iter()
@@ -375,11 +380,19 @@ async fn captured_lifecycle_notices_bodies_and_snapshot_match_vectors() {
             .count(),
         1
     );
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|m| m.subject.ends_with(".flow_version_changed.v1"))
+            .count(),
+        2
+    );
     let mut captures = Vec::new();
-    for message in messages
-        .into_iter()
-        .filter(|m| !m.subject.ends_with(".attribution_fact.v1"))
-    {
+    for message in messages.into_iter().filter(|m| {
+        m.subject
+            .as_str()
+            .starts_with("ck.account.event.basal.flow_instance_")
+    }) {
         assert!(message.payload.is_empty());
         let notice = basal_module::events::decode(&message, f.module.rt.catalog()).unwrap();
         let event_name = message.subject.split('.').nth(4).unwrap();
@@ -483,7 +496,7 @@ fn body_lookup_hides_unknown_keys_and_non_core_callers_identically() {
 }
 
 #[test]
-fn core_body_lookup_reports_stored_event_name_mismatch() {
+fn core_body_lookup_hides_wrong_event_name_like_unknown_key() {
     let f = common::fixture("lifecycle-event-name", common::Options::default());
     f.catalog.add_named_agent(OWNER, "Owner");
     register(&f.module.rt, None, "return 1;");
@@ -496,10 +509,18 @@ fn core_body_lookup_reports_stored_event_name_mismatch() {
             json!({"event_key":format!("{id}:1"),"event_name":"flow_instance_ended"}),
         )
         .unwrap_err();
-    assert_eq!(error.code, "event_name_mismatch");
+    let unknown = f
+        .module
+        .handle(
+            &Caller::Core,
+            "events_get",
+            json!({"event_key":"no-such-instance:1","event_name":"flow_instance_ended"}),
+        )
+        .unwrap_err();
+    assert_eq!(unknown.code, "event_not_visible");
     assert_eq!(
-        error.message,
-        "event_name mismatch: expected flow_instance_created, got flow_instance_ended"
+        error, unknown,
+        "the wrong name must not reveal that a key exists"
     );
 }
 
@@ -510,33 +531,37 @@ async fn body_retention_starts_at_ack_and_never_prunes_unpublished_rows() {
     register(&rt, None, "return 1;");
     let id = create(&rt, json!({"note":"retained"}), "1h");
     let event_key = format!("{id}:1");
+    let body = || {
+        rt.claim_check_event_body("flow_instance_created", &event_key)
+            .unwrap()
+    };
     rt.config()
         .clock
         .set(1000 + basal_core::template_events::BODY_RETENTION_MS + 1);
     rt.scheduler().unwrap().tick().unwrap();
-    assert!(rt.template_event_body(&event_key).unwrap().is_some());
+    assert!(body().is_some());
     assert_eq!(
         publish_outbox(&rt, &server.bus, "account").await.unwrap(),
-        3
+        5
     );
     let published = rt.config().clock.now_ms();
     rt.config()
         .clock
         .set(published + basal_core::template_events::BODY_RETENTION_MS);
     rt.scheduler().unwrap().tick().unwrap();
-    assert!(rt.template_event_body(&event_key).unwrap().is_some());
+    assert!(body().is_some());
     rt.config()
         .clock
         .set(published + basal_core::template_events::BODY_RETENTION_MS + 1);
     rt.scheduler().unwrap().tick().unwrap();
-    assert!(rt.template_event_body(&event_key).unwrap().is_none());
+    assert!(body().is_none());
 }
 
 #[test]
 fn manifest_declares_all_lifecycle_events_and_query_operations() {
     let m = serde_json::to_value(basal_module::manifest::manifest()).unwrap();
     let events = m["events"].as_array().unwrap();
-    assert_eq!(events.len(), 5);
+    assert_eq!(events.len(), 6);
     for name in [
         "flow_instance_created",
         "flow_instance_extended",
@@ -548,7 +573,17 @@ fn manifest_declares_all_lifecycle_events_and_query_operations() {
         assert_eq!(event["version"], 1);
         assert_eq!(event["headers"], json!(["flow_id", "agent", "seq"]));
     }
-    for name in ["events_get", "flow.instance.live"] {
+    let version_changed = events
+        .iter()
+        .find(|e| e["name"] == "flow_version_changed")
+        .unwrap();
+    assert_eq!(version_changed["version"], 1);
+    assert_eq!(version_changed["headers"], json!(["flow_id", "seq"]));
+    for name in [
+        "events_get",
+        "flow.instance.live",
+        "flow.revoked_install_ids",
+    ] {
         let op = basal_module::manifest::OPERATIONS
             .iter()
             .find(|op| op.0 == name)
@@ -557,5 +592,475 @@ fn manifest_declares_all_lifecycle_events_and_query_operations() {
             op.1,
             subc_protocol::manifest::ManagementOperationKind::Query
         );
+    }
+}
+
+mod version_events {
+    use super::*;
+    use basal_core::install::{self, InstallRequest};
+    use rusqlite::params;
+
+    const EVENT: &str = "flow_version_changed";
+    const SUBJECT: &str = "ck.account.event.basal.flow_version_changed.v1";
+    const REFILL: &str = "flow.revoked_install_ids";
+
+    fn install_flow(rt: &Runtime, id: &str, version: u32, install_id: &str) -> [u8; 32] {
+        let mut manifest = common::events_manifest(id);
+        manifest["version"] = json!(version);
+        if version > 1 {
+            manifest["changes"] = json!("Update the flow.");
+        }
+        let installed = rt
+            .install(&InstallRequest {
+                script: "return 1;".into(),
+                manifest: manifest.to_string(),
+                author: "operator".into(),
+                loop_override: false,
+            })
+            .unwrap();
+        rt.store()
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE installs SET install_id=?3 WHERE flow_id=?1 AND version=?2",
+                    params![id, version, install_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        installed.code_hash
+    }
+
+    fn revoke(rt: &Runtime, flow_id: &str, version: u32) -> bool {
+        rt.store()
+            .write(|tx| {
+                install::revoke(tx, flow_id, version, "operator", rt.config().clock.now_ms())
+            })
+            .unwrap()
+    }
+
+    fn pending(rt: &Runtime) -> Vec<Value> {
+        rt.pending_version_events(32)
+            .unwrap()
+            .into_iter()
+            .map(|e| serde_json::from_str(&e.body).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn approval_and_first_revoke_are_atomic_and_supersession_is_silent() {
+        let f = common::fixture("version-events-atomic", common::Options::default());
+        let rt = &f.module.rt;
+        let ready = || {
+            use std::{
+                future::Future,
+                task::{Context, Waker},
+            };
+            Box::pin(rt.store().overview_changes().outbox_changed())
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_ready()
+        };
+        let sql = |text| rt.store().write(|tx| Ok(tx.execute_batch(text)?)).unwrap();
+        let v1 = install_flow(rt, "daily", 1, "day-one");
+        sql(
+            "CREATE TRIGGER reject_version_event BEFORE INSERT ON flow_version_event_outbox
+             BEGIN SELECT RAISE(ABORT, 'forced outbox failure'); END;",
+        );
+        assert!(!ready());
+        assert!(
+            rt.approve("daily", 1, &v1, "operator-card")
+                .unwrap_err()
+                .to_string()
+                .contains("forced outbox failure")
+        );
+        assert!(!ready());
+        assert!(
+            rt.flow("daily")
+                .unwrap()
+                .unwrap()
+                .approved_version
+                .is_none()
+        );
+        assert!(pending(rt).is_empty());
+        sql("DROP TRIGGER reject_version_event");
+        rt.approve("daily", 1, &v1, "operator-card").unwrap();
+        assert!(
+            ready(),
+            "a committed version event wakes the publisher without polling"
+        );
+        rt.approve("daily", 1, &v1, "operator-card").unwrap();
+        let v2 = install_flow(rt, "daily", 2, "day-two");
+        rt.approve("daily", 2, &v2, "operator-card").unwrap();
+        assert_eq!(
+            pending(rt)
+                .iter()
+                .map(|e| (e["version"].as_u64(), e["state"].as_str()))
+                .collect::<Vec<_>>(),
+            [(Some(1), Some("active")), (Some(2), Some("active"))]
+        );
+        sql(
+            "CREATE TRIGGER reject_version_event BEFORE INSERT ON flow_version_event_outbox
+             BEGIN SELECT RAISE(ABORT, 'forced outbox failure'); END;",
+        );
+        assert!(
+            rt.store()
+                .write(|tx| install::revoke(tx, "daily", 1, "operator", common::T0))
+                .is_err()
+        );
+        assert!(
+            rt.store()
+                .read(|c| install::revocation(c, "daily", 1))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            rt.revoked_install_ids(None, 1).unwrap().unwrap(),
+            json!({"install_ids":[],"next":null})
+        );
+        sql("DROP TRIGGER reject_version_event");
+        assert!(revoke(rt, "daily", 1));
+        assert!(!revoke(rt, "daily", 1));
+        let events = pending(rt);
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[2]["seq"], 2);
+        assert_eq!(events[2]["state"], "revoked");
+        assert_eq!(events[2]["install_id"], "day-one");
+    }
+
+    #[test]
+    fn parent_revoke_lists_held_instances_after_the_parent() {
+        let f = common::fixture("version-events-template", common::Options::default());
+        f.catalog.add_named_agent(OWNER, "Owner");
+        let rt = &f.module.rt;
+        let mut manifest = common::events_manifest("watch");
+        manifest["params"] = json!({"note":{"type":"string","max_bytes":4096}});
+        manifest["template"] = json!({"max_per_agent":4,"max_lifetime":"1d"});
+        manifest["sinks"][0]["agent"] = json!("$self");
+        let registration = serde_json::from_value(json!({
+            "install_id":"watch-install", "name":"@example/watch", "version":"1.0.0", "abilities":[],
+        })).unwrap();
+        rt.register_package_with_catalog("return 1;", &manifest.to_string(), Some(&registration))
+            .unwrap();
+        rt.approve_package_fixture("watch", 1).unwrap();
+        let events = pending(rt);
+        assert_eq!(
+            events.len(),
+            1,
+            "approval without instances emits only the parent"
+        );
+        assert_eq!(events[0]["kind"], "package");
+        assert_eq!(events[0]["install_id"], "watch-install");
+        let a = create(rt, json!({"note":"a"}), "1h");
+        let b = create(rt, json!({"note":"b"}), "1h");
+        let events = pending(rt);
+        assert_eq!(events.len(), 3);
+        for (event, id) in events[1..].iter().zip([&a, &b]) {
+            assert_eq!(event["flow_id"], *id);
+            assert_eq!(event["kind"], "flow");
+            assert_eq!(event["state"], "active");
+            assert_eq!(event["code_hash"], events[0]["code_hash"]);
+        }
+        rt.report_package_catalog_status(
+            "watch",
+            1,
+            basal_core::packages::CatalogPinState::Stale,
+            common::T0,
+            None,
+        )
+        .unwrap();
+        assert_eq!(pending(rt), events, "a catalog hold has no version event");
+        assert!(revoke(rt, "watch", 1));
+        assert!(!revoke(rt, "watch", 1));
+        let all = pending(rt);
+        let mut instances = [&a, &b];
+        instances.sort();
+        assert_eq!(all.len(), 6);
+        assert_eq!(all[3]["kind"], "package");
+        for (event, id) in all[3..].iter().zip(["watch", instances[0], instances[1]]) {
+            let active = events.iter().find(|e| e["flow_id"] == id).unwrap();
+            assert_eq!(event["flow_id"], id);
+            assert_eq!(event["install_id"], active["install_id"]);
+            assert_eq!(event["state"], "revoked");
+            assert_eq!(event["seq"], 2);
+        }
+        let parent = &rt.pending_version_events(32).unwrap()[3];
+        rt.claim_check_event_retry(parent).unwrap();
+        assert_eq!(
+            pending(rt),
+            all[..3],
+            "instance revocations cannot pass their parent"
+        );
+        f.clock.set(common::T0 + 250);
+        assert_eq!(pending(rt), all);
+        let ids = all[3..]
+            .iter()
+            .map(|e| e["install_id"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            f.module.handle(&Caller::Core, REFILL, json!({})).unwrap(),
+            json!({"install_ids":ids,"next":null})
+        );
+    }
+
+    #[test]
+    fn legacy_parent_approval_only_activates_unrevoked_instance() {
+        let f = common::fixture("version-events-legacy", common::Options::default());
+        let rt = &f.module.rt;
+        let mut manifest = common::events_manifest("pack");
+        manifest["sinks"][0]["agent"] = json!("$self");
+        rt.register_package_with_catalog("return 1;", &manifest.to_string(), None)
+            .unwrap();
+        // Legacy instances already carried the parent's version before local
+        // approvals existed. A pending parent now holds their work.
+        rt.store()
+            .write(|tx| {
+                tx.execute_batch(
+                    "INSERT INTO flows(flow_id,package,owner,created_at,approved_version)
+                 VALUES ('old','pack','operator',1,1),('held','pack','operator',1,1);
+                 INSERT INTO instance_install_ids(flow_id,version,install_id)
+                 VALUES ('old',1,'old-inst'),('held',1,'held-inst');",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(revoke(rt, "old", 1));
+        let before = pending(rt);
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0]["kind"], "flow");
+        assert_eq!(before[0]["install_id"], "old-inst");
+        assert_eq!(before[0]["state"], "revoked");
+        rt.approve_package_fixture("pack", 1).unwrap();
+        let events = pending(rt);
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[1]["kind"], "package");
+        assert_eq!(events[1]["state"], "active");
+        assert_eq!(events[2]["kind"], "flow");
+        assert_eq!(events[2]["install_id"], "held-inst");
+        assert_eq!(events[2]["state"], "active");
+        assert!(revoke(rt, "pack", 1));
+        let events = pending(rt);
+        assert_eq!(events.len(), 5);
+        assert_eq!(events[3]["kind"], "package");
+        assert_eq!(events[4]["install_id"], "held-inst");
+        assert_eq!(events[4]["state"], "revoked");
+    }
+
+    #[test]
+    fn refill_refuses_until_import_and_an_imported_revoke_lists_without_event() {
+        let f = common::fixture("version-events-import", common::Options::default());
+        let rt = &f.module.rt;
+        install_flow(rt, "legacy", 1, "legacy-id");
+        rt.store()
+            .write(|tx| {
+                tx.execute("DELETE FROM meta WHERE key='approvals_import_done'", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let err = f
+            .module
+            .handle(&Caller::Core, REFILL, json!({}))
+            .unwrap_err();
+        assert_eq!(err.code, "import_pending");
+        assert_eq!(err.detail, Some(json!({"retryable":true})));
+        rt.store()
+            .write(|tx| {
+                assert!(install::revoke_imported(
+                    tx,
+                    "legacy",
+                    1,
+                    "import_revoked",
+                    common::T0
+                )?);
+                tx.execute(
+                    "INSERT INTO meta(key,value) VALUES('approvals_import_done','1')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(pending(rt).is_empty());
+        assert_eq!(
+            f.module.handle(&Caller::Core, REFILL, json!({})).unwrap(),
+            json!({"install_ids":["legacy-id"],"next":null})
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_bus_cursor_refill_replays_revocation_missing_from_last_page() {
+        use async_nats::jetstream::consumer::{DeliverPolicy, pull as consumer};
+
+        let server = Server::start().await;
+        let f = common::fixture("version-events-refill-race", common::Options::default());
+        let rt = &f.module.rt;
+        let refill = |params| f.module.handle(&Caller::Core, REFILL, params);
+        for (id, install_id) in [("a", "id-a"), ("b", "id-b"), ("c", "id-c")] {
+            install_flow(rt, id, 1, install_id);
+        }
+        assert!(revoke(rt, "a", 1));
+        assert_eq!(publish_outbox(rt, &server.bus, "account").await.unwrap(), 1);
+        let js = async_nats::jetstream::new(server.bus.client());
+        let mut stream = js.get_stream(STREAM).await.unwrap();
+        let old_cursor = stream.info().await.unwrap().state.last_sequence;
+        stream.purge().await.unwrap();
+        assert!(revoke(rt, "b", 1));
+        assert_eq!(publish_outbox(rt, &server.bus, "account").await.unwrap(), 1);
+        let state = &stream.info().await.unwrap().state;
+        assert!(
+            old_cursor < state.first_sequence,
+            "the saved bus position expired"
+        );
+        let first_live = state.last_sequence + 1;
+
+        for params in [
+            json!({"limit":0}),
+            json!({"limit":201}),
+            json!({"after":"1"}),
+        ] {
+            assert_eq!(refill(params).unwrap_err().code, "invalid_params");
+        }
+        assert_eq!(
+            f.module
+                .handle(&Caller::Operator, REFILL, json!({}))
+                .unwrap_err()
+                .code,
+            "not_permitted"
+        );
+        let first = refill(json!({"limit":1})).unwrap();
+        assert_eq!(first["install_ids"], json!(["id-a"]));
+        assert_eq!(refill(json!({"limit":1})).unwrap()["next"], first["next"]);
+        let last = refill(json!({"limit":1, "after":first["next"]})).unwrap();
+        assert_eq!(last, json!({"install_ids":["id-b"],"next":null}));
+
+        // A revoke commits after the last snapshot, before consumption resumes.
+        assert!(revoke(rt, "c", 1));
+        assert_eq!(publish_outbox(rt, &server.bus, "account").await.unwrap(), 1);
+        let consumer = stream
+            .create_consumer(consumer::Config {
+                durable_name: Some("refill-test".into()),
+                filter_subject: SUBJECT.into(),
+                deliver_policy: DeliverPolicy::ByStartSequence {
+                    start_sequence: first_live,
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let deliveries = pull(&consumer).await.unwrap();
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].info().unwrap().stream_sequence, first_live);
+        let key = deliveries[0]
+            .headers
+            .as_ref()
+            .unwrap()
+            .get_last("Nats-Msg-Id")
+            .unwrap()
+            .as_str();
+        let reply = f
+            .module
+            .handle(
+                &Caller::Core,
+                "events_get",
+                json!({"event_name":EVENT,"event_key":key}),
+            )
+            .unwrap();
+        let replay: Value = serde_json::from_str(reply["body"].as_str().unwrap()).unwrap();
+        assert_eq!(replay["state"], "revoked");
+        let mut recovered = first["install_ids"].as_array().unwrap().clone();
+        recovered.extend(last["install_ids"].as_array().unwrap().iter().cloned());
+        recovered.push(replay["install_id"].clone());
+        assert_eq!(Value::Array(recovered), json!(["id-a", "id-b", "id-c"]));
+    }
+
+    #[tokio::test]
+    async fn flow_version_changed_v1_matches_tagged_vectors() {
+        let server = Server::start().await;
+        let f = common::fixture("version-events-vectors", common::Options::default());
+        let rt = &f.module.rt;
+        let hash = install_flow(rt, "daily", 1, "daily-install");
+        rt.approve("daily", 1, &hash, "operator-card").unwrap();
+        f.clock.set(common::T0 + 1000);
+        assert!(revoke(rt, "daily", 1));
+        publish_outbox(rt, &server.bus, "account").await.unwrap();
+        let messages: Vec<_> = pull(&bind(&server.bus, STREAM).await.unwrap())
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.subject.as_str() == SUBJECT)
+            .collect();
+        assert_eq!(messages.len(), 2);
+        let mut vectors = Vec::new();
+        for (message, state, seq) in [(&messages[0], "active", 1), (&messages[1], "revoked", 2)] {
+            assert!(message.payload.is_empty());
+            let headers = message
+                .headers
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|(name, values)| (name.to_string(), values.last().unwrap().to_string()))
+                .collect::<std::collections::BTreeMap<_, _>>();
+            let key = format!("daily:1:{seq}");
+            assert_eq!(headers["Nats-Msg-Id"], key);
+            let request = json!({"event_name":EVENT,"event_key":key,"version":1});
+            let reply = f
+                .module
+                .handle(&Caller::Core, "events_get", request.clone())
+                .unwrap();
+            let text = reply["body"].as_str().unwrap();
+            assert_eq!(
+                headers["Ck-Content-Digest"],
+                ContentDigest::of_bytes(text.as_bytes()).to_string()
+            );
+            assert_eq!(
+                serde_json::from_str::<Value>(text).unwrap(),
+                json!({
+                    "kind":"flow","flow_id":"daily","version":1,"code_hash":basal_core::ids::hex(&hash),
+                    "install_id":"daily-install","state":state,"at_ms":common::T0 + (seq - 1) * 1000,"seq":seq,
+                })
+            );
+            vectors.push((
+                format!("{state}-event.json"),
+                json!({"subject":message.subject.as_str(),"headers":headers,"payload":""}),
+            ));
+            vectors.push((
+                format!("{state}-events-get.json"),
+                json!({"request":request,"reply":reply}),
+            ));
+        }
+        let request = json!({});
+        let reply = f
+            .module
+            .handle(&Caller::Core, REFILL, request.clone())
+            .unwrap();
+        vectors.push((
+            "refill.json".into(),
+            json!({"request":request,"reply":reply}),
+        ));
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/flow-version-changed-v1");
+        let write = std::env::var_os("BASAL_WRITE_VECTORS").is_some();
+        let mut checksums = String::new();
+        for (name, value) in vectors {
+            let bytes = format!("{}\n", serde_json::to_string_pretty(&value).unwrap());
+            use std::fmt::Write;
+            writeln!(
+                &mut checksums,
+                "{:x}  {name}",
+                Sha256::digest(bytes.as_bytes())
+            )
+            .unwrap();
+            if write {
+                std::fs::write(path.join(name), &bytes).unwrap();
+            } else {
+                assert_eq!(std::fs::read_to_string(path.join(name)).unwrap(), bytes);
+            }
+        }
+        if write {
+            std::fs::write(path.join("SHA256SUMS"), &checksums).unwrap();
+        } else {
+            assert_eq!(
+                std::fs::read_to_string(path.join("SHA256SUMS")).unwrap(),
+                checksums
+            );
+        }
     }
 }

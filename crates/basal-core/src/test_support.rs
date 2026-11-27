@@ -26,7 +26,7 @@ pub fn seed_stored_version(
                 "INSERT INTO package_approvals(package,version,code_hash,install_id) VALUES (?1,?2,?3,?4)",
                 rusqlite::params![manifest.id, manifest.version, hash.as_slice(), crate::cards::mint_install_id()?],
             )?;
-            approve_package_fixture(tx, &manifest.id, manifest.version, &hash)?;
+            approve_package_fixture(tx, &manifest.id, manifest.version, &hash, rt.config().clock.now_ms())?;
             crate::classify_cost::record_package(tx, &manifest.id, manifest.version, &policies)
         })?;
     } else {
@@ -70,6 +70,7 @@ fn approve_package_fixture(
     id: &str,
     version: u32,
     hash: &[u8; 32],
+    now_ms: i64,
 ) -> crate::Result<()> {
     crate::cards::approve_package(
         tx,
@@ -78,6 +79,7 @@ fn approve_package_fixture(
         hash,
         ("fixture-card", crate::install::ApprovalProvenance::Card),
         crate::install::ApprovalProof::Card,
+        now_ms,
     )?;
     Ok(())
 }
@@ -102,7 +104,13 @@ impl crate::Runtime {
             let stored = crate::packages::get(tx, id, version)?.ok_or_else(|| {
                 crate::CoreError::Invalid(format!("fixture has no {id} v{version}"))
             })?;
-            approve_package_fixture(tx, id, version, &stored.code_hash)
+            approve_package_fixture(
+                tx,
+                id,
+                version,
+                &stored.code_hash,
+                self.config().clock.now_ms(),
+            )
         })
     }
 }

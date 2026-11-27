@@ -416,6 +416,10 @@ INSERT OR IGNORE INTO package_tool_policies(package,version,module,op,policy)
         version: 59,
         statements: include_str!("flow_approvals_v59.sql"),
     },
+    Migration {
+        version: 60,
+        statements: include_str!("flow_version_events_v60.sql"),
+    },
 ];
 
 // A worker run (a codemode run asked for by a worker session, such as a mason,
@@ -1526,6 +1530,82 @@ mod health_tests;
 #[cfg(test)]
 #[path = "../schema_consent_tests.rs"]
 mod consent_tests;
+
+#[cfg(test)]
+mod version_event_migration_tests {
+    use super::MIGRATIONS;
+    use rusqlite::{Connection, types::Value};
+
+    #[test]
+    fn v60_preserves_every_row_of_populated_v59() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+        let (v60, previous) = MIGRATIONS.split_last().unwrap();
+        assert_eq!(v60.version, 60);
+        assert_eq!(previous.last().unwrap().version, 59);
+        for version in previous {
+            db.execute_batch(version.statements).unwrap();
+        }
+        db.execute_batch(
+            "INSERT INTO flows(flow_id,created_at) VALUES ('plain',1),('instance',2);
+             INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,loop_override,state,installed_at,install_id)
+             VALUES ('plain',1,zeroblob(32),'{}','return 1','operator',0,'validated',1,'flow-id');
+             INSERT INTO package_versions(package,version,code_hash,manifest,script,registered_at)
+             VALUES ('pack',1,zeroblob(32),'{}','return 1',1);
+             INSERT INTO package_approvals(package,version,code_hash,state,install_id)
+             VALUES ('pack',1,zeroblob(32),'pending','parent-id');
+             UPDATE flows SET package='pack' WHERE flow_id='instance';
+             INSERT INTO instance_install_ids(flow_id,version,install_id) VALUES('instance',1,'instance-id');
+             INSERT INTO instance_revocations(flow_id,version,reason,revoked_at) VALUES('instance',1,'operator',12);
+             INSERT INTO revoked_install_ids(install_id) VALUES('instance-id');
+             INSERT INTO template_instances(flow_id,params,grant_guards,expires_at,seq)
+             VALUES('instance','{}','[]',100,2);
+             INSERT INTO template_event_outbox(flow_id,seq,event_name,body,published_at,retry_at,attempts)
+             VALUES('instance',1,'flow_instance_created','{}',4,3,0),
+                   ('instance',2,'flow_instance_ended','{}',NULL,12,1);
+             INSERT INTO outbox(at,kind,flow_id,body) VALUES(12,'flow.owner_notice','plain','{}');",
+        ).unwrap();
+        let names: Vec<String> = db
+            .prepare("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let snapshot = |db: &Connection| {
+            names
+                .iter()
+                .map(|name| {
+                    let mut stmt = db.prepare(&format!("SELECT * FROM \"{name}\"")).unwrap();
+                    let columns = stmt.column_count();
+                    stmt.query_map([], |r| -> rusqlite::Result<Vec<Value>> {
+                        (0..columns).map(|i| r.get(i)).collect()
+                    })
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = snapshot(&db);
+        let tx = db.transaction().unwrap();
+        tx.execute_batch(v60.statements).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(snapshot(&db), before);
+        let version_rows: i64 = db
+            .query_row("SELECT count(*) FROM flow_version_event_outbox", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(version_rows, 0, "migration must not publish history");
+        assert!(
+            !db.prepare("PRAGMA foreign_key_check")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+    }
+}
 
 #[cfg(test)]
 #[path = "../schema_retention_tests.rs"]

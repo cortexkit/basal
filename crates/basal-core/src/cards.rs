@@ -712,15 +712,20 @@ pub fn approve_package(
     hash: &[u8; 32],
     provenance: (&str, install::ApprovalProvenance<'_>),
     proof: install::ApprovalProof,
+    now_ms: i64,
 ) -> Result<bool> {
     let kind = match (proof, provenance.1) {
         (install::ApprovalProof::Card, install::ApprovalProvenance::Card) => "card",
         (install::ApprovalProof::Card, install::ApprovalProvenance::Import) => "import",
         _ => return Err(CoreError::Invalid("packages require card proof".into())),
     };
-    Ok(tx.execute("UPDATE package_approvals SET state='approved',approval_ref=?4,approval_kind=?5,approval_rule=NULL \
+    let changed = tx.execute("UPDATE package_approvals SET state='approved',approval_ref=?4,approval_kind=?5,approval_rule=NULL \
         WHERE package=?1 AND version=?2 AND code_hash=?3 AND state='pending'",
-        params![package,version,hash.as_slice(),provenance.0,kind])? == 1)
+        params![package,version,hash.as_slice(),provenance.0,kind])? == 1;
+    if changed && provenance.1 != install::ApprovalProvenance::Import {
+        crate::packages::approval_events(tx, package, version, now_ms)?;
+    }
+    Ok(changed)
 }
 
 fn matched_card(
@@ -891,7 +896,7 @@ impl Runtime {
                     Err(error) => return Err(CoreError::Corrupt(error.to_string())),
                 },
                 InstallKind::Package => {
-                    if !approve_package(tx, &card.flow_id, card.version, &card.code_hash, provenance, install::ApprovalProof::Card)? {
+                    if !approve_package(tx, &card.flow_id, card.version, &card.code_hash, provenance, install::ApprovalProof::Card, now)? {
                         return Ok((true, false, false));
                     }
                 }
