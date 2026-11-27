@@ -420,6 +420,20 @@ INSERT OR IGNORE INTO package_tool_policies(package,version,module,op,policy)
         version: 60,
         statements: include_str!("flow_version_events_v60.sql"),
     },
+    Migration {
+        version: 61,
+        statements: "CREATE TABLE owed_card_refiles (
+            kind TEXT NOT NULL CHECK (kind IN ('flow','package')),
+            id TEXT NOT NULL,
+            version INTEGER NOT NULL CHECK (version >= 1),
+            attempt INTEGER NOT NULL CHECK (attempt >= 1),
+            install_id TEXT NOT NULL,
+            enrolled_at_ms INTEGER NOT NULL,
+            retry_at INTEGER,
+            tries INTEGER NOT NULL DEFAULT 0 CHECK (tries >= 0),
+            PRIMARY KEY (kind,id,version)
+        ) WITHOUT ROWID;",
+    },
 ];
 
 // A worker run (a codemode run asked for by a worker session, such as a mason,

@@ -706,6 +706,9 @@ impl Module {
         if !permitted {
             return Err(OpError::not_permitted(method, caller));
         }
+        if method == "package.register" {
+            self.require_approvals_import()?;
+        }
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Register {
@@ -788,6 +791,7 @@ impl Module {
         if *caller != Caller::Core {
             return Err(OpError::not_permitted("package.catalog_status", caller));
         }
+        self.require_approvals_import()?;
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Params {
@@ -895,6 +899,20 @@ impl Module {
         }
     }
 
+    fn require_approvals_import(&self) -> Result<(), OpError> {
+        if self
+            .rt
+            .approvals_import_done()
+            .map_err(|e| self.core_error(e))?
+        {
+            Ok(())
+        } else {
+            Err(consent_unavailable(
+                "retry after basal imports historical approvals",
+            ))
+        }
+    }
+
     fn op_install(&self, caller: &Caller, params: Value) -> OpResult {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -990,6 +1008,7 @@ impl Module {
             }
         };
 
+        self.require_approvals_import()?;
         self.refuse_moving(&author)?;
         let request = InstallRequest {
             script: p.script,

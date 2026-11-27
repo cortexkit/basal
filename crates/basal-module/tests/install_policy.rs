@@ -161,20 +161,36 @@ fn local_policy_precedence_is_per_setting_and_hosts_match_exactly() {
         local_policy_install(&f, &caller, &with_host("default-host", "example.com"))["outcome"],
         "card_raised"
     );
+    struct PolicyExport;
+    impl Transport for PolicyExport {
+        fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
+            unreachable!()
+        }
+        fn catalog(&self) -> Result<Value, WireError> {
+            unreachable!()
+        }
+        fn management(&self, module: &str, op: &str, params: Value) -> Result<Value, WireError> {
+            assert_eq!(
+                (module, op, params),
+                ("prefrontal", "flow.approvals_export", json!({"limit":200}))
+            );
+            Ok(
+                json!({"records":[{"kind":"install_policy","self":"ask","workspace":"allow","net_hosts":["example.com"]}],"next":null}),
+            )
+        }
+    }
     f.module
         .rt
         .store()
         .write(|tx| {
-            tx.execute(
-                "INSERT INTO meta(key,value) VALUES(?1,?2)",
-                params![
-                    basal_core::install_policy::IMPORTED_INSTALL_SETTINGS_KEY,
-                    r#"{"self":"ask","workspace":"allow","net_hosts":["example.com"]}"#,
-                ],
-            )?;
+            tx.execute("DELETE FROM meta WHERE key='approvals_import_done'", [])?;
             Ok(())
         })
         .unwrap();
+    assert_eq!(
+        f.module.rt.import_approvals(&PolicyExport).unwrap(),
+        basal_core::approvals_import::Outcome::Committed
+    );
     assert_eq!(
         local_policy_install(&f, &caller, &with_host("imported-ask", "example.com"))["outcome"],
         "card_raised"

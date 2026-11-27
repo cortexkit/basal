@@ -86,10 +86,23 @@ impl crate::module::Module {
                     flows: self.rt.flow_health()?,
                     runs,
                     deferred: self.rt.deferred_calls()?,
+                    import: None,
                 })
             };
             read()
                 .map_err(|_| OpError::new("storage_unavailable", "cannot read basal diagnostics"))?
+        };
+        let log = LogFindings {
+            import: Some((
+                self.rt.approvals_import_diagnostics().map_err(|_| {
+                    OpError::new(
+                        "storage_unavailable",
+                        "cannot read approvals import diagnostics",
+                    )
+                })?,
+                self.engine.approvals_export_error(),
+            )),
+            ..log
         };
         reply_with(
             self.rt.store(),
@@ -122,6 +135,10 @@ struct LogFindings {
     flows: Vec<basal_core::ops::FlowHealth>,
     runs: Vec<basal_core::Run>,
     deferred: Vec<(String, String, u64, i64)>,
+    import: Option<(
+        basal_core::approvals_import::Diagnostics,
+        Option<basal_host::approvals_export::ExportError>,
+    )>,
 }
 
 fn reply_with(
@@ -134,6 +151,46 @@ fn reply_with(
 ) -> OpResult {
     let mut findings = store_findings_with(store, now, window, log)
         .map_err(|_| OpError::new("storage_unavailable", "cannot read basal diagnostics"))?;
+    if let Some((import, error)) = &log.import {
+        if !import.done || import.owed > 0 {
+            let mut f = finding(
+                "switch_incomplete",
+                "flow_approvals",
+                "error",
+                "Basal has not finished switching approval authority.",
+                "Check that prefrontal serves the complete export and that owed cards can be filed.",
+            );
+            f.count = 1;
+            f.first_seen_ms = now;
+            f.last_seen_ms = now;
+            if !import.done {
+                f.samples
+                    .push(json!({"operation":basal_host::approvals_export::OP,
+                    "code":error.map_or("export_pending", |error| error.code())}));
+            }
+            if import.owed > 0 {
+                f.samples
+                    .push(json!({"code":"card_refiles_owed","count":import.owed}));
+            }
+            findings.push(f);
+        }
+        if !import.findings.is_empty() {
+            let mut f = finding(
+                "switch_import",
+                "version_reconciliation",
+                "warn",
+                "The historical approval snapshot did not match some local versions.",
+                "Inspect the version identities and approval state on both sides of the switch.",
+            );
+            f.count = import.findings.len() as u64;
+            f.first_seen_ms = now;
+            f.last_seen_ms = now;
+            f.samples.extend(import.findings.iter().take(SAMPLE_CAP).map(|version| {
+                json!({"kind":version.kind,"id":version.id,"version":version.version,"code":version.code})
+            }));
+            findings.push(f);
+        }
+    }
     // The reader reconnects on purpose shortly before each bus credential
     // expires (about every 14 minutes) and is back within a second. A
     // disconnect counts only once it outlasts this grace, or carries an error.
@@ -504,6 +561,7 @@ mod tests {
                 .map(|id| store.rt.run(id).unwrap())
                 .collect(),
             deferred: store.rt.deferred_calls().unwrap(),
+            import: None,
         };
         let result = reply_with(store, NOW, DEFAULT_WINDOW_MS, None, &[], &log).unwrap();
         assert_eq!(store.read(|c| Ok(c.total_changes())).unwrap(), changes);

@@ -1053,3 +1053,146 @@ fn combined_trigger_at_intake_returns_typed_code() {
         .unwrap_err();
     assert_eq!(error.code, "trigger_combined_at");
 }
+
+fn approvals_import_pending_fixture(tag: &str, options: Options) -> Fixture {
+    common::fixture_with_store(tag, options, |store| {
+        store
+            .write(|tx| {
+                tx.execute("DELETE FROM meta WHERE key='approvals_import_done'", [])?;
+                Ok(())
+            })
+            .map_err(|error| error.to_string())
+    })
+}
+
+fn assert_import_refusal(f: &Fixture, caller: Caller, op: &str, params: Value, code: &str) {
+    let refused = f.module.handle(&caller, op, params).unwrap_err();
+    assert_eq!(refused.code, code);
+    assert_eq!(refused.detail, Some(json!({"retryable":true})));
+}
+
+#[test]
+fn approvals_import_gates_flow_install() {
+    let f = approvals_import_pending_fixture("import-gate-install", Options::default());
+    assert_import_refusal(
+        &f,
+        Caller::Operator,
+        "flow.install",
+        json!({"script":SCRIPT,"manifest":events_manifest("new-flow").to_string()}),
+        "consent_unavailable",
+    );
+}
+
+#[test]
+fn approvals_import_gates_package_register() {
+    let f = approvals_import_pending_fixture("import-gate-register", Options::default());
+    assert_import_refusal(
+        &f,
+        Caller::Core,
+        "package.register",
+        json!({"script":SCRIPT,"manifest":events_manifest("new-package").to_string()}),
+        "consent_unavailable",
+    );
+}
+
+#[test]
+fn approvals_import_gates_package_catalog_status() {
+    let f = approvals_import_pending_fixture("import-gate-catalog", Options::default());
+    assert_import_refusal(
+        &f,
+        Caller::Core,
+        "package.catalog_status",
+        json!({"package":"pack","version":1,"state":"fresh","observed_at_ms":10}),
+        "consent_unavailable",
+    );
+}
+
+#[test]
+fn approvals_import_gates_revoked_install_ids() {
+    let f = approvals_import_pending_fixture("import-gate-revoked", Options::default());
+    assert_import_refusal(
+        &f,
+        Caller::Core,
+        "flow.revoked_install_ids",
+        json!({}),
+        "import_pending",
+    );
+}
+
+#[test]
+fn approvals_import_names_unknown_export_in_switch_incomplete() {
+    use basal_host::transport::{Transport, WireError};
+    use basal_module::module::Hosts;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::{Duration, Instant};
+
+    #[derive(Default)]
+    struct UnknownExport(AtomicUsize);
+    impl Transport for UnknownExport {
+        fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
+            unreachable!()
+        }
+        fn catalog(&self) -> Result<Value, WireError> {
+            Ok(json!({"modules":[]}))
+        }
+        fn management(&self, module: &str, op: &str, params: Value) -> Result<Value, WireError> {
+            if op != "flow.approvals_export" {
+                return Err(WireError::NeverSent("not part of the fixture".into()));
+            }
+            assert_eq!(module, "prefrontal");
+            assert_eq!(params, json!({"limit":200}));
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Err(WireError::Refused {
+                code: "unknown_method".into(),
+                message: "legacy host".into(),
+            })
+        }
+    }
+
+    let transport = Arc::new(UnknownExport::default());
+    let f = approvals_import_pending_fixture(
+        "import-unknown-export",
+        Options {
+            hosts: Some(Hosts {
+                transport: transport.clone(),
+                host: Arc::new(basal_host::mock::MockHost::new()),
+                catalog: Arc::new(basal_host::catalog::MockCatalog::standard()),
+                consent: Arc::new(basal_host::MockConsent::new()),
+                hooks: Arc::new(basal_core::NoHooks),
+            }),
+            dry_run_max_fires: Some(0),
+            ..Options::default()
+        },
+    );
+    let engine = f.module.engine.spawn_loop();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let body = f
+            .module
+            .handle(&Caller::Core, "diagnostics.findings", json!({}))
+            .unwrap();
+        let finding = body["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|finding| finding["check"] == "switch_incomplete")
+            .unwrap();
+        let sample = &finding["samples"][0];
+        assert_eq!(sample["operation"], "flow.approvals_export");
+        if sample["code"] == "unknown_method" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "did not observe export refusal: {body}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(transport.0.load(Ordering::Relaxed), 1);
+    assert!(!f.module.rt.approvals_import_done().unwrap());
+    f.module.engine.stop();
+    engine.join().unwrap();
+}

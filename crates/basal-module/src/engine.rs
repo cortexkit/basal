@@ -22,9 +22,12 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use basal_core::approvals_import::{Backoff as ImportBackoff, Outcome as ImportOutcome};
 use basal_core::schedule::Scheduler;
 use basal_core::{ActivationEnd, CoreError, RevokeCause, Runtime};
 use basal_host::Consent;
+use basal_host::approvals_export::ExportError;
+use basal_host::transport::Transport;
 
 use crate::fatal::Fatal;
 use crate::metrics::Metrics;
@@ -111,6 +114,8 @@ struct Inner {
     // None prevents new engine threads. Register under this lock so shutdown
     // cannot miss a thread between its spawn and its handle being saved.
     threads: Mutex<Option<Vec<thread::JoinHandle<()>>>>,
+    approvals_export: Mutex<Option<Arc<dyn Transport>>>,
+    approvals_export_error: Mutex<Option<ExportError>>,
     #[cfg(test)]
     activation_exit: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
@@ -230,6 +235,8 @@ impl Engine {
                 progress: AtomicU64::new(0),
                 wake,
                 threads: Mutex::new(Some(Vec::new())),
+                approvals_export: Mutex::new(None),
+                approvals_export_error: Mutex::new(None),
                 #[cfg(test)]
                 activation_exit: Mutex::new(None),
                 #[cfg(test)]
@@ -630,6 +637,46 @@ impl Engine {
         (handle, EngineLoop { done: receiver })
     }
 
+    pub(crate) fn stage_approvals_import(&self, transport: Arc<dyn Transport>) {
+        *basal_proto::util::lock(&self.inner.approvals_export) = Some(transport);
+    }
+
+    pub(crate) fn approvals_export_error(&self) -> Option<ExportError> {
+        *basal_proto::util::lock(&self.inner.approvals_export_error)
+    }
+
+    fn run_approvals_import(&self, transport: &dyn Transport) {
+        let mut backoff = ImportBackoff::default();
+        let wake = &self.inner.wake;
+        while !wake.snapshot().1 {
+            match self.inner.rt.import_approvals(transport) {
+                Ok(ImportOutcome::Committed | ImportOutcome::AlreadyDone) => return,
+                Ok(ImportOutcome::Blocked(error)) => {
+                    *basal_proto::util::lock(&self.inner.approvals_export_error) = Some(error);
+                }
+                Err(error) => {
+                    if !wake.snapshot().1 {
+                        self.inner
+                            .fatal
+                            .raise(format!("committing approvals import: {error}"));
+                    }
+                    return;
+                }
+            }
+            let next = Instant::now() + backoff.on_failure();
+            loop {
+                let (seen, stopped) = wake.snapshot();
+                if stopped {
+                    return;
+                }
+                let Some(wait) = next.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                wake.wait(seen, wait);
+            }
+        }
+    }
+
     fn next_wait(&self) -> Result<Duration, CoreError> {
         let next = self
             .inner
@@ -650,6 +697,13 @@ impl Engine {
     pub fn spawn_loop(&self) -> EngineLoop {
         let mut threads = self.inner.threads.lock().unwrap_or_else(|p| p.into_inner());
         let threads = threads.as_mut().expect("cannot start a stopped engine");
+        if let Some(transport) = basal_proto::util::lock(&self.inner.approvals_export).take() {
+            // A stalled export must not prevent the scheduler from queuing work.
+            threads.push(
+                self.spawn_task(move |engine| engine.run_approvals_import(transport.as_ref()))
+                    .0,
+            );
+        }
         let (handle, observer) = self.spawn_task(|engine| {
             engine.run_loop(|seen, wait| engine.inner.wake.wait(seen, wait));
         });

@@ -354,3 +354,48 @@ fn approval_migrations_store_new_states_and_enforce_unique_install_ids() {
         Ok(())
     }).unwrap();
 }
+
+#[test]
+fn owed_refile_migration_preserves_populated_v60_approvals_and_revocation_events() {
+    let dir = TempDir::new();
+    let store = v55(&dir.db());
+    store
+        .with_conn(|conn| {
+            conn.execute_batch(LEGACY_APPROVALS)?;
+            conn.execute_batch(LEGACY_INSTANCES)?;
+            Ok(())
+        })
+        .unwrap();
+    let v60 = &MIGRATIONS[..MIGRATIONS.partition_point(|m| m.version <= 60)];
+    assert_eq!(store.migrate(NAMESPACE, v60).unwrap().recorded, 60);
+    let snapshots = [
+        "SELECT * FROM installs ORDER BY flow_id,version",
+        "SELECT * FROM install_cards ORDER BY card_id",
+        "SELECT * FROM package_approvals ORDER BY package,version",
+        "SELECT * FROM instance_install_ids ORDER BY flow_id,version",
+        "SELECT * FROM revoked_install_ids ORDER BY seq",
+        "SELECT * FROM flow_version_event_outbox ORDER BY position",
+    ];
+    let expected = store
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO flow_version_event_outbox(flow_id,version,seq,body,retry_at)
+            VALUES('plain',4,1,'{}',100);",
+            )?;
+            Ok(snapshots.map(|sql| {
+                let values = rows(conn, sql);
+                assert!(!values.is_empty(), "fixture is empty: {sql}");
+                values
+            }))
+        })
+        .unwrap();
+    assert_eq!(store.migrate(NAMESPACE, MIGRATIONS).unwrap().recorded, 61);
+    store
+        .with_conn(|conn| {
+            assert_eq!(snapshots.map(|sql| rows(conn, sql)), expected);
+            assert!(rows(conn, "SELECT * FROM owed_card_refiles").is_empty());
+            assert_eq!(import_done(conn), None);
+            Ok(())
+        })
+        .unwrap();
+}
