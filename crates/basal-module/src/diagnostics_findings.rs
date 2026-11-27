@@ -87,12 +87,14 @@ impl crate::module::Module {
                     runs,
                     deferred: self.rt.deferred_calls()?,
                     import: None,
+                    scopes: Vec::new(),
                 })
             };
             read()
                 .map_err(|_| OpError::new("storage_unavailable", "cannot read basal diagnostics"))?
         };
         let log = LogFindings {
+            scopes: self.rt.flow_scope_issues(),
             import: Some((
                 self.rt.approvals_import_diagnostics().map_err(|_| {
                     OpError::new(
@@ -135,6 +137,7 @@ struct LogFindings {
     flows: Vec<basal_core::ops::FlowHealth>,
     runs: Vec<basal_core::Run>,
     deferred: Vec<(String, String, u64, i64)>,
+    scopes: Vec<basal_core::flow_scope::ScopeIssue>,
     import: Option<(
         basal_core::approvals_import::Diagnostics,
         Option<basal_host::approvals_export::ExportError>,
@@ -152,13 +155,13 @@ fn reply_with(
     let mut findings = store_findings_with(store, now, window, log)
         .map_err(|_| OpError::new("storage_unavailable", "cannot read basal diagnostics"))?;
     if let Some((import, error)) = &log.import {
-        if !import.done || import.owed > 0 {
+        if !import.done || import.owed > 0 || !log.scopes.is_empty() {
             let mut f = finding(
                 "switch_incomplete",
                 "flow_approvals",
                 "error",
                 "Basal has not finished switching approval authority.",
-                "Check that prefrontal serves the complete export and that owed cards can be filed.",
+                "Check the approval export, owed cards, and the daemon's flow scope authority configuration.",
             );
             f.count = 1;
             f.first_seen_ms = now;
@@ -172,6 +175,10 @@ fn reply_with(
                 f.samples
                     .push(json!({"code":"card_refiles_owed","count":import.owed}));
             }
+            let remaining = SAMPLE_CAP.saturating_sub(f.samples.len());
+            f.samples.extend(log.scopes.iter().take(remaining).map(|issue| {
+                json!({"operation":"scope.sync","code":issue.code,"flow_id":issue.flow_id,"version":issue.version})
+            }));
             findings.push(f);
         }
         if !import.findings.is_empty() {
@@ -584,6 +591,7 @@ mod tests {
                 .collect(),
             deferred: store.rt.deferred_calls().unwrap(),
             import: None,
+            scopes: Vec::new(),
         };
         let result = reply_with(store, NOW, DEFAULT_WINDOW_MS, None, &[], &log).unwrap();
         assert_eq!(store.read(|c| Ok(c.total_changes())).unwrap(), changes);
@@ -594,6 +602,44 @@ mod tests {
 
     fn quiet(store: &Fixture) {
         assert_eq!(read(store)["findings"], json!([]));
+    }
+
+    #[test]
+    fn scope_refusals_keep_switch_incomplete_after_the_import_finishes() {
+        with_store("scope-switch", |store| {
+            let mut log = LogFindings {
+                import: Some((
+                    basal_core::approvals_import::Diagnostics {
+                        done: true,
+                        owed: 0,
+                        findings: Vec::new(),
+                        refile_findings: Vec::new(),
+                    },
+                    None,
+                )),
+                scopes: (0..8)
+                    .map(|index| basal_core::flow_scope::ScopeIssue {
+                        code: "scope_attribute_not_permitted".into(),
+                        flow_id: Some(format!("flow-{index}")),
+                        version: Some(1),
+                        message: "The daemon refused the flow scope.".into(),
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let reply = reply_with(store, NOW, DEFAULT_WINDOW_MS, None, &[], &log).unwrap();
+            assert_contract(&json!({"result":reply}));
+            let finding = &reply["findings"][0];
+            assert_eq!(finding["check"], "switch_incomplete");
+            assert_eq!(finding["samples"].as_array().unwrap().len(), SAMPLE_CAP);
+            assert_eq!(
+                finding["samples"][0]["code"],
+                "scope_attribute_not_permitted"
+            );
+            log.scopes.clear();
+            let reply = reply_with(store, NOW, DEFAULT_WINDOW_MS, None, &[], &log).unwrap();
+            assert_eq!(reply["findings"], json!([]));
+        });
     }
 
     fn only(store: &Fixture, check: &str, key: &str) -> Value {

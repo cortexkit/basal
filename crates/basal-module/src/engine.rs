@@ -192,6 +192,7 @@ struct Inner {
     threads: Mutex<Option<Vec<thread::JoinHandle<()>>>>,
     approval_switch: Mutex<Option<ApprovalSwitch>>,
     identity_watch: Mutex<Option<Arc<dyn Transport>>>,
+    flow_scope_authority: Mutex<Option<Arc<dyn Transport>>>,
     identity_stop: tokio::sync::watch::Sender<bool>,
     approvals_export_error: Mutex<Option<ExportError>>,
     #[cfg(test)]
@@ -315,6 +316,7 @@ impl Engine {
                 threads: Mutex::new(Some(Vec::new())),
                 approval_switch: Mutex::new(None),
                 identity_watch: Mutex::new(None),
+                flow_scope_authority: Mutex::new(None),
                 identity_stop: tokio::sync::watch::channel(false).0,
                 approvals_export_error: Mutex::new(None),
                 #[cfg(test)]
@@ -733,6 +735,46 @@ impl Engine {
         }
     }
 
+    fn run_flow_scope_authority(&self, transport: &dyn Transport) {
+        let mut publisher = basal_core::flow_scope::ScopePublisher::default();
+        let mut backoff = ImportBackoff::default();
+        let wake = &self.inner.wake;
+        loop {
+            let (seen, stopped) = wake.snapshot();
+            if stopped {
+                return;
+            }
+            let retry = publisher.reconcile(&self.inner.rt, transport);
+            if retry
+                && !self
+                    .inner
+                    .rt
+                    .flow_scope_issues()
+                    .iter()
+                    .any(|issue| issue.code == "scope_import_pending")
+            {
+                let next = Instant::now() + backoff.on_failure();
+                while let Some(wait) = next.checked_duration_since(Instant::now()) {
+                    let (seen, stopped) = wake.snapshot();
+                    if stopped {
+                        return;
+                    }
+                    wake.wait(seen, wait);
+                }
+            } else {
+                backoff = ImportBackoff::default();
+                wake.wait(seen, self.inner.config.pass_interval);
+            }
+        }
+    }
+
+    pub(crate) fn stage_flow_scope_authority(&self, transport: Arc<dyn Transport>) {
+        if transport.supports_flow_authority() {
+            self.inner.rt.start_flow_scope_authority(&transport);
+            *basal_proto::util::lock(&self.inner.flow_scope_authority) = Some(transport);
+        }
+    }
+
     fn run_identity_watch(&self, transport: &dyn Transport) -> basal_core::Result<()> {
         let rt = &self.inner.rt;
         let wake = &self.inner.wake;
@@ -906,6 +948,12 @@ impl Engine {
     pub fn spawn_loop(&self) -> EngineLoop {
         let mut threads = self.inner.threads.lock().unwrap_or_else(|p| p.into_inner());
         let threads = threads.as_mut().expect("cannot start a stopped engine");
+        if let Some(transport) = basal_proto::util::lock(&self.inner.flow_scope_authority).take() {
+            threads.push(
+                self.spawn_task(move |engine| engine.run_flow_scope_authority(transport.as_ref()))
+                    .0,
+            );
+        }
         if let Some(transport) = basal_proto::util::lock(&self.inner.identity_watch).take() {
             threads.push(
                 self.spawn_task(move |engine| {

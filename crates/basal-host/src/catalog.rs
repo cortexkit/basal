@@ -202,6 +202,14 @@ pub trait Catalog: Send + Sync {
             "workspace membership unavailable".into(),
         ))
     }
+    /// Live workspace membership through an actual project placement, for
+    /// audience-scoped calls that act for the target agent.
+    fn project_workspaces_of(
+        &self,
+        agent_id: &str,
+    ) -> Result<Vec<String>, crate::transport::WireError> {
+        self.workspaces_of(agent_id)
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]

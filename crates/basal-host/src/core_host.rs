@@ -439,8 +439,16 @@ impl Host for CoreHost {
                 v["clientId"] = json!(request.idempotency_key);
             }
             let operation = v["operation"]["op"].as_str().map(str::to_owned);
-            self.transport
-                .management(CORE, op, v)
+            let reply = if request.flow_version.is_some()
+                && p != Primitive::Facts
+                && self.transport.supports_flow_authority()
+            {
+                self.transport
+                    .management_for_flow(&request.route_key(), CORE, op, v)
+            } else {
+                self.transport.management(CORE, op, v)
+            };
+            reply
                 .map_err(|e| crate::transport::contextual(e, CORE, op))
                 .map_err(|e| {
                     if p == Primitive::SinkBoard {

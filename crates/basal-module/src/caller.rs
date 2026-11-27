@@ -314,6 +314,19 @@ mod tests {
     }
 
     #[test]
+    fn basal_owned_flow_scope_does_not_admit_an_agent_caller() {
+        let mut stamp = scope("basal", Some("agent"), true);
+        stamp.attributes = ScopeAttributes::new()
+            .with_agent_id(Some("agent".into()))
+            .with_delegates(true)
+            .with_flow_id(Some("flow-x".into()));
+        assert!(matches!(
+            from_route(Some(&stamp.owner), Some(&stamp)),
+            Caller::Other(_)
+        ));
+    }
+
+    #[test]
     fn federated_scopes_never_gain_head_worker_or_flow_admission() {
         let mut stamp = scope(CORE_MODULE, Some("agent"), true);
         stamp.kind = ScopeKind::Federated;

@@ -1,10 +1,250 @@
-//! Core supplies selectors; basal only carries them, never creates authority.
+//! Daemon scope records and the local slots used to dispatch under them.
 use crate::flow_refusal::{FlowRefusal, RefusalReason};
 use crate::transport::WireError;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::collections::HashMap;
-use subc_protocol::{BindIdentity, Principal, scope::ScopeSelector};
+use subc_protocol::{
+    BindIdentity, Principal,
+    scope::{
+        ScopeAttributes, ScopeCarrier, ScopeEnd, ScopeKind, ScopeRecord, ScopeRecordOutcome,
+        ScopeRecordResult, ScopeSelector,
+    },
+};
+
+pub fn basal_principal() -> Principal {
+    Principal::Reserved {
+        module_id: "basal".into(),
+    }
+}
+
+fn carriers(targets: &BTreeSet<String>) -> Vec<ScopeCarrier> {
+    if targets.is_empty() {
+        // An empty list is invalid and an untargeted carrier can call anything.
+        return Vec::new();
+    }
+    vec![ScopeCarrier::new(basal_principal()).with_targets(Some(targets.iter().cloned().collect()))]
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadScope {
+    pub flow: String,
+    pub version: u32,
+    pub code_hash: String,
+    pub install_id: String,
+    pub agent: Option<String>,
+    pub targets: BTreeSet<String>,
+}
+
+impl HeadScope {
+    pub fn reference(&self) -> String {
+        format!("flow/{}", self.install_id)
+    }
+
+    pub fn record(&self, reference: String, epoch: u64) -> ScopeRecord {
+        ScopeRecord::new(reference, epoch, ScopeKind::Head)
+            .with_carriers(carriers(&self.targets))
+            .with_attributes(
+                ScopeAttributes::new()
+                    .with_agent_id(self.agent.clone())
+                    .with_delegates(self.agent.is_some())
+                    .with_flow_id(Some(self.flow.clone()))
+                    .with_flow_version(Some(u64::from(self.version)))
+                    .with_flow_code_hash(Some(self.code_hash.clone()))
+                    .with_flow_install_id(Some(self.install_id.clone())),
+            )
+    }
+}
+
+pub fn target_record(
+    selector: &FlowScope,
+    flow: String,
+    agent: String,
+    delegates: bool,
+    expires_at_ms: u64,
+    targets: &BTreeSet<String>,
+) -> ScopeRecord {
+    ScopeRecord::new(
+        selector.scope_ref.clone(),
+        selector.epoch,
+        ScopeKind::Ephemeral,
+    )
+    .with_expires_at_ms(Some(expires_at_ms))
+    .with_carriers(carriers(targets))
+    .with_attributes(
+        ScopeAttributes::new()
+            .with_flow_id(Some(flow))
+            .with_agent_id(Some(agent))
+            .with_delegates(delegates),
+    )
+}
+
+pub fn registered(record: &ScopeRecord) -> RegisteredScope {
+    RegisteredScope {
+        selector: FlowScope {
+            owner: basal_principal(),
+            scope_ref: record.scope_ref.clone(),
+            epoch: record.scope_epoch,
+        },
+        targets: record
+            .carriers
+            .iter()
+            .flat_map(|entry| entry.targets.iter().flatten())
+            .cloned()
+            .collect(),
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ScopeAuthority {
+    connection: u64,
+    generation: u64,
+    synced: bool,
+    refs: HashMap<String, ScopeRef>,
+}
+
+struct ScopeRef {
+    epoch: u64,
+    generation: u64,
+    state: RefState,
+    record: Option<ScopeRecord>,
+}
+
+enum RefState {
+    Pending,
+    Accepted,
+    Ended,
+}
+
+#[derive(Clone, Copy)]
+pub struct ScopeSession {
+    pub connection: u64,
+    pub synced: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ScopeBatch {
+    connection: u64,
+    pub generation: u64,
+    full: bool,
+}
+
+impl ScopeAuthority {
+    pub fn session(&self) -> ScopeSession {
+        ScopeSession {
+            connection: self.connection,
+            synced: self.synced,
+        }
+    }
+
+    pub fn reconnect(&mut self) {
+        self.connection += 1;
+        self.synced = false;
+        self.refs.clear();
+    }
+
+    pub fn begin(
+        &mut self,
+        connection: u64,
+        full: bool,
+        records: &[ScopeRecord],
+        ends: &[ScopeEnd],
+    ) -> Result<ScopeBatch, WireError> {
+        if connection != self.connection || full == self.synced {
+            return Err(WireError::NeverSent("flow scope session changed".into()));
+        }
+        if records.iter().any(|record| {
+            self.refs.get(&record.scope_ref).is_some_and(|entry| {
+                entry.epoch > record.scope_epoch
+                    || (entry.epoch == record.scope_epoch && matches!(entry.state, RefState::Ended))
+            })
+        }) {
+            return Err(WireError::NeverSent("flow scope epoch ended".into()));
+        }
+        self.generation += 1;
+        let generation = self.generation;
+        for record in records {
+            self.refs.insert(
+                record.scope_ref.clone(),
+                ScopeRef {
+                    epoch: record.scope_epoch,
+                    generation,
+                    state: RefState::Pending,
+                    record: Some(record.clone()),
+                },
+            );
+        }
+        for end in ends {
+            self.end(&end.scope_ref, end.scope_epoch);
+        }
+        Ok(ScopeBatch {
+            connection,
+            generation,
+            full,
+        })
+    }
+
+    pub fn end(&mut self, reference: &str, epoch: u64) {
+        if !self
+            .refs
+            .get(reference)
+            .is_some_and(|entry| entry.epoch > epoch)
+        {
+            self.refs.insert(
+                reference.into(),
+                ScopeRef {
+                    epoch,
+                    generation: self.generation,
+                    state: RefState::Ended,
+                    record: None,
+                },
+            );
+        }
+    }
+
+    pub fn finish(&mut self, batch: ScopeBatch, generation: u64) -> Result<(), WireError> {
+        if self.connection != batch.connection || batch.generation != generation {
+            return Err(WireError::NeverSent("stale flow scope reply".into()));
+        }
+        if batch.full {
+            self.synced = true;
+        }
+        Ok(())
+    }
+
+    pub fn result(&mut self, batch: ScopeBatch, result: &ScopeRecordResult) -> bool {
+        if self.connection != batch.connection {
+            return false;
+        }
+        let Some(entry) = self.refs.get_mut(&result.scope_ref) else {
+            return false;
+        };
+        if entry.generation != batch.generation
+            || entry.epoch != result.scope_epoch
+            || !matches!(entry.state, RefState::Pending)
+        {
+            return false;
+        }
+        if result.outcome != ScopeRecordOutcome::Refused {
+            entry.state = RefState::Accepted;
+        }
+        true
+    }
+
+    pub fn accepted(&self, scope: &FlowScope) -> bool {
+        self.synced
+            && self.refs.get(&scope.scope_ref).is_some_and(|entry| {
+                entry.epoch == scope.epoch && matches!(entry.state, RefState::Accepted)
+            })
+    }
+
+    pub fn accepted_record(&self, record: &ScopeRecord) -> bool {
+        self.synced
+            && self.refs.get(&record.scope_ref).is_some_and(|entry| {
+                matches!(entry.state, RefState::Accepted) && entry.record.as_ref() == Some(record)
+            })
+    }
+}
 
 /// An ordinary flow's registration is pinned to its installed version. The
 /// length prefix keeps flow ids containing separators from aliasing other keys.
@@ -92,6 +332,38 @@ impl<H> Default for ScopedRoutes<H> {
 }
 
 impl<H: Copy + Eq> ScopedRoutes<H> {
+    pub(crate) fn clear_basal_slots(&mut self) {
+        let keys: Vec<_> = self
+            .flows
+            .iter()
+            .filter(|(_, (scope, _))| scope.selector.owner == basal_principal())
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            self.configure(&key, None);
+        }
+    }
+
+    pub(crate) fn clear_epoch(&mut self, reference: &str, epoch: u64) -> Vec<H> {
+        let keys: Vec<_> = self
+            .flows
+            .iter()
+            .filter(|(_, (scope, _))| {
+                scope.selector.owner == basal_principal()
+                    && scope.selector.scope_ref == reference
+                    && scope.selector.epoch == epoch
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        keys.into_iter()
+            .flat_map(|key| self.configure(&key, None))
+            .collect()
+    }
+
+    pub(crate) fn configured(&self, key: &str) -> bool {
+        self.flows.contains_key(key) && !self.ended(key)
+    }
+
     pub fn retain_flow_routes_for(
         &mut self,
         flow_id: &str,
@@ -396,6 +668,91 @@ pub fn decode(value: &serde_json::Value) -> Result<Option<RegisteredScope>, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_head_scope_records_match_pinned_wire_samples() {
+        for (flow, agent, sample) in [
+            (
+                "flow-x",
+                Some("ag_fixture"),
+                include_str!("../../../test-vectors/flow-scope-v1/registered-scope.json"),
+            ),
+            (
+                "global",
+                None,
+                include_str!("../../../test-vectors/flow-scope-v1/registered-global-scope.json"),
+            ),
+        ] {
+            let mut expected: serde_json::Value = serde_json::from_str(sample).unwrap();
+            expected["owner"] = serde_json::json!(basal_principal());
+            let record = HeadScope {
+                flow: flow.into(),
+                version: 1,
+                agent: agent.map(str::to_owned),
+                code_hash: "a".repeat(64),
+                install_id: "install-1".into(),
+                targets: ["broca", "plexus", "prefrontal-core", "striatum"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            }
+            .record("0123456789abcdef0123456789abcdef".into(), 1);
+            assert_eq!(
+                serde_json::json!({"owner":super::registered(&record).selector.owner,"record":record}),
+                expected
+            );
+        }
+    }
+
+    fn created(record: &ScopeRecord) -> ScopeRecordResult {
+        serde_json::from_value(serde_json::json!({"ref":record.scope_ref,"scope_epoch":record.scope_epoch,"outcome":"created","version":1})).unwrap()
+    }
+
+    #[test]
+    fn scope_replies_are_current_per_ref_and_epoch_not_the_global_generation() {
+        let mut authority = ScopeAuthority::default();
+        let mut routes = ScopedRoutes::<u64>::default();
+        let session = authority.session();
+        let first = authority.begin(session.connection, true, &[], &[]).unwrap();
+        authority.finish(first, first.generation).unwrap();
+        let a = ScopeRecord::new("target/a", 2, ScopeKind::Ephemeral);
+        let b = ScopeRecord::new("target/b", 3, ScopeKind::Ephemeral);
+        let older = authority
+            .begin(session.connection, false, std::slice::from_ref(&a), &[])
+            .unwrap();
+        let newer = authority
+            .begin(session.connection, false, std::slice::from_ref(&b), &[])
+            .unwrap();
+        assert!(newer.generation > older.generation && older.generation > first.generation);
+        for (batch, record) in [(newer, &b), (older, &a)] {
+            authority.finish(batch, batch.generation).unwrap();
+            assert!(authority.result(batch, &created(record)));
+            assert!(authority.accepted_record(record));
+            routes.configure(&record.scope_ref, Some(super::registered(record)));
+        }
+        assert!(routes.configured(&a.scope_ref));
+        assert!(routes.configured(&b.scope_ref));
+        let outstanding = authority
+            .begin(session.connection, false, std::slice::from_ref(&a), &[])
+            .unwrap();
+        authority
+            .begin(
+                session.connection,
+                false,
+                &[],
+                &[ScopeEnd::new(&a.scope_ref, a.scope_epoch)],
+            )
+            .unwrap();
+        assert!(!authority.result(outstanding, &created(&a)));
+        routes.clear_epoch(&a.scope_ref, a.scope_epoch);
+        assert!(!authority.accepted_record(&a));
+        assert!(authority.accepted_record(&b));
+        assert!(!routes.configured(&a.scope_ref));
+        assert!(routes.configured(&b.scope_ref));
+        authority.reconnect();
+        assert!(authority.finish(newer, newer.generation).is_err());
+        assert!(!authority.accepted_record(&b));
+    }
     use serde_json::json;
 
     fn fixture() -> serde_json::Value {

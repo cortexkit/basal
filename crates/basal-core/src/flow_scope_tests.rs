@@ -24,3 +24,435 @@ fn retirement_live_run_query_searches_only_the_requested_flow() {
         "{details:?}"
     );
 }
+
+use super::{ScopePublisher, source};
+use crate::{Runtime, run_driver::Gate, runtime_authorization_regressions::TestRuntime};
+use basal_host::{
+    flow_scope::ScopeSession,
+    transport::{Transport, WireError},
+};
+use serde_json::{Value, json};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
+use subc_protocol::scope::{ScopeEnd, ScopeRecord, ScopeRecordResult};
+
+struct Published {
+    full: bool,
+    records: Vec<ScopeRecord>,
+    ends: Vec<ScopeEnd>,
+}
+
+struct ScopeDaemon {
+    database: String,
+    catalog_down: AtomicBool,
+    synced: AtomicBool,
+    connection: AtomicU64,
+    refused_flow: Mutex<Option<String>>,
+    sent: Mutex<Vec<Published>>,
+}
+
+impl ScopeDaemon {
+    fn new(rt: &Runtime) -> Arc<Self> {
+        let database = rt
+            .store()
+            .read(|c| Ok(c.query_row("PRAGMA database_list", [], |r| r.get(2))?))
+            .unwrap();
+        Arc::new(Self {
+            database,
+            catalog_down: false.into(),
+            synced: false.into(),
+            connection: 1.into(),
+            refused_flow: Default::default(),
+            sent: Default::default(),
+        })
+    }
+
+    fn writer_probe(&self) -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open(&self.database).unwrap();
+        conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK;")
+            .expect("no scope network call may run while Basal holds the store writer");
+        conn
+    }
+}
+
+impl Transport for ScopeDaemon {
+    fn flow_scope_session(&self) -> Option<ScopeSession> {
+        Some(ScopeSession {
+            connection: self.connection.load(Ordering::SeqCst),
+            synced: self.synced.load(Ordering::SeqCst),
+        })
+    }
+
+    fn catalog(&self) -> Result<Value, WireError> {
+        self.writer_probe();
+        if self.catalog_down.load(Ordering::SeqCst) {
+            return Err(WireError::NeverSent("catalog unavailable".into()));
+        }
+        Ok(json!({"modules":[
+            {"module_id":"prefrontal","capabilities":{"provides":["flow-scopes/v1"]}},
+            {"module_id":"striatum","capabilities":{"provides":["call-modes/v1"]}},
+            {"module_id":"plexus","capabilities":{"provides":["flow-scopes/v1"]}},
+            {"module_id":"synapse","capabilities":{"provides":["call-modes/v1"]}},
+            {"module_id":"without-flow-support"}
+        ]}))
+    }
+
+    fn publish_flow_scopes(
+        &self,
+        session: ScopeSession,
+        records: Vec<ScopeRecord>,
+        ends: Vec<ScopeEnd>,
+    ) -> Result<Vec<ScopeRecordResult>, WireError> {
+        let conn = self.writer_probe();
+        for end in &ends {
+            let ended: Option<i64> = conn
+                .query_row(
+                    "SELECT ended_at_ms FROM flow_scope_sessions WHERE ref=?1 AND epoch=?2",
+                    rusqlite::params![end.scope_ref, end.scope_epoch],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(
+                ended.is_some(),
+                "the end epoch must be persisted before publication"
+            );
+        }
+        if !session.synced {
+            assert!(!self.synced.swap(true, Ordering::SeqCst));
+        }
+        let refused = self.refused_flow.lock().unwrap();
+        let replies = records.iter().map(|record| {
+            let failed = refused.is_some() && refused.as_ref() == record.attributes.flow_id.as_ref();
+            let mut reply = json!({"ref":record.scope_ref,"scope_epoch":record.scope_epoch,"outcome":"created","version":1});
+            if failed { reply["outcome"] = json!("refused"); reply["code"] = json!("test_record_refused"); }
+            serde_json::from_value(reply).unwrap()
+        }).collect();
+        self.sent.lock().unwrap().push(Published {
+            full: !session.synced,
+            records,
+            ends,
+        });
+        Ok(replies)
+    }
+    fn management(&self, _: &str, _: &str, _: Value) -> Result<Value, WireError> {
+        panic!("scope publisher made an unexpected management call")
+    }
+    fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
+        panic!("scope publisher made an unexpected tool call")
+    }
+}
+
+fn seed(rt: &Runtime, flow: &str, manifest: &str, approved: bool) {
+    let hash = crate::ids::code_hash("return 1", manifest);
+    rt.store().write(|tx| {
+        tx.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('approvals_import_done','1')", [])?;
+        tx.execute("INSERT INTO flows(flow_id,approved_version,created_at) VALUES(?1,?2,0)", rusqlite::params![flow,approved.then_some(1)])?;
+        tx.execute("INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,approval_ref,state,installed_at,approved_at,install_id)
+            VALUES(?1,1,?2,?3,'return 1','operator',?4,?5,0,?6,?7)",
+            rusqlite::params![flow,hash.as_slice(),manifest,approved.then_some("approved"),if approved { "approved" } else { "validated" },approved.then_some(0),format!("install-{flow}")])?;
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn scope_publisher_reads_and_persists_outside_wire_and_only_activates_configured_head() {
+    let fixture = TestRuntime::new();
+    let rt = &fixture.rt;
+    for flow in ["needed", "other", "pending"] {
+        seed(rt, flow, "{}", flow != "pending");
+    }
+    let run = rt
+        .fixture_run(
+            "queued",
+            "needed",
+            1,
+            "return 1",
+            "{}",
+            crate::run_records::State::new(0),
+        )
+        .unwrap();
+    assert!(matches!(
+        rt.check_install_gate(&run).unwrap(),
+        Gate::Deferred
+    ));
+    let daemon = ScopeDaemon::new(rt);
+    let wire: Arc<dyn Transport> = daemon.clone();
+    rt.start_flow_scope_authority(&wire);
+    let mut publisher = ScopePublisher::default();
+    daemon.catalog_down.store(true, Ordering::SeqCst);
+    assert!(publisher.reconcile(rt, wire.as_ref()));
+    assert!(daemon.sent.lock().unwrap().is_empty());
+    assert_eq!(rt.flow_scope_issues()[0].code, "scope_catalog_unavailable");
+    daemon.catalog_down.store(false, Ordering::SeqCst);
+    *daemon.refused_flow.lock().unwrap() = Some("needed".into());
+    assert!(publisher.reconcile(rt, wire.as_ref()));
+    assert_eq!(rt.flow_scope_issues()[0].code, "test_record_refused");
+    assert!(matches!(
+        rt.check_install_gate(&run).unwrap(),
+        Gate::Deferred
+    ));
+    assert!(
+        rt.shared
+            .flow_head_slots
+            .lock()
+            .unwrap()
+            .contains(&("other".into(), 1))
+    );
+    let initial = {
+        let sent = daemon.sent.lock().unwrap();
+        assert!(sent[0].full);
+        assert_eq!(sent[0].records.len(), 2);
+        sent[0]
+            .records
+            .iter()
+            .find(|record| record.attributes.flow_id.as_deref() == Some("needed"))
+            .unwrap()
+            .clone()
+    };
+    *daemon.refused_flow.lock().unwrap() = None;
+    assert!(!publisher.reconcile(rt, wire.as_ref()));
+    assert!(rt.flow_scope_issues().is_empty());
+    assert!(matches!(rt.check_install_gate(&run).unwrap(), Gate::Open));
+    assert!(!daemon.sent.lock().unwrap()[1].full);
+    rt.store()
+        .write(|tx| {
+            crate::install::revoke(tx, "needed", 1, "test", 1)?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(!publisher.reconcile(rt, wire.as_ref()));
+    assert!(daemon.sent.lock().unwrap()[2].ends.iter().any(|end| end.scope_ref == initial.scope_ref && end.scope_epoch == initial.scope_epoch));
+    daemon.connection.fetch_add(1, Ordering::SeqCst);
+    daemon.synced.store(false, Ordering::SeqCst);
+    let mut restarted = ScopePublisher::default();
+    assert!(!restarted.reconcile(rt, wire.as_ref()));
+    let sent = daemon.sent.lock().unwrap();
+    assert!(sent[3].full);
+    assert_eq!(sent[3].records.len(), 1);
+    assert_eq!(
+        sent[3].records[0].attributes.flow_id.as_deref(),
+        Some("other")
+    );
+    assert!(
+        sent[3].records[0].scope_epoch
+            > sent[0]
+                .records
+                .iter()
+                .find(|record| record.attributes.flow_id.as_deref() == Some("other"))
+                .unwrap()
+                .scope_epoch
+    );
+}
+
+#[test]
+fn scope_target_modules_match_prefrontal_manifest_cases() {
+    let core = basal_host::core_identity::CORE_MODULE;
+    for (manifest, bindings, expected) in [
+        (
+            json!({"llm":{},"browser":{"origins":["https://example.com"]},"ops":[{"module":"plexus","op":"read"},{"module":"broca","op":"send"}],"carriers":[{"principal":{"kind":"direct"}}]}),
+            None,
+            vec!["broca", "cerebellum", "plexus", core],
+        ),
+        (
+            json!({"ops":[{"module":"prefrontal-core","op":"work.unsettled"}],"trigger":{"events":[{"module":"prefrontal-core","event":"route_fact"}]}}),
+            None,
+            vec![core],
+        ),
+        (
+            json!({"trigger":{"events":[{"module":"plexus","name":"github_ci_job_failed","version":1},{"module":"plexus","name":"github_pr_changed","version":1},{"module":"entorhinal","name":"changed","version":1}]},"ops":[{"module":"plexus","op":"read"}]}),
+            None,
+            vec!["entorhinal", "plexus", core],
+        ),
+        (
+            json!({"trigger":{"events":[{"module":"$params.provider","name":"changed","version":1}]}}),
+            Some(json!({"provider":"synapse"})),
+            vec![core, "synapse"],
+        ),
+    ] {
+        assert_eq!(
+            source::target_modules(&manifest, bindings.as_ref())
+                .unwrap()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+    let ops: Vec<_> = (0..16)
+        .map(|i| json!({"module":format!("target-{i}"),"op":"read"}))
+        .collect();
+    assert_eq!(
+        source::target_modules(&json!({"ops":ops}), None)
+            .unwrap_err()
+            .refusal_code(),
+        Some("flow_scope_too_many_targets")
+    );
+    assert_eq!(
+        source::target_modules(
+            &json!({"ops":[{"module":"$params.module"}]}),
+            Some(&json!({}))
+        )
+        .unwrap_err()
+        .refusal_code(),
+        Some("flow_scope_param_invalid")
+    );
+}
+
+#[test]
+fn scope_publisher_keeps_only_live_pending_instances_and_uses_bound_targets() {
+    let fixture = TestRuntime::new();
+    let rt = &fixture.rt;
+    let manifest =
+        json!({"ops":[{"module":"$params.module"},{"module":"without-flow-support"}]}).to_string();
+    let hash = crate::ids::code_hash("return 1", &manifest);
+    rt.store().write(|tx| {
+        tx.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('approvals_import_done','1')", [])?;
+        tx.execute("INSERT INTO package_versions(package,version,script,manifest,code_hash,registered_at)
+            VALUES('parent',1,'return 1',?1,?2,0)", rusqlite::params![manifest,hash.as_slice()])?;
+        tx.execute("INSERT INTO package_approvals(package,version,state,code_hash,install_id)
+            VALUES('parent',1,'pending',?1,'parent-install')", [hash.as_slice()])?;
+        for (flow, module) in [("one", "plexus"), ("two", "synapse")] {
+            tx.execute("INSERT INTO flows(flow_id,owner,approved_version,created_at,package) VALUES(?1,'ALF',1,0,'parent')", [flow])?;
+            tx.execute("INSERT INTO instance_install_ids(flow_id,version,install_id) VALUES(?1,1,?2)", rusqlite::params![flow,format!("id-{flow}")])?;
+            tx.execute("INSERT INTO template_instances(flow_id,params,expires_at,grant_guards) VALUES(?1,?2,?3,'[]')",
+                rusqlite::params![flow,json!({"module":module}).to_string(),i64::MAX])?;
+        }
+        Ok(())
+    }).unwrap();
+    let run = rt
+        .fixture_run(
+            "legacy",
+            "one",
+            1,
+            "return 1",
+            &manifest,
+            crate::run_records::State::new(0),
+        )
+        .unwrap();
+    let daemon = ScopeDaemon::new(rt);
+    let wire: Arc<dyn Transport> = daemon.clone();
+    rt.start_flow_scope_authority(&wire);
+    let mut publisher = ScopePublisher::default();
+    assert!(!publisher.reconcile(rt, wire.as_ref()));
+    {
+        let sent = daemon.sent.lock().unwrap();
+        assert_eq!(sent[0].records.len(), 1);
+        let record = &sent[0].records[0];
+        assert_eq!(record.attributes.flow_install_id.as_deref(), Some("id-one"));
+        assert_eq!(
+            record.attributes.flow_code_hash,
+            Some(crate::ids::hex(&hash))
+        );
+        assert_eq!(record.attributes.agent_id.as_deref(), Some("ALF"));
+        assert!(record.attributes.delegates);
+        assert_eq!(
+            record.carriers[0].targets.as_ref().unwrap(),
+            &["plexus", "prefrontal", "striatum"]
+        );
+    }
+    assert!(matches!(
+        rt.check_install_gate(&run).unwrap(),
+        Gate::Deferred
+    ));
+    rt.store().write(|tx| {
+        tx.execute("UPDATE package_approvals SET state='approved',catalog_held=1 WHERE package='parent'", [])?;
+        Ok(())
+    }).unwrap();
+    assert!(!publisher.reconcile(rt, wire.as_ref()));
+    {
+        let sent = daemon.sent.lock().unwrap();
+        assert_eq!(sent[1].records.len(), 1);
+        let record = &sent[1].records[0];
+        assert_eq!(record.attributes.flow_install_id.as_deref(), Some("id-two"));
+        assert_eq!(
+            record.carriers[0].targets.as_ref().unwrap(),
+            &["prefrontal", "striatum", "synapse"]
+        );
+    }
+    rt.store()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE template_instances SET expires_at=0 WHERE flow_id='one'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(!publisher.reconcile(rt, wire.as_ref()));
+    let sent = daemon.sent.lock().unwrap();
+    assert_eq!(sent[2].ends[0].scope_ref, sent[0].records[0].scope_ref);
+}
+
+#[test]
+fn scope_target_lease_enforces_audience_and_prefrontal_window() {
+    use basal_host::{CallRequest, target_scope::TargetCall};
+    let fixture = TestRuntime::new();
+    let rt = &fixture.rt;
+    let manifest = json!({"audience":{"kind":"agent","id":"ALF"},"deadline":"2m",
+        "ops":[{"module":"plexus","op":"send","for_target":"delegate"}]})
+    .to_string();
+    seed(rt, "target-flow", &manifest, true);
+    let daemon = ScopeDaemon::new(rt);
+    let wire: Arc<dyn Transport> = daemon.clone();
+    rt.start_flow_scope_authority(&wire);
+    let mut publisher = ScopePublisher::default();
+    assert!(!publisher.reconcile(rt, wire.as_ref()));
+    let session = daemon.flow_scope_session().unwrap();
+    let request = CallRequest {
+        flow_id: "target-flow".into(),
+        flow_version: Some(1),
+        run_id: "run".into(),
+        position: 1,
+        kind: basal_proto::CallKind::OpFor {
+            module: "plexus".into(),
+            op: "send".into(),
+        },
+        args: basal_proto::JsonText::new("{}").unwrap(),
+        idempotency_key: "key".into(),
+        attempt: 1,
+    };
+    let now = rt.config.clock.now_ms();
+    let mut call = TargetCall {
+        agent: "SYNAPSE".into(),
+        version: 1,
+        expires_at_ms: now + 100_000,
+        args: json!({}),
+        replay: false,
+    };
+    let result = || rt.authorize_target(wire.as_ref(), &request, &call, session, None);
+    assert!(
+        matches!(result(), Err(error) if error.refusal_code() == Some("sink_target_not_in_audience"))
+    );
+    call.agent = "ALF".into();
+    call.expires_at_ms = now + 250_000;
+    assert!(
+        matches!(rt.authorize_target(wire.as_ref(), &request, &call, session, None), Err(error) if error.refusal_code() == Some("scope_expiry_too_far"))
+    );
+    call.expires_at_ms = now + 100_000;
+    let first = rt
+        .authorize_target(wire.as_ref(), &request, &call, session, None)
+        .unwrap();
+    assert!(first.scope.delegates);
+    assert_eq!(
+        first.targets.into_iter().collect::<Vec<_>>(),
+        ["plexus", "prefrontal"]
+    );
+    call.expires_at_ms = first.scope.expires_at_ms;
+    let reused = rt
+        .authorize_target(wire.as_ref(), &request, &call, session, None)
+        .unwrap();
+    assert_eq!(first.scope.scope_ref, reused.scope.scope_ref);
+    assert_eq!(first.scope.epoch, reused.scope.epoch);
+    rt.store()
+        .write(|tx| {
+            crate::install::revoke(tx, "target-flow", 1, "test", 1)?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        matches!((first.verify_current)(), Err(error) if error.refusal_code() == Some("flow_not_approved"))
+    );
+    assert!(!publisher.reconcile(rt, wire.as_ref()));
+}

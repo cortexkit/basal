@@ -1,9 +1,11 @@
 //! Target scopes are shared across runs, but each run pins its first usable ref.
 
-use crate::{flow_scope::FlowScope, transport::WireError};
+use crate::{
+    flow_scope::{FlowScope, ScopeSession, basal_principal},
+    transport::WireError,
+};
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
-use subc_protocol::Principal;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,11 +29,9 @@ pub struct TargetScope {
 }
 
 impl TargetScope {
-    pub fn selector(&self, core_module: &str) -> FlowScope {
+    pub fn selector(&self) -> FlowScope {
         FlowScope {
-            owner: Principal::Reserved {
-                module_id: core_module.into(),
-            },
+            owner: basal_principal(),
             scope_ref: self.scope_ref.clone(),
             epoch: self.epoch,
         }
@@ -40,6 +40,25 @@ impl TargetScope {
         format!("target:{}", self.scope_ref)
     }
 }
+
+type TargetResultReporter = Box<dyn FnOnce(Option<(String, String)>) + Send>;
+
+pub struct TargetLease {
+    pub scope: TargetScope,
+    pub targets: BTreeSet<String>,
+    pub verify_current: Box<dyn FnOnce() -> Result<(), WireError> + Send>,
+    pub report_result: TargetResultReporter,
+    pub retire: Box<dyn FnOnce() -> Result<(), WireError> + Send>,
+}
+
+pub type TargetAuthorizer = dyn Fn(
+        &crate::CallRequest,
+        &TargetCall,
+        ScopeSession,
+        Option<&str>,
+    ) -> Result<TargetLease, WireError>
+    + Send
+    + Sync;
 
 #[derive(Default)]
 pub struct TargetScopes {
@@ -51,6 +70,17 @@ pub struct TargetScopes {
 }
 
 impl TargetScopes {
+    pub(crate) fn pinned(&self, run: &str, agent: &str) -> Option<&str> {
+        self.pins
+            .get(&(run.into(), agent.into()))
+            .map(|scope| scope.scope_ref.as_str())
+    }
+
+    pub(crate) fn pin(&mut self, run: &str, agent: &str, scope: TargetScope, now: i64) {
+        self.pins.retain(|_, pinned| pinned.expires_at_ms > now);
+        self.pins.insert((run.into(), agent.into()), scope);
+    }
+
     pub fn take_retired(&mut self) -> Vec<String> {
         std::mem::take(&mut self.retired)
     }
@@ -164,7 +194,7 @@ fn target_error(error: WireError) -> WireError {
         "flow_target_scope_principal_refused" => RefusalReason::FlowTargetScopePrincipalRefused,
         _ => return error,
     };
-    let mut refusal = FlowRefusal::new(reason, crate::subc_catalog::CORE, "flow.target_scope");
+    let mut refusal = FlowRefusal::new(reason, "basal", "scope.apply");
     refusal.detail = detail.filter(|value| value.to_string().len() <= 4096);
     WireError::Typed(refusal)
 }

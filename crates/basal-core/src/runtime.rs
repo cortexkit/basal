@@ -255,6 +255,8 @@ pub(crate) struct Shared {
 
     pub(crate) flow_routes: Mutex<()>,
     pub(crate) flow_head_slots: crate::gate::HeadSlots,
+    pub(crate) flow_scope_enabled: AtomicBool,
+    pub(crate) flow_scope_progress: Mutex<crate::flow_scope::ScopeProgress>,
     /// Deferred runs and when they may be checked again. In memory: a restart
     /// checks every run at once.
     pub(crate) gate_backoff: Mutex<HashMap<String, crate::gate::Backoff>>,
@@ -489,6 +491,8 @@ impl Runtime {
 
             flow_routes: Mutex::new(()),
             flow_head_slots: Default::default(),
+            flow_scope_enabled: AtomicBool::new(false),
+            flow_scope_progress: Default::default(),
             gate_backoff: Mutex::new(HashMap::new()),
             install_holds: Mutex::new(HashMap::new()),
             event_scope_warnings: Mutex::new(EventScopeWarnings::default()),
