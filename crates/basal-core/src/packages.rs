@@ -42,6 +42,14 @@ pub struct CatalogRegistration {
     abilities: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogPinState {
+    Fresh,
+    Stale,
+    Revoked,
+}
+
 pub struct Registration {
     pub package: String,
     pub version: u32,
@@ -475,6 +483,61 @@ impl Runtime {
         })
     }
 
+    /// Applies a pin report without changing the version's approval, except to revoke it.
+    pub fn report_package_catalog_status(
+        &self,
+        package: &str,
+        version: u32,
+        state: CatalogPinState,
+        observed_at_ms: i64,
+        catalog: Option<&Value>,
+    ) -> Result<bool, PackageError> {
+        let catalog = match state {
+            CatalogPinState::Fresh => None,
+            _ => catalog.map(Value::to_string),
+        };
+        let now_ms = self.config().clock.now_ms();
+        decide(self, |tx| {
+            let row = tx
+                .query_row(
+                    "SELECT catalog_values IS NOT NULL, state='revoked', catalog_observed_at_ms \
+                     FROM package_approvals WHERE package=?1 AND version=?2",
+                    params![package, version],
+                    |r| {
+                        Ok((
+                            r.get::<_, bool>(0)?,
+                            r.get::<_, bool>(1)?,
+                            r.get::<_, Option<i64>>(2)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((registered_with_catalog, revoked, watermark)) = row else {
+                return Err(refused("version_unregistered"));
+            };
+            if !registered_with_catalog {
+                return Err(refused("invalid_params"));
+            }
+            if revoked {
+                return Ok(false);
+            }
+            // Revocation must take effect even if a newer observation arrived first.
+            if state == CatalogPinState::Revoked {
+                if !install::revoke(tx, package, version, "catalog pin revoked", now_ms)? {
+                    return Ok(false);
+                }
+            } else if watermark.is_some_and(|watermark| observed_at_ms <= watermark) {
+                return Ok(false);
+            }
+            tx.execute(
+                "UPDATE package_approvals SET catalog_held=?3, catalog=?4, catalog_observed_at_ms=?5 \
+                 WHERE package=?1 AND version=?2",
+                params![package, version, state == CatalogPinState::Stale, catalog, observed_at_ms],
+            )?;
+            Ok(true)
+        })
+    }
+
     pub fn get_package(&self, package: &str, version: u32) -> Result<Value, PackageError> {
         self.store().read(|c| {
             let Some(p) = get(c, package, version)? else { return Ok(None); };
@@ -656,5 +719,128 @@ impl Runtime {
             }
             Ok(reply)
         })
+    }
+}
+
+#[cfg(test)]
+mod catalog_status_tests {
+    use super::*;
+    use crate::run_driver::Gate;
+    use crate::runtime_authorization_regressions::TestRuntime;
+    use crate::{Admission, RevokeCause};
+    use basal_proto::JsonText;
+
+    #[test]
+    fn catalog_status_holds_and_revokes_instance_runs() {
+        let fixture = TestRuntime::new();
+        let rt = &fixture.rt;
+        rt.recover().unwrap();
+        let manifest = json!({
+            "id":"watch", "version":1, "purpose":"Test catalog pins",
+            "explanation":"Exercises catalog holds and revocation without a live reporter.",
+            "trigger":{"schedule":{"interval":"1m"}}
+        });
+        let registration = CatalogRegistration {
+            install_id: "watch-v1".into(),
+            name: "@example/watch".into(),
+            version: "1.0.0".into(),
+            abilities: vec![],
+        };
+        rt.register_package_with_catalog("return 1;", &manifest.to_string(), Some(&registration))
+            .unwrap();
+
+        let apply = |state, at, catalog| {
+            rt.report_package_catalog_status("watch", 1, state, at, catalog)
+                .unwrap()
+        };
+        let stored = || {
+            rt.store()
+                .read(|c| {
+                    Ok(c.query_row(
+                        "SELECT state, catalog_held, catalog, catalog_observed_at_ms \
+                         FROM package_approvals WHERE package='watch' AND version=1",
+                        [],
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, bool>(1)?,
+                                r.get::<_, Option<String>>(2)?,
+                                r.get::<_, Option<i64>>(3)?,
+                            ))
+                        },
+                    )?)
+                })
+                .unwrap()
+        };
+        let stale = json!({"state":"held","code":"catalog_status_stale","stale_since_ms":20});
+        assert!(apply(CatalogPinState::Stale, 20, Some(&stale)));
+        assert_eq!(
+            stored(),
+            ("pending".into(), true, Some(stale.to_string()), Some(20))
+        );
+
+        rt.approve_package_fixture("watch", 1).unwrap();
+        let instance = rt.ensure_instance("watch", 1, "ALF", 1).unwrap();
+        let flow = instance["flow_id"].as_str().unwrap();
+        rt.set_test_flow_head_ready(flow, 1, true);
+        let Admission::Admitted { run_id } =
+            rt.admit_trigger(flow, "queued", JsonText::null()).unwrap()
+        else {
+            panic!("expected an admitted instance run");
+        };
+        let live = rt
+            .store()
+            .read(|c| crate::run_store_sql::live(c, &run_id))
+            .unwrap()
+            .unwrap();
+        let gate = || rt.check_install_gate(&live).unwrap();
+
+        assert!(matches!(gate(), Gate::Deferred));
+        assert!(!apply(CatalogPinState::Fresh, 19, None));
+        assert!(!apply(CatalogPinState::Fresh, 20, None));
+        assert_eq!(
+            stored(),
+            ("approved".into(), true, Some(stale.to_string()), Some(20))
+        );
+        assert!(matches!(gate(), Gate::Deferred));
+
+        assert!(apply(CatalogPinState::Fresh, 21, None));
+        assert_eq!(stored(), ("approved".into(), false, None, Some(21)));
+        assert!(matches!(gate(), Gate::Open));
+        let cards: u32 = rt
+            .store()
+            .read(|c| Ok(c.query_row("SELECT count(*) FROM package_cards", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(cards, 0);
+
+        let revoked = json!({"state":"revoked","reason":"compromised"});
+        assert!(apply(CatalogPinState::Revoked, 21, Some(&revoked)));
+        assert!(!apply(CatalogPinState::Fresh, 22, None));
+        assert!(!apply(CatalogPinState::Stale, 23, Some(&stale)));
+        assert!(!apply(CatalogPinState::Revoked, 24, None));
+        assert_eq!(
+            stored(),
+            ("revoked".into(), false, Some(revoked.to_string()), Some(21))
+        );
+        assert!(matches!(
+            gate(),
+            Gate::Revoked {
+                cause: RevokeCause::AlreadyRevoked,
+                ..
+            }
+        ));
+        assert_eq!(rt.flow(flow).unwrap().unwrap().approved_version, None);
+        let (schedule, revocations) = rt
+            .store()
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT state, (SELECT count(*) FROM instance_revocations WHERE flow_id=?1 AND version=1) \
+                     FROM schedules WHERE flow_id=?1",
+                    [flow],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!((schedule.as_str(), revocations), ("disabled", 1));
     }
 }

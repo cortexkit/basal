@@ -78,6 +78,11 @@ pub const OPERATIONS: &[(&str, ManagementOperationKind, &str)] = &[
         "Return exact registered package bytes; core only.",
     ),
     (
+        "package.catalog_status",
+        ManagementOperationKind::Mutate,
+        "Report a fresh, stale or revoked catalog pin for a registered package version; prefrontal only. Does not grant approval.",
+    ),
+    (
         "flow.instance.ensure",
         ManagementOperationKind::Mutate,
         "Ensure an agent's approved package version, ordered by generation; core only. A pending version is retryable.",

@@ -6,7 +6,7 @@ The daemon delivers agent-facing `codemode` calls directly to basal; prefrontal 
 
 Basal routes to `prefrontal` and admits only `reserved:prefrontal` as that module. Stored flow, template and package versions may still name `prefrontal-core` in their approved bytes; basal uses `prefrontal` when running those versions without changing their bytes or approval hash. New manifest bytes must use `prefrontal`. Re-sending an identical stored version remains idempotent.
 
-Package management is not agent-relayed: `package.register` is available to the attested operator and core; `package.get`, `flow.instance.ensure`, and `flow.instance.remove` are core-only. The attested operator is a caller on a route the daemon stamps as the reserved `callosum` module, the operator's own module. A plain local caller is a process holding the daemon's direct connection key, on a route with no scope, which the daemon cannot vouch for. A plain local caller refused any of these receives `operator_attestation_required`, consistently with the other management operations; other unauthorized callers receive `not_permitted`. See [package manifests](packages.md).
+Package management is not agent-relayed: `package.register` is available to the attested operator and core; `package.get`, `package.catalog_status`, `flow.instance.ensure`, and `flow.instance.remove` are core-only. The attested operator is a caller on a route the daemon stamps as the reserved `callosum` module, the operator's own module. A plain local caller is a process holding the daemon's direct connection key, on a route with no scope, which the daemon cannot vouch for. A plain local caller refused any of these receives `operator_attestation_required`, consistently with the other management operations; other unauthorized callers receive `not_permitted`. See [package manifests](packages.md).
 
 Shapes below use type names, `|` for alternatives, and a one-element array to describe each array item. `?` on a request key means optional. Reply keys are always present unless a key is marked optional with `?`. `object` and `any` describe open JSON values.
 
@@ -156,6 +156,20 @@ The reply includes `package`, `version`, `code_hash`, `new`, and `outcome`: `car
 `catalog.abilities` must name keys declared by the manifest, or the call refuses `invalid_params`. The catalog values and `install_id` are fixed by the first registration; basal mints the id if `catalog` is omitted. Supplying different catalog values on a repeat (including adding them later), or supplying an id already held by another version, refuses `catalog_conflict`. A package cannot use an installed flow's id, and `flow.install` cannot use a package's id; both refuse `flow_id_taken`.
 
 On a repeat with the same bytes, basal checks the catalog identity first, then refuses `version_revoked` for a revoked version or returns `approved` or `declined` without filing another card. A filed card is returned unchanged; if the send was not confirmed, basal resends the same attempt. An expired, refused, withdrawn or definitively unsent card can be refiled with the same registration id. If consent is unavailable, the version stays pending and the call refuses `consent_unavailable` with `{"retryable":true}`; repeat the registration to retry.
+
+## package.catalog_status
+
+Only the daemon-attested `reserved:prefrontal` caller may report the status of a package's catalog pin. Reports can apply to pending versions but never grant approval or request consent.
+
+```json
+{"package":"string","version":"integer","state":"fresh|stale|revoked","observed_at_ms":"integer","catalog?":"object"}
+```
+
+`observed_at_ms` is the reporter's observation time in Unix milliseconds. A `stale` report holds instance runs and stores the optional `catalog` status details (for example `{"state":"held","code":"catalog_status_stale","stale_since_ms":900100}`). A `fresh` report omits `catalog` and clears both the hold and the stored details. If the reporter goes quiet, the last applied state stands.
+
+The reply is `{"applied":true}` if the report took effect, or `{"applied":false}` if the observation is no newer than the stored one or the version is already revoked. `revoked` applies even if its observation time is older than or equal to the stored one. It revokes the version and its instances and stops their schedules for that version. No later report can undo a revocation.
+
+An unregistered version refuses `version_unregistered` with `{"retryable":true}`; retry after registering it. A version registered without `catalog` values refuses `invalid_params`.
 
 ## flow.instance.end
 

@@ -14,7 +14,7 @@
 //! | `flow.instantiate` | yes, with `agent_id` | no | for itself only | for itself only | yes, with `agent_id` |
 //! | `flow.instance.end` | any template instance | no | own template instances | no | any template instance |
 //! | `package.register` | yes | no | no | no | yes |
-//! | `package.get`, `flow.instance.ensure`, `flow.instance.remove` | no | no | no | no | yes |
+//! | `package.get`, `package.catalog_status`, `flow.instance.ensure`, `flow.instance.remove` | no | no | no | no | yes |
 //! | `attribution.read` | no | no | no | no | no (only attested `reserved:astrocyte`) |
 //!
 //! The operator is the daemon-attested `reserved:callosum`; a local caller
@@ -38,6 +38,7 @@ use std::time::Duration;
 use basal_core::card_render;
 use basal_core::cards::{Filing, FilingAttempt};
 use basal_core::manifest::{Manifest, ManifestError, duration_ms};
+use basal_core::packages::CatalogPinState;
 use basal_core::{Actor, CoreError, InstallError, InstallRequest, Resolution};
 use basal_host::consent::{InstallKind, PreparedStatement};
 use basal_host::{ConsentError, HostOutcome, InstallCard};
@@ -408,6 +409,7 @@ impl Module {
             | "package.get"
             | "flow.instance.ensure"
             | "flow.instance.remove" => self.op_package(caller, method, params),
+            "package.catalog_status" => self.op_package_catalog_status(caller, params),
             "flow.instantiate" => self.op_instantiate(caller, params),
             "flow.instance.end" => self.op_end_instance(caller, params),
             "flow.instance.live" => self.op_live_instances(caller, params),
@@ -765,6 +767,42 @@ impl Module {
         result.map_err(|e| self.package_error(e))
     }
 
+    fn op_package_catalog_status(&self, caller: &Caller, params: Value) -> OpResult {
+        if *caller != Caller::Core {
+            return Err(OpError::not_permitted("package.catalog_status", caller));
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Params {
+            package: String,
+            version: u32,
+            state: CatalogPinState,
+            observed_at_ms: i64,
+            catalog: Option<Value>,
+        }
+        if params.get("catalog").is_some_and(|v| !v.is_object()) {
+            return Err(invalid_params("catalog must be an object"));
+        }
+        let p: Params = serde_json::from_value(params).map_err(invalid_params)?;
+        if p.package.is_empty() || p.version == 0 {
+            return Err(invalid_params("package and positive version are required"));
+        }
+        if p.state == CatalogPinState::Fresh && p.catalog.is_some() {
+            return Err(invalid_params("fresh reports must omit catalog"));
+        }
+        let applied = self
+            .rt
+            .report_package_catalog_status(
+                &p.package,
+                p.version,
+                p.state,
+                p.observed_at_ms,
+                p.catalog.as_ref(),
+            )
+            .map_err(|e| self.package_error(e))?;
+        Ok(json!({"applied": applied}))
+    }
+
     fn package_error(&self, e: basal_core::packages::PackageError) -> OpError {
         match e {
             basal_core::packages::PackageError::Install(e) => {
@@ -784,7 +822,9 @@ impl Module {
                     .or_else(|| {
                         matches!(
                             code,
-                            basal_host::catalog::AGENT_REGISTRY_UNAVAILABLE | "version_pending"
+                            basal_host::catalog::AGENT_REGISTRY_UNAVAILABLE
+                                | "version_pending"
+                                | "version_unregistered"
                         )
                         .then(|| json!({"retryable": true}))
                     }),
@@ -2203,4 +2243,102 @@ struct InstalledVersion {
     manifest: String,
     author: String,
     loop_override: bool,
+}
+
+#[cfg(test)]
+mod catalog_status_tests {
+    use super::*;
+    use crate::module::{Hosts, ModuleConfig};
+    use crate::pool::{PoolConfig, ProcessSpawner};
+    use crate::process::WorkerLaunch;
+    use basal_core::{Config, Durability, NoHooks};
+    use basal_host::{MockCatalog, MockConsent, mock::MockHost};
+    use std::sync::Arc;
+    use subc_protocol::scope::ScopeKind;
+
+    #[test]
+    fn catalog_status_requires_prefrontal_and_catalog_registration() {
+        let dir = basal_testkit::harness::scratch("catalog-status-op");
+        let mut pool = PoolConfig::new(dir.join("unused-worker"), WorkerLaunch::Plain);
+        pool.warm_spares = 0;
+        let spawner = Arc::new(ProcessSpawner::new(&pool));
+        let module = Module::start(
+            ModuleConfig {
+                store_path: dir.join("store.db"),
+                durability: Durability::throwaway(),
+                runtime: Config::default(),
+                pool,
+                engine: Default::default(),
+                dry_run: crate::dryrun::DryRunConfig::new(dir.join("dry-run")),
+            },
+            Hosts {
+                host: Arc::new(MockHost::new()),
+                transport: Arc::new(crate::unconfigured::UnconfiguredTransport),
+                catalog: Arc::new(MockCatalog::standard()),
+                consent: Arc::new(MockConsent::new()),
+                hooks: Arc::new(NoHooks),
+            },
+            spawner,
+        )
+        .unwrap();
+        let method = "package.catalog_status";
+        let report = json!({"package":"watch","version":1,"state":"fresh","observed_at_ms":20});
+        for caller in [
+            Caller::Operator,
+            Caller::Local,
+            Caller::DevOperatorApp,
+            Caller::Module {
+                module_id: "cerebellum".into(),
+            },
+            Caller::Agent {
+                agent_id: "agent-watch".into(),
+                scope_ref: "head/watch".into(),
+                scope_kind: ScopeKind::Head,
+            },
+            Caller::Other("unverified".into()),
+        ] {
+            assert_eq!(
+                module.handle(&caller, method, report.clone()).unwrap_err(),
+                OpError::not_permitted(method, &caller)
+            );
+        }
+        let send = |params| module.handle(&Caller::Core, method, params);
+        let unknown = send(report.clone()).unwrap_err();
+        assert_eq!(unknown.code, "version_unregistered");
+        assert_eq!(unknown.detail, Some(json!({"retryable":true})));
+
+        let manifest = |id| {
+            json!({
+                "id":id, "version":1, "purpose":"Test catalog reports",
+                "explanation":"Exercises package catalog report intake without filing cards.",
+                "trigger":{"schedule":{"interval":"1m"}}
+            })
+            .to_string()
+        };
+        module
+            .rt
+            .register_package("return 1;", &manifest("plain"))
+            .unwrap();
+        let mut plain = report.clone();
+        plain["package"] = json!("plain");
+        let error = send(plain).unwrap_err();
+        assert_eq!(error.code, "invalid_params");
+        assert!(error.detail.is_none());
+
+        let catalog = serde_json::from_value(json!({
+            "install_id":"watch-v1","name":"@example/watch","version":"1.0.0","abilities":[]
+        }))
+        .unwrap();
+        module
+            .rt
+            .register_package_with_catalog("return 1;", &manifest("watch"), Some(&catalog))
+            .unwrap();
+        let mut approval = report.clone();
+        approval["state"] = json!("approved");
+        assert_eq!(send(approval).unwrap_err().code, "invalid_params");
+        assert_eq!(send(report.clone()).unwrap(), json!({"applied":true}));
+        assert_eq!(send(report).unwrap(), json!({"applied":false}));
+        drop(module);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
