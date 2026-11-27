@@ -394,6 +394,9 @@ fn owed_refile_migration_preserves_populated_v60_approvals_and_revocation_events
         .with_conn(|conn| {
             assert_eq!(snapshots.map(|sql| rows(conn, sql)), expected);
             assert!(rows(conn, "SELECT * FROM owed_card_refiles").is_empty());
+            conn.execute("INSERT INTO owed_card_refiles(kind,id,version,attempt,install_id,enrolled_at_ms,reason) VALUES ('flow','plain',4,3,'install-id',100,'newest')", [])?;
+            assert_eq!(rows(conn, "SELECT reason FROM owed_card_refiles"), [vec!["newest".to_owned().into()]]);
+            assert!(conn.execute("UPDATE owed_card_refiles SET reason='unknown'", []).is_err());
             assert_eq!(import_done(conn), None);
             Ok(())
         })

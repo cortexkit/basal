@@ -62,6 +62,7 @@ pub struct Diagnostics {
     pub done: bool,
     pub owed: u64,
     pub findings: Vec<Finding>,
+    pub refile_findings: Vec<Finding>,
 }
 
 impl Runtime {
@@ -88,6 +89,7 @@ impl Runtime {
                     .transpose()
                     .map_err(|e| CoreError::Corrupt(e.to_string()))?
                     .unwrap_or_default(),
+                refile_findings: crate::switch_refile::findings(conn)?,
             })
         })
     }
@@ -564,10 +566,17 @@ impl Import<'_, '_> {
                     }
                 }
             }
+            let reason = if p.needs_card {
+                Some("missing_proof")
+            } else if Some(p.version) == newest_pending
+                && approved.max(approved_after).is_none_or(|v| v < p.version)
+            {
+                Some("newest")
+            } else {
+                None
+            };
             if p.eligible
-                && (p.needs_card
-                    || (Some(p.version) == newest_pending
-                        && approved_after.is_none_or(|v| v < p.version)))
+                && let Some(reason) = reason
             {
                 let install_id = if p.had_identity {
                     // The old id still names this attempt in the snapshot. A
@@ -588,7 +597,7 @@ impl Import<'_, '_> {
                 } else {
                     p.install_id
                 };
-                self.owe("flow", id, p.version, p.attempt, &install_id)?;
+                self.owe("flow", id, p.version, p.attempt, &install_id, reason)?;
             }
         }
         Ok(())
@@ -601,15 +610,16 @@ impl Import<'_, '_> {
         version: u32,
         previous: Option<u32>,
         install_id: &str,
+        reason: &str,
     ) -> Result<()> {
         let attempt = previous
             .unwrap_or(0)
             .checked_add(1)
             .ok_or_else(|| CoreError::Corrupt("install attempt overflow".into()))?;
         self.tx.execute(
-            "INSERT INTO owed_card_refiles(kind,id,version,attempt,install_id,enrolled_at_ms)
-            VALUES (?1,?2,?3,?4,?5,?6)",
-            params![kind, id, version, attempt, install_id, self.now],
+            "INSERT INTO owed_card_refiles(kind,id,version,attempt,install_id,enrolled_at_ms,reason)
+            VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![kind, id, version, attempt, install_id, self.now, reason],
         )?;
         Ok(())
     }
@@ -628,12 +638,11 @@ struct LocalPackage {
 }
 
 fn local_packages(tx: &Transaction<'_>) -> Result<Vec<LocalPackage>> {
-    let mut stmt = tx.prepare("SELECT p.package,p.version,p.code_hash,p.state,p.install_id,
+    let instance_runs = crate::switch_refile::INSTANCE_RUNS;
+    let mut stmt = tx.prepare(&format!("SELECT p.package,p.version,p.code_hash,p.state,p.install_id,
         NULLIF(MAX(COALESCE(p.attempt,0),COALESCE(c.attempt,0)),0),c.state,c.rejected_reason,
-        EXISTS(SELECT 1 FROM instance_install_ids i JOIN flows f USING(flow_id)
-            WHERE f.package=p.package AND i.version=p.version AND f.removed=0
-              AND NOT EXISTS(SELECT 1 FROM instance_revocations r WHERE r.flow_id=i.flow_id AND r.version=i.version))
-        FROM package_approvals p LEFT JOIN package_cards c USING(package,version) ORDER BY p.package,p.version")?;
+        {instance_runs}
+        FROM package_approvals p LEFT JOIN package_cards c USING(package,version) ORDER BY p.package,p.version"))?;
     Ok(stmt
         .query_map([], |r| {
             Ok(LocalPackage {
@@ -699,12 +708,19 @@ impl Import<'_, '_> {
             for p in pending {
                 // A newer approval does not replace the version an instance
                 // already runs or supply proof for a separate exported approval.
+                let reason = if p.needs_card {
+                    Some("missing_proof")
+                } else if p.materialized {
+                    Some("instance")
+                } else if newest == Some(p.version) && approved.is_none_or(|v| v < p.version) {
+                    Some("newest")
+                } else {
+                    None
+                };
                 if p.eligible
-                    && (p.needs_card
-                        || p.materialized
-                        || (newest == Some(p.version) && approved.is_none_or(|v| v < p.version)))
+                    && let Some(reason) = reason
                 {
-                    self.owe("package", &id, p.version, p.attempt, &p.install_id)?;
+                    self.owe("package", &id, p.version, p.attempt, &p.install_id, reason)?;
                 }
             }
         }
@@ -723,7 +739,8 @@ impl Import<'_, '_> {
             self.finding("package", id, v, "identity_mismatch");
         }
         let exported_id = matching.and_then(|e| e.version.install_id.as_deref());
-        let id_mismatch = self.package_identity(p, exported_id)? != Match::Same;
+        let identity = self.package_identity(p, exported_id)?;
+        let id_mismatch = identity != Match::Same;
         if id_mismatch {
             self.finding("package", id, v, "install_id_mismatch");
         }
@@ -809,7 +826,7 @@ impl Import<'_, '_> {
             attempt,
             install_id,
             eligible: !mismatch
-                && (!id_mismatch || approved_there)
+                && (!id_mismatch || (identity == Match::Collision && approved_there))
                 && p.card_state.as_deref() != Some("declined")
                 && !(p.card_state.as_deref() == Some("rejected") && p.refusal.is_none()),
             needs_card: approved_there,

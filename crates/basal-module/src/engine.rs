@@ -29,6 +29,11 @@ use basal_host::Consent;
 use basal_host::approvals_export::ExportError;
 use basal_host::transport::Transport;
 
+struct ApprovalSwitch {
+    export: Option<Arc<dyn Transport>>,
+    filer: Arc<crate::ops::InstallFiler>,
+}
+
 use crate::fatal::Fatal;
 use crate::metrics::Metrics;
 use crate::pool::{Binding, Pool, PoolError};
@@ -114,7 +119,7 @@ struct Inner {
     // None prevents new engine threads. Register under this lock so shutdown
     // cannot miss a thread between its spawn and its handle being saved.
     threads: Mutex<Option<Vec<thread::JoinHandle<()>>>>,
-    approvals_export: Mutex<Option<Arc<dyn Transport>>>,
+    approval_switch: Mutex<Option<ApprovalSwitch>>,
     approvals_export_error: Mutex<Option<ExportError>>,
     #[cfg(test)]
     activation_exit: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -235,7 +240,7 @@ impl Engine {
                 progress: AtomicU64::new(0),
                 wake,
                 threads: Mutex::new(Some(Vec::new())),
-                approvals_export: Mutex::new(None),
+                approval_switch: Mutex::new(None),
                 approvals_export_error: Mutex::new(None),
                 #[cfg(test)]
                 activation_exit: Mutex::new(None),
@@ -637,20 +642,25 @@ impl Engine {
         (handle, EngineLoop { done: receiver })
     }
 
-    pub(crate) fn stage_approvals_import(&self, transport: Arc<dyn Transport>) {
-        *basal_proto::util::lock(&self.inner.approvals_export) = Some(transport);
+    pub(crate) fn stage_approval_switch(
+        &self,
+        export: Option<Arc<dyn Transport>>,
+        filer: Arc<crate::ops::InstallFiler>,
+    ) {
+        *basal_proto::util::lock(&self.inner.approval_switch) =
+            Some(ApprovalSwitch { export, filer });
     }
 
     pub(crate) fn approvals_export_error(&self) -> Option<ExportError> {
         *basal_proto::util::lock(&self.inner.approvals_export_error)
     }
 
-    fn run_approvals_import(&self, transport: &dyn Transport) {
+    fn run_approvals_import(&self, transport: &dyn Transport) -> bool {
         let mut backoff = ImportBackoff::default();
         let wake = &self.inner.wake;
         while !wake.snapshot().1 {
             match self.inner.rt.import_approvals(transport) {
-                Ok(ImportOutcome::Committed | ImportOutcome::AlreadyDone) => return,
+                Ok(ImportOutcome::Committed | ImportOutcome::AlreadyDone) => return true,
                 Ok(ImportOutcome::Blocked(error)) => {
                     *basal_proto::util::lock(&self.inner.approvals_export_error) = Some(error);
                 }
@@ -660,19 +670,50 @@ impl Engine {
                             .fatal
                             .raise(format!("committing approvals import: {error}"));
                     }
-                    return;
+                    return false;
                 }
             }
             let next = Instant::now() + backoff.on_failure();
             loop {
                 let (seen, stopped) = wake.snapshot();
                 if stopped {
-                    return;
+                    return false;
                 }
                 let Some(wait) = next.checked_duration_since(Instant::now()) else {
                     break;
                 };
                 wake.wait(seen, wait);
+            }
+        }
+        false
+    }
+
+    fn run_switch_refiles(&self, filer: &crate::ops::InstallFiler) {
+        let wake = &self.inner.wake;
+        loop {
+            let (seen, stopped) = wake.snapshot();
+            if stopped {
+                return;
+            }
+            let result = match self.inner.rt.next_switch_refile() {
+                Ok(None) => return,
+                Ok(Some((refile, due))) => {
+                    let now = self.inner.rt.config().clock.now_ms();
+                    if let Some(due) = due.filter(|due| *due > now) {
+                        wake.wait(seen, Duration::from_millis(due.saturating_sub(now) as u64));
+                        continue;
+                    }
+                    filer.try_refile(&refile)
+                }
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                if !wake.snapshot().1 {
+                    self.inner
+                        .fatal
+                        .raise(format!("processing switch refiles: {error}"));
+                }
+                return;
             }
         }
     }
@@ -697,11 +738,19 @@ impl Engine {
     pub fn spawn_loop(&self) -> EngineLoop {
         let mut threads = self.inner.threads.lock().unwrap_or_else(|p| p.into_inner());
         let threads = threads.as_mut().expect("cannot start a stopped engine");
-        if let Some(transport) = basal_proto::util::lock(&self.inner.approvals_export).take() {
-            // A stalled export must not prevent the scheduler from queuing work.
+        if let Some(switch) = basal_proto::util::lock(&self.inner.approval_switch).take() {
+            // A stalled export or card provider must not stop the scheduler.
             threads.push(
-                self.spawn_task(move |engine| engine.run_approvals_import(transport.as_ref()))
-                    .0,
+                self.spawn_task(move |engine| {
+                    if switch
+                        .export
+                        .as_ref()
+                        .is_none_or(|transport| engine.run_approvals_import(transport.as_ref()))
+                    {
+                        engine.run_switch_refiles(&switch.filer);
+                    }
+                })
+                .0,
             );
         }
         let (handle, observer) = self.spawn_task(|engine| {

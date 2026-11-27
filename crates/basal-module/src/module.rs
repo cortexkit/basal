@@ -69,12 +69,10 @@ pub struct Module {
     pub(crate) codemode: crate::codemode::Codemode,
     pub(crate) flow_transport: Arc<dyn basal_host::transport::Transport>,
     pub(crate) flow_tool_serial: Mutex<()>,
-    /// Serialize card preparation and sends, without holding the store writer
-    /// during side effects. Answers can settle an attempt while a send waits.
-    pub(crate) install_filing: Mutex<()>,
+    pub(crate) install_filer: Arc<crate::ops::InstallFiler>,
     pub(crate) install_settings: Arc<basal_host::install_settings::DaemonInstallSettings>,
     pub engine: Engine,
-    pub dry: DryRunner,
+    pub dry: Arc<DryRunner>,
     pub consent: Arc<dyn Consent>,
     pub catalog: Arc<dyn Catalog>,
     pub metrics: Arc<Metrics>,
@@ -272,10 +270,7 @@ impl Module {
             fatal.clone(),
             scheduler,
         );
-        if !imported {
-            engine.stage_approvals_import(hosts.transport.clone());
-        }
-        let dry = DryRunner::new(
+        let dry = Arc::new(DryRunner::new(
             rt.clone(),
             hosts.catalog.clone(),
             hosts.host.clone(),
@@ -283,6 +278,18 @@ impl Module {
             config.dry_run,
             runtime_config,
             metrics.clone(),
+        ));
+        let install_filer = Arc::new(crate::ops::InstallFiler {
+            rt: rt.clone(),
+            dry: dry.clone(),
+            consent: hosts.consent.clone(),
+            catalog: hosts.catalog.clone(),
+            fatal: fatal.clone(),
+            serial: Mutex::new(()),
+        });
+        engine.stage_approval_switch(
+            (!imported).then(|| hosts.transport.clone()),
+            install_filer.clone(),
         );
         let decisions = Arc::new(DecisionApplier {
             rt: Mutex::new(Some(rt.clone())),
@@ -313,7 +320,7 @@ impl Module {
             codemode,
             flow_transport: hosts.transport,
             flow_tool_serial: Mutex::new(()),
-            install_filing: Mutex::new(()),
+            install_filer,
             install_settings: Arc::default(),
             engine,
             dry,

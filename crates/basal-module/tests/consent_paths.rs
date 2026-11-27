@@ -37,10 +37,13 @@ struct Plane {
 struct State {
     listed: bool,
     install_listed: bool,
+    catalog_reads: u64,
     calls: Vec<(String, String, Value)>,
     planes: BTreeMap<String, Plane>,
     fail_request: bool,
     fail_install: Option<WireError>,
+    vault_not_found: bool,
+    export_records: Vec<Value>,
     wrong_statement_install: bool,
     prepared: BTreeMap<String, String>,
     fail_ack: bool,
@@ -94,7 +97,8 @@ impl Wire {
 impl Transport for Wire {
     fn catalog(&self) -> Result<Value, WireError> {
         basal_core::run_store::lock_order::assert_lock_free();
-        let state = self.0.lock().unwrap();
+        let mut state = self.0.lock().unwrap();
+        state.catalog_reads += 1;
         let mut modules = Vec::new();
         if state.listed {
             modules.push(json!({"module_id":PROVIDER,"capabilities":{"provides":["consent/v1"]}}));
@@ -114,8 +118,19 @@ impl Transport for Wire {
         state
             .calls
             .push((provider.into(), method.into(), params.clone()));
+        if method == "flow.approvals_export" {
+            assert_eq!(provider, "prefrontal");
+            assert_eq!(params, json!({"limit":200}));
+            return Ok(json!({"records":state.export_records,"next":null}));
+        }
         if method == "secret.request_flow_approval" {
             assert_eq!(provider, "claustrum");
+            if state.vault_not_found {
+                return Err(WireError::Refused {
+                    code: "not_found".into(),
+                    message: "secret is absent".into(),
+                });
+            }
             let request_id = "01HF7YAT000000000000000001";
             let mut flow = params["flow"].clone();
             state.prepared.insert(
@@ -252,6 +267,7 @@ struct Rig {
     dir: std::path::PathBuf,
     config: basal_module::module::ModuleConfig,
     wire: Arc<Wire>,
+    catalog: Arc<MockCatalog>,
     consent: Arc<CingulateConsent>,
 }
 
@@ -285,13 +301,13 @@ impl Rig {
             dir,
             config,
             wire,
+            catalog: Arc::new(MockCatalog::standard()),
             consent,
         };
         rig.start();
         rig
     }
     fn start(&mut self) {
-        let catalog = Arc::new(MockCatalog::standard());
         let host: Arc<dyn basal_host::Host> = if self.wire.0.lock().unwrap().install_listed {
             Arc::new(basal_host::routing::RoutingHost::new(
                 Arc::new(basal_host::routing::ModuleOpsHost::new(
@@ -311,7 +327,7 @@ impl Rig {
                 Hosts {
                     transport: Arc::new(basal_module::unconfigured::UnconfiguredTransport),
                     host,
-                    catalog,
+                    catalog: self.catalog.clone(),
                     consent: self.consent.clone(),
                     hooks: Arc::new(basal_core::NoHooks),
                 },
@@ -992,6 +1008,501 @@ fn direct_install(rig: &Rig, id: &str, secrets: bool) -> Result<Value, basal_mod
         "flow.install",
         json!({"script":"return 1;","manifest":manifest.to_string()}),
     )
+}
+
+fn switch_manifest(id: &str, version: u32) -> Value {
+    let mut manifest = json!({"id":id,"version":version,"explanation":"Checks install consent and settlement.",
+        "purpose":"Switch refile test","trigger":{"schedule":{"interval":"1h"}}});
+    if version > 1 {
+        manifest["changes"] = json!("Updates the script.");
+    }
+    manifest
+}
+
+fn switch_pending_flow(rig: &Rig, author: &str, manifest: Value) -> basal_core::Installed {
+    rig.m()
+        .rt
+        .install(&basal_core::InstallRequest {
+            script: "return 1;".into(),
+            manifest: manifest.to_string(),
+            author: author.into(),
+            loop_override: false,
+        })
+        .unwrap()
+}
+
+fn switch_cell(rig: &Rig, sql: &str) -> String {
+    rig.m()
+        .rt
+        .store()
+        .read(|c| Ok(c.query_row(sql, [], |r| r.get(0))?))
+        .unwrap()
+}
+
+fn switch_import(rig: &Rig, mut records: Vec<Value>) {
+    records.push(json!({"kind":"install_policy","self":"ask","workspace":"ask","net_hosts":[]}));
+    rig.wire.0.lock().unwrap().export_records = records;
+    rig.m()
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute("DELETE FROM meta WHERE key='approvals_import_done'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        rig.m().rt.import_approvals(rig.wire.as_ref()).unwrap(),
+        basal_core::approvals_import::Outcome::Committed
+    );
+}
+
+#[track_caller]
+fn switch_wait(mut predicate: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !predicate() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "switch worker did not reach the expected state"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn switch_findings(rig: &Rig, check: &str) -> Vec<Value> {
+    rig.m()
+        .handle(
+            &basal_module::caller::Caller::Core,
+            "diagnostics.findings",
+            json!({}),
+        )
+        .unwrap()["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|finding| finding["check"] == check)
+        .cloned()
+        .collect()
+}
+
+fn advance_switch(rig: &Rig, ms: i64) {
+    rig.config.runtime.clock.advance(ms);
+    // The manual clock does not wake the engine; issue a work signal so it
+    // reads the changed deadline without a wall-clock wait.
+    rig.m().rt.agent_move_changed();
+}
+
+#[test]
+fn switch_refile_after_commit_restart_files_only_the_latest_matching_flow() {
+    let mut rig = Rig::with_install(true);
+    let v1 = switch_pending_flow(&rig, "operator", switch_manifest("roll", 1));
+    let v2 = switch_pending_flow(&rig, "operator", switch_manifest("roll", 2));
+    let v3 = switch_pending_flow(&rig, "operator", switch_manifest("roll", 3));
+    rig.m()
+        .rt
+        .approve("roll", 1, &v1.code_hash, "operator")
+        .unwrap();
+    let old_id = switch_cell(
+        &rig,
+        "SELECT install_id FROM installs WHERE flow_id='roll' AND version=3",
+    );
+    let hash = |v: &basal_core::Installed| basal_module::card::code_hash_hex(&v.code_hash);
+    let row = |v: &basal_core::Installed, state, attempt, approval| {
+        json!({"kind":"flow","flow_id":"roll","version":v.version,
+        "state":state,"code_hash":hash(v),"attempt":attempt,"approval":approval,"author":{"kind":"operator"},"audience":{"kind":"global"}})
+    };
+    switch_import(
+        &rig,
+        vec![
+            row(&v1, "active", 2, json!({"kind":"card"})),
+            row(&v2, "pending", 3, Value::Null),
+            row(&v3, "pending", 4, Value::Null),
+        ],
+    );
+    assert_eq!(
+        switch_cell(
+            &rig,
+            "SELECT version || ':' || attempt || ':' || reason FROM owed_card_refiles"
+        ),
+        "3:5:newest"
+    );
+    assert_eq!(switch_findings(&rig, "switch_incomplete").len(), 1);
+    let new_id = switch_cell(&rig, "SELECT install_id FROM owed_card_refiles");
+    assert_ne!(new_id, old_id);
+    assert!(rig.wire.calls_to("cingulate", "consent.request").is_empty());
+    rig.restart();
+    let _engine = rig.m().engine.spawn_loop();
+    switch_wait(|| rig.m().rt.approvals_import_diagnostics().unwrap().owed == 0);
+    let requests = rig.wire.calls_to("cingulate", "consent.request");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["binding"]["version"], 3);
+    assert_eq!(requests[0]["binding"]["attempt"], 5);
+    assert_eq!(
+        switch_cell(
+            &rig,
+            "SELECT install_id FROM install_cards WHERE flow_id='roll' AND version=3 AND attempt=5"
+        ),
+        new_id
+    );
+    assert_eq!(
+        requests[0]["flow_install"]["author"],
+        json!({"operator":true})
+    );
+    assert_eq!(
+        switch_cell(
+            &rig,
+            "SELECT state FROM installs WHERE flow_id='roll' AND version=2"
+        ),
+        "validated"
+    );
+    assert!(switch_findings(&rig, "switch_incomplete").is_empty());
+}
+
+#[test]
+fn switch_refile_package_restarts_during_outage_and_resends_unknown_attempt_unchanged() {
+    let mut rig = Rig::with_install(true);
+    let package = rig
+        .m()
+        .rt
+        .register_package("return 1;", &switch_manifest("pkg", 1).to_string())
+        .unwrap();
+    let registration_id = switch_cell(
+        &rig,
+        "SELECT install_id FROM package_approvals WHERE package='pkg'",
+    );
+    switch_import(
+        &rig,
+        vec![
+            json!({"kind":"package","package_id":"pkg","version":1,"state":"pending",
+        "code_hash":package["code_hash"],"attempt":4,"install_id":registration_id}),
+        ],
+    );
+    rig.wire.0.lock().unwrap().install_listed = false;
+    let catalog_reads = rig.wire.0.lock().unwrap().catalog_reads;
+    let _engine = rig.m().engine.spawn_loop();
+    let retry = || format!("1:{}:5", common::T0 + 30_000);
+    let sql =
+        "SELECT tries || ':' || COALESCE(retry_at,0) || ':' || attempt FROM owed_card_refiles";
+    switch_wait(|| {
+        switch_cell(&rig, sql) == retry()
+            && rig.wire.0.lock().unwrap().catalog_reads > catalog_reads
+    });
+    assert!(rig.wire.calls_to("cingulate", "consent.request").is_empty());
+    assert_eq!(switch_findings(&rig, "switch_incomplete").len(), 1);
+    {
+        let mut wire = rig.wire.0.lock().unwrap();
+        wire.install_listed = true;
+        wire.fail_install = Some(WireError::TimedOut("accepted but reply lost".into()));
+    }
+    advance_switch(&rig, 30_000);
+    switch_wait(|| {
+        switch_cell(
+            &rig,
+            "SELECT COALESCE((SELECT send_result FROM package_cards WHERE package='pkg'),'')",
+        ) == "unknown"
+    });
+    assert_eq!(
+        switch_cell(&rig, sql),
+        format!("2:{}:5", common::T0 + 90_000)
+    );
+    rig.restart();
+    let _engine = rig.m().engine.spawn_loop();
+    advance_switch(&rig, 59_999);
+    assert_eq!(rig.wire.calls_to("cingulate", "consent.request").len(), 1);
+    advance_switch(&rig, 1);
+    switch_wait(|| rig.m().rt.approvals_import_diagnostics().unwrap().owed == 0);
+    let requests = rig.wire.calls_to("cingulate", "consent.request");
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0], requests[1]);
+    assert_eq!(requests[1]["binding"]["attempt"], 5);
+    assert_eq!(
+        switch_cell(
+            &rig,
+            "SELECT install_id FROM package_cards WHERE package='pkg' AND version=1 AND attempt=5"
+        ),
+        registration_id
+    );
+    assert_eq!(
+        rig.wire.0.lock().unwrap().planes["cingulate"].cards.len(),
+        1
+    );
+    let mut answer = basal_host::consent::InstallAnswer {
+        kind: basal_host::consent::InstallKind::Package,
+        elicitation_id: "el_1".into(),
+        dedup_key: requests[1]["dedup_key"].as_str().map(str::to_owned),
+        subject: "pkg".into(),
+        version: 1,
+        code_hash: package["code_hash"].as_str().unwrap().into(),
+        binding: requests[1]["binding"].clone(),
+        attempt: 4,
+        choice: basal_host::consent::InstallChoice::Approved,
+    };
+    answer.binding["attempt"] = json!(4);
+    let path = DecisionPath::Consent("cingulate".into());
+    rig.m().rt.answer_install_on(&path, &answer).unwrap();
+    assert_eq!(
+        switch_cell(
+            &rig,
+            "SELECT state FROM package_approvals WHERE package='pkg'"
+        ),
+        "pending"
+    );
+    answer.attempt = 5;
+    answer.binding = requests[1]["binding"].clone();
+    assert!(rig.m().rt.answer_install_on(&path, &answer).unwrap());
+    assert_eq!(
+        switch_cell(
+            &rig,
+            "SELECT state || ':' || install_id FROM package_approvals WHERE package='pkg'"
+        ),
+        format!("approved:{registration_id}")
+    );
+}
+
+#[test]
+fn switch_refile_rechecks_agent_registry_and_preserves_verified_author() {
+    let mut rig = Rig::with_install(true);
+    rig.catalog.add_named_agent("SYNAPSE", "Synapse");
+    rig.catalog.add_agent("retired");
+    switch_pending_flow(&rig, "SYNAPSE", switch_manifest("active-agent", 1));
+    switch_pending_flow(&rig, "retired", switch_manifest("retired-agent", 1));
+    rig.m()
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE installs SET author='absent-agent' WHERE flow_id='retired-agent'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    switch_import(&rig, vec![]);
+    rig.catalog
+        .fail_agent_registry(Some(WireError::NeverSent("registry offline".into())));
+    let _engine = rig.m().engine.spawn_loop();
+    switch_wait(|| {
+        switch_cell(
+            &rig,
+            "SELECT CAST(SUM(tries) AS TEXT) FROM owed_card_refiles",
+        ) == "2"
+    });
+    rig.restart();
+    assert!(rig.wire.calls_to("cingulate", "consent.request").is_empty());
+    rig.catalog.fail_agent_registry(None);
+    let _engine = rig.m().engine.spawn_loop();
+    advance_switch(&rig, 30_000);
+    switch_wait(|| rig.m().rt.approvals_import_diagnostics().unwrap().owed == 0);
+    let requests = rig.wire.calls_to("cingulate", "consent.request");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0]["flow_install"]["author"],
+        json!({"kind":"agent","agent_id":"SYNAPSE","name":"Synapse"})
+    );
+    assert!(requests[0].get("subject").is_none());
+    let findings = switch_findings(&rig, "switch_refile_failed");
+    assert_eq!(
+        findings[0]["samples"],
+        json!([{"kind":"flow","id":"retired-agent","version":1,"code":"author_retired"}])
+    );
+    assert_eq!(
+        switch_cell(
+            &rig,
+            "SELECT state FROM installs WHERE flow_id='retired-agent'"
+        ),
+        "validated"
+    );
+}
+
+#[test]
+fn switch_refile_drops_closed_versions_and_records_definitive_refusals() {
+    let rig = Rig::with_install(true);
+    let approved = switch_pending_flow(&rig, "operator", switch_manifest("approved-later", 1));
+    for id in ["revoked-later", "removed-later", "old-changes"] {
+        switch_pending_flow(&rig, "operator", switch_manifest(id, 1));
+    }
+    switch_pending_flow(&rig, "operator", switch_manifest("old-changes", 2));
+    let mut secret = switch_manifest("vault-missing", 1);
+    secret["net"] = json!({"fetch":[{"host":"x.test","methods":["GET"]}]});
+    secret["secrets"] = json!([{"name":"key","target":{"scheme":"https","host":"x.test","path":"/repos/a"},"methods":["GET"]}]);
+    switch_pending_flow(&rig, "operator", secret);
+    rig.m().rt.store().write(|tx| {
+        tx.execute("UPDATE installs SET manifest=json_set(manifest,'$.changes',?1) WHERE flow_id='old-changes' AND version=2", ["📝".repeat(301)])?;
+        Ok(())
+    }).unwrap();
+    let old_vault_id = switch_cell(
+        &rig,
+        "SELECT install_id FROM installs WHERE flow_id='vault-missing'",
+    );
+    switch_import(&rig, vec![]);
+    assert_eq!(rig.m().rt.approvals_import_diagnostics().unwrap().owed, 5);
+    assert_eq!(
+        switch_cell(
+            &rig,
+            &format!(
+                "SELECT CAST(count(*) AS TEXT) FROM outbox WHERE body LIKE '%{old_vault_id}%'"
+            )
+        ),
+        "1"
+    );
+    rig.m()
+        .rt
+        .approve("approved-later", 1, &approved.code_hash, "operator")
+        .unwrap();
+    rig.m()
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE installs SET revoked_at=?1 WHERE flow_id='revoked-later'",
+                [common::T0],
+            )?;
+            tx.execute(
+                "UPDATE flows SET removed=1 WHERE flow_id='removed-later'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    rig.wire.0.lock().unwrap().vault_not_found = true;
+    let _engine = rig.m().engine.spawn_loop();
+    switch_wait(|| rig.m().rt.approvals_import_diagnostics().unwrap().owed == 0);
+    assert!(rig.wire.calls_to("cingulate", "consent.request").is_empty());
+    assert_eq!(rig.wire.calls("secret.request_flow_approval").len(), 1);
+    let mut failures: Vec<_> = rig
+        .m()
+        .rt
+        .approvals_import_diagnostics()
+        .unwrap()
+        .refile_findings
+        .into_iter()
+        .map(|f| (f.id, f.code))
+        .collect();
+    failures.sort();
+    assert_eq!(
+        failures,
+        [
+            ("approved-later".into(), "refile_ineligible".into()),
+            ("old-changes".into(), "approval_text_too_long".into()),
+            ("removed-later".into(), "refile_ineligible".into()),
+            ("revoked-later".into(), "refile_ineligible".into()),
+            ("vault-missing".into(), "not_found".into()),
+        ]
+    );
+    assert_eq!(
+        switch_cell(
+            &rig,
+            "SELECT group_concat(flow_id || ':' || state, ',') FROM (SELECT flow_id,state FROM installs WHERE flow_id IN ('vault-missing','old-changes') AND (flow_id='vault-missing' OR version=2) ORDER BY flow_id)"
+        ),
+        "old-changes:validated,vault-missing:validated"
+    );
+    assert!(switch_findings(&rig, "switch_incomplete").is_empty());
+}
+
+#[test]
+fn switch_refile_rehearsal_on_copy_retries_pin_and_drains_revoked_refill() {
+    use basal_module::caller::Caller;
+
+    let mut rig = Rig::with_install(true);
+    switch_pending_flow(&rig, "operator", switch_manifest("pending-at-step-one", 1));
+    let source = rig.config.store_path.clone();
+    drop(rig.module.take());
+    let copy = rig.dir.join("cutover-copy.db");
+    std::fs::copy(&source, &copy).unwrap();
+
+    // No import has been committed yet. Reopening the original checks the
+    // pending version remains available on rollback.
+    rig.consent = Arc::new(CingulateConsent::new(rig.wire.clone()));
+    rig.start();
+    assert_eq!(
+        switch_cell(
+            &rig,
+            "SELECT state FROM installs WHERE flow_id='pending-at-step-one'"
+        ),
+        "validated"
+    );
+    assert_eq!(rig.m().rt.approvals_import_diagnostics().unwrap().owed, 0);
+    drop(rig.module.take());
+    rig.config.store_path = copy;
+    rig.consent = Arc::new(CingulateConsent::new(rig.wire.clone()));
+    rig.start();
+    rig.m()
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute("DELETE FROM meta WHERE key='approvals_import_done'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let pending = rig
+        .m()
+        .handle(&Caller::Core, "flow.revoked_install_ids", json!({}))
+        .unwrap_err();
+    assert_eq!(pending.code, "import_pending");
+    assert_eq!(pending.detail, Some(json!({"retryable":true})));
+    switch_import(
+        &rig,
+        vec![
+            json!({"kind":"flow","flow_id":"not-stored","version":1,"state":"revoked",
+        "code_hash":"01".repeat(32),"install_id":"revoked-between-steps","author":{"kind":"operator"},"audience":{"kind":"global"}}),
+        ],
+    );
+    let refilled = rig
+        .m()
+        .handle(
+            &Caller::Core,
+            "flow.revoked_install_ids",
+            json!({"limit":1}),
+        )
+        .unwrap();
+    assert_eq!(
+        refilled,
+        json!({"install_ids":["revoked-between-steps"],"next":null})
+    );
+
+    let pin = json!({"package":"from-catalog","version":1,"state":"stale","observed_at_ms":12,"catalog":{"state":"held"}});
+    let early = rig
+        .m()
+        .handle(&Caller::Core, "package.catalog_status", pin.clone())
+        .unwrap_err();
+    assert_eq!(early.code, "version_unregistered");
+    assert_eq!(early.detail, Some(json!({"retryable":true})));
+    let register = json!({"script":"return 1;","manifest":switch_manifest("from-catalog",1).to_string(),
+        "catalog":{"install_id":"catalog-install-id","name":"from-catalog","version":"1.0","abilities":[]}});
+    let first = rig
+        .m()
+        .handle(&Caller::Core, "package.register", register.clone())
+        .unwrap();
+    let repeat = rig
+        .m()
+        .handle(&Caller::Core, "package.register", register)
+        .unwrap();
+    assert_eq!(first["install_id"], "catalog-install-id");
+    assert_eq!(first["new"], true);
+    assert_eq!(repeat["new"], false);
+    assert_eq!(repeat["card_id"], first["card_id"]);
+    assert_eq!(
+        rig.m()
+            .handle(&Caller::Core, "package.catalog_status", pin.clone())
+            .unwrap(),
+        json!({"applied":true})
+    );
+    assert_eq!(
+        rig.m()
+            .handle(&Caller::Core, "package.catalog_status", pin)
+            .unwrap(),
+        json!({"applied":false})
+    );
+    assert_eq!(
+        switch_cell(
+            &rig,
+            "SELECT catalog_held || ':' || catalog_observed_at_ms FROM package_approvals WHERE package='from-catalog'"
+        ),
+        "1:12"
+    );
+
+    let _engine = rig.m().engine.spawn_loop();
+    switch_wait(|| rig.m().rt.approvals_import_diagnostics().unwrap().owed == 0);
+    assert_eq!(rig.wire.calls_to("cingulate", "consent.request").len(), 2);
 }
 
 #[test]

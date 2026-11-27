@@ -91,6 +91,7 @@ pub struct CardInput<'a> {
     pub catalog: &'a [Value],
 }
 
+#[derive(Clone, Copy)]
 pub enum Author<'a> {
     Operator,
     Local,
@@ -98,6 +99,32 @@ pub enum Author<'a> {
         reference: &'a str,
         verified_name: &'a str,
     },
+    Agent {
+        id: &'a str,
+        name: Option<&'a str>,
+        saved_wire: Option<&'a Value>,
+    },
+}
+
+impl Author<'_> {
+    pub fn wire(self) -> Value {
+        match self {
+            Self::Operator => json!({"operator":true}),
+            Self::Local => json!({"local":true}),
+            Self::Scope { reference, .. } => json!({"scope":reference}),
+            Self::Agent {
+                saved_wire: Some(saved),
+                ..
+            } => saved.clone(),
+            Self::Agent { id, name, .. } => {
+                let mut wire = json!({"kind":"agent","agent_id":id});
+                if let Some(name) = name {
+                    wire["name"] = json!(name);
+                }
+                wire
+            }
+        }
+    }
 }
 
 /// Secret statements already checked by the filer against this attempt. Their
@@ -219,16 +246,13 @@ fn stored_manifest(text: &str) -> Result<(Identity, Value), RenderError> {
     Ok((identity, raw))
 }
 
-fn render(input: &CardInput<'_>, flow: Option<&FlowDetails<'_>>) -> Result<Value, RenderError> {
-    let version = &input.version;
-    let (manifest, raw) = stored_manifest(version.manifest_json)?;
-    let prior = input
-        .history
-        .approved
-        .as_ref()
-        .map(|version| stored_manifest(version.manifest_json))
-        .transpose()?;
-    let update = input.history.has_earlier_version || prior.is_some();
+/// Check the text before contacting the vault for an already stored version.
+pub fn check_stored_text(text: &str, update: bool) -> Result<(), RenderError> {
+    let (_, raw) = stored_manifest(text)?;
+    check_text(&raw, update)
+}
+
+fn check_text(raw: &Value, update: bool) -> Result<(), RenderError> {
     if update
         && let Some(note) = raw["changes"].as_str()
         && note.len() > MAX_CHANGES_BYTES
@@ -243,6 +267,20 @@ fn render(input: &CardInput<'_>, flow: Option<&FlowDetails<'_>>) -> Result<Value
             .to_string(),
         ));
     }
+    Ok(())
+}
+
+fn render(input: &CardInput<'_>, flow: Option<&FlowDetails<'_>>) -> Result<Value, RenderError> {
+    let version = &input.version;
+    let (manifest, raw) = stored_manifest(version.manifest_json)?;
+    let prior = input
+        .history
+        .approved
+        .as_ref()
+        .map(|version| stored_manifest(version.manifest_json))
+        .transpose()?;
+    let update = input.history.has_earlier_version || prior.is_some();
+    check_text(&raw, update)?;
 
     let id = &manifest.id;
     let number = manifest.version;
@@ -277,11 +315,7 @@ fn render(input: &CardInput<'_>, flow: Option<&FlowDetails<'_>>) -> Result<Value
     let (kind, target, dedup_key, approve, decline) = if let Some(flow) = flow {
         binding["flow_id"] = json!(id);
         card["flow_id"] = json!(id);
-        card["author"] = match &flow.author {
-            Author::Operator => json!({"operator":true}),
-            Author::Local => json!({"local":true}),
-            Author::Scope { reference, .. } => json!({"scope":reference}),
-        };
+        card["author"] = flow.author.wire();
         card["placement"] = raw["placement"].clone();
         card["warnings"] = flow.warnings.clone();
         card["dry_run_summary"] = flow.dry_run_summary.clone();
@@ -309,6 +343,9 @@ fn render(input: &CardInput<'_>, flow: Option<&FlowDetails<'_>>) -> Result<Value
             facts::reset(&mut presentation.facts, true);
         }
         facts::package_runs_as(&mut presentation.facts);
+        // Cingulate deduplicates pending cards only, scoped to the filing
+        // module. A card withdrawn by prefrontal cannot match basal's key.
+        // The binding still identifies this exact attempt.
         (
             "package",
             "package",

@@ -292,6 +292,11 @@ fn production_open_keeps_the_legacy_schema_and_meta() {
                 |r| r.get(0),
             )?;
             assert!(broca_sql.contains("REFERENCES journal"));
+            let required_reason: bool = conn.query_row(
+                "SELECT [notnull] FROM pragma_table_info('owed_card_refiles') WHERE name='reason' AND type='TEXT'",
+                [], |row| row.get(0),
+            )?;
+            assert!(required_reason);
             Ok(())
         })
         .unwrap();

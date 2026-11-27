@@ -33,12 +33,16 @@
 //! comes from the route the daemon stamped ([`crate::caller`]), never from a
 //! request field.
 
-use std::time::Duration;
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use basal_core::card_render;
 use basal_core::cards::{Filing, FilingAttempt};
 use basal_core::manifest::{Manifest, ManifestError, duration_ms};
 use basal_core::packages::CatalogPinState;
+use basal_core::switch_refile::{Refile, Subject};
 use basal_core::{Actor, CoreError, InstallError, InstallRequest, Resolution};
 use basal_host::consent::{InstallKind, PreparedStatement};
 use basal_host::{ConsentError, HostOutcome, InstallCard};
@@ -49,8 +53,8 @@ use serde_json::{Value, json};
 
 use crate::caller::{Caller, OPERATOR_MODULE};
 use crate::card::{self, CardInput, code_hash_hex};
-use crate::dryrun::{DryRunError, DryRunRequest, DryTrigger, Mode};
-use crate::fatal::{install_is_storage, is_storage};
+use crate::dryrun::{DryRunError, DryRunRequest, DryRunner, DryTrigger, Mode};
+use crate::fatal::{Fatal, install_is_storage, is_storage};
 use crate::module::Module;
 
 #[path = "phone_flows.rs"]
@@ -143,6 +147,16 @@ struct CardVersions {
     approved: Option<(String, String)>,
 }
 
+pub(crate) struct InstallFiler {
+    pub(crate) rt: basal_core::Runtime,
+    pub(crate) dry: Arc<DryRunner>,
+    pub(crate) consent: Arc<dyn basal_host::Consent>,
+    pub(crate) catalog: Arc<dyn basal_host::Catalog>,
+    pub(crate) fatal: Fatal,
+    /// One preparer/sender per store, shared with interactive installs.
+    pub(crate) serial: Mutex<()>,
+}
+
 impl CardVersions {
     fn render<'a>(
         &'a self,
@@ -186,7 +200,7 @@ fn agent_registry_unavailable(error: &basal_host::transport::WireError) -> OpErr
     .with_detail(Some(json!({"retryable": true})))
 }
 
-impl Module {
+impl InstallFiler {
     /// A core error as an op error. A storage failure also raises the fatal
     /// latch, which ends the process.
     fn core_error(&self, e: CoreError) -> OpError {
@@ -392,6 +406,16 @@ impl Module {
             InstallError::Store(inner) => self.core_error(inner),
             other => OpError::new("install_refused", format!("{other:?}")),
         }
+    }
+}
+
+impl Module {
+    fn core_error(&self, e: CoreError) -> OpError {
+        self.install_filer.core_error(e)
+    }
+
+    fn install_error(&self, e: InstallError) -> OpError {
+        self.install_filer.install_error(e)
     }
 
     /// Runs one op for `caller`.
@@ -827,7 +851,7 @@ impl Module {
     fn package_error(&self, e: basal_core::packages::PackageError) -> OpError {
         match e {
             basal_core::packages::PackageError::Install(e) => {
-                self.filing_error(InstallKind::Package, e)
+                self.install_filer.filing_error(InstallKind::Package, e)
             }
             basal_core::packages::PackageError::Store(e) => self.core_error(e),
             basal_core::packages::PackageError::Refused { code, current } => OpError::new(
@@ -1053,10 +1077,224 @@ impl Module {
         installed: basal_core::Installed,
         policy_facts: Vec<Value>,
     ) -> OpResult {
-        let _filing = self
-            .install_filing
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let filer = &self.install_filer;
+        let _filing = basal_proto::util::lock(&filer.serial);
+        let filing = filer.prepare_flow_filing(
+            card_author(caller)?,
+            manifest,
+            request,
+            &installed,
+            policy_facts,
+            None,
+        )?;
+        filer.finish_filing(
+            InstallKind::Flow,
+            &installed.flow_id,
+            installed.version,
+            &installed.code_hash,
+            installed.new,
+            filing,
+        )
+    }
+
+    /// Files or resumes the card of a package version already recorded by registration.
+    pub fn file_package_card(
+        &self,
+        id: &str,
+        version: u32,
+        hash: &[u8; 32],
+        new: bool,
+    ) -> OpResult {
+        self.file_package_card_inner(id, version, hash, new, false)
+    }
+
+    fn file_package_card_inner(
+        &self,
+        id: &str,
+        version: u32,
+        hash: &[u8; 32],
+        new: bool,
+        validated_for_card: bool,
+    ) -> OpResult {
+        let filer = &self.install_filer;
+        let _filing = basal_proto::util::lock(&filer.serial);
+        let filing = filer.prepare_package_filing(
+            id,
+            version,
+            || {
+                if !validated_for_card {
+                    self.rt
+                        .validate_package_for_card(id, version)
+                        .map_err(|e| self.package_error(e))?;
+                }
+                Ok(())
+            },
+            None,
+        )?;
+        let mut reply =
+            filer.finish_filing(InstallKind::Package, id, version, hash, new, filing)?;
+        reply
+            .as_object_mut()
+            .expect("install reply is an object")
+            .remove("flow_id");
+        reply["package"] = json!(id);
+        Ok(reply)
+    }
+}
+
+impl InstallFiler {
+    pub(crate) fn try_refile(&self, refile: &Refile) -> basal_core::Result<()> {
+        let _filing = basal_proto::util::lock(&self.serial);
+        let Some(subject) = self.rt.claim_switch_refile(refile)? else {
+            return Ok(());
+        };
+        let result = match refile.kind {
+            InstallKind::Flow => self.refile_flow(refile, &subject),
+            InstallKind::Package => self.refile_package(refile),
+        };
+        if let Err(error) = result {
+            // Filing dispositions and prepared-attempt refusals are recorded
+            // by the shared filer. These refusals can precede reservation.
+            if matches!(
+                error.code.as_str(),
+                "approval_text_too_long" | "author_retired"
+            ) {
+                self.rt.drop_switch_refile(refile, &error.code)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn refile_flow(&self, refile: &Refile, subject: &Subject) -> Result<(), OpError> {
+        let profile = match subject.author.as_str() {
+            "operator" | LOCAL_AUTHOR => None,
+            id => Some(
+                self.catalog
+                    .agent_profile(id)
+                    .map_err(|error| agent_registry_unavailable(&error))?
+                    .ok_or_else(|| {
+                        OpError::new(
+                            "author_retired",
+                            "the author is not in the live agent registry",
+                        )
+                    })?,
+            ),
+        };
+        let mut filing = self
+            .rt
+            .install_filing(refile.kind, &refile.id, refile.version)
+            .map_err(|e| self.install_error(e))?;
+        if matches!(filing, Filing::New) {
+            let stored = self.refile_versions(refile)?;
+            let manifest = Manifest::parse_stored(&stored.manifest)
+                .map_err(|e| self.core_error(CoreError::Corrupt(e.to_string())))?;
+            let request = InstallRequest {
+                script: stored.script,
+                manifest: stored.manifest,
+                author: subject.author.clone(),
+                loop_override: false,
+            };
+            let installed = basal_core::Installed {
+                flow_id: refile.id.clone(),
+                version: refile.version,
+                code_hash: subject.code_hash,
+                warnings: Vec::new(),
+                new: false,
+            };
+            let author = match subject.author.as_str() {
+                "operator" => card_render::Author::Operator,
+                LOCAL_AUTHOR => card_render::Author::Local,
+                id => card_render::Author::Agent {
+                    id,
+                    name: profile.as_ref().and_then(|profile| profile.name.as_deref()),
+                    saved_wire: subject.wire_author.as_ref(),
+                },
+            };
+            filing = self.prepare_flow_filing(
+                author,
+                &manifest,
+                &request,
+                &installed,
+                Vec::new(),
+                Some(refile),
+            )?;
+        }
+        self.send_filing(filing, Some(refile))?;
+        Ok(())
+    }
+
+    fn refile_package(&self, refile: &Refile) -> Result<(), OpError> {
+        let filing = self.prepare_package_filing(
+            &refile.id,
+            refile.version,
+            || {
+                self.refile_versions(refile)?;
+                Ok(())
+            },
+            Some(refile),
+        )?;
+        self.send_filing(filing, Some(refile))?;
+        Ok(())
+    }
+
+    fn refile_versions(&self, refile: &Refile) -> Result<CardVersions, OpError> {
+        let stored = self.card_versions(refile.kind, &refile.id, refile.version)?;
+        card_render::check_stored_text(
+            &stored.manifest,
+            stored.earlier || stored.approved.is_some(),
+        )
+        .map_err(|e| OpError::new(e.code, e.message))?;
+        Ok(stored)
+    }
+
+    fn begin_filing(
+        &self,
+        kind: InstallKind,
+        id: &str,
+        version: u32,
+        provider: &str,
+        fields: &Value,
+        refile: Option<&Refile>,
+    ) -> Result<Filing, OpError> {
+        match refile {
+            Some(refile) => self.rt.begin_switch_refile(refile, provider, fields),
+            None => self
+                .rt
+                .begin_install_filing(kind, id, version, provider, fields),
+        }
+        .map_err(|e| self.filing_error(kind, e))
+    }
+
+    fn fail_preparation(&self, attempt: &FilingAttempt, error: &OpError) -> Result<(), OpError> {
+        let refusal = matches!(
+            error.code.as_str(),
+            "invalid_params"
+                | "limit_exceeded"
+                | "not_found"
+                | "secret_setup_incomplete"
+                | "secret_statement_mismatch"
+                | "approval_text_too_long"
+        )
+        .then_some(error.code.as_str());
+        let finished = self
+            .rt
+            .finish_refile_preparation(attempt, refusal)
+            .map_err(|e| self.core_error(e))?;
+        if !finished && attempt.kind == InstallKind::Flow {
+            self.abandon_flow_preparation(attempt)?;
+        }
+        Ok(())
+    }
+
+    fn prepare_flow_filing(
+        &self,
+        author: card_render::Author<'_>,
+        manifest: &Manifest,
+        request: &InstallRequest,
+        installed: &basal_core::Installed,
+        policy_facts: Vec<Value>,
+        refile: Option<&Refile>,
+    ) -> Result<Filing, OpError> {
         let id = &installed.flow_id;
         let version = installed.version;
         let kind = InstallKind::Flow;
@@ -1080,26 +1318,23 @@ impl Module {
                 script: &request.script,
                 manifest_text: &request.manifest,
                 author: &request.author,
-                installed: &installed,
+                installed,
                 catalog: self.catalog.as_ref(),
                 dry_run,
             });
-            fields["wire_author"] = card_author(caller)?;
+            fields["wire_author"] = author.wire();
             if !policy_facts.is_empty() {
                 fields["policy_facts"] = json!(policy_facts);
             }
-            filing = self
-                .rt
-                .begin_install_filing(kind, id, version, &provider, &fields)
-                .map_err(|e| self.install_error(e))?;
+            filing = self.begin_filing(kind, id, version, &provider, &fields, refile)?;
             if let Filing::Send(attempt) = &filing
                 && attempt.request.is_none()
             {
-                let prepared = self.prepare_flow_card(caller, manifest, attempt, &catalog);
+                let prepared = self.prepare_flow_card(author, manifest, attempt, &catalog);
                 let (params, statements) = match prepared {
                     Ok(prepared) => prepared,
                     Err(error) => {
-                        self.abandon_flow_preparation(attempt)?;
+                        self.fail_preparation(attempt, &error)?;
                         return Err(error);
                     }
                 };
@@ -1112,14 +1347,7 @@ impl Module {
                 }
             }
         }
-        self.finish_filing(
-            kind,
-            id,
-            version,
-            &installed.code_hash,
-            installed.new,
-            filing,
-        )
+        Ok(filing)
     }
 
     fn abandon_flow_preparation(&self, attempt: &FilingAttempt) -> Result<(), OpError> {
@@ -1137,7 +1365,7 @@ impl Module {
 
     fn prepare_flow_card(
         &self,
-        caller: &Caller,
+        author: card_render::Author<'_>,
         manifest: &Manifest,
         attempt: &FilingAttempt,
         catalog: &[Value],
@@ -1178,19 +1406,6 @@ impl Module {
                 statement_b64url: &s.statement_b64url,
             })
             .collect();
-        let author = match caller {
-            Caller::Operator => card_render::Author::Operator,
-            Caller::Local | Caller::DevOperatorApp => card_render::Author::Local,
-            Caller::Agent {
-                scope_ref,
-                agent_id,
-                ..
-            } => card_render::Author::Scope {
-                reference: scope_ref,
-                verified_name: agent_id,
-            },
-            _ => return Err(OpError::not_permitted("flow.install", caller)),
-        };
         let (audience_name, workspace_name_error) = match &manifest.audience {
             Some(basal_core::manifest::Audience::Workspace { id }) => {
                 match self.catalog.workspace_name(id) {
@@ -1233,29 +1448,13 @@ impl Module {
         Ok((params, statements))
     }
 
-    /// Files or resumes the card of a package version already recorded by registration.
-    pub fn file_package_card(
+    fn prepare_package_filing(
         &self,
         id: &str,
         version: u32,
-        hash: &[u8; 32],
-        new: bool,
-    ) -> OpResult {
-        self.file_package_card_inner(id, version, hash, new, false)
-    }
-
-    fn file_package_card_inner(
-        &self,
-        id: &str,
-        version: u32,
-        hash: &[u8; 32],
-        new: bool,
-        validated_for_card: bool,
-    ) -> OpResult {
-        let _filing = self
-            .install_filing
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        validate_new: impl FnOnce() -> Result<(), OpError>,
+        refile: Option<&Refile>,
+    ) -> Result<Filing, OpError> {
         let kind = InstallKind::Package;
         let mut filing = self
             .rt
@@ -1264,34 +1463,27 @@ impl Module {
         if matches!(filing, Filing::New) {
             // A card that looked open during registration may have settled
             // before filing. Validate before replacing it, not before a resend.
-            if !validated_for_card {
-                self.rt
-                    .validate_package_for_card(id, version)
-                    .map_err(|e| self.package_error(e))?;
-            }
+            validate_new()?;
             let (provider, catalog) = self.consent.install_catalog().map_err(consent_refusal)?;
             let stored = self.card_versions(kind, id, version)?;
-            filing = self
-                .rt
-                .begin_install_filing(kind, id, version, &provider, &Value::Null)
-                .map_err(|e| self.filing_error(kind, e))?;
+            filing = self.begin_filing(kind, id, version, &provider, &Value::Null, refile)?;
             if let Filing::Send(attempt) = &filing
                 && attempt.request.is_none()
             {
-                let params = card_render::package(&stored.render(attempt, &catalog))
-                    .map_err(|e| OpError::new(e.code, e.message))?;
+                let params = match card_render::package(&stored.render(attempt, &catalog)) {
+                    Ok(params) => params,
+                    Err(error) => {
+                        let error = OpError::new(error.code, error.message);
+                        self.fail_preparation(attempt, &error)?;
+                        return Err(error);
+                    }
+                };
                 self.rt
                     .store_install_request(attempt, &params, &[])
                     .map_err(|e| self.core_error(e))?;
             }
         }
-        let mut reply = self.finish_filing(kind, id, version, hash, new, filing)?;
-        reply
-            .as_object_mut()
-            .expect("install reply is an object")
-            .remove("flow_id");
-        reply["package"] = json!(id);
-        Ok(reply)
+        Ok(filing)
     }
 
     fn filing_error(&self, kind: InstallKind, error: InstallError) -> OpError {
@@ -1326,21 +1518,17 @@ impl Module {
         }).map_err(|e| self.core_error(e))
     }
 
-    fn finish_filing(
-        &self,
-        kind: InstallKind,
-        id: &str,
-        version: u32,
-        hash: &[u8; 32],
-        new: bool,
-        mut filing: Filing,
-    ) -> OpResult {
+    fn send_filing(&self, mut filing: Filing, refile: Option<&Refile>) -> Result<Filing, OpError> {
         if let Filing::Send(attempt) = &filing {
-            if let Some(request) = self
-                .rt
-                .mark_install_sending(attempt)
-                .map_err(|e| self.core_error(e))?
-            {
+            let kind = attempt.kind;
+            let id = &attempt.card.flow_id;
+            let version = attempt.card.version;
+            let request = match refile {
+                Some(refile) => self.rt.mark_switch_refile_sending(attempt, refile),
+                None => self.rt.mark_install_sending(attempt),
+            }
+            .map_err(|e| self.core_error(e))?;
+            if let Some(request) = request {
                 let local_card = InstallCard {
                     card_id: attempt.card.card_id.clone(),
                     flow_id: id.into(),
@@ -1381,6 +1569,19 @@ impl Module {
                 .install_filing(kind, id, version)
                 .map_err(|e| self.filing_error(kind, e))?;
         }
+        Ok(filing)
+    }
+
+    fn finish_filing(
+        &self,
+        kind: InstallKind,
+        id: &str,
+        version: u32,
+        hash: &[u8; 32],
+        new: bool,
+        filing: Filing,
+    ) -> OpResult {
+        let filing = self.send_filing(filing, None)?;
         let (state, card, outcome, approval, install_id) = match filing {
             Filing::Approved { card, approval } => {
                 let install_id = if kind == InstallKind::Flow && approval["kind"] == "policy" {
@@ -1435,7 +1636,9 @@ impl Module {
         }
         Ok(reply)
     }
+}
 
+impl Module {
     fn op_install_revoked(&self, caller: &Caller, params: Value) -> OpResult {
         if !matches!(caller, Caller::Core) {
             return Err(OpError::new(
@@ -2229,11 +2432,18 @@ pub const LOCAL_AUTHOR: &str = "local:unverified";
 ///
 /// None of them carries a session (see [`crate::caller`] on why the route's
 /// bind session is not trusted).
-fn card_author(caller: &Caller) -> Result<Value, OpError> {
+fn card_author(caller: &Caller) -> Result<card_render::Author<'_>, OpError> {
     match caller {
-        Caller::Operator => Ok(json!({ "operator": true })),
-        Caller::Agent { scope_ref, .. } => Ok(json!({ "scope": scope_ref })),
-        Caller::Local | Caller::DevOperatorApp => Ok(json!({ "local": true })),
+        Caller::Operator => Ok(card_render::Author::Operator),
+        Caller::Agent {
+            scope_ref,
+            agent_id,
+            ..
+        } => Ok(card_render::Author::Scope {
+            reference: scope_ref,
+            verified_name: agent_id,
+        }),
+        Caller::Local | Caller::DevOperatorApp => Ok(card_render::Author::Local),
         Caller::Core | Caller::Module { .. } | Caller::Other(_) => {
             Err(OpError::not_permitted("flow.install", caller))
         }

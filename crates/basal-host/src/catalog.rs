@@ -79,6 +79,10 @@ pub struct EventDecl {
 /// is never a verdict about the agent: the caller should try again.
 pub const AGENT_REGISTRY_UNAVAILABLE: &str = "agent_registry_unavailable";
 
+pub struct AgentProfile {
+    pub name: Option<String>,
+}
+
 /// The declarations basal validates manifests against. Implementations
 /// must be safe to call from several threads.
 pub trait Catalog: Send + Sync {
@@ -149,6 +153,13 @@ pub trait Catalog: Send + Sync {
     /// Whether `agent` names a known agent. `Ok(false)` means the registry
     /// answered without it; a failed registry read must remain an error.
     fn agent_known(&self, agent: &str) -> Result<bool, crate::transport::WireError>;
+    /// Look up a live agent by its stored stable ID, not a display-name match.
+    fn agent_profile(&self, id: &str) -> Result<Option<AgentProfile>, crate::transport::WireError> {
+        Ok(self
+            .agent_id(id)?
+            .filter(|found| found == id)
+            .map(|_| AgentProfile { name: None }))
+    }
     /// Resolves an agent's display name or stable id to its stable id.
     /// `Ok(None)` means the registry answered and no agent has that name or
     /// id. A failed registry read must remain an error: it says nothing about
@@ -479,6 +490,26 @@ impl Catalog for MockCatalog {
 
     fn agent_known(&self, agent: &str) -> Result<bool, crate::transport::WireError> {
         Ok(self.agent_id(agent)?.is_some())
+    }
+
+    fn agent_profile(&self, id: &str) -> Result<Option<AgentProfile>, crate::transport::WireError> {
+        let entries = self.read();
+        if let Some(failure) = &entries.agent_registry_failure {
+            return Err(failure.clone());
+        }
+        Ok(entries
+            .agents
+            .get(id)
+            .filter(|found| found.as_str() == id)
+            .map(|_| AgentProfile {
+                name: entries
+                    .agents
+                    .iter()
+                    .filter(|(name, stable)| name.as_str() != id && stable.as_str() == id)
+                    .map(|(name, _)| name)
+                    .min()
+                    .cloned(),
+            }))
     }
 
     fn agent_id(&self, agent: &str) -> Result<Option<String>, crate::transport::WireError> {

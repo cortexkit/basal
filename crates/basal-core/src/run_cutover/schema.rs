@@ -429,6 +429,7 @@ INSERT OR IGNORE INTO package_tool_policies(package,version,module,op,policy)
             attempt INTEGER NOT NULL CHECK (attempt >= 1),
             install_id TEXT NOT NULL,
             enrolled_at_ms INTEGER NOT NULL,
+            reason TEXT NOT NULL CHECK (reason IN ('newest','instance','missing_proof')),
             retry_at INTEGER,
             tries INTEGER NOT NULL DEFAULT 0 CHECK (tries >= 0),
             PRIMARY KEY (kind,id,version)

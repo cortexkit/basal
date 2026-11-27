@@ -356,6 +356,14 @@ impl SubcCatalog {
 
     /// Resolves either public agent identifier through core's agent registry.
     pub fn resolve_agent(&self, agent: &str) -> Result<Option<String>, WireError> {
+        Ok(self.lookup_agent(agent, true)?.map(|(id, _)| id))
+    }
+
+    fn lookup_agent(
+        &self,
+        agent: &str,
+        allow_name: bool,
+    ) -> Result<Option<(String, crate::catalog::AgentProfile)>, WireError> {
         let module = CORE;
         let mut cursor: Option<String> = None;
         let mut seen = std::collections::BTreeSet::new();
@@ -376,10 +384,19 @@ impl SubcCatalog {
                     .and_then(Value::as_str)
                     .filter(|id| !id.is_empty())
                     .ok_or_else(|| WireError::Unreadable("agent.list agent_id missing".into()))?;
+                let name = entry
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty());
                 if id == agent {
-                    return Ok(Some(id.to_owned()));
+                    return Ok(Some((
+                        id.to_owned(),
+                        crate::catalog::AgentProfile {
+                            name: name.map(str::to_owned),
+                        },
+                    )));
                 }
-                if entry.get("name").and_then(Value::as_str) == Some(agent) {
+                if allow_name && name == Some(agent) {
                     named.insert(id.to_owned());
                 }
             }
@@ -387,7 +404,14 @@ impl SubcCatalog {
                 None | Some(Value::Null) => {
                     return match named.len() {
                         0 => Ok(None),
-                        1 => Ok(named.into_iter().next()),
+                        1 => Ok(named.into_iter().next().map(|id| {
+                            (
+                                id,
+                                crate::catalog::AgentProfile {
+                                    name: Some(agent.to_owned()),
+                                },
+                            )
+                        })),
                         _ => Err(WireError::Unreadable("ambiguous agent display name".into())),
                     };
                 }
@@ -524,6 +548,9 @@ impl Catalog for SubcCatalog {
     }
     fn agent_known(&self, agent: &str) -> Result<bool, WireError> {
         self.known_agent(agent)
+    }
+    fn agent_profile(&self, id: &str) -> Result<Option<crate::catalog::AgentProfile>, WireError> {
+        Ok(self.lookup_agent(id, false)?.map(|(_, profile)| profile))
     }
     fn agent_id(&self, agent: &str) -> Result<Option<String>, WireError> {
         self.resolve_agent(agent)

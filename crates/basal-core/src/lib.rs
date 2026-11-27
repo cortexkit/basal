@@ -102,6 +102,7 @@ pub mod schedule;
 pub mod schema;
 mod secret_revocation;
 mod staged_runtime;
+pub mod switch_refile;
 #[cfg(any(test, feature = "test-support"))]
 pub use staged_runtime::fixtures::CallInspection;
 pub mod state_epoch;

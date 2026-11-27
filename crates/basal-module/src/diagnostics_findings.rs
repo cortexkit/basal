@@ -190,6 +190,22 @@ fn reply_with(
             }));
             findings.push(f);
         }
+        if !import.refile_findings.is_empty() {
+            let mut f = finding(
+                "switch_refile_failed",
+                "version_refiling",
+                "warn",
+                "Some withdrawn approval cards were not refiled.",
+                "Inspect the version and refusal. A still-pending version can be uninstalled or replaced by a new version.",
+            );
+            f.count = import.refile_findings.len() as u64;
+            f.first_seen_ms = now;
+            f.last_seen_ms = now;
+            f.samples.extend(import.refile_findings.iter().take(SAMPLE_CAP).map(|version| {
+                json!({"kind":version.kind,"id":version.id,"version":version.version,"code":version.code})
+            }));
+            findings.push(f);
+        }
     }
     // The reader reconnects on purpose shortly before each bus credential
     // expires (about every 14 minutes) and is back within a second. A

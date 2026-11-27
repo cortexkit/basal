@@ -3,7 +3,7 @@ mod common;
 use basal_core::approvals_import::{Backoff, Outcome};
 use basal_core::packages::CatalogPinState;
 use basal_core::{ActivationEnd, Clock, Config, NoHooks, RunState, Runtime, Store};
-use basal_host::approvals_export::{ExportError, OP, Page, Record};
+use basal_host::approvals_export::{ExportError, OP};
 use basal_host::consent::{InstallAnswer, InstallChoice, InstallKind};
 use basal_host::flow_scope::flow_route_key;
 use basal_host::mock::MockHost;
@@ -713,16 +713,16 @@ fn import_adopts_exported_package_id_only_over_unbound_pending_id() {
         "local-3:withdrawn:4"
     );
     assert_eq!(
-        cell(
+        query_i64(
             &rt,
-            "SELECT install_id || ':' || attempt FROM owed_card_refiles WHERE version=3"
+            "SELECT count(*) FROM owed_card_refiles WHERE version=3"
         ),
-        "local-3:5"
+        0
     );
     assert_eq!(
         query_i64(
             &rt,
-            "SELECT count(*) FROM package_approvals p JOIN owed_card_refiles o ON (p.package,p.version,p.install_id)=(o.id,o.version,o.install_id) WHERE p.version=4 AND p.state='pending' AND length(p.install_id)=32 AND o.attempt=5"
+            "SELECT count(*) FROM package_approvals p JOIN owed_card_refiles o ON (p.package,p.version,p.install_id)=(o.id,o.version,o.install_id) WHERE p.version=4 AND p.state='pending' AND length(p.install_id)=32 AND o.attempt=5 AND o.reason='missing_proof'"
         ),
         1
     );
@@ -787,11 +787,74 @@ fn import_settles_other_parent_states_and_keeps_the_refile_floor() {
     assert_eq!(
         cell(
             &rt,
-            "SELECT group_concat(debt, ',') FROM (SELECT id || ':' || version || ':' || attempt AS debt FROM owed_card_refiles ORDER BY id,version)"
+            "SELECT group_concat(debt, ',') FROM (SELECT id || ':' || version || ':' || attempt || ':' || reason AS debt FROM owed_card_refiles ORDER BY id,version)"
         ),
-        "absent:1:1,pack:4:5,pack:6:5"
+        "absent:1:1:newest,pack:4:5:missing_proof,pack:6:5:newest"
     );
     assert!(has_finding(&rt, "pack", 5, "identity_mismatch"));
+}
+
+#[test]
+fn import_refile_rechecks_instance_use_but_retains_missing_proof() {
+    let world = World::new("switch-refile-instance-use");
+    let rt = runtime(&world);
+    pending(&rt);
+    sql(&rt, "INSERT INTO package_versions(package,version,script,manifest,code_hash,registered_at)
+        VALUES ('missing-proof',1,'return 1;','{}',zeroblob(32),1),('instance-only',1,'return 1;','{}',zeroblob(32),1),
+               ('instance-only',2,'return 2;','{}',zeroblob(32),1);
+        INSERT INTO package_approvals(package,version,code_hash) SELECT package,version,code_hash FROM package_versions;
+        INSERT INTO flows(flow_id,owner,approved_version,package,created_at) VALUES ('instance','ALF',1,'instance-only',1);
+        INSERT INTO instance_install_ids(flow_id,version,install_id) VALUES ('instance',1,'instance-v1');");
+    assert_eq!(
+        one(
+            &rt,
+            vec![
+                policy(),
+                package(
+                    "missing-proof",
+                    1,
+                    "active",
+                    "missing-proof-v1",
+                    Value::Null
+                ),
+                package(
+                    "instance-only",
+                    2,
+                    "active",
+                    "instance-only-v2",
+                    json!({"kind":"card"})
+                ),
+            ]
+        ),
+        Outcome::Committed
+    );
+    assert_eq!(
+        cell(
+            &rt,
+            "SELECT reason FROM owed_card_refiles WHERE id='instance-only'"
+        ),
+        "instance"
+    );
+    assert_eq!(
+        cell(
+            &rt,
+            "SELECT reason FROM owed_card_refiles WHERE id='missing-proof'"
+        ),
+        "missing_proof"
+    );
+    sql(
+        &rt,
+        "UPDATE flows SET approved_version=2 WHERE flow_id='instance'",
+    );
+    let (instance, _) = rt.next_switch_refile().unwrap().unwrap();
+    assert_eq!(instance.id, "instance-only");
+    assert!(rt.claim_switch_refile(&instance).unwrap().is_none());
+    let (missing, _) = rt.next_switch_refile().unwrap().unwrap();
+    assert_eq!(missing.id, "missing-proof");
+    assert!(rt.claim_switch_refile(&missing).unwrap().is_some());
+    let refiles = rt.approvals_import_diagnostics().unwrap();
+    assert_eq!(refiles.owed, 1);
+    assert_eq!(refiles.refile_findings[0].id, "instance-only");
 }
 
 const INSTANCE_OWNER: &str = "agent_47120287c700722b";
