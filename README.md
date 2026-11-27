@@ -69,6 +69,7 @@ Tests are ordinary cargo tests, run per crate as above. [CONTRIBUTING.md](CONTRI
 - [docs/script.md](docs/script.md): how a flow script runs, and two deliberate limits of the script runtime.
 - [docs/builtins.md](docs/builtins.md): the file, git and network built-ins and their scope rules.
 - [docs/packages.md](docs/packages.md): flow packages, their manifests and persona instances.
+- [`board-tidy`](templates/board-tidy/manifest.json): a persona package that tidies one agent's board without writing to it. Unlike global `board-hygiene`, it has no global board-owner lookup: peers hear about overdue waits only through `board.waits_on_me`.
 - [docs/templates.md](docs/templates.md): parameterised templates and agent-created instances.
 - [docs/ops.md](docs/ops.md): the operations agents reach through prefrontal-core's relay, with their request and reply shapes.
 - [docs/codemode.md](docs/codemode.md): the `codemode` tool and its result contract.

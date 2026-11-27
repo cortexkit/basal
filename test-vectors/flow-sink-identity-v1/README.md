@@ -27,6 +27,7 @@ identifies the target, not the author.
 | `board-read.json` | `board.read` | `stamp` | `management_for_flow` | Agent audience |
 | `board-read-workspace.json` | `board.read` | `stamp` | `management_for_flow` | Workspace audience |
 | `board-read-global.json` | `board.read` | `stamp` | `management_for_flow` | Global audience |
+| `board-waits-on-me.json` | `board.waits_on_me` | `stamp` | `management_for_flow` | Agent audience |
 | `work-unsettled.json` | `work.unsettled` | `stamp` | `management_for_flow` | Operator author |
 
 Basal opens these routes as `reserved:basal`. For `board.read`, basal adds a

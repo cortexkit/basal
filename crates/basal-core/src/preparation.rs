@@ -417,6 +417,11 @@ impl CallPreparation<'_> {
                     ));
                 }
                 let identity = self.sink_identity()?;
+                if op == "board.waits_on_me" && identity.agent_id.is_none() {
+                    return Err(Refusal::denied(
+                        "board.waits_on_me requires an agent-scoped flow identity",
+                    ));
+                }
                 if op == "board.read" {
                     let audience =
                         self.board_read_audience(manifest, identity.agent_id.as_deref())?;

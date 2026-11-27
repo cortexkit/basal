@@ -6,6 +6,18 @@ This document is the contract between basal and prefrontal. Its test vectors (fi
 
 Shapes use the notation of [`ops.md`](ops.md).
 
+## `board-tidy`
+
+The [`board-tidy` package](../templates/board-tidy/manifest.json) is pinned by
+an agent's persona. It reads that agent's board and unsettled deliveries
+every five minutes, with one catch-up run after downtime. It reminds the
+agent about stale work, overdue ETAs, ended waits, user waits with no filed
+ask, completed lanes, and deliveries awaiting review or settlement. It also
+reports overdue waits on the agent through `board.waits_on_me`, without reading
+the waiting agents' boards. It never writes to a board. Each instance keeps
+its own reminder state, so a new instance may remind the agent once about
+work that is already overdue.
+
 ## Package manifests
 
 A package manifest is a flow manifest ([`manifest.md`](manifest.md)) with three additional rules:

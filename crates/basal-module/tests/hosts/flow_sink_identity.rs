@@ -33,7 +33,8 @@ impl Wire {
             .push(json!({
                 "module_id":"prefrontal","capabilities":{"provides":["flow-scopes/v1"]},
                 "roles":[{"role":"management_surface","operations":[
-                    {"name":"board.read","kind":"query"},{"name":"work.unsettled","kind":"query"}
+                    {"name":"board.read","kind":"query"},{"name":"work.unsettled","kind":"query"},
+                    {"name":"board.waits_on_me","kind":"query"}
                 ],"config_schema":{},"observability":[],"identity_scope":[],"concurrency":"serial"}]
             }));
         for capability in [
@@ -524,6 +525,97 @@ fn board_read_recovery_keeps_frozen_workspace_and_legacy_bodies() {
 }
 
 #[test]
+fn board_waits_on_me_rejects_unscoped_runs_and_script_identity_fields() {
+    let dir = common::scratch("waits-on-me-identity-refusals");
+    let wire = Wire::new();
+    let rt = runtime(&dir, &wire);
+    let cases = [
+        ("global-waits", json!({"kind":"global"}), None),
+        (
+            "workspace-waits",
+            json!({"kind":"workspace","id":"synapse"}),
+            None,
+        ),
+        (
+            "agent-waits",
+            json!({"kind":"agent","id":AGENT}),
+            Some("invalid_arguments"),
+        ),
+    ];
+    for (flow, audience, code) in cases {
+        let manifest = seed(
+            &rt,
+            flow,
+            AGENT,
+            json!({"audience":audience,
+            "ops":[{"module":"prefrontal","op":"board.waits_on_me"}]}),
+            false,
+        );
+        let fields: &[&str] = if code.is_some() {
+            &[
+                "stamp",
+                "flow_id",
+                "flow_version",
+                "flow_install_id",
+                "code_hash",
+                "agent_id",
+            ]
+        } else {
+            &[""]
+        };
+        for field in fields {
+            let run = format!("{flow}-{field}");
+            let args = if field.is_empty() {
+                json!({})
+            } else {
+                json!({(*field):null})
+            };
+            rt.fixture_run(&run, flow, 1, SCRIPT, &manifest, State::new(common::T0))
+                .unwrap();
+            let activation = rt.fixture_activation(&run).unwrap();
+            assert!(matches!(
+                activation
+                    .issue(HostCall {
+                        position: 0,
+                        kind: CallKind::Op {
+                            module: "prefrontal".into(),
+                            op: "board.waits_on_me".into()
+                        },
+                        args: JsonText::new(args.to_string()).unwrap(),
+                    })
+                    .unwrap(),
+                Issued::Pending
+            ));
+            let reply = activation
+                .release(&[0])
+                .unwrap()
+                .expect("refusal without dispatch");
+            assert_eq!(reply.settlement, Settlement::Rejected);
+            let value: Value = serde_json::from_str(reply.value.as_str()).unwrap();
+            assert_eq!(value["code"], code.unwrap_or("denied"), "{value}");
+            let expected = if code.is_some() {
+                "scripts cannot supply"
+            } else {
+                "requires an agent-scoped flow identity"
+            };
+            assert!(
+                value["message"].as_str().unwrap().contains(expected),
+                "{value}"
+            );
+            assert!(rt.fixture_call_state(&run, 0).unwrap().intent.is_none());
+            drop(activation);
+            rt.fixture_finish(&run, RunState::Succeeded, None, None)
+                .unwrap();
+        }
+    }
+    assert!(wire.fake.calls("board.waits_on_me").is_empty());
+    assert!(wire.scoped.lock().unwrap().is_empty());
+    rt.quiesce();
+    drop(rt);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn sink_identity_vectors_match_registered_scopes_and_dispatch_bytes() {
     use Primitive::*;
     use sha2::{Digest, Sha256};
@@ -541,6 +633,10 @@ fn sink_identity_vectors_match_registered_scopes_and_dispatch_bytes() {
         ("sink.wait_resolve", json!({"resolved":1,"replayed":false})),
         ("sink.notice.send", json!({})),
         ("sink.notice.resolve", json!({})),
+        (
+            "board.waits_on_me",
+            json!({"items":[],"next_cursor":null,"page_cap":16}),
+        ),
         ("work.unsettled", json!({"items":[]})),
     ] {
         wire.fake.enqueue(op, vec![Ok(reply)]);
@@ -600,6 +696,14 @@ fn sink_identity_vectors_match_registered_scopes_and_dispatch_bytes() {
         "global-board-flow",
         "operator",
         board_audience(json!({"kind":"global"})),
+        false,
+    );
+    let board_waits = seed(
+        &rt,
+        "agent-waits-flow",
+        AGENT,
+        json!({"audience":{"kind":"agent","id":AGENT},
+            "ops":[{"module":"prefrontal","op":"board.waits_on_me"}]}),
         false,
     );
     let authority: Arc<dyn Transport> = wire.clone();
@@ -704,6 +808,14 @@ fn sink_identity_vectors_match_registered_scopes_and_dispatch_bytes() {
             carrier("board.read"),
             json!({}),
             None,
+        ),
+        (
+            "board-waits-on-me",
+            "agent-waits-flow",
+            &board_waits,
+            carrier("board.waits_on_me"),
+            json!({"limit":16}),
+            Some(AGENT),
         ),
         (
             "work-unsettled",

@@ -1,0 +1,684 @@
+//! Offline execution of the shipped package through the real worker and durable KV.
+mod common;
+
+use std::sync::{Arc, Mutex};
+
+use basal_core::{Manifest, NoHooks, RunState};
+use basal_host::mock::MockHost;
+use basal_host::{
+    CallClass, CallRequest, CompletionSink, Dispatched, Host, HostOutcome, InstallStatus,
+    MockCatalog, MockConsent, OpDecl, OpKind, TransportError,
+};
+use basal_module::{caller::Caller, module::Hosts};
+use basal_proto::{CallKind, JsonText, Primitive};
+use common::{Fixture, Options};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+const MANIFEST: &str = include_str!("../../../templates/board-tidy/manifest.json");
+const SCRIPT: &str = include_str!("../../../templates/board-tidy/flow.js");
+const LEGACY_MANIFEST: &str = include_str!("../../../flows/board-hygiene/manifest.json");
+const LEGACY_SCRIPT: &str = include_str!("../../../flows/board-hygiene/flow.js");
+const OWNER: &str = "ag_test";
+const MIN: u64 = 60_000;
+const HOUR: u64 = 60 * MIN;
+const NOW: u64 = 1_700_000_000_000;
+
+macro_rules! waits_vector {
+    ($name:literal) => {
+        include_str!(concat!(
+            "../../../test-vectors/board-waits-on-me-v1/",
+            $name
+        ))
+    };
+}
+
+fn parse(text: &str) -> Value {
+    serde_json::from_str(text).unwrap()
+}
+
+fn empty_waits() -> Value {
+    parse(waits_vector!("empty.json"))["reply"].clone()
+}
+
+fn page(pages: &[Value], args: &Value, empty: Value) -> Value {
+    match args.get("cursor") {
+        None => pages.first().cloned().unwrap_or(empty),
+        Some(cursor) => pages
+            .iter()
+            .position(|page| page["next_cursor"] == *cursor)
+            .and_then(|index| pages.get(index + 1))
+            .cloned()
+            .unwrap_or(json!({"unexpected_cursor":cursor})),
+    }
+}
+
+#[derive(Default)]
+struct BoardHost {
+    mock: MockHost,
+    boards: Mutex<Vec<Value>>,
+    waits: Mutex<Vec<Value>>,
+    unsettled: Mutex<Vec<Value>>,
+    activity: Mutex<Value>,
+    calls: Mutex<Vec<(String, Value)>>,
+}
+
+impl BoardHost {
+    fn answer(&self, request: &CallRequest) -> Option<Dispatched> {
+        let args = parse(request.args.as_str());
+        let (op, result) = match &request.kind {
+            CallKind::Op { module, op } if module == "prefrontal" => {
+                let result = match op.as_str() {
+                    "board.read" => json!({"boards":*self.boards.lock().unwrap(),
+                        "next_cursor":null,"page_cap":16}),
+                    "board.waits_on_me" => page(&self.waits.lock().unwrap(), &args, empty_waits()),
+                    "work.unsettled" => {
+                        page(&self.unsettled.lock().unwrap(), &args, json!({"items":[]}))
+                    }
+                    _ => return None,
+                };
+                (op.as_str(), result)
+            }
+            CallKind::Primitive(Primitive::Facts) => (
+                "facts",
+                json!({"activity":{"primary_turn_end_at":*self.activity.lock().unwrap()}}),
+            ),
+            CallKind::Primitive(Primitive::SinkDigest) => ("sink.digest", json!({"ok":true})),
+            _ => return None,
+        };
+        self.calls.lock().unwrap().push((op.into(), args));
+        let outcome = HostOutcome::fulfilled(JsonText::new(result.to_string()).unwrap());
+        Some(Dispatched::Completed(outcome))
+    }
+
+    fn args(&self, op: &str) -> Vec<Value> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| name == op)
+            .map(|(_, args)| args.clone())
+            .collect()
+    }
+}
+
+impl Host for BoardHost {
+    fn supports_core_capability(&self, capability: &str) -> bool {
+        matches!(
+            capability,
+            basal_host::core_host::FLOW_DIGEST_REPLACE_KEY_V1
+                | basal_host::core_host::FLOW_DIGEST_WITHDRAW_V1
+        )
+    }
+    fn classify(&self, kind: &CallKind) -> CallClass {
+        self.mock.classify(kind)
+    }
+    fn dispatch(&self, request: &CallRequest) -> Result<Dispatched, TransportError> {
+        self.answer(request)
+            .map_or_else(|| self.mock.dispatch(request), Ok)
+    }
+    fn dispatch_classified(
+        &self,
+        request: &CallRequest,
+        class: CallClass,
+    ) -> Result<Dispatched, TransportError> {
+        self.answer(request)
+            .map_or_else(|| self.mock.dispatch_classified(request, class), Ok)
+    }
+    fn dispatch_committed(&self, request: &CallRequest) {
+        self.mock.dispatch_committed(request);
+    }
+    fn now_ms(&self) -> f64 {
+        self.mock.now_ms()
+    }
+    fn random(&self) -> f64 {
+        self.mock.random()
+    }
+    fn attach(&self, sink: Arc<dyn CompletionSink>) {
+        self.mock.attach(sink);
+    }
+    fn install_status(&self, flow: &str, version: u32) -> Result<InstallStatus, TransportError> {
+        self.mock.install_status(flow, version)
+    }
+}
+
+struct Test {
+    f: Fixture,
+    host: Arc<BoardHost>,
+    flow: String,
+    runs: usize,
+    result: Value,
+    hash: Value,
+}
+
+impl Test {
+    fn new(boards: Vec<Value>) -> Self {
+        let host = Arc::new(BoardHost::default());
+        *host.boards.lock().unwrap() = boards;
+        let catalog = MockCatalog::standard();
+        catalog.add_named_agent(OWNER, "TEST");
+        catalog.set_flow_capable("prefrontal", true);
+        for op in ["board.read", "board.waits_on_me", "work.unsettled"] {
+            catalog.set_op(
+                "prefrontal",
+                op,
+                OpDecl {
+                    kind: Some(OpKind::Query),
+                    cause_echo: false,
+                    shell_capable: false,
+                },
+            );
+        }
+        let f = common::fixture(
+            "board-tidy",
+            Options {
+                hosts: Some(Hosts {
+                    host: host.clone(),
+                    catalog: Arc::new(catalog),
+                    consent: Arc::new(MockConsent::new()),
+                    transport: Arc::new(basal_module::unconfigured::UnconfiguredTransport),
+                    hooks: Arc::new(NoHooks),
+                }),
+                dry_run_max_fires: Some(0),
+                ..Options::with_worker()
+            },
+        );
+        let registered = f
+            .module
+            .handle(
+                &Caller::Core,
+                "package.register",
+                json!({
+                    "script":SCRIPT,"manifest":MANIFEST,
+                }),
+            )
+            .unwrap();
+        assert_eq!(registered["package"], "board-tidy");
+        assert_eq!(registered["version"], 1);
+        assert_eq!(registered["new"], true);
+        let stored = f
+            .module
+            .handle(
+                &Caller::Core,
+                "package.get",
+                json!({
+                    "package":"board-tidy","version":1,
+                }),
+            )
+            .unwrap();
+        assert_eq!(stored["manifest"], MANIFEST);
+        assert_eq!(stored["script"], SCRIPT);
+        // The offline approval fixture supplies the approval that prefrontal
+        // supplies for a persona pin. Instance creation itself raises no card.
+        f.module
+            .rt
+            .approve_package_fixture("board-tidy", 1)
+            .unwrap();
+        let ensured = f
+            .module
+            .handle(
+                &Caller::Core,
+                "flow.instance.ensure",
+                json!({
+                    "package":"board-tidy","version":1,"agent_id":OWNER,"generation":1,
+                }),
+            )
+            .unwrap();
+        let flow = basal_core::packages::instance_id("board-tidy", OWNER);
+        assert_eq!(ensured["flow_id"], flow);
+        assert_eq!(ensured["new"], true);
+        assert!(f.module.rt.cards(&flow).unwrap().is_empty());
+        Self {
+            f,
+            host,
+            flow,
+            runs: 0,
+            result: Value::Null,
+            hash: registered["code_hash"].clone(),
+        }
+    }
+
+    fn run(&mut self, now: u64) -> Vec<Value> {
+        self.run_flow(&self.flow.clone(), now)
+    }
+
+    fn run_flow(&mut self, flow: &str, now: u64) -> Vec<Value> {
+        self.host.calls.lock().unwrap().clear();
+        self.host.mock.set_clock(now as f64);
+        self.runs += 1;
+        let run = common::admit(&self.f, flow, &format!("run-{}", self.runs));
+        self.f.module.engine.run_until_idle(1000).unwrap();
+        let done = self.f.module.rt.run(&run).unwrap();
+        assert_eq!(done.state, RunState::Succeeded, "{done:#?}");
+        self.result = parse(done.result.as_deref().unwrap());
+        let writes = self.host.args("sink.digest");
+        assert!(
+            writes.iter().all(|args| args["agent"] == OWNER),
+            "{writes:#?}"
+        );
+        writes
+    }
+}
+
+fn item(id: &str, state: &str, changed: u64) -> Value {
+    json!({"id":id,"state":state,"text":id,"changed_at_ms":changed})
+}
+
+fn waiting(id: &str, changed: u64, wait: Value, eta: Option<u64>) -> Value {
+    let mut item = item(id, "blocked", changed);
+    item["wait"] = wait;
+    item["eta_ms"] = json!(eta);
+    item
+}
+
+fn lane(id: &str, items: Vec<Value>) -> Value {
+    json!({"id":id,"title":id,"status":"active","items":items})
+}
+
+fn board(agent: &str, lanes: Vec<Value>) -> Value {
+    let pinned = parse(include_str!(
+        "../../../test-vectors/board-read-v1/reply.json"
+    ));
+    let mut board = pinned["boards"][0].clone();
+    board["agent_id"] = json!(agent);
+    board["board"]["sessionId"] = json!(agent);
+    board["board"]["laneBlocks"] = json!(lanes);
+    board
+}
+
+fn digest<'a>(writes: &'a [Value], rule: &str) -> &'a Value {
+    &writes
+        .iter()
+        .find(|write| write["item"]["data"]["rule"] == rule)
+        .unwrap_or_else(|| panic!("missing {rule} digest: {writes:#?}"))["item"]
+}
+
+fn item_ids(digest: &Value) -> Vec<&str> {
+    digest["data"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["item_id"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn package_registers_and_runs_with_only_owner_grants() {
+    let manifest = serde_json::to_value(Manifest::parse(MANIFEST).unwrap()).unwrap();
+    assert_eq!(manifest["id"], "board-tidy");
+    assert_eq!(manifest["version"], 1);
+    assert!(!manifest["title"].as_str().unwrap().is_empty());
+    assert!(!manifest["explanation"].as_str().unwrap().is_empty());
+    assert_eq!(manifest["audience"], json!({"kind":"agent","id":"$self"}));
+    assert_eq!(
+        manifest["trigger"],
+        json!({"schedule":{"cron":"*/5 * * * *","tz":"UTC","missed":"once"}})
+    );
+    assert_eq!(manifest["board_read"], json!(["$audience"]));
+    assert_eq!(manifest["facts"]["targets"], json!(["$self"]));
+    assert_eq!(
+        manifest["sinks"],
+        json!([{"agent":"$audience","digest_max":"wake","break_through":false}])
+    );
+    assert_eq!(
+        manifest["ops"],
+        json!([
+            {"module":"prefrontal","op":"board.read"},
+            {"module":"prefrontal","op":"board.waits_on_me"},
+            {"module":"prefrontal","op":"work.unsettled"},
+        ])
+    );
+    let source = parse(MANIFEST);
+    for key in [
+        "params", "template", "llm", "net", "secrets", "fs", "board", "status", "claims",
+    ] {
+        assert!(source.get(key).is_none(), "unexpected {key}");
+    }
+
+    let mut overdue = item("own", "pending", NOW);
+    overdue["eta_ms"] = json!(NOW);
+    let mut other = overdue.clone();
+    other["id"] = json!("not-own");
+    let mut t = Test::new(vec![
+        board(OWNER, vec![lane("work", vec![overdue])]),
+        board("ag_other", vec![lane("work", vec![other])]),
+    ]);
+    let writes = t.run(NOW);
+    assert_eq!(writes.len(), 1);
+    assert_eq!(item_ids(digest(&writes, "eta_passed")), ["own"]);
+    assert_eq!(writes[0]["action"], "wake");
+    let read = t.host.args("board.read");
+    let stamp = &read[0]["stamp"];
+    assert_eq!(stamp["agent_id"], OWNER);
+    assert_eq!(stamp["flow_id"], t.flow);
+    assert_eq!(stamp["flow_version"], 1);
+    assert_eq!(stamp["code_hash"], t.hash);
+    assert!(!stamp["flow_install_id"].as_str().unwrap().is_empty());
+    assert_eq!(
+        read,
+        [json!({"stamp":stamp,"audience":{"agents":[OWNER]},"limit":1})]
+    );
+    assert_eq!(
+        t.host.args("board.waits_on_me"),
+        [json!({"stamp":stamp,"limit":16})]
+    );
+    assert_eq!(t.host.args("work.unsettled"), [json!({"stamp":stamp})]);
+    assert!(t.run(NOW + 5 * MIN).is_empty());
+}
+
+fn own_board_due_at_now() -> Value {
+    let mut manual = item("manual-eta", "pending", NOW - HOUR);
+    manual["eta_ms"] = json!(NOW);
+    let mut inherited = waiting(
+        "inherited-eta",
+        NOW - 25 * HOUR,
+        json!({"ref":"work:a","since_ms":NOW-25*HOUR}),
+        Some(NOW),
+    );
+    inherited["eta_source"] = json!("wait");
+    let old = NOW - 25 * HOUR;
+    let items = vec![
+        manual,
+        inherited,
+        item("stale-active", "active", NOW - 3 * HOUR),
+        item("stale-planned", "pending", NOW - 6 * HOUR),
+        waiting(
+            "done-wait",
+            NOW - 30 * MIN,
+            json!({"ref":"ask:answered",
+            "ref_state":"terminal","ref_terminal_at_ms":NOW-40*MIN}),
+            None,
+        ),
+        waiting(
+            "user-wait-no-ask",
+            NOW - 24 * HOUR,
+            json!({"on":"user","since_ms":NOW-24*HOUR}),
+            None,
+        ),
+        waiting(
+            "open-ask-eta",
+            old,
+            json!({"on":"user","ref":"ask:open"}),
+            Some(NOW),
+        ),
+        waiting(
+            "open-ask-no-eta",
+            old,
+            json!({"on":"user","ref":"ask:open"}),
+            None,
+        ),
+        waiting("live-flow", old, json!({"ref":"flow:run"}), None),
+        waiting(
+            "live-flow-hand-eta",
+            old,
+            json!({"ref":"flow:run"}),
+            Some(NOW),
+        ),
+        waiting(
+            "item-wait-eta",
+            old,
+            json!({"ref":"item:ag_other/wait"}),
+            Some(NOW),
+        ),
+        waiting(
+            "item-wait-no-eta",
+            old,
+            json!({"ref":"item:ag_other/wait"}),
+            None,
+        ),
+        waiting("legacy-peer-eta", old, json!({"on":"ag_other"}), Some(NOW)),
+    ];
+    let mut retired = lane("retired", vec![item("retired-ignored", "pending", old)]);
+    retired["status"] = json!("retired");
+    board(
+        OWNER,
+        vec![
+            lane("Work", items),
+            lane(
+                "Ready to retire",
+                vec![item("all-done", "done", NOW - 30 * MIN)],
+            ),
+            retired,
+        ],
+    )
+}
+
+#[test]
+fn owner_rules_match_v22_wording_and_age_thresholds() {
+    let mut t = Test::new(vec![own_board_due_at_now()]);
+    *t.host.activity.lock().unwrap() = json!({"status":"ok","value":NOW-MIN});
+    assert!(t.run(NOW - 1).is_empty());
+    assert!(t.host.args("facts").is_empty());
+    let tidy = t.run(NOW);
+    assert_eq!(tidy.len(), 6, "{tidy:#?}");
+    assert_eq!(t.host.args("facts").len(), 1);
+    assert_eq!(t.host.args("facts")[0]["agent"], OWNER);
+    assert_eq!(t.host.args("facts")[0]["fields"], json!(["activity"]));
+    for (rule, ids) in [
+        (
+            "eta_passed",
+            &["legacy-peer-eta", "live-flow-hand-eta", "manual-eta"][..],
+        ),
+        ("wait_ended", &["done-wait"]),
+        ("stale_active", &["stale-active"]),
+        ("stale_pending", &["stale-planned"]),
+        ("stale_wait", &["user-wait-no-ask"]),
+    ] {
+        assert_eq!(item_ids(digest(&tidy, rule)), ids, "{rule}");
+    }
+    let stale_wait = digest(&tidy, "stale_wait")["body"].as_str().unwrap();
+    assert!(stale_wait.contains("waiting 24 h on the user with no ask"));
+    assert!(stale_wait.contains("file an ask so the user receives the question"));
+    assert_eq!(
+        digest(&tidy, "lane_done")["data"]["entries"][0]["lane_title"],
+        "Ready to retire"
+    );
+    assert!(tidy.iter().all(|write| write["action"] == "wake"));
+    assert!(t.run(NOW + 5 * MIN).is_empty());
+
+    basal_core::test_support::seed_stored_version(
+        &t.f.module.rt,
+        LEGACY_SCRIPT,
+        LEGACY_MANIFEST,
+        false,
+    )
+    .unwrap();
+    let global = t.run_flow("board-hygiene", NOW);
+    assert_eq!(global.len(), tidy.len());
+    for write in &tidy {
+        let rule = write["item"]["data"]["rule"].as_str().unwrap();
+        let prior = digest(&global, rule);
+        assert_eq!(prior["title"], write["item"]["title"], "{rule}");
+        assert_eq!(prior["body"], write["item"]["body"], "{rule}");
+    }
+}
+
+#[test]
+fn stale_active_requires_owner_activity_and_explicit_peer_waits_stay_peer_side() {
+    let old = NOW - 3 * HOUR;
+    let lanes = vec![lane(
+        "Work",
+        vec![
+            item("stale-active", "active", old),
+            waiting("peer", old, json!({"ref":"peer:ag_other"}), Some(NOW)),
+            waiting(
+                "declined",
+                old,
+                json!({"ref":"peer:ag_other","declined_by":"ag_other"}),
+                Some(NOW),
+            ),
+        ],
+    )];
+    let mut t = Test::new(vec![board(OWNER, lanes)]);
+    *t.host.activity.lock().unwrap() = json!({"status":"ok","value":old});
+    let writes = t.run(NOW);
+    assert_eq!(writes.len(), 1);
+    assert_eq!(item_ids(digest(&writes, "eta_passed")), ["declined"]);
+    *t.host.activity.lock().unwrap() = json!({"status":"ok","value":old+1});
+    let writes = t.run(NOW);
+    assert_eq!(writes.len(), 1);
+    assert_eq!(item_ids(digest(&writes, "stale_active")), ["stale-active"]);
+}
+
+#[test]
+fn waits_on_me_vectors_are_pinned() {
+    let sums = [
+        ("empty.json", waits_vector!("empty.json")),
+        ("item-wait.json", waits_vector!("item-wait.json")),
+        ("no-agent.json", waits_vector!("no-agent.json")),
+        ("page-1.json", waits_vector!("page-1.json")),
+        ("page-2.json", waits_vector!("page-2.json")),
+        ("peer-wait.json", waits_vector!("peer-wait.json")),
+    ]
+    .into_iter()
+    .map(|(name, text)| format!("{:x}  {name}\n", Sha256::digest(text.as_bytes())))
+    .collect::<String>();
+    assert_eq!(sums, waits_vector!("SHA256SUMS"));
+}
+
+#[test]
+fn waits_on_me_follows_the_opaque_cursor_and_uses_the_waiters_id_when_unnamed() {
+    let mut t = Test::new(vec![board(OWNER, vec![])]);
+    let first = parse(waits_vector!("page-1.json"))["reply"].clone();
+    let mut second = parse(waits_vector!("page-2.json"));
+    let cursor = second["request"]["params"]["cursor"].clone();
+    assert_eq!(first["next_cursor"], cursor);
+    second["reply"]["items"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("name");
+    let mut no_eta = second["reply"]["items"][0].clone();
+    no_eta["item_id"] = json!("no-eta");
+    no_eta["eta_ms"] = Value::Null;
+    second["reply"]["items"]
+        .as_array_mut()
+        .unwrap()
+        .push(no_eta);
+    *t.host.waits.lock().unwrap() = vec![first, second["reply"].clone()];
+
+    assert!(t.run(8999).is_empty());
+    let writes = t.run(9000);
+    let asks = t.host.args("board.waits_on_me");
+    assert_eq!(asks.len(), 2);
+    assert!(asks[0].get("cursor").is_none());
+    assert_eq!(asks[1]["cursor"], cursor);
+    let first = digest(&writes, "eta_passed");
+    assert_eq!(item_ids(first), ["caaa87c5"]);
+    assert!(first["body"].as_str().unwrap().contains(
+        "OTHER waits on you (item on OTHER's board), ETA passed 00:00Z. Commit with an item of your own, or decline with ref item:ag_other/caaa87c5."
+    ));
+    let writes = t.run(21_600_200);
+    let all = digest(&writes, "eta_passed");
+    assert_eq!(item_ids(all), ["caaa87c5", "62968ff2", "ac54ea9d"]);
+    assert!(all["body"].as_str().unwrap().contains(
+        "ag_other waits on you (item on ag_other's board), ETA passed 06:00Z. Commit with an item of your own, or decline with ref item:ag_other/ac54ea9d."
+    ));
+    assert_eq!(writes[0]["action"], "wake");
+    t.host.waits.lock().unwrap()[1]["items"][0]["waited_ms"] = json!(123_456);
+    assert!(t.run(21_600_200 + 5 * MIN).is_empty());
+
+    *t.host.waits.lock().unwrap() = vec![parse(waits_vector!("item-wait.json"))["reply"].clone()];
+    let writes = t.run(21_600_200 + 10 * MIN);
+    assert_eq!(writes[0]["action"], "silent");
+    assert_eq!(item_ids(digest(&writes, "eta_passed")), ["caaa87c5"]);
+    *t.host.waits.lock().unwrap() = vec![empty_waits()];
+    let writes = t.run(21_600_200 + 15 * MIN);
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["withdraw"], true);
+    assert_eq!(writes[0]["replace_key"], "board_nudge:ag_test:eta_passed");
+}
+
+#[test]
+fn waits_on_me_caps_reads_without_clearing_the_last_complete_digest() {
+    let mut t = Test::new(vec![board(OWNER, vec![])]);
+    *t.host.waits.lock().unwrap() = vec![parse(waits_vector!("item-wait.json"))["reply"].clone()];
+    assert_eq!(t.run(9000).len(), 1);
+    *t.host.waits.lock().unwrap() = (1..=17)
+        .map(|n| {
+            json!({
+                "items":[],"next_cursor":format!("page-{n}"),"page_cap":16,
+            })
+        })
+        .collect();
+    assert!(t.run(9001).is_empty());
+    assert_eq!(t.host.args("board.waits_on_me").len(), 16);
+    assert!(
+        t.result["waits_on_me_read_error"]
+            .as_str()
+            .unwrap()
+            .contains("exceeded its page limit")
+    );
+    *t.host.waits.lock().unwrap() = vec![parse(waits_vector!("item-wait.json"))["reply"].clone()];
+    assert!(t.run(9002).is_empty());
+}
+
+fn own_work(sample: &str) -> Value {
+    // Replace these filtered global replies with the work-unsettled
+    // agent-stamped sample set when prefrontal publishes it.
+    let reply = parse(sample);
+    let items: Vec<_> = reply["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| {
+            if item["agent_id"] != "ag_owner" {
+                return None;
+            }
+            let mut item = item.clone();
+            item["agent_id"] = json!(OWNER);
+            Some(item)
+        })
+        .collect();
+    json!({"items":items})
+}
+
+#[test]
+fn owner_deliveries_follow_empty_pages_and_keep_review_and_settlement_thresholds() {
+    let mut t = Test::new(vec![board(OWNER, vec![])]);
+    let mut merged = own_work(include_str!(
+        "../../../test-vectors/work-unsettled-v1/reply-merged-blocked.json"
+    ));
+    let unmerged = own_work(include_str!(
+        "../../../test-vectors/work-unsettled-v1/reply-unmerged.json"
+    ));
+    let delivered = unmerged["items"][0]["delivered_at_ms"].as_u64().unwrap();
+    let review = delivered + 30 * MIN;
+    merged["next_cursor"] = json!("short-page");
+    *t.host.unsettled.lock().unwrap() = vec![
+        json!({"items":[],"next_cursor":"empty-page"}),
+        merged,
+        unmerged,
+    ];
+    assert!(t.run(review - 1).is_empty());
+    let writes = t.run(review);
+    let args = t.host.args("work.unsettled");
+    assert_eq!(args.len(), 3);
+    assert!(args[0].get("cursor").is_none());
+    assert_eq!(args[1]["cursor"], "empty-page");
+    assert_eq!(args[2]["cursor"], "short-page");
+    assert_eq!(writes.len(), 1);
+    let entry = digest(&writes, "unreviewed_delivery");
+    assert_eq!(entry["title"], "1 delivery is waiting for review.");
+    assert_eq!(item_ids(entry), ["wi_open_follow_up"]);
+    assert!(
+        entry["body"]
+            .as_str()
+            .unwrap()
+            .contains("delivered 30 min ago, unmerged")
+    );
+    assert!(t.run(review + 20 * MIN - 2).is_empty());
+    let writes = t.run(review + 20 * MIN - 1);
+    let entry = digest(&writes, "unsettled_merged");
+    assert_eq!(
+        entry["title"],
+        "1 merged delivery is waiting to be settled."
+    );
+    assert_eq!(item_ids(entry), ["wi_merged_slice"]);
+    assert!(
+        entry["body"]
+            .as_str()
+            .unwrap()
+            .contains("merged into main, unsettled 20 min")
+    );
+    assert!(t.run(review + 25 * MIN).is_empty());
+}

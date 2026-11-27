@@ -22,9 +22,9 @@ pub const FLOW_NOTICE_V1: &str = "flow-notice/v1";
 /// Manifest-declared ops that core accepts from `reserved:basal`, checking a
 /// body stamp against the approved install. Dispatch uses the flow's scope
 /// when the transport supports it. `board.read` pages live boards;
-/// `work.unsettled` lists delivered work items not yet settled by the head
-/// agent responsible for them.
-pub const CORE_CARRIER_OPS: &[&str] = &["board.read", "work.unsettled"];
+/// `board.waits_on_me` lists open waits on the scoped agent; `work.unsettled`
+/// lists delivered work not yet settled by the responsible head agent.
+pub const CORE_CARRIER_OPS: &[&str] = &["board.read", "board.waits_on_me", "work.unsettled"];
 
 pub fn is_core_carrier_op(module: &str, op: &str) -> bool {
     crate::core_identity::is_core_module(module) && CORE_CARRIER_OPS.contains(&op)

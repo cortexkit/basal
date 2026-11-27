@@ -1,6 +1,7 @@
 # Watches and reminders
 
-Each directory is a flow template: register its exact `manifest.json`
+Except for the persona package `board-tidy`, each directory is a flow template:
+register its exact `manifest.json`
 and `flow.js` bytes with `package.register`, approve that version once, then
 create watches with `flow.instantiate`. Each instance writes only to the agent
 that created it. The four one-shot watches/reminders use `wake` and best-effort
@@ -11,6 +12,15 @@ notification. `github-ci-watch` and `github-repo-events` are standing watches,
 described below. There are no model calls or script-side
 network fetches. Template versions have their own approval card; instances do
 not go through ordinary flow-install approval.
+
+## `board-tidy`
+
+A persona pins this package for one instance per agent, not an agent-created
+watch. It checks that agent's board and deliveries every five minutes and
+sends reminders only to that agent. Unlike global `board-hygiene`, it has no
+global board-owner lookup: peers hear about overdue waits only through
+`board.waits_on_me`. It changes nothing on any board. See the
+[package documentation](../docs/packages.md#board-tidy).
 
 The four one-shot templates require `note`: a string of at most **4096 UTF-8 bytes**, without
 control characters. The digest body is exactly that note, including for a
