@@ -31,13 +31,6 @@ fn fixture(tag: &str) -> (Arc<Fake>, common::Fixture) {
         {"agent_id":"ag_other","name":"OTHER"}
     ]);
     set_core_capability(&fake, CAPABILITY, true);
-    fake.scopes.lock().unwrap().insert(
-        "scope-of-ag_synapse".into(),
-        wire::CoreScope {
-            agent: Some("ag_synapse".into()),
-            live: true,
-        },
-    );
     let f = worker_fixture(fake.clone(), Arc::new(CoreConsent::new(fake.clone())), tag);
     (fake, f)
 }
