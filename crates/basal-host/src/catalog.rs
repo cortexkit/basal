@@ -165,6 +165,18 @@ pub trait Catalog: Send + Sync {
     /// id. A failed registry read must remain an error: it says nothing about
     /// whether the agent exists, so callers must not treat it as unknown.
     fn agent_id(&self, agent: &str) -> Result<Option<String>, crate::transport::WireError>;
+    /// Confirm a stable id directly when a live-list read has gone stale.
+    fn resolve_agent_identity(
+        &self,
+        id: &str,
+    ) -> Result<crate::identity_watch::AgentIdentity, crate::transport::WireError> {
+        use crate::identity_watch::AgentIdentity;
+        Ok(if self.agent_id(id)?.as_deref() == Some(id) {
+            AgentIdentity::Live
+        } else {
+            AgentIdentity::Unknown
+        })
+    }
     /// Resolve related references from one registry read. An answered unknown
     /// reference is `None`; a failed registry read must remain an error.
     fn resolve_agents(

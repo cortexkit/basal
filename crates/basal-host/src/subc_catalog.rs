@@ -426,6 +426,13 @@ impl SubcCatalog {
     }
 }
 impl Catalog for SubcCatalog {
+    fn resolve_agent_identity(
+        &self,
+        id: &str,
+    ) -> Result<crate::identity_watch::AgentIdentity, WireError> {
+        crate::identity_watch::resolve(self.transport.as_ref(), id)
+    }
+
     fn request_snapshot(&self) -> Option<Arc<dyn Catalog>> {
         Some(Arc::new(Self {
             transport: self.transport.clone(),

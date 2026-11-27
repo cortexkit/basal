@@ -218,6 +218,15 @@ pub trait Transport: Send + Sync {
     /// Dispatch to an already resolved module id. Callers targeting core use
     /// their declaration snapshot or `core_module`, never another catalog read.
     fn management(&self, module: &str, op: &str, params: Value) -> Result<Value, WireError>;
+    fn supports_identity_watch(&self) -> bool {
+        false
+    }
+    fn open_identity_watch(
+        &self,
+        _token: Option<&str>,
+    ) -> Result<Box<dyn crate::identity_watch::Subscription>, WireError> {
+        Err(WireError::NeverSent("identity watch unavailable".into()))
+    }
     fn tool(
         &self,
         module: &str,
@@ -1295,6 +1304,40 @@ impl Transport for SubcTransport {
             management_body(op, params),
             true,
         )
+    }
+
+    fn supports_identity_watch(&self) -> bool {
+        true
+    }
+
+    fn open_identity_watch(
+        &self,
+        token: Option<&str>,
+    ) -> Result<Box<dyn crate::identity_watch::Subscription>, WireError> {
+        use crate::identity_watch::{self, SubcWatch};
+        use subc_client_rs::consumer::SubscribeOptions;
+
+        let body = management_body(identity_watch::WATCH, identity_watch::params(token));
+        let bytes = serde_json::to_vec(&body).map_err(|e| WireError::NeverSent(e.to_string()))?;
+        let subscription = self
+            .handle
+            .block_on(self.consumer()?.subscribe(
+                RouteTarget::ManagementSurface {
+                    module_id: identity_watch::MODULE.into(),
+                },
+                self.identity.clone(),
+                bytes,
+                SubscribeOptions {
+                    route_open_timeout: self.timeout,
+                    route_retry_deadline: self.timeout,
+                    ..Default::default()
+                },
+            ))
+            .map_err(map_error)?;
+        Ok(Box::new(SubcWatch {
+            handle: self.handle.clone(),
+            subscription,
+        }))
     }
 
     fn internal_service(

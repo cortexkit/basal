@@ -375,6 +375,7 @@ fn owed_refile_migration_preserves_populated_v60_approvals_and_revocation_events
         "SELECT * FROM instance_install_ids ORDER BY flow_id,version",
         "SELECT * FROM revoked_install_ids ORDER BY seq",
         "SELECT * FROM flow_version_event_outbox ORDER BY position",
+        "SELECT value FROM meta WHERE key='identity_epoch'",
     ];
     let expected = store
         .with_conn(|conn| {
@@ -397,6 +398,11 @@ fn owed_refile_migration_preserves_populated_v60_approvals_and_revocation_events
             conn.execute("INSERT INTO owed_card_refiles(kind,id,version,attempt,install_id,enrolled_at_ms,reason) VALUES ('flow','plain',4,3,'install-id',100,'newest')", [])?;
             assert_eq!(rows(conn, "SELECT reason FROM owed_card_refiles"), [vec!["newest".to_owned().into()]]);
             assert!(conn.execute("UPDATE owed_card_refiles SET reason='unknown'", []).is_err());
+            assert!(rows(conn, "SELECT * FROM retired_agent_confirmations").is_empty());
+            conn.execute("INSERT INTO retired_agent_confirmations(agent_id,status,merged_into,confirmed_at_ms) VALUES ('retired','retired',NULL,21),('merged','merged','active',22)", [])?;
+            assert!(conn.execute("UPDATE retired_agent_confirmations SET merged_into=NULL WHERE agent_id='merged'", []).is_err());
+            assert!(conn.execute("UPDATE retired_agent_confirmations SET merged_into='active' WHERE agent_id='retired'", []).is_err());
+            assert!(conn.execute("UPDATE retired_agent_confirmations SET status='live' WHERE agent_id='retired'", []).is_err());
             assert_eq!(import_done(conn), None);
             Ok(())
         })

@@ -297,6 +297,11 @@ fn production_open_keeps_the_legacy_schema_and_meta() {
                 [], |row| row.get(0),
             )?;
             assert!(required_reason);
+            let without_rowid: bool = conn.query_row(
+                "SELECT wr FROM pragma_table_list WHERE name='retired_agent_confirmations'",
+                [], |row| row.get(0),
+            )?;
+            assert!(without_rowid);
             Ok(())
         })
         .unwrap();

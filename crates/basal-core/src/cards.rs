@@ -979,6 +979,10 @@ impl Runtime {
                 InstallKind::Flow => match install::approve_with_resolved_agents(tx, &card.flow_id, card.version, &card.code_hash, provenance, install::ApprovalProof::Card, now, &self.config().schedule, &resolved) {
                     Ok(_) => {}
                     Err(InstallError::StaleVersion { .. } | InstallError::Revoked { .. }) => return Ok((true, false, false)),
+                    Err(InstallError::AgentRetired { .. }) => {
+                        finish_attempt(tx, answer.kind, &card, "refused", Some("agent_retired"), now)?;
+                        return Ok((true, true, false));
+                    }
                     Err(InstallError::Store(error)) => return Err(error),
                     Err(error) => return Err(CoreError::Corrupt(error.to_string())),
                 },

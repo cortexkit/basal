@@ -291,6 +291,7 @@ impl Module {
             (!imported).then(|| hosts.transport.clone()),
             install_filer.clone(),
         );
+        engine.stage_identity_watch(hosts.transport.clone());
         let decisions = Arc::new(DecisionApplier {
             rt: Mutex::new(Some(rt.clone())),
             fatal: fatal.clone(),

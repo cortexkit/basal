@@ -414,6 +414,12 @@ fn store_findings_with(
             finding("agent_move_frozen", "freeze", "warn", "An agent's flows have been frozen for a move for over six hours; they run nothing until the move is released or aborted.",
                 "Check the move's state in Entorhinal; abort it there to give the agent's flows back."),
             |r| { let at: i64 = r.get(0)?; Ok((at, json!({"at_ms":at,"agent_id":r.get::<_,String>(1)?,"cut_id":r.get::<_,String>(2)?}))) }, Some(now))?);
+        findings.extend(aggregate(conn,
+            "SELECT first_live_seen_at_ms,agent_id FROM retired_agent_confirmations WHERE first_live_seen_at_ms IS NOT NULL ORDER BY first_live_seen_at_ms,agent_id",
+            [],
+            finding("retired_agent_seen_live", "identity", "error", "Entorhinal reported a confirmed retired agent live again; Basal still refuses that identity.",
+                "Investigate the conflicting agent identity in Entorhinal."),
+            |r| { let at: i64 = r.get(0)?; Ok((at,json!({"at_ms":at,"agent_id":r.get::<_,String>(1)?}))) }, None)?);
         let outbox_sample = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(i64, Value)> {
             let at: i64 = r.get(0)?;
             Ok((at, json!({"at_ms":at, "flow_id":r.get::<_,String>(1)?, "seq":r.get::<_,i64>(2)?})))

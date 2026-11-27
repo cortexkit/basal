@@ -189,6 +189,7 @@ pub enum InstallError {
         flow_id: String,
         retirement: String,
     },
+    IdentityUnavailable,
     /// A caller tried to change a flow it does not own.
     NotOwner {
         flow_id: String,
@@ -1432,6 +1433,7 @@ pub(crate) fn approve_with_resolved_agents(
             version,
         });
     }
+    crate::agent_retirement::check_author(tx, flow_id, &author)?;
     if revoked_at.is_some() {
         return Err(InstallError::Revoked {
             flow_id: flow_id.to_owned(),
@@ -1512,8 +1514,9 @@ pub(crate) fn approve_with_resolved_agents(
     crate::attribution::flow_approved(tx, flow_id, old_owner.as_deref() != Some(&author), now_ms)?;
     let approval = schedule_approved(tx, flow_id, version, now_ms, schedule)?;
     // Revocation stops the approved version, not its successor. Keep stops
-    // from the operator, owner or saturation guard, and keep retirement stops
-    // until the new owner and manifest no longer involve the retired agent.
+    // the operator or owner made, or that Basal made after repeated rate limits.
+    // A retirement stop Basal recorded lasts until the new owner and manifest
+    // no longer involve the agent.
     // An operator uninstall is also version-specific: a fresh approval brings
     // the flow back. An independent operator pause retains its original reason
     // and is not undone by approving code.
@@ -2243,49 +2246,52 @@ impl Runtime {
             self.store()
                 .read(|conn| Ok(check_install_owner(conn, &manifest.id, &request.author)))??;
         }
-        if let Some(code_hash) = stored_hash {
-            let facts = match policy {
-                Some(policy) => {
-                    self.store()
-                        .read(|c| policy.decide(c, &manifest, &request.author))?
-                        .facts
-                }
-                None => Vec::new(),
-            };
-            return Ok((
-                Installed {
-                    flow_id: manifest.id,
-                    version: manifest.version,
-                    code_hash,
-                    warnings: Vec::new(),
-                    new: false,
-                },
-                facts,
-            ));
-        }
         // Parse/intake errors precede version text, immutable-byte conflicts
         // and stale versions; all precede catalog/provider validation. These
         // state-dependent refusals are rechecked under the writer before use.
-        self.store()
-            .read(|conn| Ok(check_install(conn, &manifest, request)))??;
-        let validation = validate_with_policies(
-            &manifest,
-            &request.author,
-            self.catalog(),
-            &self.config().shell_denylist,
-            request.loop_override,
-        )?;
+        use crate::agent_retirement as identity;
+        let seen = identity::before_read(self, &request.author)?;
+        let validation = if stored_hash.is_none() {
+            self.store()
+                .read(|conn| Ok(check_install(conn, &manifest, request)))??;
+            Some(validate_with_policies(
+                &manifest,
+                &request.author,
+                self.catalog(),
+                &self.config().shell_denylist,
+                request.loop_override,
+            ))
+        } else {
+            None
+        };
         let now = self.config().clock.now_ms();
         let mut approved = false;
-        let outcome = decide(self, |tx| {
+        let record = |tx: &Transaction<'_>| {
             if require_owner {
                 check_install_owner(tx, &manifest.id, &request.author)?;
+            }
+            if let Some(code_hash) = stored_hash {
+                let facts = match policy {
+                    Some(policy) => policy.decide(tx, &manifest, &request.author)?.facts,
+                    None => Vec::new(),
+                };
+                return Ok((
+                    Installed {
+                        flow_id: manifest.id.clone(),
+                        version: manifest.version,
+                        code_hash,
+                        warnings: Vec::new(),
+                        new: false,
+                    },
+                    facts,
+                ));
             }
             check_install(tx, &manifest, request)?;
             let decision = match policy {
                 Some(policy) => policy.decide(tx, &manifest, &request.author)?,
                 None => Default::default(),
             };
+            let validation = validation.expect("new bytes need validation")?;
             let installed = record(tx, &manifest, request, validation, now)?;
             if let Some(rule) = decision.rule.filter(|_| installed.new) {
                 approve(
@@ -2301,7 +2307,18 @@ impl Runtime {
                 approved = true;
             }
             Ok((installed, decision.facts))
-        })?;
+        };
+        let outcome = identity::write(
+            self,
+            &request.author,
+            seen,
+            |refusal| refusal.install(&manifest.id, &request.author),
+            |tx, _| match record(tx) {
+                Err(InstallError::Store(e)) => Err(e),
+                outcome => Ok(outcome),
+            },
+        )??;
+        self.shared.signal.bump();
         if approved {
             self.release_unused_flow_routes_for(&manifest.id)?;
         }

@@ -313,6 +313,11 @@ impl InstallFiler {
                 format!("flow {flow_id} involves a retired agent"),
             )
             .with_detail(serde_json::from_str(&retirement).ok()),
+            InstallError::IdentityUnavailable => OpError::new(
+                "identity_unavailable",
+                "the agent's identity could not be confirmed; try again",
+            )
+            .with_detail(Some(json!({"retryable":true}))),
             InstallError::ModelCostCapRequired { module, op } => OpError::new(
                 "model_cost_cap_required",
                 format!("{module}.{op} requires model_cost_usd caps"),
@@ -868,6 +873,7 @@ impl Module {
                         matches!(
                             code,
                             basal_host::catalog::AGENT_REGISTRY_UNAVAILABLE
+                                | "identity_unavailable"
                                 | "version_pending"
                                 | "version_unregistered"
                         )
