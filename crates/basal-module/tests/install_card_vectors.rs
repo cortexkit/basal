@@ -82,17 +82,21 @@ fn vault_reply(params: &Value) -> Value {
     let mut methods: Vec<String> = serde_json::from_value(params["methods"].clone()).unwrap();
     methods.sort();
     // Each secret here is scoped to one literal host, which the vault writes
-    // as a v2 statement with a flat `use`; v3 rules exist only for two or
-    // more hosts or a wildcard.
-    let statement = json!({
-        "v":"ck-secret-flow-statement/v2","request_id":request_id,"flow":params["flow"],
-        "asking_member_id":"fed-computer:11111111111111111111111111111111",
+    // with a flat `use`; v3 rules exist only for two or more hosts or a
+    // wildcard. The first secret is held on this computer (v1); the second
+    // is forwarded from another computer, which adds `asking_member_id` (v2).
+    let mut statement = json!({
+        "v":"ck-secret-flow-statement/v1","request_id":request_id,"flow":params["flow"],
         "member_id":"fed-computer:22222222222222222222222222222222",
         "request_expires_at_ms":expires,"durations":["version"],
         "secret":{"incarnation":incarnation,"kind":"agent_api_key","name":params["name"]},
         "use":{"host":params["target"]["host"],"location":"header:X-Api-Key",
             "methods":methods,"path_prefix":params["target"]["path"]}
     });
+    if params["name"] == "status-token" {
+        statement["v"] = json!("ck-secret-flow-statement/v2");
+        statement["asking_member_id"] = json!("fed-computer:11111111111111111111111111111111");
+    }
     json!({"status":"approval_required","request_id":request_id,
         "statement_b64url":URL_SAFE_NO_PAD.encode(statement.to_string()),"expires_at_ms":expires})
 }
