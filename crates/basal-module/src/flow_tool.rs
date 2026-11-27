@@ -105,13 +105,35 @@ pub(crate) fn wire(error: basal_host::transport::WireError) -> ErrorBody {
 }
 
 fn read_scope(context: &Context) -> Result<ScopeSelector, ErrorBody> {
-    let scope = context.scope.as_ref().filter(|scope| {
-        matches!(&scope.owner, Principal::Reserved { module_id } if basal_host::core_identity::is_core_module(module_id))
-            && scope.owner_authorized
-            && scope.scope_ref.starts_with("flow-read/")
-            && scope.scope_ref.len() > "flow-read/".len()
-            && scope.kind == ScopeKind::Ephemeral
-    }).ok_or_else(|| ErrorBody::new("flow_read_scope_missing", "install needs core's ephemeral flow-read scope"))?;
+    let scope = context
+        .scope
+        .as_ref()
+        .filter(|scope| {
+            let core_owned = matches!(
+                &scope.owner,
+                Principal::Reserved { module_id } if basal_host::core_identity::is_core_module(module_id)
+            );
+            core_owned
+                && scope.owner_authorized
+                && match scope.kind {
+                    ScopeKind::Head => scope
+                        .attributes
+                        .agent_id
+                        .as_ref()
+                        .is_some_and(|id| !id.is_empty()),
+                    ScopeKind::Ephemeral => scope
+                        .scope_ref
+                        .strip_prefix("flow-read/")
+                        .is_some_and(|suffix| !suffix.is_empty()),
+                    _ => false,
+                }
+        })
+        .ok_or_else(|| {
+            ErrorBody::new(
+                "flow_read_scope_missing",
+                "install needs the caller's prefrontal-authorized head or relay file-read scope",
+            )
+        })?;
     Ok(ScopeSelector::new(
         scope.owner.clone(),
         scope.scope_ref.clone(),
@@ -326,10 +348,180 @@ impl Module {
 
 #[cfg(test)]
 mod tests {
-    use super::escaped_excerpt;
+    use super::*;
+    use crate::module::{Hosts, ModuleConfig};
+    use crate::pool::{PoolConfig, ProcessSpawner};
+    use crate::process::WorkerLaunch;
+    use basal_host::transport::{Transport, WireError};
+    use basal_host::{MockCatalog, MockConsent, mock::MockHost};
+    use cortexkit_role_tool_provider::CallMode;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use subc_protocol::{
+        BindIdentity,
+        scope::{ScopeAttributes, ScopeStamp},
+    };
 
     #[test]
     fn file_read_excerpt_escapes_binary_bytes() {
         assert_eq!(escaped_excerpt(b"reply:\0\xff\n"), r"reply:\x00\xff\n");
+    }
+
+    fn head_context() -> Context {
+        Context {
+            principal: Principal::Direct,
+            scope: Some(
+                ScopeStamp::new(
+                    Principal::Reserved {
+                        module_id: "prefrontal".into(),
+                    },
+                    "head/fixture",
+                    37,
+                    ScopeKind::Head,
+                )
+                .with_attributes(ScopeAttributes::new().with_agent_id(Some("fixture-agent".into())))
+                .with_owner_authorized(true),
+            ),
+            bind_identity: BindIdentity::new("fixture-harness", "fixture-session"),
+            call_mode: CallMode::Classic,
+            consumer_capabilities: None,
+        }
+    }
+
+    #[test]
+    fn head_scope_read_refuses_non_agent_or_untrusted_scopes() {
+        for (owner, authorized, kind, agent) in [
+            ("basal", true, ScopeKind::Head, Some("fixture-agent")),
+            ("prefrontal", false, ScopeKind::Head, Some("fixture-agent")),
+            ("prefrontal", true, ScopeKind::Head, None),
+            ("prefrontal", true, ScopeKind::Head, Some("")),
+            ("prefrontal", true, ScopeKind::Worker, Some("fixture-agent")),
+            (
+                "prefrontal",
+                true,
+                ScopeKind::Ephemeral,
+                Some("fixture-agent"),
+            ),
+        ] {
+            let mut context = head_context();
+            let scope = context.scope.as_mut().unwrap();
+            scope.owner = Principal::Reserved {
+                module_id: owner.into(),
+            };
+            scope.owner_authorized = authorized;
+            scope.kind = kind;
+            scope.attributes.agent_id = agent.map(str::to_owned);
+            assert_eq!(
+                read_scope(&context).unwrap_err().code,
+                "flow_read_scope_missing",
+                "{:?}",
+                context.scope
+            );
+        }
+    }
+
+    const SCRIPT: &str = "return { exact: true };\n";
+    const MANIFEST: &str = r#"{
+        "id":"head-read-fixture", "version":1, "purpose":"Test an exact head-scope install",
+        "explanation":"On a pull request review, send the fixture agent a digest. This test flow reads and writes no other data.",
+        "trigger":{"events":[{"module":"plexus","name":"pull_request_review","version":1}]},
+        "sinks":[{"agent":"fixture-agent","digest_max":"piggyback"}]
+    }"#;
+
+    #[derive(Default)]
+    struct Aft(Mutex<Vec<String>>);
+
+    impl Transport for Aft {
+        fn flow_read_exact(
+            &self,
+            scope: &ScopeSelector,
+            identity: &BindIdentity,
+            path: &str,
+        ) -> Result<Value, WireError> {
+            assert_eq!(
+                scope.owner,
+                Principal::Reserved {
+                    module_id: "prefrontal".into()
+                }
+            );
+            assert_eq!(scope.scope_ref, "head/fixture");
+            assert_eq!(scope.scope_epoch, Some(37));
+            assert_eq!(
+                *identity,
+                BindIdentity::new("fixture-harness", "fixture-session")
+            );
+            self.0.lock().unwrap().push(path.to_owned());
+            let bytes = match path {
+                "flows/sample.js" => SCRIPT,
+                "flows/sample.json" => MANIFEST,
+                other => panic!("unexpected file read: {other}"),
+            }
+            .as_bytes();
+            Ok(
+                json!({"bytes_base64":STANDARD.encode(bytes),"size":bytes.len(),"sha256":format!("{:x}", Sha256::digest(bytes))}),
+            )
+        }
+
+        fn catalog(&self) -> Result<Value, WireError> {
+            Ok(json!({"modules":[]}))
+        }
+
+        fn management(&self, module: &str, op: &str, _: Value) -> Result<Value, WireError> {
+            panic!("unexpected management call: {module}.{op}");
+        }
+
+        fn tool(&self, module: &str, name: &str, _: Value, _: &str) -> Result<Value, WireError> {
+            panic!("unexpected tool call: {module}.{name}");
+        }
+    }
+
+    #[test]
+    fn head_scope_read_installs_exact_files_without_a_relay_scope() {
+        let dir = basal_testkit::harness::scratch("flow-head-read");
+        let mut pool = PoolConfig::new(dir.join("unused-worker"), WorkerLaunch::Plain);
+        pool.warm_spares = 0;
+        let spawner = Arc::new(ProcessSpawner::new(&pool));
+        let aft = Arc::new(Aft::default());
+        let catalog = MockCatalog::standard();
+        catalog.add_named_agent("fixture-agent", "Fixture Agent");
+        let module = Module::start(
+            ModuleConfig {
+                store_path: dir.join("store.db"),
+                durability: basal_core::Durability::throwaway(),
+                runtime: Default::default(),
+                pool,
+                engine: Default::default(),
+                dry_run: crate::dryrun::DryRunConfig::new(dir.join("dry-run")),
+            },
+            Hosts {
+                host: Arc::new(MockHost::new()),
+                transport: aft.clone(),
+                catalog: Arc::new(catalog),
+                consent: Arc::new(MockConsent::new()),
+                hooks: Arc::new(basal_core::NoHooks),
+            },
+            spawner,
+        )
+        .unwrap();
+        let request = serde_json::from_value(json!({"name":"flow","arguments":{
+            "action":"install","script_path":"flows/sample.js","manifest_path":"flows/sample.json"
+        }}))
+        .unwrap();
+        let reply = module
+            .handle_tool(&head_context(), request, Duration::ZERO)
+            .unwrap();
+        let result = &reply["structuredContent"];
+        assert_eq!(result["outcome"], "card_raised");
+        assert_eq!(result["flow_id"], "head-read-fixture");
+        assert_eq!(
+            result["code_hash"],
+            basal_core::ids::hex(&basal_core::ids::code_hash(SCRIPT, MANIFEST))
+        );
+        assert_eq!(
+            *aft.0.lock().unwrap(),
+            ["flows/sample.js", "flows/sample.json"]
+        );
+        drop(module);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

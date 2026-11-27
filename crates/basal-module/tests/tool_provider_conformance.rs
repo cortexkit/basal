@@ -27,6 +27,7 @@ use cortexkit_role_tool_provider_conformance::{
     ToolProviderSubject, ToolRoute,
 };
 use serde_json::{Value, json};
+use subc_protocol::scope::{ScopeKind, ScopeSelector, ScopeStamp};
 use subc_protocol::session::ModuleControlRequest;
 use subc_protocol::{BindIdentity, Flags, Frame, FrameType, Principal, Priority, RouteTarget};
 use subc_transport::connection_file::{ConnectionInfo, Endpoint, SCHEMA_VERSION, write_atomic};
@@ -40,7 +41,8 @@ struct MockCore {
     clock: basal_core::Clock,
     marker_root: std::path::PathBuf,
     files: Mutex<HashMap<String, Result<Value, WireError>>>,
-    reads: Mutex<Vec<(subc_protocol::scope::ScopeSelector, String)>>,
+    denied_file: Mutex<Option<(ScopeSelector, String)>>,
+    reads: Mutex<Vec<(ScopeSelector, String)>>,
     consent: MockConsent,
     action_gate: Mutex<Option<bool>>,
     action_entered: tokio::sync::Notify,
@@ -49,7 +51,7 @@ struct MockCore {
 impl Transport for MockCore {
     fn flow_read_exact(
         &self,
-        scope: &subc_protocol::scope::ScopeSelector,
+        scope: &ScopeSelector,
         _: &BindIdentity,
         path: &str,
     ) -> Result<Value, WireError> {
@@ -57,6 +59,18 @@ impl Transport for MockCore {
             .lock()
             .unwrap()
             .push((scope.clone(), path.into()));
+        if self
+            .denied_file
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(denied_scope, denied_path)| scope == denied_scope && path == denied_path)
+        {
+            return Err(WireError::Refused {
+                code: "file_read_exact_access_denied".into(),
+                message: "file is outside this head's root".into(),
+            });
+        }
         self.files
             .lock()
             .unwrap()
@@ -350,6 +364,27 @@ fn principal(name: &str) -> Principal {
     }
 }
 
+fn stamped_scope(stamp: &RouteStamp, attributes: Option<Value>) -> Option<ScopeStamp> {
+    stamp.scope.as_ref().map(|scope| {
+        let kind = if scope.scope_ref.starts_with("flow-read/") {
+            ScopeKind::Ephemeral
+        } else {
+            ScopeKind::Head
+        };
+        ScopeStamp::new(
+            principal(&scope.owner),
+            scope.scope_ref.clone(),
+            scope.scope_epoch,
+            kind,
+        )
+        .with_attributes(
+            serde_json::from_value(attributes.unwrap_or_else(|| json!({"agent_id":"agent"})))
+                .unwrap(),
+        )
+        .with_owner_authorized(true)
+    })
+}
+
 #[async_trait]
 impl Harness for Subject {
     type Handle = Live;
@@ -548,7 +583,7 @@ impl Subject {
             handle,
             stamp,
             mode,
-            attributes,
+            stamped_scope(stamp, attributes),
             consumer_capabilities,
             RouteTarget::ToolProvider {
                 module_id: "basal".into(),
@@ -562,14 +597,11 @@ impl Subject {
         handle: &Live,
         stamp: &RouteStamp,
         mode: Option<CallMode>,
-        attributes: Option<Value>,
+        scope: Option<ScopeStamp>,
         consumer_capabilities: Option<Vec<String>>,
         target: RouteTarget,
     ) -> Result<Route, HarnessError> {
         let channel = handle.wire.channel.fetch_add(1, Ordering::SeqCst);
-        let scope = stamp.scope.as_ref().map(|scope| serde_json::from_value(json!({
-            "owner":principal(&scope.owner),"ref":scope.scope_ref,"scope_epoch":scope.scope_epoch,"kind":if scope.scope_ref.starts_with("flow-read/") { "ephemeral" } else { "head" },
-            "attributes":attributes.unwrap_or_else(|| json!({"agent_id":"agent"})),"owner_authorized":true})).unwrap());
         let bind = ModuleControlRequest::RouteBind {
             route_channel: channel,
             epoch: 1,

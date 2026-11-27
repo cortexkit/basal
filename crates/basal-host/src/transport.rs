@@ -77,8 +77,8 @@ pub trait Transport: Send + Sync {
     /// captures so notifications do not keep their state alive.
     fn on_catalog_change(&self, _notify: Arc<dyn Fn() + Send + Sync>) {}
 
-    /// Read a caller's file under the short-lived scope core registered for this
-    /// flow-tool call, never with basal's own file grants.
+    /// Read a caller's file under the invoking head or relay scope, never with
+    /// basal's own file grants.
     fn flow_read_exact(
         &self,
         _scope: &subc_protocol::scope::ScopeSelector,
@@ -1126,9 +1126,9 @@ impl Transport for SubcTransport {
         let consumer = self.consumer()?;
         self.handle.block_on(async {
             let handle = consumer
-                // AFT serves file.read_exact on its tool-provider route and
-                // refuses its management surface under a flow-read scope, so
-                // the child scope can never reach AFT's management operations.
+                // AFT serves file.read_exact on its tool-provider route. Keep
+                // the caller's selector and bind identity together so AFT can
+                // resolve the path at the caller's root.
                 .open_route_scoped(
                     RouteTarget::ToolProvider {
                         module_id: "aft".into(),
@@ -2000,11 +2000,28 @@ mod tests {
     /// `with_paused_open` with `call_timeout` as the consumer's default
     /// per-call timeout instead of 10 s.
     fn with_paused_open_timeout(
+        pause: Option<(
+            std::sync::mpsc::SyncSender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+        call_timeout: Duration,
+        test: impl FnOnce(
+            Arc<SubcTransport>,
+            Arc<Mutex<Vec<Value>>>,
+            Arc<Mutex<Vec<(u16, Value)>>>,
+            std::sync::mpsc::Receiver<()>,
+        ),
+    ) {
+        with_request_observer(pause, call_timeout, |_, _| {}, test);
+    }
+
+    fn with_request_observer(
         mut pause: Option<(
             std::sync::mpsc::SyncSender<()>,
             tokio::sync::oneshot::Receiver<()>,
         )>,
         call_timeout: Duration,
+        observe: impl Fn(u16, &[u8]) + Send + 'static,
         test: impl FnOnce(
             Arc<SubcTransport>,
             Arc<Mutex<Vec<Value>>>,
@@ -2065,6 +2082,7 @@ mod tests {
                 if frame.header.ty != FrameType::Request {
                     continue;
                 }
+                observe(frame.header.channel, &frame.body);
                 let body: Value = serde_json::from_slice(&frame.body).unwrap();
                 recorded_calls.lock().unwrap().push((frame.header.channel,body.clone()));
                 if body["method"] == "cut_scope" {
@@ -2209,6 +2227,71 @@ mod tests {
             assert_eq!(reads[0].0, 11);
             assert_eq!(reads[1].0, 12);
         });
+    }
+
+    #[test]
+    fn flow_file_reads_pin_head_scope_request_bytes() {
+        use sha2::{Digest, Sha256};
+        use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeSelector, ScopeStamp};
+
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let captured = frames.clone();
+        with_request_observer(
+            None,
+            Duration::from_secs(10),
+            move |channel, body| captured.lock().unwrap().push((channel, body.to_vec())),
+            |transport, _, _, _| {
+                let stamp = ScopeStamp::new(
+                    subc_protocol::Principal::Reserved {
+                        module_id: "prefrontal".into(),
+                    },
+                    "head/fixture",
+                    37,
+                    ScopeKind::Head,
+                )
+                .with_attributes(ScopeAttributes::new().with_agent_id(Some("fixture-agent".into())))
+                .with_owner_authorized(true);
+                let scope =
+                    ScopeSelector::new(stamp.owner, stamp.scope_ref, Some(stamp.scope_epoch));
+                let identity = BindIdentity::new("fixture-harness", "fixture-session");
+                assert_eq!(
+                    transport
+                        .flow_read_exact(&scope, &identity, "flows/sample.js")
+                        .unwrap(),
+                    json!({"path":"flows/sample.js"})
+                );
+
+                let frames = frames.lock().unwrap();
+                let body_for = |channel, op| {
+                    let mut matches = frames.iter().filter(|(ch, body)| {
+                        *ch == channel && serde_json::from_slice::<Value>(body).unwrap()["op"] == op
+                    });
+                    let body = &matches.next().expect("request not captured").1;
+                    assert!(matches.next().is_none(), "duplicate {op} request");
+                    std::str::from_utf8(body).unwrap()
+                };
+                let open = body_for(0, "route.open");
+                let request = body_for(11, "file.read_exact");
+                let sample =
+                    format!("{{\n  \"route_open\": {open},\n  \"request\": {request}\n}}\n");
+                let sums = format!("{:x}  request.json\n", Sha256::digest(sample.as_bytes()));
+                let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../test-vectors/flow-head-read-v1");
+                let write = std::env::var_os("BASAL_WRITE_VECTORS").is_some_and(|v| v == "1");
+                for (name, bytes) in [("request.json", sample), ("SHA256SUMS", sums)] {
+                    let path = dir.join(name);
+                    if write {
+                        std::fs::write(&path, &bytes).unwrap();
+                    }
+                    assert_eq!(
+                        std::fs::read(&path).unwrap(),
+                        bytes.as_bytes(),
+                        "{}",
+                        path.display()
+                    );
+                }
+            },
+        );
     }
 
     #[test]

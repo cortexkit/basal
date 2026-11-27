@@ -37,8 +37,26 @@ async fn refusal(route: &Route, arguments: Value) -> subc_protocol::ErrorBody {
 }
 
 async fn content_route(subject: &Subject, live: &Live, stamp: &RouteStamp) -> Route {
+    content_route_on_scope(subject, live, stamp, stamped_scope(stamp, None)).await
+}
+
+async fn content_route_on_scope(
+    subject: &Subject,
+    live: &Live,
+    stamp: &RouteStamp,
+    scope: Option<ScopeStamp>,
+) -> Route {
     subject
-        .bind_route(live, stamp, None, None, Some(vec!["tool-result/v1".into()]))
+        .bind_surface(
+            live,
+            stamp,
+            None,
+            scope,
+            Some(vec!["tool-result/v1".into()]),
+            RouteTarget::ToolProvider {
+                module_id: "basal".into(),
+            },
+        )
         .await
         .unwrap()
 }
@@ -64,7 +82,7 @@ async fn management(subject: &Subject, live: &Live, stamp: &RouteStamp) -> Route
             live,
             stamp,
             None,
-            None,
+            stamped_scope(stamp, None),
             None,
             RouteTarget::ManagementSurface {
                 module_id: "basal".into(),
@@ -241,7 +259,7 @@ async fn install_summarizes_captured_replays_but_keeps_the_full_structured_repor
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn install_scope_guard_refuses_without_reading() {
+async fn install_scope_guard_refuses_wrong_scopes_and_never_falls_back() {
     let root = common::scratch("flow-scope");
     let subject = Subject::default();
     let live = subject.spawn(&root).await.unwrap();
@@ -251,14 +269,49 @@ async fn install_scope_guard_refuses_without_reading() {
     wrong_owner.scope.as_mut().unwrap().owner = "reserved:aft".into();
     let mut wrong_ref = stamp();
     wrong_ref.scope.as_mut().unwrap().scope_ref = "agent-scope".into();
-    for stamp in [missing, wrong_owner, wrong_ref] {
-        let route = content_route(&subject, &live, &stamp).await;
+    // Keep the scope ephemeral so the wrong reference is what causes refusal.
+    let mut unrelated_ephemeral = stamped_scope(&wrong_ref, None).unwrap();
+    unrelated_ephemeral.kind = ScopeKind::Ephemeral;
+    for (stamp, scope) in [
+        (&missing, stamped_scope(&missing, None)),
+        (&wrong_owner, stamped_scope(&wrong_owner, None)),
+        (&wrong_ref, Some(unrelated_ephemeral)),
+    ] {
+        let route = content_route_on_scope(&subject, &live, stamp, scope).await;
         assert_eq!(
             refusal(&route, install()).await.code,
             "flow_read_scope_missing"
         );
     }
     assert!(live.core.reads.lock().unwrap().is_empty());
+
+    // Make the files readable under another scope so a fallback could succeed.
+    files(&live);
+    let other_agent = principals().stamp("direct");
+    let scope = ScopeStamp::new(
+        principal("reserved:prefrontal"),
+        "head/other-agent",
+        29,
+        ScopeKind::Head,
+    )
+    .with_attributes(
+        subc_protocol::scope::ScopeAttributes::new().with_agent_id(Some("other-agent".into())),
+    )
+    .with_owner_authorized(true);
+    let selector = ScopeSelector::new(
+        principal("reserved:prefrontal"),
+        "head/other-agent",
+        Some(29),
+    );
+    let expected_attempt = (selector, "head.js".to_owned());
+    *live.core.denied_file.lock().unwrap() = Some(expected_attempt.clone());
+    let route = content_route_on_scope(&subject, &live, &other_agent, Some(scope)).await;
+    assert_eq!(
+        refusal(&route, install()).await.code,
+        "file_read_exact_access_denied"
+    );
+    assert_eq!(*live.core.reads.lock().unwrap(), [expected_attempt]);
+
     drop(live);
     subject.join_stopped().await;
     std::fs::remove_dir_all(root).unwrap();
