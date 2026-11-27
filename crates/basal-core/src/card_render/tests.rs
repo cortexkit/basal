@@ -45,7 +45,129 @@ fn details() -> FlowDetails<'static> {
 }
 
 #[test]
-fn package_requests_match_real_handler_captures_byte_for_byte() {
+fn approval_wording_addresses_operator_as_you() {
+    let manifest = r#"{"id":"review-flow","version":1,"audience":{"kind":"global"}}"#;
+    let input = input(manifest, &[]);
+    for (author, expected) in [
+        (Author::Operator, "You"),
+        (Author::Local, "unverified local caller"),
+        (
+            Author::Scope {
+                reference: "scope-ref",
+                verified_name: "Scoped Agent",
+            },
+            "Scoped Agent (verified)",
+        ),
+        (
+            Author::Agent {
+                id: "ag_saved",
+                name: Some("Saved Agent"),
+                saved_wire: None,
+            },
+            "Saved Agent (verified)",
+        ),
+    ] {
+        let rendered = flow(
+            &input,
+            &FlowDetails {
+                author,
+                ..details()
+            },
+        )
+        .unwrap();
+        let facts = rendered["facts"].as_array().unwrap();
+        assert!(facts.contains(&json!({"label":"Author","value":expected})));
+        assert!(facts.contains(&json!({
+            "label":"Audience",
+            "value":"every agent in every workspace (global); only with your explicit approval"
+        })));
+    }
+}
+
+#[test]
+fn approval_wording_omits_dry_run_token_fact() {
+    let manifest = r#"{"id":"review-flow","version":1}"#;
+    let token_usage = json!({"cache_read":0,"cache_write":0,"fresh_input":0,"output":0});
+    let details = FlowDetails {
+        token_usage: &token_usage,
+        ..details()
+    };
+    let rendered = flow(&input(manifest, &[]), &details).unwrap();
+    assert!(
+        rendered["facts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|fact| fact["label"] != "Dry run tokens")
+    );
+    assert_eq!(rendered["flow_install"]["token_usage"], token_usage);
+}
+
+#[test]
+fn approval_wording_describes_parameterized_schedules() {
+    for (schedule, expected) in [
+        (
+            json!({"interval":"$params.frequency"}),
+            "on an interval each agent sets",
+        ),
+        (
+            json!({"at":"$params.run_at"}),
+            "once, at a time each agent sets",
+        ),
+        (
+            json!({"cron":"$params.cron"}),
+            "on a schedule each agent sets",
+        ),
+        (json!({"interval":"15m"}), "Every 15 minutes"),
+        (
+            json!({"cron":"0 12 * * *"}),
+            "On the schedule `0 12 * * *` (UTC)",
+        ),
+        (
+            json!({"at":"2027-01-01T12:00:00Z"}),
+            "Once, at 2027-01-01T12:00:00Z (UTC)",
+        ),
+    ] {
+        let manifest = json!({
+            "id":"schedule-template","version":1,"template":{},"trigger":{"schedule":schedule}
+        })
+        .to_string();
+        let rendered = package(&input(&manifest, &[])).unwrap();
+        let row = rendered["capabilities"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["label"] == "Runs")
+            .unwrap();
+        assert_eq!(row["value"], expected, "{schedule}");
+    }
+}
+
+#[test]
+fn approval_wording_titles_only_templates_as_templates() {
+    let template = r#"{"id":"review-flow","version":2,"template":{}}"#;
+    let manifest = r#"{"id":"review-flow","version":2}"#;
+    let mut template_input = input(template, &[]);
+    let mut ordinary_input = input(manifest, &[]);
+    for (update, template_title, flow_title) in [
+        (false, "New template", "New flow"),
+        (true, "Template update", "Flow update"),
+    ] {
+        template_input.history.has_earlier_version = update;
+        ordinary_input.history.has_earlier_version = update;
+        let rendered = package(&template_input).unwrap();
+        assert_eq!(rendered["title"], template_title);
+        assert_eq!(rendered["kind"], "package");
+        assert_eq!(package(&ordinary_input).unwrap()["title"], flow_title);
+        assert_eq!(
+            flow(&ordinary_input, &details()).unwrap()["title"],
+            flow_title
+        );
+    }
+}
+
+#[test]
+fn package_requests_match_handler_captures_with_template_titles() {
     const EXPLANATION: &str = "Checks the repository every 15 minutes and tells the agent what changed.\nIt reads nothing outside the repository.";
     const PACKAGE_SCRIPT: &str = "// package script bytes\n";
     let mut v1 = json!({"format":1,"id":"explanations","version":1,"template":{},
@@ -94,13 +216,22 @@ fn package_requests_match_real_handler_captures_byte_for_byte() {
             script: PACKAGE_SCRIPT,
         });
         let rendered = package(&input).unwrap();
-        assert_eq!(rendered, serde_json::from_str::<Value>(capture).unwrap());
-        assert_eq!(serde_json::to_string(&rendered).unwrap(), capture);
+        let expected = if prior.is_some() {
+            capture.replacen(
+                r#""title":"Flow update""#,
+                r#""title":"Template update""#,
+                1,
+            )
+        } else {
+            capture.replacen(r#""title":"New flow""#, r#""title":"New template""#, 1)
+        };
+        assert_eq!(rendered, serde_json::from_str::<Value>(&expected).unwrap());
+        assert_eq!(serde_json::to_string(&rendered).unwrap(), expected);
     }
 }
 
 #[test]
-fn flow_requests_match_real_handler_captures_byte_for_byte() {
+fn flow_requests_match_handler_captures_with_updated_facts() {
     const V1: &str = r#"{"explanation":"Reads the clock once an hour and changes nothing.","id":"review-flow","purpose":"Review the clock.","sinks":[{"agent":"ag_test","digest_max":"piggyback"}],"trigger":{"schedule":{"interval":"1h"}},"version":1}"#;
     const V2: &str = r#"{"changes":"Checks twice as often and wakes the agent instead of adding context.","explanation":"Reads the clock twice an hour and changes nothing.","id":"review-flow","purpose":"Review the clock.","sinks":[{"agent":"ag_test","digest_max":"wake"}],"title":"Review the clock","trigger":{"schedule":{"interval":"30m"}},"version":2}"#;
     // The synthetic input statement, re-encoded with the hash of the manifest below.
@@ -242,12 +373,28 @@ fn flow_requests_match_real_handler_captures_byte_for_byte() {
             ..details()
         };
         let rendered = flow(&input, &details).unwrap();
+        let mut expected = capture.replacen(
+            r#"{"label":"Author","value":"operator"}"#,
+            r#"{"label":"Author","value":"You"}"#,
+            1,
+        );
+        if is_secret {
+            expected = expected.replacen(
+                r#",{"label":"Dry run tokens","value":"0 cache_read tokens and 0 cache_write tokens and 0 fresh_input tokens and 0 output tokens"}"#,
+                "",
+                1,
+            );
+        }
         assert_eq!(
             rendered,
-            serde_json::from_str::<Value>(capture).unwrap(),
+            serde_json::from_str::<Value>(&expected).unwrap(),
             "{name}"
         );
-        assert_eq!(serde_json::to_string(&rendered).unwrap(), capture, "{name}");
+        assert_eq!(
+            serde_json::to_string(&rendered).unwrap(),
+            expected,
+            "{name}"
+        );
     }
 }
 

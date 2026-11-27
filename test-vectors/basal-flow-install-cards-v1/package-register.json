@@ -12,7 +12,7 @@
       "rows": [
         {
           "label": "Runs",
-          "value": "Every $params.interval"
+          "value": "on an interval each agent sets"
         },
         {
           "label": "Can read",
@@ -100,7 +100,7 @@
       "kind": "package",
       "label": "sample-template v1"
     },
-    "title": "New flow",
+    "title": "New template",
     "urgency": "normal"
   },
   "provider": "cingulate"

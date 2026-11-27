@@ -4,6 +4,7 @@
 //! says them.
 
 use super::structure::{Event, Key, Op, Runs, Schedule, Sink};
+use crate::templates::is_placeholder;
 
 /// The manifest's placeholder for the module chosen when the flow is set up.
 const CHOSEN_MODULE: &str = "$params.module";
@@ -65,21 +66,36 @@ fn interval(raw: &str) -> String {
     }
 }
 
-/// The schedule as a lowercase phrase, so it can follow other words.
-fn schedule(schedule: &Schedule) -> String {
+/// Parameter descriptions read as a continuation of the Runs label. Fixed
+/// schedules keep their leading capital when they appear in a row by themselves.
+fn schedule(schedule: &Schedule, standalone: bool) -> String {
     let zone = if schedule.timezone.is_empty() {
         String::new()
     } else {
         format!(" ({})", schedule.timezone)
     };
-    if let Some(value) = &schedule.interval {
+    let phrase = if let Some(value) = &schedule.interval {
+        if is_placeholder(value) {
+            return "on an interval each agent sets".into();
+        }
         interval(value)
     } else if let Some(cron) = &schedule.cron {
+        if is_placeholder(cron) {
+            return "on a schedule each agent sets".into();
+        }
         format!("on the schedule `{cron}`{zone}")
     } else if let Some(at) = &schedule.at {
+        if is_placeholder(at) {
+            return "once, at a time each agent sets".into();
+        }
         format!("once, at {at}{zone}")
     } else {
         "on a schedule".into()
+    };
+    if standalone {
+        capitalized(phrase)
+    } else {
+        phrase
     }
 }
 
@@ -108,21 +124,22 @@ pub(super) fn runs(runs: &Runs) -> Vec<String> {
         .join(", or ");
     let mut parts = Vec::new();
     match (&runs.schedule, events.is_empty()) {
-        (Some(value), false) => {
-            parts.push(format!("{events}, and {} as a backup", schedule(value)))
-        }
-        (Some(value), true) => parts.push(schedule(value)),
-        (None, false) => parts.push(events),
+        (Some(value), false) => parts.push(capitalized(format!(
+            "{events}, and {} as a backup",
+            schedule(value, false)
+        ))),
+        (Some(value), true) => parts.push(schedule(value, true)),
+        (None, false) => parts.push(capitalized(events)),
         (None, true) => {}
     }
     if runs.manual {
         parts.push(if parts.is_empty() {
-            "only when started by hand".into()
+            "Only when started by hand".into()
         } else {
-            "also when started by hand".into()
+            "Also when started by hand".into()
         });
     }
-    parts.into_iter().map(capitalized).collect()
+    parts
 }
 
 pub(super) fn op(op: &Op) -> String {
@@ -169,7 +186,7 @@ pub(super) fn missing_event(event: &Event, backup: Option<&Schedule>) -> String 
         Some(backup) => format!(
             "{who} doesn't send its {} event yet, so for now this flow runs only {}.",
             event.name,
-            schedule(backup)
+            schedule(backup, false)
         ),
         None => format!(
             "{who} doesn't send its {} event yet, so this flow won't run until it does.",

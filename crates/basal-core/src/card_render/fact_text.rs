@@ -243,15 +243,6 @@ pub(super) fn warnings(warnings: &Value) -> Option<String> {
     (!sentences.is_empty()).then(|| sentences.join(" "))
 }
 
-/// Basal's dry-run token counts, such as `7 output tokens`.
-pub(super) fn token_usage(usage: &Value) -> Option<String> {
-    let counts = usage
-        .as_object()?
-        .iter()
-        .filter_map(|(kind, count)| Some(format!("{} {kind} tokens", count.as_u64()?)))
-        .collect::<Vec<_>>();
-    (!counts.is_empty()).then(|| counts.join(" and "))
-}
 /// One template parameter's type and bounds, such as `Text up to 4096 bytes`.
 pub(super) fn parameter(declaration: &Value) -> String {
     let fields = declaration.as_object();

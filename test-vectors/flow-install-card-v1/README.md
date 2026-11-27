@@ -16,4 +16,6 @@ The original three captures advertise card text and explanations. The following 
 - `flow-secrets.without-card-text.json`: flow with synthetic secret statement, without card text.
 - `package-v1.without-card-text.json`: first package version, without card text.
 
-These are neither requests from Basal to prefrontal nor the projections returned by Cingulate to the apps. The `card_render` test reconstructs the inputs and compares the entire serialized parameters. `shasum -a 256 -c SHA256SUMS` checks the recorded bytes.
+These are neither requests from Basal to prefrontal nor the projections returned by Cingulate to the apps. The `card_render` tests reconstruct the inputs and compare the entire serialized parameters against these captures, changing only the expected display text: operator authors read `You`, the dry-run token fact is absent, and templates are titled `New template` or `Template update`. The captures have no global audience or parameterized schedule; separate renderer tests cover those lines. Fixed schedules still match the captures byte for byte.
+
+The capture files are unchanged. `shasum -a 256 -c SHA256SUMS` checks the recorded bytes.

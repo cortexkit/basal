@@ -18,7 +18,7 @@ pub(super) fn manifest_facts(
         let name = flow.and_then(|details| details.audience_name);
         let text = match audience {
             Audience::Global {} => {
-                "every agent in every workspace (global); explicit operator choice".into()
+                "every agent in every workspace (global); only with your explicit approval".into()
             }
             Audience::Workspace { id } => {
                 let name = name.unwrap_or(&id);
@@ -135,18 +135,13 @@ pub(super) fn manifest_facts(
     templates::append_facts(raw, &mut facts)?;
     if let Some(flow) = flow {
         let author = match &flow.author {
-            Author::Operator => "operator".into(),
+            Author::Operator => "You".into(),
             Author::Local => "unverified local caller".into(),
             Author::Scope { verified_name, .. } => format!("{verified_name} (verified)"),
             Author::Agent { id, name, .. } => format!("{} (verified)", name.unwrap_or(id)),
         };
         push(&mut facts, "Author", author);
         push(&mut facts, "Warnings", fact_text::warnings(flow.warnings));
-        push(
-            &mut facts,
-            "Dry run tokens",
-            fact_text::token_usage(flow.token_usage),
-        );
     }
     Ok(facts)
 }

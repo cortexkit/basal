@@ -54,11 +54,7 @@
       },
       {
         "label": "Author",
-        "value": "operator"
-      },
-      {
-        "label": "Dry run tokens",
-        "value": "0 cache_read tokens and 0 cache_write tokens and 0 fresh_input tokens and 0 output tokens"
+        "value": "You"
       }
     ],
     "flow_install": {

@@ -494,13 +494,18 @@ pub(super) fn attach(
             },
             |title| format!("“{title}”"),
         );
+    let (new_title, update_title) = if manifest["template"].is_object() {
+        ("New template", "Template update")
+    } else {
+        ("New flow", "Flow update")
+    };
     (card.title, card.prompt) = if update {
         (
-            "Flow update".into(),
+            update_title.into(),
             format!("Update {name} to version {}?", manifest["version"]),
         )
     } else {
-        ("New flow".into(), format!("Install {name}?"))
+        (new_title.into(), format!("Install {name}?"))
     };
     card.changes = note.filter(|_| update).map(|text| Preview {
         label: "What changed",
