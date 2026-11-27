@@ -129,6 +129,13 @@ mod tests {
     }
 
     fn pending(rt: &Runtime) {
+        rt.store().write(|tx| {
+            tx.execute("UPDATE flows SET approved_version=1 WHERE flow_id='flow'", [])?;
+            tx.execute("INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,state,installed_at,approval_ref)
+                VALUES ('flow',1,?1,'{}','return 1','operator','approved',0,'fixture')",
+                [crate::ids::code_hash("return 1", "{}").as_slice()])?;
+            Ok(())
+        }).unwrap();
         rt.fixture_run("run", "flow", 1, "return 1", "{}", State::new(0))
             .unwrap();
     }

@@ -93,28 +93,29 @@ fn install_card_retry_migration_preserves_populated_store() {
             root_page(c)
         })
         .unwrap();
-    drop(old);
-
-    let store = Store::open(&path, Durability::throwaway()).unwrap();
-    store
-        .read(|c| {
-            assert_eq!(root_page(c)?, page);
-            let rows = c.prepare(
+    old.migrate(crate::schema::NAMESPACE, &MIGRATIONS[..=migration])
+        .unwrap();
+    old.with_conn(|c| {
+        assert_eq!(root_page(c)?, page);
+        let rows = c
+            .prepare(
                 "SELECT json_array(card_id,version,state,created_at,attempt,install_id,decided_at,
                                    retry_at,retry_failures,checked_at)
                  FROM install_cards ORDER BY version",
-            )?.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            assert_eq!(
-                rows,
-                [
-                    r#"["c1",1,"pending",12,7,"request-1",null,null,null,null]"#,
-                    r#"["c2",2,"declined",13,8,"request-2",20,null,null,null]"#,
-                ]
-            );
-            Ok(())
-        })
-        .unwrap();
-    drop(store);
+            )?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(
+            rows,
+            [
+                r#"["c1",1,"pending",12,7,"request-1",null,null,null,null]"#,
+                r#"["c2",2,"declined",13,8,"request-2",20,null,null,null]"#,
+            ]
+        );
+        Ok(())
+    })
+    .unwrap();
+    drop(old);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1061,8 +1062,14 @@ fn consent_filing_migration_preserves_cards_and_owes_existing_cursor_ack() {
         INSERT INTO install_cards(card_id,flow_id,version,code_hash,author,card,state,created_at,attempt,install_id)
           VALUES('card:existing','existing',1,zeroblob(32),'operator','{}','pending',1,3,'original');
         INSERT INTO decision_answer_cursors(consent_path,cursor) VALUES('consent:cingulate',17);").unwrap();
-    conn.execute_batch(MIGRATIONS.last().unwrap().statements)
-        .unwrap();
+    conn.execute_batch(
+        MIGRATIONS
+            .iter()
+            .find(|m| m.version == 59)
+            .unwrap()
+            .statements,
+    )
+    .unwrap();
     let migrated: (i64, String, Option<String>) = conn
         .query_row(
             "SELECT attempt,install_id,provider FROM install_cards WHERE card_id='card:existing'",

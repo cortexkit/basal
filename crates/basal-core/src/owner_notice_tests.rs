@@ -364,6 +364,10 @@ fn bus_retry_preserves_notice_and_blocks_only_the_same_flow_until_acknowledged()
         .unwrap();
     restart(&mut f);
 
+    // The version-change publisher is independent of owner notice retries.
+    for version_event in f.rt.pending_version_events(10).unwrap() {
+        f.rt.claim_check_event_published(&version_event).unwrap();
+    }
     let mut bus = NoticeBus::default();
     bus.drain(&f);
     assert_eq!(bus.sent.len(), 1, "only the other flow can publish now");

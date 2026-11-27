@@ -17,11 +17,7 @@ struct ProbeHost {
     refusal: Mutex<FlowRefusal>,
     probes: Mutex<Vec<Probe>>,
     yes: AtomicBool,
-    scoped: AtomicBool,
-    revoked: AtomicBool,
-    held: AtomicBool,
     configured: Mutex<Option<String>>,
-    hash: String,
     on_probe: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 impl Host for ProbeHost {
@@ -55,33 +51,10 @@ impl Host for ProbeHost {
         Ok(self.yes.load(Ordering::SeqCst))
     }
     fn configure_flow(&self, flow: &str, scope: Option<RegisteredScope>) {
-        assert!(scope.is_some());
-        *lock(&self.configured) = Some(flow.into());
+        *lock(&self.configured) = scope.map(|_| flow.into());
     }
-    fn install_status(
-        &self,
-        _: &str,
-        _: u32,
-    ) -> std::result::Result<basal_host::InstallStatus, TransportError> {
-        if self.held.load(Ordering::SeqCst) {
-            return Ok(basal_host::InstallStatus::Held {
-                code_hash: self.hash.clone(),
-                reason: "ability_setup_pending".into(),
-                stale_since_ms: None,
-            });
-        }
-        if self.revoked.load(Ordering::SeqCst) {
-            return Ok(basal_host::InstallStatus::Revoked {
-                code_hash: Some(self.hash.clone()),
-            });
-        }
-        Ok(basal_host::InstallStatus::Active {
-            code_hash:self.hash.clone(),
-            scope:self.scoped.load(Ordering::SeqCst).then(|| RegisteredScope {
-                selector: serde_json::from_value::<FlowScope>(json!({"owner":{"kind":"reserved","module_id":"prefrontal"},"ref":"flow-scope","epoch":1})).unwrap(),
-                targets:["plexus".into()].into_iter().collect(),
-            }),
-        })
+    fn flow_head_configured(&self, route: &str) -> bool {
+        lock(&self.configured).as_deref() == Some(route)
     }
     fn now_ms(&self) -> f64 {
         0.0
@@ -136,11 +109,7 @@ impl Fixture {
             refusal: Mutex::new(absence(json!("g1.opaque"))),
             probes: Mutex::new(Vec::new()),
             yes: AtomicBool::new(false),
-            scoped: AtomicBool::new(true),
-            revoked: AtomicBool::new(false),
-            held: AtomicBool::new(false),
             configured: Mutex::new(None),
-            hash: crate::ids::hex(&hash),
             on_probe: Mutex::new(None),
         });
         let catalog = Arc::new(MockCatalog::standard());
@@ -161,7 +130,15 @@ impl Fixture {
         )
         .expect("runtime startup");
         *rt.shared.retention_next.lock().unwrap() = Some(3_600_000);
-        Self { rt, host, dir }
+        let f = Self { rt, host, dir };
+        f.configure_head(true);
+        f
+    }
+    fn configure_head(&self, ready: bool) {
+        self.host.configure_flow(&basal_host::flow_scope::flow_route_key("flow", 1), ready.then(|| RegisteredScope {
+            selector: serde_json::from_value::<FlowScope>(json!({"owner":{"kind":"reserved","module_id":"basal"},"ref":"flow-scope","epoch":1})).unwrap(),
+            targets:["plexus".into()].into_iter().collect(),
+        }));
     }
     fn lose(&self, run: &str, refusal: FlowRefusal, args: Value) {
         self.lose_after(run, refusal, args, true);
@@ -346,12 +323,12 @@ fn grant_polling_uses_injected_backoff_and_requires_registered_scope() {
     let f = Fixture::new("old-agent");
     f.lose("run", absence(json!("g1.opaque")), json!({}));
     assert_eq!(f.rt.next_wake_at(None).unwrap(), Some(0));
-    f.host.scoped.store(false, Ordering::SeqCst);
+    f.configure_head(false);
     assert_eq!(f.rt.poll_lost_grants().unwrap(), 1);
     assert!(lock(&f.host.probes).is_empty());
     assert_eq!(f.rt.next_wake_at(None).unwrap(), Some(1000));
     assert_eq!(f.rt.poll_lost_grants().unwrap(), 0);
-    f.host.scoped.store(true, Ordering::SeqCst);
+    f.configure_head(true);
     f.rt.config.clock.set(1000);
     assert_eq!(f.rt.poll_lost_grants().unwrap(), 1);
     assert_eq!(f.rt.grant_losses().unwrap()[0].next_poll_at_ms, 3000);
@@ -437,10 +414,14 @@ fn immediate_check_and_multiple_grants_do_not_clear_other_causes() {
 }
 
 #[test]
-fn core_revocation_stops_grant_polling_without_provider_calls() {
+fn local_revocation_stops_grant_polling_without_provider_calls() {
     let f = Fixture::new("old-agent");
     f.lose("run", absence(json!("g1.opaque")), json!({}));
-    f.host.revoked.store(true, Ordering::SeqCst);
+    assert!(
+        f.rt.store()
+            .write(|tx| crate::install::revoke(tx, "flow", 1, "operator revoked", 0))
+            .unwrap()
+    );
     f.rt.poll_lost_grants().unwrap();
     assert_eq!(f.rt.grant_losses().unwrap()[0].state, "cleared");
     assert!(lock(&f.host.probes).is_empty());
@@ -449,10 +430,29 @@ fn core_revocation_stops_grant_polling_without_provider_calls() {
 }
 
 #[test]
-fn core_hold_defers_grant_restoration_without_revoking_the_install() {
+fn catalog_hold_defers_grant_restoration_without_revoking_the_install() {
     let f = Fixture::new("old-agent");
+    // Only a package version can be placed on a catalog hold.
+    f.rt.store().write(|tx| {
+        tx.execute_batch("INSERT INTO package_versions(package,version,code_hash,manifest,script,registered_at)
+            SELECT 'parent',version,code_hash,manifest,script,installed_at FROM installs WHERE flow_id='flow';
+            INSERT INTO package_approvals(package,version,code_hash,install_id,state)
+            SELECT package,version,code_hash,'parent-id','approved' FROM package_versions WHERE package='parent';
+            UPDATE flows SET package='parent' WHERE flow_id='flow';
+            INSERT INTO instance_install_ids(flow_id,version,install_id) VALUES ('flow',1,'instance-id');")?;
+        Ok(())
+    }).unwrap();
     f.lose("run", absence(json!("g1.opaque")), json!({}));
-    f.host.held.store(true, Ordering::SeqCst);
+    let held = |held| {
+        f.rt.store()
+            .write(|tx| {
+                Ok(tx.execute(
+        "UPDATE package_approvals SET catalog_held=?1 WHERE package='parent' AND version=1", [held],
+    )?)
+            })
+            .unwrap()
+    };
+    assert_eq!(held(true), 1);
     f.host.yes.store(true, Ordering::SeqCst);
     assert_eq!(f.rt.poll_lost_grants().unwrap(), 1);
     assert_eq!(f.rt.grant_losses().unwrap()[0].state, "polling");
@@ -469,7 +469,7 @@ fn core_hold_defers_grant_restoration_without_revoking_the_install() {
             .unwrap()
             .is_none()
     );
-    f.host.held.store(false, Ordering::SeqCst);
+    assert_eq!(held(false), 1);
     f.rt.config.clock.set(1000);
     assert_eq!(f.rt.poll_lost_grants().unwrap(), 1);
     assert_eq!(f.rt.grant_losses().unwrap()[0].state, "restored");
