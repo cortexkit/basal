@@ -2320,6 +2320,7 @@ impl Runtime {
         )??;
         self.shared.signal.bump();
         if approved {
+            self.recheck_moved_flows_after(Some(&manifest.id), None);
             self.release_unused_flow_routes_for(&manifest.id)?;
         }
         Ok(outcome)
@@ -2376,6 +2377,7 @@ impl Runtime {
             )
         })
         .and_then(|outcome| {
+            self.recheck_moved_flows_after(Some(flow_id), None);
             self.release_unused_flow_routes_for(flow_id)
                 .map_err(InstallError::Store)?;
             Ok(outcome)

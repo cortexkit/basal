@@ -806,8 +806,12 @@ pub fn approve_package(
     let changed = tx.execute("UPDATE package_approvals SET state='approved',approval_ref=?4,approval_kind=?5,approval_rule=NULL \
         WHERE package=?1 AND version=?2 AND code_hash=?3 AND state='pending'",
         params![package,version,hash.as_slice(),provenance.0,kind])? == 1;
-    if changed && provenance.1 != install::ApprovalProvenance::Import {
-        crate::packages::approval_events(tx, package, version, now_ms)?;
+    if changed {
+        if provenance.1 == install::ApprovalProvenance::Import {
+            crate::agent_move::recheck(tx, None, Some(package), now_ms)?;
+        } else {
+            crate::packages::approval_events(tx, package, version, now_ms)?;
+        }
     }
     Ok(changed)
 }
@@ -999,8 +1003,16 @@ impl Runtime {
         if changed {
             self.shared.signal.bump();
         }
-        if approved && answer.kind == InstallKind::Flow {
-            self.release_unused_flow_routes_for(&initial.flow_id)?;
+        if approved {
+            match answer.kind {
+                InstallKind::Flow => {
+                    self.recheck_moved_flows_after(Some(&initial.flow_id), None);
+                    self.release_unused_flow_routes_for(&initial.flow_id)?;
+                }
+                InstallKind::Package => {
+                    self.recheck_moved_flows_after(None, Some(&initial.flow_id))
+                }
+            }
         }
         Ok(matched)
     }

@@ -1,9 +1,8 @@
-use basal_host::core_host::{CoreHost, decode_install_status};
-use basal_host::transport::{Transport, WireError, management_body};
-use basal_host::{Host, InstallStatus};
+use basal_host::InstallStatus;
+use basal_host::core_host::decode_install_status;
+use basal_host::transport::management_body;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::sync::{Arc, Mutex};
 
 const VECTORS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/flow-scope-v1");
 const GATE_VECTORS: &str = concat!(
@@ -166,38 +165,11 @@ fn core_published_flow_scope_refusal_is_pinned() {
     );
 }
 
-#[derive(Default)]
-struct Capture(Mutex<Vec<(String, Value)>>);
-impl Transport for Capture {
-    fn catalog(&self) -> Result<Value, WireError> {
-        unreachable!()
-    }
-    fn management(&self, module: &str, op: &str, params: Value) -> Result<Value, WireError> {
-        self.0
-            .lock()
-            .unwrap()
-            .push((module.into(), management_body(op, params)));
-        Ok(vector("install-status-before-registration.json"))
-    }
-    fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
-        unreachable!()
-    }
-}
-
 #[test]
-fn install_status_encoder_reproduces_core_request_bytes() {
-    let transport = Arc::new(Capture::default());
-    CoreHost::new(transport.clone())
-        .install_status("flow-x", 1)
-        .unwrap();
-    let records = transport.0.lock().unwrap();
-    assert_eq!(records[0].0, "prefrontal");
-    assert_eq!(
-        records[0].1,
-        json!({"method":"flow.install_status","params":{"flow_id":"flow-x","version":1}})
-    );
-    // The LF terminates the vector file, not the framed request payload.
-    let text = serde_json::to_string(&records[0].1).unwrap() + "\n";
+fn install_status_fixture_preserves_management_request_bytes() {
+    let params = json!({"flow_id":"flow-x","version":1});
+    let body = management_body("flow.install_status", params);
+    let text = serde_json::to_string(&body).unwrap() + "\n";
     assert_eq!(
         text.as_bytes(),
         std::fs::read(format!("{VECTORS}/install-status-request.json")).unwrap()

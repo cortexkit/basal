@@ -3,7 +3,6 @@ mod common;
 use std::sync::{Arc, Mutex};
 
 use basal_core::{Boundary, Hooks, RunState, Step};
-use basal_host::InstallStatus;
 use basal_module::caller::Caller;
 use basal_proto::Settlement;
 use serde_json::{Value, json};
@@ -41,20 +40,21 @@ fn fixture(tag: &str, boundary: Boundary) -> (common::Fixture, Arc<RevokeAt>) {
     (f, hook)
 }
 
-fn arm(f: &common::Fixture, hook: &RevokeAt, flow: &str, hash: &str) {
+fn arm(f: &common::Fixture, hook: &RevokeAt, flow: &str) {
     let rt = f.module.rt.clone();
-    let host = f.mock.clone();
     let flow = flow.to_owned();
-    let hash = hash.to_owned();
     *hook.action.lock().unwrap() = Some(Box::new(move || {
-        host.set_install_status(
-            &flow,
-            2,
-            Some(InstallStatus::Revoked {
-                code_hash: Some(hash.clone()),
-            }),
+        assert!(
+            rt.store()
+                .write(|tx| basal_core::install::revoke(
+                    tx,
+                    &flow,
+                    2,
+                    "local revoke at dispatch boundary",
+                    rt.config().clock.now_ms()
+                ))
+                .unwrap()
         );
-        rt.install_revoked(&flow, 2, &hash).unwrap();
     }));
 }
 
@@ -116,14 +116,13 @@ fn push_mid_script_stops_the_next_call_and_health_does_not_count_a_failure() {
     let script = "await ops.call('mock','echo',{}); try { await ops.call('mock','echo',{}); } catch (_) {} return await ops.call('mock','echo',{});";
     let m = manifest("push-flow");
     common::install_approved(&f, &Caller::Operator, script, &m);
-    let hash = basal_core::ids::hex(&basal_core::ids::code_hash(script, &m.to_string()));
     let run = common::admit(&f, "push-flow", "one");
     let sends = f.mock.total_sends();
-    arm(&f, &hook, "push-flow", &hash);
+    arm(&f, &hook, "push-flow");
     f.module.engine.run_until_idle(20).unwrap();
     assert_revoked(&f, &run);
     assert_eq!(f.mock.total_sends() - sends, 1);
-    assert_eq!(f.mock.install_queries(), vec![("push-flow".into(), 2)]);
+    assert!(f.mock.install_queries().is_empty());
     let h = health(&f, "push-flow");
     assert_eq!(h["last_run"]["error_kind"], "version_revoked");
     assert_eq!(h["consecutive_failures"], 0);
@@ -140,12 +139,7 @@ fn sent_call_settles_before_the_next_call_is_refused() {
     common::install_approved(&f, &Caller::Operator, script, &m);
     let run = common::admit(&f, "sent-flow", "one");
     let effects = f.mock.effects().len();
-    arm(
-        &f,
-        &hook,
-        "sent-flow",
-        &basal_core::ids::hex(&basal_core::ids::code_hash(script, &m.to_string())),
-    );
+    arm(&f, &hook, "sent-flow");
     f.module.engine.run_until_idle(20).unwrap();
     assert_revoked(&f, &run);
     let first = &f.module.rt.calls(&run).unwrap()[0];
@@ -165,12 +159,7 @@ fn push_between_journal_and_send_refuses_the_dispatch_attempt() {
     common::install_approved(&f, &Caller::Operator, script, &m);
     let run = common::admit(&f, "unsent-flow", "one");
     let sends = f.mock.total_sends();
-    arm(
-        &f,
-        &hook,
-        "unsent-flow",
-        &basal_core::ids::hex(&basal_core::ids::code_hash(script, &m.to_string())),
-    );
+    arm(&f, &hook, "unsent-flow");
     f.module.engine.run_until_idle(20).unwrap();
     assert_eq!(
         f.module.rt.run(&run).unwrap().error_kind.as_deref(),
@@ -234,17 +223,16 @@ fn template_and_package_instances_stop_every_call_family_without_changing_enable
             let flow = reply["flow_id"].as_str().unwrap();
             let before = f.module.rt.flow(flow).unwrap().unwrap();
             let run = common::admit(&f, flow, "one");
-            arm(
-                &f,
-                &hook,
-                flow,
-                &basal_core::ids::hex(&basal_core::ids::code_hash(&script, &m.to_string())),
-            );
+            arm(&f, &hook, flow);
             f.module.engine.run_until_idle(20).unwrap();
             assert_revoked(&f, &run);
             assert_eq!(f.mock.total_sends(), 1, "{next}");
             assert!(f.mock.builtin_sends().is_empty());
             let after = f.module.rt.flow(flow).unwrap().unwrap();
+            assert!(
+                after.approved_version.is_none(),
+                "revocation stops new admission"
+            );
             assert_eq!(after.enabled, before.enabled);
             assert_eq!(after.disabled_by, before.disabled_by);
             assert_eq!(after.disabled_reason, before.disabled_reason);

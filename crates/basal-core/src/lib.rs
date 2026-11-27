@@ -69,6 +69,7 @@ pub mod hooks;
 pub mod ids;
 pub mod install;
 pub mod install_policy;
+mod install_status;
 pub mod kv;
 pub mod maintenance;
 pub mod manifest;
@@ -81,7 +82,6 @@ pub mod rate;
 pub mod reconcile;
 mod refusal_receipt;
 pub mod retention;
-mod revocation;
 #[cfg(any(test, feature = "test-support"))]
 mod rig_projection;
 pub mod run_admission;

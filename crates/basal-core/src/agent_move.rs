@@ -15,8 +15,8 @@
 //!   staging and writes nothing here. `activate` writes it in one
 //!   transaction ([`activate`]), disabled with `disabled_by = 'move'` where
 //!   the flow was approved on the source; each such flow waits in
-//!   `agent_move_pending` until this computer's prefrontal reports the same
-//!   code active, and is then put back in the source's own enable state
+//!   `agent_move_pending` until the same code is approved locally, and is
+//!   then put back in the source's own enable state
 //!   ([`lift_move`]).
 //!
 //! The per-cut checkpoint, the first reply to each state-changing request
@@ -877,8 +877,8 @@ fn write_staged(
         });
         let approved = flow["approved_version"].as_i64();
         let package = flow["package"].as_str();
-        // The version the source approved, and the code hash this computer
-        // must report active before the flow runs here.
+        // The version and hash the source approved must be approved locally
+        // before the flow runs here.
         let waits: Option<(i64, String)> = match (approved, package) {
             (Some(v), Some(_)) => flow["package_code_hash"]
                 .as_str()
@@ -954,8 +954,8 @@ fn write_staged(
                 Err(m) => return rejected(m),
             };
             if version["state"] == "approved" {
-                // Approval doesn't move with the bytes: this computer's
-                // prefrontal must stand behind them first.
+                // Approval doesn't move with the bytes: this computer must
+                // approve the version before it can run here.
                 for (column, value) in [
                     ("state", SqlValue::Text("validated".into())),
                     ("approval_ref", SqlValue::Null),
@@ -1200,35 +1200,6 @@ pub fn pending(conn: &Connection, flow_id: Option<&str>) -> Result<Vec<Pending>>
         .collect()
 }
 
-/// The longest wait between checks while prefrontal can't be reached.
-pub const RETRY_MAX_MS: i64 = 10 * 60 * 1000;
-const RETRY_FIRST_MS: i64 = 2_000;
-
-/// Records the outcome of one approval check of a pending flow. A check
-/// that reached prefrontal waits for the next approval event; one that
-/// couldn't reach it is tried again after a doubling wait.
-pub fn note_check(
-    tx: &Transaction,
-    flow_id: &str,
-    outcome: &str,
-    reached: bool,
-    now_ms: i64,
-) -> Result<()> {
-    if reached {
-        tx.execute(
-            "UPDATE agent_move_pending SET checked_at=?2,last_check=?3,retry_at=NULL,retries=0 WHERE flow_id=?1",
-            params![flow_id, now_ms, outcome],
-        )?;
-    } else {
-        tx.execute(
-            "UPDATE agent_move_pending SET checked_at=?2,last_check=?3,retries=retries+1,
-                retry_at=?2+MIN(?4,?5*(1<<MIN(retries,20))) WHERE flow_id=?1",
-            params![flow_id, now_ms, outcome, RETRY_MAX_MS, RETRY_FIRST_MS],
-        )?;
-    }
-    Ok(())
-}
-
 /// Makes pending moved flows due for a check now: all of them (`None`), one
 /// flow, or every instance of one template or package.
 pub fn recheck(
@@ -1310,38 +1281,27 @@ pub fn lift_move(tx: &Transaction, flow_id: &str, now_ms: i64) -> Result<bool> {
 pub struct CheckReport {
     /// Flows approved here and put back in their source's enable state.
     pub approved: Vec<String>,
-    /// Flows this computer's prefrontal answered for, without approving
-    /// the moved code yet; they wait for the next approval event.
+    /// Flows that still lack local approval; they wait for an approval change.
     pub waiting: Vec<String>,
-    /// Flows whose check failed because prefrontal couldn't be reached;
-    /// only these are worth checking again before another event.
-    pub unreachable: Vec<String>,
 }
 
 impl crate::Runtime {
-    /// Checks moved flows waiting for approval here (all of them, or only
-    /// `flow_id`) against this computer's prefrontal. Prefrontal is read
-    /// with no store lock held; each approval then commits on its own.
+    /// Checks the local approval of all moved flows or just `flow_id`.
     pub fn check_moved_flows(&self, flow_id: Option<&str>) -> Result<CheckReport> {
-        let waiting = self.store().read(|c| pending(c, flow_id))?;
-        self.check_pending(waiting)
+        self.check_pending(flow_id, false)
     }
 
     /// Checks the pending moved flows whose check is due.
     pub fn check_due_moved_flows(&self) -> Result<CheckReport> {
         let now = self.config().clock.now_ms();
-        let due = self.store().read(|c| {
-            let ids: Vec<String> = c
-                .prepare("SELECT flow_id FROM agent_move_pending WHERE retry_at<=?1 ORDER BY retry_at,flow_id")?
-                .query_map([now], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            let mut out = Vec::new();
-            for id in ids {
-                out.extend(pending(c, Some(&id))?);
-            }
-            Ok(out)
-        })?;
-        self.check_pending(due)
+        if !self
+            .store()
+            .read(next_check_at)?
+            .is_some_and(|at| at <= now)
+        {
+            return Ok(CheckReport::default());
+        }
+        self.check_pending(None, true)
     }
 
     /// Makes pending moved flows due now (see [`recheck`]) and wakes the
@@ -1378,75 +1338,51 @@ impl crate::Runtime {
         }
     }
 
-    fn check_pending(&self, waiting: Vec<Pending>) -> Result<CheckReport> {
-        let mut report = CheckReport::default();
-        for p in waiting {
-            let now = self.config().clock.now_ms();
-            let expected = stream::hex(&p.code_hash);
-            let outcome = match self.core_install_status_with_approval(&p.flow_id, p.version) {
-                Err(error) => {
-                    self.note_moved_check(
-                        &p.flow_id,
-                        &format!("prefrontal unreachable: {error:?}"),
-                        false,
-                        now,
-                    )?;
-                    report.unreachable.push(p.flow_id);
+    fn check_pending(&self, flow_id: Option<&str>, due_only: bool) -> Result<CheckReport> {
+        let now = self.config().clock.now_ms();
+        let report = self.store().write(|tx| {
+            let mut report = CheckReport::default();
+            for p in pending(tx, flow_id)? {
+                if due_only && !tx.query_row(
+                    "SELECT COALESCE(retry_at<=?2,0) FROM agent_move_pending WHERE flow_id=?1",
+                    params![p.flow_id, now], |row| row.get::<_, bool>(0),
+                )? {
                     continue;
                 }
-                Ok((basal_host::InstallStatus::Active { code_hash, .. }, approval))
-                    if code_hash == expected =>
-                {
-                    match &p.package {
-                        None => {
-                            if self.approve_confirmed_install(
-                                &p.flow_id,
-                                p.version,
-                                &p.code_hash,
-                                approval,
-                            )? {
-                                // Approval lifts the move's disable in the same commit.
-                                let lifted = self
-                                    .store()
-                                    .read(|c| Ok(pending(c, Some(&p.flow_id))?.is_empty()))?;
-                                if lifted {
-                                    report.approved.push(p.flow_id);
-                                    continue;
-                                }
-                            }
-                            "active here, but the version could not be approved (see flow.health)"
-                                .to_owned()
-                        }
-                        Some(package) => {
-                            let lifted = self.store().write(|tx| {
-                                let local: Option<Vec<u8>> = tx
-                                    .query_row(
-                                        "SELECT code_hash FROM package_versions WHERE package=?1 AND version=?2",
-                                        params![package, p.version],
-                                        |r| r.get(0),
-                                    )
-                                    .optional()?;
-                                if local.as_deref() != Some(p.code_hash.as_slice()) {
-                                    return Ok(false);
-                                }
-                                lift_move(tx, &p.flow_id, now)
-                            })?;
-                            if lifted {
-                                self.shared.signal.bump();
-                                report.approved.push(p.flow_id);
-                                continue;
-                            }
-                            format!(
-                                "template {package} version {} with this code is not registered here",
-                                p.version
-                            )
-                        }
+                let approved = match &p.package {
+                    Some(package) => tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM package_approvals a JOIN package_versions v USING(package,version)
+                           JOIN flows f ON f.flow_id=?4
+                           WHERE a.package=?1 AND a.version=?2 AND a.state='approved' AND a.code_hash=?3
+                             AND v.code_hash=a.code_hash AND f.approved_version=a.version
+                             AND NOT EXISTS(SELECT 1 FROM instance_revocations r WHERE r.flow_id=f.flow_id AND r.version=a.version))",
+                        params![package, p.version, p.code_hash.as_slice(), p.flow_id], |row| row.get(0),
+                    )?,
+                    None => tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM installs i JOIN flows f USING(flow_id)
+                           WHERE i.flow_id=?1 AND i.version=?2 AND i.code_hash=?3 AND i.state='approved'
+                             AND i.revoked_at IS NULL AND f.approved_version=i.version)",
+                        params![p.flow_id, p.version, p.code_hash.as_slice()], |row| row.get(0),
+                    )?,
+                };
+                if approved {
+                    if p.package.is_some() {
+                        crate::packages::materialize_version(tx, &p.flow_id, p.version, now)?;
                     }
+                    lift_move(tx, &p.flow_id, now)?;
+                    report.approved.push(p.flow_id);
+                } else {
+                    tx.execute(
+                        "UPDATE agent_move_pending SET checked_at=?2,last_check='not approved here',retry_at=NULL,retries=0 WHERE flow_id=?1",
+                        params![p.flow_id, now],
+                    )?;
+                    report.waiting.push(p.flow_id);
                 }
-                Ok((status, _)) => format!("not approved here: {status:?}"),
-            };
-            self.note_moved_check(&p.flow_id, &outcome, true, now)?;
-            report.waiting.push(p.flow_id);
+            }
+            Ok(report)
+        })?;
+        if !report.approved.is_empty() {
+            self.shared.signal.bump();
         }
         Ok(report)
     }
@@ -1488,18 +1424,6 @@ impl crate::Runtime {
     /// waiting fires and queued events are admitted without delay.
     pub fn agent_move_changed(&self) {
         self.shared.signal.bump();
-    }
-
-    fn note_moved_check(
-        &self,
-        flow_id: &str,
-        outcome: &str,
-        reached: bool,
-        now_ms: i64,
-    ) -> Result<()> {
-        let outcome: String = outcome.chars().take(512).collect();
-        self.store()
-            .write(|tx| note_check(tx, flow_id, &outcome, reached, now_ms))
     }
 }
 

@@ -227,17 +227,10 @@ without `flow_version`. Approval of a replacement enqueues retirement of the
 old version, but does not send its revoke until its last run, durable call/model
 obligation and executing dispatch have ended. The engine drains due rows outside
 SQLite transactions; failures remain queued with bounded exponential backoff.
-Successful `{"status":"revoked","grants":0}` is also final success. An explicit
-`flow.install_request` refusal after vault preparation queues and attempts the
-same cleanup, including unconsumed approval requests; uncertain core replies do
-not trigger cleanup. Abandonment is limited to an unconfirmed card and requires
-a core `install_status` probe made without holding a database lock to report
-definitively that no card/install
-exists. Pending, active, failed or unclear status reads retain the id. A guarded
-transaction re-checks that the row is still unconfirmed before retiring the id
-and queuing its cleanup. Only then does a retry mint a fresh id and statements;
-a delayed revoke still names the retired id. Confirmed cards and uncertain sends
-retain their original identity.
+Successful `{"status":"revoked","grants":0}` is also final success. When the
+consent provider definitively rejects a card after vault preparation, Basal
+queues the same cleanup, including unconsumed approval requests. Uncertain
+sends retain their original identity.
 Transport failures, `store_error`, and typed readiness, resource-busy, scope and
 vault-unavailable failures retry a revoke.
 Other refusal codes persist `outbox.failed_at` and `failure_code`, stop future
@@ -252,9 +245,13 @@ that full decode. Approval validates the candidate's stored manifest before
 scheduling it; conservative secret inspection does not make an unreadable
 candidate runnable.
 
-Uninstall preserves card history. Repeating an already-approved version after uninstall does not restore it or raise a fresh card: restoration requires a new version, which gets a new local card and install id. A still-pending card keeps its id across uninstall because no grant has been approved under it; approving it afterwards is a fresh approval decision, not revival of an old grant. Startup recovery and install change events only read status from core; they never resend an install request or rotate its id. A later explicit retry sends the saved id if core advertises the capability.
+Uninstall preserves card history. Repeating an already-approved version after
+uninstall does not restore it or raise a fresh card: restoration requires a new
+version with a fresh install id. Approving a still-pending version after
+uninstall is a fresh approval decision, not revival of an old grant.
 
-When core's daemon catalog entry lists the capability `flow-install-dry-run-text/v1`, the `flow_install` body also carries `dry_run_text`: the install dry run in plain words, which core and cingulate show as written. Without the capability basal sends exactly the body above, without the key. The raw `dry_run_summary` is sent either way, unchanged, for audits. The card basal records always holds both. The shape is:
+When the consent provider advertises card text, the `flowInstall` body includes
+`dry_run_text`, a plain-language summary of the capture. The shape is:
 ```json
 {"summary":"string","would":["string"],"problems":["string"]}
 ```
@@ -264,40 +261,41 @@ When core's daemon catalog entry lists the capability `flow-install-dry-run-text
 
 All of it is UTF-8 with control and direction-changing characters removed, cut on a character boundary with "…". Text the script supplied (agent names, titles, error messages, paths) is always in single quotes and at most 80 bytes; a straight quote inside it becomes ’. Committed examples of real output, for `flows/board-hygiene` and the `remind-at` template, are in [`test-vectors/dry-run-text/`](../test-vectors/dry-run-text).
 
-Any author, including an agent, may request a self, workspace or global audience. Workspace ids must still exist (`unknown_workspace`). Core's default ladder allows self installs, asks for workspace installs, and always asks for global installs; workspace policy is configurable. The authority for broad reach is core's card answer or permitted policy decision, not the requester's identity. A global audience requires a card answer: basal refuses policy approval for it, logs an error naming the flow, version and policy rule, and leaves the version pending with an `install_checks` error. This applies to synchronous install replies, install change events and startup recovery alike; a synchronous refusal returns `install_policy_unconfirmed`.
-
-basal declares `flow-install-policy/v1` in its daemon capabilities so core may approve synchronously under its configured installation policy. A policy reply (`outcome: approved_by_policy`, `rule`, `code_hash`) is not sufficient by itself: basal first checks its hash against the installed version, then calls `flow.install_status` once and requires `active` with that same hash. Unknown outcomes are errors. A failed hash or status check returns `install_policy_unconfirmed`, leaves the version pending, and logs and records the failure in `flow.health` and `flow.list` under `install_checks`.
-
-A confirmed policy install returns `state: approved`, a null `card_id`, and `approval: {kind: policy, rule}`. Approval uses the same transaction as card approval: version binding, schedules, ownership and core-disable clearing are identical; operator and owner disables remain in force. basal durably records the provenance with the version's approval. If consent delivery fails, the op returns an error although the version and local request may already be recorded; retrying the same install retries delivery.
-
-Core's `flow.install_status` contract was checked against prefrontal-core revision `1b5853b66` (`prefrontal-core-store/src/flow_install.rs`, `FlowInstallStatus`). The reply may include `state`, `code_hash`, `approval`, `attempt`, `disposition`, `rejected_reason`, `scope` and `flow_scope_targets`; optional fields are omitted when absent. States are `active`, `revoked`, `pending`, `executed`, `declined`, `expired`, `rejected` and `unknown`; core maps intent states `prepared` and `sent` to `pending`. Basal treats `executed` without a confirmed install as pending and checks it again at startup. A `rejected` status is terminal but never approval; basal stores its opaque `rejected_reason` and free-text `disposition` (each bounded to 256 bytes), without interpreting future reason strings. Any state basal does not know remains unreadable, leaving the card pending.
-
-At startup basal checks every undecided card and pending policy request once, including locally saved requests whose replies were lost. An active matching hash completes approval; `declined` and `expired` settle the card without approving the version. A `rejected` status also settles it without approval, preserving the rejection reason and disposition on the card for operators. Core's optional `approval: {kind: card|policy, rule?}` status field supplies the provenance (a policy kind requires its rule). If it is absent, basal records `kind: unknown` and logs the missing provenance rather than guessing. Recovery is startup-only: idle basal never polls install status or install answers.
+Any author may request a self, workspace or global audience. Workspace ids
+must exist (`unknown_workspace`). Basal's managed install policy can approve
+an install requested under the route identity of an agent's main session (its
+head scope) for that agent, or for a workspace that contains a project it
+currently leads. The policy checks the allowed network hosts. A global
+audience, fixed recipients or secrets always require a
+card grant. Policy approval commits with the version at intake and includes
+`approval: {kind: "policy", rule}`. Neither path reads an approval from prefrontal.
 
 A manifest carrying `params` or `template` is refused with `params_require_package`, naming the field. Those fields belong to [templates](templates.md), registered as packages, rather than ordinary installs. A manifest containing `$self` in any agent field is refused with `self_requires_package`: `$self` is available only in [package manifests](packages.md).
 
 An agent-owned flow may name only its author in static `sinks[].agent`, `status[]`, `board_read[]`, `claims[].agent` and `facts.targets[]`, even if the operator installs it in that agent's name. Manifest agents resolve through the catalog from display names or stable ids; each must resolve to the author's stable `agent_id`. A foreign target is refused with code `foreign_agent_target` and a message naming the field, target agent and author; no version or card is recorded or raised. Operator-authored flows and local installs may name any known agent. Audience-based sinks use `$audience` instead of static recipients and may request broader reach regardless of author. Ids ending in `_` and exactly 16 lowercase hex characters are refused with `flow_id_reserved` before basal records a version or asks core to raise its install card, because that namespace is reserved for package instances.
 
-### Install change events
+## flow.install_status
 
-Basal reads `ck.<account>.event.prefrontal.flow_install_changed.v1`.
-Its payload is the control notice itself, `{flow_id, seq}` with a positive
-sequence, rather than an `events_get` reference. Basal checks all pending cards
-for that flow in version and attempt order, oldest first, with one
-`flow.install_status` read per card, up to eight reads per notice (warning once
-if more remain). The event is only a prompt to read status, not authority to
-approve. Basal applies the same reconciliation as at startup: only `active`
-with the installed hash can approve, and terminal refusals are visible under
-`install_cards` in `flow.list` and `flow.health`. A pending status changes
-nothing, and an unknown status is logged. Mismatched hashes, revoked records,
-and failed reads never approve.
+Read-only; prefrontal, Cerebellum and the operator only. Params: `{flow_id, version?}`.
+The id can be a flow, package, template or instance. Without `version`, Basal
+selects the current approved flow or instance version (the newest approved
+version for a package or template, even if held). If none is approved, it
+selects the highest stored version. An instance cannot be queried for a
+version it never materialized.
 
-The card check makes no status read when there are no pending cards. Core I/O
-never runs under SQLite's write lock. The reader acknowledges after the
-resulting commits or a no-change decision; malformed payloads are warned once
-and acknowledged without reading status. A startup recheck covers missed
-events for pending cards; the activation gate and `flow.install_revoked` remain
-the backstops for settled installs.
+The result contains `state` and `code_hash`. A missing version returns
+`{ "state": "unknown", "code_hash": null }`. Approved or superseded versions
+that have not been revoked return `active`, or `held` while a catalog pin is
+held, with `approval: {kind, rule?}`. Pending versions return `pending`,
+`declined` or `expired` according to the card. A legacy rejection with a
+provider refusal reason stays `pending`; one without a reason is `declined`.
+Revoked versions return `revoked` without approval provenance.
+
+An instance reflects its parent's version, except that its own revocation
+also makes it `revoked`. Catalog versions include `pack` from registration and
+`catalog` if a report supplied it. A fresh report clears `catalog`. See the
+[wire samples](../test-vectors/flow-install-status-v1/). Basal advertises the
+`flow-approvals/v1` capability in the daemon catalog.
 
 ### Flow version change events
 
@@ -340,18 +338,6 @@ in the same transaction that records it.
 
 Pinned v1 samples for the notice, `events_get`, and refill are in
 [`test-vectors/flow-version-changed-v1/`](../test-vectors/flow-version-changed-v1/).
-
-## flow.install_revoked
-
-Prefrontal-core only; every other caller receives `not_permitted`. Params are exactly:
-```json
-{"flow_id":"string","version":"positive integer","code_hash":"64 lowercase hex SHA-256 digits"}
-```
-Reply: `{}`. Core sends this at-least-once hint after revoking a version. A hint names one flow; for a package or template version, core sends one hint per instance flow id. Unknown flows, versions basal never approved, and already-recorded revocations are acknowledged without a status read. Repeated hints are idempotent.
-
-The hint's hash carries no authority. For a known approved version basal reads `flow.install_status` once, outside the SQLite write lock, and compares core's hash with the locally approved code. A matching `active` reply changes nothing. `revoked`, `unknown`, or a different active hash record revocation through the same path as the activation gate; `pending`, `declined` and `expired` also count as unknown approval, as in that gate. An unreachable core, refusal or undecodable status returns `core_unavailable` with detail `{"retryable":true}` and changes nothing. Core may retry the hint; the existing per-activation status check remains the backstop for missed hints.
-
-Recorded revocation fences every later dispatch attempt on that flow's pinned version, including built-ins, clock/random reads and local `kv`. The next call is refused with `version_revoked` and the run ends as failed with that kind, visible in health but excluded from consecutive-failure and auto-disable counting. Calls authorized before the revocation was recorded may still be sent and settle; none is authorized after. Every retry passes the same fence. An earlier mutation with an unknown outcome still requires reconciliation. Instance enable switches are unchanged. No new task or polling runs while basal is idle.
 
 ## flow.dry_run
 
@@ -1078,8 +1064,7 @@ basal's attested `reserved:basal` route. If no provider advertises that
 capability, selection returns `Unavailable` naming `consent/v1`; no path is
 committed and the card stays pending for retry. prefrontal holds no
 decision cards (its `elicitation.*` ops are gone), so there is no other
-endpoint to fall back to. Install cards still go through core's
-`flow.install_request`.
+endpoint to fall back to. Install cards use the same provider directly.
 
 The selected path is committed before sending, including requests whose replies
 may be lost. A card never changes paths. Updates use its original provider and
@@ -1153,9 +1138,10 @@ use compact JSON with recursively sorted object keys. References over 4 KiB use
 a BLAKE3 hex key with `echoable:false`: the key is neither sent to the provider
 nor suitable for a card to echo. The flow still stays disabled.
 
-Basal performs only the read-only `grants.would_ask` diagnostic on the flow's
-core-registered scoped route, never a carrier route. Unanswered or negative
-checks back off from one second to a one-minute cap on the runtime clock; `yes`
+Basal performs only the read-only `grants.would_ask` diagnostic on the locally
+approved version's configured flow route, never on a route acting only as the
+Basal module. Unanswered or negative checks back off from one second to a
+one-minute cap on the runtime clock; `yes`
 clears the lost-grant cause. The flow runs again only if no other lost grant,
 stopped restoration, retirement, or operator/owner disable remains. Removal or
 revocation stops polling. Explicit enable clears the pause and permits the
@@ -1240,13 +1226,12 @@ before its request is read. `describe` declares ref kind `agent` and one store,
   cut only in that case, and answers `cut_not_ready` while it can't), and
   `import` refuses `local_advanced`. `activate` writes the flows in one transaction. A flow that was
   approved on the source arrives disabled with `disabled_by: "move"` and waits
-  until this computer's prefrontal reports the same code active; it is then
-  put back in the source's own enable state, and its schedule's `missed`
-  policy covers the time the move took. Basal checks right after `activate`,
-  at startup, after `package.register` or `flow.instance.ensure` of the flow's
-  template, and on prefrontal's `flow_install_changed` notice; a check that
-  can't reach prefrontal is retried with a doubling wait (at most 10 minutes).
-  Installing the flow again from its agent raises a fresh card as usual. A
+  until this computer approves the code locally (for an instance, the matching
+  parent version must be registered and approved here). Basal then restores the
+  source's enable state, and the schedule's `missed` policy covers the time the
+  move took. Basal checks after activation, at startup and when local approval
+  changes; no approval lookup goes to prefrontal. Installing the flow again
+  from its agent raises a fresh card as usual. A
   moved flow still waiting after a day shows in `diagnostics.findings` as
   `moved_flows_pending`. Moved runs keep their admission order, and runs
   admitted here afterwards come after them. A flow of the agent here that the
@@ -1255,18 +1240,14 @@ before its request is read. `describe` declares ref kind `agent` and one store,
 While an agent is frozen, changes to its flows are refused `agent_moving`
 (detail `{agent_id, retryable: true}`): `flow.install`, `flow.instantiate`,
 `flow.enable`, `flow.disable`, `flow.uninstall`, `flow.instance.end`,
-`flow.instance.ensure`, `flow.instance.remove`, and core's
-`flow.install_revoked`. Retry after the move is
+`flow.instance.ensure`, and `flow.instance.remove`. Retry after the move is
 released or aborted; a frozen flow admits nothing meanwhile. A flow belongs to
 an agent by the rule a move uses: its owner, or before any approval the single
 author of its versions. Once the agent has moved away the same ops are refused
 `agent_moved` (detail `{agent_id, holder_box}`, where `holder_box` is the
 receiving computer's box id, present only when the release named one) until a
-move back replaces the
-tombstone, except `flow.install_revoked`, which is accepted and changes
-nothing: the flow lives on the other computer, whose basal reads its own
-prefrontal. A freeze held for 6 hours shows in `diagnostics.findings` as
-`agent_move_frozen`.
+move back replaces the tombstone. A freeze held for 6 hours shows in
+`diagnostics.findings` as `agent_move_frozen`.
 
 ## Run-log recovery and cutover
 

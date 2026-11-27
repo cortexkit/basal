@@ -1083,36 +1083,14 @@ impl Runtime {
         &self,
         notices: &[crate::events::Notice],
     ) -> Result<crate::events::Report> {
-        self.staged_admit_event_batch(notices, &[])
-    }
-
-    pub(crate) fn staged_admit_event_batch(
-        &self,
-        notices: &[crate::events::Notice],
-        install_changes: &[&str],
-    ) -> Result<crate::events::Report> {
         if self.is_stopping() {
             return Err(CoreError::Unavailable(
                 "runtime stopped for recovery".into(),
             ));
         }
         let ctx = self.admit_context()?;
-        self.staged_admission().admit_events_with(
-            notices,
-            &ctx,
-            |tx| {
-                for flow in install_changes {
-                    crate::install_policy::mark_install_cards_due(tx, flow, ctx.now_ms)?;
-                }
-                Ok(())
-            },
-            || {
-                if !install_changes.is_empty() {
-                    self.shared.signal.bump();
-                }
-                self.publish_pending_runs()
-            },
-        )
+        self.staged_admission()
+            .admit_events(notices, &ctx, || self.publish_pending_runs())
     }
 
     pub(crate) fn staged_drain_event_backlog(&self) -> Result<usize> {

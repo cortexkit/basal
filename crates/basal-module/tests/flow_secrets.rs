@@ -75,8 +75,7 @@ fn install(f: &common::Fixture, version: u32) -> Result<Value, basal_module::ops
 }
 
 fn check_install_change(f: &common::Fixture) {
-    f.module.rt.install_changed(FLOW).unwrap();
-    f.module.rt.check_due_install_cards().unwrap();
+    f.module.engine.pass().unwrap();
 }
 
 fn approval(fake: &Fake) {
@@ -185,7 +184,7 @@ fn flow_secrets_policy_and_missing_provenance_are_refused_live_and_recovered() {
             install(&f, 1).unwrap();
             status(&fake, &hash(&f, 1), provenance);
             if recovery {
-                f.module.rt.recover_cardless_installs().unwrap();
+                f.module.engine.pass().unwrap();
             } else {
                 check_install_change(&f);
             }
@@ -677,7 +676,7 @@ fn review_nonsecret_legacy_approval_keeps_stored_manifest_compatibility() {
         })
         .unwrap();
     status(&fake, &basal_proto::util::hex(&code_hash), None);
-    f.module.rt.recover_cardless_installs().unwrap();
+    f.module.engine.pass().unwrap();
     let approval: String = f
         .module
         .rt
@@ -988,7 +987,7 @@ fn second_review_unreadable_secret_manifest_requires_card_and_still_cleans_up() 
         &hash(&f, 1),
         Some(json!({"kind":"policy","rule":"self"})),
     );
-    f.module.rt.recover_cardless_installs().unwrap();
+    f.module.engine.pass().unwrap();
     let (state, error): (String, String) = f
         .module
         .rt

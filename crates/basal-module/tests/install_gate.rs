@@ -1,8 +1,5 @@
-//! The install gate end to end over the wire: the module asks core's
-//! `flow.install_status` (here the wire fake, written from core's handler)
-//! before every activation, through the same `RoutingHost` and `CoreHost`
-//! production uses. Also that the `flow_install` request carries `placement`
-//! only when the manifest states one.
+//! End-to-end gate checks against local approvals and catalog reports, plus
+//! compatibility fixtures for the former prefrontal install protocol.
 
 mod common;
 mod wire;
@@ -249,77 +246,103 @@ fn list_entry(f: &common::Fixture) -> Value {
         .expect("the flow is listed")
 }
 
+fn local_fixture(tag: &str) -> common::Fixture {
+    let f = common::fixture(
+        tag,
+        common::Options {
+            dry_run_max_fires: Some(0),
+            ..common::Options::with_worker()
+        },
+    );
+    common::install_approved(&f, &Caller::Operator, SCRIPT, &manifest());
+    f
+}
+
+fn revoke_locally(f: &common::Fixture) {
+    assert!(
+        f.module
+            .rt
+            .store()
+            .write(|tx| basal_core::install::revoke(
+                tx,
+                FLOW,
+                1,
+                "operator revoked this version",
+                f.module.rt.config().clock.now_ms()
+            ))
+            .unwrap()
+    );
+}
 #[test]
 fn active_with_the_runs_code_hash_activates() {
-    let fake = Fake::new();
-    let (f, consent) = gated_with_worker(&fake, "gate-wire-active");
-    install_approved(&f, &fake, &consent, true);
+    let f = local_fixture("gate-local-active");
     let run_id = common::admit(&f, FLOW, "one");
     f.module.engine.run_until_idle(20).expect("idle");
     assert_eq!(
         f.module.rt.run(&run_id).expect("run").state,
         RunState::Succeeded
     );
-    let calls = status_calls(&fake);
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0]["params"], json!({"flow_id": FLOW, "version": 1}));
     assert_eq!(health_entry(&f)["state"], "enabled");
 }
 
 #[test]
 fn active_with_another_code_hash_is_revoked() {
-    let fake = Fake::new();
-    let (f, consent) = gated(&fake, "gate-wire-mismatch");
-    install_approved(&f, &fake, &consent, true);
-    fake.installs
-        .lock()
-        .unwrap()
-        .insert((FLOW.into(), 1), ("cd".repeat(32), false));
+    let f = local_fixture("gate-local-mismatch");
     let run_id = common::admit(&f, FLOW, "one");
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE installs SET code_hash=?1 WHERE flow_id=?2 AND version=1",
+                rusqlite::params![[0xcdu8; 32].as_slice(), FLOW],
+            )?;
+            Ok(())
+        })
+        .unwrap();
     f.module.engine.run_until_idle(20).expect("idle");
     assert_cancelled_and_unapproved(&f, &run_id);
     let detail = f.module.rt.run(&run_id).unwrap().error_detail.unwrap();
     assert!(detail.contains(&"cd".repeat(32)), "{detail}");
 }
 
-/// The contract case: the operator revokes the flow in core; its next
-/// scheduled run is never activated, and basal reports the flow as no
-/// longer enabled.
+/// Revocation cancels a queued run and stops the next scheduled admission.
 #[test]
-fn revoked_in_core_the_next_scheduled_run_never_activates() {
-    let fake = Fake::new();
-    let (f, consent) = gated_with_worker(&fake, "gate-wire-revoked");
-    install_approved(&f, &fake, &consent, true);
-    fake.revoke_install(FLOW, 1);
+fn locally_revoked_version_does_not_activate_or_admit_new_runs() {
+    let f = local_fixture("gate-local-revoked");
+    let queued = common::admit(&f, FLOW, "queued-before-revoke");
+    revoke_locally(&f);
     f.clock.advance(common::HOUR);
     f.module.engine.run_until_idle(20).expect("idle");
-    let runs = f.module.rt.store().read(|c| {
-        let mut s = c.prepare("SELECT run_id FROM run_identities WHERE flow_id = ?1")?;
-        let ids = s
-            .query_map([FLOW], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(ids)
-    });
-    let runs = runs.expect("runs");
-    assert_eq!(runs.len(), 1, "the schedule fired once");
-    assert_cancelled_and_unapproved(&f, &runs[0]);
+    let run_count = || {
+        f.module
+            .rt
+            .store()
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT count(*) FROM run_identities WHERE flow_id=?1",
+                    [FLOW],
+                    |r| r.get::<_, u32>(0),
+                )?)
+            })
+            .unwrap()
+    };
+    assert_eq!(run_count(), 1, "the revoked schedule admitted no new run");
+    assert_cancelled_and_unapproved(&f, &queued);
     // The schedule stopped with the disable: the next due time admits
     // nothing.
     f.clock.advance(common::HOUR);
     f.module.engine.run_until_idle(20).expect("idle");
-    assert_eq!(status_calls(&fake).len(), 1);
+    assert_eq!(run_count(), 1);
 }
 
-/// A core revoke raises no re-enable card (only the runtime's auto-disable
-/// does); the flow comes back when the operator approves a newer version
-/// through core's card.
+/// Local revocation is not an auto-disable. A new local approval can restore
+/// the flow without asking the operator to confirm a re-enable card.
 #[test]
-fn a_core_revoke_raises_no_reenable_card_and_a_new_approval_brings_the_flow_back() {
-    let fake = Fake::new();
-    let (f, consent) = gated_with_worker(&fake, "gate-wire-back");
-    install_approved(&f, &fake, &consent, true);
-    fake.revoke_install(FLOW, 1);
+fn local_revocation_raises_no_reenable_card_and_new_approval_brings_the_flow_back() {
+    let f = local_fixture("gate-local-back");
     let run_id = common::admit(&f, FLOW, "one");
+    revoke_locally(&f);
     for _ in 0..3 {
         f.module.engine.run_until_idle(20).expect("idle");
     }
@@ -329,26 +352,15 @@ fn a_core_revoke_raises_no_reenable_card_and_a_new_approval_brings_the_flow_back
         "basal recorded no decision card"
     );
     assert!(
-        fake.all_decision_cards().is_empty(),
-        "core was sent no decision card"
+        f.consent.decision_cards().is_empty(),
+        "no re-enable card was filed"
     );
 
     let mut v2 = manifest();
     v2["version"] = json!(2);
     v2["changes"] =
         json!("Changes the test behavior to exercise an upgrade while retaining its state.");
-    let reply = common::install(&f, &Caller::Operator, "return 2;", &v2);
-    let card = fake.calls("flow.install_request")[1]["params"]["flow_install"].clone();
-    assert_eq!(card["version"], 2);
-    f.module
-        .rt
-        .decide_card(
-            reply["card_id"].as_str().unwrap(),
-            basal_core::cards::Decision::Approve,
-            "fixture",
-        )
-        .unwrap();
-    fake.approve_install(FLOW, 2);
+    common::install_approved(&f, &Caller::Operator, "return 2;", &v2);
     let listed = list_entry(&f);
     assert_eq!(listed["state"], "enabled", "{listed:#}");
     assert_eq!(listed["approved_version"], 2);
@@ -455,24 +467,52 @@ fn an_undecodable_reply_defers_the_run() {
     assert_eq!(health_entry(&f)["state"], "enabled");
 }
 
+fn catalog_instance(tag: &str) -> (common::Fixture, String) {
+    let f = common::fixture(tag, common::Options::with_worker());
+    let manifest = json!({"id":"hold-parent","version":1,"purpose":"Check a local catalog hold",
+        "explanation":"A held package delays the run without disabling its instance.",
+        "trigger":{"schedule":{"interval":"1h"}}});
+    let catalog = serde_json::from_value(json!({"install_id":"hold-parent-v1",
+        "name":"@example/hold-parent","version":"1.0.0","abilities":[]}))
+    .unwrap();
+    f.module
+        .rt
+        .register_package_with_catalog(SCRIPT, &manifest.to_string(), Some(&catalog))
+        .unwrap();
+    f.module
+        .rt
+        .approve_package_fixture("hold-parent", 1)
+        .unwrap();
+    let instance = f
+        .module
+        .rt
+        .ensure_instance("hold-parent", 1, "ALF", 1)
+        .unwrap();
+    (f, instance["flow_id"].as_str().unwrap().into())
+}
+
+fn catalog_report(f: &common::Fixture, state: &str, at: u32, catalog: Option<Value>) {
+    let mut report = json!({"package":"hold-parent","version":1,"state":state,"observed_at_ms":at});
+    if let Some(catalog) = catalog {
+        report["catalog"] = catalog;
+    }
+    assert_eq!(
+        f.module
+            .handle(&Caller::Core, "package.catalog_status", report)
+            .unwrap(),
+        json!({"applied":true})
+    );
+}
 #[test]
 fn held_install_is_visible_in_operator_readers_until_active() {
-    let fake = Fake::new();
-    let (f, consent) = gated_with_worker(&fake, "gate-wire-held");
-    install_approved(&f, &fake, &consent, true);
-    let id = common::admit(&f, FLOW, "held");
-    let hash = basal_core::ids::hex(&f.module.rt.run(&id).unwrap().code_hash);
-    for since in [Some(900100), None] {
+    let (f, flow) = catalog_instance("gate-local-held");
+    let id = common::admit(&f, &flow, "held");
+    for (i, since) in [Some(900100), None].into_iter().enumerate() {
         let mut catalog = json!({"code":"catalog_status_stale","state":"held"});
         if let Some(since) = since {
             catalog["stale_since_ms"] = json!(since);
         }
-        fake.enqueue(
-            "flow.install_status",
-            vec![Ok(
-                json!({"state":"held","code_hash":hash,"catalog":catalog,"pack":{}}),
-            )],
-        );
+        catalog_report(&f, "stale", i as u32 + 1, Some(catalog));
         f.module.engine.run_until_idle(20).unwrap();
         assert_eq!(f.module.rt.run(&id).unwrap().state, RunState::Pending);
         let mut expected = json!({"reason":"catalog_status_stale"});
@@ -485,7 +525,7 @@ fn held_install_is_visible_in_operator_readers_until_active() {
             .unwrap();
         let details = f
             .module
-            .handle(&Caller::Operator, "flow.details", json!({"flow_id":FLOW}))
+            .handle(&Caller::Operator, "flow.details", json!({"flow_id":flow}))
             .unwrap();
         let list = f
             .module
@@ -499,6 +539,7 @@ fn held_install_is_visible_in_operator_readers_until_active() {
         }
         f.clock.advance(if since.is_some() { 1_000 } else { 2_000 });
     }
+    catalog_report(&f, "fresh", 3, None);
     f.module.engine.run_until_idle(20).unwrap();
     assert_eq!(f.module.rt.run(&id).unwrap().state, RunState::Succeeded);
     let overview = f
@@ -507,7 +548,7 @@ fn held_install_is_visible_in_operator_readers_until_active() {
         .unwrap();
     let details = f
         .module
-        .handle(&Caller::Operator, "flow.details", json!({"flow_id":FLOW}))
+        .handle(&Caller::Operator, "flow.details", json!({"flow_id":flow}))
         .unwrap();
     let list = f
         .module
@@ -520,38 +561,23 @@ fn held_install_is_visible_in_operator_readers_until_active() {
 }
 
 #[test]
-fn held_reply_to_a_revocation_hint_is_unavailable_not_a_revocation() {
-    let fake = Fake::new();
-    let (f, consent) = gated(&fake, "gate-held-hint");
-    install_approved(&f, &fake, &consent, true);
-    let approved = f
-        .module
-        .rt
-        .store()
-        .read(|c| basal_core::install::approved(c, FLOW))
-        .unwrap()
-        .unwrap();
-    let hash = basal_core::ids::hex(&approved.code_hash);
-    fake.enqueue(
-        "flow.install_status",
-        vec![Ok(
-            json!({"state":"held","code_hash":hash,"catalog":{"code":"catalog_status_stale"}}),
-        )],
-    );
-    assert!(matches!(
-        f.module.rt.install_revoked(FLOW, 1, &hash),
-        Err(basal_core::CoreError::Unavailable(_))
-    ));
-    let flow = f.module.rt.flow(FLOW).unwrap().unwrap();
+fn catalog_hold_does_not_revoke_the_instance() {
+    let (f, id) = catalog_instance("gate-local-held-revocation");
+    catalog_report(&f, "stale", 1, Some(json!({"code":"catalog_status_stale"})));
+    let flow = f.module.rt.flow(&id).unwrap().unwrap();
     assert!(flow.enabled);
     assert_eq!(flow.approved_version, Some(1));
     assert!(
         f.module
             .rt
             .store()
-            .read(|c| basal_core::install::revocation(c, FLOW, 1))
+            .read(|c| basal_core::install::revocation(c, &id, 1))
             .unwrap()
             .is_none()
+    );
+    assert_eq!(
+        f.module.rt.install_status(&id, None).unwrap()["state"],
+        "held"
     );
 }
 

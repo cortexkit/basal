@@ -298,10 +298,6 @@ impl Module {
             fatal: fatal.clone(),
         });
         hosts.consent.attach(decisions.clone());
-        if imported {
-            rt.recover_cardless_installs()
-                .map_err(|e| format!("recovering pending installs: {e}"))?;
-        }
         // Moved flows still waiting for approval are checked again once the
         // engine runs, in case an approval arrived while basal was down.
         rt.recheck_moved_flows(None, None)

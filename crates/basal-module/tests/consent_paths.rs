@@ -118,6 +118,20 @@ impl Transport for Wire {
         state
             .calls
             .push((provider.into(), method.into(), params.clone()));
+        if provider == "prefrontal"
+            && matches!(
+                method,
+                "flow.install_status"
+                    | "flow.install_request"
+                    | "flow.revoke"
+                    | "flow.target_scope"
+                    | "package.approved_versions"
+            )
+        {
+            return Err(WireError::Unreadable(format!(
+                "obsolete approval call: {method}"
+            )));
+        }
         if method == "flow.approvals_export" {
             assert_eq!(provider, "prefrontal");
             assert_eq!(params, json!({"limit":200}));
@@ -1008,6 +1022,56 @@ fn direct_install(rig: &Rig, id: &str, secrets: bool) -> Result<Value, basal_mod
         "flow.install",
         json!({"script":"return 1;","manifest":manifest.to_string()}),
     )
+}
+
+#[test]
+fn install_activation_and_status_do_not_call_prefrontal_approvals() {
+    let wire = Arc::new(Wire::default());
+    wire.0.lock().unwrap().install_listed = true;
+    let consent = Arc::new(CingulateConsent::new(wire.clone()));
+    let f = common::fixture(
+        "no-prefrontal-approvals",
+        common::Options {
+            hosts: Some(Hosts {
+                transport: wire.clone(),
+                host: Arc::new(basal_host::core_host::CoreHost::new(wire.clone())),
+                catalog: Arc::new(MockCatalog::standard()),
+                consent: consent.clone(),
+                hooks: Arc::new(basal_core::NoHooks),
+            }),
+            dry_run_max_fires: Some(0),
+            ..common::Options::with_worker()
+        },
+    );
+    let id = "local-install";
+    let installed = common::install(&f, &Caller::Operator, "return 1;", &switch_manifest(id, 1));
+    assert_eq!(installed["outcome"], "card_raised");
+    wire.settle("cingulate", "el_1", Some("approve"));
+    consent.poll_once().unwrap();
+    let run = common::admit(&f, id, "first");
+    f.module.engine.run_until_idle(20).unwrap();
+    assert_eq!(
+        f.module.rt.run(&run).unwrap().state,
+        basal_core::RunState::Succeeded
+    );
+    assert_eq!(
+        f.module
+            .handle(&Caller::Core, "flow.install_status", json!({"flow_id":id}))
+            .unwrap(),
+        json!({"state":"active","code_hash":installed["code_hash"],"approval":{"kind":"card"}})
+    );
+    for method in [
+        "flow.install_status",
+        "flow.install_request",
+        "flow.revoke",
+        "flow.target_scope",
+        "package.approved_versions",
+    ] {
+        assert!(
+            wire.calls_to("prefrontal", method).is_empty(),
+            "unexpected prefrontal call: {method}"
+        );
+    }
 }
 
 fn switch_manifest(id: &str, version: u32) -> Value {

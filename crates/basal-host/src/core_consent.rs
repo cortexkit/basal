@@ -694,7 +694,7 @@ impl State {
     }
 }
 
-/// Core's install consent (`flow.install_request`) and the answer poller for
+/// Direct install consent and the answer poller for
 /// decision cards held by `consent/v1` providers. Core holds no decision
 /// cards, so on its own this adapter raises none: [`crate::cingulate_consent`]
 /// adds the provider selection.
@@ -1098,119 +1098,6 @@ impl Consent for CoreConsent {
             .ok_or_else(|| WireError::Unreadable("install card reply has no elicitation id".into()))
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    fn raise(&self, card: &InstallCard) -> Result<InstallOutcome, ConsentError> {
-        let dry_run_text = crate::core_host::core_provides(
-            self.state.transport.as_ref(),
-            FLOW_INSTALL_DRY_RUN_TEXT_V1,
-        )
-        .unwrap_or(false);
-        // Include the plain-language dry run only if the connected core says it
-        // accepts one; an older core refuses the unknown key.
-        let mut request = request_for(card, dry_run_text)?;
-        if crate::core_host::core_provides(self.state.transport.as_ref(), FLOW_INSTALL_ID_V1)
-            .unwrap_or(false)
-        {
-            request["flow_install"]["install_id"] = json!(field(&card.fields, "install_id")?);
-        }
-        let manifest: Value = serde_json::from_str(field(&card.fields["code"], "manifest")?)
-            .map_err(|_| ConsentError::Refused("invalid manifest JSON".into()))?;
-        if let Some(secrets) = manifest.get("secrets") {
-            let secrets = secrets.as_array().ok_or_else(|| ConsentError::Secret {
-                code: "invalid_params".into(),
-                retryable: false,
-            })?;
-            if !crate::core_host::core_provides(
-                self.state.transport.as_ref(),
-                FLOW_INSTALL_SECRETS_V1,
-            )
-            .unwrap_or(false)
-            {
-                return Err(ConsentError::Secret {
-                    code: "install_secrets_unsupported".into(),
-                    retryable: false,
-                });
-            }
-            let install_id = field(&card.fields, "install_id")?;
-            request["flow_install"]["install_id"] = json!(install_id);
-            let flow = json!({"flow_id":card.flow_id,"version":card.version,
-                "code_hash":field(&card.fields,"code_hash")?,"install_id":install_id});
-            let mut statements = Vec::with_capacity(secrets.len());
-            for secret in secrets {
-                let mut params =
-                    json!({"name":secret["name"],"flow":flow,"target":secret["target"]});
-                if let Some(methods) = secret.get("methods") {
-                    params["methods"] = methods.clone();
-                }
-                let reply = self
-                    .state
-                    .transport
-                    .management("claustrum", "secret.request_flow_approval", params)
-                    .map_err(|error| {
-                        let code = match &error {
-                            WireError::Refused { code, .. }
-                            | WireError::RefusedDetails { code, .. } => code.as_str(),
-                            _ => "secret_vault_unavailable",
-                        };
-                        ConsentError::Secret {
-                            code: code.into(),
-                            retryable: !matches!(
-                                code,
-                                "invalid_params"
-                                    | "limit_exceeded"
-                                    | "not_found"
-                                    | "secret_setup_incomplete"
-                            ),
-                        }
-                    })?;
-                if reply["status"] != "approval_required"
-                    || !reply["request_id"].is_string()
-                    || !reply["statement_b64url"].is_string()
-                    || !reply["expires_at_ms"].is_i64()
-                {
-                    return Err(ConsentError::Secret {
-                        code: "secret_vault_unreadable".into(),
-                        retryable: true,
-                    });
-                }
-                statements.push(json!({"request_id":reply["request_id"],"statement_b64url":reply["statement_b64url"]}));
-            }
-            request["flow_install"]["secrets"] = json!(statements);
-        }
-        let reply = self
-            .state
-            .transport
-            .management(
-                crate::core_identity::CORE_MODULE,
-                "flow.install_request",
-                request,
-            )
-            .map_err(|failure| {
-                let refused = matches!(
-                    failure,
-                    WireError::Refused { .. }
-                        | WireError::RefusedDetails { .. }
-                        | WireError::Typed(_)
-                );
-                let failure = error(failure);
-                if manifest.get("secrets").is_some() && refused {
-                    ConsentError::InstallRefusedWithSecrets(Box::new(failure))
-                } else {
-                    failure
-                }
-            })?;
-        let outcome = decode_install_outcome(&reply)?;
-        if let InstallOutcome::CardRaised {
-            flow_id, version, ..
-        } = &outcome
-            && (flow_id != &card.flow_id || *version != card.version)
-        {
-            return Err(ConsentError::Unavailable(
-                "install reply names another flow version".into(),
-            ));
-        }
-        Ok(outcome)
-    }
     fn attach(&self, sink: Arc<dyn DecisionSink>) {
         *self.state.sink.lock().unwrap_or_else(|p| p.into_inner()) = Some(sink);
         // With no open card nothing is started: no thread, no timer and no

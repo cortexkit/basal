@@ -51,8 +51,7 @@ impl Runtime {
             let codemode = crate::codemode::retention::next_sweep_at(c)?;
             let grant: Option<i64> = c.query_row("SELECT MIN(next_poll_at) FROM flow_grant_losses WHERE state='polling' AND echoable=1", [], |r| r.get(0))?;
             let moved = crate::agent_move::next_check_at(c)?;
-            let install = crate::install_policy::next_card_check_at(c)?;
-            Ok([schedule, deadline, retry, codemode, grant, expiry, moved, install]
+            Ok([schedule, deadline, retry, codemode, grant, expiry, moved]
                 .into_iter()
                 .flatten()
                 .min())
@@ -132,6 +131,20 @@ mod tests {
     fn pending(rt: &Runtime) {
         rt.fixture_run("run", "flow", 1, "return 1", "{}", State::new(0))
             .unwrap();
+    }
+
+    #[test]
+    fn migrated_install_card_retry_at_does_not_wake_the_engine() {
+        let f = fixture();
+        let rt = &f.rt;
+        rt.store().write(|tx| {
+            tx.execute("INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,state,installed_at)
+                VALUES ('flow',1,zeroblob(32),'{}','return 1','operator','validated',0)", [])?;
+            tx.execute("INSERT INTO install_cards(card_id,flow_id,version,code_hash,author,card,state,created_at,retry_at)
+                VALUES ('legacy','flow',1,zeroblob(32),'operator','{}','pending',0,-1)", [])?;
+            Ok(())
+        }).unwrap();
+        assert_eq!(rt.next_wake_at(None).unwrap(), Some(3_600_000));
     }
 
     #[test]
