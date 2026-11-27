@@ -185,6 +185,9 @@ struct CardCheck {
 }
 
 pub(crate) fn next_card_check_at(conn: &Connection) -> Result<Option<i64>> {
+    if !crate::approvals_import::done(conn)? {
+        return Ok(None);
+    }
     Ok(conn.query_row(
         "SELECT MIN(retry_at) FROM install_cards WHERE state='pending' AND provider IS NULL",
         [],
@@ -193,6 +196,9 @@ pub(crate) fn next_card_check_at(conn: &Connection) -> Result<Option<i64>> {
 }
 
 pub(crate) fn mark_install_cards_due(tx: &Transaction<'_>, flow: &str, now: i64) -> Result<()> {
+    if !crate::approvals_import::done(tx)? {
+        return Ok(());
+    }
     tx.execute(
         "UPDATE install_cards SET retry_at=?2 WHERE flow_id=?1 AND state='pending' AND provider IS NULL AND retry_at IS NOT ?2",
         params![flow, now],
@@ -418,6 +424,9 @@ impl Runtime {
     pub fn check_due_install_cards(&self) -> Result<()> {
         let now = self.config().clock.now_ms();
         let due = self.store().read(|c| {
+            if !crate::approvals_import::done(c)? {
+                return Ok(Vec::new());
+            }
             Ok(c.prepare(
                 "WITH pending AS (
                     SELECT card_id, flow_id, version, retry_at, checked_at,

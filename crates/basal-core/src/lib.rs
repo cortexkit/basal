@@ -37,6 +37,7 @@
 
 pub mod admission;
 pub mod agent_move;
+pub mod approvals_import;
 pub mod attribution;
 
 pub mod authorize;

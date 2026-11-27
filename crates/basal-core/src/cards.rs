@@ -397,6 +397,7 @@ struct VersionFiling {
     head: Option<u32>,
     revoked: bool,
     declined: bool,
+    attempt: Option<i64>,
 }
 
 fn version_filing(
@@ -408,13 +409,13 @@ fn version_filing(
     let sql = match kind {
         InstallKind::Flow => {
             "SELECT i.code_hash,i.author,i.install_id,i.approval_kind,i.approval_rule,\
-            f.approved_version,i.revoked_at IS NOT NULL,i.state='approved' OR i.approved_at IS NOT NULL, i.state='superseded',0 \
+             f.approved_version,i.revoked_at IS NOT NULL,i.state='approved' OR i.approved_at IS NOT NULL, i.state='superseded',0,NULL \
             FROM installs i JOIN flows f USING(flow_id) WHERE i.flow_id=?1 AND i.version=?2"
         }
         InstallKind::Package => {
             // Package versions are approved independently, with no head.
             "SELECT code_hash,'operator',install_id,approval_kind,approval_rule,\
-            NULL,state='revoked',state='approved',0,state='declined' \
+             NULL,state='revoked',state='approved',0,state='declined',attempt \
             FROM package_approvals WHERE package=?1 AND version=?2"
         }
     };
@@ -430,6 +431,7 @@ fn version_filing(
             let approval_rule: Option<String> = row.get(4)?;
             let revoked = row.get(6)?;
             let declined = row.get(9)?;
+            let attempt = row.get(10)?;
             Ok(crate::model::digest(hash).map(|hash| VersionFiling {
                 hash,
                 author,
@@ -443,6 +445,7 @@ fn version_filing(
                 head: head.or(superseded.then_some(version)),
                 revoked,
                 declined,
+                attempt,
             }))
         })
         .optional()?
@@ -575,7 +578,7 @@ impl Runtime {
                     install_id
                 }
             };
-            let attempt = old.as_ref().and_then(|card| card.attempt).unwrap_or(0).checked_add(1)
+            let attempt = old.as_ref().and_then(|card| card.attempt).max(stored.attempt).unwrap_or(0).checked_add(1)
                 .and_then(|attempt| u32::try_from(attempt).ok())
                 .ok_or_else(|| CoreError::Corrupt("install attempt overflow".into()))?;
             let card_id = card_id(id, version, &stored.hash);

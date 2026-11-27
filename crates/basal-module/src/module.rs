@@ -253,8 +253,13 @@ impl Module {
         .map_err(|e| format!("configuring recovered flow runtime: {e}"))?;
         rt.recover()
             .map_err(|e| format!("requeueing recovered flow runs: {e}"))?;
-        rt.recover_unprepared_install_attempts()
-            .map_err(|e| format!("recovering unsent install attempts: {e}"))?;
+        let imported = rt
+            .approvals_import_done()
+            .map_err(|e| format!("reading approvals import marker: {e}"))?;
+        if imported {
+            rt.recover_unprepared_install_attempts()
+                .map_err(|e| format!("recovering unsent install attempts: {e}"))?;
+        }
         let scheduler = rt
             .scheduler()
             .map_err(|e| format!("building scheduler: {e}"))?;
@@ -267,6 +272,9 @@ impl Module {
             fatal.clone(),
             scheduler,
         );
+        if !imported {
+            engine.stage_approvals_import(hosts.transport.clone());
+        }
         let dry = DryRunner::new(
             rt.clone(),
             hosts.catalog.clone(),
@@ -281,8 +289,10 @@ impl Module {
             fatal: fatal.clone(),
         });
         hosts.consent.attach(decisions.clone());
-        rt.recover_cardless_installs()
-            .map_err(|e| format!("recovering pending installs: {e}"))?;
+        if imported {
+            rt.recover_cardless_installs()
+                .map_err(|e| format!("recovering pending installs: {e}"))?;
+        }
         // Moved flows still waiting for approval are checked again once the
         // engine runs, in case an approval arrived while basal was down.
         rt.recheck_moved_flows(None, None)
