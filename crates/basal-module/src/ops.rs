@@ -95,8 +95,7 @@ impl OpError {
     /// operator's nor core's daemon attestation, so management refusals use a
     /// distinct code for it rather than treating it as another module. An
     /// admitted dev operator app is still a `direct` route without that
-    /// attestation, so it is refused the same way outside the three phone
-    /// ops that admit it.
+    /// attestation, so ops that do not admit it refuse it the same way.
     pub(crate) fn not_permitted(op: &str, caller: &Caller) -> Self {
         if matches!(caller, Caller::Local | Caller::DevOperatorApp) {
             return Self::operator_attestation_required(&format!("calling {op}"));
@@ -456,6 +455,9 @@ impl InstallFiler {
             InstallError::FlowRemoved(f) => {
                 OpError::new("flow_removed", format!("flow {f} is removed"))
             }
+            InstallError::PersonaOff(f) => {
+                OpError::new("persona_off", format!("the persona for flow {f} is off"))
+            }
             InstallError::ManagedByCore(f) => {
                 OpError::new("managed_by_core", format!("flow {f} is managed by core"))
             }
@@ -520,6 +522,7 @@ impl Module {
             "flow.drain" => self.op_drain(caller, params),
             "flow.disable" => self.op_disable(caller, params),
             "flow.enable" => self.op_enable(caller, params),
+            "flow.persona.switch" => self.op_persona_switch(caller, params),
             other => Err(OpError::new(
                 "unknown_method",
                 format!("basal serves no op {other:?}; see its management manifest"),
@@ -2486,6 +2489,37 @@ impl Module {
         }
         let unfinished = self.rt.drain().map_err(|e| self.core_error(e))?;
         Ok(json!({ "draining": true, "unfinished": unfinished }))
+    }
+
+    fn op_persona_switch(&self, caller: &Caller, params: Value) -> OpResult {
+        if !matches!(caller, Caller::Operator | Caller::DevOperatorApp) {
+            return Err(OpError::not_permitted("flow.persona.switch", caller));
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Params {
+            package: String,
+            persona_id: String,
+            on: bool,
+        }
+        let p: Params = serde_json::from_value(params).map_err(invalid_params)?;
+        let (changed, instances) = self
+            .rt
+            .switch_persona(&p.package, &p.persona_id, p.on, &caller.label())
+            .map_err(|e| self.core_error(e))?
+            .ok_or_else(|| {
+                OpError::new(
+                    "persona_unknown",
+                    format!(
+                        "package {} has no record for persona {}",
+                        p.package, p.persona_id
+                    ),
+                )
+            })?;
+        Ok(
+            json!({"package":p.package,"persona_id":p.persona_id,"on":p.on,
+                  "changed":changed,"instances":instances,"cards":[]}),
+        )
     }
 
     // ---- flow.disable and flow.enable ----------------------------------

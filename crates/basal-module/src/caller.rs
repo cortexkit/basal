@@ -74,8 +74,9 @@ pub enum Caller {
     /// route that is not the OpenCode plugin's shared channel (see
     /// [`dev_operator_app_admission`]). The admission matches nearly every
     /// local route, so it is a [`Caller::Local`] first: it keeps every right a
-    /// local caller has, and gains only `flow.overview`, `flow.details` and
-    /// `flow.uninstall`. Every other operator-only op refuses it as local.
+    /// local caller has, and gains only `flow.overview`, `flow.details`,
+    /// `flow.uninstall` and `flow.persona.switch`. Every other operator-only
+    /// op refuses it as local.
     DevOperatorApp,
     /// Core itself, on its own route (not under an agent's scope).
     Core,
@@ -215,8 +216,8 @@ pub fn dev_operator_app_admission(
 /// A route admitted by [`dev_operator_app_admission`] is a
 /// [`Caller::DevOperatorApp`]; every other route is decided by [`from_route`]
 /// alone. Every op that accepts [`Caller::Local`] also accepts the admitted
-/// caller, so admission only adds `flow.overview`, `flow.details` and
-/// `flow.uninstall` and never takes a local right away.
+/// caller, so admission adds the operator app operations without taking any
+/// local right away.
 pub fn caller_for_route(
     principal: Option<&Principal>,
     scope: Option<&ScopeStamp>,

@@ -394,6 +394,7 @@ impl Transition {
             )?;
             approval_events(tx, &manifest.id, manifest.version, now)?;
         }
+        crate::persona_off::record_attached(tx, &manifest.id, manifest.version, &persona.id, now)?;
         Ok(Some(status))
     }
 }

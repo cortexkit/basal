@@ -15,6 +15,8 @@ use super::*;
 
 #[path = "activation_drift.rs"]
 mod activation_drift;
+#[path = "persona_switch.rs"]
+mod persona_switch;
 
 const SCRIPT: &str = "return 1;";
 

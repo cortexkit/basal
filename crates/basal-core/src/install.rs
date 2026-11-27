@@ -197,6 +197,7 @@ pub enum InstallError {
     },
     NoSuchFlow(String),
     FlowRemoved(String),
+    PersonaOff(String),
     ManagedByCore(String),
     /// A decision named a consent card basal never raised.
     NoSuchCard(String),
@@ -2057,9 +2058,8 @@ pub struct Notification {
     pub body: String,
 }
 
-/// Disables a flow. Returns false when it was already
-/// disabled (nothing is written then), with one exception: the operator
-/// takes over a disable made by anyone else (see below).
+/// Disables a flow. Returns false when it was already disabled, unless the
+/// caller can take over the disable.
 pub fn disable(
     tx: &Transaction,
     flow_id: &str,
@@ -2078,47 +2078,59 @@ pub fn disable(
             agent: agent.clone(),
         });
     }
-    let changed = tx.execute(
-        "UPDATE flows SET state = 'disabled', disabled_by = ?2, disabled_reason = ?3, \
-         disabled_at = ?4 WHERE flow_id = ?1 AND state = 'enabled'",
-        params![flow_id, actor.label(), reason, now_ms],
-    )?;
-    if changed == 0 {
+    let label = actor.label();
+    if !disable_enabled(tx, flow_id, &label, reason, now_ms)? {
         // The flow is already disabled. Who disabled it decides who may
         // enable it again, and an owner may undo its own disable; so the
         // operator must be able to take over a disable the owner (or the
         // runtime) made, or the operator could not stop a flow its owner
         // had paused and would re-enable. The record moves to the
         // operator; the schedule is already stopped. An owner may also take
-        // over a grant-loss pause, so restoration cannot undo the owner's stop.
-        // Other agent and runtime disables of a disabled flow change nothing.
-        let takes_over = (matches!(actor, Actor::Operator(_))
-            || (matches!(actor, Actor::Agent(_))
-                && record.disabled_by.as_deref().is_some_and(basal_disable)
-                && record.disabled_reason.as_deref() == Some("grant_lost")))
+        // over a persona pause so switching on cannot undo the owner's stop.
+        // When the persona is not off, owners can also take over a pause
+        // caused by a provider withdrawing a grant, so its return cannot
+        // undo the owner's stop.
+        let by = record.disabled_by.as_deref();
+        let owner_takes_over = matches!(actor, Actor::Agent(_))
+            && (by == Some(crate::persona_off::DISABLED_BY)
+                || (by.is_some_and(basal_disable)
+                    && record.disabled_reason.as_deref() == Some("grant_lost")
+                    && !crate::persona_off::instance_is_off(tx, flow_id)?));
+        let takes_over = (matches!(actor, Actor::Operator(_)) || owner_takes_over)
             && !record.enabled
-            && !record
-                .disabled_by
-                .as_deref()
-                .is_some_and(|by| by.starts_with(OPERATOR_ACTOR_PREFIX));
+            && !by.is_some_and(|by| by.starts_with(OPERATOR_ACTOR_PREFIX));
         if !takes_over {
             return Ok(false);
         }
         let taken = tx.execute(
             "UPDATE flows SET disabled_by = ?2, disabled_reason = ?3, disabled_at = ?4 \
              WHERE flow_id = ?1 AND state = 'disabled'",
-            params![flow_id, actor.label(), reason, now_ms],
+            params![flow_id, label, reason, now_ms],
         )?;
         if taken == 0 {
             return Ok(false);
         }
-    } else {
-        // The flow's schedule stops in the same commit: due times passing
-        // while it is disabled never fire, and fires planned but not
-        // admitted go.
-        schedule::table::disable(tx, flow_id, timestamp(now_ms)?)?;
     }
     Ok(true)
+}
+
+pub(crate) fn disable_enabled(
+    tx: &Transaction,
+    flow_id: &str,
+    by: &str,
+    reason: &str,
+    now_ms: i64,
+) -> Result<bool> {
+    let changed = tx.execute(
+        "UPDATE flows SET state = 'disabled', disabled_by = ?2, disabled_reason = ?3, \
+         disabled_at = ?4 WHERE flow_id = ?1 AND state = 'enabled'",
+        params![flow_id, by, reason, now_ms],
+    )? != 0;
+    if changed {
+        // Drop planned but unadmitted fires in the same commit as the pause.
+        schedule::table::disable(tx, flow_id, timestamp(now_ms)?)?;
+    }
+    Ok(changed)
 }
 
 /// Runs `f` in a write transaction, committing what it wrote unless the
@@ -2557,6 +2569,9 @@ pub fn enable_as(
     let Some(record) = flow(tx, flow_id)? else {
         return Err(InstallError::NoSuchFlow(flow_id.to_owned()));
     };
+    if crate::persona_off::instance_is_off(tx, flow_id)? {
+        return Err(InstallError::PersonaOff(flow_id.to_owned()));
+    }
     if uninstalled(tx, flow_id)? {
         return Err(InstallError::FlowRemoved(flow_id.to_owned()));
     }
@@ -2626,20 +2641,28 @@ pub fn enable(
             retirement,
         });
     }
-    let changed = tx.execute(
+    Ok(resume_disabled(tx, flow_id, now_ms)?)
+}
+
+pub(crate) fn restore_enable_flag(tx: &Transaction, flow_id: &str) -> Result<bool> {
+    Ok(tx.execute(
         "UPDATE flows SET state = 'enabled', disabled_by = NULL, disabled_reason = NULL, \
          disabled_at = NULL WHERE flow_id = ?1 AND state = 'disabled'",
         [flow_id],
-    )?;
-    if changed > 0 {
+    )? != 0)
+}
+
+pub(crate) fn resume_disabled(tx: &Transaction, flow_id: &str, now_ms: i64) -> Result<bool> {
+    let changed = restore_enable_flag(tx, flow_id)?;
+    if changed {
         crate::grant_loss::clear(tx, flow_id, now_ms)?;
         tx.execute(
             "UPDATE rate_windows SET saturated = 0 WHERE flow_id = ?1",
             [flow_id],
         )?;
     }
-    if changed > 0 && !crate::packages::removed(tx, flow_id)? {
+    if changed && !crate::packages::removed(tx, flow_id)? {
         schedule::table::enable(tx, flow_id, timestamp(now_ms)?)?;
     }
-    Ok(changed > 0)
+    Ok(changed)
 }

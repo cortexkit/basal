@@ -909,6 +909,7 @@ impl crate::Runtime {
                 } else if reopen {
                     crate::schedule::table::enable(tx, &id, time)?;
                 }
+                crate::persona_off::reconcile_instance(tx, &id, now)?;
                 // Snapshot the schedule after approval and any disable or reopen,
                 // so the event and reply describe the state this commit leaves.
                 if let Some(event) = event {

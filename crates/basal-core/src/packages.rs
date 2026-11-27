@@ -1051,6 +1051,7 @@ impl Runtime {
                     .map_err(|e| CoreError::Invalid(e.to_string()))?;
                 schedule::table::enable(tx, &id, now)?;
             }
+            crate::persona_off::reconcile_instance(tx, &id, now)?;
             let mut reply =
                 json!({"flow_id":id,"generation":incoming,"new":new,"previous_version":previous});
             if persona_admission::approved(tx, package, version)? {

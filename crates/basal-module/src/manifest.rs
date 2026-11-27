@@ -152,6 +152,11 @@ pub const OPERATIONS: &[(&str, ManagementOperationKind, &str)] = &[
         ManagementOperationKind::Mutate,
         "Enable a disabled flow; its schedule resumes from the next due time.",
     ),
+    (
+        "flow.persona.switch",
+        ManagementOperationKind::Mutate,
+        "Switch a package persona's instances off or on; operator only.",
+    ),
 ];
 
 pub fn manifest() -> ModuleManifest {
