@@ -394,20 +394,11 @@ fn review_single_stale_secret_card_queues_cleanup_in_its_transaction() {
 }
 
 struct SecondReviewProbeHost {
-    store: Arc<Store>,
     reads: AtomicUsize,
 }
 impl Host for SecondReviewProbeHost {
-    fn install_status(
-        &self,
-        flow: &str,
-        version: u32,
-    ) -> Result<basal_host::InstallStatus, TransportError> {
+    fn install_status(&self, _: &str, _: u32) -> Result<basal_host::InstallStatus, TransportError> {
         self.reads.fetch_add(1, Ordering::SeqCst);
-        self.store.write(|tx| {
-            tx.execute("UPDATE install_cards SET attempt=7 WHERE flow_id=?1 AND version=?2 AND state='pending'", rusqlite::params![flow,version])?;
-            Ok(())
-        }).map_err(|error| TransportError::unsent(error.to_string()))?;
         Ok(basal_host::InstallStatus::Unknown)
     }
     fn classify(&self, _: &CallKind) -> CallClass {
@@ -426,17 +417,15 @@ impl Host for SecondReviewProbeHost {
 }
 
 #[test]
-fn second_review_abandonment_rechecks_confirmation_after_unlocked_probe() {
+fn abandonment_keeps_an_attempt_that_may_have_filed() {
     let mut probe = None;
-    let fixture =
-        crate::runtime_authorization_regressions::TestRuntime::with_host_factory(|store| {
-            let host = Arc::new(SecondReviewProbeHost {
-                store,
-                reads: AtomicUsize::new(0),
-            });
-            probe = Some(host.clone());
-            host
+    let fixture = crate::runtime_authorization_regressions::TestRuntime::with_host_factory(|_| {
+        let host = Arc::new(SecondReviewProbeHost {
+            reads: AtomicUsize::new(0),
         });
+        probe = Some(host.clone());
+        host
+    });
     let host = probe.unwrap();
     let rt = &fixture.rt;
     let manifest = json!({"id":"guarded-secret","version":1,"explanation":"Exercises the declared trigger and grants for a test, without additional effects.","purpose":"guarded cleanup","trigger":{"schedule":{"interval":"1h"}},
@@ -453,6 +442,10 @@ fn second_review_abandonment_rechecks_confirmation_after_unlocked_probe() {
         .record_card("guarded-secret", 1, &installed.code_hash, "operator", "{}")
         .unwrap();
     let id = card.install_id.unwrap();
+    rt.store().write(|tx| {
+        tx.execute("UPDATE install_cards SET attempt=7,request='{}',statements='[]',send_result='unknown' WHERE card_id=?1", [&card.card_id])?;
+        Ok(())
+    }).unwrap();
     assert!(
         !rt.abandon_prepared_secret_install("guarded-secret", 1, "not-the-current-id")
             .unwrap()
@@ -462,7 +455,7 @@ fn second_review_abandonment_rechecks_confirmation_after_unlocked_probe() {
         !rt.abandon_prepared_secret_install("guarded-secret", 1, &id)
             .unwrap()
     );
-    assert_eq!(host.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(host.reads.load(Ordering::SeqCst), 0);
     let current = rt.cards("guarded-secret").unwrap()[0].clone();
     assert_eq!(current.attempt, Some(7));
     assert_eq!(current.install_id.as_deref(), Some(id.as_str()));
@@ -470,7 +463,28 @@ fn second_review_abandonment_rechecks_confirmation_after_unlocked_probe() {
         !rt.abandon_prepared_secret_install("guarded-secret", 1, &id)
             .unwrap()
     );
-    assert_eq!(host.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(host.reads.load(Ordering::SeqCst), 0);
+    let prepared = rt
+        .store()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT state,request,statements,send_result FROM install_cards WHERE card_id=?1",
+                [&card.card_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )?)
+        })
+        .unwrap();
+    assert_eq!(
+        prepared,
+        ("pending".into(), "{}".into(), "[]".into(), "unknown".into())
+    );
     let queued: i64 = rt
         .store()
         .read(|c| {

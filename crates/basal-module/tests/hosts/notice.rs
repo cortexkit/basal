@@ -31,13 +31,6 @@ fn fixture(tag: &str) -> (Arc<Fake>, common::Fixture) {
         {"agent_id":"ag_other","name":"OTHER"}
     ]);
     set_core_capability(&fake, CAPABILITY, true);
-    fake.scopes.lock().unwrap().insert(
-        "scope-of-ag_synapse".into(),
-        wire::CoreScope {
-            agent: Some("ag_synapse".into()),
-            live: true,
-        },
-    );
     let f = worker_fixture(fake.clone(), Arc::new(CoreConsent::new(fake.clone())), tag);
     (fake, f)
 }
@@ -102,7 +95,7 @@ fn notice_script_and_receipt_build_the_sample_wire_bytes() {
         let mut expected = s["params"].clone();
         expected["stamp"]["flow_id"] = json!("host-flow");
         expected["stamp"]["code_hash"] =
-            fake.calls("flow.install_request")[0]["params"]["flow_install"]["code_hash"].clone();
+            fake.install_requests()[0]["flow_install"]["code_hash"].clone();
         expected["clientId"] = json!(key);
         assert_eq!(
             fake.calls(op)[0]["params"].to_string().as_bytes(),
@@ -478,7 +471,7 @@ fn notice_intake_refuses_bad_caps_and_non_author_audiences_before_approval() {
             };
             assert_eq!(actual, expected, "{op}: {patch}");
         }
-        assert!(fake.calls("flow.install_request").is_empty());
+        assert!(fake.install_requests().is_empty());
     }
     let (fake, f) = fixture("notice-operator");
     let error = f
@@ -490,7 +483,7 @@ fn notice_intake_refuses_bad_caps_and_non_author_audiences_before_approval() {
         )
         .unwrap_err();
     assert_eq!(error.code, "notice_requires_agent_flow");
-    assert!(fake.calls("flow.install_request").is_empty());
+    assert!(fake.install_requests().is_empty());
 }
 
 #[test]
@@ -544,10 +537,8 @@ fn notice_packages_and_templates_refuse_registration_and_instance_creation() {
         assert_eq!(count, 0);
         // A stored package may predate the current notice-grant checks.
         // Instance creation must still refuse an unapproved notice grant.
-        f.module.rt.store().write(|tx| {
-            tx.execute("INSERT INTO package_versions(package,version,script,manifest,code_hash,registered_at) VALUES (?1,1,?2,?3,?4,0)", rusqlite::params![id, "return 1;", text, basal_core::ids::code_hash("return 1;", &text).as_slice()])?;
-            Ok(())
-        }).unwrap();
+        basal_core::test_support::seed_stored_version(&f.module.rt, "return 1;", &text, true)
+            .unwrap();
         let error = if template {
             f.module.handle(&Caller::Operator, "flow.instantiate", json!({"template":id,"version":1,"agent_id":"ag_synapse","params":{"note":"test"},"expires_in":"1h"})).unwrap_err()
         } else {

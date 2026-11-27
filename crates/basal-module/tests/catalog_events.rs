@@ -118,6 +118,10 @@ fn header_filters_require_declared_catalog_keys_at_install_and_dry_run() {
         )
         .unwrap();
     assert!(dry_run(&f).is_ok());
+    // An identical retry returns the stored install. A new version exercises
+    // intake against the changed declaration.
+    filtered["version"] = json!(2);
+    filtered["changes"] = json!("Keeps the repo filter under the current declaration.");
     for headers in [Some(json!([])), Some(json!(["project"])), None] {
         let mut catalog = wire.catalog.lock().unwrap();
         let declaration = &mut catalog["modules"][0]["events"][0];

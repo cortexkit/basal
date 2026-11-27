@@ -64,9 +64,8 @@ pub(crate) fn next_fire_at_ms(
     flow_id: &str,
     now: i64,
 ) -> Result<Option<i64>> {
-    // Disabled schedules retain their due time, including after expiry or when
-    // the scheduler disables corrupt schedule data. Revocation can leave the
-    // schedule active but stop admission.
+    // Disabled schedules can retain their stored due time. Show only an
+    // enabled, unexpired instance's next admissible fire.
     Ok(c.query_row(
         "SELECT s.next_due_ms FROM schedules s JOIN flows f USING(flow_id) \
              JOIN template_instances t USING(flow_id) WHERE s.flow_id=?1 \
@@ -88,15 +87,32 @@ fn snapshot(
     approved_manifest: Option<&crate::manifest::Manifest>,
 ) -> Result<Value> {
     let next_fire = next_fire_at_ms(c, flow_id, now)?;
+    let (package, version, agent, expires_at, seq) = c.query_row(
+        "SELECT f.package,t.current_version,f.owner,t.expires_at,t.seq
+         FROM template_instances t JOIN flows f USING(flow_id) WHERE flow_id=?1",
+        [flow_id],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<u32>>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        },
+    )?;
+    let version = version.ok_or_else(|| {
+        crate::CoreError::Corrupt(format!(
+            "template instance {flow_id} has no materialized version"
+        ))
+    })?;
     let fire_is_due = match approved_manifest {
         Some(manifest) => manifest.fire_is_due(),
         None => {
-            // Ended and revoked instances still describe their approved version,
-            // even though that version can no longer admit runs.
+            // Revocation clears run approval but not the materialized version.
             let text: String = c.query_row(
-                "SELECT p.manifest FROM flows f JOIN package_versions p \
-                 ON p.package=f.package AND p.version=f.approved_version WHERE f.flow_id=?1",
-                [flow_id],
+                "SELECT manifest FROM package_versions WHERE package=?1 AND version=?2",
+                params![package, version],
                 |r| r.get(0),
             )?;
             crate::manifest::Manifest::parse_stored(&text)
@@ -104,7 +120,10 @@ fn snapshot(
                 .fire_is_due()
         }
     };
-    Ok(c.query_row("SELECT f.flow_id,f.package,f.approved_version,f.owner,t.expires_at,t.seq FROM template_instances t JOIN flows f USING(flow_id) WHERE flow_id=?1", [flow_id], |r| Ok(json!({"flow_id":r.get::<_,String>(0)?,"template":r.get::<_,String>(1)?,"version":r.get::<_,u32>(2)?,"agent_id":r.get::<_,String>(3)?,"expires_at":r.get::<_,i64>(4)?,"seq":r.get::<_,i64>(5)?,"next_fire_at_ms":next_fire,"fire_is_due":fire_is_due})))?)
+    Ok(
+        json!({"flow_id":flow_id,"template":package,"version":version,"agent_id":agent,
+        "expires_at":expires_at,"seq":seq,"next_fire_at_ms":next_fire,"fire_is_due":fire_is_due}),
+    )
 }
 
 /// The caller's state change, sequence increment and immutable body commit in
@@ -195,7 +214,7 @@ impl Runtime {
     pub fn live_instances(&self) -> Result<Value> {
         let now = self.config().clock.now_ms();
         self.store().read(|c| {
-            let mut stmt = c.prepare("SELECT t.flow_id,t.params FROM template_instances t JOIN flows f USING(flow_id) WHERE f.removed=0 ORDER BY t.flow_id")?;
+            let mut stmt = c.prepare("SELECT t.flow_id,t.params FROM template_instances t JOIN flows f USING(flow_id) WHERE f.removed=0 AND t.current_version IS NOT NULL ORDER BY t.flow_id")?;
             let rows = stmt.query_map([], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
             let instances = rows.iter().map(|(id, params)| {
                 let mut instance = snapshot(c, id, now, None)?;

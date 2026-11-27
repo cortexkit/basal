@@ -24,7 +24,7 @@ fn board_operations_pin_stamped_wire_bytes_and_receipts() {
         serde_json::from_str::<Value>(done.result.as_ref().unwrap()).unwrap(),
         json!({"lane_id":"virtual:flow:host-flow","item_id":"item_1"})
     );
-    let hash = fake.calls("flow.install_request")[0]["params"]["flow_install"]["code_hash"].clone();
+    let hash = fake.install_requests()[0]["flow_install"]["code_hash"].clone();
     let sent = fake.calls("sink.board");
     assert_eq!(sent.len(), 3);
     let journal = f.module.rt.calls(&run).unwrap();

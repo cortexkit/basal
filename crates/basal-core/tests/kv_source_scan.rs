@@ -639,6 +639,7 @@ fn migration_path(path: &Path) -> bool {
         || [
             "audit.rs",
             "convert.rs",
+            "initial_schema_v1.sql",
             "legacy.rs",
             "pages.rs",
             "schema.rs",

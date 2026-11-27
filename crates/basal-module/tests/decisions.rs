@@ -108,6 +108,7 @@ impl Rig {
         );
         let mut runtime = Config {
             clock: Clock::manual(common::T0),
+            install_gate: basal_core::InstallGate::Off,
             ..Default::default()
         };
         if let Some(rate) = rate {
@@ -215,6 +216,7 @@ impl Rig {
     }
 
     fn install_with_manifest(&self, script: &str, manifest: Value) {
+        let version = manifest["version"].as_u64().unwrap().try_into().unwrap();
         self.m()
             .handle(
                 &Caller::Operator,
@@ -222,12 +224,8 @@ impl Rig {
                 json!({"script":script,"manifest":manifest.to_string()}),
             )
             .expect("install");
-        let flow = self.fake.calls("flow.install_request")[0]["params"]["flow_install"].clone();
-        // Core holds the install it approved, so the install gate basal asks
-        // before every activation finds the version active.
-        let version = flow["version"].as_i64().expect("version");
-        self.fake.approve_install(FLOW, version);
-        self.m().engine.pass().expect("maintenance pass");
+        self.fake.settle_install(FLOW, version, Some("approve"));
+        self.consent.poll_once().expect("apply install answer");
     }
 
     fn admit(&self, trigger: &str) -> Option<String> {

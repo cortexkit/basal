@@ -1,21 +1,18 @@
-//! Policy installs use production consent/status JSON encoders and decoders
-//! against the fake core transport.
+//! Local policy and direct Cingulate approval through the production module.
 
 mod common;
 mod wire;
 
 use std::sync::Arc;
 
-use basal_core::test_support::logs::CapturedLogs;
 use basal_core::{InstallGate, InstallRequest, NoHooks, Store, install};
+use basal_host::Consent;
 use basal_host::cingulate_consent::CingulateConsent;
-use basal_host::core_consent::{CoreConsent, decode_install_outcome};
 use basal_host::core_host::CoreHost;
 use basal_host::install_settings::{InstallMode, InstallSettings};
 use basal_host::routing::{ModuleOpsHost, RoutingHost};
 use basal_host::subc_catalog::SubcCatalog;
 use basal_host::transport::{Transport, WireError};
-use basal_host::{Consent, InstallOutcome};
 use basal_module::caller::Caller;
 use basal_module::module::Hosts;
 use rusqlite::params;
@@ -25,7 +22,6 @@ use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
 use wire::Fake;
 
 const FLOW: &str = "policy-flow";
-const RULE: &str = "head-self-within-limits";
 const SCRIPT: &str = "return 1;";
 
 fn head() -> Caller {
@@ -364,41 +360,32 @@ fn install_audience(
     )
 }
 
-fn hash(id: &str, version: u32) -> String {
-    basal_core::ids::hex(&basal_core::ids::code_hash(SCRIPT, &manifest(id, version)))
-}
-
-fn hosts(fake: &Arc<Fake>, catalog_consent: bool) -> Hosts {
-    hosts_transport(fake.clone(), catalog_consent)
-}
-
-fn hosts_transport(transport: Arc<dyn Transport>, catalog_consent: bool) -> Hosts {
-    let catalog = Arc::new(SubcCatalog::new(transport.clone()));
+fn hosts(fake: &Arc<Fake>, consent: Arc<dyn Consent>) -> Hosts {
+    let catalog = Arc::new(SubcCatalog::new(fake.clone()));
     Hosts {
         transport: Arc::new(basal_module::unconfigured::UnconfiguredTransport),
         host: Arc::new(RoutingHost::new(
-            Arc::new(ModuleOpsHost::new(transport.clone(), catalog.clone())),
-            Arc::new(CoreHost::new(transport.clone())),
+            Arc::new(ModuleOpsHost::new(fake.clone(), catalog.clone())),
+            Arc::new(CoreHost::new(fake.clone())),
         )),
         catalog,
-        consent: if catalog_consent {
-            Arc::new(CingulateConsent::new(transport)) as Arc<dyn Consent>
-        } else {
-            Arc::new(CoreConsent::new(transport))
-        },
+        consent,
         hooks: Arc::new(NoHooks),
     }
 }
 
-fn fixture(fake: &Arc<Fake>, tag: &str) -> common::Fixture {
-    common::fixture(
+fn wire_fixture(tag: &str) -> (Arc<Fake>, Arc<CingulateConsent>, common::Fixture) {
+    let fake = Fake::new().with_consent_provider();
+    let consent = Arc::new(CingulateConsent::new(fake.clone()));
+    let f = common::fixture(
         tag,
         common::Options {
-            hosts: Some(hosts(fake, false)),
-            install_gate: InstallGate::Core,
-            ..common::Options::default()
+            hosts: Some(hosts(&fake, consent.clone())),
+            dry_run_max_fires: Some(0),
+            ..Default::default()
         },
-    )
+    );
+    (fake, consent, f)
 }
 
 fn install_version(f: &common::Fixture, version: u32) -> Result<Value, basal_module::ops::OpError> {
@@ -407,18 +394,6 @@ fn install_version(f: &common::Fixture, version: u32) -> Result<Value, basal_mod
         "flow.install",
         json!({"script":SCRIPT,"manifest":manifest(FLOW,version)}),
     )
-}
-
-fn check_install_change(f: &common::Fixture, _flow_id: &str) {
-    f.module.engine.pass().unwrap();
-}
-
-fn policy_reply(hash: &str) -> Value {
-    json!({"outcome":"approved_by_policy","rule":RULE,"code_hash":hash})
-}
-
-fn active(hash: &str) -> Value {
-    json!({"state":"active","code_hash":hash,"approval":{"kind":"policy","rule":RULE}})
 }
 
 fn entry(f: &common::Fixture, op: &str, id: &str) -> Value {
@@ -430,23 +405,6 @@ fn entry(f: &common::Fixture, op: &str, id: &str) -> Value {
         .find(|row| row["flow_id"] == id)
         .unwrap()
         .clone()
-}
-
-fn assert_pending(f: &common::Fixture) {
-    assert_eq!(
-        f.module.rt.flow(FLOW).unwrap().unwrap().approved_version,
-        None
-    );
-    let health = entry(f, "flow.health", FLOW);
-    assert_eq!(health["state"], "unapproved");
-    assert_eq!(health["install_checks"].as_array().unwrap().len(), 1);
-    assert!(
-        !health["install_checks"][0]["error"]
-            .as_str()
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(entry(f, "flow.list", FLOW)["pending_version"], 1);
 }
 
 #[test]
@@ -463,125 +421,85 @@ fn declares_flow_approvals_capability() {
 }
 
 #[test]
-fn card_raised_without_elicitation_id_is_keyed_on_the_triple() {
-    let fake = Fake::new();
-    let f = fixture(&fake, "policy-card");
-    fake.enqueue(
-        "flow.install_request",
-        vec![Ok(
-            json!({"outcome":"card_raised","flow_id":FLOW,"version":1,"attempt":7}),
-        )],
-    );
+fn filed_card_replay_returns_the_same_attempt_without_resending() {
+    let (fake, _, f) = wire_fixture("policy-card");
     let first = install_version(&f, 1).unwrap();
     assert_eq!(first["state"], "pending");
     assert!(first["card_id"].is_string());
     assert!(first.get("approval").is_none());
-    assert!(fake.calls("flow.install_status").is_empty());
-    assert_eq!(first["attempt"], 7);
-    assert_eq!(f.module.rt.cards(FLOW).unwrap()[0].attempt, Some(7));
-    // Repeating core's same card key changes only the `new` field.
-    fake.enqueue(
-        "flow.install_request",
-        vec![Ok(
-            json!({"outcome":"card_raised","flow_id":FLOW,"version":1,"attempt":7}),
-        )],
+    assert_eq!(first["attempt"], 1);
+    assert_eq!(f.module.rt.cards(FLOW).unwrap()[0].attempt, Some(1));
+    let sent = fake.install_requests().remove(0);
+    assert_eq!(
+        sent["binding"],
+        json!({"flow_id":FLOW,"version":1,"code_hash":first["code_hash"],"attempt":1})
     );
     let mut repeated = install_version(&f, 1).unwrap();
     assert_eq!(repeated["new"], false);
     repeated["new"] = json!(true);
     assert_eq!(first, repeated);
+    assert_eq!(fake.install_requests(), [sent]);
     assert!(fake.calls("flow.install_status").is_empty());
-    assert!(decode_install_outcome(&json!({"elicitation_id":"retired"})).is_err());
 }
 
-fn raised_fixture(tag: &str) -> (Arc<Fake>, common::Fixture) {
-    let fake = Fake::new();
-    let f = fixture(&fake, tag);
-    fake.enqueue(
-        "flow.install_request",
-        vec![Ok(
-            json!({"outcome":"card_raised","flow_id":FLOW,"version":1,"attempt":7}),
-        )],
-    );
-    install_version(&f, 1).unwrap();
-    (fake, f)
-}
-
-fn install_id_capability(fake: &Fake, supported: bool) {
-    let mut catalog = fake.catalog.lock().unwrap();
-    let modules = catalog["modules"].as_array_mut().unwrap();
-    let capability = basal_host::core_consent::FLOW_INSTALL_ID_V1;
-    if let Some(core) = modules.iter_mut().find(|m| m["module_id"] == "prefrontal") {
-        let provides = core["capabilities"]["provides"].as_array_mut().unwrap();
-        provides.retain(|c| c != capability);
-        if supported {
-            provides.push(json!(capability));
-        }
-    } else {
-        modules.push(
-            json!({"module_id":"prefrontal","roles":[],"capabilities":{"provides":
-            if supported { vec![capability] } else { vec![] }}}),
-        );
-    }
-}
-
-fn sent_install_id(fake: &Fake, index: usize) -> String {
-    let requests = fake.calls("flow.install_request");
-    let params = &requests[index]["params"];
-    let id = params["flow_install"]["install_id"]
-        .as_str()
-        .expect("flow_install.install_id");
-    assert!((1..=64).contains(&id.len()), "{id}");
+fn stored_install_id(f: &common::Fixture, version: u32) -> String {
+    let row = f
+        .module
+        .rt
+        .cards(FLOW)
+        .unwrap()
+        .into_iter()
+        .find(|c| c.version == version)
+        .unwrap();
+    let id = row.install_id.unwrap();
+    assert!((1..=64).contains(&id.len()));
     assert!(
         id.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
-        "{id}"
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     );
-    assert!(params.get("install_id").is_none());
-    id.to_owned()
+    id
 }
 
 #[test]
 fn install_id_is_persisted_and_reused_after_a_lost_reply() {
-    let fake = Fake::new();
-    install_id_capability(&fake, true);
-    let f = fixture(&fake, "install-id-retry");
-    fake.enqueue(
-        "flow.install_request",
-        vec![Err(WireError::Unknown("reply lost".into()))],
+    let (fake, consent, f) = wire_fixture("install-id-lost");
+    fake.decisions.lock().unwrap().lose_install_replies = 1;
+    assert_eq!(
+        install_version(&f, 1).unwrap_err().code,
+        "consent_unavailable"
     );
-    assert!(install_version(&f, 1).is_err());
-    let first = sent_install_id(&fake, 0);
-    let stored = f.module.rt.cards(FLOW).unwrap().remove(0);
-    assert_eq!(stored.install_id.as_deref(), Some(first.as_str()));
-    install_version(&f, 1).unwrap();
-    assert_eq!(sent_install_id(&fake, 1), first);
-    install_version(&f, 1).unwrap();
-    assert_eq!(sent_install_id(&fake, 2), first);
-    assert_eq!(f.module.rt.cards(FLOW).unwrap()[0].install_id, Some(first));
+    let first = stored_install_id(&f, 1);
+    assert_eq!(install_version(&f, 1).unwrap()["install_id"], first);
+    assert_eq!(install_version(&f, 1).unwrap()["install_id"], first);
+    let calls = fake.install_requests();
+    assert_eq!(calls.len(), 2, "confirmed replay must not refile");
+    assert_eq!(calls[0], calls[1]);
+    fake.settle_install(FLOW, 1, Some("approve"));
+    consent.poll_once().unwrap();
+    assert_eq!(stored_install_id(&f, 1), first);
+    assert_eq!(
+        f.module.rt.flow(FLOW).unwrap().unwrap().approved_version,
+        Some(1)
+    );
 }
 
 #[test]
 fn install_id_changes_for_a_new_version() {
-    let fake = Fake::new();
-    install_id_capability(&fake, true);
-    let f = fixture(&fake, "install-id-version");
-    install_version(&f, 1).unwrap();
-    install_version(&f, 2).unwrap();
-    let first = sent_install_id(&fake, 0);
-    let second = sent_install_id(&fake, 1);
-    assert_ne!(first, second);
-    let cards = f.module.rt.cards(FLOW).unwrap();
-    assert_eq!(cards[0].install_id.as_deref(), Some(first.as_str()));
-    assert_eq!(cards[1].install_id.as_deref(), Some(second.as_str()));
+    let (fake, _, f) = wire_fixture("install-id-version");
+    let first = install_version(&f, 1).unwrap();
+    let second = install_version(&f, 2).unwrap();
+    assert_ne!(first["install_id"], second["install_id"]);
+    assert_eq!(first["install_id"], stored_install_id(&f, 1));
+    assert_eq!(second["install_id"], stored_install_id(&f, 2));
+    let calls = fake.install_requests();
+    assert_eq!(calls.len(), 2);
+    assert_ne!(calls[0]["dedup_key"], calls[1]["dedup_key"]);
 }
 
 #[test]
-fn install_id_legacy_card_is_backfilled_before_capability_enabled_retry() {
-    let fake = Fake::new();
-    install_id_capability(&fake, false);
-    let f = fixture(&fake, "install-id-legacy");
-    install_version(&f, 1).unwrap();
+fn retry_mints_an_id_for_a_legacy_card_and_advances_its_attempt() {
+    let (fake, _, f) = wire_fixture("install-id-legacy");
+    seed(f.module.rt.store(), FLOW, true, true);
     f.module
         .rt
         .store()
@@ -590,533 +508,187 @@ fn install_id_legacy_card_is_backfilled_before_capability_enabled_retry() {
                 "UPDATE install_cards SET install_id=NULL WHERE flow_id=?1",
                 [FLOW],
             )?;
+            tx.execute(
+                "UPDATE installs SET install_id=NULL WHERE flow_id=?1",
+                [FLOW],
+            )?;
             Ok(())
         })
         .unwrap();
-    install_id_capability(&fake, true);
-    install_version(&f, 1).unwrap();
-    let id = sent_install_id(&fake, 1);
+    let first = install_version(&f, 1).unwrap();
+    assert_eq!(first["install_id"], stored_install_id(&f, 1));
+    assert_eq!(first["attempt"], 8);
+    assert_eq!(fake.install_requests()[0]["binding"]["attempt"], 8);
     assert_eq!(
-        f.module.rt.cards(FLOW).unwrap()[0].install_id.as_deref(),
-        Some(id.as_str())
+        install_version(&f, 1).unwrap()["install_id"],
+        first["install_id"]
     );
-    install_version(&f, 1).unwrap();
-    assert_eq!(sent_install_id(&fake, 2), id);
+    assert_eq!(fake.install_requests().len(), 1);
 }
 
 #[test]
-fn install_id_is_sent_only_with_core_capability() {
-    let fake = Fake::new();
-    install_id_capability(&fake, false);
-    let f = fixture(&fake, "install-id-capability");
-    install_version(&f, 1).unwrap();
-    let stored = f.module.rt.cards(FLOW).unwrap()[0]
-        .install_id
-        .clone()
+fn install_id_does_not_depend_on_prefrontal_capabilities() {
+    for advertised in [false, true] {
+        let (fake, _, f) = wire_fixture("install-id-local");
+        fake.catalog.lock().unwrap()["modules"].as_array_mut().unwrap().push(json!({"module_id":"prefrontal", "capabilities":{"provides":if advertised {vec!["flow-install-id/v1"]} else {vec![]}}, "roles":[]}));
+        let first = install_version(&f, 1).unwrap();
+        assert_eq!(first["install_id"], stored_install_id(&f, 1));
+        assert_eq!(
+            install_version(&f, 1).unwrap()["install_id"],
+            first["install_id"]
+        );
+        assert_eq!(fake.install_requests().len(), 1);
+        assert!(fake.calls("flow.install_request").is_empty());
+    }
+}
+
+#[test]
+fn lost_reply_survives_restart_without_status_query_or_new_attempt() {
+    use basal_module::{
+        dryrun::DryRunConfig,
+        module::{Module, ModuleConfig},
+        pool::ProcessSpawner,
+    };
+    let fake = Fake::new().with_consent_provider();
+    let dir = common::scratch("restart-install-attempt");
+    let pool = common::pool_config(&common::Options::default());
+    let mut dry_run = DryRunConfig::new(dir.join("dry"));
+    dry_run.max_fires = 0;
+    let config = ModuleConfig {
+        store_path: dir.join("basal.db"),
+        durability: basal_core::Durability::throwaway(),
+        runtime: basal_core::Config {
+            clock: basal_core::Clock::manual(common::T0),
+            ..Default::default()
+        },
+        pool: pool.clone(),
+        engine: Default::default(),
+        dry_run,
+    };
+    let start = || {
+        let consent = Arc::new(CingulateConsent::new(fake.clone()));
+        let module = Module::start(
+            config.clone(),
+            hosts(&fake, consent.clone()),
+            Arc::new(ProcessSpawner::new(&pool)),
+        )
         .unwrap();
-    let without = fake.calls("flow.install_request")[0]["params"].clone();
-    assert!(without["flow_install"].get("install_id").is_none());
-    install_id_capability(&fake, true);
-    install_version(&f, 1).unwrap();
-    assert_eq!(sent_install_id(&fake, 1), stored);
-    let mut with = fake.calls("flow.install_request")[1]["params"].clone();
-    with["flow_install"]
-        .as_object_mut()
-        .unwrap()
-        .remove("install_id");
-    assert_eq!(with, without);
-    install_id_capability(&fake, false);
-    install_version(&f, 1).unwrap();
-    assert_eq!(fake.calls("flow.install_request")[2]["params"], without);
-}
-
-#[test]
-fn install_id_survives_startup_and_install_change_status_checks_before_retry() {
-    let fake = Fake::new();
-    install_id_capability(&fake, true);
-    let initial = fixture(&fake, "install-id-initial");
-    let reply = install_version(&initial, 1).unwrap();
-    let saved = initial.module.rt.cards(FLOW).unwrap().remove(0);
-    let first = sent_install_id(&fake, 0);
-    let pending = json!({"state":"pending","code_hash":hash(FLOW,1),"attempt":reply["attempt"]});
-    fake.enqueue(
-        "flow.install_status",
-        vec![Ok(pending.clone()), Ok(pending)],
-    );
-    let recovered = common::fixture_with_store(
-        "install-id-recovery",
-        common::Options {
-            hosts: Some(hosts(&fake, false)),
-            install_gate: InstallGate::Core,
-            ..common::Options::default()
-        },
-        |store| {
-            seed(&store, FLOW, true, false);
-            store.write(|tx| {
-                tx.execute("UPDATE install_cards SET card=?1,install_id=?2,attempt=?3 WHERE flow_id=?4",
-                    params![saved.card, saved.install_id, saved.attempt, FLOW])?;
-                Ok(())
-            }).unwrap();
-            Ok(())
-        },
-    );
-    assert_eq!(fake.calls("flow.install_status").len(), 1);
-    assert_eq!(fake.calls("flow.install_request").len(), 1);
-    check_install_change(&recovered, FLOW);
-    assert_eq!(fake.calls("flow.install_status").len(), 2);
-    assert_eq!(fake.calls("flow.install_request").len(), 1);
+        (module, consent)
+    };
+    let call = |m: &Module| {
+        m.handle(
+            &Caller::Operator,
+            "flow.install",
+            json!({"script":SCRIPT,"manifest":manifest(FLOW, 1)}),
+        )
+    };
+    let (m, consent) = start();
+    fake.decisions.lock().unwrap().lose_install_replies = 1;
+    assert_eq!(call(&m).unwrap_err().code, "consent_unavailable");
+    let saved = m.rt.cards(FLOW).unwrap().remove(0);
+    drop(m);
+    drop(consent);
+    let (m, consent) = start();
+    m.engine.pass().unwrap();
+    assert!(fake.calls("flow.install_status").is_empty());
     assert_eq!(
-        recovered.module.rt.cards(FLOW).unwrap()[0].install_id,
-        Some(first.clone())
+        fake.install_requests().len(),
+        1,
+        "startup does not refile an interactive attempt"
     );
-    install_version(&recovered, 1).unwrap();
-    assert_eq!(sent_install_id(&fake, 1), first);
+    assert_eq!(m.rt.cards(FLOW).unwrap()[0], saved);
+    let replay = call(&m).unwrap();
+    assert_eq!(replay["install_id"], saved.install_id.unwrap());
+    assert_eq!(replay["attempt"], 1);
+    let requests = fake.install_requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0], requests[1]);
+    fake.settle_install(FLOW, 1, Some("approve"));
+    consent.poll_once().unwrap();
+    assert_eq!(m.rt.flow(FLOW).unwrap().unwrap().approved_version, Some(1));
+    drop(m);
+    drop(consent);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn install_id_pending_retry_survives_uninstall() {
-    let fake = Fake::new();
-    install_id_capability(&fake, true);
-    let f = fixture(&fake, "install-id-pending-uninstall");
-    install_version(&f, 1).unwrap();
-    let first = sent_install_id(&fake, 0);
+    let (fake, _, f) = wire_fixture("pending-uninstall");
+    let first = install_version(&f, 1).unwrap();
     f.module
         .handle(&Caller::Operator, "flow.uninstall", json!({"flow_id":FLOW}))
         .unwrap();
-    install_version(&f, 1).unwrap();
-    assert_eq!(sent_install_id(&fake, 1), first);
-    assert_eq!(f.module.rt.cards(FLOW).unwrap()[0].install_id, Some(first));
+    let again = install_version(&f, 1).unwrap();
+    assert_eq!(again["install_id"], first["install_id"]);
+    assert_eq!(stored_install_id(&f, 1), first["install_id"]);
+    assert_eq!(again["attempt"], 1);
+    assert_eq!(fake.install_requests().len(), 1);
 }
 
 #[test]
 fn install_id_approved_uninstall_requires_a_new_version_for_a_fresh_request() {
-    let fake = Fake::new();
-    install_id_capability(&fake, true);
-    let f = fixture(&fake, "install-id-approved-uninstall");
-    install_version(&f, 1).unwrap();
-    let first = sent_install_id(&fake, 0);
-    fake.enqueue(
-        "flow.install_status",
-        vec![Ok(
-            json!({"state":"active","code_hash":hash(FLOW,1),"approval":{"kind":"card"}}),
-        )],
-    );
-    check_install_change(&f, FLOW);
+    let (fake, consent, f) = wire_fixture("approved-uninstall");
+    let first = install_version(&f, 1).unwrap();
+    fake.settle_install(FLOW, 1, Some("approve"));
+    consent.poll_once().unwrap();
     f.module
         .handle(&Caller::Operator, "flow.uninstall", json!({"flow_id":FLOW}))
         .unwrap();
     let repeated = install_version(&f, 1).unwrap();
     assert_eq!(repeated["new"], false);
-    assert_eq!(fake.calls("flow.install_request").len(), 1);
-    assert_eq!(
-        f.module.rt.cards(FLOW).unwrap()[0].install_id.as_deref(),
-        Some(first.as_str())
-    );
+    assert_eq!(fake.install_requests().len(), 1);
+    assert_eq!(stored_install_id(&f, 1), first["install_id"]);
     let details = f
         .module
         .handle(&Caller::Operator, "flow.details", json!({"flow_id":FLOW}))
         .unwrap();
     assert_eq!(details["state"], "removed");
-    install_version(&f, 2).unwrap();
-    assert_ne!(sent_install_id(&fake, 1), first);
+    let v2 = install_version(&f, 2).unwrap();
+    assert_ne!(v2["install_id"], first["install_id"]);
+    assert_eq!(fake.install_requests().len(), 2);
 }
 
 #[test]
-fn agent_global_install_waits_for_core_card_answer() {
-    let fake = Fake::new();
-    let f = fixture(&fake, "agent-global-card");
-    let manifest = audience_manifest(json!({"kind":"global"}));
-    let hash = basal_core::ids::hex(&basal_core::ids::code_hash(SCRIPT, &manifest));
-    let reply = install_audience(&f, &head(), &manifest).unwrap();
-    assert_eq!(reply["state"], "pending");
-    assert!(reply["card_id"].is_string());
-    let requests = fake.calls("flow.install_request");
-    assert_eq!(requests.len(), 1);
-    let sent_manifest: Value = serde_json::from_str(
-        requests[0]["params"]["flow_install"]["manifest_json"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(sent_manifest["audience"], json!({"kind":"global"}));
-    assert_eq!(
-        f.module.rt.flow(FLOW).unwrap().unwrap().approved_version,
-        None
-    );
-    assert!(f.module.rt.outbox().unwrap().is_empty());
-    let attempt = reply["attempt"].as_i64().unwrap();
-    fake.enqueue(
-        "flow.install_status",
-        vec![Ok(
-            json!({"state":"pending","code_hash":hash,"attempt":attempt}),
-        )],
-    );
-    check_install_change(&f, FLOW);
-    assert_eq!(
-        f.module.rt.flow(FLOW).unwrap().unwrap().approved_version,
-        None
-    );
-    fake.enqueue(
-        "flow.install_status",
-        vec![Ok(
-            json!({"state":"active","code_hash":hash,"approval":{"kind":"card"}}),
-        )],
-    );
-    check_install_change(&f, FLOW);
-    assert_eq!(
-        f.module.rt.flow(FLOW).unwrap().unwrap().approved_version,
-        Some(1)
-    );
-    assert_eq!(
-        entry(&f, "flow.health", FLOW)["approval"],
-        json!({"kind":"card"})
-    );
-    assert_eq!(fake.calls("flow.install_status").len(), 2);
-}
-
-fn assert_global_policy_refused(f: &common::Fixture) {
-    assert_pending(f);
-    let health = entry(f, "flow.health", FLOW);
-    let error = health["install_checks"][0]["error"].as_str().unwrap();
-    for text in [
-        "global audience requires a card approval",
-        RULE,
-        FLOW,
-        "version 1",
-    ] {
-        assert!(error.contains(text), "{error}");
-    }
-    assert!(f.module.rt.outbox().unwrap().is_empty());
-    assert!(
-        f.module
-            .rt
-            .store()
-            .read(|c| basal_core::schedule::table::load(c, FLOW))
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(
-        f.module.rt.cards(FLOW).unwrap()[0].state,
-        basal_core::cards::CardState::Pending
-    );
-}
-
-#[test]
-fn global_policy_approval_is_refused_live() {
+fn global_install_waits_for_cingulate_even_under_allow_policy() {
     for caller in [Caller::Operator, Caller::Local, head()] {
-        for policy_reply_first in [true, false] {
-            let fake = Fake::new();
-            let f = fixture(&fake, "global-policy-live");
-            let manifest = audience_manifest(json!({"kind":"global"}));
-            let hash = basal_core::ids::hex(&basal_core::ids::code_hash(SCRIPT, &manifest));
-            if policy_reply_first {
-                fake.enqueue("flow.install_request", vec![Ok(policy_reply(&hash))]);
-                // Even a card status cannot legitimize the policy reply's global reach.
-                fake.enqueue(
-                    "flow.install_status",
-                    vec![Ok(
-                        json!({"state":"active","code_hash":hash,"approval":{"kind":"card"}}),
-                    )],
-                );
-                assert_eq!(
-                    install_audience(&f, &caller, &manifest).unwrap_err().code,
-                    "install_policy_unconfirmed"
-                );
-            } else {
-                install_audience(&f, &caller, &manifest).unwrap();
-                fake.enqueue("flow.install_status", vec![Ok(active(&hash))]);
-                check_install_change(&f, FLOW);
-            }
-            assert_global_policy_refused(&f);
-            assert_eq!(fake.calls("flow.install_status").len(), 1);
-        }
-    }
-}
-
-#[test]
-fn self_and_workspace_audiences_accept_policy_approval() {
-    for audience in [
-        json!({"kind":"agent","id":"ag_synapse"}),
-        json!({"kind":"workspace","id":"team"}),
-    ] {
-        let fake = Fake::new();
-        fake.catalog.lock().unwrap()["modules"].as_array_mut().unwrap().push(json!({"module_id":"entorhinal","roles":[{"role":"management_surface","operations":[{"name":"enumerate","kind":"query"}],"config_schema":{},"observability":[],"identity_scope":[],"concurrency":"serial"}]}));
-        fake.enqueue(
-            "enumerate",
-            vec![Ok(json!({"workspaces":[{"workspaceId":"team"}]}))],
-        );
-        let f = fixture(&fake, "audience-policy");
-        let manifest = audience_manifest(audience);
-        let hash = basal_core::ids::hex(&basal_core::ids::code_hash(SCRIPT, &manifest));
-        fake.enqueue("flow.install_request", vec![Ok(policy_reply(&hash))]);
-        fake.enqueue("flow.install_status", vec![Ok(active(&hash))]);
-        let reply = install_audience(&f, &head(), &manifest).unwrap();
-        assert_eq!(reply["state"], "approved");
-        assert_eq!(reply["approval"], json!({"kind":"policy","rule":RULE}));
-        assert_eq!(entry(&f, "flow.health", FLOW)["install_checks"], json!([]));
-    }
-}
-
-#[test]
-fn install_change_leaves_pending_unknown_or_mismatched_status_unapproved() {
-    for status in [
-        json!({"state":"unknown","code_hash":null}),
-        json!({"state":"pending","code_hash":hash(FLOW,1),"attempt":7}),
-        json!({"state":"held","code_hash":"ab".repeat(32),"reason":"scope_stale"}),
-        active(&"ab".repeat(32)),
-        json!({"state":"active","code_hash":"bad"}),
-    ] {
-        let (fake, f) = raised_fixture("change-not-approved");
-        fake.enqueue("flow.install_status", vec![Ok(status)]);
-        check_install_change(&f, FLOW);
+        let (fake, consent, f) = wire_fixture("global-card-only");
+        f.module
+            .install_settings_for_test()
+            .apply(InstallSettings::default());
+        let text = audience_manifest(json!({"kind":"global"}));
+        let reply = install_audience(&f, &caller, &text).unwrap();
+        assert_eq!(reply["state"], "pending");
+        assert!(reply["card_id"].is_string());
+        let requests = fake.install_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["flow_install"]["manifest_json"], text);
+        consent.poll_once().unwrap();
         assert_eq!(
             f.module.rt.flow(FLOW).unwrap().unwrap().approved_version,
             None
         );
-        assert_eq!(
-            entry(&f, "flow.list", FLOW)["install_cards"][0]["state"],
-            "pending"
-        );
-        assert_eq!(fake.calls("flow.install_status").len(), 1);
-        assert!(f.module.rt.outbox().unwrap().is_empty());
-    }
-}
-
-#[test]
-fn install_change_confirms_card_or_policy_provenance_in_the_shared_transaction() {
-    for approval in [json!({"kind":"card"}), json!({"kind":"policy","rule":RULE})] {
-        let (fake, f) = raised_fixture("change-approved");
-        assert_eq!(
-            f.module.rt.cards(FLOW).unwrap()[0].state,
-            basal_core::cards::CardState::Pending
-        );
-        assert!(fake.calls("flow.install_status").is_empty());
-        fake.enqueue(
-            "flow.install_status",
-            vec![Ok(
-                json!({"state":"active","code_hash":hash(FLOW,1),"approval":approval}),
-            )],
-        );
-        check_install_change(&f, FLOW);
-        assert_eq!(fake.calls("flow.install_status").len(), 1);
-        assert_eq!(
-            f.module.rt.flow(FLOW).unwrap().unwrap().approved_version,
-            Some(1)
-        );
-        for op in ["flow.list", "flow.health"] {
-            let row = entry(&f, op, FLOW);
-            assert_eq!(row["approval"], approval);
-            assert_eq!(
-                row["install_cards"],
-                json!([{"version":1,"attempt":7,"state":"approved","rejected_reason":null,"disposition":null}])
-            );
-        }
-        let schedules: i64 = f
-            .module
-            .rt
-            .store()
-            .read(|c| {
-                Ok(c.query_row(
-                    "SELECT count(*) FROM schedules WHERE flow_id=?1",
-                    [FLOW],
-                    |r| r.get(0),
-                )?)
-            })
-            .unwrap();
-        assert_eq!(schedules, 1);
-        assert!(f.module.rt.outbox().unwrap().is_empty());
-    }
-}
-
-#[test]
-fn install_change_settles_declined_and_expired_cards_without_approving() {
-    for state in ["declined", "expired"] {
-        let (fake, f) = raised_fixture("change-terminal");
-        fake.enqueue(
-            "flow.install_status",
-            vec![Ok(
-                json!({"state":state,"code_hash":hash(FLOW,1),"attempt":7}),
-            )],
-        );
-        check_install_change(&f, FLOW);
-        assert_eq!(
-            f.module.rt.flow(FLOW).unwrap().unwrap().approved_version,
-            None
-        );
-        for op in ["flow.list", "flow.health"] {
-            let row = entry(&f, op, FLOW);
-            assert_eq!(row["state"], "unapproved");
-            assert_eq!(
-                row["install_cards"],
-                json!([{"version":1,"attempt":7,"state":state,"rejected_reason":null,"disposition":null}])
-            );
-        }
-        assert!(f.module.rt.outbox().unwrap().is_empty());
-    }
-}
-
-#[test]
-fn install_change_skips_unknown_flows_and_settled_cards() {
-    for state in ["active", "declined", "expired"] {
-        let (fake, f) = raised_fixture("change-duplicate");
-        check_install_change(&f, "absent");
-        assert!(fake.calls("flow.install_status").is_empty());
-        let mut status = json!({"state":state,"code_hash":hash(FLOW,1)});
-        if state == "active" {
-            status["approval"] = json!({"kind":"card"});
-        }
-        fake.enqueue("flow.install_status", vec![Ok(status)]);
-        check_install_change(&f, FLOW);
-        let before = f.module.rt.outbox().unwrap().len();
-        for _ in 0..3 {
-            check_install_change(&f, FLOW);
-        }
-        assert_eq!(fake.calls("flow.install_status").len(), 1);
-        assert_eq!(f.module.rt.outbox().unwrap().len(), before);
-        assert_eq!(before, 0);
-    }
-}
-
-#[test]
-fn install_cards_only_use_core_install_request_and_never_wake_answer_polling() {
-    for catalog_consent in [false, true] {
-        let fake = Fake::new();
-        fake.catalog.lock().unwrap()["modules"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"module_id":"cingulate","roles":[],"capabilities":{"provides":["consent/v1"]}}));
-        let f = common::fixture(
-            "install-route",
-            common::Options {
-                hosts: Some(hosts(&fake, catalog_consent)),
-                ..common::Options::default()
-            },
-        );
-        install_version(&f, 1).unwrap();
-        assert_eq!(fake.calls("flow.install_request").len(), 1);
-        assert_eq!(fake.calls_to("prefrontal", "flow.install_request").len(), 1);
-        assert!(fake.calls("consent.request").is_empty());
-        assert!(!f.module.rt.has_open_cards().unwrap());
         assert!(
-            !f.module
+            f.module
                 .rt
-                .has_open_cards_on(&basal_host::DecisionPath::Consent("cingulate".into()))
+                .store()
+                .read(|c| basal_core::schedule::table::load(c, FLOW))
                 .unwrap()
+                .is_none()
         );
-    }
-}
-
-#[test]
-fn matching_policy_reply_and_active_status_approve_on_both_consent_paths() {
-    for catalog_consent in [false, true] {
-        let fake = Fake::new();
-        let f = common::fixture(
-            "policy-active",
-            common::Options {
-                hosts: Some(hosts(&fake, catalog_consent)),
-                install_gate: InstallGate::Core,
-                ..common::Options::default()
-            },
-        );
-        fake.enqueue(
-            "flow.install_request",
-            vec![Ok(policy_reply(&hash(FLOW, 1)))],
-        );
-        fake.enqueue("flow.install_status", vec![Ok(active(&hash(FLOW, 1)))]);
-        let reply = install_version(&f, 1).unwrap();
-        assert_eq!(reply["state"], "approved");
-        assert!(reply["card_id"].is_null());
-        assert_eq!(reply["approval"], json!({"kind":"policy","rule":RULE}));
+        assert!(f.module.rt.outbox().unwrap().is_empty());
+        fake.settle_install(FLOW, 1, Some("approve"));
+        consent.poll_once().unwrap();
         assert_eq!(
             f.module.rt.flow(FLOW).unwrap().unwrap().approved_version,
             Some(1)
         );
-        assert!(!f.module.rt.has_open_cards().unwrap());
-        assert_eq!(fake.calls("flow.install_status").len(), 1);
         assert_eq!(
-            fake.calls("flow.install_status")[0]["params"],
-            json!({"flow_id":FLOW,"version":1})
+            entry(&f, "flow.health", FLOW)["approval"],
+            json!({"kind":"card"})
         );
-        for op in ["flow.list", "flow.health"] {
-            let row = entry(&f, op, FLOW);
-            assert_eq!(row["approval"], json!({"kind":"policy","rule":RULE}));
-            assert_eq!(row["install_checks"], json!([]));
-        }
-        assert!(f.module.rt.outbox().unwrap().is_empty());
+        assert!(fake.calls("flow.install_status").is_empty());
     }
 }
-
-#[test]
-fn mismatched_policy_reply_hash_never_asks_status_or_approves() {
-    let fake = Fake::new();
-    let f = fixture(&fake, "policy-reply-mismatch");
-    fake.enqueue(
-        "flow.install_request",
-        vec![Ok(policy_reply(&"ab".repeat(32)))],
-    );
-    fake.enqueue("flow.install_status", vec![Ok(active(&hash(FLOW, 1)))]);
-    assert_eq!(
-        install_version(&f, 1).unwrap_err().code,
-        "install_policy_unconfirmed"
-    );
-    assert_pending(&f);
-    assert!(fake.calls("flow.install_status").is_empty());
-}
-
-#[test]
-fn policy_status_must_be_active_with_the_local_hash() {
-    for reply in [
-        json!({"state":"unknown","code_hash":null}),
-        json!({"state":"revoked","code_hash":hash(FLOW,1)}),
-        active(&"ab".repeat(32)),
-        json!({"state":"active","code_hash":"malformed"}),
-    ] {
-        let fake = Fake::new();
-        let f = fixture(&fake, "policy-status-refused");
-        fake.enqueue(
-            "flow.install_request",
-            vec![Ok(policy_reply(&hash(FLOW, 1)))],
-        );
-        fake.enqueue("flow.install_status", vec![Ok(reply)]);
-        assert_eq!(
-            install_version(&f, 1).unwrap_err().code,
-            "install_policy_unconfirmed"
-        );
-        assert_pending(&f);
-        assert_eq!(fake.calls("flow.install_status").len(), 1);
-    }
-}
-
-#[test]
-fn unknown_install_outcome_is_an_error_even_with_a_valid_hash_or_card_id() {
-    let fake = Fake::new();
-    let f = fixture(&fake, "policy-unknown");
-    let reply = json!({"outcome":"approved_maybe","elicitation_id":"el-unknown","rule":RULE,"code_hash":hash(FLOW,1)});
-    fake.enqueue("flow.install_request", vec![Ok(reply.clone())]);
-    assert!(decode_install_outcome(&reply).is_err());
-    assert_eq!(
-        install_version(&f, 1).unwrap_err().code,
-        "consent_unavailable"
-    );
-    assert_pending(&f);
-    assert!(fake.calls("flow.install_status").is_empty());
-    for reply in [
-        json!({"outcome":"approved_by_policy","rule":RULE}),
-        json!({"outcome":"approved_by_policy","code_hash":hash(FLOW,1)}),
-        json!({"outcome":"card_raised"}),
-        json!({"outcome":null,"elicitation_id":"el"}),
-    ] {
-        assert!(decode_install_outcome(&reply).is_err());
-    }
-    assert_eq!(
-        decode_install_outcome(&policy_reply(&hash(FLOW, 1))).unwrap(),
-        InstallOutcome::ApprovedByPolicy {
-            rule: RULE.into(),
-            code_hash: hash(FLOW, 1)
-        }
-    );
-}
-
 fn seed(store: &Store, id: &str, card: bool, confirmed: bool) {
     seed_manifest(store, id, &manifest(id, 1), card, confirmed);
 }
@@ -1211,7 +783,7 @@ fn approving_v3_supersedes_an_older_pending_install_card() {
     let f = common::fixture_with_store(
         "approve-supersedes-install-card",
         common::Options {
-            hosts: Some(hosts(&fake, false)),
+            hosts: Some(hosts(&fake, Arc::new(CingulateConsent::new(fake.clone())))),
             install_gate: InstallGate::Core,
             ..common::Options::default()
         },
@@ -1262,463 +834,62 @@ fn approving_v3_supersedes_an_older_pending_install_card() {
     assert_eq!(states, ("superseded".into(), "approved".into()));
     assert!(fake.calls("flow.install_status").is_empty());
 }
-
 #[test]
-fn startup_supersedes_stale_pending_card_without_checking_core_or_warning() {
-    let fake = Fake::new();
-    let logs = CapturedLogs::default();
-    let f = common::fixture_with_store(
-        "recover-stale-install-card",
-        common::Options {
-            hosts: Some(hosts(&fake, false)),
-            install_gate: InstallGate::Core,
-            ..common::Options::default()
-        },
-        |store| {
-            seed(store.as_ref(), FLOW, true, true);
-            record_v3(store.as_ref(), false);
-            Ok(())
-        },
-    );
-
-    let card = f.module.rt.cards(FLOW).unwrap().remove(0);
-    assert_eq!(card.state, basal_core::cards::CardState::Stale);
-    assert!(fake.calls("flow.install_status").is_empty());
-    let state_and_error = f
-        .module
-        .rt
-        .store()
-        .read(|conn| {
-            Ok(conn.query_row(
-                "SELECT state, install_check_error FROM installs WHERE flow_id=?1 AND version=1",
-                [FLOW],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
-            )?)
-        })
-        .unwrap();
-    assert_eq!(state_and_error, ("superseded".into(), None));
-    assert!(!logs.0.lock().unwrap().iter().any(|(level, fields)| {
-        *level == tracing::Level::WARN && fields.contains("install approval remains pending")
-    }));
-}
-
-#[test]
-fn global_policy_approval_is_refused_at_startup() {
-    for (card, confirmed) in [(false, false), (true, false), (true, true)] {
-        let fake = Fake::new();
-        let manifest = audience_manifest(json!({"kind":"global"}));
-        let hash = basal_core::ids::hex(&basal_core::ids::code_hash(SCRIPT, &manifest));
-        let f = common::fixture_with_store(
-            "global-policy-startup",
-            common::Options {
-                hosts: Some(hosts(&fake, false)),
-                install_gate: InstallGate::Core,
-                ..common::Options::default()
-            },
-            |store| {
-                seed_manifest(&store, FLOW, &manifest, card, confirmed);
-                fake.enqueue("flow.install_status", vec![Ok(active(&hash))]);
-                Ok(())
-            },
-        );
-        assert_pending(&f);
-        let health = entry(&f, "flow.health", FLOW);
-        let error = health["install_checks"][0]["error"].as_str().unwrap();
-        assert!(
-            error.contains("global audience requires a card approval"),
-            "{error}"
-        );
-        assert!(error.contains(RULE), "{error}");
-        assert!(f.module.rt.outbox().unwrap().is_empty());
-        assert!(
+fn idle_policy_and_unanswered_install_do_not_call_prefrontal_status() {
+    for allow in [false, true] {
+        let (fake, _, f) = wire_fixture("policy-idle");
+        if allow {
             f.module
-                .rt
-                .store()
-                .read(|c| basal_core::schedule::table::load(c, FLOW))
-                .unwrap()
-                .is_none()
-        );
-        if card {
-            assert_eq!(
-                f.module.rt.cards(FLOW).unwrap()[0].state,
-                basal_core::cards::CardState::Pending
-            );
+                .install_settings_for_test()
+                .apply(InstallSettings::default());
         }
-        assert_eq!(fake.calls("flow.install_status").len(), 1);
-        for _ in 0..3 {
-            f.module.engine.run_until_idle(10).unwrap();
-        }
-        assert_eq!(fake.calls("flow.install_status").len(), 1);
-    }
-}
-
-struct StartupTransport {
-    fake: Arc<Fake>,
-}
-
-impl Transport for StartupTransport {
-    fn catalog(&self) -> Result<Value, WireError> {
-        self.fake.catalog()
-    }
-    fn tool(
-        &self,
-        module: &str,
-        name: &str,
-        arguments: Value,
-        call_key: &str,
-    ) -> Result<Value, WireError> {
-        self.fake.tool(module, name, arguments, call_key)
-    }
-    fn management(&self, module: &str, op: &str, params: Value) -> Result<Value, WireError> {
-        let reply = self.fake.management(module, op, params.clone());
-        if op != "flow.install_status" {
-            return reply;
-        }
-        let id = params["flow_id"].as_str().unwrap();
-        // Reply by flow identity, not query order: an extra query must expose
-        // the wrong eligibility decision, not shift another flow's fixture.
-        Ok(match id {
-            "unknown" => json!({"state":"unknown","code_hash":null}),
-            "revoked" => json!({"state":"revoked","code_hash":hash(id,1)}),
-            "wrong-hash" => active(&"ab".repeat(32)),
-            "legacy" => json!({"state":"active","code_hash":hash(id,1)}),
-            "card-provenance" => {
-                json!({"state":"active","code_hash":hash(id,1),"approval":{"kind":"card"}})
-            }
-            _ => active(&hash(id, 1)),
-        })
-    }
-}
-
-#[test]
-fn startup_checks_every_undecided_card_and_pending_policy_once() {
-    let fake = Fake::new();
-    let ids = [
-        "active",
-        "saved-request",
-        "legacy",
-        "card-provenance",
-        "unknown",
-        "revoked",
-        "wrong-hash",
-        "confirmed-card",
-        "rejected",
-        "approved",
-    ];
-    let f = common::fixture_with_store(
-        "policy-startup",
-        common::Options {
-            hosts: Some(hosts_transport(
-                Arc::new(StartupTransport { fake: fake.clone() }),
-                false,
-            )),
-            install_gate: InstallGate::Core,
-            ..common::Options::default()
-        },
-        |store| {
-            for id in ids {
-                seed(
-                    &store,
-                    id,
-                    id != "active" && id != "legacy" && id != "card-provenance",
-                    id == "confirmed-card",
-                );
-            }
-            store
-                .write(|tx| {
-                    tx.execute(
-                        "UPDATE install_cards SET state='rejected',decided_by='operator',decided_at=0 WHERE flow_id='rejected'",
-                        [],
-                    )?;
-                    install::approve(
-                        tx,
-                        "approved",
-                        1,
-                        &basal_core::ids::code_hash(SCRIPT, &manifest("approved", 1)),
-                        ("old", install::ApprovalProvenance::Card),
-                        install::ApprovalProof::Card,
-                        common::T0,
-                        &Default::default(),
-                    )
-                    .unwrap();
-                    Ok(())
-                })
-                .unwrap();
-            Ok(())
-        },
-    );
-    for id in [
-        "active",
-        "saved-request",
-        "legacy",
-        "card-provenance",
-        "confirmed-card",
-        "approved",
-    ] {
-        assert_eq!(
-            f.module.rt.flow(id).unwrap().unwrap().approved_version,
-            Some(1),
-            "{id}"
-        );
-    }
-    for id in ["unknown", "revoked", "wrong-hash", "rejected"] {
-        assert_eq!(
-            f.module.rt.flow(id).unwrap().unwrap().approved_version,
-            None,
-            "{id}"
-        );
-    }
-    assert_eq!(
-        entry(&f, "flow.list", "active")["approval"],
-        json!({"kind":"policy","rule":RULE})
-    );
-    assert_eq!(
-        entry(&f, "flow.health", "saved-request")["approval"],
-        json!({"kind":"policy","rule":RULE})
-    );
-    assert_eq!(
-        entry(&f, "flow.list", "legacy")["approval"],
-        json!({"kind":"unknown"})
-    );
-    assert_eq!(
-        entry(&f, "flow.list", "card-provenance")["approval"],
-        json!({"kind":"card"})
-    );
-    let checked: Vec<_> = fake
-        .calls("flow.install_status")
-        .iter()
-        .map(|call| call["params"]["flow_id"].as_str().unwrap().to_owned())
-        .collect();
-    assert_eq!(
-        checked,
-        [
-            "active",
-            "card-provenance",
-            "confirmed-card",
-            "legacy",
-            "revoked",
-            "saved-request",
-            "unknown",
-            "wrong-hash"
-        ]
-    );
-    for _ in 0..5 {
-        f.module.engine.run_until_idle(10).unwrap();
-    }
-    assert_eq!(fake.calls("flow.install_status").len(), 8);
-}
-
-#[test]
-fn startup_recovers_declined_expired_and_pending_cards_once() {
-    let fake = Fake::new();
-    for state in ["declined", "expired", "pending"] {
-        let f = common::fixture_with_store(
-            "startup-card",
-            common::Options {
-                hosts: Some(hosts(&fake, false)),
-                ..common::Options::default()
-            },
-            |store| {
-                seed(&store, FLOW, true, true);
-                fake.enqueue(
-                    "flow.install_status",
-                    vec![Ok(
-                        json!({"state":state,"code_hash":hash(FLOW,1),"attempt":7}),
-                    )],
-                );
-                Ok(())
-            },
-        );
-        assert_eq!(
-            f.module.rt.flow(FLOW).unwrap().unwrap().approved_version,
-            None
-        );
-        for op in ["flow.list", "flow.health"] {
-            assert_eq!(
-                entry(&f, op, FLOW)["install_cards"],
-                json!([{"version":1,"attempt":7,"state":state,"rejected_reason":null,"disposition":null}])
-            );
-        }
-        let before = fake.calls("flow.install_status").len();
+        let reply = install_audience(
+            &f,
+            &head(),
+            &audience_manifest(json!({"kind":"agent","id":"ag_synapse"})),
+        )
+        .unwrap();
+        assert_eq!(reply["state"], if allow { "approved" } else { "pending" });
+        assert_eq!(fake.install_requests().len(), usize::from(!allow));
         for _ in 0..5 {
             f.module.engine.run_until_idle(10).unwrap();
+            entry(&f, "flow.list", FLOW);
+            entry(&f, "flow.health", FLOW);
         }
-        assert_eq!(fake.calls("flow.install_status").len(), before);
+        assert!(fake.calls("flow.install_status").is_empty());
+        assert_eq!(fake.install_requests().len(), usize::from(!allow));
     }
-    assert_eq!(fake.calls("flow.install_status").len(), 3);
 }
 
-#[test]
-fn startup_rejected_install_status_settles_once_and_stays_settled() {
-    let fake = Fake::new();
-    let reason = "store_decode";
-    let disposition = "approved_not_executed";
-    let f = common::fixture_with_store(
-        "startup-rejected-card",
-        common::Options {
-            hosts: Some(hosts(&fake, false)),
-            ..common::Options::default()
-        },
-        |store| {
-            seed(&store, FLOW, true, true);
-            fake.enqueue(
-                "flow.install_status",
-                vec![Ok(json!({
-                    "state":"rejected",
-                    "code_hash":hash(FLOW,1),
-                    "attempt":7,
-                    "rejected_reason":reason,
-                    "disposition":disposition
-                }))],
-            );
-            Ok(())
-        },
-    );
-    assert_eq!(
-        f.module.rt.flow(FLOW).unwrap().unwrap().approved_version,
-        None
-    );
-    let card = f.module.rt.cards(FLOW).unwrap().remove(0);
-    assert_eq!(card.state, basal_core::cards::CardState::Rejected);
-    assert_eq!(card.rejected_reason.as_deref(), Some(reason));
-    assert_eq!(card.disposition.as_deref(), Some(disposition));
-    let expected = json!([{
-        "version":1,
-        "attempt":7,
-        "state":"rejected",
-        "rejected_reason":reason,
-        "disposition":disposition
-    }]);
-    for op in ["flow.list", "flow.health"] {
-        let row = entry(&f, op, FLOW);
-        assert_eq!(row["state"], "unapproved");
-        assert_eq!(row["install_cards"], expected);
-    }
-    assert!(f.module.rt.outbox().unwrap().is_empty());
-    assert_eq!(fake.calls("flow.install_status").len(), 1);
-
-    // Startup recovery only asks about pending cards, even on another restart.
-    f.module.engine.pass().unwrap();
-    f.module.engine.run_until_idle(10).unwrap();
-    assert_eq!(fake.calls("flow.install_status").len(), 1);
-    assert!(f.module.rt.outbox().unwrap().is_empty());
+fn self_version(version: u32) -> String {
+    let mut value: Value = serde_json::from_str(&manifest(FLOW, version)).unwrap();
+    value["audience"] = json!({"kind":"agent","id":"ag_synapse"});
+    value["sinks"][0]["agent"] = json!("$audience");
+    value.to_string()
 }
 
-#[test]
-fn unknown_install_status_keeps_card_pending() {
-    let fake = Fake::new();
-    let f = common::fixture_with_store(
-        "startup-unknown-install-status",
-        common::Options {
-            hosts: Some(hosts(&fake, false)),
-            ..common::Options::default()
-        },
-        |store| {
-            seed(&store, FLOW, true, true);
-            fake.enqueue(
-                "flow.install_status",
-                vec![Ok(json!({
-                    "state":"future_state",
-                    "code_hash":hash(FLOW,1),
-                    "attempt":7
-                }))],
-            );
-            Ok(())
-        },
-    );
-    assert_eq!(
-        f.module.rt.flow(FLOW).unwrap().unwrap().approved_version,
-        None
-    );
-    assert_eq!(
-        f.module.rt.cards(FLOW).unwrap()[0].state,
-        basal_core::cards::CardState::Pending
-    );
-    for op in ["flow.list", "flow.health"] {
-        assert_eq!(
-            entry(&f, op, FLOW)["install_cards"],
-            json!([{
-                "version":1,
-                "attempt":7,
-                "state":"pending",
-                "rejected_reason":null,
-                "disposition":null
-            }])
-        );
-        assert!(
-            entry(&f, op, FLOW)["install_checks"][0]["error"]
-                .as_str()
-                .unwrap()
-                .contains("unrecognised install status")
-        );
-    }
-    assert!(f.module.rt.outbox().unwrap().is_empty());
-    assert_eq!(fake.calls("flow.install_status").len(), 1);
-}
-
-#[test]
-fn idle_policy_install_has_zero_status_calls_after_confirmation() {
-    let fake = Fake::new();
-    let f = fixture(&fake, "policy-idle");
-    fake.enqueue(
-        "flow.install_request",
-        vec![Ok(policy_reply(&hash(FLOW, 1)))],
-    );
-    fake.enqueue("flow.install_status", vec![Ok(active(&hash(FLOW, 1)))]);
-    install_version(&f, 1).unwrap();
-    let before = fake.calls("flow.install_status").len();
-    assert_eq!(before, 1);
-    for _ in 0..5 {
-        f.module.engine.run_until_idle(10).unwrap();
-        entry(&f, "flow.list", FLOW);
-        entry(&f, "flow.health", FLOW);
-    }
-    assert_eq!(fake.calls("flow.install_status").len(), before);
-
-    // A pending install must not cause idle retries of install_status.
-    let pending_fake = Fake::new();
-    let pending = fixture(&pending_fake, "policy-idle-pending");
-    pending_fake.enqueue(
-        "flow.install_request",
-        vec![Ok(policy_reply(&hash(FLOW, 1)))],
-    );
-    pending_fake.enqueue(
-        "flow.install_status",
-        vec![Ok(json!({"state":"unknown","code_hash":null}))],
-    );
-    assert!(install_version(&pending, 1).is_err());
-    let before = pending_fake.calls("flow.install_status").len();
-    assert_eq!(before, 1);
-    for _ in 0..5 {
-        pending.module.engine.run_until_idle(10).unwrap();
-    }
-    assert_eq!(pending_fake.calls("flow.install_status").len(), before);
+fn policy_upgrade_fixture(tag: &str) -> (Arc<Fake>, common::Fixture) {
+    let (fake, consent, f) = wire_fixture(tag);
+    let v1 = install_audience(&f, &head(), &self_version(1)).unwrap();
+    assert_eq!(v1["outcome"], "card_raised");
+    fake.settle_install(FLOW, 1, Some("approve"));
+    consent.poll_once().unwrap();
+    f.module
+        .install_settings_for_test()
+        .apply(InstallSettings::default());
+    (fake, f)
 }
 
 #[test]
 fn policy_approval_uses_card_version_schedule_and_core_disable_rules() {
-    let fake = Fake::new();
-    let f = fixture(&fake, "policy-version-rules");
-    let first = install_version(&f, 1).unwrap();
-    f.module
-        .rt
-        .decide_card(
-            first["card_id"].as_str().unwrap(),
-            basal_core::cards::Decision::Approve,
-            "operator",
-        )
-        .unwrap();
+    let (fake, f) = policy_upgrade_fixture("policy-version-rules");
     let old_run = common::admit(&f, FLOW, "old");
     f.module
         .rt
         .disable_flow(FLOW, &basal_core::Actor::Core, "install_revoked")
         .unwrap();
-    fake.enqueue(
-        "flow.install_request",
-        vec![Ok(policy_reply(&hash(FLOW, 2)))],
-    );
-    fake.enqueue("flow.install_status", vec![Ok(active(&hash(FLOW, 2)))]);
-    install_version(&f, 2).unwrap();
+    let reply = install_audience(&f, &head(), &self_version(2)).unwrap();
+    assert_eq!(reply["approval"], json!({"kind":"policy","rule":"self"}));
     let flow = f.module.rt.flow(FLOW).unwrap().unwrap();
     assert_eq!(flow.approved_version, Some(2));
     assert!(flow.enabled);
@@ -1753,28 +924,16 @@ fn policy_approval_uses_card_version_schedule_and_core_disable_rules() {
             "operator_stop",
         )
         .unwrap();
-    fake.enqueue(
-        "flow.install_request",
-        vec![Ok(policy_reply(&hash(FLOW, 3)))],
-    );
-    fake.enqueue("flow.install_status", vec![Ok(active(&hash(FLOW, 3)))]);
-    install_version(&f, 3).unwrap();
+    let v3 = install_audience(&f, &head(), &self_version(3)).unwrap();
+    assert_eq!(v3["outcome"], "approved");
     assert!(!f.module.rt.flow(FLOW).unwrap().unwrap().enabled);
+    assert_eq!(fake.install_requests().len(), 1);
+    assert!(fake.calls("flow.install_status").is_empty());
 }
 
 #[test]
 fn policy_provenance_and_approval_roll_back_in_one_transaction() {
-    let fake = Fake::new();
-    let f = fixture(&fake, "policy-atomic");
-    let first = install_version(&f, 1).unwrap();
-    f.module
-        .rt
-        .decide_card(
-            first["card_id"].as_str().unwrap(),
-            basal_core::cards::Decision::Approve,
-            "operator",
-        )
-        .unwrap();
+    let (fake, f) = policy_upgrade_fixture("policy-atomic");
     f.module
         .rt
         .disable_flow(FLOW, &basal_core::Actor::Core, "install_revoked")
@@ -1783,24 +942,280 @@ fn policy_provenance_and_approval_roll_back_in_one_transaction() {
         tx.execute_batch("CREATE TRIGGER refuse_policy_provenance BEFORE UPDATE OF approval_rule ON installs WHEN NEW.approval_rule IS NOT NULL BEGIN SELECT RAISE(ABORT,'provenance unavailable'); END;")?;
         Ok(())
     }).unwrap();
-    fake.enqueue(
-        "flow.install_request",
-        vec![Ok(policy_reply(&hash(FLOW, 2)))],
-    );
-    fake.enqueue("flow.install_status", vec![Ok(active(&hash(FLOW, 2)))]);
-    assert!(install_version(&f, 2).is_err());
+    assert!(install_audience(&f, &head(), &self_version(2)).is_err());
     let flow = f.module.rt.flow(FLOW).unwrap().unwrap();
     assert_eq!(flow.approved_version, Some(1));
     assert!(!flow.enabled);
+    assert_eq!(f.module.rt.cards(FLOW).unwrap().len(), 1);
+    assert_eq!(fake.install_requests().len(), 1);
+    f.module
+        .rt
+        .store()
+        .read(|c| {
+            let pending: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM installs WHERE flow_id=?1 AND version=2)",
+                [FLOW],
+                |r| r.get(0),
+            )?;
+            assert!(
+                !pending,
+                "version intake and its policy approval roll back together"
+            );
+            assert_eq!(
+                c.query_row(
+                    "SELECT state FROM installs WHERE flow_id=?1 AND version=1",
+                    [FLOW],
+                    |r| r.get::<_, String>(0)
+                )?,
+                "approved"
+            );
+            assert_eq!(
+                basal_core::schedule::table::load(c, FLOW)?.unwrap().version,
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn imported_global_policy_cannot_approve_an_unanswered_flow() {
+    let (fake, _, f) = wire_fixture("global-policy-import");
+    let m = audience_manifest(json!({"kind":"global"}));
+    let reply = install_audience(&f, &Caller::Operator, &m).unwrap();
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute("DELETE FROM meta WHERE key='approvals_import_done'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    fake.enqueue("flow.approvals_export", vec![Ok(json!({"next":null,"records":[
+        {"kind":"flow","flow_id":FLOW,"version":1,"state":"active","code_hash":reply["code_hash"],
+         "attempt":1,"install_id":reply["install_id"],"approval":{"kind":"policy","rule":"self"},
+         "author":{"kind":"operator"},"audience":{"kind":"global"}},
+        {"kind":"install_policy","self":"ask","workspace":"ask","net_hosts":[]}
+    ]}))]);
     assert_eq!(
-        f.module.rt.cards(FLOW).unwrap().last().unwrap().state,
-        basal_core::cards::CardState::Pending
+        f.module.rt.import_approvals(fake.as_ref()).unwrap(),
+        basal_core::approvals_import::Outcome::Committed
     );
-    f.module.rt.store().read(|c| {
-        let row: (String,Option<String>,Option<String>) = c.query_row("SELECT state,approval_ref,approval_rule FROM installs WHERE flow_id=?1 AND version=2", [FLOW], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-        assert_eq!(row,("validated".into(),None,None));
-        assert_eq!(c.query_row("SELECT state FROM installs WHERE flow_id=?1 AND version=1",[FLOW],|r|r.get::<_,String>(0))?,"approved");
-        assert_eq!(basal_core::schedule::table::load(c,FLOW)?.unwrap().version,1);
+    assert_eq!(
+        f.module.rt.flow(FLOW).unwrap().unwrap().approved_version,
+        None
+    );
+    assert_eq!(
+        f.module.rt.install_status(FLOW, Some(1)).unwrap()["state"],
+        "pending"
+    );
+    assert!(f.module.rt.pending_version_events(8).unwrap().is_empty());
+    assert!(fake.calls("flow.install_status").is_empty());
+    f.module
+        .rt
+        .store()
+        .read(|c| {
+            assert!(basal_core::schedule::table::load(c, FLOW)?.is_none());
+            assert_eq!(
+                c.query_row(
+                    "SELECT reason FROM owed_card_refiles WHERE kind='flow' AND id=?1",
+                    [FLOW],
+                    |r| r.get::<_, String>(0)
+                )?,
+                "missing_proof"
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn cingulate_answer_commits_card_approval_and_schedule_together() {
+    let (fake, consent, f) = wire_fixture("install-answer-atomic");
+    install_version(&f, 1).unwrap();
+    let path = basal_host::DecisionPath::Consent("cingulate".into());
+    assert!(f.module.rt.has_open_cards_on(&path).unwrap());
+    assert_eq!(fake.calls_to("cingulate", "consent.request").len(), 1);
+    assert!(fake.calls("flow.install_request").is_empty());
+    f.module.rt.store().write(|tx| {
+        tx.execute_batch("CREATE TRIGGER refuse_card_approval BEFORE UPDATE OF approval_kind ON installs WHEN NEW.approval_kind='card' BEGIN SELECT RAISE(ABORT,'approval unavailable'); END;")?;
         Ok(())
     }).unwrap();
+    fake.settle_install(FLOW, 1, Some("approve"));
+    assert!(consent.poll_once().is_err());
+    assert!(fake.calls("consent.ack").is_empty());
+    assert_eq!(
+        f.module.rt.flow(FLOW).unwrap().unwrap().approved_version,
+        None
+    );
+    assert_eq!(
+        f.module.rt.cards(FLOW).unwrap()[0].state,
+        basal_core::cards::CardState::Pending
+    );
+    assert!(
+        f.module
+            .rt
+            .store()
+            .read(|c| basal_core::schedule::table::load(c, FLOW))
+            .unwrap()
+            .is_none()
+    );
+    assert!(f.module.rt.pending_version_events(8).unwrap().is_empty());
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute_batch("DROP TRIGGER refuse_card_approval")?;
+            Ok(())
+        })
+        .unwrap();
+    consent.poll_once().unwrap();
+    assert_eq!(fake.calls("consent.ack").len(), 1);
+    assert!(!f.module.rt.has_open_cards_on(&path).unwrap());
+    assert_eq!(
+        f.module.rt.flow(FLOW).unwrap().unwrap().approved_version,
+        Some(1)
+    );
+    for op in ["flow.list", "flow.health"] {
+        let row = entry(&f, op, FLOW);
+        assert_eq!(row["approval"], json!({"kind":"card"}));
+        assert_eq!(
+            row["install_cards"],
+            json!([{"version":1,"attempt":1,"state":"approved","rejected_reason":null,"disposition":null}])
+        );
+    }
+    assert_eq!(
+        f.module
+            .rt
+            .store()
+            .read(|c| basal_core::schedule::table::load(c, FLOW))
+            .unwrap()
+            .unwrap()
+            .version,
+        1
+    );
+    assert_eq!(f.module.rt.pending_version_events(8).unwrap().len(), 1);
+    assert!(f.module.rt.outbox().unwrap().is_empty());
+}
+
+#[test]
+fn install_answers_without_a_current_binding_do_not_approve() {
+    for case in ["other-flow", "other-attempt", "wrong-hash"] {
+        let (fake, consent, f) = wire_fixture("install-answer-binding");
+        install_version(&f, 1).unwrap();
+        fake.settle_install_with(FLOW, 1, Some("approve"), |answer| match case {
+            "other-flow" => {
+                answer["flow_install"]["flow_id"] = json!("other");
+                answer["elicitation_id"] = json!("el-unknown");
+                answer["dedup_key"] = json!("unknown-card");
+            }
+            "other-attempt" => answer["binding"]["attempt"] = json!(19),
+            _ => answer["binding"]["code_hash"] = json!("ab".repeat(32)),
+        });
+        consent.poll_once().unwrap();
+        assert_eq!(
+            f.module.rt.flow(FLOW).unwrap().unwrap().approved_version,
+            None
+        );
+        assert_eq!(
+            entry(&f, "flow.list", FLOW)["install_cards"][0]["state"],
+            if case == "wrong-hash" {
+                "refused"
+            } else {
+                "pending"
+            }
+        );
+        assert_eq!(fake.calls("consent.ack").len(), 1);
+        assert!(fake.calls("flow.install_status").is_empty());
+        assert!(f.module.rt.pending_version_events(8).unwrap().is_empty());
+        assert!(f.module.rt.outbox().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn cingulate_decline_and_expiry_settle_without_approving_or_replaying() {
+    for (state, choice) in [("declined", Some("decline")), ("expired", None)] {
+        let (fake, consent, f) = wire_fixture("install-terminal");
+        install_version(&f, 1).unwrap();
+        let answer = fake.settle_install(FLOW, 1, choice);
+        consent.poll_once().unwrap();
+        assert_eq!(
+            f.module.rt.flow(FLOW).unwrap().unwrap().approved_version,
+            None
+        );
+        for op in ["flow.list", "flow.health"] {
+            let row = entry(&f, op, FLOW);
+            assert_eq!(row["state"], "unapproved");
+            assert_eq!(
+                row["install_cards"],
+                json!([{"version":1,"attempt":1,"state":state,"rejected_reason":null,"disposition":null}])
+            );
+        }
+        let before = f.module.rt.cards(FLOW).unwrap().remove(0);
+        // Another pending card lets the consent reader see the replay.
+        install_version(&f, 2).unwrap();
+        fake.deliver(answer);
+        consent.poll_once().unwrap();
+        assert_eq!(fake.calls("consent.ack").len(), 2);
+        assert_eq!(f.module.rt.cards(FLOW).unwrap()[0], before);
+        assert!(f.module.rt.pending_version_events(8).unwrap().is_empty());
+        assert!(f.module.rt.outbox().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn malformed_filing_reply_does_not_confirm_a_card_or_approve() {
+    for bad_id in [Value::Null, json!(""), json!(17)] {
+        let (fake, _, f) = wire_fixture("install-malformed-reply");
+        fake.enqueue("consent.request", vec![Ok(json!({"elicitation_id":bad_id,"code_hash":basal_core::ids::hex(&basal_core::ids::code_hash(SCRIPT,&manifest(FLOW,1)))}))]);
+        assert_eq!(
+            install_version(&f, 1).unwrap_err().code,
+            "consent_unavailable"
+        );
+        assert_eq!(
+            f.module.rt.flow(FLOW).unwrap().unwrap().approved_version,
+            None
+        );
+        assert!(f.module.rt.pending_version_events(8).unwrap().is_empty());
+        let id = stored_install_id(&f, 1);
+        assert_eq!(install_version(&f, 1).unwrap()["install_id"], id);
+        let calls = fake.install_requests();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0], calls[1]);
+        assert!(fake.calls("flow.install_status").is_empty());
+    }
+}
+
+#[test]
+fn definitive_cingulate_refusal_ends_only_the_current_attempt() {
+    let (fake, _, f) = wire_fixture("install-refused");
+    fake.enqueue(
+        "consent.request",
+        vec![Err(WireError::Refused {
+            code: "elicitation_invalid_request".into(),
+            message: "invalid card".into(),
+        })],
+    );
+    let refusal = install_version(&f, 1).unwrap_err();
+    assert_eq!(refusal.code, "consent_refused");
+    assert!(refusal.message.contains("elicitation_invalid_request"));
+    assert_eq!(
+        f.module.rt.cards(FLOW).unwrap()[0].state,
+        basal_core::cards::CardState::Refused
+    );
+    let old = stored_install_id(&f, 1);
+    for _ in 0..3 {
+        f.module.engine.pass().unwrap();
+    }
+    assert_eq!(fake.install_requests().len(), 1);
+    let retry = install_version(&f, 1).unwrap();
+    assert_eq!(retry["attempt"], 2);
+    assert_ne!(retry["install_id"], old);
+    let calls = fake.install_requests();
+    assert_eq!(calls.len(), 2);
+    assert_ne!(calls[0]["dedup_key"], calls[1]["dedup_key"]);
+    assert_eq!(
+        f.module.rt.flow(FLOW).unwrap().unwrap().approved_version,
+        None
+    );
 }

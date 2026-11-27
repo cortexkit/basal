@@ -1,7 +1,6 @@
 mod common;
 
 use basal_core::{ActivationEnd, Admission, Config, InstallGate, NoHooks, RunState};
-use basal_host::InstallStatus;
 use basal_proto::JsonText;
 use basal_testkit::harness::{World, test_manifest};
 use serde_json::{Value, json};
@@ -108,22 +107,14 @@ fn self_grants_resolve_to_the_owner_and_sink_calls_carry_stable_id() {
         1,
     );
     let run = admit(&rt, &id, "first");
-    let r = rt.run(&run).unwrap();
-    world.mock.set_install_status(
-        &id,
-        1,
-        Some(InstallStatus::Active {
-            code_hash: basal_core::ids::hex(&r.code_hash),
-            scope: None,
-        }),
-    );
+    rt.set_test_flow_head_ready(&id, 1, true);
     let end = rt.resume(&run).unwrap();
     assert!(matches!(end, ActivationEnd::Succeeded { .. }), "{end:?}");
     assert_eq!(
         common::result(&rt.run(&run).unwrap()),
         json!({"identity":{"agent_id":OWNER},"factsAgent":OWNER,"foreign":"denied"})
     );
-    assert_eq!(world.mock.install_queries(), vec![(id.clone(), 1)]);
+    assert!(world.mock.install_queries().is_empty());
     assert_eq!(world.mock.effects().len(), 2);
     for e in world.mock.effects() {
         let args: Value = serde_json::from_str(&e.args).unwrap();
@@ -144,15 +135,7 @@ fn self_replays_from_admission_and_upgrade_keeps_kv_and_old_run_version() {
         1,
     );
     let run = admit(&rt, &id, "first");
-    let hash = basal_core::ids::hex(&rt.run(&run).unwrap().code_hash);
-    world.mock.set_install_status(
-        &id,
-        1,
-        Some(InstallStatus::Active {
-            code_hash: hash,
-            scope: None,
-        }),
-    );
+    rt.set_test_flow_head_ready(&id, 1, true);
     assert!(matches!(
         rt.resume(&run).unwrap(),
         ActivationEnd::Suspended { .. }
@@ -163,18 +146,7 @@ fn self_replays_from_admission_and_upgrade_keeps_kv_and_old_run_version() {
         2,
         2,
     );
-    let hash = rt.get_package("dark-wake", 2).unwrap()["code_hash"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    world.mock.set_install_status(
-        &id,
-        2,
-        Some(InstallStatus::Active {
-            code_hash: hash.clone(),
-            scope: None,
-        }),
-    );
+    rt.set_test_flow_head_ready(&id, 2, true);
     assert_eq!(rt.run(&run).unwrap().flow_version, Some(1));
     // A corrupt mutable owner is not activation input: replay uses the snapshot.
     rt.store()
@@ -212,14 +184,7 @@ fn self_replays_from_admission_and_upgrade_keeps_kv_and_old_run_version() {
         .unwrap()
         .to_owned();
     let other_run = admit(&rt, &other, "first");
-    world.mock.set_install_status(
-        &other,
-        2,
-        Some(InstallStatus::Active {
-            code_hash: hash,
-            scope: None,
-        }),
-    );
+    rt.set_test_flow_head_ready(&other, 2, true);
     assert!(matches!(
         rt.resume(&other_run).unwrap(),
         ActivationEnd::Succeeded { .. }
@@ -228,10 +193,7 @@ fn self_replays_from_admission_and_upgrade_keeps_kv_and_old_run_version() {
         common::result(&rt.run(&other_run).unwrap())["seen"],
         Value::Null
     );
-    assert_eq!(
-        world.mock.install_queries(),
-        vec![(id.clone(), 1), (id.clone(), 1), (id, 2), (other, 2)]
-    );
+    assert!(world.mock.install_queries().is_empty());
 }
 
 #[test]
@@ -267,16 +229,24 @@ fn removed_instance_admits_nothing_and_cancels_at_next_activation_without_disabl
 }
 
 #[test]
-fn instance_core_revocation_does_not_mutate_package_bytes() {
-    let world = World::new("pkg-core-revoke");
+fn instance_local_revocation_does_not_mutate_package_bytes() {
+    let world = World::new("pkg-local-revoke");
     let rt = runtime(&world, InstallGate::Core);
     let id = ensure(&rt, "return 1;", 1, 1);
     let run = admit(&rt, &id, "first");
     let before = rt.get_package("dark-wake", 1).unwrap();
     let flow_before = rt.flow(&id).unwrap().unwrap();
-    world
-        .mock
-        .set_install_status(&id, 1, Some(InstallStatus::Unknown));
+    assert!(
+        rt.store()
+            .write(|tx| basal_core::install::revoke(
+                tx,
+                &id,
+                1,
+                "operator revoked",
+                rt.config().clock.now_ms()
+            ))
+            .unwrap()
+    );
     assert!(matches!(
         rt.resume(&run).unwrap(),
         ActivationEnd::Revoked { .. }
@@ -285,7 +255,10 @@ fn instance_core_revocation_does_not_mutate_package_bytes() {
     let mut expected = flow_before.clone();
     expected.approved_version = None;
     assert_eq!(rt.flow(&id).unwrap().unwrap(), expected);
-    rt.ensure_instance("dark-wake", 1, OWNER, 2).unwrap();
+    assert!(matches!(
+        rt.ensure_instance("dark-wake", 1, OWNER, 2),
+        Err(basal_core::packages::PackageError::Refused { code, .. }) if code == "version_revoked"
+    ));
     assert_eq!(rt.flow(&id).unwrap().unwrap(), expected);
     assert_eq!(
         rt.admit_trigger(&id, "revoked", JsonText::null()).unwrap(),
@@ -294,15 +267,7 @@ fn instance_core_revocation_does_not_mutate_package_bytes() {
     assert!(rt.outbox().unwrap().is_empty());
     ensure(&rt, "return 2;", 2, 3);
     let upgraded = admit(&rt, &id, "upgraded");
-    let hash = basal_core::ids::hex(&rt.run(&upgraded).unwrap().code_hash);
-    world.mock.set_install_status(
-        &id,
-        2,
-        Some(InstallStatus::Active {
-            code_hash: hash,
-            scope: None,
-        }),
-    );
+    rt.set_test_flow_head_ready(&id, 2, true);
     assert!(matches!(
         rt.resume(&upgraded).unwrap(),
         ActivationEnd::Succeeded { .. }

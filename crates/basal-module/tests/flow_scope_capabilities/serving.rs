@@ -130,12 +130,9 @@ fn empty_management_list_refuses_every_op_and_dry_run_rechecks_the_list() {
     management_ops(&wire, json!([]));
     for op in ["echo", "post"] {
         let mut manifest = manifest(op);
-        if op == "post" {
-            // Different grants need a new version so the immutable-byte check
-            // does not mask the catalog refusal. Keep echo an identical retry.
-            manifest["version"] = json!(2);
-            manifest["changes"] = json!("Requests post instead of echo to check the serving list.");
-        }
+        // Existing bytes return their stored outcome; validate new intake.
+        manifest["version"] = json!(2);
+        manifest["changes"] = json!(format!("Checks whether the catalog still serves {op}."));
         let error = f
             .module
             .handle(

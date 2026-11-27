@@ -263,7 +263,7 @@ fn flow_secrets_redaction_covers_raw_base64url_padding_and_selective_percent_for
 struct InstallVault {
     capability: bool,
     refusal: Option<&'static str>,
-    calls: Mutex<Vec<(String, Value)>>,
+    calls: Mutex<Vec<(String, String, Value)>>,
 }
 impl Transport for InstallVault {
     fn catalog(&self) -> Result<Value, WireError> {
@@ -272,11 +272,18 @@ impl Transport for InstallVault {
         } else {
             vec![]
         };
-        Ok(json!({"modules":[{"module_id":"prefrontal","capabilities":{"provides":provides}}]}))
+        Ok(
+            json!({"modules":[{"module_id":"prefrontal","capabilities":{"provides":provides}},
+            {"module_id":"cingulate","capabilities":{"provides":["consent/v1"]}}]}),
+        )
     }
-    fn management(&self, _: &str, op: &str, params: Value) -> Result<Value, WireError> {
-        self.calls.lock().unwrap().push((op.into(), params));
+    fn management(&self, module: &str, op: &str, params: Value) -> Result<Value, WireError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((module.into(), op.into(), params));
         if op == "secret.request_flow_approval" {
+            assert_eq!(module, "claustrum");
             if let Some(code) = self.refusal {
                 return Err(WireError::Refused {
                     code: code.into(),
@@ -284,11 +291,11 @@ impl Transport for InstallVault {
                 });
             }
             Ok(
-                json!({"status":"approval_required","request_id":"request-1","statement_b64url":"e30","expires_at_ms":123456}),
+                json!({"status":"approval_required","request_id":"request-1","statement_b64url":statement_bytes(),"expires_at_ms":123456}),
             )
         } else {
-            assert_eq!(op, "flow.install_request");
-            Ok(json!({"outcome":"card_raised","flow_id":"test-flow","version":2,"attempt":1}))
+            assert_eq!((module, op), ("cingulate", "consent.request"));
+            Ok(json!({"elicitation_id":"el-test"}))
         }
     }
     fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
@@ -296,20 +303,24 @@ impl Transport for InstallVault {
     }
 }
 
-fn card() -> crate::InstallCard {
-    crate::InstallCard {
-        card_id: "card".into(),
-        flow_id: "test-flow".into(),
-        version: 2,
-        fields: json!({"install_id":"install-1","code_hash":HASH,"purpose":"Read an authenticated API",
-            "wire_author":{"operator":true},"code":{"script":"return 1;","manifest":json!({
-                "secrets":[{"name":"key","target":{"scheme":"https","host":"x.test","path":"/repos/a"},"methods":["GET"]}]
-            }).to_string()}}),
-    }
+fn install_flow() -> Value {
+    json!({"flow_id":"test-flow","version":2,"code_hash":HASH,"install_id":"install-1"})
+}
+
+fn install_secret() -> Value {
+    json!({"name":"key","target":{"scheme":"https","host":"x.test","path":"/repos/a"},"methods":["GET"]})
+}
+
+fn statement_bytes() -> String {
+    // Include whitespace so a decode/re-encode cannot preserve the bytes.
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!(
+        "{{\n \"v\":\"ck-secret-flow-statement/v3\", \"request_id\":\"request-1\", \"flow\":{}\n}}\n",
+        install_flow()
+    ))
 }
 
 #[test]
-fn flow_secrets_install_requires_core_capability_and_relays_vault_statements_unchanged() {
+fn flow_secrets_install_relays_bound_vault_statements_without_a_core_capability() {
     use crate::Consent;
     for capability in [false, true] {
         let vault = Arc::new(InstallVault {
@@ -318,27 +329,38 @@ fn flow_secrets_install_requires_core_capability_and_relays_vault_statements_unc
             calls: Mutex::new(Vec::new()),
         });
         let consent = crate::core_consent::CoreConsent::new(vault.clone());
-        let result = consent.raise(&card());
+        let (provider, _) = consent.install_catalog().unwrap();
+        assert_eq!(provider, "cingulate");
+        let flow = install_flow();
+        let secret = install_secret();
+        let prepared = consent.prepare_install_statement(&flow, &secret).unwrap();
+        assert_eq!(prepared.request_id, "request-1");
+        assert_eq!(prepared.statement_b64url, statement_bytes());
+        assert_eq!(prepared.expires_at_ms, 123456);
+        let request = json!({"kind":"flow_install","flow_install":{"flow_identity":flow,
+            "secrets":[{"request_id":prepared.request_id,"statement_b64url":prepared.statement_b64url}]}});
+        let card = crate::InstallCard {
+            card_id: "card".into(),
+            flow_id: "test-flow".into(),
+            version: 2,
+            fields: json!({}),
+        };
+        assert_eq!(
+            consent.file_install(&provider, &request, &card).unwrap(),
+            "el-test"
+        );
         let calls = vault.calls.lock().unwrap();
-        if !capability {
-            assert!(
-                matches!(result, Err(crate::ConsentError::Secret { code, retryable: false }) if code == "install_secrets_unsupported")
-            );
-            assert!(calls.is_empty());
-        } else {
-            result.unwrap();
-            assert_eq!(calls.len(), 2);
-            assert_eq!(calls[0].0, "secret.request_flow_approval");
-            assert_eq!(
-                calls[0].1["flow"],
-                json!({"flow_id":"test-flow","version":2,"code_hash":HASH,"install_id":"install-1"})
-            );
-            assert_eq!(calls[1].1["flow_install"]["install_id"], "install-1");
-            assert_eq!(
-                calls[1].1["flow_install"]["secrets"],
-                json!([{"request_id":"request-1","statement_b64url":"e30"}])
-            );
-        }
+        assert_eq!(
+            calls.as_slice(),
+            &[
+                (
+                    "claustrum".into(),
+                    "secret.request_flow_approval".into(),
+                    json!({"name":secret["name"], "flow":install_flow(), "target":secret["target"],"methods":["GET"]})
+                ),
+                ("cingulate".into(), "consent.request".into(), request),
+            ]
+        );
     }
 }
 
@@ -359,7 +381,7 @@ fn flow_secrets_install_vault_refusals_keep_codes_not_provider_details() {
             calls: Mutex::new(Vec::new()),
         });
         let error = crate::core_consent::CoreConsent::new(vault.clone())
-            .raise(&card())
+            .prepare_install_statement(&install_flow(), &install_secret())
             .unwrap_err();
         assert!(!error.to_string().contains(KEY));
         assert!(

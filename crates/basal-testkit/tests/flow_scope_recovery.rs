@@ -1,20 +1,16 @@
 use basal_core::{Clock, Config, InstallGate, NoHooks, RunState, Runtime, Store};
 use basal_host::flow_refusal::{FlowRefusal, RefusalReason};
-use basal_host::flow_scope::{FlowScope, RegisteredScope};
 use basal_host::{
-    CallClass, CallRequest, CompletionSink, Dispatched, Host, HostOutcome, InstallStatus,
-    TransportError,
+    CallClass, CallRequest, CompletionSink, Dispatched, Host, HostOutcome, TransportError,
 };
 use basal_proto::{CallKind, JsonText};
 use basal_testkit::harness::{World, test_manifest};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use subc_protocol::Principal;
 
 #[derive(Default)]
 struct Provider {
     calls: Mutex<Vec<CallRequest>>,
-    hash: Mutex<String>,
     queries: Mutex<usize>,
 }
 impl Host for Provider {
@@ -44,21 +40,14 @@ impl Host for Provider {
         0.5
     }
     fn attach(&self, _: Arc<dyn CompletionSink>) {}
-    fn install_status(&self, _: &str, _: u32) -> Result<InstallStatus, TransportError> {
+    fn provider_ready(&self, route: &str, kind: &CallKind) -> Result<(), FlowRefusal> {
+        assert_eq!(
+            route,
+            basal_host::flow_scope::flow_route_key("flow-test", 1)
+        );
+        assert!(matches!(kind, CallKind::Op {module, op} if module == "mock" && op == "send"));
         *self.queries.lock().unwrap() += 1;
-        Ok(InstallStatus::Active {
-            code_hash: self.hash.lock().unwrap().clone(),
-            scope: Some(RegisteredScope {
-                selector: FlowScope {
-                    owner: Principal::Reserved {
-                        module_id: "prefrontal".into(),
-                    },
-                    scope_ref: "flow-test".into(),
-                    epoch: 1,
-                },
-                targets: ["mock".into()].into_iter().collect(),
-            }),
-        })
+        Ok(())
     }
 }
 fn open(world: &World, provider: Arc<Provider>, clock: &Clock) -> Runtime {
@@ -78,6 +67,7 @@ fn open(world: &World, provider: Arc<Provider>, clock: &Clock) -> Runtime {
             },
         )
         .expect("runtime startup");
+        runtime.set_test_flow_head_ready("flow-test", 1, true);
         runtime.retain_detail_for_test().expect("rig inspection");
         runtime
     }
@@ -99,17 +89,11 @@ fn reopening_store_never_resends_early_and_keeps_position_and_call_key() {
             &manifest,
         )
         .unwrap();
-    *provider.hash.lock().unwrap() = basal_core::ids::hex(
-        &rt.store()
-            .read(|c| basal_core::install::approved(c, "flow-test"))
-            .unwrap()
-            .unwrap()
-            .code_hash,
-    );
     let run = rt.admit(&spec).unwrap().run_id().unwrap().to_owned();
     rt.resume(&run).unwrap();
     rt.quiesce();
     assert_eq!(rt.run(&run).unwrap().state, RunState::Suspended);
+    assert_eq!(*provider.queries.lock().unwrap(), 1);
     let key = rt.calls(&run).unwrap()[0].idempotency_key.clone();
     // A cut can leave an activation pending as well as suspended. Neither
     // representation authorizes an early send when the issue row is deferred.
@@ -120,6 +104,7 @@ fn reopening_store_never_resends_early_and_keeps_position_and_call_key() {
     rt.resume(&run).unwrap();
     rt.quiesce();
     assert_eq!(provider.calls.lock().unwrap().len(), 1);
+    assert_eq!(*provider.queries.lock().unwrap(), 1);
     assert_eq!(rt.run(&run).unwrap().state, RunState::Suspended);
     clock.set(1100);
     assert!(rt.startable().unwrap().iter().any(|(id, _)| id == &run));
@@ -131,7 +116,6 @@ fn reopening_store_never_resends_early_and_keeps_position_and_call_key() {
     assert_eq!(calls[1].position, 0);
     assert_eq!(calls[1].idempotency_key, key);
     assert_eq!(rt.calls(&run).unwrap().len(), 1);
-    // The early activation must not repeat preparation while its deferral is
-    // still in the future. Each actual send gets one readiness query.
-    assert_eq!(*provider.queries.lock().unwrap(), 2);
+    // The due retry resends the frozen request without preparing it again.
+    assert_eq!(*provider.queries.lock().unwrap(), 1);
 }

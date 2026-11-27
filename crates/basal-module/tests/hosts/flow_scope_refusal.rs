@@ -72,7 +72,7 @@ struct Rig {
 /// under the flow's scope, queues `reply` as core's answer to it, and runs the
 /// engine until it is idle.
 fn run_refused(tag: &str, script: &str, reply: WireError) -> Rig {
-    let fake = Fake::new();
+    let fake = Fake::new().with_consent_provider();
     // Core advertises flow-scopes/v1, so its non-carrier ops go on the flow's
     // scoped route; the op itself is catalogued so the install and the
     // dispatch both resolve it.

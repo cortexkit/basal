@@ -68,16 +68,17 @@ fn flow_epoch_list_health_and_dry_run_report_recorded_state() {
     let f = fixture("epoch-ops", Options::default());
     let m = events_manifest("values");
     install_approved(&f, &Caller::Operator, "return 1;", &m);
-    let list = || {
-        f.module
-            .handle(&Caller::Operator, "flow.list", json!({}))
+    let row = |caller, method| {
+        f.module.handle(caller, method, json!({})).unwrap()["flows"]
+            .as_array()
             .unwrap()
-    };
-    let health = || {
-        f.module
-            .handle(&Caller::Core, "flow.health", json!({}))
+            .iter()
+            .find(|flow| flow["flow_id"] == "values")
             .unwrap()
+            .clone()
     };
+    let list = || row(&Caller::Operator, "flow.list");
+    let health = || row(&Caller::Core, "flow.health");
     let dry = |version| {
         f.module
             .handle(
@@ -87,19 +88,28 @@ fn flow_epoch_list_health_and_dry_run_report_recorded_state() {
             )
             .unwrap()
     };
-    assert_eq!(list()["flows"][0]["state_epoch"], 1);
-    assert_eq!(health()["flows"][0]["state_epoch"], 1);
-    assert!(health()["flows"][0]["last_state_reset_at"].is_null());
+    assert_eq!(list()["state_epoch"], 1);
+    assert_eq!(health()["state_epoch"], 1);
+    assert!(health()["last_state_reset_at"].is_null());
     assert_eq!(dry(1)["state_reset"], false);
     let mut package = m.clone();
     package["sinks"][0]["agent"] = json!("$self");
     package["state_epoch"] = json!(2);
+    assert!(matches!(
+        f.module.rt.register_approved_package_fixture("return 1;", &package.to_string()),
+        Err(basal_core::packages::PackageError::Refused { code, .. }) if code == "flow_id_taken"
+    ));
+    package["id"] = json!("package-values");
     f.module
         .rt
         .register_approved_package_fixture("return 1;", &package.to_string())
         .unwrap();
     let owner = f.module.rt.catalog().agent_id("SYNAPSE").unwrap().unwrap();
-    let instance = f.module.rt.ensure_instance("values", 1, &owner, 1).unwrap();
+    let instance = f
+        .module
+        .rt
+        .ensure_instance("package-values", 1, &owner, 1)
+        .unwrap();
     f.module
         .rt
         .admit_trigger(
@@ -111,7 +121,7 @@ fn flow_epoch_list_health_and_dry_run_report_recorded_state() {
     assert_eq!(
         dry(1)["state_reset"],
         false,
-        "a same-named package's instance is not this ordinary flow's state"
+        "a package instance's epoch is not this ordinary flow's state"
     );
     let mut m = m;
     m["version"] = json!(2);
@@ -121,7 +131,7 @@ fn flow_epoch_list_health_and_dry_run_report_recorded_state() {
     install_approved(&f, &Caller::Operator, "return 1;", &m);
     assert_eq!(dry(2)["state_reset"], true);
     assert_eq!(
-        list()["flows"][0]["state_epoch"],
+        list()["state_epoch"],
         1,
         "dry run does not reset real state"
     );
@@ -132,12 +142,9 @@ fn flow_epoch_list_health_and_dry_run_report_recorded_state() {
             .unwrap(),
         Admission::Admitted { .. }
     ));
-    assert_eq!(list()["flows"][0]["state_epoch"], 2);
-    assert_eq!(health()["flows"][0]["state_epoch"], 2);
-    assert_eq!(
-        health()["flows"][0]["last_state_reset_at"],
-        "2026-05-01T00:00:00Z"
-    );
+    assert_eq!(list()["state_epoch"], 2);
+    assert_eq!(health()["state_epoch"], 2);
+    assert_eq!(health()["last_state_reset_at"], "2026-05-01T00:00:00Z");
     assert_eq!(dry(2)["state_reset"], false);
     assert_eq!(
         dry(1)["state_reset"],

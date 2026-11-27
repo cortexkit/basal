@@ -427,8 +427,8 @@ fn room_grants_decode_and_install_only_for_an_agent_audience_with_stable_ids() {
             "{what}: refusal {refused} does not mention {expected}"
         );
         assert!(
-            fake.calls("flow.install_request").is_empty(),
-            "{what} reached core"
+            fake.install_requests().is_empty(),
+            "{what} reached Cingulate"
         );
     }
     // A post with no room grant at all cannot be installed, and a room grant
@@ -465,7 +465,7 @@ fn room_script_sends_the_pinned_request_and_never_picks_its_own_identity() {
     let (run, result) = run_once(&f, "room-script");
     assert_eq!(result, pinned("replies.json", "success")["reply"]["result"]);
 
-    let hash = fake.calls("flow.install_request")[0]["params"]["flow_install"]["code_hash"].clone();
+    let hash = fake.install_requests()[0]["flow_install"]["code_hash"].clone();
     let row = &f.module.rt.calls(&run).unwrap()[0];
     let mut expected = published("success")["request"]["params"].clone();
     expected["stamp"]["flow_id"] = json!("host-flow");

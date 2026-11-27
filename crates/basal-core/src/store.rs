@@ -190,7 +190,7 @@ impl Store {
         if outcome.recorded < INSTANCE_ID_BACKFILL {
             store
                 .inner
-                .with_conn(stage_instance_work)
+                .with_conn(crate::run_cutover::stage_instance_work)
                 .map_err(backend)?;
         }
         let outcome = store
@@ -365,42 +365,12 @@ impl Store {
     }
 }
 
-fn has_table(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
+pub(crate) fn has_table(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
         [name],
         |row| row.get(0),
     )
-}
-
-fn stage_instance_work(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(
-        "CREATE TEMP TABLE approval_instance_work (
-             flow_id TEXT NOT NULL, version INTEGER NOT NULL, PRIMARY KEY (flow_id,version)
-         );",
-    )?;
-    // The schema migrator runs before run-log recovery. While runs still
-    // exists (including a partial conversion), it holds the legacy source.
-    let work = if has_table(conn, "runs")? {
-        "SELECT r.flow_id,r.flow_version FROM runs r JOIN flows f USING(flow_id)
-         WHERE f.package IS NOT NULL AND r.flow_version > 0
-           AND (r.state IN ('pending','running','suspended','needs_reconcile') OR EXISTS (
-               SELECT 1 FROM journal j WHERE j.run_id=r.run_id AND j.settlement IS NULL
-                 AND NOT EXISTS (SELECT 1 FROM mailbox m WHERE m.run_id=j.run_id AND m.position=j.position)
-                 AND NOT EXISTS (SELECT 1 FROM quarantine q WHERE q.run_id=j.run_id AND q.position=j.position
-                                     AND q.reason='run_cancelled')
-           ))"
-    } else {
-        "SELECT r.flow_id,r.flow_version FROM live_runs r JOIN flows f USING(flow_id)
-         WHERE f.package IS NOT NULL AND r.flow_version > 0
-         UNION
-         SELECT r.flow_id,r.flow_version FROM obligations o JOIN run_history r USING(run_id)
-         JOIN flows f USING(flow_id)
-         WHERE f.package IS NOT NULL AND r.flow_version > 0 AND o.state<>'settled'"
-    };
-    conn.execute_batch(&format!(
-        "INSERT OR IGNORE INTO approval_instance_work {work};"
-    ))
 }
 
 #[cfg(test)]

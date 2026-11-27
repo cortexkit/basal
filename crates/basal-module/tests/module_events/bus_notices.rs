@@ -15,11 +15,13 @@ async fn attribution_outbox_publishes_once_and_vectors_match_real_paths() {
     let mut vectors = common::attribution::vectors(&f);
     let pending = f.module.rt.pending_bus_events(500).unwrap();
     assert_eq!(pending.len(), 4);
+    let approval_events = f.module.rt.pending_version_events(10).unwrap();
+    assert_eq!(approval_events.len(), 3);
     assert_eq!(
         publish_outbox(&f.module.rt, &server.bus, "account")
             .await
             .unwrap(),
-        5
+        8 // Four attribution facts, one lifecycle event and three approval events.
     );
     // A broker acknowledgement can survive a crash that loses basal's local
     // published mark. The immutable fact id deduplicates that retry.
@@ -125,21 +127,13 @@ async fn attribution_outbox_publishes_once_and_vectors_match_real_paths() {
 #[derive(Default)]
 struct NoticeHost {
     statuses: Mutex<Vec<u32>>,
-    status: Mutex<Option<InstallStatus>>,
-    timeout: std::sync::atomic::AtomicBool,
 }
 impl Host for NoticeHost {
     fn install_status(&self, _: &str, version: u32) -> Result<InstallStatus, TransportError> {
         self.statuses.lock().unwrap().push(version);
-        if self.timeout.load(Ordering::SeqCst) {
-            return Err(TransportError::unsent("flow.install_status timed out"));
-        }
-        Ok(self
-            .status
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or(InstallStatus::Unknown))
+        Err(TransportError::unsent(
+            "the retired approval endpoint is offline",
+        ))
     }
     fn classify(&self, _: &CallKind) -> CallClass {
         CallClass::Query
@@ -448,7 +442,7 @@ async fn publish_control_body(server: &Server, subject: &str, body: &str, id: &s
 }
 
 fn pending_card(rt: &Runtime, version: u32) -> basal_core::cards::CardRecord {
-    let mut manifest = json!({"id":"control-flow","version":version,"explanation":"Exercises an install status hint without making external calls.","purpose":"Test control notice","trigger":{"schedule":{"interval":"1h"}}});
+    let mut manifest = json!({"id":"control-flow","version":version,"explanation":"Keeps an unanswered install while a retired bus notice is delivered.","purpose":"Test control notice","trigger":{"schedule":{"interval":"1h"}}});
     if version > 1 {
         manifest["changes"] = json!("Update pending version");
     }
@@ -511,278 +505,78 @@ async fn install_notices(server: &Server, rt: &Runtime, seqs: std::ops::RangeInc
 }
 
 #[tokio::test]
-async fn audit_install_timeout_retries_after_ack_without_a_second_notice() {
+async fn retired_install_notices_ack_without_status_reads_or_retries() {
     use basal_core::cards::CardState;
     let server = Server::start().await;
     let host = Arc::new(NoticeHost::default());
-    let path = server.dir.join("install-timeout.db");
+    let path = server.dir.join("retired-install-notice.db");
     let rt = with_host(&path, host.clone());
-    let engine = install_engine(&rt);
-    let card = pending_card(&rt, 1);
-    host.timeout.store(true, Ordering::SeqCst);
-    install_notices(&server, &rt, 1..=1).await;
-    engine.pass().unwrap();
-    assert_eq!(*host.statuses.lock().unwrap(), [1]);
-    assert_eq!(
-        rt.card(&card.card_id).unwrap().unwrap().state,
-        CardState::Pending
-    );
-    assert_eq!(rt.next_wake_at(None).unwrap(), Some(31_000));
-
-    host.timeout.store(false, Ordering::SeqCst);
-    *host.status.lock().unwrap() = Some(InstallStatus::Active {
-        code_hash: basal_core::ids::hex(&card.code_hash),
-        scope: None,
-    });
-    drop(engine);
-    drop(rt);
-
-    let rt = with_host(&path, host.clone());
-    let engine = install_engine(&rt);
-    rt.config().clock.set(30_999);
-    engine.pass().unwrap();
-    assert_eq!(*host.statuses.lock().unwrap(), [1]);
-    rt.config().clock.set(31_000);
-    engine.pass().unwrap();
-    assert_eq!(*host.statuses.lock().unwrap(), [1, 1]);
-    assert_eq!(
-        rt.card(&card.card_id).unwrap().unwrap().state,
-        CardState::Approved
-    );
-}
-
-#[tokio::test]
-async fn audit_install_notice_batch_acks_without_core_reads() {
-    let server = Server::start().await;
-    let host = Arc::new(NoticeHost::default());
-    let rt = with_host(&server.dir.join("install-notice-batch.db"), host.clone());
-    pending_card(&rt, 1);
-    pending_card(&rt, 2);
+    let first = pending_card(&rt, 1);
+    let second = pending_card(&rt, 2);
+    rt.store()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE install_cards SET retry_at=1001 WHERE card_id=?1",
+                [&first.card_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
     install_notices(&server, &rt, 1..=4).await;
     assert!(host.statuses.lock().unwrap().is_empty());
     install_engine(&rt).pass().unwrap();
-    assert_eq!(*host.statuses.lock().unwrap(), [2, 1]);
-}
+    drop(rt);
 
-#[tokio::test]
-async fn audit_install_notice_approves_the_ninth_version_and_supersedes_older_cards() {
-    use basal_core::cards::CardState;
-    let server = Server::start().await;
-    let host = Arc::new(NoticeHost::default());
-    let rt = with_host(&server.dir.join("install-newest.db"), host.clone());
-    let cards: Vec<_> = (1..=9).map(|v| pending_card(&rt, v)).collect();
-    *host.status.lock().unwrap() = Some(InstallStatus::Active {
-        code_hash: basal_core::ids::hex(&cards[8].code_hash),
-        scope: None,
-    });
-    install_notices(&server, &rt, 1..=1).await;
-    install_engine(&rt).pass().unwrap();
-    assert_eq!(
-        rt.flow("control-flow").unwrap().unwrap().approved_version,
-        Some(9)
-    );
-    assert_eq!(*host.statuses.lock().unwrap(), [9]);
-    for card in &cards[..8] {
-        assert_eq!(
-            rt.card(&card.card_id).unwrap().unwrap().state,
-            CardState::Stale
-        );
-    }
-}
-
-#[test]
-fn audit_install_startup_timeout_backs_off_and_retries_on_engine_pass() {
-    use basal_core::cards::CardState;
-    let dir = common::scratch("startup-install-retry");
-    let host = Arc::new(NoticeHost::default());
-    let rt = with_host(&dir.join("startup.db"), host.clone());
-    let card = pending_card(&rt, 1);
-    host.timeout.store(true, Ordering::SeqCst);
+    let rt = with_host(&path, host.clone());
     let engine = install_engine(&rt);
-    engine.pass().unwrap();
-    let mut now = 1000;
-    for delay in [30_000, 60_000, 120_000, 240_000, 480_000, 900_000, 900_000] {
-        now += delay;
-        assert_eq!(rt.next_wake_at(None).unwrap(), Some(now));
+    for now in [1001, 31_000, 86_401_000] {
         rt.config().clock.set(now);
         engine.pass().unwrap();
+        assert!(host.statuses.lock().unwrap().is_empty());
+        assert_eq!(
+            rt.flow("control-flow").unwrap().unwrap().approved_version,
+            None
+        );
+        for card in [&first, &second] {
+            assert_eq!(
+                rt.card(&card.card_id).unwrap().unwrap().state,
+                CardState::Pending
+            );
+        }
     }
-    host.timeout.store(false, Ordering::SeqCst);
-    *host.status.lock().unwrap() = Some(InstallStatus::Active {
-        code_hash: basal_core::ids::hex(&card.code_hash),
-        scope: None,
-    });
-    rt.config().clock.set(now + 900_000);
-    engine.pass().unwrap();
-    assert_eq!(*host.statuses.lock().unwrap(), [1; 9]);
-    assert_eq!(
-        rt.card(&card.card_id).unwrap().unwrap().state,
-        CardState::Approved
-    );
-    drop(engine);
-    drop(rt);
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn audit_install_startup_held_approves_matching_hash() {
-    use basal_core::cards::CardState;
-    let dir = common::scratch("startup-install-status");
-    let host = Arc::new(NoticeHost::default());
-    let rt = with_host(&dir.join("startup.db"), host.clone());
-    let held = pending_card(&rt, 1);
-    *host.status.lock().unwrap() = Some(InstallStatus::Held {
-        code_hash: basal_core::ids::hex(&held.code_hash),
-        reason: "scope_stale".into(),
-        stale_since_ms: Some(1),
-    });
-    install_engine(&rt).pass().unwrap();
-    assert_eq!(
-        rt.card(&held.card_id).unwrap().unwrap().state,
-        CardState::Approved
-    );
-    assert_eq!(
-        rt.flow("control-flow").unwrap().unwrap().approved_version,
-        Some(1)
-    );
-    drop(rt);
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn audit_install_startup_revoked_settles_without_approval() {
-    use basal_core::cards::CardState;
-    let dir = common::scratch("startup-install-revoked");
-    let host = Arc::new(NoticeHost::default());
-    let rt = with_host(&dir.join("startup.db"), host.clone());
-    let revoked = pending_card(&rt, 1);
-    *host.status.lock().unwrap() = Some(InstallStatus::Revoked {
-        code_hash: Some(basal_core::ids::hex(&revoked.code_hash)),
-    });
-    install_engine(&rt).pass().unwrap();
-    let revoked = rt.card(&revoked.card_id).unwrap().unwrap();
-    assert_eq!(revoked.state, CardState::Declined);
-    assert_eq!(revoked.rejected_reason.as_deref(), Some("revoked"));
-    assert_eq!(
-        rt.flow("control-flow").unwrap().unwrap().approved_version,
-        None
-    );
-    drop(rt);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
-async fn audit_install_notice_rotates_the_eight_card_window() {
+async fn malformed_retired_install_notice_is_acked_without_status_read() {
     let server = Server::start().await;
     let host = Arc::new(NoticeHost::default());
-    let rt = with_host(&server.dir.join("install-rotation.db"), host.clone());
-    let engine = install_engine(&rt);
-    for version in 1..=10 {
-        pending_card(&rt, version);
-    }
-    install_notices(&server, &rt, 1..=1).await;
-    engine.pass().unwrap();
-    assert_eq!(host.statuses.lock().unwrap().len(), 8);
-    host.statuses.lock().unwrap().clear();
-
-    rt.config().clock.set(1001);
-    install_notices(&server, &rt, 2..=2).await;
-    engine.pass().unwrap();
-    assert_eq!(*host.statuses.lock().unwrap(), [10, 8, 9, 1, 2, 3, 4, 5]);
-}
-
-#[tokio::test]
-async fn audit_install_unknown_card_expires_only_after_twenty_four_hours() {
-    use basal_core::cards::CardState;
-    let server = Server::start().await;
-    let host = Arc::new(NoticeHost::default());
-    let rt = with_host(&server.dir.join("install-expiry.db"), host.clone());
+    let rt = with_host(
+        &server.dir.join("malformed-obsolete-notice.db"),
+        host.clone(),
+    );
     let card = pending_card(&rt, 1);
-    let engine = install_engine(&rt);
-    let day = 24 * 60 * 60 * 1000;
-    rt.config().clock.set(1000 + day);
-    install_notices(&server, &rt, 1..=1).await;
-    engine.pass().unwrap();
-    assert_eq!(
-        rt.card(&card.card_id).unwrap().unwrap().state,
-        CardState::Pending
-    );
-
-    rt.config().clock.set(1001 + day);
-    install_notices(&server, &rt, 2..=2).await;
-    engine.pass().unwrap();
-    assert_eq!(
-        rt.card(&card.card_id).unwrap().unwrap().state,
-        CardState::Expired
-    );
-    assert_eq!(*host.statuses.lock().unwrap(), [1, 1]);
-}
-
-#[tokio::test]
-async fn install_change_notice_checks_status_on_engine_and_skips_settled_cards() {
-    let server = Server::start().await;
-    let host = Arc::new(NoticeHost::default());
-    let rt = with_host(&server.dir.join("install.db"), host.clone());
-    let engine = install_engine(&rt);
-    let card = pending_card(&rt, 1);
-    *host.status.lock().unwrap() = Some(InstallStatus::Declined {
-        code_hash: basal_core::ids::hex(&card.code_hash),
-    });
-    let subject = "ck.account.event.prefrontal.flow_install_changed.v1";
-    publish_control(
-        &server,
-        subject,
-        json!({"flow_id":"control-flow","seq":1}),
-        "install-change:1",
-    )
-    .await;
-    let mut consumer = bind(&server.bus, STREAM).await.unwrap();
-    let messages = pull(&consumer).await.unwrap();
-    commit_batch(rt.clone(), &messages, true).await.unwrap();
-    engine.pass().unwrap();
-    assert_eq!(*host.statuses.lock().unwrap(), vec![1]);
-    assert_eq!(
-        rt.card(&card.card_id).unwrap().unwrap().state,
-        basal_core::cards::CardState::Declined
-    );
-    assert_eq!(consumer.info().await.unwrap().num_ack_pending, 0);
-    publish_control(
-        &server,
-        subject,
-        json!({"flow_id":"control-flow","seq":2}),
-        "install-change:2",
-    )
-    .await;
-    let messages = pull(&consumer).await.unwrap();
-    commit_batch(rt, &messages, true).await.unwrap();
-    engine.pass().unwrap();
-    assert_eq!(host.statuses.lock().unwrap().len(), 1);
-    assert_eq!(consumer.info().await.unwrap().num_ack_pending, 0);
-}
-
-#[tokio::test]
-async fn malformed_install_change_is_acked_without_status_read() {
-    let subject = "ck.account.event.prefrontal.flow_install_changed.v1";
-    let warnings_before = super::reader::warning_count_for(subject);
-    let server = Server::start().await;
-    let host = Arc::new(NoticeHost::default());
-    let rt = with_host(&server.dir.join("invalid-install.db"), host.clone());
-    pending_card(&rt, 1);
-    publish_control(
+    publish_control_body(
         &server,
         "ck.account.event.prefrontal.flow_install_changed.v1",
-        json!({"flow_id":"control-flow","seq":"invalid"}),
-        "bad-install:1",
+        "not JSON",
+        "obsolete",
     )
     .await;
     let mut consumer = bind(&server.bus, STREAM).await.unwrap();
     let messages = pull(&consumer).await.unwrap();
-    commit_batch(rt, &messages, true).await.unwrap();
-    assert!(host.statuses.lock().unwrap().is_empty());
-    assert_eq!(consumer.info().await.unwrap().num_ack_pending, 0);
+    assert_eq!(messages.len(), 1);
+    let report = commit_batch(rt.clone(), &messages, true).await.unwrap();
     assert_eq!(
-        super::reader::warning_count_for(subject) - warnings_before,
-        1
+        report,
+        Default::default(),
+        "not a recognized control notice"
+    );
+    assert_eq!(consumer.info().await.unwrap().num_ack_pending, 0);
+    install_engine(&rt).pass().unwrap();
+    assert!(host.statuses.lock().unwrap().is_empty());
+    assert_eq!(
+        rt.card(&card.card_id).unwrap().unwrap().state,
+        basal_core::cards::CardState::Pending
     );
 }
 
@@ -950,17 +744,4 @@ async fn a_wake_with_extra_fields_still_reaches_custody() {
         Some((30, true))
     );
     assert_eq!(consumer.info().await.unwrap().num_ack_pending, 0);
-}
-
-#[tokio::test]
-async fn install_change_checks_newest_first_and_caps_at_eight_per_pass() {
-    let server = Server::start().await;
-    let host = Arc::new(NoticeHost::default());
-    let rt = with_host(&server.dir.join("many-installs.db"), host.clone());
-    for version in 1..=9 {
-        pending_card(&rt, version);
-    }
-    install_notices(&server, &rt, 1..=1).await;
-    install_engine(&rt).pass().unwrap();
-    assert_eq!(*host.statuses.lock().unwrap(), [9, 1, 2, 3, 4, 5, 6, 7]);
 }

@@ -1050,7 +1050,23 @@ fn write_staged(
                 Ok(row) => row,
                 Err(m) => return rejected(m),
             };
-            if let Err(error) = insert(tx, "INSERT", table, columns, row, &[]) {
+            let current_version = if kind == "instance" {
+                // Old move streams carry the materialized version on the
+                // flow record rather than the template instance record.
+                let flow_id = record["flow_id"].as_str();
+                let version: Option<i64> = tx.query_row(
+                    "SELECT approved_version FROM flows WHERE flow_id=?1",
+                    [flow_id],
+                    |r| r.get(0),
+                )?;
+                vec![(
+                    "current_version",
+                    version.map_or(SqlValue::Null, SqlValue::Integer),
+                )]
+            } else {
+                Vec::new()
+            };
+            if let Err(error) = insert(tx, "INSERT", table, columns, row, &current_version) {
                 return Ok(Err(ActivateRefusal::Rejected(error.to_string())));
             }
         }

@@ -143,7 +143,7 @@ fn approved_and_revoked_runs_need_no_prefrontal() {
     let flow = rt.flow(FLOW).unwrap().unwrap();
     assert_eq!(flow.approved_version, None);
     assert!(!flow.enabled);
-    assert_eq!(flow.disabled_by.as_deref(), Some("core"));
+    assert_eq!(flow.disabled_by.as_deref(), Some("basal"));
     assert!(rt.decision_cards().unwrap().is_empty());
     assert!(matches!(
         rt.admit_trigger(FLOW, "after", JsonText::null()).unwrap(),

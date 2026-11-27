@@ -1,5 +1,4 @@
-//! End-to-end gate checks against local approvals and catalog reports, plus
-//! compatibility fixtures for the former prefrontal install protocol.
+//! End-to-end gate checks against local approvals and catalog reports.
 
 mod common;
 mod wire;
@@ -25,47 +24,30 @@ fn manifest() -> Value {
     json!({"id":FLOW,"version":1,"explanation":"Exercises the declared trigger and grants for a test, without additional effects.","purpose":"Report to Synapse","trigger":{"schedule":{"interval":"1h"}},"sinks":[{"agent":"SYNAPSE","digest_max":"piggyback"}],"ops":[{"module":"mock","op":"echo"}]})
 }
 
-/// A module whose host reaches the fake core over the wire, with the
-/// install gate on, as production runs.
-fn gated(fake: &Arc<Fake>, tag: &str) -> (common::Fixture, Arc<CoreConsent>) {
-    gated_with_options(fake, tag, common::Options::default())
-}
-
-fn gated_with_worker(fake: &Arc<Fake>, tag: &str) -> (common::Fixture, Arc<CoreConsent>) {
-    gated_with_options(fake, tag, common::Options::with_worker())
-}
-
-fn gated_with_options(
-    fake: &Arc<Fake>,
-    tag: &str,
-    options: common::Options,
-) -> (common::Fixture, Arc<CoreConsent>) {
-    let consent = Arc::new(CoreConsent::new(fake.clone()));
+fn gated(fake: &Arc<Fake>, tag: &str) -> common::Fixture {
+    fake.list_consent_provider();
     let catalog = Arc::new(SubcCatalog::new(fake.clone()));
-    let hosts = Hosts {
-        transport: Arc::new(basal_module::unconfigured::UnconfiguredTransport),
-        host: Arc::new(RoutingHost::new(
-            Arc::new(ModuleOpsHost::new(fake.clone(), catalog.clone())),
-            Arc::new(CoreHost::new(fake.clone())),
-        )),
-        catalog,
-        consent: consent.clone(),
-        hooks: Arc::new(NoHooks),
-    };
-    let f = common::fixture(
+    common::fixture(
         tag,
         common::Options {
-            hosts: Some(hosts),
+            hosts: Some(Hosts {
+                transport: Arc::new(basal_module::unconfigured::UnconfiguredTransport),
+                host: Arc::new(RoutingHost::new(
+                    Arc::new(ModuleOpsHost::new(fake.clone(), catalog.clone())),
+                    Arc::new(CoreHost::new(fake.clone())),
+                )),
+                catalog,
+                consent: Arc::new(CoreConsent::new(fake.clone())),
+                hooks: Arc::new(NoHooks),
+            }),
             install_gate: InstallGate::Core,
-            ..options
+            dry_run_max_fires: Some(0),
+            ..common::Options::with_worker()
         },
-    );
-    (f, consent)
+    )
 }
 
-/// Seeds local approval so these tests isolate activation-time status checks.
-/// `in_core` says whether core also holds the approved install.
-fn install_approved(f: &common::Fixture, fake: &Fake, _consent: &CoreConsent, in_core: bool) {
+fn install_approved(f: &common::Fixture) {
     let reply = common::install(f, &Caller::Operator, SCRIPT, &manifest());
     f.module
         .rt
@@ -75,9 +57,6 @@ fn install_approved(f: &common::Fixture, fake: &Fake, _consent: &CoreConsent, in
             "fixture",
         )
         .unwrap();
-    if in_core {
-        fake.approve_install(FLOW, 1);
-    }
 }
 
 fn health_entry(f: &common::Fixture) -> Value {
@@ -91,124 +70,22 @@ fn health_entry(f: &common::Fixture) -> Value {
         .expect("the flow is listed")
 }
 
-fn status_calls(fake: &Fake) -> Vec<Value> {
-    fake.calls("flow.install_status")
-}
-
-fn revoke_hint(
-    f: &common::Fixture,
-    caller: &Caller,
-    flow: &str,
-) -> Result<Value, basal_module::ops::OpError> {
-    f.module.handle(caller, "flow.install_revoked", json!({
-        "flow_id":flow, "version":1,
-        "code_hash":basal_core::ids::hex(&basal_core::ids::code_hash(SCRIPT, &manifest().to_string()))
-    }))
-}
-
 #[test]
-fn revocation_hint_checks_status_and_ignores_active() {
+fn retired_revocation_hint_cannot_change_local_approval() {
     let fake = Fake::new();
-    let (f, consent) = gated(&fake, "revoke-active");
-    install_approved(&f, &fake, &consent, true);
-    assert_eq!(revoke_hint(&f, &Caller::Core, FLOW).unwrap(), json!({}));
-    assert_eq!(status_calls(&fake).len(), 1);
-    assert_eq!(health_entry(&f)["state"], "enabled");
-    assert!(
-        f.module
-            .rt
-            .store()
-            .read(|c| basal_core::install::revocation(c, FLOW, 1))
-            .unwrap()
-            .is_none()
-    );
-}
-
-#[test]
-fn revocation_hint_is_core_only_and_strictly_decoded() {
-    let fake = Fake::new();
-    let (f, _) = gated(&fake, "revoke-caller");
-    assert_eq!(
-        revoke_hint(&f, &Caller::Operator, FLOW).unwrap_err().code,
-        "not_permitted"
-    );
-    assert_eq!(
-        f.module
-            .handle(
-                &Caller::Core,
+    let f = gated(&fake, "revoke-hint-removed");
+    install_approved(&f);
+    for caller in [Caller::Core, Caller::Operator] {
+        for (flow, version, hash) in [(FLOW, 1, "cd".repeat(32)), ("unknown", 0, "bad".into())] {
+            let result = f.module.handle(
+                &caller,
                 "flow.install_revoked",
-                json!({"flow_id":FLOW,"version":0,"code_hash":"bad"})
-            )
-            .unwrap_err()
-            .code,
-        "invalid_params"
-    );
-    assert!(status_calls(&fake).is_empty());
-}
-
-#[test]
-fn revocation_hint_unknown_and_repeated_are_noops() {
-    let fake = Fake::new();
-    let (f, consent) = gated(&fake, "revoke-repeat");
-    assert_eq!(
-        revoke_hint(&f, &Caller::Core, "missing").unwrap(),
-        json!({})
-    );
-    assert!(status_calls(&fake).is_empty());
-    install_approved(&f, &fake, &consent, true);
-    fake.revoke_install(FLOW, 1);
-    assert_eq!(revoke_hint(&f, &Caller::Core, FLOW).unwrap(), json!({}));
-    assert_eq!(revoke_hint(&f, &Caller::Core, FLOW).unwrap(), json!({}));
-    assert_eq!(status_calls(&fake).len(), 1);
-    assert_eq!(health_entry(&f)["state"], "unapproved");
-}
-
-#[test]
-fn revocation_hint_never_approved_is_a_noop() {
-    let fake = Fake::new();
-    let (f, _) = gated(&fake, "revoke-unapproved");
-    common::install(&f, &Caller::Operator, SCRIPT, &manifest());
-    assert_eq!(revoke_hint(&f, &Caller::Core, FLOW).unwrap(), json!({}));
-    assert!(status_calls(&fake).is_empty());
-    assert!(
-        f.module
-            .rt
-            .store()
-            .read(|c| basal_core::install::revocation(c, FLOW, 1))
-            .unwrap()
-            .is_none()
-    );
-}
-
-#[test]
-fn revocation_hint_unknown_status_and_mismatched_core_hash_revoke() {
-    for status in [
-        json!({"state":"unknown","code_hash":null}),
-        json!({"state":"active","code_hash":"cd".repeat(32)}),
-    ] {
-        let fake = Fake::new();
-        let (f, consent) = gated(&fake, "revoke-status");
-        install_approved(&f, &fake, &consent, true);
-        fake.enqueue("flow.install_status", vec![Ok(status)]);
-        assert_eq!(revoke_hint(&f, &Caller::Core, FLOW).unwrap(), json!({}));
-        assert_eq!(status_calls(&fake).len(), 1);
-        assert_eq!(health_entry(&f)["state"], "unapproved");
+                json!({"flow_id":flow,"version":version,"code_hash":hash}),
+            );
+            assert_eq!(result.unwrap_err().code, "unknown_method");
+        }
     }
-}
-
-#[test]
-fn revocation_hint_unreachable_is_retryable_and_changes_nothing() {
-    let fake = Fake::new();
-    let (f, consent) = gated(&fake, "revoke-offline");
-    install_approved(&f, &fake, &consent, true);
-    fake.enqueue(
-        "flow.install_status",
-        vec![Err(WireError::NeverSent("offline".into()))],
-    );
-    let error = revoke_hint(&f, &Caller::Core, FLOW).unwrap_err();
-    assert_eq!(error.code, "core_unavailable");
-    assert_eq!(error.detail, Some(json!({"retryable":true})));
-    assert_eq!(status_calls(&fake).len(), 1);
+    assert!(fake.calls("flow.install_status").is_empty());
     assert_eq!(health_entry(&f)["state"], "enabled");
     assert!(
         f.module
@@ -218,6 +95,26 @@ fn revocation_hint_unreachable_is_retryable_and_changes_nothing() {
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn repeating_a_local_revocation_does_not_publish_twice() {
+    let f = local_fixture("revoke-repeat");
+    revoke_locally(&f);
+    let repeated = f
+        .module
+        .rt
+        .store()
+        .write(|tx| basal_core::install::revoke(tx, FLOW, 1, "duplicate", common::T0))
+        .unwrap();
+    assert!(!repeated);
+    let events = f.module.rt.pending_version_events(10).unwrap();
+    let states: Vec<Value> = events
+        .iter()
+        .map(|event| serde_json::from_str::<Value>(&event.body).unwrap()["state"].clone())
+        .collect();
+    assert_eq!(states, ["active", "revoked"]);
+    assert_eq!(health_entry(&f)["state"], "unapproved");
 }
 
 /// Asserts the run never activated and was cancelled, and that `flow.health`
@@ -374,99 +271,99 @@ fn local_revocation_raises_no_reenable_card_and_new_approval_brings_the_flow_bac
 }
 
 #[test]
-fn unknown_in_core_cancels_the_run() {
-    let fake = Fake::new();
-    let (f, consent) = gated(&fake, "gate-wire-unknown");
-    install_approved(&f, &fake, &consent, false);
-    let run_id = common::admit(&f, FLOW, "one");
-    f.module.engine.run_until_idle(20).expect("idle");
-    assert_cancelled_and_unapproved(&f, &run_id);
-}
-
-#[test]
-fn unapproved_core_states_close_the_activation_gate_like_unknown() {
+fn unapproved_local_card_states_keep_the_run_pending() {
+    use basal_core::run_records::State;
     for state in ["pending", "declined", "expired", "rejected"] {
         let fake = Fake::new();
-        let (f, consent) = gated(&fake, "gate-not-approved");
-        install_approved(&f, &fake, &consent, true);
-        fake.enqueue("flow.install_status", vec![Ok(json!({"state":state,"code_hash":basal_core::ids::hex(&basal_core::ids::code_hash(SCRIPT, &manifest().to_string()))}))]);
-        let run = common::admit(&f, FLOW, "one");
+        let f = gated(&fake, "gate-not-approved");
+        common::install(&f, &Caller::Operator, SCRIPT, &manifest());
+        f.module
+            .rt
+            .store()
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE install_cards SET state=?1,
+                decided_by=CASE WHEN ?1='pending' THEN NULL ELSE 'operator' END,
+                decided_at=CASE WHEN ?1='pending' THEN NULL ELSE ?3 END WHERE flow_id=?2",
+                    rusqlite::params![state, FLOW, common::T0],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        // Admission normally refuses this version. Simulate a run already
+        // queued so we can distinguish a deferred activation from dispatch.
+        f.module
+            .rt
+            .fixture_run(
+                "queued",
+                FLOW,
+                1,
+                SCRIPT,
+                &manifest().to_string(),
+                State::new(common::T0),
+            )
+            .unwrap();
+        f.module.rt.set_test_flow_head_ready(FLOW, 1, true);
         f.module.engine.run_until_idle(20).unwrap();
-        assert_cancelled_and_unapproved(&f, &run);
-        assert_eq!(status_calls(&fake).len(), 1);
+        assert_eq!(f.module.rt.run("queued").unwrap().state, RunState::Pending);
+        assert_eq!(f.module.rt.activation_count("queued").unwrap(), 0);
+        assert!(health_entry(&f)["approved_version"].is_null());
+        assert!(fake.calls("flow.install_status").is_empty());
     }
 }
 
-/// Core unreachable: the run stays pending, the engine's passes do not ask
-/// again inside the backoff (no loop of questions), and once core answers
-/// after the backoff the run activates.
 #[test]
-fn unreachable_core_keeps_the_run_pending_without_a_hot_loop() {
+fn missing_head_slot_keeps_run_pending_without_a_hot_loop() {
     let fake = Fake::new();
-    let (f, consent) = gated_with_worker(&fake, "gate-wire-unreachable");
-    install_approved(&f, &fake, &consent, true);
-    fake.enqueue(
-        "flow.install_status",
-        vec![
-            Err(WireError::Unknown("timed out".into())),
-            Err(WireError::NeverSent("connection refused".into())),
-        ],
-    );
+    let f = gated(&fake, "gate-no-slot");
+    install_approved(&f);
     let run_id = common::admit(&f, FLOW, "one");
     f.module
         .engine
         .run_until_idle(20)
-        .expect("a deferred run is not progress, so the engine goes idle");
+        .expect("a deferred run is not progress");
     for _ in 0..10 {
-        f.module.engine.pass().expect("pass");
+        f.module.engine.pass().unwrap();
         f.module.engine.wait_quiet();
+        assert!(f.module.rt.startable().unwrap().is_empty());
     }
-    assert_eq!(
-        status_calls(&fake).len(),
-        1,
-        "asked once inside the backoff"
-    );
-    let run = f.module.rt.run(&run_id).expect("run");
-    assert_eq!(run.state, RunState::Pending, "{run:#?}");
+    let run = f.module.rt.run(&run_id).unwrap();
+    assert_eq!(run.state, RunState::Pending);
     assert_eq!(run.error_kind, None);
-
+    assert_eq!(f.module.rt.activation_count(&run_id).unwrap(), 0);
     f.clock.advance(1_000);
-    f.module.engine.run_until_idle(20).expect("idle");
-    assert_eq!(status_calls(&fake).len(), 2);
+    f.module.engine.run_until_idle(20).unwrap();
     assert_eq!(f.module.rt.run(&run_id).unwrap().state, RunState::Pending);
-
-    f.clock.advance(2_000);
-    f.module.engine.run_until_idle(20).expect("idle");
-    assert_eq!(status_calls(&fake).len(), 3);
+    f.module.rt.set_test_flow_head_ready(FLOW, 1, true);
+    f.clock.advance(1_999);
+    assert!(f.module.rt.startable().unwrap().is_empty());
+    f.clock.advance(1);
+    f.module.engine.run_until_idle(20).unwrap();
     assert_eq!(f.module.rt.run(&run_id).unwrap().state, RunState::Succeeded);
+    assert_eq!(f.module.rt.activation_count(&run_id).unwrap(), 1);
+    assert!(fake.calls("flow.install_status").is_empty());
 }
 
 #[test]
-fn core_gate_runs_before_the_first_catalog_snapshot() {
-    let fake = Fake::new();
-    let (f, consent) = gated(&fake, "gate-before-snapshot");
-    install_approved(&f, &fake, &consent, true);
-    *fake.catalog.lock().unwrap() = json!({"generation":2,"modules":[]});
-    let run_id = common::admit(&f, FLOW, "before-snapshot");
-    f.module.engine.run_until_idle(20).expect("idle");
-    assert_eq!(fake.calls_to("prefrontal", "flow.install_status").len(), 1);
-    assert_eq!(f.module.rt.run(&run_id).unwrap().state, RunState::Succeeded);
+fn local_gate_does_not_need_a_prefrontal_status_reply() {
+    for upstream in [
+        Ok(json!({"state":"unknown","code_hash":null})),
+        Ok(json!({"state":"active"})),
+        Err(WireError::NeverSent("offline".into())),
+    ] {
+        let fake = Fake::new();
+        let f = gated(&fake, "gate-no-upstream");
+        install_approved(&f);
+        f.module.rt.set_test_flow_head_ready(FLOW, 1, true);
+        fake.enqueue("flow.install_status", vec![upstream]);
+        *fake.catalog.lock().unwrap() = json!({"generation":2,"modules":[]});
+        let run_id = common::admit(&f, FLOW, "one");
+        f.module.engine.run_until_idle(20).unwrap();
+        assert_eq!(f.module.rt.run(&run_id).unwrap().state, RunState::Succeeded);
+        assert_eq!(health_entry(&f)["state"], "enabled");
+        assert!(fake.calls("flow.install_status").is_empty());
+    }
 }
-
-/// A reply basal cannot read is no answer: the run waits, nothing is
-/// revoked.
-#[test]
-fn an_undecodable_reply_defers_the_run() {
-    let fake = Fake::new();
-    let (f, consent) = gated(&fake, "gate-wire-undecodable");
-    install_approved(&f, &fake, &consent, true);
-    fake.enqueue("flow.install_status", vec![Ok(json!({"state": "active"}))]);
-    let run_id = common::admit(&f, FLOW, "one");
-    f.module.engine.run_until_idle(20).expect("idle");
-    assert_eq!(f.module.rt.run(&run_id).unwrap().state, RunState::Pending);
-    assert_eq!(health_entry(&f)["state"], "enabled");
-}
-
 fn catalog_instance(tag: &str) -> (common::Fixture, String) {
     let f = common::fixture(tag, common::Options::with_worker());
     let manifest = json!({"id":"hold-parent","version":1,"purpose":"Check a local catalog hold",
@@ -720,20 +617,19 @@ fn install_status_replies_decode_strictly() {
     assert!(CoreHost::new(fake.clone()).install_status(FLOW, 1).is_err());
 }
 
-/// `placement` is left out of the `flow_install` request when the manifest
-/// states none (core renders "not stated") and sent when it does.
+/// A flow install card sent to Cingulate spells an unstated placement as null.
 #[test]
-fn placement_is_sent_only_when_the_manifest_states_one() {
+fn cingulate_card_renders_only_manifest_placement() {
     let fake = Fake::new();
-    let (f, _consent) = gated(&fake, "gate-wire-placement");
+    let f = gated(&fake, "gate-wire-placement");
     common::install(&f, &Caller::Operator, SCRIPT, &manifest());
-    let sent = fake.calls("flow.install_request")[0]["params"]["flow_install"].clone();
-    assert!(sent.get("placement").is_none(), "{sent:#}");
+    let sent = fake.install_requests().remove(0);
+    assert_eq!(sent["flow_install"].get("placement"), Some(&Value::Null));
 
     let mut placed = manifest();
     placed["id"] = json!("placed-flow");
     placed["placement"] = json!("machine:local");
     common::install(&f, &Caller::Operator, SCRIPT, &placed);
-    let sent = fake.calls("flow.install_request")[1]["params"]["flow_install"].clone();
-    assert_eq!(sent["placement"], "machine:local");
+    let sent = fake.install_requests().remove(1);
+    assert_eq!(sent["flow_install"]["placement"], "machine:local");
 }
