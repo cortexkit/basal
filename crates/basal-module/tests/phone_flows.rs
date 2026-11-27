@@ -686,10 +686,9 @@ fn refusal(f: &Fixture, caller: &Caller, method: &str, params: Value) -> Value {
 
 fn held_vectors() -> BTreeMap<String, Value> {
     use basal_core::{InstallGate, RunState, run_records::State};
-    use basal_host::InstallStatus;
 
     // Keep the gated fixture separate so the existing ungated samples retain
-    // their flow set and bytes. Only the core-held run reaches these readers.
+    // their flow set and bytes. Only the held run reaches these readers.
     let f = fixture(
         "phone-vectors-held",
         Options {
@@ -712,18 +711,27 @@ fn held_vectors() -> BTreeMap<String, Value> {
             State::new(T0),
         )
         .unwrap();
-    let hash = basal_core::ids::hex(&f.module.rt.run(run).unwrap().code_hash);
+    let hash = f.module.rt.run(run).unwrap().code_hash;
+    // Keep the pinned install history for the phone projection. The current
+    // approval and catalog hold are now sourced from the instance's package.
+    f.module.rt.store().write(|tx| {
+        tx.execute("INSERT INTO package_versions(package,version,code_hash,manifest,script,registered_at)
+            VALUES ('phone-hold-parent',1,?1,?2,'return 1;',?3)",
+            params![hash.as_slice(),manifest(flow,None).to_string(),T0])?;
+        tx.execute("INSERT INTO package_approvals(package,version,code_hash,install_id,state)
+            VALUES ('phone-hold-parent',1,?1,'parent-held-install','approved')", [hash.as_slice()])?;
+        tx.execute("UPDATE flows SET package='phone-hold-parent' WHERE flow_id=?1",[flow])?;
+        tx.execute("INSERT INTO instance_install_ids(flow_id,version,install_id) VALUES (?1,1,'held-instance-install')",[flow])?;
+        Ok(())
+    }).unwrap();
+    f.module.rt.set_test_flow_head_ready(flow, 1, true);
     let mut values = BTreeMap::new();
     for (suffix, since) in [("held", Some(T0 - 60_000)), ("held-no-since", None)] {
-        f.mock.set_install_status(
-            flow,
-            1,
-            Some(InstallStatus::Held {
-                code_hash: hash.clone(),
-                reason: "catalog_status_stale".into(),
-                stale_since_ms: since,
-            }),
-        );
+        let catalog = json!({"code":"catalog_status_stale","stale_since_ms":since});
+        f.module.rt.store().write(|tx| {
+            Ok(tx.execute("UPDATE package_approvals SET catalog_held=1,catalog=?1 WHERE package='phone-hold-parent' AND version=1",
+                [catalog.to_string()])?)
+        }).unwrap();
         f.module.engine.run_until_idle(20).unwrap();
         assert_eq!(f.module.rt.run(run).unwrap().state, RunState::Pending);
         values.insert(
