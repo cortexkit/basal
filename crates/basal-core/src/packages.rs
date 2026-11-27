@@ -1,7 +1,7 @@
 //! Immutable package bytes and generation-ordered persona instances.
 //! Instances share code, never state: all state remains keyed by flow id.
 
-use basal_host::consent::InstallKind;
+use basal_host::{consent::InstallKind, core_identity::CORE_PRINCIPAL};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -22,6 +22,9 @@ pub enum PackageError {
         code: &'static str,
         current: Option<i64>,
     },
+    OwnedByOtherModule {
+        owner: String,
+    },
     Install(InstallError),
     Store(CoreError),
 }
@@ -30,6 +33,78 @@ fn refused(code: &'static str) -> PackageError {
     PackageError::Refused {
         code,
         current: None,
+    }
+}
+
+/// The daemon-attested caller admitted to reconcile package instances.
+#[derive(Clone, Copy)]
+pub enum PackageReconciler<'a> {
+    Core,
+    Module(&'a str),
+}
+
+impl PackageReconciler<'_> {
+    fn owns(self, owner: &str) -> bool {
+        match self {
+            Self::Core => owner == CORE_PRINCIPAL,
+            Self::Module(id) => owner.strip_prefix("reserved:") == Some(id),
+        }
+    }
+}
+
+/// Registration also admits the operator, without transferring existing ownership.
+#[derive(Clone, Copy)]
+pub enum PackageRegistrar<'a> {
+    Reconciler(PackageReconciler<'a>),
+    Operator,
+}
+
+impl PackageRegistrar<'_> {
+    fn owner_label(self) -> String {
+        match self {
+            Self::Reconciler(PackageReconciler::Core) => CORE_PRINCIPAL.into(),
+            Self::Reconciler(PackageReconciler::Module(id)) => format!("reserved:{id}"),
+            Self::Operator => "operator".into(),
+        }
+    }
+
+    fn check_owner(self, conn: &Connection, package: &str) -> Result<bool, PackageError> {
+        let Some(owner) = package_owner(conn, package)? else {
+            return Ok(true);
+        };
+        match self {
+            Self::Reconciler(caller) if !caller.owns(&owner) => {
+                Err(PackageError::OwnedByOtherModule { owner })
+            }
+            _ => Ok(false),
+        }
+    }
+}
+
+fn package_owner(conn: &Connection, package: &str) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT owner FROM package_owners WHERE package=?1",
+        [package],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+fn check_instance_owner(
+    conn: &Connection,
+    package: &str,
+    caller: PackageReconciler<'_>,
+) -> Result<(), PackageError> {
+    match (package_owner(conn, package)?, caller) {
+        (None, PackageReconciler::Core) => Ok(()),
+        (None, PackageReconciler::Module(_)) => Err(refused("package_unregistered")),
+        (Some(owner), caller)
+            if caller.owns(&owner)
+                || (matches!(caller, PackageReconciler::Core) && owner == "operator") =>
+        {
+            Ok(())
+        }
+        (Some(owner), _) => Err(PackageError::OwnedByOtherModule { owner }),
     }
 }
 
@@ -465,6 +540,39 @@ impl Runtime {
         text: &str,
         catalog: Option<&CatalogRegistration>,
     ) -> Result<Registration, PackageError> {
+        self.register_package_as(
+            PackageRegistrar::Reconciler(PackageReconciler::Core),
+            script,
+            text,
+            catalog,
+        )
+    }
+
+    pub fn register_package_as(
+        &self,
+        caller: PackageRegistrar<'_>,
+        script: &str,
+        text: &str,
+        catalog: Option<&CatalogRegistration>,
+    ) -> Result<Registration, PackageError> {
+        self.register_package_inner(
+            caller,
+            script,
+            text,
+            catalog,
+            #[cfg(test)]
+            || {},
+        )
+    }
+
+    fn register_package_inner(
+        &self,
+        caller: PackageRegistrar<'_>,
+        script: &str,
+        text: &str,
+        catalog: Option<&CatalogRegistration>,
+        #[cfg(test)] before_decide: impl FnOnce(),
+    ) -> Result<Registration, PackageError> {
         if script.len() > basal_proto::MAX_SCRIPT_BYTES {
             return Err(PackageError::Install(InstallError::ScriptTooLarge {
                 bytes: script.len(),
@@ -476,17 +584,25 @@ impl Runtime {
         if manifest.id.len() > MAX_PACKAGE_ID_BYTES {
             return Err(refused("package_id_too_long"));
         }
-        if let Some(catalog) = catalog {
-            catalog.validate(&manifest)?;
-        }
         let hash = code_hash(script, text);
         let intake_error = manifest
             .check_for_intake(crate::manifest::IntakeKind::Package)
             .err();
-        let check = |conn: &Connection| {
-            registration_needs_validation(conn, &manifest, &hash, intake_error.as_ref(), catalog)
+        let check = |conn: &Connection| -> Result<_, PackageError> {
+            let unowned = caller.check_owner(conn, &manifest.id)?;
+            if let Some(catalog) = catalog {
+                catalog.validate(&manifest)?;
+            }
+            let (new, needs_validation) = registration_needs_validation(
+                conn,
+                &manifest,
+                &hash,
+                intake_error.as_ref(),
+                catalog,
+            )?;
+            Ok((new, needs_validation, unowned))
         };
-        let (new, needs_validation) = self.store().read(|conn| Ok(check(conn)))??;
+        let (new, needs_validation, unowned) = self.store().read(|conn| Ok(check(conn)))??;
         let registration = |new, validated_for_card| Registration {
             package: manifest.id.clone(),
             version: manifest.version,
@@ -494,15 +610,16 @@ impl Runtime {
             new,
             validated_for_card,
         };
-        if !needs_validation {
-            return Ok(registration(false, false));
+        let validation = needs_validation
+            .then(|| self.validate_package_catalog(&manifest))
+            .transpose()?;
+        if !new && !unowned {
+            return Ok(registration(false, needs_validation));
         }
-        let validation = self.validate_package_catalog(&manifest)?;
-        if !new {
-            return Ok(registration(false, true));
-        }
+        #[cfg(test)]
+        before_decide();
         decide(self, |tx| {
-            let (new, _) = check(tx)?;
+            let (new, _, unowned) = check(tx)?;
             if new {
                 let (install_id, values) = match catalog {
                     Some(catalog) => (
@@ -517,10 +634,19 @@ impl Runtime {
                     tx,
                     &manifest.id,
                     manifest.version,
-                    &validation.tool_policies,
+                    &validation
+                        .as_ref()
+                        .expect("new version was validated")
+                        .tool_policies,
                 )?;
             }
-            Ok(registration(new, true))
+            if unowned {
+                tx.execute(
+                    "INSERT INTO package_owners (package, owner) VALUES (?1, ?2)",
+                    params![manifest.id, caller.owner_label()],
+                )?;
+            }
+            Ok(registration(new, needs_validation))
         })
     }
 
@@ -592,6 +718,16 @@ impl Runtime {
         })?.ok_or_else(|| refused("package_unknown"))
     }
 
+    /// Check package ownership before inspecting any state about the target agent.
+    pub fn check_package_instance_owner(
+        &self,
+        caller: PackageReconciler<'_>,
+        package: &str,
+    ) -> Result<(), PackageError> {
+        self.store()
+            .read(|conn| Ok(check_instance_owner(conn, package, caller)))?
+    }
+
     pub fn ensure_instance(
         &self,
         package: &str,
@@ -599,12 +735,25 @@ impl Runtime {
         agent: &str,
         incoming: i64,
     ) -> Result<Value, PackageError> {
-        if let Some(code) = self
-            .store()
-            .read(|conn| version_refusal(conn, package, version, true))?
-        {
-            return Err(refused(code));
-        }
+        self.ensure_instance_as(PackageReconciler::Core, package, version, agent, incoming)
+    }
+
+    pub fn ensure_instance_as(
+        &self,
+        caller: PackageReconciler<'_>,
+        package: &str,
+        version: u32,
+        agent: &str,
+        incoming: i64,
+    ) -> Result<Value, PackageError> {
+        self.store().read(|conn| {
+            Ok(check_instance_owner(conn, package, caller).and_then(|()| {
+                match version_refusal(conn, package, version, true)? {
+                    Some(code) => Err(refused(code)),
+                    None => Ok(()),
+                }
+            }))
+        })??;
         use crate::agent_retirement as identity;
         let seen = identity::before_read(self, agent)?;
         // The catalog may page core's agent list over the network. Resolve it
@@ -616,6 +765,7 @@ impl Runtime {
             .agent_id(agent)
             .map(|id| id.as_deref() == Some(agent));
         let commit = |tx: &Transaction<'_>, reconfirmed| {
+            check_instance_owner(tx, package, caller)?;
             if let Some(code) = version_refusal(tx, package, version, true)? {
                 return Err(refused(code));
             }
@@ -746,9 +896,41 @@ impl Runtime {
         agent: &str,
         incoming: i64,
     ) -> Result<Value, PackageError> {
+        self.remove_instance_as(PackageReconciler::Core, package, agent, incoming)
+    }
+
+    pub fn remove_instance_as(
+        &self,
+        caller: PackageReconciler<'_>,
+        package: &str,
+        agent: &str,
+        incoming: i64,
+    ) -> Result<Value, PackageError> {
+        self.remove_instance_inner(
+            caller,
+            package,
+            agent,
+            incoming,
+            #[cfg(test)]
+            || {},
+        )
+    }
+
+    fn remove_instance_inner(
+        &self,
+        caller: PackageReconciler<'_>,
+        package: &str,
+        agent: &str,
+        incoming: i64,
+        #[cfg(test)] before_decide: impl FnOnce(),
+    ) -> Result<Value, PackageError> {
+        self.check_package_instance_owner(caller, package)?;
+        #[cfg(test)]
+        before_decide();
         let mut changed_liveness = false;
         let mut targets = Vec::new();
         decide(self, |tx| {
+            check_instance_owner(tx, package, caller)?;
             if let Some(reply) = generation(tx, package, agent, incoming, "remove", None)? {
                 return Ok(reply);
             }
@@ -781,6 +963,10 @@ impl Runtime {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "package_ownership_tests.rs"]
+mod ownership_tests;
 
 #[cfg(test)]
 mod catalog_status_tests {

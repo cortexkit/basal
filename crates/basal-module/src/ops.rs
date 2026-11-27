@@ -14,8 +14,13 @@
 //! | `flow.instantiate` | yes, with `agent_id` | no | for itself only | for itself only | yes, with `agent_id` |
 //! | `flow.instance.end` | any template instance | no | own template instances | no | any template instance |
 //! | `package.register` | yes | no | no | no | yes |
-//! | `package.get`, `package.catalog_status`, `flow.instance.ensure`, `flow.instance.remove` | no | no | no | no | yes |
+//! | `package.get`, `package.catalog_status` | no | no | no | no | yes |
+//! | `flow.instance.ensure`, `flow.instance.remove` | no | no | no | no | yes |
 //! | `attribution.read` | no | no | no | no | no (only attested `reserved:astrocyte`) |
+//!
+//! Modules on [`PERSONA_MODULES`] may also register, ensure and remove their
+//! own packages. Core may reconcile operator-owned packages, and operator
+//! registration does not take ownership of an existing package.
 //!
 //! The operator is the daemon-attested `reserved:callosum`; a local caller
 //! is an unscoped `direct` key-holder, which any local process can be (see
@@ -41,7 +46,7 @@ use std::{
 use basal_core::card_render;
 use basal_core::cards::{Filing, FilingAttempt};
 use basal_core::manifest::{Manifest, ManifestError, duration_ms};
-use basal_core::packages::CatalogPinState;
+use basal_core::packages::{CatalogPinState, PackageReconciler, PackageRegistrar};
 use basal_core::switch_refile::{Refile, Subject};
 use basal_core::{Actor, CoreError, InstallError, InstallRequest, Resolution};
 use basal_host::consent::{InstallKind, PreparedStatement};
@@ -51,7 +56,7 @@ use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::caller::{Caller, OPERATOR_MODULE};
+use crate::caller::{Caller, OPERATOR_MODULE, PERSONA_MODULES};
 use crate::card::{self, CardInput, code_hash_hex};
 use crate::dryrun::{DryRunError, DryRunRequest, DryRunner, DryTrigger, Mode};
 use crate::fatal::{Fatal, install_is_storage, is_storage};
@@ -713,14 +718,13 @@ impl Module {
     }
 
     fn op_package(&self, caller: &Caller, method: &str, params: Value) -> OpResult {
-        let permitted = *caller == Caller::Core
-            || (method == "package.register" && *caller == Caller::Operator);
-        if !permitted {
-            return Err(OpError::not_permitted(method, caller));
-        }
-        if method == "package.register" {
-            self.require_approvals_import()?;
-        }
+        let reconciler = || match caller {
+            Caller::Core => Ok(PackageReconciler::Core),
+            Caller::Module { module_id } if PERSONA_MODULES.contains(&module_id.as_str()) => {
+                Ok(PackageReconciler::Module(module_id))
+            }
+            _ => Err(OpError::not_permitted(method, caller)),
+        };
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Register {
@@ -751,6 +755,12 @@ impl Module {
         }
         let result = match method {
             "package.register" => {
+                let registrar = if *caller == Caller::Operator {
+                    PackageRegistrar::Operator
+                } else {
+                    PackageRegistrar::Reconciler(reconciler()?)
+                };
+                self.require_approvals_import()?;
                 if let Some(catalog) = params.get("catalog") {
                     if *caller != Caller::Core {
                         return Err(invalid_params("only core may supply catalog"));
@@ -762,7 +772,7 @@ impl Module {
                 let p: Register = serde_json::from_value(params).map_err(invalid_params)?;
                 let registered = self
                     .rt
-                    .register_package_with_catalog(&p.script, &p.manifest, p.catalog.as_ref())
+                    .register_package_as(registrar, &p.script, &p.manifest, p.catalog.as_ref())
                     .map_err(|e| self.package_error(e))?;
                 self.rt
                     .recheck_moved_flows_after(None, Some(&registered.package));
@@ -775,15 +785,26 @@ impl Module {
                 );
             }
             "package.get" => {
+                if *caller != Caller::Core {
+                    return Err(OpError::not_permitted(method, caller));
+                }
                 let p: Get = serde_json::from_value(params).map_err(invalid_params)?;
                 self.rt.get_package(&p.package, p.version)
             }
             "flow.instance.ensure" => {
+                let reconciler = reconciler()?;
                 let p: Ensure = serde_json::from_value(params).map_err(invalid_params)?;
+                self.rt
+                    .check_package_instance_owner(reconciler, &p.package)
+                    .map_err(|e| self.package_error(e))?;
                 self.refuse_moving(&p.agent_id)?;
-                let ensured =
-                    self.rt
-                        .ensure_instance(&p.package, p.version, &p.agent_id, p.generation);
+                let ensured = self.rt.ensure_instance_as(
+                    reconciler,
+                    &p.package,
+                    p.version,
+                    &p.agent_id,
+                    p.generation,
+                );
                 if ensured.is_ok() {
                     // A moved instance of this package may be approvable now.
                     self.rt.recheck_moved_flows_after(None, Some(&p.package));
@@ -791,10 +812,14 @@ impl Module {
                 ensured
             }
             "flow.instance.remove" => {
+                let reconciler = reconciler()?;
                 let p: Remove = serde_json::from_value(params).map_err(invalid_params)?;
+                self.rt
+                    .check_package_instance_owner(reconciler, &p.package)
+                    .map_err(|e| self.package_error(e))?;
                 self.refuse_moving(&p.agent_id)?;
                 self.rt
-                    .remove_instance(&p.package, &p.agent_id, p.generation)
+                    .remove_instance_as(reconciler, &p.package, &p.agent_id, p.generation)
             }
             _ => unreachable!(),
         };
@@ -844,6 +869,11 @@ impl Module {
                 self.install_filer.filing_error(InstallKind::Package, e)
             }
             basal_core::packages::PackageError::Store(e) => self.core_error(e),
+            basal_core::packages::PackageError::OwnedByOtherModule { owner } => OpError::new(
+                "package_owned_by_other_module",
+                format!("the package is owned by {owner}"),
+            )
+            .with_detail(Some(json!({"owner": owner}))),
             basal_core::packages::PackageError::Refused { code, current } => OpError::new(
                 code,
                 current.map_or_else(

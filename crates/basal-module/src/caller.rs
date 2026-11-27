@@ -57,6 +57,9 @@ use basal_host::core_identity::is_core_module;
 /// route it stamps `reserved:callosum` is the operator.
 pub const OPERATOR_MODULE: &str = "callosum";
 
+/// Reserved module IDs, other than Core, admitted to register and reconcile packages.
+pub const PERSONA_MODULES: &[&str] = &["magic-context"];
+
 /// Who called.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Caller {

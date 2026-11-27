@@ -1,4 +1,6 @@
 mod common;
+#[path = "packages/ownership.rs"]
+mod ownership;
 
 use basal_core::{Actor, packages::instance_id};
 use basal_module::caller::Caller;
@@ -212,7 +214,7 @@ fn registered_versions_are_immutable_and_get_returns_exact_bytes() {
 }
 
 #[test]
-fn package_callers_are_core_only_except_operator_registration() {
+fn ownership_admission_excludes_unlisted_modules_and_agents() {
     let f = setup("pkg-callers");
     register(&f, 1);
     for caller in [
@@ -221,6 +223,12 @@ fn package_callers_are_core_only_except_operator_registration() {
         agent(OWNER),
         agent("other"),
         Caller::Other("aft".into()),
+        Caller::Module {
+            module_id: "broca".into(),
+        },
+        Caller::Module {
+            module_id: "ck-mc".into(),
+        },
         Caller::Core,
     ] {
         for (op, params) in [
