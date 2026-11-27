@@ -9,6 +9,7 @@ use basal_proto::HostCall;
 use rusqlite::params;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use subc_protocol::scope::{ScopeEnd, ScopeRecord, ScopeRecordResult};
 
 const SCRIPT: &str = "return 1;";
@@ -18,6 +19,8 @@ struct Wire {
     fake: Arc<Fake>,
     scopes: Mutex<Vec<ScopeRecord>>,
     scoped: Mutex<Vec<(String, String)>>,
+    flow_authority: AtomicBool,
+    fleet_timeouts: Mutex<Vec<Duration>>,
     synced: AtomicBool,
 }
 
@@ -45,6 +48,8 @@ impl Wire {
             fake,
             scopes: Mutex::default(),
             scoped: Mutex::default(),
+            flow_authority: AtomicBool::new(true),
+            fleet_timeouts: Mutex::default(),
             synced: AtomicBool::default(),
         }
         .into()
@@ -58,6 +63,18 @@ impl Transport for Wire {
 
     fn management(&self, module: &str, op: &str, body: Value) -> Result<Value, WireError> {
         self.fake.management(module, op, body)
+    }
+
+    fn management_with_timeout(
+        &self,
+        module: &str,
+        op: &str,
+        body: Value,
+        timeout: Duration,
+    ) -> Result<Value, WireError> {
+        assert_eq!((module, op), ("entorhinal", "agent.fleet_identity"));
+        self.fleet_timeouts.lock().unwrap().push(timeout);
+        self.management(module, op, body)
     }
 
     fn management_for_flow(
@@ -76,7 +93,7 @@ impl Transport for Wire {
     }
 
     fn supports_flow_authority(&self) -> bool {
-        true
+        self.flow_authority.load(Ordering::SeqCst)
     }
 
     fn flow_scope_session(&self) -> Option<ScopeSession> {
@@ -185,7 +202,6 @@ fn capture(
     .to_owned();
     let call_count = wire.fake.calls(&op).len();
     let scoped_count = wire.scoped.lock().unwrap().len();
-    let carrier = matches!(kind, CallKind::Op { .. });
     rt.fixture_run(file, flow, 1, SCRIPT, manifest, State::new(common::T0))
         .unwrap();
     let activation = rt.fixture_activation(file).unwrap();
@@ -207,15 +223,11 @@ fn capture(
     assert_eq!(sent.len(), call_count + 1, "{file}");
     let body = sent[call_count]["params"].clone();
     let scoped = wire.scoped.lock().unwrap();
-    if carrier {
-        assert_eq!(scoped.len(), scoped_count, "{file} is unscoped");
-    } else {
-        assert_eq!(
-            &scoped[scoped_count..],
-            &[(flow_route_key(flow, 1), op)],
-            "{file} is flow-scoped"
-        );
-    }
+    assert_eq!(
+        &scoped[scoped_count..],
+        &[(flow_route_key(flow, 1), op)],
+        "{file} is flow-scoped"
+    );
     let frozen: Value = serde_json::from_str(intent.frozen_request.as_str()).unwrap();
     let mut sent_without_key = body.clone();
     for key in ["receipt_key", "clientId"] {
@@ -242,6 +254,275 @@ fn capture(
     body
 }
 
+fn board_audience(audience: Value) -> Value {
+    json!({"audience":audience,"board_read":["$audience"],
+        "ops":[{"module":"prefrontal","op":"board.read"}]})
+}
+
+fn workspace_fleet() -> Value {
+    json!({"agents":[
+        {"agentId":"agent_zeta","workspace":{"id":"synapse"}},
+        {"agentId":"agent_elsewhere","workspace":{"id":"elsewhere"}},
+        {"agentId":"agent_alpha","workspace":{"id":"synapse"}},
+        {"agentId":"agent_zeta","workspace":{"id":"synapse"}},
+        {"agentId":"agent_unplaced"}
+    ]})
+}
+
+fn board_call(args: Value) -> HostCall {
+    HostCall {
+        position: 0,
+        kind: CallKind::Op {
+            module: "prefrontal".into(),
+            op: "board.read".into(),
+        },
+        args: JsonText::new(args.to_string()).unwrap(),
+    }
+}
+
+#[test]
+fn read_carriers_fall_back_without_version_or_flow_authority() {
+    let wire = Wire::new();
+    let catalog = Arc::new(SubcCatalog::new(wire.clone()));
+    let host = ModuleOpsHost::new(wire.clone(), catalog);
+    for op in ["board.read", "work.unsettled"] {
+        wire.fake.enqueue(op, vec![Ok(json!({})); 2]);
+        for (flow_version, authority) in [(None, true), (Some(1), false)] {
+            wire.flow_authority.store(authority, Ordering::SeqCst);
+            let mut request = call(Primitive::SinkStatus, json!({"stamp":{"flow_version":1}}));
+            request.flow_version = flow_version;
+            request.kind = CallKind::Op {
+                module: "prefrontal".into(),
+                op: op.into(),
+            };
+            host.dispatch(&request).unwrap();
+        }
+        assert_eq!(wire.fake.calls(op).len(), 2, "{op}");
+    }
+    assert!(wire.scoped.lock().unwrap().is_empty());
+}
+
+#[test]
+fn board_read_uses_the_template_instances_approved_self() {
+    let dir = common::scratch("board-read-template-audience");
+    let wire = Wire::new();
+    wire.fake.enqueue("board.read", vec![Ok(json!({}))]);
+    let rt = runtime(&dir, &wire);
+    let flow = "instance-board-flow";
+    seed(
+        &rt,
+        flow,
+        AGENT,
+        json!({"board_read":["$self"],"params":{"note":{"type":"string","max_bytes":16}},
+            "template":{"max_per_agent":2,"max_live":3,"max_lifetime":"1d"},
+            "ops":[{"module":"prefrontal","op":"board.read"}]}),
+        true,
+    );
+    rt.store()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO package_tool_policies(package,version,module,op,policy)
+            VALUES ('parent',1,'prefrontal','board.read','ordinary')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let basal_core::Admission::Admitted { run_id } = rt
+        .admit_trigger(flow, "instance-read", JsonText::null())
+        .unwrap()
+    else {
+        panic!("template instance was not admitted");
+    };
+    let activation = rt.fixture_activation(&run_id).unwrap();
+    let Issued::Dispatch(dispatch) = activation.issue(board_call(json!({}))).unwrap() else {
+        panic!("template board read was not prepared");
+    };
+    dispatch.send().unwrap();
+    let calls = wire.fake.calls("board.read");
+    assert_eq!(calls.len(), 1);
+    let body = &calls[0]["params"];
+    assert_eq!(body["audience"], json!({"agents":[AGENT]}));
+    assert_eq!(body["stamp"]["flow_install_id"], format!("install-{flow}"));
+    assert_eq!(body["stamp"]["agent_id"], AGENT);
+    drop(activation);
+    rt.quiesce();
+    drop(rt);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn board_read_refuses_forged_or_unavailable_audience_without_sending() {
+    let dir = common::scratch("board-read-audience-refusal");
+    let wire = Wire::new();
+    wire.fake.enqueue(
+        "agent.fleet_identity",
+        vec![
+            Ok(json!({"agents":[{"agentId":"agent_other","workspace":{"id":"other"}}]})),
+            Err(WireError::TimedOut("fleet read timed out".into())),
+        ],
+    );
+    let rt = runtime(&dir, &wire);
+    let flow = "workspace-board-flow";
+    let manifest = seed(
+        &rt,
+        flow,
+        AGENT,
+        board_audience(json!({"kind":"workspace","id":"synapse"})),
+        false,
+    );
+    for (run, args, code, reason, retryable, fleet_reads) in [
+        (
+            "forged",
+            json!({"audience":{"all":true}}),
+            "invalid_arguments",
+            "scripts cannot supply",
+            None,
+            0,
+        ),
+        (
+            "empty",
+            json!({}),
+            "sink_audience_unavailable",
+            "workspace has no live agents",
+            Some(&Value::Bool(true)),
+            1,
+        ),
+        (
+            "failed",
+            json!({}),
+            "sink_audience_unavailable",
+            "fleet identity read failed",
+            Some(&Value::Bool(true)),
+            2,
+        ),
+    ] {
+        rt.fixture_run(run, flow, 1, SCRIPT, &manifest, State::new(common::T0))
+            .unwrap();
+        let activation = rt.fixture_activation(run).unwrap();
+        assert!(matches!(
+            activation.issue(board_call(args)).unwrap(),
+            Issued::Pending
+        ));
+        let reply = activation
+            .release(&[0])
+            .unwrap()
+            .expect("refusal ready without dispatch");
+        assert_eq!(reply.settlement, Settlement::Rejected);
+        let value: Value = serde_json::from_str(reply.value.as_str()).unwrap();
+        assert_eq!(value["code"], code);
+        assert!(
+            value["message"].as_str().unwrap().contains(reason),
+            "{value}"
+        );
+        assert_eq!(value.get("retryable"), retryable);
+        assert!(rt.fixture_call_state(run, 0).unwrap().intent.is_none());
+        assert_eq!(wire.fleet_timeouts.lock().unwrap().len(), fleet_reads);
+        drop(activation);
+        rt.fixture_finish(run, RunState::Succeeded, None, None)
+            .unwrap();
+    }
+    assert!(wire.fake.calls("board.read").is_empty());
+    assert!(wire.scoped.lock().unwrap().is_empty());
+    assert_eq!(
+        *wire.fleet_timeouts.lock().unwrap(),
+        vec![rt.config().limits.default_deadline; 2]
+    );
+    rt.quiesce();
+    drop(rt);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn board_read_recovery_keeps_frozen_workspace_and_legacy_bodies() {
+    let dir = common::scratch("board-read-audience-recovery");
+    let wire = Wire::new();
+    wire.fake
+        .enqueue("agent.fleet_identity", vec![Ok(workspace_fleet())]);
+    wire.fake.enqueue("board.read", vec![Ok(json!({})); 2]);
+    let flow = "workspace-board-flow";
+    let rt = runtime(&dir, &wire);
+    let manifest = seed(
+        &rt,
+        flow,
+        AGENT,
+        board_audience(json!({"kind":"workspace","id":"synapse"})),
+        false,
+    );
+    for run in ["new-board-read", "legacy-board-read"] {
+        rt.fixture_run(run, flow, 1, SCRIPT, &manifest, State::new(common::T0))
+            .unwrap();
+    }
+    let activation = rt.fixture_activation("new-board-read").unwrap();
+    let Issued::Dispatch(dispatch) = activation.issue(board_call(json!({}))).unwrap() else {
+        panic!("workspace read was not prepared");
+    };
+    drop(dispatch);
+    drop(activation);
+    let new = rt
+        .fixture_call_state("new-board-read", 0)
+        .unwrap()
+        .intent
+        .unwrap()
+        .frozen_request;
+    let mut old: Value = serde_json::from_str(new.as_str()).unwrap();
+    assert_eq!(
+        old.as_object_mut().unwrap().remove("audience"),
+        Some(json!({"agents":["agent_alpha","agent_zeta"]}))
+    );
+    let old = JsonText::new(old.to_string()).unwrap();
+    rt.fixture_append(
+        "legacy-board-read",
+        Body::Intent(Intent {
+            call: CallIdentity::new(board_call(json!({})), basal_core::StoredClass::Query),
+            idempotency_key: None,
+            frozen_request: old.clone(),
+            audit_at: common::T0,
+            attempts: 1,
+            dispatch_count_window: None,
+            reservation: None,
+        }),
+    )
+    .unwrap();
+    rt.store().cut();
+    drop(rt);
+
+    wire.fake
+        .enqueue("agent.fleet_identity", vec![Ok(json!({"agents":[]}))]);
+    let rt = runtime(&dir, &wire);
+    for (index, (run, frozen)) in [("new-board-read", new), ("legacy-board-read", old)]
+        .into_iter()
+        .enumerate()
+    {
+        let activation = rt.fixture_activation(run).unwrap();
+        let pending = activation.recover_dispatches().unwrap();
+        assert_eq!(pending.len(), 1, "{run}");
+        pending.into_iter().next().unwrap().send().unwrap();
+        let saved = rt.fixture_call_state(run, 0).unwrap().intent.unwrap();
+        assert_eq!(saved.frozen_request, frozen, "{run}");
+        assert_eq!(
+            wire.fake.calls("board.read")[index]["params"].to_string(),
+            frozen.as_str(),
+            "{run}"
+        );
+        assert_eq!(
+            activation.release(&[0]).unwrap().unwrap().settlement,
+            Settlement::Fulfilled
+        );
+        drop(activation);
+        rt.fixture_finish(run, RunState::Succeeded, None, None)
+            .unwrap();
+    }
+    assert_eq!(wire.fleet_timeouts.lock().unwrap().len(), 1);
+    assert_eq!(
+        *wire.scoped.lock().unwrap(),
+        vec![(flow_route_key(flow, 1), "board.read".into()); 2]
+    );
+    rt.quiesce();
+    drop(rt);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn sink_identity_vectors_match_registered_scopes_and_dispatch_bytes() {
     use Primitive::*;
@@ -260,11 +541,13 @@ fn sink_identity_vectors_match_registered_scopes_and_dispatch_bytes() {
         ("sink.wait_resolve", json!({"resolved":1,"replayed":false})),
         ("sink.notice.send", json!({})),
         ("sink.notice.resolve", json!({})),
-        ("board.read", json!({})),
         ("work.unsettled", json!({"items":[]})),
     ] {
         wire.fake.enqueue(op, vec![Ok(reply)]);
     }
+    wire.fake.enqueue("board.read", vec![Ok(json!({})); 3]);
+    wire.fake
+        .enqueue("agent.fleet_identity", vec![Ok(workspace_fleet())]);
     let rt = runtime(&dir, &wire);
     let agent = seed(
         &rt,
@@ -303,6 +586,20 @@ fn sink_identity_vectors_match_registered_scopes_and_dispatch_bytes() {
         json!({
             "audience":{"kind":"workspace","id":"synapse"},"status":["$audience"],
         }),
+        false,
+    );
+    let board_workspace = seed(
+        &rt,
+        "workspace-board-flow",
+        AGENT,
+        board_audience(json!({"kind":"workspace","id":"synapse"})),
+        false,
+    );
+    let board_global = seed(
+        &rt,
+        "global-board-flow",
+        "operator",
+        board_audience(json!({"kind":"global"})),
         false,
     );
     let authority: Arc<dyn Transport> = wire.clone();
@@ -393,6 +690,22 @@ fn sink_identity_vectors_match_registered_scopes_and_dispatch_bytes() {
             Some(AGENT),
         ),
         (
+            "board-read-workspace",
+            "workspace-board-flow",
+            &board_workspace,
+            carrier("board.read"),
+            json!({}),
+            None,
+        ),
+        (
+            "board-read-global",
+            "global-board-flow",
+            &board_global,
+            carrier("board.read"),
+            json!({}),
+            None,
+        ),
+        (
             "work-unsettled",
             "operator-flow",
             &operator,
@@ -402,6 +715,13 @@ fn sink_identity_vectors_match_registered_scopes_and_dispatch_bytes() {
         ),
     ] {
         let body = capture(&rt, &wire, flow, manifest, file, kind, args);
+        let audience = match file {
+            "board-read" => Some(json!({"agents":[AGENT]})),
+            "board-read-workspace" => Some(json!({"agents":["agent_alpha","agent_zeta"]})),
+            "board-read-global" => Some(json!({"all":true})),
+            _ => None,
+        };
+        assert_eq!(body.get("audience"), audience.as_ref(), "{file}");
         let identity = body.get("stamp").unwrap_or(&body);
         let scopes = wire.scopes.lock().unwrap();
         let attr = &scopes
@@ -446,6 +766,12 @@ fn sink_identity_vectors_match_registered_scopes_and_dispatch_bytes() {
         );
         vectors.insert(format!("{file}.json"), format!("{body}\n"));
     }
+    assert_eq!(
+        wire.fake
+            .calls_to("entorhinal", "agent.fleet_identity")
+            .len(),
+        1
+    );
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../test-vectors/flow-sink-identity-v1");
     let readme = std::fs::read_to_string(root.join("README.md")).unwrap();

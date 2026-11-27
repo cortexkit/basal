@@ -926,7 +926,12 @@ fn stored_prefrontal_approval_dispatches_without_changing_manifest_bytes() {
     assert_eq!(done.state, RunState::Succeeded, "{done:?}");
     assert_eq!(done.manifest, manifest);
     assert_eq!(done.code_hash, hash);
-    assert_eq!(fake.calls_to("prefrontal", "board.read").len(), 1);
+    let reads = fake.calls_to("prefrontal", "board.read");
+    assert_eq!(reads.len(), 1);
+    assert_eq!(
+        reads[0]["params"]["audience"],
+        json!({"agents":["ag_synapse"]})
+    );
     assert!(fake.calls_to("prefrontal-core", "board.read").is_empty());
     assert!(fake.calls("flow.install_request").is_empty());
     assert!(fake.calls("flow.install_status").is_empty());

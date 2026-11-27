@@ -141,7 +141,13 @@ impl ModuleOpsHost {
                 (request.route_key(), args)
             };
             match decl.surface {
-                Surface::Management if carrier => self.transport.management(module, op, args),
+                Surface::Management
+                    if carrier
+                        && (request.flow_version.is_none()
+                            || !self.transport.supports_flow_authority()) =>
+                {
+                    self.transport.management(module, op, args)
+                }
                 Surface::Management => self.transport.management_for_flow(&flow, module, op, args),
                 Surface::Tool => {
                     self.transport

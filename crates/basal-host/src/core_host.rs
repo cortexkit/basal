@@ -20,11 +20,10 @@ pub const FLOW_ROOM_POST_V1: &str = "flow-room-post/v1";
 pub const FLOW_NOTICE_V1: &str = "flow-notice/v1";
 
 /// Manifest-declared ops that core accepts from `reserved:basal`, checking a
-/// `{flow_id, flow_version, code_hash}` stamp against the approved install.
-/// These use basal's own management route, not a provider route bound to the
-/// flow's scope selector, so installing them does not need core to advertise
-/// `flow-scopes/v1`. `board.read` pages live boards; `work.unsettled` lists
-/// delivered work items whose owning head has not settled them yet.
+/// body stamp against the approved install. Dispatch uses the flow's scope
+/// when the transport supports it. `board.read` pages live boards;
+/// `work.unsettled` lists delivered work items not yet settled by the head
+/// agent responsible for them.
 pub const CORE_CARRIER_OPS: &[&str] = &["board.read", "work.unsettled"];
 
 pub fn is_core_carrier_op(module: &str, op: &str) -> bool {

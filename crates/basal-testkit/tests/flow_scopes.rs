@@ -32,6 +32,7 @@ struct Wire {
     refusals: Mutex<VecDeque<WireError>>,
     open_refusals: Mutex<VecDeque<WireError>>,
     core_capable: Mutex<bool>,
+    flow_authority: Mutex<bool>,
     target_scopes: Mutex<basal_host::target_scope::TargetScopes>,
     target_answers: Mutex<VecDeque<Result<Value, WireError>>>,
     target_asks: Mutex<Vec<Value>>,
@@ -88,6 +89,10 @@ impl Wire {
     }
 }
 impl Transport for Wire {
+    fn supports_flow_authority(&self) -> bool {
+        *self.flow_authority.lock().unwrap()
+    }
+
     fn target_flow(
         &self,
         request: &CallRequest,
@@ -1354,20 +1359,42 @@ fn board_read_fixture(tag: &str, script: &str) -> Fixture {
         manifest["ops"] = json!([{"module":"prefrontal","op":"board.read"}]);
         manifest["board_read"] = json!(["$audience"]);
     });
+    configure_carrier_scope(&f);
     f
 }
 
+fn configure_carrier_scope(f: &Fixture) {
+    *f.wire.flow_authority.lock().unwrap() = true;
+    let mut registered = scope(2);
+    registered.targets.insert("prefrontal".into());
+    f.configure_head("flow-test", 2, registered);
+}
+
+fn approved_carrier_stamp(f: &Fixture) -> Value {
+    let install_id: String =
+        f.rt.store()
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT install_id FROM installs WHERE flow_id='flow-test' AND version=2",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+    json!({"flow_id":"flow-test","flow_version":2,"flow_install_id":install_id,
+        "code_hash":f.approved_hash()})
+}
+
 #[test]
-fn board_read_uses_basal_route_with_journaled_approved_stamp() {
+fn board_read_uses_flow_route_with_journaled_approved_stamp_and_audience() {
     let f = board_read_fixture(
         "board-carrier",
         "return await ops.call('prefrontal', 'board.read', {limit: 3, cursor: 'agent_0'});",
     );
     let run = f.admit("board-carrier");
     f.activate(&run);
-    let expected = json!({"limit":3,"cursor":"agent_0","stamp":{
-        "flow_id":"flow-test","flow_version":2,"code_hash":f.approved_hash(),
-    }});
+    let expected = json!({"limit":3,"cursor":"agent_0","stamp":approved_carrier_stamp(&f),
+        "audience":{"all":true}});
     assert_eq!(run_result(&f, &run), expected);
     let calls = f.wire.calls.lock().unwrap();
     let board_calls: Vec<_> = calls
@@ -1378,12 +1405,12 @@ fn board_read_uses_basal_route_with_journaled_approved_stamp() {
     assert_eq!(
         *board_calls[0],
         (
-            None,
+            Some(1),
             "prefrontal".into(),
             management_body("board.read", expected.clone())
         )
     );
-    assert!(f.wire.opens.lock().unwrap().is_empty());
+    assert_eq!(*f.wire.opens.lock().unwrap(), vec![scope(2).selector]);
     assert!(f.wire.target_asks.lock().unwrap().is_empty());
     let call = f.rt.fixture_call_state(&run, 0).unwrap();
     let class = call.identity.class.as_str();
@@ -1437,7 +1464,7 @@ fn board_read_refuses_script_supplied_stamp_fields() {
 }
 
 #[test]
-fn board_read_requires_object_arguments_and_own_audience_selector() {
+fn board_read_requires_object_arguments_and_refuses_targeted_calls() {
     for call in [
         "ops.call('prefrontal', 'board.read', null)",
         "ops.call('prefrontal', 'board.read', [])",
@@ -1464,8 +1491,7 @@ fn board_read_requires_object_arguments_and_own_audience_selector() {
 
 fn work_unsettled_fixture(tag: &str, script: &str) -> Fixture {
     let f = Fixture::new(tag, script, false, false);
-    // Core does not advertise flow-scopes/v1: a carrier op must still install
-    // and run, because it never uses a flow-scoped route.
+    // Carrier ops do not require core's flow-service declaration at install.
     f.world.catalog.set_flow_capable("prefrontal", false);
     f.world.catalog.set_op(
         "prefrontal",
@@ -1479,6 +1505,7 @@ fn work_unsettled_fixture(tag: &str, script: &str) -> Fixture {
     install_target_manifest(&f, |manifest| {
         manifest["ops"] = json!([{"module":"prefrontal","op":"work.unsettled"}]);
     });
+    configure_carrier_scope(&f);
     f
 }
 
@@ -1498,16 +1525,13 @@ fn work_unsettled_vector(name: &str) -> Vec<u8> {
 /// after checking that basal stamped this fixture's approved install, swap in
 /// that placeholder stamp. Everything else is compared byte for byte.
 fn as_vector_bytes(f: &Fixture, mut params: Value) -> Vec<u8> {
-    assert_eq!(
-        params["stamp"],
-        json!({"flow_id":"flow-test","flow_version":2,"code_hash":f.approved_hash()})
-    );
+    assert_eq!(params["stamp"], approved_carrier_stamp(f));
     params["stamp"] = json!({"flow_id":"flow-hygiene","flow_version":1,"code_hash":"0".repeat(64)});
     (serde_json::to_string_pretty(&params).unwrap() + "\n").into_bytes()
 }
 
 #[test]
-fn work_unsettled_requests_match_core_vectors_on_basal_route() {
+fn work_unsettled_requests_match_core_vectors_on_flow_route() {
     let f = work_unsettled_fixture(
         "work-unsettled-carrier",
         "const first = await ops.call('prefrontal', 'work.unsettled', {});
@@ -1529,7 +1553,7 @@ fn work_unsettled_requests_match_core_vectors_on_basal_route() {
         .enumerate()
     {
         let (route, module, body) = sent[index];
-        assert_eq!(*route, None, "{vector}: sent on a flow-scoped route");
+        assert_eq!(*route, Some(1), "{vector}: sent on the flow-scoped route");
         assert_eq!(module, "prefrontal");
         assert_eq!(
             body,
@@ -1541,7 +1565,7 @@ fn work_unsettled_requests_match_core_vectors_on_basal_route() {
             "{vector}"
         );
     }
-    assert!(f.wire.opens.lock().unwrap().is_empty());
+    assert_eq!(*f.wire.opens.lock().unwrap(), vec![scope(2).selector]);
     assert!(f.wire.target_asks.lock().unwrap().is_empty());
     let classes: Vec<String> =
         f.rt.fixture_calls(&run)
@@ -1590,16 +1614,16 @@ fn work_unsettled_refusals_reach_the_script_typed() {
             .filter(|(_, _, body)| body["method"] == "work.unsettled")
             .collect();
         assert_eq!(sent.len(), 1, "{refusal}");
-        assert_eq!(sent[0].0, None, "{refusal}");
+        assert_eq!(sent[0].0, Some(1), "{refusal}");
     }
 }
 
 #[test]
-fn work_unsettled_never_uses_a_flow_scoped_route() {
+fn work_unsettled_uses_flow_route_only_with_authority_and_version() {
     let wire = Arc::new(Wire::default());
     let host = ModuleOpsHost::new(wire.clone(), Arc::new(SubcCatalog::new(wire.clone())));
-    let request = |op: &str| CallRequest {
-        flow_version: None,
+    let request = |op: &str, flow_version| CallRequest {
+        flow_version,
         flow_id: "flow-a".into(),
         run_id: "run-a".into(),
         position: 0,
@@ -1615,16 +1639,15 @@ fn work_unsettled_never_uses_a_flow_scoped_route() {
         idempotency_key: "key-a".into(),
         attempt: 1,
     };
-    // Without flow-scopes/v1 or any scope, it is still sent on basal's route.
-    host.dispatch(&request("work.unsettled")).unwrap();
-    // With a core scope a flow-scoped route exists, and an ordinary core op
-    // takes it; work.unsettled still does not.
+    host.dispatch(&request("work.unsettled", Some(1))).unwrap();
     *wire.core_capable.lock().unwrap() = true;
+    *wire.flow_authority.lock().unwrap() = true;
     let mut core_scope = scope(1);
     core_scope.targets.insert("prefrontal".into());
-    host.configure_flow("flow-a", Some(core_scope));
-    host.dispatch(&request("work.unsettled")).unwrap();
-    host.dispatch(&request("board.write")).unwrap();
+    host.configure_flow(&flow_route_key("flow-a", 1), Some(core_scope));
+    host.dispatch(&request("work.unsettled", None)).unwrap();
+    host.dispatch(&request("work.unsettled", Some(1))).unwrap();
+    host.dispatch(&request("board.write", Some(1))).unwrap();
     let routes: Vec<_> = wire
         .calls
         .lock()
@@ -1637,6 +1660,7 @@ fn work_unsettled_never_uses_a_flow_scoped_route() {
         [
             (None, "work.unsettled".to_owned()),
             (None, "work.unsettled".to_owned()),
+            (Some(1), "work.unsettled".to_owned()),
             (Some(1), "board.write".to_owned()),
         ]
     );

@@ -772,19 +772,19 @@ call is a lost reply, never evidence that a mutation was unsent.
 
 ## Core carrier operations: `board.read` and `work.unsettled`
 
-Deploy the prefrontal switch build before deploying any basal build that sends
-the new flow identity fields on sink and carrier requests. Older prefrontal
-builds decode these requests strictly and reject unknown fields. Sink writes
-keep their flow-scoped management route, and carrier reads keep their unscoped
-management route; both are opened by `reserved:basal`. Basal replays previously
-journaled requests without changing their bodies. See the
+Deploy a prefrontal build that accepts the flow identity and board audience
+fields before deploying a basal build that sends them. Older prefrontal builds
+decode these requests strictly and reject unknown fields. `reserved:basal`
+opens a flow-scoped management route for both sink writes and carrier reads.
+Basal uses unscoped management only if the request has no flow version or the
+transport lacks flow authority. Basal replays previously journaled requests
+without changing their bodies. See the
 [flow sink identity samples](../test-vectors/flow-sink-identity-v1/) for the new
 fields and where each operation carries them.
 
 The explicit core carrier-op list contains `prefrontal` / `board.read` and
-`prefrontal` / `work.unsettled`. Both are queries basal sends on its own
-reserved route with the approved install's stamp, as described below for
-`board.read`; `work.unsettled` has its own section after it.
+`prefrontal` / `work.unsettled`. Both are queries with the approved install's
+stamp in the request body.
 
 Declare `{"module":"prefrontal","op":"board.read"}` in `ops` and a
 nonempty `board_read` string array in the manifest, for example
@@ -794,38 +794,39 @@ audience every board-read reference must be exactly `$audience`; without one,
 use known static agents (or `$self` in packages), following the same self-only
 rules as sinks and status. Core checks each entry's separate live, revocable
 grant as well as audience membership. See [the manifest](manifest.md).
-Call it with `ops.call('prefrontal', 'board.read', args)`. Basal sends this
-query on its own reserved route (principal `reserved:basal`), not a flow-scoped
-provider route; it does not require core to advertise `flow-scopes/v1`. Other
-declared core ops still require that capability. The normal grant, catalog and
-shell checks remain in force.
+Call it with `ops.call('prefrontal', 'board.read', args)`. Core carrier ops are
+exempt from the flow-service declaration check at install. The normal grant,
+catalog and shell checks remain in force.
 
-Basal adds the approved run's install stamp and journals the entire prepared
-request before dispatch. Scripts cannot supply `stamp`, `flow_id`,
-`flow_version`, `flow_install_id`, `code_hash`, or `agent_id`, even as `null`:
-basal refuses those arguments with `invalid_arguments`. The targeted-call `for`
-option is not supported for carrier ops; select boards using the read arguments
-instead. Core rechecks installation, the code
-hash, board-read authorization and the audience; the carrier route is not a
-grant bypass.
+Basal adds the approved run's install stamp and audience to the request and
+journals both before dispatch. Scripts cannot supply `audience`, `stamp`,
+`flow_id`, `flow_version`, `flow_install_id`, `code_hash`, or `agent_id`, even
+as `null`: basal refuses those arguments with `invalid_arguments`. The
+targeted-call `for` option is not supported for carrier ops. Within the
+approved audience, scripts can select boards using the read arguments.
+Core rechecks installation, the code hash, board-read authorization and the
+audience; the carrier route is not a grant bypass.
 
-The core wire contract below was read at prefrontal revision
-`1b5853b6656bf7f13101e2d90986fa889e13a044` in
-`crates/prefrontal-core-module/src/flow_sinks.rs`, with stamp and authorization
-types in `crates/prefrontal-core-store/src/flow_install.rs`.
+An approved global audience becomes `{"all":true}`. Other audiences become
+`{"agents":[...]}`, a nonempty, sorted list of unique stable IDs: the approved
+agent, the workspace's live agents from Entorhinal, or (with no explicit
+audience) the approved `board_read` targets. `$self` resolves to the instance's
+owner. An empty or unreadable workspace audience is refused without sending,
+with retryable `sink_audience_unavailable`.
 
 ```json
 {
-  "stamp": {"flow_id":"board-hygiene","flow_version":3,"code_hash":"<approved code hash>"},
+  "stamp": {"flow_id":"board-hygiene","flow_version":3,"flow_install_id":"<approved install id>","code_hash":"<approved code hash>"},
+  "audience": {"all":true},
   "limit": 16,
   "cursor": "<previous next_cursor>"
 }
 ```
 
-`stamp` is required on the wire, and all three stamp fields are required.
-`flow_id` is 1–128 characters with no control characters; `flow_version` must
-be positive. Requests reject unknown fields. The only optional top-level
-fields are `agent`, `agents`, `limit`, and `cursor`:
+`stamp` and `audience` are required on the wire. The stamp includes `agent_id`
+when the flow scope names an agent. `flow_id` is 1–128 characters with no
+control characters; `flow_version` must be positive. Requests reject unknown
+fields. The optional read arguments are `agent`, `agents`, `limit`, and `cursor`:
 
 - With `agent`, core reads one board. This form cannot include `agents`,
   `limit`, or `cursor` and returns the board object directly.
@@ -871,12 +872,10 @@ rejections and journals them like other replies.
 settled it yet. Declare `{"module":"prefrontal","op":"work.unsettled"}` in
 `ops`; there is no separate manifest field. Call it with
 `ops.call('prefrontal', 'work.unsettled', {})`, or `{cursor}` for a later
-page. Basal routes it exactly like `board.read`: on its own `reserved:basal`
-route, never a flow-scoped one, without requiring `flow-scopes/v1`, with the
-approved stamp added and journaled, refusing script-supplied stamp fields and
-the `for` option. The request on the wire is exactly
-`{"stamp":{"flow_id":…,"flow_version":…,"code_hash":…},"cursor":…}` with
-`cursor` optional; core refuses unknown fields.
+page. Basal routes it like `board.read` and journals the approved install
+stamp before dispatch. Scripts cannot supply stamp fields or use the `for`
+option. The request has the same `stamp` fields as `board.read`, no `audience`
+member, and an optional `cursor`; core refuses unknown fields.
 
 Core admits the call only for an active install whose approved audience is
 `{"kind":"global"}` (the reply spans every head's work) and whose approved

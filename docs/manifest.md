@@ -557,9 +557,11 @@ a readable reason. These are intake checks; stored manifest bytes still parse.
 Every module called through a flow-scoped route must also advertise either
 `flow-scopes/v1` or `call-modes/v1`, matching the daemon's admission rule. This
 module-wide check still applies when `flow_operations` is absent. Core's
-`board.read` and `work.unsettled` are exempt from the flow-service checks because
-basal sends them over its own carrier route. Sink built-ins use their separate
-sink grants and never enter the manifest `ops` check.
+The core carrier ops `board.read` and `work.unsettled` are exempt from the
+flow-service declaration checks at install. Basal dispatches them with the
+flow scope and the approved install stamp when flow authority is available.
+Sink built-ins use their separate sink grants and never enter the manifest
+`ops` check.
 
 At run time the denylist and the catalog's shell marker are checked again before each dispatch, so an op marked shell-capable after the flow was approved is still refused.
 

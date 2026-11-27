@@ -213,10 +213,7 @@ pub struct EntorhinalWorkspaceAuthority(pub Arc<dyn Transport>);
 
 impl WorkspaceAuthority for EntorhinalWorkspaceAuthority {
     fn verify(&self, installer: &str, workspace: &str) -> WorkspaceCheck {
-        match self
-            .0
-            .management("entorhinal", "agent.fleet_identity", json!({}))
-        {
+        match read_fleet_identity(self.0.as_ref(), None) {
             Ok(reply) => check_workspace(reply, installer, workspace),
             Err(_) => WorkspaceCheck::Refused(
                 "workspace membership unavailable: fleet identity read failed".into(),
@@ -225,26 +222,72 @@ impl WorkspaceAuthority for EntorhinalWorkspaceAuthority {
     }
 }
 
-fn check_workspace(reply: Value, installer: &str, workspace: &str) -> WorkspaceCheck {
-    #[derive(Deserialize)]
-    struct Placement {
-        id: String,
-    }
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Agent {
-        agent_id: String,
-        role: Option<String>,
-        project: Option<Placement>,
-        workspace: Option<Placement>,
-    }
-    #[derive(Deserialize)]
-    struct Fleet {
-        agents: Vec<Agent>,
-    }
+#[derive(Deserialize)]
+struct Placement {
+    id: String,
+}
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FleetAgent {
+    agent_id: String,
+    workspace: Option<Placement>,
+    role: Option<String>,
+    project: Option<Placement>,
+}
+
+#[derive(Deserialize)]
+struct Fleet {
+    agents: Vec<FleetAgent>,
+}
+
+fn read_fleet_identity(
+    transport: &dyn Transport,
+    timeout: Option<std::time::Duration>,
+) -> Result<Value, crate::transport::WireError> {
+    match timeout {
+        Some(timeout) => transport.management_with_timeout(
+            "entorhinal",
+            "agent.fleet_identity",
+            json!({}),
+            timeout,
+        ),
+        None => transport.management("entorhinal", "agent.fleet_identity", json!({})),
+    }
+}
+
+fn decode_fleet(reply: Value) -> Result<Fleet, crate::transport::WireError> {
+    serde_json::from_value(reply).map_err(|_| {
+        crate::transport::WireError::Unreadable(
+            "invalid Entorhinal agent.fleet_identity reply".into(),
+        )
+    })
+}
+
+pub(crate) fn workspace_agents(
+    transport: &dyn Transport,
+    workspace: &str,
+    timeout: std::time::Duration,
+) -> Result<Vec<String>, crate::transport::WireError> {
+    decode_fleet(read_fleet_identity(transport, Some(timeout))?)?
+        .agents
+        .into_iter()
+        .filter(|agent| agent.workspace.as_ref().is_some_and(|w| w.id == workspace))
+        .map(|agent| {
+            if agent.agent_id.trim().is_empty() {
+                Err(crate::transport::WireError::Unreadable(
+                    "agent.fleet_identity agentId missing".into(),
+                ))
+            } else {
+                Ok(agent.agent_id)
+            }
+        })
+        .collect()
+}
+
+fn check_workspace(reply: Value, installer: &str, workspace: &str) -> WorkspaceCheck {
     let refused = |reason: &str| WorkspaceCheck::Refused(reason.into());
-    let Ok(fleet) = serde_json::from_value::<Fleet>(reply) else {
+    let Ok(fleet) = decode_fleet(reply) else {
         return refused("workspace membership unavailable: invalid fleet identity reply");
     };
     let mut rows = fleet

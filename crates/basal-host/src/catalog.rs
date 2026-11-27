@@ -210,6 +210,16 @@ pub trait Catalog: Send + Sync {
     ) -> Result<Vec<String>, crate::transport::WireError> {
         self.workspaces_of(agent_id)
     }
+    /// Read the workspace's current live agent IDs within the caller's budget.
+    fn workspace_agents(
+        &self,
+        _workspace: &str,
+        _timeout: std::time::Duration,
+    ) -> Result<Vec<String>, crate::transport::WireError> {
+        Err(crate::transport::WireError::Unreadable(
+            "workspace membership unavailable".into(),
+        ))
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]

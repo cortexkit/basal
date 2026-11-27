@@ -1,7 +1,7 @@
 //! Blocking consumer boundary. The runtime dispatches off its activation thread.
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use subc_client_rs::consumer::{
     CallError, CallOptions, ConnectionState, ConsumerOptions, OutcomeUnknownCause, SubcConsumer,
 };
@@ -207,6 +207,18 @@ pub trait Transport: Send + Sync {
     /// Dispatch to an already resolved module id. Callers targeting core use
     /// their declaration snapshot or `core_module`, never another catalog read.
     fn management(&self, module: &str, op: &str, params: Value) -> Result<Value, WireError>;
+    /// A management call whose budget includes connection, route and reply time.
+    fn management_with_timeout(
+        &self,
+        _module: &str,
+        _op: &str,
+        _params: Value,
+        _timeout: Duration,
+    ) -> Result<Value, WireError> {
+        Err(WireError::NeverSent(
+            "bounded management unavailable".into(),
+        ))
+    }
     fn supports_identity_watch(&self) -> bool {
         false
     }
@@ -896,10 +908,13 @@ impl SubcTransport {
     /// most one call timeout; a call that cannot get a connection refuses as
     /// never sent, because nothing left basal.
     fn consumer(&self) -> Result<&SubcConsumer, WireError> {
+        self.consumer_until(Instant::now() + self.timeout)
+    }
+
+    fn consumer_until(&self, deadline: Instant) -> Result<&SubcConsumer, WireError> {
         if let Some(consumer) = self.consumer.get() {
             return Ok(consumer);
         }
-        let deadline = std::time::Instant::now() + self.timeout;
         let mut connection = self.connection.lock().unwrap_or_else(|p| p.into_inner());
         loop {
             match &*connection {
@@ -920,7 +935,7 @@ impl SubcTransport {
                 }
                 Connection::Pending => {}
             }
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(WireError::NeverSent(
                     "basal's daemon connection is not open yet".into(),
@@ -1546,6 +1561,44 @@ impl Transport for SubcTransport {
             management_body(op, params),
             true,
         )
+    }
+
+    fn management_with_timeout(
+        &self,
+        module: &str,
+        op: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, WireError> {
+        let deadline = Instant::now() + timeout.min(self.timeout);
+        let timed_out = || WireError::TimedOut(format!("{module}.{op} deadline passed"));
+        let bytes = serde_json::to_vec(&management_body(op, params))
+            .map_err(|e| WireError::NeverSent(e.to_string()))?;
+        let consumer = self.consumer_until(deadline)?;
+        let response = self.handle.block_on(async {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(timed_out());
+            }
+            tokio::time::timeout_at(
+                deadline.into(),
+                consumer.call(
+                    RouteTarget::ManagementSurface {
+                        module_id: module.into(),
+                    },
+                    self.identity.clone(),
+                    bytes,
+                    CallOptions {
+                        timeout: remaining,
+                        ..Default::default()
+                    },
+                ),
+            )
+            .await
+            .map_err(|_| timed_out())?
+            .map_err(map_error)
+        })?;
+        decode_response(&response, true)
     }
 
     fn supports_identity_watch(&self) -> bool {
@@ -2875,6 +2928,41 @@ mod tests {
     }
 
     #[test]
+    fn bounded_management_read_times_out_during_route_open() {
+        let (entered, opening) = std::sync::mpsc::sync_channel(1);
+        let (release, paused) = tokio::sync::oneshot::channel();
+        with_paused_open(Some((entered, paused)), |transport, _, calls, _| {
+            let (finished, done) = std::sync::mpsc::sync_channel(1);
+            let read = std::thread::spawn(move || {
+                let reply = transport.management_with_timeout(
+                    "entorhinal",
+                    "agent.fleet_identity",
+                    json!({}),
+                    Duration::from_millis(250),
+                );
+                finished.send(reply).unwrap();
+            });
+            let opened = opening.recv_timeout(Duration::from_secs(2));
+            let result = done.recv_timeout(Duration::from_secs(2));
+            release.send(()).unwrap();
+            read.join().unwrap();
+            opened.expect("the fleet read started opening its route");
+            assert!(
+                matches!(&result, Ok(Err(WireError::TimedOut(_))))
+                    || matches!(&result, Ok(Err(WireError::NeverSent(message))) if message.contains("timed out")),
+                "fleet identity read must time out before the daemon opens its route: {result:?}"
+            );
+            assert!(
+                calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|(_, body)| body["method"] != "agent.fleet_identity")
+            );
+        });
+    }
+
+    #[test]
     fn real_subc_transport_opens_scoped_ops_and_reuses_routes() {
         use crate::flow_scope::{FlowScope, RegisteredScope};
         with_scoped_transport(|transport, opens, _, close_seen| {
@@ -2907,19 +2995,15 @@ mod tests {
             }
             assert_eq!(
                 transport
-                    .management(
-                        "prefrontal",
-                        "sink.digest",
-                        json!({"flow_id":"flow-a","flow_version":1})
-                    )
+                    .management("entorhinal", "agent.fleet_identity", json!({}))
                     .unwrap(),
-                json!({"flow_id":"flow-a","flow_version":1})
+                json!({})
             );
             let records = opens.lock().unwrap().clone();
             assert_eq!(
                 records.len(),
                 2,
-                "ops share a route; carrier core is separate"
+                "scoped ops share a route; the fleet lookup has a separate route"
             );
             assert_eq!(
                 records[0]["scope"],
@@ -2927,7 +3011,7 @@ mod tests {
             );
             assert!(
                 records[1].get("scope").is_none(),
-                "core carrier call must remain unscoped"
+                "the fleet lookup uses basal's own unscoped route"
             );
             transport
                 .management_for_flow("flow-a", "mock", "end_scope", json!({}))

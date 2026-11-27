@@ -10,7 +10,7 @@ fn boards_present(value: &Value) -> bool {
     })
 }
 
-fn read_journaled(flow: &Flow, run: &Run, calls: &[Call]) -> bool {
+fn read_journaled(flow: &Flow, install_id: &str, run: &Run, calls: &[Call]) -> bool {
     let hash = basal_core::ids::hex(&basal_core::ids::code_hash(&flow.script, &flow.manifest));
     let calls: Vec<_> = calls
         .iter()
@@ -22,8 +22,8 @@ fn read_journaled(flow: &Flow, run: &Run, calls: &[Call]) -> bool {
         && calls[0].attempts > 0
         && calls[0].settlement.as_deref() == Some("fulfilled")
         && calls[0].request.as_ref()
-            == Some(&json!({"limit":16,"stamp":{
-            "flow_id":flow.id,"flow_version":flow.version,"code_hash":hash}}))
+            == Some(&json!({"limit":16,"audience":{"all":true},"stamp":{
+            "flow_id":flow.id,"flow_version":flow.version,"flow_install_id":install_id,"code_hash":hash}}))
         && calls[0].value.as_ref().is_some_and(boards_present)
         && calls[0].value == run.result
 }
@@ -82,9 +82,15 @@ pub(super) async fn run(rig: &Rig, flow: &Flow) -> Vec<Case> {
             )),
         );
         let calls = rig.basal.calls(&flow.id);
-        positive.check("the board read and approved stamp are journaled as a sent, fulfilled query with the returned boards",
-            run.as_ref().zip(calls.as_ref().ok()).is_some_and(|(r,c)|read_journaled(flow,r,c)),
-            json!(calls.as_ref().ok().map(|calls|calls.iter().map(|c|json!({"run_id":c.run_id,"position":c.position,"dispatch":c.dispatch,"attempts":c.attempts,"settlement":c.settlement,"request":c.request,"value":c.value})).collect::<Vec<_>>())));
+        let install_id = rig.basal.install_id(&flow.id, flow.version);
+        let journal_ok = run
+            .as_ref()
+            .zip(calls.as_ref().ok())
+            .zip(install_id.as_ref().ok().and_then(|id| id.as_deref()))
+            .is_some_and(|((run, calls), id)| read_journaled(flow, id, run, calls));
+        positive.check("the board read, approved stamp, and global audience are journaled as a sent, fulfilled query with the returned boards",
+            journal_ok,
+            json!({"approved_install_id":install_id,"calls":calls.as_ref().ok().map(|calls|calls.iter().map(|c|json!({"run_id":c.run_id,"position":c.position,"dispatch":c.dispatch,"attempts":c.attempts,"settlement":c.settlement,"request":c.request,"value":c.value})).collect::<Vec<_>>())}));
         let disabled = rig.disable(&flow.id).await;
         positive.check(
             "disable the board reader after observing its first run",
@@ -124,8 +130,9 @@ mod tests {
     }
 
     #[test]
-    fn board_read_evidence_requires_a_sent_stamped_read_and_nonempty_boards() {
+    fn board_read_evidence_requires_the_approved_identity_and_audience() {
         let flow = flows::board_read("rig-boards");
+        let install_id = "install-a";
         let result = json!({"boards":[{"agent_id":"agent_a","board":{"roomId":"board_a"}}],"next_cursor":null,"page_cap":16});
         let mut run = Run {
             run_id: "run-a".into(),
@@ -141,13 +148,26 @@ mod tests {
             attempts: 1,
             settlement: Some("fulfilled".into()),
             value: Some(result),
-            request: Some(json!({"limit":16,"stamp":{
-                "flow_id":flow.id,"flow_version":flow.version,"code_hash":basal_core::ids::hex(&basal_core::ids::code_hash(&flow.script,&flow.manifest))}})),
+            request: Some(json!({"limit":16,"audience":{"all":true},"stamp":{
+                "flow_id":flow.id,"flow_version":flow.version,"flow_install_id":install_id,
+                "code_hash":basal_core::ids::hex(&basal_core::ids::code_hash(&flow.script,&flow.manifest))}})),
         };
-        assert!(read_journaled(&flow, &run, std::slice::from_ref(&call)));
-        assert!(!read_journaled(&flow, &run, &[]));
+        assert!(read_journaled(
+            &flow,
+            install_id,
+            &run,
+            std::slice::from_ref(&call)
+        ));
+        assert!(!read_journaled(&flow, install_id, &run, &[]));
+        assert!(!read_journaled(
+            &flow,
+            "different-install",
+            &run,
+            std::slice::from_ref(&call)
+        ));
         for change in [
             "stamp",
+            "audience",
             "dispatch",
             "settlement",
             "value",
@@ -157,13 +177,19 @@ mod tests {
             let mut changed = call.clone();
             match change {
                 "stamp" => changed.request.as_mut().unwrap()["stamp"]["code_hash"] = json!("wrong"),
+                "audience" => {
+                    changed.request.as_mut().unwrap()["audience"] = json!({"agents":["agent_a"]})
+                }
                 "dispatch" => changed.dispatch = "not_sent".into(),
                 "settlement" => changed.settlement = Some("rejected".into()),
                 "value" => changed.value = Some(json!({"boards":[]})),
                 "attempts" => changed.attempts = 0,
                 _ => changed.run_id = "other".into(),
             }
-            assert!(!read_journaled(&flow, &run, &[changed]), "{change}");
+            assert!(
+                !read_journaled(&flow, install_id, &run, &[changed]),
+                "{change}"
+            );
         }
         for value in [
             json!({}),
@@ -174,6 +200,6 @@ mod tests {
             assert!(!boards_present(&value), "{value}");
         }
         run.result = Some(json!({"boards":[]}));
-        assert!(!read_journaled(&flow, &run, &[call]));
+        assert!(!read_journaled(&flow, install_id, &run, &[call]));
     }
 }

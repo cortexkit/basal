@@ -129,9 +129,8 @@ fn board_hygiene_manifest_installs_without_core_flow_scopes() {
 
 #[test]
 fn work_unsettled_installs_without_core_flow_scopes() {
-    // work.unsettled is a core carrier op: basal sends it on its own route, so
-    // neither install nor a dry run asks core for flow-scopes/v1. An ordinary
-    // core op in the same manifest would be refused (see the test above).
+    // The core carrier op is exempt from the flow-service declaration check
+    // at install and in a dry run. An ordinary core op would be refused.
     let f = fixture("work-unsettled-cap", Options::default());
     f.catalog.set_flow_capable("prefrontal", false);
     f.catalog.set_op(

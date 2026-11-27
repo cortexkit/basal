@@ -1,13 +1,14 @@
 //! Policy and frozen-request preparation shared by log-backed activation services.
 use crate::{
     authorize::{self, Refusal, codes},
-    manifest::Manifest,
+    manifest::{Audience, Manifest},
     model::Run,
     runs::Lease,
     runtime::Runtime,
 };
 use basal_proto::{CallKind, HostCall, JsonText, Primitive};
-use serde_json::Value;
+use serde_json::{Value, json};
+use std::time::Duration;
 
 /// A call ready to journal, including a board call waiting for its registry read.
 #[derive(Debug, Default)]
@@ -52,6 +53,82 @@ impl CallPreparation<'_> {
             .sink_identity(&self.run.flow_id, version)
             .map_err(|error| Refusal::denied(error.to_string()))?
             .ok_or_else(|| Refusal::denied("core calls require an approved install identity"))
+    }
+
+    fn board_read_audience(
+        &self,
+        manifest: &Manifest,
+        owner: Option<&str>,
+    ) -> std::result::Result<Value, Refusal> {
+        let unavailable = |message| {
+            Refusal::new(
+                basal_host::flow_refusal::RefusalReason::SinkAudienceUnavailable.as_str(),
+                message,
+            )
+            .retryable()
+        };
+        let mut agents = match &manifest.audience {
+            Some(Audience::Global {}) => return Ok(json!({"all": true})),
+            Some(Audience::Agent { id }) if !id.starts_with('$') && !id.is_empty() => {
+                vec![id.clone()]
+            }
+            Some(Audience::Agent { .. }) => {
+                return Err(Refusal::denied("board.read has no approved agent id"));
+            }
+            Some(Audience::Workspace { id }) => {
+                let failed =
+                    "board.read workspace audience unavailable: fleet identity read failed";
+                let remaining_ms = self
+                    .run
+                    .deadline_at
+                    .map(|deadline| deadline.saturating_sub(self.rt.config.clock.now_ms()))
+                    .filter(|ms| *ms > 0)
+                    .ok_or_else(|| unavailable(failed))?;
+                // Preparation runs outside the run actor and store transactions. Read
+                // live membership only for a new intent, not on recovery of a saved one.
+                let agents = self
+                    .rt
+                    .catalog()
+                    .workspace_agents(id, Duration::from_millis(remaining_ms as u64))
+                    .map_err(|_| unavailable(failed))?;
+                if agents.is_empty() {
+                    return Err(unavailable(
+                        "board.read workspace audience unavailable: workspace has no live agents",
+                    ));
+                }
+                agents
+            }
+            None => {
+                let grants = manifest
+                    .board_read
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|id| !id.starts_with('$') && !id.is_empty())
+                    .collect::<Vec<_>>();
+                if grants.is_empty() {
+                    return Err(Refusal::denied("board.read has no approved board audience"));
+                }
+                let agents = self
+                    .rt
+                    .catalog()
+                    .resolve_agents(&grants)
+                    .map_err(|_| {
+                        unavailable("board.read could not resolve approved board targets")
+                    })?
+                    .into_iter()
+                    .flatten()
+                    // An agent's named grant cannot follow a reassigned alias to a new owner.
+                    .filter(|id| owner.is_none_or(|owner| owner == id))
+                    .collect::<Vec<_>>();
+                if agents.is_empty() {
+                    return Err(unavailable("board.read has no live approved board targets"));
+                }
+                agents
+            }
+        };
+        agents.sort_unstable();
+        agents.dedup();
+        Ok(json!({"agents": agents}))
     }
 
     /// Checks argument size and the approved grant before preparing a request.
@@ -333,9 +410,21 @@ impl CallPreparation<'_> {
                         "scripts cannot supply an approved-install stamp",
                     ));
                 }
-                // Journal the trusted stamp with the request so a replay uses
-                // the same approved install, even after a newer version exists.
-                object.insert("stamp".into(), self.sink_identity()?.stamp());
+                if op == "board.read" && object.contains_key("audience") {
+                    return Err(Refusal::new(
+                        codes::INVALID_ARGUMENTS,
+                        "scripts cannot supply a board.read audience",
+                    ));
+                }
+                let identity = self.sink_identity()?;
+                if op == "board.read" {
+                    let audience =
+                        self.board_read_audience(manifest, identity.agent_id.as_deref())?;
+                    object.insert("audience".into(), audience);
+                }
+                // Freeze the stamp and any audience before journaling. Replays
+                // must not use a newer install or a different fleet membership.
+                object.insert("stamp".into(), identity.stamp());
                 let request = JsonText::new(args.to_string())
                     .map_err(|e| Refusal::new(codes::TOO_LARGE, e.to_string()))?;
                 Ok(Prepared {
@@ -349,7 +438,7 @@ impl CallPreparation<'_> {
                 {
                     return Err(Refusal::new(
                         codes::INVALID_ARGUMENTS,
-                        "core carrier ops select their audience in arguments, not the for option",
+                        "core carrier ops do not accept the for option",
                     ));
                 }
                 let name = args

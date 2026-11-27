@@ -22,6 +22,7 @@ pub struct Refusal {
     pub code: String,
     pub message: String,
     pub module: Option<String>,
+    retryable: bool,
 }
 
 impl Refusal {
@@ -30,12 +31,18 @@ impl Refusal {
             code: code.into(),
             message: message.into(),
             module: None,
+            retryable: false,
         }
     }
 
     /// The manifest does not allow the call, or the flow profile never does.
     pub fn denied(message: impl Into<String>) -> Self {
         Self::new(codes::DENIED, message)
+    }
+
+    pub(crate) fn retryable(mut self) -> Self {
+        self.retryable = true;
+        self
     }
 
     pub fn outcome(&self) -> HostOutcome {
@@ -51,6 +58,13 @@ impl Refusal {
             let mut value: Value =
                 serde_json::from_str(outcome.value.as_str()).expect("rejection JSON");
             value["module"] = Value::String(module.clone());
+            outcome.value =
+                basal_proto::JsonText::new(value.to_string()).expect("bounded rejection");
+        }
+        if self.retryable {
+            let mut value: Value =
+                serde_json::from_str(outcome.value.as_str()).expect("rejection JSON");
+            value["retryable"] = Value::Bool(true);
             outcome.value =
                 basal_proto::JsonText::new(value.to_string()).expect("bounded rejection");
         }

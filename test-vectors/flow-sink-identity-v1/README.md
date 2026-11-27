@@ -24,13 +24,21 @@ identifies the target, not the author.
 | `notice-send.json` | `sink.notice.send` | `stamp` | `management_for_flow` | Agent author |
 | `notice-resolve.json` | `sink.notice.resolve` | `stamp` | `management_for_flow` | Agent author |
 | `status.json` | `sink.status` | Top level | `management_for_flow` | Agent-authored workspace flow |
-| `board-read.json` | `board.read` | `stamp` | Unscoped `management` | Agent author |
-| `work-unsettled.json` | `work.unsettled` | `stamp` | Unscoped `management` | Operator author |
+| `board-read.json` | `board.read` | `stamp` | `management_for_flow` | Agent audience |
+| `board-read-workspace.json` | `board.read` | `stamp` | `management_for_flow` | Workspace audience |
+| `board-read-global.json` | `board.read` | `stamp` | `management_for_flow` | Global audience |
+| `work-unsettled.json` | `work.unsettled` | `stamp` | `management_for_flow` | Operator author |
 
-Both routes are opened by basal (principal `reserved:basal`). The unscoped
-carriers use the same identity rule as the flow-scoped sinks. The board read
-sample omits the audience member. Previously journaled requests replay with
-their original bodies, without adding fields.
+Basal opens these routes as `reserved:basal`. For `board.read`, basal adds a
+top-level `audience` from the approved manifest, never from script arguments.
+An agent audience supplies that stable agent ID; a workspace supplies the
+stable IDs of its live agents as read from Entorhinal. With no explicit
+audience, basal resolves the approved `board_read` grants to stable IDs
+(`$self` means the template instance's owner). These audiences use
+`{"agents":[...]}` with a nonempty, sorted, deduplicated list. Only an approved
+global audience uses `{"all":true}`. Basal refuses the read without sending if
+it cannot resolve the audience. Previously journaled requests replay with
+their original bodies, without adding or changing fields.
 
 Run `cargo test --locked -p basal-module --test hosts sink_identity_vectors` to
 check the captured bodies and `SHA256SUMS`. Set `BASAL_WRITE_VECTORS=1` to

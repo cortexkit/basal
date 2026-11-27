@@ -227,6 +227,19 @@ pub struct Call {
 }
 
 impl BasalStore {
+    /// The approved identity recorded for an installed flow version.
+    pub fn install_id(&self, flow_id: &str, version: i64) -> Result<Option<String>, String> {
+        let c = open(&self.path)?;
+        c.query_row(
+            "SELECT install_id FROM installs WHERE flow_id=?1 AND version=?2 AND state='approved'",
+            params![flow_id, version],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map(Option::flatten)
+        .map_err(|e| e.to_string())
+    }
+
     /// The card decision timestamp is written by basal, not inferred from core's
     /// answer. The flow's enable switch alone is not approval: an undecided or
     /// declined version can have an enabled switch and no approved version.

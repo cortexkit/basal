@@ -521,6 +521,13 @@ impl Catalog for SubcCatalog {
     fn project_workspaces_of(&self, agent_id: &str) -> Result<Vec<String>, WireError> {
         self.fleet_workspace_membership(agent_id, true)
     }
+    fn workspace_agents(
+        &self,
+        workspace: &str,
+        timeout: std::time::Duration,
+    ) -> Result<Vec<String>, WireError> {
+        crate::install_settings::workspace_agents(self.transport.as_ref(), workspace, timeout)
+    }
     fn workspace_known(&self, id: &str) -> Result<bool, WireError> {
         self.known_workspace(id)
     }
