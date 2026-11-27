@@ -1040,6 +1040,18 @@ impl Module {
 
         self.require_approvals_import()?;
         self.refuse_moving(&author)?;
+        // Read the display name before the install writes to the store. A
+        // registry outage must not prevent an admitted agent from installing.
+        let verified_name = if let Caller::Agent { agent_id, .. } = caller {
+            self.catalog
+                .agent_profile(agent_id)
+                .ok()
+                .flatten()
+                .and_then(|profile| profile.name)
+        } else {
+            None
+        };
+        let card_author = card_author(caller, verified_name.as_deref())?;
         let request = InstallRequest {
             script: p.script,
             manifest: p.manifest,
@@ -1072,12 +1084,12 @@ impl Module {
             _ => self.install_error(e),
         })?;
 
-        self.install_card(caller, &manifest, &request, installed, policy_facts)
+        self.install_card(card_author, &manifest, &request, installed, policy_facts)
     }
 
     fn install_card(
         &self,
-        caller: &Caller,
+        author: card_render::Author<'_>,
         manifest: &Manifest,
         request: &InstallRequest,
         installed: basal_core::Installed,
@@ -1085,14 +1097,8 @@ impl Module {
     ) -> OpResult {
         let filer = &self.install_filer;
         let _filing = basal_proto::util::lock(&filer.serial);
-        let filing = filer.prepare_flow_filing(
-            card_author(caller)?,
-            manifest,
-            request,
-            &installed,
-            policy_facts,
-            None,
-        )?;
+        let filing =
+            filer.prepare_flow_filing(author, manifest, request, &installed, policy_facts, None)?;
         filer.finish_filing(
             InstallKind::Flow,
             &installed.flow_id,
@@ -2438,7 +2444,10 @@ pub const LOCAL_AUTHOR: &str = "local:unverified";
 ///
 /// None of them carries a session (see [`crate::caller`] on why the route's
 /// bind session is not trusted).
-fn card_author(caller: &Caller) -> Result<card_render::Author<'_>, OpError> {
+fn card_author<'a>(
+    caller: &'a Caller,
+    verified_name: Option<&'a str>,
+) -> Result<card_render::Author<'a>, OpError> {
     match caller {
         Caller::Operator => Ok(card_render::Author::Operator),
         Caller::Agent {
@@ -2447,7 +2456,7 @@ fn card_author(caller: &Caller) -> Result<card_render::Author<'_>, OpError> {
             ..
         } => Ok(card_render::Author::Scope {
             reference: scope_ref,
-            verified_name: agent_id,
+            verified_name: verified_name.unwrap_or(agent_id),
         }),
         Caller::Local | Caller::DevOperatorApp => Ok(card_render::Author::Local),
         Caller::Core | Caller::Module { .. } | Caller::Other(_) => {

@@ -98,9 +98,13 @@ fn vault_reply(params: &Value) -> Value {
         "statement_b64url":URL_SAFE_NO_PAD.encode(statement.to_string()),"expires_at_ms":expires})
 }
 
-fn fixture(wire: &Arc<Wire>) -> common::Fixture {
+fn fixture(wire: &Arc<Wire>, agent_name: Option<&str>) -> common::Fixture {
     let catalog = MockCatalog::new();
-    catalog.add_named_agent(AGENT_ID, AGENT_NAME);
+    if let Some(name) = agent_name {
+        catalog.add_named_agent(AGENT_ID, name);
+    } else {
+        catalog.add_agent(AGENT_ID);
+    }
     common::fixture_with_store(
         "install-card-vectors",
         common::Options {
@@ -163,7 +167,7 @@ fn install(f: &common::Fixture, caller: &Caller, manifest: &Value, script: &str)
 
 fn switch_refile() -> Value {
     let wire = Arc::new(Wire::default());
-    let f = fixture(&wire);
+    let f = fixture(&wire, Some(AGENT_NAME));
     let rt = &f.module.rt;
     let id = "sample-switch";
     let installed = rt
@@ -216,10 +220,36 @@ fn switch_refile() -> Value {
     request
 }
 
+fn author_fact(request: &Value) -> &str {
+    request["params"]["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|fact| fact["label"] == "Author")
+        .expect("card has an Author fact")["value"]
+        .as_str()
+        .unwrap()
+}
+
+#[test]
+fn live_install_author_falls_back_to_id_when_registry_has_no_name() {
+    let wire = Arc::new(Wire::default());
+    let f = fixture(&wire, None);
+    let agent = common::agent(AGENT_ID);
+    let flow = manifest("sample-queue", "Review the queue", "Checks the queue.");
+
+    install(&f, &agent, &flow, SCRIPT);
+
+    assert_eq!(
+        author_fact(&wire.take_request()),
+        format!("{AGENT_ID} (verified)")
+    );
+}
+
 #[test]
 fn filed_install_requests_match_tagged_vectors() {
     let wire = Arc::new(Wire::default());
-    let f = fixture(&wire);
+    let f = fixture(&wire, Some(AGENT_NAME));
     let agent = common::agent(AGENT_ID);
     let mut manifest_v1 = manifest(
         "sample-queue",
@@ -228,6 +258,7 @@ fn filed_install_requests_match_tagged_vectors() {
     );
     let v1 = install(&f, &agent, &manifest_v1, SCRIPT);
     let new_flow = wire.take_request();
+    assert_eq!(author_fact(&new_flow), "Sample Agent (verified)");
     assert_eq!(
         new_flow["params"]["explanation"]["text"],
         manifest_v1["explanation"]
