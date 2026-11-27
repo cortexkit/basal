@@ -592,6 +592,70 @@ fn import_keeps_held_package_watermark_and_refiles_materialized_pending_version(
     );
 }
 
+fn pinned_params(sample: &Value) -> Value {
+    assert_eq!(sample["request"]["method"], OP);
+    assert_eq!(sample["route"]["principal"], "reserved:basal");
+    // The export was captured with low limits to force a second page. Basal
+    // uses its normal page size but must forward the captured cursor unchanged.
+    let mut params = sample["request"]["params"].clone();
+    params["limit"] = json!(200);
+    params
+}
+
+fn pinned_page(mut sample: Value) -> (Value, Result<Value, WireError>) {
+    let params = pinned_params(&sample);
+    (params, Ok(sample["reply"].take()))
+}
+
+fn seed_pinned_versions(rt: &Runtime, page: &Value) {
+    // The export contains approvals, not executable bytes. Give the local
+    // versions the captured hashes but no prior approval or install identity.
+    for record in page["reply"]["records"].as_array().unwrap() {
+        let kind = record["kind"].as_str().unwrap();
+        if !matches!(kind, "flow" | "package" | "template") {
+            continue;
+        }
+        let hash = record["code_hash"].as_str().unwrap();
+        assert_eq!(hash.len(), 64);
+        let hash: Vec<u8> = (0..hash.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hash[i..i + 2], 16).unwrap())
+            .collect();
+        let version = u32::try_from(record["version"].as_u64().unwrap()).unwrap();
+        if kind == "flow" {
+            let id = record["flow_id"].as_str().unwrap();
+            let mut manifest = test_manifest();
+            manifest["audience"] = record["audience"].clone();
+            manifest["sinks"] = json!([]);
+            manifest["status"] = json!(["$audience"]);
+            manifest.as_object_mut().unwrap().remove("facts");
+            if id == "flow-pending" {
+                // Vault cleanup is only needed for a flow that declares secrets.
+                manifest["secrets"] = json!([{"name":"key","target":{"scheme":"https","host":"x.test","path":"/repos/a"},"methods":["GET"]}]);
+            }
+            add_flow(rt, id, version, "validated", None, &manifest);
+            rt.store()
+                .write(|tx| {
+                    tx.execute(
+                        "UPDATE installs SET code_hash=?3 WHERE flow_id=?1 AND version=?2",
+                        params![id, version, hash],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        } else {
+            let id = record["package_id"].as_str().unwrap();
+            rt.store().write(|tx| {
+                tx.execute("INSERT INTO package_versions(package,version,script,manifest,code_hash,registered_at)
+                    VALUES(?1,?2,'return 1;','{}',?3,1)", params![id, version, hash])?;
+                tx.execute("INSERT INTO package_approvals(package,version,code_hash) VALUES(?1,?2,?3)",
+                    params![id, version, hash])?;
+                Ok(())
+            }).unwrap();
+        }
+    }
+}
+
 #[test]
 fn import_adopts_exported_package_id_only_over_unbound_pending_id() {
     let world = World::new("approvals-package-identity");
@@ -1069,60 +1133,241 @@ fn import_keeps_legacy_instance_ids_and_retains_live_older_route() {
 }
 
 #[test]
-fn import_decodes_pinned_prefrontal_pages_but_requires_the_extended_contract() {
+fn import_commits_pinned_prefrontal_pages() {
     let page1: Value = serde_json::from_str(include_str!(
-        "fixtures/prefrontal-9a297fbb8e/flow-approvals-export-v1/page-1.json"
+        "fixtures/prefrontal-7012d733c5/flow-approvals-export-v1/page-1.json"
     ))
     .unwrap();
     let page2: Value = serde_json::from_str(include_str!(
-        "fixtures/prefrontal-9a297fbb8e/flow-approvals-export-v1/page-2.json"
+        "fixtures/prefrontal-7012d733c5/flow-approvals-export-v1/page-2.json"
     ))
     .unwrap();
-    let states: Value = serde_json::from_str(include_str!(
-        "fixtures/prefrontal-9a297fbb8e/flow-approvals-export-v1/states-page-1.json"
-    ))
-    .unwrap();
-    let damaged: Value = serde_json::from_str(include_str!(
-        "fixtures/prefrontal-9a297fbb8e/flow-approvals-export-v1/damaged-refusal.json"
-    ))
-    .unwrap();
-    let page: Page = serde_json::from_value(page1["reply"].clone()).unwrap();
-    assert_eq!(page.next, page2["request"]["params"]["after"]);
-    assert_eq!(page.records.len(), 3);
-    let Record::Flow { version, .. } = &page.records[0] else {
-        panic!("expected flow record");
-    };
-    assert_eq!(version.attempt, None);
-    let Record::Package(held) = &page.records[1] else {
-        panic!("expected package record");
-    };
-    assert_eq!(held.hold, None);
-    assert_eq!(held.catalog_observed_at_ms, None);
-    assert_eq!(held.version.install_id, None);
-    assert!(held.version.state.approved());
-    let states: Page = serde_json::from_value(states["reply"].clone()).unwrap();
-    assert_eq!(states.records.len(), 6);
-    assert_eq!(states.next, Value::Null);
-
-    let world = World::new("approvals-contract");
+    let world = World::new("approvals-pinned-pages");
     let rt = runtime(&world);
     pending(&rt);
+    seed_pinned_versions(&rt, &page1);
+
+    assert_eq!(
+        export(&rt, [pinned_page(page1), pinned_page(page2)]),
+        Outcome::Committed
+    );
+    assert!(rt.approvals_import_done().unwrap());
+    let policy: Value = serde_json::from_str(&cell(
+        &rt,
+        "SELECT value FROM meta WHERE key='flow_install_policy'",
+    ))
+    .unwrap();
+    assert_eq!(
+        policy,
+        json!({"self":"ask","workspace":"allow","net_hosts":["api.example.test"]})
+    );
+    assert_pinned_active_flow(&rt, "flow-active");
+    assert!(has_finding(&rt, "instance-sample", 1, "version_not_stored"));
+
+    let held = || {
+        rt.store()
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT state,install_id,catalog_held,catalog,catalog_observed_at_ms,catalog_values
+                     FROM package_approvals WHERE package='package-held' AND version=1",
+                    [],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, bool>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, i64>(4)?,
+                            r.get::<_, String>(5)?,
+                        ))
+                    },
+                )?)
+            })
+            .unwrap()
+    };
+    let before = held();
+    let (state, install_id, catalog_held, catalog, watermark, catalog_values) = &before;
+    assert_eq!(state, "approved");
+    assert_eq!(install_id, "install-package-held-1");
+    assert!(*catalog_held);
+    assert_eq!(
+        serde_json::from_str::<Value>(catalog).unwrap(),
+        json!({"code":"catalog_status_stale","stale_since_ms":300,"state":"held"})
+    );
+    assert_eq!(*watermark, 400);
+    assert_eq!(
+        serde_json::from_str::<Value>(catalog_values).unwrap(),
+        json!({"name":"@example/package-held","version":"1.0.0","abilities":[]})
+    );
+    for observed_at in [399, 400] {
+        assert!(
+            !rt.report_package_catalog_status(
+                "package-held",
+                1,
+                CatalogPinState::Fresh,
+                observed_at,
+                None
+            )
+            .unwrap()
+        );
+        assert_eq!(held(), before);
+    }
+    assert_eq!(
+        cell(
+            &rt,
+            "SELECT state || ':' || install_id FROM package_approvals
+             WHERE package='template-approved' AND version=1"
+        ),
+        "approved:install-template-approved-1"
+    );
+}
+
+fn assert_pinned_active_flow(rt: &Runtime, id: &str) {
+    let row: (String, String, Option<u32>, Option<u32>) = rt
+        .store()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT i.state,i.install_id,f.approved_version,c.attempt
+                 FROM installs i JOIN flows f USING(flow_id)
+                 LEFT JOIN install_cards c USING(flow_id,version)
+                 WHERE i.flow_id=?1 AND i.version=1 AND i.revoked_at IS NULL",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(
+        row,
+        ("approved".into(), format!("install-{id}-1"), Some(1), None),
+        "{id}"
+    );
+}
+
+#[test]
+fn import_reconciles_pinned_prefrontal_flow_states() {
+    let states: Value = serde_json::from_str(include_str!(
+        "fixtures/prefrontal-7012d733c5/flow-approvals-export-v1/states-page-1.json"
+    ))
+    .unwrap();
+    let world = World::new("approvals-pinned-states");
+    let rt = runtime(&world);
+    pending(&rt);
+    seed_pinned_versions(&rt, &states);
+
+    assert_eq!(export(&rt, [pinned_page(states)]), Outcome::Committed);
+    assert!(rt.approvals_import_done().unwrap());
+    assert_pinned_active_flow(&rt, "flow-legacy");
+    assert_eq!(
+        cell(&rt, "SELECT i.install_id || ':' || c.state || ':' || c.attempt
+            FROM installs i JOIN install_cards c USING(flow_id,version)
+            WHERE i.flow_id='flow-declined' AND i.version=1 AND i.state='validated' AND i.revoked_at IS NULL"),
+        "install-flow-declined-1:declined:1"
+    );
+    assert_eq!(
+        cell(
+            &rt,
+            "SELECT i.install_id || ':' || c.attempt
+            FROM installs i JOIN install_cards c USING(flow_id,version)
+            WHERE i.flow_id='flow-revoked' AND i.version=1 AND i.revoked_at IS NOT NULL"
+        ),
+        "install-flow-revoked-1:1"
+    );
+    assert_eq!(
+        query_i64(
+            &rt,
+            "SELECT COUNT(*) FROM revoked_install_ids
+             WHERE install_id IN ('install-flow-revoked-1','install-package-revoked-1','install-template-revoked-1')"
+        ),
+        3
+    );
+
+    let pending_id = cell(
+        &rt,
+        "SELECT i.install_id
+        FROM installs i JOIN install_cards c USING(flow_id,version)
+        WHERE i.flow_id='flow-pending' AND i.version=1 AND i.state='validated'
+          AND i.revoked_at IS NULL AND c.state='withdrawn' AND c.attempt=1",
+    );
+    assert_ne!(pending_id, "install-flow-pending-1");
+    assert_eq!(
+        cell(
+            &rt,
+            "SELECT install_id || ':' || attempt FROM owed_card_refiles
+            WHERE kind='flow' AND id='flow-pending' AND version=1"
+        ),
+        format!("{pending_id}:2")
+    );
+    let cleanup: Value = serde_json::from_str(&cell(
+        &rt,
+        "SELECT body FROM outbox
+        WHERE kind='secret.revoke_flow_grants' AND flow_id='flow-pending'
+          AND delivered_at IS NULL AND failed_at IS NULL",
+    ))
+    .unwrap();
+    assert_eq!(
+        cleanup["request"],
+        json!({"flow_install_id":"install-flow-pending-1","flow_version":1})
+    );
+}
+
+#[test]
+fn import_damaged_prefrontal_export_does_not_commit() {
+    let damaged: Value = serde_json::from_str(include_str!(
+        "fixtures/prefrontal-7012d733c5/flow-approvals-export-v1/damaged-refusal.json"
+    ))
+    .unwrap();
+    let world = World::new("approvals-pinned-damaged");
+    let rt = runtime(&world);
+    pending(&rt);
+    add_flow(&rt, "flow-missing", 1, "approved", None, &test_manifest());
     let damaged_reply = WireError::Refused {
         code: damaged["reply"]["code"].as_str().unwrap().into(),
         message: damaged["reply"]["message"].as_str().unwrap().into(),
     };
     assert_eq!(
-        export(&rt, [(json!({"limit":200}), Err(damaged_reply))]),
+        export(&rt, [(pinned_params(&damaged), Err(damaged_reply))]),
         Outcome::Blocked(ExportError::Refused)
     );
+    assert!(!rt.approvals_import_done().unwrap());
+    assert_eq!(
+        query_i64(
+            &rt,
+            "SELECT COUNT(*) FROM meta WHERE key LIKE 'approvals_import_%' OR key='flow_install_policy'"
+        ),
+        0
+    );
+    assert_eq!(
+        query_i64(&rt, "SELECT COUNT(*) FROM revoked_install_ids"),
+        0
+    );
+    assert_eq!(
+        query_i64(
+            &rt,
+            "SELECT COUNT(*) FROM installs WHERE flow_id='flow-missing' AND version=1
+            AND state='approved' AND install_id IS NULL AND revoked_at IS NULL"
+        ),
+        1
+    );
+}
+
+#[test]
+fn import_rejects_missing_or_duplicate_policy_and_invalid_package_members() {
+    let world = World::new("approvals-contract-refusals");
+    let rt = runtime(&world);
+    pending(&rt);
     assert_eq!(
         export(
             &rt,
             [
-                (json!({"limit":200}), Ok(page1["reply"].clone())),
                 (
-                    json!({"limit":200,"after":page.next}),
-                    Ok(page2["reply"].clone())
+                    json!({"limit":200}),
+                    Ok(
+                        json!({"records":[record("missing-policy",1,"pending",None,Value::Null)],"next":"opaque"})
+                    )
+                ),
+                (
+                    json!({"limit":200,"after":"opaque"}),
+                    Ok(json!({"records":[],"next":null}))
                 ),
             ]
         ),

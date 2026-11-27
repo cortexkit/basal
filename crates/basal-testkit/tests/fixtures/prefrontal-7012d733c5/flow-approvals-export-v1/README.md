@@ -21,13 +21,24 @@ the store writer.
 
 Record shapes are:
 
-- `flow`: `{kind, flow_id, version, code_hash, install_id, state, approval,
-  author, audience, revoked_at_ms?, revoke_reason?}`. Approved and revoked
-  versions come from `flow_install` and `flow_install_identity`. The latest
-  intent supplies a pending or declined version when no install exists.
+- `flow`: `{kind, flow_id, version, code_hash, install_id, attempt, state,
+  approval, author, audience, revoked_at_ms?, revoke_reason?}`. Approved and
+  revoked versions come from `flow_install` and `flow_install_identity`. The
+  latest intent supplies a pending or declined version when no install exists.
+  `attempt` is the largest `flow_install_intent.attempt` for that flow and
+  version, or `null` if no card attempt was filed.
+- `install_policy`: `{kind, self, workspace, net_hosts}`. Every complete export
+  contains one policy record, after flows and before packages. `self` and
+  `workspace` are `"allow"` or `"ask"`, and `net_hosts` is the list of allowed
+  hosts. The record reads effective `flows.install` settings from the persisted
+  module config, using the install handler's defaults for unset settings.
 - `template` and `package`: `{kind, package_id, version, code_hash, state,
-  approval}` from `flow_package`. A nonempty `params` manifest member makes the
-  version a template, matching `FlowPackageRow::is_template`.
+  approval, install_id?, attempt?, catalog_values, hold, catalog,
+  catalog_observed_at_ms?}`. A nonempty `params` manifest member makes the
+  `flow_package` version a template, matching `FlowPackageRow::is_template`.
+  `install_id` is the stored registration identity; `attempt` is the largest
+  `package_consent_intent.attempt` for that package and version. Unrecorded
+  identities and attempts are omitted.
 - `template_instance`: `{kind, instance_id, template, version, agent_id}` from
   `flow_template_instance`.
 
@@ -36,6 +47,15 @@ as `flow.install_status`. Package and template versions map approved to
 `active`, and also use the catalog status path, so a stale approved catalog
 pin is `held`. Sink grants, including `flow_install_grant`, are intentionally
 absent: Basal enforces those grants itself.
+
+For a package or template, `catalog_values` is the registration's catalog
+`{name, version}` (the catalog semver, not the integer flow version), or `null`
+if no catalog registration exists. Prefrontal does not retain registration
+abilities, so it does not send `catalog_values.abilities`. `hold` is always a
+boolean and marks a stale pin. `catalog` is the same status object that
+`flow.install_status` exposes for a stale or blocked pin, or `null` when there
+is no such object. `catalog_observed_at_ms` is the persisted `status_read_at_ms`
+of the last catalog status read, omitted if none was recorded.
 
 `approval.answered_at_ms` is the stored approval time and is omitted when no
 such time exists. In particular, prefrontal does not store a separate answer
@@ -56,12 +76,13 @@ held by catalog status).
 ## Fixture and files
 
 The first fixture exercises paging. `page-1.json` returns `flow-active`
-(active), `package-held` (held), and `template-approved` (active), plus `next`.
-`page-2.json` passes that cursor and returns `instance-sample`, a template
-instance, with `next: null`.
+(active), a non-default install policy, `package-held` (with a catalog hold and
+watermark), and `template-approved` (active), plus `next`. `page-2.json` passes
+that cursor and returns `instance-sample`, a template instance, with `next: null`.
 
 The second fixture uses the store's card and revocation paths.
-`states-page-1.json` returns all six records with `next: null`:
+`states-page-1.json` returns the default install policy and all six records
+below with `next: null`:
 
 | Record | State and example fields |
 | --- | --- |
