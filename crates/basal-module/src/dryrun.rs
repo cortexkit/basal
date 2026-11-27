@@ -600,13 +600,9 @@ impl DryRunner {
             installed.warnings.clone()
         };
         if request.template.is_none() {
-            rt.approve(
-                &installed.flow_id,
-                installed.version,
-                &installed.code_hash,
-                "dry-run",
-            )
-            .map_err(|e| failed(format!("approve in the scratch store: {e}")))?;
+            scratch
+                .approve_for_preview(&installed.flow_id, installed.version, &installed.code_hash)
+                .map_err(|e| failed(format!("approve in the scratch store: {e}")))?;
         }
 
         let mut runs = Vec::new();

@@ -2321,6 +2321,19 @@ impl Runtime {
         code_hash: &[u8; 32],
         approval_ref: &str,
     ) -> std::result::Result<Option<Approval>, InstallError> {
+        self.approve_as_card(flow_id, version, code_hash, approval_ref)
+    }
+
+    /// Records `approval_ref` as card proof without any card. Production
+    /// reaches it only through `ScratchRuntime::approve_for_preview`, so a
+    /// real store is never approved this way.
+    pub(crate) fn approve_as_card(
+        &self,
+        flow_id: &str,
+        version: u32,
+        code_hash: &[u8; 32],
+        approval_ref: &str,
+    ) -> std::result::Result<Option<Approval>, InstallError> {
         let now = self.config().clock.now_ms();
         let schedule = self.config().schedule.clone();
         // Whether a recorded agent retirement clears depends on registry

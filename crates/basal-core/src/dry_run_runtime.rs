@@ -18,6 +18,20 @@ impl Deref for ScratchRuntime {
         self.runtime.as_ref().expect("initialized scratch runtime")
     }
 }
+impl ScratchRuntime {
+    /// Approves a just-installed version in this scratch store so the preview
+    /// can run it. Only a scratch store offers this; the real store needs card
+    /// proof or a policy rule.
+    pub fn approve_for_preview(
+        &self,
+        flow_id: &str,
+        version: u32,
+        code_hash: &[u8; 32],
+    ) -> std::result::Result<(), crate::InstallError> {
+        self.approve_as_card(flow_id, version, code_hash, "dry-run")
+            .map(|_| ())
+    }
+}
 impl Drop for ScratchRuntime {
     fn drop(&mut self) {
         if let Some(runtime) = self.runtime.take() {
