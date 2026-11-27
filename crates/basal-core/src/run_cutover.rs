@@ -14,7 +14,7 @@ mod pages;
 pub(crate) mod tests;
 
 use crate::{Boundary, CoreError, Hooks, Result, Step, Store};
-use rusqlite::{OptionalExtension, Transaction};
+use rusqlite::{Connection, OptionalExtension, Transaction};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -94,6 +94,36 @@ fn phase_from_connection(c: &rusqlite::Connection) -> Result<Phase> {
         .as_deref()
         .map(Phase::parse)
         .unwrap_or(Ok(Phase::Sweep))
+}
+
+pub(crate) fn stage_instance_work(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TEMP TABLE approval_instance_work (
+             flow_id TEXT NOT NULL, version INTEGER NOT NULL, PRIMARY KEY (flow_id,version)
+         );",
+    )?;
+    // The schema migrator runs before run-log recovery. The `runs` table is
+    // the source of legacy run state until conversion drops it.
+    let work = if crate::store::has_table(conn, "runs")? {
+        "SELECT r.flow_id,r.flow_version FROM runs r JOIN flows f USING(flow_id)
+         WHERE f.package IS NOT NULL AND r.flow_version > 0
+           AND (r.state IN ('pending','running','suspended','needs_reconcile') OR EXISTS (
+               SELECT 1 FROM journal j WHERE j.run_id=r.run_id AND j.settlement IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM mailbox m WHERE m.run_id=j.run_id AND m.position=j.position)
+                 AND NOT EXISTS (SELECT 1 FROM quarantine q WHERE q.run_id=j.run_id AND q.position=j.position
+                                     AND q.reason='run_cancelled')
+           ))"
+    } else {
+        "SELECT r.flow_id,r.flow_version FROM live_runs r JOIN flows f USING(flow_id)
+         WHERE f.package IS NOT NULL AND r.flow_version > 0
+         UNION
+         SELECT r.flow_id,r.flow_version FROM obligations o JOIN run_history r USING(run_id)
+         JOIN flows f USING(flow_id)
+         WHERE f.package IS NOT NULL AND r.flow_version > 0 AND o.state<>'settled'"
+    };
+    conn.execute_batch(&format!(
+        "INSERT OR IGNORE INTO approval_instance_work {work};"
+    ))
 }
 
 pub struct Migration {
