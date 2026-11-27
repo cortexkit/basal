@@ -424,6 +424,75 @@ impl SubcCatalog {
             }
         }
     }
+    fn fleet_workspace_membership(
+        &self,
+        agent_id: &str,
+        require_project: bool,
+    ) -> Result<Vec<String>, WireError> {
+        let Some(op) = self.resolve("entorhinal", "agent.fleet_identity")? else {
+            return Err(WireError::Unreadable(
+                "entorhinal.agent.fleet_identity missing".into(),
+            ));
+        };
+        if op.surface != Surface::Management || op.declaration.kind != Some(OpKind::Query) {
+            return Err(WireError::Unreadable(
+                "entorhinal.agent.fleet_identity is not a management query".into(),
+            ));
+        }
+        // Transport already decodes the management result envelope. Decoding it
+        // again would hide a malformed double envelope or discard a valid reply.
+        let reply = self
+            .transport
+            .management("entorhinal", "agent.fleet_identity", json!({}))?;
+        let agents = reply["agents"]
+            .as_array()
+            .ok_or_else(|| WireError::Unreadable("agent.fleet_identity agents missing".into()))?;
+        let mut membership = Vec::new();
+        let mut seen = false;
+        for entry in agents {
+            let id = entry["agentId"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| {
+                    WireError::Unreadable("agent.fleet_identity agentId missing".into())
+                })?;
+            let workspace = match entry.get("workspace") {
+                None => None,
+                Some(value) => Some(
+                    value["id"]
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                        .ok_or_else(|| {
+                            WireError::Unreadable(
+                                "agent.fleet_identity workspace id missing".into(),
+                            )
+                        })?,
+                ),
+            };
+            if id != agent_id {
+                continue;
+            }
+            if require_project && std::mem::replace(&mut seen, true) {
+                return Err(WireError::Unreadable(
+                    "duplicate agent workspace placement".into(),
+                ));
+            }
+            if !require_project
+                || entry
+                    .pointer("/project/id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|project| !project.is_empty())
+            {
+                membership.extend(workspace.map(str::to_owned));
+            }
+        }
+        if membership.len() > 1 {
+            return Err(WireError::Unreadable(
+                "duplicate agent workspace placement".into(),
+            ));
+        }
+        Ok(membership)
+    }
 }
 impl Catalog for SubcCatalog {
     fn resolve_agent_identity(
@@ -447,55 +516,10 @@ impl Catalog for SubcCatalog {
             .and_then(|entry| entry["name"].as_str().map(str::to_owned)))
     }
     fn workspaces_of(&self, agent_id: &str) -> Result<Vec<String>, WireError> {
-        let Some(op) = self.resolve("entorhinal", "agent.fleet_identity")? else {
-            return Err(WireError::Unreadable(
-                "entorhinal.agent.fleet_identity missing".into(),
-            ));
-        };
-        if op.surface != Surface::Management || op.declaration.kind != Some(OpKind::Query) {
-            return Err(WireError::Unreadable(
-                "entorhinal.agent.fleet_identity is not a management query".into(),
-            ));
-        }
-        // Transport already decodes the management result envelope. Decoding it
-        // again would hide a malformed double envelope or discard a valid reply.
-        let reply = self
-            .transport
-            .management("entorhinal", "agent.fleet_identity", json!({}))?;
-        let agents = reply["agents"]
-            .as_array()
-            .ok_or_else(|| WireError::Unreadable("agent.fleet_identity agents missing".into()))?;
-        let mut membership = Vec::new();
-        for entry in agents {
-            let id = entry["agentId"]
-                .as_str()
-                .filter(|id| !id.is_empty())
-                .ok_or_else(|| {
-                    WireError::Unreadable("agent.fleet_identity agentId missing".into())
-                })?;
-            let workspace = match entry.get("workspace") {
-                None => None,
-                Some(value) => Some(
-                    value["id"]
-                        .as_str()
-                        .filter(|id| !id.is_empty())
-                        .ok_or_else(|| {
-                            WireError::Unreadable(
-                                "agent.fleet_identity workspace id missing".into(),
-                            )
-                        })?,
-                ),
-            };
-            if id == agent_id {
-                membership.extend(workspace.map(str::to_owned));
-            }
-        }
-        if membership.len() > 1 {
-            return Err(WireError::Unreadable(
-                "duplicate agent workspace placement".into(),
-            ));
-        }
-        Ok(membership)
+        self.fleet_workspace_membership(agent_id, false)
+    }
+    fn project_workspaces_of(&self, agent_id: &str) -> Result<Vec<String>, WireError> {
+        self.fleet_workspace_membership(agent_id, true)
     }
     fn workspace_known(&self, id: &str) -> Result<bool, WireError> {
         self.known_workspace(id)

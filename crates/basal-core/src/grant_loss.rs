@@ -496,6 +496,37 @@ impl Runtime {
         let Some(approved) = self.store().read(|c| install::approved(c, &loss.flow_id))? else {
             return Ok(false);
         };
+        if self.manages_flow_scopes() {
+            if approved.version != loss.version
+                || !self
+                    .shared
+                    .host
+                    .flow_head_configured(&basal_host::flow_scope::flow_route_key(
+                        &loss.flow_id,
+                        loss.version,
+                    ))
+            {
+                return Ok(false);
+            }
+            let flow = self.store().read(|c| install::flow(c, &loss.flow_id))?;
+            let agent = flow
+                .as_ref()
+                .and_then(|f| f.owner.as_deref())
+                .filter(|owner| {
+                    *owner != crate::decisions::OPERATOR_ACTOR && *owner != "local:unverified"
+                });
+            return Ok(self
+                .shared
+                .host
+                .grant_would_ask(
+                    &loss.flow_id,
+                    loss.version,
+                    agent,
+                    &loss.provider,
+                    &loss.grant,
+                )
+                .unwrap_or(false));
+        }
         let expected = crate::ids::hex(&approved.code_hash);
         match self.core_install_status(&loss.flow_id, loss.version) {
             Ok(InstallStatus::Active {

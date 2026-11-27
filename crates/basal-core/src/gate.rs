@@ -83,12 +83,19 @@ impl Runtime {
         let mut gate = self.store().read(|c| local_gate(c, live))?;
         if matches!(gate, Gate::Open)
             && self.config.install_gate != InstallGate::Off
-            && !self
+            && (!self
                 .shared
                 .flow_head_slots
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .contains(&(live.flow_id.clone(), live.flow_version))
+                || !self
+                    .shared
+                    .host
+                    .flow_head_configured(&basal_host::flow_scope::flow_route_key(
+                        &live.flow_id,
+                        live.flow_version,
+                    )))
         {
             gate = Gate::Deferred;
         }

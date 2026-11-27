@@ -1,0 +1,192 @@
+//! Resolve scope identity from approval rows, not from a worker or request payload.
+use std::collections::BTreeSet;
+
+use basal_host::{catalog_snapshot::CatalogSnapshot, transport::WireError};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::Value;
+
+use crate::{CoreError, Result};
+
+// A superseded version is retained only for its own work. An instance can
+// also retain coverage during import while its package version awaits approval.
+const CANDIDATES: &str = "WITH work AS (
+    SELECT flow_id,flow_version AS version FROM live_runs
+    UNION SELECT h.flow_id,h.flow_version FROM run_history h JOIN obligations o USING(run_id)
+        WHERE o.state<>'settled'
+), candidates AS (
+    SELECT f.flow_id,i.version,i.code_hash,i.install_id,i.author AS owner,i.manifest,
+        NULL AS bindings,0 AS incarnation,w.version IS NOT NULL AS required,1 AS approved,0 AS instance
+    FROM installs i JOIN flows f USING(flow_id)
+    LEFT JOIN work w ON w.flow_id=i.flow_id AND w.version=i.version
+    WHERE f.removed=0 AND f.package IS NULL AND i.revoked_at IS NULL AND i.install_id IS NOT NULL
+      AND (i.state='approved' OR (i.state='superseded' AND i.approved_at IS NOT NULL))
+      AND (f.approved_version=i.version OR w.version IS NOT NULL)
+    UNION ALL
+    SELECT f.flow_id,i.version,p.code_hash,i.install_id,f.owner,p.manifest,t.params,
+        COALESCE(t.incarnation,0),w.version IS NOT NULL,a.state='approved',1
+    FROM instance_install_ids i JOIN flows f USING(flow_id)
+    JOIN package_versions p ON p.package=f.package AND p.version=i.version
+    JOIN package_approvals a ON a.package=p.package AND a.version=p.version AND a.code_hash=p.code_hash
+    LEFT JOIN template_instances t USING(flow_id)
+    LEFT JOIN work w ON w.flow_id=i.flow_id AND w.version=i.version
+    WHERE f.removed=0 AND (t.expires_at IS NULL OR t.expires_at>?1)
+      AND (f.approved_version=i.version OR w.version IS NOT NULL)
+      AND (a.state='approved' OR (a.state='pending' AND w.version IS NOT NULL))
+      AND NOT EXISTS(SELECT 1 FROM revoked_install_ids r WHERE r.install_id=a.install_id)
+      AND NOT EXISTS(SELECT 1 FROM instance_revocations r WHERE r.flow_id=i.flow_id AND r.version=i.version)
+) SELECT * FROM candidates c WHERE NOT EXISTS(
+    SELECT 1 FROM revoked_install_ids r WHERE r.install_id=c.install_id
+)";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Candidate {
+    pub flow: String,
+    pub version: u32,
+    pub hash: Vec<u8>,
+    pub install: String,
+    pub owner: Option<String>,
+    pub manifest: String,
+    pub bindings: Option<String>,
+    pub incarnation: u64,
+    pub required: bool,
+    pub approved: bool,
+    pub instance: bool,
+}
+
+fn candidate(row: &rusqlite::Row<'_>) -> rusqlite::Result<Candidate> {
+    Ok(Candidate {
+        flow: row.get(0)?,
+        version: row.get(1)?,
+        hash: row.get(2)?,
+        install: row.get(3)?,
+        owner: row.get(4)?,
+        manifest: row.get(5)?,
+        bindings: row.get(6)?,
+        incarnation: row.get(7)?,
+        required: row.get(8)?,
+        approved: row.get(9)?,
+        instance: row.get(10)?,
+    })
+}
+
+pub(super) fn all(conn: &Connection, now: i64) -> Result<Vec<Candidate>> {
+    Ok(conn
+        .prepare(&format!("{CANDIDATES} ORDER BY flow_id,version"))?
+        .query_map([now], candidate)?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+pub(super) fn one(
+    conn: &Connection,
+    now: i64,
+    flow: &str,
+    version: u32,
+) -> Result<Option<Candidate>> {
+    Ok(conn
+        .query_row(
+            &format!("{CANDIDATES} AND c.flow_id=?2 AND c.version=?3"),
+            params![now, flow, version],
+            candidate,
+        )
+        .optional()?)
+}
+
+impl Candidate {
+    pub fn manifest(&self) -> Result<Value> {
+        serde_json::from_str(&self.manifest)
+            .map_err(|e| CoreError::Corrupt(format!("scope manifest: {e}")))
+    }
+
+    pub fn targets(&self, manifest: &Value) -> std::result::Result<BTreeSet<String>, WireError> {
+        let bindings: Option<Value> = self
+            .bindings
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|e| WireError::NeverSent(format!("scope bindings: {e}")))?;
+        target_modules(manifest, bindings.as_ref())
+    }
+}
+
+pub(super) fn refused(code: &str, message: impl Into<String>) -> WireError {
+    WireError::Refused {
+        code: code.into(),
+        message: message.into(),
+    }
+}
+
+pub(super) fn eligible_targets(
+    targets: BTreeSet<String>,
+    catalog: &CatalogSnapshot,
+) -> BTreeSet<String> {
+    targets
+        .into_iter()
+        .filter(|id| {
+            catalog.module(id).is_some_and(|module| {
+                module.provides("flow-scopes/v1") || module.provides("call-modes/v1")
+            })
+        })
+        .collect()
+}
+
+pub(super) fn target_modules(
+    manifest: &Value,
+    bindings: Option<&Value>,
+) -> std::result::Result<BTreeSet<String>, WireError> {
+    let mut targets = BTreeSet::from([basal_host::core_identity::CORE_MODULE.into()]);
+    if manifest.get("llm").is_some_and(|v| !v.is_null()) {
+        targets.insert("broca".into());
+    }
+    if ["browser", "computer", "computer_use"]
+        .iter()
+        .any(|key| manifest.get(key).is_some_and(|v| !v.is_null()))
+    {
+        targets.insert("cerebellum".into());
+    }
+    for (path, field, entry) in [
+        ("/ops", "ops", "op"),
+        ("/trigger/events", "trigger.events", "event trigger"),
+    ] {
+        let Some(entries) = manifest.pointer(path) else {
+            continue;
+        };
+        let entries = entries.as_array().ok_or_else(|| {
+            refused(
+                "elicitation_invalid_request",
+                format!("{field} must be an array"),
+            )
+        })?;
+        for item in entries {
+            let module = item["module"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    refused(
+                        "elicitation_invalid_request",
+                        format!("each {entry} needs a target module"),
+                    )
+                })?;
+            let module = if let Some((bindings, name)) =
+                bindings.zip(module.strip_prefix("$params."))
+            {
+                bindings[name].as_str()
+                    .filter(|value| !value.is_empty() && !value.starts_with("$params."))
+                    .ok_or_else(|| refused("flow_scope_param_invalid", format!("the flow's `{name}` setting must name a module; this instance has no usable value for it, so its scope stays withdrawn until the setting is bound")))?
+            } else {
+                module
+            };
+            targets.insert(if module == "prefrontal-core" {
+                basal_host::core_identity::CORE_MODULE.into()
+            } else {
+                module.into()
+            });
+        }
+    }
+    if targets.len() > 16 {
+        return Err(refused(
+            "flow_scope_too_many_targets",
+            format!("flow needs {} target modules; maximum is 16", targets.len()),
+        ));
+    }
+    Ok(targets)
+}

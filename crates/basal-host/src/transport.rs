@@ -7,8 +7,10 @@ use subc_client_rs::consumer::{
 };
 use subc_protocol::{BindIdentity, RouteTarget};
 
-/// Core's catalog capability for the package.approved_versions management read.
-pub const PACKAGE_APPROVED_VERSIONS_CAPABILITY: &str = "package-approved-versions/v1";
+use crate::flow_scope::{ScopeAuthority, ScopeSession};
+use subc_protocol::scope::{
+    ScopeEnd, ScopeEnded, ScopeRecord, ScopeRecordOutcome, ScopeRecordResult,
+};
 
 /// How a call over the daemon failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,40 +88,27 @@ pub trait Transport: Send + Sync {
         Err(WireError::NeverSent("scoped file reads unavailable".into()))
     }
 
-    fn newest_approved_template_version(&self, package: &str) -> Result<Option<u32>, WireError> {
-        let catalog = self.catalog_snapshot()?;
-        let supported = catalog
-            .module(crate::subc_catalog::CORE)
-            .is_some_and(|core| core.provides(PACKAGE_APPROVED_VERSIONS_CAPABILITY));
-        if !supported {
-            return Err(WireError::Refused {
-                code: "version_required".into(),
-                message: "Pass version; this core can't report approved template versions yet"
-                    .into(),
-            });
-        }
-        let reply = self.management(
-            crate::subc_catalog::CORE,
-            "package.approved_versions",
-            json!({"package":package}),
-        )?;
-        if reply["package"] != package {
-            return Err(WireError::Unreadable(
-                "approved versions package mismatch".into(),
-            ));
-        }
-        match reply.get("newest_approved") {
-            Some(Value::Null) => Ok(None),
-            Some(value) => value
-                .as_u64()
-                .and_then(|v| u32::try_from(v).ok())
-                .filter(|v| *v > 0)
-                .map(Some)
-                .ok_or_else(|| WireError::Unreadable("invalid approved version".into())),
-            None => Err(WireError::Unreadable("missing approved version".into())),
-        }
+    fn supports_flow_authority(&self) -> bool {
+        false
     }
-    /// Returns a route-table key for a core-owned target scope, never an unscoped fallback.
+    fn flow_scope_session(&self) -> Option<ScopeSession> {
+        None
+    }
+    fn publish_flow_scopes(
+        &self,
+        _session: ScopeSession,
+        _records: Vec<ScopeRecord>,
+        _ends: Vec<ScopeEnd>,
+    ) -> Result<Vec<ScopeRecordResult>, WireError> {
+        Err(WireError::NeverSent(
+            "flow scope authority unavailable".into(),
+        ))
+    }
+    fn set_target_authorizer(&self, _authorize: Arc<crate::target_scope::TargetAuthorizer>) {}
+    fn flow_head_configured(&self, _key: &str) -> bool {
+        true
+    }
+    /// Returns a route-table key for a targeted scope, never an unscoped fallback.
     fn target_flow(
         &self,
         _request: &crate::CallRequest,
@@ -487,13 +476,21 @@ pub struct SubcTransport {
     timeout: Duration,
     routes: Arc<Mutex<crate::flow_scope::ScopedRoutes<subc_client_rs::RouteHandle>>>,
     run_watchers: Arc<Mutex<std::collections::HashMap<String, Arc<RunScopeEnded>>>>,
-    target_scopes: Mutex<crate::target_scope::TargetScopes>,
+    target_scopes: Arc<Mutex<crate::target_scope::TargetScopes>>,
+    flow_authority: Arc<Mutex<FlowAuthorityConnection>>,
+    target_authorizer: Mutex<Option<Arc<crate::target_scope::TargetAuthorizer>>>,
     open_gates: Mutex<
         std::collections::HashMap<
             crate::flow_scope::RouteKey,
             std::sync::Weak<tokio::sync::Mutex<()>>,
         >,
     >,
+}
+
+#[derive(Default)]
+struct FlowAuthorityConnection {
+    control: Option<(subc_client_rs::ModuleHandle, tokio::runtime::Handle)>,
+    authority: ScopeAuthority,
 }
 
 /// Where the transport's one daemon connection stands.
@@ -528,14 +525,18 @@ impl CatalogChanges {
             changed
         };
         if changed {
-            let notify = self
-                .notify
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone();
-            for notify in notify {
-                notify();
-            }
+            self.wake();
+        }
+    }
+
+    fn wake(&self) {
+        let listeners = self
+            .notify
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        for notify in listeners {
+            notify();
         }
     }
 }
@@ -746,7 +747,9 @@ impl SubcTransport {
             routes: Arc::default(),
             run_watchers: Arc::default(),
             open_gates: Mutex::new(std::collections::HashMap::new()),
-            target_scopes: Mutex::new(crate::target_scope::TargetScopes::default()),
+            target_scopes: Arc::default(),
+            flow_authority: Arc::default(),
+            target_authorizer: Mutex::default(),
         }))
     }
 
@@ -770,6 +773,30 @@ impl SubcTransport {
         self.attach_to(None)
     }
 
+    /// Scope authority belongs to the registered module control connection,
+    /// not the consumer that will dispatch calls under its published scopes.
+    pub fn attach_flow_authority(
+        &self,
+        control: subc_client_rs::ModuleHandle,
+        runtime: tokio::runtime::Handle,
+    ) {
+        let mut state = self
+            .flow_authority
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        state.control = Some((control, runtime));
+        self.reset_flow_session(&mut state);
+    }
+
+    fn reset_flow_session(&self, state: &mut FlowAuthorityConnection) {
+        state.authority.reconnect();
+        self.routes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear_basal_slots();
+        *self.target_scopes.lock().unwrap_or_else(|p| p.into_inner()) = Default::default();
+    }
+
     fn attach_to(&self, file: Option<&std::path::Path>) -> Result<(), WireError> {
         let opts = ConsumerOptions {
             call_timeout: self.timeout,
@@ -788,12 +815,20 @@ impl SubcTransport {
             }
         };
         let restored_routes = self.routes.clone();
+        let restored_authority = self.flow_authority.clone();
+        let restored_targets = self.target_scopes.clone();
+        let restored_wakeup = self.catalog_changes.clone();
         consumer.on_connection_state(move |state| {
             if matches!(state, ConnectionState::Restored { .. }) {
-                restored_routes
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .connection_restored();
+                let mut authority = restored_authority.lock().unwrap_or_else(|p| p.into_inner());
+                let mut routes = restored_routes.lock().unwrap_or_else(|p| p.into_inner());
+                authority.authority.reconnect();
+                routes.connection_restored();
+                routes.clear_basal_slots();
+                *restored_targets.lock().unwrap_or_else(|p| p.into_inner()) = Default::default();
+                drop(routes);
+                drop(authority);
+                restored_wakeup.wake();
             }
         });
         let mut pushes = consumer.control_pushes(256);
@@ -948,6 +983,132 @@ fn target_route_ended(flow: &str, cause: Option<OutcomeUnknownCause>) -> bool {
     flow.starts_with("target:") && matches!(cause, Some(OutcomeUnknownCause::RouteEnded))
 }
 impl Transport for SubcTransport {
+    fn supports_flow_authority(&self) -> bool {
+        true
+    }
+
+    fn flow_scope_session(&self) -> Option<ScopeSession> {
+        let state = self
+            .flow_authority
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        state.control.as_ref().map(|_| state.authority.session())
+    }
+
+    fn publish_flow_scopes(
+        &self,
+        session: ScopeSession,
+        records: Vec<ScopeRecord>,
+        ends: Vec<ScopeEnd>,
+    ) -> Result<Vec<ScopeRecordResult>, WireError> {
+        let mut state = self
+            .flow_authority
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (control, runtime) = state.control.clone().ok_or_else(|| {
+            WireError::NeverSent("flow scope control connection unavailable".into())
+        })?;
+        let full = !session.synced;
+        let batch = state
+            .authority
+            .begin(session.connection, full, &records, &ends)?;
+        {
+            let mut routes = self.routes.lock().unwrap_or_else(|p| p.into_inner());
+            for end in &ends {
+                routes.clear_epoch(&end.scope_ref, end.scope_epoch);
+            }
+        }
+
+        let call = async {
+            if full {
+                control
+                    .scope_sync(batch.generation, records.clone())
+                    .await
+                    .map(|reply| (reply.generation, reply.results, reply.ended))
+            } else {
+                control
+                    .scope_apply(batch.generation, records.clone(), ends)
+                    .await
+                    .map(|reply| (reply.generation, reply.results, reply.ended))
+            }
+        };
+        // Poll through the SDK's enqueue in generation order. Do not hold the
+        // lock while waiting for a reply: unrelated refs may finish first.
+        let mut call = std::pin::pin!(call);
+        let mut enqueue = Some(state);
+        let response = runtime.block_on(std::future::poll_fn(|cx| {
+            let result = std::future::Future::poll(call.as_mut(), cx);
+            drop(enqueue.take());
+            result
+        }));
+        let mut state = self
+            .flow_authority
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if state.authority.session().connection != session.connection {
+            return Err(WireError::NeverSent("stale flow scope connection".into()));
+        }
+        let (generation, results, ended): (_, _, Vec<ScopeEnded>) = match response {
+            Ok(reply) => reply,
+            Err(subc_client_rs::ScopeCallError::Refused { code, message }) => {
+                if code == "scope_sync_required" || code == "scope_sync_not_authority" {
+                    self.reset_flow_session(&mut state);
+                }
+                return Err(WireError::Refused { code, message });
+            }
+            Err(error) => {
+                // The daemon may already have applied the call. Rebuild a
+                // complete baseline before publishing any more deltas.
+                self.reset_flow_session(&mut state);
+                return Err(WireError::NeverSent(format!(
+                    "flow scope publication: {error}"
+                )));
+            }
+        };
+        if generation != batch.generation
+            || results.len() != records.len()
+            || results.iter().zip(&records).any(|(result, record)| {
+                result.scope_ref != record.scope_ref || result.scope_epoch != record.scope_epoch
+            })
+        {
+            self.reset_flow_session(&mut state);
+            return Err(WireError::NeverSent(
+                "invalid flow scope publication reply".into(),
+            ));
+        }
+        state.authority.finish(batch, generation)?;
+        let mut routes = self.routes.lock().unwrap_or_else(|p| p.into_inner());
+        for end in ended {
+            state.authority.end(&end.scope_ref, end.scope_epoch);
+            routes.clear_epoch(&end.scope_ref, end.scope_epoch);
+        }
+        let mut current = Vec::new();
+        for (result, record) in results.into_iter().zip(&records) {
+            if !state.authority.result(batch, &result) {
+                continue;
+            }
+            if result.outcome == ScopeRecordOutcome::Refused {
+                routes.clear_epoch(&record.scope_ref, record.scope_epoch);
+            }
+            current.push(result);
+        }
+        Ok(current)
+    }
+
+    fn set_target_authorizer(&self, authorize: Arc<crate::target_scope::TargetAuthorizer>) {
+        *self
+            .target_authorizer
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(authorize);
+    }
+
+    fn flow_head_configured(&self, key: &str) -> bool {
+        self.routes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .configured(key)
+    }
+
     fn shutdown(&self) {
         self.shared_catalog.stop();
         self.settle(Connection::Closed);
@@ -1017,32 +1178,102 @@ impl Transport for SubcTransport {
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|e| WireError::NeverSent(e.to_string()))?
             .as_millis();
-        let mut cache = self.target_scopes.lock().unwrap_or_else(|p| p.into_inner());
-        let result = cache.resolve(
-            &request.flow_id, &request.run_id, call, i64::try_from(now).unwrap_or(i64::MAX),
-            |scope| self.routes.lock().unwrap_or_else(|p| p.into_inner()).ended(&scope.route_key()),
-            || self.management(crate::subc_catalog::CORE, "flow.target_scope", json!({"flow_id":request.flow_id,"version":call.version,"agent":call.agent,"expires_at_ms":call.expires_at_ms})),
-        );
-        let retired = cache.take_retired();
-        drop(cache);
-        for key in retired {
-            self.configure_flow(&key, None);
-        }
-        let scope = result?;
-        let targets = self
+        let session = self
+            .flow_scope_session()
+            .filter(|s| s.synced)
+            .ok_or_else(|| WireError::NeverSent("flow scope baseline unavailable".into()))?;
+        let authorize = self
+            .target_authorizer
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .ok_or_else(|| WireError::NeverSent("target authorization unavailable".into()))?;
+        let pin = self
+            .target_scopes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pinned(&request.run_id, &call.agent)
+            .filter(|_| !call.replay)
+            .map(str::to_owned);
+        let lease = authorize(request, call, session, pin.as_deref())?;
+        let selector = lease.scope.selector();
+        let key = lease.scope.route_key();
+        if self
             .routes
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .targets(&request.route_key())
-            .ok_or_else(|| WireError::NeverSent("flow scope targets unavailable".into()))?;
-        let key = scope.route_key();
-        self.configure_flow(
-            &key,
-            Some(crate::flow_scope::RegisteredScope {
-                selector: scope.selector(crate::subc_catalog::CORE),
-                targets,
-            }),
+            .ended(&key)
+        {
+            (lease.retire)()?;
+            return Err(WireError::Refused {
+                code: "scope_ended".into(),
+                message: "target scope ended before dispatch".into(),
+            });
+        }
+        let record = crate::flow_scope::target_record(
+            &selector,
+            request.flow_id.clone(),
+            call.agent.clone(),
+            lease.scope.delegates,
+            lease.scope.expires_at_ms as u64,
+            &lease.targets,
         );
+        if !self
+            .flow_authority
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .authority
+            .accepted_record(&record)
+        {
+            let results = self.publish_flow_scopes(session, vec![record.clone()], Vec::new())?;
+            if let Some(refused) = results
+                .into_iter()
+                .find(|r| r.outcome == ScopeRecordOutcome::Refused)
+            {
+                let code = refused.code.unwrap_or_else(|| "scope_unavailable".into());
+                let message = refused
+                    .message
+                    .unwrap_or_else(|| "target scope was refused".into());
+                (lease.report_result)(Some((code.clone(), message.clone())));
+                if matches!(code.as_str(), "scope_expired" | "scope_epoch_ended") {
+                    (lease.retire)()?;
+                }
+                return Err(WireError::Refused { code, message });
+            }
+        }
+        (lease.verify_current)()?;
+        let state = self
+            .flow_authority
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if state.authority.session().connection != session.connection
+            || !state.authority.accepted_record(&record)
+        {
+            return Err(WireError::NeverSent(
+                "target scope changed before dispatch".into(),
+            ));
+        }
+        {
+            let mut routes = self.routes.lock().unwrap_or_else(|p| p.into_inner());
+            if routes.ended(&key) {
+                return Err(WireError::Refused {
+                    code: "scope_ended".into(),
+                    message: "target scope ended before dispatch".into(),
+                });
+            }
+            routes.configure(&key, Some(crate::flow_scope::registered(&record)));
+        }
+        self.target_scopes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pin(
+                &request.run_id,
+                &call.agent,
+                lease.scope,
+                i64::try_from(now).unwrap_or(i64::MAX),
+            );
+        drop(state);
+        (lease.report_result)(None);
         Ok(key)
     }
     fn grant_would_ask(
@@ -1088,11 +1319,22 @@ impl Transport for SubcTransport {
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(flow);
         }
-        let dropped = self
-            .routes
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .configure(flow, scope);
+        let dropped = {
+            let state = self
+                .flow_authority
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if scope.as_ref().is_some_and(|scope| {
+                scope.selector.owner == crate::flow_scope::basal_principal()
+                    && !state.authority.accepted(&scope.selector)
+            }) {
+                return;
+            }
+            self.routes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .configure(flow, scope)
+        };
         if let Some(consumer) = self.consumer.get() {
             for handle in dropped {
                 let _ = self
@@ -2921,7 +3163,8 @@ mod tests {
             {"agentId":"agent_placed","displayName":"Placed","role":"engineer","tag":"P","labels":[],
              "project":{"id":"project_synthetic","name":"Synthetic","canonicalRoot":null},
              "workspace":{"id":"workspace_synthetic","name":"Synthetic workspace"}},
-            {"agentId":"agent_unplaced","displayName":"Unplaced","role":"engineer","tag":"U","labels":[]}
+             {"agentId":"agent_unplaced","displayName":"Unplaced","role":"engineer","tag":"U","labels":[]},
+             {"agentId":"agent_no_project","workspace":{"id":"workspace_synthetic"}}
         ],"generation":1,"incarnation":"synthetic","logPosition":1,"token":"synthetic","unchanged":false});
         let catalog = crate::subc_catalog::SubcCatalog::new(std::sync::Arc::new(FleetReply(
             serde_json::json!({"result":payload}),
@@ -2932,6 +3175,16 @@ mod tests {
         );
         assert!(catalog.workspaces_of("agent_unplaced").unwrap().is_empty());
         assert!(catalog.workspaces_of("agent_unknown").unwrap().is_empty());
+        assert_eq!(
+            catalog.project_workspaces_of("agent_placed").unwrap(),
+            ["workspace_synthetic"]
+        );
+        assert!(
+            catalog
+                .project_workspaces_of("agent_no_project")
+                .unwrap()
+                .is_empty()
+        );
         let double = crate::subc_catalog::SubcCatalog::new(std::sync::Arc::new(FleetReply(
             serde_json::json!({"result":{"result":payload}}),
         )));

@@ -570,6 +570,11 @@ pub trait Host: Send + Sync {
     /// flow version, or `codemode:<run_id>` for a codemode run).
     /// Passing no scope releases the key, including one never registered.
     fn configure_flow(&self, _flow_id: &str, _scope: Option<flow_scope::RegisteredScope>) {}
+
+    /// Whether an accepted head route is still configured on the live connection.
+    fn flow_head_configured(&self, _flow_id: &str) -> bool {
+        true
+    }
     /// Retires this flow's version keys absent from both installs and live runs.
     /// Other flows, codemode and target-scope keys have independent lifetimes.
     fn retain_flow_routes(&self, _flow_id: &str, _live: &std::collections::HashSet<String>) {}

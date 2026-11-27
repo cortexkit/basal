@@ -244,6 +244,7 @@ async fn run(
     // describe replies.
     let (handle, serving) =
         subc_client_rs::serve_from_env_with_handle(manifest(), handler.clone()).await?;
+    transport.attach_flow_authority(handle.clone(), tokio::runtime::Handle::current());
     scope_connection.attach(handle, tokio::runtime::Handle::current());
     // Serve before connecting the hosts: under a registration channel the
     // consumer's claim is minted over the module connection, which only a

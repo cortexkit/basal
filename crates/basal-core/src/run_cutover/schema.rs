@@ -439,8 +439,26 @@ INSERT OR IGNORE INTO package_tool_policies(package,version,module,op,policy)
              status TEXT NOT NULL CHECK (status IN ('retired','merged')),
              merged_into TEXT CHECK ((merged_into IS NOT NULL) = (status = 'merged')),
              confirmed_at_ms INTEGER NOT NULL,
-             first_live_seen_at_ms INTEGER
-         ) WITHOUT ROWID;",
+              first_live_seen_at_ms INTEGER
+          ) WITHOUT ROWID;
+          INSERT INTO meta(key,value) VALUES('flow_scope_epoch','0');
+          CREATE TABLE flow_scope_sessions (
+              ref TEXT NOT NULL,
+              epoch INTEGER NOT NULL CHECK (epoch > 0),
+              flow_id TEXT NOT NULL,
+              version INTEGER NOT NULL,
+              install_id TEXT NOT NULL,
+              incarnation INTEGER NOT NULL,
+              agent_id TEXT,
+              expires_at_ms INTEGER,
+              ended_at_ms INTEGER,
+              end_sent INTEGER NOT NULL DEFAULT 0 CHECK (end_sent IN (0,1)),
+              PRIMARY KEY (ref,epoch),
+              CHECK ((agent_id IS NULL) = (expires_at_ms IS NULL))
+          ) WITHOUT ROWID;
+          CREATE UNIQUE INDEX flow_scope_current_ref ON flow_scope_sessions(ref) WHERE ended_at_ms IS NULL;
+          CREATE INDEX flow_scope_target_lease ON flow_scope_sessions(flow_id,version,agent_id,expires_at_ms)
+              WHERE ended_at_ms IS NULL AND agent_id IS NOT NULL;",
     },
 ];
 

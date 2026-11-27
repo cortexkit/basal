@@ -211,6 +211,16 @@ fn with_module(
     replies: Vec<(subc_protocol::FrameType, Value)>,
     test: impl FnOnce(ModuleOpsHost, Arc<Mutex<Vec<Value>>>),
 ) {
+    with_module_handle(supported_ops, replies, |handle, runtime, calls| {
+        test(module_host().with_scope_describer(handle, runtime), calls);
+    });
+}
+
+fn with_module_handle(
+    supported_ops: &[&str],
+    replies: Vec<(subc_protocol::FrameType, Value)>,
+    test: impl FnOnce(subc_client_rs::ModuleHandle, tokio::runtime::Handle, Arc<Mutex<Vec<Value>>>),
+) {
     use std::sync::atomic::{AtomicU64, Ordering};
     use subc_protocol::{Flags, Frame, FrameType, ModuleHelloAckBody, Priority};
     use subc_transport::connection_file::{ConnectionInfo, Endpoint, SCHEMA_VERSION, write_atomic};
@@ -285,7 +295,7 @@ fn with_module(
             }
             assert_eq!(
                 request.header.channel, 0,
-                "describe is a module control call"
+                "scope ownership calls use the module control channel"
             );
             records
                 .lock()
@@ -318,12 +328,118 @@ fn with_module(
         ))
         .unwrap();
     let serving = runtime.spawn(serving);
-    test(
-        module_host().with_scope_describer(handle, runtime.handle().clone()),
-        calls,
-    );
+    test(handle, runtime.handle().clone(), calls);
     serving.abort();
     daemon.abort();
     drop(runtime);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn targeted_flow_uses_module_scope_apply_and_leaves_other_slots_on_refusal() {
+    use basal_host::{
+        CallRequest,
+        target_scope::{TargetCall, TargetLease, TargetScope},
+        transport::{SubcTransport, Transport},
+    };
+    use basal_proto::{CallKind, JsonText};
+    use subc_protocol::FrameType;
+
+    with_module_handle(
+        &["scope.sync", "scope.apply"],
+        vec![
+            (
+                FrameType::Response,
+                json!({"op":"scope.sync","generation":1,"results":[],"ended":[]}),
+            ),
+            (
+                FrameType::Response,
+                json!({"op":"scope.apply","generation":2,"results":[
+            {"ref":"agent-a","scope_epoch":1,"outcome":"created","version":1}],"end_results":[],"ended":[]}),
+            ),
+            (
+                FrameType::Response,
+                json!({"op":"scope.apply","generation":3,"results":[
+            {"ref":"agent-b","scope_epoch":2,"outcome":"refused","code":"scope_attribute_not_permitted"}],"end_results":[],"ended":[]}),
+            ),
+        ],
+        |handle, runtime, requests| {
+            // There is no consumer connection in this fixture. A provider RPC could
+            // not succeed; all three requests must use the registered module handle.
+            let transport = SubcTransport::deferred(std::time::Duration::from_millis(100)).unwrap();
+            transport.attach_flow_authority(handle.clone(), runtime.clone());
+            transport.set_target_authorizer(Arc::new(|_, call, _, _| {
+                Ok(TargetLease {
+                    scope: TargetScope {
+                        scope_ref: call.agent.clone(),
+                        epoch: if call.agent == "agent-a" { 1 } else { 2 },
+                        delegates: true,
+                        expires_at_ms: call.expires_at_ms,
+                    },
+                    targets: ["plexus".into()].into_iter().collect(),
+                    verify_current: Box::new(|| Ok(())),
+                    report_result: Box::new(|_| {}),
+                    retire: Box::new(|| Ok(())),
+                })
+            }));
+            let session = transport.flow_scope_session().unwrap();
+            transport
+                .publish_flow_scopes(session, Vec::new(), Vec::new())
+                .unwrap();
+            let request = CallRequest {
+                flow_id: "flow-x".into(),
+                flow_version: Some(1),
+                run_id: "run-x".into(),
+                position: 1,
+                kind: CallKind::OpFor {
+                    module: "plexus".into(),
+                    op: "echo".into(),
+                },
+                args: JsonText::new("{}").unwrap(),
+                idempotency_key: "key".into(),
+                attempt: 1,
+            };
+            let mut call = TargetCall {
+                agent: "agent-a".into(),
+                version: 1,
+                expires_at_ms: 4_000_000_000_000,
+                args: json!({}),
+                replay: false,
+            };
+            let key = transport.target_flow(&request, &call).unwrap();
+            assert_eq!(key, "target:agent-a");
+            assert_eq!(transport.provider_ready(&key, "plexus", "echo"), Ok(()));
+            call.agent = "agent-b".into();
+            let refused = transport.target_flow(&request, &call).unwrap_err();
+            assert_eq!(
+                refused.refusal_code(),
+                Some("scope_attribute_not_permitted")
+            );
+            assert!(
+                transport
+                    .provider_ready("target:agent-b", "plexus", "echo")
+                    .is_err()
+            );
+            assert_eq!(transport.provider_ready(&key, "plexus", "echo"), Ok(()));
+            let requests = requests.lock().unwrap();
+            assert_eq!(
+                requests
+                    .iter()
+                    .map(|r| r["op"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                ["scope.sync", "scope.apply", "scope.apply"]
+            );
+            assert_eq!(
+                requests[1]["upsert"][0],
+                json!({
+                    "ref":"agent-a","scope_epoch":1,"kind":"ephemeral","expires_at_ms":4_000_000_000_000_i64,
+                    "attributes":{"flow_id":"flow-x","agent_id":"agent-a","delegates":true},
+                    "carriers":[{"principal":{"kind":"reserved","module_id":"basal"},"targets":["plexus"]}]
+                })
+            );
+            transport.attach_flow_authority(handle, runtime);
+            assert!(!transport.flow_scope_session().unwrap().synced);
+            assert!(transport.provider_ready(&key, "plexus", "echo").is_err());
+        },
+    );
 }

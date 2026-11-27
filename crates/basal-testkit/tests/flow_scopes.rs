@@ -77,6 +77,17 @@ impl Wire {
             Ok(opens.len() as u64)
         })
     }
+
+    fn target_lease(&self, params: Value) -> Result<Value, WireError> {
+        let mut asks = self.target_asks.lock().unwrap();
+        asks.push(params.clone());
+        if let Some(answer) = self.target_answers.lock().unwrap().pop_front() {
+            return answer;
+        }
+        Ok(
+            json!({"ref":format!("target-{}",asks.len()),"epoch":1,"delegates":true,"expires_at_ms":params["expires_at_ms"].as_i64().unwrap()+600_000}),
+        )
+    }
 }
 impl Transport for Wire {
     fn target_flow(
@@ -87,7 +98,7 @@ impl Transport for Wire {
         let mut cache = self.target_scopes.lock().unwrap();
         let result = cache.resolve(&request.flow_id, &request.run_id, call, *self.now.lock().unwrap(),
             |scope| self.routes.lock().unwrap().ended(&scope.route_key()),
-            || self.management("prefrontal", "flow.target_scope", json!({"flow_id":request.flow_id,"version":call.version,"agent":call.agent,"expires_at_ms":call.expires_at_ms})),
+            || self.target_lease(json!({"flow_id":request.flow_id,"version":call.version,"agent":call.agent,"expires_at_ms":call.expires_at_ms})),
         );
         for key in cache.take_retired() {
             self.configure_flow(&key, None);
@@ -104,7 +115,12 @@ impl Transport for Wire {
             &key,
             Some(RegisteredScope {
                 // This fake core registers target scopes under its old name.
-                selector: scope.selector("prefrontal"),
+                selector: FlowScope {
+                    owner: subc_protocol::Principal::Reserved {
+                        module_id: "prefrontal".into(),
+                    },
+                    ..scope.selector()
+                },
                 targets,
             }),
         );
@@ -140,17 +156,6 @@ impl Transport for Wire {
         Ok(json!({"generation":1,"modules":modules,"subc_ops":[]}))
     }
     fn management(&self, module: &str, op: &str, params: Value) -> Result<Value, WireError> {
-        if op == "flow.target_scope" {
-            assert_eq!(module, "prefrontal");
-            let mut asks = self.target_asks.lock().unwrap();
-            asks.push(params.clone());
-            if let Some(answer) = self.target_answers.lock().unwrap().pop_front() {
-                return answer;
-            }
-            return Ok(
-                json!({"ref":format!("target-{}",asks.len()),"epoch":1,"delegates":true,"expires_at_ms":params["expires_at_ms"].as_i64().unwrap()+600_000}),
-            );
-        }
         if op == "flow.install_status" {
             let mut value = json!({"state":"active","code_hash":*self.hash.lock().unwrap()});
             let install = self

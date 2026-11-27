@@ -229,6 +229,9 @@ impl Host for ModuleOpsHost {
         drop(scopes);
         self.transport.configure_flow(flow_id, scope);
     }
+    fn flow_head_configured(&self, flow_id: &str) -> bool {
+        self.transport.flow_head_configured(flow_id)
+    }
     fn retain_flow_routes(&self, flow_id: &str, live: &std::collections::HashSet<String>) {
         let prefix = format!("flow:{}:{flow_id}:", flow_id.len());
         self.secret_scopes
@@ -348,6 +351,9 @@ impl Host for RoutingHost {
     }
     fn configure_flow(&self, flow_id: &str, scope: Option<crate::flow_scope::RegisteredScope>) {
         self.ops.configure_flow(flow_id, scope);
+    }
+    fn flow_head_configured(&self, flow_id: &str) -> bool {
+        self.ops.flow_head_configured(flow_id)
     }
     fn retain_flow_routes(&self, flow_id: &str, live: &std::collections::HashSet<String>) {
         self.ops.retain_flow_routes(flow_id, live);
