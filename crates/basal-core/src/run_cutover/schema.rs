@@ -465,6 +465,10 @@ INSERT OR IGNORE INTO package_tool_policies(package,version,module,op,policy)
                (SELECT MAX(i.version) FROM instance_install_ids i WHERE i.flow_id=template_instances.flow_id)
            );",
     },
+    Migration {
+        version: 62,
+        statements: include_str!("persona_storage_v62.sql"),
+    },
 ];
 
 // A worker run (a codemode run asked for by a worker session, such as a mason,
@@ -1567,6 +1571,10 @@ mod flow_deferral_tests;
 #[cfg(test)]
 #[path = "../schema_package_tests.rs"]
 mod package_tests;
+
+#[cfg(test)]
+#[path = "persona_storage_tests.rs"]
+mod persona_storage_tests;
 
 #[cfg(test)]
 #[path = "../schema_health_tests.rs"]
