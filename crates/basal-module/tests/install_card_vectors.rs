@@ -81,16 +81,17 @@ fn vault_reply(params: &Value) -> Value {
     let expires = common::T0 + 60_000;
     let mut methods: Vec<String> = serde_json::from_value(params["methods"].clone()).unwrap();
     methods.sort();
+    // Each secret here is scoped to one literal host, which the vault writes
+    // as a v2 statement with a flat `use`; v3 rules exist only for two or
+    // more hosts or a wildcard.
     let statement = json!({
-        "v":"ck-secret-flow-statement/v3","request_id":request_id,"flow":params["flow"],
+        "v":"ck-secret-flow-statement/v2","request_id":request_id,"flow":params["flow"],
+        "asking_member_id":"fed-computer:11111111111111111111111111111111",
         "member_id":"fed-computer:22222222222222222222222222222222",
         "request_expires_at_ms":expires,"durations":["version"],
         "secret":{"incarnation":incarnation,"kind":"agent_api_key","name":params["name"]},
-        // The vault's v3 form: one sorted method list for the secret, and
-        // rules that name only a host and a path prefix.
-        "use":{"location":"header:X-Api-Key","methods":methods,"rules":[{
-            "host":params["target"]["host"],"path_prefix":params["target"]["path"]
-        }]}
+        "use":{"host":params["target"]["host"],"location":"header:X-Api-Key",
+            "methods":methods,"path_prefix":params["target"]["path"]}
     });
     json!({"status":"approval_required","request_id":request_id,
         "statement_b64url":URL_SAFE_NO_PAD.encode(statement.to_string()),"expires_at_ms":expires})
