@@ -2253,7 +2253,9 @@ mod tests {
                 .with_owner_authorized(true);
                 let scope =
                     ScopeSelector::new(stamp.owner, stamp.scope_ref, Some(stamp.scope_epoch));
-                let identity = BindIdentity::new("fixture-harness", "fixture-session");
+                // A head's install reads carry the head's own bind identity;
+                // Thalamus-hosted heads bind as `runner`.
+                let identity = BindIdentity::new("runner", "fixture-session");
                 assert_eq!(
                     transport
                         .flow_read_exact(&scope, &identity, "flows/sample.js")
