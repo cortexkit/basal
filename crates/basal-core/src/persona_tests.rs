@@ -122,8 +122,8 @@ fn bound_10_destinations() {
 }
 
 #[test]
-fn bound_11_facts() {
-    let m = manifest(json!({"facts": {"targets": ["$self"]}}));
+fn bound_11_facts_about_another_agent() {
+    let m = manifest(json!({"facts": {"targets": ["$self", "agent_a"]}}));
     assert_bound(&m, &OpKinds::new(), "bound_facts");
 }
 
@@ -166,9 +166,18 @@ fn bound_17_board_read_target() {
 }
 
 #[test]
-fn bound_18_audience() {
-    let m = manifest(json!({"audience": {"kind": "global"}}));
-    assert_bound(&m, &OpKinds::new(), "bound_audience");
+fn bound_18_audience_beyond_self() {
+    for audience in [
+        json!({"kind": "workspace", "id": "workspace-a"}),
+        json!({"kind": "global"}),
+        json!({"kind": "agent", "id": "agent_0123456789abcdef"}),
+    ] {
+        assert_bound(
+            &manifest(json!({"audience": audience})),
+            &OpKinds::new(),
+            "bound_audience",
+        );
+    }
 }
 
 #[test]
@@ -234,6 +243,93 @@ fn bound_allows_empty_grants_and_self_targets() {
         persona_bound(&m, &observations([("demo", "write", MUTATE)])),
         Ok(())
     );
+}
+
+#[test]
+fn bound_allows_own_agent_audience_and_targets() {
+    let m = Manifest::decode(
+        r#"{
+            "id": "persona-test", "version": 1, "purpose": "Check persona grants",
+            "trigger": {"events": [{"module": "demo", "name": "ready", "version": 1}]},
+            "audience": {"kind": "agent", "id": "$self"},
+            "sinks": [{"agent": "$audience", "digest_max": "silent"}],
+            "board": [{"agent": "$audience", "title": "My work"}],
+            "status": ["$audience"], "board_read": ["$audience"]
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(persona_bound(&m, &OpKinds::new()), Ok(()));
+}
+
+#[test]
+fn bound_allows_board_tidy_manifest() {
+    let m = Manifest::decode(include_str!("../../../templates/board-tidy/manifest.json")).unwrap();
+    let kinds = m
+        .ops
+        .iter()
+        .map(|op| ((op.module.clone(), op.op.clone()), QUERY))
+        .collect();
+    assert_eq!(persona_bound(&m, &kinds), Ok(()));
+}
+
+#[test]
+fn bound_allows_non_private_facts_for_self() {
+    for grants in [
+        json!({"facts": {"targets": ["$self"]}}),
+        json!({
+            "audience": {"kind": "agent", "id": "$self"},
+            "facts": {"targets": ["$audience"]}
+        }),
+        json!({"facts": {"targets": [], "text": true}}),
+    ] {
+        assert_eq!(persona_bound(&manifest(grants), &OpKinds::new()), Ok(()));
+    }
+}
+
+#[test]
+fn bound_refuses_private_facts_even_for_self() {
+    let m = manifest(json!({"facts": {"targets": ["$self"], "text": true}}));
+    assert_bound(&m, &OpKinds::new(), "bound_facts");
+}
+
+#[test]
+fn bound_refuses_workspace_audience_with_facts() {
+    let m = manifest(json!({
+        "audience": {"kind": "workspace", "id": "workspace-a"},
+        "facts": {"targets": ["$self"]}
+    }));
+    assert_bound(&m, &OpKinds::new(), "bound_audience");
+
+    let m = manifest(json!({
+        "audience": {"kind": "workspace", "id": "workspace-a"},
+        "facts": {"targets": ["$audience"]}
+    }));
+    assert_bound(&m, &OpKinds::new(), "bound_facts");
+}
+
+#[test]
+fn bound_audience_placeholder_requires_own_agent_audience() {
+    for (grant, code) in [
+        (
+            json!({"sinks": [{"agent": "$audience", "digest_max": "silent"}]}),
+            "bound_sink_target",
+        ),
+        (
+            json!({"board": [{"agent": "$audience", "title": "My work"}]}),
+            "bound_board_target",
+        ),
+        (json!({"status": ["$audience"]}), "bound_status_target"),
+        (
+            json!({"board_read": ["$audience"]}),
+            "bound_board_read_target",
+        ),
+    ] {
+        assert_bound(&manifest(grant.clone()), &OpKinds::new(), code);
+
+        let mut broader_audience = grant;
+        broader_audience["audience"] = json!({"kind": "global"});
+        assert_bound(&manifest(broader_audience), &OpKinds::new(), code);
+    }
 }
 
 fn assert_growth(

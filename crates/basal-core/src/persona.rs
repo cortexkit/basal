@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use basal_host::OpKind;
 use serde::{Deserialize, Serialize};
 
-use crate::manifest::{DigestAction, Manifest, default_max_targets};
+use crate::manifest::{AUDIENCE_TARGET, Audience, DigestAction, Manifest, default_max_targets};
 
 /// Observations keyed by the structured (module, op) grant, not a dotted name.
 pub type OpKinds = BTreeMap<(String, String), OpObservation>;
@@ -77,32 +77,46 @@ pub fn persona_bound(manifest: &Manifest, kinds: &OpKinds) -> Result<(), BoundVi
     {
         return violation("bound_destinations");
     }
-    if manifest
-        .facts
-        .as_ref()
-        .is_some_and(|facts| !facts.targets.is_empty())
-    {
+    let own_agent_audience =
+        matches!(&manifest.audience, Some(Audience::Agent { id }) if id == "$self");
+    let is_self_target =
+        |agent: &str| agent == "$self" || (own_agent_audience && agent == AUDIENCE_TARGET);
+    if manifest.facts.as_ref().is_some_and(|facts| {
+        !facts.targets.is_empty()
+            && (facts.text || facts.targets.iter().any(|agent| !is_self_target(agent)))
+    }) {
         return violation("bound_facts");
     }
     if manifest.room_sinks().next().is_some() {
         return violation("bound_sink_room");
     }
-    if manifest.digest_sinks().any(|sink| sink.agent != "$self") {
+    if manifest
+        .digest_sinks()
+        .any(|sink| !is_self_target(&sink.agent))
+    {
         return violation("bound_sink_target");
     }
     if manifest.digest_sinks().any(|sink| sink.break_through) {
         return violation("bound_break_through");
     }
-    if manifest.board.iter().any(|grant| grant.agent != "$self") {
+    if manifest
+        .board
+        .iter()
+        .any(|grant| !is_self_target(&grant.agent))
+    {
         return violation("bound_board_target");
     }
-    if manifest.status.iter().any(|agent| agent != "$self") {
+    if manifest.status.iter().any(|agent| !is_self_target(agent)) {
         return violation("bound_status_target");
     }
-    if manifest.board_read.iter().any(|agent| agent != "$self") {
+    if manifest
+        .board_read
+        .iter()
+        .any(|agent| !is_self_target(agent))
+    {
         return violation("bound_board_read_target");
     }
-    if manifest.audience.is_some() {
+    if manifest.audience.is_some() && !own_agent_audience {
         return violation("bound_audience");
     }
     if manifest.max_targets != default_max_targets() {
