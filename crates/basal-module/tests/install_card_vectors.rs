@@ -1,0 +1,345 @@
+//! Capture install cards at the transport boundary, after basal has filed them.
+mod common;
+
+use std::fmt::Write as _;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use basal_core::card_render::{CARD_EXPLANATIONS, CARD_TEXT};
+use basal_core::manifest::MAX_EXPLANATION_CHARS;
+use basal_core::{InstallRequest, Store};
+use basal_host::MockCatalog;
+use basal_host::cingulate_consent::CingulateConsent;
+use basal_host::mock::MockHost;
+use basal_host::routing::{ModuleOpsHost, RoutingHost};
+use basal_host::subc_catalog::SubcCatalog;
+use basal_host::transport::{Transport, WireError};
+use basal_module::{caller::Caller, module::Hosts};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+const AGENT_ID: &str = "ag_vector_sample";
+const AGENT_NAME: &str = "Sample Agent";
+const SCRIPT: &str = "return 1;";
+const INVENTORY_REQUEST: &str = "01HF7YAT000000000000000001";
+const STATUS_REQUEST: &str = "01HF7YAT000000000000000002";
+
+#[derive(Default)]
+struct Wire {
+    requests: Mutex<Vec<Value>>,
+    export: Mutex<Vec<Value>>,
+}
+
+impl Wire {
+    fn take_request(&self) -> Value {
+        let requests = std::mem::take(&mut *self.requests.lock().unwrap());
+        let [request] = requests.try_into().expect("exactly one filed request");
+        request
+    }
+}
+
+impl Transport for Wire {
+    fn catalog(&self) -> Result<Value, WireError> {
+        Ok(json!({"modules":[{"module_id":"cingulate","capabilities":{
+            "provides":["consent/v1",CARD_EXPLANATIONS,CARD_TEXT,"consent-no-expiry/v1"]
+        }}]}))
+    }
+
+    fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
+        panic!("install card capture does not execute tools")
+    }
+
+    fn management(&self, provider: &str, method: &str, params: Value) -> Result<Value, WireError> {
+        basal_core::run_store::lock_order::assert_lock_free();
+        match (provider, method) {
+            ("cingulate", "consent.request") => {
+                let id = params["dedup_key"].as_str().unwrap().to_owned();
+                self.requests.lock().unwrap().push(json!({
+                    "provider": provider, "method": method, "params": params,
+                }));
+                Ok(json!({"elicitation_id":id}))
+            }
+            ("claustrum", "secret.request_flow_approval") => Ok(vault_reply(&params)),
+            ("prefrontal", "flow.approvals_export") => {
+                assert_eq!(params, json!({"limit":200}));
+                let records = self.export.lock().unwrap();
+                Ok(json!({"records":*records,"next":null}))
+            }
+            _ => panic!("unexpected management call {provider}:{method}"),
+        }
+    }
+}
+
+fn vault_reply(params: &Value) -> Value {
+    let (request_id, incarnation) = match params["name"].as_str().unwrap() {
+        "inventory-token" => (INVENTORY_REQUEST, "00000000000000000000000000000101"),
+        "status-token" => (STATUS_REQUEST, "00000000000000000000000000000102"),
+        name => panic!("unexpected secret {name}"),
+    };
+    let expires = common::T0 + 60_000;
+    let statement = json!({
+        "v":"ck-secret-flow-statement/v3","request_id":request_id,"flow":params["flow"],
+        "member_id":"fed-computer:22222222222222222222222222222222",
+        "request_expires_at_ms":expires,"durations":["version"],
+        "secret":{"incarnation":incarnation,"kind":"agent_api_key","name":params["name"]},
+        "use":{"location":"header:X-Api-Key","rules":[{
+            "host":params["target"]["host"],"path_prefix":params["target"]["path"],
+            "methods":params["methods"]
+        }]}
+    });
+    json!({"status":"approval_required","request_id":request_id,
+        "statement_b64url":URL_SAFE_NO_PAD.encode(statement.to_string()),"expires_at_ms":expires})
+}
+
+fn fixture(wire: &Arc<Wire>) -> common::Fixture {
+    let catalog = MockCatalog::new();
+    catalog.add_named_agent(AGENT_ID, AGENT_NAME);
+    common::fixture_with_store(
+        "install-card-vectors",
+        common::Options {
+            hosts: Some(Hosts {
+                transport: wire.clone(),
+                host: Arc::new(RoutingHost::new(
+                    Arc::new(ModuleOpsHost::new(
+                        wire.clone(),
+                        Arc::new(SubcCatalog::new(wire.clone())),
+                    )),
+                    Arc::new(MockHost::new()),
+                )),
+                catalog: Arc::new(catalog),
+                consent: Arc::new(CingulateConsent::new(wire.clone())),
+                hooks: Arc::new(basal_core::NoHooks),
+            }),
+            dry_run_max_fires: Some(0),
+            ..Default::default()
+        },
+        |store| pin_flow_install_ids(&store).map_err(|e| e.to_string()),
+    )
+}
+
+fn pin_flow_install_ids(store: &Store) -> basal_core::Result<()> {
+    // Replace only the minted IDs, in the fixture database before the filer
+    // reads them. The second trigger pins the ID the switch import rotates.
+    store.write(|tx| {
+        tx.execute_batch(
+            "CREATE TRIGGER vector_install_id AFTER INSERT ON installs BEGIN
+                UPDATE installs SET install_id=printf('%032x', NEW.rowid) WHERE rowid=NEW.rowid;
+             END;
+             CREATE TRIGGER vector_rotated_id AFTER UPDATE OF install_id ON installs
+             WHEN OLD.install_id=printf('%032x', OLD.rowid) AND NEW.install_id<>OLD.install_id BEGIN
+                UPDATE installs SET install_id=printf('1%031x', NEW.rowid) WHERE rowid=NEW.rowid;
+             END;",
+        )?;
+        Ok(())
+    })
+}
+
+fn manifest(id: &str, purpose: &str, explanation: &str) -> Value {
+    json!({"id":id,"version":1,"purpose":purpose,"explanation":explanation,
+        "trigger":{"schedule":{"interval":"1h"}}})
+}
+
+fn install(f: &common::Fixture, caller: &Caller, manifest: &Value, script: &str) -> Value {
+    let reply = common::call(
+        f,
+        caller,
+        "flow.install",
+        json!({
+            "script":script,"manifest":manifest.to_string(),
+        }),
+    )
+    .unwrap();
+    assert_eq!(reply["outcome"], "card_raised");
+    assert_eq!(reply["new"], true);
+    reply
+}
+
+fn switch_refile() -> Value {
+    let wire = Arc::new(Wire::default());
+    let f = fixture(&wire);
+    let rt = &f.module.rt;
+    let id = "sample-switch";
+    let installed = rt
+        .install(&InstallRequest {
+            script: SCRIPT.into(),
+            manifest: manifest(id, "Review the queue", "Checks the queue once an hour.")
+                .to_string(),
+            author: AGENT_ID.into(),
+            loop_override: false,
+        })
+        .unwrap();
+    *wire.export.lock().unwrap() = vec![
+        json!({"kind":"install_policy","self":"ask","workspace":"ask","net_hosts":[]}),
+        json!({"kind":"flow","flow_id":id,"version":1,"state":"pending","attempt":4,
+            "install_id":"00000000000000000000000000000001",
+            "code_hash":basal_core::ids::hex(&installed.code_hash)}),
+    ];
+    // The throwaway store starts with the import marked done. Clear that mark
+    // so the importer enrolls this migrated pending version before the worker runs.
+    rt.store()
+        .write(|tx| {
+            tx.execute("DELETE FROM meta WHERE key='approvals_import_done'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        rt.import_approvals(wire.as_ref()).unwrap(),
+        basal_core::approvals_import::Outcome::Committed
+    );
+    assert_eq!(rt.approvals_import_diagnostics().unwrap().owed, 1);
+    assert!(wire.requests.lock().unwrap().is_empty());
+
+    let _engine = f.module.engine.spawn_loop();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rt.approvals_import_diagnostics().unwrap().owed != 0 {
+        assert!(
+            Instant::now() < deadline,
+            "switch re-file worker did not finish"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let request = wire.take_request();
+    assert_eq!(request["params"]["binding"]["attempt"], 5);
+    assert_eq!(
+        request["params"]["flow_install"]["author"],
+        json!({
+            "kind":"agent","agent_id":AGENT_ID,"name":AGENT_NAME,
+        })
+    );
+    request
+}
+
+#[test]
+fn filed_install_requests_match_tagged_vectors() {
+    let wire = Arc::new(Wire::default());
+    let f = fixture(&wire);
+    let agent = common::agent(AGENT_ID);
+    let mut manifest_v1 = manifest(
+        "sample-queue",
+        "Review the queue",
+        "Checks how many jobs are queued once an hour.",
+    );
+    let v1 = install(&f, &agent, &manifest_v1, SCRIPT);
+    let new_flow = wire.take_request();
+    assert_eq!(
+        new_flow["params"]["explanation"]["text"],
+        manifest_v1["explanation"]
+    );
+    assert!(new_flow["params"].get("changes").is_none());
+
+    let hash = basal_core::ids::code_hash(SCRIPT, &manifest_v1.to_string());
+    f.module
+        .rt
+        .approve("sample-queue", 1, &hash, v1["card_id"].as_str().unwrap())
+        .unwrap();
+    manifest_v1["version"] = json!(2);
+    manifest_v1["trigger"]["schedule"]["interval"] = json!("30m");
+    manifest_v1["explanation"] = json!("Checks how many jobs are queued every half hour.");
+    manifest_v1["changes"] = json!("Checks twice as often so the queue count stays current.");
+    install(&f, &agent, &manifest_v1, "return 2;");
+    let update = wire.take_request();
+    assert_eq!(update["params"]["binding"]["version"], 2);
+    assert_eq!(update["params"]["changes"]["text"], manifest_v1["changes"]);
+
+    let mut secrets = manifest(
+        "sample-vault",
+        "Review service status",
+        "Reads inventory and service status using scoped API keys.",
+    );
+    secrets["net"] = json!({"fetch":[{"host":"service.test","methods":["GET"]}]});
+    secrets["secrets"] = json!([
+        {"name":"inventory-token","target":{"scheme":"https","host":"service.test","path":"/inventory"},"methods":["GET"]},
+        {"name":"status-token","target":{"scheme":"https","host":"service.test","path":"/status"},"methods":["GET"]},
+    ]);
+    let reply = install(&f, &agent, &secrets, SCRIPT);
+    let secret_flow = wire.take_request();
+    let payload = &secret_flow["params"]["flow_install"];
+    assert_eq!(payload["flow_identity"]["install_id"], reply["install_id"]);
+    let ids: Vec<_> = payload["secrets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["request_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [INVENTORY_REQUEST, STATUS_REQUEST]);
+
+    let mut template = manifest(
+        "sample-template",
+        "Queue watcher",
+        "Registers a reusable queue watcher.",
+    );
+    template["params"] = json!({"interval":{"type":"duration","min":"30m","max":"1d"}});
+    template["template"] = json!({"max_per_agent":5,"max_lifetime":"30d"});
+    template["trigger"]["schedule"]["interval"] = json!("$params.interval");
+    let registered = common::call(&f, &Caller::Core, "package.register", json!({
+        "script":SCRIPT,"manifest":template.to_string(),
+        "catalog":{"install_id":"00000000000000000000000000000200","name":"sample-template","version":"1.0","abilities":[]},
+    })).unwrap();
+    assert_eq!(registered["outcome"], "card_raised");
+    let package = wire.take_request();
+    assert_eq!(package["params"]["kind"], "package");
+
+    let operator = manifest(
+        "sample-operator",
+        "Review the daily summary",
+        "Checks the hourly summary for the operator.",
+    );
+    install(&f, &Caller::Operator, &operator, SCRIPT);
+    let operator = wire.take_request();
+    assert_eq!(
+        operator["params"]["flow_install"]["author"],
+        json!({"operator":true})
+    );
+
+    let explanation = "🧪".repeat(MAX_EXPLANATION_CHARS - 1) + "🔚";
+    assert_eq!(explanation.len(), 6_000);
+    let longest = manifest("sample-long", "Review a long explanation", &explanation);
+    install(&f, &agent, &longest, SCRIPT);
+    let longest = wire.take_request();
+    assert_eq!(longest["params"]["explanation"]["text"], explanation);
+
+    compare_vectors([
+        ("agent-new.json", new_flow),
+        ("agent-update-v2.json", update),
+        ("flow-secrets.json", secret_flow),
+        ("max-explanation.json", longest),
+        ("operator-install.json", operator),
+        ("package-register.json", package),
+        ("switch-refile-agent.json", switch_refile()),
+    ]);
+}
+
+fn compare_vectors(vectors: [(&str, Value); 7]) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/basal-flow-install-cards-v1");
+    let write = std::env::var("BASAL_WRITE_VECTORS").as_deref() == Ok("1");
+    let mut checksums = String::new();
+    for (name, request) in vectors {
+        let bytes = format!("{}\n", serde_json::to_string_pretty(&request).unwrap());
+        writeln!(
+            &mut checksums,
+            "{:x}  {name}",
+            Sha256::digest(bytes.as_bytes())
+        )
+        .unwrap();
+        write_or_check(&dir.join(name), bytes.as_bytes(), write);
+    }
+    write_or_check(&dir.join("SHA256SUMS"), checksums.as_bytes(), write);
+}
+
+fn write_or_check(path: &Path, bytes: &[u8], write: bool) {
+    if write {
+        std::fs::write(path, bytes)
+            .unwrap_or_else(|error| panic!("write {}: {error}", path.display()));
+    } else {
+        let pinned =
+            std::fs::read(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+        assert!(
+            pinned == bytes,
+            "{} differs from the generated vector",
+            path.display()
+        );
+    }
+}
