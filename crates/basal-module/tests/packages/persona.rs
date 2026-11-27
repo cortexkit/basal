@@ -1,10 +1,10 @@
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use basal_host::consent::{Consent, DecisionSink};
-use basal_host::transport::WireError;
+use basal_host::transport::{Transport, WireError};
 use basal_host::{
     CardDecision, Catalog, ConsentError, EventDecl, InstallCard, MockCatalog, MockConsent, OpDecl,
     OpKind, mock::MockHost,
@@ -119,6 +119,17 @@ fn strict_shape_and_stamped_source_precede_writes() {
     );
     no_registration(&f);
     assert_eq!(count(&f, "instance_generations"), 0);
+
+    let mut ensure = ensure_args(id);
+    ensure["project_id"] = json!("project_example");
+    ensure["persona"] = person;
+    assert_eq!(
+        f.module
+            .handle(&Caller::Core, "flow.instance.ensure", ensure)
+            .unwrap_err()
+            .code,
+        "invalid_params"
+    );
 }
 
 #[test]
@@ -678,9 +689,72 @@ fn register_files_cards_for_each_reachable_bound_violation() {
     assert_eq!(f.consent.cards().len(), expected);
 }
 
+#[derive(Default)]
+struct EnsureCatalog {
+    inner: MockCatalog,
+    tool_catalog_down: AtomicBool,
+    tool_catalog_reads: AtomicUsize,
+}
+
+impl Catalog for EnsureCatalog {
+    fn supports_flow_calls(&self, module: &str) -> bool {
+        self.inner.supports_flow_calls(module)
+    }
+
+    fn event(&self, module: &str, name: &str, version: u32) -> Option<EventDecl> {
+        self.inner.event(module, name, version)
+    }
+
+    fn op(&self, module: &str, op: &str) -> Option<OpDecl> {
+        self.inner.op(module, op)
+    }
+
+    fn lookup_op(&self, module: &str, op: &str) -> Result<Option<OpDecl>, WireError> {
+        self.inner.lookup_op(module, op)
+    }
+
+    fn tool_contract(&self, module: &str, op: &str) -> Result<Option<Value>, WireError> {
+        self.tool_catalog_reads.fetch_add(1, Ordering::Relaxed);
+        if self.tool_catalog_down.load(Ordering::Relaxed) {
+            Err(WireError::Unreadable("tool.catalog unavailable".into()))
+        } else {
+            self.inner.tool_contract(module, op)
+        }
+    }
+
+    fn agent_known(&self, agent: &str) -> Result<bool, WireError> {
+        self.inner.agent_known(agent)
+    }
+
+    fn agent_id(&self, agent: &str) -> Result<Option<String>, WireError> {
+        self.inner.agent_id(agent)
+    }
+
+    fn resolve_agents(&self, agents: &[&str]) -> Result<Vec<Option<String>>, WireError> {
+        self.inner.resolve_agents(agents)
+    }
+}
+
+fn setup_ensure_catalog(tag: &str) -> (Fixture, Arc<EnsureCatalog>) {
+    let catalog = Arc::new(EnsureCatalog {
+        inner: MockCatalog::standard(),
+        ..EnsureCatalog::default()
+    });
+    catalog.inner.add_named_agent(OWNER, "Renamable");
+    let f = fixture(
+        tag,
+        Options {
+            warm_spares: 0,
+            hosts: Some(hosts(catalog.clone(), Arc::new(MockConsent::new()))),
+            ..Options::default()
+        },
+    );
+    (f, catalog)
+}
+
 #[test]
 fn ensure_approves_an_unoffered_version_and_preserves_the_cached_reply() {
-    let f = setup("persona-ensure-unoffered");
+    let (f, catalog) = setup_ensure_catalog("persona-ensure-unoffered");
     let id = "persona-ensure-unoffered";
     let mut m = package(id);
     m["ops"] = json!([{"module":"mock","op":"echo"}]);
@@ -712,9 +786,8 @@ fn ensure_approves_an_unoffered_version_and_preserves_the_cached_reply() {
         assert_eq!(status["state"], "active");
         assert_eq!(status["approval"], json!({"kind":"persona"}));
     }
-    let reads = f.catalog.tool_contract_reads();
-    f.catalog
-        .fail_op_lookup(Some(WireError::Unreadable("offline".into())));
+    let reads = catalog.tool_catalog_reads.load(Ordering::Relaxed);
+    catalog.tool_catalog_down.store(true, Ordering::Relaxed);
     let mut next_plain = plain;
     next_plain["generation"] = json!(2);
     let next = ensure(next_plain).unwrap();
@@ -729,8 +802,26 @@ fn ensure_approves_an_unoffered_version_and_preserves_the_cached_reply() {
     );
     args["generation"] = json!(3);
     args["persona"] = person();
-    assert_eq!(ensure(args).unwrap()["persona"], reply["persona"]);
-    assert_eq!(f.catalog.tool_contract_reads(), reads);
+    assert_eq!(ensure(args.clone()).unwrap()["persona"], reply["persona"]);
+    assert_eq!(catalog.tool_catalog_reads.load(Ordering::Relaxed), reads);
+
+    let rt = &f.module.rt;
+    rt.store()
+        .write(|tx| {
+            assert!(basal_core::install::revoke(
+                tx,
+                reply["flow_id"].as_str().unwrap(),
+                1,
+                "test revoke",
+                rt.config().clock.now_ms(),
+            )?);
+            Ok(())
+        })
+        .unwrap();
+    let error = ensure(args).unwrap_err();
+    assert_eq!(error.code, "version_revoked");
+    assert_eq!(error.detail.unwrap()["persona"], reply["persona"]);
+    assert_eq!(catalog.tool_catalog_reads.load(Ordering::Relaxed), reads);
 }
 
 #[test]
@@ -769,6 +860,169 @@ fn ensure_pending_card_refusals_carry_the_stored_persona_reason() {
     );
     assert!(ensure(ensure_args(id)).unwrap_err().detail.is_none());
     assert_eq!(count(&f, "instance_generations"), 0);
+}
+
+#[test]
+fn ensure_waits_for_the_import_and_preserves_its_decline() {
+    struct Export<F>(F);
+
+    impl<F: Fn() -> Value + Send + Sync> Transport for Export<F> {
+        fn catalog(&self) -> Result<Value, WireError> {
+            unreachable!()
+        }
+
+        fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
+            unreachable!()
+        }
+
+        fn management(&self, module: &str, op: &str, _: Value) -> Result<Value, WireError> {
+            assert_eq!((module, op), ("prefrontal", "flow.approvals_export"));
+            Ok((self.0)())
+        }
+    }
+
+    let id = "persona-ensure-import";
+    let f = setup(id);
+    let rt = &f.module.rt;
+    let registered = rt
+        .register_package(SCRIPT, &package(id).to_string())
+        .unwrap();
+    rt.store()
+        .write(|tx| {
+            tx.execute("DELETE FROM meta WHERE key='approvals_import_done'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let ensure = |caller: &Caller, args| f.module.handle(caller, "flow.instance.ensure", args);
+    let mut args = ensure_args(id);
+    args["persona"] = person();
+    let export = Export(|| {
+        assert_eq!(count(&f, "package_cards"), 0);
+        assert_eq!(
+            ensure(&Caller::Core, ensure_args(id)).unwrap_err().code,
+            "version_pending"
+        );
+        let error = ensure(&Caller::Core, args.clone()).unwrap_err();
+        assert_eq!(error.code, "consent_unavailable");
+        assert_eq!(
+            error.detail.unwrap(),
+            json!({"retryable":true,"persona":{
+                "approved":false,"reason":null,"grew":[],"card":"none"
+            }})
+        );
+        let mut malformed = args.clone();
+        malformed["persona"] = Value::Null;
+        assert_eq!(
+            ensure(&Caller::Operator, malformed.clone())
+                .unwrap_err()
+                .code,
+            "not_permitted"
+        );
+        assert_eq!(
+            ensure(&Caller::Core, malformed).unwrap_err().code,
+            "consent_unavailable"
+        );
+        assert_eq!(count(&f, "instance_generations"), 0);
+        assert_eq!(count(&f, "package_personas"), 0);
+        json!({"next":null,"records":[
+            {"kind":"install_policy","self":"ask","workspace":"ask","net_hosts":[]},
+            {"kind":"package","package_id":id,"version":1,"code_hash":registered["code_hash"],"state":"declined"}
+        ]})
+    });
+    assert_eq!(
+        rt.import_approvals(&export).unwrap(),
+        basal_core::approvals_import::Outcome::Committed
+    );
+    let error = ensure(&Caller::Core, args).unwrap_err();
+    assert_eq!(error.code, "version_not_approved");
+    assert!(error.detail.is_none());
+    for table in [
+        "instance_generations",
+        "package_personas",
+        "package_cards",
+        "flows",
+    ] {
+        assert_eq!(count(&f, table), 0, "{table}");
+    }
+    assert!(f.consent.cards().is_empty());
+}
+
+#[test]
+fn ensure_with_persona_keeps_not_found_for_an_unknown_version() {
+    let id = "persona-ensure-unknown";
+    let f = setup(id);
+    let ensure = |args| f.module.handle(&Caller::Core, "flow.instance.ensure", args);
+    common::register_approved_package(&f, SCRIPT, &package(id));
+    let mut args = ensure_args(id);
+    args["generation"] = json!(2);
+    let saved = ensure(args.clone()).unwrap();
+    for generation in [1, 2, 3] {
+        let error = ensure(json!({
+            "package":id,"version":2,"agent_id":OWNER,"generation":generation,"persona":person()
+        }))
+        .unwrap_err();
+        assert_eq!(error.code, "not_found", "generation {generation}");
+        assert_eq!(
+            error.detail.unwrap()["persona"],
+            json!({"approved":false,"reason":null,"grew":[],"card":"none"})
+        );
+    }
+    assert_eq!(ensure(args).unwrap(), saved);
+    assert_eq!(count(&f, "package_personas"), 0);
+}
+
+#[test]
+fn ensure_catalog_outages_leave_pending_version_untouched() {
+    let id = "persona-ensure-offline";
+    let (f, catalog) = setup_ensure_catalog(id);
+    let mut m = package(id);
+    m["ops"] = json!([{"module":"mock","op":"echo"}]);
+    let rt = &f.module.rt;
+    rt.register_package(SCRIPT, &m.to_string()).unwrap();
+    let mut args = ensure_args(id);
+    args["persona"] = person();
+    let ensure = || {
+        f.module
+            .handle(&Caller::Core, "flow.instance.ensure", args.clone())
+    };
+    let reads = catalog.tool_catalog_reads.load(Ordering::Relaxed);
+    for (op_catalog_down, tool_reads) in [(true, reads), (false, reads + 1)] {
+        catalog.inner.fail_op_lookup(
+            op_catalog_down.then(|| WireError::Unreadable("op catalog unavailable".into())),
+        );
+        catalog
+            .tool_catalog_down
+            .store(!op_catalog_down, Ordering::Relaxed);
+        let error = ensure().unwrap_err();
+        assert_eq!(error.code, "persona_catalog_unavailable");
+        assert_eq!(error.detail.unwrap()["retryable"], true);
+        assert_eq!(
+            catalog.tool_catalog_reads.load(Ordering::Relaxed),
+            tool_reads
+        );
+        for table in [
+            "package_personas",
+            "package_cards",
+            "instance_generations",
+            "flows",
+        ] {
+            assert_eq!(count(&f, table), 0, "{table}");
+        }
+        rt.store()
+            .read(|conn| {
+                let state: String = conn.query_row(
+                    "SELECT state FROM package_approvals WHERE package=?1",
+                    [id],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(state, "pending");
+                Ok(())
+            })
+            .unwrap();
+    }
+    catalog.tool_catalog_down.store(false, Ordering::Relaxed);
+    assert_eq!(ensure().unwrap()["persona"]["approved"], true);
+    assert_eq!(count(&f, "package_cards"), 0);
 }
 
 #[test]
@@ -841,7 +1095,7 @@ fn final_package_versions_omit_persona_including_a_drift_held_reregister() {
 
 #[test]
 fn ensure_attaches_to_an_imported_version_without_observation_and_rejects_other_ids() {
-    let f = setup("persona-attach-import");
+    let (f, catalog) = setup_ensure_catalog("persona-attach-import");
     let id = "persona-attach-import";
     let mut m = package(id);
     m["ops"] = json!([{"module":"mock","op":"send"}]);
@@ -863,9 +1117,8 @@ fn ensure_attaches_to_an_imported_version_without_observation_and_rejects_other_
     args["generation"] = json!(2);
     assert_eq!(ensure(args.clone()).unwrap(), plain);
     assert_eq!(count(&f, "package_personas"), 0);
-    let reads = f.catalog.tool_contract_reads();
-    f.catalog
-        .fail_op_lookup(Some(WireError::Unreadable("offline".into())));
+    let reads = catalog.tool_catalog_reads.load(Ordering::Relaxed);
+    catalog.tool_catalog_down.store(true, Ordering::Relaxed);
     args["generation"] = json!(3);
     let attached = ensure(args.clone()).unwrap();
     assert!(attached.get("approval").is_none());
@@ -885,7 +1138,10 @@ fn ensure_attaches_to_an_imported_version_without_observation_and_rejects_other_
     let conflict = ensure(args).unwrap_err();
     assert_eq!(conflict.code, "persona_conflict");
     assert_eq!(conflict.detail.unwrap()["persona"], attached["persona"]);
-    assert_eq!(f.catalog.tool_contract_reads(), reads);
+    assert_eq!(catalog.tool_catalog_reads.load(Ordering::Relaxed), reads);
+    let mut plain = ensure_args(id);
+    plain["generation"] = json!(5);
+    assert!(ensure(plain).unwrap().get("persona").is_none());
     f.module
         .rt
         .store()

@@ -893,13 +893,16 @@ impl Runtime {
             check_instance_owner(conn, package, caller)?;
             if let Some(persona) = persona {
                 PackageRegistrar::Reconciler(caller).check_persona_source(persona)?;
-                if let Some(code) = version_refusal(conn, package, version, true)?
-                    && persona_admission::status(conn, package, version)?.is_none()
-                {
-                    return Err(PackageError::PersonaRefused {
-                        refusal: Box::new(refused(code)),
-                        status: None,
-                    });
+                if let Some(code) = version_refusal(conn, package, version, true)? {
+                    if code == "not_found" {
+                        return Err(refused(code));
+                    }
+                    if persona_admission::status(conn, package, version)?.is_none() {
+                        return Err(PackageError::PersonaRefused {
+                            refusal: Box::new(refused(code)),
+                            status: None,
+                        });
+                    }
                 }
                 // A resend or rejected generation cannot write a persona record.
                 // The writer still checks generation and current version state.
@@ -933,12 +936,14 @@ impl Runtime {
         #[cfg(test)]
         before_commit();
         let commit = |tx: &Transaction<'_>, reconfirmed| {
-            check_instance_owner(tx, package, caller)?;
             let cached = if persona.is_some() {
-                generation(tx, package, agent, incoming, "ensure", Some(version))?
+                generation(tx, package, agent, incoming, "ensure", Some(version))
             } else {
-                None
+                Ok(None)
             };
+            // A concurrent owner claim must not expose that owner's generation.
+            check_instance_owner(tx, package, caller)?;
+            let cached = cached?;
             let mut manifest = None;
             let status = if let Some(persona) = persona.filter(|_| cached.is_none()) {
                 // A version that stays pending still records why. This does not
