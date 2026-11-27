@@ -31,6 +31,17 @@ BASAL_WRITE_VECTORS=1 RUST_TEST_THREADS=1 cargo test --locked -p basal-module --
 
 Run the same command without `BASAL_WRITE_VECTORS=1` to check for drift.
 
+## Persona switch
+
+`overview-persona-off.json` is the result of `flow.overview {}` after an
+operator switches a bound pair off and one agent records its own disable.
+Both rows have `persona.off: true`, but `disabled.by` distinguishes the switch
+(`persona`) from the agent (`owner`). `details-persona-switch-disabled.json`
+and `details-persona-owner-disabled.json` show `flow.details` for the two
+respective flow ids in that overview. The generator above captures all three
+replies and uses `persona.package` and `persona.id` from the bound row to make
+the switch request.
+
 ## Overview watch
 
 `overview-watch.json` captures `flow.overview_watch {"include_removed":true}`

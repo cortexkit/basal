@@ -747,6 +747,98 @@ fn held_vectors() -> BTreeMap<String, Value> {
     values
 }
 
+fn persona_vectors() -> BTreeMap<String, Value> {
+    let f = setup("phone-vectors-persona");
+    let package = "phone-persona";
+    let caller = Caller::Module {
+        module_id: "magic-context".into(),
+    };
+    let mut m = events_manifest(package);
+    m["sinks"][0]["agent"] = json!("$self");
+    let registered = f
+        .module
+        .handle(
+            &caller,
+            "package.register",
+            json!({
+                "script":"return 1;","manifest":m.to_string(),
+                "persona":{"id":"docs","digest":"d".repeat(64),
+                    "source":{"kind":"module","module":"magic-context"}},
+            }),
+        )
+        .unwrap();
+    assert_eq!(registered["approval"], json!({"kind":"persona"}));
+    let ensure = |agent_id| {
+        f.module
+            .handle(
+                &caller,
+                "flow.instance.ensure",
+                json!({"package":package,"version":1,"agent_id":agent_id,"generation":1}),
+            )
+            .unwrap()["flow_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let owner_disabled = ensure(OWNER);
+    let switch_disabled = ensure(OTHER);
+
+    let overview = op(&f, "flow.overview", json!({}));
+    let binding = &overview["flows"][0]["persona"];
+    let mut expected = json!({
+        "package":package,"id":"docs","source_kind":"module","off":false,"reason":null,
+    });
+    assert_eq!(binding, &expected);
+    let switched = op(
+        &f,
+        "flow.persona.switch",
+        json!({"package":binding["package"],"persona_id":binding["id"],"on":false}),
+    );
+    assert_eq!(switched["changed"], true);
+    assert_eq!(switched["instances"], 2);
+    f.module
+        .handle(
+            &agent(OWNER),
+            "flow.disable",
+            json!({"flow_id":owner_disabled,"reason":"Paused by agent"}),
+        )
+        .unwrap();
+
+    expected["off"] = json!(true);
+    let overview = op(&f, "flow.overview", json!({}));
+    let rows = overview["flows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let mut values = BTreeMap::new();
+    for (id, by, reason, sample) in [
+        (
+            &switch_disabled,
+            "persona",
+            "persona_off",
+            "details-persona-switch-disabled.json",
+        ),
+        (
+            &owner_disabled,
+            "owner",
+            "Paused by agent",
+            "details-persona-owner-disabled.json",
+        ),
+    ] {
+        let row = rows
+            .iter()
+            .find(|row| row["flow_id"] == id.as_str())
+            .unwrap();
+        let detail = op(&f, "flow.details", json!({"flow_id":id}));
+        for view in [row, &detail] {
+            assert_eq!(view["state"], "disabled");
+            assert_eq!(view["persona"], expected);
+            assert_eq!(view["disabled"], json!({"by":by,"reason":reason}));
+        }
+        values.insert(sample.into(), detail);
+    }
+    values.insert("overview-persona-off.json".into(), overview);
+    values
+}
+
 fn vectors() -> BTreeMap<String, Value> {
     let f = setup("phone-vectors");
     seed(
@@ -869,6 +961,7 @@ fn vectors() -> BTreeMap<String, Value> {
         ),
     );
     values.extend(held_vectors());
+    values.extend(persona_vectors());
     values
 }
 

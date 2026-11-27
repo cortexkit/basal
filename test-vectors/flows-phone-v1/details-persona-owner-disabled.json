@@ -1,0 +1,55 @@
+{
+  "audience": null,
+  "disabled": {
+    "by": "owner",
+    "reason": "Paused by agent"
+  },
+  "flow_id": "phone-persona_44946cad107a11de",
+  "installs": [],
+  "last_run": null,
+  "manifest": {
+    "explanation": "Exercises the declared trigger and grants for a test, without additional effects.",
+    "id": "phone-persona",
+    "ops": [
+      {
+        "module": "mock",
+        "op": "echo"
+      },
+      {
+        "module": "mock",
+        "op": "send"
+      }
+    ],
+    "purpose": "A test flow.",
+    "sinks": [
+      {
+        "agent": "$self",
+        "digest_max": "piggyback"
+      }
+    ],
+    "trigger": {
+      "events": [
+        {
+          "module": "plexus",
+          "name": "pull_request_review",
+          "version": 1
+        }
+      ]
+    },
+    "version": 1
+  },
+  "owner": "agent_phone_owner",
+  "persona": {
+    "id": "docs",
+    "off": true,
+    "package": "phone-persona",
+    "reason": null,
+    "source_kind": "module"
+  },
+  "purpose": "A test flow.",
+  "runs": [],
+  "state": "disabled",
+  "title": "phone-persona_44946cad107a11de",
+  "trigger": "on plexus pull_request_review",
+  "version": 1
+}

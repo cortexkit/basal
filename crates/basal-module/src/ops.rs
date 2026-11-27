@@ -2763,14 +2763,15 @@ fn rfc3339(ms: i64) -> Result<String, OpError> {
 
 /// The kind of actor a recorded `disabled_by` names: `operator`, `auto`
 /// for the runtime's own disable, `core` when core no longer stands behind
-/// the flow's approved version (`basal_core::install::revoke`), or the
-/// `owner` for the agent that disabled its own flow. The raw actor is
-/// reported separately rather than becoming another kind in the wire contract.
+/// the flow's approved version (`basal_core::install::revoke`), `persona` for
+/// the persona switch, or `owner` for the agent that disabled its own flow.
 fn disabled_kind(by: &str) -> &str {
     if by.starts_with(basal_core::install::OPERATOR_ACTOR_PREFIX) {
         "operator"
     } else if by == basal_core::install::RUNTIME_ACTOR {
         "auto"
+    } else if by == "persona-off" {
+        "persona"
     } else if basal_core::install::basal_disable(by) {
         "core"
     } else {

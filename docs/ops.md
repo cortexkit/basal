@@ -147,17 +147,84 @@ Both explicit-version `flow.instantiate` and `flow.instance.ensure` refuse `not_
 
 ## package.register
 
-Registers exact, immutable package or template bytes. The operator and core may register; only core may supply `catalog`.
+Registers exact, immutable package or template bytes. The operator, core and
+admitted reserved modules may register, subject to [package ownership](packages.md#packageregister).
+Only core may supply `catalog`.
 
 ```json
-{"script":"string","manifest":"string","catalog?":{"install_id":"string","name":"string","version":"string","abilities":["string"]}}
+{"script":"string","manifest":"string","catalog?":{"install_id":"string","name":"string","version":"string","abilities":["string"]},"persona?":"object"}
 ```
 
-The reply includes `package`, `version`, `code_hash`, `new`, and `outcome`: `card_raised` (with `install_id`), `approved`, or `declined`. A new version is pending and always asks for consent, even if policy would auto-approve a plain flow. Approval applies to that version only and does not create instances or schedules.
+The reply includes `package`, `version`, `code_hash`, `new`, and `outcome`:
+`card_raised` (with `install_id`), `approved`, `declined`, or
+`deferred_persona_off` (pending with `card_id:null`). A new version normally
+asks for consent, even if policy would auto-approve a plain flow. An eligible
+[persona approval](packages.md#persona-approval) instead reports
+`approval:{kind:"persona"}` and `card_id:null`. Approval applies to that
+version only and does not create instances or schedules.
 
 `catalog.abilities` must name keys declared by the manifest, or the call refuses `invalid_params`. The catalog values and `install_id` are fixed by the first registration; basal mints the id if `catalog` is omitted. Supplying different catalog values on a repeat (including adding them later), or supplying an id already held by another version, refuses `catalog_conflict`. A package cannot use an installed flow's id, and `flow.install` cannot use a package's id; both refuse `flow_id_taken`.
 
 On a repeat with the same bytes, basal checks the catalog identity first, then refuses `version_revoked` for a revoked version or returns `approved` or `declined` without filing another card. A filed card is returned unchanged; if the send was not confirmed, basal resends the same attempt. An expired, refused, withdrawn or definitively unsent card can be refiled with the same registration id. If consent is unavailable, the version stays pending and the call refuses `consent_unavailable` with `{"retryable":true}`; repeat the registration to retry.
+
+### Persona codes
+
+The optional `persona` input to `package.register` and `flow.instance.ensure`
+has the shape described in [Packages](packages.md#persona-approval). When the
+call supplies it, the version's persona result, when present in the reply or
+refusal detail, is `{approved, reason, grew, card}`. `approved` identifies an
+approval by persona (not a binding to an already card-approved version).
+`reason` is a code or null, `grew` is an array, and `card` is `filed`,
+`deferred_persona_off`, or `none`. Declined and revoked versions omit this
+member.
+
+Refusals:
+
+| Code | Meaning |
+|---|---|
+| `package_owned_by_other_module` | Another caller owns the package; `detail.owner` names the owner. |
+| `package_unregistered` | A reserved module tried to ensure or remove an unowned package. |
+| `persona_source_mismatch` | The daemon-stamped caller cannot assert the supplied source. |
+| `persona_conflict` | The version is already bound to a different persona id. |
+| `persona_catalog_unavailable` | Catalog observations could not be obtained or disagreed with validation; retryable. |
+| `persona_unknown` | The switch pair has no persona record. |
+| `persona_off` | The pair is off; the instance cannot be enabled. Also the reason recorded on a switch disable. |
+
+Reasons a version takes the card path: `persona_source_unverified` (catalog
+source), `persona_source_agent` (agent source), a bound violation,
+`persona_grew` (wider grants), or `persona_card_exists` (a card is being sent,
+may already have been sent, or has been decided). Growth entries are
+`{kind, item}` with kinds `op_added`, `op_mutate`, `sink_added`,
+`digest_louder`, and `target_added`.
+
+Bound violations, in evaluation order:
+
+| Code | Meaning |
+|---|---|
+| `bound_template` | A parameterized package or template. |
+| `bound_op_unresolved` | A granted op does not resolve. |
+| `bound_op_model_tool` | A granted op is a model tool. |
+| `bound_model_cost` | A model cost cap is present. |
+| `bound_op_for_target` | An op uses `for_target`. |
+| `bound_net` | Network access. |
+| `bound_fs_write` | Filesystem write access. |
+| `bound_fs_read` | Filesystem or Git read access. |
+| `bound_private_content_providers` | Private content providers. |
+| `bound_claims` | Claims. |
+| `bound_destinations` | Destinations. |
+| `bound_facts` | Facts. |
+| `bound_sink_room` | A Room sink. |
+| `bound_sink_target` | A Digest recipient other than `$self`. |
+| `bound_break_through` | `break_through: true`. |
+| `bound_board_target` | A board entry other than `$self`. |
+| `bound_status_target` | A status entry other than `$self`. |
+| `bound_board_read_target` | A board read entry other than `$self`. |
+| `bound_audience` | An audience is set. |
+| `bound_max_targets` | A non-default target limit. |
+
+On activation, losing a granted op closes the version's persona approval with
+reason `bound_op_unresolved`. Runs pinned to it are cancelled with
+`error_kind: "persona_bound_violation"`.
 
 ## package.catalog_status
 
@@ -288,7 +355,8 @@ version it never materialized.
 The result contains `state` and `code_hash`. A missing version returns
 `{ "state": "unknown", "code_hash": null }`. Approved or superseded versions
 that have not been revoked return `active`, or `held` while a catalog pin is
-held, with `approval: {kind, rule?}`. Pending versions return `pending`,
+held, with `approval: {kind, rule?}`. A persona approval reports
+`{kind:"persona"}`. Pending versions return `pending`,
 `declined` or `expired` according to the card. A legacy rejection with a
 provider refusal reason stays `pending`; one without a reason is `declined`.
 Revoked versions return `revoked` without approval provenance.
@@ -453,6 +521,8 @@ Params:
 {"flow_id":"string","reason?":"string|null"}
 ```
 The operator or owning agent may disable. Absent reason becomes `disabled by request`.
+When an owning agent disables a flow that the persona switch paused, the
+disable becomes the agent's own and survives switching the persona back on.
 
 Reply:
 ```json
@@ -466,11 +536,33 @@ Params:
 {"flow_id":"string"}
 ```
 The operator may enable a flow unless it involves a retired agent. An owning agent may undo its own disable, or a `grant_lost` pause after restoration polling was stopped; it cannot undo an operator or automatic disable. Local callers are refused. A standing retirement returns the typed `agent_retired` refusal, including retirement evidence in `detail`, even to the operator.
+If the flow's persona pair is off, enabling is refused with `persona_off`,
+even for the operator and even if the flow has a different disable cause.
 
 Reply:
 ```json
 {"flow_id":"string","state":"enabled","changed":"boolean"}
 ```
+
+## flow.persona.switch
+
+The operator and admitted dev operator apps can switch a bound package and
+persona pair on or off. Use `package` and `id` from a row's `persona` object
+as `package` and `persona_id`, respectively.
+
+```json
+{"package":"string","persona_id":"string","on":"boolean"}
+```
+
+The reply is `{package, persona_id, on, changed, instances, cards}`.
+`changed` says whether the pair's setting changed; `instances` counts flows
+whose enabled state changed. `cards` is empty for off. Every on call checks
+pending versions, even if `changed` is false. The sweep reports each visited
+version in ascending order as `{version, outcome}`: `filed` (sent by this
+sweep), `card_raised` (already sent), `stale` (superseded), `declined` (a card
+was declined), `deferred_persona_off` (switched off again), or the version's
+error code. When there are no pending versions to visit, `cards` is empty.
+An unbound pair is refused with `persona_unknown`.
 
 ## flow.list
 
@@ -487,9 +579,9 @@ The reply shape below is validated by `crates/basal-module/tests/list_contract.r
 
 Reply (machine-checked by `list_contract`):
 ```json
-{"as_of":"integer","flows":[{"flow_id":"string","state_epoch":"integer","state":"enabled|disabled|unapproved","approved_version":"integer|null","approval":"approval|null","install_checks":[{"version":"integer","error":"string"}],"install_cards":[{"version":"integer","attempt":"integer|null","state":"pending|approved|declined|expired|rejected|stale","rejected_reason":"string|null","disposition":"string|null"}],"pending_version":"integer|null","disabled":{"by":"operator|owner|auto|core","reason":"string","at":"integer"},"last_run":{"run_id":"string","state":"string","ended_at":"integer","error_kind":"string|null","error":"string|null"},"needs_reconcile":"boolean","grant_losses":[{"flow_id":"string","provider":"string","grant":"string","grant_label":"string","echoable":"boolean","run_id":"string","version":"integer","revision":"integer","state":"polling|stopped","failures":"integer","next_poll_at_ms":"integer","lost_at_ms":"integer"}],"agent_retirement":{"agent_id":"string|null","agent_reference":"string|null","provider":"string","action":"string","at_ms":"integer"}}]}
+{"as_of":"integer","flows":[{"flow_id":"string","state_epoch":"integer","state":"enabled|disabled|unapproved","approved_version":"integer|null","approval":"approval|null","install_checks":[{"version":"integer","error":"string"}],"install_cards":[{"version":"integer","attempt":"integer|null","state":"pending|approved|declined|expired|rejected|stale","rejected_reason":"string|null","disposition":"string|null"}],"pending_version":"integer|null","disabled":{"by":"operator|owner|auto|core|persona","reason":"string","at":"integer"},"last_run":{"run_id":"string","state":"string","ended_at":"integer","error_kind":"string|null","error":"string|null"},"needs_reconcile":"boolean","grant_losses":[{"flow_id":"string","provider":"string","grant":"string","grant_label":"string","echoable":"boolean","run_id":"string","version":"integer","revision":"integer","state":"polling|stopped","failures":"integer","next_poll_at_ms":"integer","lost_at_ms":"integer"}],"agent_retirement":{"agent_id":"string|null","agent_reference":"string|null","provider":"string","action":"string","at_ms":"integer"}}]}
 ```
-`disabled` and `last_run` may each be null, but their keys must be present. All times are Unix epoch milliseconds. `pending_version` is the newest undecided installed version (with a card or awaiting policy confirmation), or null; `approved_version` is null until approval. `state` uses the same approval-first computation as `flow.health`. `last_run` is the most recent finished run, not an in-flight run. For a run that did not succeed, `last_run.error_kind` is the run's stored error kind (such as `script`) and `last_run.error` is its error detail flattened to one plain line and cut to 200 characters, ending in `…` when cut; both are null for a successful run. The `flow` tool's `list` text adds the finish time, kind and error line after a failed run's id and leaves successful runs' lines unchanged. `needs_reconcile` is true if any run awaits reconciliation. The disable's actor kind, reason and time are the recorded disable, or null after enabling. `by` is `operator`, `owner` (the owning agent), `auto` (the runtime's loop protection) or `core`. A `core` disable may mean core revoked the version, holds no install of that version, or approved a different code hash for it; it may also mean `grant_lost` or `agent_retired`. Losing core's approval also clears the approved version, so the flow lists as `unapproved`; approval of a newer version clears that stop, but does not override an operator or owner stop.
+`disabled` and `last_run` may each be null, but their keys must be present. All times are Unix epoch milliseconds. `pending_version` is the newest undecided installed version (with a card or awaiting policy confirmation), or null; `approved_version` is null until approval. `state` uses the same approval-first computation as `flow.health`. `last_run` is the most recent finished run, not an in-flight run. For a run that did not succeed, `last_run.error_kind` is the run's stored error kind (such as `script`) and `last_run.error` is its error detail flattened to one plain line and cut to 200 characters, ending in `…` when cut; both are null for a successful run. The `flow` tool's `list` text adds the finish time, kind and error line after a failed run's id and leaves successful runs' lines unchanged. `needs_reconcile` is true if any run awaits reconciliation. The disable's actor kind, reason and time are the recorded disable, or null after enabling. `by` is `operator`, `owner` (the owning agent), `auto` (the runtime's loop protection), `core`, or `persona` (the persona switch). A `core` disable may mean core revoked the version, holds no install of that version, or approved a different code hash for it; it may also mean `grant_lost` or `agent_retired`. Losing core's approval also clears the approved version, so the flow lists as `unapproved`; approval of a newer version clears that stop, but does not override an operator or owner stop.
 
 Template instance entries additionally contain `template`, `version`, canonical `params` and `expires_at` in Unix milliseconds. Persona and ordinary entries omit those keys. Expired and ended instances remain visible to their owner and the operator. The enable state is independent of ending and expiry; enabling cannot reopen an ended or expired instance.
 
@@ -525,8 +617,10 @@ phone operations are integer Unix epoch milliseconds, with `*_at_ms` names
   then **enabled**. A newer pending request does not hide a working approved
   version. Declined/expired-only flows remain `pending_approval`; their
   individual decisions appear in details, not as new overview states.
-- `disabled`: `{by, reason}` or null, using `flow.list`'s actor kinds
-  (`operator`, `owner`, `auto`, `core`). It can coexist with `removed`.
+- `disabled`: `{by, reason}` or null. The actor kinds are `operator`, `owner`,
+  `auto`, `core`, and `persona`. `persona` means the persona switch disabled
+  the flow; the owning agent's own disable remains `owner` while the pair is
+  off. A disable can coexist with `removed`.
 - `trigger`: one plain line. Intervals render as `every 5 minutes`, cron as
   `cron */5 * * * *, Europe/Madrid` (UTC when no zone is given), one-shot
   template times as `at 2026-10-24 09:00:00 UTC`, and events as
@@ -536,6 +630,11 @@ phone operations are integer Unix epoch milliseconds, with `*_at_ms` names
 - `last_run`: `{at_ms, outcome}` for the latest finished run by finish time,
   or null. No run output appears here.
 - Template instances additionally have `template` and `expires_at_ms`.
+- An instance with a persona record for its current version additionally has
+  `persona: {package, id, source_kind, off, reason}`. `source_kind` is `module`,
+  `person`, `catalog`, or `agent`. `off` is the pair's switch state, not the
+  instance's disable cause. `reason` is the record's reason code or null.
+  Unbound flows omit `persona`. The same member appears in `flow.details`.
 
 Optional filters combine with AND. `include_removed` defaults to false.
 `workspace_id` selects only that workspace audience, not global reach.

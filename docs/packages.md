@@ -73,16 +73,20 @@ An instance's owner is its agent's `agent_id`. It acts only as that agent:
 
 ## package.register
 
-Caller: the operator, or prefrontal. Agents and local callers are refused with `not_permitted`.
+Caller: the operator, prefrontal, or an admitted reserved module (Magic Context,
+`reserved:magic-context`). The first registration records the caller as the
+package owner. A reserved caller cannot register, ensure, or remove another
+module's package. The operator can register a new version without taking over
+ownership, and prefrontal can ensure or remove operator-owned packages.
 
 Params:
 ```json
-{"script":"string","manifest":"string"}
+{"script":"string","manifest":"string","persona?":"object"}
 ```
 
 Reply:
 ```json
-{"package":"string","version":"integer","code_hash":"string","new":"boolean"}
+{"package":"string","version":"integer","code_hash":"string","new":"boolean","persona?":"object"}
 ```
 
 The package id and version come from the manifest. The manifest is validated as for `flow.install`, plus the package rules above. The one exception is the known-agent check, which runs when an instance is created. Registering the same bytes again answers `new: false`. A registered package version never changes.
@@ -92,7 +96,88 @@ Refusals, beyond `flow.install`'s manifest refusals:
 - `package_id_too_long`: the id is over 46 bytes.
 - `package_version_conflict`: the id and version are already registered with a different code hash.
 
-Registering raises no card. Core owns approval of package versions: it raises a version's card when a persona first references it.
+Basal owns approval of package versions. Registration normally files a card;
+an eligible [persona version](#persona-approval) is approved without one. See
+[`package.register` in ops.md](ops.md#packageregister) for the approval and card
+fields in the reply.
+
+### Persona approval
+
+`package.register` and `flow.instance.ensure` accept an optional `persona`
+object. It names the persona that pins the version and the provenance of its
+pinned files:
+
+```json
+{"id":"docs","digest":"<64 lowercase hex digits>","source":{"kind":"module","module":"magic-context"}}
+```
+
+`id` is 1–64 bytes of `[a-z0-9_.-]`. A `module` source must match the reserved
+caller stamped by the daemon (for example, `reserved:magic-context`); a
+`{"kind":"person"}` source is accepted only from prefrontal. A
+`{"kind":"catalog","catalog_install_id":"…","publisher":"…"}` source cannot
+yet be verified, and a `{"kind":"agent","agent_id":"agent_…"}` source requires
+a card per version. The module, install id, and publisher strings are 1–64
+bytes of `[A-Za-z0-9_.:-]`.
+
+A version can be approved without a card when its source is accepted, the
+manifest is within the bound, its grants have not grown, and no card for the
+version is being sent, may already have been sent, or has been decided. Basal
+records the binding per version and reports approval kind `persona` for a
+persona-approved version. Binding an already approved version does not change
+its approval kind. Re-presenting the same persona id keeps the stored binding;
+a different id is refused. A declined or revoked version is not reopened.
+Ensure never files a card; if the version still needs approval, use
+registration to file it.
+
+#### The persona bound
+
+Ordinary manifest validation still applies. To qualify for persona approval:
+
+- The package is not parameterized or a template. Template packages take the
+  card path.
+- Every granted op resolves. No op is a model tool, and there is no
+  `model_cost_usd` or op with `for_target`.
+- There are no `net`, `fs.write`, `fs.read`, `git.read`, `private_content_providers`,
+  `claims`, `destinations`, or `facts` grants. Empty grant objects and lists
+  count as absent.
+- There is no Room sink and no `break_through: true`. Every Digest recipient
+  and every `board`, `status`, and `board_read` target is `$self`. A Wait sink
+  has no recipient.
+- There is no `audience`, and `max_targets` stays at its default.
+
+On activation, the only bound rule Basal re-checks is whether every granted op
+still resolves. If the catalog cannot be read, the run waits. If an op no
+longer resolves, Basal closes approval for that version and cancels runs
+pinned to it with `persona_bound_violation`; this does not disable the
+instances or file a card. Restoring the op does not reopen the approval;
+register a new version. **The model-tool restriction is not re-checked on
+activation.** Runs use the version's stored tool policy, as with card
+approval, so adding a model-tool tag later does not hold the version.
+
+#### Growth asks for approval again
+
+Basal compares a version with the newest earlier approved version, regardless
+of approval kind. Adding an op, changing an existing op from Query to Mutate,
+adding a sink kind, raising an existing Digest cap (`silent` < `piggyback` <
+`wake`), or adding entries to `board`, `status`, or `board_read` requires a
+card. Adding the first Digest sink counts only as adding a sink. If the earlier
+approval has no recorded op kinds, a retained op that is Mutate now counts as
+growth. If no earlier version is approved, there is no growth baseline.
+
+#### Turning off a persona's package
+
+The operator can call [`flow.persona.switch`](ops.md#flowpersonaswitch) for a
+bound `(package, persona_id)` pair. The off setting survives restarts and
+version changes under the same pair. It pauses enabled instances and their
+schedules, including new instances under the pair, and prevents enabling them
+until switched on. It does not overwrite an existing disable. An agent can
+still record its own disable while off; switching back on does not lift that
+disable or reopen removed instances.
+
+While the pair is off, registration defers cards that have not been sent.
+Switching on restores instances disabled solely by the switch and sweeps the
+pair's pending versions for deferred cards. Repeating on also runs the sweep,
+so it can resume after a restart without creating a second card for a version.
 
 ## package.get
 
@@ -143,31 +228,41 @@ A `flow.instance.remove` for a pair with no instance still records its generatio
 
 ## flow.instance.ensure
 
-Caller: prefrontal only, on its own unscoped route.
+Caller: prefrontal or an admitted reserved module. The daemon must attest the
+caller as that module, not as an agent or a flow.
+[Package ownership](#packageregister) still applies.
 
 Params:
 ```json
-{"package":"string","version":"integer","agent_id":"string","generation":"integer"}
+{"package":"string","version":"integer","agent_id":"string","generation":"integer","persona?":"object"}
 ```
 
 Reply:
 ```json
-{"flow_id":"string","generation":"integer","new":"boolean","previous_version":"integer|null"}
+{"flow_id":"string","generation":"integer","new":"boolean","previous_version":"integer|null","persona?":"object"}
 ```
 
 The call makes the agent's instance of the package run the given version:
 - **Absent:** it creates the instance. `new` is true and `previous_version` is null.
 - **Present:** it points the instance at the given version and returns the version it replaced.
 - **Removed:** it clears the removed mark, so the instance runs again with the state it kept.
-- **Enable state:** it never changes it. Removal is a separate mark, not a disable, so a disable by the operator, the owning agent or the runtime stays as it is, with its usual rules for lifting it.
+- **Enable state:** disables by the operator, owning agent or runtime stay as
+  they are. An instance moving under an off persona is paused; moving out from
+  under an off persona lifts only a disable caused by that switch.
 
-A newer generation with the same version changes nothing else, and answers `new: false` with `previous_version` equal to that version.
+A newer generation with the same version returns `new: false` and
+`previous_version` equal to that version. A newly attached persona can still
+pause the instance if the pair is off.
 
-Approval isn't checked here. As for every flow, each activation and resume asks core's `flow.install_status`, with the instance flow id, the package version and the package's code hash. Runs already admitted finish on the version they were admitted with, so an upgrade needs no drain.
+Basal checks that the version is approved before creating or updating an
+instance. Runs already admitted stay pinned to the version they were admitted
+with, so an upgrade needs no drain.
 
 Refusals:
 - `generation_stale` and `generation_conflict`: see above.
-- `package_unknown`: that version isn't registered.
+- `not_found`: that version isn't registered.
+- `version_pending`, `version_not_approved`, and `version_revoked`: the version
+  isn't currently approved. See [ops.md](ops.md#flowinstantiate).
 - `agent_unknown`: core's agent list answered and has no agent with that `agent_id`.
 - `agent_registry_unavailable`, with detail `{"retryable":true}`: core's agent list could not be read (core restarting, a timeout, an unreadable reply). It says nothing about the agent; resend the same generation.
 
@@ -175,7 +270,9 @@ A refused call records no generation.
 
 ## flow.instance.remove
 
-Caller: prefrontal only, on its own unscoped route.
+Caller: prefrontal or an admitted reserved module. The daemon must attest the
+caller as that module, not as an agent or a flow.
+[Package ownership](#packageregister) still applies.
 
 Params:
 ```json

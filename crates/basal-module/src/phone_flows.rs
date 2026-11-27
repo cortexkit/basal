@@ -236,12 +236,15 @@ fn entries(
             COALESCE(i.manifest,p.manifest),i.author,COALESCE(i.version,f.approved_version),f.package,t.params,t.expires_at,
              {reconcile_sql},
             (SELECT manifest FROM installs pending WHERE pending.flow_id=f.flow_id AND pending.version>COALESCE(f.approved_version,0) AND pending.state='validated'
-             AND NOT EXISTS(SELECT 1 FROM install_cards WHERE flow_id=pending.flow_id AND version=pending.version AND state<>'pending') ORDER BY version DESC LIMIT 1)
+             AND NOT EXISTS(SELECT 1 FROM install_cards WHERE flow_id=pending.flow_id AND version=pending.version AND state<>'pending') ORDER BY version DESC LIMIT 1),
+            pp.persona_id,json_extract(pp.source,'$.kind'),po.persona_id IS NOT NULL,pp.reason
          FROM flows f
          LEFT JOIN installs i ON i.flow_id=f.flow_id AND i.version=COALESCE(f.approved_version,(SELECT MAX(version) FROM installs WHERE flow_id=f.flow_id))
          LEFT JOIN package_versions p ON p.package=f.package AND p.version=f.approved_version
          LEFT JOIN template_instances t ON t.flow_id=f.flow_id
-          WHERE (?1 IS NULL OR f.flow_id=?1) AND (?2 OR f.removed=0) ORDER BY f.flow_id"))?;
+         LEFT JOIN package_personas pp ON pp.package=f.package AND pp.version=f.approved_version
+         LEFT JOIN persona_off po ON po.package=pp.package AND po.persona_id=pp.persona_id
+           WHERE (?1 IS NULL OR f.flow_id=?1) AND (?2 OR f.removed=0) ORDER BY f.flow_id"))?;
     let rows = statement.query_map(rusqlite::params![flow_id, include_removed], |r| {
         let flow_id: String = r.get(0)?;
         let approved: Option<u32> = r.get(1)?;
@@ -253,11 +256,22 @@ fn entries(
         let disabled_reason: Option<String> = r.get(6)?;
         let reconcile: bool = log_reconcile.contains(&flow_id);
         let state = if removed { "removed" } else if approved.is_none() { "pending_approval" } else if state == "disabled" { "disabled" } else if reconcile { "needs_reconcile" } else { "enabled" };
-        Ok((json!({
+        let package: Option<String> = r.get(10)?;
+        let mut value = json!({
             "flow_id":flow_id,"owner":owner,"version":r.get::<_,Option<u32>>(9)?,"state":state,
             "disabled":disabled_by.map(|by|json!({"by":disabled_kind(&by),"reason":disabled_reason})),
             "audience":null,"last_run":null,
-        }), r.get::<_,Option<String>>(7)?, r.get::<_,Option<String>>(10)?, r.get::<_,Option<String>>(11)?, r.get::<_,Option<i64>>(12)?,r.get::<_,Option<String>>(14)?,approved.is_some()))
+        });
+        if let Some(id) = r.get::<_, Option<String>>(15)? {
+            value["persona"] = json!({
+                "package": package,
+                "id": id,
+                "source_kind": r.get::<_, String>(16)?,
+                "off": r.get::<_, bool>(17)?,
+                "reason": r.get::<_, Option<String>>(18)?,
+            });
+        }
+        Ok((value, r.get::<_,Option<String>>(7)?, package, r.get::<_,Option<String>>(11)?, r.get::<_,Option<i64>>(12)?,r.get::<_,Option<String>>(14)?,approved.is_some()))
     })?.collect::<rusqlite::Result<Vec<_>>>()?;
     let mut entries = Vec::new();
     for (mut value, text, package, params, expires_at, pending, approved) in rows {
