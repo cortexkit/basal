@@ -16,7 +16,7 @@
 //! A run resumed by a completion, or requeued after its worker was killed,
 //! is simply pending again and is picked up by the next pass.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
@@ -27,11 +27,82 @@ use basal_core::schedule::Scheduler;
 use basal_core::{ActivationEnd, CoreError, RevokeCause, Runtime};
 use basal_host::Consent;
 use basal_host::approvals_export::ExportError;
+use basal_host::identity_watch::{self, Next as IdentityNext};
 use basal_host::transport::Transport;
 
 struct ApprovalSwitch {
     export: Option<Arc<dyn Transport>>,
     filer: Arc<crate::ops::InstallFiler>,
+}
+
+struct PendingIdentity {
+    due: Instant,
+    backoff: ImportBackoff,
+}
+
+#[derive(Default)]
+struct RetirementSweep {
+    pending: BTreeMap<String, PendingIdentity>,
+    answered: BTreeSet<String>,
+    started: bool,
+}
+
+impl RetirementSweep {
+    fn start(&mut self, rt: &Runtime) -> basal_core::Result<()> {
+        if !self.started {
+            self.enqueue(rt.retirement_candidates(None)?);
+            self.started = true;
+        }
+        Ok(())
+    }
+
+    fn enqueue(&mut self, candidates: BTreeSet<String>) {
+        let now = Instant::now();
+        for agent in candidates.difference(&self.answered) {
+            self.pending
+                .entry(agent.clone())
+                .or_insert_with(|| PendingIdentity {
+                    due: now,
+                    backoff: ImportBackoff::default(),
+                });
+        }
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.pending.values().map(|retry| retry.due).min()
+    }
+
+    fn resolve_due(
+        &mut self,
+        rt: &Runtime,
+        transport: &dyn Transport,
+        stop: &tokio::sync::watch::Receiver<bool>,
+    ) -> basal_core::Result<()> {
+        let now = Instant::now();
+        let due: Vec<_> = self
+            .pending
+            .iter()
+            .filter(|(_, retry)| retry.due <= now)
+            .map(|(agent, _)| agent.clone())
+            .collect();
+        for agent in due {
+            if *stop.borrow() {
+                break;
+            }
+            match identity_watch::resolve(transport, &agent) {
+                Ok(identity) => rt.observe_agent_identity(&agent, identity)?,
+                Err(error) if identity_watch::retry_resolution(&error) => {
+                    let retry = self.pending.get_mut(&agent).expect("agent was due");
+                    retry.due = Instant::now() + retry.backoff.on_failure();
+                    continue;
+                }
+                Err(error) => tracing::warn!(%agent, ?error, "identity confirmation refused"),
+            }
+            self.pending.remove(&agent);
+            self.answered.insert(agent);
+        }
+        Ok(())
+    }
 }
 
 use crate::fatal::Fatal;
@@ -120,6 +191,8 @@ struct Inner {
     // cannot miss a thread between its spawn and its handle being saved.
     threads: Mutex<Option<Vec<thread::JoinHandle<()>>>>,
     approval_switch: Mutex<Option<ApprovalSwitch>>,
+    identity_watch: Mutex<Option<Arc<dyn Transport>>>,
+    identity_stop: tokio::sync::watch::Sender<bool>,
     approvals_export_error: Mutex<Option<ExportError>>,
     #[cfg(test)]
     activation_exit: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -241,6 +314,8 @@ impl Engine {
                 wake,
                 threads: Mutex::new(Some(Vec::new())),
                 approval_switch: Mutex::new(None),
+                identity_watch: Mutex::new(None),
+                identity_stop: tokio::sync::watch::channel(false).0,
                 approvals_export_error: Mutex::new(None),
                 #[cfg(test)]
                 activation_exit: Mutex::new(None),
@@ -598,6 +673,7 @@ impl Engine {
             .unwrap_or_else(|p| p.into_inner());
         state.1 = true;
         self.inner.wake.cond.notify_all();
+        self.inner.identity_stop.send_replace(true);
     }
 
     pub(crate) fn join_threads(&self) {
@@ -649,6 +725,98 @@ impl Engine {
     ) {
         *basal_proto::util::lock(&self.inner.approval_switch) =
             Some(ApprovalSwitch { export, filer });
+    }
+
+    pub(crate) fn stage_identity_watch(&self, transport: Arc<dyn Transport>) {
+        if transport.supports_identity_watch() {
+            *basal_proto::util::lock(&self.inner.identity_watch) = Some(transport);
+        }
+    }
+
+    fn run_identity_watch(&self, transport: &dyn Transport) -> basal_core::Result<()> {
+        let rt = &self.inner.rt;
+        let wake = &self.inner.wake;
+        let mut stop = self.inner.identity_stop.subscribe();
+        let mut sweep = RetirementSweep::default();
+        let mut watch_backoff = ImportBackoff::default();
+        let mut open_at = Instant::now();
+        let mut recovering = false;
+        let mut token = None;
+        let mut stream = None;
+        loop {
+            let (seen, stopped) = wake.snapshot();
+            if stopped {
+                return Ok(());
+            }
+            sweep.resolve_due(rt, transport, &stop)?;
+            if stream.is_none() && open_at <= Instant::now() {
+                let opened = transport.open_identity_watch(token.as_deref());
+                // The stream might not produce data after a successful resume.
+                // Refresh explicitly after loss, even if the next open is refused.
+                let refresh = if recovering {
+                    rt.advance_identity_epoch()?;
+                    match identity_watch::fleet(transport) {
+                        Ok(fleet) => {
+                            sweep.enqueue(rt.retirement_candidates(Some(&fleet))?);
+                            Ok(())
+                        }
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    Ok(())
+                };
+                match (opened, refresh) {
+                    (Ok(opened), Ok(())) => {
+                        recovering = false;
+                        stream = Some(opened);
+                    }
+                    (Err(error), _) | (_, Err(error)) => {
+                        tracing::debug!(?error, "opening Entorhinal identity watch");
+                        sweep.start(rt)?;
+                        token = None;
+                        recovering = true;
+                        open_at = Instant::now() + watch_backoff.on_failure();
+                        continue;
+                    }
+                }
+            }
+            let Some(subscription) = stream.as_mut() else {
+                let deadline = open_at.min(sweep.deadline().unwrap_or(open_at));
+                wake.wait(seen, deadline.saturating_duration_since(Instant::now()));
+                continue;
+            };
+            match subscription.next(&mut stop, sweep.deadline()) {
+                Ok(IdentityNext::Stop) => return Ok(()),
+                Ok(IdentityNext::Deadline) => continue,
+                Ok(IdentityNext::Notice(notice)) => {
+                    rt.advance_identity_epoch()?;
+                    sweep.answered.clear();
+                    // Resolve the stored authors and instance owners once the
+                    // cursor is known, so changes during startup can be resumed.
+                    sweep.start(rt)?;
+                    match identity_watch::fleet(transport) {
+                        Ok(fleet) => {
+                            sweep.enqueue(rt.retirement_candidates(Some(&fleet))?);
+                            if notice.resync {
+                                token = Some(notice.token);
+                                stream = None;
+                                open_at = Instant::now();
+                            } else {
+                                watch_backoff = ImportBackoff::default();
+                            }
+                            continue;
+                        }
+                        Err(error) => tracing::debug!(?error, "reading Entorhinal fleet identity"),
+                    }
+                }
+                Err(error) => tracing::debug!(?error, "Entorhinal identity watch ended"),
+            }
+            sweep.start(rt)?;
+            token = None;
+            stream = None;
+            recovering = true;
+            open_at = Instant::now() + watch_backoff.on_failure();
+        }
     }
 
     pub(crate) fn approvals_export_error(&self) -> Option<ExportError> {
@@ -738,6 +906,21 @@ impl Engine {
     pub fn spawn_loop(&self) -> EngineLoop {
         let mut threads = self.inner.threads.lock().unwrap_or_else(|p| p.into_inner());
         let threads = threads.as_mut().expect("cannot start a stopped engine");
+        if let Some(transport) = basal_proto::util::lock(&self.inner.identity_watch).take() {
+            threads.push(
+                self.spawn_task(move |engine| {
+                    if let Err(error) = engine.run_identity_watch(transport.as_ref())
+                        && !engine.inner.wake.snapshot().1
+                    {
+                        engine
+                            .inner
+                            .fatal
+                            .raise(format!("processing agent retirements: {error}"));
+                    }
+                })
+                .0,
+            );
+        }
         if let Some(switch) = basal_proto::util::lock(&self.inner.approval_switch).take() {
             // A stalled export or card provider must not stop the scheduler.
             threads.push(

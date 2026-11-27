@@ -605,6 +605,8 @@ impl Runtime {
         {
             return Err(refused(code));
         }
+        use crate::agent_retirement as identity;
+        let seen = identity::before_read(self, agent)?;
         // The catalog may page core's agent list over the network. Resolve it
         // before holding the store's writer, so journal commits do not wait on core.
         // A failed read stays distinct from an answered read without the agent.
@@ -613,7 +615,7 @@ impl Runtime {
             .catalog()
             .agent_id(agent)
             .map(|id| id.as_deref() == Some(agent));
-        decide(self, |tx| {
+        let commit = |tx: &Transaction<'_>, reconfirmed| {
             if let Some(code) = version_refusal(tx, package, version, true)? {
                 return Err(refused(code));
             }
@@ -625,9 +627,11 @@ impl Runtime {
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            if is_registered(tx, &id)? || identity.as_ref().is_some_and(|(p, owner)| {
-                p.as_deref() != Some(package) || owner.as_deref() != Some(agent)
-            }) {
+            if is_registered(tx, &id)?
+                || identity.as_ref().is_some_and(|(p, owner)| {
+                    p.as_deref() != Some(package) || owner.as_deref() != Some(agent)
+                })
+            {
                 return Err(refused("instance_id_conflict"));
             }
             if install::revocation(tx, &id, version)?.is_some() {
@@ -643,11 +647,13 @@ impl Runtime {
             if manifest.params.is_some() {
                 return Err(refused("package_has_params"));
             }
-            manifest.check_package_secret_eligibility()
+            manifest
+                .check_package_secret_eligibility()
                 .map_err(|e| PackageError::Install(InstallError::Manifest(e)))?;
-            manifest.check_package_notice_eligibility()
+            manifest
+                .check_package_notice_eligibility()
                 .map_err(|e| PackageError::Install(InstallError::Manifest(e)))?;
-            match known_agent {
+            match if reconfirmed { Ok(true) } else { known_agent } {
                 Ok(true) => {}
                 Ok(false) => return Err(refused("agent_unknown")),
                 // Refused before any write, so no generation is recorded and
@@ -713,10 +719,22 @@ impl Runtime {
                 &reply,
             )?;
             Ok(reply)
-        })
-        .and_then(|reply| {
+        };
+        let result = identity::write(
+            self,
+            agent,
+            seen,
+            |r| refused(r.code()),
+            |tx, reconfirmed| match commit(tx, reconfirmed) {
+                Err(PackageError::Store(error)) => Err(error),
+                outcome => Ok(outcome),
+            },
+        )?;
+        self.shared.signal.bump();
+        result.and_then(|reply| {
             if liveness_changed {
-                self.release_unused_flow_routes_for(&instance_id(package, agent)).map_err(PackageError::Store)?;
+                self.release_unused_flow_routes_for(&instance_id(package, agent))
+                    .map_err(PackageError::Store)?;
             }
             Ok(reply)
         })

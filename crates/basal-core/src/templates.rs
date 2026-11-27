@@ -704,7 +704,7 @@ fn refused(code: &'static str, detail: Value) -> TemplateError {
 }
 
 fn version_refused(code: &'static str) -> TemplateError {
-    let detail = if code == "version_pending" {
+    let detail = if matches!(code, "version_pending" | "identity_unavailable") {
         json!({"retryable": true})
     } else {
         Value::Null
@@ -732,7 +732,7 @@ impl crate::Runtime {
         values: &Value,
         expires_in: &str,
     ) -> Result<Value, TemplateError> {
-        use crate::packages;
+        use crate::{agent_retirement as identity, packages};
         use rusqlite::{OptionalExtension, params};
         let explicit = version.is_some();
         let (version, package) = self.store().read(|conn| {
@@ -762,99 +762,170 @@ impl crate::Runtime {
             .check_package_notice_eligibility()
             .map_err(|e| refused("notice_grant_invalid", Value::String(e.to_string())))?;
         let limits = policy(&manifest).map_err(|e| crate::CoreError::Corrupt(e.to_string()))?;
+        let seen = identity::before_read(self, agent)?;
         // The registry read pages core's agent list over the network, so it
         // runs here, before the store's write lock is taken below. A failed
         // read is not evidence that the agent is unknown: it is refused as
         // retryable, and only an answered read without the agent is final.
         let known_agent = self.catalog().agent_id(agent);
-        if !matches!(&known_agent, Ok(Some(id)) if id == agent) {
-            // A revoke that landed while the registry was being read takes
-            // precedence over the registry error, even on this no-write path.
-            if let Some(code) = self
-                .store()
-                .read(|conn| packages::version_refusal(conn, template, version, explicit))?
-            {
-                return Err(version_refused(code));
-            }
-            return Err(if known_agent.is_ok() {
-                refused("agent_unknown", Value::Null)
-            } else {
-                refused(
-                    basal_host::catalog::AGENT_REGISTRY_UNAVAILABLE,
-                    json!({"retryable": true}),
-                )
-            });
-        }
         let now = self.config().clock.now_ms();
-        let values = validate_values(&manifest, values, now)?;
-        let lifetime = duration_ms(expires_in)
-            .ok_or_else(|| refused("invalid_params", json!({"field":"expires_in"})))?;
-        if lifetime > duration_ms(&limits.max_lifetime).unwrap() {
-            return Err(refused("lifetime_too_long", Value::Null));
-        }
-        let expires_at = now
-            .checked_add(lifetime)
-            .ok_or_else(|| refused("invalid_params", json!({"field":"expires_in"})))?;
-        let id = instance_id(template, agent, &values);
-        let guards = grant_guards(&manifest, &values);
-        let grant_guards = serde_json::to_string(&guards).expect("guards serialize");
-        let mut effective_manifest = manifest;
-        effective(&mut effective_manifest, &values);
-        let stored = canonical_params(&values);
+        let prepared = (|| -> Result<_, TemplateError> {
+            let values = validate_values(&manifest, values, now)?;
+            let lifetime = duration_ms(expires_in)
+                .ok_or_else(|| refused("invalid_params", json!({"field":"expires_in"})))?;
+            if lifetime > duration_ms(&limits.max_lifetime).unwrap() {
+                return Err(refused("lifetime_too_long", Value::Null));
+            }
+            let expires_at = now
+                .checked_add(lifetime)
+                .ok_or_else(|| refused("invalid_params", json!({"field":"expires_in"})))?;
+            let id = instance_id(template, agent, &values);
+            let guards = grant_guards(&manifest, &values);
+            let grant_guards = serde_json::to_string(&guards).expect("guards serialize");
+            let mut effective_manifest = manifest;
+            effective(&mut effective_manifest, &values);
+            let stored = canonical_params(&values);
+            Ok((
+                values,
+                expires_at,
+                id,
+                grant_guards,
+                effective_manifest,
+                stored,
+            ))
+        })();
         let mut refusal = None;
-        let reply = self.store().write(|tx| {
-            if let Some(code) = packages::version_refusal(tx, template, version, explicit)? {
-                refusal = Some(version_refused(code));
-                return Ok(Value::Null);
-            }
-            let existing = tx.query_row("SELECT f.package,f.owner,f.approved_version,f.removed,t.params,t.expires_at FROM flows f LEFT JOIN template_instances t USING(flow_id) WHERE f.flow_id=?1", [&id], |r| Ok((r.get::<_,Option<String>>(0)?, r.get::<_,Option<String>>(1)?,r.get::<_,Option<u32>>(2)?,r.get::<_,bool>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<i64>>(5)?))).optional()?;
-            if packages::is_registered(tx, &id)? || existing.as_ref().is_some_and(|(p,o,_,_,values,_)| p.as_deref()!=Some(template) || o.as_deref()!=Some(agent) || values.as_deref()!=Some(&stored)) {
-                refusal = Some(refused("instance_id_conflict", Value::Null));
-                return Ok(Value::Null);
-            }
-            if crate::install::revocation(tx, &id, version)?.is_some() {
-                refusal = Some(version_refused("version_revoked"));
-                return Ok(Value::Null);
-            }
-            let reopen = existing.as_ref().is_some_and(|(_,_,_,removed,_,expiry)| *removed || expiry.is_some_and(|at| at <= now));
-            if existing.is_none() || reopen {
-                let agent_live: u32 = tx.query_row("SELECT count(*) FROM template_instances t JOIN flows f USING(flow_id) WHERE f.package=?1 AND f.owner=?2 AND f.removed=0 AND t.expires_at>?3", params![template,agent,now], |r|r.get(0))?;
-                let total_live: u32 = tx.query_row("SELECT count(*) FROM template_instances t JOIN flows f USING(flow_id) WHERE f.package=?1 AND f.removed=0 AND t.expires_at>?2", params![template,now], |r|r.get(0))?;
-                let limit = if agent_live >= limits.max_per_agent { Some((limits.max_per_agent,"agent")) }
-                    else { limits.max_live.filter(|limit| total_live >= *limit).map(|limit| (limit,"template")) };
-                if let Some((limit,scope)) = limit {
-                    refusal = Some(refused("instance_limit_reached", json!({"limit":limit,"scope":scope})));
+        let reply = identity::write(
+            self,
+            agent,
+            seen,
+            |r| version_refused(r.code()),
+            |tx, reconfirmed| {
+                if let Some(code) = packages::version_refusal(tx, template, version, explicit)? {
+                    refusal = Some(version_refused(code));
                     return Ok(Value::Null);
                 }
-            }
-            let expiry = existing.as_ref().and_then(|e|e.5).unwrap_or(expires_at).max(expires_at);
-            // Record a passed deadline before a renewal can replace it, even if
-            // the scheduler has not yet had a chance to observe the expiry.
-            expire_schedules(tx, now)?;
-            tx.execute("INSERT INTO flows (flow_id,owner,approved_version,created_at,package,first_approved_at) VALUES (?1,?2,?3,?4,?5,?4) ON CONFLICT(flow_id) DO UPDATE SET approved_version=excluded.approved_version,removed=0,first_approved_at=COALESCE(flows.first_approved_at,excluded.first_approved_at)", params![id,agent,version,now,template])?;
-            packages::materialize_version(tx, &id, version, now)?;
-            tx.execute("INSERT INTO template_instances(flow_id,params,expires_at,grant_guards) VALUES (?1,?2,?3,?5) ON CONFLICT(flow_id) DO UPDATE SET expires_at=excluded.expires_at,grant_guards=excluded.grant_guards,incarnation=template_instances.incarnation+?4", params![id,stored,expiry,i64::from(reopen),grant_guards])?;
-            crate::attribution::flow_approved(tx, &id, false, now)?;
-            tx.execute("UPDATE template_instances SET expiry_notified=0 WHERE flow_id=?1 AND expires_at>?2", params![id,now])?;
-            let event = if existing.is_none() || existing.as_ref().is_some_and(|e|e.3) {
-                Some("flow_instance_created")
-            } else if existing.as_ref().is_some_and(|e|e.2 != Some(version) || e.5 != Some(expiry)) {
-                Some("flow_instance_extended")
-            } else { None };
-            let time = jiff::Timestamp::from_millisecond(now).map_err(|e|crate::CoreError::Invalid(e.to_string()))?;
-            if existing.as_ref().and_then(|e|e.2) != Some(version) {
-                if let Some(spec) = effective_manifest.trigger.schedule.clone() {
-                    crate::schedule::table::approve_instance(tx, &crate::schedule::ScheduledFlow { flow_id:id.clone(),version:version.into(),spec }, time, &self.config().schedule)?;
-                } else { crate::schedule::table::remove(tx,&id)?; }
-            }
-            if crate::install::is_disabled(tx,&id)? { crate::schedule::table::disable(tx,&id,time)?; }
-            else if reopen { crate::schedule::table::enable(tx,&id,time)?; }
-            // Snapshot the schedule after approval and any disable or reopen,
-            // so the event and reply describe the state this commit leaves.
-            if let Some(event) = event { crate::template_events::enqueue_with_manifest(tx, &id, event, now, Some(&effective_manifest))?; }
-            let next_fire = crate::template_events::next_fire_at_ms(tx, &id, now)?;
-            Ok(json!({"flow_id":id,"template":template,"version":version,"agent_id":agent,"params":values,"expires_at":expiry,"new":existing.is_none(),"next_fire_at_ms":next_fire,"fire_is_due":effective_manifest.fire_is_due()}))
-        })?;
+                if !reconfirmed && !matches!(&known_agent, Ok(Some(id)) if id == agent) {
+                    refusal = Some(if known_agent.is_ok() {
+                        refused("agent_unknown", Value::Null)
+                    } else {
+                        refused(
+                            basal_host::catalog::AGENT_REGISTRY_UNAVAILABLE,
+                            json!({"retryable": true}),
+                        )
+                    });
+                    return Ok(Value::Null);
+                }
+                let (values, expires_at, id, grant_guards, effective_manifest, stored) =
+                    match prepared {
+                        Ok(prepared) => prepared,
+                        Err(error) => {
+                            refusal = Some(error);
+                            return Ok(Value::Null);
+                        }
+                    };
+                let existing = tx.query_row("SELECT f.package,f.owner,f.approved_version,f.removed,t.params,t.expires_at FROM flows f LEFT JOIN template_instances t USING(flow_id) WHERE f.flow_id=?1", [&id], |r| Ok((r.get::<_,Option<String>>(0)?, r.get::<_,Option<String>>(1)?,r.get::<_,Option<u32>>(2)?,r.get::<_,bool>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<i64>>(5)?))).optional()?;
+                if packages::is_registered(tx, &id)?
+                    || existing.as_ref().is_some_and(|(p, o, _, _, values, _)| {
+                        p.as_deref() != Some(template)
+                            || o.as_deref() != Some(agent)
+                            || values.as_deref() != Some(&stored)
+                    })
+                {
+                    refusal = Some(refused("instance_id_conflict", Value::Null));
+                    return Ok(Value::Null);
+                }
+                if crate::install::revocation(tx, &id, version)?.is_some() {
+                    refusal = Some(version_refused("version_revoked"));
+                    return Ok(Value::Null);
+                }
+                let reopen = existing
+                    .as_ref()
+                    .is_some_and(|(_, _, _, removed, _, expiry)| {
+                        *removed || expiry.is_some_and(|at| at <= now)
+                    });
+                if existing.is_none() || reopen {
+                    let agent_live: u32 = tx.query_row("SELECT count(*) FROM template_instances t JOIN flows f USING(flow_id) WHERE f.package=?1 AND f.owner=?2 AND f.removed=0 AND t.expires_at>?3", params![template,agent,now], |r|r.get(0))?;
+                    let total_live: u32 = tx.query_row("SELECT count(*) FROM template_instances t JOIN flows f USING(flow_id) WHERE f.package=?1 AND f.removed=0 AND t.expires_at>?2", params![template,now], |r|r.get(0))?;
+                    let limit = if agent_live >= limits.max_per_agent {
+                        Some((limits.max_per_agent, "agent"))
+                    } else {
+                        limits
+                            .max_live
+                            .filter(|limit| total_live >= *limit)
+                            .map(|limit| (limit, "template"))
+                    };
+                    if let Some((limit, scope)) = limit {
+                        refusal = Some(refused(
+                            "instance_limit_reached",
+                            json!({"limit":limit,"scope":scope}),
+                        ));
+                        return Ok(Value::Null);
+                    }
+                }
+                let expiry = existing
+                    .as_ref()
+                    .and_then(|e| e.5)
+                    .unwrap_or(expires_at)
+                    .max(expires_at);
+                // Record a passed deadline before a renewal can replace it, even if
+                // the scheduler has not yet had a chance to observe the expiry.
+                expire_schedules(tx, now)?;
+                tx.execute("INSERT INTO flows (flow_id,owner,approved_version,created_at,package,first_approved_at) VALUES (?1,?2,?3,?4,?5,?4) ON CONFLICT(flow_id) DO UPDATE SET approved_version=excluded.approved_version,removed=0,first_approved_at=COALESCE(flows.first_approved_at,excluded.first_approved_at)", params![id,agent,version,now,template])?;
+                packages::materialize_version(tx, &id, version, now)?;
+                tx.execute("INSERT INTO template_instances(flow_id,params,expires_at,grant_guards) VALUES (?1,?2,?3,?5) ON CONFLICT(flow_id) DO UPDATE SET expires_at=excluded.expires_at,grant_guards=excluded.grant_guards,incarnation=template_instances.incarnation+?4", params![id,stored,expiry,i64::from(reopen),grant_guards])?;
+                crate::attribution::flow_approved(tx, &id, false, now)?;
+                tx.execute("UPDATE template_instances SET expiry_notified=0 WHERE flow_id=?1 AND expires_at>?2", params![id,now])?;
+                let event = if existing.is_none() || existing.as_ref().is_some_and(|e| e.3) {
+                    Some("flow_instance_created")
+                } else if existing
+                    .as_ref()
+                    .is_some_and(|e| e.2 != Some(version) || e.5 != Some(expiry))
+                {
+                    Some("flow_instance_extended")
+                } else {
+                    None
+                };
+                let time = jiff::Timestamp::from_millisecond(now)
+                    .map_err(|e| crate::CoreError::Invalid(e.to_string()))?;
+                if existing.as_ref().and_then(|e| e.2) != Some(version) {
+                    if let Some(spec) = effective_manifest.trigger.schedule.clone() {
+                        crate::schedule::table::approve_instance(
+                            tx,
+                            &crate::schedule::ScheduledFlow {
+                                flow_id: id.clone(),
+                                version: version.into(),
+                                spec,
+                            },
+                            time,
+                            &self.config().schedule,
+                        )?;
+                    } else {
+                        crate::schedule::table::remove(tx, &id)?;
+                    }
+                }
+                if crate::install::is_disabled(tx, &id)? {
+                    crate::schedule::table::disable(tx, &id, time)?;
+                } else if reopen {
+                    crate::schedule::table::enable(tx, &id, time)?;
+                }
+                // Snapshot the schedule after approval and any disable or reopen,
+                // so the event and reply describe the state this commit leaves.
+                if let Some(event) = event {
+                    crate::template_events::enqueue_with_manifest(
+                        tx,
+                        &id,
+                        event,
+                        now,
+                        Some(&effective_manifest),
+                    )?;
+                }
+                let next_fire = crate::template_events::next_fire_at_ms(tx, &id, now)?;
+                Ok(
+                    json!({"flow_id":id,"template":template,"version":version,"agent_id":agent,"params":values,"expires_at":expiry,"new":existing.is_none(),"next_fire_at_ms":next_fire,"fire_is_due":effective_manifest.fire_is_due()}),
+                )
+            },
+        )?;
         if let Some(error) = refusal {
             return Err(error);
         }

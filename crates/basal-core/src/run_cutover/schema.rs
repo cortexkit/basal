@@ -433,7 +433,14 @@ INSERT OR IGNORE INTO package_tool_policies(package,version,module,op,policy)
             retry_at INTEGER,
             tries INTEGER NOT NULL DEFAULT 0 CHECK (tries >= 0),
             PRIMARY KEY (kind,id,version)
-        ) WITHOUT ROWID;",
+         ) WITHOUT ROWID;
+         CREATE TABLE retired_agent_confirmations (
+             agent_id TEXT PRIMARY KEY,
+             status TEXT NOT NULL CHECK (status IN ('retired','merged')),
+             merged_into TEXT CHECK ((merged_into IS NOT NULL) = (status = 'merged')),
+             confirmed_at_ms INTEGER NOT NULL,
+             first_live_seen_at_ms INTEGER
+         ) WITHOUT ROWID;",
     },
 ];
 

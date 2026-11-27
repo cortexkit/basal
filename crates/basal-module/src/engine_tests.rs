@@ -1436,3 +1436,147 @@ fn a_stalled_module_drop_panics_when_not_unwinding() {
     drop(consent);
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
+
+#[test]
+fn retirement_watch_resolves_startup_once_then_refreshes_each_notice_and_parks() {
+    use basal_host::identity_watch::{Next, Notice, Subscription};
+    use basal_host::transport::WireError;
+    use serde_json::{Value, json};
+    use std::sync::{atomic::AtomicBool, mpsc};
+    use tokio::sync::watch;
+
+    struct Registry {
+        calls: mpsc::Sender<Value>,
+        changed: Arc<AtomicBool>,
+    }
+
+    struct Stream {
+        notice: Option<Notice>,
+        calls: mpsc::Sender<Value>,
+        changed: Arc<AtomicBool>,
+    }
+
+    impl Subscription for Stream {
+        fn next(
+            &mut self,
+            stop: &mut watch::Receiver<bool>,
+            deadline: Option<Instant>,
+        ) -> Result<Next, WireError> {
+            if let Some(notice) = self.notice.take() {
+                if !notice.resync {
+                    self.changed.store(true, Ordering::SeqCst);
+                }
+                return Ok(Next::Notice(notice));
+            }
+            assert!(
+                deadline.is_none(),
+                "a caught-up watch has no idle retry deadline"
+            );
+            self.calls.send(json!("parked")).unwrap();
+            if !*stop.borrow() {
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap()
+                    .block_on(stop.changed())
+                    .unwrap();
+            }
+            Ok(Next::Stop)
+        }
+    }
+
+    impl Transport for Registry {
+        fn catalog(&self) -> Result<Value, WireError> {
+            unreachable!()
+        }
+        fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
+            unreachable!()
+        }
+        fn supports_identity_watch(&self) -> bool {
+            true
+        }
+        fn management(&self, module: &str, op: &str, params: Value) -> Result<Value, WireError> {
+            assert_eq!(module, "entorhinal");
+            self.calls.send(json!([op, params])).unwrap();
+            match op {
+                "agent.resolve" if self.changed.load(Ordering::SeqCst) => {
+                    Ok(json!({"agent_id":"SYNAPSE","status":"retired","merged_into":null}))
+                }
+                "agent.resolve" => {
+                    Ok(json!({"agent_id":"SYNAPSE","status":"unknown","merged_into":null}))
+                }
+                "agent.fleet_identity" => Ok(json!({"agents":[]})),
+                _ => unreachable!("unexpected identity read {op}"),
+            }
+        }
+        fn open_identity_watch(
+            &self,
+            token: Option<&str>,
+        ) -> Result<Box<dyn Subscription>, WireError> {
+            self.calls
+                .send(json!([
+                    "agent.fleet_identity_watch",
+                    identity_watch::params(token)
+                ]))
+                .unwrap();
+            let notice = match token {
+                None => Notice {
+                    token: "cursor-1".into(),
+                    resync: true,
+                },
+                Some("cursor-1") => Notice {
+                    token: "cursor-2".into(),
+                    resync: false,
+                },
+                Some(token) => panic!("unexpected identity token {token}"),
+            };
+            Ok(Box::new(Stream {
+                notice: Some(notice),
+                calls: self.calls.clone(),
+                changed: self.changed.clone(),
+            }))
+        }
+    }
+
+    let (engine, path) = engine(false);
+    install_flow(&engine.inner.rt, "watched-a");
+    install_flow(&engine.inner.rt, "watched-b");
+    let (calls, observed) = mpsc::channel();
+    engine.stage_identity_watch(Arc::new(Registry {
+        calls,
+        changed: Arc::new(AtomicBool::new(false)),
+    }));
+    let _observer = engine.spawn_loop();
+    for expected in [
+        json!(["agent.fleet_identity_watch", {}]),
+        json!(["agent.fleet_identity", {}]),
+        json!(["agent.resolve", {"agent_id":"SYNAPSE"}]),
+        json!(["agent.fleet_identity_watch", {"token":"cursor-1"}]),
+        json!(["agent.fleet_identity", {}]),
+        json!(["agent.resolve", {"agent_id":"SYNAPSE"}]),
+        json!("parked"),
+    ] {
+        assert_eq!(
+            observed.recv_timeout(Duration::from_secs(5)).unwrap(),
+            expected
+        );
+    }
+    for id in ["watched-a", "watched-b"] {
+        let flow = engine.inner.rt.flow(id).unwrap().unwrap();
+        assert_eq!(flow.disabled_reason.as_deref(), Some("agent_retired"));
+    }
+    let epoch: i64 = engine
+        .inner
+        .rt
+        .store()
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT CAST(value AS INTEGER) FROM meta WHERE key='identity_epoch'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(epoch, 2);
+    assert!(observed.try_recv().is_err());
+    cleanup(engine, path);
+}
