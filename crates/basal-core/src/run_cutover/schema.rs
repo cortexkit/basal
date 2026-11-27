@@ -456,9 +456,14 @@ INSERT OR IGNORE INTO package_tool_policies(package,version,module,op,policy)
               PRIMARY KEY (ref,epoch),
               CHECK ((agent_id IS NULL) = (expires_at_ms IS NULL))
           ) WITHOUT ROWID;
-          CREATE UNIQUE INDEX flow_scope_current_ref ON flow_scope_sessions(ref) WHERE ended_at_ms IS NULL;
-          CREATE INDEX flow_scope_target_lease ON flow_scope_sessions(flow_id,version,agent_id,expires_at_ms)
-              WHERE ended_at_ms IS NULL AND agent_id IS NOT NULL;",
+           CREATE UNIQUE INDEX flow_scope_current_ref ON flow_scope_sessions(ref) WHERE ended_at_ms IS NULL;
+           CREATE INDEX flow_scope_target_lease ON flow_scope_sessions(flow_id,version,agent_id,expires_at_ms)
+               WHERE ended_at_ms IS NULL AND agent_id IS NOT NULL;
+           ALTER TABLE template_instances ADD COLUMN current_version INTEGER;
+           UPDATE template_instances SET current_version=COALESCE(
+               (SELECT f.approved_version FROM flows f WHERE f.flow_id=template_instances.flow_id),
+               (SELECT MAX(i.version) FROM instance_install_ids i WHERE i.flow_id=template_instances.flow_id)
+           );",
     },
 ];
 
@@ -1580,8 +1585,9 @@ mod version_event_migration_tests {
     fn v60_preserves_every_row_of_populated_v59() {
         let mut db = Connection::open_in_memory().unwrap();
         db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
-        let (v60, previous) = MIGRATIONS.split_last().unwrap();
-        assert_eq!(v60.version, 60);
+        let v60 = MIGRATIONS.iter().position(|m| m.version == 60).unwrap();
+        let (previous, from_v60) = MIGRATIONS.split_at(v60);
+        let v60 = &from_v60[0];
         assert_eq!(previous.last().unwrap().version, 59);
         for version in previous {
             db.execute_batch(version.statements).unwrap();
@@ -1638,6 +1644,50 @@ mod version_event_migration_tests {
             })
             .unwrap();
         assert_eq!(version_rows, 0, "migration must not publish history");
+        assert!(
+            !db.prepare("PRAGMA foreign_key_check")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn v61_preserves_and_backfills_template_instances() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+        let v61 = MIGRATIONS.iter().position(|m| m.version == 61).unwrap();
+        for migration in &MIGRATIONS[..v61] {
+            db.execute_batch(migration.statements).unwrap();
+        }
+        db.execute_batch(
+            "INSERT INTO flows(flow_id,created_at,package,approved_version)
+             VALUES ('approved',1,'watch',1),('revoked',2,'watch',NULL),('missing',3,'watch',NULL);
+             INSERT INTO instance_install_ids(flow_id,version,install_id) VALUES
+                 ('approved',1,'approved-one'),('approved',2,'approved-two'),
+                 ('revoked',1,'revoked-one'),('revoked',2,'revoked-two');
+             INSERT INTO instance_revocations(flow_id,version,reason,revoked_at)
+                 VALUES ('revoked',2,'operator',10);
+             INSERT INTO template_instances(flow_id,params,grant_guards,expires_at,seq)
+                 VALUES ('approved','{\"note\":\"a\"}','[]',400,3),('revoked','{}','[]',200,2),
+                     ('missing','{}','[]',100,1);",
+        )
+        .unwrap();
+        let tx = db.transaction().unwrap();
+        tx.execute_batch(MIGRATIONS[v61].statements).unwrap();
+        tx.commit().unwrap();
+        let actual: Vec<String> = db.prepare(
+            "SELECT json_array(flow_id,json(params),json(grant_guards),expires_at,seq,incarnation,current_version)
+             FROM template_instances ORDER BY flow_id",
+        ).unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+        assert_eq!(
+            actual,
+            [
+                r#"["approved",{"note":"a"},[],400,3,1,1]"#,
+                r#"["missing",{},[],100,1,1,null]"#,
+                r#"["revoked",{},[],200,2,1,2]"#
+            ]
+        );
         assert!(
             !db.prepare("PRAGMA foreign_key_check")
                 .unwrap()

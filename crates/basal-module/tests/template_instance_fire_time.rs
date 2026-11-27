@@ -530,7 +530,65 @@ fn next_fire_at_cron_and_unscheduled_templates_use_schedule_rows() {
 }
 
 #[test]
-fn next_fire_at_one_shot_consumed_or_dropped_and_revoked_is_null() {
+fn live_snapshot_keeps_the_last_materialized_version_of_a_revoked_instance() {
+    let f = setup("live-revoked-instance");
+    register(&f, &recurring("1m", 1), "return 1;");
+    register(&f, &recurring("2m", 2), "return 2;");
+    let active = create(&f, "watch", 2, json!({"note":"active"}), "1h");
+    let revoked = create(&f, "watch", 2, json!({"note":"revoked"}), "1h");
+    // The highest materialized version is not necessarily the current one.
+    let downgraded = create(&f, "watch", 1, revoked["params"].clone(), "1h");
+    assert_eq!(id(&downgraded), id(&revoked));
+    assert!(
+        f.module
+            .rt
+            .store()
+            .write(|tx| basal_core::install::revoke(tx, id(&revoked), 1, "operator revoked", T0))
+            .unwrap()
+    );
+    let snapshot = f
+        .module
+        .handle(&Caller::Core, "flow.instance.live", json!({}))
+        .unwrap();
+    let rows = snapshot["instances"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let row = |reply: &Value| rows.iter().find(|row| row["flow_id"] == id(reply)).unwrap();
+    assert_eq!(row(&active)["version"], 2);
+    assert_eq!(row(&active)["next_fire_at_ms"], T0 + 120_000);
+    assert_eq!(row(&revoked)["version"], 1);
+    assert_eq!(row(&revoked)["next_fire_at_ms"], Value::Null);
+
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            Ok(tx.execute(
+                "UPDATE template_instances SET current_version=NULL WHERE flow_id=?1",
+                [id(&revoked)],
+            )?)
+        })
+        .unwrap();
+    let after = f
+        .module
+        .handle(&Caller::Core, "flow.instance.live", json!({}))
+        .unwrap();
+    assert_eq!(after["instances"], json!([row(&active)]));
+    let findings = f
+        .module
+        .handle(&Caller::Core, "diagnostics.findings", json!({}))
+        .unwrap();
+    let finding = findings["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["check"] == "template_instance_version_missing")
+        .unwrap();
+    assert_eq!(finding["count"], 1);
+    assert_eq!(finding["samples"][0]["flow_id"], id(&revoked));
+}
+
+#[test]
+fn next_fire_at_one_shot_consumed_or_revoked_is_null() {
     for revoked in [false, true] {
         let f = setup(if revoked {
             "next-fire-dropped"
@@ -547,21 +605,25 @@ fn next_fire_at_one_shot_consumed_or_dropped_and_revoked_is_null() {
                     Ok(())
                 })
                 .unwrap();
-            // Package revocation retains an active schedule and its stale due
-            // time, but it prevents that version from admitting another run.
+            // Revocation pauses the schedule and refuses renewals of this version.
             assert_eq!(live(&f)["next_fire_at_ms"], Value::Null);
-            let renewed = create(&f, "remind-at", 5, first["params"].clone(), "2d");
-            assert_eq!(renewed["next_fire_at_ms"], Value::Null);
+            let renewal = f.module.handle(
+                &agent(OWNER), "flow.instantiate",
+                json!({"template":"remind-at","version":5,"params":first["params"],"expires_in":"2d"}),
+            );
+            assert_eq!(renewal.unwrap_err().code, "version_revoked");
             assert_eq!(
-                body(&f, id(&first), 2, "flow_instance_extended")["next_fire_at_ms"],
-                Value::Null
+                live(&f),
+                json!({"flow_id":id(&first),"template":"remind-at","version":5,"agent_id":OWNER,
+                    "expires_at":first["expires_at"],"params":first["params"],"seq":1,
+                    "next_fire_at_ms":null,"fire_is_due":true})
             );
         }
         f.clock.advance(3_600_000);
         let scheduler = f.module.rt.scheduler().unwrap();
         let tick = scheduler.tick().unwrap();
         assert_eq!(tick.new_runs().len(), usize::from(!revoked));
-        assert_eq!(scheduler.dropped().unwrap().len(), usize::from(revoked));
+        assert!(scheduler.dropped().unwrap().is_empty());
         assert_eq!(live(&f)["next_fire_at_ms"], Value::Null);
         assert!(
             f.module
@@ -571,18 +633,22 @@ fn next_fire_at_one_shot_consumed_or_dropped_and_revoked_is_null() {
                 .iter()
                 .all(|event| event.event_name != "flow_instance_rescheduled")
         );
-        assert_eq!(
-            scheduler.schedule(id(&first)).unwrap().unwrap().next_due,
-            None
-        );
+        let schedule = scheduler.schedule(id(&first)).unwrap().unwrap();
+        if revoked {
+            assert_eq!(
+                schedule.state,
+                basal_core::schedule::table::ScheduleState::Disabled
+            );
+            assert!(
+                schedule.next_due.is_some(),
+                "stored due time is not an admissible fire"
+            );
+        } else {
+            assert_eq!(schedule.next_due, None);
+        }
         f.module.rt.end_instance(id(&first)).unwrap();
         assert_eq!(
-            body(
-                &f,
-                id(&first),
-                if revoked { 3 } else { 2 },
-                "flow_instance_ended"
-            )["next_fire_at_ms"],
+            body(&f, id(&first), 2, "flow_instance_ended")["next_fire_at_ms"],
             Value::Null
         );
         // The created event is an immutable historical snapshot, not a live query.

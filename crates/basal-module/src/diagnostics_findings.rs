@@ -341,6 +341,13 @@ fn store_findings_with(
     store.read(|conn| {
         let mut findings = Vec::new();
         findings.extend(aggregate(conn,
+            "SELECT f.created_at,f.flow_id FROM template_instances t JOIN flows f USING(flow_id)
+             WHERE f.removed=0 AND t.current_version IS NULL ORDER BY f.created_at,f.flow_id",
+            [], finding("template_instance_version_missing", "instances", "error",
+                "Template instances with no recorded version were omitted from the live snapshot.",
+                "Inspect the instance's stored versions before renewing it."),
+            |r| { let at: i64 = r.get(0)?; Ok((at, json!({"at_ms":at,"flow_id":r.get::<_,String>(1)?}))) }, Some(now))?);
+        findings.extend(aggregate(conn,
             "SELECT answer_error_at,provider,flow_id,version,answer_error FROM install_cards WHERE answer_error_at>=?1
              UNION ALL SELECT answer_error_at,provider,package,version,answer_error FROM package_cards WHERE answer_error_at>=?1
              UNION ALL SELECT answer_error_at,consent_path,NULL,NULL,answer_error FROM decision_answer_cursors WHERE answer_error_at>=?1

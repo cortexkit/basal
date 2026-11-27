@@ -349,8 +349,11 @@ fn a_two_flow_agent_round_trips_with_kv_an_instance_and_history() {
         ["disabled:120000"]
     );
     assert_eq!(
-        rows(&receiver, "SELECT params||':'||seq FROM template_instances"),
-        [r#"{"at":"x"}:2"#]
+        rows(
+            &receiver,
+            "SELECT params||':'||seq||':'||current_version FROM template_instances"
+        ),
+        [r#"{"at":"x"}:2:1"#]
     );
     assert_eq!(
         rows(
