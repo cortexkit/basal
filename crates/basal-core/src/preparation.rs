@@ -43,6 +43,17 @@ pub(crate) fn disabled_refusal() -> Refusal {
 }
 
 impl CallPreparation<'_> {
+    fn sink_identity(&self) -> std::result::Result<basal_host::core_host::FlowIdentity, Refusal> {
+        let version = self
+            .run
+            .flow_version
+            .ok_or_else(|| Refusal::denied("core calls require an installed version"))?;
+        self.rt
+            .sink_identity(&self.run.flow_id, version)
+            .map_err(|error| Refusal::denied(error.to_string()))?
+            .ok_or_else(|| Refusal::denied("core calls require an approved install identity"))
+    }
+
     /// Checks argument size and the approved grant before preparing a request.
     pub(crate) fn prepare(&self, call: &HostCall) -> std::result::Result<Prepared, Refusal> {
         let cap = self.rt.config.limits.max_arg_bytes;
@@ -306,29 +317,25 @@ impl CallPreparation<'_> {
                         "core carrier arguments must be an object",
                     )
                 })?;
-                if ["stamp", "flow_id", "flow_version", "code_hash"]
-                    .iter()
-                    .any(|field| object.contains_key(*field))
+                if [
+                    "stamp",
+                    "flow_id",
+                    "flow_version",
+                    "flow_install_id",
+                    "code_hash",
+                    "agent_id",
+                ]
+                .iter()
+                .any(|field| object.contains_key(*field))
                 {
                     return Err(Refusal::new(
                         codes::INVALID_ARGUMENTS,
                         "scripts cannot supply an approved-install stamp",
                     ));
                 }
-                let version = self
-                    .run
-                    .flow_version
-                    .ok_or_else(|| Refusal::denied("core calls require an installed version"))?;
                 // Journal the trusted stamp with the request so a replay uses
                 // the same approved install, even after a newer version exists.
-                object.insert(
-                    "stamp".into(),
-                    serde_json::json!({
-                        "flow_id": self.run.flow_id,
-                        "flow_version": version,
-                        "code_hash": crate::ids::hex(&self.run.code_hash),
-                    }),
-                );
+                object.insert("stamp".into(), self.sink_identity()?.stamp());
                 let request = JsonText::new(args.to_string())
                     .map_err(|e| Refusal::new(codes::TOO_LARGE, e.to_string()))?;
                 Ok(Prepared {
@@ -399,15 +406,10 @@ impl CallPreparation<'_> {
                 })
             }
             CallKind::Primitive(Primitive::SinkWaitResolve) => {
-                let version = self
-                    .run
-                    .flow_version
-                    .ok_or_else(|| Refusal::denied("core calls require an installed version"))?;
                 // Freeze the approved identity and outcome before sending. A
                 // lost reply must reuse the same payload and receipt on retry.
                 let mut value = serde_json::json!({
-                    "stamp": {"flow_id":self.run.flow_id, "flow_version":version,
-                        "code_hash":crate::ids::hex(&self.run.code_hash)},
+                    "stamp": self.sink_identity()?.stamp(),
                     "outcome":args["outcome"],
                 });
                 if let Some(note) = args.get("note") {
@@ -422,15 +424,10 @@ impl CallPreparation<'_> {
                 })
             }
             CallKind::Primitive(Primitive::SinkNoticeSend | Primitive::SinkNoticeResolve) => {
-                let version = self
-                    .run
-                    .flow_version
-                    .ok_or_else(|| Refusal::denied("core calls require an installed version"))?;
                 // Freeze only the supplied fields with the approved stamp. In
                 // particular, omitted body/resolution must not become null.
                 let mut value = args.clone();
-                value["stamp"] = serde_json::json!({"flow_id":self.run.flow_id,
-                    "flow_version":version, "code_hash":crate::ids::hex(&self.run.code_hash)});
+                value["stamp"] = self.sink_identity()?.stamp();
                 Ok(Prepared {
                     request: Some(
                         JsonText::new(value.to_string())
@@ -440,10 +437,6 @@ impl CallPreparation<'_> {
                 })
             }
             CallKind::Primitive(Primitive::SinkRoomPost) => {
-                let version = self
-                    .run
-                    .flow_version
-                    .ok_or_else(|| Refusal::denied("core calls require an installed version"))?;
                 // Freeze the approved identity, room, text and mentions before
                 // sending, so a retry after a lost reply posts the same
                 // message under the same receipt instead of a newer install's.
@@ -454,8 +447,7 @@ impl CallPreparation<'_> {
                     _ => Value::Array(Vec::new()),
                 };
                 let value = serde_json::json!({
-                    "stamp": {"flow_id":self.run.flow_id, "flow_version":version,
-                        "code_hash":crate::ids::hex(&self.run.code_hash)},
+                    "stamp": self.sink_identity()?.stamp(),
                     "room_id":args["room_id"], "text":args["text"], "mentions":mentions,
                 });
                 Ok(Prepared {
@@ -467,17 +459,12 @@ impl CallPreparation<'_> {
                 })
             }
             CallKind::Primitive(Primitive::SinkBoard) => {
-                let version = self
-                    .run
-                    .flow_version
-                    .ok_or_else(|| Refusal::denied("core calls require an installed version"))?;
-                // Record the flow version, code hash and board operation before
+                // Record the approved flow identity and board operation before
                 // sending, so recovery cannot switch to a newer install. The
                 // host adds receipt_key from this call's journal idempotency key
                 // so core can return the original result after a lost reply.
                 let value = serde_json::json!({
-                    "stamp": {"flow_id":self.run.flow_id, "flow_version":version,
-                        "code_hash":crate::ids::hex(&self.run.code_hash)},
+                    "stamp": self.sink_identity()?.stamp(),
                     "agent":args["agent"], "operation":args["operation"],
                 });
                 Ok(Prepared {
@@ -506,18 +493,21 @@ impl CallPreparation<'_> {
                 };
                 // Store the entire core request with the intent so a restart
                 // reuses its timestamps instead of sampling a new clock.
-                let value = basal_host::core_host::intent(
-                    *p,
-                    &args,
-                    basal_host::core_host::IntentContext {
-                        flow_id: &self.run.flow_id,
-                        version,
-                        run_id: &self.lease.run_id,
-                        position: call.position,
-                        due_at,
-                        created_at: self.rt.config.clock.now_ms(),
-                    },
-                );
+                let value = if *p == Primitive::Facts {
+                    basal_host::core_host::facts_intent(&args, &self.run.flow_id, version)
+                } else {
+                    basal_host::core_host::intent(
+                        *p,
+                        &args,
+                        basal_host::core_host::IntentContext {
+                            identity: self.sink_identity()?,
+                            run_id: &self.lease.run_id,
+                            position: call.position,
+                            due_at,
+                            created_at: self.rt.config.clock.now_ms(),
+                        },
+                    )
+                };
                 let request = JsonText::new(value.to_string())
                     .map_err(|e| Refusal::new(codes::INVALID_ARGUMENTS, e.to_string()))?;
                 Ok(Prepared {

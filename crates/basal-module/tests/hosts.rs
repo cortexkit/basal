@@ -8,6 +8,8 @@ mod digest_withdraw;
 mod dry_run_capabilities;
 #[path = "hosts/flow_scope_refusal.rs"]
 mod flow_scope_refusal;
+#[path = "hosts/flow_sink_identity.rs"]
+mod flow_sink_identity;
 #[path = "hosts/notice.rs"]
 mod notice;
 #[path = "hosts/room_post.rs"]
@@ -19,7 +21,9 @@ use std::sync::{Arc, Mutex};
 
 use basal_core::{NoHooks, RunState};
 use basal_host::core_consent::CoreConsent;
-use basal_host::core_host::{CoreHost, IntentContext, intent, validate_reply};
+use basal_host::core_host::{
+    CoreHost, FlowIdentity, IntentContext, facts_intent, intent, validate_reply,
+};
 use basal_host::routing::{ModuleOpsHost, RoutingHost};
 use basal_host::subc_catalog::SubcCatalog;
 use basal_host::transport::{WireError, map_error, tool_body};
@@ -86,15 +90,14 @@ fn core_requests_match_c3_c4_field_for_field() {
         Primitive::SinkDigest,
         &json!({"agent":"SYNAPSE","action":"piggyback","item":{"title":"New inference post","body":"Plain text body.","data":{"posts":2},"links":[{"kind":"url","url":"https://x.com/someone/status/1"},{"kind":"work","id":"wi_0123"}]}}),
         IntentContext {
-            flow_id: "synapse-xcom-inference-news",
-            version: 3,
+            identity: fixture_identity("synapse-xcom-inference-news", 3),
             run_id: "run_01JB4M5N6P7Q8R9S",
             position: 7,
             due_at: 1790000000000,
             created_at: 1790000000000,
         },
     );
-    let expected = json!({"flow_id":"synapse-xcom-inference-news","flow_version":3,"run_id":"run_01JB4M5N6P7Q8R9S","call_position":7,"agent":"SYNAPSE","action":"piggyback","due_at":1790000000000i64,"created_at":1790000000000i64,"item":{"title":"New inference post","body":"Plain text body.","data":{"posts":2},"links":[{"kind":"url","url":"https://x.com/someone/status/1"},{"kind":"work","id":"wi_0123"}]},"claim":null});
+    let expected = json!({"flow_id":"synapse-xcom-inference-news","flow_version":3,"flow_install_id":"install-fixture","code_hash":"ab".repeat(32),"agent_id":"ag_synapse","run_id":"run_01JB4M5N6P7Q8R9S","call_position":7,"agent":"SYNAPSE","action":"piggyback","due_at":1790000000000i64,"created_at":1790000000000i64,"item":{"title":"New inference post","body":"Plain text body.","data":{"posts":2},"links":[{"kind":"url","url":"https://x.com/someone/status/1"},{"kind":"work","id":"wi_0123"}]},"claim":null});
     host.dispatch(&call(Primitive::SinkDigest, digest)).unwrap();
     assert_eq!(
         f.calls("sink.digest")[0],
@@ -104,8 +107,7 @@ fn core_requests_match_c3_c4_field_for_field() {
         Primitive::SinkStatus,
         &json!({"agent":"SYNAPSE","value":"x.com: 2 new"}),
         IntentContext {
-            flow_id: "synapse-xcom-inference-news",
-            version: 3,
+            identity: fixture_identity("synapse-xcom-inference-news", 3),
             run_id: "run",
             position: 7,
             due_at: 0,
@@ -115,25 +117,42 @@ fn core_requests_match_c3_c4_field_for_field() {
     host.dispatch(&call(Primitive::SinkStatus, status)).unwrap();
     assert_eq!(
         f.calls("sink.status")[0]["params"],
-        json!({"flow_id":"synapse-xcom-inference-news","flow_version":3,"agent":"SYNAPSE","text":"x.com: 2 new","ttl_ms":1800000,"revision":1790000000000i64})
+        json!({"flow_id":"synapse-xcom-inference-news","flow_version":3,"flow_install_id":"install-fixture","code_hash":"ab".repeat(32),"agent_id":"ag_synapse","agent":"SYNAPSE","text":"x.com: 2 new","ttl_ms":1800000,"revision":1790000000000i64})
     );
-    let facts = intent(
-        Primitive::Facts,
+    let facts = facts_intent(
         &json!({"agent":"BASAL","options":{"fields":["identity","residence","activity","attention"],"include":[],"max_age_ms":null}}),
-        IntentContext {
-            flow_id: "dark-wake-basal",
-            version: 1,
-            run_id: "run",
-            position: 7,
-            due_at: 0,
-            created_at: 0,
-        },
+        "dark-wake-basal",
+        1,
     );
     host.dispatch(&call(Primitive::Facts, facts)).unwrap();
     assert_eq!(
         f.calls("agent.facts")[0]["params"],
         json!({"flow_id":"dark-wake-basal","flow_version":1,"agent":"BASAL","fields":["identity","residence","activity","attention"],"include":[],"max_age_ms":null})
     );
+}
+
+fn fixture_identity(flow: &str, version: u32) -> FlowIdentity {
+    FlowIdentity {
+        flow_id: flow.into(),
+        flow_version: version,
+        flow_install_id: "install-fixture".into(),
+        code_hash: "ab".repeat(32),
+        agent_id: Some("ag_synapse".into()),
+    }
+}
+
+fn approved_install_id(rt: &basal_core::Runtime) -> Value {
+    json!(
+        rt.store()
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT install_id FROM installs WHERE flow_id='host-flow' AND version=1",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )?)
+            })
+            .unwrap()
+    )
 }
 #[test]
 fn closed_sink_dispositions_and_unknown_facts_survive() {
@@ -1002,6 +1021,8 @@ fn digest_replace_key_is_top_level_when_core_catalog_capability_is_present() {
     let expected = json!({
         "flow_id": "host-flow",
         "flow_version": 1,
+        "flow_install_id": approved_install_id(&f.module.rt),
+        "code_hash": fake.install_requests()[0]["flow_install"]["code_hash"],
         "run_id": run,
         "call_position": 0,
         "agent": "SYNAPSE",
@@ -1298,6 +1319,12 @@ fn journaled_sink_intent_is_byte_identical_after_a_cut() {
             sent[0].to_string().as_bytes(),
             sent[1].to_string().as_bytes()
         );
+        if op != "agent.facts" {
+            let body = &sent[1]["params"];
+            let identity = body.get("stamp").unwrap_or(body);
+            assert_eq!(identity["flow_install_id"], approved_install_id(&module.rt));
+            assert_eq!(identity["code_hash"].as_str().unwrap().len(), 64);
+        }
         if op == "sink.digest" {
             assert_eq!(sent[0]["params"]["claim"], Value::Null);
             assert_eq!(sent[1]["params"]["claim"], Value::Null);

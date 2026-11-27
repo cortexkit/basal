@@ -159,8 +159,13 @@ fn core_audience_refusal_and_recipient_are_preserved() {
             kind,
             &json!({"agent":"outside","item":{},"value":"hello","action":"piggyback"}),
             IntentContext {
-                flow_id: "flow",
-                version: 1,
+                identity: basal_host::core_host::FlowIdentity {
+                    flow_id: "flow".into(),
+                    flow_version: 1,
+                    flow_install_id: "install-fixture".into(),
+                    code_hash: "ab".repeat(32),
+                    agent_id: None,
+                },
                 run_id: "run",
                 position: 0,
                 due_at: 1,

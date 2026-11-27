@@ -16,6 +16,31 @@ const LIVE_RUN_VERSIONS_SQL: &str = "SELECT DISTINCT flow_version FROM live_runs
 const OPEN_OBLIGATION_VERSIONS_SQL: &str = "SELECT DISTINCT h.flow_version FROM run_history h JOIN obligations o USING(run_id) WHERE h.flow_id=?1 AND o.state<>'settled'";
 
 impl crate::runtime::Runtime {
+    pub(crate) fn sink_identity(
+        &self,
+        flow: &str,
+        version: u32,
+    ) -> Result<Option<basal_host::core_host::FlowIdentity>> {
+        let now = self.config.clock.now_ms();
+        let Some(candidate) = self.store().read(|c| source::one(c, now, flow, version))? else {
+            return Ok(None);
+        };
+        let agent_id = candidate
+            .scope_agent(&candidate.manifest()?, |author| {
+                self.catalog().agent_id(author)
+            })
+            .map_err(|error| {
+                crate::CoreError::Unavailable(format!("flow author lookup: {error:?}"))
+            })?;
+        Ok(Some(basal_host::core_host::FlowIdentity {
+            flow_id: candidate.flow,
+            flow_version: candidate.version,
+            flow_install_id: candidate.install,
+            code_hash: crate::ids::hex(&candidate.hash),
+            agent_id,
+        }))
+    }
+
     pub(crate) fn configure_flow_version(
         &self,
         flow: &str,

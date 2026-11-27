@@ -469,6 +469,7 @@ fn room_script_sends_the_pinned_request_and_never_picks_its_own_identity() {
     let row = &f.module.rt.calls(&run).unwrap()[0];
     let mut expected = published("success")["request"]["params"].clone();
     expected["stamp"]["flow_id"] = json!("host-flow");
+    expected["stamp"]["flow_install_id"] = approved_install_id(&f.module.rt);
     expected["stamp"]["code_hash"] = hash.clone();
     expected["receipt_key"] = json!(row.idempotency_key);
     let sent = fake.calls("sink.room.post");

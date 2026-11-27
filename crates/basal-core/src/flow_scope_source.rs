@@ -92,6 +92,29 @@ pub(super) fn one(
 }
 
 impl Candidate {
+    pub fn scope_agent<E>(
+        &self,
+        manifest: &Value,
+        resolve_author: impl FnOnce(&str) -> std::result::Result<Option<String>, E>,
+    ) -> std::result::Result<Option<String>, E> {
+        if self.instance {
+            return Ok(self.owner.clone());
+        }
+        // Workspace and global scopes do not carry their author's agent authority.
+        if matches!(
+            manifest.pointer("/audience/kind").and_then(Value::as_str),
+            Some("global" | "workspace")
+        ) {
+            return Ok(None);
+        }
+        match self.owner.as_deref() {
+            Some(owner) if !matches!(owner, "operator" | "local:unverified") => {
+                resolve_author(owner)
+            }
+            _ => Ok(None),
+        }
+    }
+
     pub fn manifest(&self) -> Result<Value> {
         serde_json::from_str(&self.manifest)
             .map_err(|e| CoreError::Corrupt(format!("scope manifest: {e}")))

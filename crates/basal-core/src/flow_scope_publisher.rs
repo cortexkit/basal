@@ -257,24 +257,11 @@ impl ScopePublisher {
                 Err(error) => return Err(publication_error(error, "scope_manifest_unavailable")),
             };
             targets.insert("striatum".into());
-            let agent = if !candidate.instance
-                && matches!(
-                    manifest
-                        .pointer("/audience/kind")
-                        .and_then(serde_json::Value::as_str),
-                    Some("global" | "workspace")
-                ) {
-                None
-            } else if candidate.instance {
-                candidate.owner.clone()
-            } else {
-                candidate
-                    .owner
-                    .as_deref()
-                    .and_then(|owner| agents.get(owner))
-                    .cloned()
-                    .flatten()
-            };
+            let agent = candidate
+                .scope_agent(&manifest, |owner| {
+                    Ok::<_, std::convert::Infallible>(agents.get(owner).cloned().flatten())
+                })
+                .unwrap_or_else(|never| match never {});
             heads.push((
                 candidate.clone(),
                 HeadScope {

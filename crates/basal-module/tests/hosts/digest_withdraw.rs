@@ -29,13 +29,15 @@ fn withdrawal_vectors_are_pinned_and_match_sink_digest_wire_bytes() {
     assert_eq!(count, 3);
     assert_eq!(CAPABILITY, basal_host::core_host::FLOW_DIGEST_WITHDRAW_V1);
 
-    let expected = vector("request.json");
+    let mut expected = vector("request.json");
+    expected["flow_install_id"] = json!("install-fixture");
+    expected["code_hash"] = json!("ab".repeat(32));
+    expected["agent_id"] = json!("ag_synapse");
     let intent = intent(
         Primitive::SinkDigest,
         &withdrawal_args(),
         IntentContext {
-            flow_id: "flow-x",
-            version: 1,
+            identity: fixture_identity("flow-x", 1),
             run_id: "withdraw-vector",
             position: 2,
             due_at: 0,

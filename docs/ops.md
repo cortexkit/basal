@@ -772,6 +772,15 @@ call is a lost reply, never evidence that a mutation was unsent.
 
 ## Core carrier operations: `board.read` and `work.unsettled`
 
+Deploy the prefrontal switch build before deploying any basal build that sends
+the new flow identity fields on sink and carrier requests. Older prefrontal
+builds decode these requests strictly and reject unknown fields. Sink writes
+keep their flow-scoped management route, and carrier reads keep their unscoped
+management route; both are opened by `reserved:basal`. Basal replays previously
+journaled requests without changing their bodies. See the
+[flow sink identity samples](../test-vectors/flow-sink-identity-v1/) for the new
+fields and where each operation carries them.
+
 The explicit core carrier-op list contains `prefrontal` / `board.read` and
 `prefrontal` / `work.unsettled`. Both are queries basal sends on its own
 reserved route with the approved install's stamp, as described below for
@@ -793,9 +802,10 @@ shell checks remain in force.
 
 Basal adds the approved run's install stamp and journals the entire prepared
 request before dispatch. Scripts cannot supply `stamp`, `flow_id`,
-`flow_version`, or `code_hash`, even as `null`: basal refuses those arguments
-with `invalid_arguments`. The targeted-call `for` option is not supported for
-carrier ops; select boards using the read arguments instead. Core rechecks installation, the code
+`flow_version`, `flow_install_id`, `code_hash`, or `agent_id`, even as `null`:
+basal refuses those arguments with `invalid_arguments`. The targeted-call `for`
+option is not supported for carrier ops; select boards using the read arguments
+instead. Core rechecks installation, the code
 hash, board-read authorization and the audience; the carrier route is not a
 grant bypass.
 

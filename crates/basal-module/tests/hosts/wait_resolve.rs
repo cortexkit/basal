@@ -302,6 +302,7 @@ fn wait_script_stamps_met_and_failed_without_script_identity() {
     {
         let mut expected = vector(name);
         expected["stamp"]["flow_id"] = json!("host-flow");
+        expected["stamp"]["flow_install_id"] = approved_install_id(&f.module.rt);
         expected["stamp"]["code_hash"] = hash.clone();
         expected["receipt_key"] = json!(basal_core::ids::idempotency_key(
             "host-flow",

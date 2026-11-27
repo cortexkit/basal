@@ -31,10 +31,29 @@ pub fn is_core_carrier_op(module: &str, op: &str) -> bool {
     crate::core_identity::is_core_module(module) && CORE_CARRIER_OPS.contains(&op)
 }
 
+/// Identity shared by the run's registered flow scope and its frozen requests.
+pub struct FlowIdentity {
+    pub flow_id: String,
+    pub flow_version: u32,
+    pub flow_install_id: String,
+    pub code_hash: String,
+    pub agent_id: Option<String>,
+}
+
+impl FlowIdentity {
+    pub fn stamp(&self) -> Value {
+        let mut stamp = json!({"flow_id":self.flow_id,"flow_version":self.flow_version,
+            "flow_install_id":self.flow_install_id,"code_hash":self.code_hash});
+        if let Some(agent) = &self.agent_id {
+            stamp["agent_id"] = json!(agent);
+        }
+        stamp
+    }
+}
+
 /// The call's identity and times, fixed when its intent is built.
 pub struct IntentContext<'a> {
-    pub flow_id: &'a str,
-    pub version: u32,
+    pub identity: FlowIdentity,
     pub run_id: &'a str,
     pub position: u64,
     pub due_at: i64,
@@ -45,39 +64,49 @@ pub struct IntentContext<'a> {
 /// never samples a clock during dispatch, including a crash re-issue.
 pub fn intent(kind: Primitive, args: &Value, ctx: IntentContext<'_>) -> Value {
     let IntentContext {
-        flow_id,
-        version,
+        identity,
         run_id,
         position,
         due_at,
         created_at,
     } = ctx;
+    let mut request = identity.stamp();
     match kind {
         Primitive::SinkDigest => {
+            request["run_id"] = json!(run_id);
+            request["call_position"] = json!(position);
+            request["agent"] = args["agent"].clone();
             if args["withdraw"] == true {
-                return json!({"flow_id":flow_id,"flow_version":version,"run_id":run_id,
-                    "call_position":position,"agent":args["agent"],
-                    "replace_key":args["options"]["replace_key"],"withdraw":true});
+                request["replace_key"] = args["options"]["replace_key"].clone();
+                request["withdraw"] = json!(true);
+                return request;
             }
             // Keep Core's required claim=null until basal sends digest writes to inbox.post, whose input has no claim field.
-            let mut request = json!({"flow_id":flow_id,"flow_version":version,"run_id":run_id,"call_position":position,
-            "agent":args["agent"],"action":args["action"],
-            "due_at":due_at,"created_at":created_at,"item":args["item"],"claim":null});
+            request["action"] = args["action"].clone();
+            request["due_at"] = json!(due_at);
+            request["created_at"] = json!(created_at);
+            request["item"] = args["item"].clone();
+            request["claim"] = Value::Null;
             if let Some(replace_key) = args.get("options").and_then(|o| o.get("replace_key")) {
                 request["replace_key"] = replace_key.clone();
             }
-            request
         }
         Primitive::SinkStatus => {
-            json!({"flow_id":flow_id,"flow_version":version,"agent":args["agent"],
-            "text":args["value"],"ttl_ms":STATUS_TTL_MS,"revision":created_at})
+            request["agent"] = args["agent"].clone();
+            request["text"] = args["value"].clone();
+            request["ttl_ms"] = json!(STATUS_TTL_MS);
+            request["revision"] = json!(created_at);
         }
-        Primitive::Facts => json!({"flow_id":flow_id,"flow_version":version,"agent":args["agent"],
-            "fields":args["options"].get("fields").cloned().unwrap_or(json!(["identity","residence","activity","attention"])),
-            "include":args["options"].get("include").cloned().unwrap_or(json!([])),
-            "max_age_ms":args["options"].get("max_age_ms").cloned().unwrap_or(Value::Null)}),
-        _ => Value::Null,
+        _ => return Value::Null,
     }
+    request
+}
+
+pub fn facts_intent(args: &Value, flow_id: &str, version: u32) -> Value {
+    json!({"flow_id":flow_id,"flow_version":version,"agent":args["agent"],
+        "fields":args["options"].get("fields").cloned().unwrap_or(json!(["identity","residence","activity","attention"])),
+        "include":args["options"].get("include").cloned().unwrap_or(json!([])),
+        "max_age_ms":args["options"].get("max_age_ms").cloned().unwrap_or(Value::Null)})
 }
 
 pub(crate) fn outcome(result: Result<Value, WireError>) -> Result<Dispatched, TransportError> {

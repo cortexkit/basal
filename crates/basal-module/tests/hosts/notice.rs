@@ -94,6 +94,8 @@ fn notice_script_and_receipt_build_the_sample_wire_bytes() {
         assert!(key.bytes().all(|b| (0x20..=0x7e).contains(&b)));
         let mut expected = s["params"].clone();
         expected["stamp"]["flow_id"] = json!("host-flow");
+        expected["stamp"]["flow_install_id"] = approved_install_id(&f.module.rt);
+        expected["stamp"]["agent_id"] = json!("ag_synapse");
         expected["stamp"]["code_hash"] =
             fake.install_requests()[0]["flow_install"]["code_hash"].clone();
         expected["clientId"] = json!(key);

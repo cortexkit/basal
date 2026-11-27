@@ -39,7 +39,7 @@ fn board_operations_pin_stamped_wire_bytes_and_receipts() {
         assert!(key.starts_with("bk1-"));
         assert_eq!(key, journal[position].idempotency_key);
         let expected = json!({"method":"sink.board","params":{
-            "stamp":{"flow_id":"host-flow","flow_version":1,"code_hash":hash},
+            "stamp":{"flow_id":"host-flow","flow_version":1,"flow_install_id":approved_install_id(&f.module.rt),"code_hash":hash},
             "agent":"ag_synapse","receipt_key":key,"operation":operation}});
         assert_eq!(sent[position].to_string().as_bytes(), expected.to_string().as_bytes());
         let frozen: Value = serde_json::from_str(journal[position].request.as_ref().unwrap().as_str()).unwrap();
