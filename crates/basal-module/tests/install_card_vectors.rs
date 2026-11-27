@@ -79,14 +79,17 @@ fn vault_reply(params: &Value) -> Value {
         name => panic!("unexpected secret {name}"),
     };
     let expires = common::T0 + 60_000;
+    let mut methods: Vec<String> = serde_json::from_value(params["methods"].clone()).unwrap();
+    methods.sort();
     let statement = json!({
         "v":"ck-secret-flow-statement/v3","request_id":request_id,"flow":params["flow"],
         "member_id":"fed-computer:22222222222222222222222222222222",
         "request_expires_at_ms":expires,"durations":["version"],
         "secret":{"incarnation":incarnation,"kind":"agent_api_key","name":params["name"]},
-        "use":{"location":"header:X-Api-Key","rules":[{
-            "host":params["target"]["host"],"path_prefix":params["target"]["path"],
-            "methods":params["methods"]
+        // The vault's v3 form: one sorted method list for the secret, and
+        // rules that name only a host and a path prefix.
+        "use":{"location":"header:X-Api-Key","methods":methods,"rules":[{
+            "host":params["target"]["host"],"path_prefix":params["target"]["path"]
         }]}
     });
     json!({"status":"approval_required","request_id":request_id,
