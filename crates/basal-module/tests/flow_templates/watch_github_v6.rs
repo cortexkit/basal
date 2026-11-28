@@ -4,7 +4,9 @@ const MANIFEST: &str = include_str!("../../../../templates/watch-github/manifest
 const SCRIPT: &str = include_str!("../../../../templates/watch-github/flow.js");
 const VECTORS: &str = include_str!("../../../../test-vectors/plexus-github-watch-v1/vectors.json");
 const EVENT: &str = include_str!("../../../../test-vectors/plexus-github-watch-v1/event-v2.json");
-const NOW: i64 = 1_795_883_021_502;
+const GITHUB_WATCH_ENTRY: &str =
+    include_str!("../../../../test-vectors/plexus-github-watch-v1/catalog/github_watch.entry.json");
+const NOW: i64 = 1_795_910_226_161;
 
 fn vectors() -> Vec<Value> {
     serde_json::from_str(VECTORS).unwrap()
@@ -21,11 +23,12 @@ fn watch_catalog(emit_declaration: bool) -> MockCatalog {
             shell_capable: false,
         },
     );
-    // Stand-in for Plexus's real tool catalog entry. The wire reply fixtures do
-    // not include tool metadata.
-    let mut entry = json!({"modes":["flow"]});
-    if emit_declaration {
-        entry["emits_events"] = json!(false);
+    // The real Plexus `github_watch` tool entry, pinned in test-vectors.
+    // Without its `emits_events: false` declaration the loop install rule
+    // refuses v6.
+    let mut entry: Value = serde_json::from_str(GITHUB_WATCH_ENTRY).unwrap();
+    if !emit_declaration {
+        entry.as_object_mut().unwrap().remove("emits_events");
     }
     catalog.set_tool_contract("plexus", "github_watch", entry);
     catalog

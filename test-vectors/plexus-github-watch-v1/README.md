@@ -28,3 +28,7 @@ PLEXUS_REGENERATE_GITHUB_WATCH_FIXTURES=1 cargo test --locked -p plexus-module g
 ```
 
 The test also regenerates `SHA256SUMS`. It compares the recorded bytes on a normal run after substituting the recorded clock values for the live expiry and observation time.
+
+## Provenance
+
+`vectors.json`, `event-v2.json` and this folder's `SHA256SUMS` are byte-for-byte copies of plexus `crates/plexus-module/tests/fixtures/github-watch-v1/` at plexus commit `464cf06175891805964a1272771030a8d9687e6d`. `catalog/` holds the live `tool.catalog` reply (`flow.reply.json`), the cut `github_watch` tool entry (`github_watch.entry.json`) and their `SHA256SUMS`, copied byte for byte from the shared capture of plexus build `464cf06` at the same commit.
