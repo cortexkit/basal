@@ -93,19 +93,20 @@ Example values:
 
 ## `watch-github`
 
-Template version **5** uses Plexus **v1** `github_pr_changed`, `github_issue_changed`, and
-`github_release_published` events, not polling. Basal fetches and verifies the
-body before running the script. V1 bodies are raw GitHub items; repository
-identity comes from the notice's `repo` header, compared case-insensitively.
-Missing fields do not invent a state or identity. A later template version can
-move to Plexus's planned normalized v2 envelope.
+Template version **6** asks Plexus to watch the GitHub item when the instance is
+created. If Plexus already watches the repository for that kind of item, no new
+poll is needed. Otherwise Plexus can poll a public repository for up to 30 days.
+A successful setup is silent. If setup fails, the template wakes the creating
+agent, resolves the wait as failed, and ends the instance.
 
-All three subscriptions bind a `repo` admission filter to the instance's `repo`
-parameter, so unrelated notices create no run or body lookup. The script retains
-its own repository check. Headers are publisher hints, not authorization or
-verified body evidence; a publisher can label incorrectly. This v1 watch cannot
-prove repository identity from a raw item alone. Access to bodies remains scoped
-to the receiving flow.
+The template accepts Plexus **v1** and **v2** `github_pr_changed`,
+`github_issue_changed`, and `github_release_published` events. All subscriptions
+bind a `repo` admission filter to the instance's `repo` parameter, so unrelated
+notices create no run or body lookup. Basal fetches and verifies the body before
+running the script. The script checks the notice's `repo` header case-insensitively
+and also checks the repository and item kind in v2 bodies. V1 bodies are raw
+GitHub items and cannot prove repository identity from the body alone. Access to
+bodies remains scoped to the receiving flow.
 
 | Parameter | Meaning |
 | --- | --- |
@@ -116,14 +117,13 @@ to the receiving flow.
 
 PRs count as merged when `merged` is true or `merged_at` is non-null; closed
 means `state` is `closed` (including merged PRs). An issue cannot merge, so
-`kind: "issue"` with `state: "merged"` stops as misconfigured on its first run.
-Because this is event-triggered, that run happens on its first subscribed
-event for its repository, not immediately on creation. `any_change` fires on the first event for
-the selected number; a release watch fires on its first matching repository
-release event. Basal admits only events published after the instance's first
-approval, so it does not notify for older releases. When present and valid,
-`html_url` becomes a link to the PR, issue, or release. No event in this v1
-contract reports repository disappearance; without events the watch expires.
+`kind: "issue"` with `state: "merged"` stops as misconfigured on the creation run.
+`any_change` wakes on the first event for the selected number; a release watch
+wakes on its first matching repository release event. Basal does not admit
+events published before the instance was first created, so it does not notify
+for older releases. A valid `html_url` (v1) or `url` (v2) becomes a link to the
+PR, issue, or release. A matching event asks Plexus to end any outside watch
+before the instance ends. Without events the instance expires.
 
 Example values:
 `{"note":"The fix can ship now","repo":"owner/project","kind":"pr","number":42,"state":"merged"}`.

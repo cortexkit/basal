@@ -38,8 +38,8 @@ const TEMPLATES: [(&str, &str, &str); 5] = [
     ),
     (
         "watch-github",
-        include_str!("../../../templates/watch-github/manifest.json"),
-        include_str!("../../../templates/watch-github/flow.js"),
+        include_str!("fixtures/watch-github-v5/manifest.json"),
+        include_str!("fixtures/watch-github-v5/flow.js"),
     ),
     (
         "remind-at",

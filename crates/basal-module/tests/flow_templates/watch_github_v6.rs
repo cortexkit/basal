@@ -1,7 +1,7 @@
 use super::*;
 
-const MANIFEST: &str = include_str!("../../../../templates/watch-github/v6/manifest.json");
-const SCRIPT: &str = include_str!("../../../../templates/watch-github/v6/flow.js");
+const MANIFEST: &str = include_str!("../../../../templates/watch-github/manifest.json");
+const SCRIPT: &str = include_str!("../../../../templates/watch-github/flow.js");
 const VECTORS: &str = include_str!("../../../../test-vectors/plexus-github-watch-v1/vectors.json");
 const EVENT: &str = include_str!("../../../../test-vectors/plexus-github-watch-v1/event-v2.json");
 const NOW: i64 = 1_795_883_021_502;
