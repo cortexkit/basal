@@ -344,7 +344,7 @@ fn published_manifest_has_global_minimal_grants_and_five_minute_schedule() {
     let manifest = Manifest::parse_stored(MANIFEST).unwrap();
     let value = serde_json::to_value(manifest).unwrap();
     assert_eq!(value["id"], "board-hygiene");
-    assert_eq!(value["version"], 22);
+    assert_eq!(value["version"], 23);
     assert!(!value["explanation"].as_str().unwrap().is_empty());
     assert!(!value["changes"].as_str().unwrap().is_empty());
     assert_eq!(value["board_read"], json!(["$audience"]));
@@ -2044,6 +2044,115 @@ fn unowned_deliveries_and_nonmerged_deliveries_without_finite_timestamps_are_ski
 }
 
 #[test]
+fn unreviewed_new_members_wait_for_each_owners_wake_cooldown() {
+    let mut page = vector("reply-unmerged.json");
+    let mut t = Test::new(Vec::new());
+    t.unsettled(vec![page.clone()]);
+    let first = t.run(BASE);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0]["agent"], "ag_owner");
+    assert_eq!(first[0]["action"], "wake");
+
+    let mut joined = page["items"][0].clone();
+    joined["item_id"] = json!("wi_joined");
+    let mut peer = joined.clone();
+    peer["item_id"] = json!("wi_peer");
+    peer["agent_id"] = json!("ag_peer");
+    page["items"].as_array_mut().unwrap().extend([joined, peer]);
+    t.unsettled(vec![page]);
+    let during_cooldown = t.run(BASE + HOUR);
+    assert!(
+        during_cooldown
+            .iter()
+            .all(|write| write["agent"] != "ag_owner"),
+        "the cooling owner's digest was rewritten: {during_cooldown:?}"
+    );
+    assert_eq!(during_cooldown.len(), 1);
+    assert_eq!(during_cooldown[0]["agent"], "ag_peer");
+    assert_eq!(during_cooldown[0]["action"], "wake");
+    assert!(t.run(BASE + 3 * HOUR - 1).is_empty());
+
+    let resumed = t.run(BASE + 3 * HOUR);
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(resumed[0]["agent"], "ag_owner");
+    assert_eq!(resumed[0]["action"], "wake");
+    assert_eq!(resumed[0]["item"]["data"]["total_count"], 2);
+}
+
+#[test]
+fn an_empty_review_list_clears_silently_but_refilling_cannot_bypass_the_cooldown() {
+    let page = vector("reply-unmerged.json");
+    let empty = vector("reply-empty.json");
+    let mut t = Test::new(Vec::new());
+    t.unsettled(vec![page.clone()]);
+    let first = t.run(BASE);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0]["action"], "wake");
+
+    t.unsettled(vec![empty.clone()]);
+    let cleared = t.run(BASE + 40 * MIN);
+    assert_eq!(cleared.len(), 1);
+    assert_eq!(cleared[0]["withdraw"], true);
+    assert_eq!(cleared[0]["replace_key"], first[0]["replace_key"]);
+    assert!(t.run(BASE + 45 * MIN).is_empty());
+
+    t.unsettled(vec![page]);
+    assert!(t.run(BASE + HOUR).is_empty());
+    let resumed = t.run(BASE + 3 * HOUR);
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(resumed[0]["action"], "wake");
+    assert_eq!(resumed[0]["replace_key"], first[0]["replace_key"]);
+
+    t.unsettled(vec![empty]);
+    assert_eq!(t.run(BASE + 4 * HOUR).len(), 1);
+    assert!(t.run(BASE + 6 * HOUR).is_empty());
+    assert!(t.keys().iter().all(|key| key.starts_with("index:")));
+}
+
+#[test]
+fn board_and_settlement_lists_still_wake_for_new_members_during_review_cooldown() {
+    let review = vector("reply-unmerged.json")["items"][0].clone();
+    let merged = vector("reply-merged-blocked.json")["items"][0].clone();
+    let mut t = Test::new(vec![board(
+        "ag_owner",
+        vec![candidate("eta_passed", "item1", BASE)],
+    )]);
+    t.unsettled(vec![json!({"items":[review, merged]})]);
+    let first = t.run(BASE);
+    assert_eq!(first.len(), 2);
+    for name in ["eta_passed", "unreviewed_delivery"] {
+        let writes = rule(&first, name);
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0]["action"], "wake");
+    }
+
+    let mut merged_joined = merged.clone();
+    merged_joined["item_id"] = json!("wi_merged_joined");
+    t.unsettled(vec![json!({"items":[review, merged, merged_joined]})]);
+    let first_settlement = t.run(BASE + 20 * MIN);
+    assert_eq!(first_settlement.len(), 1);
+    assert_eq!(
+        first_settlement[0]["item"]["data"]["rule"],
+        "unsettled_merged"
+    );
+    assert_eq!(first_settlement[0]["action"], "wake");
+
+    t.host.boards.lock().unwrap()[0]["board"]["laneBlocks"][0]["items"]
+        .as_array_mut()
+        .unwrap()
+        .push(candidate("eta_passed", "item2", BASE + 40 * MIN));
+    let joined = t.run(BASE + 40 * MIN);
+    assert_eq!(joined.len(), 2);
+    for name in ["eta_passed", "unsettled_merged"] {
+        let writes = rule(&joined, name);
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0]["agent"], "ag_owner");
+        assert_eq!(writes[0]["action"], "wake");
+        assert_eq!(writes[0]["item"]["data"]["total_count"], 2);
+    }
+}
+
+#[test]
 fn unreviewed_lists_group_by_owner_and_only_new_members_wake() {
     let mut page = vector("reply-unmerged.json");
     let mut peer = page["items"][0].clone();
@@ -2062,7 +2171,8 @@ fn unreviewed_lists_group_by_owner_and_only_new_members_wake() {
     assert!(t.run(BASE + HOUR).is_empty());
     page["items"][0]["title"] = json!("Edited delivery");
     t.unsettled(vec![page.clone()]);
-    let edited = t.run(BASE + 2 * HOUR);
+    assert!(t.run(BASE + 2 * HOUR).is_empty());
+    let edited = t.run(BASE + 3 * HOUR);
     assert_eq!(edited.len(), 1);
     assert_eq!(edited[0]["agent"], "ag_owner");
     assert_eq!(edited[0]["action"], "silent");
@@ -2074,7 +2184,7 @@ fn unreviewed_lists_group_by_owner_and_only_new_members_wake() {
     );
     page["items"][0]["delivery"] = json!("unknown");
     t.unsettled(vec![page.clone()]);
-    let status = t.run(BASE + 3 * HOUR);
+    let status = t.run(BASE + 3 * HOUR + MIN);
     assert_eq!(status.len(), 1);
     assert_eq!(status[0]["action"], "silent");
     assert!(
