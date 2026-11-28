@@ -675,10 +675,13 @@ async function run() {
         }
         continue;
       }
+      // A silent replacement can demote a pending wake. Leave the digest and
+      // its recorded members alone until the cooldown ends.
+      if (coolingDown) continue;
       const members = [...entries.keys()].sort();
       const previousMembers = new Set(previous?.members ?? []);
       const joined = members.some(member => !previousMembers.has(member));
-      const action = joined && !coolingDown ? 'wake' : 'silent';
+      const action = joined ? 'wake' : 'silent';
       const fingerprint = contentFingerprint([...entries.values()]);
       // Write only when the list changed. Rewriting an unchanged list every
       // five minutes replaced a still-undelivered wake with a silent update.

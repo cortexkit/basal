@@ -696,11 +696,11 @@ fn review_delivery(id: &str, delivered: u64) -> Value {
 #[test]
 fn unreviewed_delivery_joins_wake_at_most_once_every_three_hours() {
     let mut t = Test::new(vec![board(OWNER, vec![])]);
-    let later = NOW + 3 * HOUR + 5 * MIN;
+    let later = NOW + 3 * HOUR;
     *t.host.unsettled.lock().unwrap() = vec![json!({"items":[
         review_delivery("first", NOW - 30 * MIN),
         review_delivery("second", NOW - 10 * MIN),
-        review_delivery("third", later - 30 * MIN),
+        review_delivery("third", NOW + 10 * MIN),
     ]})];
 
     let first = t.run(NOW);
@@ -711,23 +711,18 @@ fn unreviewed_delivery_joins_wake_at_most_once_every_three_hours() {
     assert_eq!(key, "board_nudge:ag_test:unreviewed_delivery");
 
     let second = t.run(NOW + 20 * MIN);
-    assert_eq!(second.len(), 1);
-    assert_eq!(second[0]["action"], "silent");
-    assert_eq!(second[0]["replace_key"], *key);
-    assert_eq!(
-        item_ids(digest(&second, "unreviewed_delivery")),
-        ["second", "first"]
-    );
+    assert!(second.is_empty(), "join during cooldown sent {second:#?}");
     assert!(t.run(later - 1).is_empty());
 
-    let third = t.run(later);
-    assert_eq!(third.len(), 1);
-    assert_eq!(third[0]["action"], "wake");
-    assert_eq!(third[0]["replace_key"], *key);
+    let after_cooldown = t.run(later);
+    assert_eq!(after_cooldown.len(), 1);
+    assert_eq!(after_cooldown[0]["action"], "wake");
+    assert_eq!(after_cooldown[0]["replace_key"], *key);
     assert_eq!(
-        item_ids(digest(&third, "unreviewed_delivery")),
+        item_ids(digest(&after_cooldown, "unreviewed_delivery")),
         ["third", "second", "first"]
     );
+    assert!(t.run(later + 3 * HOUR).is_empty());
 }
 
 #[test]
@@ -742,11 +737,7 @@ fn unreviewed_delivery_cooldown_survives_withdrawing_the_list() {
     let key = &writes[0]["replace_key"];
 
     *t.host.unsettled.lock().unwrap() = vec![json!({"items":[second]})];
-    let writes = t.run(NOW + 5 * MIN);
-    assert_eq!(writes.len(), 1);
-    assert_eq!(writes[0]["action"], "silent");
-    assert_eq!(writes[0]["replace_key"], *key);
-    assert_eq!(item_ids(digest(&writes, "unreviewed_delivery")), ["second"]);
+    assert!(t.run(NOW + 5 * MIN).is_empty());
 
     t.host.unsettled.lock().unwrap().clear();
     let writes = t.run(NOW + 10 * MIN);
@@ -757,9 +748,10 @@ fn unreviewed_delivery_cooldown_survives_withdrawing_the_list() {
 
     let third = review_delivery("third", NOW - 10 * MIN);
     *t.host.unsettled.lock().unwrap() = vec![json!({"items":[third]})];
-    let writes = t.run(NOW + 20 * MIN);
+    assert!(t.run(NOW + 20 * MIN).is_empty());
+    let writes = t.run(NOW + 3 * HOUR);
     assert_eq!(writes.len(), 1);
-    assert_eq!(writes[0]["action"], "silent");
+    assert_eq!(writes[0]["action"], "wake");
     assert_eq!(writes[0]["replace_key"], *key);
     assert_eq!(item_ids(digest(&writes, "unreviewed_delivery")), ["third"]);
 }
