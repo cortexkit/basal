@@ -359,6 +359,11 @@ fn package_registers_and_runs_with_only_owner_grants() {
     assert_eq!(stamp["flow_id"], t.flow);
     assert_eq!(stamp["flow_version"], 1);
     assert_eq!(stamp["code_hash"], t.hash);
+    let code_hash = basal_core::ids::hex(&basal_core::ids::code_hash(SCRIPT, MANIFEST));
+    assert_eq!(t.hash, code_hash);
+    println!("board-tidy code_hash: {code_hash}");
+    println!("flow.js sha256: {:x}", Sha256::digest(SCRIPT));
+    println!("manifest.json sha256: {:x}", Sha256::digest(MANIFEST));
     assert!(!stamp["flow_install_id"].as_str().unwrap().is_empty());
     assert_eq!(
         read,
@@ -479,8 +484,15 @@ fn owner_rules_match_v22_wording_and_age_thresholds() {
     *t.host.activity.lock().unwrap() = json!({"status":"ok","value":NOW-MIN});
     assert!(t.run(NOW - 1).is_empty());
     assert!(t.host.args("facts").is_empty());
+    let mut captured = owner_work(unsettled_vector!("reply-agent-stamped.json"));
+    captured["items"][0]["delivered_at_ms"] = json!(NOW - 31 * MIN);
+    captured["items"]
+        .as_array_mut()
+        .unwrap()
+        .push(review_delivery("newest", NOW - 30 * MIN));
+    *t.host.unsettled.lock().unwrap() = vec![captured];
     let tidy = t.run(NOW);
-    assert_eq!(tidy.len(), 6, "{tidy:#?}");
+    assert_eq!(tidy.len(), 7, "{tidy:#?}");
     assert_eq!(t.host.args("facts").len(), 1);
     assert_eq!(t.host.args("facts")[0]["agent"], OWNER);
     assert_eq!(t.host.args("facts")[0]["fields"], json!(["activity"]));
@@ -519,7 +531,19 @@ fn owner_rules_match_v22_wording_and_age_thresholds() {
         let rule = write["item"]["data"]["rule"].as_str().unwrap();
         let prior = digest(&global, rule);
         assert_eq!(prior["title"], write["item"]["title"], "{rule}");
-        assert_eq!(prior["body"], write["item"]["body"], "{rule}");
+        if rule == "unreviewed_delivery" {
+            // The review digest keeps the legacy wording but lists the newest delivery first.
+            let legacy = prior["body"].as_str().unwrap().lines().collect::<Vec<_>>();
+            let current = write["item"]["body"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>();
+            assert_eq!(legacy.len(), 3);
+            assert_eq!(current, [legacy[0], legacy[2], legacy[1]]);
+        } else {
+            assert_eq!(prior["body"], write["item"]["body"], "{rule}");
+        }
     }
 }
 
@@ -662,6 +686,112 @@ fn owner_work(sample: &str) -> Value {
         out["next_cursor"] = cursor.clone();
     }
     out
+}
+
+fn review_delivery(id: &str, delivered: u64) -> Value {
+    json!({"agent_id":OWNER,"item_id":id,"title":id,"delivery":"unmerged",
+        "delivered_at_ms":delivered,"blocks":[]})
+}
+
+#[test]
+fn unreviewed_delivery_joins_wake_at_most_once_every_three_hours() {
+    let mut t = Test::new(vec![board(OWNER, vec![])]);
+    let later = NOW + 3 * HOUR + 5 * MIN;
+    *t.host.unsettled.lock().unwrap() = vec![json!({"items":[
+        review_delivery("first", NOW - 30 * MIN),
+        review_delivery("second", NOW - 10 * MIN),
+        review_delivery("third", later - 30 * MIN),
+    ]})];
+
+    let first = t.run(NOW);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0]["action"], "wake");
+    assert_eq!(item_ids(digest(&first, "unreviewed_delivery")), ["first"]);
+    let key = &first[0]["replace_key"];
+    assert_eq!(key, "board_nudge:ag_test:unreviewed_delivery");
+
+    let second = t.run(NOW + 20 * MIN);
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0]["action"], "silent");
+    assert_eq!(second[0]["replace_key"], *key);
+    assert_eq!(
+        item_ids(digest(&second, "unreviewed_delivery")),
+        ["second", "first"]
+    );
+    assert!(t.run(later - 1).is_empty());
+
+    let third = t.run(later);
+    assert_eq!(third.len(), 1);
+    assert_eq!(third[0]["action"], "wake");
+    assert_eq!(third[0]["replace_key"], *key);
+    assert_eq!(
+        item_ids(digest(&third, "unreviewed_delivery")),
+        ["third", "second", "first"]
+    );
+}
+
+#[test]
+fn unreviewed_delivery_cooldown_survives_withdrawing_the_list() {
+    let mut t = Test::new(vec![board(OWNER, vec![])]);
+    let first = review_delivery("first", NOW - 40 * MIN);
+    let second = review_delivery("second", NOW - 30 * MIN);
+    *t.host.unsettled.lock().unwrap() = vec![json!({"items":[first, second]})];
+    let writes = t.run(NOW);
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["action"], "wake");
+    let key = &writes[0]["replace_key"];
+
+    *t.host.unsettled.lock().unwrap() = vec![json!({"items":[second]})];
+    let writes = t.run(NOW + 5 * MIN);
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["action"], "silent");
+    assert_eq!(writes[0]["replace_key"], *key);
+    assert_eq!(item_ids(digest(&writes, "unreviewed_delivery")), ["second"]);
+
+    t.host.unsettled.lock().unwrap().clear();
+    let writes = t.run(NOW + 10 * MIN);
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["withdraw"], true);
+    assert_eq!(writes[0]["replace_key"], *key);
+    assert!(t.run(NOW + 15 * MIN).is_empty());
+
+    let third = review_delivery("third", NOW - 10 * MIN);
+    *t.host.unsettled.lock().unwrap() = vec![json!({"items":[third]})];
+    let writes = t.run(NOW + 20 * MIN);
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["action"], "silent");
+    assert_eq!(writes[0]["replace_key"], *key);
+    assert_eq!(item_ids(digest(&writes, "unreviewed_delivery")), ["third"]);
+}
+
+#[test]
+fn unreviewed_delivery_digest_shows_only_the_ten_newest() {
+    let mut t = Test::new(vec![board(OWNER, vec![])]);
+    let items = [3, 11, 5, 0, 7, 2, 6, 4, 10, 8, 1, 9]
+        .map(|n| review_delivery(&format!("delivery-{n}"), NOW - (30 + n) * MIN));
+    *t.host.unsettled.lock().unwrap() = vec![json!({"items":items})];
+
+    let writes = t.run(NOW);
+    let entry = digest(&writes, "unreviewed_delivery");
+    assert_eq!(entry["title"], "12 deliveries are waiting for review.");
+    assert_eq!(entry["data"]["total_count"], 12);
+    assert_eq!(entry["data"]["more_count"], 2);
+    assert_eq!(
+        item_ids(entry),
+        (0..10).map(|n| format!("delivery-{n}")).collect::<Vec<_>>()
+    );
+    let lines: Vec<_> = entry["body"].as_str().unwrap().lines().collect();
+    assert_eq!(lines.len(), 12);
+    for (n, line) in lines[1..11].iter().enumerate() {
+        assert_eq!(
+            *line,
+            format!(
+                "- \"delivery-{n}\" (delivery-{n}): delivered {} min ago, unmerged",
+                30 + n
+            )
+        );
+    }
+    assert_eq!(lines[11], "and 2 more waiting for review");
 }
 
 #[test]

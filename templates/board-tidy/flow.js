@@ -7,6 +7,10 @@ const RULES = ['wait_ended', 'eta_passed', 'stale_wait', 'stale_pending', 'stale
 // core does not report when the merge happened.
 const UNSETTLED_DELAY = 20 * MINUTE;
 const UNREVIEWED_DELAY = 30 * MINUTE;
+// An owner can deliberately hold a batch for review while new deliveries keep
+// reaching the review threshold. Only this list needs a wake cooldown.
+const UNREVIEWED_WAKE_COOLDOWN = 3 * HOUR;
+const UNREVIEWED_DELIVERIES_SHOWN = 10;
 // One KV value holds the first-seen time of every merged, owned, unsettled
 // delivery. At most 384 ids of at most 128 bytes, each with a timestamp, keep
 // it below the 64 KiB value limit.
@@ -290,6 +294,7 @@ function contentFingerprint(entries) {
 
 function digest(agent, rule, entries, now) {
   const count = entries.length;
+  const review = rule === 'unreviewed_delivery';
   const noun = count === 1 ? 'board item' : 'board items';
   const title = rule === 'eta_passed' ? `${count} ${noun} ${count === 1 ? 'is' : 'are'} past ${count === 1 ? 'its' : 'their'} ETA.` :
     rule === 'wait_ended' ? `${count} ${noun} with ended waits.` :
@@ -297,25 +302,28 @@ function digest(agent, rule, entries, now) {
     rule === 'stale_pending' ? `${count} planned ${noun} idle with no ETA.` :
     rule === 'stale_active' ? `${count} stale active ${noun}.` :
     rule === 'unsettled_merged' ? `${count} merged ${count === 1 ? 'delivery is' : 'deliveries are'} waiting to be settled.` :
-    rule === 'unreviewed_delivery' ? `${count} ${count === 1 ? 'delivery is' : 'deliveries are'} waiting for review.` :
+    review ? `${count} ${count === 1 ? 'delivery is' : 'deliveries are'} waiting for review.` :
     `${count} completed board ${count === 1 ? 'lane' : 'lanes'}.`;
   const result = {title, body: '', data: {kind: 'board_nudge', rule, agent_id: agent,
     entries: [], total_count: count, more_count: count}};
   const instruction = digestInstruction(rule, entries);
   const lines = [];
+  const moreLine = remaining => `and ${remaining} more${review ? ' waiting for review' : ''}`;
   const size = value => utf8Bytes(JSON.stringify(value));
   const emptyDataBytes = size(result.data);
   const envelopeBytes = size(result) - emptyDataBytes - size('');
   let bodyBytes = utf8Bytes(instruction);
   let bodyJsonBytes = size(instruction) - 2;
   let entryBytes = 0;
-  entries.sort((a, b) => a.since - b.since || (a.member < b.member ? -1 : a.member > b.member ? 1 : 0));
+  entries.sort((a, b) => (review ? b.since - a.since : a.since - b.since) ||
+    (a.member < b.member ? -1 : a.member > b.member ? 1 : 0));
   for (const candidate of entries) {
+    if (review && lines.length === UNREVIEWED_DELIVERIES_SHOWN) break;
     const next = candidate.peer ? peerEntry(candidate.peer, candidate.since, now) :
       candidate.work ? workEntry(rule, candidate.agent, candidate.work, candidate.since, now) :
       entry(rule, candidate.agent, candidate.lane, candidate.item, candidate.since, now);
     const remaining = count - lines.length - 1;
-    const suffix = remaining ? `\nand ${remaining} more` : '';
+    const suffix = remaining ? `\n${moreLine(remaining)}` : '';
     const separator = 1;
     const nextBodyBytes = bodyBytes + separator + utf8Bytes(next.body);
     const nextBodyJsonBytes = bodyJsonBytes + 2 * separator + size(next.body) - 2;
@@ -331,7 +339,7 @@ function digest(agent, rule, entries, now) {
     entryBytes = nextEntryBytes;
   }
   result.body = count ?
-    [instruction, ...lines, ...(result.data.more_count ? [`and ${result.data.more_count} more`] : [])].join('\n') :
+    [instruction, ...lines, ...(result.data.more_count ? [moreLine(result.data.more_count)] : [])].join('\n') :
     'Nothing is outstanding.';
   return result;
 }
@@ -648,11 +656,21 @@ async function run() {
     const entries = groups.get(rule);
     try {
       const previous = await kv.get(key);
+      const review = rule === 'unreviewed_delivery';
+      const lastWake = review ? previous?.last_wake_ms : undefined;
+      const coolingDown = Number.isFinite(lastWake) && now - lastWake < UNREVIEWED_WAKE_COOLDOWN;
       if (!entries) {
-        // Withdrawal or a silent empty replacement clears the pending digest
-        // without waking the owner.
-        if (previous) {
+        if (!previous) continue;
+        const hadMembers = !review || previous.members?.length > 0;
+        if (hadMembers) {
+          // Clear the pending digest without waking the owner.
           await clearList(digest(agent, rule, []));
+        }
+        // Keep the wake timestamp so refilling an empty review list cannot
+        // bypass the cooldown.
+        if (coolingDown) {
+          if (hadMembers) await kv.set(key, {members: [], last_wake_ms: lastWake});
+        } else {
           await kv.delete(key);
         }
         continue;
@@ -660,12 +678,15 @@ async function run() {
       const members = [...entries.keys()].sort();
       const previousMembers = new Set(previous?.members ?? []);
       const joined = members.some(member => !previousMembers.has(member));
-      const action = joined ? 'wake' : 'silent';
+      const action = joined && !coolingDown ? 'wake' : 'silent';
       const fingerprint = contentFingerprint([...entries.values()]);
       // Write only when the list changed. Rewriting an unchanged list every
       // five minutes replaced a still-undelivered wake with a silent update.
       if (!joined && members.length === previousMembers.size && previous?.fingerprint === fingerprint) continue;
       const value = {members, fingerprint};
+      if (review && (action === 'wake' || Number.isFinite(lastWake))) {
+        value.last_wake_ms = action === 'wake' ? now : lastWake;
+      }
       // Never save partial membership: omitted members would look new on every scan.
       if (utf8Bytes(JSON.stringify(value)) > 65536) {
         log('board tidy membership too large', {agent, rule});
