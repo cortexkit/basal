@@ -2,6 +2,8 @@
 //! real workers, canonical parameter grants, event-body resolution, and
 //! capture-only dry runs.
 mod common;
+#[path = "flow_templates/watch_github_v6.rs"]
+mod watch_github_v6;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -77,6 +79,7 @@ fn limits(item: &Value) {
 struct TemplateHost {
     mock: MockHost,
     overrides: Mutex<VecDeque<(Primitive, HostOutcome)>>,
+    github_watches: Mutex<VecDeque<(Value, HostOutcome)>>,
     bodies: Mutex<BTreeMap<String, Value>>,
     resolved: AtomicUsize,
     replacement_unsupported: AtomicBool,
@@ -124,6 +127,18 @@ impl TemplateHost {
                     "resolved":0,"replayed":false
                 }))));
             }
+        }
+        if request.kind
+            == (CallKind::Op {
+                module: "plexus".into(),
+                op: "github_watch".into(),
+            })
+        {
+            let (expected, reply) = self.github_watches.lock().unwrap().pop_front().unwrap();
+            let args: Value = serde_json::from_str(request.args.as_str()).unwrap();
+            assert_eq!(args, expected);
+            assert_eq!(request.flow_version, Some(6));
+            return Some(reply);
         }
         if request.kind
             == (CallKind::Op {
@@ -226,8 +241,10 @@ struct Test {
 }
 impl Test {
     fn new() -> Self {
-        let work = WorkDirectory::new();
-        let host = Arc::new(TemplateHost::default());
+        Self::with_catalog(Self::catalog())
+    }
+
+    fn catalog() -> MockCatalog {
         let catalog = MockCatalog::standard();
         catalog.add_named_agent(OWNER, "Owner");
         catalog.set_op(
@@ -244,18 +261,20 @@ impl Test {
             "github_issue_changed",
             "github_release_published",
         ] {
-            catalog.set_event(
-                "plexus",
-                name,
-                1,
-                EventDecl {
-                    headers: vec!["repo".into()],
-                    origin: EventOrigin::External,
-                    body: EventBody::Resolved {
-                        resolve_op: "events_get".into(),
+            for version in [1, 2] {
+                catalog.set_event(
+                    "plexus",
+                    name,
+                    version,
+                    EventDecl {
+                        headers: vec!["repo".into()],
+                        origin: EventOrigin::External,
+                        body: EventBody::Resolved {
+                            resolve_op: "events_get".into(),
+                        },
                     },
-                },
-            );
+                );
+            }
         }
         for name in ["github_ci_job_failed", "github_ci_run_completed"] {
             catalog.set_event(
@@ -273,6 +292,12 @@ impl Test {
                 },
             );
         }
+        catalog
+    }
+
+    fn with_catalog(catalog: MockCatalog) -> Self {
+        let work = WorkDirectory::new();
+        let host = Arc::new(TemplateHost::default());
         let f = fixture(
             "published-templates",
             Options {
@@ -367,7 +392,22 @@ impl Test {
     }
 
     fn event(&self, instance: &Value, name: &str, repo: &str, body: Value) -> String {
-        let key = format!("{:064x}", self.host.bodies.lock().unwrap().len() + 1);
+        self.event_version(instance, name, repo, 1, body)
+    }
+
+    fn event_version(
+        &self,
+        instance: &Value,
+        name: &str,
+        repo: &str,
+        version: u32,
+        body: Value,
+    ) -> String {
+        let key = if version == 2 {
+            body["event_key"].as_str().unwrap().to_owned()
+        } else {
+            format!("{:064x}", self.host.bodies.lock().unwrap().len() + 1)
+        };
         let bytes = body.to_string();
         self.host.bodies.lock().unwrap().insert(key.clone(), body);
         self.f
@@ -375,7 +415,7 @@ impl Test {
             .rt
             .admit_events(&[basal_core::events::Notice {
                 published_at_ms: self.f.clock.now_ms(),
-                subject: format!("ck.account.event.plexus.{name}.v1"),
+                subject: format!("ck.account.event.plexus.{name}.v{version}"),
                 event_key: key,
                 digest: format!("{:x}", Sha256::digest(bytes.as_bytes())),
                 headers: [("repo".into(), repo.into())].into(),

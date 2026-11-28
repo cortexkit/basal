@@ -339,6 +339,7 @@ and only queries may retry.
 
   After the `missed` policy selects which due times produce fires, a recurring fire is coalesced if the flow has reached its limit on recurring scheduled runs waiting or running. The limit is two for `once` and `skip`, or `each_cap + 1` for `each`, enough for the catch-ups and one on-time fire when no runs are already waiting or running. Basal consumes the fire and advances the schedule without queuing another run. Event-triggered runs do not count toward this limit, and one-shot `at` fires are not coalesced.
 - Both `events` and `schedule` may be present. Each admits runs independently for the same flow, and runs still execute one at a time. A schedule is a plain backstop: it fires on its interval or cron even when events arrived; events do not postpone it. A combined trigger cannot use `schedule.at`, because the one-shot fire ends the instance; intake refuses it with `trigger_combined_at`. Neither part present is refused with `trigger_kinds`.
+- Templates may add `"on_create": true` alongside `events` or `schedule` to start one run when an instance is created or reopened. Omission or `false` starts no creation run. The key is refused outside templates with `trigger_on_create_requires_template`, and alone it does not satisfy `trigger_kinds`. See [creation runs](templates.md#creation-runs) for the script payload and admission rules.
 
 `match` has at most **8** keys. Keys are header names: **1–64 bytes** of
 `a-z`, `0-9`, or `_`, and must appear in that event version's catalog `headers`

@@ -145,11 +145,15 @@ Agents must not supply `agent_id`. Replies contain `flow_id`, `template`, `versi
 
 Both explicit-version `flow.instantiate` and `flow.instance.ensure` refuse `not_found` for an unknown version, `version_revoked` for a revoked version, and `version_not_approved` for a declined or expired version. A pending version refuses `version_pending` with `{"retryable":true}` before any agent registry call. No instance, generation or schedule changes until the named version is approved.
 
+If a template's `on_create` run cannot be admitted, `flow.instantiate` refuses with `on_create_not_admitted` and `detail.reason` (for example `persona_off`, `disabled`, `draining`, or `rate_limited`). The instance is not created or reopened. Try again after the condition clears.
+
 ## package.register
 
 Registers exact, immutable package or template bytes. The operator, core and
 admitted reserved modules may register, subject to [package ownership](packages.md#packageregister).
 Only core may supply `catalog`.
+
+Package registration and ordinary `flow.install` refuse `trigger.on_create` outside a template with `trigger_on_create_requires_template`. A template with `on_create` but neither events nor a schedule gets `trigger_kinds`.
 
 ```json
 {"script":"string","manifest":"string","catalog?":{"install_id":"string","name":"string","version":"string","abilities":["string"]},"persona?":"object"}

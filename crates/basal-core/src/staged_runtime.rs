@@ -1124,7 +1124,7 @@ impl Runtime {
         Ok(runtime)
     }
 
-    fn staged_admission(&self) -> RunAdmission {
+    pub(crate) fn staged_admission(&self) -> RunAdmission {
         RunAdmission::new_staged(
             self.shared.store.clone(),
             self.shared
@@ -1168,7 +1168,7 @@ impl Runtime {
             budgets,
         ))
     }
-    fn register_admission(&self, admission: &Admission) -> Result<()> {
+    pub(crate) fn register_admission(&self, admission: &Admission) -> Result<()> {
         if let Admission::Admitted { run_id } = &admission {
             let hosts = self.shared.staged_hosts.as_ref().expect("staged runtime");
             let live = self

@@ -105,8 +105,34 @@ impl RunAdmission {
             self.watermark(tx)?;
             Ok(value)
         })?;
-        self.at("", Boundary::AdmissionCommitted)?;
+        self.admission_committed()?;
         Ok(value)
+    }
+
+    pub(crate) fn admission_committed(&self) -> Result<()> {
+        self.at("", Boundary::AdmissionCommitted)
+    }
+
+    pub(crate) fn instance_created(
+        &self,
+        tx: &Transaction<'_>,
+        flow: &str,
+        ctx: &AdmitContext,
+    ) -> Result<Admission> {
+        let (incarnation, expires_at_ms): (i64, i64) = tx.query_row(
+            "SELECT incarnation,expires_at FROM template_instances WHERE flow_id=?1",
+            [flow],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let trigger = serde_json::json!({"kind":"created","expires_at_ms":expires_at_ms});
+        self.current(
+            tx,
+            flow,
+            &format!("created:{incarnation}"),
+            JsonText::new(trigger.to_string()).expect("creation trigger serializes"),
+            "created",
+            ctx,
+        )
     }
 
     fn current(
@@ -204,9 +230,9 @@ impl RunAdmission {
             (Option<String>, Option<String>, Option<String>, Option<i64>, bool) = tx.query_row(
             "SELECT CASE WHEN f.package IS NOT NULL THEN json_object('agent_id',f.owner) END,
              i.params,i.grant_guards,i.incarnation,
-             CASE WHEN i.flow_id IS NOT NULL AND json_type(?2,'$.trigger.schedule.at')='text' THEN 1 ELSE 0 END
-             FROM flows f LEFT JOIN template_instances i ON i.flow_id=f.flow_id WHERE f.flow_id=?1",
-            params![flow, spec.manifest], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                 CASE WHEN i.flow_id IS NOT NULL AND ?3!='created' AND json_type(?2,'$.trigger.schedule.at')='text' THEN 1 ELSE 0 END
+                 FROM flows f LEFT JOIN template_instances i ON i.flow_id=f.flow_id WHERE f.flow_id=?1",
+                 params![flow, spec.manifest, kind], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?;
         sql::insert_live(
             tx,
@@ -267,6 +293,10 @@ impl RunAdmission {
     pub fn retrigger(&self, run_id: &str, ctx: &AdmitContext) -> Result<Admission> {
         self.batch(|tx| {
             let run = sql::history(tx, run_id)?.ok_or_else(|| CoreError::NoSuchRun(run_id.into()))?;
+            if run.trigger_kind == "created" {
+                // Retrying a creation would run its setup twice, possibly on a later incarnation.
+                return Ok(Admission::Duplicate { run_id: run.run_id });
+            }
             let attempt: u32 = tx.query_row("SELECT COALESCE(MAX(attempt),0)+1 FROM trigger_inbox WHERE flow_id=?1 AND trigger_id=?2", params![run.flow_id, run.trigger_id], |r| r.get(0))?;
             self.current_attempt(tx, &run.flow_id, &run.trigger_id, JsonText::new(run.trigger.to_string()).map_err(|e| CoreError::Invalid(e.to_string()))?, &run.trigger_kind, ctx, Some(attempt))
         })

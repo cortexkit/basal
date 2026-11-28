@@ -712,6 +712,38 @@ fn version_refused(code: &'static str) -> TemplateError {
     refused(code, detail)
 }
 
+fn creation_refused(
+    tx: &rusqlite::Transaction<'_>,
+    flow: &str,
+    admission: &crate::admission::Admission,
+) -> crate::Result<Option<TemplateError>> {
+    use crate::admission::Admission;
+    let (reason, words) = match admission {
+        Admission::Admitted { .. } | Admission::Duplicate { .. } | Admission::Tombstoned { .. } => {
+            return Ok(None);
+        }
+        Admission::Disabled if crate::persona_off::instance_is_off(tx, flow)? => {
+            ("persona_off", "the instance's persona is off")
+        }
+        Admission::Disabled => ("disabled", "the instance is disabled"),
+        Admission::Draining => ("draining", "Basal is draining runs"),
+        Admission::NotApproved => ("not_approved", "the version is not approved"),
+        Admission::RateLimited => ("rate_limited", "the instance reached its run rate limit"),
+        Admission::StateBusy => (
+            "state_busy",
+            "a previous run still holds the instance's state",
+        ),
+        Admission::Frozen => ("frozen", "the instance is held for an agent move"),
+    };
+    Ok(Some(TemplateError::Refused(Refusal {
+        code: "on_create_not_admitted",
+        message: Some(format!(
+            "Could not start the instance because {words}. Try again when that changes."
+        )),
+        detail: json!({"reason":reason}),
+    })))
+}
+
 impl crate::Runtime {
     pub fn instantiate(
         &self,
@@ -795,6 +827,7 @@ impl crate::Runtime {
             ))
         })();
         let mut refusal = None;
+        let mut creation = None;
         let reply = identity::write(
             self,
             agent,
@@ -863,6 +896,12 @@ impl crate::Runtime {
                         return Ok(Value::Null);
                     }
                 }
+                let created = existing.is_none() || existing.as_ref().is_some_and(|e| e.3);
+                let on_create = created && effective_manifest.trigger.on_create == Some(true);
+                if on_create {
+                    // A refused run must leave neither a new instance nor a reopened one.
+                    tx.execute_batch("SAVEPOINT template_creation")?;
+                }
                 let expiry = existing
                     .as_ref()
                     .and_then(|e| e.5)
@@ -876,7 +915,7 @@ impl crate::Runtime {
                 tx.execute("INSERT INTO template_instances(flow_id,params,expires_at,grant_guards,current_version) VALUES (?1,?2,?3,?5,?6) ON CONFLICT(flow_id) DO UPDATE SET expires_at=excluded.expires_at,grant_guards=excluded.grant_guards,incarnation=template_instances.incarnation+?4,current_version=excluded.current_version", params![id,stored,expiry,i64::from(reopen),grant_guards,version])?;
                 crate::attribution::flow_approved(tx, &id, false, now)?;
                 tx.execute("UPDATE template_instances SET expiry_notified=0 WHERE flow_id=?1 AND expires_at>?2", params![id,now])?;
-                let event = if existing.is_none() || existing.as_ref().is_some_and(|e| e.3) {
+                let event = if created {
                     Some("flow_instance_created")
                 } else if existing
                     .as_ref()
@@ -921,6 +960,22 @@ impl crate::Runtime {
                         Some(&effective_manifest),
                     )?;
                 }
+                if on_create {
+                    let ctx = crate::admission::AdmitContext {
+                        now_ms: now,
+                        ..self.admit_context()?
+                    };
+                    let admission = self.staged_admission().instance_created(tx, &id, &ctx)?;
+                    if let Some(error) = creation_refused(tx, &id, &admission)? {
+                        tx.execute_batch(
+                            "ROLLBACK TO template_creation; RELEASE template_creation",
+                        )?;
+                        refusal = Some(error);
+                        return Ok(Value::Null);
+                    }
+                    tx.execute_batch("RELEASE template_creation")?;
+                    creation = Some(admission);
+                }
                 let next_fire = crate::template_events::next_fire_at_ms(tx, &id, now)?;
                 Ok(
                     json!({"flow_id":id,"template":template,"version":version,"agent_id":agent,"params":values,"expires_at":expiry,"new":existing.is_none(),"next_fire_at_ms":next_fire,"fire_is_due":effective_manifest.fire_is_due()}),
@@ -929,6 +984,10 @@ impl crate::Runtime {
         )?;
         if let Some(error) = refusal {
             return Err(error);
+        }
+        if let Some(admission @ crate::admission::Admission::Admitted { .. }) = &creation {
+            self.staged_admission().admission_committed()?;
+            self.register_admission(admission)?;
         }
         self.shared.signal.bump();
         Ok(reply)

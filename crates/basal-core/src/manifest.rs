@@ -228,7 +228,7 @@ fn decode_destinations<'de, D: serde::Deserializer<'de>>(
     Vec::deserialize(deserializer).map(Some)
 }
 
-/// What starts a run: module events, a schedule, or both.
+/// What starts a run: module events, a schedule, or creating a template instance.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Trigger {
@@ -239,6 +239,18 @@ pub struct Trigger {
     /// [`crate::schedule::validate`] when the manifest is checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule: Option<ScheduleSpec>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "decode_on_create"
+    )]
+    pub on_create: Option<bool>,
+}
+
+fn decode_on_create<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(decoder).map(Some)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -603,6 +615,7 @@ pub enum ManifestError {
         schedule: bool,
     },
     CombinedTriggerAt,
+    OnCreateRequiresTemplate,
     Schedule(String),
     ParamsRequirePackage {
         field: String,
@@ -670,6 +683,9 @@ impl std::fmt::Display for ManifestError {
                 f,
                 "a trigger with events cannot use the one-shot schedule.at"
             ),
+            Self::OnCreateRequiresTemplate => {
+                f.write_str("trigger.on_create is available only on templates")
+            }
             Self::Schedule(e) => write!(f, "schedule: {e}"),
             Self::ParamsRequirePackage { field } => {
                 write!(f, "{field} is available only in package manifests")
@@ -1239,6 +1255,9 @@ impl Manifest {
     }
 
     fn check_stored(&self) -> Result<(), ManifestError> {
+        if self.trigger.on_create.is_some() && self.params.is_none() {
+            return Err(ManifestError::OnCreateRequiresTemplate);
+        }
         if self.trigger.events.is_some()
             && self
                 .trigger

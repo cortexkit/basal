@@ -345,6 +345,9 @@ impl InstallFiler {
             InstallError::Manifest(ManifestError::CombinedTriggerAt) => {
                 OpError::new("trigger_combined_at", e.to_string())
             }
+            InstallError::Manifest(ManifestError::OnCreateRequiresTemplate) => {
+                OpError::new("trigger_on_create_requires_template", e.to_string())
+            }
             InstallError::Manifest(ManifestError::TriggerKinds { .. }) => {
                 OpError::new("trigger_kinds", e.to_string())
             }
@@ -1057,6 +1060,7 @@ impl Module {
                     e @ (ManifestError::ParamsRequirePackage { .. }
                     | ManifestError::TriggerKinds { .. }
                     | ManifestError::CombinedTriggerAt
+                    | ManifestError::OnCreateRequiresTemplate
                     | ManifestError::LlmGrantRemoved
                     | ManifestError::ExplanationRequired
                     | ManifestError::ChangesRequired

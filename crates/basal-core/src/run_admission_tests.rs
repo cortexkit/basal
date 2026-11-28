@@ -57,6 +57,9 @@ impl Fixture {
         Self::open(crate::test_support::timestamp_scratch("run-admission", tag))
     }
     fn open(dir: std::path::PathBuf) -> Self {
+        Self::open_with_hooks(dir, Arc::new(NoHooks))
+    }
+    fn open_with_hooks(dir: std::path::PathBuf, hooks: Arc<dyn Hooks>) -> Self {
         let store = Arc::new(Store::open(dir.join("core.db"), Durability::throwaway()).unwrap());
         let catalog = MockCatalog::standard();
         catalog.set_event(
@@ -73,7 +76,7 @@ impl Fixture {
             store.clone(),
             Arc::new(MockHost::new()),
             Arc::new(catalog),
-            Arc::new(NoHooks),
+            hooks,
             None,
             Config {
                 clock: Clock::manual(1000),
@@ -479,6 +482,140 @@ fn event_pull_counts_sequentially_and_acks_only_committed_receipts() {
     assert_eq!(path.drain_event_backlog(&later).unwrap(), 1);
     assert_eq!(f.count("live_runs"), 2);
     assert_eq!(path.drain_event_backlog(&later).unwrap(), 0);
+}
+
+#[test]
+fn on_create_is_atomic_across_crashes_and_runs_once_per_creation() {
+    for boundary in [Boundary::AdmissionWritten, Boundary::AdmissionCommitted] {
+        let dir = crate::test_support::timestamp_scratch("run-admission", "on-create-crash");
+        let mut crashed = Fixture::open_with_hooks(
+            dir.clone(),
+            Arc::new(CrashOn {
+                boundary: boundary.clone(),
+                after: 1,
+                seen: AtomicUsize::new(0),
+            }),
+        );
+        let values = seed_on_create(&crashed.rt);
+        assert!(matches!(
+            crashed
+                .rt
+                .instantiate("on-create", 1, "BASAL", &values, "1h"),
+            Err(crate::templates::TemplateError::Store(CoreError::Cut))
+        ));
+        crashed.cleanup = false;
+        drop(crashed);
+
+        let f = Fixture::open(dir);
+        let committed = boundary == Boundary::AdmissionCommitted;
+        let before = f.ids();
+        for table in [
+            "template_instances",
+            "live_runs",
+            "trigger_inbox",
+            "template_event_outbox",
+        ] {
+            assert_eq!(
+                f.count(table),
+                i64::from(committed),
+                "{boundary:?}: {table}"
+            );
+        }
+        let instance =
+            f.rt.instantiate("on-create", 1, "BASAL", &values, "1h")
+                .unwrap();
+        let id = instance["flow_id"].as_str().unwrap();
+        assert_eq!(instance["new"], !committed);
+        let ids = f.ids();
+        assert_eq!(ids.len(), 1);
+        if committed {
+            assert_eq!(ids, before);
+        }
+        let first = f.store.read(|c| sql::live(c, &ids[0])).unwrap().unwrap();
+        assert_eq!(first.flow_id, id);
+        assert_eq!(first.trigger_kind, "created");
+        assert_eq!(
+            first.trigger,
+            json!({"kind":"created","expires_at_ms":instance["expires_at"]})
+        );
+        assert_eq!(first.self_input, json!({"agent_id":"BASAL"}));
+        assert_eq!(first.params_input, values);
+
+        let extended =
+            f.rt.instantiate("on-create", 1, "BASAL", &values, "2h")
+                .unwrap();
+        assert_eq!(extended["flow_id"], id);
+        assert_eq!(f.ids(), ids);
+        assert_eq!(f.count("trigger_inbox"), 1);
+
+        f.rt.end_instance(id).unwrap();
+        assert!(f.ids().is_empty());
+        let reopened =
+            f.rt.instantiate("on-create", 1, "BASAL", &values, "3h")
+                .unwrap();
+        assert_eq!(reopened["flow_id"], id);
+        assert_eq!(reopened["new"], false);
+        let after = f.ids();
+        assert_eq!(after.len(), 1);
+        assert_ne!(after, ids);
+        assert_eq!(f.count("trigger_inbox"), 2);
+        let second = f.store.read(|c| sql::live(c, &after[0])).unwrap().unwrap();
+        assert_ne!(second.trigger_id, first.trigger_id);
+        assert_eq!(
+            second.trigger,
+            json!({"kind":"created","expires_at_ms":reopened["expires_at"]})
+        );
+        assert_eq!(
+            f.rt.retrigger(&first.run_id).unwrap(),
+            Admission::Duplicate {
+                run_id: first.run_id
+            }
+        );
+        assert_eq!(f.ids(), after);
+    }
+}
+
+fn seed_on_create(rt: &Runtime) -> Value {
+    let manifest = json!({
+        "id":"on-create","version":1,"purpose":"Exercise creation admission.",
+        "trigger":{"on_create":true,"schedule":{"interval":"1h"}},
+        "params":{"name":{"type":"string","max_bytes":24}},
+        "template":{"max_per_agent":10,"max_lifetime":"1d"}
+    });
+    crate::test_support::seed_stored_version(rt, "return true;", &manifest.to_string(), true)
+        .unwrap();
+    json!({"name":"example"})
+}
+
+#[test]
+fn on_create_refusal_rolls_back_creation_and_reopen() {
+    let f = Fixture::new("on-create-gated");
+    let values = seed_on_create(&f.rt);
+    let drain = |on| f.store.write(|tx| admission::set_draining(tx, on)).unwrap();
+    let create = || f.rt.instantiate("on-create", 1, "BASAL", &values, "1h");
+    let assert_refused = || {
+        let Err(crate::templates::TemplateError::Refused(refusal)) = create() else {
+            panic!("expected a creation refusal");
+        };
+        assert_eq!(refusal.code, "on_create_not_admitted");
+        assert_eq!(refusal.detail, json!({"reason":"draining"}));
+        assert!(refusal.message.unwrap().contains("Try again"));
+    };
+    drain(true);
+    assert_refused();
+    assert_eq!(f.count("template_instances"), 0);
+    assert_eq!(f.count("template_event_outbox"), 0);
+    assert_eq!(f.count("live_runs"), 0);
+
+    drain(false);
+    let instance = create().unwrap();
+    let id = instance["flow_id"].as_str().unwrap();
+    f.rt.end_instance(id).unwrap();
+    drain(true);
+    assert_refused();
+    assert!(f.store.read(|c| crate::packages::removed(c, id)).unwrap());
+    assert_eq!(f.count("template_event_outbox"), 2);
+    assert_eq!(f.count("trigger_inbox"), 1);
 }
 
 #[test]

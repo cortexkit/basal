@@ -10,6 +10,44 @@ fn base() -> Value {
 fn parse(value: &Value) -> Result<Manifest, ManifestError> {
     Manifest::parse(&value.to_string())
 }
+
+#[test]
+fn on_create_decodes_as_a_template_only_optional_boolean() {
+    let mut manifest = base();
+    let legacy = Manifest::parse_stored(&manifest.to_string()).unwrap();
+    assert_eq!(legacy.trigger.on_create, None);
+    assert!(
+        serde_json::to_value(&legacy.trigger)
+            .unwrap()
+            .get("on_create")
+            .is_none()
+    );
+
+    for enabled in [false, true] {
+        manifest["trigger"]["on_create"] = json!(enabled);
+        assert_eq!(parse(&manifest).unwrap().trigger.on_create, Some(enabled));
+    }
+    for malformed in [json!("true"), json!(1), Value::Null] {
+        manifest["trigger"]["on_create"] = malformed;
+        assert!(matches!(parse(&manifest), Err(ManifestError::Decode(_))));
+    }
+    manifest["trigger"] = json!({"on_create":true});
+    assert!(matches!(
+        parse(&manifest),
+        Err(ManifestError::TriggerKinds { .. })
+    ));
+    for enabled in [false, true] {
+        let mut ordinary = base();
+        ordinary.as_object_mut().unwrap().remove("params");
+        ordinary.as_object_mut().unwrap().remove("template");
+        ordinary["trigger"]["on_create"] = json!(enabled);
+        assert!(matches!(
+            Manifest::parse_ordinary(&ordinary.to_string()),
+            Err(ManifestError::OnCreateRequiresTemplate)
+        ));
+    }
+}
+
 /// An absolute root as a manifest on this platform spells it: on Windows,
 /// roots are drive paths.
 #[cfg(unix)]
