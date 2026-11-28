@@ -14,7 +14,7 @@ from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
 
 BINARIES = ("ck-basal", "ck-basal-worker")
-TARGETS = ("darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "windows-x64")
+TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
 TRIPLET = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 WORKER_GATE = Path(__file__).resolve().parents[1] / "sign-worker.sh"
 
@@ -132,11 +132,18 @@ def assemble(args):
                 if archive.testzip() is not None:
                     raise ValueError(f"{path}: ZIP integrity check failed")
             # All targets are verified even when Windows is not yet released.
-            if target != "windows-x64" or args.dry_run or args.publish_windows:
+            if not target.startswith("windows-") or args.dry_run or args.publish_windows:
                 shutil.copyfile(path, args.output / path.name)
                 shutil.copyfile(sidecar, args.output / sidecar.name)
 
-    manifest: dict[str, object] = {"binaries": {binary: {"reports": args.revision} for binary in BINARIES}}
+    # `ck upgrade` compares a binary's first --version token with the release
+    # version whenever `reports` is set. The worker prints its own crate
+    # version, which need not match, so it publishes `reports: null`: upgrade
+    # then checks only that it runs, and its provenance is the archive's sha256.
+    manifest: dict[str, object] = {"binaries": {
+        "ck-basal": {"reports": args.revision},
+        "ck-basal-worker": {"reports": None},
+    }}
     if floor is not None:
         manifest["requires_core"] = floor
     (args.output / "release-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
