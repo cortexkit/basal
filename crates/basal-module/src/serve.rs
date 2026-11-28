@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor, sqlite_store_path};
@@ -912,26 +912,43 @@ impl ModuleHandler for BasalHandler {
                     let events = lock(&module.event_reader)
                         .as_ref()
                         .map(crate::events::Reader::health);
-                    let event_error = events.as_ref().and_then(|h| {
-                        h.error
-                            .clone()
-                            .or_else(|| (!h.connected).then(|| "event reader connecting".into()))
-                    });
                     let mut metrics = module.metrics.to_json();
-                    metrics["events"] = serde_json::to_value(events).unwrap_or(Value::Null);
                     metrics["filtered_catalog_requests"] = crate::tool::filtered_catalog_requests();
-                    HealthReport {
-                        status: if pool.spawn_error.is_some() || event_error.is_some() {
-                            HealthStatus::Degraded
-                        } else {
-                            HealthStatus::Ok
-                        },
-                        detail: pool.spawn_error.or(event_error),
-                        metrics: Some(metrics),
-                    }
+                    ready_health(metrics, pool.spawn_error, events, Instant::now())
                 }
             },
         }
+    }
+}
+
+pub(crate) fn ready_health(
+    mut metrics: Value,
+    spawn_error: Option<String>,
+    events: Option<crate::events::Health>,
+    now: Instant,
+) -> HealthReport {
+    let event_error = events
+        .as_ref()
+        .filter(|h| h.service.reader_error)
+        .and_then(|h| h.error.clone());
+    let bus_outage = events
+        .as_ref()
+        .and_then(|h| h.service.bus_unreachable_since_ms(now));
+    if let Some(since_ms) = bus_outage {
+        metrics["bus_disconnected_since_ms"] = json!(since_ms);
+    }
+    metrics["events"] = serde_json::to_value(events).unwrap_or(Value::Null);
+    let detail = spawn_error
+        .or(event_error)
+        .or_else(|| bus_outage.map(|_| "bus_unreachable".into()));
+    HealthReport {
+        status: if detail.is_some() {
+            HealthStatus::Degraded
+        } else {
+            HealthStatus::Ok
+        },
+        detail,
+        metrics: Some(metrics),
     }
 }
 

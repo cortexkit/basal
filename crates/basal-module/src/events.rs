@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 pub const BATCH: usize = 32;
 const PULL_WAIT: Duration = Duration::from_secs(60);
 const BACKLOG_REFRESH: Duration = Duration::from_secs(60);
+const BUS_OUTAGE_GRACE: Duration = Duration::from_secs(60);
 const DURABLE: &str = "m_basal";
 // cortexkit-bus-nats reserves these for the transport id and SHA-256 body digest.
 // Its private codec does not export their names, so batch decoding names them here.
@@ -45,6 +46,8 @@ pub struct Health {
     /// use this to tell that apart from an outage.
     pub disconnected_since_ms: Option<i64>,
     pub error: Option<String>,
+    #[serde(skip)]
+    pub(crate) service: ServiceHealth,
     pub retry_in_ms: u64,
     /// Estimated pending plus delivered-but-unacknowledged notices: sampled
     /// before a nonempty batch or every 60 seconds at idle, then reduced by
@@ -88,12 +91,54 @@ pub struct Health {
     pub disconnect_wakes_for_test: u64,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ServiceHealth {
+    bus_disconnected: Option<(Instant, i64)>,
+    pub(crate) reader_error: bool,
+}
+
+impl ServiceHealth {
+    pub(crate) fn bus_unreachable_since_ms(&self, now: Instant) -> Option<i64> {
+        let (since, since_ms) = self.bus_disconnected?;
+        (now.duration_since(since) >= BUS_OUTAGE_GRACE).then_some(since_ms)
+    }
+}
+
 impl Health {
     /// Record the reader as not connected, keeping the start of an outage that
     /// is already under way.
     fn mark_down(&mut self) {
         self.connected = false;
         self.disconnected_since_ms.get_or_insert_with(now_ms);
+    }
+
+    fn finish_session(
+        &mut self,
+        result: Result<(), SessionError>,
+        stopped: bool,
+        retry_in_ms: u64,
+        now: Instant,
+        timestamp_ms: i64,
+    ) {
+        self.mark_down();
+        // A successful rotation ends the old session without starting an outage.
+        // Failed retries keep the time of the first loss until a connection succeeds.
+        if stopped {
+            self.service.bus_disconnected = None;
+        } else if matches!(result, Err(SessionError::Bus(_))) {
+            self.service
+                .bus_disconnected
+                .get_or_insert((now, timestamp_ms));
+        }
+        self.service.reader_error = !stopped && matches!(result, Err(SessionError::Reader(_)));
+        self.error = result.err().map(SessionError::into_message);
+        self.retry_in_ms = retry_in_ms;
+    }
+
+    fn observe_bus_state(&mut self, state: &NatsConnectionState) {
+        if matches!(state, NatsConnectionState::Connected) {
+            self.service.bus_disconnected = None;
+        }
     }
 }
 
@@ -106,12 +151,17 @@ pub struct Reader {
 
 // Clear connection health during unwinding as well as ordinary reader exit,
 // before the supervisor has a chance to observe the stopped reader.
-struct ReaderStopped(Arc<Mutex<Health>>);
+struct ReaderStopped<'a>(&'a Mutex<Health>, &'a AtomicBool);
 
-impl Drop for ReaderStopped {
+impl Drop for ReaderStopped<'_> {
     fn drop(&mut self) {
         let mut h = self.0.lock().unwrap_or_else(|p| p.into_inner());
         h.mark_down();
+        let stopped = self.1.load(Ordering::Acquire);
+        if stopped {
+            h.service.bus_disconnected = None;
+        }
+        h.service.reader_error = !stopped;
         h.error = Some("reader stopped".into());
     }
 }
@@ -120,7 +170,7 @@ fn supervise(health: Arc<Mutex<Health>>, stop: Arc<AtomicBool>, mut run: impl Fn
     let mut delay = 250u64;
     while !stop.load(Ordering::Acquire) {
         let result = catch_unwind(AssertUnwindSafe(|| {
-            let _stopped = ReaderStopped(health.clone());
+            let _stopped = ReaderStopped(&health, &stop);
             run();
         }));
         let reason = match result {
@@ -185,7 +235,7 @@ impl Reader {
         let thread_stop = stop.clone();
         let thread_cancel = cancel.clone();
         let thread = std::thread::spawn(move || {
-            let _stopped = ReaderStopped(thread_health.clone());
+            let _stopped = ReaderStopped(&thread_health, &thread_stop);
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
@@ -249,6 +299,31 @@ struct Credential {
     credential_epoch: u64,
 }
 
+enum SessionError {
+    Bus(String),
+    Reader(String),
+}
+
+impl SessionError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Bus(message) | Self::Reader(message) => message,
+        }
+    }
+}
+
+impl From<String> for SessionError {
+    fn from(message: String) -> Self {
+        Self::Bus(message)
+    }
+}
+
+impl From<&str> for SessionError {
+    fn from(message: &str) -> Self {
+        Self::Bus(message.into())
+    }
+}
+
 impl Credential {
     fn validate(&self) -> Result<(), String> {
         AccountNames::derive(&self.acct).map_err(|e| e.to_string())?;
@@ -272,20 +347,20 @@ async fn credential_call(
     transport: Arc<dyn Transport>,
     method: &'static str,
     params: Value,
-) -> Result<Value, String> {
+) -> Result<Value, SessionError> {
     tokio::task::spawn_blocking(move || {
         transport
             .management("ckbus", method, params)
-            .map_err(|e| format!("ckbus {method}: {e:?}"))
+            .map_err(|e| SessionError::Bus(format!("ckbus {method}: {e:?}")))
     })
     .await
-    .map_err(|e| format!("reader stopped: credential worker {e}"))?
+    .map_err(|e| SessionError::Reader(format!("reader stopped: credential worker {e}")))?
 }
 
 async fn credential(
     transport: Arc<dyn Transport>,
     prior: Option<&Credential>,
-) -> Result<Credential, String> {
+) -> Result<Credential, SessionError> {
     let value = if let Some(prior) = prior {
         match credential_call(
             transport.clone(),
@@ -310,7 +385,7 @@ async fn credential(
                 renewed.validate()?;
                 return Ok(renewed);
             }
-            Err(e)
+            Err(SessionError::Bus(e))
                 if e.contains("ckbus_credential_superseded")
                     || e.contains("ckbus_credential_revoked") =>
             {
@@ -343,7 +418,7 @@ async fn connect(
                 json!({"credential_public":key,"nonce_b64":STANDARD.encode(nonce)}),
             )
             .await
-            .map_err(async_nats::AuthError::new)?;
+            .map_err(|error| async_nats::AuthError::new(error.into_message()))?;
             let signature = value["signature_b64"]
                 .as_str()
                 .ok_or_else(|| async_nats::AuthError::new("signature missing"))?;
@@ -1037,8 +1112,12 @@ async fn reader_loop(
         let session = async {
             let credential = credential(transport.clone(), prior.as_ref()).await?;
             prior = Some(credential.clone());
-            let connection = connect(transport.clone(), &credential).await?;
+            let connection = connect(transport.clone(), &credential)
+                .await
+                .map_err(SessionError::Bus)?;
             let mut connection_state = connection.connection_state();
+            health.lock().unwrap_or_else(|p| p.into_inner())
+                .observe_bus_state(&connection_state.borrow());
             let work = async {
             let names = AccountNames::derive(&credential.acct).map_err(|e| e.to_string())?;
             let stream = &names.streams().event;
@@ -1047,6 +1126,7 @@ async fn reader_loop(
             {
                 let mut h = health.lock().unwrap_or_else(|p| p.into_inner());
                 h.connected = true; h.disconnected_since_ms = None; h.error = None; h.retry_in_ms = 0;
+                h.service.reader_error = false;
             }
             delay = 250;
             let intake = async {
@@ -1098,16 +1178,20 @@ async fn reader_loop(
                 _ = until_disconnected(&mut connection_state) => {
                     #[cfg(any(test, feature = "test-support"))]
                     { health.lock().unwrap_or_else(|p| p.into_inner()).disconnect_wakes_for_test += 1; }
-                    Err("event bus disconnected".into())
+                    Err(SessionError::Bus("event bus disconnected".into()))
                 },
-                result = work => result,
+                result = work => result.map_err(SessionError::Reader),
             }
         }.await;
         {
             let mut h = health.lock().unwrap_or_else(|p| p.into_inner());
-            h.mark_down();
-            h.error = session.err();
-            h.retry_in_ms = delay;
+            h.finish_session(
+                session,
+                stop.load(Ordering::Acquire),
+                delay,
+                Instant::now(),
+                now_ms(),
+            );
             if let Some(error) = &h.error {
                 tracing::warn!(target: "events", retry_in_ms=delay, "event reader: {error}");
             }
@@ -1126,6 +1210,136 @@ async fn reader_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use subc_client_rs::{HealthReport, HealthStatus};
+
+    fn bus_health(health: &Health, now: Instant) -> HealthReport {
+        crate::serve::ready_health(json!({}), None, Some(health.clone()), now)
+    }
+
+    #[test]
+    fn bus_health_stays_ok_until_60_seconds_and_recovers_on_connect() {
+        let lost = Instant::now();
+        let mut health = Health::default();
+        health.finish_session(
+            Err(SessionError::Bus("credential request timed out".into())),
+            false,
+            250,
+            lost,
+            1_000,
+        );
+        health.finish_session(
+            Err(SessionError::Bus("connection refused".into())),
+            false,
+            500,
+            lost + Duration::from_secs(30),
+            31_000,
+        );
+
+        let before = bus_health(&health, lost + Duration::from_millis(59_999));
+        assert_eq!(
+            before.status,
+            HealthStatus::Ok,
+            "a brief bus loss must not flap health"
+        );
+        assert!(before.detail.is_none());
+        let metrics = before.metrics.unwrap();
+        assert!(metrics.get("bus_disconnected_since_ms").is_none());
+        assert_eq!(metrics["events"]["error"], "connection refused");
+
+        let at_grace = lost + Duration::from_secs(60);
+        let outage = bus_health(&health, at_grace);
+        assert_eq!(outage.status, HealthStatus::Degraded);
+        assert_eq!(outage.detail.as_deref(), Some("bus_unreachable"));
+        assert_eq!(outage.metrics.unwrap()["bus_disconnected_since_ms"], 1_000);
+
+        health.observe_bus_state(&NatsConnectionState::Disconnected);
+        assert_eq!(bus_health(&health, at_grace).status, HealthStatus::Degraded);
+
+        health.observe_bus_state(&NatsConnectionState::Connected);
+        let reconnected = bus_health(&health, at_grace);
+        assert_eq!(reconnected.status, HealthStatus::Ok);
+        assert!(reconnected.detail.is_none());
+        assert!(
+            reconnected
+                .metrics
+                .unwrap()
+                .get("bus_disconnected_since_ms")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn bus_health_ignores_shutdown_and_credential_rotation() {
+        let started = Instant::now();
+        let later = started + Duration::from_secs(60);
+        let mut health = Health::default();
+        // A clean credential rotation does not count as a failed connection attempt.
+        health.finish_session(Ok(()), false, 250, started, 1_000);
+        assert_eq!(bus_health(&health, later).status, HealthStatus::Ok);
+
+        // Even a connection error reported as shutdown starts is not an outage.
+        health.finish_session(
+            Err(SessionError::Bus("connection closed".into())),
+            true,
+            250,
+            started,
+            1_000,
+        );
+        assert_eq!(bus_health(&health, later).status, HealthStatus::Ok);
+
+        health.finish_session(
+            Err(SessionError::Bus("connection refused".into())),
+            false,
+            250,
+            started,
+            1_000,
+        );
+        assert_eq!(bus_health(&health, later).status, HealthStatus::Degraded);
+        let health = Mutex::new(health);
+        let stop = AtomicBool::new(false);
+        let guard = ReaderStopped(&health, &stop);
+        stop.store(true, Ordering::Release);
+        drop(guard);
+        let report = bus_health(&health.into_inner().unwrap(), later);
+        assert_eq!(report.status, HealthStatus::Ok);
+        assert!(
+            report
+                .metrics
+                .unwrap()
+                .get("bus_disconnected_since_ms")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn bus_health_keeps_reader_and_pool_error_precedence() {
+        let lost = Instant::now();
+        let mut health = Health::default();
+        health.finish_session(
+            Err(SessionError::Bus("connection refused".into())),
+            false,
+            250,
+            lost,
+            1_000,
+        );
+        let health = Mutex::new(health);
+        let stop = AtomicBool::new(false);
+        drop(ReaderStopped(&health, &stop));
+        let health = health.into_inner().unwrap();
+        let later = lost + Duration::from_secs(60);
+        let reader = bus_health(&health, later);
+        assert_eq!(reader.detail.as_deref(), Some("reader stopped"));
+        assert_eq!(reader.metrics.unwrap()["bus_disconnected_since_ms"], 1_000);
+
+        let pool = crate::serve::ready_health(
+            json!({}),
+            Some("worker spawn failed".into()),
+            Some(health),
+            later,
+        );
+        assert_eq!(pool.detail.as_deref(), Some("worker spawn failed"));
+        assert_eq!(pool.metrics.unwrap()["bus_disconnected_since_ms"], 1_000);
+    }
 
     #[tokio::test]
     async fn disconnect_watch_observes_current_and_future_connection_loss() {
