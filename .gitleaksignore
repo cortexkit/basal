@@ -33,3 +33,5 @@ a05b9f2082b9bfe9e8cdfeabddb77d2bdfc3611f:test-vectors/github-comment-excerpt-v1/
 c129af51d96918cdd2aaa713ef4a06684427ce71:test-vectors/flow-sink-identity-v1/wait-resolve.json:generic-api-key:1
 c129af51d96918cdd2aaa713ef4a06684427ce71:test-vectors/flow-sink-identity-v1/room-post.json:generic-api-key:1
 c129af51d96918cdd2aaa713ef4a06684427ce71:test-vectors/flow-sink-identity-v1/board-write.json:generic-api-key:1
+42daf0f2836fe1a6c1ffced10c074673fe556726:test-vectors/plexus-github-watch-v1/event-v2.json:generic-api-key:12
+2e6f8d220f3fb1bf6d2cb4d54dd4fb1667d23a73:test-vectors/plexus-github-watch-v1/event-v2.json:generic-api-key:12
