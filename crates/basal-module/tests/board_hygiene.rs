@@ -40,6 +40,9 @@ struct BoardHost {
     /// Refuse `work.unsettled` reads of this page index and later with this body.
     unsettled_refusal: Mutex<Option<(usize, Value)>>,
     unsettled_reads: Mutex<Vec<Value>>,
+    /// Milliseconds the fake clock moves for each `work.unsettled` page, like
+    /// a core that is slow to answer.
+    unsettled_page_ms: AtomicUsize,
     // The first assertion `answer` failed. It runs on the runtime's dispatch
     // thread, where a panic only ends that thread: the activation would wait
     // out its whole deadline for an answer that never comes. So a failed
@@ -94,6 +97,10 @@ impl BoardHost {
                 assert!(object["stamp"].is_object());
                 assert!(object.keys().all(|key| key == "stamp" || key == "cursor"));
                 self.unsettled_reads.lock().unwrap().push(args.clone());
+                let step = self.unsettled_page_ms.load(Ordering::Relaxed);
+                if step > 0 {
+                    self.mock.set_clock(self.mock.now_ms() + step as f64);
+                }
                 let pages = self.unsettled.lock().unwrap();
                 let index = args.get("cursor").map_or(0, |cursor| {
                     pages
@@ -344,7 +351,7 @@ fn published_manifest_has_global_minimal_grants_and_five_minute_schedule() {
     let manifest = Manifest::parse_stored(MANIFEST).unwrap();
     let value = serde_json::to_value(manifest).unwrap();
     assert_eq!(value["id"], "board-hygiene");
-    assert_eq!(value["version"], 23);
+    assert_eq!(value["version"], 24);
     assert!(!value["explanation"].as_str().unwrap().is_empty());
     assert!(!value["changes"].as_str().unwrap().is_empty());
     assert_eq!(value["board_read"], json!(["$audience"]));
@@ -2373,6 +2380,33 @@ fn a_refused_unsettled_read_is_logged_and_the_board_rules_still_run() {
     t.unsettled(vec![vector("reply-merged-blocked.json")]);
     assert!(t.run(BASE + 50 * MIN).is_empty());
     assert_eq!(t.result["unsettled_read_error"], Value::Null);
+}
+
+#[test]
+fn a_slow_unsettled_read_stops_after_its_budget_and_the_board_rules_still_run() {
+    let mut t = Test::new(vec![candidates("eta_passed", 1)]);
+    t.unsettled(vec![vector("reply-merged-blocked.json")]);
+    assert_eq!(rule(&t.run(BASE), "eta_passed").len(), 1);
+    assert_eq!(rule(&t.run(BASE + 20 * MIN), "unsettled_merged").len(), 1);
+
+    // Fourteen pages at 4 s each, as core answered on 29 Nov 2026.
+    let mut pages: Vec<Value> = (0..14)
+        .map(|n| json!({"items": [], "next_cursor": format!("{n}:bg_slow")}))
+        .collect();
+    pages.push(vector("reply-empty.json"));
+    t.unsettled(pages);
+    t.host.unsettled_page_ms.store(4_000, Ordering::Relaxed);
+    t.host.boards.lock().unwrap()[0]["board"]["laneBlocks"][0]["title"] = json!("Edited");
+    t.host.unsettled_reads.lock().unwrap().clear();
+    let writes = t.run(BASE + 30 * MIN);
+    // Ten pages take the run to 40 s; the eleventh is never asked for.
+    assert_eq!(t.host.unsettled_reads.lock().unwrap().len(), 10);
+    assert_eq!(t.result["unsettled_read_error"], "unsettled_read_budget");
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["item"]["data"]["rule"], "eta_passed");
+    // A skipped read clears nothing: the delivery list and its first-seen time remain.
+    assert_eq!(t.seen(), Some(json!([["wi_merged_slice", BASE]])));
+    assert!(t.keys().contains(&"nudge:ag_owner:unsettled_merged".into()));
 }
 
 #[test]
