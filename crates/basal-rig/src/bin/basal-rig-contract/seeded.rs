@@ -80,17 +80,15 @@ fn seed_stopped_generation(
         return Err(format!("basal is not fully stopped: {status}"));
     }
     no_store_handles(&expected)?;
-    let mut c = rusqlite::Connection::open_with_flags(
-        &expected,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-    )
-    .map_err(|e| e.to_string())?;
-    let tx = c.transaction().map_err(|e| e.to_string())?;
-    let changed = tx.execute("UPDATE instance_generations SET generation=?3 WHERE package=?1 AND agent_id=?2 AND generation < ?3", rusqlite::params![package,agent,generation]).map_err(|e| e.to_string())?;
-    if changed != 1 {
-        return Err(format!("expected one generation row, changed {changed}"));
-    }
-    tx.commit().map_err(|e| e.to_string())
+    let store = basal_core::Store::open(&expected, basal_core::Durability::default())
+        .map_err(|e| e.to_string())?;
+    store.write(|tx| {
+        let changed = tx.execute("UPDATE instance_generations SET generation=?3 WHERE package=?1 AND agent_id=?2 AND generation < ?3", rusqlite::params![package,agent,generation])?;
+        if changed != 1 {
+            return Err(basal_core::CoreError::Invalid(format!("expected one generation row, changed {changed}")));
+        }
+        Ok(())
+    }).map_err(|e| e.to_string())
 }
 
 /// Generation orders core's ensure/remove requests for one package/agent pair.
