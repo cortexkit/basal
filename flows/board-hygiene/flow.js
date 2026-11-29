@@ -7,6 +7,9 @@ const INDEX_CAP = 128;
 // core does not report when the merge happened.
 const UNSETTLED_DELAY = 20 * MINUTE;
 const UNREVIEWED_DELAY = 30 * MINUTE;
+// An owner can hold a batch for review while new deliveries keep reaching the
+// review threshold. Only the review list needs a wake cooldown.
+const UNREVIEWED_WAKE_COOLDOWN = 3 * HOUR;
 // One KV value holds the first-seen time of every merged, owned, unsettled
 // delivery. At most 384 ids of at most 128 bytes, each with a timestamp, keep
 // it below the 64 KiB value limit.
@@ -385,6 +388,9 @@ function unsettledItem(work) {
 
 async function run() {
   const now = Date.now();
+  function reviewWakeCoolingDown(lastWake) {
+    return Number.isFinite(lastWake) && now - lastWake < UNREVIEWED_WAKE_COOLDOWN;
+  }
   const refusals = [];
   function log(message, detail) {
     if (refusals.length < 128) refusals.push({message, ...detail});
@@ -679,16 +685,30 @@ async function run() {
       if (groups.has(key)) continue;
       if (works === null && (key.endsWith(':unsettled_merged') || key.endsWith(':unreviewed_delivery'))) continue;
       const previous = await kv.get(key);
-      if (previous?.agent && previous?.rule) {
+      const review = previous?.rule === 'unreviewed_delivery';
+      const lastWake = review ? previous.last_wake_ms : undefined;
+      const hadMembers = !review || previous.members?.length > 0;
+      if (hadMembers && previous?.agent && previous?.rule) {
         await clearList(previous.agent, digest(previous.agent, previous.rule, []));
       }
-      await forget(key);
+      // Keep the wake timestamp so refilling an empty review list cannot
+      // bypass the cooldown.
+      if (reviewWakeCoolingDown(lastWake)) {
+        if (hadMembers) await kv.set(key, {agent: previous.agent, rule: previous.rule, members: [], last_wake_ms: lastWake});
+      } else {
+        await forget(key);
+      }
     }
   }
   for (const [key, group] of groups) {
     const {agent, rule} = group;
     try {
       const previous = await kv.get(key);
+      const review = rule === 'unreviewed_delivery';
+      const lastWake = review ? previous?.last_wake_ms : undefined;
+      // A silent replacement can demote a pending wake. Leave the digest and
+      // its recorded members alone until the cooldown ends.
+      if (reviewWakeCoolingDown(lastWake)) continue;
       const members = [...group.entries.keys()].sort();
       const previousMembers = new Set(previous?.members ?? []);
       const joined = members.some(member => !previousMembers.has(member));
@@ -698,6 +718,9 @@ async function run() {
       // five minutes replaced a still-undelivered wake with a silent update.
       if (!joined && members.length === previousMembers.size && previous?.fingerprint === fingerprint) continue;
       const value = {agent, rule, members, fingerprint};
+      if (review && (action === 'wake' || Number.isFinite(lastWake))) {
+        value.last_wake_ms = action === 'wake' ? now : lastWake;
+      }
       // Never save partial membership: omitted members would look new on every scan.
       if (utf8Bytes(JSON.stringify(value)) > 65536) {
         log('board hygiene membership too large', {agent, rule});
