@@ -1120,9 +1120,13 @@ fn switch_import(rig: &Rig, mut records: Vec<Value>) {
     );
 }
 
+// The switch worker runs on its own thread with the manual clock, so nothing
+// here waits on time; the bound only stops a hung worker from hanging the
+// suite. Five seconds was too short on a loaded macOS runner, where each of
+// the worker's commits is a full flush to disk.
 #[track_caller]
 fn switch_wait(mut predicate: impl FnMut() -> bool) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while !predicate() {
         assert!(
             std::time::Instant::now() < deadline,

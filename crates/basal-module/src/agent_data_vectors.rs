@@ -322,7 +322,9 @@ async fn collect_vectors() -> [(&'static str, Vec<Value>); 7] {
 
 #[tokio::test]
 async fn basal_agent_data_vectors_match_service() {
-    let vectors = tokio::time::timeout(Duration::from_secs(30), collect_vectors())
+    // Only a hang guard: capture took over 30 s on a loaded macOS runner,
+    // where every store commit is a full flush to disk.
+    let vectors = tokio::time::timeout(Duration::from_secs(120), collect_vectors())
         .await
         .expect("agent-data service did not finish capturing vectors");
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/basal-agent-data-v1");
