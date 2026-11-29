@@ -88,14 +88,20 @@ impl Runtime {
                  AND bus_retry_at<=?1 ORDER BY bus_retry_at,seq LIMIT ?2"
             ))?;
             let rows = stmt
-                .query_map(params![self.config().clock.now_ms(), limit as i64], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, Option<String>>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                })?
+                .query_map(
+                    params![
+                        self.config().clock.now_ms(),
+                        crate::store::sqlite_integer(limit)?
+                    ],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    },
+                )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
         })?;

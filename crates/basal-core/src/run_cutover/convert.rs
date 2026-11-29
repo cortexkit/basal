@@ -110,7 +110,7 @@ fn trigger_kind(run: &Row) -> Result<String> {
 fn audit_at(c: &Connection, id: &str, position: u64, admitted: i64) -> Result<i64> {
     Ok(c.query_row(
         "SELECT at FROM call_audit WHERE run_id=?1 AND position=?2",
-        params![id, position],
+        params![id, crate::store::sqlite_integer(position)?],
         |r| r.get(0),
     )
     .optional()?
@@ -145,16 +145,17 @@ fn call(c: &Connection, row: &Row, admitted: i64) -> Result<CallState> {
     let attempts = unsigned(row, "attempts")?;
     let id = text(row, "run_id")?;
     let at = audit_at(c, id, position, admitted)?;
+    let sql_position = crate::store::sqlite_integer(position)?;
     let token = legacy::rows(
         c,
         "SELECT * FROM token_ledger WHERE run_id=?1 AND position=?2",
-        params![id, position],
+        params![id, sql_position],
     )?
     .pop();
     let dollars = legacy::rows(
         c,
         "SELECT * FROM classify_costs WHERE kind='flow' AND run_id=?1 AND position=?2",
-        params![id, position],
+        params![id, sql_position],
     )?
     .pop();
     let reservation = if token.is_some() || dollars.is_some() {
@@ -284,7 +285,7 @@ pub(super) fn state(c: &Connection, run: &Row) -> Result<State> {
     state.activation_count = c.query_row(
         "SELECT COUNT(*) FROM activations WHERE run_id=?1",
         [id],
-        |r| r.get(0),
+        |r| crate::store::read_unsigned(r, 0),
     )?;
     state.fingerprint = optional_text(run, "fingerprint");
     state.script_started = integer(run, "script_started")? != 0;
@@ -405,7 +406,7 @@ pub(super) fn finished(tx: &Transaction<'_>) -> Result<()> {
                 writes += call.intent.as_ref().map_or(0, |i| i.attempts);
             }
         }
-        let tokens:u64=tx.query_row("SELECT COALESCE(SUM(CASE state WHEN 'reserved' THEN reserved ELSE input_tokens+cache_write_tokens+output_tokens+unreported_tokens END),0) FROM token_ledger WHERE run_id=?1",[&id],|r|r.get(0))?;
+        let tokens:u64=tx.query_row("SELECT COALESCE(SUM(CASE state WHEN 'reserved' THEN reserved ELSE input_tokens+cache_write_tokens+output_tokens+unreported_tokens END),0) FROM token_ledger WHERE run_id=?1",[&id],|r|crate::store::read_unsigned(r, 0))?;
         let cost:f64=tx.query_row("SELECT COALESCE(SUM(COALESCE(charged,reserved)),0) FROM classify_costs WHERE kind='flow' AND run_id=?1",[&id],|r|r.get(0))?;
         let history = sql::RunHistory {
             run_id: id.clone(),

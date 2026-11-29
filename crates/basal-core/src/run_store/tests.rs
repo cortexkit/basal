@@ -111,11 +111,12 @@ struct Write {
 impl TerminalWrite for Write {
     fn apply(&self, tx: &Transaction<'_>) -> Result<()> {
         self.attempts.fetch_add(1, Ordering::SeqCst);
+        let charge = crate::store::sqlite_integer(self.charge)?;
         tx.execute(
             "INSERT INTO terminal_facts VALUES(?1,?2,?3)",
-            params![self.id, self.facts, self.charge],
+            params![self.id, self.facts, charge],
         )?;
-        tx.execute("UPDATE budget SET used=used+?1", [self.charge])?;
+        tx.execute("UPDATE budget SET used=used+?1", [charge])?;
         if self.fail_once.swap(false, Ordering::SeqCst) {
             return Err(CoreError::Invalid("injected savepoint failure".into()));
         }
@@ -144,7 +145,9 @@ impl TerminalBuilder<Records> for Builder {
 struct BudgetReader;
 impl Budget for BudgetReader {
     fn committed(&self, c: &Connection, _: &str, _: &Window) -> Result<u64> {
-        Ok(c.query_row("SELECT used FROM budget", [], |r| r.get(0))?)
+        Ok(c.query_row("SELECT used FROM budget", [], |r| {
+            crate::store::read_unsigned(r, 0)
+        })?)
     }
 }
 fn reservation(position: u64, amount: u64) -> Reservation {

@@ -39,7 +39,7 @@ impl Runtime {
         self.store().read(|c| {
             let detail: String = c.query_row(
                 "SELECT detail FROM run_calls WHERE run_id=?1 AND position=?2",
-                rusqlite::params![id, position],
+                rusqlite::params![id, crate::store::sqlite_integer(position)?],
                 |r| r.get(0),
             )?;
             serde_json::from_str(&detail).map_err(|e| CoreError::Corrupt(e.to_string()))

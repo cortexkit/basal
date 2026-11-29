@@ -12,7 +12,7 @@ fn old_store() -> Connection {
         .iter()
         .enumerate()
     {
-        conn.execute("INSERT INTO journal (run_id,position,kind_code,args,args_digest,idempotency_key,class,dispatch,issued_generation,unknown_reason) VALUES ('r',?1,1,'{}',zeroblob(32),?2,'query',?3,1,?4)",rusqlite::params![pos as i64,format!("key:{pos}"),dispatch,if *dispatch=="unknown" {Some("connection_lost")} else {None}]).unwrap();
+        conn.execute("INSERT INTO journal (run_id,position,kind_code,args,args_digest,idempotency_key,class,dispatch,issued_generation,unknown_reason) VALUES ('r',?1,1,'{}',zeroblob(32),?2,'query',?3,1,?4)",rusqlite::params![i64::try_from(pos).unwrap(),format!("key:{pos}"),dispatch,if *dispatch=="unknown" {Some("connection_lost")} else {None}]).unwrap();
     }
     conn.execute_batch("INSERT INTO mailbox (seq,run_id,position,settlement,value,payload_hash,source,arrived_generation) VALUES (9,'r',1,'fulfilled','7',zeroblob(32),'host',1); INSERT INTO broca_calls VALUES ('key:2','r',2,'{\"snapshot\":true}')").unwrap();
     conn
@@ -115,7 +115,7 @@ fn grant_loss_migration_preserves_journal_children_and_backfills_retirement() {
     );
     assert_eq!(
         conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r
-            .get::<_, u64>(
+            .get::<_, i64>(
             0
         ))
         .unwrap(),
@@ -151,7 +151,7 @@ fn grant_decision_migration_preserves_existing_cards_and_named_indexes() {
     assert_eq!(indexes(), before_indexes);
     assert_eq!(
         conn.query_row("SELECT COUNT(*) FROM decision_withdrawals", [], |r| r
-            .get::<_, u64>(0))
+            .get::<_, i64>(0))
             .unwrap(),
         0
     );

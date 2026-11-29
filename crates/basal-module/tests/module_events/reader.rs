@@ -451,10 +451,11 @@ async fn reader_uses_broad_server_filter_instead_of_derived_account() {
 fn fixture_publications(rt: &Runtime) -> u64 {
     // Approving the fixture publishes an attribution fact and an approval
     // event on the same durable; both count as notices.
-    rt.store().read(|c| Ok(c.query_row(
+    let count: i64 = rt.store().read(|c| Ok(c.query_row(
         "SELECT (SELECT COUNT(*) FROM attribution_facts) + (SELECT COUNT(*) FROM flow_version_event_outbox)",
         [], |r| r.get(0),
-    )?)).unwrap()
+    )?)).unwrap();
+    u64::try_from(count).unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -174,10 +174,10 @@ fn snapshot(store: &Store, root: &Path, post: bool) -> Result<Value> {
         for name in names {
             let name = name?;
             let sql = format!("SELECT count(*) FROM \"{}\"", name.replace('"', "\"\""));
-            let count: u64 = c.query_row(&sql, [], |r| r.get(0))?;
+            let count = c.query_row(&sql, [], |r| read_unsigned(r, 0))?;
             tables.insert(name, json!(count));
         }
-        let page_size: u64 = c.pragma_query_value(None, "page_size", |r| r.get(0))?;
+        let page_size = c.pragma_query_value(None, "page_size", |r| read_unsigned(r, 0))?;
         let journal_mode: String = c.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
         let mut value = json!({"table_rows":tables,"page_size":page_size,"journal_mode":journal_mode});
         if post {
@@ -391,6 +391,11 @@ fn rehearse(args: Args, events: Arc<Mutex<Vec<Value>>>, summary: &mut Value) -> 
     Ok(())
 }
 
+fn read_unsigned(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {
+    let value: i64 = row.get(index)?;
+    u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
+}
+
 fn measure_reads(store: &Store) -> Result<Value> {
     let mut reads = json!({
         "flow.list": {"status":"skipped","reason":"basal-module op_list performs listing SQL inline; reconciliation needs Runtime::flow_health, whose Store query helper basal_core::ops::flow_health_staged is crate-private"},
@@ -402,7 +407,7 @@ fn measure_reads(store: &Store) -> Result<Value> {
     let selected = store.read(|c| {
         Ok(c.query_row(
             "SELECT flow_id,count(*) FROM run_history GROUP BY flow_id ORDER BY count(*) DESC,flow_id LIMIT 1",
-            [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)),
+            [], |r| Ok((r.get::<_, String>(0)?, read_unsigned(r, 1)?)),
         ).optional()?)
     })?;
     let Some((flow, history_rows)) = selected else {

@@ -249,7 +249,7 @@ pub fn save_cut(tx: &Transaction, cut: &Cut, now_ms: i64) -> Result<()> {
             cut.step,
             cut.refs.to_string(),
             cut.session_ref,
-            cut.end_offset.map(|n| i64::try_from(n).unwrap_or(i64::MAX)),
+            cut.end_offset.map(crate::store::sqlite_integer).transpose()?,
             cut.digest,
             cut.fingerprint,
             cut.dropped.as_ref().map(Value::to_string),
@@ -655,7 +655,7 @@ pub fn queued_events(conn: &Connection, agent: &str) -> Result<u64> {
             "SELECT COUNT(*) FROM event_receipts WHERE state='backlog' AND flow_id IN ({LIVE_FLOWS})"
         ),
         [agent],
-        |r| r.get(0),
+        |r| crate::store::read_unsigned(r, 0),
     )?)
 }
 

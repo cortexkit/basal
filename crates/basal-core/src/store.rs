@@ -9,10 +9,48 @@ use std::time::SystemTime;
 
 use cortexkit_store::{SqliteStore, StoreError, open_sqlite};
 use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
-use rusqlite::{Connection, OptionalExtension, Transaction};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction};
 
 use crate::error::{CoreError, Result};
 use crate::schema::{FRESH_BOOTSTRAP, INSTANCE_ID_BACKFILL, MIGRATIONS, NAMESPACE};
+
+const STORE_OWNER_NAMESPACE: &str = "core";
+const DRY_RUN_OWNER_NAMESPACE: &str = "dry-run";
+
+fn descriptor(path: &Path, storage_namespace: &str) -> StorageDescriptor {
+    StorageDescriptor {
+        module_id: "basal".into(),
+        storage_namespace: storage_namespace.into(),
+        isolation: Isolation::Module,
+        backend: StorageBackend::Sqlite {
+            path: path.to_string_lossy().into_owned(),
+        },
+    }
+}
+
+pub(crate) fn sqlite_integer<T>(value: T) -> rusqlite::Result<i64>
+where
+    i64: TryFrom<T, Error = std::num::TryFromIntError>,
+{
+    i64::try_from(value).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+}
+
+fn unsigned_integer<T: TryFrom<i64>>(index: usize, value: i64) -> rusqlite::Result<T> {
+    T::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
+}
+
+pub(crate) fn read_unsigned<T: TryFrom<i64>>(row: &Row<'_>, index: usize) -> rusqlite::Result<T> {
+    unsigned_integer(index, row.get::<_, i64>(index)?)
+}
+
+pub(crate) fn read_optional_unsigned<T: TryFrom<i64>>(
+    row: &Row<'_>,
+    index: usize,
+) -> rusqlite::Result<Option<T>> {
+    row.get::<_, Option<i64>>(index)?
+        .map(|value| unsigned_integer(index, value))
+        .transpose()
+}
 
 /// How hard a commit tries to reach stable storage.
 ///
@@ -103,30 +141,33 @@ impl Store {
     /// single-writer lease, sets the durability pragmas and applies the
     /// schema.
     pub fn open(path: impl AsRef<Path>, durability: Durability) -> Result<Self> {
-        Self::open_with_bootstrap_hook(path.as_ref(), durability, || Ok(()))
+        Self::open_with_bootstrap_hook(path.as_ref(), STORE_OWNER_NAMESPACE, durability, || Ok(()))
+    }
+
+    pub(crate) fn open_dry_run(directory: &Path) -> Result<Self> {
+        // A scratch database must not pass the ownership check for a live store.
+        Self::open_with_bootstrap_hook(
+            &directory.join("scratch.db"),
+            DRY_RUN_OWNER_NAMESPACE,
+            Durability::default(),
+            || Ok(()),
+        )
     }
 
     fn open_with_bootstrap_hook(
         path: &Path,
+        storage_namespace: &str,
         durability: Durability,
         after_bootstrap: impl FnOnce() -> Result<()>,
     ) -> Result<Self> {
-        let descriptor = StorageDescriptor {
-            module_id: "basal".into(),
-            storage_namespace: "core".into(),
-            isolation: Isolation::Module,
-            backend: StorageBackend::Sqlite {
-                path: path.to_string_lossy().into_owned(),
-            },
-        };
-        let inner = open_sqlite(&descriptor).map_err(backend)?;
+        let inner = open_sqlite(&descriptor(path, storage_namespace)).map_err(backend)?;
         let overview_changes =
             std::sync::Arc::new(crate::overview_changes::OverviewChanges::default());
         inner
-            .with_conn(|c| {
+            .with_conn_mut(|c| {
                 // SqliteStore has one writer connection, shared by migrations
                 // and fenced writes. Install before either can mutate it.
-                overview_changes.install(c);
+                overview_changes.install(c)?;
                 c.pragma_update(
                     None,
                     "synchronous",
@@ -237,6 +278,14 @@ impl Store {
 
     pub fn overview_changes(&self) -> &std::sync::Arc<crate::overview_changes::OverviewChanges> {
         &self.overview_changes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_writer_for_test<T>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
+    ) -> Result<T> {
+        self.inner.with_conn_mut(f).map_err(backend)
     }
 
     pub(crate) fn is_fresh(&self) -> bool {
@@ -374,6 +423,85 @@ pub(crate) fn has_table(conn: &Connection, name: &str) -> rusqlite::Result<bool>
 }
 
 #[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn real_and_dry_run_store_owners_refuse_each_others_copies() {
+        let root = std::env::temp_dir().join(format!(
+            "basal-store-owner-{}-{}",
+            std::process::id(),
+            system_now_ms(),
+        ));
+        let real = root.join("real/store.db");
+        let scratch_dir = root.join("scratch");
+        drop(Store::open(&real, Durability::throwaway()).unwrap());
+        drop(Store::open_dry_run(&scratch_dir).unwrap());
+
+        let copied_real = root.join("real-copy");
+        std::fs::create_dir(&copied_real).unwrap();
+        std::fs::copy(&real, copied_real.join("scratch.db")).unwrap();
+        let copied_scratch = root.join("scratch-copy/store.db");
+        std::fs::create_dir(copied_scratch.parent().unwrap()).unwrap();
+        std::fs::copy(scratch_dir.join("scratch.db"), &copied_scratch).unwrap();
+
+        assert_mismatch(Store::open_dry_run(&copied_real), "core", "dry-run");
+        assert_mismatch(
+            Store::open(&copied_scratch, Durability::throwaway()),
+            "dry-run",
+            "core",
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn assert_mismatch(result: Result<Store>, recorded: &str, requested: &str) {
+        let expected = StoreError::OwnershipMismatch {
+            recorded_module_id: "basal".into(),
+            recorded_storage_namespace: recorded.into(),
+            requested_module_id: "basal".into(),
+            requested_storage_namespace: requested.into(),
+        };
+        assert!(
+            matches!(result, Err(CoreError::Store(ref error)) if error == &expected.to_string()),
+            "expected {expected}, got {:?}",
+            result.map(|_| ())
+        );
+    }
+
+    #[test]
+    fn sqlite_unsigned_values_are_checked_at_the_boundary() {
+        let conn = Connection::open_in_memory().unwrap();
+        let max = u64::try_from(i64::MAX).unwrap();
+        assert_eq!(
+            conn.query_row("SELECT ?1", [sqlite_integer(max).unwrap()], |row| {
+                read_unsigned::<u64>(row, 0)
+            })
+            .unwrap(),
+            max
+        );
+        assert!(matches!(
+            sqlite_integer(max + 1),
+            Err(rusqlite::Error::ToSqlConversionFailure(_))
+        ));
+        assert!(matches!(
+            conn.query_row("SELECT -1", [], |row| read_unsigned::<usize>(row, 0)),
+            Err(rusqlite::Error::IntegralValueOutOfRange(0, -1))
+        ));
+        assert!(matches!(
+            conn.query_row("SELECT -1", [], |row| read_optional_unsigned::<u64>(row, 0)),
+            Err(rusqlite::Error::IntegralValueOutOfRange(0, -1))
+        ));
+        assert_eq!(
+            conn.query_row("SELECT NULL", [], |row| read_optional_unsigned::<u64>(
+                row, 0
+            ))
+            .unwrap(),
+            None
+        );
+    }
+}
+
+#[cfg(test)]
 mod approval_migrations {
     use super::*;
     use sha2::{Digest, Sha256};
@@ -399,22 +527,19 @@ mod approval_migrations {
         ));
         let db = path.join("store.db");
         {
-            let inner = open_sqlite(&StorageDescriptor {
-                module_id: "basal".into(),
-                storage_namespace: "core".into(),
-                isolation: Isolation::Module,
-                backend: StorageBackend::Sqlite {
-                    path: db.to_string_lossy().into_owned(),
-                },
-            })
-            .unwrap();
+            let inner = open_sqlite(&descriptor(&db, STORE_OWNER_NAMESPACE)).unwrap();
             // Only the shared version ledger committed, not the meta table.
             assert_eq!(inner.migrate(NAMESPACE, &[]).unwrap().recorded, 0);
             assert!(!inner.with_conn(|conn| has_table(conn, "meta")).unwrap());
         }
         // Stop the real opener just after v1 commits, before any later migration.
         assert!(matches!(
-            Store::open_with_bootstrap_hook(&db, Durability::default(), || Err(CoreError::Cut)),
+            Store::open_with_bootstrap_hook(
+                &db,
+                STORE_OWNER_NAMESPACE,
+                Durability::default(),
+                || Err(CoreError::Cut)
+            ),
             Err(CoreError::Cut)
         ));
         {

@@ -62,7 +62,7 @@ fn candidate(row: &rusqlite::Row<'_>) -> rusqlite::Result<Candidate> {
         owner: row.get(4)?,
         manifest: row.get(5)?,
         bindings: row.get(6)?,
-        incarnation: row.get(7)?,
+        incarnation: crate::store::read_unsigned(row, 7)?,
         required: row.get(8)?,
         approved: row.get(9)?,
         instance: row.get(10)?,

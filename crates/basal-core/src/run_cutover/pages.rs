@@ -26,8 +26,9 @@ fn set_pages_checked(
                 let free=available(Path::new(&path))?;
                 // page_count includes pages still in WAL. File length alone
                 // could underestimate the copy space until the WAL checkpoints.
-                let count:u64=c.pragma_query_value(None,"page_count",|r|r.get(0))?;
-                let database=before.max(count.checked_mul(page as u64).ok_or_else(||corrupt("database size overflow"))?);
+                let count:u64=c.pragma_query_value(None,"page_count",|r|crate::store::read_unsigned(r, 0))?;
+                 let page = u64::try_from(page).map_err(|_| corrupt("negative page size"))?;
+                let database=before.max(count.checked_mul(page).ok_or_else(||corrupt("database size overflow"))?);
                 let required=database.checked_mul(5).and_then(|n|n.checked_add(1)).map(|n|n/2).ok_or_else(||corrupt("store size overflow"))?;
                 if free<required {return Err(corrupt(format!("insufficient free space for page-size VACUUM: {free} available bytes, {required} required (2.5x {database})")));}
                 c.pragma_update(None,"journal_mode","DELETE")?;

@@ -239,7 +239,7 @@ fn flow_health_with(
                 .query_row(
                     "SELECT filtered_out FROM event_flow_health WHERE flow_id=?1",
                     [&flow_id],
-                    |r| r.get(0),
+                    |r| crate::store::read_unsigned(r, 0),
                 )
                 .optional()?
                 .unwrap_or(0),
@@ -247,7 +247,7 @@ fn flow_health_with(
                 .query_row(
                     "SELECT stale_dropped FROM event_flow_health WHERE flow_id=?1",
                     [&flow_id],
-                    |r| r.get(0),
+                    |r| crate::store::read_unsigned(r, 0),
                 )
                 .optional()?
                 .unwrap_or(0),
@@ -255,20 +255,20 @@ fn flow_health_with(
                 .query_row(
                     "SELECT skipped_before_install FROM event_flow_health WHERE flow_id=?1",
                     [&flow_id],
-                    |r| r.get(0),
+                    |r| crate::store::read_unsigned(r, 0),
                 )
                 .optional()?
                 .unwrap_or(0),
             event_backlog: conn.query_row(
                 "SELECT COUNT(*) FROM event_receipts WHERE flow_id=?1 AND state='backlog'",
                 [&flow_id],
-                |r| r.get(0),
+                |r| crate::store::read_unsigned(r, 0),
             )?,
             event_overflow: conn
                 .query_row(
                     "SELECT overflow FROM event_flow_health WHERE flow_id=?1",
                     [&flow_id],
-                    |r| r.get(0),
+                    |r| crate::store::read_unsigned(r, 0),
                 )
                 .optional()?
                 .unwrap_or(0),

@@ -186,7 +186,7 @@ fn receipt_row(
     let at: Option<i64> = c
         .query_row(
             "SELECT at FROM call_audit WHERE run_id=?1 AND position=?2",
-            params![id, position],
+            params![id, crate::store::sqlite_integer(position)?],
             |r| r.get(0),
         )
         .optional()?;
@@ -260,7 +260,7 @@ pub(super) fn journal_meta_keys(c: &Connection) -> Result<u64> {
     Ok(c.query_row(
         "SELECT COUNT(*) FROM meta WHERE key GLOB 'journal_calls:*' OR key GLOB 'journal_bytes:*'",
         [],
-        |r| r.get(0),
+        |r| crate::store::read_unsigned(r, 0),
     )?)
 }
 

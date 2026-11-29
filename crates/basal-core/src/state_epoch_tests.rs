@@ -82,7 +82,7 @@ fn seed(f: &Fixture, id: &str) {
         })
         .unwrap();
 }
-fn state(f: &Fixture, id: &str) -> (u32, usize) {
+fn state(f: &Fixture, id: &str) -> (u32, i64) {
     f.rt.store()
         .read(|c| {
             Ok((
@@ -196,7 +196,7 @@ fn epoch_reset_commits_with_admission_and_rolls_back_with_it() {
     assert_eq!(state(&f, "flow"), (2, 0), "reset is durable before running");
     f.rt.store()
         .read(|c| {
-            let log: (String, u32, u32, usize, i64) = c.query_row(
+            let log: (String, u32, u32, i64, i64) = c.query_row(
                 "SELECT flow_id,old_epoch,new_epoch,keys_cleared,at FROM state_resets",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
@@ -221,13 +221,13 @@ fn epoch_reset_commits_with_admission_and_rolls_back_with_it() {
             assert_eq!(basal_core::state_epoch::recorded(c, "flow")?, 2);
             assert_eq!(
                 c.query_row("SELECT count(*) FROM kv WHERE flow_id='flow'", [], |r| {
-                    r.get::<_, usize>(0)
+                    r.get::<_, i64>(0)
                 })?,
                 0
             );
             assert_eq!(
                 c.query_row("SELECT count(*) FROM state_resets", [], |r| r
-                    .get::<_, usize>(0))?,
+                    .get::<_, i64>(0))?,
                 1
             );
             Ok(())
@@ -499,12 +499,12 @@ fn epoch_crash_after_admission_reopens_complete_reset() {
         .read(|c| {
             assert_eq!(basal_core::state_epoch::recorded(c, "flow")?, 2);
             assert_eq!(
-                c.query_row("SELECT count(*) FROM kv", [], |r| r.get::<_, usize>(0))?,
+                c.query_row("SELECT count(*) FROM kv", [], |r| r.get::<_, i64>(0))?,
                 0
             );
             assert_eq!(
                 c.query_row("SELECT count(*) FROM trigger_inbox", [], |r| r
-                    .get::<_, usize>(0))?,
+                    .get::<_, i64>(0))?,
                 1
             );
             assert_eq!(
@@ -514,7 +514,7 @@ fn epoch_crash_after_admission_reopens_complete_reset() {
                     |r| Ok((
                         r.get::<_, u32>(0)?,
                         r.get::<_, u32>(1)?,
-                        r.get::<_, usize>(2)?
+                        r.get::<_, i64>(2)?
                     ))
                 )?,
                 (1, 2, 1)
@@ -610,7 +610,7 @@ fn scheduler_skips_only_state_busy_flow_for_this_pass() {
         .read(|c| {
             assert_eq!(
                 c.query_row("SELECT count(*) FROM schedule_dropped", [], |r| r
-                    .get::<_, usize>(0))?,
+                    .get::<_, i64>(0))?,
                 0,
                 "valid planned fires do not need quarantine"
             );

@@ -111,7 +111,7 @@ impl Transport for ScopeDaemon {
             let ended: Option<i64> = conn
                 .query_row(
                     "SELECT ended_at_ms FROM flow_scope_sessions WHERE ref=?1 AND epoch=?2",
-                    rusqlite::params![end.scope_ref, end.scope_epoch],
+                    rusqlite::params![end.scope_ref, i64::try_from(end.scope_epoch).unwrap()],
                     |row| row.get(0),
                 )
                 .unwrap();

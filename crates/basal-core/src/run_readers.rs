@@ -30,7 +30,7 @@ pub(crate) fn retirement_busy(conn: &Connection, flow: &str, version: u64) -> Re
     Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM run_identities r WHERE r.flow_id=?1 AND r.flow_version=?2 AND (
         EXISTS(SELECT 1 FROM live_runs l WHERE l.run_id=r.run_id)
         OR EXISTS(SELECT 1 FROM classify_costs c WHERE c.kind='flow' AND c.run_id=r.run_id AND c.charged IS NULL)
-        OR EXISTS(SELECT 1 FROM outbox o WHERE o.kind='refusal_committed' AND CAST(json_extract(o.body,'$.run_id') AS TEXT)=r.run_id)))", rusqlite::params![flow,version], |r| r.get(0))?)
+        OR EXISTS(SELECT 1 FROM outbox o WHERE o.kind='refusal_committed' AND CAST(json_extract(o.body,'$.run_id') AS TEXT)=r.run_id)))", rusqlite::params![flow,crate::store::sqlite_integer(version)?], |r| r.get(0))?)
 }
 
 pub(crate) fn lifecycle(state: &State, active: bool) -> RunState {
@@ -525,7 +525,7 @@ impl crate::Runtime {
             let runs = live_runs(c, &states, &owners)?;
             let mut health = crate::ops::Health::default();
             let mut counts = c.prepare("SELECT state, count(*) FROM run_history GROUP BY state")?;
-            for row in counts.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)))? {
+            for row in counts.query_map([], |r| Ok((r.get::<_, String>(0)?, crate::store::read_unsigned::<u64>(r, 1)?)))? {
                 let (state, count) = row?;
                 health.runs.insert(state, count);
             }
@@ -540,14 +540,14 @@ impl crate::Runtime {
                 }
             }
             let mut stmt = c.prepare("SELECT run_id,position,state FROM obligations WHERE state<>'settled' ORDER BY run_id,position")?;
-            for row in stmt.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,u64>(1)?,r.get::<_,String>(2)?)))? {
+            for row in stmt.query_map([], |r| Ok((r.get::<_,String>(0)?,crate::store::read_unsigned::<u64>(r, 1)?,r.get::<_,String>(2)?)))? {
                 let (id, position, state) = row?;
                 health.open_obligations.push((id.clone(),position));
                 if state == "unknown" { health.unknown_calls.push((id,position)); }
             }
             health.open_obligations.sort(); health.open_obligations.dedup();
             health.unknown_calls.sort(); health.unknown_calls.dedup();
-            health.quarantined = c.query_row("SELECT COUNT(*) FROM quarantine", [], |r| r.get(0))?;
+            health.quarantined = c.query_row("SELECT COUNT(*) FROM quarantine", [], |r| crate::store::read_unsigned(r, 0))?;
             health.draining = c.query_row("SELECT value FROM meta WHERE key='draining'", [], |r| r.get::<_,String>(0)).optional()?.as_deref() == Some("1");
             Ok(health)
         })

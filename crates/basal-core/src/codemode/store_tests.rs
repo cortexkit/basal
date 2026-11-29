@@ -515,7 +515,7 @@ fn withdrawn_requires_a_sent_entered_held_call() {
         (4, Some(100), Some(100), 1, 0, true),
     ] {
         t.store.write(|tx| {
-            tx.execute("INSERT INTO codemode_calls(run_id,position,tool,idempotency_key,input_bytes,intent_at,entered_at,held,waited_on_person,outcome) VALUES('withdrawal',?1,'browser_use',?2,0,?3,?4,?5,?6,'pending')", params![position, format!("withdraw-{position}"),intent,entered,held,person])?;
+            tx.execute("INSERT INTO codemode_calls(run_id,position,tool,idempotency_key,input_bytes,intent_at,entered_at,held,waited_on_person,outcome) VALUES('withdrawal',?1,'browser_use',?2,0,?3,?4,?5,?6,'pending')", params![crate::store::sqlite_integer(position)?, format!("withdraw-{position}"),intent,entered,held,person])?;
             let update = record_outcome(tx,"withdrawal",position,Outcome::Withdrawn,Some("withdrawn"),200);
             if allowed { assert!(update?); } else { assert!(update.is_err(), "withdrawn requires dispatch and a hold at position {position}"); }
             Ok(())

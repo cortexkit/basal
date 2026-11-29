@@ -186,7 +186,7 @@ fn expired_inventory_trim_preserves_each_custodians_cursor() {
                 "SELECT COUNT(*),(SELECT through_seq FROM codemode_late_acks WHERE custodian='reserved:other')
                  FROM codemode_late_results WHERE expired=1 AND custodian='reserved:other'",
                 [],
-                |row| Ok((row.get::<_, usize>(0)?, row.get::<_, i64>(1)?)),
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
             )?)
         })
         .unwrap();

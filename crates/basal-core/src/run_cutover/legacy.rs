@@ -14,11 +14,7 @@ pub(super) fn visit(
     mut f: impl FnMut(Row) -> Result<()>,
 ) -> Result<()> {
     let mut statement = c.prepare(query)?;
-    let columns: Vec<String> = statement
-        .column_names()
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+    let columns: Vec<String> = statement.column_names().map(str::to_owned).collect();
     let mut cursor = statement.query(params)?;
     while let Some(row) = cursor.next()? {
         let mut value = Map::new();
@@ -151,7 +147,7 @@ pub(super) fn established(c: &Connection, call: &Row) -> Result<Option<Establish
     if let Some(row) = rows(
         c,
         "SELECT * FROM mailbox WHERE run_id=?1 AND position=?2",
-        rusqlite::params![id, position],
+        rusqlite::params![id, crate::store::sqlite_integer(position)?],
     )?
     .pop()
     {
@@ -167,7 +163,7 @@ pub(super) fn established(c: &Connection, call: &Row) -> Result<Option<Establish
     let receipts = rows(
         c,
         "SELECT * FROM quarantine WHERE run_id=?1 AND position=?2 AND reason='run_cancelled' ORDER BY seq",
-        rusqlite::params![id, position],
+        rusqlite::params![id, crate::store::sqlite_integer(position)?],
     )?;
     if let Some(first) = receipts.first() {
         let hash = blob32(first, "payload_hash")?;
@@ -234,5 +230,5 @@ pub(crate) fn inspect_prefix(c: &Connection, id: &str) -> Result<Vec<basal_proto
 }
 #[cfg(test)]
 pub(crate) fn inspect_size(c: &Connection, id: &str) -> Result<(u64, u64)> {
-    Ok(c.query_row("SELECT COUNT(*),COALESCE(SUM(args_bytes+request_bytes+COALESCE(value_bytes,(SELECT length(CAST(m.value AS BLOB)) FROM mailbox m WHERE m.run_id=j.run_id AND m.position=j.position),0)),0) FROM journal j WHERE run_id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?)))?)
+    Ok(c.query_row("SELECT COUNT(*),COALESCE(SUM(args_bytes+request_bytes+COALESCE(value_bytes,(SELECT length(CAST(m.value AS BLOB)) FROM mailbox m WHERE m.run_id=j.run_id AND m.position=j.position),0)),0) FROM journal j WHERE run_id=?1",[id],|r|Ok((crate::store::read_unsigned(r, 0)?,crate::store::read_unsigned(r, 1)?)))?)
 }

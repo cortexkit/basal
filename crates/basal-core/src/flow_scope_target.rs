@@ -184,7 +184,7 @@ impl Runtime {
             let reference: String = tx.query_row("SELECT 'target/'||lower(hex(randomblob(16)))", [], |row| row.get(0))?;
             tx.execute("INSERT INTO flow_scope_sessions(ref,epoch,flow_id,version,install_id,incarnation,agent_id,expires_at_ms)
                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-                params![reference,epoch,candidate.flow,candidate.version,candidate.install,candidate.incarnation,call.agent,expires_at_ms])?;
+                params![reference,crate::store::sqlite_integer(epoch)?,candidate.flow,candidate.version,candidate.install,crate::store::sqlite_integer(candidate.incarnation)?,call.agent,expires_at_ms])?;
             Ok(Some((reference, epoch, expires_at_ms)))
         }).map_err(store_error)?.ok_or_else(not_approved)?;
         drop(progress);
@@ -210,7 +210,7 @@ impl Runtime {
                     let Some(source) = source::one(conn, now, &candidate.flow, candidate.version)? else { return Ok(false); };
                     Ok(source.approved && source.install == candidate.install && source.incarnation == candidate.incarnation
                         && conn.query_row("SELECT EXISTS(SELECT 1 FROM flow_scope_sessions WHERE ref=?1 AND epoch=?2 AND ended_at_ms IS NULL AND expires_at_ms>?3)",
-                            params![reference, epoch, now], |row| row.get::<_, bool>(0))?)
+                            params![reference, crate::store::sqlite_integer(epoch)?, now], |row| row.get::<_, bool>(0))?)
                 }).map_err(store_error)?;
                 if current { Ok(()) } else { Err(not_approved()) }
             }),
@@ -243,7 +243,7 @@ impl Runtime {
             retire: Box::new(move || {
                 retire_rt.store().write(|tx| {
                     tx.execute("UPDATE flow_scope_sessions SET ended_at_ms=?3 WHERE ref=?1 AND epoch=?2 AND ended_at_ms IS NULL",
-                        params![retire_ref, epoch, retire_rt.config.clock.now_ms()])?;
+                        params![retire_ref, crate::store::sqlite_integer(epoch)?, retire_rt.config.clock.now_ms()])?;
                     Ok(())
                 }).map_err(store_error)?;
                 retire_rt.shared.signal.bump();

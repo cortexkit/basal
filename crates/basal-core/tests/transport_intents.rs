@@ -232,7 +232,7 @@ impl Fixture {
             })
             .collect()
     }
-    fn dispatches(&self) -> u64 {
+    fn dispatches(&self) -> i64 {
         self.store
             .as_ref()
             .unwrap()

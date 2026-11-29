@@ -127,7 +127,13 @@ pub fn describe_test_upgrade(rt: &crate::Runtime, manifest: &mut serde_json::Val
     };
     let earlier: bool = rt
         .store()
-        .read(|conn| Ok(conn.query_row(sql, rusqlite::params![id, version], |row| row.get(0))?))
+        .read(|conn| {
+            Ok(conn.query_row(
+                sql,
+                rusqlite::params![id, crate::store::sqlite_integer(version)?],
+                |row| row.get(0),
+            )?)
+        })
         .unwrap();
     if earlier && manifest.get("changes").is_none() {
         manifest["changes"] =

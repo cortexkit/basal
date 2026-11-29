@@ -47,7 +47,7 @@ fn old_worker_finishes_its_kv_writes_before_new_epoch_admission() {
             .read(|c| {
                 Ok(
                     c.query_row("SELECT count(*) FROM kv WHERE flow_id='values'", [], |r| {
-                        r.get::<_, usize>(0)
+                        r.get::<_, i64>(0)
                     })?,
                 )
             })

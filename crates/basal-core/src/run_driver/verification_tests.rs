@@ -140,14 +140,14 @@ fn cancel_racing_a_committed_group_cannot_project_or_fold_twice() {
             );
             assert_eq!(
                 c.query_row("SELECT count(*) FROM terminal_effects", [], |r| r
-                    .get::<_, u64>(0))?,
+                    .get::<_, i64>(0))?,
                 1
             );
             assert_eq!(
                 c.query_row(
                     "SELECT dispatches FROM rate_windows WHERE flow_id='flow'",
                     [],
-                    |r| r.get::<_, u64>(0)
+                    |r| r.get::<_, i64>(0)
                 )?,
                 1
             );

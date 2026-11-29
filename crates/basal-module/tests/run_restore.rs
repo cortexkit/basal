@@ -176,7 +176,7 @@ fn restored_runs_appear_in_diagnostics_and_operator_can_cancel_or_retrigger_with
             assert_eq!(
                 store
                     .read(|c| Ok(
-                        c.query_row("SELECT count(*) FROM live_runs", [], |r| r.get::<_, u64>(0))?
+                        c.query_row("SELECT count(*) FROM live_runs", [], |r| r.get::<_, i64>(0))?
                     ))
                     .unwrap(),
                 0

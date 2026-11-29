@@ -93,7 +93,7 @@ INSERT INTO outbox(at,kind,flow_id,recipient,body) VALUES (1,'flow.disabled','f'
     .into_iter()
     .enumerate()
     {
-        conn.execute("INSERT INTO journal(run_id,position,kind_code,args,args_digest,idempotency_key,class,dispatch,issued_generation,unknown_reason,refusal,retry_not_before,refusal_detail) VALUES ('r',?1,1,'{}',zeroblob(32),?2,'query',?3,1,?4,?5,?6,?7)",params![p as i64+1,format!("dispatch:{state}"),state,(state=="unknown").then_some("connection_lost"),(state=="deferred").then_some("scope_ended"),(state=="deferred").then_some(1),(state=="deferred").then_some(r#"{"reason":"scope_ended","provider":"mock","action":"send"}"#)]).unwrap();
+        conn.execute("INSERT INTO journal(run_id,position,kind_code,args,args_digest,idempotency_key,class,dispatch,issued_generation,unknown_reason,refusal,retry_not_before,refusal_detail) VALUES ('r',?1,1,'{}',zeroblob(32),?2,'query',?3,1,?4,?5,?6,?7)",params![i64::try_from(p).unwrap()+1,format!("dispatch:{state}"),state,(state=="unknown").then_some("connection_lost"),(state=="deferred").then_some("scope_ended"),(state=="deferred").then_some(1),(state=="deferred").then_some(r#"{"reason":"scope_ended","provider":"mock","action":"send"}"#)]).unwrap();
     }
     conn.execute_batch(r#"
 INSERT INTO broca_calls VALUES ('ready','r',1,'{"acknowledged":false,"deferred":false}');
@@ -105,19 +105,19 @@ INSERT INTO broca_calls VALUES ('acknowledged-deferred','r',4,'{"acknowledged":t
         .into_iter()
         .enumerate()
     {
-        conn.execute("INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,state,approval_ref,installed_at) VALUES ('f',?1,zeroblob(32),'{}','return 1','operator',?2,?3,1)",params![version as i64+1,state,(state!="validated").then_some("approval")]).unwrap();
+        conn.execute("INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,state,approval_ref,installed_at) VALUES ('f',?1,zeroblob(32),'{}','return 1','operator',?2,?3,1)",params![i64::try_from(version).unwrap()+1,state,(state!="validated").then_some("approval")]).unwrap();
     }
     for (version, state) in ["pending", "approved", "rejected", "stale"]
         .into_iter()
         .enumerate()
     {
-        conn.execute("INSERT INTO install_cards(card_id,flow_id,version,code_hash,author,card,state,decided_by,created_at) VALUES (?1,'f',?2,zeroblob(32),'operator','{}',?1,?3,1)",params![state,version as i64+1,(state!="pending").then_some("operator")]).unwrap();
+        conn.execute("INSERT INTO install_cards(card_id,flow_id,version,code_hash,author,card,state,decided_by,created_at) VALUES (?1,'f',?2,zeroblob(32),'operator','{}',?1,?3,1)",params![state,i64::try_from(version).unwrap()+1,(state!="pending").then_some("operator")]).unwrap();
     }
     for (instance, state) in ["open", "applied", "declined", "expired", "stale"]
         .into_iter()
         .enumerate()
     {
-        conn.execute("INSERT INTO decision_cards(dedup_key,kind,flow_id,version,instance,card,state,created_at,answered_at) VALUES (?1,'reenable','f',1,?2,'{}',?1,1,?3)",params![state,instance as i64+1,(state!="open").then_some(2)]).unwrap();
+        conn.execute("INSERT INTO decision_cards(dedup_key,kind,flow_id,version,instance,card,state,created_at,answered_at) VALUES (?1,'reenable','f',1,?2,'{}',?1,1,?3)",params![state,i64::try_from(instance).unwrap()+1,(state!="open").then_some(2)]).unwrap();
     }
     let tables = conn
         .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")

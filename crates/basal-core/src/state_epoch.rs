@@ -44,7 +44,7 @@ pub(crate) fn reset(tx: &Transaction, flow_id: &str, manifest: &str, now: i64) -
             "UPDATE flows SET state_epoch=?2,last_state_reset_at=?3 WHERE flow_id=?1",
             params![flow_id, new_epoch, now],
         )?;
-        tx.execute("INSERT INTO state_resets(flow_id,old_epoch,new_epoch,keys_cleared,at) VALUES (?1,?2,?3,?4,?5)", params![flow_id, old_epoch, new_epoch, keys_cleared, now])?;
+        tx.execute("INSERT INTO state_resets(flow_id,old_epoch,new_epoch,keys_cleared,at) VALUES (?1,?2,?3,?4,?5)", params![flow_id, old_epoch, new_epoch, crate::store::sqlite_integer(keys_cleared)?, now])?;
     }
     Ok(())
 }

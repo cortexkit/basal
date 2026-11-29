@@ -27,10 +27,10 @@ fn live_admissions(conn: &Connection) -> crate::Result<BTreeMap<String, EpochLsn
         Ok((
             r.get(0)?,
             EpochLsn {
-                log_epoch: r.get(1)?,
+                log_epoch: crate::store::read_unsigned(r, 1)?,
                 lsn: Lsn {
-                    sequence: r.get(2)?,
-                    offset: r.get(3)?,
+                    sequence: crate::store::read_unsigned(r, 2)?,
+                    offset: crate::store::read_unsigned(r, 3)?,
                 },
             },
         ))
@@ -93,7 +93,7 @@ impl SegmentRegistry for SqliteRegistry {
             .read(|conn| {
                 let fence: u64 =
                     conn.query_row("SELECT epoch FROM cortexkit_fence WHERE id=0", [], |r| {
-                        r.get(0)
+                        crate::store::read_unsigned(r, 0)
                     })?;
                 Ok(fence <= expected)
             })

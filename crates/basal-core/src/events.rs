@@ -305,7 +305,7 @@ pub(crate) fn offer_with(
     let queued: usize = tx.query_row(
         "SELECT COUNT(*) FROM event_receipts WHERE flow_id=?1 AND state='backlog'",
         [flow],
-        |r| r.get(0),
+        |r| crate::store::read_unsigned(r, 0),
     )?;
     let outcome = if queued == 0 {
         admit(notice.trigger()?)?

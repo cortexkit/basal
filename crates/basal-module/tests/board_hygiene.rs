@@ -886,14 +886,15 @@ fn kv_limit_refusal_does_not_stop_other_digest_updates() {
     assert_eq!(t.run(BASE).len(), 2);
     t.f.module.rt.store().write(|tx| {
         tx.execute("DELETE FROM kv WHERE key='nudge:ag_a:eta_passed'", [])?;
-        let mut total: usize = tx.query_row("SELECT SUM(bytes) FROM kv", [], |r| r.get(0))?;
+        let total: i64 = tx.query_row("SELECT SUM(bytes) FROM kv", [], |r| r.get(0))?;
+        let mut total = usize::try_from(total).unwrap();
         for n in 0..32 {
             let key = format!("padding:{n}");
             let remaining = 1024 * 1024 - 16 - total;
             if remaining <= key.len() + 2 { break; }
             let value = json!("x".repeat((remaining - key.len() - 2).min(63_000))).to_string();
             let size = key.len() + value.len(); total += size;
-            tx.execute("INSERT INTO kv(flow_id,key,value,bytes,revision) VALUES('board-hygiene',?1,?2,?3,1)", rusqlite::params![key,value,size])?;
+            tx.execute("INSERT INTO kv(flow_id,key,value,bytes,revision) VALUES('board-hygiene',?1,?2,?3,1)", rusqlite::params![key,value,i64::try_from(size).unwrap()])?;
         }
         Ok(())
     }).unwrap();

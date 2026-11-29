@@ -214,7 +214,7 @@ impl RecoveredHosts {
                 .query_map([], |r| {
                     Ok(Stranded {
                         run_id: r.get(0)?,
-                        position: r.get(1)?,
+                        position: crate::store::read_unsigned(r, 1)?,
                         state: r.get(2)?,
                         detail: r.get(3)?,
                         flow_id: r.get(4)?,

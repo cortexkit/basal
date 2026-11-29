@@ -1,5 +1,5 @@
 //! Ephemeral inspection for dry runs; ordinary runtimes keep summaries only.
-use crate::{Config, CoreError, Durability, Hooks, Result, Runtime, Store, channel::WorkerSource};
+use crate::{Config, CoreError, Hooks, Result, Runtime, Store, channel::WorkerSource};
 use std::{
     ops::Deref,
     path::{Path, PathBuf},
@@ -81,10 +81,7 @@ impl Runtime {
             std::fs::set_permissions(&scratch.directory, std::fs::Permissions::from_mode(0o700))
                 .map_err(|e| CoreError::Store(e.to_string()))?;
         }
-        let store = Arc::new(Store::open(
-            scratch.directory.join("scratch.db"),
-            Durability::default(),
-        )?);
+        let store = Arc::new(Store::open_dry_run(&scratch.directory)?);
         let runtime = Self::new(store, host, catalog, hooks, source, config)?;
         runtime
             .shared

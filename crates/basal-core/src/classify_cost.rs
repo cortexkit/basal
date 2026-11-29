@@ -202,6 +202,7 @@ pub fn reserve(
             message: "model tool arguments must be an object".into(),
         }));
     }
+    let position = crate::store::sqlite_integer(position)?;
     let saved: Option<String> = tx
         .query_row(
             "SELECT args FROM classify_costs WHERE kind=?1 AND run_id=?2 AND position=?3",
@@ -333,6 +334,7 @@ pub fn settle(
     value: Option<&Value>,
     code: Option<&str>,
 ) -> crate::Result<()> {
+    let position = crate::store::sqlite_integer(position)?;
     let reserved: Option<f64> = tx.query_row("SELECT reserved FROM classify_costs WHERE kind=?1 AND run_id=?2 AND position=?3 AND charged IS NULL",
         params![kind,run,position], |r| r.get(0)).optional()?;
     let Some(reserved) = reserved else {
@@ -390,9 +392,10 @@ mod tests {
         value: Option<&Value>,
         code: Option<&str>,
     ) -> f64 {
+        let sql_position = i64::try_from(position).unwrap();
         conn.execute(
             "INSERT INTO classify_costs(kind,run_id,position,flow_id,created_at,reserved,args) VALUES ('program','r',?1,NULL,0,0.10,'{}')",
-            params![position],
+            params![sql_position],
         )
         .unwrap();
         let tx = conn.transaction().unwrap();
@@ -400,7 +403,7 @@ mod tests {
         tx.commit().unwrap();
         conn.query_row(
             "SELECT charged FROM classify_costs WHERE kind='program' AND run_id='r' AND position=?1",
-            params![position],
+            params![sql_position],
             |row| row.get(0),
         )
         .unwrap()

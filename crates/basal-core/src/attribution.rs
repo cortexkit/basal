@@ -136,6 +136,9 @@ pub fn program_session(tx: &Transaction<'_>, run_id: &str, session: &str, now: i
 
 /// A read transaction fixes the high-water mark and page to one snapshot.
 pub fn read(conn: &Connection, after: i64, limit: usize) -> Result<Value> {
+    let fetch = crate::store::sqlite_integer(limit)?
+        .checked_add(1)
+        .ok_or_else(|| CoreError::Invalid(format!("attribution page limit {limit}")))?;
     let tx = conn.unchecked_transaction()?;
     let through: i64 = tx.query_row(
         "SELECT COALESCE(MAX(seq),0) FROM attribution_facts",
@@ -145,7 +148,7 @@ pub fn read(conn: &Connection, after: i64, limit: usize) -> Result<Value> {
     let mut stmt =
         tx.prepare("SELECT seq,body FROM attribution_facts WHERE seq>?1 ORDER BY seq LIMIT ?2")?;
     let mut rows = stmt
-        .query_map(params![after, limit as i64 + 1], |r| {
+        .query_map(params![after, fetch], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;

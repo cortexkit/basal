@@ -527,8 +527,9 @@ fn probe_maps_transaction_pages_to_tables_and_indexes_and_reconciles_gaps() {
     std::fs::create_dir_all(&dir).unwrap();
     let store = Store::open(dir.join("core.db"), Durability::default()).unwrap();
     let page_size = store
-        .read(|conn| Ok(conn.pragma_query_value(None, "page_size", |row| row.get::<_, u64>(0))?))
+        .read(|conn| Ok(conn.pragma_query_value(None, "page_size", |row| row.get::<_, i64>(0))?))
         .unwrap();
+    let page_size = u64::try_from(page_size).unwrap();
     assert_eq!(page_size, 1024);
     checkpoint_unmeasured(&store);
     let probe = Probe::start(&store, dir.join("core.db-wal"), 1000);

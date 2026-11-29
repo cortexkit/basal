@@ -164,11 +164,7 @@ pub(super) fn other_values_fingerprint(
         let mut s = c
             .prepare(&format!("SELECT * FROM \"{quoted}\""))
             .map_err(|e| e.to_string())?;
-        let columns = s
-            .column_names()
-            .into_iter()
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
+        let columns = s.column_names().map(str::to_owned).collect::<Vec<_>>();
         hash.update(
             serde_json::to_string(&columns)
                 .map_err(|e| e.to_string())?

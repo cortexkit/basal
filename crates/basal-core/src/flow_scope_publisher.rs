@@ -50,7 +50,7 @@ struct Plan {
 pub(super) fn epoch(conn: &Connection) -> Result<u64> {
     Ok(conn.query_row(
         "UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='flow_scope_epoch' RETURNING CAST(value AS INTEGER)",
-        [], |row| row.get(0),
+        [], |row| crate::store::read_unsigned(row, 0),
     )?)
 }
 
@@ -337,7 +337,7 @@ fn plan(
         })
         .collect::<BTreeMap<_, _>>();
     let active = tx.prepare("SELECT ref,epoch,install_id,incarnation,expires_at_ms FROM flow_scope_sessions WHERE ended_at_ms IS NULL")?
-        .query_map([], |row| Ok((row.get::<_,String>(0)?,row.get::<_,u64>(1)?,row.get::<_,String>(2)?, row.get::<_,u64>(3)?,row.get::<_,Option<i64>>(4)?)))?
+        .query_map([], |row| Ok((row.get::<_,String>(0)?,crate::store::read_unsigned::<u64>(row, 1)?,row.get::<_,String>(2)?, crate::store::read_unsigned::<u64>(row, 3)?,row.get::<_,Option<i64>>(4)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let eligible_installs = heads
         .values()
@@ -356,12 +356,12 @@ fn plan(
         } else {
             tx.execute(
                 "UPDATE flow_scope_sessions SET ended_at_ms=?3 WHERE ref=?1 AND epoch=?2",
-                params![reference, epoch, now],
+                params![reference, crate::store::sqlite_integer(epoch)?, now],
             )?;
         }
     }
     let ends = tx.prepare("SELECT ref,epoch FROM flow_scope_sessions WHERE ended_at_ms IS NOT NULL AND end_sent=0 ORDER BY ref,epoch")?
-        .query_map([], |r| Ok(ScopeEnd::new(r.get::<_,String>(0)?,r.get(1)?)))?
+        .query_map([], |r| Ok(ScopeEnd::new(r.get::<_,String>(0)?,crate::store::read_unsigned(r, 1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     // Only the most recent end of a ref can still be held on the daemon.
     let ends = ends
@@ -375,7 +375,7 @@ fn plan(
             None => {
                 let epoch = epoch(tx)?;
                 tx.execute("INSERT INTO flow_scope_sessions(ref,epoch,flow_id,version,install_id,incarnation) VALUES(?1,?2,?3,?4,?5,?6)",
-                    params![reference,epoch,source.flow,source.version,source.install,source.incarnation])?;
+                    params![reference,crate::store::sqlite_integer(epoch)?,source.flow,source.version,source.install,crate::store::sqlite_integer(source.incarnation)?])?;
                 epoch
             }
         };
@@ -421,7 +421,7 @@ impl ScopePublisher {
         if !plan.ends.is_empty() {
             rt.store().write(|tx| {
                 for end in &plan.ends {
-                    tx.execute("UPDATE flow_scope_sessions SET end_sent=1 WHERE ref=?1 AND epoch<=?2 AND ended_at_ms IS NOT NULL", params![end.scope_ref,end.scope_epoch])?;
+                    tx.execute("UPDATE flow_scope_sessions SET end_sent=1 WHERE ref=?1 AND epoch<=?2 AND ended_at_ms IS NOT NULL", params![end.scope_ref,crate::store::sqlite_integer(end.scope_epoch)?])?;
                 }
                 Ok(())
             }).map_err(store_unavailable)?;
@@ -506,13 +506,19 @@ pub(super) fn reusable_target(
                 source.flow,
                 source.version,
                 source.install,
-                source.incarnation,
+                crate::store::sqlite_integer(source.incarnation)?,
                 call.agent,
                 now,
                 call.expires_at_ms,
                 pin
             ],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    crate::store::read_unsigned(row, 1)?,
+                    row.get(2)?,
+                ))
+            },
         )
         .optional()?)
 }

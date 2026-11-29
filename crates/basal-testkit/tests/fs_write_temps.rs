@@ -595,7 +595,7 @@ fn seed_legacy_write(world: &World, files: &Files) {
         tx.execute("INSERT INTO run_snapshots(snapshot_id,flow_id,flow_version,code_hash,script,manifest) VALUES(1,'flow-test',1,?1,?2,?3)", params![hash.as_slice(), script, manifest])?;
         tx.execute("INSERT INTO runs(run_id,flow_id,trigger_id,attempt,trigger,snapshot_id,code_hash,state,admitted_at,ended_at,flow_version,admit_seq,generation) VALUES('legacy-fs-write','flow-test','legacy-write',0,'{}',1,?1,'succeeded',1,2,1,1,1)", [hash.as_slice()])?;
         tx.execute("INSERT INTO trigger_inbox VALUES('flow-test','legacy-write',0,'legacy-fs-write',1)", [])?;
-        tx.execute("INSERT INTO journal(run_id,position,kind_code,args_digest,idempotency_key,class,dispatch,attempts,settlement,payload_hash,delivery_order,issued_generation,args_bytes,request_bytes,value_bytes) VALUES('legacy-fs-write',0,?1,?2,'legacy-fs-key','keyed_mutation','sent',1,'fulfilled',?3,0,1,?4,?5,4)", params![Primitive::FsWrite.code(), digest.0.as_slice(), payload.as_slice(), args.len(), request.len()])?;
+        tx.execute("INSERT INTO journal(run_id,position,kind_code,args_digest,idempotency_key,class,dispatch,attempts,settlement,payload_hash,delivery_order,issued_generation,args_bytes,request_bytes,value_bytes) VALUES('legacy-fs-write',0,?1,?2,'legacy-fs-key','keyed_mutation','sent',1,'fulfilled',?3,0,1,?4,?5,4)", params![Primitive::FsWrite.code(), digest.0.as_slice(), payload.as_slice(), i64::try_from(args.len()).unwrap(), i64::try_from(request.len()).unwrap()])?;
         tx.execute("INSERT INTO journal_payloads VALUES('legacy-fs-write',0,?1,?2,'true')", params![args.as_str(), request])?;
         Ok(())
     }).unwrap();

@@ -26,7 +26,7 @@ impl Fixture {
     fn add(&self, id: &str, ended: i64) {
         self.store.write(|tx| add_run(tx, id, ended)).unwrap();
     }
-    fn count(&self, table: &str) -> usize {
+    fn count(&self, table: &str) -> i64 {
         self.store
             .read(|c| Ok(c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?))
             .unwrap()

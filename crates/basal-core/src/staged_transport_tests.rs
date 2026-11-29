@@ -262,7 +262,7 @@ fn cancelling_a_deferred_provider_call_commits_and_delivers_its_refusal_receipt(
                 c.query_row(
                     "SELECT COUNT(*) FROM outbox WHERE kind='refusal_committed'",
                     [],
-                    |r| r.get::<_, u64>(0)
+                    |r| r.get::<_, i64>(0)
                 )?,
                 0
             );

@@ -227,7 +227,7 @@ fn rig_readers_observe_a_real_retained_staged_run() {
                 c.query_row(
                     "SELECT COUNT(*) FROM sqlite_schema WHERE name='runs'",
                     [],
-                    |r| r.get::<_, u64>(0)
+                    |r| r.get::<_, i64>(0)
                 )?,
                 0
             );

@@ -82,7 +82,7 @@ impl Runtime {
             Ok(Diagnostics {
                 done: done(conn)?,
                 owed: conn.query_row("SELECT count(*) FROM owed_card_refiles", [], |row| {
-                    row.get(0)
+                    crate::store::read_unsigned(row, 0)
                 })?,
                 findings: encoded
                     .map(|s| serde_json::from_str(&s))

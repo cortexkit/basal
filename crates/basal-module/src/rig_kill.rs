@@ -343,7 +343,7 @@ mod actor_reader_tests {
                     c.query_row(
                         "SELECT COUNT(*) FROM sqlite_schema WHERE name='journal'",
                         [],
-                        |r| r.get::<_, u64>(0)
+                        |r| r.get::<_, i64>(0)
                     )?,
                     0
                 );

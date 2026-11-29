@@ -98,9 +98,10 @@ impl CoreStore {
     pub fn codemode_scope(&self, run_id: &str) -> Result<Option<Value>, String> {
         let c = open(&self.path)?;
         let row = c.query_row("SELECT agent_id,scope_ref,scope_epoch,catalog_json,lifecycle,end_settled FROM codemode_run_scope WHERE run_id=?1", [run_id], |r| Ok((
-            r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, u64>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, bool>(5)?
+            r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, bool>(5)?
         ))).optional().map_err(|e| e.to_string())?;
         row.map(|(agent,reference,epoch,catalog,lifecycle,settled)| {
+            let epoch = u64::try_from(epoch).map_err(|_| format!("invalid scope epoch {epoch}"))?;
             let catalog: Value = serde_json::from_str(&catalog).map_err(|e| e.to_string())?;
         // The synthesized owner mirrors the rig core's module id. Change it
         // when the rig's core is renamed; the stored scope row has no owner.

@@ -383,7 +383,11 @@ pub fn summarize(rt: &Runtime, mock: &MockHost, run_id: &str) -> Result<Summary,
         // a discarded lazy tail is not part of the run's replayable call set.
         let rows: i64 = c.query_row(
             "SELECT COUNT(*) FROM rig_calls WHERE run_id=?1 AND position<?2",
-            rusqlite::params![run_id, calls.len() as i64],
+            rusqlite::params![
+                run_id,
+                i64::try_from(calls.len())
+                    .map_err(|_| basal_core::CoreError::Invalid("too many calls".into()))?
+            ],
             |r| r.get(0),
         )?;
         let mut stmt =

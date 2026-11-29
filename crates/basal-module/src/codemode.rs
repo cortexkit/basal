@@ -521,7 +521,7 @@ impl Codemode {
     fn head(&self, custodian: &str) -> Result<u64, ErrorBody> {
         self.store.read(|conn| Ok(conn.query_row(
             "SELECT MAX(COALESCE((SELECT MAX(seq) FROM codemode_late_results WHERE custodian=?1),0),COALESCE((SELECT MAX(through_seq) FROM codemode_late_acks WHERE custodian=?1),0))",
-            [custodian],|row| row.get(0))?)).map_err(storage)
+            [custodian],read_late_sequence)?)).map_err(storage)
     }
 
     fn late(&self, context: &crate::tool::Context, arguments: Value) -> Result<Value, ErrorBody> {
@@ -538,13 +538,16 @@ impl Codemode {
         let limit = request.limit.unwrap_or(100).clamp(1, 1000) as usize;
         let since = request.since.map_or(0, |cursor| cursor.seq);
         let rows = self.store.read(|conn| {
+            let sql_since = sql_integer(since)?;
+            let sql_limit = i64::try_from(limit + 1)
+                .map_err(|_| CoreError::Invalid(format!("late result limit {limit} is too large")))?;
             // A backlog may exceed one maintenance batch. Do not return any
             // overdue bodies even if their rows have not been reduced yet.
             let mut statement = conn.prepare(&format!(
                 "SELECT seq, CASE WHEN expired=0 AND settled_at<=?4 THEN {EXPIRED_ENTRY} ELSE entry END
                  FROM codemode_late_results WHERE custodian=?1 AND seq>?2 ORDER BY seq LIMIT ?3",
             ))?;
-            Ok(statement.query_map(rusqlite::params![custodian,since,limit + 1,late_cutoff(&self.clock)],|row| Ok((row.get::<_,u64>(0)?,row.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)
+            Ok(statement.query_map(rusqlite::params![custodian,sql_since,sql_limit,late_cutoff(&self.clock)],|row| Ok((read_late_sequence(row)?,row.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)
         }).map_err(storage)?;
         let more = rows.len() > limit;
         let mut cursor = since;
@@ -572,8 +575,9 @@ impl Codemode {
             Some(&request.through),
         )?;
         self.store.write(|tx| {
-            tx.execute("INSERT INTO codemode_late_acks(custodian,through_seq) VALUES (?1,?2) ON CONFLICT(custodian) DO UPDATE SET through_seq=MAX(through_seq,excluded.through_seq)",rusqlite::params![custodian,request.through.seq])?;
-            tx.execute("DELETE FROM codemode_late_results WHERE custodian=?1 AND seq<=?2",rusqlite::params![custodian,request.through.seq])?;
+            let through = sql_integer(request.through.seq)?;
+            tx.execute("INSERT INTO codemode_late_acks(custodian,through_seq) VALUES (?1,?2) ON CONFLICT(custodian) DO UPDATE SET through_seq=MAX(through_seq,excluded.through_seq)",rusqlite::params![custodian,through])?;
+            tx.execute("DELETE FROM codemode_late_results WHERE custodian=?1 AND seq<=?2",rusqlite::params![custodian,through])?;
             Ok(())
         }).map_err(storage)?;
         Ok(json!({}))
@@ -1173,7 +1177,7 @@ fn publish_result(
     Ok(())
 }
 
-const LATE_BATCH: usize = 128;
+const LATE_BATCH: i64 = 128;
 const EXPIRED_ENTRY: &str = "json_set(json_remove(entry,'$.result'),'$.kind','expired',
     '$.reduced',json('true'),'$.outcome','expired')";
 
@@ -1181,6 +1185,16 @@ fn late_cutoff(clock: &Clock) -> i64 {
     clock
         .now_ms()
         .saturating_sub(basal_core::codemode::retention::RETENTION_MS)
+}
+
+fn read_late_sequence(row: &rusqlite::Row<'_>) -> rusqlite::Result<u64> {
+    let value: i64 = row.get(0)?;
+    u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, value))
+}
+
+fn sql_integer(value: u64) -> Result<i64, CoreError> {
+    i64::try_from(value)
+        .map_err(|_| CoreError::Invalid(format!("SQLite integer out of range: {value}")))
 }
 
 fn trim_late(
@@ -1191,6 +1205,7 @@ fn trim_late(
 ) -> Result<(), CoreError> {
     let expired = scope.is_none();
     let (reference, epoch) = scope.unzip();
+    let epoch = epoch.map(sql_integer).transpose()?;
     // Only this feed's affected partition can have crossed its inventory cap.
     let mut trim = tx.prepare(
         "DELETE FROM codemode_late_results WHERE seq IN (
@@ -1412,12 +1427,13 @@ mod tests {
                 Ok(conn.query_row(
                     "SELECT COUNT(*) FROM codemode_late_results WHERE expired=1",
                     [],
-                    |r| r.get::<_, usize>(0),
+                    |r| r.get::<_, i64>(0),
                 )?)
             })
             .unwrap();
         assert_eq!(expired, LATE_BATCH);
-        for _ in 0..(2_000 - LATE_BATCH).div_ceil(LATE_BATCH) {
+        let batch = usize::try_from(LATE_BATCH).unwrap();
+        for _ in 0..(2_000 - batch).div_ceil(batch) {
             maintain_late(&store, &clock).unwrap();
         }
         store

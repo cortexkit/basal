@@ -94,9 +94,10 @@ pub struct Probe<'a> {
 
 impl<'a> Probe<'a> {
     pub fn start(store: &'a basal_core::Store, wal: PathBuf, threshold: c_int) -> Self {
-        let page_size = store
+        let page_size: i64 = store
             .read(|conn| Ok(conn.query_row("PRAGMA page_size", [], |row| row.get(0))?))
             .unwrap();
+        let page_size = u64::try_from(page_size).unwrap();
         let initial_io = Io::read();
         let probe = Self {
             store,
@@ -142,7 +143,7 @@ impl<'a> Probe<'a> {
             assert_eq!(
                 ffi::sqlite3_trace_v2(
                     conn.handle(),
-                    (ffi::SQLITE_TRACE_STMT | ffi::SQLITE_TRACE_PROFILE) as u32,
+                    ffi::SQLITE_TRACE_STMT | ffi::SQLITE_TRACE_PROFILE,
                     Some(trace),
                     context,
                 ),
@@ -273,17 +274,17 @@ unsafe extern "C" fn trace(
             || sql.starts_with("PRAGMA");
         let mutex = unsafe { &*context.cast::<Mutex<State>>() };
         let mut state = mutex.lock().unwrap();
-        if event == ffi::SQLITE_TRACE_STMT as u32
+        if event == ffi::SQLITE_TRACE_STMT
             && (sql.starts_with("BEGIN") || (!readonly && !control && autocommit))
         {
             state.last_key = None;
             state.transaction_start = Io::thread_writes();
             state.transaction_checkpoint_bytes = 0;
         }
-        if event == ffi::SQLITE_TRACE_STMT as u32 && !readonly && !control {
+        if event == ffi::SQLITE_TRACE_STMT && !readonly && !control {
             state.statements.push(sql.clone());
         }
-        if event == ffi::SQLITE_TRACE_PROFILE as u32
+        if event == ffi::SQLITE_TRACE_PROFILE
             && (sql.starts_with("COMMIT") || (!readonly && !control && autocommit))
         {
             let now = Io::read().writes;
@@ -362,7 +363,7 @@ unsafe extern "C" fn wal(
         unsafe {
             ffi::sqlite3_trace_v2(
                 db,
-                (ffi::SQLITE_TRACE_STMT | ffi::SQLITE_TRACE_PROFILE) as u32,
+                ffi::SQLITE_TRACE_STMT | ffi::SQLITE_TRACE_PROFILE,
                 Some(trace),
                 context,
             );

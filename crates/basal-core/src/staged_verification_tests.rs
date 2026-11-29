@@ -83,7 +83,7 @@ fn restore_case(case: RestoreCase, cut: Option<Boundary>) {
     let store = Arc::new(Store::open(root.join("store.db"), Durability::default()).unwrap());
     let before_epoch = store.read(sql::meta).unwrap().log_epoch;
     let original_rows = store
-        .read(|c| Ok(c.query_row("SELECT count(*) FROM live_runs", [], |r| r.get::<_, u64>(0))?))
+        .read(|c| Ok(c.query_row("SELECT count(*) FROM live_runs", [], |r| r.get::<_, i64>(0))?))
         .unwrap();
     assert_eq!(original_rows, 2);
     let epoch_dir = root.join("run-log").join(format!("e{before_epoch}"));
@@ -207,7 +207,7 @@ fn restore_case(case: RestoreCase, cut: Option<Boundary>) {
     let replacement_id = replacement.run_id().unwrap();
     assert_ne!(replacement_id, ids[1]);
     assert!(hosts.registry().get(replacement_id).is_some());
-    let registered = hosts.registry().snapshot().len() as u64;
+    let registered = i64::try_from(hosts.registry().snapshot().len()).unwrap();
     store
         .read(|c| {
             for id in &ids {
@@ -226,7 +226,7 @@ fn restore_case(case: RestoreCase, cut: Option<Boundary>) {
                 c.query_row(
                     "SELECT count(*) FROM live_runs WHERE history_lost=0",
                     [],
-                    |r| r.get::<_, u64>(0)
+                    |r| r.get::<_, i64>(0)
                 )?,
                 registered
             );

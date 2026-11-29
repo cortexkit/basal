@@ -70,11 +70,11 @@ fn migration_50_preserves_outbox_and_admits_exact_lifecycle_event_set() {
         .map(|name| name.trim().trim_matches('\''))
         .collect::<Vec<_>>();
     assert_eq!(events, crate::template_events::EVENTS);
-    for (offset, event) in events.iter().enumerate() {
+    for (sequence, event) in (10_i64..).zip(&events) {
         conn.execute(
             "INSERT INTO template_event_outbox(flow_id,seq,event_name,body,retry_at)
              VALUES ('f',?1,?2,'{}',100)",
-            rusqlite::params![10 + offset as i64, event],
+            rusqlite::params![sequence, event],
         )
         .unwrap();
     }

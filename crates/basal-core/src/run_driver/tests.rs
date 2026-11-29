@@ -2016,7 +2016,7 @@ fn successful_remote_receipt_keeps_hash_metadata_without_call_payloads() {
     a.release(&[0]).unwrap().unwrap();
     a.finish(f.terminal(RunState::Succeeded)).unwrap();
     f.store.read(|c| {
-        let (receipts,calls):(String,u64)=c.query_row("SELECT receipts,(SELECT COUNT(*) FROM run_calls WHERE run_id=run_history.run_id) FROM run_history WHERE run_id=?1",[&f.live.run_id],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        let (receipts,calls):(String,i64)=c.query_row("SELECT receipts,(SELECT COUNT(*) FROM run_calls WHERE run_id=run_history.run_id) FROM run_history WHERE run_id=?1",[&f.live.run_id],|r|Ok((r.get(0)?,r.get(1)?)))?;
         assert_eq!(calls,0);
         assert!(!receipts.contains("PRIVATE-RECEIPT-VALUE"));
         assert!(!receipts.contains("frozen"));

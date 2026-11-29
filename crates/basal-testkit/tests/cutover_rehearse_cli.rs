@@ -86,7 +86,7 @@ fn cutover_rehearse_cli_crash_resume() {
     let request = json!({"args":{"path":target},"grant":{"roots":[outside]}}).to_string();
     let store = Store::open(root.join("store.db"), Durability::throwaway()).unwrap();
     store.write(|tx| {
-        tx.execute("INSERT INTO journal(run_id,position,kind_code,module,op,args_digest,idempotency_key,class,dispatch,attempts,handle,issued_generation,args_bytes,request_bytes) VALUES('live',0,?1,NULL,NULL,?2,'unsafe','keyed_mutation','accepted',1,'unsafe',1,2,?3)", rusqlite::params![i64::from(basal_proto::Primitive::FsWrite.code()), [0u8;32].as_slice(), request.len()])?;
+        tx.execute("INSERT INTO journal(run_id,position,kind_code,module,op,args_digest,idempotency_key,class,dispatch,attempts,handle,issued_generation,args_bytes,request_bytes) VALUES('live',0,?1,NULL,NULL,?2,'unsafe','keyed_mutation','accepted',1,'unsafe',1,2,?3)", rusqlite::params![i64::from(basal_proto::Primitive::FsWrite.code()), [0u8;32].as_slice(), i64::try_from(request.len()).unwrap()])?;
         tx.execute("INSERT INTO journal_payloads VALUES('live',0,'{}',?1,NULL)", [&request])?;
         Ok(())
     }).unwrap();

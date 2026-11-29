@@ -401,7 +401,7 @@ fn settled_receipts_keep_source_provenance_only_in_the_transient_migration_audit
                 .read(|c| Ok(c.query_row(
                     "SELECT COUNT(*) FROM meta WHERE key='migration_audit'",
                     [],
-                    |r| r.get::<_, u64>(0)
+                    |r| r.get::<_, i64>(0)
                 )?))
                 .unwrap(),
             0
@@ -457,12 +457,12 @@ fn migrated_broca_deletion_cleans_waits_and_wakes_after_preserving_them_during_r
                     c.query_row(
                         "SELECT COUNT(*) FROM broca_waits WHERE send_id='key:live'",
                         [],
-                        |r| r.get::<_, u64>(0),
+                        |r| r.get::<_, i64>(0),
                     )?,
                     c.query_row(
                         "SELECT COUNT(*) FROM broca_wakes WHERE send_id='key:live'",
                         [],
-                        |r| r.get::<_, u64>(0),
+                        |r| r.get::<_, i64>(0),
                     )?,
                 ))
             })
@@ -552,7 +552,7 @@ fn migrated_success_receipts_exclude_legacy_call_values() {
     let hash = crate::ids::payload_hash(Settlement::Fulfilled, &value);
     store.write(|tx|{
         tx.execute("UPDATE journal_payloads SET value=?1 WHERE run_id='success' AND position=0",[value.as_str()])?;
-        tx.execute("UPDATE journal SET payload_hash=?1,value_bytes=?2 WHERE run_id='success' AND position=0",params![hash.as_slice(),value.len() as u64])?;
+        tx.execute("UPDATE journal SET payload_hash=?1,value_bytes=?2 WHERE run_id='success' AND position=0",params![hash.as_slice(),crate::store::sqlite_integer(value.len())?])?;
         Ok(())
     }).unwrap();
     f.migration(Arc::new(NoHooks)).run().unwrap();

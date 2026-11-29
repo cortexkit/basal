@@ -132,9 +132,9 @@ impl<R: LogRecord> RunLog<R> {
             observe::<R>(&config.directory, &mut max_sequence, &mut next_run)?;
             store.write(|tx| {
                 let mut state = sql::meta(tx)?;
-                let max_registered: Option<u64> = tx.query_row("SELECT MAX(seq) FROM run_log_segments", [], |r| r.get(0))?;
+                let max_registered: Option<u64> = tx.query_row("SELECT MAX(seq) FROM run_log_segments", [], |r| crate::store::read_optional_unsigned(r, 0))?;
                 max_sequence = max_sequence.max(max_registered.unwrap_or(0));
-                let max_admit: Option<u64> = tx.query_row("SELECT MAX(admit_segment) FROM live_runs", [], |r| r.get(0))?;
+                let max_admit: Option<u64> = tx.query_row("SELECT MAX(admit_segment) FROM live_runs", [], |r| crate::store::read_optional_unsigned(r, 0))?;
                 max_sequence = max_sequence.max(max_admit.unwrap_or(0));
                 let sequence = max_sequence.checked_add(1).ok_or_else(|| crate::CoreError::Corrupt("segment sequence exhausted".into()))?;
                 let epoch = state.log_epoch.checked_add(1).ok_or_else(|| crate::CoreError::Corrupt("log epoch exhausted".into()))?;

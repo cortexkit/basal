@@ -197,7 +197,7 @@ fn closed_obligations_and_open_cards_do_not_spin_idle_passes() {
     }
     // The first pass durably creates and raises the eight reconcile cards.
     engine.pass().unwrap();
-    let inventory: (u64, u64, u64) = rt
+    let inventory: (i64, i64, i64) = rt
         .store()
         .read(|c| {
             Ok((

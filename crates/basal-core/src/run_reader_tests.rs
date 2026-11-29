@@ -293,7 +293,7 @@ fn timer_passes_do_not_read_run_snapshot_blobs() {
     let reads = Arc::new(AtomicUsize::new(0));
     let meter = reads.clone();
     f.rt.store()
-        .read(|conn| {
+        .with_writer_for_test(|conn| {
             conn.authorizer(Some(move |ctx: AuthContext<'_>| {
                 if let AuthAction::Read {
                     table_name: "run_snapshots",
@@ -304,8 +304,7 @@ fn timer_passes_do_not_read_run_snapshot_blobs() {
                     meter.fetch_add(1, Ordering::Relaxed);
                 }
                 Authorization::Allow
-            }));
-            Ok(())
+            }))
         })
         .unwrap();
     f.rt.next_wake_at(None).unwrap();

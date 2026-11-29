@@ -469,7 +469,7 @@ impl Supervisor {
             let Lookup::Found(run) = store::lookup(conn, id)? else { return Ok(None) };
             let calls = store::calls(conn, id)?.into_iter().map(|call| -> Result<Value> {
                 let mut value = json!({"tool": call.tool, "outcome": call.outcome.as_str()});
-                let waited: bool = conn.query_row("SELECT waited_on_person FROM codemode_calls WHERE run_id=?1 AND position=?2",rusqlite::params![id,call.position],|row| row.get(0))?;
+                let waited: bool = conn.query_row("SELECT waited_on_person FROM codemode_calls WHERE run_id=?1 AND position=?2",rusqlite::params![id,crate::store::sqlite_integer(call.position)?],|row| row.get(0))?;
                 value["waited_on_person"] = waited.into();
                 if let Some(code) = call.code { value["code"] = code.into(); }
                 if let Some(duration) = call.duration_ms { value["duration_ms"] = duration.into(); }
@@ -480,7 +480,7 @@ impl Supervisor {
                 "warnings": parse(&run.warnings)?, "catalog_digest": run.catalog_digest,
                 "duration_ms": run.duration_ms.unwrap_or_else(|| clock.now_ms().saturating_sub(run.admitted_at).max(0))
             });
-            let (keyless,person,count): (bool,i64,u64) = conn.query_row("SELECT keyless,person_wait_ms,tool_call_count FROM codemode_runs WHERE run_id=?1",[id],|row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
+            let (keyless,person,count): (bool,i64,u64) = conn.query_row("SELECT keyless,person_wait_ms,tool_call_count FROM codemode_runs WHERE run_id=?1",[id],|row| Ok((row.get(0)?,row.get(1)?,crate::store::read_unsigned(row, 2)?)))?;
             value["keyless"] = keyless.into();
             value["person_wait_ms"] = person.into();
             value["call_count"] = count.into();
@@ -1106,7 +1106,7 @@ impl Driver {
         self.account_time();
         let entered = self.shared.store.read(|conn| Ok(conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM codemode_calls WHERE run_id=?1 AND position=?2 AND entered_at IS NOT NULL AND outcome='pending')",
-            rusqlite::params![self.run.run_id,position],|row| row.get::<_,bool>(0))?))?;
+            rusqlite::params![self.run.run_id,crate::store::sqlite_integer(position)?],|row| row.get::<_,bool>(0))?))?;
         if self.flight_positions.contains(&position) && entered {
             if let Some((module, _)) = self.tool_calls.get(&position) {
                 self.shared
@@ -1128,7 +1128,7 @@ impl Driver {
                     });
                 let person = self.waits_on_person(position);
                 self.shared.store.write(|tx| {
-                    tx.execute("UPDATE codemode_calls SET held=1, waited_on_person=MAX(waited_on_person, ?3) WHERE run_id=?1 AND position=?2 AND outcome='pending'", rusqlite::params![self.run.run_id, position, person])?;
+                    tx.execute("UPDATE codemode_calls SET held=1, waited_on_person=MAX(waited_on_person, ?3) WHERE run_id=?1 AND position=?2 AND outcome='pending'", rusqlite::params![self.run.run_id, crate::store::sqlite_integer(position)?, person])?;
                     Ok(())
                 })?;
                 if !person {
@@ -1724,7 +1724,10 @@ impl Driver {
         self.shared.store.write(|tx| {
             tx.execute(
                 "UPDATE codemode_runs SET tool_call_count=?2 WHERE run_id=?1 AND status='running'",
-                rusqlite::params![self.run.run_id, self.invocations],
+                rusqlite::params![
+                    self.run.run_id,
+                    crate::store::sqlite_integer(self.invocations)?
+                ],
             )?;
             Ok(())
         })?;

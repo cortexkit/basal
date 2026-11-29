@@ -33,7 +33,7 @@ impl OverviewChanges {
             .len()
     }
 
-    pub(crate) fn install(&self, connection: &rusqlite::Connection) {
+    pub(crate) fn install(&self, connection: &mut rusqlite::Connection) -> rusqlite::Result<()> {
         let dirty = self.dirty.clone();
         let outbox_dirty = self.outbox_dirty.clone();
         connection.update_hook(Some(move |_, database: &str, table: &str, _| {
@@ -58,7 +58,7 @@ impl OverviewChanges {
             {
                 dirty.store(true, Ordering::Relaxed);
             }
-        }));
+        }))
     }
 
     // Called under the writer connection's mutex, before it can serve another

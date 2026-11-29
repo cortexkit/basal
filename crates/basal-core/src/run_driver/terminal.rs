@@ -322,7 +322,11 @@ impl Projection {
                                 params![history.flow_id, key],
                             )?;
                         }
-                        tx.execute("INSERT INTO kv(flow_id,key,value,bytes,revision) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(flow_id,key) DO UPDATE SET value=excluded.value,bytes=excluded.bytes,revision=kv.revision+excluded.revision", params![history.flow_id,key,value, (key.len()+value.len()) as i64, accounting::integer(sets)?])?;
+                        let bytes = key
+                            .len()
+                            .checked_add(value.len())
+                            .ok_or_else(|| CoreError::Invalid("KV byte count overflow".into()))?;
+                        tx.execute("INSERT INTO kv(flow_id,key,value,bytes,revision) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(flow_id,key) DO UPDATE SET value=excluded.value,bytes=excluded.bytes,revision=kv.revision+excluded.revision", params![history.flow_id,key,value, crate::store::sqlite_integer(bytes)?, accounting::integer(sets)?])?;
                     }
                     None => {
                         tx.execute(

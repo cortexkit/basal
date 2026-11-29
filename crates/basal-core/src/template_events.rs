@@ -232,7 +232,7 @@ impl Runtime {
         let now = self.config().clock.now_ms();
         let rows = self.store().read(|c| {
             let mut stmt = c.prepare("SELECT flow_id,seq,event_name,body FROM template_event_outbox WHERE published_at IS NULL AND retry_at<=?1 ORDER BY retry_at,flow_id,seq LIMIT ?2")?;
-            Ok(stmt.query_map(params![now, limit as i64], |r| {
+            Ok(stmt.query_map(params![now, crate::store::sqlite_integer(limit)?], |r| {
                 Ok(OutboxEvent {flow_id:r.get(0)?,seq:r.get(1)?,event_name:r.get(2)?,agent_id:String::new(),body:r.get(3)?,version_key:None})
             })?.collect::<rusqlite::Result<Vec<_>>>()?)
         })?;

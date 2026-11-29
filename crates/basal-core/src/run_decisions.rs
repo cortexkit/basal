@@ -679,7 +679,7 @@ fn closed_stands(conn: &rusqlite::Connection, card: &DecisionRecord) -> Result<b
     }))
 }
 fn card_open(conn: &rusqlite::Connection, card: &DecisionRecord) -> Result<bool> {
-    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM decision_cards WHERE dedup_key=?1 AND instance=?2 AND revision=?3 AND state='open')", params![card.dedup_key, card.instance, card.revision], |r| r.get(0))?)
+    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM decision_cards WHERE dedup_key=?1 AND instance=?2 AND revision=?3 AND state='open')", params![card.dedup_key, crate::store::sqlite_integer(card.instance)?, crate::store::sqlite_integer(card.revision)?], |r| r.get(0))?)
 }
 fn cas(
     tx: &Transaction<'_>,
@@ -688,7 +688,7 @@ fn cas(
     choice: Option<&str>,
     now: i64,
 ) -> Result<bool> {
-    Ok(tx.execute("UPDATE decision_cards SET state=?3,choice=?4,answered_at=?5,elicitation_id=COALESCE(elicitation_id,?7) WHERE dedup_key=?1 AND instance=?2 AND revision=?6 AND state='open'", params![card.dedup_key, card.instance, state.as_str(), choice, now, card.revision, card.elicitation_id])? == 1)
+    Ok(tx.execute("UPDATE decision_cards SET state=?3,choice=?4,answered_at=?5,elicitation_id=COALESCE(elicitation_id,?7) WHERE dedup_key=?1 AND instance=?2 AND revision=?6 AND state='open'", params![card.dedup_key, crate::store::sqlite_integer(card.instance)?, state.as_str(), choice, now, crate::store::sqlite_integer(card.revision)?, card.elicitation_id])? == 1)
 }
 fn recovered_resolution<'a>(card: &DecisionRecord, snapshots: &'a [Snapshot]) -> Option<&'a str> {
     if card.kind != DecisionKind::Reconcile || card.state != CardState::Open {
@@ -822,6 +822,8 @@ fn upsert(
     apply: bool,
 ) -> Result<bool> {
     let dedup = decisions::reconcile_key(flow, id, position);
+    let position = crate::store::sqlite_integer(position)?;
+    let instance = crate::store::sqlite_integer(instance)?;
     let body = body.to_string();
     if !apply {
         return Ok(tx.query_row(
@@ -908,7 +910,7 @@ impl RecoveredHosts {
             sql::finish_live(tx, &history)?;
             let snapshots = {
                 let mut stmt = tx.prepare("SELECT position,snapshot FROM broca_calls WHERE run_id=?1 ORDER BY position")?;
-                stmt.query_map([id], |r| Ok((r.get::<_, u64>(0)?, r.get::<_, String>(1)?)))?.collect::<std::result::Result<Vec<_>, _>>()?
+                stmt.query_map([id], |r| Ok((crate::store::read_unsigned::<u64>(r, 0)?, r.get::<_, String>(1)?)))?.collect::<std::result::Result<Vec<_>, _>>()?
             };
             for (position, snapshot) in snapshots {
                 let detail: Value = serde_json::from_str(&snapshot).map_err(|e| CoreError::Corrupt(format!("Broca snapshot: {e}")))?;

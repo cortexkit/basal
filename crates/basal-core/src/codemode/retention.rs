@@ -117,7 +117,7 @@ fn sweep_late_results(store: &Store, now_ms: i64) -> Result<()> {
                     WHERE expired IN (0,1) AND settled_at <= ?1 LIMIT ?2
                 ) RETURNING custodian, seq",
             )?;
-            stmt.query_map(params![cutoff, BATCH], |r| {
+            stmt.query_map(params![cutoff, crate::store::sqlite_integer(BATCH)?], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?

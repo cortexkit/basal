@@ -300,7 +300,7 @@ fn staged_runtime_admits_executes_and_reads_without_execution_rows() {
                 c.query_row(
                     "SELECT COUNT(*) FROM sqlite_schema WHERE name='runs'",
                     [],
-                    |r| r.get::<_, u64>(0)
+                    |r| r.get::<_, i64>(0)
                 )?,
                 0
             );
@@ -308,7 +308,7 @@ fn staged_runtime_admits_executes_and_reads_without_execution_rows() {
                 c.query_row(
                     "SELECT COUNT(*) FROM sqlite_schema WHERE name='journal'",
                     [],
-                    |r| r.get::<_, u64>(0)
+                    |r| r.get::<_, i64>(0)
                 )?,
                 0
             );
@@ -324,7 +324,7 @@ fn staged_runtime_admits_executes_and_reads_without_execution_rows() {
                 c.query_row(
                     "SELECT COUNT(*) FROM sqlite_schema WHERE name LIKE 'rig_%'",
                     [],
-                    |r| r.get::<_, u64>(0)
+                    |r| r.get::<_, i64>(0)
                 )?,
                 0
             );
@@ -418,7 +418,7 @@ fn retained_projection_keeps_success_calls_and_one_row_per_activation() {
                 c.query_row(
                     "SELECT COUNT(*) FROM rig_calls WHERE run_id=?1",
                     [&id],
-                    |r| r.get::<_, u64>(0)
+                    |r| r.get::<_, i64>(0)
                 )?,
                 2
             );
@@ -426,7 +426,7 @@ fn retained_projection_keeps_success_calls_and_one_row_per_activation() {
                 c.query_row(
                     "SELECT COUNT(*) FROM rig_activations WHERE run_id=?1",
                     [&id],
-                    |r| r.get::<_, u64>(0)
+                    |r| r.get::<_, i64>(0)
                 )?,
                 1
             );
@@ -452,7 +452,7 @@ fn retained_projection_does_not_count_an_install_gate_deferral_as_an_activation(
         .read(|c| {
             assert_eq!(
                 c.query_row("SELECT COUNT(*) FROM rig_activations", [], |r| r
-                    .get::<_, u64>(0))?,
+                    .get::<_, i64>(0))?,
                 0
             );
             Ok(())
@@ -481,7 +481,7 @@ fn ordinary_constructor_recovers_run_log_without_rig_projection() {
                 c.query_row(
                     "SELECT COUNT(*) FROM sqlite_schema WHERE name LIKE 'rig_%'",
                     [],
-                    |r| r.get::<_, u64>(0)
+                    |r| r.get::<_, i64>(0)
                 )?,
                 0
             );
@@ -588,7 +588,7 @@ fn recovery_closes_a_retired_model_call_without_dispatch() {
                 |r| r.get(0),
             )?;
             assert_eq!(historical, snapshot);
-            let token_rows: u64 = c.query_row(
+            let token_rows: i64 = c.query_row(
                 "SELECT COUNT(*) FROM token_ledger WHERE run_id=?1",
                 [id],
                 |r| r.get(0),
@@ -782,7 +782,7 @@ fn pending_preparation_retries_once_after_registry_recovers_without_charging_the
                 c.query_row(
                     "SELECT SUM(dispatches) FROM rate_windows WHERE flow_id='pending'",
                     [],
-                    |r| r.get::<_, u64>(0)
+                    |r| r.get::<_, i64>(0)
                 )?,
                 1
             );
@@ -936,7 +936,7 @@ fn missing_provider() -> basal_host::transport::WireError {
     ))
 }
 
-fn catalog_dispatches(f: &Fixture) -> u64 {
+fn catalog_dispatches(f: &Fixture) -> i64 {
     f.rt.store()
         .read(|c| {
             c.query_row(
@@ -1350,7 +1350,7 @@ fn recurring_schedule_caps_live_runs_while_core_is_unreachable() {
                 Ok(c.prepare(
                     "SELECT flow_id, count(*) FROM live_runs GROUP BY flow_id ORDER BY flow_id",
                 )?
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)))?
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?)
             })
             .unwrap();

@@ -563,7 +563,10 @@ fn sqlite_registry_fences_each_mutation_and_filters_other_epochs() {
     );
     f.store
         .write(|tx| {
-            tx.execute("UPDATE cortexkit_fence SET epoch=?1", [lease + 1])?;
+            tx.execute(
+                "UPDATE cortexkit_fence SET epoch=?1",
+                [crate::store::sqlite_integer(lease + 1)?],
+            )?;
             Ok(())
         })
         .unwrap();
@@ -597,14 +600,13 @@ fn sqlite_lease_check_reads_only_the_fence() {
 
     let f = Fixture::new();
     f.store
-        .read(|conn| {
+        .with_writer_for_test(|conn| {
             conn.authorizer(Some(|context: AuthContext<'_>| match context.action {
                 AuthAction::Read { table_name, .. } if table_name != "cortexkit_fence" => {
                     Authorization::Deny
                 }
                 _ => Authorization::Allow,
-            }));
-            Ok(())
+            }))
         })
         .unwrap();
     f.registry.check_lease(f.store.lease_epoch()).unwrap();
