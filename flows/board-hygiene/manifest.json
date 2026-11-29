@@ -1,9 +1,9 @@
 {
   "format": 1,
   "id": "board-hygiene",
-  "version": 23,
+  "version": 24,
   "explanation": "Checks each owner's board and unsettled work every five minutes for ended waits, overdue ETAs, stale items, completed lanes and deliveries awaiting review or settlement. Maintains a digest list per owner and rule, waking the owner only when an item joins a list and leaving unchanged lists alone. After a review wake, the review digest stays unchanged for three hours unless it empties, in which case it clears silently. This keeps forgotten work visible and helps owners unblock dependent campaign slices.",
-  "changes": "New deliveries waiting for review can wake you at most once every three hours, even if your review list empties and refills. Other reminders are unchanged.",
+  "changes": "Board reminders keep running when the list of unsettled deliveries is slow to read. If reading that list takes more than 40 seconds, this run skips it and leaves your delivery reminders as they were.",
   "purpose": "Maintain one digest per recipient and board rule for ended waits, overdue ETAs, stale active items, completed lanes and merged deliveries left unsettled; wake only when a member joins a list.",
   "trigger": {"schedule": {"cron": "*/5 * * * *", "tz": "UTC", "missed": "skip"}},
   "audience": {"kind": "global"},

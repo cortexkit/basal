@@ -357,11 +357,23 @@ function shardFor(key) {
 // A page cut short by core's time budget still carries next_cursor, so follow
 // the cursor rather than counting items. Any failure fails the whole read: a
 // partial list would make missing items look settled.
-async function readUnsettled() {
+// Basal ends a flow activation after 60 s of wall time, whatever the manifest
+// deadline. On 29 Nov 2026 core took about 4 s per page over 14 pages, and
+// every run was killed before it sent anything. So no new page is asked for
+// once the run is this old; the read then fails as a whole, leaving the two
+// delivery lists as they were, and the board rules still run.
+const UNSETTLED_READ_BUDGET = 40 * 1000;
+
+async function readUnsettled(started) {
   const items = [];
   const cursors = new Set();
   let cursor = null;
   do {
+    if (cursor !== null && Date.now() - started >= UNSETTLED_READ_BUDGET) {
+      const error = new Error('work.unsettled read ran out of time');
+      error.data = {code: 'unsettled_read_budget'};
+      throw error;
+    }
     const page = await ops.call('prefrontal', 'work.unsettled', cursor === null ? {} : {cursor});
     if (!Array.isArray(page?.items)) throw new Error('work.unsettled reply has no items list');
     items.push(...page.items);
@@ -610,7 +622,7 @@ async function run() {
   const unsettled = {scanned: 0, unowned: 0, malformed: 0, error: null};
   let works = null;
   try {
-    works = await readUnsettled();
+    works = await readUnsettled(now);
   } catch (error) {
     unsettled.error = error.data?.code ?? String(error);
     log('board hygiene unsettled read failed', {code: unsettled.error});
