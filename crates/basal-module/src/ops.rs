@@ -94,10 +94,10 @@ impl OpError {
     /// The refusal of `op` for `caller`. A plain local route has neither the
     /// operator's nor core's daemon attestation, so management refusals use a
     /// distinct code for it rather than treating it as another module. An
-    /// admitted dev operator app is still a `direct` route without that
+    /// stamped operator app is still a `direct` route without that
     /// attestation, so ops that do not admit it refuse it the same way.
     pub(crate) fn not_permitted(op: &str, caller: &Caller) -> Self {
-        if matches!(caller, Caller::Local | Caller::DevOperatorApp) {
+        if matches!(caller, Caller::Local | Caller::OperatorApp) {
             return Self::operator_attestation_required(&format!("calling {op}"));
         }
         Self::new(
@@ -1085,7 +1085,7 @@ impl Module {
     }
 
     fn install_owner_refusal(caller: &Caller, flow_id: &str) -> OpError {
-        if matches!(caller, Caller::Local | Caller::DevOperatorApp) {
+        if matches!(caller, Caller::Local | Caller::OperatorApp) {
             OpError::operator_attestation_required(&format!(
                 "replacing flow {flow_id}, which someone else wrote"
             ))
@@ -1135,7 +1135,7 @@ impl Module {
         }) {
             if matches!(
                 caller,
-                Caller::Operator | Caller::Local | Caller::DevOperatorApp | Caller::Agent { .. }
+                Caller::Operator | Caller::Local | Caller::OperatorApp | Caller::Agent { .. }
             ) && self
                 .rt
                 .package_registered(&manifest.id)
@@ -1173,9 +1173,9 @@ impl Module {
                 }
                 agent.clone()
             }
-            // An admitted dev operator app is a local caller first: it keeps
+            // A stamped operator app is a local caller first: it keeps
             // every right a local caller has, and gains only the phone ops.
-            Caller::Local | Caller::DevOperatorApp => {
+            Caller::Local | Caller::OperatorApp => {
                 if p.author.as_ref().is_some_and(|a| a != LOCAL_AUTHOR) {
                     return Err(OpError::operator_attestation_required(
                         "installing a flow in another author's name",
@@ -2277,7 +2277,7 @@ impl Module {
         let owner = match caller {
             Caller::Operator => None,
             Caller::Agent { agent_id, .. } => Some(agent_id.as_str()),
-            Caller::Local | Caller::DevOperatorApp => Some(LOCAL_AUTHOR),
+            Caller::Local | Caller::OperatorApp => Some(LOCAL_AUTHOR),
             Caller::Core | Caller::Module { .. } | Caller::Other(_) => {
                 return Err(OpError::not_permitted("flow.list", caller));
             }
@@ -2620,9 +2620,8 @@ impl Module {
     }
 
     fn op_persona_switch(&self, caller: &Caller, params: Value) -> OpResult {
-        if !matches!(caller, Caller::Operator | Caller::DevOperatorApp) {
-            return Err(OpError::not_permitted("flow.persona.switch", caller));
-        }
+        // The same admission and refusal codes as the desktop's Flows screens.
+        phone_flows::operator(caller, "flow.persona.switch")?;
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Params {
@@ -2742,7 +2741,7 @@ fn card_author<'a>(
             reference: scope_ref,
             verified_name: verified_name.unwrap_or(agent_id),
         }),
-        Caller::Local | Caller::DevOperatorApp => Ok(card_render::Author::Local),
+        Caller::Local | Caller::OperatorApp => Ok(card_render::Author::Local),
         Caller::Core | Caller::Module { .. } | Caller::Other(_) => {
             Err(OpError::not_permitted("flow.install", caller))
         }
@@ -2837,7 +2836,7 @@ mod catalog_status_tests {
         for caller in [
             Caller::Operator,
             Caller::Local,
-            Caller::DevOperatorApp,
+            Caller::OperatorApp,
             Caller::Module {
                 module_id: "cerebellum".into(),
             },
@@ -2984,7 +2983,7 @@ mod catalog_status_tests {
         };
         for caller in [
             Caller::Local,
-            Caller::DevOperatorApp,
+            Caller::OperatorApp,
             Caller::Other("unverified".into()),
             Caller::Module {
                 module_id: "another-module".into(),

@@ -1,23 +1,25 @@
 //! Which caller the production handler assigns to a route. Each test binds a
-//! route through `BasalHandler::on_bind` with the principal and scope stamp
-//! a real daemon would put in the bind request, reads back the caller the
+//! route through `BasalHandler::on_bind` with the admission facts a real
+//! daemon would put in the bind request, reads back the caller the
 //! handler will use for every request on that route, and runs `flow.*` ops
 //! as that caller.
 
 mod common;
 
 use basal_module::caller::{CORE_MODULE, Caller, OPERATOR_MODULE};
+use basal_module::ops::LOCAL_AUTHOR;
 use basal_module::serve::BasalHandler;
 use common::{Fixture, Options, events_manifest, fixture, install, install_approved};
 use serde_json::{Value, json};
 use subc_client_rs::{ModuleHandler, RouteBindRequest, RouteHandle};
+use subc_protocol::peer::{OperatorApp, RouteBindPeer};
 use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
 use subc_protocol::{BindIdentity, Principal, RouteTarget};
 
 const SCRIPT: &str = "const r = await ops.call('mock', 'echo', { n: 1 }); return r.n;";
 const OWNER: &str = "SYNAPSE";
 const FLOW: &str = "flow-own";
-/// The bind identity's session, which basal must not use for anything.
+/// A declared session, not evidence of an agent's identity.
 const SESSION: &str = "ses-synapse-1";
 
 /// A handler that never reaches HELLO_ACK: binding routes and deciding
@@ -42,9 +44,8 @@ fn bind_request(handle: RouteHandle, session: &str) -> RouteBindRequest {
     bind_with(handle, "opencode", session)
 }
 
-/// A bind like [`bind_request`], but from the named harness: the admission
-/// decision reads the bind identity's harness and session, so tests for it
-/// need binds that differ only there.
+/// A bind like [`bind_request`], but from the named harness. The harness and
+/// session can exclude a stamped app but cannot identify one.
 fn bind_with(handle: RouteHandle, harness: &str, session: &str) -> RouteBindRequest {
     RouteBindRequest::new(
         handle,
@@ -53,6 +54,10 @@ fn bind_with(handle: RouteHandle, harness: &str, session: &str) -> RouteBindRequ
         },
         BindIdentity::new(harness, session),
     )
+}
+
+fn app_stamp() -> RouteBindPeer {
+    RouteBindPeer::new().with_operator_app(Some(OperatorApp::new("alfonso-desktop", 4242)))
 }
 
 /// The `scope_ref` core would mint for the scope a route on `channel` is
@@ -267,10 +272,7 @@ fn a_route_without_a_scope_is_never_an_agent() {
         )
     };
 
-    // Only the route the daemon attests as callosum is the operator. A
-    // direct, unscoped, non-federated route that is not the OpenCode
-    // plugin's shared channel is an admitted dev operator app, whatever
-    // session its bind identity claims, and core's own route is core.
+    // Only the route the daemon attests as callosum is the operator.
     assert_eq!(
         unscoped(
             9,
@@ -280,16 +282,15 @@ fn a_route_without_a_scope_is_never_an_agent() {
         ),
         Caller::Operator
     );
-    let admitted = unscoped(1, Some(Principal::Direct));
-    assert_eq!(admitted, Caller::DevOperatorApp);
-    // The exclusions stay local: a federated operator bind, a federated
-    // harness, and the OpenCode plugin's shared channel are still direct
-    // key-holders the daemon cannot vouch for.
+    let local = unscoped(1, Some(Principal::Direct));
+    assert_eq!(local, Caller::Local);
+    // Even a stamp cannot upgrade a federated harness or shared channel.
     let unscoped_with = |channel: u16, harness: &str, session: &str| {
         caller_of(
             &handler,
             bind_with(RouteHandle::detached(channel, 1), harness, session)
-                .with_principal(Principal::Direct),
+                .with_principal(Principal::Direct)
+                .with_peer(app_stamp()),
         )
     };
     for (harness, session) in [
@@ -305,16 +306,12 @@ fn a_route_without_a_scope_is_never_an_agent() {
     }
     // Near misses of the shared channel are still admitted: only the exact
     // harness and session pair is excluded.
-    assert_eq!(
-        unscoped_with(21, "alfonso", "other"),
-        Caller::DevOperatorApp
-    );
+    let admitted = unscoped_with(21, "alfonso", "other");
+    assert_eq!(admitted, Caller::OperatorApp);
     assert_eq!(
         unscoped_with(22, "alfonso-desktop", "prefrontal"),
-        Caller::DevOperatorApp
+        Caller::OperatorApp
     );
-    let local = unscoped_with(23, "fed-phone", SESSION);
-    assert_eq!(local, Caller::Local);
     assert_eq!(
         unscoped(
             2,
@@ -353,7 +350,7 @@ fn a_route_without_a_scope_is_never_an_agent() {
         SCRIPT,
         &events_manifest(FLOW),
     );
-    // Neither the admitted app nor the excluded local caller is the flow's
+    // Neither the stamped app nor the unstamped local caller is the flow's
     // owner: dry-running, disabling and enabling the flow are refused as
     // needing the attested operator.
     for caller in [&admitted, &local] {
@@ -385,14 +382,15 @@ fn a_route_without_a_scope_is_never_an_agent() {
 }
 
 #[test]
-fn a_direct_unscoped_non_fed_route_reaches_all_three_phone_ops() {
+fn a_stamped_operator_app_route_reaches_all_three_phone_ops() {
     let handler = handler();
     let admitted = caller_of(
         &handler,
         bind_with(RouteHandle::detached(1, 1), "ckdesk", "desktop-session")
-            .with_principal(Principal::Direct),
+            .with_principal(Principal::Direct)
+            .with_peer(app_stamp()),
     );
-    assert_eq!(admitted, Caller::DevOperatorApp);
+    assert_eq!(admitted, Caller::OperatorApp);
     let f = fixture("caller-phone-admit", Options::default());
     install_approved(
         &f,
@@ -419,19 +417,17 @@ fn a_direct_unscoped_non_fed_route_reaches_all_three_phone_ops() {
     assert_eq!(removed_by.as_deref(), Some("operator:local-direct"));
 }
 
-/// The admission matches nearly every unscoped `direct` route, so it must
-/// never take away what such a route could already do as a local caller.
-/// A test client that only lists flows proves basal is serving, and it used
-/// to be refused once admitted.
+/// A stamped operator app keeps the permissions it had as a local caller.
 #[test]
 fn an_admitted_route_keeps_the_local_callers_rights() {
     let handler = handler();
     let admitted = caller_of(
         &handler,
         bind_with(RouteHandle::detached(1, 1), "cke2e", "basal-contract")
-            .with_principal(Principal::Direct),
+            .with_principal(Principal::Direct)
+            .with_peer(app_stamp()),
     );
-    assert_eq!(admitted, Caller::DevOperatorApp);
+    assert_eq!(admitted, Caller::OperatorApp);
     let f = fixture("caller-admitted-local", Options::default());
     let listed = call(&f, &admitted, "flow.list", json!({})).expect("flow.list stays local");
     assert_eq!(
@@ -462,6 +458,53 @@ fn an_admitted_route_keeps_the_local_callers_rights() {
 }
 
 #[test]
+fn unstamped_ckdesk_route_is_refused_phone_ops() {
+    let handler = handler();
+    let caller = caller_of(
+        &handler,
+        bind_with(RouteHandle::detached(1, 1), "ckdesk", "desktop-session")
+            .with_principal(Principal::Direct),
+    );
+    let f = fixture("caller-unstamped-ckdesk", Options::default());
+    for (method, params) in [
+        ("flow.overview", json!({})),
+        ("flow.details", json!({"flow_id": FLOW})),
+        ("flow.uninstall", json!({"flow_id": FLOW})),
+    ] {
+        let result = call(&f, &caller, method, params);
+        assert!(
+            matches!(&result, Err(e) if e.starts_with("operator_carrier_required:")),
+            "{method} on unstamped ckdesk route: {result:?}"
+        );
+    }
+    assert_eq!(caller, Caller::Local);
+
+    install_approved(
+        &f,
+        &agent_route(&handler, 2, OWNER, SESSION),
+        SCRIPT,
+        &events_manifest(FLOW),
+    );
+    let reply = install(&f, &caller, SCRIPT, &events_manifest("flow-local"));
+    let card = f
+        .consent
+        .card(reply["card_id"].as_str().expect("card id"))
+        .expect("unverified-local install card");
+    assert_eq!(card.fields["wire_author"], json!({"local":true}));
+    assert_eq!(card.fields["author"], LOCAL_AUTHOR);
+    assert!(card.fields.get("session_ref").is_none());
+
+    let listed = call(&f, &caller, "flow.list", json!({})).expect("list local flows");
+    let ids: Vec<_> = listed["flows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|flow| flow["flow_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["flow-local"]);
+}
+
+#[test]
 fn every_phone_exclusion_is_refused_with_todays_refusal() {
     let handler = handler();
     let f = fixture("caller-phone-exclusions", Options::default());
@@ -471,24 +514,26 @@ fn every_phone_exclusion_is_refused_with_todays_refusal() {
         SCRIPT,
         &events_manifest(FLOW),
     );
-    // Each exclusion binds its own route, then calls the three phone ops:
-    // scoped, federated and shared-channel direct routes stay local (or
-    // agent/other/module) and are refused exactly as today.
+    // A stamp does not override scope, federation or the shared channel.
+    // These routes keep their usual caller and refusal codes.
     let scoped = caller_of(
         &handler,
         bind_request(RouteHandle::detached(11, 1), SESSION)
             .with_principal(Principal::Direct)
-            .with_scope(scope(CORE_MODULE, OWNER, true, scope_ref_of(11))),
+            .with_scope(scope(CORE_MODULE, OWNER, true, scope_ref_of(11)))
+            .with_peer(app_stamp()),
     );
     let fed_dash = caller_of(
         &handler,
         bind_with(RouteHandle::detached(13, 1), "fed-phone", SESSION)
-            .with_principal(Principal::Direct),
+            .with_principal(Principal::Direct)
+            .with_peer(app_stamp()),
     );
     let shared = caller_of(
         &handler,
         bind_with(RouteHandle::detached(14, 1), "alfonso", "prefrontal")
-            .with_principal(Principal::Direct),
+            .with_principal(Principal::Direct)
+            .with_peer(app_stamp()),
     );
     let reserved = caller_of(
         &handler,
@@ -507,7 +552,7 @@ fn every_phone_exclusion_is_refused_with_todays_refusal() {
     assert!(matches!(unverified, Caller::Other(_)), "{unverified:?}");
     for caller in [&scoped, &fed_dash, &shared, &reserved, &unverified] {
         let expected = if *caller == Caller::Local {
-            "operator_attestation_required"
+            "operator_carrier_required"
         } else {
             "not_permitted"
         };

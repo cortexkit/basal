@@ -119,7 +119,7 @@ fn local_policy_other_callers_and_card_only_manifests_ask() {
         ),
         ("operator-flow", Caller::Operator),
         ("local-flow", Caller::Local),
-        ("dev-app-flow", Caller::DevOperatorApp),
+        ("dev-app-flow", Caller::OperatorApp),
     ] {
         install(&caller, local_policy_manifest(id, audience.clone()));
     }

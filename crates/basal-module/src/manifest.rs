@@ -222,6 +222,8 @@ pub fn manifest() -> ModuleManifest {
                 cortexkit_role_tool_provider::SYSTEM_TEXT_DEFAULT.into(),
                 "flow-approvals/v1".into(),
                 cortexkit_role_agent_data::PROVIDES.into(),
+                // Ask the daemon to include its operator-app stamp on route binds.
+                subc_protocol::peer::OPERATOR_APP_CAPABILITY.into(),
                 // Lets the daemon admit flow-scoped routes to basal, so flows can
                 // read `diagnostics.findings`. The serving loop refuses a flow
                 // scope everything else.

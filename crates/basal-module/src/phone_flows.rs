@@ -162,7 +162,7 @@ impl Module {
         // core's actor label for it, not as `operator`.
         let actor = match caller {
             Caller::Operator => basal_core::Actor::Operator("operator".into()),
-            Caller::DevOperatorApp => basal_core::Actor::Operator("local-direct".into()),
+            Caller::OperatorApp => basal_core::Actor::Operator("local-direct".into()),
             _ => unreachable!("admitted by operator() above"),
         };
         self.refuse_moving_flow(&p.flow_id)?;
@@ -192,15 +192,23 @@ impl Module {
     }
 }
 
-fn operator(caller: &Caller, method: &str) -> Result<(), OpError> {
-    // The dev operator app admitted by
-    // [`crate::caller::dev_operator_app_admission`] may call the three phone
-    // ops. These are the only operator-only ops it gets; elsewhere it is
-    // treated as the local caller it also is.
-    if !matches!(caller, Caller::Operator | Caller::DevOperatorApp) {
-        return Err(OpError::not_permitted(method, caller));
+pub(super) fn operator(caller: &Caller, method: &str) -> Result<(), OpError> {
+    // The daemon-stamped operator app can use the phone operations and the
+    // overview watch. Other operator-only operations treat it as local.
+    match caller {
+        Caller::Operator | Caller::OperatorApp => Ok(()),
+        // A local route without the daemon's stamp is usually a desktop build
+        // the person hasn't trusted yet. Prefrontal, Occipital and Magic
+        // Context answer that case with this code too, so the app can show one
+        // "trust this build" notice for all of them.
+        Caller::Local => Err(OpError::new(
+            "operator_carrier_required",
+            format!(
+                "calling {method} needs the operator, or a desktop app the daemon has stamped as trusted"
+            ),
+        )),
+        _ => Err(OpError::not_permitted(method, caller)),
     }
-    Ok(())
 }
 
 fn decode<T: serde::de::DeserializeOwned + Default>(params: Value) -> Result<T, OpError> {

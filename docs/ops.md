@@ -550,8 +550,9 @@ Reply:
 
 ## flow.persona.switch
 
-The operator and admitted dev operator apps can switch a bound package and
-persona pair on or off. Use `package` and `id` from a row's `persona` object
+The operator and a daemon-stamped operator app can switch a bound package and
+persona pair on or off. An unstamped local caller is refused with
+`operator_carrier_required`, as on the Flows screens. Use `package` and `id` from a row's `persona` object
 as `package` and `persona_id`, respectively.
 
 ```json
@@ -593,7 +594,7 @@ Template instance entries additionally contain `template`, `version`, canonical 
 
 ## flow.overview
 
-Operator and admitted dev operator apps: the daemon must attest the unscoped route as `reserved:callosum`, or the route must be a direct, unscoped, non-federated app bind admitted by `dev_operator_app_admission` in `crates/basal-module/src/caller.rs` (no `fed-` harness prefix, and not the OpenCode plugin's shared channel `alfonso` with session `prefrontal` or `prefrontal-core`). Release plan: replace that function with SUBC's `operator_app` stamp (subc-protocol 0.33.5, capability `operator-app/v1`). Core, agents and other modules receive `not_permitted`; an excluded local caller receives `operator_attestation_required`. These same admissions and refusals apply to `flow.details` and `flow.uninstall`, before parameter decoding.
+The route must be unscoped and either attested as `reserved:callosum` or `direct` with the daemon's `operator_app` stamp (`operator-app/v1`). The stamp is how both a recognized release desktop app and a trusted development build are admitted. A `fed-` harness or the OpenCode plugin's shared channel (`alfonso` with session `prefrontal` or `prefrontal-core`) cannot use the stamp. An unstamped or excluded local route still lists locally authored flows and can request an install with an unverified-local card, but receives `operator_carrier_required` here. Prefrontal, Occipital and Magic Context use the same code for an unstamped local app, so the desktop can show one "trust this build" notice. Core, agents and other modules receive `not_permitted`. The same admissions and refusals apply to `flow.overview_watch`, `flow.details` and `flow.uninstall`, before parameter decoding.
 
 Params (an object with no other keys, or null for defaults):
 ```json

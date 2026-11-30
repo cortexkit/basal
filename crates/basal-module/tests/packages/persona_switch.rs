@@ -109,7 +109,7 @@ fn switch_admits_only_operators_and_requires_a_bound_pair() {
     register_bound(&f, &package(id), PERSONA);
     let args = json!({"package":id,"persona_id":PERSONA,"on":false});
     for (caller, code) in [
-        (Caller::Local, "operator_attestation_required"),
+        (Caller::Local, "operator_carrier_required"),
         (Caller::Core, "not_permitted"),
         (agent(OWNER), "not_permitted"),
         (
@@ -141,7 +141,7 @@ fn switch_admits_only_operators_and_requires_a_bound_pair() {
     assert_eq!(error.code, "invalid_params");
     assert_eq!(count(&f, "persona_off"), 0);
     assert_eq!(
-        switch(&f, &Caller::DevOperatorApp, id, PERSONA, false),
+        switch(&f, &Caller::OperatorApp, id, PERSONA, false),
         json!({"package":id,"persona_id":PERSONA,"on":false,"changed":true,"instances":0,"cards":[]})
     );
     assert_eq!(
