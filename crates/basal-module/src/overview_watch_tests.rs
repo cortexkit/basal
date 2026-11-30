@@ -9,6 +9,7 @@ use std::sync::atomic::Ordering;
 use subc_client_rs::test_support::{BindIdentity, Frame, FrameType, ModuleHarness, RouteTarget};
 use subc_client_rs::{ModuleHandler, RouteBindRequest};
 use subc_protocol::Principal;
+use subc_protocol::peer::{OPERATOR_APP_CAPABILITY, OperatorApp, RouteBindPeer};
 
 const T0: i64 = 1_777_593_600_000;
 const WINDOW: Duration = Duration::from_secs(3);
@@ -91,7 +92,10 @@ async fn route(
     channel: u16,
     principal: Principal,
     harness_name: &str,
+    stamped_app: bool,
 ) -> RouteHandle {
+    let peer = RouteBindPeer::new()
+        .with_operator_app(stamped_app.then(|| OperatorApp::new("alfonso-desktop", 4242)));
     harness
         .bind_route(
             RouteBindRequest::new(
@@ -101,7 +105,8 @@ async fn route(
                 },
                 BindIdentity::new(harness_name, "watch-test"),
             )
-            .with_principal(principal),
+            .with_principal(principal)
+            .with_peer(peer),
         )
         .await
 }
@@ -151,18 +156,19 @@ async fn cancel(harness: &mut ModuleHarness, route: RouteHandle, corr: u64) -> F
 async fn overview_watch_open_matches_read_and_admission() {
     let f = Fixture::new();
     let mut harness = f.harness().await;
-    for (index, principal, name, caller) in [
+    for (index, principal, name, stamped_app, caller) in [
         (
             1,
             Principal::Reserved {
                 module_id: "callosum".into(),
             },
             "phone",
+            false,
             Caller::Operator,
         ),
-        (2, Principal::Direct, "ckdesk", Caller::DevOperatorApp),
+        (2, Principal::Direct, "ckdesk", true, Caller::OperatorApp),
     ] {
-        let route = route(&mut harness, index, principal, name).await;
+        let route = route(&mut harness, index, principal, name, stamped_app).await;
         for params in [
             Value::Null,
             json!({"include_removed":true}),
@@ -179,18 +185,33 @@ async fn overview_watch_open_matches_read_and_admission() {
             cancel(&mut harness, route, corr).await;
         }
     }
-    for (index, principal, name) in [
-        (3, Principal::Direct, "fed-desktop"),
+    for (index, principal, name, stamped_app, expected_code) in [
+        (
+            3,
+            Principal::Direct,
+            "fed-desktop",
+            true,
+            "operator_attestation_required",
+        ),
         (
             4,
             Principal::Reserved {
                 module_id: "prefrontal".into(),
             },
             "core",
+            false,
+            "not_permitted",
         ),
-        (5, Principal::Unverified, "unknown"),
+        (5, Principal::Unverified, "unknown", false, "not_permitted"),
+        (
+            6,
+            Principal::Direct,
+            "ckdesk",
+            false,
+            "operator_attestation_required",
+        ),
     ] {
-        let route = route(&mut harness, index, principal, name).await;
+        let route = route(&mut harness, index, principal, name, stamped_app).await;
         let read = request(&mut harness, route, "flow.overview", json!({"extra":true})).await;
         let expected = harness.read_reply(route, read).await;
         let watch = request(
@@ -202,11 +223,6 @@ async fn overview_watch_open_matches_read_and_admission() {
         .await;
         let actual = harness.read_reply(route, watch).await;
         assert_eq!(actual.header.ty, FrameType::Error);
-        let expected_code = if index == 3 {
-            "operator_attestation_required"
-        } else {
-            "not_permitted"
-        };
         assert_eq!(
             serde_json::from_slice::<Value>(&actual.body).unwrap()["code"],
             expected_code
@@ -216,7 +232,7 @@ async fn overview_watch_open_matches_read_and_admission() {
             "admission precedes parameter validation"
         );
     }
-    let route = route(&mut harness, 6, Principal::Direct, "ckdesk").await;
+    let route = route(&mut harness, 7, Principal::Direct, "ckdesk", true).await;
     for params in [
         json!({"extra":true}),
         json!({"agent_id":"Display name"}),
@@ -228,6 +244,14 @@ async fn overview_watch_open_matches_read_and_admission() {
         assert_eq!(harness.read_reply(route, watch).await.body, expected.body);
     }
     let manifest = crate::manifest::manifest();
+    assert!(
+        manifest
+            .capabilities
+            .unwrap()
+            .provides
+            .iter()
+            .any(|cap| cap == OPERATOR_APP_CAPABILITY)
+    );
     assert_eq!(
         manifest.operation_delivery.get("flow.overview_watch"),
         Some(&subc_protocol::manifest::OperationDelivery::WATCH)
@@ -238,7 +262,7 @@ async fn overview_watch_open_matches_read_and_admission() {
 async fn one_change_emits_once(change: &str) {
     let f = Fixture::new();
     let mut harness = f.harness().await;
-    let route = route(&mut harness, 1, Principal::Direct, "ckdesk").await;
+    let route = route(&mut harness, 1, Principal::Direct, "ckdesk", true).await;
     let corr = request(
         &mut harness,
         route,
@@ -302,7 +326,7 @@ async fn overview_watch_run_disable_uninstall_each_emit_once() {
 async fn overview_watch_coalesces_three_changes_and_suppresses_identical_content() {
     let f = Fixture::new();
     let mut harness = f.harness().await;
-    let route = route(&mut harness, 1, Principal::Direct, "ckdesk").await;
+    let route = route(&mut harness, 1, Principal::Direct, "ckdesk", true).await;
     let corr = request(&mut harness, route, "flow.overview_watch", json!({})).await;
     let opened = snapshot(&mut harness, corr).await;
     f.registry.parked.notified().await;
@@ -376,7 +400,7 @@ async fn overview_watch_coalesces_three_changes_and_suppresses_identical_content
 async fn overview_watch_idle_does_not_recompute() {
     let f = Fixture::new();
     let mut harness = f.harness().await;
-    let route = route(&mut harness, 1, Principal::Direct, "ckdesk").await;
+    let route = route(&mut harness, 1, Principal::Direct, "ckdesk", true).await;
     let corr = request(&mut harness, route, "flow.overview_watch", json!({})).await;
     snapshot(&mut harness, corr).await;
     f.registry.parked.notified().await;
@@ -417,8 +441,8 @@ async fn overview_watch_idle_does_not_recompute() {
 async fn overview_watch_ninth_refused_cancel_and_route_close_free_slots() {
     let f = Fixture::new();
     let mut harness = f.harness().await;
-    let first = route(&mut harness, 1, Principal::Direct, "ckdesk").await;
-    let second = route(&mut harness, 2, Principal::Direct, "ckdesk").await;
+    let first = route(&mut harness, 1, Principal::Direct, "ckdesk", true).await;
+    let second = route(&mut harness, 2, Principal::Direct, "ckdesk", true).await;
     let mut correlations = Vec::new();
     for _ in 0..8 {
         let corr = request(&mut harness, first, "flow.overview_watch", json!({})).await;
@@ -474,9 +498,9 @@ fn overview_watch_large_answer_uses_hint_digest() {
 async fn overview_watch_vectors_match_real_handler_and_sha256sums() {
     let f = Fixture::new();
     let mut harness = f.harness().await;
-    let route = route(&mut harness, 1, Principal::Direct, "ckdesk").await;
+    let route = route(&mut harness, 1, Principal::Direct, "ckdesk", true).await;
     let params = json!({"include_removed":true});
-    let read = f.read(&Caller::DevOperatorApp, params.clone());
+    let read = f.read(&Caller::OperatorApp, params.clone());
     let corr = request(&mut harness, route, "flow.overview_watch", params.clone()).await;
     let opened = snapshot(&mut harness, corr).await;
     assert_eq!(opened["body"], read);
@@ -486,7 +510,7 @@ async fn overview_watch_vectors_match_real_handler_and_sha256sums() {
         .unwrap();
     tokio::time::advance(WINDOW).await;
     let changed = snapshot(&mut harness, corr).await;
-    let changed_read = f.read(&Caller::DevOperatorApp, params.clone());
+    let changed_read = f.read(&Caller::OperatorApp, params.clone());
     assert_eq!(changed["body"], changed_read);
     let end = cancel(&mut harness, route, corr).await;
     let value = json!({

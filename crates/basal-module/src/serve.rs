@@ -53,14 +53,14 @@ enum Phase {
 
 type RouteKey = (u16, u32);
 
-/// The daemon records the route's principal and scope when binding it. Keep
-/// those values to identify the caller. Bind identity configures the provider's
-/// harness and session; it establishes who the caller is only for the
-/// admitted dev operator app (see [`crate::caller::dev_operator_app_admission`]).
+/// The daemon records the route's principal, scope and operator-app stamp
+/// when binding it. Bind identity can exclude a stamped app but cannot
+/// establish one (see [`crate::caller::caller_for_route`]).
 #[derive(Debug, Clone)]
 struct RouteStamp {
     principal: Option<Principal>,
     scope: Option<ScopeStamp>,
+    operator_app: Option<subc_protocol::peer::OperatorApp>,
     tool_surface: bool,
     /// The route reaches the `agent-data` internal service.
     agent_data: bool,
@@ -81,13 +81,14 @@ pub struct Routes {
 }
 
 impl Routes {
-    /// Records the principal and scope of a route the daemon has just bound.
+    /// Records the daemon's facts about a route it has just bound.
     pub fn bind(&self, request: &RouteBindRequest) {
         lock(&self.stamps).insert(
             (request.handle.channel, request.handle.epoch),
             RouteStamp {
                 principal: request.principal.clone(),
                 scope: request.scope.clone(),
+                operator_app: request.peer.operator_app.clone(),
                 bind_identity: request.identity.clone(),
                 call_mode: request.call_mode.clone(),
                 consumer_capabilities: request.consumer_capabilities.clone(),
@@ -116,9 +117,12 @@ impl Routes {
             .get(&(handle.channel, handle.epoch))
             .cloned();
         match stamp {
-            Some(s) => {
-                caller::caller_for_route(s.principal.as_ref(), s.scope.as_ref(), &s.bind_identity)
-            }
+            Some(s) => caller::caller_for_route(
+                s.principal.as_ref(),
+                s.scope.as_ref(),
+                &s.bind_identity,
+                s.operator_app.as_ref(),
+            ),
             None => caller::from_route(None, None),
         }
     }
@@ -1147,10 +1151,11 @@ mod capability_tests {
 #[cfg(test)]
 mod diagnostics_route_tests {
     use super::*;
+    use subc_protocol::peer::{OperatorApp, RouteBindPeer};
     use subc_protocol::{BindIdentity, RouteTarget};
 
     #[test]
-    fn diagnostics_requires_a_bound_stamp_and_rejects_the_dev_app() {
+    fn diagnostics_requires_a_bound_stamp_and_rejects_the_operator_app() {
         let routes = Routes::default();
         let handle = RouteHandle::detached(12, 1);
         assert!(!routes.diagnostics_admitted(&handle));
@@ -1159,16 +1164,23 @@ mod diagnostics_route_tests {
             RouteTarget::ManagementSurface {
                 module_id: "basal".into(),
             },
-            BindIdentity::new("desktop", "desktop-session"),
+            BindIdentity::new("ckdesk", "desktop-session"),
         )
         .with_principal(Principal::Direct);
         routes.bind(&request);
-        assert_eq!(routes.caller(&handle), Caller::DevOperatorApp);
+        assert_eq!(routes.caller(&handle), Caller::Local);
+        assert!(!routes.diagnostics_admitted(&handle));
+        let request = request.with_peer(
+            RouteBindPeer::new().with_operator_app(Some(OperatorApp::new("alfonso-desktop", 4242))),
+        );
+        routes.bind(&request);
+        assert_eq!(routes.caller(&handle), Caller::OperatorApp);
         assert!(!routes.diagnostics_admitted(&handle));
         let request = request.with_principal(Principal::Reserved {
             module_id: caller::OPERATOR_MODULE.into(),
         });
         routes.bind(&request);
+        assert_eq!(routes.caller(&handle), Caller::Operator);
         assert!(routes.diagnostics_admitted(&handle));
         routes.forget(&handle);
         assert!(!routes.diagnostics_admitted(&handle));

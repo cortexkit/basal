@@ -162,7 +162,7 @@ impl Module {
         // core's actor label for it, not as `operator`.
         let actor = match caller {
             Caller::Operator => basal_core::Actor::Operator("operator".into()),
-            Caller::DevOperatorApp => basal_core::Actor::Operator("local-direct".into()),
+            Caller::OperatorApp => basal_core::Actor::Operator("local-direct".into()),
             _ => unreachable!("admitted by operator() above"),
         };
         self.refuse_moving_flow(&p.flow_id)?;
@@ -193,11 +193,9 @@ impl Module {
 }
 
 fn operator(caller: &Caller, method: &str) -> Result<(), OpError> {
-    // The dev operator app admitted by
-    // [`crate::caller::dev_operator_app_admission`] may call the three phone
-    // ops. These are the only operator-only ops it gets; elsewhere it is
-    // treated as the local caller it also is.
-    if !matches!(caller, Caller::Operator | Caller::DevOperatorApp) {
+    // The daemon-stamped operator app can use the phone operations and the
+    // overview watch. Other operator-only operations treat it as local.
+    if !matches!(caller, Caller::Operator | Caller::OperatorApp) {
         return Err(OpError::not_permitted(method, caller));
     }
     Ok(())

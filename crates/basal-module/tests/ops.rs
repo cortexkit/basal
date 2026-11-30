@@ -194,7 +194,7 @@ fn diagnostics_findings_serves_healthy_reads_and_strict_errors() {
             );
         }
     }
-    for caller in [Caller::Local, Caller::DevOperatorApp] {
+    for caller in [Caller::Local, Caller::OperatorApp] {
         assert_eq!(
             f.module
                 .handle(&caller, "diagnostics.findings", json!({}))

@@ -9,9 +9,10 @@
 //! never `direct`: every local process can be `direct`, so treating it as the
 //! operator would hand any of them basal's operator powers. prefrontal
 //! draws the same line (only a bind attested as callosum is the operator).
-//! An unscoped `direct` caller is a [`Caller::Local`]: it may ask to install
-//! a flow, since the install card is what authorizes the install, and is
-//! refused everything else the operator alone may do.
+//! An unscoped `direct` caller may list its own flows and ask to install
+//! a flow, since the install card is what authorizes the install. Only a
+//! route with the daemon's operator-app stamp can also be a
+//! [`Caller::OperatorApp`], with access to the three operator screens.
 //!
 //! An agent is identified by the scope its route was admitted under:
 //! prefrontal owns every agent's session scope and sets the scope's
@@ -39,15 +40,14 @@
 //! `attributes.delegates` lets a provider act as the agent, which basal
 //! never does.
 //!
-//! The session in the route's bind identity is not used for anything. It is
-//! what the process that opened the route declared about itself; the daemon
-//! passes it on without checking it, and nothing in the stamp ties it to the
-//! agent's scope, so any process admitted under the scope could name any
-//! session there. Where an agent's session matters (the install card), core
-//! reads it from the scope it owns.
+//! The route's bind identity is what the opener declared about itself; the
+//! daemon passes it on without checking it. It can exclude an operator-app
+//! bind, but never grants authority or identifies an agent. Where an agent's
+//! session matters (the install card), core reads it from the scope it owns.
 
 use subc_protocol::BindIdentity;
 use subc_protocol::Principal;
+use subc_protocol::peer::OperatorApp;
 use subc_protocol::scope::{ScopeKind, ScopeStamp};
 
 pub use basal_host::core_identity::CORE_MODULE;
@@ -67,13 +67,11 @@ pub enum Caller {
     /// a route with no scope. It may install a flow (the install card is
     /// what authorizes it) and nothing else the operator may do.
     Local,
-    /// An admitted dev operator app: a `direct`, unscoped, non-federated
-    /// route that is not the OpenCode plugin's shared channel (see
-    /// [`dev_operator_app_admission`]). The admission matches nearly every
-    /// local route, so it is a [`Caller::Local`] first: it keeps every right a
-    /// local caller has, and gains only `flow.overview`, `flow.details` and
+    /// A daemon-stamped operator app on an eligible local route (see
+    /// [`caller_for_route`]). It keeps every right a local caller has, and
+    /// gains only `flow.overview` (and its watch), `flow.details` and
     /// `flow.uninstall`. Every other operator-only op refuses it as local.
-    DevOperatorApp,
+    OperatorApp,
     /// Core itself, on its own route (not under an agent's scope).
     Core,
     /// Another daemon-attested module on an unscoped route.
@@ -94,7 +92,7 @@ impl Caller {
             Self::Operator => "operator".to_owned(),
             Self::Local => "local".to_owned(),
             // The desktop app's actor label, matching core's `operator:local-direct`.
-            Self::DevOperatorApp => "operator:local-direct".to_owned(),
+            Self::OperatorApp => "operator:local-direct".to_owned(),
             Self::Core => format!("reserved:{CORE_MODULE}"),
             Self::Module { module_id } => format!("reserved:{module_id}"),
             Self::Agent { agent_id, .. } => format!("agent:{agent_id}"),
@@ -157,57 +155,27 @@ pub fn from_route(principal: Option<&Principal>, scope: Option<&ScopeStamp>) -> 
     }
 }
 
-/// Whether a route is an admitted dev operator app, mirroring core's
-/// `dev_operator_app_admission`: a `direct` carrier with no scope stamp,
-/// whose harness does not start with `fed-`, and whose bind identity is not
-/// the OpenCode plugin's shared channel (`harness == "alfonso"` and
-/// the session is `prefrontal` or `prefrontal-core`). Reserved and unverified binds are
-/// never admitted: the principal check admits only `Direct`. Core's other
-/// exclusion, a federated operator, is a `reserved:callosum` bind, which
-/// that same check already refuses.
+/// The caller of a bound route, including a daemon-stamped operator app.
 ///
-/// Release plan: replace this function's body with a check of SUBC's
-/// `operator_app` stamp (subc-protocol 0.33.5, capability `operator-app/v1`).
-pub fn dev_operator_app_admission(
-    principal: Option<&Principal>,
-    scope: Option<&ScopeStamp>,
-    identity: &BindIdentity,
-) -> bool {
-    if !matches!(principal, Some(Principal::Direct)) {
-        return false;
-    }
-    if scope.is_some() {
-        return false;
-    }
-    if identity.harness.starts_with("fed-") {
-        return false;
-    }
-    // The shared OpenCode channel can use either spelling across the rename.
-    // Neither exact session on this harness may pass as the desktop app.
-    if identity.harness == "alfonso"
-        && matches!(identity.session.as_str(), "prefrontal" | "prefrontal-core")
-    {
-        return false;
-    }
-    true
-}
-
-/// The caller of a route, including the admitted dev operator app.
-///
-/// A route admitted by [`dev_operator_app_admission`] is a
-/// [`Caller::DevOperatorApp`]; every other route is decided by [`from_route`]
-/// alone. Every op that accepts [`Caller::Local`] also accepts the admitted
-/// caller, so admission only adds `flow.overview`, `flow.details` and
-/// `flow.uninstall` and never takes a local right away.
+/// Only an unscoped `direct` route can use the operator-app stamp. Federated
+/// harnesses and both spellings of the shared OpenCode channel stay local
+/// even if stamped. Bind identity can only exclude, never admit.
 pub fn caller_for_route(
     principal: Option<&Principal>,
     scope: Option<&ScopeStamp>,
     identity: &BindIdentity,
+    operator_app: Option<&OperatorApp>,
 ) -> Caller {
-    if dev_operator_app_admission(principal, scope, identity) {
-        return Caller::DevOperatorApp;
+    let caller = from_route(principal, scope);
+    if caller != Caller::Local || operator_app.is_none() || identity.harness.starts_with("fed-") {
+        return caller;
     }
-    from_route(principal, scope)
+    if identity.harness == "alfonso"
+        && matches!(identity.session.as_str(), "prefrontal" | "prefrontal-core")
+    {
+        return caller;
+    }
+    Caller::OperatorApp
 }
 
 /// A worker session's own scope, as codemode reads it: a session that works
@@ -533,44 +501,31 @@ mod tests {
                 panic!("expected a route bind");
             };
             assert!(matches!(
-                caller_for_route(principal.as_ref(), scope.as_ref(), &identity),
+                caller_for_route(principal.as_ref(), scope.as_ref(), &identity, None),
                 Caller::Other(_)
-            ));
-            assert!(!dev_operator_app_admission(
-                principal.as_ref(),
-                scope.as_ref(),
-                &identity
             ));
         }
     }
 
     #[test]
-    fn dev_operator_app_admits_only_a_direct_unscoped_non_fed_route() {
+    fn a_direct_desktop_route_needs_the_daemon_stamp() {
         let direct = Some(Principal::Direct);
-        let admitted = || identity("ckdesk", "desktop-session");
-        // The desktop app's own shape is admitted.
-        assert!(dev_operator_app_admission(
-            direct.as_ref(),
-            None,
-            &admitted()
-        ));
+        let desktop = identity("ckdesk", "desktop-session");
+        let stamp = OperatorApp::new("alfonso-desktop", 4242);
         assert_eq!(
-            caller_for_route(direct.as_ref(), None, &admitted()),
-            Caller::DevOperatorApp
+            caller_for_route(direct.as_ref(), None, &desktop, None),
+            Caller::Local
         );
-        assert_eq!(
-            caller_for_route(direct.as_ref(), None, &admitted()).label(),
-            "operator:local-direct"
-        );
-        // `from_route` alone still says local: only the bind-aware caller
-        // upgrades the admitted route.
-        assert_eq!(from_route(direct.as_ref(), None), Caller::Local);
+        let caller = caller_for_route(direct.as_ref(), None, &desktop, Some(&stamp));
+        assert_eq!(caller, Caller::OperatorApp);
+        assert_eq!(caller.label(), "operator:local-direct");
     }
 
     #[test]
-    fn dev_operator_app_refuses_every_exclusion() {
+    fn operator_app_stamp_does_not_override_route_exclusions() {
         let direct = Some(Principal::Direct);
         let scoped = scope(CORE_MODULE, Some("SYNAPSE"), true);
+        let stamp = OperatorApp::new("alfonso-desktop", 4242);
         let cases: Vec<(Option<Principal>, Option<ScopeStamp>, BindIdentity)> = vec![
             // A scope keeps its own authority, even head, worker and flow sessions.
             (
@@ -584,7 +539,7 @@ mod tests {
             // Both spellings of the OpenCode plugin's shared channel.
             (direct.clone(), None, identity("alfonso", "prefrontal-core")),
             (direct.clone(), None, identity("alfonso", "prefrontal")),
-            // Reserved (other than callosum) and unverified binds are never admitted.
+            // Reserved and unverified binds never become the app.
             (
                 Some(Principal::Reserved {
                     module_id: "aft".into(),
@@ -610,22 +565,15 @@ mod tests {
             (None, None, identity("ckdesk", "s")),
         ];
         for (principal, scope, id) in cases {
-            assert!(
-                !dev_operator_app_admission(principal.as_ref(), scope.as_ref(), &id),
-                "admitted {principal:?} {scope:?} {} {}",
-                id.harness,
-                id.session
-            );
-            assert_ne!(
-                caller_for_route(principal.as_ref(), scope.as_ref(), &id),
-                Caller::DevOperatorApp,
+            assert_eq!(
+                caller_for_route(principal.as_ref(), scope.as_ref(), &id, Some(&stamp)),
+                from_route(principal.as_ref(), scope.as_ref()),
                 "admitted {principal:?} {scope:?} {} {}",
                 id.harness,
                 id.session
             );
         }
-        // Near misses of the shared channel are still admitted: only the
-        // exact harness and session pair is excluded.
+        // Only the exact shared channel harness and session pair excludes a stamp.
         for (harness, session) in [
             ("alfonso", "other"),
             ("alfonso-desktop", "prefrontal-core"),
@@ -633,8 +581,9 @@ mod tests {
             ("ckdesk", "prefrontal"),
         ] {
             let id = identity(harness, session);
-            assert!(
-                dev_operator_app_admission(direct.as_ref(), None, &id),
+            assert_eq!(
+                caller_for_route(direct.as_ref(), None, &id, Some(&stamp)),
+                Caller::OperatorApp,
                 "refused near miss {harness:?} {session:?}"
             );
         }

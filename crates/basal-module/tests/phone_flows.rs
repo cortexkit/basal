@@ -986,10 +986,10 @@ fn phone_details_default_and_maximum_run_bounds() {
 }
 
 #[test]
-fn phone_dev_operator_app_is_admitted_to_all_three_ops() {
+fn phone_operator_app_is_admitted_to_all_three_ops() {
     let f = setup("phone-dev-admit");
     seed(&f, "flow-dev", None, OWNER);
-    let admitted = Caller::DevOperatorApp;
+    let admitted = Caller::OperatorApp;
     // All three phone ops succeed for the admitted desktop caller, just as
     // for the operator.
     let overview = f
@@ -1052,17 +1052,15 @@ fn phone_dev_operator_app_is_admitted_to_all_three_ops() {
 }
 
 #[test]
-fn phone_dev_operator_app_is_refused_everywhere_else() {
+fn phone_operator_app_is_refused_other_operator_only_ops() {
     let f = setup("phone-dev-refuse");
     seed(&f, "flow-refuse", None, OWNER);
-    let admitted = Caller::DevOperatorApp;
+    let admitted = Caller::OperatorApp;
     let mut manifest = events_manifest("flow-dev-install");
     manifest["sinks"][0]["agent"] = json!("Target");
-    // It keeps what a local caller may do (`flow.install`, `flow.list`; see
-    // `caller_binding.rs`). Every other operator-only op refuses it: like a local caller it has
-    // no attestation, so management refusals stay `operator_attestation_required`
-    // where that code exists, and `not_permitted` where the op names its own
-    // attested route (audience, private content).
+    // The app keeps the rights of a local caller (`flow.install`, `flow.list`),
+    // but its stamp does not attest it as `reserved:callosum`. Other operator
+    // operations refuse it just as they refuse a local caller.
     for (method, params) in [
         ("flow.health", Value::Null),
         (

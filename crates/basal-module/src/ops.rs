@@ -82,11 +82,11 @@ impl OpError {
     /// The refusal of `op` for `caller`. A plain local route has neither the
     /// operator's nor core's daemon attestation, so management refusals use a
     /// distinct code for it rather than treating it as another module. An
-    /// admitted dev operator app is still a `direct` route without that
+    /// stamped operator app is still a `direct` route without that
     /// attestation, so it is refused the same way outside the three phone
     /// ops that admit it.
     pub(crate) fn not_permitted(op: &str, caller: &Caller) -> Self {
-        if matches!(caller, Caller::Local | Caller::DevOperatorApp) {
+        if matches!(caller, Caller::Local | Caller::OperatorApp) {
             return Self::operator_attestation_required(&format!("calling {op}"));
         }
         Self::new(
@@ -742,7 +742,7 @@ impl Module {
     }
 
     fn install_owner_refusal(caller: &Caller, flow_id: &str) -> OpError {
-        if matches!(caller, Caller::Local | Caller::DevOperatorApp) {
+        if matches!(caller, Caller::Local | Caller::OperatorApp) {
             OpError::operator_attestation_required(&format!(
                 "replacing flow {flow_id}, which someone else wrote"
             ))
@@ -806,9 +806,9 @@ impl Module {
                 }
                 agent.clone()
             }
-            // An admitted dev operator app is a local caller first: it keeps
+            // A stamped operator app is a local caller first: it keeps
             // every right a local caller has, and gains only the phone ops.
-            Caller::Local | Caller::DevOperatorApp => {
+            Caller::Local | Caller::OperatorApp => {
                 if p.author.as_ref().is_some_and(|a| a != LOCAL_AUTHOR) {
                     return Err(OpError::operator_attestation_required(
                         "installing a flow in another author's name",
@@ -1468,7 +1468,7 @@ impl Module {
         let owner = match caller {
             Caller::Operator => None,
             Caller::Agent { agent_id, .. } => Some(agent_id.as_str()),
-            Caller::Local | Caller::DevOperatorApp => Some(LOCAL_AUTHOR),
+            Caller::Local | Caller::OperatorApp => Some(LOCAL_AUTHOR),
             Caller::Core | Caller::Module { .. } | Caller::Other(_) => {
                 return Err(OpError::not_permitted("flow.list", caller));
             }
@@ -1887,7 +1887,7 @@ fn card_author(caller: &Caller) -> Result<Value, OpError> {
     match caller {
         Caller::Operator => Ok(json!({ "operator": true })),
         Caller::Agent { scope_ref, .. } => Ok(json!({ "scope": scope_ref })),
-        Caller::Local | Caller::DevOperatorApp => Ok(json!({ "local": true })),
+        Caller::Local | Caller::OperatorApp => Ok(json!({ "local": true })),
         Caller::Core | Caller::Module { .. } | Caller::Other(_) => {
             Err(OpError::not_permitted("flow.install", caller))
         }
