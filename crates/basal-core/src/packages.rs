@@ -53,13 +53,14 @@ fn with_persona_status(
     conn: &Connection,
     package: &str,
     version: u32,
+    persona_id: &str,
     refusal: PackageError,
 ) -> PackageError {
     match refusal {
         PackageError::Store(_)
         | PackageError::OwnedByOtherModule { .. }
         | PackageError::PersonaConflict(_) => refusal,
-        _ => match persona_admission::status(conn, package, version) {
+        _ => match persona_admission::status(conn, package, version, persona_id) {
             Ok(status) => PackageError::PersonaRefused {
                 refusal: Box::new(refusal),
                 status,
@@ -677,8 +678,8 @@ impl Runtime {
                 )
             };
             let (new, needs_validation) = validate().map_err(|error| {
-                if persona.is_some() {
-                    with_persona_status(conn, &manifest.id, manifest.version, error)
+                if let Some(persona) = persona {
+                    with_persona_status(conn, &manifest.id, manifest.version, &persona.id, error)
                 } else {
                     error
                 }
@@ -705,10 +706,11 @@ impl Runtime {
         if persona.is_none() && !new && !unowned {
             return Ok(registration(false, validated_for_card, None));
         }
-        let prepared = if persona.is_some() {
+        let prepared = if let Some(persona) = persona {
             persona_admission::prepare(
                 self,
                 &manifest,
+                persona,
                 validation.as_ref().map(|v| &v.tool_policies),
             )?
         } else {
@@ -897,7 +899,7 @@ impl Runtime {
                     if code == "not_found" {
                         return Err(refused(code));
                     }
-                    if persona_admission::status(conn, package, version)?.is_none() {
+                    if persona_admission::status(conn, package, version, &persona.id)?.is_none() {
                         return Err(PackageError::PersonaRefused {
                             refusal: Box::new(refused(code)),
                             status: None,
@@ -916,11 +918,11 @@ impl Runtime {
             }
             Ok(None)
         };
-        let prepared = self
-            .store()
-            .read(|conn| Ok(preflight(conn)))??
+        let to_prepare = self.store().read(|conn| Ok(preflight(conn)))??;
+        let prepared = to_prepare
             .as_ref()
-            .map(|manifest| persona_admission::prepare(self, manifest, None))
+            .zip(persona)
+            .map(|(manifest, persona)| persona_admission::prepare(self, manifest, persona, None))
             .transpose()?
             .flatten();
         use crate::agent_retirement as identity;
@@ -1018,7 +1020,16 @@ impl Runtime {
             let was_removed = removed(tx, &id)?;
             liveness_changed = previous != Some(version) || was_removed;
             let now = self.config().clock.now_ms();
-            tx.execute("INSERT INTO flows (flow_id,owner,approved_version,created_at,package,first_approved_at) VALUES (?1,?2,?3,?4,?5,?4) ON CONFLICT(flow_id) DO UPDATE SET approved_version=excluded.approved_version,first_approved_at=COALESCE(flows.first_approved_at,excluded.first_approved_at),removed=0", params![id,agent,version,now,package])?;
+            tx.execute(
+                "INSERT INTO flows (flow_id,owner,approved_version,created_at,package,first_approved_at,persona_id)
+                 VALUES (?1,?2,?3,?4,?5,?4,?6) ON CONFLICT(flow_id) DO UPDATE SET
+                    approved_version=excluded.approved_version,
+                    first_approved_at=COALESCE(flows.first_approved_at,excluded.first_approved_at),removed=0,
+                    persona_id=COALESCE(excluded.persona_id, (SELECT p.persona_id FROM package_personas p
+                        WHERE p.package=excluded.package AND p.version=excluded.approved_version
+                          AND p.persona_id=flows.persona_id))",
+                params![id, agent, version, now, package, persona.map(|persona| persona.id.as_str())],
+            )?;
             materialize_version(tx, &id, version, now)?;
             crate::attribution::flow_approved(tx, &id, false, now)?;
             // A same-version generation changes only ordering and removal.
@@ -1076,15 +1087,15 @@ impl Runtime {
             agent,
             seen,
             |r| refused(r.code()),
-            |tx, reconfirmed| match commit(tx, reconfirmed) {
-                Err(PackageError::Store(error)) => Err(error),
-                Err(refusal) if persona.is_some() => {
-                    match with_persona_status(tx, package, version, refusal) {
+            |tx, reconfirmed| match (commit(tx, reconfirmed), persona) {
+                (Err(PackageError::Store(error)), _) => Err(error),
+                (Err(refusal), Some(persona)) => {
+                    match with_persona_status(tx, package, version, &persona.id, refusal) {
                         PackageError::Store(error) => Err(error),
                         refusal => Ok(Err(refusal)),
                     }
                 }
-                outcome => Ok(outcome),
+                (outcome, _) => Ok(outcome),
             },
         )?;
         self.shared.signal.bump();

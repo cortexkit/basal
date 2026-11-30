@@ -276,9 +276,9 @@ fn persona_pin(conn: &Connection, live: &LiveRun) -> Result<Option<PersonaPin>> 
             "SELECT v.package,v.code_hash,v.manifest
              FROM flows f JOIN package_versions v ON f.package=v.package
              JOIN package_approvals a ON a.package=v.package AND a.version=v.version
-             JOIN package_personas p ON p.package=v.package AND p.version=v.version
              WHERE f.flow_id=?1 AND v.version=?2
-               AND a.state='approved' AND a.approval_kind='policy' AND a.approval_rule='persona'",
+               AND a.state='approved' AND a.approval_kind='policy' AND a.approval_rule='persona'
+               AND EXISTS(SELECT 1 FROM package_personas p WHERE p.package=v.package AND p.version=v.version)",
             params![live.flow_id, live.flow_version],
             |r| {
                 Ok(PersonaPin {
@@ -323,9 +323,10 @@ fn local_gate(conn: &Connection, live: &LiveRun) -> Result<Gate> {
             "SELECT v.code_hash,
                     COALESCE(a.state='approved' AND a.catalog_held=0 AND a.code_hash=v.code_hash, 0),
                     COALESCE(a.state='revoked', 0),
-                    COALESCE(a.state='declined' AND a.code_hash=v.code_hash AND p.reason=?3, 0)
-             FROM package_versions v LEFT JOIN package_approvals a USING(package, version)
-             LEFT JOIN package_personas p USING(package, version)
+                    COALESCE(a.state='declined' AND a.code_hash=v.code_hash AND EXISTS(
+                        SELECT 1 FROM package_personas p WHERE p.package=v.package AND p.version=v.version AND p.reason=?3
+                    ), 0)
+              FROM package_versions v LEFT JOIN package_approvals a USING(package, version)
              WHERE v.package=?1 AND v.version=?2",
             params![package, version, BOUND_OP_UNRESOLVED],
             |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?, r.get::<_, bool>(3)?)),

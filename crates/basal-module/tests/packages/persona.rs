@@ -239,6 +239,34 @@ fn hosts(catalog: Arc<dyn Catalog>, consent: Arc<dyn Consent>) -> Hosts {
 }
 
 #[test]
+fn two_personas_pin_the_same_version_without_a_card() {
+    let f = setup("persona-shared-version");
+    let id = "board-tidy";
+    let m = package(id);
+    let pinned = |id: &str, digest: &str| json!({"id":id,"digest":digest.repeat(64),"source":{"kind":"module","module":"prefrontal"}});
+    let main = pinned("alfonso", "a");
+    let say = pinned("alfonso-say", "b");
+    for p in [&main, &say] {
+        let reply = f
+            .module
+            .handle(
+                &Caller::Core,
+                "package.register",
+                register_args(SCRIPT, &m, p.clone()),
+            )
+            .unwrap();
+        assert_eq!(reply["state"], "approved");
+        assert_eq!(reply["approval"], json!({"kind":"persona"}));
+        assert_eq!(reply["persona"]["approved"], true);
+        assert_eq!(reply["card_id"], Value::Null);
+    }
+    assert_eq!(count(&f, "package_approvals"), 1);
+    assert_eq!(count(&f, "package_personas"), 2);
+    assert_eq!(count(&f, "package_cards"), 0);
+    assert!(f.consent.cards().is_empty());
+}
+
+#[test]
 fn catalog_source_files_the_existing_package_card_bytes_and_conflict_preserves_them() {
     let consent = Arc::new(CaptureCard::default());
     let f = fixture(
@@ -319,7 +347,7 @@ fn catalog_source_files_the_existing_package_card_bytes_and_conflict_preserves_t
 }
 
 #[test]
-fn agent_source_files_a_card_and_preserves_the_original_source_on_resend() {
+fn eligible_second_persona_binds_but_does_not_replace_a_filed_card() {
     let f = setup("persona-agent-card");
     let m = package("persona-agent-card");
     let first = persona(json!({"kind":"agent","agent_id":OWNER}));
@@ -335,33 +363,92 @@ fn agent_source_files_a_card_and_preserves_the_original_source_on_resend() {
         reply["persona"],
         json!({"approved":false,"reason":"persona_source_agent","grew":[],"card":"filed"})
     );
-    let mut second = persona(json!({"kind":"person"}));
-    second["digest"] = json!("b".repeat(64));
-    let resend = f
-        .module
-        .handle(
-            &Caller::Core,
-            "package.register",
-            register_args(SCRIPT, &m, second.clone()),
-        )
-        .unwrap();
-    assert_eq!(resend["persona"], reply["persona"]);
-    assert_eq!(resend["card_id"], reply["card_id"]);
+    let mut second = person();
     second["id"] = json!("different");
-    let conflict = f
+    let attached = f
         .module
         .handle(
             &Caller::Core,
             "package.register",
             register_args(SCRIPT, &m, second),
         )
-        .unwrap_err();
-    assert_eq!(conflict.code, "persona_conflict");
+        .unwrap();
+    assert_eq!(attached["state"], "pending");
+    assert_eq!(attached["card_id"], reply["card_id"]);
     assert_eq!(
-        conflict.detail.unwrap()["persona"]["reason"],
+        attached["persona"],
+        json!({"approved":false,"reason":"persona_card_exists","grew":[],"card":"filed"})
+    );
+    assert_eq!(count(&f, "package_personas"), 2);
+    assert_eq!(f.consent.cards().len(), 1);
+}
+
+#[test]
+fn eligible_second_persona_can_approve_when_no_card_was_sent() {
+    let f = setup("persona-pending-without-card");
+    let id = "persona-pending-without-card";
+    let m = package(id);
+    f.module
+        .rt
+        .register_package(SCRIPT, &m.to_string())
+        .unwrap();
+    let mut ensure = ensure_args(id);
+    ensure["persona"] = persona(json!({"kind":"agent","agent_id":OWNER}));
+    let pending = f
+        .module
+        .handle(&Caller::Core, "flow.instance.ensure", ensure)
+        .unwrap_err();
+    assert_eq!(pending.code, "version_pending");
+    assert_eq!(
+        pending.detail.unwrap()["persona"]["reason"],
         "persona_source_agent"
     );
-    assert_eq!(count(&f, "package_personas"), 1);
+    assert_eq!(count(&f, "package_cards"), 0);
+
+    let mut second = person();
+    second["id"] = json!("eligible");
+    let reply = f
+        .module
+        .handle(
+            &Caller::Core,
+            "package.register",
+            register_args(SCRIPT, &m, second),
+        )
+        .unwrap();
+    assert_eq!(reply["state"], "approved");
+    assert_eq!(reply["approval"], json!({"kind":"persona"}));
+    assert_eq!(reply["card_id"], Value::Null);
+    assert_eq!(count(&f, "package_personas"), 2);
+    assert_eq!(count(&f, "package_cards"), 0);
+    assert!(f.consent.cards().is_empty());
+}
+
+#[test]
+fn attaching_personas_preserves_existing_card_approval() {
+    let f = setup("persona-attach-to-card");
+    let id = "persona-attach-to-card";
+    let m = package(id);
+    common::register_approved_package(&f, SCRIPT, &m);
+    let reply = register_persona(&f, &m);
+    assert_eq!(reply["state"], "approved");
+    assert_eq!(reply["approval"], json!({"kind":"card"}));
+    assert_eq!(reply["persona"]["approved"], false);
+    let mut ensure = ensure_args(id);
+    ensure["persona"] = person();
+    ensure["persona"]["id"] = json!("another");
+    let instance = f
+        .module
+        .handle(&Caller::Core, "flow.instance.ensure", ensure)
+        .unwrap();
+    assert_eq!(instance["persona"]["approved"], false);
+    let status = f
+        .module
+        .rt
+        .install_status(instance["flow_id"].as_str().unwrap(), Some(1))
+        .unwrap();
+    assert_eq!(status["approval"], json!({"kind":"card"}));
+    assert_eq!(count(&f, "package_approvals"), 1);
+    assert_eq!(count(&f, "package_personas"), 2);
     assert_eq!(f.consent.cards().len(), 1);
 }
 
@@ -1101,7 +1188,7 @@ fn final_package_versions_omit_persona_including_a_drift_held_reregister() {
 }
 
 #[test]
-fn ensure_attaches_to_an_imported_version_without_observation_and_rejects_other_ids() {
+fn ensure_attaches_to_an_imported_version_and_preserves_same_id_provenance() {
     let (f, catalog) = setup_ensure_catalog("persona-attach-import");
     let id = "persona-attach-import";
     let mut m = package(id);
@@ -1134,17 +1221,22 @@ fn ensure_attaches_to_an_imported_version_without_observation_and_rejects_other_
         json!({"approved":false,"reason":null,"grew":[],"card":"none"})
     );
     args["generation"] = json!(4);
-    args["persona"]["source"] = json!({"kind":"agent","agent_id":OWNER});
-    args["persona"]["digest"] = json!("b".repeat(64));
-    assert_eq!(
-        ensure(args.clone()).unwrap()["persona"],
-        attached["persona"]
-    );
-    args["generation"] = json!(5);
+    for (field, value) in [
+        ("source", json!({"kind":"agent","agent_id":OWNER})),
+        ("digest", json!("b".repeat(64))),
+    ] {
+        let mut changed = args.clone();
+        changed["persona"][field] = value;
+        let conflict = ensure(changed).unwrap_err();
+        assert_eq!(conflict.code, "persona_conflict");
+        assert_eq!(
+            conflict.detail.unwrap()["persona"]["reason"],
+            "persona_conflict"
+        );
+    }
     args["persona"]["id"] = json!("another");
-    let conflict = ensure(args).unwrap_err();
-    assert_eq!(conflict.code, "persona_conflict");
-    assert_eq!(conflict.detail.unwrap()["persona"], attached["persona"]);
+    assert_eq!(ensure(args).unwrap()["persona"], attached["persona"]);
+    assert_eq!(count(&f, "package_personas"), 2);
     assert_eq!(catalog.tool_catalog_reads.load(Ordering::Relaxed), reads);
     let mut plain = ensure_args(id);
     plain["generation"] = json!(5);
@@ -1154,7 +1246,8 @@ fn ensure_attaches_to_an_imported_version_without_observation_and_rejects_other_
         .store()
         .read(|conn| {
             let row: (String, String, String, Option<String>) = conn.query_row(
-                "SELECT persona_id,digest,source,op_kinds FROM package_personas WHERE package=?1",
+                "SELECT persona_id,digest,source,op_kinds FROM package_personas
+                 WHERE package=?1 AND persona_id='test.persona-1'",
                 [id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )?;

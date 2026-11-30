@@ -250,7 +250,9 @@ fn entries(
          LEFT JOIN installs i ON i.flow_id=f.flow_id AND i.version=COALESCE(f.approved_version,(SELECT MAX(version) FROM installs WHERE flow_id=f.flow_id))
          LEFT JOIN package_versions p ON p.package=f.package AND p.version=f.approved_version
          LEFT JOIN template_instances t ON t.flow_id=f.flow_id
-         LEFT JOIN package_personas pp ON pp.package=f.package AND pp.version=f.approved_version
+          LEFT JOIN package_personas pp ON pp.package=f.package AND pp.version=f.approved_version
+           AND pp.persona_id=COALESCE(f.persona_id, (SELECT CASE WHEN COUNT(*)=1 THEN MIN(pins.persona_id) END
+               FROM package_personas pins WHERE pins.package=f.package AND pins.version=f.approved_version))
          LEFT JOIN persona_off po ON po.package=pp.package AND po.persona_id=pp.persona_id
            WHERE (?1 IS NULL OR f.flow_id=?1) AND (?2 OR f.removed=0) ORDER BY f.flow_id"))?;
     let rows = statement.query_map(rusqlite::params![flow_id, include_removed], |r| {

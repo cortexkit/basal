@@ -1014,7 +1014,7 @@ impl Module {
             PackageError::PersonaConflict(status) => persona_refusal(
                 OpError::new(
                     "persona_conflict",
-                    "the version is bound to a different persona",
+                    "the persona already pins this version with a different digest or source",
                 ),
                 status,
             ),

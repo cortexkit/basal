@@ -168,6 +168,76 @@ fn switch_admits_only_operators_and_requires_a_bound_pair() {
 }
 
 #[test]
+fn switching_one_of_two_personas_only_pauses_its_named_instances() {
+    let f = setup("persona-switch-shared-version");
+    let id = "switch-shared-version";
+    let m = package(id);
+    let other = "test.persona-2";
+    f.catalog.add_named_agent(SECOND, "Second");
+    register_bound(&f, &m, PERSONA);
+    let ensure_named = |agent, persona_id| {
+        let mut p = person();
+        p["id"] = json!(persona_id);
+        f.module
+            .handle(
+                &Caller::Core,
+                "flow.instance.ensure",
+                json!({
+                    "package":id,"version":1,"agent_id":agent,"generation":1,"persona":p,
+                }),
+            )
+            .unwrap()["flow_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let owned = ensure_named(OWNER, PERSONA);
+    assert_eq!(ensure_version(&f, id, 1, OWNER, 2), owned);
+    let second = ensure_named(SECOND, other);
+    assert_eq!(count(&f, "package_cards"), 0);
+
+    assert_eq!(
+        switch(&f, &Caller::Operator, id, other, false)["instances"],
+        1
+    );
+    assert!(f.module.rt.flow(&owned).unwrap().unwrap().enabled);
+    assert_eq!(schedule(&f, &owned).0, "active");
+    disabled(&f, &second, "persona-off", "persona_off");
+
+    let overview = f
+        .module
+        .handle(&Caller::Operator, "flow.overview", json!({}))
+        .unwrap();
+    let rows = overview["flows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for (flow, persona_id, off) in [(&owned, PERSONA, false), (&second, other, true)] {
+        let row = rows
+            .iter()
+            .find(|row| row["flow_id"] == flow.as_str())
+            .unwrap();
+        let detail = f
+            .module
+            .handle(&Caller::Operator, "flow.details", json!({"flow_id":flow}))
+            .unwrap();
+        let expected =
+            json!({"package":id,"id":persona_id,"source_kind":"person","off":off,"reason":null});
+        assert_eq!(row["persona"], expected);
+        assert_eq!(detail["persona"], expected);
+    }
+
+    // After an unnamed upgrade, the old explicit id cannot override the new version's bindings.
+    register_bound(&f, &version(&m, 2), other);
+    ensure_version(&f, id, 2, OWNER, 3);
+    disabled(&f, &owned, "persona-off", "persona_off");
+    assert_eq!(
+        switch(&f, &Caller::Operator, id, other, true)["instances"],
+        2
+    );
+    assert_eq!(schedule(&f, &owned).0, "active");
+    assert_eq!(schedule(&f, &second).0, "active");
+}
+
+#[test]
 fn off_and_on_only_change_the_switchs_own_stops() {
     let f = setup("persona-switch-stops");
     let id = "switch-stops";
@@ -347,6 +417,85 @@ fn attaching_first_record_stops_running_version_on_register_and_ensure() {
         .unwrap();
     disabled(&f, &flow, "persona-off", "persona_off");
     disabled(&f, &instance_id(id, SECOND), "persona-off", "persona_off");
+}
+
+#[test]
+fn an_unnamed_template_instance_pauses_only_when_all_bindings_are_off() {
+    let f = setup("persona-template-shared-version");
+    let id = "template-shared-version";
+    let other = "test.persona-2";
+    let mut m = package(id);
+    m["params"] = json!({"note":{"type":"string","max_bytes":20}});
+    m["template"] = json!({"max_per_agent":2,"max_lifetime":"1h"});
+    let registered = register_bound(&f, &m, PERSONA);
+    assert!(f.consent.decide(
+        registered["card_id"].as_str().unwrap(),
+        CardDecision::Approve,
+        "operator"
+    ));
+    let created = f.module.handle(&Caller::Core, "flow.instantiate", json!({
+        "template":id,"version":1,"agent_id":OWNER,"params":{"note":"existing"},"expires_in":"30m",
+    })).unwrap();
+    let flow = created["flow_id"].as_str().unwrap();
+    assert_eq!(
+        switch(&f, &Caller::Operator, id, PERSONA, false)["instances"],
+        1
+    );
+    disabled(&f, flow, "persona-off", "persona_off");
+
+    register_bound(&f, &m, other);
+    assert_eq!(schedule(&f, flow).0, "active");
+    let detail = f
+        .module
+        .handle(&Caller::Operator, "flow.details", json!({"flow_id":flow}))
+        .unwrap();
+    assert!(detail.get("persona").is_none());
+    assert_eq!(
+        switch(&f, &Caller::Operator, id, other, false)["instances"],
+        1
+    );
+    disabled(&f, flow, "persona-off", "persona_off");
+    assert_eq!(
+        switch(&f, &Caller::Operator, id, PERSONA, true)["instances"],
+        1
+    );
+    assert_eq!(schedule(&f, flow).0, "active");
+}
+
+#[test]
+fn a_pending_card_is_held_only_while_all_bindings_are_off() {
+    for initially_off in [false, true] {
+        let f = setup("persona-card-shared-version");
+        let id = "card-shared-version";
+        let other = "test.persona-2";
+        let m = package(id);
+        register_bound(&f, &m, PERSONA);
+        register_bound(&f, &m, other);
+        switch(&f, &Caller::Operator, id, PERSONA, false);
+        if initially_off {
+            switch(&f, &Caller::Operator, id, other, false);
+        }
+
+        let mut grew = version(&m, 2);
+        grew["ops"] = json!([{"module":"mock","op":"echo"}]);
+        assert_eq!(
+            register_bound(&f, &grew, PERSONA)["outcome"],
+            "deferred_persona_off"
+        );
+        let attached = register_bound(&f, &grew, other);
+        if initially_off {
+            assert_eq!(attached["outcome"], "deferred_persona_off");
+            assert!(f.consent.cards().is_empty());
+            assert_eq!(
+                switch(&f, &Caller::Operator, id, other, true)["cards"],
+                json!([{"version":2,"outcome":"filed"}])
+            );
+        } else {
+            assert_eq!(attached["outcome"], "card_raised");
+        }
+        assert_eq!(f.consent.cards().len(), 1);
+        assert_eq!(count(&f, "package_cards"), 1);
+    }
 }
 
 #[test]

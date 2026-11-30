@@ -165,7 +165,8 @@ The reply includes `package`, `version`, `code_hash`, `new`, and `outcome`:
 asks for consent, even if policy would auto-approve a plain flow. An eligible
 [persona approval](packages.md#persona-approval) instead reports
 `approval:{kind:"persona"}` and `card_id:null`. Approval applies to that
-version only and does not create instances or schedules.
+version only and does not create instances or schedules. Several personas
+can bind the same version without changing its approval kind.
 
 `catalog.abilities` must name keys declared by the manifest, or the call refuses `invalid_params`. The catalog values and `install_id` are fixed by the first registration; basal mints the id if `catalog` is omitted. Supplying different catalog values on a repeat (including adding them later), or supplying an id already held by another version, refuses `catalog_conflict`. A package cannot use an installed flow's id, and `flow.install` cannot use a package's id; both refuse `flow_id_taken`.
 
@@ -189,7 +190,7 @@ Refusals:
 | `package_owned_by_other_module` | Another caller owns the package; `detail.owner` names the owner. |
 | `package_unregistered` | A reserved module tried to ensure or remove an unowned package. |
 | `persona_source_mismatch` | The daemon-stamped caller cannot assert the supplied source. |
-| `persona_conflict` | The version is already bound to a different persona id. |
+| `persona_conflict` | The same persona id already pins this version with a different digest or source. Also reported in `detail.persona.reason`. |
 | `persona_catalog_unavailable` | Catalog observations could not be obtained or disagreed with validation; retryable. |
 | `persona_unknown` | The switch pair has no persona record. |
 | `persona_off` | The pair is off; the instance cannot be enabled. Also the reason recorded on a switch disable. |
@@ -540,8 +541,10 @@ Params:
 {"flow_id":"string"}
 ```
 The operator may enable a flow unless it involves a retired agent. An owning agent may undo its own disable, or a `grant_lost` pause after restoration polling was stopped; it cannot undo an operator or automatic disable. Local callers are refused. A standing retirement returns the typed `agent_retired` refusal, including retirement evidence in `detail`, even to the operator.
-If the flow's persona pair is off, enabling is refused with `persona_off`,
-even for the operator and even if the flow has a different disable cause.
+If the flow's named persona pair is off, enabling is refused with
+`persona_off`, even for the operator and even if the flow has a different
+disable cause. A flow without a named persona is held only when its version
+has bindings and all of them are off.
 
 Reply:
 ```json
@@ -554,6 +557,9 @@ The operator and a daemon-stamped operator app can switch a bound package and
 persona pair on or off. An unstamped local caller is refused with
 `operator_carrier_required`, as on the Flows screens. Use `package` and `id` from a row's `persona` object
 as `package` and `persona_id`, respectively.
+A row shows the instance's named persona, or the version's sole persona if
+the instance has none. It omits `persona` when there is no named persona and
+the version has no bindings or has several.
 
 ```json
 {"package":"string","persona_id":"string","on":"boolean"}
@@ -561,7 +567,9 @@ as `package` and `persona_id`, respectively.
 
 The reply is `{package, persona_id, on, changed, instances, cards}`.
 `changed` says whether the pair's setting changed; `instances` counts flows
-whose enabled state changed. `cards` is empty for off. Every on call checks
+whose enabled state changed. A named instance follows only its own pair. A
+version's unsent card and instances without a named persona are held only
+while all of that version's bindings are off. `cards` is empty for off. Every on call checks
 pending versions, even if `changed` is false. The sweep reports each visited
 version in ascending order as `{version, outcome}`: `filed` (sent by this
 sweep), `card_raised` (already sent), `stale` (superseded), `declined` (a card

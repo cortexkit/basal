@@ -121,11 +121,13 @@ bytes of `[A-Za-z0-9_.:-]`.
 
 A version can be approved without a card when its source is accepted, the
 manifest is within the bound, its grants have not grown, and no card for the
-version is being sent, may already have been sent, or has been decided. Basal
-records the binding per version and reports approval kind `persona` for a
-persona-approved version. Binding an already approved version does not change
-its approval kind. Re-presenting the same persona id keeps the stored binding;
-a different id is refused. A declined or revoked version is not reopened.
+version is being sent, may already have been sent, or has been decided. A
+version can be bound to several personas, but approval is per version. Basal
+reports approval kind `persona` for a persona-approved version. Adding a
+binding to an already approved version does not change its approval kind or
+file another card. Re-presenting the same persona id keeps the stored binding;
+a different digest or source for that id is refused. A declined or revoked
+version is not reopened.
 Ensure never files a card; if the version still needs approval, use
 registration to file it.
 
@@ -168,15 +170,20 @@ growth. If no earlier version is approved, there is no growth baseline.
 
 The operator can call [`flow.persona.switch`](ops.md#flowpersonaswitch) for a
 bound `(package, persona_id)` pair. The off setting survives restarts and
-version changes under the same pair. It pauses enabled instances and their
-schedules, including new instances under the pair, and prevents enabling them
-until switched on. It does not overwrite an existing disable. An agent can
+version changes under the same pair. An instance with a persona named by
+`flow.instance.ensure` follows only that pair. An ensure without a persona
+keeps the instance's stored persona only if it pins the requested version.
+Instances without a named persona follow all bindings for their version: they
+are paused only if the version has at least one binding and all are off. A
+switch pause also pauses the schedule and prevents enabling the instance. It
+does not overwrite an existing disable. An agent can
 still record its own disable while off; switching back on does not lift that
 disable or reopen removed instances.
 
-While the pair is off, registration defers cards that have not been sent.
-Switching on restores instances disabled solely by the switch and sweeps the
-pair's pending versions for deferred cards. Repeating on also runs the sweep,
+Registration defers an unsent card only while every persona that pins the
+version is off. Switching on restores instances disabled solely by the switch
+that are no longer held and sweeps the pair's pending versions for deferred
+cards. Repeating on also runs the sweep,
 so it can resume after a restart without creating a second card for a version.
 
 ## package.get

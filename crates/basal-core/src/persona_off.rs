@@ -6,80 +6,50 @@ pub(crate) const DISABLED_BY: &str = "persona-off";
 const DISABLED_REASON: &str = "persona_off";
 
 pub(crate) fn instance_is_off(conn: &Connection, flow_id: &str) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM flows f JOIN package_personas p
-              ON p.package=f.package AND p.version=f.approved_version
-            JOIN persona_off o ON o.package=p.package AND o.persona_id=p.persona_id
-            WHERE f.flow_id=?1
-         )",
-        [flow_id],
-        |r| r.get(0),
-    )?)
+    let instance = conn
+        .query_row(
+            "SELECT package,approved_version,persona_id FROM flows
+             WHERE flow_id=?1 AND package IS NOT NULL AND approved_version IS NOT NULL",
+            [flow_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    match instance {
+        Some((package, _, Some(persona_id))) => Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM persona_off WHERE package=?1 AND persona_id=?2)",
+            params![package, persona_id],
+            |r| r.get(0),
+        )?),
+        Some((package, version, None)) => {
+            Ok(version_is_off(conn, &package, version)? == Some(true))
+        }
+        None => Ok(false),
+    }
 }
 
-/// `None` means the version is not bound to a persona.
+/// `None` means the version has no bindings; `Some(true)` means all are off.
 pub(crate) fn version_is_off(
     conn: &Connection,
     package: &str,
     version: u32,
 ) -> Result<Option<bool>> {
-    Ok(conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM persona_off o
-             WHERE o.package=p.package AND o.persona_id=p.persona_id)
-             FROM package_personas p WHERE p.package=?1 AND p.version=?2",
-            params![package, version],
-            |r| r.get(0),
-        )
-        .optional()?)
+    Ok(conn.query_row(
+        "SELECT MIN(o.persona_id IS NOT NULL) FROM package_personas p
+             LEFT JOIN persona_off o ON o.package=p.package AND o.persona_id=p.persona_id
+             WHERE p.package=?1 AND p.version=?2",
+        params![package, version],
+        |r| r.get(0),
+    )?)
 }
 
 fn pause_instance(tx: &Transaction, flow_id: &str, now: i64) -> Result<bool> {
     install::disable_enabled(tx, flow_id, DISABLED_BY, DISABLED_REASON, now)
-}
-
-fn pause_instances(
-    tx: &Transaction,
-    package: &str,
-    persona_id: &str,
-    version: Option<u32>,
-    now: i64,
-) -> Result<usize> {
-    let mut stmt = tx.prepare(
-        "SELECT f.flow_id FROM flows f JOIN package_personas p
-           ON p.package=f.package AND p.version=f.approved_version
-         WHERE p.package=?1 AND p.persona_id=?2 AND (?3 IS NULL OR p.version=?3)
-           AND f.state='enabled'",
-    )?;
-    let ids = stmt
-        .query_map(params![package, persona_id, version], |r| {
-            r.get::<_, String>(0)
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut instances = 0;
-    for id in ids {
-        instances += usize::from(pause_instance(tx, &id, now)?);
-    }
-    Ok(instances)
-}
-
-pub(crate) fn record_attached(
-    tx: &Transaction,
-    package: &str,
-    version: u32,
-    persona_id: &str,
-    now: i64,
-) -> Result<()> {
-    let off: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM persona_off WHERE package=?1 AND persona_id=?2)",
-        params![package, persona_id],
-        |r| r.get(0),
-    )?;
-    if off {
-        pause_instances(tx, package, persona_id, Some(version), now)?;
-    }
-    Ok(())
 }
 
 /// Reconcile an instance after saving its new version and schedule.
@@ -99,30 +69,59 @@ pub(crate) fn reconcile_instance(tx: &Transaction, flow_id: &str, now: i64) -> R
     Ok(())
 }
 
-fn resume_instances(tx: &Transaction, package: &str, persona_id: &str, now: i64) -> Result<usize> {
+fn reconcile_bound_instances(
+    tx: &Transaction,
+    package: &str,
+    persona_id: &str,
+    version: Option<u32>,
+    now: i64,
+) -> Result<usize> {
     let mut stmt = tx.prepare(
-        "SELECT f.flow_id, f.removed OR EXISTS(
-            SELECT 1 FROM template_instances t WHERE t.flow_id=f.flow_id AND t.expires_at<=?4
+        "SELECT f.flow_id, f.state='disabled', f.removed OR EXISTS(
+            SELECT 1 FROM template_instances t WHERE t.flow_id=f.flow_id AND t.expires_at<=?5
          ) FROM flows f JOIN package_personas p
            ON p.package=f.package AND p.version=f.approved_version
-         WHERE p.package=?1 AND p.persona_id=?2 AND f.disabled_by=?3 AND f.state='disabled'",
+         WHERE p.package=?1 AND p.persona_id=?2 AND (?3 IS NULL OR p.version=?3)
+           AND (f.persona_id=?2 OR f.persona_id IS NULL)
+           AND (f.state='enabled' OR (f.state='disabled' AND f.disabled_by=?4))",
     )?;
     let instances = stmt
-        .query_map(params![package, persona_id, DISABLED_BY, now], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
-        })?
+        .query_map(
+            params![package, persona_id, version, DISABLED_BY, now],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, bool>(1)?,
+                    r.get::<_, bool>(2)?,
+                ))
+            },
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut resumed = 0;
-    for (id, inactive) in instances {
-        if inactive {
+    let mut changed = 0;
+    for (id, disabled, inactive) in instances {
+        if instance_is_off(tx, &id)? {
+            changed += usize::from(pause_instance(tx, &id, now)?);
+        } else if disabled && inactive {
             // Remove the switch's stop without reopening the instance. The
             // next ensure or template renewal can resume its schedule then.
             install::restore_enable_flag(tx, &id)?;
-        } else {
-            resumed += usize::from(install::resume_disabled(tx, &id, now)?);
+        } else if disabled {
+            changed += usize::from(install::resume_disabled(tx, &id, now)?);
         }
     }
-    Ok(resumed)
+    Ok(changed)
+}
+
+pub(crate) fn record_attached(
+    tx: &Transaction,
+    package: &str,
+    version: u32,
+    persona_id: &str,
+    now: i64,
+) -> Result<()> {
+    // A new binding can start or end a pause for instances without a named persona.
+    reconcile_bound_instances(tx, package, persona_id, Some(version), now)?;
+    Ok(())
 }
 
 impl Runtime {
@@ -192,12 +191,10 @@ impl Runtime {
                     params![package, persona_id, operator, now],
                 )?
             } != 0;
-            let instances = if !changed {
-                0
-            } else if on {
-                resume_instances(tx, package, persona_id, now)?
+            let instances = if changed {
+                reconcile_bound_instances(tx, package, persona_id, None, now)?
             } else {
-                pause_instances(tx, package, persona_id, None, now)?
+                0
             };
             Ok(Some((changed, instances)))
         })?;

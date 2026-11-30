@@ -2,7 +2,7 @@ use super::MIGRATIONS;
 use rusqlite::{Connection, types::Value};
 
 #[test]
-fn v62_adds_persona_storage_without_changing_existing_tables() {
+fn v62_adds_persona_storage_without_rewriting_existing_rows() {
     let mut db = Connection::open_in_memory().unwrap();
     db.pragma_update(None, "foreign_keys", true).unwrap();
     let v62 = MIGRATIONS.iter().position(|m| m.version == 62).unwrap();
@@ -37,11 +37,11 @@ fn v62_adds_persona_storage_without_changing_existing_tables() {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    let snapshot = |db: &Connection| {
+    let snapshot = |db: &Connection, after_v62| {
         tables
             .iter()
             .map(|name| {
-                let schema: (String, i64) = db
+                let mut schema: (String, i64) = db
                     .query_row(
                         "SELECT sql,rootpage FROM sqlite_schema WHERE name=?1 AND type='table'",
                         [name],
@@ -49,7 +49,12 @@ fn v62_adds_persona_storage_without_changing_existing_tables() {
                     )
                     .unwrap();
                 let mut stmt = db.prepare(&format!("SELECT * FROM \"{name}\"")).unwrap();
-                let columns = stmt.column_count();
+                let mut columns = stmt.column_count();
+                if after_v62 && name == "flows" {
+                    assert_eq!(stmt.column_name(columns - 1).unwrap(), "persona_id");
+                    columns -= 1;
+                    schema.0 = schema.0.replace(", persona_id TEXT", "");
+                }
                 let rows = stmt
                     .query_map([], |row| (0..columns).map(|i| row.get(i)).collect())
                     .unwrap()
@@ -59,11 +64,19 @@ fn v62_adds_persona_storage_without_changing_existing_tables() {
             })
             .collect::<Vec<_>>()
     };
-    let before = snapshot(&db);
+    let before = snapshot(&db, false);
     let tx = db.transaction().unwrap();
     tx.execute_batch(from_v62[0].statements).unwrap();
     tx.commit().unwrap();
-    assert_eq!(snapshot(&db), before);
+    assert_eq!(snapshot(&db, true), before);
+    assert!(
+        db.query_row(
+            "SELECT persona_id IS NULL FROM flows WHERE flow_id='instance'",
+            [],
+            |row| row.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
     let owners = db
         .prepare("SELECT package,owner FROM package_owners ORDER BY package")
         .unwrap()
@@ -90,7 +103,10 @@ fn v62_adds_persona_storage_without_changing_existing_tables() {
             .unwrap()
     };
     assert_eq!(primary_key("instance_generations"), ["package", "agent_id"]);
-    assert_eq!(primary_key("package_personas"), ["package", "version"]);
+    assert_eq!(
+        primary_key("package_personas"),
+        ["package", "version", "persona_id"]
+    );
     assert_eq!(primary_key("persona_off"), ["package", "persona_id"]);
     assert_eq!(primary_key("package_owners"), ["package"]);
     assert!(
@@ -112,15 +128,15 @@ fn v62_adds_persona_storage_without_changing_existing_tables() {
          VALUES ('watch',3,zeroblob(32),'{}','return 4',6);",
     )
     .unwrap();
-    let bind_persona = || {
+    let bind_persona = |id| {
         db.execute(
             "INSERT INTO package_personas(package,version,persona_id,digest,source,op_kinds)
-             VALUES ('watch',3,'daily',?1,?2,?3)",
-            [digest.as_str(), source, op_kinds],
+             VALUES ('watch',3,?1,?2,?3,?4)",
+            [id, digest.as_str(), source, op_kinds],
         )
     };
     assert_eq!(
-        bind_persona()
+        bind_persona("daily")
             .unwrap_err()
             .sqlite_error()
             .unwrap()
@@ -132,13 +148,22 @@ fn v62_adds_persona_storage_without_changing_existing_tables() {
          VALUES ('watch',3,zeroblob(32),'approved','policy','persona');",
     )
     .unwrap();
-    bind_persona().unwrap();
+    bind_persona("daily").unwrap();
+    bind_persona("weekly").unwrap();
+    assert_eq!(
+        bind_persona("daily")
+            .unwrap_err()
+            .sqlite_error()
+            .unwrap()
+            .extended_code,
+        rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY,
+    );
     let approval: String = db
         .query_row(
             "SELECT json_array(state,approval_kind,approval_rule,persona_id,digest,
                                json(source),json(op_kinds),reason,json(grew))
              FROM package_approvals JOIN package_personas USING (package,version)
-             WHERE package='watch' AND version=3",
+              WHERE package='watch' AND version=3 AND persona_id='daily'",
             [],
             |row| row.get(0),
         )

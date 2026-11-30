@@ -52,6 +52,8 @@ impl OverviewChanges {
                         | "installs"
                         | "install_cards"
                         | "package_versions"
+                        | "package_personas"
+                        | "persona_off"
                         | "template_instances"
                         | "run_history"
                 )

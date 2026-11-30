@@ -8,9 +8,11 @@ CREATE TABLE package_personas (
     op_kinds TEXT CHECK (op_kinds IS NULL OR json_type(op_kinds) = 'array'),
     reason TEXT,
     grew TEXT CHECK (grew IS NULL OR json_type(grew) = 'array'),
-    PRIMARY KEY (package, version),
+    PRIMARY KEY (package, version, persona_id),
     FOREIGN KEY (package, version) REFERENCES package_approvals(package, version)
 );
+
+ALTER TABLE flows ADD COLUMN persona_id TEXT;
 
 CREATE TABLE persona_off (
     package TEXT NOT NULL,

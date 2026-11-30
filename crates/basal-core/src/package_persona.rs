@@ -13,26 +13,46 @@ const CATALOG_UNAVAILABLE: &str = "persona_catalog_unavailable";
 
 struct Existing {
     state: String,
-    id: Option<String>,
+    binding: Option<Binding>,
     status: PersonaStatus,
 }
 
-fn existing(conn: &Connection, package: &str, version: u32) -> crate::Result<Option<Existing>> {
+struct Binding {
+    digest: String,
+    source: PersonaSource,
+}
+
+fn existing(
+    conn: &Connection,
+    package: &str,
+    version: u32,
+    persona_id: &str,
+) -> crate::Result<Option<Existing>> {
     let row = conn.query_row(
-        "SELECT a.state,p.persona_id,a.approval_kind='policy' AND a.approval_rule='persona',p.reason,p.grew
-         FROM package_approvals a LEFT JOIN package_personas p USING(package,version)
-         WHERE package=?1 AND version=?2",
-        params![package, version],
-        |r| Ok((r.get(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<bool>>(2)?,r.get(3)?,r.get::<_,Option<String>>(4)?)),
+        "SELECT a.state,a.state='approved' AND a.approval_kind IS 'policy' AND a.approval_rule IS 'persona',
+                p.digest,p.source,p.reason,p.grew
+         FROM package_approvals a LEFT JOIN package_personas p
+           ON p.package=a.package AND p.version=a.version AND p.persona_id=?3
+         WHERE a.package=?1 AND a.version=?2",
+        params![package, version, persona_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get::<_,Option<String>>(2)?, r.get::<_,Option<String>>(3)?,
+            r.get(4)?, r.get::<_,Option<String>>(5)?)),
     ).optional()?;
-    row.map(|(state, id, approved, reason, grew)| {
+    row.map(|(state, approved, digest, source, reason, grew)| {
+        let binding = digest
+            .zip(decode_stored(source.as_deref())?)
+            .map(|(digest, source)| Binding { digest, source });
         let status = PersonaStatus {
-            approved: state == "approved" && approved == Some(true) && id.is_some(),
+            approved,
             reason,
             grew: decode_stored(grew.as_deref())?.unwrap_or_default(),
             ..PersonaStatus::default()
         };
-        Ok(Existing { state, id, status })
+        Ok(Existing {
+            state,
+            binding,
+            status,
+        })
     })
     .transpose()
 }
@@ -41,8 +61,9 @@ pub(super) fn status(
     conn: &Connection,
     package: &str,
     version: u32,
+    persona_id: &str,
 ) -> crate::Result<Option<PersonaStatus>> {
-    Ok(match existing(conn, package, version)? {
+    Ok(match existing(conn, package, version, persona_id)? {
         Some(row) if matches!(row.state.as_str(), "declined" | "revoked") => None,
         Some(row) => Some(row.status),
         None => Some(PersonaStatus::default()),
@@ -51,9 +72,10 @@ pub(super) fn status(
 
 pub(super) fn approved(conn: &Connection, package: &str, version: u32) -> crate::Result<bool> {
     Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM package_approvals a JOIN package_personas p USING(package,version)
+        "SELECT EXISTS(SELECT 1 FROM package_approvals a
          WHERE a.package=?1 AND a.version=?2 AND a.state='approved'
-         AND a.approval_kind='policy' AND a.approval_rule='persona')",
+         AND a.approval_kind='policy' AND a.approval_rule='persona'
+         AND EXISTS(SELECT 1 FROM package_personas p WHERE p.package=a.package AND p.version=a.version))",
         params![package, version],
         |row| row.get(0),
     )?)
@@ -88,11 +110,14 @@ struct Baseline {
 }
 
 fn baseline(conn: &Connection, next: &Manifest) -> crate::Result<Option<Baseline>> {
+    // Prefer the observation that approved the version. For card approvals use
+    // the first recorded observation, not a later binding's view of the catalog.
     Ok(conn
         .query_row(
-            "SELECT a.version,v.code_hash,v.manifest,p.op_kinds
+            "SELECT a.version,v.code_hash,v.manifest,(SELECT p.op_kinds FROM package_personas p
+                WHERE p.package=a.package AND p.version=a.version AND p.op_kinds IS NOT NULL
+                ORDER BY (p.reason IS NULL) DESC, p.rowid LIMIT 1)
          FROM package_approvals a JOIN package_versions v USING(package,version)
-         LEFT JOIN package_personas p USING(package,version)
          WHERE a.package=?1 AND a.version<?2 AND a.state='approved'
          ORDER BY a.version DESC LIMIT 1",
             params![next.id, next.version],
@@ -188,16 +213,17 @@ fn observe_ops(
     Ok(kinds)
 }
 
-/// Observe the catalog only for a new or still-unbound pending version.
+/// Observe the catalog only when a new binding could affect pending approval.
 pub(super) fn prepare(
     rt: &Runtime,
     manifest: &Manifest,
+    persona: &Persona,
     new_policies: Option<&ToolPolicies>,
 ) -> Result<Option<Prepared>, PackageError> {
     let current = rt
         .store()
-        .read(|conn| existing(conn, &manifest.id, manifest.version))?;
-    if current.is_some_and(|row| row.state != "pending" || row.id.is_some()) {
+        .read(|conn| existing(conn, &manifest.id, manifest.version, &persona.id))?;
+    if current.is_some_and(|row| row.state != "pending" || row.binding.is_some()) {
         return Ok(None);
     }
     if manifest.params.is_some() || manifest.template.is_some() {
@@ -257,6 +283,7 @@ pub(super) enum Transition {
     Attach {
         status: PersonaStatus,
         kinds: Option<OpKinds>,
+        approve: bool,
     },
 }
 
@@ -272,21 +299,24 @@ pub(super) fn transition(
     persona: &Persona,
     prepared: Option<Prepared>,
 ) -> Result<Transition, PackageError> {
-    if let Some(row) = existing(tx, &manifest.id, manifest.version)? {
+    if let Some(row) = existing(tx, &manifest.id, manifest.version, &persona.id)? {
         if matches!(row.state.as_str(), "declined" | "revoked") {
             return Ok(Transition::Omit);
         }
-        if let Some(id) = row.id {
-            return if id == persona.id {
-                Ok(Transition::Existing(row.status))
-            } else {
-                Err(PackageError::PersonaConflict(row.status))
-            };
+        if let Some(binding) = row.binding {
+            if binding.digest != persona.digest || binding.source != persona.source {
+                return Err(PackageError::PersonaConflict(PersonaStatus {
+                    reason: Some("persona_conflict".into()),
+                    ..row.status
+                }));
+            }
+            return Ok(Transition::Existing(row.status));
         }
         if row.state == "approved" {
             return Ok(Transition::Attach {
-                status: PersonaStatus::default(),
+                status: row.status,
                 kinds: None,
+                approve: false,
             });
         }
     }
@@ -335,6 +365,7 @@ pub(super) fn transition(
             ..PersonaStatus::default()
         },
         kinds,
+        approve: reason.is_none(),
     })
 }
 
@@ -346,10 +377,14 @@ impl Transition {
         persona: &Persona,
         now: i64,
     ) -> crate::Result<Option<PersonaStatus>> {
-        let (status, kinds) = match self {
+        let (status, kinds, approve) = match self {
             Self::Omit => return Ok(None),
             Self::Existing(status) => return Ok(Some(status)),
-            Self::Attach { status, kinds } => (status, kinds),
+            Self::Attach {
+                status,
+                kinds,
+                approve,
+            } => (status, kinds, approve),
         };
         let kinds = kinds.map(|kinds| {
             let ops: Vec<_> = kinds
@@ -378,7 +413,7 @@ impl Transition {
             params![manifest.id, manifest.version, persona.id, persona.digest,
                 serde_json::json!(persona.source).to_string(), kinds, status.reason, grew],
         )?;
-        if status.approved {
+        if approve {
             tx.execute(
                 "UPDATE package_approvals SET state='approved',approval_kind='policy',approval_rule='persona'
                  WHERE package=?1 AND version=?2 AND state='pending'",
