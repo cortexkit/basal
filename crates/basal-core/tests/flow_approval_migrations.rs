@@ -390,7 +390,11 @@ fn owed_refile_migration_preserves_populated_v60_approvals_and_revocation_events
             }))
         })
         .unwrap();
-    assert_eq!(store.migrate(NAMESPACE, MIGRATIONS).unwrap().recorded, 62);
+    let latest = MIGRATIONS.last().unwrap().version;
+    assert_eq!(
+        store.migrate(NAMESPACE, MIGRATIONS).unwrap().recorded,
+        latest
+    );
     store
         .with_conn(|conn| {
             assert_eq!(snapshots.map(|sql| rows(conn, sql)), expected);
