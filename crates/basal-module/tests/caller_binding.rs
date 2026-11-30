@@ -471,7 +471,7 @@ fn unstamped_ckdesk_route_is_refused_phone_ops() {
     ] {
         let result = call(&f, &caller, method, params);
         assert!(
-            matches!(&result, Err(e) if e.starts_with("operator_attestation_required:")),
+            matches!(&result, Err(e) if e.starts_with("operator_carrier_required:")),
             "{method} on unstamped ckdesk route: {result:?}"
         );
     }
@@ -550,7 +550,7 @@ fn every_phone_exclusion_is_refused_with_todays_refusal() {
     assert!(matches!(unverified, Caller::Other(_)), "{unverified:?}");
     for caller in [&scoped, &fed_dash, &shared, &reserved, &unverified] {
         let expected = if *caller == Caller::Local {
-            "operator_attestation_required"
+            "operator_carrier_required"
         } else {
             "not_permitted"
         };

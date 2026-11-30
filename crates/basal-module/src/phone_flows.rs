@@ -195,10 +195,20 @@ impl Module {
 fn operator(caller: &Caller, method: &str) -> Result<(), OpError> {
     // The daemon-stamped operator app can use the phone operations and the
     // overview watch. Other operator-only operations treat it as local.
-    if !matches!(caller, Caller::Operator | Caller::OperatorApp) {
-        return Err(OpError::not_permitted(method, caller));
+    match caller {
+        Caller::Operator | Caller::OperatorApp => Ok(()),
+        // A local route without the daemon's stamp is usually a desktop build
+        // the person hasn't trusted yet. Prefrontal, Occipital and Magic
+        // Context answer that case with this code too, so the app can show one
+        // "trust this build" notice for all of them.
+        Caller::Local => Err(OpError::new(
+            "operator_carrier_required",
+            format!(
+                "calling {method} needs the operator, or a desktop app the daemon has stamped as trusted"
+            ),
+        )),
+        _ => Err(OpError::not_permitted(method, caller)),
     }
-    Ok(())
 }
 
 fn decode<T: serde::de::DeserializeOwned + Default>(params: Value) -> Result<T, OpError> {

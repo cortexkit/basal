@@ -622,7 +622,7 @@ fn phone_ops_refuse_every_non_operator_and_invalid_params() {
             Caller::Other("synthetic".into()),
         ] {
             let code = if caller == Caller::Local {
-                "operator_attestation_required"
+                "operator_carrier_required"
             } else {
                 "not_permitted"
             };
@@ -815,7 +815,7 @@ fn vectors() -> BTreeMap<String, Value> {
             ),
         );
         values.insert(
-            format!("refusal-{short}-operator-attestation-required.json"),
+            format!("refusal-{short}-operator-carrier-required.json"),
             refusal(
                 &f,
                 &Caller::Local,

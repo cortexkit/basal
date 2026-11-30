@@ -191,7 +191,7 @@ async fn overview_watch_open_matches_read_and_admission() {
             Principal::Direct,
             "fed-desktop",
             true,
-            "operator_attestation_required",
+            "operator_carrier_required",
         ),
         (
             4,
@@ -208,7 +208,7 @@ async fn overview_watch_open_matches_read_and_admission() {
             Principal::Direct,
             "ckdesk",
             false,
-            "operator_attestation_required",
+            "operator_carrier_required",
         ),
     ] {
         let route = route(&mut harness, index, principal, name, stamped_app).await;

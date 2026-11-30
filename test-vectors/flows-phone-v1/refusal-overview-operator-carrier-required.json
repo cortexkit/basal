@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "operator_carrier_required",
+    "message": "calling flow.overview needs the operator, or a desktop app the daemon has stamped as trusted"
+  }
+}
