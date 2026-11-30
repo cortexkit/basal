@@ -307,9 +307,71 @@ fn production_open_keeps_the_legacy_schema_and_meta() {
         })
         .unwrap();
     assert!(!dir.join("run-log").exists());
-    assert_eq!(MIGRATIONS.last().unwrap().version, 62);
+    assert_eq!(MIGRATIONS.last().unwrap().version, 63);
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn migration_63_adds_a_nullable_codemode_target_to_populated_v62() {
+    use crate::codemode::store::{self, CallStart, NewRun};
+
+    let mut conn = Connection::open_in_memory().unwrap();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    let (migration, earlier) = MIGRATIONS.split_last().unwrap();
+    assert_eq!(migration.version, 63);
+    assert_eq!(earlier.last().unwrap().version, 62);
+    for migration in earlier {
+        conn.execute_batch(migration.statements).unwrap();
+    }
+    let tx = conn.transaction().unwrap();
+    assert!(
+        store::insert_run(
+            &tx,
+            &NewRun {
+                run_id: "old-run",
+                agent_id: "agent",
+                program: "return 1",
+                catalog: "[]",
+                catalog_digest: &"0".repeat(64),
+                description: None,
+                limits: "{}",
+                scope: "{}",
+                deadline_ms: 10,
+                admitted_at: 1,
+            },
+            None
+        )
+        .unwrap()
+    );
+    assert!(store::insert_call(&tx, "old-run", 0, "echo", 5, CallStart::Intent { at: 2 }).unwrap());
+    tx.commit().unwrap();
+
+    conn.execute_batch(migration.statements).unwrap();
+    let row = conn
+        .query_row(
+            "SELECT tool, intent_at, entered_at, outcome, target_provider FROM codemode_calls
+         WHERE run_id='old-run' AND position=0",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(row, ("echo".into(), 2, 2, "pending".into(), None));
+    assert!(
+        !conn
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
 }
 
 #[test]

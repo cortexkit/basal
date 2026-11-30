@@ -530,6 +530,7 @@ fn admission_reads_and_run_calls_reach_each_provider_as_codemode() {
             identity: BindIdentity::new("opencode", "head-session"),
             reply_timeout: Duration::from_secs(10),
             preset: None,
+            routed: false,
         };
         for (module, op) in [("cerebellum", "recall"), ("aft", "read")] {
             let reply = transport
@@ -621,6 +622,7 @@ fn core_selected_preset_reaches_only_providers_that_list_it() {
             // The program's calls, each carrying the preset only when its
             // provider serves it, as the run's supervisor decides it.
             let options = |module: &str| RunToolOptions {
+                routed: false,
                 identity: BindIdentity::new("opencode", "head-session"),
                 reply_timeout: Duration::from_secs(10),
                 preset: resolved
@@ -731,6 +733,7 @@ fn the_fake_cerebellum_refuses_envelope_keys_on_role_ops_and_unknown_catalog_mem
             identity: BindIdentity::new("opencode", "head-session"),
             reply_timeout: Duration::from_secs(10),
             preset: None,
+            routed: false,
         };
         // tool_for_run always sends an envelope call key.
         let keyed = transport.tool_for_run(
@@ -814,6 +817,7 @@ fn a_program_reads_a_providers_flow_refusal_as_the_provider_sent_it() {
                 identity: BindIdentity::new("opencode", "head-session"),
                 reply_timeout: Duration::from_secs(10),
                 preset: None,
+                routed: false,
             };
             let reply = transport.tool_for_run(&flow, module, op, json!({"q":1}), "bk1", &options);
             match reply {

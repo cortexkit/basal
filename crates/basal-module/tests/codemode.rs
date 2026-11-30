@@ -1,4 +1,6 @@
 mod common;
+#[path = "codemode/tool_routes.rs"]
+mod tool_routes;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -57,6 +59,7 @@ struct Core {
     onward: Mutex<Option<(String, String, Value)>>,
     late_reads: AtomicUsize,
     late_acks: AtomicUsize,
+    routing: Mutex<Option<tool_routes::Routing>>,
 }
 
 impl Core {
@@ -84,6 +87,14 @@ impl Core {
     }
 }
 impl Transport for Core {
+    fn configure_flow(&self, run: &str, scope: Option<basal_host::flow_scope::RegisteredScope>) {
+        if let Some(routing) = self.routing.lock().unwrap().as_mut()
+            && let Some(scope) = scope
+        {
+            routing.scope = Some((run.to_owned(), scope));
+        }
+    }
+
     fn tool_for_run(
         &self,
         run: &str,
@@ -93,6 +104,20 @@ impl Transport for Core {
         key: &str,
         options: &basal_host::transport::RunToolOptions,
     ) -> Result<Value, WireError> {
+        if let Some(routing) = self.routing.lock().unwrap().as_mut() {
+            return routing.send(
+                self,
+                tool_routes::Attempt {
+                    run: run.into(),
+                    provider: module.into(),
+                    op: name.into(),
+                    input,
+                    key: key.into(),
+                    identity: options.identity.clone(),
+                    intent_provider: None,
+                },
+            );
+        }
         self.identities
             .lock()
             .unwrap()
@@ -154,6 +179,9 @@ impl Transport for Core {
         _: Value,
         _: &basal_host::transport::RunToolOptions,
     ) -> Result<Value, WireError> {
+        if let Some(routing) = self.routing.lock().unwrap().as_mut() {
+            return routing.custody(module, name);
+        }
         assert!(self.held_provider.load(Ordering::SeqCst));
         assert_eq!(module, "mock");
         let (route, key, input) = self.onward.lock().unwrap().clone().unwrap();
@@ -292,7 +320,17 @@ impl Transport for Core {
                     .scopes
                     .open(serde_json::from_value(params.clone()).unwrap(), entries)?;
                 opened.preset = self.preset.lock().unwrap().clone();
-                Ok(serde_json::to_value(opened).unwrap())
+                let mut reply = serde_json::to_value(opened).unwrap();
+                if let Some(routes) = self
+                    .routing
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|routing| routing.routes.as_ref())
+                {
+                    reply["tool_routes"] = routes.clone();
+                }
+                Ok(reply)
             }
             "codemode.run_scope.close" => {
                 self.closes.lock().unwrap().push(params.clone());
@@ -417,6 +455,15 @@ impl Transport for Core {
                     _ => "echo",
                 };
                 let mut tool = json!({"name":tool,"schema_digest":"0".repeat(64),"semantics":1,"capabilities":[],"input_schema":{}});
+                if let Some(routing) = self.routing.lock().unwrap().as_ref() {
+                    if routing.marked {
+                        tool["remote"] = json!(true);
+                    }
+                    if routing.clash {
+                        tool["input_schema"] =
+                            json!({"type":"object","properties":{"machine":{"type":"string"}}});
+                    }
+                }
                 if self.held_provider.load(Ordering::SeqCst)
                     || self.tool_result.lock().unwrap().is_some()
                 {

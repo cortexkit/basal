@@ -38,6 +38,7 @@ impl RunScopes {
             return Ok(opened.clone());
         }
         let opened = Opened {
+            tool_routes: Default::default(),
             scope: Scope {
                 reference: request.run_id.clone(),
                 epoch: 19,

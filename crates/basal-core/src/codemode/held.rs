@@ -109,9 +109,18 @@ pub(super) enum Update {
     Malformed(String),
 }
 
+#[cfg(test)]
 pub(super) fn map_entry(
     entry: LateEntry,
     format: Option<&cortexkit_role_tool_provider::result::ResultFormat>,
+) -> Option<Update> {
+    map_entry_with(entry, format, map_answer)
+}
+
+pub(super) fn map_entry_with(
+    entry: LateEntry,
+    format: Option<&cortexkit_role_tool_provider::result::ResultFormat>,
+    map_answer: impl FnOnce(std::result::Result<Value, WireError>) -> Mapped,
 ) -> Option<Update> {
     if entry.kind() == EntryKind::Held {
         return Some(match entry.validate().and_then(|()| entry.held()) {

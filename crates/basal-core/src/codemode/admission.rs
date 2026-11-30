@@ -5,10 +5,12 @@
 //! start a worker. The caller consumes the token after this transaction ends.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use basal_host::flow_scope::{FlowScope, RegisteredScope};
 use basal_host::{Host, ScopeStatus};
 use basal_proto::{MAX_NAME_BYTES, MAX_SCRIPT_BYTES};
+use cortexkit_role_llm_runner::tool_routes::{ToolRoute, ToolRoutes};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -79,6 +81,31 @@ pub struct Tool {
     pub input_schema: InputSchema,
     pub result_format: Option<cortexkit_role_tool_provider::result::ResultFormat>,
     pub classify_cost: bool,
+    pub routes: Option<Arc<ToolRoutes>>,
+}
+
+impl Tool {
+    pub(super) fn dispatch(
+        &self,
+        input: Value,
+    ) -> std::result::Result<(String, Value, Option<ToolRoute>), String> {
+        if let Some(routes) = &self.routes
+            && let Some(value) = input.get(&routes.argument)
+        {
+            return routes
+                .dispatch(&self.module, &input)
+                .map_err(|_| routes.unknown_value_text(value));
+        }
+        Ok((self.module.clone(), input, None))
+    }
+
+    fn targets(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.module.as_str()).chain(
+            self.routes
+                .iter()
+                .flat_map(|routes| routes.values.iter().map(|value| value.provider.as_str())),
+        )
+    }
 }
 
 /// A tool core put in the run's catalog that basal dropped because its
@@ -625,6 +652,7 @@ fn catalog(value: &Value, gaps: &[basal_host::run_scope::CatalogGap]) -> Checked
                 input_schema,
                 result_format,
                 classify_cost: crate::classify_cost::is_model_tool(entry),
+                routes: None,
             })
         })();
         match checked {
@@ -981,6 +1009,7 @@ pub fn admit_tool(
             &daemon,
             &opened.catalog,
             opened.preset.as_deref(),
+            &opened.tool_routes,
         )
         .map_err(super::scope::error_value)?;
         let gaps = resolved.gaps;
@@ -992,8 +1021,13 @@ pub fn admit_tool(
                 .collect(),
             None => BTreeMap::new(),
         };
-        let catalog = catalog(&resolved.catalog, &gaps)
+        let mut catalog = catalog(&resolved.catalog, &gaps)
             .map_err(|e| json!({"code":e.code,"message":e.message}))?;
+        for (name, routes) in resolved.tool_routes {
+            if let Some(tool) = catalog.tools.get_mut(&name) {
+                tool.routes = Some(routes);
+            }
+        }
         let mut warnings: Vec<Value> = gaps
             .iter()
             .map(|gap| {
@@ -1016,7 +1050,8 @@ pub fn admit_tool(
                 targets: catalog
                     .tools
                     .values()
-                    .map(|tool| tool.module.clone())
+                    .flat_map(Tool::targets)
+                    .map(str::to_owned)
                     .collect(),
             },
             presets,

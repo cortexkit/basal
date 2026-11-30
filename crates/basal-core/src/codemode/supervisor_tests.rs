@@ -643,6 +643,7 @@ impl Fixture {
                 (
                     name.to_string(),
                     Tool {
+                        routes: None,
                         classify_cost: self
                             .catalog
                             .tool_contract(module, op)
@@ -2248,8 +2249,8 @@ fn intent_to_entry_delay_is_not_provider_time_and_unentered_intents_have_no_dura
             assert!(!store::enter_call(tx, "r", 0, 131)?);
             store::insert_call(tx, "r", 1, "read", 4, CallStart::Prepared { at: 100 })?;
             store::insert_call(tx, "r", 2, "read", 4, CallStart::Queued)?;
-            assert!(store::prepare_queued(tx, "r", 2, 120)?);
-            assert!(!store::prepare_queued(tx, "r", 2, 121)?);
+            assert!(store::prepare_queued(tx, "r", 2, 120, None)?);
+            assert!(!store::prepare_queued(tx, "r", 2, 121, None)?);
             Ok(())
         })
         .unwrap();
@@ -2263,7 +2264,7 @@ fn intent_to_entry_delay_is_not_provider_time_and_unentered_intents_have_no_dura
         .store
         .write(|tx| {
             assert!(!store::enter_call(tx, "r", 1, 170)?);
-            assert!(!store::prepare_queued(tx, "r", 1, 170)?);
+            assert!(!store::prepare_queued(tx, "r", 1, 170, None)?);
             Ok(())
         })
         .unwrap();

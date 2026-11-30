@@ -47,6 +47,7 @@ use crate::channel::{ChannelError, WorkerChannel, WorkerReceiver, WorkerSource, 
 use crate::clock::{Clock, Watcher};
 use crate::error::{CoreError, Result};
 use crate::store::Store;
+use cortexkit_role_llm_runner::tool_routes::{ToolRoute, ToolRoutes};
 
 const IN_FLIGHT: usize = 8;
 const QUEUED_BYTES: usize = 4 * 1024 * 1024;
@@ -644,8 +645,15 @@ struct Answer {
 
 struct ProviderWait {
     call: HostCall,
+    provider: String,
     deadline_ms: i64,
     recheck_ms: i64,
+}
+
+struct InFlightTool {
+    provider: String,
+    call: HostCall,
+    route: Option<ToolRoute>,
 }
 
 struct Driver {
@@ -679,7 +687,7 @@ struct Driver {
     /// occupy in-flight slots but have no permission-to-send or sent-at
     /// timestamps. They spend wall time, not person time.
     provider_waits: BTreeMap<u64, ProviderWait>,
-    tool_calls: BTreeMap<u64, (String, HostCall)>,
+    tool_calls: BTreeMap<u64, InFlightTool>,
     /// The tool, provider code and message of each call that rejected, so a
     /// program ending on an uncaught rejection reports them as plain text.
     rejections: BTreeMap<u64, Rejection>,
@@ -1094,12 +1102,23 @@ impl Driver {
     }
 
     fn start_intake(&self, position: u64) -> Result<()> {
-        if let Some((module, _)) = self.tool_calls.get(&position) {
+        if let Some(tool) = self.tool_calls.get(&position) {
+            let provider = self.custody_provider(tool)?;
             self.shared
                 .custody
-                .ensure_worker(module, self.shared.transport.clone())?;
+                .ensure_worker(&provider, self.shared.transport.clone())?;
         }
         Ok(())
+    }
+
+    fn custody_provider(&self, tool: &InFlightTool) -> Result<String> {
+        if tool.route.is_none() {
+            return Ok(tool.provider.clone());
+        }
+        self.shared.store.read(|conn| {
+            store::target_provider(conn, &self.run.run_id, tool.call.position)?
+                .ok_or_else(|| CoreError::Corrupt("routed call has no durable target".into()))
+        })
     }
 
     fn mark_held(&mut self, position: u64, held: bool) -> Result<()> {
@@ -1108,10 +1127,10 @@ impl Driver {
             "SELECT EXISTS (SELECT 1 FROM codemode_calls WHERE run_id=?1 AND position=?2 AND entered_at IS NOT NULL AND outcome='pending')",
             rusqlite::params![self.run.run_id,crate::store::sqlite_integer(position)?],|row| row.get::<_,bool>(0))?))?;
         if self.flight_positions.contains(&position) && entered {
-            if let Some((module, _)) = self.tool_calls.get(&position) {
+            if let Some(tool) = self.tool_calls.get(&position) {
                 self.shared
                     .custody
-                    .mark_held(module, &self.run.run_id, position, held);
+                    .mark_held(&tool.provider, &self.run.run_id, position, held);
             }
             if held {
                 // Every held call stays in custody until its late result
@@ -1135,8 +1154,8 @@ impl Driver {
                     self.forget_hold(position);
                     return Ok(());
                 }
-                if let Some((_, call)) = self.tool_calls.get(&position)
-                    && let CallKind::Tool { name } = &call.kind
+                if let Some(tool) = self.tool_calls.get(&position)
+                    && let CallKind::Tool { name } = &tool.call.kind
                 {
                     self.shared
                         .holds
@@ -1216,6 +1235,7 @@ impl Driver {
             reply_timeout: Duration::from_secs(2),
             // Custody requests never carry a preset.
             preset: None,
+            routed: false,
         }
     }
 
@@ -1225,10 +1245,14 @@ impl Driver {
         }
         let mut calls = Vec::new();
         for position in &self.held_positions {
-            let Some((module, call)) = self.tool_calls.get(position) else {
+            let Some(tool) = self.tool_calls.get(position) else {
                 continue;
             };
-            calls.push((*position, module.clone(), self.result_format(call)));
+            calls.push((
+                *position,
+                self.custody_provider(tool)?,
+                self.result_format(&tool.call),
+            ));
         }
         let results = thread::scope(|threads| {
             let mut pending = Vec::new();
@@ -1348,12 +1372,14 @@ impl Driver {
             Ok(entry) => entry,
             Err(message) => return self.record_malformed_entry(&message),
         };
-        if !self.tool_calls.contains_key(&call.position) {
+        let Some(tool) = self.tool_calls.get(&call.position) else {
             return Ok(());
-        }
+        };
         let settled_at = i64::try_from(entry.settled_at).unwrap_or(i64::MAX);
         let format = self.result_format(&call);
-        match held::map_entry(*entry, format.as_ref()) {
+        match held::map_entry_with(*entry, format.as_ref(), |result| {
+            map_tool_answer(result, Some(tool))
+        }) {
             Some(held::Update::Held(held)) => {
                 self.mark_held(call.position, true)?;
                 self.update_hold_reason(call.position, held.reason, held.detail, settled_at)?;
@@ -1451,10 +1477,11 @@ impl Driver {
         self.held_positions.remove(&answer.call.position);
         self.forget_hold(answer.call.position);
         self.hold_reasons.remove(&answer.call.position);
-        if let Some((module, _)) = self.tool_calls.remove(&answer.call.position) {
+        let tool = self.tool_calls.remove(&answer.call.position);
+        if let Some(tool) = &tool {
             self.shared
                 .custody
-                .remove(&module, &self.run.run_id, answer.call.position);
+                .remove(&tool.provider, &self.run.run_id, answer.call.position);
         }
         let cost_value = answer
             .result
@@ -1462,7 +1489,7 @@ impl Driver {
             .ok()
             .and_then(|value| value.get("cost_usd"))
             .map(|cost| json!({"cost_usd":cost}));
-        let mapped = mapped.unwrap_or_else(|| map_answer(answer.result));
+        let mapped = mapped.unwrap_or_else(|| map_tool_answer(answer.result, tool.as_ref()));
         let cost_value = cost_value.or_else(|| {
             mapped
                 .value
@@ -1770,11 +1797,17 @@ impl Driver {
             let message = format!("{name} was not admitted for this program");
             return self.refuse(call, Outcome::Refused, "unknown_tool", &message, true);
         };
-        let mut input: Value = match serde_json::from_str(call.args.as_str()) {
+        let input: Value = match serde_json::from_str(call.args.as_str()) {
             Ok(value) => value,
             Err(_) => {
                 let mapped = invalid_input(name, &tool.input_schema, None);
                 return self.refuse_input(call, mapped);
+            }
+        };
+        let (_, mut input, _) = match tool.dispatch(input) {
+            Ok(dispatch) => dispatch,
+            Err(message) => {
+                return self.refuse(call, Outcome::Refused, "invalid_input", &message, true);
             }
         };
         if tool.classify_cost && input.is_object() && input.get("max_cost_usd").is_none() {
@@ -1931,7 +1964,7 @@ impl Driver {
 
     fn dispatch(
         &mut self,
-        mut call: HostCall,
+        call: HostCall,
         queued: bool,
         provider_deadline: Option<i64>,
     ) -> Result<()> {
@@ -1942,9 +1975,13 @@ impl Driver {
             unreachable!()
         };
         let tool = &self.start.tools[name];
-        let module = tool.module.clone();
+        let (module, mut input, tool_route) = tool
+            .dispatch(serde_json::from_str(call.args.as_str()).expect("validated input"))
+            .expect("validated route");
+        let routed = tool_route.is_some();
         let op = tool.op.clone();
         let classify_cost = tool.classify_cost;
+        let preset = self.start.presets.get(&tool.module).cloned();
         let now = self.shared.clock.now_ms();
         if provider_deadline.is_some_and(|deadline| now >= deadline) {
             self.release_provider_wait(call.position);
@@ -1952,12 +1989,17 @@ impl Driver {
         }
         // A fresh look at the provider before every call. The transport's
         // shared catalog copy answers it without a read while it is current.
-        let declaration = self
-            .shared
-            .transport
-            .catalog_snapshot()
-            .ok()
-            .and_then(|catalog| live_declaration(&catalog, &module, &op));
+        // A federated target can be absent from the daemon's local catalog.
+        // Let the daemon decide if it can open a route on this run's scope.
+        let declaration = if routed && module.starts_with("fed:") {
+            Some(true)
+        } else {
+            self.shared
+                .transport
+                .catalog_snapshot()
+                .ok()
+                .and_then(|catalog| live_declaration(&catalog, &module, &op))
+        };
         if self.wall()? {
             return Ok(());
         }
@@ -1980,6 +2022,7 @@ impl Driver {
                 call.position,
                 ProviderWait {
                     call,
+                    provider: module,
                     deadline_ms,
                     recheck_ms: self
                         .shared
@@ -2034,8 +2077,6 @@ impl Driver {
             self.insert(&call, CallStart::Queued)?;
         }
         if classify_cost {
-            let mut input: Value =
-                serde_json::from_str(call.args.as_str()).expect("validated input");
             let prepared = self.shared.store.write(|tx| {
                 crate::classify_cost::reserve(
                     tx,
@@ -2063,7 +2104,6 @@ impl Driver {
                 })?;
                 return self.deliver(&call, mapped);
             }
-            call.args = JsonText::new(input.to_string()).expect("bounded classify input");
         }
         let store = DispatchStore::new(
             self.shared.store.clone(),
@@ -2079,7 +2119,8 @@ impl Driver {
             identity: self.identity.clone().unwrap_or_else(|| {
                 subc_protocol::BindIdentity::new("basal", format!("basal:flow:{}", self.key()))
             }),
-            preset: self.start.presets.get(&module).cloned(),
+            preset,
+            routed,
             // The ck-basal process supervises the separate ck-basal-worker and
             // enforces 30 minutes of wall time, excluding person waits. A person
             // wait means the worker is blocked and every in-flight provider call
@@ -2110,19 +2151,24 @@ impl Driver {
                 held: false,
             },
         );
-        self.tool_calls
-            .insert(call.position, (module.clone(), call.clone()));
+        self.tool_calls.insert(
+            call.position,
+            InFlightTool {
+                provider: module.clone(),
+                call: call.clone(),
+                route: tool_route,
+            },
+        );
 
         if let Err(error) = thread::Builder::new()
             .name(format!("{route}:tool"))
             .spawn(move || {
-                let input = serde_json::from_str(call.args.as_str()).expect("validated input");
                 // Record the permission to send on this dispatch thread, rather
                 // than when the supervisor schedules it. Cancellation settles rows
                 // without that permission as cancelled; the conditional write then
                 // prevents a thread scheduled too late from invoking the provider.
                 let prepared = entry.write(&store, &clock, |tx, now| {
-                    store::prepare_queued(tx, &id, call.position, now)
+                    store::prepare_queued(tx, &id, call.position, now, routed.then_some(&module))
                 });
                 let result = match prepared {
                     Ok(true) => {
@@ -2245,7 +2291,7 @@ impl Driver {
                     };
                     error.message.push_str(&format!(
                         "; {name} (call {}) was not sent while waiting for {} to reconnect",
-                        self.tool_numbers[&wait.call.position], self.start.tools[name].module,
+                        self.tool_numbers[&wait.call.position], wait.provider,
                     ));
                 }
             }
@@ -2260,7 +2306,7 @@ impl Driver {
             // Entry is revoked, so a prepared intent with no entry is proven
             // unsent. Recovery without the live fence remains conservative.
             tx.execute(
-                "UPDATE codemode_calls SET intent_at=NULL
+                "UPDATE codemode_calls SET intent_at=NULL, target_provider=NULL
                  WHERE run_id=?1 AND outcome='pending' AND entered_at IS NULL AND intent_at IS NOT NULL",
                 [&self.run.run_id],
             )?;
@@ -2527,7 +2573,46 @@ impl Mapped {
     }
 }
 
+fn map_tool_answer(
+    result: std::result::Result<Value, WireError>,
+    tool: Option<&InFlightTool>,
+) -> Mapped {
+    let Some((tool, route)) = tool.and_then(|tool| Some((tool, tool.route.as_ref()?))) else {
+        return map_answer(result);
+    };
+    let answered = match &result {
+        Err(
+            WireError::Refused { code, message } | WireError::RefusedDetails { code, message, .. },
+        ) => {
+            // Federation has not established that these refusals precede
+            // forwarding, so the provider may already have run the call.
+            if tool.provider.starts_with("fed:") && code.starts_with("fed_") {
+                return Mapped::rejected(Outcome::OutcomeUnknown, "outcome_unknown", message);
+            }
+            true
+        }
+        _ => false,
+    };
+    let mut mapped = map_answer_inner(result, !answered);
+    if answered {
+        if !mapped.message.is_empty() {
+            mapped.message.push('\n');
+        }
+        mapped
+            .message
+            .push_str(&ToolRoutes::ran_on_text(&route.value));
+    }
+    mapped
+}
+
 fn map_answer(result: std::result::Result<Value, WireError>) -> Mapped {
+    map_answer_inner(result, true)
+}
+
+fn map_answer_inner(
+    result: std::result::Result<Value, WireError>,
+    provider_scope_is_local: bool,
+) -> Mapped {
     match result {
         Ok(value) => match JsonText::new(value.to_string()) {
             Ok(value) => Mapped {
@@ -2601,10 +2686,11 @@ fn map_answer(result: std::result::Result<Value, WireError>) -> Mapped {
         }
         Err(
             WireError::Refused { code, message } | WireError::RefusedDetails { code, message, .. },
-        ) if matches!(
-            code.as_str(),
-            "scope_ended" | "scope_expired" | "scope_not_synced"
-        ) =>
+        ) if provider_scope_is_local
+            && matches!(
+                code.as_str(),
+                "scope_ended" | "scope_expired" | "scope_not_synced"
+            ) =>
         {
             let mut mapped = Mapped::rejected(Outcome::Refused, &code, &message);
             mapped.scope_loss = true;
@@ -2620,7 +2706,10 @@ fn map_answer(result: std::result::Result<Value, WireError>) -> Mapped {
             // into basal's flow wording. The whole detail is kept, so a program
             // sees everything the provider said; the run error text still names
             // the payload's own `reason` when it carries one.
-            let mut mapped = map_answer(Err(WireError::Refused { code, message }));
+            let mut mapped = map_answer_inner(
+                Err(WireError::Refused { code, message }),
+                provider_scope_is_local,
+            );
             mapped.reason = detail["reason"].as_str().map(str::to_owned);
             mapped.detail = Some(detail);
             mapped

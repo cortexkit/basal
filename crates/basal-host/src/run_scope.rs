@@ -10,11 +10,15 @@
 //! works for from that scope. The result is a *worker run*: its scope names the
 //! head in `on_behalf_of_agent`, for attribution only, never as authority.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-use cortexkit_role_tool_provider::catalog::{CatalogAnswer, check_modes, serves_call_mode};
+use cortexkit_role_llm_runner::tool_routes::ToolRoutes;
+use cortexkit_role_tool_provider::catalog::{
+    CatalogAnswer, CatalogTool, check_modes, serves_call_mode,
+};
 use cortexkit_role_tool_provider::{CALL_MODES_CAPABILITY, CallMode};
 
 #[cfg(test)]
@@ -59,6 +63,31 @@ pub struct Opened {
     pub catalog: Vec<CatalogEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "decode_tool_routes"
+    )]
+    pub tool_routes: BTreeMap<String, ToolRoutes>,
+}
+
+fn decode_tool_routes<'de, D: Deserializer<'de>>(
+    decoder: D,
+) -> Result<BTreeMap<String, ToolRoutes>, D::Error> {
+    let routes = BTreeMap::<String, Value>::deserialize(decoder)
+        .map_err(|error| serde::de::Error::custom(format!("tool_routes: {error}")))?;
+    routes
+        .into_iter()
+        .map(|(module, value)| {
+            let invalid =
+                || serde::de::Error::custom(format!("invalid tool_routes for {module:?}"));
+            let routes: ToolRoutes = serde_json::from_value(value).map_err(|_| invalid())?;
+            if !routes.valid() {
+                return Err(invalid());
+            }
+            Ok((module, routes))
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,7 +103,22 @@ pub struct Closed {
 }
 
 pub fn open(transport: &dyn Transport, request: &Open) -> Result<Opened, WireError> {
-    call(transport, "codemode.run_scope.open", request)
+    let opened: Opened = call(transport, "codemode.run_scope.open", request)?;
+    if !opened.tool_routes.is_empty() {
+        if request.agent_id.is_none() {
+            return Err(WireError::Unreadable(
+                "tool_routes are not allowed on worker runs".into(),
+            ));
+        }
+        for module in opened.tool_routes.keys() {
+            if !opened.catalog.iter().any(|entry| &entry.module == module) {
+                return Err(WireError::Unreadable(format!(
+                    "tool_routes names provider {module:?} outside the run catalog"
+                )));
+            }
+        }
+    }
+    Ok(opened)
 }
 
 pub fn close(transport: &dyn Transport, request: &Close) -> Result<Closed, WireError> {
@@ -248,6 +292,8 @@ pub struct ResolvedCatalog {
     /// lists the run's preset in `presets` (see `provider_serves_preset`).
     /// Only tool calls to these providers carry the run's preset.
     pub preset_modules: BTreeSet<String>,
+    /// Choices for tools marked `remote: true`, separate from the durable catalog view.
+    pub tool_routes: BTreeMap<String, Arc<ToolRoutes>>,
 }
 
 /// Whether the provider that gave `answer` serves `preset`: its preset-less
@@ -327,20 +373,14 @@ impl IndexedAnswer {
 /// declaring `call-modes/v1` serves the tools whose `modes`, in its own
 /// `tool.catalog` answer, include `codemode`. `answers` holds each module's
 /// indexed answer, so catalog lookup and validation happen once per provider.
-fn codemode_served(
+fn codemode_served<'a>(
     transport: &dyn Transport,
     read: &CatalogRead<'_>,
     module: &crate::catalog_snapshot::Module,
     entry: &CatalogEntry,
     preset: Option<&str>,
-    answers: &mut BTreeMap<String, Result<IndexedAnswer, WireError>>,
-) -> Result<
-    (
-        Option<cortexkit_role_tool_provider::result::ResultFormat>,
-        Value,
-    ),
-    (RefusalReason, String),
-> {
+    answers: &'a mut BTreeMap<String, Result<IndexedAnswer, WireError>>,
+) -> Result<&'a CatalogTool, (RefusalReason, String)> {
     let provides = |token: &str| module.provides(token);
     let legacy = provides(LEGACY_RUN_SCOPES_CAPABILITY);
     if !legacy && !provides(CALL_MODES_CAPABILITY) {
@@ -391,10 +431,7 @@ fn codemode_served(
             format!("the modes of {} do not include codemode", entry.op),
         ));
     }
-    Ok((
-        tool.result_format.clone(),
-        serde_json::to_value(&tool.capabilities).unwrap(),
-    ))
+    Ok(tool)
 }
 
 /// The daemon's `target_agent_run_unsupported` refusal of a run-scope bind, if
@@ -467,7 +504,14 @@ pub fn catalog(
     preset: Option<&str>,
 ) -> Result<ResolvedCatalog, WireError> {
     let snapshot = crate::catalog_snapshot::CatalogSnapshot::from_value(daemon.clone())?;
-    catalog_from_snapshot(transport, read, &snapshot, entries, preset)
+    catalog_from_snapshot(
+        transport,
+        read,
+        &snapshot,
+        entries,
+        preset,
+        &BTreeMap::new(),
+    )
 }
 
 /// Assemble the run catalog from the request's already decoded daemon list.
@@ -477,15 +521,17 @@ pub fn catalog_from_snapshot(
     daemon: &crate::catalog_snapshot::CatalogSnapshot,
     entries: &[CatalogEntry],
     preset: Option<&str>,
+    provider_routes: &BTreeMap<String, ToolRoutes>,
 ) -> Result<ResolvedCatalog, WireError> {
     let mut answers = BTreeMap::new();
+    let mut shared_routes = BTreeMap::new();
     // Each usable entry with its provider, so a provider that fails on a later
     // entry can still have its earlier entries removed.
-    let mut usable: Vec<(&str, Value)> = Vec::new();
+    let mut usable = Vec::new();
     let mut gaps: Vec<CatalogGap> = Vec::new();
     // Providers whose whole answer is unusable, in the order first seen.
     let mut failed: Vec<(&str, RefusalReason, String)> = Vec::new();
-    for entry in entries {
+    for (index, entry) in entries.iter().enumerate() {
         if entry.tool == "codemode" || (entry.module == "basal" && entry.op == "codemode") {
             return Err(WireError::Unreadable(
                 "recursive codemode catalog entry".into(),
@@ -518,15 +564,37 @@ pub fn catalog_from_snapshot(
             continue;
         }
         match codemode_served(transport, read, module, entry, preset, &mut answers) {
-            Ok((result_format, tags)) => {
+            Ok(tool) => {
                 let mut resolved = serde_json::json!({"name":entry.tool,"module":entry.module,"op":entry.op,"input_schema":schema});
-                if let Some(format) = result_format {
+                if let Some(format) = &tool.result_format {
                     resolved["result_format"] = serde_json::to_value(format).unwrap();
                 }
-                if tags.as_array().is_some_and(|tags| !tags.is_empty()) {
-                    resolved["capabilities"] = tags;
+                if !tool.capabilities.is_empty() {
+                    resolved["capabilities"] = serde_json::to_value(&tool.capabilities).unwrap();
                 }
-                usable.push((&entry.module, resolved));
+                let routes = if let Some(routes) = provider_routes
+                    .get(&entry.module)
+                    .filter(|routes| routes.offered(tool))
+                {
+                    // Codemode validates against the daemon's schema. Neither
+                    // it nor the provider's schema may use the routing argument.
+                    if routes.check_schema(&tool.input_schema, index).is_err()
+                        || routes.check_schema(schema, index).is_err()
+                    {
+                        return Err(WireError::Unreadable(format!(
+                            "tool_routes argument '{}' clashes with the input schema of {}:{}",
+                            routes.argument, entry.module, entry.op
+                        )));
+                    }
+                    Some(Arc::clone(
+                        shared_routes
+                            .entry(&entry.module)
+                            .or_insert_with(|| Arc::new(routes.clone())),
+                    ))
+                } else {
+                    None
+                };
+                usable.push((entry.module.as_str(), resolved, routes));
             }
             Err((reason, problem)) if reason.whole_provider() => {
                 failed.push((&entry.module, reason, problem));
@@ -537,13 +605,13 @@ pub fn catalog_from_snapshot(
     // A failed provider's gap names all of its entries and replaces any
     // per-tool gap recorded for it before the failure was seen.
     let is_failed = |module: &str| failed.iter().any(|(failed, ..)| *failed == module);
-    usable.retain(|(module, _)| !is_failed(module));
+    usable.retain(|(module, ..)| !is_failed(module));
     gaps.retain(|gap| !is_failed(&gap.module));
     let preset_modules = answers
         .iter()
         .filter(|(module, answer)| {
             !is_failed(module)
-                && usable.iter().any(|(usable, _)| *usable == module.as_str())
+                && usable.iter().any(|(usable, ..)| *usable == module.as_str())
                 && answer.as_ref().is_ok_and(|answer| answer.serves_preset)
         })
         .map(|(module, _)| module.clone())
@@ -566,10 +634,17 @@ pub fn catalog_from_snapshot(
             refusal,
         });
     }
+    let tool_routes = usable
+        .iter()
+        .filter_map(|(_, tool, routes)| {
+            Some((tool["name"].as_str()?.to_owned(), routes.as_ref()?.clone()))
+        })
+        .collect();
     Ok(ResolvedCatalog {
-        catalog: Value::Array(usable.into_iter().map(|(_, tool)| tool).collect()),
+        catalog: Value::Array(usable.into_iter().map(|(_, tool, _)| tool).collect()),
         gaps,
         preset_modules,
+        tool_routes,
     })
 }
 
@@ -610,6 +685,51 @@ mod tests {
         assert_eq!(
             serde_json::to_value(serde_json::from_value::<Closed>(reply.clone()).unwrap()).unwrap(),
             reply
+        );
+    }
+
+    #[test]
+    fn remote_tools_open_reply_vectors_match_prefrontal_bytes() {
+        use sha2::{Digest, Sha256};
+        const SUMS: &[u8] = include_bytes!("../test-vectors/codemode-run-scope-v1/SHA256SUMS");
+        const FIXTURES: [(&str, &[u8]); 2] = [
+            (
+                "open-reply.json",
+                include_bytes!("../test-vectors/codemode-run-scope-v1/open-reply.json"),
+            ),
+            (
+                "open-reply-remote-tools.json",
+                include_bytes!(
+                    "../test-vectors/codemode-run-scope-v1/open-reply-remote-tools.json"
+                ),
+            ),
+        ];
+        assert_eq!(
+            format!("{:x}", Sha256::digest(SUMS)),
+            "145965d74046c14071024d17f37b30127b9d4412acf7f2449516b8c18d7e68cc"
+        );
+        let reproduced_sums: String = FIXTURES
+            .iter()
+            .map(|(name, bytes)| format!("{:x}  {name}\n", Sha256::digest(bytes)))
+            .collect();
+        assert_eq!(reproduced_sums.as_bytes(), SUMS);
+
+        let local: Opened = serde_json::from_slice(FIXTURES[0].1).unwrap();
+        let remote: Opened = serde_json::from_slice(FIXTURES[1].1).unwrap();
+        assert!(local.tool_routes.is_empty());
+        let aft = &remote.tool_routes["aft"];
+        assert_eq!(aft.argument, "machine");
+        assert_eq!(aft.values[0].value, "Fixture Desktop");
+        assert_eq!(
+            aft.values[0].provider,
+            "fed:00000000000000000000000000000001:aft"
+        );
+        assert_eq!(
+            Opened {
+                tool_routes: BTreeMap::new(),
+                ..remote
+            },
+            local
         );
     }
 

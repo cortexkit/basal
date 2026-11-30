@@ -512,14 +512,32 @@ pub fn begin_queued(tx: &Transaction, run_id: &str, position: u64, at: i64) -> R
 /// Records the durable intent without starting provider time. Unlike the
 /// combined `begin_queued` transition, a supervisor may crash between this
 /// transaction and entering the provider.
-pub fn prepare_queued(tx: &Transaction, run_id: &str, position: u64, at: i64) -> Result<bool> {
+pub fn prepare_queued(
+    tx: &Transaction,
+    run_id: &str,
+    position: u64,
+    at: i64,
+    target_provider: Option<&str>,
+) -> Result<bool> {
     let changed = tx.execute(
-        "UPDATE codemode_calls SET intent_at = ?3 \
+        "UPDATE codemode_calls SET intent_at = ?3, target_provider = ?4 \
          WHERE run_id = ?1 AND position = ?2 AND outcome = 'pending' AND intent_at IS NULL \
          AND EXISTS (SELECT 1 FROM codemode_runs WHERE run_id = ?1 AND status = 'running')",
-        params![run_id, sql_i64(position)?, at],
+        params![run_id, sql_i64(position)?, at, target_provider],
     )?;
     Ok(changed == 1)
+}
+
+pub(super) fn target_provider(
+    conn: &Connection,
+    run_id: &str,
+    position: u64,
+) -> Result<Option<String>> {
+    Ok(conn.query_row(
+        "SELECT target_provider FROM codemode_calls WHERE run_id = ?1 AND position = ?2",
+        params![run_id, sql_i64(position)?],
+        |row| row.get(0),
+    )?)
 }
 
 /// Starts provider time exactly once, only for a still-pending intent. A kill

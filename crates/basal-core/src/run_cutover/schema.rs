@@ -469,6 +469,10 @@ INSERT OR IGNORE INTO package_tool_policies(package,version,module,op,policy)
         version: 62,
         statements: include_str!("persona_storage_v62.sql"),
     },
+    Migration {
+        version: 63,
+        statements: "ALTER TABLE codemode_calls ADD COLUMN target_provider TEXT;",
+    },
 ];
 
 // A worker run (a codemode run asked for by a worker session, such as a mason,

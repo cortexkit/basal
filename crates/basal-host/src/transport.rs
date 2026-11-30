@@ -289,6 +289,8 @@ pub struct RunToolOptions {
     /// Core's catalog preset for the run. Only `tool_for_run` sends it, in
     /// the tool call's `ToolCallRequest.preset`.
     pub preset: Option<String>,
+    /// A target chosen with a routing argument, not the tool's own provider.
+    pub routed: bool,
 }
 
 /// Maps the client's typed send disposition without guessing from prose.
@@ -1470,6 +1472,14 @@ impl Transport for SubcTransport {
                     .unwrap_or_else(|p| p.into_inner())
                     .closed(handle, false);
             },
+            |error| {
+                if options.routed {
+                    // This is a bind failure, not a reply to the tool request.
+                    routed_bind_error(error)
+                } else {
+                    error
+                }
+            },
         )
         .and_then(|bytes| decode_response(&bytes, false))
     }
@@ -1740,6 +1750,21 @@ fn run_tool_route_options(options: CallOptions) -> CallOptions {
         .expect("static capability")
 }
 
+fn routed_bind_error(error: WireError) -> WireError {
+    let message = match error {
+        WireError::Typed(refusal) => refusal.message().to_owned(),
+        WireError::NeverSent(message)
+        | WireError::Unknown(message)
+        | WireError::ScopeCut(message)
+        | WireError::TimedOut(message)
+        | WireError::Unreadable(message) => message,
+        WireError::Refused { code, message } | WireError::RefusedDetails { code, message, .. } => {
+            format!("{code}: {message}")
+        }
+    };
+    WireError::NeverSent(message)
+}
+
 /// Sends one codemode tool request, opening (or reusing) its route with `open`
 /// and sending with `send`. When the request provably never left basal, the
 /// route is opened again and the request sent once more; a second such failure
@@ -1765,6 +1790,7 @@ fn send_run_request<H: Copy>(
     mut open: impl FnMut() -> Result<H, WireError>,
     mut send: impl FnMut(H) -> Result<Vec<u8>, CallError>,
     mut evict: impl FnMut(H),
+    map_open_error: impl Fn(WireError) -> WireError,
 ) -> Result<Vec<u8>, WireError> {
     let mut reopened = false;
     loop {
@@ -1780,7 +1806,7 @@ fn send_run_request<H: Copy>(
                 reopened = true;
                 continue;
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(map_open_error(error)),
         };
         match send(handle) {
             Err(error @ CallError::StaleRouteHandle(_)) => {
@@ -2469,6 +2495,7 @@ mod tests {
                 identity: identity.clone(),
                 reply_timeout: Duration::from_secs(2),
                 preset: None,
+                routed: false,
             };
             assert_eq!(
                 transport
@@ -2676,6 +2703,7 @@ mod tests {
             identity: BindIdentity::new("agent:other", "invoking-session"),
             reply_timeout: Duration::from_secs(5),
             preset: None,
+            routed: false,
         }
     }
 
@@ -2727,6 +2755,7 @@ mod tests {
                 sends.pop().expect("no more sends expected")
             },
             |_| {},
+            |error| error,
         );
         (result, opened, sent)
     }
@@ -2735,6 +2764,27 @@ mod tests {
         WireError::Typed(crate::flow_refusal::FlowRefusal::new(
             reason, "mock", "echo",
         ))
+    }
+
+    #[test]
+    fn routed_run_tool_bind_refusal_does_not_send_a_request() {
+        let result = send_run_request::<u8>(
+            || {
+                Err(WireError::Refused {
+                    code: "fed_unreachable".into(),
+                    message: "target unavailable".into(),
+                })
+            },
+            |_| panic!("a refused bind must not send"),
+            |_| {},
+            routed_bind_error,
+        );
+        assert_eq!(
+            result,
+            Err(WireError::NeverSent(
+                "fed_unreachable: target unavailable".into()
+            ))
+        );
     }
 
     #[test]

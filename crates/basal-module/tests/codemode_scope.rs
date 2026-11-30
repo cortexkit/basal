@@ -37,6 +37,7 @@ impl Transport for CoreScopes {
                     .unwrap();
                 self.0.lock().unwrap().push(request.clone());
                 Ok(serde_json::to_value(Opened {
+                    tool_routes: Default::default(),
                     scope: Scope {
                         reference: "scope:wire".into(),
                         epoch: 19 + session,

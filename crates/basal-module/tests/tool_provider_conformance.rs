@@ -825,10 +825,6 @@ async fn basal_tool_provider_conforms_for_declared_capabilities() {
             // (the suite's SystemTextFacts capability, added in 0.15.9).
             "system_text_facts_accepted",
             "system_text_facts_malformed_refused",
-            // Basal publishes a discovery index but does not advertise catalog filtering.
-            "catalog_capability_filter_matches_describe",
-            "catalog_filter_preserves_plan_item",
-            "catalog_filter_model_refused",
             // Basal does not declare the suite's tool_versions capability.
             "tool_versions_older_minor_accepted",
             "tool_versions_newer_minor_argument_refused",
@@ -1225,9 +1221,9 @@ fn role_describe_keeps_the_tool_capability_index_without_the_filter() {
         describe["capabilities"]
             .as_array()
             .is_none_or(|capabilities| {
-                !capabilities.iter().any(|capability| {
-                    capability == cortexkit_role_tool_provider::CATALOG_CAPABILITY_FILTER
-                })
+                !capabilities
+                    .iter()
+                    .any(|capability| capability == "tool-catalog-capability-filter/v1")
             })
     );
     // Prefrontal's discover_head_capability reads this index to find the head codemode provider.

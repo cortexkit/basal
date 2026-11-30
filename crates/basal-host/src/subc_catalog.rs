@@ -908,7 +908,7 @@ mod emits_events_tests {
     #[test]
     fn an_empty_preset_catalog_does_not_fall_back_to_a_capability_filter() {
         let mut legacy = describe();
-        legacy["capabilities"] = json!([cortexkit_role_tool_provider::CATALOG_CAPABILITY_FILTER]);
+        legacy["capabilities"] = json!(["tool-catalog-capability-filter/v1"]);
         legacy["tool_capabilities"] = json!(["plexus:github.react/v1"]);
         let mut default = json!({"generation":"g","catalog_digest":"default","tools":[]});
         default["presets"] = json!(["flow"]);
