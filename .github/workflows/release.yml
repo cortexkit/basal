@@ -100,10 +100,10 @@ jobs:
             runner: macos-latest
           - target: linux-x64
             runner: ubuntu-latest
-            container: rust:1-bookworm
+            container: rust:1-bullseye
           - target: linux-arm64
             runner: ubuntu-24.04-arm
-            container: rust:1-bookworm
+            container: rust:1-bullseye
           - target: windows-x64
             runner: windows-latest
           - target: windows-arm64
@@ -133,7 +133,7 @@ jobs:
           # Checkout trusts the bind-mounted workspace only for its own Git commands.
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           apt-get update
-          apt-get install -y --no-install-recommends -t bookworm python-is-python3
+          apt-get install -y --no-install-recommends -t bullseye python-is-python3
 
       - name: Build and stamp both binaries
         run: |
