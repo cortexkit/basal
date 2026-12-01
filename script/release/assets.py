@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import tempfile
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
@@ -17,6 +18,7 @@ BINARIES = ("ck-basal", "ck-basal-worker")
 TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
 TRIPLET = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 WORKER_GATE = Path(__file__).resolve().parents[1] / "sign-worker.sh"
+GLIBC_FLOOR = (2, 34)
 
 
 def archive_path(directory, target, binary):
@@ -58,6 +60,73 @@ def probe(path, flag):
     return subprocess.check_output([str(path), flag], text=True, timeout=15).strip()
 
 
+def elf_version_needs(data):
+    # Both Linux release targets use little-endian ELF64. The section table
+    # locates SHT_GNU_verneed (.gnu.version_r) and its linked string table.
+    if data[:6] != b"\x7fELF\x02\x01":
+        raise ValueError("expected a little-endian 64-bit ELF binary")
+    table, = struct.unpack_from("<Q", data, 40)
+    entry_size, count = struct.unpack_from("<HH", data, 58)
+    if not table or entry_size != 64 or not count or table + count * entry_size > len(data):
+        raise ValueError("invalid ELF section table")
+
+    def section(index):
+        return struct.unpack_from("<4xI16xQQII", data, table + index * entry_size)
+
+    def contents(offset, size):
+        if offset + size > len(data):
+            raise ValueError("truncated ELF section")
+        return data[offset:offset + size]
+
+    def next_record(offset, delta, has_more):
+        if (has_more and delta < 16) or (not has_more and delta):
+            raise ValueError("invalid ELF version record chain")
+        return offset + delta
+
+    for index in range(count):
+        kind, offset, size, link, need_count = section(index)
+        if kind != 0x6fff_fffe:  # SHT_GNU_verneed
+            continue
+        if link >= count or not need_count:
+            raise ValueError("invalid ELF version needs section")
+        kind, string_offset, string_size, _, _ = section(link)
+        if kind != 3:  # SHT_STRTAB
+            raise ValueError("ELF version needs must link to a string table")
+        strings = contents(string_offset, string_size)
+        needs = contents(offset, size)
+        need_offset = 0
+        # Each dependency has one Verneed record, followed by its Vernaux
+        # version records. Links are relative to the record that holds them.
+        for need_index in range(need_count):
+            version, aux_count, _, aux_delta, next_need = struct.unpack_from("<HHIII", needs, need_offset)
+            if version != 1 or not aux_count or aux_delta < 16:
+                raise ValueError("invalid ELF version need entry")
+            aux_offset = need_offset + aux_delta
+            for aux_index in range(aux_count):
+                name_offset, next_aux = struct.unpack_from("<8xII", needs, aux_offset)
+                end = strings.find(b"\0", name_offset)
+                if end <= name_offset:
+                    raise ValueError("invalid ELF version name")
+                yield strings[name_offset:end]
+                aux_offset = next_record(aux_offset, next_aux, aux_index + 1 < aux_count)
+            need_offset = next_record(need_offset, next_need, need_index + 1 < need_count)
+
+
+def verify_glibc(executable, archive):
+    try:
+        for version in elf_version_needs(executable.read_bytes()):
+            if not version.startswith(b"GLIBC_"):
+                continue
+            numeric = re.fullmatch(rb"GLIBC_([0-9]+(?:\.[0-9]+)+)", version)
+            if not numeric or tuple(map(int, numeric[1].split(b"."))) > GLIBC_FLOOR:
+                # Private or feature-specific version names also do not
+                # establish compatibility with the supported glibc floor.
+                floor = ".".join(map(str, GLIBC_FLOOR))
+                raise ValueError(f"requires {version.decode('ascii', 'backslashreplace')}, not supported by glibc {floor}")
+    except (struct.error, ValueError) as error:
+        raise ValueError(f"{archive}: {error}") from error
+
+
 def verify_target(args):
     validate_revision(args.revision)
     with tempfile.TemporaryDirectory() as scratch:
@@ -72,6 +141,8 @@ def verify_target(args):
                 executable = Path(scratch) / f"ckdev-{member.filename.removeprefix('ck-')}"
                 with archive.open(member) as source, executable.open("xb") as destination:
                     shutil.copyfileobj(source, destination)
+                if args.target.startswith("linux-"):
+                    verify_glibc(executable, path)
                 executable.chmod(0o755)
                 executables[binary] = (path, executable)
 

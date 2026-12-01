@@ -90,6 +90,7 @@ jobs:
     name: Build ${{ matrix.target }}
     needs: verify
     runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -99,8 +100,10 @@ jobs:
             runner: macos-latest
           - target: linux-x64
             runner: ubuntu-latest
+            container: rust:1-bookworm
           - target: linux-arm64
             runner: ubuntu-24.04-arm
+            container: rust:1-bookworm
           - target: windows-x64
             runner: windows-latest
           - target: windows-arm64
@@ -120,8 +123,17 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-python@v5
+        if: runner.os != 'Linux'
         with:
           python-version: '3.12'
+
+      - name: Prepare Linux build container
+        if: runner.os == 'Linux'
+        run: |
+          # Checkout trusts the bind-mounted workspace only for its own Git commands.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          apt-get update
+          apt-get install -y --no-install-recommends -t bookworm python-is-python3
 
       - name: Build and stamp both binaries
         run: |
