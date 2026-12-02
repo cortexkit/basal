@@ -2557,3 +2557,82 @@ fn live_dry_run_reads_bindings_and_captures_sink_writes() {
         "{reply:#}"
     );
 }
+
+/// Pinned Plexus v2 start-time samples: real envelope bytes for a run created
+/// on 2026-09-14 that GitHub ended as a failure on 2026-10-15, the same run
+/// with null start fields, and one of its jobs. The bodies name the scratch
+/// example-org repository, so each case is re-homed to cortexkit/basal through
+/// the harness; the copied files stay byte-identical.
+#[test]
+fn pinned_ci_start_times_drop_only_the_abandoned_run() {
+    let sums = include_str!("../../../test-vectors/plexus-ci-times-v1/SHA256SUMS");
+    let with_times =
+        include_str!("../../../test-vectors/plexus-ci-times-v1/ci_run_with_times.json");
+    let without_times =
+        include_str!("../../../test-vectors/plexus-ci-times-v1/ci_run_without_times.json");
+    let job_with_times =
+        include_str!("../../../test-vectors/plexus-ci-times-v1/ci_job_with_times.json");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(sums)),
+        "b251f5dd408bb2a60084321db77ac9e64a99f6c20b5d28c322c1b8809e8f1aab"
+    );
+    assert_eq!(
+        sums,
+        format!(
+            "{:x}  ci_job_with_times.json\n{:x}  ci_run_with_times.json\n{:x}  ci_run_without_times.json\n",
+            Sha256::digest(job_with_times),
+            Sha256::digest(with_times),
+            Sha256::digest(without_times),
+        )
+    );
+
+    // Every sample completed at 2026-10-15T02:00:00Z and was first stored a
+    // second later, so running the router a minute after the completion leaves
+    // only the attempt start to decide.
+    let rehomed = |fixture: &str| {
+        let mut body: Value = serde_json::from_str(fixture).unwrap();
+        body["repo"] = json!("cortexkit/basal");
+        body
+    };
+
+    let abandoned = Test::new();
+    set_host_clock(&abandoned, "2026-10-15T02:01:00Z");
+    abandoned.ci(rehomed(with_times));
+    assert!(abandoned.writes().is_empty());
+    assert!(abandoned.memory()["runs"].as_object().unwrap().is_empty());
+
+    // Without start times the existing rules decide: a lone failure run is
+    // recorded silently on its branch, as red_run_without_jobs expects.
+    let no_times = Test::new();
+    set_host_clock(&no_times, "2026-10-15T02:01:00Z");
+    no_times.ci(rehomed(without_times));
+    let writes = no_times.writes();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["agent"], BASAL);
+    assert_eq!(writes[0]["action"], "silent");
+    assert_eq!(
+        writes[0]["replace_key"],
+        "ci-branch:cortexkit/basal:feature/example-change"
+    );
+    assert_eq!(
+        writes[0]["item"]["title"],
+        "cortexkit/basal: Tests failed on feature/example-change"
+    );
+
+    // The job ran for a second a month after its run was created, so it is
+    // not abandoned. It still records silently: Plexus sent runner_name null
+    // for a job no runner picked up, and the branch is a contributor's fork
+    // branch (see the never-started and contributor-branch tests).
+    let job_case = Test::new();
+    set_host_clock(&job_case, "2026-10-15T02:01:00Z");
+    job_case.ci(rehomed(job_with_times));
+    let writes = job_case.writes();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["agent"], BASAL);
+    assert_eq!(writes[0]["action"], "silent");
+    assert_eq!(
+        writes[0]["replace_key"],
+        "ci-branch:cortexkit/basal:feature/example-change"
+    );
+    assert!(job_case.job_log_reads().is_empty());
+}
