@@ -186,6 +186,44 @@ fn push_between_journal_and_send_refuses_the_dispatch_attempt() {
 }
 
 #[test]
+fn flow_list_reports_revoked_template_instances_without_an_approved_version() {
+    const OWNER: &str = "agent_47120287c700722b";
+    let f = common::fixture("list-revoked-template", common::Options::default());
+    f.catalog.add_named_agent(OWNER, "Owner");
+    let mut m = manifest("list-package");
+    m["params"] = json!({"note":{"type":"string","max_bytes":64}});
+    m["template"] = json!({"max_per_agent":2,"max_live":3,"max_lifetime":"1d"});
+    common::register_approved_package(&f, "return 1;", &m);
+    let agent = common::agent(OWNER);
+    let instance = f.module.handle(&agent, "flow.instantiate", json!({"template":"list-package","version":2,"params":{"note":"test"},"expires_in":"1h"})).unwrap();
+    let id = instance["flow_id"].as_str().unwrap();
+    let rt = &f.module.rt;
+    assert!(
+        rt.store()
+            .write(|tx| basal_core::install::revoke(
+                tx,
+                id,
+                2,
+                "revoked for test",
+                rt.config().clock.now_ms()
+            ))
+            .unwrap()
+    );
+
+    let list = f
+        .module
+        .handle(&agent, "flow.list", json!({"flow_ids":[id]}))
+        .unwrap();
+    let row = &list["flows"][0];
+    assert_eq!(row["flow_id"], id);
+    assert_eq!(row["state"], "unapproved");
+    assert_eq!(row["template"], "list-package");
+    assert_eq!(row.get("version"), Some(&Value::Null));
+    assert_eq!(row.get("approved_version"), Some(&Value::Null));
+    assert_eq!(row["params"], json!({"note":"test"}));
+}
+
+#[test]
 fn template_and_package_instances_stop_every_call_family_without_changing_enablement() {
     const OWNER: &str = "agent_47120287c700722b";
     for (n, next) in [
