@@ -33,7 +33,6 @@ pub enum PackageError {
     OwnedByOtherModule {
         owner: String,
     },
-    PersonaConflict(PersonaStatus),
     PersonaRefused {
         refusal: Box<PackageError>,
         status: Option<PersonaStatus>,
@@ -57,9 +56,7 @@ fn with_persona_status(
     refusal: PackageError,
 ) -> PackageError {
     match refusal {
-        PackageError::Store(_)
-        | PackageError::OwnedByOtherModule { .. }
-        | PackageError::PersonaConflict(_) => refusal,
+        PackageError::Store(_) | PackageError::OwnedByOtherModule { .. } => refusal,
         _ => match persona_admission::status(conn, package, version, persona_id) {
             Ok(status) => PackageError::PersonaRefused {
                 refusal: Box::new(refusal),

@@ -98,15 +98,19 @@ fn settings_schema() -> Value {
         "$schema":"https://json-schema.org/draft/2020-12/schema",
         "title":"Basal", "type":"object", "unevaluatedProperties":false,
         "properties":{"flow_install":{
+            "title":"Automation approvals",
             "type":"object", "unevaluatedProperties":false,
             "properties":{
-                "self":{"type":"string", "enum":["allow","ask"], "default":"allow",
+                "self":{"title":"Own automations need no approval",
+                    "type":"string", "enum":["allow","ask"], "default":"allow",
                     "description":"Whether a head can install for its own agent without a card.",
                     "x-ck-apply":"live", "x-ck-layers":["user"]},
-                "workspace":{"type":"string", "enum":["allow","ask"], "default":"ask",
+                "workspace":{"title":"Workspace automations need no approval",
+                    "type":"string", "enum":["allow","ask"], "default":"ask",
                     "description":"Whether a live project head can install for its project's workspace without a card.",
                     "x-ck-apply":"live", "x-ck-layers":["user"]},
-                "net_hosts":{"type":"array", "items":{"type":"string", "description":"An exact host name.", "x-ck-required":true}, "default":[],
+                "net_hosts":{"title":"Websites reachable without approval",
+                    "type":"array", "items":{"type":"string", "description":"An exact host name.", "x-ck-required":true}, "default":[],
                     "description":"Exact net.fetch hosts eligible for installation without a card.",
                     "x-ck-apply":"live", "x-ck-layers":["user"]}
             }

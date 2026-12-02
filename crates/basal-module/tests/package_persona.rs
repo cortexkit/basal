@@ -90,13 +90,13 @@ fn exchanges() -> BTreeMap<&'static str, Value> {
     }
     assert!(f.consent.cards().is_empty());
 
+    // A new revision of a bound persona (its files changed, so its digest did)
+    // keeps the version approved: the register is a no-op.
     let changed = persona("alfonso", "c", "prefrontal");
-    let conflict = register(&f, &manifest, &changed);
-    assert_eq!(
-        conflict["error"]["detail"]["persona"]["reason"], "persona_conflict",
-        "{conflict}"
-    );
-    exchanges.insert("register-same-id-new-digest.json", conflict);
+    let revised = register(&f, &manifest, &changed);
+    assert_eq!(revised["reply"]["state"], "approved", "{revised}");
+    assert_eq!(revised["reply"]["persona"], approved_status, "{revised}");
+    exchanges.insert("register-same-id-new-digest.json", revised);
 
     for (name, agent, persona) in [
         ("ensure-alfonso.json", ALFONSO_AGENT, &alfonso),

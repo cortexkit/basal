@@ -190,7 +190,6 @@ Refusals:
 | `package_owned_by_other_module` | Another caller owns the package; `detail.owner` names the owner. |
 | `package_unregistered` | A reserved module tried to ensure or remove an unowned package. |
 | `persona_source_mismatch` | The daemon-stamped caller cannot assert the supplied source. |
-| `persona_conflict` | The same persona id already pins this version with a different digest or source. Also reported in `detail.persona.reason`. |
 | `persona_catalog_unavailable` | Catalog observations could not be obtained or disagreed with validation; retryable. |
 | `persona_unknown` | The switch pair has no persona record. |
 | `persona_off` | The pair is off; the instance cannot be enabled. Also the reason recorded on a switch disable. |

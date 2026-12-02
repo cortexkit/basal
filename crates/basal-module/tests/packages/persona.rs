@@ -1220,26 +1220,25 @@ fn ensure_attaches_to_an_imported_version_and_preserves_same_id_provenance() {
         attached["persona"],
         json!({"approved":false,"reason":null,"grew":[],"card":"none"})
     );
-    args["generation"] = json!(4);
-    for (field, value) in [
-        ("source", json!({"kind":"agent","agent_id":OWNER})),
-        ("digest", json!("b".repeat(64))),
+    for (generation, field, value) in [
+        (4, "source", json!({"kind":"agent","agent_id":OWNER})),
+        (5, "digest", json!("b".repeat(64))),
     ] {
+        // A persona already bound keeps its record when its source or files
+        // change: the ensure is a no-op that describes the stored binding.
         let mut changed = args.clone();
+        changed["generation"] = json!(generation);
         changed["persona"][field] = value;
-        let conflict = ensure(changed).unwrap_err();
-        assert_eq!(conflict.code, "persona_conflict");
-        assert_eq!(
-            conflict.detail.unwrap()["persona"]["reason"],
-            "persona_conflict"
-        );
+        assert_eq!(ensure(changed).unwrap()["persona"], attached["persona"]);
+        assert_eq!(count(&f, "package_personas"), 1);
     }
+    args["generation"] = json!(6);
     args["persona"]["id"] = json!("another");
     assert_eq!(ensure(args).unwrap()["persona"], attached["persona"]);
     assert_eq!(count(&f, "package_personas"), 2);
     assert_eq!(catalog.tool_catalog_reads.load(Ordering::Relaxed), reads);
     let mut plain = ensure_args(id);
-    plain["generation"] = json!(5);
+    plain["generation"] = json!(7);
     assert!(ensure(plain).unwrap().get("persona").is_none());
     f.module
         .rt

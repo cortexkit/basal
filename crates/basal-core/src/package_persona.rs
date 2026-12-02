@@ -13,13 +13,10 @@ const CATALOG_UNAVAILABLE: &str = "persona_catalog_unavailable";
 
 struct Existing {
     state: String,
-    binding: Option<Binding>,
+    /// Whether this persona id already has a binding on the version. Its
+    /// stored digest and source are not compared: a revised persona keeps it.
+    bound: bool,
     status: PersonaStatus,
-}
-
-struct Binding {
-    digest: String,
-    source: PersonaSource,
 }
 
 fn existing(
@@ -39,9 +36,9 @@ fn existing(
             r.get(4)?, r.get::<_,Option<String>>(5)?)),
     ).optional()?;
     row.map(|(state, approved, digest, source, reason, grew)| {
-        let binding = digest
-            .zip(decode_stored(source.as_deref())?)
-            .map(|(digest, source)| Binding { digest, source });
+        // Decoding still rejects a corrupt stored source.
+        let source: Option<PersonaSource> = decode_stored(source.as_deref())?;
+        let bound = digest.is_some() && source.is_some();
         let status = PersonaStatus {
             approved,
             reason,
@@ -50,7 +47,7 @@ fn existing(
         };
         Ok(Existing {
             state,
-            binding,
+            bound,
             status,
         })
     })
@@ -223,7 +220,7 @@ pub(super) fn prepare(
     let current = rt
         .store()
         .read(|conn| existing(conn, &manifest.id, manifest.version, &persona.id))?;
-    if current.is_some_and(|row| row.state != "pending" || row.binding.is_some()) {
+    if current.is_some_and(|row| row.state != "pending" || row.bound) {
         return Ok(None);
     }
     if manifest.params.is_some() || manifest.template.is_some() {
@@ -303,13 +300,12 @@ pub(super) fn transition(
         if matches!(row.state.as_str(), "declined" | "revoked") {
             return Ok(Transition::Omit);
         }
-        if let Some(binding) = row.binding {
-            if binding.digest != persona.digest || binding.source != persona.source {
-                return Err(PackageError::PersonaConflict(PersonaStatus {
-                    reason: Some("persona_conflict".into()),
-                    ..row.status
-                }));
-            }
+        // A persona keeps its binding when its files change: a new revision of
+        // the same persona (a new digest, as when its text is edited) ensures
+        // the already-bound version as a no-op and the reply describes the
+        // stored binding. The flow's bytes are what was approved, and they
+        // have not changed.
+        if row.bound {
             return Ok(Transition::Existing(row.status));
         }
         if row.state == "approved" {

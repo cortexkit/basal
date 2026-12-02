@@ -1023,13 +1023,6 @@ impl Module {
                 format!("the package is owned by {owner}"),
             )
             .with_detail(Some(json!({"owner": owner}))),
-            PackageError::PersonaConflict(status) => persona_refusal(
-                OpError::new(
-                    "persona_conflict",
-                    "the persona already pins this version with a different digest or source",
-                ),
-                status,
-            ),
             PackageError::PersonaRefused { refusal, status } => {
                 let error = self.package_error(*refusal);
                 match status {

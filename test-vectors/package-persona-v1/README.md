@@ -10,7 +10,7 @@ as the core caller `reserved:prefrontal`, followed by the handler's `reply` or
 | `register-first-persona.json` | `alfonso` approves the version without a card. |
 | `register-second-persona.json` | `alfonso-say` binds to the same approved version without a card. |
 | `register-same-id-again.json` | Repeating `alfonso` with the same digest keeps its binding. |
-| `register-same-id-new-digest.json` | Repeating `alfonso` with a new digest reports `persona_conflict`. |
+| `register-same-id-new-digest.json` | Repeating `alfonso` with a new digest (a revised persona) keeps its binding; the version stays approved. |
 | `ensure-alfonso.json` | A flow instance is ensured for an agent with `alfonso`. |
 | `ensure-alfonso-say.json` | A flow instance is ensured for a different agent with `alfonso-say`. |
 | `register-outside-bound.json` | A breakthrough digest exceeds the persona approval bound and files a card. |
