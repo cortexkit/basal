@@ -1,9 +1,12 @@
 //! Short agent-facing replies; the tool-result/v1 envelope retains the complete report.
 
+use std::collections::HashSet;
+
 use basal_core::dry_run_text::{CAPTURED_CODE, CAPTURED_MESSAGE};
 use serde_json::Value;
 
 const MAX_OUTCOMES: usize = 5;
+const MAX_PARAM_CHARS: usize = 80;
 
 fn items(value: &Value) -> &[Value] {
     value.as_array().map_or(&[], Vec::as_slice)
@@ -259,8 +262,34 @@ fn timestamp(value: &Value) -> String {
         .map_or_else(|| "unknown time".into(), |stamp| stamp.to_string())
 }
 
-pub(super) fn summary(action: &str, result: &Value) -> String {
+fn list_params(value: &Value) -> Value {
+    match value {
+        Value::String(value) => {
+            let mut chars = value.chars();
+            let mut text: String = chars
+                .by_ref()
+                .take(MAX_PARAM_CHARS)
+                .map(|c| if matches!(c, '\n' | '\r') { ' ' } else { c })
+                .collect();
+            if chars.next().is_some() {
+                text.push('…');
+            }
+            Value::String(text)
+        }
+        Value::Array(values) => Value::Array(values.iter().map(list_params).collect()),
+        Value::Object(fields) => Value::Object(
+            fields
+                .iter()
+                .map(|(key, value)| (key.clone(), list_params(value)))
+                .collect(),
+        ),
+        _ => value.clone(),
+    }
+}
+
+pub(super) fn summary(action: &str, result: &Value, hidden_flows: &HashSet<String>) -> String {
     let id = field(result, "flow_id");
+    let mut hidden_instances = 0;
     let mut lines = match action {
         "install" => {
             let approval = match result["card_id"].as_str() {
@@ -301,6 +330,15 @@ pub(super) fn summary(action: &str, result: &Value) -> String {
         }
         "list" => items(&result["flows"])
             .iter()
+            .filter(|flow| {
+                let hidden = flow["flow_id"]
+                    .as_str()
+                    .is_some_and(|id| hidden_flows.contains(id));
+                if hidden && flow["template"].is_string() {
+                    hidden_instances += 1;
+                }
+                !hidden
+            })
             .map(|flow| {
                 let run = &flow["last_run"];
                 let last = if run.is_object() {
@@ -329,11 +367,14 @@ pub(super) fn summary(action: &str, result: &Value) -> String {
                     ),
                     None => field(flow, "state").to_owned(),
                 };
-                // A template instance's id says nothing about what it watches,
-                // so name its template and its (small, schema-bounded) params.
+                // Show parameter names and short values so instances of the same
+                // template can be told apart without printing full reminder notes.
                 let instance = match flow["template"].as_str() {
                     Some(template) => {
-                        format!("; template {template} with params {}", flow["params"])
+                        format!(
+                            "; template {template} with params {}",
+                            list_params(&flow["params"])
+                        )
                     }
                     None => String::new(),
                 };
@@ -375,6 +416,11 @@ pub(super) fn summary(action: &str, result: &Value) -> String {
         )],
         _ => vec!["Flow action completed.".into()],
     };
+    if hidden_instances > 0 {
+        lines.push(format!(
+            "{hidden_instances} ended template instances not shown."
+        ));
+    }
     if lines.is_empty() {
         lines.push("No flows.".into());
     }

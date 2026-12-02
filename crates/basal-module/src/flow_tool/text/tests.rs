@@ -1,7 +1,12 @@
-use super::summary;
+use std::collections::HashSet;
+
 use serde_json::{Value, json};
 
 const HASH: &str = "c9731d419ce0771c0123456789abcdef0123456789abcdef0123456789abcdef0123";
+
+fn summary(action: &str, result: &Value) -> String {
+    super::summary(action, result, &HashSet::new())
+}
 
 fn captured_run(id: usize, module: &str, op: &str) -> Value {
     json!({
@@ -237,6 +242,23 @@ fn list_names_a_template_instance_and_its_params() {
     assert_eq!(
         summary("list", &result),
         "module-cpu-watch_692ccdc476a8e0ab: enabled; approved version 2; template module-cpu-watch with params {\"module\":\"thalamus-harness\"}; last run none"
+    );
+}
+
+#[test]
+fn list_shortens_long_template_params_and_flattens_newlines() {
+    let note = format!("remind\n{}", "é".repeat(493));
+    let result = json!({"flows":[{
+        "flow_id":"remind-at_live","state":"enabled","approved_version":1,
+        "last_run":null,"template":"remind-at",
+        "params":{"note":note,"at":"2099-01-01T00:00:00Z"}
+    }]});
+    assert_eq!(
+        summary("list", &result),
+        format!(
+            "remind-at_live: enabled; approved version 1; template remind-at with params {{\"at\":\"2099-01-01T00:00:00Z\",\"note\":\"remind {}…\"}}; last run none",
+            "é".repeat(73)
+        )
     );
 }
 

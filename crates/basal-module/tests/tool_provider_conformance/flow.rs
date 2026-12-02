@@ -657,6 +657,118 @@ async fn all_flow_actions_reuse_ops_and_return_tool_result_v1() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn flow_list_hides_ended_remind_at_instances() {
+    let root = common::scratch("flow-list-ended");
+    let subject = Subject::default();
+    let live = subject.spawn(&root).await.unwrap();
+    let route = content_route(&subject, &live, &stamp()).await;
+    files(&live);
+    let installed = call(&route, install()).await;
+    assert!(live.core.consent.decide(
+        installed["structuredContent"]["card_id"].as_str().unwrap(),
+        CardDecision::Approve,
+        "operator"
+    ));
+
+    let mut operator = stamp();
+    operator.scope = None;
+    operator.principal = "reserved:callosum".into();
+    let operator = management(&subject, &live, &operator).await;
+    let mut template = common::events_manifest("remind-at");
+    template["sinks"][0]["agent"] = json!("$self");
+    template["trigger"] = json!({"schedule":{"at":"$params.at","missed":"once"}});
+    template["params"] = json!({"note":{"type":"string","max_bytes":4096},"at":{"type":"timestamp","max_ahead":"365d"}});
+    template["template"] = json!({"max_per_agent":2,"max_lifetime":"1d","fire_is_due":true});
+    let registered = response(&operator, json!({"method":"package.register","params":{"script":"return 1;","manifest":template.to_string()}})).await;
+    assert!(live.core.consent.decide(
+        registered["result"]["card_id"].as_str().unwrap(),
+        CardDecision::Approve,
+        "operator"
+    ));
+    let at = jiff::Timestamp::from_millisecond(common::T0 + 3_600_000)
+        .unwrap()
+        .to_string();
+    let args = |note| json!({"action":"instantiate","template":"remind-at","params":{"note":note,"at":at},"expires_in":"1d"});
+    let ended = call(&route, args("older reminder")).await;
+    let pending = call(&route, args("pending reminder")).await;
+    let ended_id = ended["structuredContent"]["flow_id"].as_str().unwrap();
+    let pending_id = pending["structuredContent"]["flow_id"].as_str().unwrap();
+    let before = call(&route, json!({"action":"list"})).await;
+    let before_text = before["content"][0]["text"].as_str().unwrap();
+    assert_eq!(before_text.lines().count(), 3);
+    assert!(!before_text.contains("not shown"));
+
+    let end_reply = call(&route, json!({"action":"end","flow_id":ended_id})).await;
+    assert_eq!(end_reply["structuredContent"]["ended"], true);
+    let list = call(&route, json!({"action":"list"})).await;
+    assert_eq!(
+        list["content"][0]["text"],
+        format!(
+            "head-flow: enabled; approved version 1; last run none\n\
+             {pending_id}: enabled; approved version 1; template remind-at with params {{\"at\":\"{at}\",\"note\":\"pending reminder\"}}; last run none\n\
+             1 ended template instances not shown."
+        )
+    );
+    let agent_ops = management(&subject, &live, &stamp()).await;
+    let management = response(&agent_ops, json!({"method":"flow.list","params":{}})).await;
+    assert_eq!(list["structuredContent"], management["result"]);
+    assert_eq!(list["structuredContent"], before["structuredContent"]);
+    assert!(
+        management["result"]["flows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["flow_id"] == ended_id)
+    );
+
+    call(&route, json!({"action":"disable","flow_id":pending_id})).await;
+    let uninstalled = response(
+        &operator,
+        json!({"method":"flow.uninstall","params":{"flow_id":"head-flow"}}),
+    )
+    .await;
+    assert_eq!(uninstalled["result"]["removed"], true);
+    let list = call(&route, json!({"action":"list"})).await;
+    assert_eq!(
+        list["content"][0]["text"],
+        format!(
+            "{pending_id}: disabled; approved version 1; template remind-at with params {{\"at\":\"{at}\",\"note\":\"pending reminder\"}}; last run none\n\
+             1 ended template instances not shown."
+        )
+    );
+
+    let revoked = call(&route, args("revoked reminder")).await;
+    let revoked_id = revoked["structuredContent"]["flow_id"].as_str().unwrap();
+    {
+        let mut store = rusqlite::Connection::open(root.join("basal.db")).unwrap();
+        let tx = store.transaction().unwrap();
+        assert!(
+            basal_core::install::revoke(&tx, revoked_id, 1, "revoked for test", common::T0)
+                .unwrap()
+        );
+        tx.commit().unwrap();
+    }
+    let list = call(&route, json!({"action":"list"})).await;
+    let text = list["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with(pending_id));
+    assert!(!text.contains(revoked_id));
+    assert!(text.ends_with("2 ended template instances not shown."));
+
+    live.core
+        .clock
+        .set(pending["structuredContent"]["expires_at"].as_i64().unwrap());
+    let list = call(&route, json!({"action":"list"})).await;
+    assert_eq!(
+        list["content"][0]["text"],
+        "3 ended template instances not shown."
+    );
+
+    drop(live);
+    subject.join_stopped().await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn instantiate_without_version_refuses_when_no_local_approval_exists() {
     let root = common::scratch("flow-version");
     let subject = Subject::default();

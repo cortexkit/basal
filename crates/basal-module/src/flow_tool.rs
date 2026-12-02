@@ -1,6 +1,8 @@
 //! Agent flow management through the existing flow.* management handlers, which
 //! decide ownership and permissions for each operation.
 
+use std::collections::HashSet;
+
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cortexkit_role_tool_provider::{
     CallMode,
@@ -327,21 +329,30 @@ impl Module {
             params = serde_json::from_value(json!({"script":script,"manifest":manifest}))
                 .expect("install arguments");
         }
-        let result = self
-            .handle(caller, method, Value::Object(params))
-            .map_err(|error| {
-                let mut body = ErrorBody::new(error.code, error.message);
-                body.detail = error.detail;
-                body
-            })?;
+        let params = Value::Object(params);
+        let (result, hidden_flows) = if action == "list" {
+            self.handle_flow_list(caller, params)
+        } else {
+            self.handle(caller, method, params)
+                .map(|result| (result, HashSet::new()))
+        }
+        .map_err(|error| {
+            let mut body = ErrorBody::new(error.code, error.message);
+            body.detail = error.detail;
+            body
+        })?;
         use cortexkit_role_tool_provider::result::{ContentPart, ToolResult};
-        let reply = ToolResult::new(vec![ContentPart::text(text::summary(action, &result))])
-            .with_structured_content(
-                result
-                    .as_object()
-                    .cloned()
-                    .expect("flow op returns an object"),
-            );
+        let reply = ToolResult::new(vec![ContentPart::text(text::summary(
+            action,
+            &result,
+            &hidden_flows,
+        ))])
+        .with_structured_content(
+            result
+                .as_object()
+                .cloned()
+                .expect("flow op returns an object"),
+        );
         serde_json::to_value(reply).map_err(storage)
     }
 }

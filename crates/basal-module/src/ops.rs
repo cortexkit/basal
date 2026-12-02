@@ -39,6 +39,7 @@
 //! request field.
 
 use std::{
+    collections::HashSet,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -546,7 +547,11 @@ impl Module {
             "flow.uninstall" => self.op_uninstall(caller, params),
             "flow.audience" => self.op_audience(caller, params),
             "flow.private_content_providers" => self.op_private_content_providers(caller, params),
-            "flow.list" => self.op_list(caller, params),
+            "flow.list" => {
+                return self
+                    .handle_flow_list(caller, params)
+                    .map(|(reply, _)| reply);
+            }
             "flow.reconcile" => self.op_reconcile(caller, params),
             "flow.drain" => self.op_drain(caller, params),
             "flow.disable" => self.op_disable(caller, params),
@@ -557,9 +562,7 @@ impl Module {
                 format!("basal serves no op {other:?}; see its management manifest"),
             )),
         };
-        if let Err(e) = &result {
-            tracing::info!(target: "ops", caller = %caller.label(), method, "refused: {e}");
-        }
+        trace_refusal(caller, method, &result);
         result
     }
 
@@ -2282,7 +2285,19 @@ impl Module {
 
     // ---- flow.list -----------------------------------------------------
 
-    fn op_list(&self, caller: &Caller, params: Value) -> OpResult {
+    // The text renderer needs the IDs it should omit, but neither public reply
+    // exposes this classification.
+    pub(crate) fn handle_flow_list(
+        &self,
+        caller: &Caller,
+        params: Value,
+    ) -> Result<(Value, HashSet<String>), OpError> {
+        let result = self.op_list(caller, params);
+        trace_refusal(caller, "flow.list", &result);
+        result
+    }
+
+    fn op_list(&self, caller: &Caller, params: Value) -> Result<(Value, HashSet<String>), OpError> {
         let owner = match caller {
             Caller::Operator => None,
             Caller::Agent { agent_id, .. } => Some(agent_id.as_str()),
@@ -2313,15 +2328,20 @@ impl Module {
                     .collect::<std::collections::BTreeSet<_>>(),
             )
         };
-        let mut entries = self.rt.store().read(|c| {
+        let (mut entries, hidden) = self.rt.store().read(|c| {
             let mut stmt = c.prepare(
                 { "SELECT f.flow_id,f.approved_version,f.state='enabled',f.disabled_by,f.disabled_reason,f.disabled_at,
                     (SELECT MAX(i.version) FROM installs i WHERE i.flow_id=f.flow_id AND i.state='validated' AND NOT EXISTS(SELECT 1 FROM install_cards c WHERE c.flow_id=i.flow_id AND c.version=i.version AND c.state<>'pending')),
-                    r.run_id,r.state,r.ended_at,0,f.agent_retirement,f.state_epoch,r.error_kind,r.error_detail
+                    r.run_id,r.state,r.ended_at,0,f.agent_retirement,f.state_epoch,r.error_kind,r.error_detail,f.removed
                     FROM flows f LEFT JOIN run_history r ON r.run_id=(SELECT run_id FROM run_history WHERE flow_id=f.flow_id ORDER BY admit_seq DESC,run_id DESC LIMIT 1)
                     WHERE (?1 IS NULL OR f.flow_id IN (SELECT value FROM json_each(?1)))
                     AND (?2 IS NULL OR f.owner=?2 OR (f.owner IS NULL AND EXISTS(SELECT 1 FROM installs WHERE flow_id=f.flow_id AND author=?2) AND NOT EXISTS(SELECT 1 FROM installs WHERE flow_id=f.flow_id AND author<>?2))) ORDER BY f.flow_id" })?;
+            let mut hidden = HashSet::new();
             let mut rows = stmt.query_map(rusqlite::params![ids, owner], |r| {
+                let flow_id: String = r.get(0)?;
+                if r.get::<_, bool>(15)? {
+                    hidden.insert(flow_id.clone());
+                }
                 let approved: Option<u32> = r.get(1)?;
                 let disabled_by: Option<String> = r.get(3)?;
                 let run_id: Option<String> = r.get(7)?;
@@ -2340,7 +2360,7 @@ impl Module {
                     last_run["error"] = json!(detail.map(|d| phone_flows::failure_line(&d)));
                 }
                 Ok(json!({
-                    "flow_id": r.get::<_, String>(0)?,
+                    "flow_id": flow_id,
                     "state": flow_state(approved, r.get(2)?),
                     "approved_version": approved,
                     "pending_version": r.get::<_, Option<u32>>(6)?,
@@ -2362,12 +2382,24 @@ impl Module {
                 let approval = basal_core::install_policy::approval(c, flow_id, row["approved_version"].as_u64().map(|v| v as u32))?;
                 let install_checks = basal_core::install_policy::check_errors(c, flow_id)?;
                 let install_cards = basal_core::cards::for_flow(c, flow_id)?.iter().map(|card| json!({"version":card.version,"attempt":card.attempt,"state":card.state.as_str(),"rejected_reason":card.rejected_reason,"disposition":card.disposition})).collect::<Vec<_>>();
-                let instance = c.query_row("SELECT f.package,f.approved_version,t.params,t.expires_at FROM template_instances t JOIN flows f USING(flow_id) WHERE flow_id=?1", [flow_id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<u32>>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?))).optional()?;
+                let instance = c.query_row(
+                    "SELECT f.package,f.approved_version,t.params,t.expires_at,
+                        EXISTS(SELECT 1 FROM instance_revocations r WHERE r.flow_id=t.flow_id)
+                     FROM template_instances t JOIN flows f USING(flow_id) WHERE flow_id=?1",
+                    [flow_id],
+                    |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<u32>>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?,r.get::<_,bool>(4)?)),
+                ).optional()?;
+                // A revocation of an older version does not stop a replacement.
+                if instance.as_ref().is_some_and(|(_, version, _, expires_at, revoked)| {
+                    *expires_at <= as_of || (version.is_none() && *revoked)
+                }) {
+                    hidden.insert(flow_id.to_owned());
+                }
                 row["grant_losses"] = json!(losses);
                 row["approval"] = json!(approval);
                 row["install_checks"] = json!(install_checks);
                 row["install_cards"] = json!(install_cards);
-                if let Some((template,version,params,expires_at)) = instance {
+                if let Some((template,version,params,expires_at,_)) = instance {
                     row["template"] = json!(template);
                     row["version"] = json!(version);
                     row["params"] = serde_json::from_str(&params).map_err(|e|CoreError::Corrupt(e.to_string()))?;
@@ -2378,7 +2410,7 @@ impl Module {
                         .map_err(|e| CoreError::Corrupt(e.to_string()))?;
                 }
             }
-            Ok(rows)
+            Ok((rows, hidden))
         }).map_err(|e| self.core_error(e))?;
         for entry in &mut entries {
             if let (Some(flow), Some(version)) = (
@@ -2389,7 +2421,7 @@ impl Module {
                 entry["install_hold"] = json!(hold);
             }
         }
-        Ok(json!({"as_of": as_of, "flows": entries}))
+        Ok((json!({"as_of": as_of, "flows": entries}), hidden))
     }
 
     // ---- flow.health ---------------------------------------------------
@@ -2754,6 +2786,12 @@ fn card_author<'a>(
         Caller::Core | Caller::Module { .. } | Caller::Other(_) => {
             Err(OpError::not_permitted("flow.install", caller))
         }
+    }
+}
+
+fn trace_refusal<T>(caller: &Caller, method: &str, result: &Result<T, OpError>) {
+    if let Err(e) = result {
+        tracing::info!(target: "ops", caller = %caller.label(), method, "refused: {e}");
     }
 }
 
