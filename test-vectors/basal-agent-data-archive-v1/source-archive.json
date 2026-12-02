@@ -7,10 +7,10 @@
         "external": false,
         "formats": {
           "reads": [
-            "basal-flows/v1"
+            "basal-flows/1"
           ],
           "writes": {
-            "agent": "basal-flows/v1"
+            "agent": "basal-flows/1"
           }
         },
         "ref_kinds": [

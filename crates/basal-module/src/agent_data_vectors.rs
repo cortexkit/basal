@@ -351,7 +351,7 @@ fn as_v1_describe(exchanges: &mut [Value]) {
     assert_eq!(result.remove("archive"), Some(json!(true)));
     assert_eq!(
         result.remove("formats"),
-        Some(json!({"writes": {"agent": "basal-flows/v1"}, "reads": ["basal-flows/v1"]}))
+        Some(json!({"writes": {"agent": "basal-flows/1"}, "reads": ["basal-flows/1"]}))
     );
 }
 

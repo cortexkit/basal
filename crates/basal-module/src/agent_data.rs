@@ -67,12 +67,11 @@ pub const REF_KIND: &str = "agent";
 pub const STORE: &str = "basal-flows";
 /// Basal's principal, the stream every item names.
 pub const STREAM: &str = "reserved:basal";
-/// The format `describe` declares basal writes for an `agent` ref and can
-/// read: the `basal-flows` stream as `prepare` encodes it today.
-pub const FLOWS_FORMAT: &str = "basal-flows/v1";
 
 /// The `describe` reply: one ref kind, one store, archive releases
-/// accepted, and the one format basal writes and reads.
+/// accepted, and the one format basal writes and reads. The format is the
+/// same string `prepare` puts on each item, [`FORMAT`], so one format never
+/// goes by two names.
 pub fn describe() -> DescribeReply {
     DescribeReply::new(
         vec![REF_KIND.into()],
@@ -81,8 +80,8 @@ pub fn describe() -> DescribeReply {
     )
     .with_archive(true)
     .with_formats(Formats::new(
-        [(REF_KIND.to_owned(), FLOWS_FORMAT.to_owned())].into(),
-        vec![FLOWS_FORMAT.to_owned()],
+        [(REF_KIND.to_owned(), FORMAT.to_owned())].into(),
+        vec![FORMAT.to_owned()],
     ))
 }
 

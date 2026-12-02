@@ -1317,7 +1317,8 @@ before its request is read. `describe` declares ref kind `agent` and one store,
 `basal-flows`, with `sync_class: "agent"`; one ref `{ref_kind: "agent", ref:
 <agent_id>}` covers all of the agent's flows. It also declares `archive: true`
 (basal accepts a release to an archive file) and `formats: {writes: {agent:
-"basal-flows/v1"}, reads: ["basal-flows/v1"]}`.
+"basal-flows/1"}, reads: ["basal-flows/1"]}`, the same format `prepare`
+names on each item.
 
 - **Source.** `busy` reports `run_active` for a live run, `reconcile_open`
   for an unsettled call outcome or open decision card, and `approval_open` for
