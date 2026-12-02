@@ -378,9 +378,9 @@ fn published_manifest_is_global_with_only_ci_v2_repo_filters_and_minimal_grants(
     Manifest::parse_ordinary(MANIFEST).unwrap();
     let value: Value = serde_json::from_str(MANIFEST).unwrap();
     assert_eq!(value["audience"], json!({"kind":"global"}));
-    assert_eq!(value["version"], 19);
+    assert_eq!(value["version"], 20);
     println!(
-        "ci-failure-router v19 code hash: {}",
+        "ci-failure-router v20 code hash: {}",
         basal_core::ids::hex(&basal_core::ids::code_hash(SCRIPT, &value.to_string()))
     );
     assert!(
@@ -994,6 +994,204 @@ fn missing_or_unparseable_observed_at_measures_completion_age_at_run_time() {
     }
 }
 
+/// The attempt-start fields Plexus sends for each body kind, always present and
+/// null when GitHub gives no value.
+fn start_fields(kind: &str) -> [&'static str; 2] {
+    if kind == "run" {
+        ["created_at", "run_started_at"]
+    } else {
+        ["run_created_at", "started_at"]
+    }
+}
+
+/// A run or job body finished at 2026-12-02T01:46Z and first stored by Plexus
+/// moments later, with both start fields null.
+fn finished_today(kind: &str) -> Value {
+    let mut body = if kind == "run" {
+        run("cortexkit/basal", "startup_failure")
+    } else {
+        job("cortexkit/basal", 101)
+    };
+    body["completed_at"] = json!("2026-12-02T01:46:00Z");
+    body["observed_at"] = json!("2026-12-02T01:46:30.000Z");
+    for field in start_fields(kind) {
+        body[field] = Value::Null;
+    }
+    body
+}
+
+/// Built from a real case: runs created in early November sat queued or
+/// awaiting approval until GitHub ended them as failures a month later, when
+/// their pull request closed. completed_at and observed_at are both fresh, so
+/// only the attempt's start shows the run was abandoned. Either start field
+/// alone is enough; an attempt that took two hours still reports.
+#[test]
+fn attempt_ended_a_month_after_it_began_is_dropped_and_two_hours_reports() {
+    for kind in ["run", "job"] {
+        for field in start_fields(kind) {
+            let old = Test::new();
+            set_host_clock(&old, "2026-12-02T02:00:00Z");
+            let mut body = finished_today(kind);
+            body[field] = json!("2026-11-02T01:45:00Z");
+            old.ci(body);
+            assert!(
+                old.writes().is_empty(),
+                "{kind} {field}: {:?}",
+                old.writes()
+            );
+            assert!(old.memory()["runs"].as_object().unwrap().is_empty());
+
+            let recent = Test::new();
+            set_host_clock(&recent, "2026-12-02T02:00:00Z");
+            let mut body = finished_today(kind);
+            body[field] = json!("2026-12-01T23:46:00Z");
+            recent.ci(body);
+            let writes = recent.writes();
+            assert_eq!(writes.len(), 1, "{kind} {field}");
+            assert_eq!(writes[0]["action"], "wake", "{kind} {field}");
+        }
+    }
+}
+
+/// A run's created_at (and a job's run_created_at) is the run's first creation
+/// and stays put on a re-run, so a re-run attempt that started recently still
+/// reports although the run was created four days earlier.
+#[test]
+fn rerun_attempt_started_recently_reports_although_its_run_is_days_old() {
+    for kind in ["run", "job"] {
+        let t = Test::new();
+        set_host_clock(&t, "2026-12-02T02:00:00Z");
+        let [created, started] = start_fields(kind);
+        let mut body = finished_today(kind);
+        body["run_attempt"] = json!(2);
+        body[created] = json!("2026-11-28T01:00:00Z");
+        body[started] = json!("2026-12-02T01:00:00Z");
+        t.ci(body);
+        let writes = t.writes();
+        assert_eq!(writes.len(), 1, "{kind}");
+        assert_eq!(writes[0]["action"], "wake", "{kind}");
+        assert!(
+            !writes[0]["item"]["body"]
+                .as_str()
+                .unwrap()
+                .contains("started"),
+            "{kind}: {}",
+            writes[0]["item"]["body"]
+        );
+    }
+}
+
+/// Unknown start times leave today's rules in charge: null (as Plexus sends
+/// when GitHub gives no value), unparseable, and absent (bodies stored before
+/// Plexus sent these fields) all report a fresh completion.
+#[test]
+fn unknown_attempt_start_keeps_the_existing_rules() {
+    for kind in ["run", "job"] {
+        for case in ["null", "unparseable", "absent"] {
+            let t = Test::new();
+            set_host_clock(&t, "2026-12-02T02:00:00Z");
+            let mut body = finished_today(kind);
+            for field in start_fields(kind) {
+                match case {
+                    "null" => {}
+                    "unparseable" => body[field] = json!("not a time"),
+                    _ => {
+                        body.as_object_mut().unwrap().remove(field);
+                    }
+                }
+            }
+            t.ci(body);
+            let writes = t.writes();
+            assert_eq!(writes.len(), 1, "{kind} {case}");
+            assert_eq!(writes[0]["action"], "wake", "{kind} {case}");
+        }
+    }
+}
+
+/// A finished run's line names its finish time in UTC, converted from any
+/// offset Plexus reports; a job event's line describes a run still in
+/// progress, so it carries no time.
+#[test]
+fn finished_run_line_shows_the_utc_finish_time() {
+    let t = Test::new();
+    set_host_clock(&t, "2026-11-02T02:00:00Z");
+    let mut failed = job("cortexkit/basal", 101);
+    failed["completed_at"] = json!("2026-11-02T01:40:00Z");
+    t.ci(failed);
+    let mut finished = run("cortexkit/basal", "failure");
+    finished["completed_at"] = json!("2026-11-02T03:52:30.500+02:00");
+    t.ci(finished);
+
+    let writes = t.writes();
+    assert_eq!(writes.len(), 2);
+    assert!(
+        writes[0]["item"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("\nRun 42, attempt 1, jobs arriving\n"),
+        "{}",
+        writes[0]["item"]["body"]
+    );
+    assert!(
+        writes[1]["item"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("\nRun 42, attempt 1, finished red (failure) at 2026-11-02 01:52Z\n"),
+        "{}",
+        writes[1]["item"]["body"]
+    );
+
+    // A run that waited over a day (but under three) also shows its start.
+    let t = Test::new();
+    set_host_clock(&t, "2026-12-02T02:00:00Z");
+    let mut waited = finished_today("run");
+    waited["conclusion"] = json!("failure");
+    waited["created_at"] = json!("2026-11-30T01:45:00Z");
+    t.ci(waited);
+    let writes = t.writes();
+    assert_eq!(writes.len(), 1);
+    assert!(
+        writes[0]["item"]["body"].as_str().unwrap().contains(
+            "\nRun 42, attempt 1, finished red (failure) at 2026-12-02 01:46Z, started 2026-11-30 01:45Z\n"
+        ),
+        "{}",
+        writes[0]["item"]["body"]
+    );
+}
+
+/// An unknown or unparseable finish time never makes an event stale, however
+/// late the run clock is or long ago the run was created, and the line then
+/// shows no time.
+#[test]
+fn missing_or_unparseable_completion_time_reports_without_a_time() {
+    for completed in [None, Some(json!("not a time")), Some(json!(null))] {
+        let t = Test::new();
+        set_host_clock(&t, "2026-12-02T02:00:00Z");
+        let mut body = run("cortexkit/basal", "startup_failure");
+        match &completed {
+            Some(value) => body["completed_at"] = value.clone(),
+            None => {
+                body.as_object_mut().unwrap().remove("completed_at");
+            }
+        }
+        body["observed_at"] = json!("2026-11-02T01:53:10.000Z");
+        body["created_at"] = json!("2026-11-02T01:45:00Z");
+        t.ci(body);
+
+        let writes = t.writes();
+        assert_eq!(writes.len(), 1, "completed_at {completed:?}");
+        assert_eq!(writes[0]["action"], "wake");
+        assert!(
+            writes[0]["item"]["body"]
+                .as_str()
+                .unwrap()
+                .contains("\nRun 42, attempt 1, finished red (startup_failure)\nCommit"),
+            "completed_at {completed:?}: {}",
+            writes[0]["item"]["body"]
+        );
+    }
+}
+
 #[test]
 fn cancelled_run_without_failed_jobs_sends_nothing() {
     let t = Test::new();
@@ -1432,12 +1630,12 @@ fn digest_body_never_repeats_title_or_reports_unavailable_test_names() {
     );
     assert_eq!(
         green_item["body"],
-        "Workflow CI\nPreviously failed: linux shard 101\nRun 42, attempt 1, finished green (success)\nCommit 0123456789ab"
+        "Workflow CI\nPreviously failed: linux shard 101\nRun 42, attempt 1, finished green (success) at 2027-01-01 12:45Z\nCommit 0123456789ab"
     );
     assert_eq!(red_item["title"], "cortexkit/basal: CI failed on main");
     assert_eq!(
         red_item["body"],
-        "1 recent run attempt on main\nNewest 1 shown; history limited to 14 days and the retained byte budget.\n\nWorkflow CI\nFailed jobs not reported yet\nRun 42, attempt 1, finished red (failure)\nCommit 0123456789ab"
+        "1 recent run attempt on main\nNewest 1 shown; history limited to 14 days and the retained byte budget.\n\nWorkflow CI\nFailed jobs not reported yet\nRun 42, attempt 1, finished red (failure) at 2027-01-01 12:45Z\nCommit 0123456789ab"
     );
 }
 
@@ -2071,7 +2269,7 @@ fn red_run_without_jobs_creates_one_item_and_only_startup_failure_wakes() {
         assert_eq!(
             writes[0]["item"]["body"],
             format!(
-                "{}Workflow CI\nFailed jobs not reported yet\nRun 42, attempt 1, finished red ({conclusion})\nCommit 0123456789ab",
+                "{}Workflow CI\nFailed jobs not reported yet\nRun 42, attempt 1, finished red ({conclusion}) at 2027-01-01 12:45Z\nCommit 0123456789ab",
                 if action == "wake" {
                     ""
                 } else {

@@ -101,6 +101,13 @@ const QUIET_REPOS = {
 
 // Plexus rescans can republish old completions; real CI notices arrive within minutes.
 const MAX_COMPLETION_AGE_MS = 6 * 60 * 60 * 1000;
+// GitHub ends a run that sat queued or awaiting approval, for example when its
+// pull request closes, as a failure weeks after it was created. Such a run
+// never produced a result, so an attempt that finished more than three days
+// after it began is dropped. Real CI runs finish within hours.
+const MAX_RUN_LIFETIME_MS = 3 * 24 * 60 * 60 * 1000;
+// A finished run's line also shows when it started once it took longer than this.
+const SHOW_START_AFTER_MS = 24 * 60 * 60 * 1000;
 
 // Adapted from templates/github-ci-watch: bounded digest metadata, per-job
 // deduplication and fourteen-day, byte-capped retention of run attempts.
@@ -183,6 +190,30 @@ function staleActivity(activityText, observedText, maxAgeMs, now) {
   const observed = typeof observedText === 'string' ? Date.parse(observedText) : NaN;
   if (Number.isFinite(observed)) return observed - activity > maxAgeMs;
   return now - activity > maxAgeMs;
+}
+
+// When the current attempt began, in milliseconds, or NaN when unknown. A
+// run's created_at and a job's run_created_at record the run's first creation
+// and do not move on a re-run, so take the later of them and the attempt's own
+// start (run_started_at, or the job's started_at). Plexus sends null for a
+// time GitHub does not give, and bodies it stored before it sent these fields
+// have neither; null, absent and unparseable values are all ignored.
+function attemptStart(body, jobEvent) {
+  const texts = jobEvent ? [body.run_created_at, body.started_at] : [body.created_at, body.run_started_at];
+  const times = texts.map(text => typeof text === 'string' ? Date.parse(text) : NaN).filter(Number.isFinite);
+  return times.length ? Math.max(...times) : NaN;
+}
+
+// An attempt that GitHub ended long after it began was abandoned, not run.
+// When either time is unknown this rule does not apply.
+function abandonedRun(completed, started) {
+  return Number.isFinite(completed) && Number.isFinite(started) && completed - started > MAX_RUN_LIFETIME_MS;
+}
+
+// Date and minute in UTC with a Z suffix, like github-events' utcHHMM but
+// with the date, because a run can start days before it finishes.
+function utcDateHHMM(ms) {
+  return new Date(ms).toISOString().slice(0, 16).replace('T', ' ') + 'Z';
 }
 
 function bytes(text) {
@@ -300,7 +331,9 @@ if (!body || body.kind !== (jobEvent ? 'ci_job' : 'ci_run') ||
 // Reuse one clock sample so cache age and event age share an instant.
 const now = Date.now();
 const completed = Date.parse(body.completed_at);
-const stale = staleActivity(body.completed_at, body.observed_at, MAX_COMPLETION_AGE_MS, now);
+const started = attemptStart(body, jobEvent);
+const stale = staleActivity(body.completed_at, body.observed_at, MAX_COMPLETION_AGE_MS, now) ||
+  abandonedRun(completed, started);
 const repo = body.repo.replace(/[A-Z]/g, ch => ch.toLowerCase());
 const { owners } = await routing(now);
 const owner = owners[repo];
@@ -448,10 +481,17 @@ const failedJobsLine = green ?
 const bodyStatus = run.finished ?
   (run.finished === 'now green' ? 'finished green (success)' : run.finished.replace(/^run /, '')) :
   'jobs arriving';
+// Only a run completion carries the run's finish time; a job event's
+// completed_at is that job's, and the run is still in progress. The start
+// time is shown only for a run that took over a day, so the reader sees it
+// waited before it ended.
+const startedAt = Number.isFinite(started) && completed - started > SHOW_START_AFTER_MS ?
+  `, started ${utcDateHHMM(started)}` : '';
+const finishedAt = !jobEvent && Number.isFinite(completed) ? ` at ${utcDateHHMM(completed)}${startedAt}` : '';
 const bodyLines = [
   `Workflow ${knownWorkflow ? short(workflowName, 240) : 'unknown'}`,
   short(failedJobsLine, 1400),
-  short(`Run ${runId ?? 'unknown'}, attempt ${attempt ?? 'unknown'}, ${bodyStatus}`, 240),
+  short(`Run ${runId ?? 'unknown'}, attempt ${attempt ?? 'unknown'}, ${bodyStatus}${finishedAt}`, 240),
   `Commit ${run.sha}`,
 ];
 // A run completion can compare its accumulated job IDs with the first notice,
