@@ -70,6 +70,17 @@ impl Service {
             Op::Release => json!({"refs": refs, "cutId": cut, "holder": "holder-test-receiver"}),
             _ => json!({"refs": refs, "cutId": cut}),
         };
+        self.send(route, name, op, params).await
+    }
+
+    /// Sends one request with the given params and records the exchange.
+    async fn send(
+        &mut self,
+        route: RouteHandle,
+        name: &str,
+        op: Op,
+        params: Value,
+    ) -> Result<Value, ErrorBody> {
         let request = json!({"method": op.method(), "params": params});
         let corr = self
             .harness
@@ -104,6 +115,12 @@ impl Service {
 
     async fn ok(&mut self, name: &str, op: Op, cut: &str) -> Value {
         self.exchange(self.route, name, op, cut)
+            .await
+            .unwrap_or_else(|error| panic!("{name}: {error:?}"))
+    }
+
+    async fn ok_with(&mut self, name: &str, op: Op, params: Value) -> Value {
+        self.send(self.route, name, op, params)
             .await
             .unwrap_or_else(|error| panic!("{name}: {error:?}"))
     }
@@ -306,7 +323,8 @@ async fn clean_import_and_receiver_refusals() -> (Vec<Value>, Vec<Value>) {
 }
 
 async fn collect_vectors() -> [(&'static str, Vec<Value>); 7] {
-    let (source_flows, receiver_flows) = flow_move().await;
+    let (mut source_flows, receiver_flows) = flow_move().await;
+    as_v1_describe(&mut source_flows);
     let (source_empty, receiver_empty) = empty_move().await;
     let (receiver_clean, receiver_refusals) = clean_import_and_receiver_refusals().await;
     [
@@ -320,14 +338,30 @@ async fn collect_vectors() -> [(&'static str, Vec<Value>); 7] {
     ]
 }
 
-#[tokio::test]
-async fn basal_agent_data_vectors_match_service() {
-    // Only a hang guard: capture took over 30 s on a loaded macOS runner,
-    // where every store commit is a full flush to disk.
-    let vectors = tokio::time::timeout(Duration::from_secs(120), collect_vectors())
-        .await
-        .expect("agent-data service did not finish capturing vectors");
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/basal-agent-data-v1");
+/// v1 is pinned by its consumers and was recorded before `describe`
+/// declared archive support and formats: the live reply must be v1's plus
+/// exactly those two members, and the rest of the file still compares byte
+/// for byte.
+fn as_v1_describe(exchanges: &mut [Value]) {
+    let describe = exchanges
+        .iter_mut()
+        .find(|exchange| exchange["name"] == "describe")
+        .expect("v1 records describe");
+    let result = describe["reply"]["result"].as_object_mut().unwrap();
+    assert_eq!(result.remove("archive"), Some(json!(true)));
+    assert_eq!(
+        result.remove("formats"),
+        Some(json!({"writes": {"agent": "basal-flows/v1"}, "reads": ["basal-flows/v1"]}))
+    );
+}
+
+/// Compares the captured exchanges with the files in `folder` byte for
+/// byte, together with a `SHA256SUMS` over its README and those files. With
+/// `BASAL_WRITE_VECTORS=1` the files are written first.
+fn match_folder(folder: &str, vectors: Vec<(&str, Vec<Value>)>) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors")
+        .join(folder);
     let write = std::env::var("BASAL_WRITE_VECTORS").as_deref() == Ok("1");
     let check = |name, contents: &str| {
         let path = root.join(name);
@@ -349,4 +383,170 @@ async fn basal_agent_data_vectors_match_service() {
         sums.push_str(&format!("{:x}  {name}\n", Sha256::digest(contents)));
     }
     check("SHA256SUMS", &sums);
+}
+
+#[tokio::test]
+async fn basal_agent_data_vectors_match_service() {
+    // Only a hang guard: capture took over 30 s on a loaded macOS runner,
+    // where every store commit is a full flush to disk.
+    let vectors = tokio::time::timeout(Duration::from_secs(120), collect_vectors())
+        .await
+        .expect("agent-data service did not finish capturing vectors");
+    match_folder("basal-agent-data-v1", vectors.into());
+}
+
+// ---- archive and restore ------------------------------------------------
+
+/// The cut the archive was sealed under.
+const ARCHIVE_CUT: &str = "ffffffffffffffffffffffffffffffff";
+/// The archive file's id.
+const ARCHIVE_ID: &str = "fedcba9876543210fedcba9876543210";
+/// The restore that reopens the archived flows on the archiving computer,
+/// and the one that writes them on another computer.
+const RESTORE: &str = "abababababababababababababababab";
+/// A restore on the archiving computer that is aborted after its import.
+const ABORTED_RESTORE: &str = "acacacacacacacacacacacacacacacac";
+
+fn agent_refs() -> Value {
+    json!([{"ref_kind": REF_KIND, "ref": AGENT}])
+}
+
+fn restore_params(cut: &str) -> Value {
+    json!({"refs": agent_refs(), "cutId": cut, "sourceCutId": ARCHIVE_CUT})
+}
+
+/// `flow.install` of a new version of the archived flow, from the agent's
+/// own route, recorded as the op's ERROR body (`code`, `message`, `detail`).
+fn reinstall_while_archived(computer: &Computer) -> Value {
+    let manifest = json!({"id": FLOW, "version": 2, "state_epoch": 1,
+        "explanation": "Exercises a moved flow's schedule for a test, without other effects.",
+        "purpose": "Agent move test", "trigger": {"schedule": {"interval": "1m"}}});
+    let params = json!({"script": "return 'f-vector v2';", "manifest": manifest.to_string()});
+    let error = computer
+        .module
+        .handle(&computer.agent(), "flow.install", params.clone())
+        .unwrap_err();
+    assert_eq!(error.code, "agent_archived");
+    json!({
+        "name": "reinstall-while-archived",
+        "caller": {"agent_id": AGENT, "scope_kind": "head"},
+        "request": {"method": "flow.install", "params": params},
+        "error": {"code": error.code, "message": error.message, "detail": error.detail},
+    })
+}
+
+async fn collect_archive_vectors() -> Vec<(&'static str, Vec<Value>)> {
+    let door = FakeDoor::new();
+    let source = Computer::new("vectors-archive-source", &door);
+    let elsewhere = Computer::new("vectors-archive-elsewhere", &door);
+    source.flow(FLOW);
+    let mut here = Service::start(&source).await;
+    let mut there = Service::start(&elsewhere).await;
+
+    here.ok("describe", Op::Describe, ARCHIVE_CUT).await;
+    let prepared = here.ok("prepare", Op::Prepare, ARCHIVE_CUT).await;
+    here.ok("export", Op::Export, ARCHIVE_CUT).await;
+    seal(&door, ARCHIVE_CUT, &prepared);
+    let archive = json!({"refs": agent_refs(), "cutId": ARCHIVE_CUT, "archive": ARCHIVE_ID});
+    for name in ["release-archive", "release-archive-repeat"] {
+        assert_eq!(
+            here.ok_with(name, Op::Release, archive.clone()).await,
+            json!({"enforced": true})
+        );
+    }
+    let source_archive = std::mem::take(&mut here.exchanges);
+    let reinstall = vec![reinstall_while_archived(&source)];
+
+    // Entorhinal publishes the archive's items again under each restore's
+    // own cut.
+    for cut in [RESTORE, ABORTED_RESTORE] {
+        seal(&door, cut, &prepared);
+    }
+
+    let prepare_restore =
+        json!({"refs": agent_refs(), "cutId": RESTORE, "sourceCutId": ARCHIVE_CUT});
+    let error = here
+        .send(
+            here.route,
+            "prepare-with-source-cut-id",
+            Op::Prepare,
+            prepare_restore,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, RefusalCode::InvalidRequest);
+    let refusals = std::mem::take(&mut here.exchanges);
+
+    here.ok_with("import", Op::Import, restore_params(ABORTED_RESTORE))
+        .await;
+    here.ok_with(
+        "abort-after-import",
+        Op::Abort,
+        restore_params(ABORTED_RESTORE),
+    )
+    .await;
+    assert_eq!(
+        source.sql("SELECT kind FROM agent_move_holds"),
+        ["archived"]
+    );
+    let restore_abort = std::mem::take(&mut here.exchanges);
+
+    assert_eq!(
+        here.ok("diverged-at-cut", Op::Diverged, RESTORE).await,
+        json!({"refs": [{"state": "at_cut"}]})
+    );
+    here.ok_with("import", Op::Import, restore_params(RESTORE))
+        .await;
+    assert_eq!(
+        here.ok_with("activate-reopens", Op::Activate, restore_params(RESTORE))
+            .await,
+        json!({})
+    );
+    // Approvals intact and the flow enabled as before the archive.
+    assert_eq!(
+        source.sql("SELECT flow_id||':'||state FROM flows"),
+        ["f-vector:enabled"]
+    );
+    assert_eq!(source.sql("SELECT state FROM installs"), ["approved"]);
+    assert!(source.sql("SELECT kind FROM agent_move_holds").is_empty());
+    let restore_here = here.finish().await;
+
+    assert_eq!(
+        there.ok("diverged-at-cut", Op::Diverged, RESTORE).await,
+        json!({"refs": [{"state": "at_cut"}]})
+    );
+    there
+        .ok_with("import", Op::Import, restore_params(RESTORE))
+        .await;
+    there
+        .ok_with(
+            "activate-flows-wait-for-approval",
+            Op::Activate,
+            restore_params(RESTORE),
+        )
+        .await;
+    assert_eq!(
+        elsewhere.sql("SELECT flow_id||':'||state||':'||disabled_by FROM flows"),
+        ["f-vector:disabled:move"]
+    );
+    assert_eq!(elsewhere.sql("SELECT state FROM installs"), ["validated"]);
+    let restore_elsewhere = there.finish().await;
+
+    vec![
+        ("refusals.json", refusals),
+        ("reinstall-while-archived.json", reinstall),
+        ("restore-abort.json", restore_abort),
+        ("restore-elsewhere.json", restore_elsewhere),
+        ("restore-same-computer.json", restore_here),
+        ("source-archive.json", source_archive),
+    ]
+}
+
+#[tokio::test]
+async fn basal_agent_data_archive_vectors_match_service() {
+    // Only a hang guard, as for the v1 capture.
+    let vectors = tokio::time::timeout(Duration::from_secs(120), collect_archive_vectors())
+        .await
+        .expect("agent-data service did not finish capturing archive vectors");
+    match_folder("basal-agent-data-archive-v1", vectors);
 }

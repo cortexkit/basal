@@ -25,6 +25,9 @@ use crate::process::{SpawnError, WorkerProcess};
 #[path = "agent_data_vectors.rs"]
 mod vectors;
 
+#[path = "agent_data_archive_tests.rs"]
+mod archive;
+
 const AGENT: &str = "agent_0123456789abcdef";
 const SAMPLES: &str =
     include_str!("../../../test-vectors/entorhinal-agent-data-requests-v1/new-format.json");
@@ -504,7 +507,8 @@ fn describe_names_one_agent_ref_and_one_agent_store() {
     let a = Computer::new("describe", &door);
     assert_eq!(
         a.sample("source", "agent_data.describe", CUT).unwrap(),
-        json!({"ref_kinds":["agent"],"stores":[{"name":"basal-flows","sync_class":"agent"}],"external":false})
+        json!({"ref_kinds":["agent"],"stores":[{"name":"basal-flows","sync_class":"agent"}],"external":false,
+            "archive":true,"formats":{"writes":{"agent":"basal-flows/v1"},"reads":["basal-flows/v1"]}})
     );
 }
 

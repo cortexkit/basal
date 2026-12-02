@@ -11,13 +11,19 @@
 //!   `basal-flows/1` stream into a private staging file in the same store
 //!   transaction, then admits the bytes through Engram's door and checks
 //!   them with `session.cover`. `export` checks the cover again; `release`
-//!   turns the freeze into a tombstone; `abort` lifts it.
+//!   turns the freeze into a tombstone, or, when the agent goes to an
+//!   archive file, into an archive hold that keeps its flows here as they
+//!   are; `abort` lifts it.
 //! - **Receiver:** `import` reads Basal's stream for the cut through the
 //!   door into staging and checks its digest, format and contents, writing
 //!   no live row. `activate` writes the flows in one transaction. A flow
 //!   approved on the source waits disabled until this computer's prefrontal
 //!   reports the same code active, which the engine checks outside the
 //!   store's write lock (`basal_core::agent_move`).
+//! - **Restore from an archive file:** the receiver's steps, with
+//!   `sourceCutId` naming the cut the archive was sealed under. On the
+//!   computer that wrote the archive, `activate` reopens the retained flows
+//!   as they were; anywhere else the cut is written as on a move.
 //!
 //! Every state-changing op records its first reply in the store with the
 //! step it reached, so a repeat of the same request gets the same reply and
@@ -36,7 +42,7 @@ use basal_host::transport::WireError;
 use cortexkit_role_agent_data::{
     EmptyReply, Op,
     busy::{BusyEntry, BusyReply, BusyState},
-    describe::{DescribeReply, Store, sync_class},
+    describe::{DescribeReply, Formats, Store, sync_class},
     diverged::{DivergedEntry, DivergedReply, DivergedState},
     errors::{
         BusyDetail, BusyRef, Detail, DigestMismatchDetail, ErrorBody, IncompatibleVersionDetail,
@@ -47,7 +53,7 @@ use cortexkit_role_agent_data::{
     import::{ImportReply, ImportedItem},
     prepare::{PrepareReply, PreparedItem},
     refs::{Ref, Refs},
-    release::ReleaseReply,
+    release::{ReleaseReply, ReleaseTarget},
     request::Request,
     status::StatusReply,
     step::{self, Step, StepRefusal},
@@ -61,6 +67,24 @@ pub const REF_KIND: &str = "agent";
 pub const STORE: &str = "basal-flows";
 /// Basal's principal, the stream every item names.
 pub const STREAM: &str = "reserved:basal";
+/// The format `describe` declares basal writes for an `agent` ref and can
+/// read: the `basal-flows` stream as `prepare` encodes it today.
+pub const FLOWS_FORMAT: &str = "basal-flows/v1";
+
+/// The `describe` reply: one ref kind, one store, archive releases
+/// accepted, and the one format basal writes and reads.
+pub fn describe() -> DescribeReply {
+    DescribeReply::new(
+        vec![REF_KIND.into()],
+        vec![Store::new(STORE, sync_class::AGENT)],
+        false,
+    )
+    .with_archive(true)
+    .with_formats(Formats::new(
+        [(REF_KIND.to_owned(), FLOWS_FORMAT.to_owned())].into(),
+        vec![FLOWS_FORMAT.to_owned()],
+    ))
+}
 
 type Refusal = ErrorBody;
 
@@ -266,11 +290,7 @@ impl AgentData {
     ) -> Result<Value, Refusal> {
         let request = Request::decode(method, params)?;
         match &request {
-            Request::Describe(_) => Ok(to_value(DescribeReply::new(
-                vec![REF_KIND.into()],
-                vec![Store::new(STORE, sync_class::AGENT)],
-                false,
-            ))),
+            Request::Describe(_) => Ok(to_value(describe())),
             Request::Busy(r) => self.busy(rt, &r.refs),
             Request::Status(r) => {
                 let cut = rt
@@ -325,6 +345,7 @@ impl AgentData {
                         Ok(Some((
                             agent_move::local(c, &r.r#ref)?,
                             agent_move::has_live_flows(c, &r.r#ref)?,
+                            retained_archive(c, &r.r#ref)?,
                         )))
                     })
                     .collect::<basal_core::Result<Vec<_>>>()
@@ -335,17 +356,58 @@ impl AgentData {
         // without one (the source had nothing for the agent) would leave
         // them here beside the agent's copy elsewhere, so they are a fork.
         // The cut is read only in that case, the rare one.
+        //
+        // A restore names no source cut here, so for an agent archived on
+        // this computer the incoming cut is first read for the archived
+        // stream: when it carries that stream at the end and digest kept
+        // here, the retained flows are exactly what the restore brings.
         let mut entries = Vec::with_capacity(refs.len());
         for (r, local) in refs.iter().zip(locals) {
             let entry = match local {
                 None => DivergedEntry::new(DivergedState::Unknown),
-                Some((Local::Advanced, _)) => DivergedEntry::new(DivergedState::Advanced),
-                Some((Local::AtCut, false)) => DivergedEntry::new(DivergedState::AtCut),
-                Some((Local::AtCut, true)) => self.probe_cut_item(cut_id, &r.r#ref)?,
+                Some((Local::Advanced, _, _)) => DivergedEntry::new(DivergedState::Advanced),
+                Some((Local::AtCut, false, _)) => DivergedEntry::new(DivergedState::AtCut),
+                Some((Local::AtCut, true, Some(retained))) => {
+                    match self.probe_retained(cut_id, &retained)? {
+                        Some(entry) => entry,
+                        None => self.probe_cut_item(cut_id, &r.r#ref)?,
+                    }
+                }
+                Some((Local::AtCut, true, None)) => self.probe_cut_item(cut_id, &r.r#ref)?,
             };
             entries.push(entry);
         }
         Ok(to_value(DivergedReply::new(entries)))
+    }
+
+    /// Reads the incoming cut for the stream an archive of this computer
+    /// was sealed with. `None` when the cut doesn't carry that stream at the
+    /// retained end and digest, which leaves the decision to the usual rule.
+    fn probe_retained(
+        &self,
+        cut_id: &str,
+        retained: &Cut,
+    ) -> Result<Option<DivergedEntry>, Refusal> {
+        let Some(session) = retained.session_ref.as_deref() else {
+            return Ok(None);
+        };
+        match read_cut_page(self.door().as_ref(), cut_id, session, 0, 1) {
+            Ok(reply) => Ok((reply["streamEnd"].as_u64() == retained.end_offset
+                && reply["digest"].as_str() == retained.digest.as_deref())
+            .then(|| DivergedEntry::new(DivergedState::AtCut))),
+            Err(error) => match door_read_failure(&error) {
+                DoorReadFailure::MissingItem => Ok(None),
+                DoorReadFailure::Pending => Err(refuse(
+                    RefusalCode::CutNotReady,
+                    format!("reading the cut: {error:?}"),
+                )),
+                DoorReadFailure::Final(code) => Ok(Some(
+                    DivergedEntry::with_reason(DivergedState::Unknown, code)
+                        .expect("a known door code is a valid reason"),
+                )),
+                DoorReadFailure::Other => Err(unavailable(format!("reading the cut: {error:?}"))),
+            },
+        }
     }
 
     fn probe_cut_item(&self, cut_id: &str, agent: &str) -> Result<DivergedEntry, Refusal> {
@@ -444,21 +506,36 @@ impl AgentData {
                 cut.expect("the step machine required a cut"),
                 &params,
             ),
-            Request::Import(_) => self.import(rt, &cut_id, &refs, &params),
-            Request::Activate(_) => self.activate(
+            Request::Import(r) => self.import(
+                rt,
+                &cut_id,
+                &refs,
+                r.source_cut_id.as_ref().map(|c| c.as_str()),
+                &params,
+            ),
+            Request::Activate(r) => self.activate(
                 rt,
                 &cut_id,
                 cut.expect("the step machine required a cut"),
+                r.source_cut_id.as_ref().map(|c| c.as_str()),
                 &params,
             ),
             Request::Abort(_) => self.abort(rt, &cut_id, &refs, cut, &params),
-            Request::Release(r) => self.release(
-                rt,
-                &cut_id,
-                cut.expect("the step machine required a cut"),
-                &r.holder,
-                &params,
-            ),
+            Request::Release(r) => {
+                let cut = cut.expect("the step machine required a cut");
+                match &r.target {
+                    ReleaseTarget::Holder { holder, .. } => {
+                        self.release(rt, &cut_id, cut, holder, &params)
+                    }
+                    ReleaseTarget::Archive { archive } => {
+                        self.archive(rt, &cut_id, cut, archive.as_str(), &params)
+                    }
+                    _ => Err(refuse(
+                        RefusalCode::InvalidRequest,
+                        "this basal knows releases to another computer or an archive only",
+                    )),
+                }
+            }
             _ => unreachable!("reads are answered before"),
         }
     }
@@ -610,7 +687,7 @@ impl AgentData {
                 // serialized, so anything else means the store changed under it.
                 match agent_move::hold(tx, agent)? {
                     Some(agent_move::Hold::Frozen { cut_id: held }) if held == cut.cut_id => {}
-                    Some(agent_move::Hold::Moved { .. }) => {}
+                    Some(agent_move::Hold::Moved { .. } | agent_move::Hold::Archived { .. }) => {}
                     _ => return Err(CoreError::Unavailable("the cut's freeze is gone".into())),
                 }
                 agent_move::save_cut(tx, cut, now)
@@ -710,15 +787,21 @@ impl AgentData {
         Ok(reply)
     }
 
+    /// Stages the cut's basal stream. On a restore from an archive file the
+    /// stream is the one the archive was sealed with: `source_cut_id` names
+    /// that cut, which keys its `sessionRef` and is the cut the stream
+    /// itself names. The step is still recorded under the restore's `cut_id`.
     fn import(
         &self,
         rt: &Runtime,
         cut_id: &str,
         refs: &Refs,
+        source_cut_id: Option<&str>,
         params: &Value,
     ) -> Result<Value, Refusal> {
         let agent = receiver_agent(refs)?;
-        let session = session_ref(&agent, cut_id);
+        let sealed_under = source_cut_id.unwrap_or(cut_id);
+        let session = session_ref(&agent, sealed_under);
         let Some(Downloaded { bytes, end, digest }) = self.download(cut_id, &session)? else {
             return self.import_nothing(rt, cut_id, refs, &agent, params);
         };
@@ -739,7 +822,7 @@ impl AgentData {
                 ));
             }
         };
-        if staged.agent != agent || staged.cut_id != cut_id {
+        if staged.agent != agent || staged.cut_id != sealed_under {
             return Err(refuse(
                 RefusalCode::DigestMismatch,
                 "the cut's stream names another agent or cut",
@@ -896,10 +979,18 @@ impl AgentData {
         rt: &Runtime,
         cut_id: &str,
         cut: Cut,
+        source_cut_id: Option<&str>,
         params: &Value,
     ) -> Result<Value, Refusal> {
         let agent = cut.agent.clone().unwrap_or_default();
         let dir = self.staging(cut_id);
+        if let Some(source) = source_cut_id
+            && let Some(reply) = self.reopen(rt, cut_id, &cut, source, params)?
+        {
+            let _ = std::fs::remove_dir_all(&dir);
+            rt.agent_move_changed();
+            return Ok(reply);
+        }
         if cut.session_ref.is_none() {
             return self.activate_nothing(rt, cut_id, cut, params);
         }
@@ -1014,6 +1105,63 @@ impl AgentData {
         Ok(reply)
     }
 
+    /// A restore on the computer that wrote the archive. When this computer
+    /// still holds the agent archived under `source` and the restore staged
+    /// that same stream (same `sessionRef`, end and digest), the retained
+    /// flows are reopened exactly as they were before the archive: enable
+    /// state, approvals, schedules, instances and history. Writing the
+    /// incoming copy instead would send every approved flow back through
+    /// this computer's approval. `None` when there is no such retained copy;
+    /// the caller then activates the staged copy as on a move.
+    fn reopen(
+        &self,
+        rt: &Runtime,
+        cut_id: &str,
+        cut: &Cut,
+        source: &str,
+        params: &Value,
+    ) -> Result<Option<Value>, Refusal> {
+        let agent = cut.agent.clone().unwrap_or_default();
+        let reply = to_value(EmptyReply::new());
+        let now = rt.config().clock.now_ms();
+        let name = op_name(Op::Activate);
+        rt.store()
+            .write(|tx| {
+                let Some(retained) = retained_archive(tx, &agent)? else {
+                    return Ok(Ok(None));
+                };
+                let staged = (
+                    cut.session_ref.as_deref(),
+                    cut.end_offset,
+                    cut.digest.as_deref(),
+                );
+                let kept = (
+                    retained.session_ref.as_deref(),
+                    retained.end_offset,
+                    retained.digest.as_deref(),
+                );
+                if retained.cut_id != source || staged != kept {
+                    return Ok(Ok(None));
+                }
+                // The hold refuses every change to the archived flows, so
+                // they should still match the archive's cut; if anything
+                // changed them, reopening would lose that data silently.
+                if agent_move::local(tx, &agent)? == Local::Advanced {
+                    return Ok(Err(advanced(&agent)));
+                }
+                agent_move::reopen(tx, &agent, source)?;
+                let cut = Cut {
+                    step: "activated".into(),
+                    fingerprint: Some(agent_move::fingerprint(tx, &agent)?),
+                    ..cut.clone()
+                };
+                agent_move::save_cut(tx, &cut, now)?;
+                agent_move::record_reply(tx, cut_id, name, params, &reply)?;
+                Ok(Ok(Some(reply.clone())))
+            })
+            .map_err(store_error)?
+    }
+
     fn abort(
         &self,
         rt: &Runtime,
@@ -1100,6 +1248,45 @@ impl AgentData {
         Ok(reply)
     }
 
+    /// The archive form of `release`: the agent was saved to the archive
+    /// file `archive` and no computer runs it. Its flows stay here exactly as
+    /// they are, held, so changes to them are refused `agent_archived` and a
+    /// restore on this computer can reopen them ([`Self::reopen`]). The
+    /// cut's checkpoint keeps the stream's `sessionRef`, end and digest that
+    /// a restore is compared with.
+    fn archive(
+        &self,
+        rt: &Runtime,
+        cut_id: &str,
+        cut: Cut,
+        archive: &str,
+        params: &Value,
+    ) -> Result<Value, Refusal> {
+        let agent = cut.agent.clone().unwrap_or_default();
+        let reply = to_value(ReleaseReply::new(true));
+        let now = rt.config().clock.now_ms();
+        let name = op_name(Op::Release);
+        rt.archive_agent(&agent, cut_id, archive, |tx, archived| {
+            // As on a move: events queued during the freeze reached no cut,
+            // so the checkpoint records how many were discarded in the end.
+            let mut dropped = cut.dropped.clone().unwrap_or_else(|| json!({}));
+            dropped["discarded_at_release"] = json!(archived.queued_events);
+            agent_move::save_cut(
+                tx,
+                &Cut {
+                    step: "released".into(),
+                    dropped: Some(dropped),
+                    ..cut.clone()
+                },
+                now,
+            )?;
+            agent_move::record_reply(tx, cut_id, name, params, &reply)
+        })
+        .map_err(store_error)?;
+        let _ = std::fs::remove_dir_all(self.staging(cut_id));
+        Ok(reply)
+    }
+
     /// Records `op`'s reply, with the cut's new checkpoint when it has one,
     /// in one transaction.
     fn record(
@@ -1143,6 +1330,16 @@ pub(crate) fn released_holder_box(
         agent_move::recorded_reply(conn, cut_id, op_name(Op::Release))?
             .and_then(|(request, _)| request["holderBox"].as_str().map(str::to_owned)),
     )
+}
+
+/// The checkpoint of the cut an agent was archived under, when this
+/// computer still holds the agent archived: its flows are the archive's own
+/// rows, and the checkpoint names the stream's `sessionRef`, end and digest.
+fn retained_archive(conn: &rusqlite::Connection, agent: &str) -> basal_core::Result<Option<Cut>> {
+    let Some(agent_move::Hold::Archived { cut_id, .. }) = agent_move::hold(conn, agent)? else {
+        return Ok(None);
+    };
+    Ok(agent_move::cut(conn, &cut_id)?.filter(|c| c.side == "source" && c.step == "released"))
 }
 
 fn parse_step(text: &str) -> Step {

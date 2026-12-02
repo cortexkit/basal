@@ -585,9 +585,11 @@ impl Module {
     }
 
     /// Refuses a change to `agent`'s flows while the agent is moving to
-    /// another computer (`agent_moving`, retryable) or after it moved
-    /// (`agent_moved`): a flow created or enabled here then would be left
-    /// out of the move, or run beside the copy that now runs elsewhere.
+    /// another computer (`agent_moving`, retryable), after it moved
+    /// (`agent_moved`), or while it is archived (`agent_archived`): a flow
+    /// created or enabled here then would be left out of the move, or run
+    /// beside the copy that now runs elsewhere, or change the archived copy
+    /// a restore on this computer reopens.
     fn refuse_moving(&self, agent: &str) -> Result<(), OpError> {
         use basal_core::agent_move::{self, Hold};
 
@@ -629,6 +631,13 @@ impl Module {
                 )
                 .with_detail(Some(detail)))
             }
+            Some(Hold::Archived { archive, .. }) => Err(OpError::new(
+                "agent_archived",
+                format!(
+                    "agent {agent} is archived ({archive}); bring the Alfonso back to change its flows"
+                ),
+            )
+            .with_detail(Some(json!({"agent_id": agent, "archive_id": archive})))),
         }
     }
 

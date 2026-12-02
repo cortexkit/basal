@@ -1309,13 +1309,15 @@ behind, and so do events queued but not yet admitted: the receiver reports
 them as `dropped: {"queued_event": n}`, so the move reads as completed with
 losses. Operator flows with no owner agent never move.
 
-Basal serves the contract (`cortexkit-role-agent-data` 0.3.3, all ten ops) on
+Basal serves the contract (`cortexkit-role-agent-data` 0.4.2, all ten ops) on
 the internal service `agent-data`, declared in the manifest with
 `agent-data/v1` in `capabilities.provides`. Only `reserved:entorhinal` on an
 unscoped route is served; every other caller is refused `caller_forbidden`
 before its request is read. `describe` declares ref kind `agent` and one store,
 `basal-flows`, with `sync_class: "agent"`; one ref `{ref_kind: "agent", ref:
-<agent_id>}` covers all of the agent's flows.
+<agent_id>}` covers all of the agent's flows. It also declares `archive: true`
+(basal accepts a release to an archive file) and `formats: {writes: {agent:
+"basal-flows/v1"}, reads: ["basal-flows/v1"]}`.
 
 - **Source.** `busy` reports `run_active` for a live run, `reconcile_open`
   for an unsettled call outcome or open decision card, and `approval_open` for
@@ -1359,6 +1361,32 @@ before its request is read. `describe` declares ref kind `agent` and one store,
   `moved_flows_pending`. Moved runs keep their admission order, and runs
   admitted here afterwards come after them. A flow of the agent here that the
   incoming copy doesn't carry ends removed (`removed_by: "moved:replaced"`).
+- **Archive.** When Entorhinal saves the agent to an archive file, the source
+  runs `busy`, `prepare` and `export` as for a move, then the archive form of
+  `release` (`{refs, cutId, archive}`). Unlike a move's release, the flows'
+  rows stay exactly as they were: enable state, approvals, schedules,
+  instances, `kv` and run history. The agent stays held and marked archived
+  under the archive id, so its flows admit nothing and due schedule times
+  pass unplanned. The flows' backlogged events are discarded and counted as
+  on a move. The cut's checkpoint keeps the stream's `sessionRef`, end and
+  digest. A repeat of the same release gets the same reply, and another
+  archive id or a release to a computer is refused `id_reused`. The flows keep
+  their routes while archived.
+- **Restore.** A restore from the archive file is a receiver's
+  `diverged`, `import` and `activate` under the restore's own `cutId`.
+  `import`, `activate` and `abort` carry `sourceCutId`, the cut the archive was
+  sealed under, which names basal's stream in the file. Any other op refuses
+  `sourceCutId` as `invalid_request`. On the computer that wrote the archive,
+  `diverged` answers `at_cut` when the restore's cut carries the archived
+  stream at the end and digest kept here; otherwise the usual rule applies.
+  `import` stages as on a move. `activate` with the matching `sourceCutId`
+  reopens the retained flows exactly as they were before the archive, with
+  approvals intact and nothing waiting for approval, and clears the archived
+  mark. If they changed since the archive, it refuses `local_advanced`. On a
+  computer without that retained copy, `activate` writes the cut as on a move:
+  approved flows arrive disabled by `move` and wait for this computer's
+  approval. `abort` after `import` drops the staging only; the archived rows
+  and their mark stay exactly as they were.
 
 While an agent is frozen, changes to its flows are refused `agent_moving`
 (detail `{agent_id, retryable: true}`): `flow.install`, `flow.instantiate`,
@@ -1369,8 +1397,13 @@ an agent by the rule a move uses: its owner, or before any approval the single
 author of its versions. Once the agent has moved away the same ops are refused
 `agent_moved` (detail `{agent_id, holder_box}`, where `holder_box` is the
 receiving computer's box id, present only when the release named one) until a
-move back replaces the tombstone. A freeze held for 6 hours shows in
-`diagnostics.findings` as `agent_move_frozen`.
+move back replaces the tombstone. While the agent is archived the same ops are
+refused `agent_archived` (detail `{agent_id, archive_id}`, message "agent
+<agent_id> is archived (<archive_id>); bring the Alfonso back to change its
+flows") until a restore reopens or replaces its flows. Bringing the Alfonso
+(the agent) back means restoring it from the archive file. A freeze held for 6
+hours shows in `diagnostics.findings` as `agent_move_frozen`; an archived
+agent does not.
 
 ## Run-log recovery and cutover
 

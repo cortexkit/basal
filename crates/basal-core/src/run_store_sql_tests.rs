@@ -307,8 +307,26 @@ fn production_open_keeps_the_legacy_schema_and_meta() {
         })
         .unwrap();
     assert!(!dir.join("run-log").exists());
-    assert_eq!(MIGRATIONS.last().unwrap().version, 63);
     drop(store);
+    // The production open applied the whole chain: the store records the
+    // newest migration.
+    let reopened = cortexkit_store::open_sqlite(&cortexkit_store_types::StorageDescriptor {
+        module_id: "basal".into(),
+        storage_namespace: "core".into(),
+        isolation: cortexkit_store_types::Isolation::Module,
+        backend: cortexkit_store_types::StorageBackend::Sqlite {
+            path: dir.join("core.db").to_string_lossy().into_owned(),
+        },
+    })
+    .unwrap();
+    assert_eq!(
+        reopened
+            .migrate(crate::schema::NAMESPACE, &[])
+            .unwrap()
+            .recorded,
+        MIGRATIONS.last().unwrap().version
+    );
+    drop(reopened);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -318,8 +336,9 @@ fn migration_63_adds_a_nullable_codemode_target_to_populated_v62() {
 
     let mut conn = Connection::open_in_memory().unwrap();
     conn.pragma_update(None, "foreign_keys", true).unwrap();
-    let (migration, earlier) = MIGRATIONS.split_last().unwrap();
-    assert_eq!(migration.version, 63);
+    let at = MIGRATIONS.iter().position(|m| m.version == 63).unwrap();
+    let (earlier, from_v63) = MIGRATIONS.split_at(at);
+    let migration = &from_v63[0];
     assert_eq!(earlier.last().unwrap().version, 62);
     for migration in earlier {
         conn.execute_batch(migration.statements).unwrap();
@@ -365,6 +384,86 @@ fn migration_63_adds_a_nullable_codemode_target_to_populated_v62() {
         )
         .unwrap();
     assert_eq!(row, ("echo".into(), 2, 2, "pending".into(), None));
+    assert!(
+        !conn
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+}
+
+#[test]
+fn migration_64_keeps_populated_v63_holds_and_admits_archived_ones() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    let at = MIGRATIONS.iter().position(|m| m.version == 64).unwrap();
+    let (earlier, from_v64) = MIGRATIONS.split_at(at);
+    assert_eq!(earlier.last().unwrap().version, 63);
+    for migration in earlier {
+        conn.execute_batch(migration.statements).unwrap();
+    }
+    conn.execute_batch(
+        "INSERT INTO flows(flow_id,owner,created_at) VALUES ('f-a','agent_a',1),('f-b','agent_b',1),('f-c','agent_c',1);
+         INSERT INTO agent_move_holds(agent_id,kind,cut_id,holder,at) VALUES
+           ('agent_a','frozen','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',NULL,5),
+           ('agent_b','moved','bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','holder-b',6);",
+    )
+    .unwrap();
+    let rows = |sql: &str| {
+        conn.prepare(sql)
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    let holds =
+        "SELECT json_array(agent_id,kind,cut_id,holder,at) FROM agent_move_holds ORDER BY agent_id";
+    let held =
+        "SELECT json_array(flow_id,agent_id,kind) FROM agent_move_held_flows ORDER BY flow_id";
+    let before = (rows(holds), rows(held));
+    assert_eq!(before.0.len(), 2);
+    assert_eq!(before.1.len(), 2);
+
+    conn.execute_batch(from_v64[0].statements).unwrap();
+    assert_eq!((rows(holds), rows(held)), before);
+    // An archive hold names its archive id where a move names the holder.
+    conn.execute_batch(
+        "INSERT INTO agent_move_holds VALUES ('agent_c','archived','cccccccccccccccccccccccccccccccc','fedcba9876543210fedcba9876543210',7)",
+    )
+    .unwrap();
+    assert_eq!(
+        rows(held).last().unwrap(),
+        r#"["f-c","agent_c","archived"]"#
+    );
+    for refused in [
+        "('agent_d','archived','d',NULL,8)",
+        "('agent_d','moved','d',NULL,8)",
+        "('agent_d','frozen','d','holder',8)",
+        "('agent_d','gone','d',NULL,8)",
+    ] {
+        assert!(
+            conn.execute_batch(&format!("INSERT INTO agent_move_holds VALUES {refused}"))
+                .is_err(),
+            "{refused}"
+        );
+    }
+    let without_rowid: bool = conn
+        .query_row(
+            "SELECT wr FROM pragma_table_list WHERE name='agent_move_holds'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(without_rowid);
+    // The v53 table had no index besides its primary key; neither has this one.
+    assert!(
+        rows(
+            "SELECT name FROM sqlite_schema WHERE type='index' AND tbl_name='agent_move_holds' AND sql IS NOT NULL"
+        )
+        .is_empty()
+    );
     assert!(
         !conn
             .prepare("PRAGMA foreign_key_check")

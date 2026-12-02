@@ -10,7 +10,9 @@
 //!   nothing, schedule fires wait and events wait in the backlog. The flows
 //!   are encoded ([`encode`]) into a `basal-flows/1` stream (see [`stream`]),
 //!   which the module ships through Engram's door. `abort` lifts the freeze
-//!   ([`lift`]); `release` turns it into a tombstone ([`release`]).
+//!   ([`lift`]); `release` turns it into a tombstone ([`release`]), or, when
+//!   the agent goes to an archive file, into an archive hold that keeps the
+//!   flow rows as they are ([`archive`]).
 //! - **Receiver.** `import` decodes and checks the stream into private
 //!   staging and writes nothing here. `activate` writes it in one
 //!   transaction ([`activate`]), disabled with `disabled_by = 'move'` where
@@ -62,6 +64,11 @@ pub enum Hold {
     Frozen { cut_id: String },
     /// The flows live on another computer, `holder`.
     Moved { cut_id: String, holder: String },
+    /// The agent was saved to the archive file `archive`, sealed under
+    /// `cut_id`, and no computer runs it. Its flow rows stay here exactly as
+    /// they were at the cut, frozen, so a restore on this computer can
+    /// reopen them as they were ([`reopen`]).
+    Archived { cut_id: String, archive: String },
 }
 
 pub fn hold(conn: &Connection, agent: &str) -> Result<Option<Hold>> {
@@ -75,6 +82,7 @@ pub fn hold(conn: &Connection, agent: &str) -> Result<Option<Hold>> {
     Ok(
         row.map(|(kind, cut_id, holder)| match (kind.as_str(), holder) {
             ("moved", Some(holder)) => Hold::Moved { cut_id, holder },
+            ("archived", Some(archive)) => Hold::Archived { cut_id, archive },
             _ => Hold::Frozen { cut_id },
         }),
     )
@@ -383,8 +391,8 @@ pub fn collision(conn: &Connection, agent: &str, staged: &Staged) -> Result<Opti
 }
 
 /// Freezes the agent for `cut_id`, rechecking in the same transaction that
-/// none of its flows is busy. An agent already tombstoned here keeps its
-/// tombstone (its flows are stopped already).
+/// none of its flows is busy. An agent already tombstoned or archived here
+/// keeps that hold (its flows are stopped already).
 pub fn freeze(
     tx: &Transaction,
     agent: &str,
@@ -395,7 +403,7 @@ pub fn freeze(
         return Ok(Err(busy));
     }
     match hold(tx, agent)? {
-        Some(Hold::Moved { .. }) => {}
+        Some(Hold::Moved { .. } | Hold::Archived { .. }) => {}
         Some(Hold::Frozen { cut_id: other }) if other != cut_id => {
             return Ok(Err(Busy {
                 code: "move_in_progress",
@@ -747,6 +755,53 @@ pub fn release(
     })
 }
 
+/// Turns the agent's freeze into an archive hold naming the archive file
+/// `archive`. Unlike [`release`], the flow rows are left exactly as they are
+/// (enable state, approvals, schedules, instances, `kv` and history): the
+/// hold keeps them frozen, and a restore on this computer reopens them as
+/// they were ([`reopen`]). Backlogged events are discarded as on a move:
+/// they wait on this computer's event providers, and a restore elsewhere
+/// can't carry them.
+pub fn archive(
+    tx: &Transaction,
+    agent: &str,
+    cut_id: &str,
+    archive: &str,
+    now_ms: i64,
+) -> Result<Released> {
+    let queued_events = queued_events(tx, agent)?;
+    let flows: Vec<String> = {
+        let mut stmt = tx.prepare(&format!("{LIVE_FLOWS} ORDER BY flow_id"))?;
+        stmt.query_map([agent], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for flow in &flows {
+        tx.execute(
+            "UPDATE event_receipts SET state='refused' WHERE flow_id=?1 AND state='backlog'",
+            [flow],
+        )?;
+    }
+    tx.execute(
+        "INSERT INTO agent_move_holds(agent_id,kind,cut_id,holder,at) VALUES (?1,'archived',?2,?3,?4)
+         ON CONFLICT(agent_id) DO UPDATE SET kind='archived',cut_id=excluded.cut_id,holder=excluded.holder,at=excluded.at",
+        params![agent, cut_id, archive, now_ms],
+    )?;
+    Ok(Released {
+        flows,
+        queued_events,
+    })
+}
+
+/// Lifts the archive hold that the cut `archive_cut` left on the agent, so
+/// its retained flows run again exactly as they were before the archive.
+/// Returns whether such a hold was there; any other hold stays.
+pub fn reopen(tx: &Transaction, agent: &str, archive_cut: &str) -> Result<bool> {
+    Ok(tx.execute(
+        "DELETE FROM agent_move_holds WHERE agent_id=?1 AND kind='archived' AND cut_id=?2",
+        params![agent, archive_cut],
+    )? > 0)
+}
+
 /// Why `activate` wrote nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActivateRefusal {
@@ -796,8 +851,9 @@ fn clear_old_copy(tx: &Transaction, flow_id: &str) -> Result<()> {
 }
 
 /// Writes a decoded stream as the agent's flows on this computer, in the
-/// caller's transaction. The agent's tombstoned copy (a move back), or a
-/// live copy that matches the last cut, is replaced. A flow that was
+/// caller's transaction. The agent's tombstoned copy (a move back), its
+/// archived copy (a restore from another archive than the one it holds), or
+/// a live copy that matches the last cut, is replaced. A flow that was
 /// approved on the source arrives disabled by `move`, with its approved
 /// version back to `validated`, and waits in `agent_move_pending`; any
 /// other flow arrives in the source's own enable state.
@@ -1166,7 +1222,7 @@ fn write_staged(
         )?;
     }
     tx.execute(
-        "DELETE FROM agent_move_holds WHERE agent_id=?1 AND kind='moved'",
+        "DELETE FROM agent_move_holds WHERE agent_id=?1 AND kind IN ('moved','archived')",
         [agent],
     )?;
     Ok(Ok(fingerprint(tx, agent)?))
@@ -1440,6 +1496,35 @@ impl crate::Runtime {
     /// waiting fires and queued events are admitted without delay.
     pub fn agent_move_changed(&self) {
         self.shared.signal.bump();
+    }
+
+    /// Archives the agent's flows under `archive` (see [`archive`]). The
+    /// `on_commit` closure runs inside the same transaction, after the hold,
+    /// so a caller's checkpoint commits with it. The flows keep their routes:
+    /// they stay installed and approved here, only held.
+    pub fn archive_agent(
+        &self,
+        agent: &str,
+        cut_id: &str,
+        archive_id: &str,
+        on_commit: impl FnOnce(&Transaction, &Released) -> Result<()>,
+    ) -> Result<Released> {
+        let now = self.config().clock.now_ms();
+        let archived = self.store().write(|tx| {
+            let archived = archive(tx, agent, cut_id, archive_id, now)?;
+            on_commit(tx, &archived)?;
+            Ok(archived)
+        })?;
+        tracing::info!(
+            target: "agent_move",
+            agent,
+            cut_id,
+            archive = archive_id,
+            flows = archived.flows.len(),
+            queued_events = archived.queued_events,
+            "archived the agent's flows; they stay here frozen and its backlogged events were discarded"
+        );
+        Ok(archived)
     }
 }
 
