@@ -7,17 +7,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use basal_core::channel::{ChannelError, WorkerChannel, WorkerSource};
-use basal_core::codemode::admission::{self, Admission, Platform};
+use basal_core::codemode::admission::{self, Admission};
 use basal_core::codemode::supervisor::{Hold, Supervisor};
 use basal_core::{Clock, CoreError, Store};
 use basal_host::Host;
 use cortexkit_role_tool_provider::call::ToolCallRequest;
-use cortexkit_role_tool_provider::{call, late_results, withdraw};
+use cortexkit_role_tool_provider::{call, late_results, ops::TOOL_STOP_SESSION, withdraw};
 use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 use subc_protocol::ErrorBody;
 
 use crate::pool::{Binding, Pool};
+
+mod stop_session;
 
 fn storage(error: CoreError) -> ErrorBody {
     ErrorBody::new("storage_unavailable", error.to_string())
@@ -122,6 +124,7 @@ pub(crate) struct Codemode {
     clock: Clock,
     transport: Arc<dyn basal_host::transport::Transport>,
     admissions: Arc<Admissions>,
+    sessions: Arc<Mutex<stop_session::Sessions>>,
     records: Arc<Mutex<()>>,
     late_lock: Arc<Mutex<LateCalls>>,
     incarnation: String,
@@ -151,7 +154,10 @@ impl Codemode {
         let weak_store = Arc::downgrade(&store);
         let serial = late_lock.clone();
         let clock = config.clock.clone();
+        let sessions = Arc::new(Mutex::new(stop_session::Sessions::default()));
+        let live_sessions = sessions.clone();
         supervisor.on_terminal(Arc::new(move |id, result| {
+            live_sessions.lock().unwrap().finished(id);
             if let Some(store) = weak_store.upgrade() {
                 let mut late = serial.lock().unwrap();
                 // An inline wait either claims this result or records a held
@@ -177,6 +183,7 @@ impl Codemode {
             clock: config.clock.clone(),
             transport: hosts.transport.clone(),
             admissions: Arc::default(),
+            sessions,
             records: Arc::new(Mutex::new(())),
             late_lock,
             incarnation: random_id().map_err(|e| CoreError::Invalid(e.message))?,
@@ -280,14 +287,26 @@ impl Codemode {
                 key,
             }),
         };
+        let session = stop_session::session_key(context, carrier.clone());
+        let mut tracked = None;
         match admission::admit_tool(
             &self.store,
             self.host.as_ref(),
             self.transport.as_ref(),
             &self.clock,
-            Platform::current(),
             &invocation,
             &request.arguments,
+            |description| {
+                if let Some(session) = session {
+                    tracked = Some(stop_session::Registration::new(
+                        &self.sessions,
+                        &id,
+                        session,
+                        invocation.invoking_scope.clone(),
+                        description,
+                    ));
+                }
+            },
         )
         .map_err(storage)?
         {
@@ -301,7 +320,14 @@ impl Codemode {
                 if cancelled() {
                     self.supervisor.cancel(&id).map_err(storage)?;
                 } else if let Some(start) = start {
-                    self.supervisor.start(*run, *start).map_err(storage)?;
+                    // A session stop waiting for admission will settle the run
+                    // without starting a worker if its scope has just opened.
+                    if !tracked.as_ref().is_some_and(|run| run.stop_requested()) {
+                        self.supervisor.start(*run, *start).map_err(storage)?;
+                    }
+                    if let Some(tracked) = tracked {
+                        tracked.hand_off();
+                    }
                 }
                 Ok(completed_invocation())
             }
@@ -368,13 +394,14 @@ impl Codemode {
         context: &crate::tool::Context,
         request: &ToolCallRequest,
     ) -> Result<Value, ErrorBody> {
-        if request.name != "tool.withdraw" {
+        if !matches!(request.name.as_str(), "tool.withdraw" | TOOL_STOP_SESSION) {
             call::check_call(request)?;
         }
         match request.name.as_str() {
             "role.describe" => Ok(crate::tool::describe()),
             "tool.catalog" => crate::tool::catalog(request.arguments.clone()),
             "tool.withdraw" => self.withdraw(context, request),
+            TOOL_STOP_SESSION => self.stop_session(context, request),
             "late_results" => self.late(context, request.arguments.clone()),
             "late_results.ack" => self.ack(context, request.arguments.clone()),
             _ => Err(ErrorBody::new("unknown_tool", "basal serves only codemode")

@@ -436,6 +436,14 @@ impl BasalHandler {
                 "withdraw has no top-level call key",
             ));
         }
+        if value["name"] == cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION
+            && value.get("call_key").is_some()
+        {
+            return tool_error(crate::tool::invalid(
+                "call_key",
+                "stop_session is not a held call",
+            ));
+        }
         let request: cortexkit_role_tool_provider::call::ToolCallRequest =
             match serde_json::from_value(value) {
                 Ok(request) => request,

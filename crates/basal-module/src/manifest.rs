@@ -161,6 +161,8 @@ pub const OPERATIONS: &[(&str, ManagementOperationKind, &str)] = &[
 
 pub fn manifest() -> ModuleManifest {
     ModuleManifest::builder(MODULE_ID, env!("CARGO_PKG_VERSION"))
+        .display_name(Some("Automations".into()))
+        .expect("static module display name")
         .protocol_ver(PROTOCOL_VERSION)
         .provides(vec![
             ProviderRole::ToolProvider {
@@ -217,6 +219,7 @@ pub fn manifest() -> ModuleManifest {
         .capabilities(Some(subc_protocol::manifest::CapabilityDeclarations {
             provides: vec![
                 cortexkit_role_tool_provider::PROVIDES.into(),
+                cortexkit_role_tool_provider::STOP_SESSION_V1.into(),
                 cortexkit_role_tool_provider::CALL_MODES_CAPABILITY.into(),
                 subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.into(),
                 cortexkit_role_tool_provider::SYSTEM_TEXT_DEFAULT.into(),

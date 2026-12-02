@@ -801,9 +801,9 @@ pub fn admit_tool(
     host: &dyn Host,
     transport: &dyn basal_host::transport::Transport,
     clock: &Clock,
-    _platform: Platform,
     invocation: &ToolInvocation<'_>,
     arguments: &Value,
+    on_admitted: impl FnOnce(Option<&str>),
 ) -> Result<Admission> {
     use basal_host::run_scope;
     use serde_json::json;
@@ -915,6 +915,7 @@ pub fn admit_tool(
     if let Err(known) = won {
         return Ok(known);
     }
+    on_admitted(fields.description);
     let prepared = (|| -> std::result::Result<Start, Value> {
         let opened = match run_scope::open(transport, &open) {
             Ok(opened) => opened,

@@ -58,6 +58,17 @@ fn the_built_binary_prints_a_manifest_subc_protocol_accepts() {
     );
 
     assert_eq!(manifest.module_id, MODULE_ID);
+    assert_eq!(manifest.display_name.as_deref(), Some("Automations"));
+    assert!(
+        manifest
+            .capabilities
+            .as_ref()
+            .unwrap()
+            .provides
+            .iter()
+            .any(|cap| cap == cortexkit_role_tool_provider::STOP_SESSION_V1),
+        "basal must advertise session stop at the provider level"
+    );
     assert!(
         manifest
             .capabilities

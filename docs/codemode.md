@@ -123,6 +123,15 @@ Flows have neither helper: a flow activation is journaled and replayed, and a
 pause has no outcome to replay. A flow worker that asks for a sleep is stopped
 with `profile_violation`.
 
+## Stop a chat's programs
+
+Use the desktop app's **Stop everything this agent started** to cancel running
+codemode programs from that chat, including programs that already replied
+`running`. A held program's late result reports `cancelled`; a tool call that
+may already have been sent can still have an `outcome_unknown`. Stopping another
+chat or a worker session does not stop the head's programs. Scheduled and
+event-driven flows are unaffected.
+
 ## Results
 
 `codemode` opts into the fleet tool-provider `tool-result/v1` contract through its

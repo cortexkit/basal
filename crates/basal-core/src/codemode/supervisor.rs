@@ -87,7 +87,7 @@ enum Event {
     },
     CustodyChanged,
     CatalogChanged,
-    Cancel(mpsc::SyncSender<Result<()>>),
+    Cancel(mpsc::SyncSender<Result<bool>>),
     Held {
         position: u64,
         held: bool,
@@ -542,33 +542,52 @@ impl Supervisor {
     }
 
     pub fn cancel_with_started(&self, id: &str) -> Result<(Option<Value>, bool)> {
+        self.cancel_inner(id)
+            .map(|(result, started, _)| (result, started))
+    }
+
+    /// Cancel a run and distinguish this cancellation from a run that ended
+    /// before the driver handled it.
+    pub fn cancel_run(&self, id: &str) -> Result<bool> {
+        let (result, _, cancelled) = self.cancel_inner(id)?;
+        if result.is_some_and(|value| value["status"] == "running") {
+            return Err(CoreError::Invalid(
+                "run is still active after cancel".into(),
+            ));
+        }
+        Ok(cancelled)
+    }
+
+    fn cancel_inner(&self, id: &str) -> Result<(Option<Value>, bool, bool)> {
         let active = self.0.active.lock().unwrap();
         let sender = active.get(id).cloned();
         let started = sender.is_some();
+        let mut cancelled = false;
         if sender.is_none()
             && let Lookup::Found(run) = self.0.store.read(|conn| store::lookup(conn, id))?
             && run.status == Status::Running
         {
             terminate(&self.0, id, None, terminal(Status::Cancelled, None, None))?;
+            cancelled = true;
         }
         drop(active);
         if let Some(sender) = sender {
             let (tx, rx) = mpsc::sync_channel(1);
             if sender.send(Event::Cancel(tx)).is_ok() {
                 match rx.recv() {
-                    Ok(result) => result?,
+                    Ok(result) => cancelled = result?,
                     Err(_) => {
                         if let Some(value) = self.result(id)?
                             && value["status"] != "running"
                         {
-                            return Ok((Some(value), started));
+                            return Ok((Some(value), started, false));
                         }
                         return Err(CoreError::Invalid("supervisor lost during cancel".into()));
                     }
                 }
             }
         }
-        self.result(id).map(|result| (result, started))
+        self.result(id).map(|result| (result, started, cancelled))
     }
 
     /// A provider may report that a dispatched call is waiting for a person's
@@ -1538,14 +1557,14 @@ impl Driver {
         Ok(())
     }
 
-    fn cancel(&mut self, ack: mpsc::SyncSender<Result<()>>) -> Result<()> {
+    fn cancel(&mut self, ack: mpsc::SyncSender<Result<bool>>) -> Result<()> {
         if self.wall()? {
-            let _ = ack.send(Ok(()));
+            let _ = ack.send(Ok(false));
             return Ok(());
         }
         let result = self.end(terminal(Status::Cancelled, None, None));
         let failed = result.is_err();
-        let _ = ack.send(result);
+        let _ = ack.send(result.map(|()| true));
         if failed {
             return Err(CoreError::Invalid("cancel could not commit".into()));
         }

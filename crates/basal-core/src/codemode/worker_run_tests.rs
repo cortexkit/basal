@@ -104,7 +104,6 @@ impl Fixture {
             &self.host,
             &self.core,
             &self.clock,
-            Platform::current(),
             &ToolInvocation {
                 run_id: run,
                 caller,
@@ -119,6 +118,7 @@ impl Fixture {
                 bind_identity: &self.bind,
             },
             &json!({"code":"return 42;"}),
+            |_| {},
         )
         .unwrap()
     }
@@ -277,7 +277,6 @@ fn core_refusing_a_worker_run_reaches_the_caller_with_cores_code() {
         &f.host,
         &Refusing,
         &f.clock,
-        Platform::current(),
         &ToolInvocation {
             run_id: "w",
             caller: RunCaller::Worker,
@@ -292,6 +291,7 @@ fn core_refusing_a_worker_run_reaches_the_caller_with_cores_code() {
             bind_identity: &f.bind,
         },
         &json!({"code":"return 42;"}),
+        |_| {},
     )
     .unwrap();
     failed(admission, "worker_runs_unsupported");

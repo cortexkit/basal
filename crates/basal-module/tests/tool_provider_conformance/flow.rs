@@ -49,7 +49,7 @@ async fn content_route_on_scope(
     subject
         .bind_surface(
             live,
-            stamp,
+            (stamp, BindIdentity::new("test", "session")),
             None,
             scope,
             Some(vec!["tool-result/v1".into()]),
@@ -80,7 +80,7 @@ async fn management(subject: &Subject, live: &Live, stamp: &RouteStamp) -> Route
     subject
         .bind_surface(
             live,
-            stamp,
+            (stamp, BindIdentity::new("test", "session")),
             None,
             stamped_scope(stamp, None),
             None,

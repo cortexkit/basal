@@ -1,6 +1,8 @@
 mod common;
 #[path = "tool_provider_conformance/flow.rs"]
 mod flow;
+#[path = "tool_provider_conformance/stop_session.rs"]
+mod stop_session;
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -90,10 +92,22 @@ impl Transport for MockCore {
         match op {
             "codemode.run_scope.open" => {
                 let request: Open = serde_json::from_value(params).unwrap();
-                self.host.set_scope_description(Principal::Reserved { module_id:"prefrontal".into() },&request.run_id,Ok(serde_json::from_value(json!({
+                let mut described = json!({
                     "status":"live","scope_epoch":19,"daemon_incarnation":"mock","owner_synced":true,"owner_configured":true,
                     "scope":{"owner":{"kind":"reserved","module_id":"prefrontal"},"ref":request.run_id,"scope_epoch":19,"kind":"ephemeral",
-                        "attributes":{"agent_id":request.agent_id,"run_id":request.run_id},"owner_authorized":true}})).unwrap()));
+                        "attributes":{"agent_id":request.agent_id,"run_id":request.run_id},"owner_authorized":true}});
+                if request.agent_id.is_none() {
+                    described["scope"]["attributes"]["on_behalf_of_agent"] = json!("agent");
+                    described["scope"]["parent"] = json!({"owner":{"kind":"reserved","module_id":"prefrontal"},
+                        "ref":request.invoking_scope.reference,"scope_epoch":request.invoking_scope.epoch});
+                }
+                self.host.set_scope_description(
+                    Principal::Reserved {
+                        module_id: "prefrontal".into(),
+                    },
+                    &request.run_id,
+                    Ok(serde_json::from_value(described).unwrap()),
+                );
                 self.scopes
                     .open(
                         request,
@@ -217,6 +231,9 @@ impl Wire {
 struct Live {
     wire: Arc<Wire>,
     core: Arc<MockCore>,
+    db_file: std::path::PathBuf,
+    previous_stop_fixture: Mutex<Vec<Route>>,
+    stop_fixture_sequence: AtomicU64,
     provider: Option<tokio::task::JoinHandle<()>>,
     reader: Option<tokio::task::JoinHandle<()>>,
     stopped: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
@@ -426,6 +443,7 @@ impl Harness for Subject {
         let ready = Arc::new(Mutex::new(Some(ready)));
         let catalog = MockCatalog::standard();
         catalog.add_named_agent("agent", "Agent");
+        catalog.add_named_agent("other-agent", "Other agent");
         catalog.set_op(
             "mock",
             "write_marker",
@@ -524,6 +542,9 @@ impl Harness for Subject {
                 channel: AtomicU16::new(1),
             }),
             core,
+            db_file: root.join("basal.db"),
+            previous_stop_fixture: Mutex::default(),
+            stop_fixture_sequence: AtomicU64::default(),
             provider: Some(provider),
             reader: Some(reader),
             stopped: self.stopped.clone(),
@@ -581,7 +602,7 @@ impl Subject {
     ) -> Result<Route, HarnessError> {
         self.bind_surface(
             handle,
-            stamp,
+            (stamp, BindIdentity::new("test", "session")),
             mode,
             stamped_scope(stamp, attributes),
             consumer_capabilities,
@@ -595,7 +616,7 @@ impl Subject {
     async fn bind_surface(
         &self,
         handle: &Live,
-        stamp: &RouteStamp,
+        (stamp, identity): (&RouteStamp, BindIdentity),
         mode: Option<CallMode>,
         scope: Option<ScopeStamp>,
         consumer_capabilities: Option<Vec<String>>,
@@ -606,7 +627,7 @@ impl Subject {
             route_channel: channel,
             epoch: 1,
             target,
-            identity: BindIdentity::new("test", "session"),
+            identity,
             principal: Some(principal(&stamp.principal)),
             consumer_capabilities,
             role_versions: None,
@@ -743,6 +764,20 @@ impl ToolProviderSubject for Subject {
     async fn settle(&self) {
         tokio::task::yield_now().await;
     }
+
+    async fn stop_session_fixture(
+        &self,
+        live: &Live,
+    ) -> Result<
+        Option<cortexkit_role_tool_provider_conformance::StopSessionFixture<Route>>,
+        HarnessError,
+    > {
+        stop_session::fixture(self, live).await.map(Some)
+    }
+
+    async fn stop_session_work_running(&self, live: &Live, id: &str) -> Result<bool, HarnessError> {
+        Ok(stop_session::status(live, id)? == "running")
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -763,6 +798,11 @@ async fn basal_tool_provider_conforms_for_declared_capabilities() {
         "system_text_default_served",
         "catalog_listed_presets_served",
         "catalog_unknown_preset_refused",
+        "stop_session_other_principal_isolated",
+        "stop_session_body_address_refused",
+        "stop_session_label_bounded",
+        "stop_session_items_bounded",
+        "stop_session_other_session_isolated",
     ] {
         assert!(
             report

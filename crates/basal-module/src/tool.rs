@@ -2,13 +2,14 @@
 //! on the inbound route supply caller authority; model arguments never do.
 
 use cortexkit_role_tool_provider::{
-    CallMode,
+    CallMode, STOP_SESSION_V1,
     catalog::{
         CatalogAnswer, CatalogRequest, CatalogTool, SystemTextAnswer, check_modes,
         check_notice_templates_request, composition_digest, schema_digest, serves_call_mode,
         system_text_digest,
     },
     describe::{Major, RoleDescribe},
+    ops::TOOL_STOP_SESSION,
 };
 use serde_json::{Value, json};
 use subc_protocol::{ErrorBody, Principal, scope::ScopeStamp};
@@ -103,6 +104,7 @@ pub fn describe() -> Value {
                 "role.describe".into(),
                 "tool.catalog".into(),
                 "tool.withdraw".into(),
+                TOOL_STOP_SESSION.into(),
                 "late_results".into(),
                 "late_results.ack".into(),
             ],
@@ -110,6 +112,7 @@ pub fn describe() -> Value {
         }],
         env!("CARGO_PKG_VERSION"),
     )
+    .with_capabilities(vec![STOP_SESSION_V1.into()])
     .with_tool_capabilities(
         tools
             .iter()
@@ -254,6 +257,31 @@ impl Context {
                 scope_ref: scope.scope_ref.clone(),
                 scope_epoch: scope.scope_epoch,
             })
+    }
+}
+
+#[cfg(test)]
+mod stop_session_tests {
+    use super::*;
+
+    #[test]
+    fn describe_advertises_stop_session() {
+        let described: RoleDescribe = serde_json::from_value(describe()).unwrap();
+        assert!(
+            described
+                .capabilities
+                .iter()
+                .any(|cap| cap == cortexkit_role_tool_provider::STOP_SESSION_V1),
+            "role.describe is missing stop-session/v1"
+        );
+        assert!(
+            described
+                .major(cortexkit_role_tool_provider::PROVIDES)
+                .unwrap()
+                .ops
+                .iter()
+                .any(|op| op == cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION)
+        );
     }
 }
 

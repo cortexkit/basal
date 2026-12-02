@@ -148,7 +148,6 @@ fn tool_scope_open_checks_the_attested_deadline() {
         &host,
         &Core,
         &clock,
-        Platform::current(),
         &ToolInvocation {
             run_id: "run",
             caller: RunCaller::Agent("agent"),
@@ -163,6 +162,7 @@ fn tool_scope_open_checks_the_attested_deadline() {
             bind_identity: &bind,
         },
         &json!({"code":"return 42;"}),
+        |_| {},
     )
     .unwrap();
     assert!(matches!(result, Admission::Admitted { .. }), "{result:?}");
