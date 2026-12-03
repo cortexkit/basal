@@ -147,7 +147,7 @@ Automations has no `ck` commands of its own.
 
 ## Troubleshooting
 
-Automations adds no `ck doctor` checks of its own. When it is unhealthy, its health shows one of these summaries:
+`ck doctor` has no checks of its own for Automations, but it still checks that its program is installed and that it runs healthy. When Automations is unhealthy, its health shows one of these summaries:
 
 | Summary | Meaning |
 | --- | --- |
