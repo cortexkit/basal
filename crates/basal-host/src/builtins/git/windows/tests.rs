@@ -400,9 +400,29 @@ fn await_file(path: &Path) {
         thread::sleep(Duration::from_millis(5));
     }
 }
+/// Waits for the child to report its descendant's pid. The child creates the
+/// file before it writes the number, so an existing but still empty or
+/// partly written file means "not yet", not a malformed report.
+fn reported_pid(pid_path: &Path) -> u32 {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(pid) = std::fs::read_to_string(pid_path)
+            .unwrap_or_default()
+            .trim()
+            .parse()
+        {
+            return pid;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "child did not report a pid in {}",
+            pid_path.display()
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
 fn descendant(pid_path: &Path) -> OwnedHandle {
-    await_file(pid_path);
-    let pid: u32 = std::fs::read_to_string(pid_path).unwrap().parse().unwrap();
+    let pid = reported_pid(pid_path);
     let handle = unsafe {
         OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
