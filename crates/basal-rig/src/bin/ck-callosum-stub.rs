@@ -207,6 +207,7 @@ impl ModuleHandler for Stub {
 }
 
 fn main() -> std::process::ExitCode {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let Some(connection_file) = connection_file() else {
         eprintln!("usage: ck-callosum-stub --subc <connection file> (rig only)");
         return std::process::ExitCode::from(64);

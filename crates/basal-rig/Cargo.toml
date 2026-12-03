@@ -35,6 +35,7 @@ basal-proto.workspace = true
 async-trait.workspace = true
 blake3.workspace = true
 rusqlite.workspace = true
+rustls.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 subc-client-rs.workspace = true

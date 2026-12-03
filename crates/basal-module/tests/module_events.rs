@@ -94,6 +94,7 @@ impl Server {
     }
 
     async fn with_subject(ack_wait: Duration, subject: &str) -> Self {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let dir = std::env::temp_dir().join(format!(
             "basal-nats-{}-{}",
             std::process::id(),

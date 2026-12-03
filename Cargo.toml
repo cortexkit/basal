@@ -96,10 +96,10 @@ tracing = "0.1"
 # client over rustls so it controls every step the safety rules name:
 # the connection goes to the one address it checked, redirects are
 # followed by hand, and nothing reads cookies, proxies or credentials from
-# the environment. ring is the only crypto provider, so the build needs no
-# cmake. Server certificates are checked against the bundled Mozilla
+# the environment. The fetch client uses AWS-LC to prefer hybrid post-quantum
+# key exchange. Server certificates are checked against the bundled Mozilla
 # roots, the same on every machine.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12"] }
 webpki-roots = "1.0"
 httparse = "1.10"
 # Tests only: certificates for the local HTTPS server the net.fetch tests

@@ -130,6 +130,7 @@ impl ModuleHandler for Probe {
 }
 
 fn main() -> std::process::ExitCode {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let runtime = tokio::runtime::Runtime::new().expect("probe runtime");
     match runtime.block_on(subc_client_rs::serve(manifest(), Probe::default())) {
         Ok(()) => std::process::ExitCode::SUCCESS,

@@ -25,6 +25,8 @@ use basal_module::serve::BasalHandler;
 use subc_os::privacy_identity;
 
 fn main() -> ExitCode {
+    // Both AWS-LC and ring are linked, so rustls cannot infer a process default.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     basal_host::retain_test_support_marker();
     #[cfg(target_os = "macos")]
     {

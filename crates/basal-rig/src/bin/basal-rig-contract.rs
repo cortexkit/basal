@@ -1879,6 +1879,7 @@ async fn cleanup_flows(rig: &Rig, flow_ids: &[String]) -> Case {
 }
 
 fn main() -> std::process::ExitCode {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let args = match parse_args() {
         Ok(args) => args,
         Err(e) => {

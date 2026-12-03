@@ -383,36 +383,35 @@ mod tests {
         assert!(settings.read().is_none());
     }
 
-    /// Every leaf of the settings schema, as the JSON pointer the apps use.
-    fn schema_keys(prefix: &str, node: &Value, keys: &mut Vec<String>) {
-        match node.get("properties").and_then(Value::as_object) {
-            Some(properties) => {
-                for (name, child) in properties {
-                    schema_keys(&format!("{prefix}/{name}"), child, keys);
-                }
-            }
-            None => keys.push(prefix.to_owned()),
-        }
-    }
-
-    /// The public module page must document each setting under a heading that
-    /// is exactly its key in a code span, so a new setting cannot ship
-    /// undocumented.
     #[test]
-    fn module_page_has_a_heading_for_every_declared_setting() {
+    fn module_page_settings_headings_match_schema() {
+        use subc_config::settings_coverage;
+
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/module/basal.md");
         let page = std::fs::read_to_string(path).expect("the module page is readable");
-        let headings: Vec<&str> = page
-            .lines()
-            .filter_map(|line| line.trim_end().strip_prefix("### `")?.strip_suffix('`'))
-            .collect();
-        let mut keys = Vec::new();
-        schema_keys("", &settings_schema(), &mut keys);
-        assert_eq!(keys.len(), SETTINGS.len(), "{keys:?}");
-        let missing: Vec<&String> = keys
-            .iter()
-            .filter(|key| !headings.contains(&key.as_str()))
-            .collect();
-        assert!(missing.is_empty(), "{path} lacks headings for {missing:?}");
+        let schema = settings_schema();
+        let coverage = settings_coverage(&schema, &page).expect("valid settings schema");
+        assert!(coverage.section_found, "{path} lacks a Settings section");
+        assert!(
+            coverage.missing.is_empty(),
+            "{path} lacks headings for {:?}",
+            coverage.missing
+        );
+        assert!(
+            coverage.unknown.is_empty(),
+            "{path} has unknown settings headings: {:?}",
+            coverage.unknown
+        );
+        assert!(
+            coverage.duplicate.is_empty(),
+            "{path} has duplicate settings keys: {:?}",
+            coverage.duplicate
+        );
+
+        // With no headings, the missing keys are all the settings the schema declares.
+        let keys = settings_coverage(&schema, "## Settings\n").unwrap().missing;
+        let mut managed = SETTINGS;
+        managed.sort_unstable();
+        assert_eq!(keys, managed);
     }
 }

@@ -4,20 +4,38 @@ use super::*;
 mod response_corpus;
 
 fn tls_server_config() -> (rustls::ServerConfig, Vec<u8>) {
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let _ = provider.clone().install_default();
     let certified = rcgen::generate_simple_self_signed(vec!["api.test".into()]).unwrap();
     let certificate = certified.cert.der().clone();
-    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![certificate.clone()],
-        rustls::pki_types::PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()).into(),
-    )
-    .unwrap();
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certificate.clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()).into(),
+        )
+        .unwrap();
     (config, certificate.to_vec())
+}
+
+#[test]
+fn fetch_prefers_hybrid_tls_with_x25519_fallback() {
+    use rustls::NamedGroup;
+
+    let client = Client::new(NetConfig::default());
+    let config = client.tls().unwrap();
+    let groups = &config.crypto_provider().kx_groups;
+    assert_eq!(
+        groups.first().map(|group| group.name()),
+        Some(NamedGroup::X25519MLKEM768)
+    );
+    assert!(
+        groups
+            .iter()
+            .any(|group| group.name() == NamedGroup::X25519)
+    );
 }
 
 #[test]

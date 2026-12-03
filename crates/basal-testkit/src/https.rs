@@ -154,13 +154,14 @@ impl TestServer {
     /// server's port (path, query included, to reply); any other path
     /// answers 404.
     pub fn start(routes: impl FnOnce(u16) -> BTreeMap<String, Reply>) -> Self {
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let _ = provider.clone().install_default();
         let names: Vec<String> = TEST_HOSTS.iter().map(|h| (*h).to_owned()).collect();
         let certified = rcgen::generate_simple_self_signed(names).expect("certificate");
         let cert_der = certified.cert.der().to_vec();
         let key =
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()));
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let config = ServerConfig::builder_with_provider(provider)
+        let config = ServerConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()
             .expect("protocol versions")
             .with_no_client_auth()
