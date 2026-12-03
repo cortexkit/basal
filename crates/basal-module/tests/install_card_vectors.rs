@@ -185,6 +185,36 @@ fn live_install_author_falls_back_to_id_when_registry_has_no_name() {
 }
 
 #[test]
+fn first_template_registration_at_v3_does_not_show_changes() {
+    let wire = Arc::new(Wire::default());
+    let f = fixture(&wire, None);
+    let mut template = manifest("queue-watcher", "Watch the queue", "Checks the queue.");
+    template["version"] = json!(3);
+    template["params"] = json!({});
+    template["template"] = json!({"max_per_agent":2,"max_lifetime":"1d"});
+    template["changes"] = json!("Polls twice as often as version 2.");
+    let manifest_json = template.to_string();
+    let registered = common::call(
+        &f,
+        &Caller::Operator,
+        "package.register",
+        json!({"script":SCRIPT,"manifest":manifest_json}),
+    )
+    .unwrap();
+    assert_eq!(registered["version"], 3);
+    assert_eq!(registered["new"], true);
+    assert_eq!(registered["outcome"], "card_raised");
+
+    let request = wire.take_request();
+    let card = &request["params"];
+    assert_eq!(card["title"], "New template");
+    assert_eq!(card["explanation"]["text"], template["explanation"]);
+    assert_eq!(card["package"]["manifest_json"], manifest_json);
+    assert!(card.get("changes").is_none());
+    assert!(card.get("comparison").is_none());
+}
+
+#[test]
 fn filed_install_requests_match_tagged_vectors() {
     let wire = Arc::new(Wire::default());
     let f = fixture(&wire, Some(AGENT_NAME));

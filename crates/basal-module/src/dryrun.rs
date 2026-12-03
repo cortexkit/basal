@@ -300,7 +300,6 @@ impl DryRunner {
             e @ (basal_core::manifest::ManifestError::AudienceSinkNamed
             | basal_core::manifest::ManifestError::ExplanationRequired
             | basal_core::manifest::ManifestError::ChangesRequired
-            | basal_core::manifest::ManifestError::ChangesOnFirstVersion
             | basal_core::manifest::ManifestError::ApprovalTextTooLong { .. }
             | basal_core::manifest::ManifestError::Notice { .. }
             | basal_core::manifest::ManifestError::Pack { .. }

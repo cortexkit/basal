@@ -585,7 +585,6 @@ fn check_unix_root(field: &str, root: &str) -> Result<(), ManifestError> {
 pub enum ManifestError {
     ExplanationRequired,
     ChangesRequired,
-    ChangesOnFirstVersion,
     ApprovalTextTooLong {
         field: &'static str,
         bytes: usize,
@@ -654,10 +653,6 @@ impl std::fmt::Display for ManifestError {
             Self::ChangesRequired => write!(
                 f,
                 "add `changes`: in plain words, say what this version changes from the previous one, and why. The operator reads it as What changed on the approval card."
-            ),
-            Self::ChangesOnFirstVersion => write!(
-                f,
-                "remove `changes`: basal has no earlier stored version to compare against. Describe what the flow does in `explanation` instead."
             ),
             Self::ApprovalTextTooLong { field, bytes, cap } => {
                 write!(f, "{field}: {bytes} bytes exceeds the approval card limit of {cap}")
@@ -1241,16 +1236,17 @@ impl Manifest {
         Ok(())
     }
 
-    /// Version history is checked by intake callers with access to the store,
-    /// never when decoding an already approved manifest.
+    /// Require `changes` on intake when an earlier version is stored. A
+    /// computer can first see a package at any version, so `changes` is also
+    /// allowed without stored history. Decoding a stored manifest skips this check.
     pub(crate) fn check_version_text(
         &self,
         has_earlier_version: bool,
     ) -> Result<(), ManifestError> {
-        match (has_earlier_version, self.changes.is_some()) {
-            (true, false) => Err(ManifestError::ChangesRequired),
-            (false, true) => Err(ManifestError::ChangesOnFirstVersion),
-            _ => Ok(()),
+        if has_earlier_version && self.changes.is_none() {
+            Err(ManifestError::ChangesRequired)
+        } else {
+            Ok(())
         }
     }
 

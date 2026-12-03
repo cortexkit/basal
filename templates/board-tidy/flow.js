@@ -558,6 +558,12 @@ async function run() {
     }
   }
 
+  // A peer waiting on one of this agent's own items is waiting on a commitment
+  // already made. That item's own rules (its ETA, its wait, an open ask) speak
+  // for it, so asking the agent to commit or decline again only repeats them.
+  const ownItemIds = new Set();
+  for (const lane of lanes) for (const item of lane.items) ownItemIds.add(item.id);
+  const ownItemPrefix = `item:${agent}/`;
   let waitsError = null;
   try {
     for (const peer of await readWaitsOnMe()) {
@@ -565,6 +571,8 @@ async function run() {
           typeof peer.item_id !== 'string' || !peer.item_id ||
           typeof peer.lane_title !== 'string' || typeof peer.text !== 'string' ||
           typeof peer.wait_ref !== 'string' || !Number.isFinite(peer.eta_ms) || peer.eta_ms > now) continue;
+      if (peer.wait_ref.startsWith(ownItemPrefix) &&
+          ownItemIds.has(peer.wait_ref.slice(ownItemPrefix.length))) continue;
       collect('eta_passed', peer.eta_ms, {peer});
     }
   } catch (error) {

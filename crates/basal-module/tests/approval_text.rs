@@ -19,9 +19,12 @@ fn install_params(manifest: &Value) -> Value {
 }
 
 #[test]
-fn approval_text_refusal_codes_reach_install_and_registration() {
+fn approval_text_intake_requires_explanation_and_accepts_changes_without_history() {
     let f = fixture("approval-text-codes", Options::default());
-    for op in ["flow.install", "package.register"] {
+    for (op, id) in [
+        ("flow.install", "first-flow"),
+        ("package.register", "first-package"),
+    ] {
         let mut missing = manifest("missing", 1);
         missing.as_object_mut().unwrap().remove("explanation");
         let error = f
@@ -38,14 +41,13 @@ fn approval_text_refusal_codes_reach_install_and_registration() {
         ] {
             assert!(error.message.contains(words), "{}", error.message);
         }
-        let mut first = manifest("first", 1);
+        let mut first = manifest(id, 1);
         first["changes"] = json!("Polls hourly instead of daily to reduce delay.");
-        let error = f
+        let accepted = f
             .module
             .handle(&Caller::Operator, op, install_params(&first))
-            .unwrap_err();
-        assert_eq!(error.code, "changes_on_first_version");
-        assert!(error.message.contains("remove `changes`"));
+            .unwrap();
+        assert_eq!(accepted["new"], true);
     }
 }
 
@@ -183,13 +185,11 @@ fn approval_text_dry_run_checks_real_history_before_scratch_replay() {
         json!([])
     );
     let mut first = manifest("new-dry-history", 42);
-    first["changes"] = json!("There is no previous version.");
-    assert!(matches!(
-        f.module.dry.run(&make_request(&first)),
-        Err(DryRunError::InstallRefused(
-            basal_core::InstallError::Manifest(basal_core::ManifestError::ChangesOnFirstVersion)
-        ))
-    ));
+    first["changes"] = json!("Polls twice as often as the previous release.");
+    assert_eq!(
+        f.module.dry.run(&make_request(&first)).unwrap()["runs"],
+        json!([])
+    );
     first.as_object_mut().unwrap().remove("explanation");
     assert!(matches!(
         f.module.dry.run(&make_request(&first)),

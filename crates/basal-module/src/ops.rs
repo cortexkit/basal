@@ -328,9 +328,6 @@ impl InstallFiler {
             InstallError::Manifest(ref error @ ManifestError::ChangesRequired) => {
                 OpError::new("changes_required", error.to_string())
             }
-            InstallError::Manifest(ref error @ ManifestError::ChangesOnFirstVersion) => {
-                OpError::new("changes_on_first_version", error.to_string())
-            }
             InstallError::Manifest(ref error @ ManifestError::ApprovalTextTooLong { .. }) => {
                 OpError::new("approval_text_too_long", error.to_string())
             }
@@ -1060,7 +1057,6 @@ impl Module {
                     | ManifestError::LlmGrantRemoved
                     | ManifestError::ExplanationRequired
                     | ManifestError::ChangesRequired
-                    | ManifestError::ChangesOnFirstVersion
                     | ManifestError::ApprovalTextTooLong { .. }
                     | ManifestError::Notice { .. }
                     | ManifestError::Pack { .. }
