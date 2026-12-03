@@ -97,6 +97,24 @@ pub(crate) fn flow_health_staged(
     flow_health_with(conn, now_ms, (runs, states))
 }
 
+/// Resolve the actor candidates in a store snapshot without reading history.
+pub fn reconcile_flows(
+    conn: &Connection,
+    candidates: &std::collections::BTreeSet<String>,
+) -> Result<std::collections::BTreeSet<String>> {
+    // Lost history is recorded only in the store. Checking the live rows also
+    // drops any candidate that closed while the read was being opened.
+    let mut statement = conn.prepare_cached("SELECT run_id,flow_id,history_lost FROM live_runs")?;
+    let mut rows = statement.query([])?;
+    let mut flows = std::collections::BTreeSet::new();
+    while let Some(row) = rows.next()? {
+        if row.get::<_, bool>(2)? || candidates.contains(&row.get::<_, String>(0)?) {
+            flows.insert(row.get(1)?);
+        }
+    }
+    Ok(flows)
+}
+
 pub(crate) fn counted_failure_staged(
     conn: &Connection,
     id: &str,

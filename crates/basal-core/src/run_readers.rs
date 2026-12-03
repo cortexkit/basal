@@ -3,7 +3,7 @@
 
 use basal_proto::{JsonText, RecordedOutcome};
 use rusqlite::{Connection, OptionalExtension};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     CoreError, Result,
@@ -482,6 +482,23 @@ impl crate::Runtime {
         let states = self.log_states();
         let owners = self.shared.staged_owners.lock().unwrap().clone();
         self.store().read(|c| live_runs(c, &states, &owners))
+    }
+
+    /// Snapshot candidate run IDs before acquiring a store read. This does not
+    /// materialize run summaries or clone the actors' call records.
+    pub fn reconcile_candidates(&self) -> BTreeSet<String> {
+        self.shared
+            .staged_hosts
+            .as_ref()
+            .map(|hosts| {
+                hosts
+                    .registry()
+                    .snapshot()
+                    .iter()
+                    .filter_map(|run| run.reconcile_candidate())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn log_flow_runs(&self, flow: &str, limit: Option<u32>) -> Result<Vec<Run>> {

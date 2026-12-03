@@ -2308,11 +2308,12 @@ impl Module {
         for entry in &mut entries {
             let flow_id = entry["flow_id"].as_str().expect("flow id from store");
             if let Some((manifest, owner)) = displays.get(flow_id)
-                && let Some(name) = self.copy_name(
+                && let Some(name) = copy_display::copy_name(
                     manifest,
                     &entry["params"],
                     owner.as_deref(),
                     &mut agent_names,
+                    |id| self.agent_display_profile(id),
                 )
             {
                 text.names.insert(flow_id.to_owned(), name.text);

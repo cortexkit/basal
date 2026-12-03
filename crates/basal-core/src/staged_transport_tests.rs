@@ -89,8 +89,26 @@ fn ambiguous_unkeyed_transport_is_not_retried_and_readers_show_reconciliation() 
         Some(UnknownReason::ConnectionLost)
     );
     assert_eq!(f.rt.health().unwrap().unknown_calls, vec![(id.clone(), 0)]);
-    assert_eq!(f.rt.flow_health().unwrap()[0].needs_reconcile, vec![id]);
+    let candidates = f.rt.reconcile_candidates();
+    assert_eq!(candidates, [id.clone()].into());
+    assert_eq!(
+        f.rt.store()
+            .read(|c| crate::ops::reconcile_flows(c, &candidates))
+            .unwrap(),
+        ["uncertain".to_owned()].into()
+    );
+    assert_eq!(
+        f.rt.flow_health().unwrap()[0].needs_reconcile,
+        vec![id.clone()]
+    );
     assert_eq!(f.rt.decisions_due().unwrap().len(), 1);
+    f.rt.cancel(&id, "operator").unwrap();
+    assert!(
+        f.rt.store()
+            .read(|c| crate::ops::reconcile_flows(c, &candidates))
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]

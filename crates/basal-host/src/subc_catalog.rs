@@ -633,10 +633,28 @@ impl Catalog for SubcCatalog {
         self.resolve_agent(agent)
     }
     fn resolve_agents(&self, agents: &[&str]) -> Result<Vec<Option<String>>, WireError> {
+        self.read_agent_directory().resolve(agents)
+    }
+
+    fn agent_directory(&self) -> Option<crate::catalog::AgentDirectory> {
+        Some(self.read_agent_directory())
+    }
+}
+
+impl SubcCatalog {
+    fn read_agent_directory(&self) -> crate::catalog::AgentDirectory {
+        let mut entries = Vec::new();
+        let error = self.read_agent_pages(&mut entries).err();
+        crate::catalog::AgentDirectory { entries, error }
+    }
+
+    fn read_agent_pages(
+        &self,
+        entries: &mut Vec<(String, Option<String>)>,
+    ) -> Result<(), WireError> {
         let module = CORE;
         let mut cursor: Option<String> = None;
         let mut seen = std::collections::BTreeSet::new();
-        let mut entries = Vec::new();
         loop {
             let mut params = json!({});
             if let Some(cursor) = &cursor {
@@ -665,24 +683,7 @@ impl Catalog for SubcCatalog {
                 }
             }
         }
-        agents
-            .iter()
-            .map(|agent| {
-                if let Some((id, _)) = entries.iter().find(|(id, _)| id == agent) {
-                    return Ok(Some(id.clone()));
-                }
-                let named: std::collections::BTreeSet<_> = entries
-                    .iter()
-                    .filter(|(_, name)| name.as_deref() == Some(*agent))
-                    .map(|(id, _)| id.clone())
-                    .collect();
-                match named.len() {
-                    0 => Ok(None),
-                    1 => Ok(named.into_iter().next()),
-                    _ => Err(WireError::Unreadable("ambiguous agent display name".into())),
-                }
-            })
-            .collect()
+        Ok(())
     }
 }
 

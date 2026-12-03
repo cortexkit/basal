@@ -294,6 +294,58 @@ fn hosts(f: Arc<Fake>, consent: Arc<CoreConsent>) -> Hosts {
 fn fixture(f: Arc<Fake>, consent: Arc<CoreConsent>, tag: &str) -> common::Fixture {
     fixture_with_options(f, consent, tag, common::Options::default())
 }
+
+#[test]
+fn overview_shares_registry_pages_for_copy_names_and_legacy_audiences() {
+    let fake = Fake::new();
+    let f = fixture(
+        fake.clone(),
+        Arc::new(CoreConsent::new(fake.clone())),
+        "overview-directory",
+    );
+    f.module.rt.store().write(|tx| {
+        let package = "overview-copy";
+        let mut copy = manifest();
+        copy["id"] = json!(package);
+        copy["display"] = json!({"name":["Copy for {agent}"]});
+        copy["sinks"] = json!([{"agent":"watch-target","digest_max":"piggyback"}]);
+        tx.execute("INSERT INTO package_versions(package,version,code_hash,manifest,script,registered_at) VALUES (?1,1,zeroblob(32),?2,'return 1;',1)", rusqlite::params![package, copy.to_string()])?;
+        tx.execute("INSERT INTO package_approvals(package,version,code_hash,state,install_id) VALUES (?1,1,zeroblob(32),'approved','overview-approval')", [package])?;
+        for (flow, owner) in [("copy-a", "agent_a"), ("copy-b", "agent_b")] {
+            tx.execute("INSERT INTO flows(flow_id,owner,state,approved_version,created_at,package) VALUES (?1,?2,'enabled',1,1,?3)", rusqlite::params![flow, owner, package])?;
+            tx.execute("INSERT INTO template_instances(flow_id,params,grant_guards,expires_at) VALUES (?1,'{}','[]',99999)", [flow])?;
+        }
+        Ok(())
+    }).unwrap();
+    let previous_calls = fake.calls("agent.list").len();
+    fake.enqueue("agent.list", vec![
+        Ok(json!({"agents":[{"agent_id":"agent_a","name":"Alpha"}],"next_cursor":"next-agents"})),
+        Ok(json!({"agents":[{"agent_id":"agent_b","name":"Beta"},{"agent_id":"agent_watch","name":"watch-target"}]})),
+    ]);
+    let answer = f
+        .module
+        .handle(
+            &Caller::Operator,
+            "flow.overview",
+            json!({"agent_id":"agent_watch"}),
+        )
+        .unwrap();
+    let names = answer["flows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|flow| flow["name"]["text"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["Copy for Alpha", "Copy for Beta"]);
+    assert_eq!(
+        &fake.calls("agent.list")[previous_calls..],
+        &[
+            json!({"method":"agent.list","params":{}}),
+            json!({"method":"agent.list","params":{"cursor":"next-agents"}}),
+        ]
+    );
+}
+
 fn worker_fixture(f: Arc<Fake>, consent: Arc<CoreConsent>, tag: &str) -> common::Fixture {
     fixture_with_options(f, consent, tag, common::Options::with_worker())
 }

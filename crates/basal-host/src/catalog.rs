@@ -83,6 +83,51 @@ pub struct AgentProfile {
     pub name: Option<String>,
 }
 
+/// A request's agent registry scan, including any error that ended it early.
+pub struct AgentDirectory {
+    pub(crate) entries: Vec<(String, Option<String>)>,
+    pub(crate) error: Option<crate::transport::WireError>,
+}
+
+impl AgentDirectory {
+    /// Stable IDs already seen remain usable even if a later page failed.
+    pub fn profile(&self, id: &str) -> Option<AgentProfile> {
+        self.entries
+            .iter()
+            .find(|(found, _)| found == id)
+            .map(|(_, name)| AgentProfile { name: name.clone() })
+    }
+
+    pub fn resolve(
+        &self,
+        agents: &[&str],
+    ) -> Result<Vec<Option<String>>, crate::transport::WireError> {
+        use crate::transport::WireError;
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        agents
+            .iter()
+            .map(|agent| {
+                if let Some((id, _)) = self.entries.iter().find(|(id, _)| id == agent) {
+                    return Ok(Some(id.clone()));
+                }
+                let named: std::collections::BTreeSet<_> = self
+                    .entries
+                    .iter()
+                    .filter(|(_, name)| name.as_deref() == Some(*agent))
+                    .map(|(id, _)| id)
+                    .collect();
+                match named.len() {
+                    0 => Ok(None),
+                    1 => Ok(named.into_iter().next().cloned()),
+                    _ => Err(WireError::Unreadable("ambiguous agent display name".into())),
+                }
+            })
+            .collect()
+    }
+}
+
 /// The declarations basal validates manifests against. Implementations
 /// must be safe to call from several threads.
 pub trait Catalog: Send + Sync {
@@ -183,6 +228,11 @@ pub trait Catalog: Send + Sync {
         &self,
         agents: &[&str],
     ) -> Result<Vec<Option<String>>, crate::transport::WireError>;
+    /// Share a paginated registry read across name and alias lookups. A local
+    /// catalog can return `None` and answer lookups directly.
+    fn agent_directory(&self) -> Option<AgentDirectory> {
+        None
+    }
     /// The workspace registry must be readable before a workspace audience is admitted.
     fn workspace_known(&self, _id: &str) -> Result<bool, crate::transport::WireError> {
         Err(crate::transport::WireError::Unreadable(

@@ -276,6 +276,13 @@ impl Run<crate::run_records::Records> {
         )
     }
 
+    pub(crate) fn reconcile_candidate(&self) -> Option<String> {
+        self.read_state(|state| {
+            (crate::run_readers::lifecycle(state, false) == crate::RunState::NeedsReconcile)
+                .then(|| self.id.clone())
+        })
+    }
+
     /// Reads live state in place under the actor, for readers that need a few
     /// fields rather than a copy of the whole call history. `read` must not
     /// block, do I/O or take another lock.

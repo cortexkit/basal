@@ -3,8 +3,10 @@
 
 use super::*;
 use basal_core::manifest::{Audience, Trigger};
+use basal_host::catalog::AgentProfile;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Serialize;
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
 struct Entry {
@@ -80,12 +82,24 @@ impl Module {
         let membership_unavailable = membership.as_ref().is_some_and(Result::is_err);
         let workspaces = membership.and_then(Result::ok).unwrap_or_default();
         let now = self.rt.config().clock.now_ms();
-        let log_reconcile = self.log_reconcile_flows()?;
+        let candidates = self.rt.reconcile_candidates();
         let entries = self
             .rt
             .store()
-            .read(|c| entries(c, None, &log_reconcile))
+            .read(|c| {
+                let reconcile = basal_core::ops::reconcile_flows(c, &candidates)?;
+                entries(c, None, &reconcile)
+            })
             .map_err(|e| self.core_error(e))?;
+        // The same scan supplies copy-owner names and resolves digest-sink
+        // agent names for flows without an explicit audience.
+        // Most requests do not need either, and none of these calls hold SQLite.
+        let agents = OnceCell::new();
+        let directory = || {
+            agents
+                .get_or_init(|| self.catalog.agent_directory())
+                .as_ref()
+        };
         let mut workspace_names = BTreeMap::new();
         let mut agent_names = BTreeMap::new();
         let mut flows = Vec::new();
@@ -118,12 +132,14 @@ impl Module {
                         } else if targets.is_empty() {
                             false
                         } else {
-                            self.catalog
-                                .resolve_agents(&targets)
-                                .map_err(|e| agent_registry_unavailable(&e))?
-                                .iter()
-                                .flatten()
-                                .any(|id| id == agent)
+                            match directory() {
+                                Some(agents) => agents.resolve(&targets),
+                                None => self.catalog.resolve_agents(&targets),
+                            }
+                            .map_err(|e| agent_registry_unavailable(&e))?
+                            .iter()
+                            .flatten()
+                            .any(|id| id == agent)
                         }
                     }
                 };
@@ -143,12 +159,26 @@ impl Module {
                 removed_in_page += 1;
                 last_removed_key = Some(key);
             }
-            self.decorate(&mut entry, &mut workspace_names, &mut agent_names);
+            self.decorate(
+                &mut entry,
+                &mut workspace_names,
+                &mut agent_names,
+                |id| match directory() {
+                    Some(agents) => agents.profile(id),
+                    None => self.agent_display_profile(id),
+                },
+            );
             flows.push(entry.value);
         }
         let removed_next_cursor = last_removed_key
             .filter(|_| more_removed)
             .map(|key| key.encode());
+        // Filtering may need the live catalog. Look up history only after it
+        // has picked the visible rows, with no catalog I/O in the store read.
+        self.rt
+            .store()
+            .read(|c| last_runs(c, &mut flows))
+            .map_err(|e| self.core_error(e))?;
         let mut reply = json!({"as_of_ms":now,"flows":flows,"removed_count":removed_count,"removed_next_cursor":removed_next_cursor});
         if membership_unavailable {
             reply["workspace_membership"] = json!("unavailable");
@@ -184,7 +214,7 @@ impl Module {
         if !(1..=50).contains(&limit) {
             return Err(invalid_params("runs must be from 1 to 50"));
         }
-        let log_reconcile = self.log_reconcile_flows()?;
+        let candidates = self.rt.reconcile_candidates();
         let log_runs = self
             .rt
             .recent_runs_for_flow(&p.flow_id, limit)
@@ -193,9 +223,11 @@ impl Module {
             .rt
             .store()
             .read(|c| {
-                let Some(mut entry) = entries(c, Some(&p.flow_id), &log_reconcile)?.pop() else {
+                let reconcile = basal_core::ops::reconcile_flows(c, &candidates)?;
+                let Some(mut entry) = entries(c, Some(&p.flow_id), &reconcile)?.pop() else {
                     return Ok(None);
                 };
+                last_runs(c, std::slice::from_mut(&mut entry.value))?;
                 entry.value["manifest"] = entry.raw_manifest.clone();
                 entry.value["installs"] = json!(installs(c, &p.flow_id)?);
                 entry.value["runs"] = json!(runs(limit, &log_runs)?);
@@ -205,7 +237,12 @@ impl Module {
         let Some(mut entry) = result else {
             return Err(OpError::new("not_found", format!("no flow {}", p.flow_id)));
         };
-        self.decorate(&mut entry, &mut BTreeMap::new(), &mut BTreeMap::new());
+        self.decorate(
+            &mut entry,
+            &mut BTreeMap::new(),
+            &mut BTreeMap::new(),
+            |id| self.agent_display_profile(id),
+        );
         Ok(entry.value)
     }
 
@@ -264,17 +301,6 @@ impl Module {
         Ok(json!({"title":title}))
     }
 
-    fn log_reconcile_flows(&self) -> Result<std::collections::BTreeSet<String>, OpError> {
-        Ok(self
-            .rt
-            .flow_health()
-            .map_err(|e| self.core_error(e))?
-            .into_iter()
-            .filter(|f| !f.needs_reconcile.is_empty())
-            .map(|f| f.flow_id)
-            .collect())
-    }
-
     pub(super) fn op_uninstall(&self, caller: &Caller, params: Value) -> OpResult {
         operator(caller, "flow.uninstall")?;
         #[derive(Deserialize)]
@@ -303,6 +329,7 @@ impl Module {
         entry: &mut Entry,
         workspace_names: &mut BTreeMap<String, Option<String>>,
         agent_names: &mut BTreeMap<String, Option<String>>,
+        agent_profile: impl FnOnce(&str) -> Option<AgentProfile>,
     ) {
         if let (Some(flow), Some(version)) = (
             entry.value["flow_id"].as_str(),
@@ -323,11 +350,12 @@ impl Module {
             if let Some(icon) = display_icon(manifest) {
                 entry.value["icon"] = json!(icon);
             }
-            if let Some(name) = self.copy_name(
+            if let Some(name) = copy_display::copy_name(
                 manifest,
                 &entry.value["params"],
                 entry.value["owner"].as_str(),
                 agent_names,
+                agent_profile,
             ) {
                 entry.value["name"] = json!(name);
             }
@@ -602,10 +630,6 @@ fn entries(
             value["purpose"] = Value::Null;
             value["trigger"] = Value::Null;
         }
-        value["last_run"] = c.query_row(
-            "SELECT ended_at,state FROM run_history WHERE flow_id=?1 ORDER BY ended_at DESC,admit_seq DESC,run_id DESC LIMIT 1",
-            [&flow_id], |r| Ok(json!({"at_ms":r.get::<_,i64>(0)?,"outcome":r.get::<_,String>(1)?})),
-        ).optional()?.unwrap_or(Value::Null);
         entries.push(Entry {
             value,
             manifest,
@@ -615,6 +639,25 @@ fn entries(
         });
     }
     Ok(entries)
+}
+
+fn last_runs(c: &rusqlite::Connection, flows: &mut [Value]) -> basal_core::Result<()> {
+    if flows.is_empty() {
+        return Ok(());
+    }
+    // A newer pending run can be cancelled before an older run finishes.
+    // Keep completion order, not admission order, in the phone projection.
+    let mut statement = c.prepare_cached("SELECT ended_at,state FROM run_history WHERE flow_id=?1 ORDER BY ended_at DESC,admit_seq DESC,run_id DESC LIMIT 1")?;
+    for flow in flows {
+        let id = flow["flow_id"].as_str().expect("flow id");
+        flow["last_run"] = statement
+            .query_row([id], |r| {
+                Ok(json!({"at_ms":r.get::<_,i64>(0)?,"outcome":r.get::<_,String>(1)?}))
+            })
+            .optional()?
+            .unwrap_or(Value::Null);
+    }
+    Ok(())
 }
 
 fn installs(c: &rusqlite::Connection, flow_id: &str) -> basal_core::Result<Vec<Value>> {

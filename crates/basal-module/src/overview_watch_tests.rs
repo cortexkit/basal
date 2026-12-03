@@ -11,6 +11,9 @@ use subc_client_rs::{ModuleHandler, RouteBindRequest};
 use subc_protocol::Principal;
 use subc_protocol::peer::{OPERATOR_APP_CAPABILITY, OperatorApp, RouteBindPeer};
 
+#[path = "overview_watch_scale.rs"]
+mod scale;
+
 const T0: i64 = 1_777_593_600_000;
 const WINDOW: Duration = Duration::from_secs(3);
 const FLOW: &str = "flow-watch-synthetic";
@@ -24,12 +27,15 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_catalog(MockCatalog::standard())
+    }
+
+    fn with_catalog(catalog: MockCatalog) -> Self {
         let dir = basal_core::test_support::timestamp_scratch("overview-watch", "sdk");
         let clock = Clock::manual(T0);
         let mut pool = PoolConfig::new(dir.join("unused-worker"), WorkerLaunch::Plain);
         pool.warm_spares = 0;
         let spawner = Arc::new(ProcessSpawner::new(&pool));
-        let catalog = MockCatalog::standard();
         catalog.add_named_agent("agent_watch", "Synthetic agent");
         let module = Arc::new(
             Module::start(
@@ -257,6 +263,47 @@ async fn overview_watch_open_matches_read_and_admission() {
         Some(&subc_protocol::manifest::OperationDelivery::WATCH)
     );
     harness.shutdown().await;
+}
+
+#[test]
+fn overview_does_not_read_health_tables() {
+    let f = Fixture::new();
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            // These diagnostics are deliberately unavailable, but aren't part of the list.
+            tx.execute_batch("DROP TABLE event_flow_health")?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(f.module.rt.flow_health().is_err());
+    let overview = f.read(&Caller::Operator, Value::Null);
+    assert_eq!(overview["flows"][0]["flow_id"], FLOW);
+    assert_eq!(overview["flows"][0]["state"], "enabled");
+}
+
+#[test]
+fn overview_last_run_uses_completion_order() {
+    let f = Fixture::new();
+    f.module.rt.store().write(|tx| {
+        tx.execute_batch(
+            "INSERT INTO run_snapshots(flow_id,flow_version,code_hash,script,manifest)
+               SELECT flow_id,version,code_hash,script,manifest FROM installs;
+             WITH terminal(run_id,admit_seq,ended_at,state) AS (
+                 VALUES ('old-a',1,20,'failed'), ('old-b',1,20,'succeeded'), ('young',2,19,'cancelled')
+             )
+             INSERT INTO run_history(run_id,flow_id,flow_version,snapshot_id,trigger_id,trigger_kind,trigger,admitted_at,admit_seq,ended_at,state,result_size,call_counts,writes_sent,tokens_charged,cost_microusd,broken,activation_count,script_started,phase,deadline_exempt,history_lost,commit_seq)
+                SELECT run_id,flow_id,1,snapshot_id,'test','schedule','{}',admit_seq,admit_seq,ended_at,state,0,'{}',0,0,0,0,1,1,'done',0,0,admit_seq
+                  FROM terminal CROSS JOIN run_snapshots;",
+        )?;
+        Ok(())
+    }).unwrap();
+    let overview = f.read(&Caller::Operator, Value::Null);
+    assert_eq!(
+        overview["flows"][0]["last_run"],
+        json!({"at_ms":20,"outcome":"succeeded"})
+    );
 }
 
 async fn one_change_emits_once(change: &str) {

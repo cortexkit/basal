@@ -42,32 +42,32 @@ impl Module {
     pub(super) fn agent_display_profile(&self, id: &str) -> Option<AgentProfile> {
         self.catalog.agent_profile(id).ok().flatten()
     }
+}
 
-    pub(super) fn copy_name(
-        &self,
-        manifest: &Manifest,
-        params: &Value,
-        owner: Option<&str>,
-        names: &mut BTreeMap<String, Option<String>>,
-    ) -> Option<Name> {
-        let patterns = manifest.display.as_ref()?.name.as_ref()?;
-        let agent_name = owner
-            .filter(|_| patterns.iter().any(|pattern| pattern.contains("{agent}")))
-            .and_then(|id| {
-                names
-                    .entry(id.to_owned())
-                    .or_insert_with(|| {
-                        // A known agent always has an id worth showing. An unknown
-                        // agent or failed lookup should not put a guessed name in the copy.
-                        self.agent_display_profile(id).map(|profile| {
-                            profile
-                                .name
-                                .filter(|name| !name.is_empty())
-                                .unwrap_or_else(|| id.to_owned())
-                        })
+pub(super) fn copy_name(
+    manifest: &Manifest,
+    params: &Value,
+    owner: Option<&str>,
+    names: &mut BTreeMap<String, Option<String>>,
+    profile: impl FnOnce(&str) -> Option<AgentProfile>,
+) -> Option<Name> {
+    let patterns = manifest.display.as_ref()?.name.as_ref()?;
+    let agent_name = owner
+        .filter(|_| patterns.iter().any(|pattern| pattern.contains("{agent}")))
+        .and_then(|id| {
+            names
+                .entry(id.to_owned())
+                .or_insert_with(|| {
+                    // A known agent always has an id worth showing. An unknown
+                    // agent or failed lookup should not put a guessed name in the copy.
+                    profile(id).map(|profile| {
+                        profile
+                            .name
+                            .filter(|name| !name.is_empty())
+                            .unwrap_or_else(|| id.to_owned())
                     })
-                    .as_deref()
-            });
-        render_name(manifest, params, agent_name)
-    }
+                })
+                .as_deref()
+        });
+    render_name(manifest, params, agent_name)
 }
