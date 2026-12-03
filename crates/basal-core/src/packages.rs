@@ -498,7 +498,9 @@ impl CatalogRegistration {
     }
 }
 
-// A stored version skips intake (including old naming and text restrictions).
+// A stored version skips intake: its bytes were accepted under the rules of
+// their day, so an identical re-send (for example to bind it to one more
+// persona) must not fail rules added since, such as the required explanation.
 // If it needs a new card, it still has to pass current catalog validation.
 fn registration_needs_validation(
     conn: &Connection,
@@ -518,12 +520,7 @@ fn registration_needs_validation(
     let existing = get(conn, &manifest.id, manifest.version)?;
     let same_bytes = existing.as_ref().is_some_and(|p| &p.code_hash == hash);
     if let Some(error) = intake_error
-        && !(same_bytes
-            && (crate::manifest::is_prefrontal_name_error(error)
-                || matches!(
-                    error,
-                    crate::manifest::ManifestError::ApprovalTextTooLong { .. }
-                )))
+        && !same_bytes
     {
         return Err(PackageError::Install(InstallError::Manifest(error.clone())));
     }

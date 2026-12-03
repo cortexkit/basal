@@ -326,3 +326,40 @@ fn stored_pending_version_with_prepared_unsent_card_approves_and_withdraws() {
         Ok(())
     }).unwrap();
 }
+
+#[test]
+fn identical_resend_of_a_version_stored_before_current_intake_rules_binds_a_persona() {
+    // The version was stored before `explanation` became required at intake.
+    // Binding it to a second persona re-sends the same bytes; that must not be
+    // judged by rules added after the bytes were accepted.
+    let f = TestRuntime::new();
+    let rt = &f.rt;
+    let old = json!({"id":PACKAGE,"version":1,"purpose":"Test persona registration.",
+        "trigger":{"schedule":{"interval":"1h"}},"ops":[{"module":"mock","op":"echo"}]})
+    .to_string();
+    crate::test_support::seed_stored_version(rt, SCRIPT, &old, true).unwrap();
+    let registered = rt
+        .register_package_with_persona(REGISTRAR, SCRIPT, &old, None, Some(&persona()))
+        .unwrap();
+    assert!(!registered.new);
+    rt.store()
+        .read(|conn| {
+            let bound: u32 = conn.query_row(
+                "SELECT COUNT(*) FROM package_personas WHERE package=?1 AND version=1 AND persona_id='test'",
+                [PACKAGE],
+                |r| r.get(0),
+            )?;
+            assert_eq!(bound, 1);
+            Ok(())
+        })
+        .unwrap();
+    // A new version with the same gap is still refused.
+    let new = json!({"id":PACKAGE,"version":2,"purpose":"Test persona registration.",
+        "changes":"Adds nothing.","trigger":{"schedule":{"interval":"1h"}},
+        "ops":[{"module":"mock","op":"echo"}]})
+    .to_string();
+    assert!(
+        rt.register_package_with_persona(REGISTRAR, SCRIPT, &new, None, Some(&persona()))
+            .is_err()
+    );
+}
