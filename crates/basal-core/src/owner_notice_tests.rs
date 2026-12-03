@@ -560,3 +560,88 @@ fn typed_rejection_deadline_is_exempt_at_the_real_driver_boundary() {
     bus.drain(&f);
     assert!(bus.sent.is_empty());
 }
+
+/// Installs `id` as `author` and approves version 1, clearing the attribution
+/// facts that share the bus outbox so later drains see only owner notices.
+fn approve_as(f: &Fixture, id: &str, author: &str) {
+    let mut request = f.request(id);
+    request.author = author.into();
+    let installed = f.rt.install(&request).unwrap();
+    f.rt.approve(id, 1, &installed.code_hash, "test-approved")
+        .unwrap();
+    for event in f.rt.pending_bus_events(10).unwrap() {
+        assert_eq!(event.name, "attribution_fact");
+        f.rt.bus_event_published(&event).unwrap();
+    }
+}
+
+#[test]
+fn failing_notice_names_the_agent_owner() {
+    let f = Fixture::new(1000);
+    approve_as(&f, "flow", "ALF");
+    let mut bus = NoticeBus::default();
+    for n in 1..=3 {
+        drive(&f, n, Some("event_not_visible"), false);
+        bus.drain(&f);
+    }
+    assert_eq!(bus.sent.len(), 1);
+    assert_eq!(bus.sent[0]["kind"], "failing");
+    assert_eq!(
+        bus.sent[0]["owner"],
+        json!({"kind": "agent", "agent_id": "ALF"})
+    );
+}
+
+#[test]
+fn failing_notice_names_the_operator_owner() {
+    let f = Fixture::new(1000);
+    approve_as(&f, "flow", "operator");
+    let mut bus = NoticeBus::default();
+    for n in 1..=3 {
+        drive(&f, n, Some("event_not_visible"), false);
+        bus.drain(&f);
+    }
+    assert_eq!(bus.sent.len(), 1);
+    assert_eq!(bus.sent[0]["kind"], "failing");
+    assert_eq!(bus.sent[0]["owner"], json!({"kind": "operator"}));
+}
+
+#[test]
+fn failing_notice_names_the_instance_agent() {
+    let f = Fixture::new(1000);
+    let owner = "agent_47120287c700722b";
+    f.catalog.add_named_agent(owner, "Owner");
+    let mut request = f.request("watch");
+    let mut manifest: serde_json::Value = serde_json::from_str(&request.manifest).unwrap();
+    manifest["params"] = json!({"repo":{"type":"string","max_bytes":4096}});
+    manifest["template"] = json!({"max_per_agent":10,"max_lifetime":"1d"});
+    manifest["trigger"]["events"][0]["match"] = json!({"repo":"$params.repo"});
+    request.manifest = manifest.to_string();
+    f.rt.register_approved_package_fixture(&request.script, &request.manifest)
+        .unwrap();
+    let instance =
+        f.rt.instantiate("watch", 1, owner, &json!({"repo":"owner/repo"}), "1h")
+            .unwrap();
+    let id = instance["flow_id"].as_str().unwrap();
+    // The instance runs for its agent, not the template's author: prefrontal
+    // routes the health notice to this same stored owner.
+    assert_eq!(
+        f.rt.flow(id).unwrap().unwrap().owner.as_deref(),
+        Some(owner)
+    );
+    for event in f.rt.pending_bus_events(10).unwrap() {
+        assert_eq!(event.name, "attribution_fact");
+        f.rt.bus_event_published(&event).unwrap();
+    }
+    let mut bus = NoticeBus::default();
+    for n in 1..=3 {
+        drive(&f, n, Some("event_not_visible"), false);
+        bus.drain(&f);
+    }
+    assert_eq!(bus.sent.len(), 1);
+    assert_eq!(bus.sent[0]["kind"], "failing");
+    assert_eq!(
+        bus.sent[0]["owner"],
+        json!({"kind": "agent", "agent_id": owner})
+    );
+}

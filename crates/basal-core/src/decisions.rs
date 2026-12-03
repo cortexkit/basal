@@ -50,6 +50,12 @@ pub use crate::reconcile::RECONCILED_AS_APPLIED;
 /// `flow.reconcile` records for the operator too.
 pub const OPERATOR_ACTOR: &str = "operator";
 
+/// The unverified local caller identity stored as a flow owner for flows
+/// installed by a plain local caller. Like the operator, it owns no agent.
+/// Owner notices carry it as `{"kind":"local"}` so prefrontal can route
+/// to the local owner without consulting install tables it no longer owns.
+pub const LOCAL_AUTHOR: &str = "local:unverified";
+
 /// Reconcile card option: leave the call unresolved (the default).
 pub const LEAVE: &str = "leave";
 /// Reconcile card option: the call never ran; send it again.

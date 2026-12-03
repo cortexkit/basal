@@ -108,7 +108,10 @@ impl Candidate {
             return Ok(None);
         }
         match self.owner.as_deref() {
-            Some(owner) if !matches!(owner, "operator" | "local:unverified") => {
+            Some(owner)
+                if owner != crate::decisions::OPERATOR_ACTOR
+                    && owner != crate::decisions::LOCAL_AUTHOR =>
+            {
                 resolve_author(owner)
             }
             _ => Ok(None),

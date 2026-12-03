@@ -68,9 +68,42 @@ fn sanitize(code: &str) -> String {
         .collect()
 }
 
-fn payload(flow: &str, episode: i64, kind: &str, streak: &Streak, run: &Failure, at: i64) -> Value {
+/// The flow's owner for a health notice, read from basal's own `flows.owner`
+/// record in the same transaction that writes the outbox row. This is routing,
+/// not authority: unlike sink writes, an agent-authored workspace or global
+/// flow still names its authoring agent here. The stored owner is already the
+/// stable agent id for agent flows (agents install only for themselves, and an
+/// operator install in an agent's name stores that stable id); template and
+/// package instances store the agent the instance runs for.
+fn owner(tx: &Transaction, flow: &str) -> Result<Value> {
+    let owner: Option<String> = tx
+        .query_row("SELECT owner FROM flows WHERE flow_id=?1", [flow], |r| {
+            r.get(0)
+        })
+        .optional()?
+        .flatten();
+    match owner.as_deref() {
+        Some(crate::decisions::OPERATOR_ACTOR) => Ok(json!({"kind": "operator"})),
+        Some(crate::decisions::LOCAL_AUTHOR) => Ok(json!({"kind": "local"})),
+        Some(agent) => Ok(json!({"kind": "agent", "agent_id": agent})),
+        None => Err(crate::CoreError::Corrupt(format!(
+            "owner notice lacks a stored owner for flow {flow:?}"
+        ))),
+    }
+}
+
+fn payload(
+    flow: &str,
+    episode: i64,
+    kind: &str,
+    streak: &Streak,
+    run: &Failure,
+    at: i64,
+    owner: Value,
+) -> Value {
     json!({
         "notice_id": format!("{flow}:{episode}:{kind}"), "flow_id": flow,
+        "owner": owner,
         "version": run.version, "kind": kind, "consecutive_failures": streak.count,
         "error_kind": if kind == "recovered" { None } else { run.kind.as_deref().map(sanitize) },
         "phase": if kind == "failing" { Some(if run.started { "script" } else { "preamble" }) } else { None },
@@ -131,6 +164,7 @@ fn finish(tx: &Transaction, run_id: &str, now: i64) -> Result<()> {
                 [&flow],
                 |r| r.get(0),
             )?;
+            let owner = owner(tx, &flow)?;
             enqueue(
                 tx,
                 &flow,
@@ -144,6 +178,7 @@ fn finish(tx: &Transaction, run_id: &str, now: i64) -> Result<()> {
                     },
                     &run,
                     now,
+                    owner,
                 ),
                 now,
             )?;
@@ -160,6 +195,7 @@ fn finish(tx: &Transaction, run_id: &str, now: i64) -> Result<()> {
         let streak = streak(tx, &flow)?;
         if streak.count >= 3 {
             let episode = next_episode(tx, &flow)?;
+            let owner = owner(tx, &flow)?;
             enqueue(
                 tx,
                 &flow,
@@ -170,6 +206,7 @@ fn finish(tx: &Transaction, run_id: &str, now: i64) -> Result<()> {
                     &streak,
                     streak.latest.as_ref().expect("counted failure"),
                     now,
+                    owner,
                 ),
                 now,
             )?;
@@ -192,10 +229,11 @@ pub(crate) fn auto_disabled_committed(tx: &Transaction, flow: &str, now: i64) ->
     };
     let episode = next_episode(tx, flow)?;
     let streak = streak(tx, flow)?;
+    let owner = owner(tx, flow)?;
     enqueue(
         tx,
         flow,
-        payload(flow, episode, "auto_disabled", &streak, &latest, now),
+        payload(flow, episode, "auto_disabled", &streak, &latest, now, owner),
         now,
     )
 }
@@ -228,6 +266,7 @@ pub(crate) fn auto_disabled(tx: &Transaction, flow: &str, now: i64) -> Result<()
     };
     if let Some(latest) = latest {
         let episode = next_episode(tx, flow)?;
+        let owner = owner(tx, flow)?;
         enqueue(
             tx,
             flow,
@@ -238,6 +277,7 @@ pub(crate) fn auto_disabled(tx: &Transaction, flow: &str, now: i64) -> Result<()
                 &Streak::default(),
                 &latest,
                 now,
+                owner,
             ),
             now,
         )?;
@@ -262,6 +302,7 @@ mod tests {
 
     #[test]
     fn request_bytes_match_committed_vectors() {
+        let owner = json!({"kind": "agent", "agent_id": "agent-example"});
         let cases = [("failing-preamble", "failing", false, Some("event_not_visible")),
             ("failing-script", "failing", true, Some("script")),
             ("auto-disabled", "auto_disabled", true, Some("script")),
@@ -269,7 +310,7 @@ mod tests {
             .into_iter().map(|(name,kind,started,code)| {
                 let run = Failure {run_id: if kind == "recovered" { "run-4" } else { "run-3" }.into(),version:2,kind:code.map(str::to_owned),started};
                 let streak = Streak { count:if kind == "recovered" {0} else {3}, since:Some(1000),latest:None};
-                json!({"name":name,"request":payload("flow-example",1,kind,&streak,&run,3000).to_string()})
+                json!({"name":name,"request":payload("flow-example",1,kind,&streak,&run,3000,owner.clone()).to_string()})
             }).collect::<Vec<_>>();
         let generated = json!({"schema_version":1,"cases":cases});
         let committed: Value = serde_json::from_str(include_str!(
