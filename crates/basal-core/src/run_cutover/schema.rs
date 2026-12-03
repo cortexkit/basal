@@ -19,6 +19,16 @@ pub const NAMESPACE: &str = "basal_core";
 /// normalization does not change this format when replay bytes are preserved.
 pub const JOURNAL_FORMAT: u32 = 1;
 
+// Commit the marker with meta itself. The shared migrator commits each version
+// separately, so setting it at the end of the chain would misclassify a crash.
+pub(crate) const FRESH_BOOTSTRAP: Migration = Migration {
+    version: 1,
+    statements: concat!(
+        include_str!("initial_schema_v1.sql"),
+        "INSERT INTO meta(key,value) VALUES('fresh_bootstrap','1');\n",
+    ),
+};
+
 pub(crate) const INSTANCE_ID_BACKFILL: u32 = 58;
 
 pub const MIGRATIONS: &[Migration] = &[

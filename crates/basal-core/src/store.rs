@@ -12,7 +12,7 @@ use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction};
 
 use crate::error::{CoreError, Result};
-use crate::schema::{INSTANCE_ID_BACKFILL, MIGRATIONS, NAMESPACE};
+use crate::schema::{FRESH_BOOTSTRAP, INSTANCE_ID_BACKFILL, MIGRATIONS, NAMESPACE};
 
 const STORE_OWNER_NAMESPACE: &str = "core";
 const DRY_RUN_OWNER_NAMESPACE: &str = "dry-run";
@@ -192,11 +192,12 @@ impl Store {
         };
         let has_meta = store.read(|c| Ok(has_table(c, "meta")?))?;
         if has_meta {
-            // A store killed after bootstrap but before open finished still
-            // qualifies for fresh run-log initialization if it has no runs or flows.
+            // A store killed after bootstrap but before its identity was saved
+            // is still fresh. Older builds used the approvals marker for this.
             store.fresh = store.read(|c| {
                 Ok(c.query_row(
-                    "SELECT NOT EXISTS(SELECT 1 FROM meta WHERE key='store_id')",
+                    "SELECT EXISTS(SELECT 1 FROM meta WHERE key IN ('fresh_bootstrap','approvals_import_done') AND value='1')
+                         AND NOT EXISTS(SELECT 1 FROM meta WHERE key='store_id')",
                     [],
                     |r| r.get(0),
                 )?)
@@ -218,7 +219,7 @@ impl Store {
             crate::run_cutover::initialize_pages(&store)?;
             store
                 .inner
-                .migrate(NAMESPACE, &MIGRATIONS[..1])
+                .migrate(NAMESPACE, &[FRESH_BOOTSTRAP])
                 .map_err(backend)?;
             after_bootstrap()?;
         }
@@ -510,6 +511,7 @@ mod approval_migrations {
         let original = include_str!("run_cutover/initial_schema_v1.sql");
         assert_eq!(MIGRATIONS[0].version, 1);
         assert_eq!(MIGRATIONS[0].statements.as_bytes(), original.as_bytes());
+        assert!(FRESH_BOOTSTRAP.statements.starts_with(original));
         assert_eq!(
             crate::ids::hex(&Sha256::digest(original)),
             "c011b6dd880790a732595ae7aebe824aa573d0c1ed9a6736ca6ab697b5edeec3",
@@ -545,6 +547,15 @@ mod approval_migrations {
             assert!(has_table(&conn, "meta").unwrap());
             assert!(!has_table(&conn, "flows").unwrap());
             assert_no_import_marker(&conn);
+            assert!(
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM meta WHERE key='fresh_bootstrap' AND value='1')
+                         AND NOT EXISTS(SELECT 1 FROM meta WHERE key='store_id')",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap()
+            );
         }
         let store = Store::open(&db, Durability::default()).unwrap();
         assert!(store.is_fresh());
@@ -556,6 +567,36 @@ mod approval_migrations {
             })
             .unwrap();
         drop(store);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn legacy_bootstrap_marker_survives_crash_before_store_id() {
+        // The old opener could commit this v1 batch and crash before saving
+        // store_id. Open those bytes as-is instead of modifying a new store.
+        const OLD_BOOTSTRAP: cortexkit_store::Migration = cortexkit_store::Migration {
+            version: 1,
+            statements: concat!(
+                include_str!("run_cutover/initial_schema_v1.sql"),
+                "INSERT INTO meta(key,value) VALUES('approvals_import_done','1');\n",
+            ),
+        };
+        let path = std::env::temp_dir().join(format!(
+            "basal-legacy-bootstrap-{}-{}",
+            std::process::id(),
+            system_now_ms(),
+        ));
+        let db = path.join("store.db");
+        {
+            let inner = open_sqlite(&descriptor(&db, STORE_OWNER_NAMESPACE)).unwrap();
+            inner.migrate(NAMESPACE, &[OLD_BOOTSTRAP]).unwrap();
+        }
+        let store = Store::open(&db, Durability::default()).unwrap();
+        assert!(store.is_fresh());
+        drop(store);
+        let reopened = Store::open(&db, Durability::default()).unwrap();
+        assert!(!reopened.is_fresh());
+        drop(reopened);
         std::fs::remove_dir_all(path).unwrap();
     }
 

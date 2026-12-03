@@ -202,6 +202,25 @@ fn every_migration_phase_resumes_with_durable_post_checks() {
     }
 }
 #[test]
+fn older_populated_store_without_store_id_uses_legacy_cutover() {
+    let mut fixture = Fixture::new();
+    fixture
+        .store()
+        .write(|tx| {
+            tx.execute(
+                "DELETE FROM meta WHERE key IN ('store_id','fresh_bootstrap','approvals_import_done')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    fixture.reopen();
+    assert!(!fixture.store().is_fresh());
+    fixture.migration(Arc::new(NoHooks)).run().unwrap();
+    fixture.check();
+}
+
+#[test]
 fn resumed_finish_reads_persisted_evidence_and_catches_changed_accounting() {
     let mut fixture = Fixture::new();
     {
