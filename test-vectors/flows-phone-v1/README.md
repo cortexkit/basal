@@ -1,6 +1,6 @@
 # flows-phone-v1 vectors
 
-Generated from basal `8d15dc14` (`flows-phone-v1`).
+Generated from basal's real handlers (`flows-phone-v1`).
 
 - Each **success** file holds the bare op result. Basal's live management
   reply wraps that body as `{"result": <body>}`
@@ -45,15 +45,23 @@ the switch request.
 ## Templates and removed flows
 
 `overview-copies-and-removed.json` is the result of `flow.overview`
-with `{"include_removed":true,"removed_limit":1}`. It includes a template
-copy created by prefrontal for an agent, a persona package copy, and a removed
-page with a cursor. `templates.json` is `flow.templates {}` over the same store.
+with `{"include_removed":true,"removed_limit":1}`. It includes two template
+copies created by prefrontal for an agent, a persona package copy, and a removed
+page with a cursor. The older template copy uses the later name pattern because
+it has no `at` parameter. `templates.json` is `flow.templates {}` over the same
+store and shows a declared icon, parameter titles and enum labels.
+
+`details-copy-no-display.json` shows the older copy before the template had a
+`display` block; `icon` and `name` are absent. `details-copy-display.json` shows
+the newer copy, whose `name.parts` includes a `time_ms` piece. The same part
+appears in `overview-copies-and-removed.json`.
 
 ## Overview watch
 
 `overview-watch.json` captures `flow.overview_watch {"include_removed":true}`
-from the real SDK handler: the open snapshot, the snapshot after disabling a
-flow, and the empty protocol `StreamEnd` on cancel. `read` and `changedRead`
+from the real SDK handler: the open snapshot, the snapshot after approving
+new display wording for a copy that still runs version 1, and the empty
+protocol `StreamEnd` on cancel. `read` and `changedRead`
 are the corresponding bare `flow.overview` answers. `snapshot` and `changed`
 are the actual app-read-watch-v1 StreamData JSON bodies, including the SHA-256
 digest of each encoded answer. `end` records the protocol frame type and its

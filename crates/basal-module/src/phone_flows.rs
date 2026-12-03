@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 struct Entry {
     value: Value,
     manifest: Option<Manifest>,
+    copy_display: Option<Arc<Manifest>>,
     raw_manifest: Value,
     removal: Option<RemovedKey>,
 }
@@ -85,7 +86,8 @@ impl Module {
             .store()
             .read(|c| entries(c, None, &log_reconcile))
             .map_err(|e| self.core_error(e))?;
-        let mut names = BTreeMap::new();
+        let mut workspace_names = BTreeMap::new();
+        let mut agent_names = BTreeMap::new();
         let mut flows = Vec::new();
         let mut removed_count = 0;
         let mut removed_in_page = 0;
@@ -141,7 +143,7 @@ impl Module {
                 removed_in_page += 1;
                 last_removed_key = Some(key);
             }
-            self.decorate(&mut entry, &mut names);
+            self.decorate(&mut entry, &mut workspace_names, &mut agent_names);
             flows.push(entry.value);
         }
         let removed_next_cursor = last_removed_key
@@ -203,7 +205,7 @@ impl Module {
         let Some(mut entry) = result else {
             return Err(OpError::new("not_found", format!("no flow {}", p.flow_id)));
         };
-        self.decorate(&mut entry, &mut BTreeMap::new());
+        self.decorate(&mut entry, &mut BTreeMap::new(), &mut BTreeMap::new());
         Ok(entry.value)
     }
 
@@ -296,7 +298,12 @@ impl Module {
         Ok(json!({"flow_id":p.flow_id,"removed":true,"changed":changed}))
     }
 
-    fn decorate(&self, entry: &mut Entry, names: &mut BTreeMap<String, Option<String>>) {
+    fn decorate(
+        &self,
+        entry: &mut Entry,
+        workspace_names: &mut BTreeMap<String, Option<String>>,
+        agent_names: &mut BTreeMap<String, Option<String>>,
+    ) {
         if let (Some(flow), Some(version)) = (
             entry.value["flow_id"].as_str(),
             entry.value["version"].as_u64(),
@@ -307,10 +314,23 @@ impl Module {
         if let Some(Audience::Workspace { id }) =
             entry.manifest.as_ref().and_then(|m| m.audience.as_ref())
         {
-            let name = names
+            let name = workspace_names
                 .entry(id.clone())
                 .or_insert_with(|| self.catalog.workspace_name(id).ok().flatten());
             entry.value["audience"]["name"] = json!(name);
+        }
+        if let Some(manifest) = &entry.copy_display {
+            if let Some(icon) = display_icon(manifest) {
+                entry.value["icon"] = json!(icon);
+            }
+            if let Some(name) = self.copy_name(
+                manifest,
+                &entry.value["params"],
+                entry.value["owner"].as_str(),
+                agent_names,
+            ) {
+                entry.value["name"] = json!(name);
+            }
         }
     }
 }
@@ -353,6 +373,10 @@ pub(super) fn stable_agent_id(id: &str) -> bool {
 
 fn parse_json(text: &str) -> basal_core::Result<Value> {
     serde_json::from_str(text).map_err(|e| CoreError::Corrupt(e.to_string()))
+}
+
+fn display_icon(manifest: &Manifest) -> Option<&str> {
+    manifest.display.as_ref()?.icon.as_deref()
 }
 
 const DEFAULT_DISPLAY_VERSION: &str = "COALESCE(f.approved_version,
@@ -400,6 +424,7 @@ fn parameter_rows<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Value>, 
         ) -> Result<Self::Value, A::Error> {
             let mut rows = Vec::new();
             while let Some((name, mut declaration)) = map.next_entry::<String, Value>()? {
+                // Keep the author's type, bounds and optional wording together.
                 declaration["name"] = json!(name);
                 declaration["required"] = json!(true);
                 rows.push(declaration);
@@ -452,8 +477,12 @@ fn templates(c: &rusqlite::Connection, now: i64) -> basal_core::Result<Vec<Value
         if !persona_ids.is_empty() {
             made_by["personas"] = json!(persona_ids);
         }
-        templates.push(json!({"name":name,"version":version,"title":manifest.title,
-            "purpose":manifest.purpose,"params":listing.params,"copies":copies,"made_by":made_by}));
+        let mut entry = json!({"name":name,"version":version,"title":manifest.title,
+            "purpose":manifest.purpose,"params":listing.params,"copies":copies,"made_by":made_by});
+        if let Some(icon) = display_icon(&manifest) {
+            entry["icon"] = json!(icon);
+        }
+        templates.push(entry);
     }
     Ok(templates)
 }
@@ -516,6 +545,7 @@ fn entries(
         Ok((value, r.get::<_,Option<String>>(7)?, package, r.get::<_,Option<String>>(11)?, r.get::<_,Option<i64>>(12)?,r.get::<_,Option<String>>(14)?,approved.is_some(),r.get::<_,Option<String>>(20)?,removal))
     })?.collect::<rusqlite::Result<Vec<_>>>()?;
     let mut entries = Vec::new();
+    let mut display_cache = copy_display::ApprovedDisplays::default();
     for (mut value, text, package, params, expires_at, pending, approved, maker, removal) in rows {
         let flow_id = value["flow_id"].as_str().expect("flow id").to_owned();
         let raw_manifest = text
@@ -529,7 +559,7 @@ fn entries(
             .transpose()
             .map_err(|e| CoreError::Corrupt(e.to_string()))?;
         let params = params.as_deref().map(parse_json).transpose()?;
-        if package.is_some() {
+        let copy_display = if let Some(package) = &package {
             value["params"] = params.clone().unwrap_or_else(|| json!({}));
             if let Some(maker) = maker {
                 let maker = parse_json(&maker)?;
@@ -537,7 +567,10 @@ fn entries(
                     value["made_by"] = maker;
                 }
             }
-        }
+            display_cache.get(c, package)?
+        } else {
+            None
+        };
         if let Some(m) = &mut manifest {
             if let Some(params) = &params {
                 basal_core::templates::effective(m, params);
@@ -576,6 +609,7 @@ fn entries(
         entries.push(Entry {
             value,
             manifest,
+            copy_display,
             raw_manifest,
             removal,
         });

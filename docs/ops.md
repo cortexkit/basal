@@ -659,6 +659,15 @@ reads are integer Unix epoch milliseconds, with `*_at_ms` names
   A NULL maker in the store means "not recorded", as for instances that predate
   creator tracking. Extending or re-ensuring an existing instance does not
   change its recorded maker.
+- Copies also have `icon` when declared and `name: {text, parts}` when a
+  display pattern fits. Both come from the newest approved template or package
+  version, even if the copy runs an older version. The patterns use the copy's
+  stored `params`. `{agent}` uses the owner's display name, or the stable id
+  for a known agent with no display name. If the owner can't be looked up,
+  patterns needing `{agent}` are skipped; the read still succeeds. The `text`
+  writes times in UTC. The `parts` array contains `{"text": ...}` and
+  `{"time_ms": ...}` pieces, so clients can show times in their own zone.
+  When `name` is absent, show the existing `title`.
 - An instance with a persona record for its current version additionally has
   `persona: {package, id, source_kind, off, reason}`. `source_kind` is `module`,
   `person`, `catalog`, or `agent`. A `module` source also includes `persona.module`,
@@ -710,11 +719,13 @@ opt into a removed page with `include_removed:true`.
 
 The first StreamData frame contains the current answer. After that, basal
 wakes the watch on relevant committed flow, install, card, package, template
-and finished-run changes. It also wakes when core starts, updates or clears a
-temporary install hold, or when a live run starts or stops needing operator
-reconciliation of an unknown call outcome. No timer reads the store while
-nothing changes. Changes coalesce
-into at most one evaluation and snapshot per 3 seconds per watch; a change
+and finished-run changes. Approving a new package or template version can
+change a copy's name or icon without changing its running version. The watch
+also wakes when core starts, updates or clears a temporary install hold
+(for example, because [catalog status is stale](#packagecatalog_status)),
+or when a live run starts or stops needing operator reconciliation of an
+unknown call outcome. No timer reads the store while nothing changes. Changes
+coalesce into at most one evaluation and snapshot per 3 seconds per watch; a change
 inside the window is retained until its end. Reads of Entorhinal and
 prefrontal happen outside write transactions. A change only in Entorhinal's
 membership or workspace names, or in prefrontal's agent names, appears on
@@ -746,9 +757,12 @@ Uses the same admission and refusals as `flow.overview`. Pass `{}` or `null`.
 The reply is `{templates: [...]}`, ordered by `name`, one row per template
 or package that has an approved version. There is no paging. Each row gives
 the newest approved `version`, `name`, `title` (null if not declared), `purpose`,
-and `params` in the order declared in that version's manifest. Each parameter
+and `params` in the order declared in that version's manifest. The row also
+has `icon` when declared. Each parameter
 has `name`, `type`, `required` (true for all current declarations), and its
-declared bounds or enum values. Packages without parameters have `params: []`.
+declared bounds or enum values. A parameter includes `title` and an enum
+includes a `labels` map from values to display text when declared. Packages
+without parameters have `params: []`.
 
 `copies` counts live instances across all versions of that name. Removed and
 expired copies do not count; disabled copies do. `made_by.agents: true` means

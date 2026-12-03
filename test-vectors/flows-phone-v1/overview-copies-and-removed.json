@@ -31,10 +31,19 @@
       "disabled": null,
       "expires_at_ms": 1777597200000,
       "flow_id": "phone-template_1232fc72ba51bed7",
+      "icon": "bell",
       "last_run": null,
       "made_by": {
         "kind": "module",
         "module": "prefrontal"
+      },
+      "name": {
+        "parts": [
+          {
+            "text": "Quick for Owner"
+          }
+        ],
+        "text": "Quick for Owner"
       },
       "owner": "agent_phone_owner",
       "params": {
@@ -47,6 +56,41 @@
       "title": "phone-template_1232fc72ba51bed7",
       "trigger": "on plexus pull_request_review",
       "version": 1
+    },
+    {
+      "audience": null,
+      "disabled": null,
+      "expires_at_ms": 1777597200000,
+      "flow_id": "phone-template_4d07bf027ab437b6",
+      "icon": "bell",
+      "last_run": null,
+      "made_by": {
+        "kind": "module",
+        "module": "prefrontal"
+      },
+      "name": {
+        "parts": [
+          {
+            "text": "Quick for Owner at "
+          },
+          {
+            "time_ms": 1777595400000
+          }
+        ],
+        "text": "Quick for Owner at 2026-05-01 00:30Z"
+      },
+      "owner": "agent_phone_owner",
+      "params": {
+        "at": "2026-05-01T00:30:00Z",
+        "limit": 3,
+        "tone": "short"
+      },
+      "purpose": "A test flow.",
+      "state": "enabled",
+      "template": "phone-template",
+      "title": "phone-template_4d07bf027ab437b6",
+      "trigger": "on plexus pull_request_review",
+      "version": 2
     },
     {
       "audience": null,

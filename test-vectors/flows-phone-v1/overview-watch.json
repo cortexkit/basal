@@ -7,16 +7,42 @@
           "audience": {
             "kind": "global"
           },
-          "disabled": {
-            "by": "operator",
-            "reason": "disabled by request"
-          },
+          "disabled": null,
           "flow_id": "flow-watch-synthetic",
           "last_run": null,
           "owner": null,
           "purpose": "A test flow.",
-          "state": "disabled",
+          "state": "enabled",
           "title": "Synthetic watch flow",
+          "trigger": "on plexus pull_request_review",
+          "version": 1
+        },
+        {
+          "audience": null,
+          "disabled": null,
+          "expires_at_ms": 1777597200000,
+          "flow_id": "watch-synthetic-copy_d6ffc411bf932ad6",
+          "icon": "eye",
+          "last_run": null,
+          "made_by": {
+            "kind": "operator"
+          },
+          "name": {
+            "parts": [
+              {
+                "text": "Watching Synthetic agent (2)"
+              }
+            ],
+            "text": "Watching Synthetic agent (2)"
+          },
+          "owner": "agent_watch",
+          "params": {
+            "limit": 2
+          },
+          "purpose": "A test flow.",
+          "state": "enabled",
+          "template": "watch-synthetic-copy",
+          "title": "watch-synthetic-copy_d6ffc411bf932ad6",
           "trigger": "on plexus pull_request_review",
           "version": 1
         }
@@ -24,7 +50,7 @@
       "removed_count": 0,
       "removed_next_cursor": null
     },
-    "digest": "c5f820cacd5f42f4d13a5ad0782571e981424e754902776321cc16bfa250cf53",
+    "digest": "079f89dbb044031e93980be18da971b67ae228013f6d593ffae7a99cf6bcd54b",
     "frame": "snapshot"
   },
   "changedRead": {
@@ -34,16 +60,42 @@
         "audience": {
           "kind": "global"
         },
-        "disabled": {
-          "by": "operator",
-          "reason": "disabled by request"
-        },
+        "disabled": null,
         "flow_id": "flow-watch-synthetic",
         "last_run": null,
         "owner": null,
         "purpose": "A test flow.",
-        "state": "disabled",
+        "state": "enabled",
         "title": "Synthetic watch flow",
+        "trigger": "on plexus pull_request_review",
+        "version": 1
+      },
+      {
+        "audience": null,
+        "disabled": null,
+        "expires_at_ms": 1777597200000,
+        "flow_id": "watch-synthetic-copy_d6ffc411bf932ad6",
+        "icon": "eye",
+        "last_run": null,
+        "made_by": {
+          "kind": "operator"
+        },
+        "name": {
+          "parts": [
+            {
+              "text": "Watching Synthetic agent (2)"
+            }
+          ],
+          "text": "Watching Synthetic agent (2)"
+        },
+        "owner": "agent_watch",
+        "params": {
+          "limit": 2
+        },
+        "purpose": "A test flow.",
+        "state": "enabled",
+        "template": "watch-synthetic-copy",
+        "title": "watch-synthetic-copy_d6ffc411bf932ad6",
         "trigger": "on plexus pull_request_review",
         "version": 1
       }
@@ -69,6 +121,35 @@
         "purpose": "A test flow.",
         "state": "enabled",
         "title": "Synthetic watch flow",
+        "trigger": "on plexus pull_request_review",
+        "version": 1
+      },
+      {
+        "audience": null,
+        "disabled": null,
+        "expires_at_ms": 1777597200000,
+        "flow_id": "watch-synthetic-copy_d6ffc411bf932ad6",
+        "icon": "bell",
+        "last_run": null,
+        "made_by": {
+          "kind": "operator"
+        },
+        "name": {
+          "parts": [
+            {
+              "text": "Watch Synthetic agent (2)"
+            }
+          ],
+          "text": "Watch Synthetic agent (2)"
+        },
+        "owner": "agent_watch",
+        "params": {
+          "limit": 2
+        },
+        "purpose": "A test flow.",
+        "state": "enabled",
+        "template": "watch-synthetic-copy",
+        "title": "watch-synthetic-copy_d6ffc411bf932ad6",
         "trigger": "on plexus pull_request_review",
         "version": 1
       }
@@ -99,12 +180,41 @@
           "title": "Synthetic watch flow",
           "trigger": "on plexus pull_request_review",
           "version": 1
+        },
+        {
+          "audience": null,
+          "disabled": null,
+          "expires_at_ms": 1777597200000,
+          "flow_id": "watch-synthetic-copy_d6ffc411bf932ad6",
+          "icon": "bell",
+          "last_run": null,
+          "made_by": {
+            "kind": "operator"
+          },
+          "name": {
+            "parts": [
+              {
+                "text": "Watch Synthetic agent (2)"
+              }
+            ],
+            "text": "Watch Synthetic agent (2)"
+          },
+          "owner": "agent_watch",
+          "params": {
+            "limit": 2
+          },
+          "purpose": "A test flow.",
+          "state": "enabled",
+          "template": "watch-synthetic-copy",
+          "title": "watch-synthetic-copy_d6ffc411bf932ad6",
+          "trigger": "on plexus pull_request_review",
+          "version": 1
         }
       ],
       "removed_count": 0,
       "removed_next_cursor": null
     },
-    "digest": "11be6505a257220a65f77b2d0afc0f618d885a25bfecfc5b4e4ed504375d6350",
+    "digest": "c2619895e0c2f54c361e1b019eb00e2404e00f369860a920ce2fa06b9434b761",
     "frame": "snapshot"
   }
 }

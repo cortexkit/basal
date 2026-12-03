@@ -42,7 +42,7 @@
 //! request field.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -69,8 +69,16 @@ use crate::dryrun::{DryRunError, DryRunRequest, DryRunner, DryTrigger, Mode};
 use crate::fatal::{Fatal, install_is_storage, is_storage};
 use crate::module::Module;
 
+#[path = "copy_display.rs"]
+mod copy_display;
 #[path = "phone_flows.rs"]
 mod phone_flows;
+
+#[derive(Default)]
+pub(crate) struct FlowListText {
+    pub(crate) hidden: HashSet<String>,
+    pub(crate) names: BTreeMap<String, String>,
+}
 
 #[path = "attribution.rs"]
 mod attribution;
@@ -553,7 +561,7 @@ impl Module {
             "flow.private_content_providers" => self.op_private_content_providers(caller, params),
             "flow.list" => {
                 return self
-                    .handle_flow_list(caller, params)
+                    .handle_flow_list(caller, params, false)
                     .map(|(reply, _)| reply);
             }
             "flow.reconcile" => self.op_reconcile(caller, params),
@@ -1209,10 +1217,7 @@ impl Module {
         // Read the display name before the install writes to the store. A
         // registry outage must not prevent an admitted agent from installing.
         let verified_name = if let Caller::Agent { agent_id, .. } = caller {
-            self.catalog
-                .agent_profile(agent_id)
-                .ok()
-                .flatten()
+            self.agent_display_profile(agent_id)
                 .and_then(|profile| profile.name)
         } else {
             None
@@ -2155,19 +2160,24 @@ impl Module {
 
     // ---- flow.list -----------------------------------------------------
 
-    // The text renderer needs the IDs it should omit, but neither public reply
-    // exposes this classification.
+    // Names and visibility are for the tool's text, not the structured reply.
     pub(crate) fn handle_flow_list(
         &self,
         caller: &Caller,
         params: Value,
-    ) -> Result<(Value, HashSet<String>), OpError> {
-        let result = self.op_list(caller, params);
+        tool_text: bool,
+    ) -> Result<(Value, FlowListText), OpError> {
+        let result = self.op_list(caller, params, tool_text);
         trace_refusal(caller, "flow.list", &result);
         result
     }
 
-    fn op_list(&self, caller: &Caller, params: Value) -> Result<(Value, HashSet<String>), OpError> {
+    fn op_list(
+        &self,
+        caller: &Caller,
+        params: Value,
+        tool_text: bool,
+    ) -> Result<(Value, FlowListText), OpError> {
         let owner = match caller {
             Caller::Operator => None,
             Caller::Agent { agent_id, .. } => Some(agent_id.as_str()),
@@ -2198,7 +2208,7 @@ impl Module {
                     .collect::<std::collections::BTreeSet<_>>(),
             )
         };
-        let (mut entries, hidden) = self.rt.store().read(|c| {
+        let (mut entries, hidden, displays) = self.rt.store().read(|c| {
             let mut stmt = c.prepare(
                 { "SELECT f.flow_id,f.approved_version,f.state='enabled',f.disabled_by,f.disabled_reason,f.disabled_at,
                     (SELECT MAX(i.version) FROM installs i WHERE i.flow_id=f.flow_id AND i.state='validated' AND NOT EXISTS(SELECT 1 FROM install_cards c WHERE c.flow_id=i.flow_id AND c.version=i.version AND c.state<>'pending')),
@@ -2244,6 +2254,8 @@ impl Module {
                     "state_epoch": r.get::<_, u32>(12)?,
                 }))
             })?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut display_cache = copy_display::ApprovedDisplays::default();
+            let mut displays = BTreeMap::new();
             for row in &mut rows {
                 if let Some(flows) = &log_reconcile { row["needs_reconcile"] = json!(flows.contains(row["flow_id"].as_str().expect("flow id"))); }
                 let flow_id = row["flow_id"].as_str().expect("flow id from store");
@@ -2254,35 +2266,57 @@ impl Module {
                 let install_cards = basal_core::cards::for_flow(c, flow_id)?.iter().map(|card| json!({"version":card.version,"attempt":card.attempt,"state":card.state.as_str(),"rejected_reason":card.rejected_reason,"disposition":card.disposition})).collect::<Vec<_>>();
                 let instance = c.query_row(
                     "SELECT f.package,f.approved_version,t.params,t.expires_at,
-                        EXISTS(SELECT 1 FROM instance_revocations r WHERE r.flow_id=t.flow_id)
-                     FROM template_instances t JOIN flows f USING(flow_id) WHERE flow_id=?1",
+                        EXISTS(SELECT 1 FROM instance_revocations r WHERE r.flow_id=t.flow_id),f.owner
+                     FROM flows f LEFT JOIN template_instances t USING(flow_id)
+                     WHERE flow_id=?1 AND f.package IS NOT NULL",
                     [flow_id],
-                    |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<u32>>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?,r.get::<_,bool>(4)?)),
+                    |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<u32>>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<i64>>(3)?,r.get::<_,bool>(4)?,r.get::<_,Option<String>>(5)?)),
                 ).optional()?;
-                // A revocation of an older version does not stop a replacement.
-                if instance.as_ref().is_some_and(|(_, version, _, expires_at, revoked)| {
-                    *expires_at <= as_of || (version.is_none() && *revoked)
-                }) {
-                    hidden.insert(flow_id.to_owned());
+                if let Some((package, version, params, expires_at, revoked, owner)) = instance {
+                    // A revocation of an older version does not stop a replacement.
+                    if params.is_some() && (expires_at.is_some_and(|at| at <= as_of) || (version.is_none() && revoked)) {
+                        hidden.insert(flow_id.to_owned());
+                    }
+                    if tool_text && !hidden.contains(flow_id)
+                        && let Some(manifest) = display_cache.get(c, &package)?
+                    {
+                        displays.insert(flow_id.to_owned(), (manifest, owner));
+                    }
+                    if let Some(params) = params {
+                        row["template"] = json!(package);
+                        row["version"] = json!(version);
+                        row["params"] = serde_json::from_str(&params).map_err(|e|CoreError::Corrupt(e.to_string()))?;
+                        row["expires_at"] = json!(expires_at);
+                    }
                 }
                 row["grant_losses"] = json!(losses);
                 row["approval"] = json!(approval);
                 row["install_checks"] = json!(install_checks);
                 row["install_cards"] = json!(install_cards);
-                if let Some((template,version,params,expires_at,_)) = instance {
-                    row["template"] = json!(template);
-                    row["version"] = json!(version);
-                    row["params"] = serde_json::from_str(&params).map_err(|e|CoreError::Corrupt(e.to_string()))?;
-                    row["expires_at"] = json!(expires_at);
-                }
                 if let Some(body) = row["agent_retirement"].as_str() {
                     row["agent_retirement"] = serde_json::from_str(body)
                         .map_err(|e| CoreError::Corrupt(e.to_string()))?;
                 }
             }
-            Ok((rows, hidden))
+            Ok((rows, hidden, displays))
         }).map_err(|e| self.core_error(e))?;
+        let mut text = FlowListText {
+            hidden,
+            ..FlowListText::default()
+        };
+        let mut agent_names = BTreeMap::new();
         for entry in &mut entries {
+            let flow_id = entry["flow_id"].as_str().expect("flow id from store");
+            if let Some((manifest, owner)) = displays.get(flow_id)
+                && let Some(name) = self.copy_name(
+                    manifest,
+                    &entry["params"],
+                    owner.as_deref(),
+                    &mut agent_names,
+                )
+            {
+                text.names.insert(flow_id.to_owned(), name.text);
+            }
             if let (Some(flow), Some(version)) = (
                 entry["flow_id"].as_str(),
                 entry["approved_version"].as_u64(),
@@ -2291,7 +2325,7 @@ impl Module {
                 entry["install_hold"] = json!(hold);
             }
         }
-        Ok((json!({"as_of": as_of, "flows": entries}), hidden))
+        Ok((json!({"as_of": as_of, "flows": entries}), text))
     }
 
     // ---- flow.health ---------------------------------------------------

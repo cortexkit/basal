@@ -530,6 +530,48 @@ async fn overview_watch_self_audience_snapshot_shows_owner_agent() {
 #[tokio::test(start_paused = true)]
 async fn overview_watch_vectors_match_real_handler_and_sha256sums() {
     let f = Fixture::new();
+    let template = "watch-synthetic-copy";
+    let mut manifest = json!({
+        "id":template,"version":1,"purpose":"A test flow.",
+        "explanation":"Exercises copy names in overview watches.",
+        "trigger":{"events":[{"module":"plexus","name":"pull_request_review","version":1}]},
+        "sinks":[{"agent":"$self","digest_max":"piggyback"}],"ops":[],
+        "params":{"limit":{"type":"integer","min":1,"max":5}},
+        "template":{"max_per_agent":2,"max_lifetime":"1d"},
+        "display":{"icon":"bell","name":["Watch {agent} ({limit})"]}
+    });
+    f.module
+        .rt
+        .register_approved_package_fixture("return 1;", &manifest.to_string())
+        .unwrap();
+    let created = f
+        .module
+        .handle(
+            &Caller::Operator,
+            "flow.instantiate",
+            json!({
+                "template":template,"agent_id":"agent_watch","params":{"limit":2},"expires_in":"1h"
+            }),
+        )
+        .unwrap();
+    manifest["version"] = json!(2);
+    manifest["changes"] = json!("Change the copy wording after approval.");
+    manifest["display"] = json!({"icon":"eye","name":["Watching {agent} ({limit})"]});
+    // Register the pending version before subscribing. Only its later approval
+    // can wake the watch to send the new copy wording.
+    f.module
+        .rt
+        .register_package_with_catalog("return 1;", &manifest.to_string(), None)
+        .unwrap();
+    let copy_row = |body: &Value| {
+        body["flows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["flow_id"] == created["flow_id"])
+            .expect("watch body includes the copy")
+            .clone()
+    };
     let mut harness = f.harness().await;
     let route = route(&mut harness, 1, Principal::Direct, "ckdesk", true).await;
     let params = json!({"include_removed":true});
@@ -537,14 +579,20 @@ async fn overview_watch_vectors_match_real_handler_and_sha256sums() {
     let corr = request(&mut harness, route, "flow.overview_watch", params.clone()).await;
     let opened = snapshot(&mut harness, corr).await;
     assert_eq!(opened["body"], read);
+    let older = copy_row(&read);
+    assert_eq!(older["version"], 1);
+    assert_eq!(older["name"]["text"], "Watch Synthetic agent (2)");
+    assert_eq!(older["icon"], "bell");
     f.clock.set(T0 + 1);
-    f.module
-        .handle(&Caller::Operator, "flow.disable", json!({"flow_id":FLOW}))
-        .unwrap();
+    f.module.rt.approve_package_fixture(template, 2).unwrap();
     tokio::time::advance(WINDOW).await;
     let changed = snapshot(&mut harness, corr).await;
     let changed_read = f.read(&Caller::OperatorApp, params.clone());
     assert_eq!(changed["body"], changed_read);
+    let newer = copy_row(&changed_read);
+    assert_eq!(newer["version"], 1);
+    assert_eq!(newer["name"]["text"], "Watching Synthetic agent (2)");
+    assert_eq!(newer["icon"], "eye");
     let end = cancel(&mut harness, route, corr).await;
     let value = json!({
         "request":{"method":"flow.overview_watch","params":params},

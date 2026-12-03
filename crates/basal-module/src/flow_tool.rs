@@ -1,8 +1,6 @@
 //! Agent flow management through the existing flow.* management handlers, which
 //! decide ownership and permissions for each operation.
 
-use std::collections::HashSet;
-
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cortexkit_role_tool_provider::{
     CallMode,
@@ -17,7 +15,7 @@ use subc_protocol::{
     scope::{ScopeKind, ScopeSelector},
 };
 
-use crate::{caller::Caller, module::Module, tool::Context};
+use crate::{caller::Caller, module::Module, ops::FlowListText, tool::Context};
 
 mod text;
 
@@ -330,11 +328,11 @@ impl Module {
                 .expect("install arguments");
         }
         let params = Value::Object(params);
-        let (result, hidden_flows) = if action == "list" {
-            self.handle_flow_list(caller, params)
+        let (result, list_text) = if action == "list" {
+            self.handle_flow_list(caller, params, true)
         } else {
             self.handle(caller, method, params)
-                .map(|result| (result, HashSet::new()))
+                .map(|result| (result, FlowListText::default()))
         }
         .map_err(|error| {
             let mut body = ErrorBody::new(error.code, error.message);
@@ -343,9 +341,7 @@ impl Module {
         })?;
         use cortexkit_role_tool_provider::result::{ContentPart, ToolResult};
         let reply = ToolResult::new(vec![ContentPart::text(text::summary(
-            action,
-            &result,
-            &hidden_flows,
+            action, &result, &list_text,
         ))])
         .with_structured_content(
             result

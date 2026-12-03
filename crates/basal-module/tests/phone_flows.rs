@@ -925,34 +925,110 @@ fn persona_vectors() -> BTreeMap<String, Value> {
 }
 
 const PHONE_TEMPLATE: &str = "phone-template";
+const COPY_AT: &str = "2026-05-01T00:30:00Z";
 
-fn register_template(f: &Fixture, version: u32) {
+fn template_manifest(version: u32) -> String {
     let mut m = events_manifest(PHONE_TEMPLATE);
     m["version"] = json!(version);
+    let declarations = if version == 1 {
+        r#""tone":{"type":"enum","values":["short","long"]},"limit":{"type":"integer","min":1,"max":5}"#
+    } else {
+        r#""tone":{"type":"enum","values":["short","long"],"title":"Tone","labels":{"short":"Quick","long":"Detailed"}},"limit":{"type":"integer","min":1,"max":5,"title":"Limit"},"at":{"type":"timestamp","max_ahead":"1d","title":"When"}"#
+    };
     if version > 1 {
         m["changes"] = json!("A new approved version for the catalog test.");
+        m["display"] = json!({
+            "icon":"bell",
+            "name":["{tone} for {agent} at {at}","{tone} for {agent}","{tone} run"]
+        });
     }
     m["sinks"][0]["agent"] = json!("$self");
     m["template"] = json!({"max_per_agent":4,"max_lifetime":"1d"});
     // The catalog must keep the declaration order of the stored bytes.
     let rest = m.to_string();
-    let text = format!(
-        r#"{{"params":{{"tone":{{"type":"enum","values":["short","long"]}},"limit":{{"type":"integer","min":1,"max":5}}}},{}"#,
-        &rest[1..]
-    );
+    format!(r#"{{"params":{{{declarations}}},{}"#, &rest[1..])
+}
+
+fn register_template(f: &Fixture, version: u32) {
     f.module
         .rt
-        .register_approved_package_fixture("return 1;", &text)
+        .register_approved_package_fixture("return 1;", &template_manifest(version))
         .unwrap();
 }
 
 fn instantiate(f: &Fixture, caller: &Caller, version: u32, limit: u32) -> Value {
     let mut params = json!({"template":PHONE_TEMPLATE,"version":version,
         "params":{"limit":limit,"tone":"short"},"expires_in":"1h"});
+    if version > 1 {
+        params["params"]["at"] = json!(COPY_AT);
+    }
     if matches!(caller, Caller::Operator | Caller::Core) {
         params["agent_id"] = json!(OWNER);
     }
     f.module.handle(caller, "flow.instantiate", params).unwrap()
+}
+
+#[test]
+fn copy_display_uses_latest_approval_and_the_older_copys_params() {
+    let f = setup("phone-copy-display");
+    register_template(&f, 1);
+    let copy = instantiate(&f, &agent(OWNER), 1, 2);
+    let flow_id = &copy["flow_id"];
+    let details = || op(&f, "flow.details", json!({"flow_id":flow_id}));
+    f.module
+        .rt
+        .register_package_with_catalog("return 1;", &template_manifest(2), None)
+        .unwrap();
+    let pending = details();
+    assert!(pending.get("name").is_none());
+    assert!(pending.get("icon").is_none());
+
+    f.module
+        .rt
+        .approve_package_fixture(PHONE_TEMPLATE, 2)
+        .unwrap();
+    for row in [
+        details(),
+        op(&f, "flow.overview", json!({}))["flows"][0].clone(),
+    ] {
+        assert_eq!(row["flow_id"], *flow_id);
+        assert_eq!(row["version"], 1);
+        assert_eq!(row["params"], json!({"limit":2,"tone":"short"}));
+        assert_eq!(row["icon"], "bell");
+        assert_eq!(
+            row["name"],
+            json!({"text":"Quick for Owner","parts":[{"text":"Quick for Owner"}]})
+        );
+    }
+}
+
+#[test]
+fn copy_display_tries_next_pattern_when_agent_lookup_fails() {
+    let f = setup("phone-copy-display-agent");
+    register_template(&f, 1);
+    let copy = instantiate(&f, &agent(OWNER), 1, 2);
+    register_template(&f, 2);
+    f.catalog
+        .fail_agent_registry(Some(WireError::NeverSent("synthetic outage".into())));
+    let details = op(&f, "flow.details", json!({"flow_id":copy["flow_id"]}));
+    assert_eq!(
+        details["name"],
+        json!({"text":"Quick run","parts":[{"text":"Quick run"}]})
+    );
+    let overview = op(&f, "flow.overview", json!({}));
+    assert_eq!(overview["flows"][0]["name"], details["name"]);
+}
+
+#[test]
+fn copy_display_uses_known_agents_id_when_the_profile_has_no_name() {
+    let f = setup("phone-copy-display-unnamed-agent");
+    let id = "agent_phone_unnamed";
+    f.catalog.add_agent(id);
+    register_template(&f, 1);
+    let copy = instantiate(&f, &agent(id), 1, 2);
+    register_template(&f, 2);
+    let details = op(&f, "flow.details", json!({"flow_id":copy["flow_id"]}));
+    assert_eq!(details["name"]["text"], "Quick for agent_phone_unnamed");
 }
 
 #[test]
@@ -1058,16 +1134,19 @@ fn templates_lists_newest_approved_versions_and_live_copies_by_maker() {
     assert_eq!(rows[0]["made_by"], json!({"personas":["docs"]}));
     assert_eq!(rows[0]["copies"], 1);
     assert_eq!(rows[0]["params"], json!([]));
+    assert!(rows[0].get("icon").is_none());
     assert_eq!(rows[1]["name"], PHONE_TEMPLATE);
     assert_eq!(rows[1]["version"], 2);
     assert_eq!(rows[1]["title"], Value::Null);
+    assert_eq!(rows[1]["icon"], "bell");
     assert_eq!(rows[1]["made_by"], json!({"agents":true}));
     assert_eq!(rows[1]["copies"], 2);
     assert_eq!(
         rows[1]["params"],
         json!([
-            {"name":"tone","type":"enum","required":true,"values":["short","long"]},
-            {"name":"limit","type":"integer","required":true,"min":1,"max":5},
+            {"name":"tone","type":"enum","required":true,"values":["short","long"],"title":"Tone","labels":{"short":"Quick","long":"Detailed"}},
+            {"name":"limit","type":"integer","required":true,"min":1,"max":5,"title":"Limit"},
+            {"name":"at","type":"timestamp","required":true,"max_ahead":"1d","title":"When"},
         ])
     );
     f.clock.set(first["expires_at"].as_i64().unwrap());
@@ -1081,7 +1160,11 @@ fn catalog_vectors() -> BTreeMap<String, Value> {
     let f = setup("phone-vectors-catalog");
     register_persona(&f)(OWNER);
     register_template(&f, 1);
-    instantiate(&f, &Caller::Core, 1, 2);
+    let older = instantiate(&f, &Caller::Core, 1, 2);
+    let no_display = op(&f, "flow.details", json!({"flow_id":older["flow_id"]}));
+    register_template(&f, 2);
+    let timed = instantiate(&f, &Caller::Core, 2, 3);
+    let timed_detail = op(&f, "flow.details", json!({"flow_id":timed["flow_id"]}));
     for (i, id) in ["phone-removed-older", "phone-removed-newer"]
         .into_iter()
         .enumerate()
@@ -1091,6 +1174,8 @@ fn catalog_vectors() -> BTreeMap<String, Value> {
         op(&f, "flow.uninstall", json!({"flow_id":id}));
     }
     BTreeMap::from([
+        ("details-copy-no-display.json".into(), no_display),
+        ("details-copy-display.json".into(), timed_detail),
         (
             "overview-copies-and-removed.json".into(),
             op(

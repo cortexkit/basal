@@ -679,6 +679,7 @@ async fn flow_list_hides_ended_remind_at_instances() {
     template["trigger"] = json!({"schedule":{"at":"$params.at","missed":"once"}});
     template["params"] = json!({"note":{"type":"string","max_bytes":4096},"at":{"type":"timestamp","max_ahead":"365d"}});
     template["template"] = json!({"max_per_agent":2,"max_lifetime":"1d","fire_is_due":true});
+    template["display"] = json!({"name":["Remind at {at}"]});
     let registered = response(&operator, json!({"method":"package.register","params":{"script":"return 1;","manifest":template.to_string()}})).await;
     assert!(live.core.consent.decide(
         registered["result"]["card_id"].as_str().unwrap(),
@@ -705,7 +706,7 @@ async fn flow_list_hides_ended_remind_at_instances() {
         list["content"][0]["text"],
         format!(
             "head-flow: enabled; approved version 1; last run none\n\
-             {pending_id}: enabled; approved version 1; template remind-at with params {{\"at\":\"{at}\",\"note\":\"pending reminder\"}}; last run none\n\
+             {pending_id}: enabled; approved version 1; Remind at 2026-05-01 01:00Z with params {{\"at\":\"{at}\",\"note\":\"pending reminder\"}}; last run none\n\
              1 ended template instances not shown."
         )
     );
@@ -732,7 +733,7 @@ async fn flow_list_hides_ended_remind_at_instances() {
     assert_eq!(
         list["content"][0]["text"],
         format!(
-            "{pending_id}: disabled; approved version 1; template remind-at with params {{\"at\":\"{at}\",\"note\":\"pending reminder\"}}; last run none\n\
+            "{pending_id}: disabled; approved version 1; Remind at 2026-05-01 01:00Z with params {{\"at\":\"{at}\",\"note\":\"pending reminder\"}}; last run none\n\
              1 ended template instances not shown."
         )
     );

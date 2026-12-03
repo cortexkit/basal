@@ -1,11 +1,11 @@
-use std::collections::HashSet;
-
 use serde_json::{Value, json};
+
+use super::FlowListText;
 
 const HASH: &str = "c9731d419ce0771c0123456789abcdef0123456789abcdef0123456789abcdef0123";
 
 fn summary(action: &str, result: &Value) -> String {
-    super::summary(action, result, &HashSet::new())
+    super::summary(action, result, &FlowListText::default())
 }
 
 fn captured_run(id: usize, module: &str, op: &str) -> Value {

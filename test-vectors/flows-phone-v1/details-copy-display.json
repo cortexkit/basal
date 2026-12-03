@@ -1,0 +1,106 @@
+{
+  "audience": null,
+  "disabled": null,
+  "expires_at_ms": 1777597200000,
+  "flow_id": "phone-template_4d07bf027ab437b6",
+  "icon": "bell",
+  "installs": [],
+  "last_run": null,
+  "made_by": {
+    "kind": "module",
+    "module": "prefrontal"
+  },
+  "manifest": {
+    "changes": "A new approved version for the catalog test.",
+    "display": {
+      "icon": "bell",
+      "name": [
+        "{tone} for {agent} at {at}",
+        "{tone} for {agent}",
+        "{tone} run"
+      ]
+    },
+    "explanation": "Exercises the declared trigger and grants for a test, without additional effects.",
+    "id": "phone-template",
+    "ops": [
+      {
+        "module": "mock",
+        "op": "echo"
+      },
+      {
+        "module": "mock",
+        "op": "send"
+      }
+    ],
+    "params": {
+      "at": {
+        "max_ahead": "1d",
+        "title": "When",
+        "type": "timestamp"
+      },
+      "limit": {
+        "max": 5,
+        "min": 1,
+        "title": "Limit",
+        "type": "integer"
+      },
+      "tone": {
+        "labels": {
+          "long": "Detailed",
+          "short": "Quick"
+        },
+        "title": "Tone",
+        "type": "enum",
+        "values": [
+          "short",
+          "long"
+        ]
+      }
+    },
+    "purpose": "A test flow.",
+    "sinks": [
+      {
+        "agent": "$self",
+        "digest_max": "piggyback"
+      }
+    ],
+    "template": {
+      "max_lifetime": "1d",
+      "max_per_agent": 4
+    },
+    "trigger": {
+      "events": [
+        {
+          "module": "plexus",
+          "name": "pull_request_review",
+          "version": 1
+        }
+      ]
+    },
+    "version": 2
+  },
+  "name": {
+    "parts": [
+      {
+        "text": "Quick for Owner at "
+      },
+      {
+        "time_ms": 1777595400000
+      }
+    ],
+    "text": "Quick for Owner at 2026-05-01 00:30Z"
+  },
+  "owner": "agent_phone_owner",
+  "params": {
+    "at": "2026-05-01T00:30:00Z",
+    "limit": 3,
+    "tone": "short"
+  },
+  "purpose": "A test flow.",
+  "runs": [],
+  "state": "enabled",
+  "template": "phone-template",
+  "title": "phone-template_4d07bf027ab437b6",
+  "trigger": "on plexus pull_request_review",
+  "version": 2
+}

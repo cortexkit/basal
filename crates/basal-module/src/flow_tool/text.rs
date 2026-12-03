@@ -1,6 +1,6 @@
 //! Short agent-facing replies; the tool-result/v1 envelope retains the complete report.
 
-use std::collections::HashSet;
+use crate::ops::FlowListText;
 
 use basal_core::dry_run_text::{CAPTURED_CODE, CAPTURED_MESSAGE};
 use serde_json::Value;
@@ -287,7 +287,7 @@ fn list_params(value: &Value) -> Value {
     }
 }
 
-pub(super) fn summary(action: &str, result: &Value, hidden_flows: &HashSet<String>) -> String {
+pub(super) fn summary(action: &str, result: &Value, list_text: &FlowListText) -> String {
     let id = field(result, "flow_id");
     let mut hidden_instances = 0;
     let mut lines = match action {
@@ -333,7 +333,7 @@ pub(super) fn summary(action: &str, result: &Value, hidden_flows: &HashSet<Strin
             .filter(|flow| {
                 let hidden = flow["flow_id"]
                     .as_str()
-                    .is_some_and(|id| hidden_flows.contains(id));
+                    .is_some_and(|id| list_text.hidden.contains(id));
                 if hidden && flow["template"].is_string() {
                     hidden_instances += 1;
                 }
@@ -369,18 +369,24 @@ pub(super) fn summary(action: &str, result: &Value, hidden_flows: &HashSet<Strin
                 };
                 // Show parameter names and short values so instances of the same
                 // template can be told apart without printing full reminder notes.
-                let instance = match flow["template"].as_str() {
-                    Some(template) => {
-                        format!(
-                            "; template {template} with params {}",
-                            list_params(&flow["params"])
-                        )
+                let id = field(flow, "flow_id");
+                let instance = match (list_text.names.get(id), flow["template"].as_str()) {
+                    (Some(name), _) => {
+                        let params = if flow["params"].is_null() {
+                            "{}".to_owned()
+                        } else {
+                            list_params(&flow["params"]).to_string()
+                        };
+                        format!("; {name} with params {params}")
                     }
-                    None => String::new(),
+                    (None, Some(template)) => format!(
+                        "; template {template} with params {}",
+                        list_params(&flow["params"])
+                    ),
+                    (None, None) => String::new(),
                 };
                 format!(
-                    "{}: {}; approved version {}{instance}; last run {last}",
-                    field(flow, "flow_id"),
+                    "{id}: {}; approved version {}{instance}; last run {last}",
                     state,
                     version(&flow["approved_version"])
                 )
