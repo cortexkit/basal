@@ -53,6 +53,31 @@ pub(super) struct Candidate {
     pub instance: bool,
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) enum ScopeAgent<'a> {
+    None,
+    Instance(&'a str),
+    Author(&'a str),
+}
+
+impl ScopeAgent<'_> {
+    pub fn resolve<E>(
+        &self,
+        resolve_author: impl FnOnce(&str) -> std::result::Result<Option<String>, E>,
+    ) -> std::result::Result<Option<String>, E> {
+        match self {
+            Self::None => Ok(None),
+            Self::Instance(owner) => Ok(Some((*owner).into())),
+            Self::Author(author) => resolve_author(author),
+        }
+    }
+}
+
+pub(super) struct ScopeInputs<'a> {
+    pub agent: ScopeAgent<'a>,
+    pub targets: std::result::Result<BTreeSet<String>, WireError>,
+}
+
 fn candidate(row: &rusqlite::Row<'_>) -> rusqlite::Result<Candidate> {
     Ok(Candidate {
         flow: row.get(0)?,
@@ -92,29 +117,87 @@ pub(super) fn one(
 }
 
 impl Candidate {
+    pub fn changed_scope_input(&self, current: &Self) -> Option<&'static str> {
+        if self == current {
+            return None;
+        }
+        let Self {
+            flow,
+            version,
+            hash,
+            install,
+            owner,
+            manifest: _,
+            bindings: _,
+            incarnation,
+            required,
+            approved,
+            instance,
+        } = self;
+        for (input, changed) in [
+            (
+                "candidate_set",
+                *flow != current.flow || *version != current.version,
+            ),
+            ("code_hash", *hash != current.hash),
+            ("install_id", *install != current.install),
+            ("owner", *owner != current.owner),
+            ("incarnation", *incarnation != current.incarnation),
+            ("required", *required != current.required),
+            ("approved", *approved != current.approved),
+            ("instance", *instance != current.instance),
+        ] {
+            if changed {
+                return Some(input);
+            }
+        }
+        let (Ok(before), Ok(after)) = (self.scope_inputs(), current.scope_inputs()) else {
+            return Some("manifest");
+        };
+        if before.agent != after.agent {
+            return Some("agent_authority");
+        }
+        (before.targets != after.targets).then_some("targets")
+    }
+
+    pub fn scope_inputs(&self) -> Result<ScopeInputs<'_>> {
+        let manifest = self.manifest()?;
+        Ok(ScopeInputs {
+            agent: self.scope_agent_input(&manifest),
+            targets: self.targets(&manifest),
+        })
+    }
+
     pub fn scope_agent<E>(
         &self,
         manifest: &Value,
         resolve_author: impl FnOnce(&str) -> std::result::Result<Option<String>, E>,
     ) -> std::result::Result<Option<String>, E> {
+        self.scope_agent_input(manifest).resolve(resolve_author)
+    }
+
+    fn scope_agent_input(&self, manifest: &Value) -> ScopeAgent<'_> {
         if self.instance {
-            return Ok(self.owner.clone());
+            return self
+                .owner
+                .as_deref()
+                .map_or(ScopeAgent::None, ScopeAgent::Instance);
         }
         // Workspace and global scopes do not carry their author's agent authority.
         if matches!(
             manifest.pointer("/audience/kind").and_then(Value::as_str),
             Some("global" | "workspace")
         ) {
-            return Ok(None);
+            return ScopeAgent::None;
         }
         match self.owner.as_deref() {
             Some(owner)
                 if owner != crate::decisions::OPERATOR_ACTOR
                     && owner != crate::decisions::LOCAL_AUTHOR =>
             {
-                resolve_author(owner)
+                ScopeAgent::Author(owner)
             }
-            _ => Ok(None),
+            _ => ScopeAgent::None,
         }
     }
 

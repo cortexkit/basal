@@ -44,9 +44,13 @@ struct Published {
     ends: Vec<ScopeEnd>,
 }
 
+type CatalogEdit = Box<dyn FnMut(&rusqlite::Connection) + Send>;
+
 struct ScopeDaemon {
     database: String,
     catalog_down: AtomicBool,
+    catalog_reads: AtomicU64,
+    catalog_edit: Mutex<Option<CatalogEdit>>,
     synced: AtomicBool,
     connection: AtomicU64,
     refused_flow: Mutex<Option<String>>,
@@ -62,6 +66,8 @@ impl ScopeDaemon {
         Arc::new(Self {
             database,
             catalog_down: false.into(),
+            catalog_reads: 0.into(),
+            catalog_edit: Default::default(),
             synced: false.into(),
             connection: 1.into(),
             refused_flow: Default::default(),
@@ -87,7 +93,11 @@ impl Transport for ScopeDaemon {
     }
 
     fn catalog(&self) -> Result<Value, WireError> {
-        self.writer_probe();
+        let conn = self.writer_probe();
+        self.catalog_reads.fetch_add(1, Ordering::SeqCst);
+        if let Some(edit) = self.catalog_edit.lock().unwrap().as_mut() {
+            edit(&conn);
+        }
         if self.catalog_down.load(Ordering::SeqCst) {
             return Err(WireError::NeverSent("catalog unavailable".into()));
         }
@@ -154,6 +164,126 @@ fn seed(rt: &Runtime, flow: &str, manifest: &str, approved: bool) {
             rusqlite::params![flow,hash.as_slice(),manifest,approved.then_some("approved"),if approved { "approved" } else { "validated" },approved.then_some(0),format!("install-{flow}")])?;
         Ok(())
     }).unwrap();
+}
+
+fn seed_bound_instance(rt: &Runtime) {
+    let manifest = r#"{"ops":[{"module":"$params.module"}]}"#;
+    let hash = crate::ids::code_hash("return 1", manifest);
+    rt.store().write(|tx| {
+        tx.execute("INSERT INTO package_versions(package,version,script,manifest,code_hash,registered_at)
+            VALUES('parent',1,'return 1',?1,?2,0)", rusqlite::params![manifest,hash.as_slice()])?;
+        tx.execute("INSERT INTO package_approvals(package,version,state,code_hash,install_id)
+            VALUES('parent',1,'approved',?1,'parent-install')", [hash.as_slice()])?;
+        tx.execute("INSERT INTO flows(flow_id,owner,approved_version,created_at,package)
+            VALUES('instance','ALF',1,0,'parent')", [])?;
+        tx.execute("INSERT INTO instance_install_ids(flow_id,version,install_id) VALUES('instance',1,'id-instance')", [])?;
+        tx.execute("INSERT INTO template_instances(flow_id,params,expires_at,grant_guards)
+            VALUES('instance',?1,?2,'[]')",
+            rusqlite::params![r#"{"module":"plexus","label":"before"}"#, i64::MAX])?;
+        Ok(())
+    }).unwrap();
+}
+
+fn set_bound_module(conn: &rusqlite::Connection, module: &str) {
+    conn.execute(
+        "UPDATE template_instances SET params=json_set(params, '$.module', ?1) WHERE flow_id='instance'",
+        [module],
+    )
+    .unwrap();
+}
+
+#[test]
+fn scope_publisher_ignores_unused_binding_changes() {
+    let fixture = TestRuntime::new();
+    let rt = &fixture.rt;
+    seed_bound_instance(rt);
+    let daemon = ScopeDaemon::new(rt);
+    *daemon.catalog_edit.lock().unwrap() = Some(Box::new(|conn| {
+        conn.execute(
+            "UPDATE template_instances SET params=?1 WHERE flow_id='instance'",
+            [r#"{"module":"plexus","label":"after"}"#],
+        )
+        .unwrap();
+    }));
+
+    assert!(
+        !ScopePublisher::default().reconcile(rt, daemon.as_ref()),
+        "an unused binding must not abort publication: {:?}",
+        rt.flow_scope_issues()
+    );
+    assert_eq!(daemon.catalog_reads.load(Ordering::SeqCst), 1);
+    let sent = daemon.sent.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].records.len(), 1);
+    assert_eq!(
+        sent[0].records[0].carriers[0].targets.as_ref().unwrap(),
+        &["plexus", "prefrontal", "striatum"]
+    );
+}
+
+#[test]
+fn scope_publisher_retries_changed_extracted_targets() {
+    let fixture = TestRuntime::new();
+    let rt = &fixture.rt;
+    seed_bound_instance(rt);
+    let daemon = ScopeDaemon::new(rt);
+    *daemon.catalog_edit.lock().unwrap() = Some(Box::new(|conn| set_bound_module(conn, "synapse")));
+
+    assert!(!ScopePublisher::default().reconcile(rt, daemon.as_ref()));
+    assert_eq!(daemon.catalog_reads.load(Ordering::SeqCst), 2);
+    assert!(rt.flow_scope_issues().is_empty());
+    let sent = daemon.sent.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].records.len(), 1);
+    assert_eq!(
+        sent[0].records[0].carriers[0].targets.as_ref().unwrap(),
+        &["prefrontal", "striatum", "synapse"]
+    );
+}
+
+#[test]
+fn scope_publisher_defers_when_inputs_keep_changing() {
+    let fixture = TestRuntime::new();
+    let rt = &fixture.rt;
+    seed_bound_instance(rt);
+    let daemon = ScopeDaemon::new(rt);
+    let mut next = "synapse";
+    *daemon.catalog_edit.lock().unwrap() = Some(Box::new(move |conn| {
+        set_bound_module(conn, next);
+        next = if next == "synapse" {
+            "plexus"
+        } else {
+            "synapse"
+        };
+    }));
+    let mut publisher = ScopePublisher::default();
+    for pass in 1..=3 {
+        assert!(
+            !publisher.reconcile(rt, daemon.as_ref()),
+            "baseline contention must use the short interval"
+        );
+        assert_eq!(daemon.catalog_reads.load(Ordering::SeqCst), 3 * pass);
+        assert!(daemon.sent.lock().unwrap().is_empty());
+        let issues = rt.flow_scope_issues();
+        if pass < 3 {
+            assert!(issues.is_empty());
+        } else {
+            assert_eq!(issues.len(), 1);
+            assert_eq!(issues[0].code, "scope_inputs_busy");
+            assert!(issues[0].message.starts_with("Basal flow-scope inputs"));
+        }
+    }
+    let edit = daemon.catalog_edit.lock().unwrap().take();
+    assert!(!publisher.reconcile(rt, daemon.as_ref()));
+    assert_eq!(daemon.catalog_reads.load(Ordering::SeqCst), 10);
+    assert!(rt.flow_scope_issues().is_empty());
+    assert_eq!(daemon.sent.lock().unwrap().len(), 1);
+
+    *daemon.catalog_edit.lock().unwrap() = edit;
+    assert!(!publisher.reconcile(rt, daemon.as_ref()));
+    assert_eq!(daemon.catalog_reads.load(Ordering::SeqCst), 13);
+    assert!(rt.flow_scope_issues().is_empty());
+    assert_eq!(daemon.sent.lock().unwrap().len(), 1);
 }
 
 #[test]
