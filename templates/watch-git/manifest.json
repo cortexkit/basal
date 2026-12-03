@@ -9,9 +9,9 @@
   "display": {
     "icon": "git-commit-horizontal",
     "name": [
-      "{repo} on {ref}: {condition} with \u201c{pattern}\u201d",
+      "{repo} on {ref}: {condition} with “{pattern}”",
       "{repo} on {ref}: {condition}",
-      "{repo}: {condition} with \u201c{pattern}\u201d",
+      "{repo}: {condition} with “{pattern}”",
       "{repo}: {condition}"
     ]
   },

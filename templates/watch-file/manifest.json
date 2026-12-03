@@ -8,7 +8,7 @@
   "changes": "Adds a title, this description of what the template does, an icon, and wording the apps use to name each copy and its settings. How it runs doesn't change: the script, trigger and permissions are the same.",
   "display": {
     "icon": "file-search",
-    "name": ["{path} {condition} \u201c{text}\u201d", "{path} {condition}", "{path} changes"]
+    "name": ["{path} {condition} “{text}”", "{path} {condition}", "{path} changes"]
   },
   "trigger": { "schedule": { "interval": "$params.every" } },
   "sinks": [{ "agent": "$self", "digest_max": "wake" }, { "kind": "wait" }],
