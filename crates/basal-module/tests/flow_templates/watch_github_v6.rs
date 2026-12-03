@@ -38,8 +38,8 @@ fn test_v6() -> Test {
     let t = Test::with_catalog(watch_catalog(true));
     let rt = &t.f.module.rt;
     let registered = rt.register_package(SCRIPT, MANIFEST).unwrap();
-    assert_eq!(registered["version"], 6);
-    rt.approve_package_fixture("watch-github", 6).unwrap();
+    assert_eq!(registered["version"], 7);
+    rt.approve_package_fixture("watch-github", 7).unwrap();
     set_clocks(&t, NOW);
     t
 }
@@ -83,7 +83,7 @@ fn instantiate(t: &Test, args: &Value, expires_in: &str) -> (Value, String) {
         args["kind"].clone()
     };
     let instance = t.f.module.handle(&agent(OWNER), "flow.instantiate", json!({
-        "template":"watch-github","version":6,"expires_in":expires_in,
+        "template":"watch-github","version":7,"expires_in":expires_in,
         "params":{"repo":args["repository"],"kind":kind,"number":args["number"].as_u64().unwrap_or(7),
                   "state":"any_change","note":"Keep me posted."}
     })).unwrap();

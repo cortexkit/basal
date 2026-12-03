@@ -1,0 +1,455 @@
+//! How the apps word a template or package and each copy of it.
+//!
+//! A manifest's optional `display` block names an icon and lists name
+//! patterns such as `"Remind {agent} at {at}"`. A parameter declaration may
+//! add a `title`, and an enum parameter may add `labels` for its values.
+//! None of this grants anything: it only changes the words the apps show.
+//!
+//! Decoding stays structural, so stored manifests read the same as before.
+//! [`check_intake`] applies the limits and pattern rules to new manifests.
+//! [`render_name`] words one copy from its bound parameter values, without
+//! a store or network.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::manifest::{Manifest, ManifestError};
+use crate::templates::Parameter;
+
+/// The longest icon name, in bytes.
+pub const MAX_ICON_BYTES: usize = 64;
+/// The most name patterns in `display.name`.
+pub const MAX_NAME_PATTERNS: usize = 4;
+/// The longest name pattern, in bytes.
+pub const MAX_PATTERN_BYTES: usize = 200;
+/// The longest parameter title or enum label, in Unicode scalar values.
+pub const MAX_PARAM_TEXT_CHARS: usize = 64;
+/// The most characters one placed value contributes to a name, ellipsis included.
+pub const MAX_VALUE_CHARS: usize = 120;
+/// The longest rendered name text, in bytes, ellipsis included.
+pub const MAX_NAME_TEXT_BYTES: usize = 300;
+/// The placeholder for the owning agent's name.
+pub const AGENT_PLACEHOLDER: &str = "agent";
+
+const ELLIPSIS: char = '…';
+/// Declaration members that describe a parameter to people rather than bound it.
+const PARAM_DISPLAY_MEMBERS: [&str; 2] = ["title", "labels"];
+
+/// The manifest's `display` block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Display {
+    /// A Lucide icon name. Basal checks only its shape; an app that doesn't
+    /// know the name draws a plain icon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// Name patterns, tried in order; see [`render_name`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<Vec<String>>,
+}
+
+/// The wording a parameter declaration carries beside its type and bounds.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParamDisplay {
+    /// What the parameter is, for a list of templates ("Repository").
+    #[serde(default)]
+    pub title: Option<String>,
+    /// For enum parameters, readable words for raw values
+    /// (`pull_request` → "pull request").
+    #[serde(default)]
+    pub labels: Option<BTreeMap<String, String>>,
+}
+
+/// Splits one parameter declaration into its type and bounds, which
+/// [`Parameter`] decodes, and its wording. Anything that isn't an object is
+/// returned unchanged for [`Parameter`] to refuse.
+pub(crate) fn split_declaration(value: &Value) -> Result<(Value, ParamDisplay), String> {
+    let Some(object) = value.as_object() else {
+        return Ok((value.clone(), ParamDisplay::default()));
+    };
+    let mut bounds = object.clone();
+    let mut wording = serde_json::Map::new();
+    for member in PARAM_DISPLAY_MEMBERS {
+        if let Some(value) = bounds.remove(member) {
+            wording.insert(member.into(), value);
+        }
+    }
+    let wording = serde_json::from_value(Value::Object(wording)).map_err(|e| e.to_string())?;
+    Ok((Value::Object(bounds), wording))
+}
+
+/// Each declared parameter's wording. A declaration that doesn't decode gets
+/// none, so a name can still be rendered from the rest.
+pub fn param_display(manifest: &Manifest) -> BTreeMap<String, ParamDisplay> {
+    manifest
+        .params
+        .iter()
+        .flatten()
+        .map(|(name, value)| {
+            let wording = split_declaration(value)
+                .map(|(_, wording)| wording)
+                .unwrap_or_default();
+            (name.clone(), wording)
+        })
+        .collect()
+}
+
+/// One piece of a parsed name pattern.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Piece {
+    Literal(String),
+    Agent,
+    Param(String),
+}
+
+/// Parses a pattern: literal text with `{name}` placeholders, where `{{` and
+/// `}}` stand for literal braces. Any other brace is an error.
+fn parse_pattern(pattern: &str) -> Result<Vec<Piece>, &'static str> {
+    let mut pieces = Vec::new();
+    let mut literal = String::new();
+    let mut chars = pattern.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '{' if chars.peek() == Some(&'{') => {
+                chars.next();
+                literal.push('{');
+            }
+            '}' if chars.peek() == Some(&'}') => {
+                chars.next();
+                literal.push('}');
+            }
+            '}' => return Err("has a lone `}`; write `}}` for a literal brace"),
+            '{' => {
+                let mut name = String::new();
+                loop {
+                    match chars.next() {
+                        Some('}') => break,
+                        Some('{') | None => {
+                            return Err("has an unclosed `{`; write `{{` for a literal brace");
+                        }
+                        Some(c) => name.push(c),
+                    }
+                }
+                if name.is_empty() {
+                    return Err("has an empty `{}` placeholder");
+                }
+                if !literal.is_empty() {
+                    pieces.push(Piece::Literal(std::mem::take(&mut literal)));
+                }
+                pieces.push(if name == AGENT_PLACEHOLDER {
+                    Piece::Agent
+                } else {
+                    Piece::Param(name)
+                });
+            }
+            c => literal.push(c),
+        }
+    }
+    if !literal.is_empty() {
+        pieces.push(Piece::Literal(literal));
+    }
+    Ok(pieces)
+}
+
+fn invalid(field: impl Into<String>, reason: impl Into<String>) -> ManifestError {
+    ManifestError::Invalid {
+        field: field.into(),
+        reason: reason.into(),
+    }
+}
+
+/// A short single-line text: a parameter title or an enum label.
+fn check_param_text(field: &str, text: &str) -> Result<(), ManifestError> {
+    if text.trim().is_empty() {
+        return Err(invalid(field, "must not be empty or only whitespace"));
+    }
+    if text.chars().count() > MAX_PARAM_TEXT_CHARS {
+        return Err(invalid(
+            field,
+            format!("longer than {MAX_PARAM_TEXT_CHARS} Unicode scalar values"),
+        ));
+    }
+    if text.chars().any(char::is_control) {
+        return Err(invalid(field, "contains a control character"));
+    }
+    if text.trim() != text {
+        return Err(invalid(
+            field,
+            "must not have leading or trailing whitespace",
+        ));
+    }
+    Ok(())
+}
+
+/// Checks a new manifest's `display` block, parameter titles and enum
+/// labels. Stored manifests skip this, so a later tightening can't make an
+/// approved version unreadable.
+pub(crate) fn check_intake(manifest: &Manifest) -> Result<(), ManifestError> {
+    let decls = crate::templates::declarations(manifest)?;
+    for (name, value) in manifest.params.iter().flatten() {
+        let field = format!("params.{name}");
+        let (_, wording) = split_declaration(value).map_err(|reason| invalid(&field, reason))?;
+        if let Some(title) = &wording.title {
+            check_param_text(&format!("{field}.title"), title)?;
+        }
+        if let Some(labels) = &wording.labels {
+            let Some(Parameter::Enum { values }) = decls.get(name) else {
+                return Err(invalid(
+                    format!("{field}.labels"),
+                    "only enum parameters have labels",
+                ));
+            };
+            for (value, label) in labels {
+                let label_field = format!("{field}.labels.{value}");
+                if !values.contains(value) {
+                    return Err(invalid(label_field, "is not one of the parameter's values"));
+                }
+                check_param_text(&label_field, label)?;
+            }
+        }
+    }
+    let Some(display) = &manifest.display else {
+        return Ok(());
+    };
+    if let Some(icon) = &display.icon
+        && (icon.is_empty()
+            || icon.len() > MAX_ICON_BYTES
+            || !icon
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+    {
+        return Err(invalid(
+            "display.icon",
+            format!("must be 1 to {MAX_ICON_BYTES} bytes of a-z, 0-9 or -"),
+        ));
+    }
+    let Some(patterns) = &display.name else {
+        return Ok(());
+    };
+    if !(1..=MAX_NAME_PATTERNS).contains(&patterns.len()) {
+        return Err(invalid(
+            "display.name",
+            format!("needs 1 to {MAX_NAME_PATTERNS} patterns"),
+        ));
+    }
+    for (index, pattern) in patterns.iter().enumerate() {
+        let field = format!("display.name[{index}]");
+        if pattern.is_empty() || pattern.len() > MAX_PATTERN_BYTES {
+            return Err(invalid(
+                field,
+                format!("must be 1 to {MAX_PATTERN_BYTES} bytes"),
+            ));
+        }
+        if pattern.chars().any(char::is_control) {
+            return Err(invalid(field, "contains a control character"));
+        }
+        for piece in parse_pattern(pattern).map_err(|reason| invalid(&field, reason))? {
+            match piece {
+                Piece::Literal(_) => {}
+                // `{agent}` always means the owner, so a parameter of that
+                // name could never be shown and the pattern would mislead.
+                Piece::Agent if decls.contains_key(AGENT_PLACEHOLDER) => {
+                    return Err(invalid(
+                        field,
+                        "`{agent}` is the owning agent's name, so a parameter named agent can't be placed",
+                    ));
+                }
+                Piece::Agent => {}
+                Piece::Param(name) if !decls.contains_key(&name) => {
+                    return Err(invalid(
+                        field,
+                        format!("`{{{name}}}` names no declared parameter"),
+                    ));
+                }
+                Piece::Param(_) => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A rendered copy name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Name {
+    /// The whole name, with times written in UTC as `YYYY-MM-DD HH:MMZ`.
+    pub text: String,
+    /// The same name in pieces, so an app can show each time in the
+    /// person's own zone. Joining the pieces, with times in UTC, gives `text`.
+    pub parts: Vec<Part>,
+}
+
+/// One piece of a [`Name`]: serialized as `{"text": …}` or `{"time_ms": …}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Part {
+    Text(String),
+    /// A moment, in milliseconds since the Unix epoch.
+    Time {
+        time_ms: i64,
+    },
+}
+
+impl Serialize for Part {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(1))?;
+        match self {
+            Self::Text(text) => map.serialize_entry("text", text)?,
+            Self::Time { time_ms } => map.serialize_entry("time_ms", time_ms)?,
+        }
+        map.end()
+    }
+}
+
+/// Words one copy of a template or package, or `None` when no pattern fits
+/// and the caller should show the title instead.
+///
+/// The first pattern whose placeholders all have a value is used. A value is
+/// missing when it is absent, null or an empty string; `{agent}` is missing
+/// when `agent_name` is `None` or empty. A timestamp parameter becomes a
+/// [`Part::Time`]; an enum value becomes its label, or stays raw without
+/// one; an integer is written in decimal; any other value is placed as
+/// stored, cut to [`MAX_VALUE_CHARS`] characters. The whole text is cut to
+/// [`MAX_NAME_TEXT_BYTES`] bytes.
+pub fn render_name(
+    manifest: &Manifest,
+    bound_params: &Value,
+    agent_name: Option<&str>,
+) -> Option<Name> {
+    let patterns = manifest.display.as_ref()?.name.as_ref()?;
+    // A stored manifest whose declarations no longer decode still names its
+    // copies; its values are then placed as stored.
+    let decls = crate::templates::declarations(manifest).unwrap_or_default();
+    let wording = param_display(manifest);
+    patterns.iter().find_map(|pattern| {
+        let pieces = parse_pattern(pattern).ok()?;
+        let mut segments = Vec::with_capacity(pieces.len());
+        for piece in pieces {
+            segments.push(match piece {
+                Piece::Literal(text) => Segment::text(text),
+                Piece::Agent => Segment::text(cut_value(agent_name.filter(|a| !a.is_empty())?)),
+                Piece::Param(name) => {
+                    let value = bound_params.get(&name)?;
+                    if value.is_null() || value.as_str() == Some("") {
+                        return None;
+                    }
+                    let labels = wording.get(&name).and_then(|w| w.labels.as_ref());
+                    place_value(decls.get(&name), labels, value)?
+                }
+            });
+        }
+        Some(assemble(segments))
+    })
+}
+
+/// A rendered piece with its UTC text, which is what `text` is built from.
+struct Segment {
+    part: Part,
+    utc: String,
+}
+
+impl Segment {
+    fn text(text: String) -> Self {
+        Self {
+            part: Part::Text(text.clone()),
+            utc: text,
+        }
+    }
+}
+
+fn place_value(
+    decl: Option<&Parameter>,
+    labels: Option<&BTreeMap<String, String>>,
+    value: &Value,
+) -> Option<Segment> {
+    match (decl, value) {
+        (Some(Parameter::Timestamp { .. }), Value::String(text)) => {
+            let Some(at) = crate::templates::timestamp(text) else {
+                return Some(Segment::text(cut_value(text)));
+            };
+            Some(Segment {
+                part: Part::Time {
+                    time_ms: at.as_millisecond(),
+                },
+                utc: at.strftime("%Y-%m-%d %H:%MZ").to_string(),
+            })
+        }
+        (Some(Parameter::Enum { .. }), Value::String(raw)) => {
+            let label = labels.and_then(|labels| labels.get(raw)).unwrap_or(raw);
+            Some(Segment::text(cut_value(label)))
+        }
+        (_, Value::String(text)) => Some(Segment::text(cut_value(text))),
+        (_, Value::Number(number)) => Some(Segment::text(number.to_string())),
+        (_, Value::Bool(flag)) => Some(Segment::text(flag.to_string())),
+        _ => None,
+    }
+}
+
+/// One placed value on one line, at most [`MAX_VALUE_CHARS`] characters.
+fn cut_value(text: &str) -> String {
+    let flat = text.chars().map(|c| if c.is_control() { ' ' } else { c });
+    if text.chars().count() <= MAX_VALUE_CHARS {
+        return flat.collect();
+    }
+    let mut cut: String = flat.take(MAX_VALUE_CHARS - 1).collect();
+    cut.push(ELLIPSIS);
+    cut
+}
+
+/// Applies the text cap to `text` and `parts` together, so the two always
+/// say the same words, then merges neighbouring text parts.
+fn assemble(segments: Vec<Segment>) -> Name {
+    let total: usize = segments.iter().map(|s| s.utc.len()).sum();
+    let kept = if total <= MAX_NAME_TEXT_BYTES {
+        segments
+    } else {
+        cap(segments)
+    };
+    let mut text = String::new();
+    let mut parts: Vec<Part> = Vec::with_capacity(kept.len());
+    for segment in kept {
+        text.push_str(&segment.utc);
+        match segment.part {
+            Part::Text(next) if next.is_empty() => {}
+            Part::Text(next) => match parts.last_mut() {
+                Some(Part::Text(previous)) => previous.push_str(&next),
+                _ => parts.push(Part::Text(next)),
+            },
+            part => parts.push(part),
+        }
+    }
+    Name { text, parts }
+}
+
+/// Keeps the segments that fit in [`MAX_NAME_TEXT_BYTES`] with room for a
+/// closing ellipsis, cutting the text segment that crosses the limit.
+fn cap(segments: Vec<Segment>) -> Vec<Segment> {
+    let budget = MAX_NAME_TEXT_BYTES - ELLIPSIS.len_utf8();
+    let mut kept = Vec::with_capacity(segments.len() + 1);
+    let mut used = 0;
+    for segment in segments {
+        if used + segment.utc.len() <= budget {
+            used += segment.utc.len();
+            kept.push(segment);
+            continue;
+        }
+        // A time can't be shown in part, so a time that doesn't fit is
+        // dropped whole.
+        if let Part::Text(text) = &segment.part {
+            let mut end = budget - used;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            kept.push(Segment::text(text[..end].to_owned()));
+        }
+        break;
+    }
+    kept.push(Segment::text(ELLIPSIS.to_string()));
+    kept
+}
+
+#[cfg(test)]
+#[path = "display_tests.rs"]
+mod tests;

@@ -137,7 +137,7 @@ impl TemplateHost {
             let (expected, reply) = self.github_watches.lock().unwrap().pop_front().unwrap();
             let args: Value = serde_json::from_str(request.args.as_str()).unwrap();
             assert_eq!(args, expected);
-            assert_eq!(request.flow_version, Some(6));
+            assert_eq!(request.flow_version, Some(7));
             return Some(reply);
         }
         if request.kind
@@ -341,9 +341,10 @@ impl Test {
 
     fn create(&self, template: &str, params: Value) -> Value {
         let version = match template {
-            "watch-github" | "remind-at" => 5,
-            "watch-file" | "watch-git" => 4,
-            "github-ci-watch" => 2,
+            "watch-github" => 5,
+            "remind-at" => 6,
+            "watch-file" | "watch-git" => 5,
+            "github-ci-watch" => 3,
             _ => 2,
         };
         self.f
@@ -721,9 +722,10 @@ fn published_templates_declare_exact_bounds_and_self_only_grants() {
         let m: Value = serde_json::from_str(manifest).unwrap();
         assert_eq!(m["id"], name);
         let expected_version = match name {
-            "watch-github" | "remind-at" => 5,
-            "github-ci-watch" => 2,
-            _ => 4,
+            "watch-github" => 5,
+            "remind-at" => 6,
+            "github-ci-watch" => 3,
+            _ => 5,
         };
         assert_eq!(m["version"], expected_version);
         if name == "watch-github" {
@@ -747,17 +749,23 @@ fn published_templates_declare_exact_bounds_and_self_only_grants() {
                     json!({"repo":"$params.repo", "branch":"$params.branch"})
                 );
             }
-            for (param, max) in [("repo", 200), ("branch", 256), ("main_branch", 256)] {
+            for (param, max, title) in [
+                ("repo", 200, "Repositories"),
+                ("branch", 256, "Branches"),
+                ("main_branch", 256, "Main branch"),
+            ] {
                 assert_eq!(
                     m["params"][param],
-                    json!({"type":"string", "max_bytes":max})
+                    json!({"type":"string", "max_bytes":max, "title":title})
                 );
             }
         }
-        assert_eq!(
-            m["params"]["note"],
-            json!({"type":"string","max_bytes":if name == "github-ci-watch" { 1024 } else { 4096 }})
-        );
+        let mut note = json!({"type":"string","max_bytes":if name == "github-ci-watch" { 1024 } else { 4096 }});
+        // The watch-github entry is a pinned older version without wording.
+        if name != "watch-github" {
+            note["title"] = json!("Note");
+        }
+        assert_eq!(m["params"]["note"], note);
         let mut expected_template = json!({"max_per_agent":100,"max_lifetime":"365d"});
         if name == "remind-at" {
             expected_template["fire_is_due"] = json!(true);
@@ -778,7 +786,7 @@ fn published_templates_declare_exact_bounds_and_self_only_grants() {
         if name == "watch-file" || name == "watch-git" {
             assert_eq!(
                 m["params"]["every"],
-                json!({"type":"duration","min":"5m","max":"1d"})
+                json!({"type":"duration","min":"5m","max":"1d","title":"Check every"})
             );
             assert_eq!(m["trigger"]["schedule"]["interval"], "$params.every");
             let parameter = if name == "watch-file" { "path" } else { "repo" };
@@ -1414,7 +1422,7 @@ fn assert_reminder_param_refusal(
     use subc_protocol::{BindIdentity, Principal};
 
     let t = Test::new();
-    let mut params = json!({"template":"remind-at","version":5,"params":values,"expires_in":"1d"});
+    let mut params = json!({"template":"remind-at","version":6,"params":values,"expires_in":"1d"});
     let error =
         t.f.module
             .handle(&agent(OWNER), "flow.instantiate", params.clone())
@@ -1477,7 +1485,7 @@ fn reminder_past_invalid_or_over_ceiling_timestamp_is_refused_at_creation() {
             .to_string(),
     ] {
         let error = t.f.module.handle(&agent(OWNER), "flow.instantiate", json!({
-            "template":"remind-at","version":5,"params":{"at":at,"note":"Never delivered"},"expires_in":"365d",
+            "template":"remind-at","version":6,"params":{"at":at,"note":"Never delivered"},"expires_in":"365d",
         })).unwrap_err();
         assert_eq!(error.code, "param_out_of_bounds");
         assert_eq!(error.detail.unwrap()["param"], "at");
@@ -1584,7 +1592,7 @@ fn exact_file_and_git_template_roots_refuse_values_outside_work() {
                     &agent(OWNER),
                     "flow.instantiate",
                     json!({
-                        "template":template,"version":4,"params":values,"expires_in":"1d",
+                        "template":template,"version":5,"params":values,"expires_in":"1d",
                     }),
                 )
                 .unwrap_err();

@@ -191,7 +191,7 @@ impl Test {
                 )
                 .unwrap();
             assert_eq!(registered["package"], TEMPLATE);
-            let stored = f.module.rt.get_package(TEMPLATE, 1).unwrap();
+            let stored = f.module.rt.get_package(TEMPLATE, 2).unwrap();
             assert_eq!(stored["manifest"], MANIFEST);
             assert_eq!(stored["script"], SCRIPT);
             assert_eq!(registered["outcome"], "card_raised");
@@ -202,7 +202,7 @@ impl Test {
             ));
             assert!(consent.undelivered().is_empty(), "the decision was applied");
             let instance = f.module.handle(&agent(OWNER), "flow.instantiate",
-                json!({"template":TEMPLATE,"version":1,"params":{"repo":repo},"expires_in":"365d"})).unwrap();
+                json!({"template":TEMPLATE,"version":2,"params":{"repo":repo},"expires_in":"365d"})).unwrap();
             assert_eq!(instance["agent_id"], OWNER);
             assert_eq!(instance["params"], json!({"repo":repo}));
             instance["flow_id"].as_str().unwrap().into()
@@ -295,7 +295,7 @@ fn registers_and_instantiates_with_only_an_event_body_read_grant() {
     );
     assert_eq!(
         manifest["params"],
-        json!({"repo":{"type":"string","max_bytes":200}})
+        json!({"repo":{"type":"string","max_bytes":200,"title":"Repository"}})
     );
     assert_eq!(
         manifest["trigger"]["events"],

@@ -80,9 +80,13 @@ pub fn declarations(manifest: &Manifest) -> Result<BTreeMap<String, Parameter>, 
         .into_iter()
         .flatten()
         .map(|(name, value)| {
-            serde_json::from_value(value.clone())
+            let field = format!("params.{name}");
+            // A declaration's title and labels are wording, not bounds.
+            let (bounds, _) =
+                crate::display::split_declaration(value).map_err(|reason| bound(&field, reason))?;
+            serde_json::from_value(bounds)
                 .map(|p| (name.clone(), p))
-                .map_err(|e| bound(format!("params.{name}"), e.to_string()))
+                .map_err(|e| bound(field, e.to_string()))
         })
         .collect()
 }
@@ -178,17 +182,27 @@ pub(crate) fn check(manifest: &Manifest) -> Result<(), ManifestError> {
             }
         }
     }
+    fn literal_text(field: &str) -> bool {
+        if matches!(field, "explanation" | "changes") || field.starts_with("display.") {
+            return true;
+        }
+        // `params.<name>.title` and `params.<name>.labels.<value>`; parameter
+        // names have no dots.
+        field.strip_prefix("params.").is_some_and(|rest| {
+            rest.split_once('.')
+                .is_some_and(|(_, member)| member == "title" || member.starts_with("labels."))
+        })
+    }
     fn visit(
         value: &Value,
         field: &str,
         decls: &BTreeMap<String, Parameter>,
     ) -> Result<(), ManifestError> {
         match value {
-            // Approval explanations are literal author text, not substitution
-            // slots, even when they describe a parameter by its written name.
-            Value::String(text)
-                if text.contains("$params.") && !matches!(field, "explanation" | "changes") =>
-            {
+            // Approval explanations and display wording are literal author
+            // text, not substitution slots, even when they mention a
+            // parameter by its written name.
+            Value::String(text) if text.contains("$params.") && !literal_text(field) => {
                 let name = text
                     .strip_prefix("$params.")
                     .ok_or_else(|| placeholder(field))?;
