@@ -383,7 +383,20 @@ fn entries(
             value["title"] = json!(display_title(&flow_id, m, approved, pending.as_deref())?);
             value["purpose"] = json!(m.purpose);
             value["trigger"] = json!(render_trigger(&m.trigger));
-            value["audience"] = json!(m.audience);
+            // A template or persona manifest may address its own agent as
+            // `$self`. The stored manifest keeps the placeholder; the reader
+            // must see the instance's agent instead. That agent is the same
+            // one the entry's `owner` names (the flows.owner column the row
+            // query stored there), not a re-resolved alias. No other audience
+            // kind carries a placeholder, so only the `$self` agent audience
+            // is rewritten; with no owner there is no agent to send.
+            value["audience"] = match &m.audience {
+                Some(Audience::Agent { id }) if id == "$self" => match value["owner"].as_str() {
+                    Some(owner) => json!({"kind": "agent", "id": owner}),
+                    None => Value::Null,
+                },
+                _ => json!(m.audience),
+            };
             if matches!(m.audience, Some(Audience::Workspace { .. })) {
                 value["audience"]["name"] = Value::Null;
             }

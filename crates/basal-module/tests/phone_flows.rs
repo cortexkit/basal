@@ -1192,3 +1192,48 @@ fn phone_operator_app_is_refused_other_operator_only_ops() {
         }
     }
 }
+
+#[test]
+fn phone_self_audience_template_instance_shows_owner_agent() {
+    // A template whose manifest addresses its own agent as `$self` reaches
+    // the app with the instance's agent id, never the placeholder. The
+    // stored manifest keeps `$self`; only the projected audience changes.
+    let f = setup("phone-self-audience");
+    let mut m = manifest("synthetic-self", Some(json!({"kind":"agent","id":"$self"})));
+    m["sinks"][0]["agent"] = json!("$audience");
+    m["trigger"] = json!({"schedule":{"interval":"$params.every"}});
+    m["params"] = json!({"every":{"type":"duration","min":"5m","max":"1d"}});
+    m["template"] = json!({"max_per_agent":2,"max_live":3,"max_lifetime":"1d"});
+    common::register_approved_package(&f, "return 1;", &m);
+    let flow_id = f
+        .module
+        .handle(
+            &agent(TARGET),
+            "flow.instantiate",
+            json!({"template":"synthetic-self","version":1,"params":{"every":"15m"},"expires_in":"1h"}),
+        )
+        .unwrap()["flow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let overview = op(&f, "flow.overview", json!({}));
+    let row = overview["flows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["flow_id"] == flow_id.as_str())
+        .expect("instance is listed");
+    assert_eq!(row["owner"], TARGET);
+    assert_eq!(row["audience"], json!({"kind":"agent","id":TARGET}));
+    // The `$params` slot in the trigger renders resolved too, so no
+    // placeholder of either kind reaches the reader through this entry.
+    assert_eq!(row["trigger"], "every 15 minutes");
+    assert!(
+        !serde_json::to_string(row).unwrap().contains("$self"),
+        "overview row leaks a placeholder: {row}"
+    );
+    let detail = op(&f, "flow.details", json!({"flow_id":flow_id}));
+    assert_eq!(detail["owner"], TARGET);
+    assert_eq!(detail["audience"], json!({"kind":"agent","id":TARGET}));
+    assert!(ids(&op(&f, "flow.overview", json!({"agent_id":TARGET}))).contains(&flow_id.as_str()));
+}

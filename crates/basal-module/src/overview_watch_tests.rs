@@ -494,6 +494,39 @@ fn overview_watch_large_answer_uses_hint_digest() {
     );
 }
 
+#[tokio::test]
+async fn overview_watch_self_audience_snapshot_shows_owner_agent() {
+    // The watch snapshot carries the same projected entries as flow.overview,
+    // so a `$self`-audience instance must arrive with its agent id there too.
+    // The row below mirrors an instance: the stored manifest keeps the
+    // placeholder while flows.owner names the instance's agent.
+    let f = Fixture::new();
+    let manifest = json!({"id":"flow-watch-self","version":1,"title":"Synthetic self flow",
+        "purpose":"A test flow.","explanation":"Exercises self-audience projection.",
+        "trigger":{"events":[{"module":"plexus","name":"pull_request_review","version":1}]},
+        "audience":{"kind":"agent","id":"$self"},
+        "sinks":[{"agent":"$audience","digest_max":"piggyback"}],"ops":[]});
+    f.module.rt.store().write(|tx| {
+        tx.execute("INSERT INTO flows(flow_id,owner,state,approved_version,created_at) VALUES ('flow-watch-self','agent_watch','enabled',1,?1)", rusqlite::params![T0])?;
+        tx.execute("INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,state,installed_at,approved_at,approval_ref,approval_kind) VALUES ('flow-watch-self',1,zeroblob(32),?1,'return 1;','agent_watch','approved',?2,?2,'synthetic','card')",rusqlite::params![manifest.to_string(),T0])?;
+        Ok(())
+    }).unwrap();
+    let mut harness = f.harness().await;
+    let route = route(&mut harness, 1, Principal::Direct, "ckdesk", true).await;
+    let corr = request(&mut harness, route, "flow.overview_watch", json!({})).await;
+    let frame = snapshot(&mut harness, corr).await;
+    let row = frame["body"]["flows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["flow_id"] == "flow-watch-self")
+        .expect("instance is listed");
+    assert_eq!(row["owner"], "agent_watch");
+    assert_eq!(row["audience"], json!({"kind":"agent","id":"agent_watch"}));
+    cancel(&mut harness, route, corr).await;
+    harness.shutdown().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn overview_watch_vectors_match_real_handler_and_sha256sums() {
     let f = Fixture::new();
