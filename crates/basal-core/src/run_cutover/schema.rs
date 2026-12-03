@@ -25,7 +25,7 @@ pub(crate) const FRESH_BOOTSTRAP: Migration = Migration {
     version: 1,
     statements: concat!(
         include_str!("initial_schema_v1.sql"),
-        "INSERT INTO meta(key,value) VALUES('approvals_import_done','1');\n",
+        "INSERT INTO meta(key,value) VALUES('fresh_bootstrap','1');\n",
     ),
 };
 

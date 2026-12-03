@@ -12,7 +12,6 @@ newline; `SHA256SUMS` covers those complete files.
 | `agent-update-v2.json` | The same agent updates the approved flow to version 2, with a `changes` note and a comparison against version 1. |
 | `flow-secrets.json` | A flow declares two secrets. The stand-in vault returns deterministic approval statements in the `ck-secret-flow-statement/v3` format, bound to the install identity. The card carries their original base64url strings and request IDs. |
 | `package-register.json` | Prefrontal registers a reusable template with `package.register`; basal files a `package` card. |
-| `switch-refile-agent.json` | Basal imports a pending flow and the switch re-file worker files attempt 5. With no live install scope, the card identifies the author by the agent ID and display name from the registry. |
 | `operator-install.json` | An operator calls `flow.install`; the card identifies the operator as its author. |
 | `max-explanation.json` | An agent submits 1,500 four-byte Unicode scalar values, totaling 6,000 UTF-8 bytes. The manifest limit is 1,500 scalar values, so an 8,192-byte explanation cannot be filed. |
 

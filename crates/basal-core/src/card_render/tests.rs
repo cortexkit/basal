@@ -58,14 +58,6 @@ fn approval_wording_addresses_operator_as_you() {
             },
             "Scoped Agent (verified)",
         ),
-        (
-            Author::Agent {
-                id: "ag_saved",
-                name: Some("Saved Agent"),
-                saved_wire: None,
-            },
-            "Saved Agent (verified)",
-        ),
     ] {
         let rendered = flow(
             &input,

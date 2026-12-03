@@ -5,12 +5,8 @@
 //! route: this process is a plain local client, so its routes are `direct`;
 //! calls relayed through the callosum stub arrive as `reserved:callosum`.
 //!
-//! The suite acts as its test agent the way a head does in production: it
-//! calls core's `flow.relay` on a route bound with the head's harness and
-//! session, and core sends the call on to basal on a route the daemon stamps
-//! with the head's scope. Codemode instead uses core's `session.scope_identity`
-//! query and opens a tool route under that returned agent selector, as the
-//! OpenCode host does. The suite never registers scopes or constructs stamps.
+//! Agent calls use the selector returned by core's `session.scope_identity`
+//! query, as the OpenCode host does. The suite never constructs a scope stamp.
 
 use std::path::Path;
 use std::time::Duration;
@@ -35,50 +31,6 @@ impl std::fmt::Display for Refusal {
 
 pub type Reply = Result<Value, Refusal>;
 
-/// How core's `flow.relay` answered one call.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Relayed {
-    /// basal answered: its result, as core passed it on (`outcome: reply`).
-    Reply(Value),
-    /// basal refused: its code and message, as core passed them on
-    /// (`outcome: refused`).
-    Refused(Refusal),
-    /// The call failed before basal answered: core's own refusal (an Error
-    /// frame such as `flow_caller_not_registered` or `invalid_request`), a
-    /// transport failure, or a result that is neither outcome.
-    NotRelayed(Refusal),
-}
-
-impl Relayed {
-    /// The relay's answer as JSON evidence, naming which of the three it was.
-    pub fn evidence(&self) -> Value {
-        match self {
-            Self::Reply(value) => json!({ "reply": value }),
-            Self::Refused(r) => json!({ "refused": { "code": r.code, "message": r.message } }),
-            Self::NotRelayed(r) => {
-                json!({ "not_relayed": { "code": r.code, "message": r.message } })
-            }
-        }
-    }
-
-    /// basal's result, if basal answered.
-    pub fn reply(&self) -> Option<&Value> {
-        match self {
-            Self::Reply(value) => Some(value),
-            _ => None,
-        }
-    }
-
-    /// The answer as a plain [`Reply`]: basal's result, or whichever refusal
-    /// came back, basal's or core's.
-    pub fn into_reply(self) -> Reply {
-        match self {
-            Self::Reply(value) => Ok(value),
-            Self::Refused(r) | Self::NotRelayed(r) => Err(r),
-        }
-    }
-}
-
 /// The reply as JSON evidence: `{"ok": result}` or `{"refused": {code, message}}`.
 pub fn evidence(reply: &Reply) -> Value {
     match reply {
@@ -92,10 +44,8 @@ pub struct Client {
     timeout: Duration,
 }
 
-/// How long the suite waits for one `flow.relay` answer. Core bounds a relay
-/// call by its own route-open and call timeouts, and resends once on a lost
-/// route, so its answer can take longer than a direct call's.
-const RELAY_TIMEOUT: Duration = Duration::from_secs(150);
+/// Scoped calls can wait for an install dry run or a worker program.
+const SCOPED_CALL_TIMEOUT: Duration = Duration::from_secs(150);
 
 impl Client {
     pub async fn connect(connection_file: &Path, timeout: Duration) -> Result<Self, String> {
@@ -119,9 +69,9 @@ impl Client {
         }
     }
 
-    fn relay_options(&self) -> CallOptions {
+    fn scoped_options(&self) -> CallOptions {
         CallOptions {
-            timeout: RELAY_TIMEOUT,
+            timeout: SCOPED_CALL_TIMEOUT,
             route_retry_deadline: self.timeout,
             ..Default::default()
         }
@@ -158,72 +108,92 @@ impl Client {
         selector: Value,
         request: Value,
     ) -> Reply {
+        self.request_scoped(
+            RouteTarget::ToolProvider {
+                module_id: module.into(),
+            },
+            identity,
+            selector,
+            serde_json::to_vec(&request).unwrap(),
+            decode_tool,
+        )
+        .await
+    }
+
+    async fn request_scoped(
+        &self,
+        target: RouteTarget,
+        identity: &BindIdentity,
+        selector: Value,
+        request: Vec<u8>,
+        decode: fn(Result<Vec<u8>, CallError>) -> Reply,
+    ) -> Reply {
         let selector = serde_json::from_value(selector).map_err(|e| Refusal {
             code: "invalid_selector".into(),
             message: e.to_string(),
         })?;
         let route = self
             .consumer
-            .open_route_scoped(
-                RouteTarget::ToolProvider {
-                    module_id: module.into(),
-                },
-                identity.clone(),
-                selector,
-                self.relay_options(),
-            )
+            .open_route_scoped(target, identity.clone(), selector, self.scoped_options())
             .await
             .map_err(refusal)?;
         let reply = self
             .consumer
-            .request(
-                &route,
-                serde_json::to_vec(&request).unwrap(),
-                self.relay_options(),
-            )
+            .request(&route, request, self.scoped_options())
             .await;
         let _ = self.consumer.close_handle(&route, Default::default()).await;
-        decode_tool(reply)
+        decode(reply)
     }
 
-    /// One `flow` tool call as a head makes it: core's `flow.relay` on a
-    /// route bound with `head`, the head's own harness and session. Core
-    /// takes the caller from that bind identity, so no caller goes in the
-    /// params; `arguments` are basal's own params for `action`.
-    pub async fn relay(&self, head: &BindIdentity, action: &str, arguments: Value) -> Relayed {
-        let module = basal_host::core_identity::CORE_MODULE;
-        let reply = self
-            .consumer
-            .call(
-                target(module),
-                head.clone(),
-                body(
-                    "flow.relay",
-                    json!({ "action": action, "arguments": arguments }),
-                ),
-                self.relay_options(),
-            )
-            .await;
-        let result = match decode(reply) {
-            Ok(result) => result,
-            Err(refusal) => return Relayed::NotRelayed(refusal),
-        };
-        match result["outcome"].as_str() {
-            Some("reply") if result.get("reply").is_some() => {
-                Relayed::Reply(result["reply"].clone())
-            }
-            Some("refused") => Relayed::Refused(Refusal {
-                code: result["error"]["code"]
-                    .as_str()
-                    .unwrap_or("unknown")
-                    .to_owned(),
-                message: result["error"]["message"].as_str().unwrap_or("").to_owned(),
-            }),
-            _ => Relayed::NotRelayed(Refusal {
-                code: "unknown_relay_outcome".into(),
-                message: result.to_string(),
-            }),
+    /// Exercise basal as a registered head. Installs send the fixture's inline
+    /// bytes to management; other actions use the agent-facing tool.
+    pub async fn flow(
+        &self,
+        head: &BindIdentity,
+        session: &str,
+        action: &str,
+        mut arguments: Value,
+    ) -> Reply {
+        let selector = self.head_scope(head, session).await?;
+        if action == "install" {
+            return self
+                .request_scoped(
+                    target("basal"),
+                    head,
+                    selector,
+                    body("flow.install", arguments),
+                    decode,
+                )
+                .await;
         }
+        arguments["action"] = json!(action);
+        let result = self
+            .tool_scoped(
+                "basal",
+                head,
+                selector,
+                json!({"name":"flow", "arguments":arguments}),
+            )
+            .await?;
+        result
+            .get("structuredContent")
+            .filter(|value| value.is_object())
+            .cloned()
+            .ok_or_else(|| Refusal {
+                code: "missing_flow_result".into(),
+                message: result.to_string(),
+            })
+    }
+
+    /// Resolve a current selector using the same bind as the registered head.
+    pub async fn head_scope(&self, head: &BindIdentity, session: &str) -> Reply {
+        self.call(
+            basal_host::core_identity::CORE_MODULE,
+            head,
+            "session.scope_identity",
+            json!({"harness":"opencode", "session":session}),
+        )
+        .await
     }
 
     /// A call relayed through the callosum stub: the stub's own route to its

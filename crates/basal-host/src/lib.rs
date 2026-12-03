@@ -21,7 +21,6 @@
 //! - the provider returns a typed unsent refusal ([`TransportError::Refused`]);
 //!   the runtime can defer readiness failures without inventing an outcome.
 
-pub mod approvals_export;
 pub mod builtins;
 pub mod catalog;
 pub mod catalog_snapshot;

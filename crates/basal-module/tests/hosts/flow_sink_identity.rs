@@ -161,7 +161,6 @@ fn seed(rt: &Runtime, flow: &str, author: &str, grants: Value, instance: bool) -
     let hash = basal_core::ids::code_hash(SCRIPT, &manifest_text);
     let install = format!("install-{flow}");
     rt.store().write(|tx| {
-        tx.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('approvals_import_done','1')", [])?;
         if instance {
             tx.execute("INSERT INTO package_versions(package,version,script,manifest,code_hash,registered_at)
                 VALUES('parent',1,?1,?2,?3,0)", params![SCRIPT, manifest_text, hash.as_slice()])?;

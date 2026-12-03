@@ -251,13 +251,8 @@ impl Module {
         .map_err(|e| format!("configuring recovered flow runtime: {e}"))?;
         rt.recover()
             .map_err(|e| format!("requeueing recovered flow runs: {e}"))?;
-        let imported = rt
-            .approvals_import_done()
-            .map_err(|e| format!("reading approvals import marker: {e}"))?;
-        if imported {
-            rt.recover_unprepared_install_attempts()
-                .map_err(|e| format!("recovering unsent install attempts: {e}"))?;
-        }
+        rt.recover_unprepared_install_attempts()
+            .map_err(|e| format!("recovering unsent install attempts: {e}"))?;
         let scheduler = rt
             .scheduler()
             .map_err(|e| format!("building scheduler: {e}"))?;
@@ -287,10 +282,6 @@ impl Module {
             fatal: fatal.clone(),
             serial: Mutex::new(()),
         });
-        engine.stage_approval_switch(
-            (!imported).then(|| hosts.transport.clone()),
-            install_filer.clone(),
-        );
         engine.stage_identity_watch(hosts.transport.clone());
         engine.stage_flow_scope_authority(hosts.transport.clone());
         let decisions = Arc::new(DecisionApplier {

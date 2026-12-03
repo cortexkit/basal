@@ -295,15 +295,6 @@ fn local_gate(conn: &Connection, live: &LiveRun) -> Result<Gate> {
     if crate::run_removal::removed(conn, live)? {
         return Ok(Gate::Removed);
     }
-    let imported = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM meta WHERE key='approvals_import_done' AND value='1')",
-        [],
-        |r| r.get::<_, bool>(0),
-    )?;
-    if !imported {
-        return Ok(Gate::Deferred);
-    }
-
     let flow = &live.flow_id;
     let version = live.flow_version;
     if let Some(detail) = crate::install::revocation(conn, flow, version)? {

@@ -3,31 +3,13 @@
 //! (codemode runs' 24-hour pruning included), install-gate retry or pool
 //! timer, and whether any consent card is open.
 
-use basal_host::consent::InstallKind;
-use rusqlite::OptionalExtension;
-
-use crate::{Result, Runtime, switch_refile::Refile};
+use crate::{Result, Runtime};
 
 // A flow frozen by a move waits without waking the engine.
 const NEXT_SCHEDULE: &str = "SELECT MIN(next_due_ms) FROM schedules WHERE state='active' \
     AND flow_id NOT IN (SELECT flow_id FROM agent_move_held_flows)";
 
 impl Runtime {
-    /// The dedicated switch worker owns these timers; the activation loop
-    /// must not wake repeatedly for work it cannot service.
-    pub fn next_switch_refile(&self) -> Result<Option<(Refile, Option<i64>)>> {
-        self.store().read(|c| Ok(c.query_row(
-            "SELECT kind,id,version,retry_at FROM owed_card_refiles ORDER BY retry_at,enrolled_at_ms,kind,id,version LIMIT 1",
-            [], |row| {
-                let kind = match row.get_ref(0)?.as_str()? {
-                    "flow" => InstallKind::Flow,
-                    _ => InstallKind::Package,
-                };
-                Ok((Refile::new(kind, row.get_ref(1)?.as_str()?, row.get(2)?), row.get(3)?))
-            },
-        ).optional()?))
-    }
-
     /// Earliest durable timer, retention pass, install-gate retry, or pool
     /// timer, on the runtime clock. Pending work is signalled separately:
     /// including it here would spin while all activation slots are occupied.

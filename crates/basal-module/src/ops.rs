@@ -51,7 +51,6 @@ use basal_core::cards::{Filing, FilingAttempt};
 use basal_core::manifest::{Audience, Manifest, ManifestError, duration_ms};
 use basal_core::packages::{CatalogPinState, PackageError, PackageReconciler, PackageRegistrar};
 use basal_core::persona::{Persona, PersonaSource, PersonaStatus};
-use basal_core::switch_refile::{Refile, Subject};
 use basal_core::{Actor, CoreError, InstallError, InstallRequest, Resolution};
 use basal_host::consent::{InstallKind, PreparedStatement};
 use basal_host::{ConsentError, HostOutcome, InstallCard};
@@ -729,14 +728,7 @@ impl Module {
         let p: Params = serde_json::from_value(params).map_err(invalid_params)?;
         self.rt
             .revoked_install_ids(p.after.as_deref(), p.limit)
-            .map_err(|e| self.core_error(e))?
-            .ok_or_else(|| {
-                OpError::new(
-                    "import_pending",
-                    "retry after basal imports historical revocations",
-                )
-                .with_detail(Some(json!({"retryable":true})))
-            })
+            .map_err(|e| self.core_error(e))
     }
 
     fn template_error(&self, error: basal_core::templates::TemplateError) -> OpError {
@@ -871,7 +863,6 @@ impl Module {
                     } else {
                         PackageRegistrar::Reconciler(reconciler()?)
                     };
-                    self.require_approvals_import()?;
                     if let Some(catalog) = params.get("catalog") {
                         if *caller != Caller::Core {
                             return Err(invalid_params("only core may supply catalog"));
@@ -931,9 +922,6 @@ impl Module {
                 let sent_persona = params.get("persona").is_some();
                 let (reconciler, p) = (|| {
                     let reconciler = reconciler()?;
-                    if sent_persona {
-                        self.require_approvals_import()?;
-                    }
                     let p: Ensure = serde_json::from_value(params).map_err(invalid_params)?;
                     self.rt
                         .check_package_instance_owner(reconciler, &p.package)
@@ -980,7 +968,6 @@ impl Module {
         if *caller != Caller::Core {
             return Err(OpError::not_permitted("package.catalog_status", caller));
         }
-        self.require_approvals_import()?;
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Params {
@@ -1106,20 +1093,6 @@ impl Module {
         }
     }
 
-    fn require_approvals_import(&self) -> Result<(), OpError> {
-        if self
-            .rt
-            .approvals_import_done()
-            .map_err(|e| self.core_error(e))?
-        {
-            Ok(())
-        } else {
-            Err(consent_unavailable(
-                "retry after basal imports historical approvals",
-            ))
-        }
-    }
-
     fn op_install(&self, caller: &Caller, params: Value) -> OpResult {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -1215,7 +1188,6 @@ impl Module {
             }
         };
 
-        self.require_approvals_import()?;
         self.refuse_moving(&author)?;
         // Read the display name before the install writes to the store. A
         // registry outage must not prevent an admitted agent from installing.
@@ -1275,7 +1247,7 @@ impl Module {
         let filer = &self.install_filer;
         let _filing = basal_proto::util::lock(&filer.serial);
         let filing =
-            filer.prepare_flow_filing(author, manifest, request, &installed, policy_facts, None)?;
+            filer.prepare_flow_filing(author, manifest, request, &installed, policy_facts)?;
         filer.finish_filing(
             InstallKind::Flow,
             &installed.flow_id,
@@ -1307,19 +1279,14 @@ impl Module {
     ) -> OpResult {
         let filer = &self.install_filer;
         let _filing = basal_proto::util::lock(&filer.serial);
-        let filing = filer.prepare_package_filing(
-            id,
-            version,
-            || {
-                if !validated_for_card {
-                    self.rt
-                        .validate_package_for_card(id, version)
-                        .map_err(|e| self.package_error(e))?;
-                }
-                Ok(())
-            },
-            None,
-        )?;
+        let filing = filer.prepare_package_filing(id, version, || {
+            if !validated_for_card {
+                self.rt
+                    .validate_package_for_card(id, version)
+                    .map_err(|e| self.package_error(e))?;
+            }
+            Ok(())
+        })?;
         let mut reply =
             filer.finish_filing(InstallKind::Package, id, version, hash, new, filing)?;
         reply
@@ -1367,17 +1334,11 @@ impl Module {
         }
 
         let outcome = (|| {
-            self.require_approvals_import()?;
-            let filing = filer.prepare_package_filing(
-                package,
-                version,
-                || {
-                    self.rt
-                        .validate_package_for_card(package, version)
-                        .map_err(|e| self.package_error(e))
-                },
-                None,
-            )?;
+            let filing = filer.prepare_package_filing(package, version, || {
+                self.rt
+                    .validate_package_for_card(package, version)
+                    .map_err(|e| self.package_error(e))
+            })?;
             // Preparing a card may have waited on a provider while the package
             // gained a newer approval or the visited version left pending.
             match pending()? {
@@ -1385,7 +1346,7 @@ impl Module {
                 Some(true) => return Ok(Some(PersonaCardOutcome::Stale)),
                 Some(false) => {}
             }
-            let (filing, sent_here) = filer.send_filing(filing, None)?;
+            let (filing, sent_here) = filer.send_filing(filing)?;
             Ok(match filing {
                 _ if sent_here => Some(PersonaCardOutcome::Filed),
                 Filing::Filed(_) => Some(PersonaCardOutcome::CardRaised),
@@ -1407,110 +1368,6 @@ impl Module {
 }
 
 impl InstallFiler {
-    pub(crate) fn try_refile(&self, refile: &Refile) -> basal_core::Result<()> {
-        let _filing = basal_proto::util::lock(&self.serial);
-        let Some(subject) = self.rt.claim_switch_refile(refile)? else {
-            return Ok(());
-        };
-        let result = match refile.kind {
-            InstallKind::Flow => self.refile_flow(refile, &subject),
-            InstallKind::Package => self.refile_package(refile),
-        };
-        if let Err(error) = result {
-            // Filing dispositions and prepared-attempt refusals are recorded
-            // by the shared filer. These refusals can precede reservation.
-            if matches!(
-                error.code.as_str(),
-                "approval_text_too_long" | "author_retired"
-            ) {
-                self.rt.drop_switch_refile(refile, &error.code)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn refile_flow(&self, refile: &Refile, subject: &Subject) -> Result<(), OpError> {
-        let profile = match subject.author.as_str() {
-            "operator" | LOCAL_AUTHOR => None,
-            id => Some(
-                self.catalog
-                    .agent_profile(id)
-                    .map_err(|error| agent_registry_unavailable(&error))?
-                    .ok_or_else(|| {
-                        OpError::new(
-                            "author_retired",
-                            "the author is not in the live agent registry",
-                        )
-                    })?,
-            ),
-        };
-        let mut filing = self
-            .rt
-            .install_filing(refile.kind, &refile.id, refile.version)
-            .map_err(|e| self.install_error(e))?;
-        if matches!(filing, Filing::New) {
-            let stored = self.refile_versions(refile)?;
-            let manifest = Manifest::parse_stored(&stored.manifest)
-                .map_err(|e| self.core_error(CoreError::Corrupt(e.to_string())))?;
-            let request = InstallRequest {
-                script: stored.script,
-                manifest: stored.manifest,
-                author: subject.author.clone(),
-                loop_override: false,
-            };
-            let installed = basal_core::Installed {
-                flow_id: refile.id.clone(),
-                version: refile.version,
-                code_hash: subject.code_hash,
-                warnings: Vec::new(),
-                new: false,
-            };
-            let author = match subject.author.as_str() {
-                "operator" => card_render::Author::Operator,
-                LOCAL_AUTHOR => card_render::Author::Local,
-                id => card_render::Author::Agent {
-                    id,
-                    name: profile.as_ref().and_then(|profile| profile.name.as_deref()),
-                    saved_wire: subject.wire_author.as_ref(),
-                },
-            };
-            filing = self.prepare_flow_filing(
-                author,
-                &manifest,
-                &request,
-                &installed,
-                Vec::new(),
-                Some(refile),
-            )?;
-        }
-        self.send_filing(filing, Some(refile))?;
-        Ok(())
-    }
-
-    fn refile_package(&self, refile: &Refile) -> Result<(), OpError> {
-        let filing = self.prepare_package_filing(
-            &refile.id,
-            refile.version,
-            || {
-                self.refile_versions(refile)?;
-                Ok(())
-            },
-            Some(refile),
-        )?;
-        self.send_filing(filing, Some(refile))?;
-        Ok(())
-    }
-
-    fn refile_versions(&self, refile: &Refile) -> Result<CardVersions, OpError> {
-        let stored = self.card_versions(refile.kind, &refile.id, refile.version)?;
-        card_render::check_stored_text(
-            &stored.manifest,
-            stored.earlier || stored.approved.is_some(),
-        )
-        .map_err(|e| OpError::new(e.code, e.message))?;
-        Ok(stored)
-    }
-
     fn begin_filing(
         &self,
         kind: InstallKind,
@@ -1518,36 +1375,10 @@ impl InstallFiler {
         version: u32,
         provider: &str,
         fields: &Value,
-        refile: Option<&Refile>,
     ) -> Result<Filing, OpError> {
-        match refile {
-            Some(refile) => self.rt.begin_switch_refile(refile, provider, fields),
-            None => self
-                .rt
-                .begin_install_filing(kind, id, version, provider, fields),
-        }
-        .map_err(|e| self.filing_error(kind, e))
-    }
-
-    fn fail_preparation(&self, attempt: &FilingAttempt, error: &OpError) -> Result<(), OpError> {
-        let refusal = matches!(
-            error.code.as_str(),
-            "invalid_params"
-                | "limit_exceeded"
-                | "not_found"
-                | "secret_setup_incomplete"
-                | "secret_statement_mismatch"
-                | "approval_text_too_long"
-        )
-        .then_some(error.code.as_str());
-        let finished = self
-            .rt
-            .finish_refile_preparation(attempt, refusal)
-            .map_err(|e| self.core_error(e))?;
-        if !finished && attempt.kind == InstallKind::Flow {
-            self.abandon_flow_preparation(attempt)?;
-        }
-        Ok(())
+        self.rt
+            .begin_install_filing(kind, id, version, provider, fields)
+            .map_err(|e| self.filing_error(kind, e))
     }
 
     fn prepare_flow_filing(
@@ -1557,7 +1388,6 @@ impl InstallFiler {
         request: &InstallRequest,
         installed: &basal_core::Installed,
         policy_facts: Vec<Value>,
-        refile: Option<&Refile>,
     ) -> Result<Filing, OpError> {
         let id = &installed.flow_id;
         let version = installed.version;
@@ -1590,7 +1420,7 @@ impl InstallFiler {
             if !policy_facts.is_empty() {
                 fields["policy_facts"] = json!(policy_facts);
             }
-            filing = self.begin_filing(kind, id, version, &provider, &fields, refile)?;
+            filing = self.begin_filing(kind, id, version, &provider, &fields)?;
             if let Filing::Send(attempt) = &filing
                 && attempt.request.is_none()
             {
@@ -1598,7 +1428,7 @@ impl InstallFiler {
                 let (params, statements) = match prepared {
                     Ok(prepared) => prepared,
                     Err(error) => {
-                        self.fail_preparation(attempt, &error)?;
+                        self.abandon_flow_preparation(attempt)?;
                         return Err(error);
                     }
                 };
@@ -1717,7 +1547,6 @@ impl InstallFiler {
         id: &str,
         version: u32,
         validate_new: impl FnOnce() -> Result<(), OpError>,
-        refile: Option<&Refile>,
     ) -> Result<Filing, OpError> {
         let kind = InstallKind::Package;
         let mut filing = self
@@ -1734,7 +1563,7 @@ impl InstallFiler {
             let (provider, catalog) = self.consent.install_catalog().map_err(consent_refusal)?;
             let stored = self.card_versions(kind, id, version)?;
             if new {
-                filing = self.begin_filing(kind, id, version, &provider, &Value::Null, refile)?;
+                filing = self.begin_filing(kind, id, version, &provider, &Value::Null)?;
             }
             if let Filing::Send(attempt) = &filing
                 && attempt.request.is_none()
@@ -1744,14 +1573,8 @@ impl InstallFiler {
                         "the consent provider changed before filing",
                     ));
                 }
-                let params = match card_render::package(&stored.render(attempt, &catalog)) {
-                    Ok(params) => params,
-                    Err(error) => {
-                        let error = OpError::new(error.code, error.message);
-                        self.fail_preparation(attempt, &error)?;
-                        return Err(error);
-                    }
-                };
+                let params = card_render::package(&stored.render(attempt, &catalog))
+                    .map_err(|error| OpError::new(error.code, error.message))?;
                 self.rt
                     .store_install_request(attempt, &params, &[])
                     .map_err(|e| self.core_error(e))?;
@@ -1792,21 +1615,16 @@ impl InstallFiler {
         }).map_err(|e| self.core_error(e))
     }
 
-    fn send_filing(
-        &self,
-        mut filing: Filing,
-        refile: Option<&Refile>,
-    ) -> Result<(Filing, bool), OpError> {
+    fn send_filing(&self, mut filing: Filing) -> Result<(Filing, bool), OpError> {
         let mut sent_here = false;
         if let Filing::Send(attempt) = &filing {
             let kind = attempt.kind;
             let id = &attempt.card.flow_id;
             let version = attempt.card.version;
-            let request = match refile {
-                Some(refile) => self.rt.mark_switch_refile_sending(attempt, refile),
-                None => self.rt.mark_install_sending(attempt),
-            }
-            .map_err(|e| self.core_error(e))?;
+            let request = self
+                .rt
+                .mark_install_sending(attempt)
+                .map_err(|e| self.core_error(e))?;
             if let Some(request) = request {
                 let local_card = InstallCard {
                     card_id: attempt.card.card_id.clone(),
@@ -1861,7 +1679,7 @@ impl InstallFiler {
         new: bool,
         filing: Filing,
     ) -> OpResult {
-        let (filing, _) = self.send_filing(filing, None)?;
+        let (filing, _) = self.send_filing(filing)?;
         let mut deferred_attempt = None;
         let (state, card, outcome, approval, install_id) = match filing {
             Filing::Approved { card, approval } => {

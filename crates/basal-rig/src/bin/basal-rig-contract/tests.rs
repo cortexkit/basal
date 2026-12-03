@@ -1,69 +1,42 @@
 use super::*;
 
 #[test]
-fn card_settlement_requires_core_row_delivered_hint_and_basal_decision() {
-    let core = json!({"state":"executed","code_hash":"hash","installed_hash":"hash","approved_at_ms":10,
-        "hint_state":"executed","hint_delivered_at_ms":11});
-    let basal =
-        json!({"state":"approved","decided_at_ms":11,"approved_version":1,"flow_state":"enabled"});
-    assert!(card_decision_settled(
-        "approve", "hash", 1, false, &core, &basal
-    ));
-    for (field, value) in [
-        ("state", json!("sent")),
-        ("code_hash", json!("other")),
-        ("installed_hash", Value::Null),
-        ("approved_at_ms", Value::Null),
-        ("hint_state", json!("declined")),
-        ("hint_delivered_at_ms", Value::Null),
-    ] {
-        let mut bad = core.clone();
-        bad[field] = value;
-        assert!(
-            !card_decision_settled("approve", "hash", 1, false, &bad, &basal),
-            "core {field}"
-        );
-    }
+fn card_settlement_requires_the_committed_basal_decision() {
+    let basal = json!({"state":"approved","decided_at_ms":11,"approved_at_ms":11,
+        "approved_version":1,"flow_state":"enabled","code_hash":"hash"});
+    assert!(card_decision_settled("approve", "hash", 1, false, &basal));
     for (field, value) in [
         ("state", json!("pending")),
+        ("code_hash", json!("other")),
         ("decided_at_ms", Value::Null),
+        ("approved_at_ms", Value::Null),
         ("approved_version", json!(2)),
         ("flow_state", json!("unapproved")),
     ] {
         let mut bad = basal.clone();
         bad[field] = value;
         assert!(
-            !card_decision_settled("approve", "hash", 1, false, &core, &bad),
+            !card_decision_settled("approve", "hash", 1, false, &bad),
             "basal {field}"
         );
     }
     let mut paused = basal.clone();
     paused["flow_state"] = json!("disabled");
-    assert!(card_decision_settled(
-        "approve", "hash", 1, true, &core, &paused
-    ));
-    assert!(!card_decision_settled(
-        "approve", "hash", 1, false, &core, &paused
-    ));
-    let declined_core = json!({"state":"declined","code_hash":"hash","installed_hash":null,"hint_state":"declined","hint_delivered_at_ms":12});
-    let declined_basal = json!({"state":"declined","decided_at_ms":12,"approved_version":null,"flow_state":"enabled"});
+    assert!(card_decision_settled("approve", "hash", 1, true, &paused));
+    assert!(!card_decision_settled("approve", "hash", 1, false, &paused));
+    let declined_basal = json!({"state":"declined","code_hash":"hash","decided_at_ms":12,
+        "approved_at_ms":null,"approved_version":null,"flow_state":"enabled"});
     assert!(card_decision_settled(
         "decline",
         "hash",
         1,
         false,
-        &declined_core,
         &declined_basal
     ));
     let mut rejected = declined_basal.clone();
     rejected["state"] = json!("rejected");
     assert!(!card_decision_settled(
-        "decline",
-        "hash",
-        1,
-        false,
-        &declined_core,
-        &rejected
+        "decline", "hash", 1, false, &rejected
     ));
 }
 

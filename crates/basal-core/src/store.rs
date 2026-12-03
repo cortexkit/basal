@@ -192,11 +192,11 @@ impl Store {
         };
         let has_meta = store.read(|c| Ok(has_table(c, "meta")?))?;
         if has_meta {
-            // A store killed after bootstrap but before open finished still
-            // gets the fresh run-log initialization path.
+            // A store killed after bootstrap but before its identity was saved
+            // is still fresh. Older builds used the approvals marker for this.
             store.fresh = store.read(|c| {
                 Ok(c.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM meta WHERE key='approvals_import_done' AND value='1')
+                    "SELECT EXISTS(SELECT 1 FROM meta WHERE key IN ('fresh_bootstrap','approvals_import_done') AND value='1')
                          AND NOT EXISTS(SELECT 1 FROM meta WHERE key='store_id')",
                     [],
                     |r| r.get(0),
@@ -546,13 +546,22 @@ mod approval_migrations {
             let conn = Connection::open(&db).unwrap();
             assert!(has_table(&conn, "meta").unwrap());
             assert!(!has_table(&conn, "flows").unwrap());
-            assert_import_done(&conn);
+            assert_no_import_marker(&conn);
+            assert!(
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM meta WHERE key='fresh_bootstrap' AND value='1')
+                         AND NOT EXISTS(SELECT 1 FROM meta WHERE key='store_id')",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap()
+            );
         }
         let store = Store::open(&db, Durability::default()).unwrap();
         assert!(store.is_fresh());
         store
             .read(|conn| {
-                assert_import_done(conn);
+                assert_no_import_marker(conn);
                 assert!(has_table(conn, "flows")?);
                 Ok(())
             })
@@ -561,7 +570,37 @@ mod approval_migrations {
         std::fs::remove_dir_all(path).unwrap();
     }
 
-    fn assert_import_done(conn: &Connection) {
+    #[test]
+    fn legacy_bootstrap_marker_survives_crash_before_store_id() {
+        // The old opener could commit this v1 batch and crash before saving
+        // store_id. Open those bytes as-is instead of modifying a new store.
+        const OLD_BOOTSTRAP: cortexkit_store::Migration = cortexkit_store::Migration {
+            version: 1,
+            statements: concat!(
+                include_str!("run_cutover/initial_schema_v1.sql"),
+                "INSERT INTO meta(key,value) VALUES('approvals_import_done','1');\n",
+            ),
+        };
+        let path = std::env::temp_dir().join(format!(
+            "basal-legacy-bootstrap-{}-{}",
+            std::process::id(),
+            system_now_ms(),
+        ));
+        let db = path.join("store.db");
+        {
+            let inner = open_sqlite(&descriptor(&db, STORE_OWNER_NAMESPACE)).unwrap();
+            inner.migrate(NAMESPACE, &[OLD_BOOTSTRAP]).unwrap();
+        }
+        let store = Store::open(&db, Durability::default()).unwrap();
+        assert!(store.is_fresh());
+        drop(store);
+        let reopened = Store::open(&db, Durability::default()).unwrap();
+        assert!(!reopened.is_fresh());
+        drop(reopened);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    fn assert_no_import_marker(conn: &Connection) {
         let done: Option<String> = conn
             .query_row(
                 "SELECT value FROM meta WHERE key='approvals_import_done'",
@@ -570,6 +609,6 @@ mod approval_migrations {
             )
             .optional()
             .unwrap();
-        assert_eq!(done.as_deref(), Some("1"));
+        assert_eq!(done, None);
     }
 }

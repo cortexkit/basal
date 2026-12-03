@@ -185,22 +185,10 @@ impl ScopePublisher {
             )
         })?;
         let now = rt.config.clock.now_ms();
-        let stored = rt.store().read(|conn| {
-            let imported: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='approvals_import_done' AND value='1')", [], |row| row.get(0))?;
-            if !imported { return Ok(None); }
-            source::all(conn, now).map(Some)
-        }).map_err(store_unavailable)?;
-        let Some(stored) = stored else {
-            // Store wakeups retry this case as soon as the import commits.
-            return Ok(vec![(
-                scope_issue(
-                    "scope_import_pending",
-                    "The approval baseline has not been imported.",
-                    None,
-                ),
-                true,
-            )]);
-        };
+        let stored = rt
+            .store()
+            .read(|conn| source::all(conn, now))
+            .map_err(store_unavailable)?;
         let catalog_error = |error| publication_error(error, "scope_catalog_unavailable");
         let catalog = transport.catalog_snapshot().map_err(catalog_error)?;
         let catalog = if session.synced {

@@ -65,7 +65,7 @@ pub const OPERATIONS: &[(&str, ManagementOperationKind, &str)] = &[
     (
         "flow.revoked_install_ids",
         ManagementOperationKind::Query,
-        "Page revoked install ids in revocation order using an opaque cursor; prefrontal only. Retry import_pending after import.",
+        "Page revoked install ids in revocation order using an opaque cursor; prefrontal only.",
     ),
     (
         "flow.instantiate",

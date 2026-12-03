@@ -483,12 +483,7 @@ pub(crate) fn filing(
             approval,
         });
     }
-    if let Some(approved) = stored.head.filter(|head| *head >= version)
-        && !crate::switch_refile::keeps_missing_proof(
-            conn,
-            &crate::switch_refile::Refile::new(kind, id, version),
-        )?
-    {
+    if let Some(approved) = stored.head.filter(|head| *head >= version) {
         return Err(InstallError::StaleVersion {
             flow_id: id.into(),
             version,
@@ -569,42 +564,9 @@ impl Runtime {
         provider: &str,
         card_text: &Value,
     ) -> std::result::Result<Filing, InstallError> {
-        self.begin_filing(kind, id, version, provider, card_text, false)
-    }
-
-    pub fn begin_switch_refile(
-        &self,
-        refile: &crate::switch_refile::Refile,
-        provider: &str,
-        card_text: &Value,
-    ) -> std::result::Result<Filing, InstallError> {
-        self.begin_filing(
-            refile.kind,
-            &refile.id,
-            refile.version,
-            provider,
-            card_text,
-            true,
-        )
-    }
-
-    fn begin_filing(
-        &self,
-        kind: InstallKind,
-        id: &str,
-        version: u32,
-        provider: &str,
-        card_text: &Value,
-        background: bool,
-    ) -> std::result::Result<Filing, InstallError> {
         let now = self.config().clock.now_ms();
         let (table, key) = table(kind);
         self.store().write(|tx| {
-            let refile = crate::switch_refile::Refile::new(kind, id, version);
-            let owed = crate::switch_refile::reservation(tx, &refile)?;
-            if background && !crate::switch_refile::still_eligible(tx, &refile, owed.as_ref())? {
-                return Ok(Ok(Filing::New));
-            }
             let current = match filing(tx, kind, id, version) {
                 Ok(current) => current,
                 Err(InstallError::Store(error)) => return Err(error),
@@ -615,7 +577,7 @@ impl Runtime {
             }
             let old = card_for(tx, kind, id, version)?;
             let mut stored = version_filing(tx, kind, id, version).map_err(|e| CoreError::Corrupt(e.to_string()))?;
-            if owed.is_none() && kind == InstallKind::Flow
+            if kind == InstallKind::Flow
                 && let Some(old_id) = old.as_ref().and_then(|card| card.install_id.as_deref())
                 && (stored.install_id.as_deref() == Some(old_id) || stored.install_id.is_none())
             {
@@ -635,8 +597,7 @@ impl Runtime {
                 }
             };
             let previous = old.as_ref().and_then(|card| card.attempt).max(stored.attempt).unwrap_or(0);
-            let attempt = owed.filter(|owed| owed.install_id == install_id && i64::from(owed.attempt) > previous)
-                .map(|owed| i64::from(owed.attempt)).or_else(|| previous.checked_add(1))
+            let attempt = previous.checked_add(1)
                 .and_then(|attempt| u32::try_from(attempt).ok())
                 .ok_or_else(|| CoreError::Corrupt("install attempt overflow".into()))?;
             let card_id = card_id(id, version, &stored.hash);
@@ -686,34 +647,10 @@ impl Runtime {
     /// Marks and returns the persisted request. An existing mark is proof of
     /// possible delivery, not proof that the previous process sent nothing.
     pub fn mark_install_sending(&self, attempt: &FilingAttempt) -> Result<Option<Value>> {
-        self.mark_filing_sending(attempt, None)
-    }
-
-    pub fn mark_switch_refile_sending(
-        &self,
-        attempt: &FilingAttempt,
-        refile: &crate::switch_refile::Refile,
-    ) -> Result<Option<Value>> {
-        self.mark_filing_sending(attempt, Some(refile))
-    }
-
-    fn mark_filing_sending(
-        &self,
-        attempt: &FilingAttempt,
-        refile: Option<&crate::switch_refile::Refile>,
-    ) -> Result<Option<Value>> {
         let (table, key) = table(attempt.kind);
         self.store().write(|tx| {
             if !current_attempt(tx, attempt)? {
                 return Ok(None);
-            }
-            if let Some(refile) = refile {
-                let owed = crate::switch_refile::reservation(tx, refile)?;
-                if !crate::switch_refile::still_eligible(tx, refile, owed.as_ref())?
-                    || !owed.is_some_and(|owed| owed.attempt == attempt.attempt && owed.install_id == attempt.install_id)
-                {
-                    return Ok(None);
-                }
             }
             tx.query_row(&format!("UPDATE {table} SET send_result=CASE WHEN sending=1 THEN 'unknown' ELSE send_result END,sending=1 \
                 WHERE {key}=?1 AND version=?2 AND attempt=?3 AND install_id=?4 AND request IS NOT NULL AND send_result IS NOT 'filed' RETURNING request"),
@@ -747,15 +684,7 @@ impl Runtime {
             if let Some("never_sent" | "refused") = actual.as_deref() {
                 let state = if sent == "refused" { "refused" } else { "withdrawn" };
                 finish_attempt(tx, attempt.kind, &attempt.card, state, None, now)?;
-                if sent == "refused" {
-                    crate::switch_refile::complete(tx, attempt.kind, &attempt.card, result.as_ref().err().and_then(WireError::refusal_code))?;
-                } else {
-                    crate::switch_refile::advance(tx, attempt.kind, &attempt.card)?;
-                }
                 return Ok(true);
-            }
-            if actual.as_deref() == Some("filed") {
-                crate::switch_refile::complete(tx, attempt.kind, &attempt.card, None)?;
             }
             Ok(false)
         })?;
@@ -784,15 +713,6 @@ fn current_card_attempt(conn: &Connection, attempt: &FilingAttempt) -> Result<bo
         WHERE c.{key}=?1 AND c.version=?2 AND c.attempt=?3 AND c.install_id=?4 AND c.state='pending' AND {pending} \
         AND c.install_id=v.install_id AND c.code_hash=v.code_hash)"),
         params![attempt.card.flow_id,attempt.card.version,attempt.attempt,attempt.install_id], |row| row.get(0))?)
-}
-
-pub(crate) fn has_stored_request(conn: &Connection, attempt: &FilingAttempt) -> Result<bool> {
-    let (table, key) = table(attempt.kind);
-    Ok(conn.query_row(
-        &format!("SELECT request IS NOT NULL FROM {table} WHERE {key}=?1 AND version=?2"),
-        params![attempt.card.flow_id, attempt.card.version],
-        |row| row.get(0),
-    )?)
 }
 
 pub(crate) fn finish_attempt(
@@ -942,7 +862,6 @@ impl Runtime {
                         continue;
                     }
                     finish_attempt(tx, kind, &card, "withdrawn", None, now)?;
-                    crate::switch_refile::advance(tx, kind, &card)?;
                 }
             }
             Ok(())
@@ -1005,7 +924,6 @@ impl Runtime {
         let (matched, changed, approved) = self.store().write(|tx| {
             let Some(card) = matched_card(tx, provider, answer)? else { return Ok((false, false, false)); };
             let Some(binding) = matched_open_attempt(tx, provider, answer, &card)? else { return Ok((true, false, false)); };
-            crate::switch_refile::complete(tx, answer.kind, &card, None)?;
             if !equal_binding(&binding, &card, answer)? {
                 finish_attempt(tx, answer.kind, &card, "refused", Some("binding_mismatch"), now)?;
                 return Ok((true, true, false));

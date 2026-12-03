@@ -4,11 +4,10 @@ mod common;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
+use basal_core::Store;
 use basal_core::card_render::{CARD_EXPLANATIONS, CARD_TEXT};
 use basal_core::manifest::MAX_EXPLANATION_CHARS;
-use basal_core::{InstallRequest, Store};
 use basal_host::MockCatalog;
 use basal_host::cingulate_consent::CingulateConsent;
 use basal_host::mock::MockHost;
@@ -29,7 +28,6 @@ const STATUS_REQUEST: &str = "01HF7YAT000000000000000002";
 #[derive(Default)]
 struct Wire {
     requests: Mutex<Vec<Value>>,
-    export: Mutex<Vec<Value>>,
 }
 
 impl Wire {
@@ -62,11 +60,6 @@ impl Transport for Wire {
                 Ok(json!({"elicitation_id":id}))
             }
             ("claustrum", "secret.request_flow_approval") => Ok(vault_reply(&params)),
-            ("prefrontal", "flow.approvals_export") => {
-                assert_eq!(params, json!({"limit":200}));
-                let records = self.export.lock().unwrap();
-                Ok(json!({"records":*records,"next":null}))
-            }
             _ => panic!("unexpected management call {provider}:{method}"),
         }
     }
@@ -163,61 +156,6 @@ fn install(f: &common::Fixture, caller: &Caller, manifest: &Value, script: &str)
     assert_eq!(reply["outcome"], "card_raised");
     assert_eq!(reply["new"], true);
     reply
-}
-
-fn switch_refile() -> Value {
-    let wire = Arc::new(Wire::default());
-    let f = fixture(&wire, Some(AGENT_NAME));
-    let rt = &f.module.rt;
-    let id = "sample-switch";
-    let installed = rt
-        .install(&InstallRequest {
-            script: SCRIPT.into(),
-            manifest: manifest(id, "Review the queue", "Checks the queue once an hour.")
-                .to_string(),
-            author: AGENT_ID.into(),
-            loop_override: false,
-        })
-        .unwrap();
-    *wire.export.lock().unwrap() = vec![
-        json!({"kind":"install_policy","self":"ask","workspace":"ask","net_hosts":[]}),
-        json!({"kind":"flow","flow_id":id,"version":1,"state":"pending","attempt":4,
-            "install_id":"00000000000000000000000000000001",
-            "code_hash":basal_core::ids::hex(&installed.code_hash)}),
-    ];
-    // The throwaway store starts with the import marked done. Clear that mark
-    // so the importer enrolls this migrated pending version before the worker runs.
-    rt.store()
-        .write(|tx| {
-            tx.execute("DELETE FROM meta WHERE key='approvals_import_done'", [])?;
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(
-        rt.import_approvals(wire.as_ref()).unwrap(),
-        basal_core::approvals_import::Outcome::Committed
-    );
-    assert_eq!(rt.approvals_import_diagnostics().unwrap().owed, 1);
-    assert!(wire.requests.lock().unwrap().is_empty());
-
-    let _engine = f.module.engine.spawn_loop();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while rt.approvals_import_diagnostics().unwrap().owed != 0 {
-        assert!(
-            Instant::now() < deadline,
-            "switch re-file worker did not finish"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let request = wire.take_request();
-    assert_eq!(request["params"]["binding"]["attempt"], 5);
-    assert_eq!(
-        request["params"]["flow_install"]["author"],
-        json!({
-            "kind":"agent","agent_id":AGENT_ID,"name":AGENT_NAME,
-        })
-    );
-    request
 }
 
 fn author_fact(request: &Value) -> &str {
@@ -343,11 +281,10 @@ fn filed_install_requests_match_tagged_vectors() {
         ("max-explanation.json", longest),
         ("operator-install.json", operator),
         ("package-register.json", package),
-        ("switch-refile-agent.json", switch_refile()),
     ]);
 }
 
-fn compare_vectors(vectors: [(&str, Value); 7]) {
+fn compare_vectors(vectors: [(&str, Value); 6]) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../test-vectors/basal-flow-install-cards-v1");
     let write = std::env::var("BASAL_WRITE_VECTORS").as_deref() == Ok("1");

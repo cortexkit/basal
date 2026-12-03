@@ -318,34 +318,35 @@ fn flow_enable_evidence_reads_basals_state_column() {
 }
 
 #[test]
-fn install_intent_reads_only_the_exact_flow_version_attempt_and_hash() {
+fn install_card_reads_only_the_exact_flow_version_attempt_and_hash() {
     let scratch = Scratch::new();
     let c = throwaway_connection(&scratch.0);
-    c.execute_batch("CREATE TABLE flow_install_intent(flow_id TEXT,version INTEGER,attempt INTEGER,code_hash TEXT,provider TEXT,request_json TEXT,state TEXT,elicitation_id TEXT);
-        INSERT INTO flow_install_intent VALUES ('flow',1,2,'hash','cingulate','{\"flow_install\":{\"manifest_json\":\"exact bytes\"}}','sent','el_exact');
-        INSERT INTO flow_install_intent VALUES ('other',1,2,'hash','cingulate','{}','sent','el_other');
-        INSERT INTO flow_install_intent VALUES ('flow',2,2,'hash','cingulate','{}','sent','el_version');
-        INSERT INTO flow_install_intent VALUES ('flow',1,3,'hash','cingulate','{}','sent','el_attempt');
-        INSERT INTO flow_install_intent VALUES ('flow',1,2,'changed','cingulate','{}','sent','el_hash');").unwrap();
-    let store = CoreStore {
+    c.execute_batch("CREATE TABLE install_cards(flow_id TEXT,version INTEGER,attempt INTEGER,code_hash BLOB,provider TEXT,request TEXT,request_id TEXT);
+        INSERT INTO install_cards VALUES ('flow',1,2,X'aa','cingulate','{\"flow_install\":{\"manifest_json\":\"exact bytes\"}}','el_exact');
+        INSERT INTO install_cards VALUES ('other',1,2,X'aa','cingulate','{}','el_other');
+        INSERT INTO install_cards VALUES ('flow',2,2,X'aa','cingulate','{}','el_version');
+        INSERT INTO install_cards VALUES ('flow',1,3,X'aa','cingulate','{}','el_attempt');
+        INSERT INTO install_cards VALUES ('flow',1,2,X'bb','cingulate','{}','el_hash');
+        INSERT INTO install_cards VALUES ('flow',1,4,X'aa','cingulate','{}',NULL);").unwrap();
+    let store = BasalStore {
         path: scratch.0.clone(),
     };
-    let intent = store.install_intent("flow", 1, 2, "hash").unwrap().unwrap();
+    let intent = store.install_card("flow", 1, 2, "aa").unwrap().unwrap();
     assert_eq!(intent["elicitation_id"], "el_exact");
     assert_eq!(intent["flow_id"], "flow");
     assert_eq!(intent["version"], 1);
     assert_eq!(intent["attempt"], 2);
-    assert_eq!(intent["code_hash"], "hash");
+    assert_eq!(intent["code_hash"], "aa");
     assert_eq!(
         intent["request"]["flow_install"]["manifest_json"],
         "exact bytes"
     );
     assert_eq!(intent["provider"], "cingulate");
-    assert_eq!(intent["state"], "sent");
-    assert_eq!(store.install_intent("absent", 1, 2, "hash").unwrap(), None);
-    assert_eq!(store.install_intent("flow", 1, 4, "hash").unwrap(), None);
-    c.execute_batch("UPDATE flow_install_intent SET request_json='invalid json' WHERE elicitation_id='el_exact';").unwrap();
-    assert!(store.install_intent("flow", 1, 2, "hash").is_err());
+    assert_eq!(store.install_card("absent", 1, 2, "aa").unwrap(), None);
+    assert_eq!(store.install_card("flow", 1, 4, "aa").unwrap(), None);
+    c.execute_batch("UPDATE install_cards SET request='invalid json' WHERE request_id='el_exact';")
+        .unwrap();
+    assert!(store.install_card("flow", 1, 2, "aa").is_err());
 }
 
 #[test]
@@ -378,56 +379,37 @@ fn instance_evidence_keeps_removal_separate_from_enablement_and_generation() {
 fn card_decision_observations_are_keyed_to_the_exact_attempt_and_committed_row() {
     let scratch = Scratch::new();
     let c = throwaway_connection(&scratch.0);
-    c.execute_batch("CREATE TABLE flow_install_intent(flow_id TEXT,version INTEGER,attempt INTEGER,state TEXT,code_hash TEXT);
-        CREATE TABLE flow_install(flow_id TEXT,version INTEGER,code_hash TEXT,approved_at_ms INTEGER,revoked_at_ms INTEGER,approved_by TEXT,author_agent_id TEXT);
-        CREATE TABLE flow_install_decision_hint(flow_id TEXT,version INTEGER,attempt INTEGER,terminal_state TEXT,created_at INTEGER,delivered_at INTEGER);
-        INSERT INTO flow_install_intent VALUES ('flow',1,2,'sent','hash');
-        INSERT INTO flow_install_decision_hint VALUES ('flow',1,1,'executed',5,6);
-        CREATE TABLE install_cards(flow_id TEXT,version INTEGER,attempt INTEGER,state TEXT,decided_at INTEGER);
-        CREATE TABLE flows(flow_id TEXT,state TEXT,approved_version INTEGER);
-        CREATE TABLE installs(flow_id TEXT,version INTEGER,approved_at INTEGER);
+    c.execute_batch("CREATE TABLE install_cards(flow_id TEXT,version INTEGER,attempt INTEGER,state TEXT,decided_at INTEGER);
+        CREATE TABLE flows(flow_id TEXT,state TEXT,approved_version INTEGER,owner TEXT);
+        CREATE TABLE installs(flow_id TEXT,version INTEGER,approved_at INTEGER,code_hash BLOB,state TEXT,revoked_at INTEGER,approval_kind TEXT,approval_rule TEXT);
         INSERT INTO install_cards VALUES ('flow',1,2,'pending',NULL);
-        INSERT INTO flows VALUES ('flow','unapproved',NULL);
-        INSERT INTO installs VALUES ('flow',1,NULL);").unwrap();
-    let core = CoreStore {
-        path: scratch.0.clone(),
-    };
+        INSERT INTO flows VALUES ('flow','unapproved',NULL,'agent');
+        INSERT INTO installs VALUES ('flow',1,NULL,X'aa','validated',NULL,NULL,NULL);").unwrap();
     let basal = BasalStore {
         path: scratch.0.clone(),
     };
-    assert_eq!(core.install_decision("flow", 1, 1).unwrap(), None);
     assert_eq!(basal.install_decision("flow", 1, 1).unwrap(), None);
-    let pending = core.install_decision("flow", 1, 2).unwrap().unwrap();
-    assert_eq!(pending["state"], "sent");
-    assert!(pending["installed_hash"].is_null());
-    assert!(pending["hint_delivered_at_ms"].is_null());
+    assert_eq!(basal.approved_install("flow", 1).unwrap(), None);
     assert_eq!(
         basal.install_decision("flow", 1, 2).unwrap().unwrap()["state"],
         "pending"
     );
     c.execute_batch(
-        "INSERT INTO flow_install VALUES ('flow',1,'hash',10,NULL,'card','agent');
-        UPDATE flow_install_intent SET state='executed';
-        INSERT INTO flow_install_decision_hint VALUES ('flow',1,2,'executed',10,11);
-        UPDATE install_cards SET state='approved',decided_at=11;
-        UPDATE flows SET state='enabled',approved_version=1;
-        UPDATE installs SET approved_at=11;",
+        "UPDATE install_cards SET state='approved',decided_at=11;
+         UPDATE flows SET state='enabled',approved_version=1;
+         UPDATE installs SET approved_at=11,state='approved',approval_kind='card';",
     )
     .unwrap();
-    let approved = core.install_decision("flow", 1, 2).unwrap().unwrap();
-    assert_eq!(approved["installed_hash"], "hash");
-    assert_eq!(approved["approved_at_ms"], 10);
-    assert_eq!(approved["hint_delivered_at_ms"], 11);
     let accepted = basal.install_decision("flow", 1, 2).unwrap().unwrap();
+    assert_eq!(accepted["approved_at_ms"], 11);
+    assert_eq!(accepted["code_hash"], "aa");
     assert_eq!(accepted["approved_version"], 1);
     assert_eq!(accepted["decided_at_ms"], 11);
     assert_eq!(accepted["flow_state"], "enabled");
-    let policy = core.policy_install("flow", 1).unwrap().unwrap();
-    assert_eq!(policy["approved_by"], "card");
-    assert_eq!(policy["card_intents"], 1);
-    assert_eq!(policy["card_hints"], 2);
-    c.execute("UPDATE flow_install SET revoked_at_ms=12", [])
-        .unwrap();
-    assert!(core.install_decision("flow", 1, 2).unwrap().unwrap()["installed_hash"].is_null());
-    assert_eq!(core.policy_install("flow", 1).unwrap(), None);
+    let install = basal.approved_install("flow", 1).unwrap().unwrap();
+    assert_eq!(install["approval"]["kind"], "card");
+    assert_eq!(install["owner"], "agent");
+    assert_eq!(install["cards"], 1);
+    c.execute("UPDATE installs SET revoked_at=12", []).unwrap();
+    assert_eq!(basal.approved_install("flow", 1).unwrap(), None);
 }

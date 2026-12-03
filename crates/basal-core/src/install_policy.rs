@@ -48,8 +48,7 @@ impl PolicyDecision {
 
 impl PolicyIntake {
     /// Capture the daemon view and any network evidence before SQLite takes
-    /// its writer. The transaction reads the imported layer itself, so it
-    /// cannot miss policy committed by the import in the meantime.
+    /// its writer. The transaction reads the stored fallback settings itself.
     pub fn read(
         manifest: &Manifest,
         installer: &str,
