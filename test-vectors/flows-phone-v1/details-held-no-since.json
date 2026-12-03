@@ -52,6 +52,7 @@
     "version": 1
   },
   "owner": null,
+  "params": {},
   "purpose": "A test flow.",
   "runs": [
     {

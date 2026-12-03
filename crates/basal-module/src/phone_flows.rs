@@ -3,12 +3,33 @@
 
 use super::*;
 use basal_core::manifest::{Audience, Trigger};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde::Serialize;
 use std::collections::BTreeMap;
 
 struct Entry {
     value: Value,
     manifest: Option<Manifest>,
     raw_manifest: Value,
+    removal: Option<RemovedKey>,
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+struct RemovedKey(Option<i64>, String);
+
+impl RemovedKey {
+    fn decode(cursor: &str) -> Result<Self, OpError> {
+        URL_SAFE_NO_PAD
+            .decode(cursor)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
+            .filter(|key| !key.1.is_empty())
+            .ok_or_else(|| invalid_params("invalid removed_cursor"))
+    }
+
+    fn encode(&self) -> String {
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(self).expect("removal key serializes"))
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -18,15 +39,28 @@ struct OverviewParams {
     workspace_id: Option<String>,
     #[serde(default)]
     include_removed: bool,
+    removed_limit: Option<u32>,
+    removed_cursor: Option<String>,
 }
 
-fn overview_params(caller: &Caller, params: Value) -> Result<OverviewParams, OpError> {
+fn overview_params(
+    caller: &Caller,
+    params: Value,
+) -> Result<(OverviewParams, Option<RemovedKey>), OpError> {
     operator(caller, "flow.overview")?;
     let p: OverviewParams = decode(params)?;
     if p.agent_id.as_deref().is_some_and(|id| !stable_agent_id(id)) {
         return Err(invalid_params("agent_id must be a stable agent_ id"));
     }
-    Ok(p)
+    if p.removed_limit.is_some_and(|n| !(1..=200).contains(&n)) {
+        return Err(invalid_params("removed_limit must be from 1 to 200"));
+    }
+    let cursor = p
+        .removed_cursor
+        .as_deref()
+        .map(RemovedKey::decode)
+        .transpose()?;
+    Ok((p, cursor))
 }
 
 impl Module {
@@ -35,7 +69,7 @@ impl Module {
     }
 
     pub(super) fn op_overview(&self, caller: &Caller, params: Value) -> OpResult {
-        let p = overview_params(caller, params)?;
+        let (p, cursor) = overview_params(caller, params)?;
         // Entorhinal owns live placement. Read it once, before opening even a
         // read snapshot, so a slow registry never holds the store connection.
         let membership = p
@@ -49,10 +83,15 @@ impl Module {
         let entries = self
             .rt
             .store()
-            .read(|c| entries(c, None, p.include_removed, &log_reconcile))
+            .read(|c| entries(c, None, &log_reconcile))
             .map_err(|e| self.core_error(e))?;
         let mut names = BTreeMap::new();
         let mut flows = Vec::new();
+        let mut removed_count = 0;
+        let mut removed_in_page = 0;
+        let removed_limit = p.removed_limit.unwrap_or(50);
+        let mut last_removed_key = None;
+        let mut more_removed = false;
         for mut entry in entries {
             let audience = entry.manifest.as_ref().and_then(|m| m.audience.as_ref());
             if let Some(workspace) = &p.workspace_id
@@ -90,14 +129,44 @@ impl Module {
                     continue;
                 }
             }
+            if let Some(key) = entry.removal.take() {
+                removed_count += 1;
+                if !p.include_removed || cursor.as_ref().is_some_and(|cursor| key >= *cursor) {
+                    continue;
+                }
+                if removed_in_page == removed_limit {
+                    more_removed = true;
+                    continue;
+                }
+                removed_in_page += 1;
+                last_removed_key = Some(key);
+            }
             self.decorate(&mut entry, &mut names);
             flows.push(entry.value);
         }
-        let mut reply = json!({"as_of_ms":now,"flows":flows});
+        let removed_next_cursor = last_removed_key
+            .filter(|_| more_removed)
+            .map(|key| key.encode());
+        let mut reply = json!({"as_of_ms":now,"flows":flows,"removed_count":removed_count,"removed_next_cursor":removed_next_cursor});
         if membership_unavailable {
             reply["workspace_membership"] = json!("unavailable");
         }
         Ok(reply)
+    }
+
+    pub(super) fn op_templates(&self, caller: &Caller, params: Value) -> OpResult {
+        operator(caller, "flow.templates")?;
+        #[derive(Default, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Params {}
+        let _: Params = decode(params)?;
+        let now = self.rt.config().clock.now_ms();
+        let templates = self
+            .rt
+            .store()
+            .read(|c| templates(c, now))
+            .map_err(|e| self.core_error(e))?;
+        Ok(json!({"templates":templates}))
     }
 
     pub(super) fn op_details(&self, caller: &Caller, params: Value) -> OpResult {
@@ -122,8 +191,7 @@ impl Module {
             .rt
             .store()
             .read(|c| {
-                let Some(mut entry) = entries(c, Some(&p.flow_id), true, &log_reconcile)?.pop()
-                else {
+                let Some(mut entry) = entries(c, Some(&p.flow_id), &log_reconcile)?.pop() else {
                     return Ok(None);
                 };
                 entry.value["manifest"] = entry.raw_manifest.clone();
@@ -311,10 +379,88 @@ fn display_title(
         .to_owned())
 }
 
+#[derive(Default, Deserialize)]
+struct TemplateListing {
+    #[serde(default, deserialize_with = "parameter_rows")]
+    params: Vec<Value>,
+}
+
+fn parameter_rows<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Value>, D::Error> {
+    struct Parameters;
+    impl<'de> serde::de::Visitor<'de> for Parameters {
+        type Value = Vec<Value>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map of template parameter declarations")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut rows = Vec::new();
+            while let Some((name, mut declaration)) = map.next_entry::<String, Value>()? {
+                declaration["name"] = json!(name);
+                declaration["required"] = json!(true);
+                rows.push(declaration);
+            }
+            Ok(rows)
+        }
+    }
+
+    // The parsed Manifest uses a sorted map. Read the stored text to keep the
+    // author's order, including for parameter names that are not alphabetical.
+    d.deserialize_map(Parameters)
+}
+
+fn templates(c: &rusqlite::Connection, now: i64) -> basal_core::Result<Vec<Value>> {
+    let mut statement = c.prepare(
+        "WITH newest AS (
+            SELECT a.package, MAX(a.version) AS version FROM package_approvals a
+            JOIN package_versions v USING(package,version)
+            WHERE a.state='approved' AND a.code_hash=v.code_hash GROUP BY a.package
+         ), live AS (
+            SELECT f.package, COUNT(*) AS copies FROM flows f
+            LEFT JOIN template_instances t USING(flow_id)
+            WHERE f.package IS NOT NULL AND f.removed=0 AND (t.expires_at IS NULL OR t.expires_at>?1)
+            GROUP BY f.package
+         )
+         SELECT package,version,manifest,COALESCE(live.copies,0) FROM newest
+         JOIN package_versions USING(package,version) LEFT JOIN live USING(package) ORDER BY package",
+    )?;
+    let mut personas = c.prepare(
+        "SELECT persona_id FROM package_personas WHERE package=?1 AND version=?2 ORDER BY persona_id",
+    )?;
+    let mut rows = statement.query([now])?;
+    let mut templates = Vec::new();
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(0)?;
+        let version: u32 = row.get(1)?;
+        let text: String = row.get(2)?;
+        let copies: i64 = row.get(3)?;
+        let manifest =
+            Manifest::parse_stored(&text).map_err(|e| CoreError::Corrupt(e.to_string()))?;
+        let listing: TemplateListing =
+            serde_json::from_str(&text).map_err(|e| CoreError::Corrupt(e.to_string()))?;
+        let mut made_by = json!({});
+        if basal_core::templates::agent_instantiable(&manifest) {
+            made_by["agents"] = json!(true);
+        }
+        let persona_ids = personas
+            .query_map(rusqlite::params![name, version], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if !persona_ids.is_empty() {
+            made_by["personas"] = json!(persona_ids);
+        }
+        templates.push(json!({"name":name,"version":version,"title":manifest.title,
+            "purpose":manifest.purpose,"params":listing.params,"copies":copies,"made_by":made_by}));
+    }
+    Ok(templates)
+}
+
 fn entries(
     c: &rusqlite::Connection,
     flow_id: Option<&str>,
-    include_removed: bool,
     log_reconcile: &std::collections::BTreeSet<String>,
 ) -> basal_core::Result<Vec<Entry>> {
     let reconcile_sql = { "0" };
@@ -323,7 +469,8 @@ fn entries(
             COALESCE(i.manifest,p.manifest),i.author,COALESCE(i.version,f.approved_version),f.package,t.params,t.expires_at,
              {reconcile_sql},
              {PENDING_DISPLAY_MANIFEST},
-            pp.persona_id,json_extract(pp.source,'$.kind'),po.persona_id IS NOT NULL,pp.reason
+            pp.persona_id,json_extract(pp.source,'$.kind'),po.persona_id IS NOT NULL,pp.reason,
+            json_extract(pp.source,'$.module'),f.made_by,f.removed_at
          FROM flows f
           LEFT JOIN installs i ON i.flow_id=f.flow_id AND i.version={DEFAULT_DISPLAY_VERSION}
          LEFT JOIN package_versions p ON p.package=f.package AND p.version=f.approved_version
@@ -332,8 +479,10 @@ fn entries(
            AND pp.persona_id=COALESCE(f.persona_id, (SELECT CASE WHEN COUNT(*)=1 THEN MIN(pins.persona_id) END
                FROM package_personas pins WHERE pins.package=f.package AND pins.version=f.approved_version))
          LEFT JOIN persona_off po ON po.package=pp.package AND po.persona_id=pp.persona_id
-           WHERE (?1 IS NULL OR f.flow_id=?1) AND (?2 OR f.removed=0) ORDER BY f.flow_id"))?;
-    let rows = statement.query_map(rusqlite::params![flow_id, include_removed], |r| {
+          WHERE (?1 IS NULL OR f.flow_id=?1)
+          ORDER BY f.removed, CASE WHEN f.removed=1 THEN f.removed_at END DESC,
+                   CASE WHEN f.removed=1 THEN f.flow_id END DESC, f.flow_id"))?;
+    let rows = statement.query_map([flow_id], |r| {
         let flow_id: String = r.get(0)?;
         let approved: Option<u32> = r.get(1)?;
         let state: String = r.get(2)?;
@@ -351,18 +500,23 @@ fn entries(
             "audience":null,"last_run":null,
         });
         if let Some(id) = r.get::<_, Option<String>>(15)? {
+            let source_kind: String = r.get(16)?;
             value["persona"] = json!({
                 "package": package,
                 "id": id,
-                "source_kind": r.get::<_, String>(16)?,
+                "source_kind": source_kind,
                 "off": r.get::<_, bool>(17)?,
                 "reason": r.get::<_, Option<String>>(18)?,
             });
+            if source_kind == "module" {
+                value["persona"]["module"] = json!(r.get::<_, String>(19)?);
+            }
         }
-        Ok((value, r.get::<_,Option<String>>(7)?, package, r.get::<_,Option<String>>(11)?, r.get::<_,Option<i64>>(12)?,r.get::<_,Option<String>>(14)?,approved.is_some()))
+        let removal = if removed { Some(RemovedKey(r.get(21)?, flow_id)) } else { None };
+        Ok((value, r.get::<_,Option<String>>(7)?, package, r.get::<_,Option<String>>(11)?, r.get::<_,Option<i64>>(12)?,r.get::<_,Option<String>>(14)?,approved.is_some(),r.get::<_,Option<String>>(20)?,removal))
     })?.collect::<rusqlite::Result<Vec<_>>>()?;
     let mut entries = Vec::new();
-    for (mut value, text, package, params, expires_at, pending, approved) in rows {
+    for (mut value, text, package, params, expires_at, pending, approved, maker, removal) in rows {
         let flow_id = value["flow_id"].as_str().expect("flow id").to_owned();
         let raw_manifest = text
             .as_deref()
@@ -374,9 +528,19 @@ fn entries(
             .map(Manifest::parse_stored)
             .transpose()
             .map_err(|e| CoreError::Corrupt(e.to_string()))?;
+        let params = params.as_deref().map(parse_json).transpose()?;
+        if package.is_some() {
+            value["params"] = params.clone().unwrap_or_else(|| json!({}));
+            if let Some(maker) = maker {
+                let maker = parse_json(&maker)?;
+                if maker["kind"] != "agent" || maker["agent_id"] != value["owner"] {
+                    value["made_by"] = maker;
+                }
+            }
+        }
         if let Some(m) = &mut manifest {
-            if let Some(params) = params {
-                basal_core::templates::effective(m, &parse_json(&params)?);
+            if let Some(params) = &params {
+                basal_core::templates::effective(m, params);
                 value["template"] = json!(package);
                 value["expires_at_ms"] = json!(expires_at);
             }
@@ -413,6 +577,7 @@ fn entries(
             value,
             manifest,
             raw_manifest,
+            removal,
         });
     }
     Ok(entries)

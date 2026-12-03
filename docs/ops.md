@@ -608,15 +608,16 @@ Template instance entries additionally contain `template`, `version`, canonical 
 
 ## flow.overview
 
-The route must be unscoped and either attested as `reserved:callosum` or `direct` with the daemon's `operator_app` stamp (`operator-app/v1`). The stamp is how both a recognized release desktop app and a trusted development build are admitted. A `fed-` harness or the OpenCode plugin's shared channel (`alfonso` with session `prefrontal` or `prefrontal-core`) cannot use the stamp. An unstamped or excluded local route still lists locally authored flows and can request an install with an unverified-local card, but receives `operator_carrier_required` here. Prefrontal, Occipital and Magic Context use the same code for an unstamped local app, so the desktop can show one "trust this build" notice. Core, agents and other modules receive `not_permitted`. The same admissions and refusals apply to `flow.overview_watch`, `flow.details` and `flow.uninstall`, before parameter decoding.
+The route must be unscoped and either attested as `reserved:callosum` or `direct` with the daemon's `operator_app` stamp (`operator-app/v1`). That stamp admits recognized release desktop apps and trusted development builds, not federated harnesses (with a `fed-` prefix) or the OpenCode plugin's shared channel (`alfonso` with session `prefrontal` or `prefrontal-core`). An unstamped or excluded local route still lists locally authored flows and can request an install with an unverified-local card, but receives `operator_carrier_required` here. Prefrontal, Occipital and Magic Context use the same code for an unstamped local app, so the desktop can show one "trust this build" notice. Core, agents and other modules receive `not_permitted`. The same admissions and refusals apply to `flow.overview_watch`, `flow.details`, `flow.templates` and `flow.uninstall`, before parameter decoding.
 
 Params (an object with no other keys, or null for defaults):
 ```json
-{"agent_id?":"agent_…","workspace_id?":"string","include_removed?":false}
+{"agent_id?":"agent_…","workspace_id?":"string","include_removed?":false,"removed_limit?":50,"removed_cursor?":"string"}
 ```
 
-Reply: `{as_of_ms, flows: [...]}`, ordered by `flow_id`. Times in these three
-phone operations are integer Unix epoch milliseconds, with `*_at_ms` names
+Reply: `{as_of_ms, flows: [...], removed_count, removed_next_cursor}`. Live
+rows are always sent in full, ordered by `flow_id`. Times in the phone flow
+reads are integer Unix epoch milliseconds, with `*_at_ms` names
 (the snapshot time is `as_of_ms`). Each flow contains:
 
 - `flow_id`, `title`, `purpose`, `version`, `owner`.
@@ -649,13 +650,33 @@ phone operations are integer Unix epoch milliseconds, with `*_at_ms` names
 - `last_run`: `{at_ms, outcome}` for the latest finished run by finish time,
   or null. No run output appears here.
 - Template instances additionally have `template` and `expires_at_ms`.
+- Template and package instances have `params`, the stored bound parameter
+  object (`{}` for a package without parameters). They also have `made_by`
+  when the recorded maker differs from `owner`: `{kind:"agent", agent_id}`
+  or `{kind:"module", module}`. An absent `made_by` means the maker is the
+  owner or was not recorded. A NULL maker in the store means "not recorded",
+  as for instances that predate creator tracking. Extending or re-ensuring
+  an existing instance does not change its recorded maker.
 - An instance with a persona record for its current version additionally has
   `persona: {package, id, source_kind, off, reason}`. `source_kind` is `module`,
-  `person`, `catalog`, or `agent`. `off` is the pair's switch state, not the
-  instance's disable cause. `reason` is the record's reason code or null.
+  `person`, `catalog`, or `agent`. A `module` source also includes `persona.module`,
+  the name of the module that shipped the persona. `off` is the switch state
+  for that package and persona, not the instance's disable cause. `reason`
+  is the persona record's reason code or null.
   Unbound flows omit `persona`. The same member appears in `flow.details`.
 
 Optional filters combine with AND. `include_removed` defaults to false.
+`removed_count` always counts all matching removed flows, regardless of the
+page. Only `include_removed:true` appends a page of removed rows, ordered by
+removal time newest first and by descending `flow_id` for ties. Older rows
+whose removal time was not recorded come last. `removed_limit` is an integer
+from 1 through 200, default 50. To read more, pass the previous reply's opaque
+`removed_next_cursor` as `removed_cursor` with the same filters. New removals
+that sort before the cursor don't shift later pages; start without a cursor to
+see them. `removed_next_cursor` is null when no more removed rows follow or
+when they were not requested. An out-of-range limit or malformed cursor is
+`invalid_params`.
+
 `workspace_id` selects only that workspace audience, not global reach.
 `agent_id` must be a stable `agent_…` id, not a display name; it selects global
 audiences, that agent's workspace audience, that agent audience, flows owned
@@ -681,8 +702,9 @@ store snapshot and outside any write transaction.
 
 A management query with `watch` delivery, replacing polls of `flow.overview`.
 It accepts exactly the same params and validates them under the same caller
-admission as `flow.overview`, including the admitted desktop app. The desktop
-uses `{"include_removed":true}` and adds `agent_id` when scoped.
+admission as `flow.overview`, including the admitted desktop app. Its snapshots
+carry `removed_count` and, by default, omit removed rows. A request can still
+opt into a removed page with `include_removed:true`.
 
 The first StreamData frame contains the current answer. After that, basal
 wakes the watch on relevant committed flow, install, card, package, template
@@ -699,7 +721,7 @@ the next basal change or on reconnect, not through a separate registry watch.
 Frames follow `app-read-watch-v1`:
 
 ```json
-{"frame":"snapshot","digest":"<sha256>","body":{"as_of_ms":0,"flows":[]}}
+{"frame":"snapshot","digest":"<sha256>","body":{"as_of_ms":0,"flows":[],"removed_count":0,"removed_next_cursor":null}}
 ```
 
 `body` is the unmodified current `flow.overview` answer, and `digest` is the
@@ -715,6 +737,23 @@ SDK StreamEnd, not a JSON end notice. At most eight overview watches are open
 across basal. A ninth receives `watch_limit_reached` with the plain message
 `basal already serves 8 overview watches; close one first`. Cancel or route
 close releases capacity immediately.
+
+## flow.templates
+
+Uses the same admission and refusals as `flow.overview`. Pass `{}` or `null`.
+The reply is `{templates: [...]}`, ordered by `name`, one row per template
+or package that has an approved version. There is no paging. Each row gives
+the newest approved `version`, `name`, `title` (null if not declared), `purpose`,
+and `params` in the order declared in that version's manifest. Each parameter
+has `name`, `type`, `required` (true for all current declarations), and its
+declared bounds or enum values. Packages without parameters have `params: []`.
+
+`copies` counts live instances across all versions of that name. Removed and
+expired copies do not count; disabled copies do. `made_by.agents: true` means
+the approved version has a template parameter declaration and is eligible for
+agents to call `flow.instantiate`. `made_by.personas` lists persona ids
+registered to that approved version, sorted by id. Omit either key when it
+does not apply; an ordinary package without either maker type has `made_by: {}`.
 
 ## flow.details
 

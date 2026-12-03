@@ -86,6 +86,14 @@ pub fn declarations(manifest: &Manifest) -> Result<BTreeMap<String, Parameter>, 
         })
         .collect()
 }
+
+/// Whether an agent may instantiate this approved package, independent of
+/// instance limits and the concrete parameter values it supplies.
+pub fn agent_instantiable(manifest: &Manifest) -> bool {
+    manifest.params.is_some()
+        && manifest.check_package_secret_eligibility().is_ok()
+        && manifest.check_package_notice_eligibility().is_ok()
+}
 pub fn policy(manifest: &Manifest) -> Result<Template, ManifestError> {
     serde_json::from_value(
         manifest
@@ -745,6 +753,7 @@ fn creation_refused(
 }
 
 impl crate::Runtime {
+    #[cfg(any(test, feature = "test-support"))]
     pub fn instantiate(
         &self,
         template: &str,
@@ -753,7 +762,14 @@ impl crate::Runtime {
         values: &Value,
         expires_in: &str,
     ) -> Result<Value, TemplateError> {
-        self.instantiate_selected(template, Some(version), agent, values, expires_in)
+        self.instantiate_selected(
+            template,
+            Some(version),
+            agent,
+            values,
+            expires_in,
+            crate::packages::InstanceMaker::Agent { agent_id: agent },
+        )
     }
 
     pub fn instantiate_selected(
@@ -763,9 +779,11 @@ impl crate::Runtime {
         agent: &str,
         values: &Value,
         expires_in: &str,
+        maker: crate::packages::InstanceMaker<'_>,
     ) -> Result<Value, TemplateError> {
         use crate::{agent_retirement as identity, packages};
         use rusqlite::{OptionalExtension, params};
+        let made_by = maker.stored();
         let explicit = version.is_some();
         let (version, package) = self.store().read(|conn| {
             let version = match version {
@@ -910,7 +928,7 @@ impl crate::Runtime {
                 // Record a passed deadline before a renewal can replace it, even if
                 // the scheduler has not yet had a chance to observe the expiry.
                 expire_schedules(tx, now)?;
-                tx.execute("INSERT INTO flows (flow_id,owner,approved_version,created_at,package,first_approved_at) VALUES (?1,?2,?3,?4,?5,?4) ON CONFLICT(flow_id) DO UPDATE SET approved_version=excluded.approved_version,removed=0,first_approved_at=COALESCE(flows.first_approved_at,excluded.first_approved_at)", params![id,agent,version,now,template])?;
+                tx.execute("INSERT INTO flows (flow_id,owner,approved_version,created_at,package,first_approved_at,made_by) VALUES (?1,?2,?3,?4,?5,?4,?6) ON CONFLICT(flow_id) DO UPDATE SET approved_version=excluded.approved_version,removed=0,first_approved_at=COALESCE(flows.first_approved_at,excluded.first_approved_at)", params![id,agent,version,now,template,made_by])?;
                 packages::materialize_version(tx, &id, version, now)?;
                 tx.execute("INSERT INTO template_instances(flow_id,params,expires_at,grant_guards,current_version) VALUES (?1,?2,?3,?5,?6) ON CONFLICT(flow_id) DO UPDATE SET expires_at=excluded.expires_at,grant_guards=excluded.grant_guards,incarnation=template_instances.incarnation+?4,current_version=excluded.current_version", params![id,stored,expiry,i64::from(reopen),grant_guards,version])?;
                 crate::attribution::flow_approved(tx, &id, false, now)?;
@@ -1032,7 +1050,7 @@ pub(crate) fn expired(conn: &rusqlite::Connection, flow_id: &str, now: i64) -> c
 
 pub(crate) fn end(tx: &rusqlite::Transaction<'_>, flow_id: &str, now: i64) -> crate::Result<bool> {
     expire_schedules(tx, now)?;
-    let changed = tx.execute("UPDATE flows SET removed=1 WHERE flow_id=?1 AND removed=0 AND EXISTS(SELECT 1 FROM template_instances WHERE flow_id=?1)", [flow_id])?;
+    let changed = tx.execute("UPDATE flows SET removed=1,removed_at=?2 WHERE flow_id=?1 AND removed=0 AND EXISTS(SELECT 1 FROM template_instances WHERE flow_id=?1)", rusqlite::params![flow_id, now])?;
     if changed > 0 {
         crate::run_removal::capture(tx, flow_id, now)?;
         crate::template_events::enqueue(tx, flow_id, "flow_instance_ended", now)?;

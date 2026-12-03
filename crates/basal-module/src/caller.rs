@@ -12,7 +12,7 @@
 //! An unscoped `direct` caller may list its own flows and ask to install
 //! a flow, since the install card is what authorizes the install. Only a
 //! route with the daemon's operator-app stamp can also be a
-//! [`Caller::OperatorApp`], with access to the three operator screens.
+//! [`Caller::OperatorApp`], with access to the operator app's flow actions.
 //!
 //! An agent is identified by the scope its route was admitted under:
 //! prefrontal owns every agent's session scope and sets the scope's
@@ -72,7 +72,7 @@ pub enum Caller {
     Local,
     /// A daemon-stamped operator app on an eligible local route (see
     /// [`caller_for_route`]). It keeps every right a local caller has, and
-    /// gains only `flow.overview` (and its watch), `flow.details`,
+    /// gains only `flow.overview` (and its watch), `flow.details`, `flow.templates`,
     /// `flow.uninstall` and `flow.persona.switch`. Every other operator-only
     /// op refuses it as local.
     OperatorApp,

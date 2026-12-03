@@ -1,7 +1,10 @@
 //! Immutable package bytes and generation-ordered persona instances.
 //! Instances share code, never state: all state remains keyed by flow id.
 
-use basal_host::{consent::InstallKind, core_identity::CORE_PRINCIPAL};
+use basal_host::{
+    consent::InstallKind,
+    core_identity::{CORE_MODULE, CORE_PRINCIPAL},
+};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -72,6 +75,19 @@ fn with_persona_status(
 pub enum PackageReconciler<'a> {
     Core,
     Module(&'a str),
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InstanceMaker<'a> {
+    Agent { agent_id: &'a str },
+    Module { module: &'a str },
+}
+
+impl InstanceMaker<'_> {
+    pub(crate) fn stored(&self) -> String {
+        serde_json::to_string(self).expect("instance maker serializes")
+    }
 }
 
 impl PackageReconciler<'_> {
@@ -1017,15 +1033,22 @@ impl Runtime {
             let was_removed = removed(tx, &id)?;
             liveness_changed = previous != Some(version) || was_removed;
             let now = self.config().clock.now_ms();
+            let made_by = InstanceMaker::Module {
+                module: match caller {
+                    PackageReconciler::Core => CORE_MODULE,
+                    PackageReconciler::Module(module) => module,
+                },
+            }
+            .stored();
             tx.execute(
-                "INSERT INTO flows (flow_id,owner,approved_version,created_at,package,first_approved_at,persona_id)
-                 VALUES (?1,?2,?3,?4,?5,?4,?6) ON CONFLICT(flow_id) DO UPDATE SET
+                "INSERT INTO flows (flow_id,owner,approved_version,created_at,package,first_approved_at,persona_id,made_by)
+                 VALUES (?1,?2,?3,?4,?5,?4,?6,?7) ON CONFLICT(flow_id) DO UPDATE SET
                     approved_version=excluded.approved_version,
                     first_approved_at=COALESCE(flows.first_approved_at,excluded.first_approved_at),removed=0,
                     persona_id=COALESCE(excluded.persona_id, (SELECT p.persona_id FROM package_personas p
                         WHERE p.package=excluded.package AND p.version=excluded.approved_version
                           AND p.persona_id=flows.persona_id))",
-                params![id, agent, version, now, package, persona.map(|persona| persona.id.as_str())],
+                params![id, agent, version, now, package, persona.map(|persona| persona.id.as_str()), made_by],
             )?;
             materialize_version(tx, &id, version, now)?;
             crate::attribution::flow_approved(tx, &id, false, now)?;
@@ -1150,16 +1173,17 @@ impl Runtime {
                 return Ok(reply);
             }
             let id = instance_id(package, agent);
+            let now_ms = self.config().clock.now_ms();
             let changed = tx.execute(
-                "UPDATE flows SET removed=1 WHERE flow_id=?1 AND package IS NOT NULL AND removed=0",
-                [&id],
+                "UPDATE flows SET removed=1,removed_at=?2 WHERE flow_id=?1 AND package IS NOT NULL AND removed=0",
+                params![id, now_ms],
             )?;
             changed_liveness = changed != 0;
             if changed != 0 {
-                let now = jiff::Timestamp::from_millisecond(self.config().clock.now_ms())
+                let now = jiff::Timestamp::from_millisecond(now_ms)
                     .map_err(|e| CoreError::Invalid(e.to_string()))?;
                 schedule::table::disable(tx, &id, now)?;
-                targets = crate::run_removal::capture(tx, &id, self.config().clock.now_ms())?;
+                targets = crate::run_removal::capture(tx, &id, now_ms)?;
             }
             let reply = json!({"flow_id":id,"generation":incoming,"removed":changed!=0});
             record_generation(tx, package, agent, incoming, "remove", None, &reply)?;

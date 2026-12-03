@@ -477,6 +477,10 @@ INSERT OR IGNORE INTO package_tool_policies(package,version,module,op,policy)
         version: 64,
         statements: include_str!("../schema_agent_archive_v64.sql"),
     },
+    Migration {
+        version: 65,
+        statements: "ALTER TABLE flows ADD COLUMN made_by TEXT;",
+    },
 ];
 
 // A worker run (a codemode run asked for by a worker session, such as a mason,

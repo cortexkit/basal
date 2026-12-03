@@ -11,11 +11,14 @@
       },
       "last_run": null,
       "owner": null,
+      "params": {},
       "purpose": "A test flow.",
       "state": "enabled",
       "title": "Synthetic flow",
       "trigger": "on plexus pull_request_review",
       "version": 1
     }
-  ]
+  ],
+  "removed_count": 0,
+  "removed_next_cursor": null
 }

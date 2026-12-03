@@ -9,9 +9,15 @@
       },
       "flow_id": "phone-persona_44946cad107a11de",
       "last_run": null,
+      "made_by": {
+        "kind": "module",
+        "module": "magic-context"
+      },
       "owner": "agent_phone_owner",
+      "params": {},
       "persona": {
         "id": "docs",
+        "module": "magic-context",
         "off": true,
         "package": "phone-persona",
         "reason": null,
@@ -31,9 +37,15 @@
       },
       "flow_id": "phone-persona_a0c3dd5f86ad493f",
       "last_run": null,
+      "made_by": {
+        "kind": "module",
+        "module": "magic-context"
+      },
       "owner": "agent_phone_other",
+      "params": {},
       "persona": {
         "id": "docs",
+        "module": "magic-context",
         "off": true,
         "package": "phone-persona",
         "reason": null,
@@ -45,5 +57,7 @@
       "trigger": "on plexus pull_request_review",
       "version": 1
     }
-  ]
+  ],
+  "removed_count": 0,
+  "removed_next_cursor": null
 }

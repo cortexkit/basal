@@ -324,10 +324,71 @@ fn production_open_keeps_the_legacy_schema_and_meta() {
             .migrate(crate::schema::NAMESPACE, &[])
             .unwrap()
             .recorded,
-        MIGRATIONS.last().unwrap().version
+        65
     );
     drop(reopened);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn migration_65_preserves_populated_v64_instances_without_a_maker() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    let at = MIGRATIONS.iter().position(|m| m.version == 65).unwrap();
+    let (earlier, from_v65) = MIGRATIONS.split_at(at);
+    assert_eq!(earlier.last().unwrap().version, 64);
+    for migration in earlier {
+        conn.execute_batch(migration.statements).unwrap();
+    }
+    conn.execute_batch(
+        r#"INSERT INTO flows(flow_id,owner,approved_version,created_at,package) VALUES
+             ('template-copy','agent_test',1,5,'template'),
+             ('package-copy','agent_test',1,6,'package');
+         INSERT INTO template_instances(flow_id,params,expires_at,current_version,grant_guards)
+             VALUES ('template-copy','{"count":2}',100,1,'[]');"#,
+    )
+    .unwrap();
+
+    conn.execute_batch(from_v65[0].statements).unwrap();
+    let mut statement = conn
+        .prepare(
+            "SELECT flow_id,owner,package,t.params,f.made_by FROM flows f
+             LEFT JOIN template_instances t USING(flow_id) ORDER BY flow_id",
+        )
+        .unwrap();
+    let preserved: Vec<serde_json::Value> = statement
+        .query_map([], |r| {
+            Ok(json!([
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ]))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        preserved,
+        [
+            json!(["package-copy", "agent_test", "package", null, null]),
+            json!([
+                "template-copy",
+                "agent_test",
+                "template",
+                "{\"count\":2}",
+                null
+            ]),
+        ]
+    );
+    assert!(
+        !conn
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
 }
 
 #[test]

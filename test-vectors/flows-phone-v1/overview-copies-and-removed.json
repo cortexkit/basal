@@ -1,0 +1,69 @@
+{
+  "as_of_ms": 1777593600002,
+  "flows": [
+    {
+      "audience": null,
+      "disabled": null,
+      "flow_id": "phone-persona_44946cad107a11de",
+      "last_run": null,
+      "made_by": {
+        "kind": "module",
+        "module": "magic-context"
+      },
+      "owner": "agent_phone_owner",
+      "params": {},
+      "persona": {
+        "id": "docs",
+        "module": "magic-context",
+        "off": false,
+        "package": "phone-persona",
+        "reason": null,
+        "source_kind": "module"
+      },
+      "purpose": "A test flow.",
+      "state": "enabled",
+      "title": "phone-persona_44946cad107a11de",
+      "trigger": "on plexus pull_request_review",
+      "version": 1
+    },
+    {
+      "audience": null,
+      "disabled": null,
+      "expires_at_ms": 1777597200000,
+      "flow_id": "phone-template_1232fc72ba51bed7",
+      "last_run": null,
+      "made_by": {
+        "kind": "module",
+        "module": "prefrontal"
+      },
+      "owner": "agent_phone_owner",
+      "params": {
+        "limit": 2,
+        "tone": "short"
+      },
+      "purpose": "A test flow.",
+      "state": "enabled",
+      "template": "phone-template",
+      "title": "phone-template_1232fc72ba51bed7",
+      "trigger": "on plexus pull_request_review",
+      "version": 1
+    },
+    {
+      "audience": null,
+      "disabled": {
+        "by": "operator",
+        "reason": "uninstalled"
+      },
+      "flow_id": "phone-removed-newer",
+      "last_run": null,
+      "owner": "agent_phone_owner",
+      "purpose": "A test flow.",
+      "state": "removed",
+      "title": "Synthetic flow",
+      "trigger": "on plexus pull_request_review",
+      "version": 1
+    }
+  ],
+  "removed_count": 2,
+  "removed_next_cursor": "WzE3Nzc1OTM2MDAwMDIsInBob25lLXJlbW92ZWQtbmV3ZXIiXQ"
+}
