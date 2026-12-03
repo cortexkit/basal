@@ -19,6 +19,9 @@ TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-a
 TRIPLET = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 WORKER_GATE = Path(__file__).resolve().parents[1] / "sign-worker.sh"
 GLIBC_FLOOR = (2, 34)
+# The public module page is published beside the binaries under this name.
+MODULE_PAGE = Path(__file__).resolve().parents[2] / "docs" / "module" / "basal.md"
+MODULE_PAGE_ASSET = "module-basal.md"
 
 
 def archive_path(directory, target, binary):
@@ -206,6 +209,12 @@ def assemble(args):
             if not target.startswith("windows-") or args.dry_run or args.publish_windows:
                 shutil.copyfile(path, args.output / path.name)
                 shutil.copyfile(sidecar, args.output / sidecar.name)
+
+    # The page comes from the checked-out revision, not from the build jobs, and
+    # gets the same checksum sidecar format as each ZIP.
+    page = args.output / MODULE_PAGE_ASSET
+    shutil.copyfile(MODULE_PAGE, page)
+    (args.output / f"{MODULE_PAGE_ASSET}.sha256").write_bytes(checksum(page))
 
     # `ck upgrade` compares a binary's first --version token with the release
     # version whenever `reports` is set. The worker prints its own crate

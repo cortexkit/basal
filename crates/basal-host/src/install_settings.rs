@@ -382,4 +382,37 @@ mod tests {
         assert!(settings.apply_view(&view).is_err());
         assert!(settings.read().is_none());
     }
+
+    /// Every leaf of the settings schema, as the JSON pointer the apps use.
+    fn schema_keys(prefix: &str, node: &Value, keys: &mut Vec<String>) {
+        match node.get("properties").and_then(Value::as_object) {
+            Some(properties) => {
+                for (name, child) in properties {
+                    schema_keys(&format!("{prefix}/{name}"), child, keys);
+                }
+            }
+            None => keys.push(prefix.to_owned()),
+        }
+    }
+
+    /// The public module page must document each setting under a heading that
+    /// is exactly its key in a code span, so a new setting cannot ship
+    /// undocumented.
+    #[test]
+    fn module_page_has_a_heading_for_every_declared_setting() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/module/basal.md");
+        let page = std::fs::read_to_string(path).expect("the module page is readable");
+        let headings: Vec<&str> = page
+            .lines()
+            .filter_map(|line| line.trim_end().strip_prefix("### `")?.strip_suffix('`'))
+            .collect();
+        let mut keys = Vec::new();
+        schema_keys("", &settings_schema(), &mut keys);
+        assert_eq!(keys.len(), SETTINGS.len(), "{keys:?}");
+        let missing: Vec<&String> = keys
+            .iter()
+            .filter(|key| !headings.contains(&key.as_str()))
+            .collect();
+        assert!(missing.is_empty(), "{path} lacks headings for {missing:?}");
+    }
 }
