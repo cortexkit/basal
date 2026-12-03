@@ -4,7 +4,7 @@
   "version": 7,
   "title": "Watch a GitHub pull request, issue or release",
   "purpose": "Wake the creating agent once for a matching GitHub PR, issue, or published release event.",
-  "explanation": "Ask Plexus to watch one GitHub item for the creating agent. For public repositories outside the fleet, Plexus polls the item for up to 30 days. Wake only that agent when the item matches the requested condition or the watch cannot start, resolve its board wait, and end the watch. This does not write to GitHub.",
+  "explanation": "Ask Service Connections to watch one GitHub item for the creating agent. For public repositories outside the fleet, Service Connections polls the item for up to 30 days. Wake only that agent when the item matches the requested condition or the watch cannot start, resolve its board wait, and end the watch. This does not write to GitHub.",
   "changes": "Adds a title, an icon, and wording the apps use to name each copy and its settings. How it runs doesn't change: the script, triggers and permissions are the same.",
   "display": {
     "icon": "github",

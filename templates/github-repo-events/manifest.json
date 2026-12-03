@@ -4,7 +4,7 @@
   "version": 2,
   "title": "GitHub activity for one repository",
   "purpose": "Send the creating agent a standing digest of issues, pull requests and releases in one GitHub repository.",
-  "explanation": "Wake the agent that creates the watch when an issue or pull request opens or when a person comments. Keep pushes, bot comments and releases in its digest without waking it. The repository must be connected to that agent in Plexus. The watch reads event details from Plexus and makes no changes on GitHub.",
+  "explanation": "Wake the agent that creates the watch when an issue or pull request opens or when a person comments. Keep pushes, bot comments and releases in its digest without waking it. The repository must be connected to that agent in Service Connections. The watch reads event details from Service Connections and makes no changes on GitHub.",
   "changes": "Adds an icon and wording the apps use to name each copy and its settings. How it runs doesn't change: the script, triggers and permissions are the same.",
   "display": {
     "icon": "activity",
