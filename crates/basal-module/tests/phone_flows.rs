@@ -949,7 +949,7 @@ fn register_template(f: &Fixture, version: u32) {
 fn instantiate(f: &Fixture, caller: &Caller, version: u32, limit: u32) -> Value {
     let mut params = json!({"template":PHONE_TEMPLATE,"version":version,
         "params":{"limit":limit,"tone":"short"},"expires_in":"1h"});
-    if *caller == Caller::Core {
+    if matches!(caller, Caller::Operator | Caller::Core) {
         params["agent_id"] = json!(OWNER);
     }
     f.module.handle(caller, "flow.instantiate", params).unwrap()
@@ -983,6 +983,19 @@ fn instance_maker_is_recorded_on_creation_and_hidden_for_its_owner() {
             .get("made_by")
             .is_none()
     );
+}
+
+#[test]
+fn operator_made_copy_names_the_person_not_connected_devices() {
+    let f = setup("phone-copy-operator");
+    register_template(&f, 1);
+    let copy = instantiate(&f, &Caller::Operator, 1, 2);
+    let detail = op(&f, "flow.details", json!({"flow_id":copy["flow_id"]}));
+    assert_eq!(detail["owner"], OWNER);
+    assert_eq!(detail["made_by"], json!({"kind":"operator"}));
+    let overview = op(&f, "flow.overview", json!({}));
+    assert_eq!(overview["flows"][0]["flow_id"], copy["flow_id"]);
+    assert_eq!(overview["flows"][0]["made_by"], json!({"kind":"operator"}));
 }
 
 #[test]

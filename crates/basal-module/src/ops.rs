@@ -775,12 +775,12 @@ impl Module {
                 p.agent_id
                     .as_deref()
                     .ok_or_else(|| invalid_params("operator must name agent_id"))?,
-                InstanceMaker::Module {
-                    module: if *caller == Caller::Core {
-                        CORE_MODULE
-                    } else {
-                        OPERATOR_MODULE
-                    },
+                if *caller == Caller::Core {
+                    InstanceMaker::Module {
+                        module: CORE_MODULE,
+                    }
+                } else {
+                    InstanceMaker::Operator
                 },
             ),
             Caller::Agent { agent_id, .. } if p.agent_id.is_none() => {

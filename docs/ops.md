@@ -652,11 +652,13 @@ reads are integer Unix epoch milliseconds, with `*_at_ms` names
 - Template instances additionally have `template` and `expires_at_ms`.
 - Template and package instances have `params`, the stored bound parameter
   object (`{}` for a package without parameters). They also have `made_by`
-  when the recorded maker differs from `owner`: `{kind:"agent", agent_id}`
-  or `{kind:"module", module}`. An absent `made_by` means the maker is the
-  owner or was not recorded. A NULL maker in the store means "not recorded",
-  as for instances that predate creator tracking. Extending or re-ensuring
-  an existing instance does not change its recorded maker.
+  when the recorded maker differs from `owner`: `{kind:"agent", agent_id}`,
+  `{kind:"module", module}`, or `{kind:"operator"}` for a copy the operator
+  created through Connected Devices on a daemon-attested `reserved:callosum`
+  route. An absent `made_by` means the maker is the owner or was not recorded.
+  A NULL maker in the store means "not recorded", as for instances that predate
+  creator tracking. Extending or re-ensuring an existing instance does not
+  change its recorded maker.
 - An instance with a persona record for its current version additionally has
   `persona: {package, id, source_kind, off, reason}`. `source_kind` is `module`,
   `person`, `catalog`, or `agent`. A `module` source also includes `persona.module`,

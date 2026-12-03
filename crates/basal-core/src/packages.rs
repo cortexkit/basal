@@ -82,6 +82,7 @@ pub enum PackageReconciler<'a> {
 pub enum InstanceMaker<'a> {
     Agent { agent_id: &'a str },
     Module { module: &'a str },
+    Operator,
 }
 
 impl InstanceMaker<'_> {
