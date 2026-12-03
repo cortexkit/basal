@@ -84,6 +84,7 @@ fn routing_describe_uses_only_the_ops_host_and_keeps_typed_errors() {
         ScopeCallError::Refused {
             code: "no_scope".into(),
             message: "scope unavailable".into(),
+            detail: None,
         },
         ScopeCallError::Timeout,
         ScopeCallError::ConnectionClosed,
@@ -163,7 +164,8 @@ fn module_describe_preserves_typed_daemon_failures() {
                 host.scope_describe(&owner(), "scope:run"),
                 Err(ScopeDescribeError::Daemon(ScopeCallError::Refused {
                     code: "not_registered".into(),
-                    message: "module is gone".into()
+                    message: "module is gone".into(),
+                    detail: None,
                 }))
             );
             for _ in 0..2 {
@@ -273,6 +275,7 @@ fn with_module_handle(
             subc_capabilities: vec![],
             storage: None,
             machine_id: None,
+            resume_token: None,
         };
         write_frame(
             &mut stream,

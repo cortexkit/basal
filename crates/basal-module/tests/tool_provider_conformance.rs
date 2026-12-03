@@ -871,6 +871,10 @@ async fn basal_tool_provider_conforms_for_declared_capabilities() {
             "tool_versions_different_major_refused",
             "tool_versions_malformed_pin_refused",
             "tool_versions_shipped_tp1_admitted",
+            // Basal does not declare tool-catalog-tools/v1, so its catalog is
+            // never narrowed to named tools (cases added in 0.15.25).
+            "catalog_tools_narrowed",
+            "catalog_tools_refused",
         ]
         .into_iter()
         .collect()

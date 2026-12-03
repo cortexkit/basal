@@ -1067,7 +1067,7 @@ impl Transport for SubcTransport {
         }
         let (generation, results, ended): (_, _, Vec<ScopeEnded>) = match response {
             Ok(reply) => reply,
-            Err(subc_client_rs::ScopeCallError::Refused { code, message }) => {
+            Err(subc_client_rs::ScopeCallError::Refused { code, message, .. }) => {
                 if code == "scope_sync_required" || code == "scope_sync_not_authority" {
                     self.reset_flow_session(&mut state);
                 }

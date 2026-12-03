@@ -43,6 +43,7 @@ pub async fn wait_for_worker_startup(
                 status,
                 detail,
                 metrics,
+                ..
             } = report
             else {
                 return Err(format!("unexpected worker startup response: {report:?}"));
@@ -101,6 +102,7 @@ mod tests {
                 status: HealthStatus::Degraded,
                 detail: Some("worker fixture".into()),
                 metrics,
+                summary: None,
             })
             .unwrap(),
         )

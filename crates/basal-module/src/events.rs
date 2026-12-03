@@ -102,6 +102,14 @@ impl ServiceHealth {
         let (since, since_ms) = self.bus_disconnected?;
         (now.duration_since(since) >= BUS_OUTAGE_GRACE).then_some(since_ms)
     }
+
+    /// How long the bus has been unreachable, once the outage has lasted past
+    /// the grace period; the same condition as `bus_unreachable_since_ms`.
+    pub(crate) fn bus_unreachable_for(&self, now: Instant) -> Option<Duration> {
+        let (since, _) = self.bus_disconnected?;
+        let outage = now.duration_since(since);
+        (outage >= BUS_OUTAGE_GRACE).then_some(outage)
+    }
 }
 
 impl Health {
@@ -1242,6 +1250,7 @@ mod tests {
             "a brief bus loss must not flap health"
         );
         assert!(before.detail.is_none());
+        assert!(before.summary.is_none(), "healthy sends no summary");
         let metrics = before.metrics.unwrap();
         assert!(metrics.get("bus_disconnected_since_ms").is_none());
         assert_eq!(metrics["events"]["error"], "connection refused");
@@ -1250,6 +1259,15 @@ mod tests {
         let outage = bus_health(&health, at_grace);
         assert_eq!(outage.status, HealthStatus::Degraded);
         assert_eq!(outage.detail.as_deref(), Some("bus_unreachable"));
+        assert_eq!(
+            outage.summary.as_deref(),
+            Some("Message bus unreachable for 1 minute")
+        );
+        let later_outage = bus_health(&health, lost + Duration::from_secs(3 * 60));
+        assert_eq!(
+            later_outage.summary.as_deref(),
+            Some("Message bus unreachable for 3 minutes")
+        );
         assert_eq!(outage.metrics.unwrap()["bus_disconnected_since_ms"], 1_000);
 
         health.observe_bus_state(&NatsConnectionState::Disconnected);
@@ -1259,6 +1277,7 @@ mod tests {
         let reconnected = bus_health(&health, at_grace);
         assert_eq!(reconnected.status, HealthStatus::Ok);
         assert!(reconnected.detail.is_none());
+        assert!(reconnected.summary.is_none());
         assert!(
             reconnected
                 .metrics
@@ -1329,6 +1348,12 @@ mod tests {
         let later = lost + Duration::from_secs(60);
         let reader = bus_health(&health, later);
         assert_eq!(reader.detail.as_deref(), Some("reader stopped"));
+        assert_eq!(
+            reader.summary.as_deref(),
+            Some(
+                "Event reader stopped and is retrying; event-triggered automations may be delayed"
+            )
+        );
         assert_eq!(reader.metrics.unwrap()["bus_disconnected_since_ms"], 1_000);
 
         let pool = crate::serve::ready_health(
@@ -1338,6 +1363,10 @@ mod tests {
             later,
         );
         assert_eq!(pool.detail.as_deref(), Some("worker spawn failed"));
+        assert_eq!(
+            pool.summary.as_deref(),
+            Some("Cannot start automation workers, so automations may not run")
+        );
         assert_eq!(pool.metrics.unwrap()["bus_disconnected_since_ms"], 1_000);
     }
 

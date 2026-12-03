@@ -897,27 +897,32 @@ impl ModuleHandler for BasalHandler {
     async fn health(&self) -> HealthReport {
         // Read from memory only: the daemon's health path must answer even
         // while an op holds the store.
+        use crate::health_summary::{Unhealthy, health_summary};
         match &*lock(&self.phase) {
             Phase::Starting => HealthReport {
                 status: HealthStatus::Degraded,
                 detail: Some("opening the store".into()),
                 metrics: None,
+                summary: health_summary(Some(Unhealthy::Starting)),
             },
             Phase::Failed(e) => HealthReport {
                 status: HealthStatus::Failing,
                 detail: Some(e.clone()),
                 metrics: None,
+                summary: health_summary(Some(Unhealthy::StartFailed)),
             },
             Phase::Stopped => HealthReport {
                 status: HealthStatus::Failing,
                 detail: Some("basal is stopping".into()),
                 metrics: None,
+                summary: health_summary(Some(Unhealthy::Stopping)),
             },
             Phase::Ready(module) => match module.fatal.get() {
                 Some(why) => HealthReport {
                     status: HealthStatus::Failing,
                     detail: Some(why),
                     metrics: None,
+                    summary: health_summary(Some(Unhealthy::StoreFailed)),
                 },
                 None => {
                     let pool = module.pool.stats();
@@ -939,6 +944,7 @@ pub(crate) fn ready_health(
     events: Option<crate::events::Health>,
     now: Instant,
 ) -> HealthReport {
+    use crate::health_summary::{Unhealthy, health_summary};
     let event_error = events
         .as_ref()
         .filter(|h| h.service.reader_error)
@@ -949,6 +955,17 @@ pub(crate) fn ready_health(
     if let Some(since_ms) = bus_outage {
         metrics["bus_disconnected_since_ms"] = json!(since_ms);
     }
+    // The person-facing reason follows the same precedence as `detail`.
+    let reason = if spawn_error.is_some() {
+        Some(Unhealthy::WorkerSpawnFailed)
+    } else if event_error.is_some() {
+        Some(Unhealthy::EventReaderFailed)
+    } else {
+        events
+            .as_ref()
+            .and_then(|h| h.service.bus_unreachable_for(now))
+            .map(Unhealthy::BusUnreachable)
+    };
     metrics["events"] = serde_json::to_value(events).unwrap_or(Value::Null);
     let detail = spawn_error
         .or(event_error)
@@ -961,6 +978,7 @@ pub(crate) fn ready_health(
         },
         detail,
         metrics: Some(metrics),
+        summary: health_summary(reason),
     }
 }
 
