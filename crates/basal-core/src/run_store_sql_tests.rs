@@ -324,7 +324,7 @@ fn production_open_keeps_the_legacy_schema_and_meta() {
             .migrate(crate::schema::NAMESPACE, &[])
             .unwrap()
             .recorded,
-        65
+        66
     );
     drop(reopened);
     std::fs::remove_dir_all(dir).unwrap();
@@ -388,6 +388,54 @@ fn migration_65_preserves_populated_v64_instances_without_a_maker() {
             .unwrap()
             .exists([])
             .unwrap()
+    );
+}
+
+#[test]
+fn migration_66_preserves_populated_v65_persona_bindings_without_a_title() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    let at = MIGRATIONS.iter().position(|m| m.version == 66).unwrap();
+    let (earlier, from_v66) = MIGRATIONS.split_at(at);
+    assert_eq!(earlier.last().unwrap().version, 65);
+    for migration in earlier {
+        conn.execute_batch(migration.statements).unwrap();
+    }
+    conn.execute_batch(
+        r#"INSERT INTO package_versions(package,version,code_hash,manifest,script,registered_at)
+             VALUES ('watch',1,zeroblob(32),'{}','return 1',1);
+           INSERT INTO package_approvals(package,version,code_hash,state,approval_kind,approval_rule)
+             VALUES ('watch',1,zeroblob(32),'approved','policy','persona');
+           INSERT INTO package_personas(package,version,persona_id,digest,source,op_kinds)
+             VALUES ('watch',1,'daily',printf('%064d',0),'{"kind":"person"}','[]');
+           INSERT INTO flows(flow_id,created_at,package,approved_version,persona_id)
+             VALUES ('watch-copy',2,'watch',1,'daily');
+           INSERT INTO persona_off(package,persona_id,off_by,off_at)
+             VALUES ('watch','daily','operator',3);"#,
+    )
+    .unwrap();
+
+    let snapshot = || -> String {
+        conn.query_row(
+            "SELECT json_array(p.package,p.version,p.persona_id,p.digest,p.source,p.op_kinds,
+                               p.reason,p.grew,a.state,a.approval_kind,a.approval_rule,
+                               f.flow_id,o.off_by,o.off_at)
+             FROM package_personas p JOIN package_approvals a USING(package,version)
+             JOIN flows f ON f.package=p.package AND f.approved_version=p.version AND f.persona_id=p.persona_id
+             JOIN persona_off o ON o.package=p.package AND o.persona_id=p.persona_id",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let before = snapshot();
+    conn.execute_batch(from_v66[0].statements).unwrap();
+    assert_eq!(snapshot(), before);
+    assert_eq!(
+        conn.query_row("SELECT title FROM package_personas", [], |r| r
+            .get::<_, Option<String>>(0))
+            .unwrap(),
+        None
     );
 }
 

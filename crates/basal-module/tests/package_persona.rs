@@ -1,7 +1,7 @@
 mod common;
 
 use basal_module::caller::Caller;
-use common::{Fixture, Options, fixture_with_store};
+use common::{Fixture, Options, fixture, fixture_with_store};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, path::Path};
@@ -33,12 +33,24 @@ fn register(f: &Fixture, manifest: &Value, persona: &Value) -> Value {
     )
 }
 
-fn ensure(f: &Fixture, agent: &str, persona: &Value) -> Value {
+fn ensure(f: &Fixture, agent: &str, generation: i64, persona: &Value) -> Value {
     exchange(
         f,
         "flow.instance.ensure",
-        json!({"package": PACKAGE, "version": 1, "agent_id": agent, "generation": 1, "persona": persona}),
+        json!({"package": PACKAGE, "version": 1, "agent_id": agent, "generation": generation, "persona": persona}),
     )
+}
+
+fn persona_manifest() -> Value {
+    json!({
+        "id": PACKAGE,
+        "version": 1,
+        "purpose": "Exercise package persona approval.",
+        "explanation": "Handles a review event for the agent assigned to this package.",
+        "trigger": {"events": [{"module": "plexus", "name": "pull_request_review", "version": 1}]},
+        "audience": {"kind": "agent", "id": "$self"},
+        "sinks": [{"agent": "$audience", "digest_max": "silent"}],
+    })
 }
 
 fn exchanges() -> BTreeMap<&'static str, Value> {
@@ -61,15 +73,7 @@ fn exchanges() -> BTreeMap<&'static str, Value> {
     f.catalog
         .add_named_agent(ALFONSO_SAY_AGENT, "Sample Alfonso Say");
 
-    let manifest = json!({
-        "id": PACKAGE,
-        "version": 1,
-        "purpose": "Exercise package persona approval.",
-        "explanation": "Handles a review event for the agent assigned to this package.",
-        "trigger": {"events": [{"module": "plexus", "name": "pull_request_review", "version": 1}]},
-        "audience": {"kind": "agent", "id": "$self"},
-        "sinks": [{"agent": "$audience", "digest_max": "silent"}],
-    });
+    let manifest = persona_manifest();
     let alfonso = persona("alfonso", "a", "prefrontal");
     let alfonso_say = persona("alfonso-say", "b", "prefrontal");
     let approved_status = json!({"approved": true, "reason": null, "grew": [], "card": "none"});
@@ -102,7 +106,7 @@ fn exchanges() -> BTreeMap<&'static str, Value> {
         ("ensure-alfonso.json", ALFONSO_AGENT, &alfonso),
         ("ensure-alfonso-say.json", ALFONSO_SAY_AGENT, &alfonso_say),
     ] {
-        let capture = ensure(&f, agent, persona);
+        let capture = ensure(&f, agent, 1, persona);
         let reply = &capture["reply"];
         assert_eq!(
             reply["flow_id"],
@@ -112,6 +116,13 @@ fn exchanges() -> BTreeMap<&'static str, Value> {
         assert_eq!(reply["persona"], approved_status, "{name}");
         exchanges.insert(name, capture);
     }
+
+    let mut titled = alfonso.clone();
+    titled["title"] = json!("Alfonso");
+    let capture = register(&f, &manifest, &titled);
+    assert_eq!(capture["reply"]["new"], false, "{capture}");
+    assert_eq!(capture["reply"]["persona"], approved_status, "{capture}");
+    exchanges.insert("register-with-title.json", capture);
 
     let mut outside_bound = manifest;
     outside_bound["id"] = json!("persona-sample-outside-bound");
@@ -127,7 +138,12 @@ fn exchanges() -> BTreeMap<&'static str, Value> {
     );
     exchanges.insert("register-outside-bound.json", capture);
 
-    let mismatch = ensure(&f, ALFONSO_AGENT, &persona("alfonso", "a", "magic-context"));
+    let mismatch = ensure(
+        &f,
+        ALFONSO_AGENT,
+        1,
+        &persona("alfonso", "a", "magic-context"),
+    );
     assert_eq!(
         mismatch["error"]["code"], "persona_source_mismatch",
         "{mismatch}"
@@ -135,6 +151,111 @@ fn exchanges() -> BTreeMap<&'static str, Value> {
     exchanges.insert("ensure-source-mismatch.json", mismatch);
 
     exchanges
+}
+
+#[test]
+fn persona_title_only_register_preserves_binding_and_generation() {
+    let f = fixture("persona-title-only", Options::default());
+    f.catalog.add_named_agent(ALFONSO_AGENT, "Sample Alfonso");
+    let manifest = persona_manifest();
+    let untitled = persona("alfonso", "a", "prefrontal");
+    let mut original = untitled.clone();
+    original["title"] = json!("Alfonso");
+    let first = register(&f, &manifest, &original);
+    assert_eq!(first["reply"]["new"], true, "{first}");
+    let ensured = ensure(&f, ALFONSO_AGENT, 1, &original);
+    let flow_id = ensured["reply"]["flow_id"].as_str().unwrap();
+    let details = || {
+        f.module
+            .handle(
+                &Caller::Operator,
+                "flow.details",
+                json!({"flow_id":flow_id}),
+            )
+            .unwrap()
+    };
+    let snapshot = || -> String {
+        f.module
+            .rt
+            .store()
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT json_array(p.persona_id,p.digest,p.source,p.op_kinds,p.reason,p.grew,
+                                       a.state,a.approval_kind,a.approval_rule,a.install_id,
+                                       g.generation,g.operation,g.version,g.reply,
+                                       (SELECT COUNT(*) FROM package_personas),
+                                       (SELECT COUNT(*) FROM package_cards))
+                     FROM package_personas p JOIN package_approvals a USING(package,version)
+                     JOIN instance_generations g ON g.package=p.package AND g.version=p.version",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap()
+    };
+    let mut expected = details();
+    assert_eq!(expected["persona"]["title"], "Alfonso");
+    let before = snapshot();
+    let mut renamed = original.clone();
+    renamed["title"] = json!("Sample Alfonso");
+    let repeated = register(&f, &manifest, &renamed);
+    let mut expected_reply = first["reply"].clone();
+    expected_reply["new"] = json!(false);
+    assert_eq!(repeated["reply"], expected_reply, "{repeated}");
+    assert_eq!(snapshot(), before);
+    assert!(f.consent.cards().is_empty());
+    expected["persona"]["title"] = json!("Sample Alfonso");
+    assert_eq!(details(), expected);
+
+    assert_eq!(ensure(&f, ALFONSO_AGENT, 1, &original), ensured);
+    assert_eq!(
+        details(),
+        expected,
+        "a generation replay must not rename the persona"
+    );
+    let advanced = ensure(&f, ALFONSO_AGENT, 2, &original);
+    assert_eq!(advanced["reply"]["generation"], 2, "{advanced}");
+    assert_eq!(details()["persona"]["title"], "Alfonso");
+
+    assert_eq!(register(&f, &manifest, &untitled)["reply"], expected_reply);
+    expected["persona"].as_object_mut().unwrap().remove("title");
+    assert_eq!(details(), expected);
+}
+
+#[test]
+fn persona_title_intake_validates_register_and_ensure() {
+    let f = fixture("persona-title-intake", Options::default());
+    let manifest = persona_manifest();
+    let mut person = persona("alfonso", "a", "prefrontal");
+    for bad_title in [
+        Value::Null,
+        json!(123),
+        json!(""),
+        json!("é".repeat(65)),
+        json!(" Leading"),
+        json!("Trailing\u{a0}"),
+        json!("Line\nbreak"),
+        json!("Hidden\u{85}control"),
+    ] {
+        person["title"] = bad_title;
+        for capture in [
+            register(&f, &manifest, &person),
+            ensure(&f, ALFONSO_AGENT, 1, &person),
+        ] {
+            assert_eq!(capture["error"]["code"], "invalid_params", "{capture}");
+            assert!(
+                capture["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("persona.title"),
+                "{capture}"
+            );
+        }
+    }
+    person["title"] = json!("é".repeat(64));
+    let valid = register(&f, &manifest, &person);
+    assert_eq!(valid["reply"]["new"], true, "{valid}");
+    assert_eq!(valid["reply"]["persona"]["approved"], true, "{valid}");
 }
 
 #[test]

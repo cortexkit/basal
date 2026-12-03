@@ -13,6 +13,22 @@ pub struct Persona {
     pub id: String,
     pub digest: String,
     pub source: PersonaSource,
+    #[serde(default, deserialize_with = "decode_title")]
+    pub title: Option<String>,
+}
+
+fn decode_title<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
+    let title = String::deserialize(de)
+        .map_err(|error| serde::de::Error::custom(format_args!("persona.title: {error}")))?;
+    if !(1..=64).contains(&title.chars().count())
+        || title.chars().any(char::is_control)
+        || title.trim() != title
+    {
+        return Err(serde::de::Error::custom(
+            "persona.title must be 1 to 64 characters with no control characters or leading or trailing whitespace",
+        ));
+    }
+    Ok(Some(title))
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
