@@ -20,9 +20,11 @@
           "trigger": "on plexus pull_request_review",
           "version": 1
         }
-      ]
+      ],
+      "removed_count": 0,
+      "removed_next_cursor": null
     },
-    "digest": "d7be7505e6ed5fbe2f087613854023421103476da84ddc479731249f50c3267f",
+    "digest": "c5f820cacd5f42f4d13a5ad0782571e981424e754902776321cc16bfa250cf53",
     "frame": "snapshot"
   },
   "changedRead": {
@@ -45,7 +47,9 @@
         "trigger": "on plexus pull_request_review",
         "version": 1
       }
-    ]
+    ],
+    "removed_count": 0,
+    "removed_next_cursor": null
   },
   "end": {
     "body": [],
@@ -68,7 +72,9 @@
         "trigger": "on plexus pull_request_review",
         "version": 1
       }
-    ]
+    ],
+    "removed_count": 0,
+    "removed_next_cursor": null
   },
   "request": {
     "method": "flow.overview_watch",
@@ -94,9 +100,11 @@
           "trigger": "on plexus pull_request_review",
           "version": 1
         }
-      ]
+      ],
+      "removed_count": 0,
+      "removed_next_cursor": null
     },
-    "digest": "8aa09f1a26e301d9a666b0b5f259a92aadfaffe0c1c92098ab2a7d3e2a589bee",
+    "digest": "11be6505a257220a65f77b2d0afc0f618d885a25bfecfc5b4e4ed504375d6350",
     "frame": "snapshot"
   }
 }

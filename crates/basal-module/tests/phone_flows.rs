@@ -153,6 +153,75 @@ fn ids(reply: &Value) -> Vec<&str> {
 }
 
 #[test]
+fn overview_pages_removed_flows_across_a_concurrent_removal() {
+    let f = setup("phone-removed-paging");
+    for id in ["newest", "tied-a", "tied-b", "concurrent", "live"] {
+        seed(&f, id, None, OWNER);
+    }
+    let remove = |id, time| {
+        f.clock.set(time);
+        op(&f, "flow.uninstall", json!({"flow_id":id}));
+    };
+    remove("tied-a", T0 + 1);
+    remove("tied-b", T0 + 1);
+    remove("newest", T0 + 2);
+
+    let first = op(&f, "flow.overview", json!({}));
+    assert_eq!(ids(&first), ["concurrent", "live"]);
+    assert_eq!(first["removed_count"], 3);
+    assert_eq!(first["removed_next_cursor"], Value::Null);
+
+    let page = |cursor: Option<&Value>, limit| {
+        let mut params = json!({"include_removed":true,"removed_limit":limit});
+        if let Some(cursor) = cursor {
+            params["removed_cursor"] = cursor.clone();
+        }
+        op(&f, "flow.overview", params)
+    };
+    let first = page(None, 2);
+    assert_eq!(ids(&first), ["concurrent", "live", "newest", "tied-b"]);
+    assert_eq!(first["removed_count"], 3);
+    assert!(first["removed_next_cursor"].is_string());
+
+    remove("concurrent", T0 + 3);
+    let next = page(Some(&first["removed_next_cursor"]), 2);
+    assert_eq!(ids(&next), ["live", "tied-a"]);
+    assert_eq!(next["removed_count"], 4);
+    assert_eq!(next["removed_next_cursor"], Value::Null);
+    assert_eq!(
+        ids(&page(None, 4)),
+        ["live", "concurrent", "newest", "tied-b", "tied-a"]
+    );
+}
+
+#[test]
+fn overview_validates_removed_page_parameters() {
+    let f = setup("phone-removed-params");
+    for limit in [1, 200] {
+        op(
+            &f,
+            "flow.overview",
+            json!({"include_removed":true,"removed_limit":limit}),
+        );
+    }
+    for params in [
+        json!({"removed_limit":0}),
+        json!({"removed_limit":201}),
+        json!({"removed_limit":-1}),
+        json!({"removed_limit":1.5}),
+        json!({"removed_cursor":"not a cursor"}),
+    ] {
+        assert_eq!(
+            f.module
+                .handle(&Caller::Operator, "flow.overview", params)
+                .unwrap_err()
+                .code,
+            "invalid_params"
+        );
+    }
+}
+
+#[test]
 fn phone_overview_filters_reach_and_registry_failure() {
     let f = setup("phone-filters");
     seed(&f, "a-global", Some(json!({"kind":"global"})), "operator");
@@ -579,6 +648,8 @@ fn phone_uninstall_ends_templates_but_refuses_core_packages() {
     assert_eq!(detail["template"], "synthetic-template");
     assert_eq!(detail["expires_at_ms"], T0 + 3_600_000);
     assert_eq!(detail["owner"], TARGET);
+    assert_eq!(detail["params"], json!({"note":"synthetic"}));
+    assert!(detail.get("made_by").is_none());
     assert_eq!(
         detail["installs"],
         json!([]),
@@ -603,7 +674,12 @@ fn phone_uninstall_ends_templates_but_refuses_core_packages() {
 fn phone_ops_refuse_every_non_operator_and_invalid_params() {
     let f = setup("phone-refusals");
     seed(&f, "flow-refuse", None, OWNER);
-    for method in ["flow.overview", "flow.details", "flow.uninstall"] {
+    for method in [
+        "flow.overview",
+        "flow.details",
+        "flow.uninstall",
+        "flow.templates",
+    ] {
         for caller in [
             agent(OWNER),
             Caller::Core,
@@ -666,7 +742,12 @@ fn phone_ops_refuse_every_non_operator_and_invalid_params() {
             .code,
         "invalid_params"
     );
-    for method in ["flow.overview", "flow.details", "flow.uninstall"] {
+    for method in [
+        "flow.overview",
+        "flow.details",
+        "flow.uninstall",
+        "flow.templates",
+    ] {
         assert!(
             basal_module::manifest::OPERATIONS
                 .iter()
@@ -747,8 +828,7 @@ fn held_vectors() -> BTreeMap<String, Value> {
     values
 }
 
-fn persona_vectors() -> BTreeMap<String, Value> {
-    let f = setup("phone-vectors-persona");
+fn register_persona(f: &Fixture) -> impl Fn(&str) -> String + '_ {
     let package = "phone-persona";
     let caller = Caller::Module {
         module_id: "magic-context".into(),
@@ -768,7 +848,7 @@ fn persona_vectors() -> BTreeMap<String, Value> {
         )
         .unwrap();
     assert_eq!(registered["approval"], json!({"kind":"persona"}));
-    let ensure = |agent_id| {
+    move |agent_id| {
         f.module
             .handle(
                 &caller,
@@ -779,14 +859,19 @@ fn persona_vectors() -> BTreeMap<String, Value> {
             .as_str()
             .unwrap()
             .to_owned()
-    };
+    }
+}
+
+fn persona_vectors() -> BTreeMap<String, Value> {
+    let f = setup("phone-vectors-persona");
+    let ensure = register_persona(&f);
     let owner_disabled = ensure(OWNER);
     let switch_disabled = ensure(OTHER);
 
     let overview = op(&f, "flow.overview", json!({}));
     let binding = &overview["flows"][0]["persona"];
     let mut expected = json!({
-        "package":package,"id":"docs","source_kind":"module","off":false,"reason":null,
+        "package":"phone-persona","id":"docs","source_kind":"module","module":"magic-context","off":false,"reason":null,
     });
     assert_eq!(binding, &expected);
     let switched = op(
@@ -837,6 +922,185 @@ fn persona_vectors() -> BTreeMap<String, Value> {
     }
     values.insert("overview-persona-off.json".into(), overview);
     values
+}
+
+const PHONE_TEMPLATE: &str = "phone-template";
+
+fn register_template(f: &Fixture, version: u32) {
+    let mut m = events_manifest(PHONE_TEMPLATE);
+    m["version"] = json!(version);
+    if version > 1 {
+        m["changes"] = json!("A new approved version for the catalog test.");
+    }
+    m["sinks"][0]["agent"] = json!("$self");
+    m["template"] = json!({"max_per_agent":4,"max_lifetime":"1d"});
+    // The catalog must keep the declaration order of the stored bytes.
+    let rest = m.to_string();
+    let text = format!(
+        r#"{{"params":{{"tone":{{"type":"enum","values":["short","long"]}},"limit":{{"type":"integer","min":1,"max":5}}}},{}"#,
+        &rest[1..]
+    );
+    f.module
+        .rt
+        .register_approved_package_fixture("return 1;", &text)
+        .unwrap();
+}
+
+fn instantiate(f: &Fixture, caller: &Caller, version: u32, limit: u32) -> Value {
+    let mut params = json!({"template":PHONE_TEMPLATE,"version":version,
+        "params":{"limit":limit,"tone":"short"},"expires_in":"1h"});
+    if matches!(caller, Caller::Operator | Caller::Core) {
+        params["agent_id"] = json!(OWNER);
+    }
+    f.module.handle(caller, "flow.instantiate", params).unwrap()
+}
+
+#[test]
+fn instance_maker_is_recorded_on_creation_and_hidden_for_its_owner() {
+    let f = setup("phone-copy-maker");
+    register_template(&f, 1);
+    let copy = instantiate(&f, &agent(OWNER), 1, 2);
+    let flow_id = copy["flow_id"].as_str().unwrap();
+    assert_eq!(instantiate(&f, &Caller::Core, 1, 2)["new"], false);
+    let maker: String = f
+        .module
+        .rt
+        .store()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT made_by FROM flows WHERE flow_id=?1",
+                [flow_id],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&maker).unwrap(),
+        json!({"kind":"agent","agent_id":OWNER})
+    );
+    assert!(
+        op(&f, "flow.details", json!({"flow_id":flow_id}))
+            .get("made_by")
+            .is_none()
+    );
+}
+
+#[test]
+fn operator_made_copy_names_the_person_not_connected_devices() {
+    let f = setup("phone-copy-operator");
+    register_template(&f, 1);
+    let copy = instantiate(&f, &Caller::Operator, 1, 2);
+    let detail = op(&f, "flow.details", json!({"flow_id":copy["flow_id"]}));
+    assert_eq!(detail["owner"], OWNER);
+    assert_eq!(detail["made_by"], json!({"kind":"operator"}));
+    let overview = op(&f, "flow.overview", json!({}));
+    assert_eq!(overview["flows"][0]["flow_id"], copy["flow_id"]);
+    assert_eq!(overview["flows"][0]["made_by"], json!({"kind":"operator"}));
+}
+
+#[test]
+fn migrated_existing_instance_omits_maker_even_after_ensure() {
+    let f = setup("phone-copy-legacy-maker");
+    let ensure = register_persona(&f);
+    let flow_id = ensure(OWNER);
+    // Restore the v64 shape on the populated fixture, then apply the same
+    // additive migration a store open runs. The core test covers the full chain.
+    let migration = basal_core::schema::MIGRATIONS
+        .iter()
+        .find(|m| m.version == 65)
+        .unwrap();
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute_batch("ALTER TABLE flows DROP COLUMN made_by;")?;
+            tx.execute_batch(migration.statements)?;
+            Ok(())
+        })
+        .unwrap();
+    let caller = Caller::Module {
+        module_id: "magic-context".into(),
+    };
+    let ensured = f
+        .module
+        .handle(
+            &caller,
+            "flow.instance.ensure",
+            json!({
+                "package":"phone-persona","version":1,"agent_id":OWNER,"generation":2
+            }),
+        )
+        .unwrap();
+    assert_eq!(ensured["new"], false);
+    let details = op(&f, "flow.details", json!({"flow_id":flow_id}));
+    assert_eq!(details["params"], json!({}));
+    assert!(details.get("made_by").is_none());
+}
+
+#[test]
+fn templates_lists_newest_approved_versions_and_live_copies_by_maker() {
+    let f = setup("phone-templates-catalog");
+    let ensure = register_persona(&f);
+    ensure(OWNER);
+    register_template(&f, 1);
+    let first = instantiate(&f, &agent(OWNER), 1, 1);
+    register_template(&f, 2);
+    instantiate(&f, &agent(OWNER), 2, 2);
+    let ended = instantiate(&f, &agent(OWNER), 2, 3);
+    op(&f, "flow.instance.end", json!({"flow_id":ended["flow_id"]}));
+    let reply = f
+        .module
+        .handle(&Caller::OperatorApp, "flow.templates", Value::Null)
+        .unwrap();
+    let rows = reply["templates"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["name"], "phone-persona");
+    assert_eq!(rows[0]["made_by"], json!({"personas":["docs"]}));
+    assert_eq!(rows[0]["copies"], 1);
+    assert_eq!(rows[0]["params"], json!([]));
+    assert_eq!(rows[1]["name"], PHONE_TEMPLATE);
+    assert_eq!(rows[1]["version"], 2);
+    assert_eq!(rows[1]["title"], Value::Null);
+    assert_eq!(rows[1]["made_by"], json!({"agents":true}));
+    assert_eq!(rows[1]["copies"], 2);
+    assert_eq!(
+        rows[1]["params"],
+        json!([
+            {"name":"tone","type":"enum","required":true,"values":["short","long"]},
+            {"name":"limit","type":"integer","required":true,"min":1,"max":5},
+        ])
+    );
+    f.clock.set(first["expires_at"].as_i64().unwrap());
+    assert_eq!(
+        op(&f, "flow.templates", json!({}))["templates"][1]["copies"],
+        0
+    );
+}
+
+fn catalog_vectors() -> BTreeMap<String, Value> {
+    let f = setup("phone-vectors-catalog");
+    register_persona(&f)(OWNER);
+    register_template(&f, 1);
+    instantiate(&f, &Caller::Core, 1, 2);
+    for (i, id) in ["phone-removed-older", "phone-removed-newer"]
+        .into_iter()
+        .enumerate()
+    {
+        seed(&f, id, None, OWNER);
+        f.clock.set(T0 + i as i64 + 1);
+        op(&f, "flow.uninstall", json!({"flow_id":id}));
+    }
+    BTreeMap::from([
+        (
+            "overview-copies-and-removed.json".into(),
+            op(
+                &f,
+                "flow.overview",
+                json!({"include_removed":true,"removed_limit":1}),
+            ),
+        ),
+        ("templates.json".into(), op(&f, "flow.templates", json!({}))),
+    ])
 }
 
 fn vectors() -> BTreeMap<String, Value> {
@@ -962,6 +1226,7 @@ fn vectors() -> BTreeMap<String, Value> {
     );
     values.extend(held_vectors());
     values.extend(persona_vectors());
+    values.extend(catalog_vectors());
     values
 }
 

@@ -7,6 +7,7 @@
 //! | `flow.dry_run` live | yes | no | no | no | no |
 //! | `flow.health` | yes | no | no | no | yes |
 //! | `flow.list` | all flows | locally authored flows | own flows | own flows only | no |
+//! | `flow.templates` | yes (including a stamped operator app) | no | no | no | no |
 //! | `flow.display` | yes (attested `reserved:callosum` only) | no | no | no | no |
 //! | `flow.audience` | no | no | no | no | no (only attested `reserved:plexus`) |
 //! | `flow.reconcile` | yes | no | no | no | no |
@@ -49,7 +50,9 @@ use std::{
 use basal_core::card_render;
 use basal_core::cards::{Filing, FilingAttempt};
 use basal_core::manifest::{Audience, Manifest, ManifestError, duration_ms};
-use basal_core::packages::{CatalogPinState, PackageError, PackageReconciler, PackageRegistrar};
+use basal_core::packages::{
+    CatalogPinState, InstanceMaker, PackageError, PackageReconciler, PackageRegistrar,
+};
 use basal_core::persona::{Persona, PersonaSource, PersonaStatus};
 use basal_core::{Actor, CoreError, InstallError, InstallRequest, Resolution};
 use basal_host::consent::{InstallKind, PreparedStatement};
@@ -60,7 +63,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::caller::{Caller, OPERATOR_MODULE, PERSONA_MODULES};
+use crate::caller::{CORE_MODULE, Caller, OPERATOR_MODULE, PERSONA_MODULES};
 use crate::card::{self, CardInput, code_hash_hex};
 use crate::dryrun::{DryRunError, DryRunRequest, DryRunner, DryTrigger, Mode};
 use crate::fatal::{Fatal, install_is_storage, is_storage};
@@ -543,6 +546,7 @@ impl Module {
             "flow.health" => self.op_health(caller, params),
             "flow.overview" => self.op_overview(caller, params),
             "flow.details" => self.op_details(caller, params),
+            "flow.templates" => self.op_templates(caller, params),
             "flow.display" => self.op_display(caller, params),
             "flow.uninstall" => self.op_uninstall(caller, params),
             "flow.audience" => self.op_audience(caller, params),
@@ -766,17 +770,34 @@ impl Module {
             agent_id: Option<String>,
         }
         let p: Params = serde_json::from_value(params).map_err(invalid_params)?;
-        let agent = match caller {
-            Caller::Operator | Caller::Core => p
-                .agent_id
-                .as_deref()
-                .ok_or_else(|| invalid_params("operator must name agent_id"))?,
-            Caller::Agent { agent_id, .. } if p.agent_id.is_none() => agent_id,
+        let (agent, maker) = match caller {
+            Caller::Operator | Caller::Core => (
+                p.agent_id
+                    .as_deref()
+                    .ok_or_else(|| invalid_params("operator must name agent_id"))?,
+                if *caller == Caller::Core {
+                    InstanceMaker::Module {
+                        module: CORE_MODULE,
+                    }
+                } else {
+                    InstanceMaker::Operator
+                },
+            ),
+            Caller::Agent { agent_id, .. } if p.agent_id.is_none() => {
+                (agent_id.as_str(), InstanceMaker::Agent { agent_id })
+            }
             _ => return Err(OpError::not_permitted("flow.instantiate", caller)),
         };
         self.refuse_moving(agent)?;
         self.rt
-            .instantiate_selected(&p.template, p.version, agent, &p.params, &p.expires_in)
+            .instantiate_selected(
+                &p.template,
+                p.version,
+                agent,
+                &p.params,
+                &p.expires_in,
+                maker,
+            )
             .map_err(|e| self.template_error(e))
     }
 

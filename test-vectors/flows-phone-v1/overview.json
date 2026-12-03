@@ -61,5 +61,7 @@
       "trigger": "on plexus pull_request_review",
       "version": 1
     }
-  ]
+  ],
+  "removed_count": 0,
+  "removed_next_cursor": null
 }

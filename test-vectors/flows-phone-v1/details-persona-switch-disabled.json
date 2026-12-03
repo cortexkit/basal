@@ -7,6 +7,10 @@
   "flow_id": "phone-persona_a0c3dd5f86ad493f",
   "installs": [],
   "last_run": null,
+  "made_by": {
+    "kind": "module",
+    "module": "magic-context"
+  },
   "manifest": {
     "explanation": "Exercises the declared trigger and grants for a test, without additional effects.",
     "id": "phone-persona",
@@ -39,8 +43,10 @@
     "version": 1
   },
   "owner": "agent_phone_other",
+  "params": {},
   "persona": {
     "id": "docs",
+    "module": "magic-context",
     "off": true,
     "package": "phone-persona",
     "reason": null,

@@ -42,6 +42,13 @@ respective flow ids in that overview. The generator above captures all three
 replies and uses `persona.package` and `persona.id` from the bound row to make
 the switch request.
 
+## Templates and removed flows
+
+`overview-copies-and-removed.json` is the result of `flow.overview`
+with `{"include_removed":true,"removed_limit":1}`. It includes a template
+copy created by prefrontal for an agent, a persona package copy, and a removed
+page with a cursor. `templates.json` is `flow.templates {}` over the same store.
+
 ## Overview watch
 
 `overview-watch.json` captures `flow.overview_watch {"include_removed":true}`

@@ -43,6 +43,11 @@ pub const OPERATIONS: &[(&str, ManagementOperationKind, &str)] = &[
         "Read a flow's manifest, installs and bounded run history; operator only.",
     ),
     (
+        "flow.templates",
+        ManagementOperationKind::Query,
+        "List approved templates and packages, their parameters and live copy counts; operator only.",
+    ),
+    (
         "flow.display",
         ManagementOperationKind::Query,
         "Read a flow title for display only; reserved:callosum only.",
