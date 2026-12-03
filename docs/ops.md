@@ -833,7 +833,10 @@ The payload contains exactly `notice_id` (`<flow_id>:<episode>:<kind>`), `flow_i
 flow's owner from basal's own record when the notice is enqueued: `{"kind":"agent","agent_id":"<id>"}`
 for an agent-owned flow, `{"kind":"operator"}` for an operator install, and
 `{"kind":"local"}` for an unverified local install. A template or package instance
-names the agent the instance runs for. Rows already in the outbox keep their old
+names the agent the instance runs for. When basal has no stored owner, the
+notice omits `owner` (never null) so prefrontal falls back to its own install-table
+lookup as before.
+Rows already in the outbox keep their old
 body. Times are Unix
 milliseconds. Error kinds contain only an error **code**, never failure
 detail text: it is truncated to 128 bytes and bytes outside `[a-z0-9_.:-]` become

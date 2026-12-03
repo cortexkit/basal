@@ -69,27 +69,27 @@ fn sanitize(code: &str) -> String {
 }
 
 /// The flow's owner for a health notice, read from basal's own `flows.owner`
-/// record in the same transaction that writes the outbox row. This is routing,
-/// not authority: unlike sink writes, an agent-authored workspace or global
-/// flow still names its authoring agent here. The stored owner is already the
-/// stable agent id for agent flows (agents install only for themselves, and an
-/// operator install in an agent's name stores that stable id); template and
+/// record in the same transaction that writes the outbox row. This is a routing
+/// hint, never a commit gate: with no stored owner (or no flow row) it returns
+/// `None` and the caller leaves `owner` out of the body, so prefrontal falls
+/// back to its own install-table lookup as before. Unlike sink writes, an agent-authored workspace or
+/// global flow still names its authoring agent here. The stored owner is already
+/// the stable agent id for agent flows (agents install only for themselves, and
+/// an operator install in an agent's name stores that stable id); template and
 /// package instances store the agent the instance runs for.
-fn owner(tx: &Transaction, flow: &str) -> Result<Value> {
+fn owner(tx: &Transaction, flow: &str) -> Result<Option<Value>> {
     let owner: Option<String> = tx
         .query_row("SELECT owner FROM flows WHERE flow_id=?1", [flow], |r| {
             r.get(0)
         })
         .optional()?
         .flatten();
-    match owner.as_deref() {
-        Some(crate::decisions::OPERATOR_ACTOR) => Ok(json!({"kind": "operator"})),
-        Some(crate::decisions::LOCAL_AUTHOR) => Ok(json!({"kind": "local"})),
-        Some(agent) => Ok(json!({"kind": "agent", "agent_id": agent})),
-        None => Err(crate::CoreError::Corrupt(format!(
-            "owner notice lacks a stored owner for flow {flow:?}"
-        ))),
-    }
+    Ok(match owner.as_deref() {
+        Some(crate::decisions::OPERATOR_ACTOR) => Some(json!({"kind": "operator"})),
+        Some(crate::decisions::LOCAL_AUTHOR) => Some(json!({"kind": "local"})),
+        Some(agent) => Some(json!({"kind": "agent", "agent_id": agent})),
+        None => None,
+    })
 }
 
 fn payload(
@@ -99,16 +99,40 @@ fn payload(
     streak: &Streak,
     run: &Failure,
     at: i64,
-    owner: Value,
+    owner: Option<Value>,
 ) -> Value {
-    json!({
-        "notice_id": format!("{flow}:{episode}:{kind}"), "flow_id": flow,
-        "owner": owner,
-        "version": run.version, "kind": kind, "consecutive_failures": streak.count,
-        "error_kind": if kind == "recovered" { None } else { run.kind.as_deref().map(sanitize) },
-        "phase": if kind == "failing" { Some(if run.started { "script" } else { "preamble" }) } else { None },
-        "failing_since_ms": streak.since, "run_id": run.run_id, "at_ms": at
-    })
+    let mut body = serde_json::Map::with_capacity(11);
+    body.insert(
+        "notice_id".into(),
+        Value::String(format!("{flow}:{episode}:{kind}")),
+    );
+    body.insert("flow_id".into(), Value::String(flow.to_owned()));
+    if let Some(owner) = owner {
+        body.insert("owner".into(), owner);
+    }
+    body.insert("version".into(), json!(run.version));
+    body.insert("kind".into(), Value::String(kind.to_owned()));
+    body.insert("consecutive_failures".into(), json!(streak.count));
+    body.insert(
+        "error_kind".into(),
+        json!(if kind == "recovered" {
+            None
+        } else {
+            run.kind.as_deref().map(sanitize)
+        }),
+    );
+    body.insert(
+        "phase".into(),
+        json!(if kind == "failing" {
+            Some(if run.started { "script" } else { "preamble" })
+        } else {
+            None
+        }),
+    );
+    body.insert("failing_since_ms".into(), json!(streak.since));
+    body.insert("run_id".into(), Value::String(run.run_id.clone()));
+    body.insert("at_ms".into(), json!(at));
+    Value::Object(body)
 }
 
 fn enqueue(tx: &Transaction, flow: &str, body: Value, now: i64) -> Result<()> {
@@ -310,7 +334,7 @@ mod tests {
             .into_iter().map(|(name,kind,started,code)| {
                 let run = Failure {run_id: if kind == "recovered" { "run-4" } else { "run-3" }.into(),version:2,kind:code.map(str::to_owned),started};
                 let streak = Streak { count:if kind == "recovered" {0} else {3}, since:Some(1000),latest:None};
-                json!({"name":name,"request":payload("flow-example",1,kind,&streak,&run,3000,owner.clone()).to_string()})
+                json!({"name":name,"request":payload("flow-example",1,kind,&streak,&run,3000,Some(owner.clone())).to_string()})
             }).collect::<Vec<_>>();
         let generated = json!({"schema_version":1,"cases":cases});
         let committed: Value = serde_json::from_str(include_str!(

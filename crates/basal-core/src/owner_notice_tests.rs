@@ -645,3 +645,26 @@ fn failing_notice_names_the_instance_agent() {
         json!({"kind": "agent", "agent_id": owner})
     );
 }
+
+#[test]
+fn failing_notice_without_a_stored_owner_omits_owner_and_still_finishes() {
+    let f = Fixture::new(1000);
+    approve_as(&f, "flow", "ALF");
+    f.rt.store()
+        .write(|tx| {
+            tx.execute("UPDATE flows SET owner=NULL WHERE flow_id='flow'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let mut bus = NoticeBus::default();
+    // The terminal commit must not fail for a routing hint: each run still
+    // finishes, and the notice is enqueued without `owner` (not null) so
+    // prefrontal falls back to its own install-table lookup as before.
+    for n in 1..=3 {
+        drive(&f, n, Some("event_not_visible"), false);
+        bus.drain(&f);
+    }
+    assert_eq!(bus.sent.len(), 1);
+    assert_eq!(bus.sent[0]["kind"], "failing");
+    assert!(bus.sent[0].get("owner").is_none());
+}
