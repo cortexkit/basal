@@ -481,6 +481,10 @@ INSERT OR IGNORE INTO package_tool_policies(package,version,module,op,policy)
         version: 65,
         statements: "ALTER TABLE flows ADD COLUMN made_by TEXT;",
     },
+    Migration {
+        version: 66,
+        statements: "ALTER TABLE package_personas ADD COLUMN title TEXT;",
+    },
 ];
 
 // A worker run (a codemode run asked for by a worker session, such as a mason,

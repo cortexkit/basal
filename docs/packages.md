@@ -109,7 +109,7 @@ object. It names the persona that pins the version and the provenance of its
 pinned files:
 
 ```json
-{"id":"docs","digest":"<64 lowercase hex digits>","source":{"kind":"module","module":"magic-context"}}
+{"id":"docs","digest":"<64 lowercase hex digits>","source":{"kind":"module","module":"magic-context"},"title":"Docs Helper"}
 ```
 
 `id` is 1–64 bytes of `[a-z0-9_.-]`. A `module` source must match the reserved
@@ -120,15 +120,23 @@ yet be verified, and a `{"kind":"agent","agent_id":"agent_…"}` source requires
 a card per version. The module, install id, and publisher strings are 1–64
 bytes of `[A-Za-z0-9_.:-]`.
 
+`title` is optional display text from the persona declaration: 1–64 Unicode
+characters, without control characters or leading or trailing whitespace.
+An invalid title is refused with `invalid_params`. The title is not part of
+persona identity or approval. Each register or ensure that applies the binding
+sets its current title; omitting `title` from a supplied persona clears the
+stored title. Replaying an ensure generation does not update it.
+
 A version can be approved without a card when its source is accepted, the
 manifest is within the bound, its grants have not grown, and no card for the
 version is being sent, may already have been sent, or has been decided. A
 version can be bound to several personas, but approval is per version. Basal
 reports approval kind `persona` for a persona-approved version. Adding a
 binding to an already approved version does not change its approval kind or
-file another card. Re-presenting the same persona id keeps the stored binding;
-a different digest or source for that id is refused. A declined or revoked
-version is not reopened.
+file another card. Re-presenting the same persona id keeps the stored binding,
+including its digest and source. A title-only change updates the display text
+without changing approval, widening grants, or advancing instance generations.
+A declined or revoked version is not reopened.
 Ensure never files a card; if the version still needs approval, use
 registration to file it.
 

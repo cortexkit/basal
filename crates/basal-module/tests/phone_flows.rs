@@ -828,13 +828,18 @@ fn held_vectors() -> BTreeMap<String, Value> {
     values
 }
 
-fn register_persona(f: &Fixture) -> impl Fn(&str) -> String + '_ {
+fn register_persona<'a>(f: &'a Fixture, title: Option<&str>) -> impl Fn(&str) -> String + 'a {
     let package = "phone-persona";
     let caller = Caller::Module {
         module_id: "magic-context".into(),
     };
     let mut m = events_manifest(package);
     m["sinks"][0]["agent"] = json!("$self");
+    let mut persona = json!({"id":"docs","digest":"d".repeat(64),
+        "source":{"kind":"module","module":"magic-context"}});
+    if let Some(title) = title {
+        persona["title"] = json!(title);
+    }
     let registered = f
         .module
         .handle(
@@ -842,8 +847,7 @@ fn register_persona(f: &Fixture) -> impl Fn(&str) -> String + '_ {
             "package.register",
             json!({
                 "script":"return 1;","manifest":m.to_string(),
-                "persona":{"id":"docs","digest":"d".repeat(64),
-                    "source":{"kind":"module","module":"magic-context"}},
+                "persona":persona,
             }),
         )
         .unwrap();
@@ -864,7 +868,7 @@ fn register_persona(f: &Fixture) -> impl Fn(&str) -> String + '_ {
 
 fn persona_vectors() -> BTreeMap<String, Value> {
     let f = setup("phone-vectors-persona");
-    let ensure = register_persona(&f);
+    let ensure = register_persona(&f, None);
     let owner_disabled = ensure(OWNER);
     let switch_disabled = ensure(OTHER);
 
@@ -922,6 +926,22 @@ fn persona_vectors() -> BTreeMap<String, Value> {
     }
     values.insert("overview-persona-off.json".into(), overview);
     values
+}
+
+fn persona_title_vectors() -> BTreeMap<String, Value> {
+    let f = setup("phone-vectors-persona-title");
+    register_persona(&f, Some("Docs Helper"))(OWNER);
+    let overview = op(&f, "flow.overview", json!({}));
+    assert_eq!(overview["flows"][0]["persona"]["title"], "Docs Helper");
+    let templates = op(&f, "flow.templates", json!({}));
+    assert_eq!(
+        templates["templates"][0]["made_by"],
+        json!({"personas":["docs"],"persona_titles":{"docs":"Docs Helper"}})
+    );
+    BTreeMap::from([
+        ("overview-persona-title.json".into(), overview),
+        ("templates-persona-title.json".into(), templates),
+    ])
 }
 
 const PHONE_TEMPLATE: &str = "phone-template";
@@ -1077,7 +1097,7 @@ fn operator_made_copy_names_the_person_not_connected_devices() {
 #[test]
 fn migrated_existing_instance_omits_maker_even_after_ensure() {
     let f = setup("phone-copy-legacy-maker");
-    let ensure = register_persona(&f);
+    let ensure = register_persona(&f, None);
     let flow_id = ensure(OWNER);
     // Restore the v64 shape on the populated fixture, then apply the same
     // additive migration a store open runs. The core test covers the full chain.
@@ -1116,7 +1136,7 @@ fn migrated_existing_instance_omits_maker_even_after_ensure() {
 #[test]
 fn templates_lists_newest_approved_versions_and_live_copies_by_maker() {
     let f = setup("phone-templates-catalog");
-    let ensure = register_persona(&f);
+    let ensure = register_persona(&f, None);
     ensure(OWNER);
     register_template(&f, 1);
     let first = instantiate(&f, &agent(OWNER), 1, 1);
@@ -1158,7 +1178,7 @@ fn templates_lists_newest_approved_versions_and_live_copies_by_maker() {
 
 fn catalog_vectors() -> BTreeMap<String, Value> {
     let f = setup("phone-vectors-catalog");
-    register_persona(&f)(OWNER);
+    register_persona(&f, None)(OWNER);
     register_template(&f, 1);
     let older = instantiate(&f, &Caller::Core, 1, 2);
     let no_display = op(&f, "flow.details", json!({"flow_id":older["flow_id"]}));
@@ -1311,6 +1331,7 @@ fn vectors() -> BTreeMap<String, Value> {
     );
     values.extend(held_vectors());
     values.extend(persona_vectors());
+    values.extend(persona_title_vectors());
     values.extend(catalog_vectors());
     values
 }

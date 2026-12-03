@@ -302,9 +302,8 @@ pub(super) fn transition(
         }
         // A persona keeps its binding when its files change: a new revision of
         // the same persona (a new digest, as when its text is edited) ensures
-        // the already-bound version as a no-op and the reply describes the
-        // stored binding. The flow's bytes are what was approved, and they
-        // have not changed.
+        // the already-bound version without changing its approval. The flow's
+        // bytes are what was approved, and they have not changed.
         if row.bound {
             return Ok(Transition::Existing(row.status));
         }
@@ -375,7 +374,16 @@ impl Transition {
     ) -> crate::Result<Option<PersonaStatus>> {
         let (status, kinds, approve) = match self {
             Self::Omit => return Ok(None),
-            Self::Existing(status) => return Ok(Some(status)),
+            Self::Existing(status) => {
+                // Omission means the persona's declaration no longer has a
+                // title. Clear it so readers do not show a stale display name.
+                tx.execute(
+                    "UPDATE package_personas SET title=?4
+                     WHERE package=?1 AND version=?2 AND persona_id=?3 AND title IS NOT ?4",
+                    params![manifest.id, manifest.version, persona.id, persona.title],
+                )?;
+                return Ok(Some(status));
+            }
             Self::Attach {
                 status,
                 kinds,
@@ -404,10 +412,10 @@ impl Transition {
         });
         let grew = (!status.grew.is_empty()).then(|| serde_json::json!(status.grew).to_string());
         tx.execute(
-            "INSERT INTO package_personas(package,version,persona_id,digest,source,op_kinds,reason,grew)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            "INSERT INTO package_personas(package,version,persona_id,digest,source,op_kinds,reason,grew,title)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             params![manifest.id, manifest.version, persona.id, persona.digest,
-                serde_json::json!(persona.source).to_string(), kinds, status.reason, grew],
+                serde_json::json!(persona.source).to_string(), kinds, status.reason, grew, persona.title],
         )?;
         if approve {
             tx.execute(

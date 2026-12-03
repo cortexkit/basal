@@ -482,7 +482,7 @@ fn templates(c: &rusqlite::Connection, now: i64) -> basal_core::Result<Vec<Value
          JOIN package_versions USING(package,version) LEFT JOIN live USING(package) ORDER BY package",
     )?;
     let mut personas = c.prepare(
-        "SELECT persona_id FROM package_personas WHERE package=?1 AND version=?2 ORDER BY persona_id",
+        "SELECT persona_id,title FROM package_personas WHERE package=?1 AND version=?2 ORDER BY persona_id",
     )?;
     let mut rows = statement.query([now])?;
     let mut templates = Vec::new();
@@ -499,11 +499,20 @@ fn templates(c: &rusqlite::Connection, now: i64) -> basal_core::Result<Vec<Value
         if basal_core::templates::agent_instantiable(&manifest) {
             made_by["agents"] = json!(true);
         }
-        let persona_ids = personas
-            .query_map(rusqlite::params![name, version], |r| r.get::<_, String>(0))?
+        let bindings = personas
+            .query_map(rusqlite::params![name, version], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        if !persona_ids.is_empty() {
-            made_by["personas"] = json!(persona_ids);
+        if !bindings.is_empty() {
+            made_by["personas"] = json!(bindings.iter().map(|(id, _)| id).collect::<Vec<_>>());
+        }
+        let titles: BTreeMap<_, _> = bindings
+            .into_iter()
+            .filter_map(|(id, title)| title.map(|title| (id, title)))
+            .collect();
+        if !titles.is_empty() {
+            made_by["persona_titles"] = json!(titles);
         }
         let mut entry = json!({"name":name,"version":version,"title":manifest.title,
             "purpose":manifest.purpose,"params":listing.params,"copies":copies,"made_by":made_by});
@@ -527,7 +536,7 @@ fn entries(
              {reconcile_sql},
              {PENDING_DISPLAY_MANIFEST},
             pp.persona_id,json_extract(pp.source,'$.kind'),po.persona_id IS NOT NULL,pp.reason,
-            json_extract(pp.source,'$.module'),f.made_by,f.removed_at
+             json_extract(pp.source,'$.module'),f.made_by,f.removed_at,pp.title
          FROM flows f
           LEFT JOIN installs i ON i.flow_id=f.flow_id AND i.version={DEFAULT_DISPLAY_VERSION}
          LEFT JOIN package_versions p ON p.package=f.package AND p.version=f.approved_version
@@ -567,6 +576,9 @@ fn entries(
             });
             if source_kind == "module" {
                 value["persona"]["module"] = json!(r.get::<_, String>(19)?);
+            }
+            if let Some(title) = r.get::<_, Option<String>>(22)? {
+                value["persona"]["title"] = json!(title);
             }
         }
         let removal = if removed { Some(RemovedKey(r.get(21)?, flow_id)) } else { None };

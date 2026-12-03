@@ -31,6 +31,7 @@ fn persona() -> Persona {
         source: PersonaSource::Module {
             module: "prefrontal".into(),
         },
+        title: None,
     }
 }
 

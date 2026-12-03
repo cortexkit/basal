@@ -11,12 +11,13 @@ as the core caller `reserved:prefrontal`, followed by the handler's `reply` or
 | `register-second-persona.json` | `alfonso-say` binds to the same approved version without a card. |
 | `register-same-id-again.json` | Repeating `alfonso` with the same digest keeps its binding. |
 | `register-same-id-new-digest.json` | Repeating `alfonso` with a new digest (a revised persona) keeps its binding; the version stays approved. |
+| `register-with-title.json` | Repeating `alfonso` with an optional display title updates that title without changing approval. |
 | `ensure-alfonso.json` | A flow instance is ensured for an agent with `alfonso`. |
 | `ensure-alfonso-say.json` | A flow instance is ensured for a different agent with `alfonso-say`. |
 | `register-outside-bound.json` | A breakthrough digest exceeds the persona approval bound and files a card. |
 | `ensure-source-mismatch.json` | Claiming the `magic-context` source returns `persona_source_mismatch`. |
 
-`SHA256SUMS` covers all eight exchanges. To regenerate the files through the
+`SHA256SUMS` covers all nine exchanges. To regenerate the files through the
 handlers, run:
 
 ```sh

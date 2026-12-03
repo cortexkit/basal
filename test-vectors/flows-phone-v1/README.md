@@ -42,6 +42,11 @@ respective flow ids in that overview. The generator above captures all three
 replies and uses `persona.package` and `persona.id` from the bound row to make
 the switch request.
 
+`overview-persona-title.json` shows `persona.title` for a flow whose persona
+was registered with a display title. `templates-persona-title.json` shows
+the same persona's title under `made_by.persona_titles`, alongside the
+unchanged `made_by.personas` ID list. The untitled samples omit both new fields.
+
 ## Templates and removed flows
 
 `overview-copies-and-removed.json` is the result of `flow.overview`

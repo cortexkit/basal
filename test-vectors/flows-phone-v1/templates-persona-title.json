@@ -1,0 +1,20 @@
+{
+  "templates": [
+    {
+      "copies": 1,
+      "made_by": {
+        "persona_titles": {
+          "docs": "Docs Helper"
+        },
+        "personas": [
+          "docs"
+        ]
+      },
+      "name": "phone-persona",
+      "params": [],
+      "purpose": "A test flow.",
+      "title": null,
+      "version": 1
+    }
+  ]
+}

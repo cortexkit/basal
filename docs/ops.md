@@ -175,8 +175,9 @@ On a repeat with the same bytes, basal checks the catalog identity first, then r
 ### Persona codes
 
 The optional `persona` input to `package.register` and `flow.instance.ensure`
-has the shape described in [Packages](packages.md#persona-approval). When the
-call supplies it, the version's persona result, when present in the reply or
+has the shape described in [Packages](packages.md#persona-approval), including
+an optional display-only `title`. When the call supplies `persona`, the
+version's persona result, when present in the reply or
 refusal detail, is `{approved, reason, grew, card}`. `approved` identifies an
 approval by persona (not a binding to an already card-approved version).
 `reason` is a code or null, `grew` is an array, and `card` is `filed`,
@@ -673,7 +674,8 @@ reads are integer Unix epoch milliseconds, with `*_at_ms` names
   `person`, `catalog`, or `agent`. A `module` source also includes `persona.module`,
   the name of the module that shipped the persona. `off` is the switch state
   for that package and persona, not the instance's disable cause. `reason`
-  is the persona record's reason code or null.
+  is the persona record's reason code or null. `persona.title` is present
+  only when the binding has a stored display title.
   Unbound flows omit `persona`. The same member appears in `flow.details`.
 
 Optional filters combine with AND. `include_removed` defaults to false.
@@ -768,8 +770,10 @@ without parameters have `params: []`.
 expired copies do not count; disabled copies do. `made_by.agents: true` means
 the approved version has a template parameter declaration and is eligible for
 agents to call `flow.instantiate`. `made_by.personas` lists persona ids
-registered to that approved version, sorted by id. Omit either key when it
-does not apply; an ordinary package without either maker type has `made_by: {}`.
+registered to that approved version, sorted by id. `made_by.persona_titles`
+maps those ids with a stored title to their display text and is omitted if
+none have a title. Each key is omitted when it does not apply; an ordinary
+package without either maker type has `made_by: {}`.
 
 ## flow.details
 
