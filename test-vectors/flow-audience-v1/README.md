@@ -4,8 +4,11 @@
 handler. `caller` identifies the daemon-stamped principal on an unscoped
 route; it is not part of the request body.
 
-The first eight samples match the Plexus reference captured from Prefrontal,
-including the success revisions and refusal codes. The reference case for
+Plexus recorded the same cases from Prefrontal's handler, which served this
+operation before Basal owned flow approvals; that recording is pinned at
+`crates/basal-module/tests/fixtures/plexus-flow-audience-v1.json`, and
+`crates/basal-module/tests/audience.rs` checks that the first eight samples
+here match it, including the success revisions and refusal codes. The reference case for
 `flow_audience_conflict` is not recorded here: Basal enforces a single
 approved head for each flow, so two approved versions cannot disagree.
 The additional `no-audience` sample shows that an approved flow without a
