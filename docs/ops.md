@@ -379,7 +379,7 @@ version is approved or first revoked. Template and package changes carry
 before the `kind: "flow"` notices of instance versions newly runnable or
 revoked by that change. A new instance version and a direct instance revoke
 also carry `kind: "flow"`. An instance already revoked on its own is not
-revoked again. Holds, supersession and import backfill publish no notice.
+revoked again. Holds and supersession publish no notice.
 
 The outbox commits with the version change. The notice has an empty payload,
 `flow_id` and `seq` headers, and event key `<flow_id>:<version>:<seq>`, with
@@ -400,8 +400,7 @@ Prefrontal only. Params: `{after?, limit?}`; omit `after` for the first page.
 The default and maximum `limit` are 200. The reply is `{install_ids, next}`
 in revocation order, with `next: null` on the last page. A non-null `next`
 is an opaque cursor to pass as `after`. A cursor not issued by basal or a
-limit outside 1–200 returns `invalid_params`. Before the one-time approval
-import finishes, the op returns `import_pending` with `{"retryable":true}`.
+limit outside 1–200 returns `invalid_params`.
 
 For a refill, first take a retained bus position (your cursor if it remains
 valid, otherwise the current position), then page the listing to `next: null`,

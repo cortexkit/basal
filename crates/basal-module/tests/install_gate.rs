@@ -171,6 +171,34 @@ fn revoke_locally(f: &common::Fixture) {
     );
 }
 #[test]
+fn fresh_store_installs_approves_and_runs_without_import_marker() {
+    let f = common::fixture(
+        "gate-fresh-store",
+        common::Options {
+            dry_run_max_fires: Some(0),
+            ..common::Options::with_worker()
+        },
+    );
+    assert!(
+        f.module
+            .rt
+            .store()
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT NOT EXISTS(SELECT 1 FROM meta WHERE key='approvals_import_done')",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )?)
+            })
+            .unwrap()
+    );
+    common::install_approved(&f, &Caller::Operator, SCRIPT, &manifest());
+    let run_id = common::admit(&f, FLOW, "one");
+    f.module.engine.run_until_idle(20).expect("idle");
+    assert_eq!(f.module.rt.run(&run_id).unwrap().state, RunState::Succeeded);
+}
+
+#[test]
 fn active_with_the_runs_code_hash_activates() {
     let f = local_fixture("gate-local-active");
     let run_id = common::admit(&f, FLOW, "one");

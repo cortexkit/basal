@@ -12,7 +12,7 @@ use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction};
 
 use crate::error::{CoreError, Result};
-use crate::schema::{FRESH_BOOTSTRAP, INSTANCE_ID_BACKFILL, MIGRATIONS, NAMESPACE};
+use crate::schema::{INSTANCE_ID_BACKFILL, MIGRATIONS, NAMESPACE};
 
 const STORE_OWNER_NAMESPACE: &str = "core";
 const DRY_RUN_OWNER_NAMESPACE: &str = "dry-run";
@@ -193,11 +193,10 @@ impl Store {
         let has_meta = store.read(|c| Ok(has_table(c, "meta")?))?;
         if has_meta {
             // A store killed after bootstrap but before open finished still
-            // gets the fresh run-log initialization path.
+            // qualifies for fresh run-log initialization if it has no runs or flows.
             store.fresh = store.read(|c| {
                 Ok(c.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM meta WHERE key='approvals_import_done' AND value='1')
-                         AND NOT EXISTS(SELECT 1 FROM meta WHERE key='store_id')",
+                    "SELECT NOT EXISTS(SELECT 1 FROM meta WHERE key='store_id')",
                     [],
                     |r| r.get(0),
                 )?)
@@ -219,7 +218,7 @@ impl Store {
             crate::run_cutover::initialize_pages(&store)?;
             store
                 .inner
-                .migrate(NAMESPACE, &[FRESH_BOOTSTRAP])
+                .migrate(NAMESPACE, &MIGRATIONS[..1])
                 .map_err(backend)?;
             after_bootstrap()?;
         }
@@ -511,7 +510,6 @@ mod approval_migrations {
         let original = include_str!("run_cutover/initial_schema_v1.sql");
         assert_eq!(MIGRATIONS[0].version, 1);
         assert_eq!(MIGRATIONS[0].statements.as_bytes(), original.as_bytes());
-        assert!(FRESH_BOOTSTRAP.statements.starts_with(original));
         assert_eq!(
             crate::ids::hex(&Sha256::digest(original)),
             "c011b6dd880790a732595ae7aebe824aa573d0c1ed9a6736ca6ab697b5edeec3",
@@ -546,13 +544,13 @@ mod approval_migrations {
             let conn = Connection::open(&db).unwrap();
             assert!(has_table(&conn, "meta").unwrap());
             assert!(!has_table(&conn, "flows").unwrap());
-            assert_import_done(&conn);
+            assert_no_import_marker(&conn);
         }
         let store = Store::open(&db, Durability::default()).unwrap();
         assert!(store.is_fresh());
         store
             .read(|conn| {
-                assert_import_done(conn);
+                assert_no_import_marker(conn);
                 assert!(has_table(conn, "flows")?);
                 Ok(())
             })
@@ -561,7 +559,7 @@ mod approval_migrations {
         std::fs::remove_dir_all(path).unwrap();
     }
 
-    fn assert_import_done(conn: &Connection) {
+    fn assert_no_import_marker(conn: &Connection) {
         let done: Option<String> = conn
             .query_row(
                 "SELECT value FROM meta WHERE key='approvals_import_done'",
@@ -570,6 +568,6 @@ mod approval_migrations {
             )
             .optional()
             .unwrap();
-        assert_eq!(done.as_deref(), Some("1"));
+        assert_eq!(done, None);
     }
 }

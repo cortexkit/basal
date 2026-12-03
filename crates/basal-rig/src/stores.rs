@@ -57,42 +57,6 @@ pub struct Receipt {
 }
 
 impl CoreStore {
-    /// Policy provenance and the absence of a consent intent are durable facts,
-    /// independent of the install response returned by basal.
-    pub fn policy_install(&self, flow_id: &str, version: i64) -> Result<Option<Value>, String> {
-        let c = open(&self.path)?;
-        c.query_row("SELECT code_hash,approved_by,author_agent_id,
-            (SELECT count(*) FROM flow_install_intent WHERE flow_id=?1 AND version=?2),
-            (SELECT count(*) FROM flow_install_decision_hint WHERE flow_id=?1 AND version=?2)
-            FROM flow_install WHERE flow_id=?1 AND version=?2 AND revoked_at_ms IS NULL",params![flow_id,version],|r| Ok(json!({
-                "code_hash":r.get::<_,String>(0)?,"approved_by":r.get::<_,String>(1)?,"author_agent_id":r.get::<_,Option<String>>(2)?,
-                "card_intents":r.get::<_,i64>(3)?,"card_hints":r.get::<_,i64>(4)?
-            }))).optional().map_err(|e|e.to_string())
-    }
-
-    /// Observe a card's committed decision and its acknowledged hint independently
-    /// of the consent API's answer acknowledgement.
-    pub fn install_decision(
-        &self,
-        flow_id: &str,
-        version: i64,
-        attempt: i64,
-    ) -> Result<Option<Value>, String> {
-        let c = open(&self.path)?;
-        c.query_row(
-            "SELECT t.state,t.code_hash,i.code_hash,i.approved_at_ms,h.terminal_state,h.created_at,h.delivered_at
-             FROM flow_install_intent t
-             LEFT JOIN flow_install i ON i.flow_id=t.flow_id AND i.version=t.version AND i.revoked_at_ms IS NULL
-             LEFT JOIN flow_install_decision_hint h ON h.flow_id=t.flow_id AND h.version=t.version AND h.attempt=t.attempt AND h.terminal_state=t.state
-             WHERE t.flow_id=?1 AND t.version=?2 AND t.attempt=?3",
-            params![flow_id,version,attempt],
-            |r| Ok(json!({"state":r.get::<_,String>(0)?,"code_hash":r.get::<_,String>(1)?,
-                "installed_hash":r.get::<_,Option<String>>(2)?,"approved_at_ms":r.get::<_,Option<i64>>(3)?,
-                "hint_state":r.get::<_,Option<String>>(4)?,"hint_created_at_ms":r.get::<_,Option<i64>>(5)?,
-                "hint_delivered_at_ms":r.get::<_,Option<i64>>(6)?})),
-        ).optional().map_err(|e| e.to_string())
-    }
-
     /// Read the run scope core stored for this run instead of trusting basal's
     /// reply to prove that core closed the scope.
     pub fn codemode_scope(&self, run_id: &str) -> Result<Option<Value>, String> {
@@ -106,26 +70,6 @@ impl CoreStore {
         // The synthesized owner mirrors the rig core's module id. Change it
         // when the rig's core is renamed; the stored scope row has no owner.
         Ok(json!({"agent_id":agent,"selector":{"owner":{"kind":"reserved","module_id":"prefrontal"},"ref":reference,"scope_epoch":epoch},"catalog":catalog,"lifecycle":lifecycle,"end_settled":settled}))
-        }).transpose()
-    }
-
-    /// Read core's install intent for the flow/version/attempt/hash returned by
-    /// basal. Its consent-card ID identifies that request even if other attempts
-    /// have pending cards for the same flow version.
-    pub fn install_intent(
-        &self,
-        flow_id: &str,
-        version: i64,
-        attempt: i64,
-        code_hash: &str,
-    ) -> Result<Option<Value>, String> {
-        let c = open(&self.path)?;
-        let row = c.query_row("SELECT provider,request_json,state,elicitation_id FROM flow_install_intent WHERE flow_id=?1 AND version=?2 AND attempt=?3 AND code_hash=?4", params![flow_id,version,attempt,code_hash], |r| Ok((
-            r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?
-        ))).optional().map_err(|e| e.to_string())?;
-        row.map(|(provider,request,state,id)| {
-            let request: Value = serde_json::from_str(&request).map_err(|e| e.to_string())?;
-            Ok(json!({"flow_id":flow_id,"version":version,"attempt":attempt,"code_hash":code_hash,"provider":provider,"request":request,"state":state,"elicitation_id":id}))
         }).transpose()
     }
 
@@ -182,26 +126,6 @@ impl CoreStore {
         }
         Ok(receipts)
     }
-
-    /// Core's install records for one flow: version, whether revoked, and
-    /// the author it recorded.
-    pub fn installs(&self, flow_id: &str) -> Result<Value, String> {
-        let c = open(&self.path)?;
-        let mut statement = c
-            .prepare(
-                "SELECT version, revoked_at_ms IS NOT NULL FROM flow_install
-                  WHERE flow_id = ?1 ORDER BY version",
-            )
-            .map_err(|e| e.to_string())?;
-        let rows = statement
-            .query_map(params![flow_id], |r| {
-                Ok(json!({ "version": r.get::<_, i64>(0)?, "revoked": r.get::<_, bool>(1)? }))
-            })
-            .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map(Value::Array)
-            .map_err(|e| e.to_string())
-    }
 }
 
 /// basal's store, read-only.
@@ -228,6 +152,52 @@ pub struct Call {
 }
 
 impl BasalStore {
+    /// The persisted filing request and the provider-issued ID for this attempt.
+    pub fn install_card(
+        &self,
+        flow_id: &str,
+        version: i64,
+        attempt: i64,
+        code_hash: &str,
+    ) -> Result<Option<Value>, String> {
+        let c = open(&self.path)?;
+        let row = c
+            .query_row(
+                "SELECT provider,request,request_id FROM install_cards
+             WHERE flow_id=?1 AND version=?2 AND attempt=?3 AND lower(hex(code_hash))=?4
+                 AND request IS NOT NULL AND request_id IS NOT NULL",
+                params![flow_id, version, attempt, code_hash],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        row.map(|(provider, request, id)| {
+            let request: Value = serde_json::from_str(&request).map_err(|e| e.to_string())?;
+            Ok(json!({"flow_id":flow_id,"version":version,"attempt":attempt,"code_hash":code_hash,"provider":provider,"request":request,"elicitation_id":id}))
+        }).transpose()
+    }
+
+    /// Approval provenance and card count from the authoritative store.
+    pub fn approved_install(&self, flow_id: &str, version: i64) -> Result<Option<Value>, String> {
+        let c = open(&self.path)?;
+        c.query_row(
+            "SELECT lower(hex(i.code_hash)), i.approval_kind, i.approval_rule, f.owner,
+                    (SELECT count(*) FROM install_cards WHERE flow_id=?1 AND version=?2)
+             FROM installs i JOIN flows f USING(flow_id)
+             WHERE i.flow_id=?1 AND i.version=?2 AND i.state='approved' AND i.revoked_at IS NULL",
+            params![flow_id, version],
+            |r| Ok(json!({"code_hash":r.get::<_,String>(0)?,
+                "approval":{"kind":r.get::<_,Option<String>>(1)?,"rule":r.get::<_,Option<String>>(2)?},
+                "owner":r.get::<_,Option<String>>(3)?,"cards":r.get::<_,i64>(4)?})),
+        ).optional().map_err(|e| e.to_string())
+    }
+
     /// The approved identity recorded for an installed flow version.
     pub fn install_id(&self, flow_id: &str, version: i64) -> Result<Option<String>, String> {
         let c = open(&self.path)?;
@@ -241,7 +211,7 @@ impl BasalStore {
         .map_err(|e| e.to_string())
     }
 
-    /// The card decision timestamp is written by basal, not inferred from core's
+    /// The card decision timestamp is written by basal after reading the provider's
     /// answer. The flow's enable switch alone is not approval: an undecided or
     /// declined version can have an enabled switch and no approved version.
     pub fn install_decision(
@@ -252,7 +222,7 @@ impl BasalStore {
     ) -> Result<Option<Value>, String> {
         let c = open(&self.path)?;
         c.query_row(
-            "SELECT c.state,c.decided_at,f.state,f.approved_version,i.approved_at
+            "SELECT c.state,c.decided_at,f.state,f.approved_version,i.approved_at,lower(hex(i.code_hash))
              FROM install_cards c JOIN flows f ON f.flow_id=c.flow_id
              JOIN installs i ON i.flow_id=c.flow_id AND i.version=c.version
              WHERE c.flow_id=?1 AND c.version=?2 AND c.attempt=?3",
@@ -261,7 +231,7 @@ impl BasalStore {
                 Ok(
                     json!({"state":r.get::<_,String>(0)?,"decided_at_ms":r.get::<_,Option<i64>>(1)?,
                 "flow_state":r.get::<_,String>(2)?,"approved_version":r.get::<_,Option<i64>>(3)?,
-                "approved_at_ms":r.get::<_,Option<i64>>(4)?}),
+                "approved_at_ms":r.get::<_,Option<i64>>(4)?,"code_hash":r.get::<_,String>(5)?}),
                 )
             },
         )

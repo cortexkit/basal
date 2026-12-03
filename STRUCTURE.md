@@ -50,7 +50,7 @@ The LPAC worker launch, job-owned child processes and the shared spawn lock (`sr
 ### `basal-core`: everything durable
 
 - **Store and schema:** `store.rs` (open, durability, read and write transactions), `run_cutover/schema.rs` (`MIGRATIONS`), `run_cutover.rs` and `run_cutover/` (the one-time conversion to the run log).
-- **Flows and approval:** `manifest.rs`, `install.rs`, `install_policy.rs`, `cards.rs`, `gate.rs`, `revocation.rs`, `ids.rs` (code hash), `flow_ops.rs`, `packages.rs`, `templates.rs`, `template_events.rs`.
+- **Flows and approval:** `manifest.rs`, `install.rs`, `install_policy.rs`, `cards.rs`, `gate.rs` (local version approval and scope readiness), `revocation.rs`, `ids.rs` (code hash), `flow_ops.rs`, `packages.rs`, `templates.rs`, `template_events.rs`.
 - **Triggers:** `schedule/` (spec, due times, the schedules table, ticks), `events.rs` (event receipts and per-flow queues), `admission.rs`, `run_admission.rs`.
 - **Runs:** `runtime.rs` (`Runtime`, `Config`), `staged_runtime.rs` (how the runtime is composed), `driver.rs` and `run_driver/` (an activation), `run_store/` (in-memory run actors, the terminal committer, lock order), `run_records/` (the record types), `run_log/` (segments, sync, recovery, restore), `run_store_sql.rs` (the SQLite control plane), `run_host.rs`, `run_readers.rs`, `run_removal.rs`, `run_retention.rs`, `preparation.rs`.
 - **Limits and accounting:** `authorize.rs`, `rate.rs`, `tokens.rs`, `classify_cost.rs`, `kv.rs`, `state_epoch.rs`.

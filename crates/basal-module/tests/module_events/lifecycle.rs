@@ -714,7 +714,7 @@ mod version_events {
                 .is_none()
         );
         assert_eq!(
-            rt.revoked_install_ids(None, 1).unwrap().unwrap(),
+            rt.revoked_install_ids(None, 1).unwrap(),
             json!({"install_ids":[],"next":null})
         );
         sql("DROP TRIGGER reject_version_event");
@@ -843,46 +843,6 @@ mod version_events {
         assert_eq!(events[3]["kind"], "package");
         assert_eq!(events[4]["install_id"], "held-inst");
         assert_eq!(events[4]["state"], "revoked");
-    }
-
-    #[test]
-    fn refill_refuses_until_import_and_an_imported_revoke_lists_without_event() {
-        let f = common::fixture("version-events-import", common::Options::default());
-        let rt = &f.module.rt;
-        install_flow(rt, "legacy", 1, "legacy-id");
-        rt.store()
-            .write(|tx| {
-                tx.execute("DELETE FROM meta WHERE key='approvals_import_done'", [])?;
-                Ok(())
-            })
-            .unwrap();
-        let err = f
-            .module
-            .handle(&Caller::Core, REFILL, json!({}))
-            .unwrap_err();
-        assert_eq!(err.code, "import_pending");
-        assert_eq!(err.detail, Some(json!({"retryable":true})));
-        rt.store()
-            .write(|tx| {
-                assert!(install::revoke_imported(
-                    tx,
-                    "legacy",
-                    1,
-                    "import_revoked",
-                    common::T0
-                )?);
-                tx.execute(
-                    "INSERT INTO meta(key,value) VALUES('approvals_import_done','1')",
-                    [],
-                )?;
-                Ok(())
-            })
-            .unwrap();
-        assert!(pending(rt).is_empty());
-        assert_eq!(
-            f.module.handle(&Caller::Core, REFILL, json!({})).unwrap(),
-            json!({"install_ids":["legacy-id"],"next":null})
-        );
     }
 
     #[tokio::test]

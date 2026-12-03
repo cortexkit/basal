@@ -47,10 +47,10 @@ pub(super) async fn run(rig: &Rig, flow: &Flow) -> Vec<Case> {
             .is_err_and(|e| e.code == "install_refused" && e.message.contains("board_read")),
         evidence(&refused),
     );
-    negative.check("no install reaches core and no run is admitted",
-        rig.core.installs(&flow.id).is_ok_and(|installs| installs.as_array().is_some_and(Vec::is_empty))
+    negative.check("the refused install stores no flow and admits no run",
+        rig.basal.flow_enabled(&flow.id).is_ok_and(|flow| flow.is_none())
             && rig.basal.runs(&flow.id).is_ok_and(|runs| runs.is_empty()),
-        json!({"core":rig.core.installs(&flow.id),"basal_runs":rig.basal.runs(&flow.id).map(|r|r.len())}));
+        json!({"basal_flow":rig.basal.flow_enabled(&flow.id),"basal_runs":rig.basal.runs(&flow.id).map(|r|r.len())}));
 
     let mut positive =
         Case::new("board.read: approved global audience reads live boards with a journaled stamp");

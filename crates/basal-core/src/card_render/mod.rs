@@ -99,11 +99,6 @@ pub enum Author<'a> {
         reference: &'a str,
         verified_name: &'a str,
     },
-    Agent {
-        id: &'a str,
-        name: Option<&'a str>,
-        saved_wire: Option<&'a Value>,
-    },
 }
 
 impl Author<'_> {
@@ -112,17 +107,6 @@ impl Author<'_> {
             Self::Operator => json!({"operator":true}),
             Self::Local => json!({"local":true}),
             Self::Scope { reference, .. } => json!({"scope":reference}),
-            Self::Agent {
-                saved_wire: Some(saved),
-                ..
-            } => saved.clone(),
-            Self::Agent { id, name, .. } => {
-                let mut wire = json!({"kind":"agent","agent_id":id});
-                if let Some(name) = name {
-                    wire["name"] = json!(name);
-                }
-                wire
-            }
         }
     }
 }
@@ -244,12 +228,6 @@ fn stored_manifest(text: &str) -> Result<(Identity, Value), RenderError> {
     let raw = serde_json::from_str(text).map_err(invalid)?;
     let identity = Identity::deserialize(&raw).map_err(invalid)?;
     Ok((identity, raw))
-}
-
-/// Check the text before contacting the vault for an already stored version.
-pub fn check_stored_text(text: &str, update: bool) -> Result<(), RenderError> {
-    let (_, raw) = stored_manifest(text)?;
-    check_text(&raw, update)
 }
 
 fn check_text(raw: &Value, update: bool) -> Result<(), RenderError> {

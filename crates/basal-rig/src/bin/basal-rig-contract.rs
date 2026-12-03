@@ -21,7 +21,7 @@
 //! The rig runs core's projects registry as production does, against the
 //! rig's entorhinal, so the test agent is a head of the project
 //! `--project-id` names (flows-rig.sh registers it there). Everything the
-//! agent does goes through core's `flow.relay`, as a head's `flow` tool does.
+//! agent does goes straight to basal on the registered head's scoped route.
 //!
 //! The connection file comes from `SUBC_CONNECTION_FILE`, which the rig sets.
 //! Every check is printed as it runs and written, with the replies core and
@@ -31,7 +31,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use basal_rig::client::{Client, Relayed, Reply, evidence, suite_identity};
+use basal_rig::client::{Client, Reply, evidence, suite_identity};
 use basal_rig::flows::{self, Flow};
 use basal_rig::stores::{
     BasalStore, BrocaStore, Call, CoreStore, KIND_SINK_DIGEST, KIND_SINK_STATUS, Receipt, Run,
@@ -256,7 +256,7 @@ struct Rig {
 
 /// The suite's agent: its registry name and id, the residence session it
 /// registered, and the bind identity (harness and session) its routes to
-/// core carry, which is how core's flow relay knows the caller.
+/// core register, which is how the suite obtains the head's scope selector.
 struct Agent {
     name: String,
     id: String,
@@ -290,27 +290,17 @@ fn card_decision_settled(
     hash: &str,
     version: i64,
     paused: bool,
-    core: &Value,
     basal: &Value,
 ) -> bool {
-    let terminal = if choice == "approve" {
-        "executed"
-    } else {
-        "declined"
-    };
-    core["state"] == terminal
-        && core["code_hash"] == hash
-        && core["hint_state"] == terminal
-        && core["hint_delivered_at_ms"].as_i64().is_some()
+    basal["code_hash"] == hash
         && basal["decided_at_ms"].as_i64().is_some()
         && if choice == "approve" {
-            core["installed_hash"] == hash
-                && core["approved_at_ms"].as_i64().is_some()
+            basal["approved_at_ms"].as_i64().is_some()
                 && basal["state"] == "approved"
                 && basal["approved_version"] == version
                 && basal["flow_state"] == if paused { "disabled" } else { "enabled" }
         } else {
-            core["installed_hash"].is_null()
+            basal["approved_at_ms"].is_null()
                 && basal["state"] == "declined"
                 && basal["approved_version"].is_null()
         }
@@ -328,43 +318,37 @@ async fn await_card_decision(
     let (attempt, hash) = intent;
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
-        let core = rig.core.install_decision(&flow.id, flow.version, attempt);
         let basal = rig.basal.install_decision(&flow.id, flow.version, attempt);
-        let settled = core
-            .as_ref()
-            .ok()
-            .and_then(Option::as_ref)
-            .zip(basal.as_ref().ok().and_then(Option::as_ref))
-            .is_some_and(|(c, b)| card_decision_settled(choice, hash, flow.version, paused, c, b));
+        let decision = basal.as_ref().ok().and_then(Option::as_ref);
+        let settled =
+            decision.is_some_and(|b| card_decision_settled(choice, hash, flow.version, paused, b));
         if settled || Instant::now() >= deadline {
-            let c = core.as_ref().ok().and_then(Option::as_ref);
-            let b = basal.as_ref().ok().and_then(Option::as_ref);
             case.record("card_latency", json!({"answer_at_ms":answered_at_ms,"observed_at_ms":now_ms(),
-                "core_committed_after_ms":c.and_then(|v| v["approved_at_ms"].as_i64().or_else(|| v["hint_created_at_ms"].as_i64())).map(|t|t-answered_at_ms),
-                "hint_acknowledged_after_ms":c.and_then(|v| v["hint_delivered_at_ms"].as_i64()).map(|t|t-answered_at_ms),
-                "basal_decided_after_ms":b.and_then(|v| v["decided_at_ms"].as_i64()).map(|t|t-answered_at_ms),
-                "basal_approved_after_ms":b.and_then(|v| v["approved_at_ms"].as_i64()).map(|t|t-answered_at_ms),
-                "core":core,"basal":basal,
-                "hint_timestamp_semantics":"core timestamps the delivery attempt before the RPC; a delivered row proves basal acknowledged it by observed_at_ms"}));
-            return case.check("core committed the exact card decision, delivered its hint, and basal settled its own install before dependent operations", settled, json!({"core":core,"basal":basal}));
+                "basal_decided_after_ms":decision.and_then(|v| v["decided_at_ms"].as_i64()).map(|t|t-answered_at_ms),
+                "basal_approved_after_ms":decision.and_then(|v| v["approved_at_ms"].as_i64()).map(|t|t-answered_at_ms)}));
+            return case.check(
+                "basal settled the exact card decision before dependent operations",
+                settled,
+                json!(basal),
+            );
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
 impl Rig {
-    /// One of the agent's `flow` tool calls, through core's relay.
-    async fn relay(&self, agent: &Agent, action: &str, arguments: Value) -> Relayed {
-        self.client.relay(&agent.identity, action, arguments).await
+    async fn flow(&self, agent: &Agent, action: &str, arguments: Value) -> Reply {
+        self.client
+            .flow(&agent.identity, &agent.session, action, arguments)
+            .await
     }
 
-    /// The agent's view of one flow through the relay: its `flow.list`
-    /// entry, if basal lists it.
-    async fn listed(&self, agent: &Agent, flow_id: &str) -> (Relayed, Option<Value>) {
+    /// The agent's `flow.list` entry, if basal lists the flow.
+    async fn listed(&self, agent: &Agent, flow_id: &str) -> (Reply, Option<Value>) {
         let listed = self
-            .relay(agent, "list", json!({ "flow_ids": [flow_id] }))
+            .flow(agent, "list", json!({ "flow_ids": [flow_id] }))
             .await;
-        let entry = listed.reply().and_then(|r| {
+        let entry = listed.as_ref().ok().and_then(|r| {
             r["flows"]
                 .as_array()?
                 .iter()
@@ -451,7 +435,7 @@ fn card_id(card: &Value) -> String {
         .unwrap_or_default()
 }
 
-/// Operator cards omit the install attempt number. Core stores a consent-card
+/// Operator cards omit the install attempt number. Basal stores a consent-card
 /// ID for each flow/version/attempt/code-hash intent, so compare that ID as well
 /// as the card's visible flow/version/hash to avoid answering another attempt.
 fn install_card_matches(card: &Value, intent: &Value) -> bool {
@@ -518,7 +502,7 @@ fn fact<'a>(card: &'a Value, label: &str) -> Option<&'a str> {
         .and_then(|f| f["value"].as_str())
 }
 
-/// Checks the plain-text facts and exact install bytes in core's consent card.
+/// Checks the plain-text facts and exact install bytes in the consent card.
 fn check_rendered(case: &mut Case, card: &Value, flow: &Flow, sent_request: &Value) {
     let manifest = flow.manifest_value();
     let expected_version = manifest["version"]
@@ -749,35 +733,35 @@ async fn register_agent(
         evidence(&second),
     );
 
-    // Core admits the head to its flow relay once it has registered the
-    // head's scope and the daemon holds it. Until then the relay refuses
-    // (`flow_caller_no_scope`) or cannot open its route to basal, so the
-    // first list is retried, and every distinct refusal seen is recorded.
+    // Head registration and scope publication are asynchronous. Retry until
+    // the daemon admits the head's first list and record distinct refusals.
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut refusals: Vec<Value> = Vec::new();
     let listed = loop {
-        let listed = rig.client.relay(&identity, "list", json!({})).await;
-        if listed.reply().is_some() || Instant::now() >= deadline {
+        let listed = rig
+            .client
+            .flow(&identity, &session, "list", json!({}))
+            .await;
+        if listed.is_ok() || Instant::now() >= deadline {
             break listed;
         }
-        if refusals.last() != Some(&listed.evidence()) {
-            refusals.push(listed.evidence());
+        if refusals.last() != Some(&evidence(&listed)) {
+            refusals.push(evidence(&listed));
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     };
-    case.record("relay_refusals_before_admission", Value::Array(refusals));
-    case.record("relay_first_list", listed.evidence());
+    case.record("scope_refusals_before_admission", Value::Array(refusals));
+    case.record("first_list", evidence(&listed));
     case.check(
-        "core's flow relay admits the new head and relays its list to basal, which lists no flows for it",
+        "basal lists no flows for the newly registered head",
         listed
-            .reply()
-            .is_some_and(|r| r["flows"] == json!([]) && r["as_of"].is_i64()),
-        listed.evidence(),
+            .as_ref()
+            .is_ok_and(|r| r["flows"] == json!([]) && r["as_of"].is_i64()),
+        evidence(&listed),
     );
     // A plain route to basal bound with the head's harness and session is
     // not stamped with the head's scope, so basal sees a local caller there,
-    // whom flow.health tells it needs the attested operator. Only core's
-    // relay carries the head's scope to basal.
+    // whom flow.health tells it needs the attested operator.
     let plain = rig
         .client
         .call(BASAL, &identity, "flow.health", Value::Null)
@@ -813,7 +797,7 @@ async fn register_agent(
     })
 }
 
-/// Installs `flow`, as a local caller or as `agent` through core's relay,
+/// Installs `flow`, as a local caller or on the agent's scoped route,
 /// reads its card, checks the rendered rows, answers it and returns the card.
 async fn install_and_answer(
     rig: &Rig,
@@ -854,15 +838,7 @@ async fn install_with_route(
     pause_before_approval: bool,
 ) -> Option<Value> {
     let installed = match route {
-        InstallRoute::Agent(agent) => {
-            let relayed = rig.relay(agent, "install", install_params(flow)).await;
-            case.check(
-                "core relays the install to basal and passes basal's reply back as outcome: reply",
-                relayed.reply().is_some(),
-                relayed.evidence(),
-            );
-            relayed.into_reply()
-        }
+        InstallRoute::Agent(agent) => rig.flow(agent, "install", install_params(flow)).await,
         InstallRoute::Operator => {
             rig.client
                 .basal_as_operator("flow.install", install_params(flow))
@@ -901,11 +877,11 @@ async fn install_with_route(
     let attempt = reply["attempt"].as_i64()?;
     let hash = reply["code_hash"].as_str()?;
     let intent = rig
-        .core
-        .install_intent(&flow.id, flow.version, attempt, hash);
+        .basal
+        .install_card(&flow.id, flow.version, attempt, hash);
     case.record("install_intent", json!(&intent));
     if !case.check(
-        "core persisted this exact flow, version, attempt and code hash for cingulate",
+        "basal persisted this exact flow, version, attempt and code hash for cingulate",
         intent.as_ref().is_ok_and(|i| {
             i.as_ref().is_some_and(|i| {
                 i["provider"] == "cingulate"
@@ -1009,7 +985,7 @@ async fn local_install(rig: &Rig, flow: &Flow) -> Case {
             card["flowInstall"]["author"].clone(),
         );
         case.check(
-            "core renders the Author row as 'unverified local caller', never 'operator'",
+            "basal renders the Author row as 'unverified local caller', never 'operator'",
             fact(&card, "Author") == Some("unverified local caller"),
             json!(fact(&card, "Author")),
         );
@@ -1024,35 +1000,31 @@ async fn local_install(rig: &Rig, flow: &Flow) -> Case {
     case
 }
 
-/// Checks that basal sent the card as the agent's: basal names an agent
-/// author by the scope the daemon stamped on its route, and core resolves
-/// that scope back to the agent and its session.
-fn check_agent_author(case: &mut Case, card: &Value, agent: &Agent) {
+/// Basal names an agent author by the scope the daemon stamped on its route.
+async fn check_agent_author(rig: &Rig, case: &mut Case, card: &Value, agent: &Agent) {
     let author = &card["flowInstall"]["author"];
+    let expected = rig.client.head_scope(&agent.identity, &agent.session).await;
     case.check(
-        "the card's author is {scope: <the relay route's scope ref>} and nothing else",
-        author
-            .as_object()
-            .is_some_and(|a| a.len() == 1 && a["scope"].as_str().is_some_and(|s| !s.is_empty())),
-        author.clone(),
+        "the card's author contains only the head route's scope reference",
+        expected.as_ref().is_ok_and(|scope| {
+            scope["ref"].as_str().is_some_and(|reference| {
+                !reference.is_empty() && *author == json!({"scope":reference})
+            })
+        }),
+        json!({"author":author,"head_scope":evidence(&expected)}),
     );
     let verified = format!("{} (verified)", agent.name);
     case.check(
-        "core renders the Author row as '<agent name> (verified)'",
+        "basal renders the Author row as '<agent name> (verified)'",
         fact(card, "Author") == Some(verified.as_str()),
         json!(fact(card, "Author")),
-    );
-    case.check(
-        "core resolved the card's session from the scope, as the agent's own",
-        card["sessionRef"] == agent.session.as_str(),
-        card.get("sessionRef").cloned().unwrap_or(Value::Null),
     );
 }
 
 async fn scope_install(rig: &Rig, flow: &Flow, agent: &Agent) -> Case {
-    let mut case = Case::new("install through the card: agent through core's flow relay");
+    let mut case = Case::new("install through the card: agent on a scoped route");
     if let Some(card) = install_and_answer(rig, &mut case, flow, Some(agent), "approve").await {
-        check_agent_author(&mut case, &card, agent);
+        check_agent_author(rig, &mut case, &card, agent).await;
         let enabled = rig.wait_enabled(flow).await;
         case.check(
             "basal enables the flow at the approved version",
@@ -1085,11 +1057,11 @@ async fn declined_install(rig: &Rig, flow: &Flow) -> Case {
             entry.clone().unwrap_or(Value::Null),
         );
         case.record("health_after_decline", entry.unwrap_or(Value::Null));
-        let installs = rig.core.installs(&flow.id);
+        let install = rig.basal.approved_install(&flow.id, flow.version);
         case.check(
-            "core holds no install record for the declined flow",
-            installs.as_ref().is_ok_and(|v| v == &json!([])),
-            json!(installs),
+            "basal holds no approved install for the declined flow",
+            install.as_ref().is_ok_and(Option::is_none),
+            json!(install),
         );
     }
     case
@@ -1381,77 +1353,23 @@ async fn sinks_and_facts(rig: &Rig, flow: &Flow, agent: &Agent, since: i64) -> V
     vec![sinks, facts]
 }
 
-/// The operator revoked the flow in core right after approving it. basal
-/// asks core before every activation, so the flow's next scheduled run is
-/// cancelled before it is activated, and basal stops listing the flow as
-/// enabled.
-async fn revoked(rig: &Rig, flow: &Flow) -> Case {
-    let mut case = Case::new(
-        "revoked: basal asks core before activating, never runs the revoked flow, and stops listing it as enabled",
-    );
-    let Some(run) = rig.first_run(flow).await else {
-        case.check(
-            "the flow's next scheduled run ended",
-            false,
-            json!(rig.basal.runs(&flow.id).ok().map(|r| r.len())),
-        );
-        return case;
-    };
-    case.record(
-        "run",
-        json!({ "run_id": run.run_id, "state": run.state, "result": run.result, "error": run.error }),
-    );
-    case.check(
-        "the next scheduled run is cancelled because core revoked the version",
-        run.state == "cancelled"
-            && run.error.as_ref().is_some_and(|e| {
-                e["detail"]
-                    .as_str()
-                    .is_some_and(|d| d.contains("core revoked"))
-            }),
-        json!({ "state": run.state, "error": run.error }),
-    );
-    let activations = rig.basal.activations(&run.run_id);
-    let calls = rows(&mut case, "read basal journal", rig.basal.calls(&flow.id));
-    case.check(
-        "the run was never activated: no activation recorded and no call journaled",
-        activations == Ok(0) && calls.is_empty(),
-        json!({ "activations": activations, "calls": calls.len() }),
-    );
-    let receipts = rows(&mut case, "read core receipts", rig.core.receipts(&flow.id));
-    case.check(
-        "core recorded no receipt for the revoked flow",
-        receipts.is_empty(),
-        json!(receipts.iter().map(|r| r.key.clone()).collect::<Vec<_>>()),
-    );
-    let entry = rig.health(&flow.id).await.unwrap_or(Value::Null);
-    case.check(
-        "flow.health lists the flow as unapproved, with no approved version, disabled by core",
-        entry["state"] == "unapproved"
-            && entry["approved_version"].is_null()
-            && entry["disabled"]["by"] == "core",
-        entry,
-    );
-    case
-}
-
-/// The agent manages its own flow through core's relay: re-install, dry run,
+/// The agent manages its own flow over its scoped route: reinstall, dry run,
 /// disable, enable and list, each checked for what shows basal took the
 /// caller for the agent. `owned` is every flow the agent installed this run,
 /// `flow` included; `others` are flows installed by other callers, which the
 /// agent's list must leave out.
-async fn relayed_actions(
+async fn scoped_flow_actions(
     rig: &Rig,
     flow: &Flow,
     agent: &Agent,
     owned: &[&str],
     others: &[&str],
 ) -> Case {
-    let mut case = Case::new("the agent's flow actions through core's flow relay");
+    let mut case = Case::new("the agent's scoped flow actions");
     let Some(card) = install_and_answer(rig, &mut case, flow, Some(agent), "approve").await else {
         return case;
     };
-    check_agent_author(&mut case, &card, agent);
+    check_agent_author(rig, &mut case, &card, agent).await;
     let enabled = rig.wait_enabled(flow).await;
     if !case.check(
         "basal enables the flow at the approved version",
@@ -1464,11 +1382,11 @@ async fn relayed_actions(
     // Installing the same script and manifest again finds the version basal
     // already holds.
     let first_hash = case.evidence["install_reply"]["ok"]["code_hash"].clone();
-    let again = rig.relay(agent, "install", install_params(flow)).await;
-    case.record("reinstall", again.evidence());
+    let again = rig.flow(agent, "install", install_params(flow)).await;
+    case.record("reinstall", evidence(&again));
     case.check(
-        "a re-install through the relay returns the approved version with new: false",
-        again.reply().is_some_and(|r| {
+        "a reinstall returns the approved version with new: false",
+        again.as_ref().ok().is_some_and(|r| {
             r["flow_id"] == flow.id.as_str()
                 && r["version"] == flow.version
                 && r["new"] == false
@@ -1476,18 +1394,18 @@ async fn relayed_actions(
                 && r["code_hash"] == first_hash
                 && first_hash.is_string()
         }),
-        json!({ "reinstall": again.evidence(), "first_code_hash": first_hash }),
+        json!({ "reinstall": evidence(&again), "first_code_hash": first_hash }),
     );
 
     // A capture dry run is for the operator and the owning agent; basal
     // refuses a local caller the same request.
     let trigger = json!({ "rig": "synthetic trigger", "flow": flow.id });
     let request = json!({ "flow_id": flow.id, "trigger": trigger });
-    let dry = rig.relay(agent, "dry_run", request.clone()).await;
-    case.record("dry_run", dry.evidence());
+    let dry = rig.flow(agent, "dry_run", request.clone()).await;
+    case.record("dry_run", evidence(&dry));
     case.check(
         "the agent's capture dry run with a synthetic trigger runs once, on that trigger, with its writes captured",
-        dry.reply().is_some_and(|r| {
+        dry.as_ref().ok().is_some_and(|r| {
             let runs = r["summary"]["runs"].as_array();
             r["flow_id"] == flow.id.as_str()
                 && r["version"] == flow.version
@@ -1502,7 +1420,7 @@ async fn relayed_actions(
                         })
                 })
         }),
-        dry.evidence(),
+        evidence(&dry),
     );
     let local = rig
         .client
@@ -1516,18 +1434,19 @@ async fn relayed_actions(
 
     // The owner disables its flow and undoes its own disable.
     let disabled = rig
-        .relay(
+        .flow(
             agent,
             "disable",
             json!({ "flow_id": flow.id, "reason": "basal rig contract: the owner disables" }),
         )
         .await;
     case.check(
-        "the agent disables its flow through the relay",
+        "the agent disables its flow",
         disabled
-            .reply()
+            .as_ref()
+            .ok()
             .is_some_and(|r| r["state"] == "disabled" && r["changed"] == true),
-        disabled.evidence(),
+        evidence(&disabled),
     );
     let (listed, entry) = rig.listed(agent, &flow.id).await;
     case.check(
@@ -1535,17 +1454,18 @@ async fn relayed_actions(
         entry
             .as_ref()
             .is_some_and(|e| e["state"] == "disabled" && e["disabled"]["by"] == "owner"),
-        listed.evidence(),
+        evidence(&listed),
     );
     let enabled = rig
-        .relay(agent, "enable", json!({ "flow_id": flow.id }))
+        .flow(agent, "enable", json!({ "flow_id": flow.id }))
         .await;
     case.check(
-        "the agent undoes its own disable through the relay",
+        "the agent undoes its own disable",
         enabled
-            .reply()
+            .as_ref()
+            .ok()
             .is_some_and(|r| r["state"] == "enabled" && r["changed"] == true),
-        enabled.evidence(),
+        evidence(&enabled),
     );
     let (listed, entry) = rig.listed(agent, &flow.id).await;
     case.check(
@@ -1553,11 +1473,10 @@ async fn relayed_actions(
         entry
             .as_ref()
             .is_some_and(|e| e["state"] == "enabled" && e["disabled"].is_null()),
-        listed.evidence(),
+        evidence(&listed),
     );
 
-    // An owner may not undo the operator's disable: basal refuses, and core
-    // passes the refusal back as an outcome, not as an error of its own.
+    // An owner may not undo the operator's disable.
     let operator = rig.disable(&flow.id).await;
     case.check(
         "the operator disables the agent's flow",
@@ -1565,12 +1484,12 @@ async fn relayed_actions(
         evidence(&operator),
     );
     let refused = rig
-        .relay(agent, "enable", json!({ "flow_id": flow.id }))
+        .flow(agent, "enable", json!({ "flow_id": flow.id }))
         .await;
     case.check(
-        "basal's refusal of the owner's enable arrives as outcome: refused, code not_permitted",
-        matches!(&refused, Relayed::Refused(r) if r.code == "not_permitted"),
-        refused.evidence(),
+        "basal refuses the owner's enable with code not_permitted",
+        code(&refused) == Some("not_permitted"),
+        evidence(&refused),
     );
     let (listed, entry) = rig.listed(agent, &flow.id).await;
     case.check(
@@ -1578,13 +1497,13 @@ async fn relayed_actions(
         entry
             .as_ref()
             .is_some_and(|e| e["state"] == "disabled" && e["disabled"]["by"] == "operator"),
-        listed.evidence(),
+        evidence(&listed),
     );
 
     // The agent's list holds exactly its own flows, while the operator's
     // shows the other callers' flows are there to be left out.
-    let all = rig.relay(agent, "list", json!({})).await;
-    case.record("agent_list", all.evidence());
+    let all = rig.flow(agent, "list", json!({})).await;
+    case.record("agent_list", evidence(&all));
     let ids = |reply: &Value| -> Vec<String> {
         reply["flows"]
             .as_array()
@@ -1597,8 +1516,8 @@ async fn relayed_actions(
     expected.sort();
     case.check(
         "the agent's flow.list returns exactly the flows it installed",
-        all.reply().is_some_and(|r| ids(r) == expected),
-        json!({ "listed": all.reply().map(ids), "expected": expected }),
+        all.as_ref().ok().is_some_and(|r| ids(r) == expected),
+        json!({ "listed": all.as_ref().ok().map(ids), "expected": expected }),
     );
     let everything = rig.client.basal_as_operator("flow.list", json!({})).await;
     let everything = everything.as_ref().map(ids).unwrap_or_default();
@@ -1615,35 +1534,6 @@ async fn relayed_actions(
             "receipts": receipts.map(|r| r.len()),
             "runs": rig.basal.runs(&flow.id).ok().map(|r| r.len()),
         }),
-    );
-    case
-}
-
-/// The relay's own refusals, which never reach basal. `flow` is one the suite
-/// never installs otherwise, so basal holding no card for it shows the
-/// refused install was not sent.
-async fn relay_refusals(rig: &Rig, flow: &Flow, agent: &Agent) -> Case {
-    let mut case = Case::new("core's flow relay refuses before reaching basal");
-    let stranger = BindIdentity::new("opencode", format!("{}_unregistered", agent.session));
-    let unregistered = rig.client.relay(&stranger, "list", json!({})).await;
-    case.check(
-        "a session that is no registered agent's residence is refused flow_caller_not_registered",
-        matches!(&unregistered, Relayed::NotRelayed(r) if r.code == "flow_caller_not_registered"),
-        unregistered.evidence(),
-    );
-    let mut arguments = install_params(flow);
-    arguments["author"] = json!(agent.id);
-    let authored = rig.relay(agent, "install", arguments).await;
-    case.check(
-        "an install naming an author is refused invalid_request by core",
-        matches!(&authored, Relayed::NotRelayed(r) if r.code == "invalid_request"),
-        authored.evidence(),
-    );
-    let card = rig.basal.card_state(&flow.id, flow.version);
-    case.check(
-        "basal never received the refused install: it holds no card for the flow",
-        card == Ok(None),
-        json!(card),
     );
     case
 }
@@ -1840,7 +1730,7 @@ async fn suite(
     );
     if args.packages {
         cases.push(Case::skipped(
-            "non-package groups: codemode, installs, sinks, relay, crash and ownership",
+            "non-package groups: codemode, installs, sinks, flow actions, crash and ownership",
             "--packages selects only setup, the package group and its cleanup; this is not a full-suite run.",
         ));
         cases.push(package_cases::registration(&rig, &tag).await);
@@ -1859,25 +1749,20 @@ async fn suite(
         return Ok(());
     }
     cases.extend(codemode_cases::run(&rig, &agent, args, &tag).await);
-    cases.extend(policy_cases::run(&rig, &agent, &tag).await?);
+    cases.extend(policy_cases::run(&rig, &agent, &tag).await);
     let board_flow = flows::board_read(&format!("rig-board-read-{tag}"));
     cases.extend(board_cases::run(&rig, &board_flow).await);
 
     let sinks_flow = flows::sinks(&format!("rig-sinks-{tag}"), &agent.name, "NoSuchAgent");
-    let scope_flow = flows::writer(
+    let scope_flow = flows::quiet(
         &format!("rig-scope-{tag}"),
         &agent.name,
-        "Basal rig contract: installed by an agent through core's flow relay, then revoked in core.",
+        "Basal rig contract: installed on the agent's scoped management route.",
     );
     let relayed_flow = flows::quiet(
         &format!("rig-relayed-{tag}"),
         &agent.name,
-        "Basal rig contract: managed by its agent through core's flow relay; never runs.",
-    );
-    let refused_flow = flows::quiet(
-        &format!("rig-refused-{tag}"),
-        &agent.name,
-        "Basal rig contract: an install core refuses before it reaches basal.",
+        "Basal rig contract: managed by its agent through the flow tool; never runs.",
     );
     let declined_flow = flows::writer(
         &format!("rig-declined-{tag}"),
@@ -1887,32 +1772,10 @@ async fn suite(
     let crash_flow = flows::crash(&format!("rig-crash-{tag}"), &agent.name);
 
     cases.push(local_install(&rig, &sinks_flow).await);
-    let mut scope_case = scope_install(&rig, &scope_flow, &agent).await;
-    // Revoke the agent's flow in core at once, before its first scheduled
-    // run: basal hears of it only by asking core before that run activates
-    // (the `revoked` case below).
-    let revoke = rig
-        .client
-        .operator(
-            "flow.revoke",
-            json!({ "flow_id": scope_flow.id, "version": 1 }),
-        )
-        .await;
-    scope_case.record("revoke_reply", evidence(&revoke));
-    scope_case.check(
-        "the operator's flow.revoke revokes the install in core",
-        revoke.as_ref().is_ok_and(|r| r["revoked"] == 1)
-            && rig
-                .core
-                .installs(&scope_flow.id)
-                .is_ok_and(|v| v == json!([{ "version": 1, "revoked": true }])),
-        json!({ "reply": evidence(&revoke), "installs": rig.core.installs(&scope_flow.id).ok() }),
-    );
-    cases.push(scope_case);
+    cases.push(scope_install(&rig, &scope_flow, &agent).await);
     cases.push(declined_install(&rig, &declined_flow).await);
 
     cases.extend(sinks_and_facts(&rig, &sinks_flow, &agent, started).await);
-    cases.push(revoked(&rig, &scope_flow).await);
 
     let mut never = Case::new("declined: the flow never runs");
     never.check(
@@ -1947,7 +1810,7 @@ async fn suite(
     }
 
     cases.push(
-        relayed_actions(
+        scoped_flow_actions(
             &rig,
             &relayed_flow,
             &agent,
@@ -1960,7 +1823,6 @@ async fn suite(
         )
         .await,
     );
-    cases.push(relay_refusals(&rig, &refused_flow, &agent).await);
     cases.push(ownership::cross_agent(&rig, &agent, &tag, &machine_id).await);
     cases.push(package_cases::registration(&rig, &tag).await);
     cases.extend(package_cases::lifecycle(&rig, &agent, args, &tag).await);
@@ -1978,26 +1840,7 @@ async fn suite(
         format!("rig-owner-{tag}"),
         basal_rig::packages::instance_id(&format!("rig-package-{tag}"), &agent.id),
     ];
-    let mut cleanup = cleanup_flows(&rig, &cleanup_ids).await;
-    // The revoked flow is scheduled every minute, and the later cases took
-    // minutes; the disable that came with the revoke stopped its schedule,
-    // so its one cancelled run is still its only run.
-    let revoked_runs = rig.basal.runs(&scope_flow.id);
-    cleanup.check(
-        &format!(
-            "{} was admitted no run after its cancelled one",
-            scope_flow.id
-        ),
-        revoked_runs
-            .as_ref()
-            .is_ok_and(|r| r.len() == 1 && r[0].state == "cancelled"),
-        json!(revoked_runs.map(|r| {
-            r.iter()
-                .map(|r| json!({"run_id": r.run_id, "state": r.state}))
-                .collect::<Vec<_>>()
-        })),
-    );
-    cases.push(cleanup);
+    cases.push(cleanup_flows(&rig, &cleanup_ids).await);
     rig.client.close().await;
     Ok(())
 }

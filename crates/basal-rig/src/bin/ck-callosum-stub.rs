@@ -5,7 +5,7 @@
 //!
 //! Approval cards ask the operator to grant a flow's or package's capabilities.
 //! The isolated daemon has no user's phone, so this module answers those cards
-//! on the rig only. Core and cingulate require the daemon's reserved:callosum
+//! on the rig only. Cingulate requires the daemon's reserved:callosum
 //! stamp on the answering route; a caller cannot grant itself that stamp in JSON.
 //! Basal also treats that principal as the operator. The rig runs the stub as
 //! module callosum, authenticated by the supervisor's launch nonce. `script/flows-rig.sh` signs it as `ckdev-callosum` and
@@ -19,7 +19,6 @@
 //! - `consent.list_pending` → cingulate `consent.list_pending` (including continuation)
 //! - `consent.get` `{elicitationId}` → cingulate `consent.get`
 //! - `consent.answer` `{elicitationId, choiceId}` → cingulate `consent.answer`
-//! - `flow.revoke` `{flow_id, version?}` → core `flow.revoke`
 //! - `basal.call` `{method, params}` → that basal op
 //!
 //! A successful reply is the target's result; a refusal keeps the target's
@@ -41,7 +40,6 @@ use tokio::sync::OnceCell;
 /// The reserved module id whose routes prefrontal and basal both treat
 /// as the operator's.
 const MODULE_ID: &str = "callosum";
-const CORE: &str = "prefrontal";
 const BASAL: &str = "basal";
 const CINGULATE: &str = "cingulate";
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -63,11 +61,6 @@ const OPERATIONS: &[(&str, ManagementOperationKind, &str)] = &[
         "consent.answer",
         ManagementOperationKind::Mutate,
         "Answer one consent card in cingulate as the operator.",
-    ),
-    (
-        "flow.revoke",
-        ManagementOperationKind::Mutate,
-        "Revoke a flow's approved install in core as the operator.",
     ),
     (
         "basal.call",
@@ -201,7 +194,6 @@ impl ModuleHandler for Stub {
             "consent.list_pending" | "consent.get" | "consent.answer" => {
                 self.relay(CINGULATE, method, params).await
             }
-            "flow.revoke" => self.relay(CORE, method, params).await,
             "basal.call" => match params["method"].as_str() {
                 Some(op) => {
                     let op_params = params.get("params").cloned().unwrap_or(Value::Null);
@@ -243,11 +235,11 @@ fn main() -> std::process::ExitCode {
 mod tests {
     use super::*;
     #[test]
-    fn cingulate_operator_bind_uses_phone_harness_without_changing_core_bind() {
+    fn cingulate_operator_bind_uses_phone_harness_without_changing_basal_bind() {
         let phone = serde_json::to_value(operator_bind(CINGULATE)).unwrap();
-        let legacy = serde_json::to_value(operator_bind(CORE)).unwrap();
+        let basal = serde_json::to_value(operator_bind(BASAL)).unwrap();
         assert_eq!(phone["harness"], "fed-phone:ckdev-flows");
-        assert_eq!(legacy["harness"], "callosum");
-        assert_eq!(phone["session"], legacy["session"]);
+        assert_eq!(basal["harness"], "callosum");
+        assert_eq!(phone["session"], basal["session"]);
     }
 }

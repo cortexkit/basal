@@ -1678,7 +1678,7 @@ pub(crate) enum VersionSource {
 #[derive(Clone, Copy)]
 pub(crate) enum VersionChange {
     Active,
-    Revoked { publish: bool },
+    Revoked,
 }
 
 /// Use the identity of the changed version, not the flow's current pointer.
@@ -1724,14 +1724,11 @@ pub(crate) fn record_version_change(
     };
     let state = match change {
         VersionChange::Active => "active",
-        VersionChange::Revoked { publish } => {
+        VersionChange::Revoked => {
             tx.execute(
                 "INSERT INTO revoked_install_ids(install_id) VALUES (?1) ON CONFLICT(install_id) DO NOTHING",
                 [&install_id],
             )?;
-            if !publish {
-                return Ok(());
-            }
             "revoked"
         }
     };
@@ -1755,29 +1752,6 @@ pub fn revoke(
     reason: &str,
     now_ms: i64,
 ) -> Result<bool> {
-    revoke_with_event(tx, flow_id, version, reason, now_ms, true)
-}
-
-/// The one-time import reconciles historical state and the refill list without
-/// presenting it to bus consumers as a new revocation.
-pub fn revoke_imported(
-    tx: &Transaction,
-    flow_id: &str,
-    version: u32,
-    reason: &str,
-    now_ms: i64,
-) -> Result<bool> {
-    revoke_with_event(tx, flow_id, version, reason, now_ms, false)
-}
-
-fn revoke_with_event(
-    tx: &Transaction,
-    flow_id: &str,
-    version: u32,
-    reason: &str,
-    now_ms: i64,
-    publish: bool,
-) -> Result<bool> {
     let package: Option<String> = tx
         .query_row(
             "SELECT package FROM flows WHERE flow_id=?1",
@@ -1787,10 +1761,10 @@ fn revoke_with_event(
         .optional()?
         .flatten();
     if package.is_some() {
-        return revoke_instance(tx, flow_id, version, reason, now_ms, publish);
+        return revoke_instance(tx, flow_id, version, reason, now_ms);
     }
     if crate::packages::is_registered(tx, flow_id)? {
-        return revoke_package(tx, flow_id, version, reason, now_ms, publish);
+        return revoke_package(tx, flow_id, version, reason, now_ms);
     }
     let row: Option<(String, Option<i64>)> = tx
         .query_row(
@@ -1830,7 +1804,7 @@ fn revoke_with_event(
         tx,
         VersionSource::Install,
         (flow_id, version),
-        VersionChange::Revoked { publish },
+        VersionChange::Revoked,
         now_ms,
     )?;
     Ok(true)
@@ -1842,7 +1816,6 @@ fn revoke_instance(
     version: u32,
     reason: &str,
     now_ms: i64,
-    publish: bool,
 ) -> Result<bool> {
     let changed = tx.execute(
         "INSERT OR IGNORE INTO instance_revocations (flow_id,version,reason,revoked_at) \
@@ -1863,7 +1836,7 @@ fn revoke_instance(
             tx,
             VersionSource::Instance,
             (flow_id, version),
-            VersionChange::Revoked { publish },
+            VersionChange::Revoked,
             now_ms,
         )?;
     }
@@ -1876,7 +1849,6 @@ fn revoke_package(
     version: u32,
     reason: &str,
     now_ms: i64,
-    publish: bool,
 ) -> Result<bool> {
     let changed = tx.execute(
         "UPDATE package_approvals SET state='revoked' WHERE package=?1 AND version=?2 AND state<>'revoked'",
@@ -1889,7 +1861,7 @@ fn revoke_package(
         tx,
         VersionSource::Package,
         (package, version),
-        VersionChange::Revoked { publish },
+        VersionChange::Revoked,
         now_ms,
     )?;
     let instances = tx
@@ -1900,25 +1872,17 @@ fn revoke_package(
         .query_map(params![package, version], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for id in instances {
-        revoke_instance(tx, &id, version, reason, now_ms, publish)?;
+        revoke_instance(tx, &id, version, reason, now_ms)?;
     }
     Ok(true)
 }
 
 impl Runtime {
-    /// Returns `None` while the one-time import can still add historical ids.
-    pub fn revoked_install_ids(&self, after: Option<&str>, limit: u16) -> Result<Option<Value>> {
+    pub fn revoked_install_ids(&self, after: Option<&str>, limit: u16) -> Result<Value> {
         if !(1..=200).contains(&limit) {
             return Err(CoreError::Invalid("limit must be between 1 and 200".into()));
         }
         self.store().write(|tx| {
-            let imported = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM meta WHERE key='approvals_import_done' AND value='1')",
-                [], |r| r.get::<_, bool>(0),
-            )?;
-            if !imported {
-                return Ok(None);
-            }
             let after = match after {
                 None => 0,
                 Some(token) => tx.query_row("SELECT seq FROM revoked_install_id_cursors WHERE token=?1", [token], |r| r.get(0))
@@ -1940,7 +1904,7 @@ impl Runtime {
                 None
             };
             let ids: Vec<_> = page.into_iter().map(|(_, id)| id).collect();
-            Ok(Some(json!({"install_ids":ids,"next":next})))
+            Ok(json!({"install_ids":ids,"next":next}))
         })
     }
 }

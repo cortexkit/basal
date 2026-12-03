@@ -1,1 +1,0 @@
-{"reply":{"next":null,"records":[{"agent_id":"agent_sample","instance_id":"instance-sample","kind":"template_instance","template":"template-approved","version":1}]},"request":{"method":"flow.approvals_export","params":{"after":"eyJraW5kIjoidGVtcGxhdGUiLCJpZCI6InRlbXBsYXRlLWFwcHJvdmVkIiwidmVyc2lvbiI6MX0","limit":3}},"route":{"principal":"reserved:basal"}}

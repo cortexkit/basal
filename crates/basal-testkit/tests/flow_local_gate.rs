@@ -252,8 +252,8 @@ fn off_waits_for_approval_even_for_a_superseded_pending_install() {
 }
 
 #[test]
-fn schedule_and_event_wait_for_import_across_restart_and_run_once() {
-    let world = World::new("local-gate-import");
+fn schedule_and_event_survive_restart_and_run_once_without_an_import() {
+    let world = World::new("local-gate-restart");
     world.catalog.set_op(
         "plexus",
         "events_get",
@@ -276,7 +276,6 @@ fn schedule_and_event_wait_for_import_across_restart_and_run_once() {
         .unwrap()
         .push(json!({"module":"plexus","op":"events_get"}));
     world.spec_with(&rt, "return 2;", &event_manifest).unwrap();
-    sql(&rt, "DELETE FROM meta WHERE key='approvals_import_done'");
 
     clock.advance(60_000);
     let schedule_tick = rt.scheduler().unwrap().tick().unwrap();
@@ -301,7 +300,6 @@ fn schedule_and_event_wait_for_import_across_restart_and_run_once() {
         .unwrap()
         .0;
     for id in [&scheduled, &event] {
-        deferred(&rt, id);
         assert_eq!(rt.run(id).unwrap().state, RunState::Pending);
         assert_eq!(rt.activation_count(id).unwrap(), 0);
     }
@@ -320,15 +318,7 @@ fn schedule_and_event_wait_for_import_across_restart_and_run_once() {
             .is_empty()
     );
     assert_eq!(query_i64(&rt, "SELECT COUNT(*) FROM live_runs"), 2);
-    for id in [&scheduled, &event] {
-        deferred(&rt, id);
-    }
     assert_eq!(activations_sent(&world), 0);
-    sql(
-        &rt,
-        "INSERT INTO meta(key,value) VALUES('approvals_import_done','1')",
-    );
-    clock.advance(1_000);
     succeed(&rt, &scheduled, 1);
     succeed(&rt, &event, 2);
     assert_eq!(rt.activation_count(&scheduled).unwrap(), 1);

@@ -157,36 +157,20 @@ fn local_policy_precedence_is_per_setting_and_hosts_match_exactly() {
         local_policy_install(&f, &caller, &with_host("default-host", "example.com"))["outcome"],
         "card_raised"
     );
-    struct PolicyExport;
-    impl Transport for PolicyExport {
-        fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
-            unreachable!()
-        }
-        fn catalog(&self) -> Result<Value, WireError> {
-            unreachable!()
-        }
-        fn management(&self, module: &str, op: &str, params: Value) -> Result<Value, WireError> {
-            assert_eq!(
-                (module, op, params),
-                ("prefrontal", "flow.approvals_export", json!({"limit":200}))
-            );
-            Ok(
-                json!({"records":[{"kind":"install_policy","self":"ask","workspace":"allow","net_hosts":["example.com"]}],"next":null}),
-            )
-        }
-    }
     f.module
         .rt
         .store()
         .write(|tx| {
-            tx.execute("DELETE FROM meta WHERE key='approvals_import_done'", [])?;
+            tx.execute(
+                "INSERT INTO meta(key,value) VALUES(?1,?2)",
+                [
+                    basal_core::install_policy::IMPORTED_INSTALL_SETTINGS_KEY,
+                    r#"{"self":"ask","workspace":"allow","net_hosts":["example.com"]}"#,
+                ],
+            )?;
             Ok(())
         })
         .unwrap();
-    assert_eq!(
-        f.module.rt.import_approvals(&PolicyExport).unwrap(),
-        basal_core::approvals_import::Outcome::Committed
-    );
     assert_eq!(
         local_policy_install(&f, &caller, &with_host("imported-ask", "example.com"))["outcome"],
         "card_raised"
@@ -972,57 +956,6 @@ fn policy_provenance_and_approval_roll_back_in_one_transaction() {
             assert_eq!(
                 basal_core::schedule::table::load(c, FLOW)?.unwrap().version,
                 1
-            );
-            Ok(())
-        })
-        .unwrap();
-}
-
-#[test]
-fn imported_global_policy_cannot_approve_an_unanswered_flow() {
-    let (fake, _, f) = wire_fixture("global-policy-import");
-    let m = audience_manifest(json!({"kind":"global"}));
-    let reply = install_audience(&f, &Caller::Operator, &m).unwrap();
-    f.module
-        .rt
-        .store()
-        .write(|tx| {
-            tx.execute("DELETE FROM meta WHERE key='approvals_import_done'", [])?;
-            Ok(())
-        })
-        .unwrap();
-    fake.enqueue("flow.approvals_export", vec![Ok(json!({"next":null,"records":[
-        {"kind":"flow","flow_id":FLOW,"version":1,"state":"active","code_hash":reply["code_hash"],
-         "attempt":1,"install_id":reply["install_id"],"approval":{"kind":"policy","rule":"self"},
-         "author":{"kind":"operator"},"audience":{"kind":"global"}},
-        {"kind":"install_policy","self":"ask","workspace":"ask","net_hosts":[]}
-    ]}))]);
-    assert_eq!(
-        f.module.rt.import_approvals(fake.as_ref()).unwrap(),
-        basal_core::approvals_import::Outcome::Committed
-    );
-    assert_eq!(
-        f.module.rt.flow(FLOW).unwrap().unwrap().approved_version,
-        None
-    );
-    assert_eq!(
-        f.module.rt.install_status(FLOW, Some(1)).unwrap()["state"],
-        "pending"
-    );
-    assert!(f.module.rt.pending_version_events(8).unwrap().is_empty());
-    assert!(fake.calls("flow.install_status").is_empty());
-    f.module
-        .rt
-        .store()
-        .read(|c| {
-            assert!(basal_core::schedule::table::load(c, FLOW)?.is_none());
-            assert_eq!(
-                c.query_row(
-                    "SELECT reason FROM owed_card_refiles WHERE kind='flow' AND id=?1",
-                    [FLOW],
-                    |r| r.get::<_, String>(0)
-                )?,
-                "missing_proof"
             );
             Ok(())
         })

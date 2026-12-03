@@ -65,7 +65,7 @@ Retention (`retention.rs`, `run_retention.rs`, `codemode/retention.rs`): run pay
 
 **The engine.** One loop (`basal-module/src/engine.rs`) ticks the scheduler, fails runs past their deadline, runs maintenance and retention, tops up the pools, raises decision cards, and starts runnable runs: at most one per flow, and at most 4 activations at once. Between passes it sleeps until the earliest due time computed in `maintenance.rs` (with a 30 s fallback), or until new work is signalled.
 
-**An activation.** Before a start or resume, the install gate checks the local import marker, the pinned version and code hash, any instance parent approval or catalog hold, and readiness of the flow's head route. It never asks prefrontal whether the run may proceed. Then the driver (`run_driver/`) hands the worker the script and the run's recorded prefix to replay, and serves new calls. For each call:
+**An activation.** Before a start or resume, the install gate checks the pinned version and code hash, any instance parent approval or catalog hold, and readiness of the flow's head route. It never asks prefrontal whether the run may proceed. Then the driver (`run_driver/`) hands the worker the script and the run's recorded prefix to replay, and serves new calls. For each call:
 
 1. The parent authorizes it against the run's approved manifest, before anything is sent (`authorize.rs`). A refusal is recorded too.
 2. The call's intent is appended to the run log and synced before it is dispatched. Nothing leaves basal without a durable record of it (`driver.rs`).

@@ -148,7 +148,6 @@ impl Transport for ScopeDaemon {
 fn seed(rt: &Runtime, flow: &str, manifest: &str, approved: bool) {
     let hash = crate::ids::code_hash("return 1", manifest);
     rt.store().write(|tx| {
-        tx.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('approvals_import_done','1')", [])?;
         tx.execute("INSERT INTO flows(flow_id,approved_version,created_at) VALUES(?1,?2,0)", rusqlite::params![flow,approved.then_some(1)])?;
         tx.execute("INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,approval_ref,state,installed_at,approved_at,install_id)
             VALUES(?1,1,?2,?3,'return 1','operator',?4,?5,0,?6,?7)",
@@ -308,7 +307,6 @@ fn scope_publisher_keeps_only_live_pending_instances_and_uses_bound_targets() {
         json!({"ops":[{"module":"$params.module"},{"module":"without-flow-support"}]}).to_string();
     let hash = crate::ids::code_hash("return 1", &manifest);
     rt.store().write(|tx| {
-        tx.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('approvals_import_done','1')", [])?;
         tx.execute("INSERT INTO package_versions(package,version,script,manifest,code_hash,registered_at)
             VALUES('parent',1,'return 1',?1,?2,0)", rusqlite::params![manifest,hash.as_slice()])?;
         tx.execute("INSERT INTO package_approvals(package,version,state,code_hash,install_id)
