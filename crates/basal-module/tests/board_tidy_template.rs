@@ -635,15 +635,44 @@ fn waits_on_me_upgrade_withdraws_the_previous_own_item_nudge() {
 }
 
 #[test]
+fn waits_on_me_upgrade_rewords_a_missing_item_without_another_wake() {
+    let boards = vec![board(OWNER, vec![])];
+    let mut t = Test::with_package(boards, V1_SCRIPT, V1_MANIFEST, 1);
+    *t.host.waits.lock().unwrap() = vec![parse(waits_vector!("item-wait.json"))["reply"].clone()];
+    let writes = t.run(9000);
+    assert_eq!(writes[0]["action"], "wake");
+    let before = digest(&writes, "eta_passed");
+    assert!(before["body"].as_str().unwrap().contains("decline"));
+
+    register_package(&t.f, SCRIPT, MANIFEST, VERSION);
+    ensure_instance(&t.f, VERSION, 2);
+    let writes = t.run(9001);
+    assert_eq!(writes.len(), 1, "{writes:#?}");
+    assert_eq!(writes[0]["action"], "silent");
+    assert_eq!(writes[0]["replace_key"], "board_nudge:ag_test:eta_passed");
+    let after = digest(&writes, "eta_passed");
+    assert_eq!(item_ids(after), ["caaa87c5"]);
+    assert_eq!(after["data"]["entries"][0]["rule"], "missing_wait_item");
+    assert!(!after["body"].as_str().unwrap().contains("decline"));
+    assert!(t.run(9002).is_empty());
+}
+
+#[test]
 fn waits_on_me_keeps_direct_peer_waits() {
     let own_item = item("e21c1804", "pending", 21_600_200);
     let mut t = Test::new(vec![board(OWNER, vec![lane("work", vec![own_item])])]);
     *t.host.waits.lock().unwrap() = vec![parse(waits_vector!("peer-wait.json"))["reply"].clone()];
 
     let writes = t.run(21_600_200);
+    let reminder = digest(&writes, "eta_passed");
+    assert_eq!(item_ids(reminder), ["62968ff2", "ac54ea9d"]);
     assert_eq!(
-        item_ids(digest(&writes, "eta_passed")),
-        ["62968ff2", "ac54ea9d"]
+        reminder["body"],
+        concat!(
+            "For your items, mark each done or set a new ETA; for peer waits, commit with an item on your own board with an ETA, or decline with the ref shown.\n",
+            "- \"Review\": \"Confirm the handoff\" (62968ff2): OTHER waits on you (item on OTHER's board), ETA passed 06:00Z. Commit with an item of your own, or decline with ref item:ag_other/62968ff2.\n",
+            "- \"Review\": \"Get a review\" (ac54ea9d): OTHER waits on you (item on OTHER's board), ETA passed 06:00Z. Commit with an item of your own, or decline with ref item:ag_other/ac54ea9d."
+        )
     );
 }
 
@@ -676,11 +705,20 @@ fn waits_on_me_follows_the_opaque_cursor_and_uses_the_waiters_id_when_unnamed() 
     let first = digest(&writes, "eta_passed");
     assert_eq!(item_ids(first), ["caaa87c5"]);
     assert!(first["body"].as_str().unwrap().contains(
-        "OTHER waits on you (item on OTHER's board), ETA passed 00:00Z. Commit with an item of your own, or decline with ref item:ag_other/caaa87c5."
+        "OTHER waits on your item e21c1804, which wasn't found on your board. Restore it, or tell OTHER it's dropped."
     ));
+    assert!(!first["body"].as_str().unwrap().contains("decline"));
+    assert_eq!(first["data"]["kind"], "board_nudge");
+    assert_eq!(first["data"]["entries"][0]["kind"], "board_nudge");
+    assert_eq!(first["data"]["entries"][0]["rule"], "missing_wait_item");
     let writes = t.run(21_600_200);
+    assert_eq!(writes.len(), 1, "{writes:#?}");
     let all = digest(&writes, "eta_passed");
     assert_eq!(item_ids(all), ["caaa87c5", "62968ff2", "ac54ea9d"]);
+    assert_eq!(all["data"]["entries"][1]["rule"], "eta_passed");
+    assert!(all["body"].as_str().unwrap().starts_with(
+        "For direct peer waits, commit with an item on your own board with an ETA, or decline with the ref shown. Restore the missing items, or tell the waiting agents they are dropped."
+    ));
     assert!(all["body"].as_str().unwrap().contains(
         "ag_other waits on you (item on ag_other's board), ETA passed 06:00Z. Commit with an item of your own, or decline with ref item:ag_other/ac54ea9d."
     ));
@@ -689,10 +727,16 @@ fn waits_on_me_follows_the_opaque_cursor_and_uses_the_waiters_id_when_unnamed() 
     assert!(t.run(21_600_200 + 5 * MIN).is_empty());
 
     // The own board is empty, so this dangling item reference still gets a nudge.
-    *t.host.waits.lock().unwrap() = vec![parse(waits_vector!("item-wait.json"))["reply"].clone()];
+    let mut item_wait = parse(waits_vector!("item-wait.json"))["reply"].clone();
+    item_wait["items"][0]["name"] = json!("");
+    *t.host.waits.lock().unwrap() = vec![item_wait];
     let writes = t.run(21_600_200 + 10 * MIN);
     assert_eq!(writes[0]["action"], "silent");
-    assert_eq!(item_ids(digest(&writes, "eta_passed")), ["caaa87c5"]);
+    let unnamed = digest(&writes, "eta_passed");
+    assert_eq!(item_ids(unnamed), ["caaa87c5"]);
+    assert!(unnamed["body"].as_str().unwrap().contains(
+        "ag_other waits on your item e21c1804, which wasn't found on your board. Restore it, or tell ag_other it's dropped."
+    ));
     *t.host.waits.lock().unwrap() = vec![empty_waits()];
     let writes = t.run(21_600_200 + 15 * MIN);
     assert_eq!(writes.len(), 1);

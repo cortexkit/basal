@@ -2,6 +2,8 @@ const MINUTE = 60 * 1000;
 const HOUR = 60 * MINUTE;
 const RULES = ['wait_ended', 'eta_passed', 'stale_wait', 'stale_pending', 'stale_active',
   'lane_done', 'unreviewed_delivery', 'unsettled_merged'];
+// An entry rule within the shared ETA digest, not a separate list.
+const MISSING_WAIT_ITEM = 'missing_wait_item';
 // A merged delivery nudges its owner once it has been seen merged and
 // unsettled for this long, counted from the first run that saw it merged:
 // core does not report when the merge happened.
@@ -167,9 +169,17 @@ function itemCondition(rule, item, since, now) {
 function digestInstruction(rule, entries) {
   if (rule === 'wait_ended') return 'Update each item to done.';
   if (rule === 'eta_passed') {
-    return entries.some(({peer}) => peer) ?
-      'For your items, mark each done or set a new ETA; for peer waits, commit with an item on your own board with an ETA, or decline with the ref shown.' :
+    const directWaits = entries.some(({peer, missingItemId}) => peer && missingItemId === undefined);
+    const missingItems = entries.some(({missingItemId}) => missingItemId !== undefined);
+    const directAction = 'commit with an item on your own board with an ETA, or decline with the ref shown.';
+    if (!missingItems) return directWaits ?
+      `For your items, mark each done or set a new ETA; for peer waits, ${directAction}` :
       'Mark each done, or set a new ETA.';
+    const instructions = [];
+    if (entries.some(({item}) => item)) instructions.push('For items on your board, mark each done or set a new ETA.');
+    if (directWaits) instructions.push(`For direct peer waits, ${directAction}`);
+    instructions.push('Restore the missing items, or tell the waiting agents they are dropped.');
+    return instructions.join(' ');
   }
   if (rule === 'stale_pending') {
     return 'Start each, make it wait on whoever it depends on (a peer, or an ask for the user), set an ETA, or remove it.';
@@ -263,13 +273,16 @@ function entry(rule, agent, lane, item, since, now) {
   return bounded({title, body, data}, 3600, 7000);
 }
 
-function peerEntry(peer, since, now) {
+function peerEntry({peer, missingItemId, since}, now) {
   const {agent_id, lane_title, item_id, text, wait_ref} = peer;
   const waiter = typeof peer.name === 'string' && peer.name !== '' ? peer.name : agent_id;
-  const condition = `${waiter} waits on you (item on ${waiter}'s board), ETA passed ${etaTime(now, since)}. ` +
-    `Commit with an item of your own, or decline with ref item:${agent_id}/${item_id}.`;
+  const missing = missingItemId !== undefined;
+  const condition = missing ?
+    `${waiter} waits on your item ${missingItemId}, which wasn't found on your board. Restore it, or tell ${waiter} it's dropped.` :
+    `${waiter} waits on you (item on ${waiter}'s board), ETA passed ${etaTime(now, since)}. ` +
+      `Commit with an item of your own, or decline with ref item:${agent_id}/${item_id}.`;
   const body = `- ${JSON.stringify(shortText(lane_title))}: ${JSON.stringify(shortText(text))} (${item_id}): ${condition}`;
-  const data = {kind: 'board_nudge', rule: 'eta_passed', agent_id, lane_title, item_id,
+  const data = {kind: 'board_nudge', rule: missing ? MISSING_WAIT_ITEM : 'eta_passed', agent_id, lane_title, item_id,
     item_text: text, since_ms: since, eta_ms: since, ref: wait_ref};
   return bounded({title: `ETA passed: ${cut(text, 600)}`, body, data}, 3600, 7000);
 }
@@ -277,8 +290,11 @@ function peerEntry(peer, since, now) {
 // What a list shows apart from its ages: an edit to an item's text, lane or
 // start time changes it, while time passing does not. FNV-1a, 32 bits.
 function contentFingerprint(entries) {
-  const parts = entries.map(({member, lane, item, work, peer, since}) => peer ?
-    JSON.stringify([member, peer.name ?? null, peer.lane_title, peer.text, peer.wait_ref, since]) : work ?
+  // Rewrite an existing missing-item reminder once to replace its old decline
+  // wording, without changing its membership or re-waking the agent.
+  const parts = entries.map(({member, lane, item, work, peer, missingItemId, since}) => peer ?
+    JSON.stringify([member, peer.name ?? null, peer.lane_title, peer.text, peer.wait_ref, since,
+      ...(missingItemId === undefined ? [] : [MISSING_WAIT_ITEM])]) : work ?
     JSON.stringify([member, work.title, work.delivery === 'merged' ? work.merged_ref : work.delivery, work.campaign_id ?? null,
       workBlocks(work).map(block => [block.item_id, block.title ?? null]), since]) :
     JSON.stringify([member, lane.id, lane.title, item?.text ?? null, item?.state ?? null,
@@ -319,7 +335,7 @@ function digest(agent, rule, entries, now) {
     (a.member < b.member ? -1 : a.member > b.member ? 1 : 0));
   for (const candidate of entries) {
     if (review && lines.length === UNREVIEWED_DELIVERIES_SHOWN) break;
-    const next = candidate.peer ? peerEntry(candidate.peer, candidate.since, now) :
+    const next = candidate.peer ? peerEntry(candidate, now) :
       candidate.work ? workEntry(rule, candidate.agent, candidate.work, candidate.since, now) :
       entry(rule, candidate.agent, candidate.lane, candidate.item, candidate.since, now);
     const remaining = count - lines.length - 1;
@@ -460,12 +476,12 @@ async function run() {
     }
   }
 
-  function collect(rule, since, {lane, item, work, peer}) {
+  function collect(rule, since, {lane, item, work, peer, missingItemId}) {
     if (!groups.has(rule)) groups.set(rule, new Map());
     const member = JSON.stringify([peer?.agent_id ?? agent, peer?.item_id ?? work?.item_id ?? item?.id ?? lane.id]);
     // Delay rendering until the group's complete membership fits in KV (64 KiB).
     // digest() renders candidates only until the first one exceeds its size limits.
-    groups.get(rule).set(member, {agent, lane, item, work, peer, since, member});
+    groups.get(rule).set(member, {agent, lane, item, work, peer, missingItemId, since, member});
   }
 
   function check(rule, lane, item, condition, since, firstDelay) {
@@ -558,9 +574,8 @@ async function run() {
     }
   }
 
-  // A peer waiting on one of this agent's own items is waiting on a commitment
-  // already made. That item's own rules (its ETA, its wait, an open ask) speak
-  // for it, so asking the agent to commit or decline again only repeats them.
+  // A wait on an existing item already points to a commitment. Only surface
+  // the item wait separately if the referenced item can't be found.
   const ownItemIds = new Set();
   for (const lane of lanes) for (const item of lane.items) ownItemIds.add(item.id);
   const ownItemPrefix = `item:${agent}/`;
@@ -571,9 +586,10 @@ async function run() {
           typeof peer.item_id !== 'string' || !peer.item_id ||
           typeof peer.lane_title !== 'string' || typeof peer.text !== 'string' ||
           typeof peer.wait_ref !== 'string' || !Number.isFinite(peer.eta_ms) || peer.eta_ms > now) continue;
-      if (peer.wait_ref.startsWith(ownItemPrefix) &&
-          ownItemIds.has(peer.wait_ref.slice(ownItemPrefix.length))) continue;
-      collect('eta_passed', peer.eta_ms, {peer});
+      const missingItemId = peer.wait_ref.startsWith(ownItemPrefix) ?
+        peer.wait_ref.slice(ownItemPrefix.length) : undefined;
+      if (ownItemIds.has(missingItemId)) continue;
+      collect('eta_passed', peer.eta_ms, {peer, missingItemId});
     }
   } catch (error) {
     waitsError = error.data?.code ?? String(error);
