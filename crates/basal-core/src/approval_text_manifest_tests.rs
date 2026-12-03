@@ -95,10 +95,7 @@ fn changes_follow_stored_history_not_the_version_number() {
     value["changes"] = json!("Checks hourly instead of daily, to catch problems sooner.");
     let parsed = Manifest::parse(&value.to_string()).unwrap();
     assert_eq!(parsed.check_version_text(true), Ok(()));
-    assert_eq!(
-        parsed.check_version_text(false),
-        Err(ManifestError::ChangesOnFirstVersion)
-    );
+    assert_eq!(parsed.check_version_text(false), Ok(()));
 }
 
 #[test]

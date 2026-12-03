@@ -17,9 +17,10 @@ Template manifests also accept the optional install-card `title` with the [manif
 New template versions require the literal `explanation` (1–1500 Unicode scalar
 values), shown as **What it does** on the approval card. They also require
 `changes` (1–600 scalars), shown as **What changed**, if an earlier version of
-the same template name is stored in any state; `changes` is refused on a first
-version. Both are nonblank plain text, allow newlines but no other controls,
-and follow the [manifest intake rules](manifest.md#approval-explanations).
+the same template name is stored in any state. Without stored history, the note
+is optional and the card has no **What changed** section. Both fields are
+nonblank plain text, allow newlines but no other controls, and follow the
+[manifest intake rules](manifest.md#approval-explanations).
 
 ## Repository activity: `github-repo-events`
 

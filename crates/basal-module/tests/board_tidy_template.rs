@@ -17,6 +17,9 @@ use sha2::{Digest, Sha256};
 
 const MANIFEST: &str = include_str!("../../../templates/board-tidy/manifest.json");
 const SCRIPT: &str = include_str!("../../../templates/board-tidy/flow.js");
+const VERSION: u32 = 2;
+const V1_MANIFEST: &str = include_str!("fixtures/board-tidy-v1/manifest.json");
+const V1_SCRIPT: &str = include_str!("fixtures/board-tidy-v1/flow.js");
 const LEGACY_MANIFEST: &str = include_str!("../../../flows/board-hygiene/manifest.json");
 const LEGACY_SCRIPT: &str = include_str!("../../../flows/board-hygiene/flow.js");
 const OWNER: &str = "ag_test";
@@ -159,6 +162,10 @@ struct Test {
 
 impl Test {
     fn new(boards: Vec<Value>) -> Self {
+        Self::with_package(boards, SCRIPT, MANIFEST, VERSION)
+    }
+
+    fn with_package(boards: Vec<Value>, script: &str, manifest: &str, version: u32) -> Self {
         let host = Arc::new(BoardHost::default());
         *host.boards.lock().unwrap() = boards;
         let catalog = MockCatalog::standard();
@@ -189,47 +196,8 @@ impl Test {
                 ..Options::with_worker()
             },
         );
-        let registered = f
-            .module
-            .handle(
-                &Caller::Core,
-                "package.register",
-                json!({
-                    "script":SCRIPT,"manifest":MANIFEST,
-                }),
-            )
-            .unwrap();
-        assert_eq!(registered["package"], "board-tidy");
-        assert_eq!(registered["version"], 1);
-        assert_eq!(registered["new"], true);
-        let stored = f
-            .module
-            .handle(
-                &Caller::Core,
-                "package.get",
-                json!({
-                    "package":"board-tidy","version":1,
-                }),
-            )
-            .unwrap();
-        assert_eq!(stored["manifest"], MANIFEST);
-        assert_eq!(stored["script"], SCRIPT);
-        // The offline approval fixture supplies the approval that prefrontal
-        // supplies for a persona pin. Instance creation itself raises no card.
-        f.module
-            .rt
-            .approve_package_fixture("board-tidy", 1)
-            .unwrap();
-        let ensured = f
-            .module
-            .handle(
-                &Caller::Core,
-                "flow.instance.ensure",
-                json!({
-                    "package":"board-tidy","version":1,"agent_id":OWNER,"generation":1,
-                }),
-            )
-            .unwrap();
+        let hash = register_package(&f, script, manifest, version);
+        let ensured = ensure_instance(&f, version, 1);
         let flow = basal_core::packages::instance_id("board-tidy", OWNER);
         assert_eq!(ensured["flow_id"], flow);
         assert_eq!(ensured["new"], true);
@@ -240,7 +208,7 @@ impl Test {
             flow,
             runs: 0,
             result: Value::Null,
-            hash: registered["code_hash"].clone(),
+            hash,
         }
     }
 
@@ -264,6 +232,49 @@ impl Test {
         );
         writes
     }
+}
+
+fn register_package(f: &Fixture, script: &str, manifest: &str, version: u32) -> Value {
+    let registered = f
+        .module
+        .handle(
+            &Caller::Core,
+            "package.register",
+            json!({"script":script,"manifest":manifest}),
+        )
+        .unwrap();
+    assert_eq!(registered["package"], "board-tidy");
+    assert_eq!(registered["version"], version);
+    assert_eq!(registered["new"], true);
+    let stored = f
+        .module
+        .handle(
+            &Caller::Core,
+            "package.get",
+            json!({"package":"board-tidy","version":version}),
+        )
+        .unwrap();
+    assert_eq!(stored["manifest"], manifest);
+    assert_eq!(stored["script"], script);
+    // Approve without an operator so the test can create or upgrade an
+    // instance against an approved package version.
+    f.module
+        .rt
+        .approve_package_fixture("board-tidy", version)
+        .unwrap();
+    registered["code_hash"].clone()
+}
+
+fn ensure_instance(f: &Fixture, version: u32, generation: i64) -> Value {
+    f.module
+        .handle(
+            &Caller::Core,
+            "flow.instance.ensure",
+            json!({
+                "package":"board-tidy","version":version,"agent_id":OWNER,"generation":generation,
+            }),
+        )
+        .unwrap()
 }
 
 fn item(id: &str, state: &str, changed: u64) -> Value {
@@ -312,7 +323,7 @@ fn item_ids(digest: &Value) -> Vec<&str> {
 fn package_registers_and_runs_with_only_owner_grants() {
     let manifest = serde_json::to_value(Manifest::parse(MANIFEST).unwrap()).unwrap();
     assert_eq!(manifest["id"], "board-tidy");
-    assert_eq!(manifest["version"], 1);
+    assert_eq!(manifest["version"], VERSION);
     assert!(!manifest["title"].as_str().unwrap().is_empty());
     assert!(!manifest["explanation"].as_str().unwrap().is_empty());
     assert_eq!(manifest["audience"], json!({"kind":"agent","id":"$self"}));
@@ -357,7 +368,7 @@ fn package_registers_and_runs_with_only_owner_grants() {
     let stamp = &read[0]["stamp"];
     assert_eq!(stamp["agent_id"], OWNER);
     assert_eq!(stamp["flow_id"], t.flow);
-    assert_eq!(stamp["flow_version"], 1);
+    assert_eq!(stamp["flow_version"], VERSION);
     assert_eq!(stamp["code_hash"], t.hash);
     let code_hash = basal_core::ids::hex(&basal_core::ids::code_hash(SCRIPT, MANIFEST));
     assert_eq!(t.hash, code_hash);
@@ -591,6 +602,81 @@ fn waits_on_me_vectors_are_pinned() {
 }
 
 #[test]
+fn waits_on_me_skips_an_existing_own_item_even_in_a_retired_lane() {
+    let mut retired = lane("old", vec![item("e21c1804", "done", 9000)]);
+    retired["status"] = json!("retired");
+    let mut t = Test::new(vec![board(OWNER, vec![retired])]);
+    *t.host.waits.lock().unwrap() = vec![parse(waits_vector!("item-wait.json"))["reply"].clone()];
+
+    let writes = t.run(9000);
+    assert!(writes.is_empty(), "unexpected nudge: {writes:#?}");
+}
+
+#[test]
+fn waits_on_me_upgrade_withdraws_the_previous_own_item_nudge() {
+    let own_item = item("e21c1804", "pending", 9000);
+    let boards = vec![board(OWNER, vec![lane("work", vec![own_item])])];
+    let mut t = Test::with_package(boards, V1_SCRIPT, V1_MANIFEST, 1);
+    *t.host.waits.lock().unwrap() = vec![parse(waits_vector!("item-wait.json"))["reply"].clone()];
+    let writes = t.run(9000);
+    assert_eq!(item_ids(digest(&writes, "eta_passed")), ["caaa87c5"]);
+
+    let hash = register_package(&t.f, SCRIPT, MANIFEST, VERSION);
+    let upgraded = ensure_instance(&t.f, VERSION, 2);
+    assert_eq!(upgraded["flow_id"], t.flow);
+    assert_eq!(upgraded["previous_version"], 1);
+    let writes = t.run(9001);
+    assert_eq!(writes.len(), 1, "{writes:#?}");
+    assert_eq!(writes[0]["withdraw"], true);
+    assert_eq!(writes[0]["replace_key"], "board_nudge:ag_test:eta_passed");
+    let read = t.host.args("board.read");
+    assert_eq!(read[0]["stamp"]["flow_version"], VERSION);
+    assert_eq!(read[0]["stamp"]["code_hash"], hash);
+}
+
+#[test]
+fn waits_on_me_upgrade_rewords_a_missing_item_without_another_wake() {
+    let boards = vec![board(OWNER, vec![])];
+    let mut t = Test::with_package(boards, V1_SCRIPT, V1_MANIFEST, 1);
+    *t.host.waits.lock().unwrap() = vec![parse(waits_vector!("item-wait.json"))["reply"].clone()];
+    let writes = t.run(9000);
+    assert_eq!(writes[0]["action"], "wake");
+    let before = digest(&writes, "eta_passed");
+    assert!(before["body"].as_str().unwrap().contains("decline"));
+
+    register_package(&t.f, SCRIPT, MANIFEST, VERSION);
+    ensure_instance(&t.f, VERSION, 2);
+    let writes = t.run(9001);
+    assert_eq!(writes.len(), 1, "{writes:#?}");
+    assert_eq!(writes[0]["action"], "silent");
+    assert_eq!(writes[0]["replace_key"], "board_nudge:ag_test:eta_passed");
+    let after = digest(&writes, "eta_passed");
+    assert_eq!(item_ids(after), ["caaa87c5"]);
+    assert_eq!(after["data"]["entries"][0]["rule"], "missing_wait_item");
+    assert!(!after["body"].as_str().unwrap().contains("decline"));
+    assert!(t.run(9002).is_empty());
+}
+
+#[test]
+fn waits_on_me_keeps_direct_peer_waits() {
+    let own_item = item("e21c1804", "pending", 21_600_200);
+    let mut t = Test::new(vec![board(OWNER, vec![lane("work", vec![own_item])])]);
+    *t.host.waits.lock().unwrap() = vec![parse(waits_vector!("peer-wait.json"))["reply"].clone()];
+
+    let writes = t.run(21_600_200);
+    let reminder = digest(&writes, "eta_passed");
+    assert_eq!(item_ids(reminder), ["62968ff2", "ac54ea9d"]);
+    assert_eq!(
+        reminder["body"],
+        concat!(
+            "For your items, mark each done or set a new ETA; for peer waits, commit with an item on your own board with an ETA, or decline with the ref shown.\n",
+            "- \"Review\": \"Confirm the handoff\" (62968ff2): OTHER waits on you (item on OTHER's board), ETA passed 06:00Z. Commit with an item of your own, or decline with ref item:ag_other/62968ff2.\n",
+            "- \"Review\": \"Get a review\" (ac54ea9d): OTHER waits on you (item on OTHER's board), ETA passed 06:00Z. Commit with an item of your own, or decline with ref item:ag_other/ac54ea9d."
+        )
+    );
+}
+
+#[test]
 fn waits_on_me_follows_the_opaque_cursor_and_uses_the_waiters_id_when_unnamed() {
     let mut t = Test::new(vec![board(OWNER, vec![])]);
     let first = parse(waits_vector!("page-1.json"))["reply"].clone();
@@ -619,11 +705,20 @@ fn waits_on_me_follows_the_opaque_cursor_and_uses_the_waiters_id_when_unnamed() 
     let first = digest(&writes, "eta_passed");
     assert_eq!(item_ids(first), ["caaa87c5"]);
     assert!(first["body"].as_str().unwrap().contains(
-        "OTHER waits on you (item on OTHER's board), ETA passed 00:00Z. Commit with an item of your own, or decline with ref item:ag_other/caaa87c5."
+        "OTHER waits on your item e21c1804, which wasn't found on your board. Restore it, or tell OTHER it's dropped."
     ));
+    assert!(!first["body"].as_str().unwrap().contains("decline"));
+    assert_eq!(first["data"]["kind"], "board_nudge");
+    assert_eq!(first["data"]["entries"][0]["kind"], "board_nudge");
+    assert_eq!(first["data"]["entries"][0]["rule"], "missing_wait_item");
     let writes = t.run(21_600_200);
+    assert_eq!(writes.len(), 1, "{writes:#?}");
     let all = digest(&writes, "eta_passed");
     assert_eq!(item_ids(all), ["caaa87c5", "62968ff2", "ac54ea9d"]);
+    assert_eq!(all["data"]["entries"][1]["rule"], "eta_passed");
+    assert!(all["body"].as_str().unwrap().starts_with(
+        "For direct peer waits, commit with an item on your own board with an ETA, or decline with the ref shown. Restore the missing items, or tell the waiting agents they are dropped."
+    ));
     assert!(all["body"].as_str().unwrap().contains(
         "ag_other waits on you (item on ag_other's board), ETA passed 06:00Z. Commit with an item of your own, or decline with ref item:ag_other/ac54ea9d."
     ));
@@ -631,10 +726,17 @@ fn waits_on_me_follows_the_opaque_cursor_and_uses_the_waiters_id_when_unnamed() 
     t.host.waits.lock().unwrap()[1]["items"][0]["waited_ms"] = json!(123_456);
     assert!(t.run(21_600_200 + 5 * MIN).is_empty());
 
-    *t.host.waits.lock().unwrap() = vec![parse(waits_vector!("item-wait.json"))["reply"].clone()];
+    // The own board is empty, so this dangling item reference still gets a nudge.
+    let mut item_wait = parse(waits_vector!("item-wait.json"))["reply"].clone();
+    item_wait["items"][0]["name"] = json!("");
+    *t.host.waits.lock().unwrap() = vec![item_wait];
     let writes = t.run(21_600_200 + 10 * MIN);
     assert_eq!(writes[0]["action"], "silent");
-    assert_eq!(item_ids(digest(&writes, "eta_passed")), ["caaa87c5"]);
+    let unnamed = digest(&writes, "eta_passed");
+    assert_eq!(item_ids(unnamed), ["caaa87c5"]);
+    assert!(unnamed["body"].as_str().unwrap().contains(
+        "ag_other waits on your item e21c1804, which wasn't found on your board. Restore it, or tell ag_other it's dropped."
+    ));
     *t.host.waits.lock().unwrap() = vec![empty_waits()];
     let writes = t.run(21_600_200 + 15 * MIN);
     assert_eq!(writes.len(), 1);

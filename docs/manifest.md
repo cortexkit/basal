@@ -20,7 +20,7 @@ A flow is a script plus a manifest. The manifest says everything the flow may do
 | `title` | string | no | absent | Short, literal name for the install card, e.g. `"Build server health check"`. 1 to 80 Unicode scalar values, no control characters (including newline), not only whitespace, and no leading or trailing whitespace; refused rather than trimmed. |
 | `purpose` | string | yes | | 1 to 1024 bytes, no control characters except newline. Shown on the card. |
 | `explanation` | string | for new intake | absent in older stored versions | 1 to 1500 Unicode scalar values, plain text, not blank or whitespace-only; no control characters except newline. The author's explanation, shown as **What it does** on the approval card. |
-| `changes` | string | for a subsequent version | absent on a first version | 1 to 600 Unicode scalar values, with the same character rules as `explanation`. What changed from the previous version and why, shown as **What changed** on the approval card. Refused on a first version. |
+| `changes` | string | if an earlier version is stored | omitted | 1 to 600 Unicode scalar values, with the same character rules as `explanation`. What changed from the previous version and why, shown as **What changed** on update cards. |
 | `trigger` | object | yes | | At least one of `events` and `schedule`; both are allowed (below). |
 | `audience` | `{kind, id?}` | no | none | Approved delivery reach: global, workspace or agent. See below. |
 | `abilities` | list of `{key, token, scope}` | no | absent | At most 16 named capability grants for an automation pack. Runtime is not available yet; see below. |
@@ -61,8 +61,10 @@ text **What it does**. Missing text is refused with `explanation_required`.
 When basal already stores an earlier version of the same flow id, template name
 or package name, in any state, the new version must also include `changes`:
 what this version changes from the previous one, and why. The card labels it
-**What changed**. Missing text is refused with `changes_required`; supplying it
-when there is no earlier stored version is refused with `changes_on_first_version`.
+**What changed**. Missing text is refused with `changes_required`. A computer
+can first see a flow, template or package at any version, so `changes` is
+allowed without stored history but is not shown as **What changed** on its new
+approval card.
 These rules also apply to dry runs. Both fields count Unicode scalar values,
 not bytes, allow newlines, and reject other control characters and whitespace-only
 text.

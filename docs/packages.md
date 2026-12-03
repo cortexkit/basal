@@ -29,7 +29,8 @@ A package manifest is a flow manifest ([`manifest.md`](manifest.md)) with three 
 New package versions require `explanation` (1–1500 Unicode scalar values), shown
 as **What it does** on the approval card. They also require `changes` (1–600
 scalars), shown as **What changed**, if an earlier version of the same package
-name is stored in any state; `changes` is refused on a first version. Both are
+name is stored in any state. Without stored history, the note is optional and
+the card has no **What changed** section. Both fields are
 nonblank plain text, allow newlines but no other controls, and follow the
 [manifest intake rules](manifest.md#approval-explanations). Stored versions
 without these fields remain readable; the code-hash vector below retains its
