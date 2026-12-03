@@ -222,6 +222,19 @@ else:
                             for binary in BINARIES for target in targets for suffix in ("", ".sha256")}
                 self.assertEqual({p.name for p in output.glob("*.zip*")}, expected)
 
+    def test_assembly_publishes_the_module_page_with_a_checksum_sidecar(self):
+        self.assertTrue(assets.MODULE_PAGE.is_file(), assets.MODULE_PAGE)
+        self.make_inventory()
+        page = self.root / "page.md"
+        page.write_text("## Intro\n\nFixture page.\n")
+        output = self.root / "release"
+        with patch.object(assets, "MODULE_PAGE", page), patch.dict(os.environ, {"BASAL_REQUIRES_CORE": "1.2.3"}):
+            self.assemble(output)
+        published = output / "module-basal.md"
+        self.assertEqual(published.read_bytes(), page.read_bytes())
+        digest = hashlib.sha256(page.read_bytes()).hexdigest()
+        self.assertEqual((output / "module-basal.md.sha256").read_text(), f"{digest}  module-basal.md\n")
+
     def test_assembly_refuses_corrupt_windows_archive_even_when_withheld(self):
         self.make_inventory()
         for target in WINDOWS_TARGETS:
