@@ -41,6 +41,7 @@ A flow is a script plus a manifest. The manifest says everything the flow may do
 | `secrets` | list of `{name, target, methods?}` | no | absent | 1–16 distinct vault references, approved with this exact flow version and install. No secret values belong in the manifest. See below. |
 | `params` | object of bounded parameter declarations | packages only | absent | Declares a [template](templates.md): at most 16 typed parameters with required bounds. Whole-string placeholders may only narrow the documented grants and timing slots. |
 | `template` | `{max_per_agent, max_live?, max_lifetime, fire_is_due?}` | with `params` | absent | Instance quotas and mandatory expiry ceiling; part of the approved exact bytes. Ordinary install and dry run refuse either field with `params_require_package`. |
+| `display` | `{icon?, name?}` | packages only | absent | An icon and name patterns the apps use to word a template or package and each copy of it. Grants nothing. Ordinary install and dry run refuse it with `params_require_package`. See [`display`](#display). |
 
 The optional boolean `template.fire_is_due` is permitted only in a template package's `template` block, defaults to `false` when absent, and declares whether its next fire time is the awaited due date rather than a poll; ordinary flow intake refuses the block with `params_require_package`.
 | `placement` | string | no | none | Where the flow runs, such as `"machine:studio"`. 1 to 128 bytes, no control characters. Shown on the card. |
@@ -72,6 +73,54 @@ text.
 These are intake rules, not a migration of approved manifests. Stored versions
 without either field keep decoding and running unchanged. Add the texts on the
 next real change; do not submit a text-only version of an already approved flow.
+
+### `display`
+
+A template or package may add a `display` block that the apps use to word it.
+It grants nothing: it changes only the words and the icon the apps show, never
+what a flow may do. A plain flow can't declare it; `flow.install` and dry runs
+refuse it with `params_require_package`.
+
+```json
+"display": {
+  "icon": "bell",
+  "name": ["Remind {agent} at {at}: {note}", "Remind {agent} at {at}"]
+}
+```
+
+- `icon` (optional): the name of a [Lucide](https://lucide.dev/icons/) icon, 1
+  to 64 bytes of `a-z`, `0-9` and `-`. basal checks only the shape; an app that
+  doesn't know the name draws a plain icon.
+- `name` (optional): 1 to 4 name patterns, each 1 to 200 bytes with no control
+  characters. A pattern is literal text with placeholders: `{<param>}` puts in
+  that parameter's value, and `{agent}` puts in the owning agent's name. Write
+  `{{` and `}}` for literal braces; any other brace is refused. Every
+  placeholder other than `{agent}` must name a declared parameter, and a
+  template that declares a parameter named `agent` can't use `{agent}`.
+
+basal names a copy with the first pattern whose placeholders all have a value:
+present, not null and not an empty string. `{agent}` has no value when the
+owner's name isn't known. When no pattern fits, the apps show the title.
+Values are placed as follows:
+
+- A `timestamp` becomes a time that each app shows in the person's own zone;
+  the name's plain text writes it in UTC as `YYYY-MM-DD HH:MMZ`.
+- An `enum` value becomes its label (see [parameter wording](templates.md#wording-for-the-apps)),
+  or stays as written without one.
+- An `integer` is written in decimal.
+- Any other value is placed as stored, on one line, cut to 120 characters with
+  `…`.
+
+The whole name is cut to 300 bytes, ending with `…`. A rendered name has two
+forms: `text`, the whole name with times in UTC, and `parts`, the same words
+split into `{"text": …}` and `{"time_ms": …}` pieces so an app can show each
+time locally.
+
+These limits are intake rules. A stored version's `display` is read as it was
+written; a pattern that no longer fits its parameters is simply never used.
+The approval card doesn't show `display`, parameter titles or enum labels.
+Changing any of them still changes the manifest's bytes, so it is a new version
+that needs its own approval.
 
 ### Automation packs: `abilities` and `destinations`
 

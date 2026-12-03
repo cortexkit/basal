@@ -49,6 +49,7 @@ pub mod clock;
 mod closed_obligations;
 pub mod codemode;
 pub mod decisions;
+pub mod display;
 mod dry_run_runtime;
 mod preparation;
 pub use dry_run_runtime::ScratchRuntime;

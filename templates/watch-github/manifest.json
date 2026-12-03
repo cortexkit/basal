@@ -1,10 +1,15 @@
 {
   "format": 1,
   "id": "watch-github",
-  "version": 6,
+  "version": 7,
+  "title": "Watch a GitHub pull request, issue or release",
   "purpose": "Wake the creating agent once for a matching GitHub PR, issue, or published release event.",
   "explanation": "Ask Plexus to watch one GitHub item for the creating agent. For public repositories outside the fleet, Plexus polls the item for up to 30 days. Wake only that agent when the item matches the requested condition or the watch cannot start, resolve its board wait, and end the watch. This does not write to GitHub.",
-  "changes": "Register the watch with Plexus when the instance starts so it can also watch outside public repositories. Accept Plexus v2 events and release the outside watch when a matching event ends the instance.",
+  "changes": "Adds a title, an icon, and wording the apps use to name each copy and its settings. How it runs doesn't change: the script, triggers and permissions are the same.",
+  "display": {
+    "icon": "github",
+    "name": ["{repo} {kind} #{number} {state}", "{repo} {kind} #{number}", "{repo} {kind}s"]
+  },
   "trigger": {
     "events": [
       { "module": "plexus", "name": "github_pr_changed", "version": 1, "match": { "repo": "$params.repo" } },
@@ -19,11 +24,11 @@
   "sinks": [{ "agent": "$self", "digest_max": "wake" }, { "kind": "wait" }],
   "ops": [{ "module": "plexus", "op": "events_get" }, { "module": "plexus", "op": "github_watch" }],
   "params": {
-    "note": { "type": "string", "max_bytes": 4096 },
-    "repo": { "type": "string", "max_bytes": 200 },
-    "kind": { "type": "enum", "values": ["pr", "issue", "release"] },
-    "number": { "type": "integer", "min": 1, "max": 10000000 },
-    "state": { "type": "enum", "values": ["merged", "closed", "any_change"] }
+    "note": { "type": "string", "max_bytes": 4096, "title": "Note" },
+    "repo": { "type": "string", "max_bytes": 200, "title": "Repository" },
+    "kind": { "type": "enum", "values": ["pr", "issue", "release"], "title": "Kind", "labels": { "pr": "PR" } },
+    "number": { "type": "integer", "min": 1, "max": 10000000, "title": "Number" },
+    "state": { "type": "enum", "values": ["merged", "closed", "any_change"], "title": "Wake when", "labels": { "any_change": "changed" } }
   },
   "template": { "max_per_agent": 100, "max_lifetime": "365d" }
 }

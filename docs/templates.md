@@ -139,6 +139,27 @@ the verified body, since publisher headers can be wrong.
 
 Core renders the card from the manifest bytes the code hash covers, as for every install card. For a template it shows, besides the usual grants: each parameter with its type and bounds; for each placeholder, which grant or event-header filter it narrows (for example "fs.read: one path under ~/Work"); that a `url` parameter narrows to a host, not to that one URL; and `max_per_agent`, `max_live` and `max_lifetime`. One card covers one template version.
 
+### Wording for the apps
+
+A parameter declaration may also carry wording, beside its type and bounds:
+
+- `title` (optional, any type): what the parameter is, such as `"Repository"`
+  or `"When"`. The apps' list of templates shows it.
+- `labels` (optional, `enum` only): an object from enum values to readable
+  words, such as `{"pull_request": "pull request"}`. Each key must be one of
+  the declared `values`; values without a label are shown as written.
+
+```json
+"kind": { "type": "enum", "values": ["pr", "issue"], "title": "Kind", "labels": { "pr": "PR" } }
+```
+
+Titles and labels are 1 to 64 Unicode scalar values, with no control
+characters and no leading or trailing whitespace. Together with the manifest's
+[`display`](manifest.md#display) block, which names an icon and the patterns
+that word each instance, they grant nothing and narrow nothing: they change
+only the words the apps show. Instances keep their raw values, and the approval
+card describes each parameter by its type and bounds alone.
+
 ### One-shot schedules
 
 `trigger.schedule.at` takes one timestamp and fires once, at that time (or once after downtime). A template may use it only through a `timestamp` parameter. Its schedule permits only default or explicit `missed: "once"`: `tz`, `each_cap`, `missed: "skip"` and `missed: "each"` are refused at registration with `template_placeholder_invalid`, naming the field. After the run for that fire ends, whatever its outcome, the instance ends: no more fires, as if its owner had ended it. A timestamp already in the past is refused with `param_out_of_bounds` on every `flow.instantiate`, including a same-value repeat or reopen. Watching again after that time needs a new future timestamp, and therefore a new id. Sub-millisecond timestamps are refused rather than rounded.

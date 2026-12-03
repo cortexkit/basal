@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const MANIFEST: &str = include_str!("../../../templates/docs-proposals/manifest.json");
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const SCRIPT: &str = include_str!("../../../templates/docs-proposals/flow.js");
 const OWNER: &str = "agent_47120287c700722b";
 const PROJECT: &str = "pj-docs";

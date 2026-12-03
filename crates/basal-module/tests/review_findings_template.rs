@@ -166,9 +166,9 @@ impl Test {
         );
         basal_core::test_support::seed_stored_version(&f.module.rt, SCRIPT, MANIFEST, true)
             .unwrap();
-        let registered = f.module.rt.get_package("review-findings", 1).unwrap();
+        let registered = f.module.rt.get_package("review-findings", 2).unwrap();
         assert_eq!(registered["package"], "review-findings");
-        let stored = f.module.rt.get_package("review-findings", 1).unwrap();
+        let stored = f.module.rt.get_package("review-findings", 2).unwrap();
         assert_eq!(stored["manifest"], MANIFEST);
         assert_eq!(stored["script"], SCRIPT);
         Self { f, host }
@@ -178,7 +178,7 @@ impl Test {
         self.f.module.handle(
             &agent(OWNER),
             "flow.instantiate",
-            json!({"template":"review-findings","version":1,"params":params,"expires_in":"365d"}),
+            json!({"template":"review-findings","version":2,"params":params,"expires_in":"365d"}),
         )
     }
 
@@ -273,7 +273,7 @@ fn manifest_has_one_bounded_parameter_and_self_only_event_grants() {
     let m: Value = serde_json::from_str(MANIFEST).unwrap();
     assert_eq!(
         m["params"],
-        json!({"repo":{"type":"string","max_bytes":200}})
+        json!({"repo":{"type":"string","max_bytes":200,"title":"Repository"}})
     );
     assert_eq!(
         m["template"],

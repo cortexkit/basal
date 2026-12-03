@@ -1,0 +1,610 @@
+use serde_json::{Value, json};
+
+use super::*;
+use crate::manifest::IntakeKind;
+
+const AT: &str = "2026-12-03T18:00:00Z";
+const AT_MS: i64 = 1_796_320_800_000;
+
+fn template() -> Value {
+    json!({
+        "id": "display-test",
+        "version": 1,
+        "purpose": "Exercise display wording.",
+        "explanation": "Wakes the agent that created it on a schedule and changes nothing.",
+        "trigger": {"schedule": {"interval": "$params.every"}},
+        "sinks": [{"agent": "$self", "digest_max": "wake"}],
+        "params": {
+            "note": {"type": "string", "max_bytes": 4096},
+            "at": {"type": "timestamp", "max_ahead": "365d"},
+            "kind": {
+                "type": "enum",
+                "values": ["pull_request", "issue"],
+                "labels": {"pull_request": "pull request"}
+            },
+            "number": {"type": "integer", "min": 1, "max": 100000},
+            "every": {"type": "duration", "min": "5m", "max": "1d"}
+        },
+        "template": {"max_per_agent": 1, "max_lifetime": "1d"}
+    })
+}
+
+fn intake(value: &Value) -> Result<Manifest, ManifestError> {
+    let manifest = Manifest::decode(&value.to_string())?;
+    manifest.check_for_intake(IntakeKind::Package)?;
+    Ok(manifest)
+}
+
+fn named(patterns: &[&str]) -> Manifest {
+    let mut value = template();
+    value["display"] = json!({"icon": "bell", "name": patterns});
+    intake(&value).unwrap()
+}
+
+fn text(manifest: &Manifest, params: Value, agent: Option<&str>) -> Option<String> {
+    render_name(manifest, &params, agent).map(|name| name.text)
+}
+
+/// The field and reason of an intake refusal.
+fn refused(value: &Value) -> (String, String) {
+    match intake(value) {
+        Err(ManifestError::Invalid { field, reason }) => (field, reason),
+        other => panic!("expected an invalid-field refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_first_pattern_whose_values_are_all_set_is_used() {
+    let manifest = named(&["{note} for {agent}", "Remind {agent}", "A reminder"]);
+    let agent = Some("MC");
+    assert_eq!(
+        text(&manifest, json!({"note": "Ship it"}), agent).as_deref(),
+        Some("Ship it for MC")
+    );
+    // Absent, null and empty values all count as unset.
+    for params in [json!({}), json!({"note": null}), json!({"note": ""})] {
+        assert_eq!(text(&manifest, params, agent).as_deref(), Some("Remind MC"));
+    }
+    // `{agent}` is unset without a name, or with an empty one.
+    for agent in [None, Some("")] {
+        assert_eq!(
+            text(&manifest, json!({"note": "Ship it"}), agent).as_deref(),
+            Some("A reminder")
+        );
+    }
+}
+
+#[test]
+fn no_fitting_pattern_or_no_patterns_gives_none() {
+    let manifest = named(&["{note}", "{number}"]);
+    assert_eq!(
+        render_name(&manifest, &json!({"note": ""}), Some("MC")),
+        None
+    );
+    assert_eq!(render_name(&manifest, &json!(null), Some("MC")), None);
+
+    let mut value = template();
+    value["display"] = json!({"icon": "bell"});
+    let icon_only = intake(&value).unwrap();
+    assert_eq!(
+        render_name(&icon_only, &json!({"note": "x"}), Some("MC")),
+        None
+    );
+    let plain = intake(&template()).unwrap();
+    assert_eq!(plain.display, None);
+    assert_eq!(render_name(&plain, &json!({"note": "x"}), Some("MC")), None);
+}
+
+#[test]
+fn a_timestamp_becomes_a_time_part_and_utc_text() {
+    let manifest = named(&["Remind {agent} at {at}"]);
+    let name = render_name(&manifest, &json!({"at": AT}), Some("MC")).unwrap();
+    assert_eq!(name.text, "Remind MC at 2026-12-03 18:00Z");
+    assert_eq!(
+        name.parts,
+        [
+            Part::Text("Remind MC at ".into()),
+            Part::Time { time_ms: AT_MS }
+        ]
+    );
+    assert_eq!(
+        serde_json::to_value(&name).unwrap(),
+        json!({
+            "text": "Remind MC at 2026-12-03 18:00Z",
+            "parts": [{"text": "Remind MC at "}, {"time_ms": AT_MS}]
+        })
+    );
+    // Seconds and milliseconds stay in the time but not in the text.
+    let seconds = json!({"at": "2026-12-03T18:00:59.500Z"});
+    let name = render_name(&manifest, &seconds, Some("MC")).unwrap();
+    assert_eq!(name.text, "Remind MC at 2026-12-03 18:00Z");
+    let time_ms = AT_MS + 59_500;
+    assert_eq!(name.parts[1], Part::Time { time_ms });
+}
+
+#[test]
+fn enum_values_use_their_label_or_stay_raw() {
+    let manifest = named(&["Watch {kind}s"]);
+    assert_eq!(
+        text(&manifest, json!({"kind": "pull_request"}), None).as_deref(),
+        Some("Watch pull requests")
+    );
+    assert_eq!(
+        text(&manifest, json!({"kind": "issue"}), None).as_deref(),
+        Some("Watch issues")
+    );
+}
+
+#[test]
+fn integers_are_decimal_and_other_values_are_placed_as_stored() {
+    let manifest = named(&["#{number} every {every}"]);
+    let name = render_name(&manifest, &json!({"number": 42, "every": "15m"}), None).unwrap();
+    assert_eq!(name.text, "#42 every 15m");
+    assert_eq!(name.parts, [Part::Text("#42 every 15m".into())]);
+}
+
+#[test]
+fn adjacent_text_parts_merge_into_one() {
+    let manifest = named(&["Remind {agent}: {note} at {at}."]);
+    let name = render_name(&manifest, &json!({"note": "Ship", "at": AT}), Some("MC")).unwrap();
+    assert_eq!(
+        name.parts,
+        [
+            Part::Text("Remind MC: Ship at ".into()),
+            Part::Time { time_ms: AT_MS },
+            Part::Text(".".into()),
+        ]
+    );
+}
+
+#[test]
+fn doubled_braces_are_literal_braces() {
+    let manifest = named(&["{{{note}}} and }}{{agent}}"]);
+    assert_eq!(
+        text(&manifest, json!({"note": "x"}), None).as_deref(),
+        Some("{x} and }{agent}")
+    );
+}
+
+#[test]
+fn a_long_value_is_cut_to_120_characters() {
+    let manifest = named(&["[{note}]"]);
+    let long = "é".repeat(200);
+    let shown = text(&manifest, json!({"note": long}), None).unwrap();
+    let inner = shown.trim_start_matches('[').trim_end_matches(']');
+    assert_eq!(inner.chars().count(), MAX_VALUE_CHARS);
+    assert_eq!(inner, format!("{}…", "é".repeat(MAX_VALUE_CHARS - 1)));
+    // Exactly 120 characters fit without an ellipsis.
+    let fits = "a".repeat(MAX_VALUE_CHARS);
+    assert_eq!(
+        text(&manifest, json!({"note": fits}), None),
+        Some(format!("[{fits}]"))
+    );
+    // A name is one line.
+    assert_eq!(
+        text(&manifest, json!({"note": "a\nb\tc"}), None).as_deref(),
+        Some("[a b c]")
+    );
+}
+
+#[test]
+fn the_text_is_capped_at_300_bytes_and_the_parts_say_the_same() {
+    let a = "a".repeat(120);
+    // 377 bytes: the cut falls in the last text, after the time.
+    let manifest = named(&["{note}{note}{at}{note}"]);
+    let name = render_name(&manifest, &json!({"note": a, "at": AT}), None).unwrap();
+    assert_eq!(name.text.len(), MAX_NAME_TEXT_BYTES);
+    assert_eq!(
+        name.text,
+        format!("{a}{a}2026-12-03 18:00Z{}…", "a".repeat(40))
+    );
+    assert_eq!(
+        name.parts,
+        [
+            Part::Text(format!("{a}{a}")),
+            Part::Time { time_ms: AT_MS },
+            Part::Text(format!("{}…", "a".repeat(40))),
+        ]
+    );
+
+    // A time that would cross the cap is dropped whole, never cut.
+    let digits = "0123456789".repeat(5);
+    let manifest = named(&[format!("{{note}}{{note}}{digits}{{at}}").as_str()]);
+    let name = render_name(&manifest, &json!({"note": a, "at": AT}), None).unwrap();
+    assert_eq!(name.text, format!("{a}{a}{digits}…"));
+    assert_eq!(name.parts, [Part::Text(name.text.clone())]);
+
+    // A cut never splits a character.
+    let manifest = named(&["{note}{note}"]);
+    let wide = "é".repeat(200);
+    let name = render_name(&manifest, &json!({"note": wide}), None).unwrap();
+    assert!(name.text.len() <= MAX_NAME_TEXT_BYTES);
+    assert!(name.text.ends_with('…'));
+    assert_eq!(name.parts, [Part::Text(name.text.clone())]);
+
+    // Exactly 300 bytes are kept whole.
+    let tail = "c".repeat(60);
+    let manifest = named(&[format!("{{note}}{{note}}{tail}").as_str()]);
+    let exact = text(&manifest, json!({"note": a}), None).unwrap();
+    assert_eq!(exact, format!("{a}{a}{tail}"));
+    assert_eq!(exact.len(), MAX_NAME_TEXT_BYTES);
+}
+
+#[test]
+fn intake_accepts_display_at_its_limits() {
+    let mut value = template();
+    value["display"] = json!({
+        "icon": "a".repeat(MAX_ICON_BYTES),
+        "name": ["x".repeat(MAX_PATTERN_BYTES), "{agent}", "{note}", "{{literal}}"]
+    });
+    value["params"]["note"]["title"] = json!("T".repeat(MAX_PARAM_TEXT_CHARS));
+    value["params"]["kind"]["labels"]["issue"] = json!("é".repeat(MAX_PARAM_TEXT_CHARS));
+    intake(&value).unwrap();
+    // `display` may be empty, and a package without parameters may use `{agent}`.
+    let mut package = template();
+    for key in ["params", "template"] {
+        package.as_object_mut().unwrap().remove(key);
+    }
+    package["trigger"] = json!({"schedule": {"interval": "5m"}});
+    package["display"] = json!({"name": ["Tidy {agent}'s board"]});
+    intake(&package).unwrap();
+    package["display"] = json!({});
+    intake(&package).unwrap();
+}
+
+#[test]
+fn intake_refuses_malformed_display() {
+    let cases: Vec<(Value, &str, &str)> = vec![
+        (
+            json!({"name": ["{nope}"]}),
+            "display.name[0]",
+            "`{nope}` names no declared parameter",
+        ),
+        (
+            json!({"name": ["{Note}"]}),
+            "display.name[0]",
+            "`{Note}` names no declared parameter",
+        ),
+        (
+            json!({"name": ["ok", "a } b"]}),
+            "display.name[1]",
+            "lone `}`",
+        ),
+        (
+            json!({"name": ["a { b"]}),
+            "display.name[0]",
+            "unclosed `{`",
+        ),
+        (
+            json!({"name": ["{no{te}"]}),
+            "display.name[0]",
+            "unclosed `{`",
+        ),
+        (
+            json!({"name": ["{note"]}),
+            "display.name[0]",
+            "unclosed `{`",
+        ),
+        (json!({"name": ["{}"]}), "display.name[0]", "empty `{}`"),
+        (
+            json!({"name": ["a\tb"]}),
+            "display.name[0]",
+            "control character",
+        ),
+        (json!({"name": [""]}), "display.name[0]", "1 to 200 bytes"),
+        (
+            json!({"name": ["x".repeat(201)]}),
+            "display.name[0]",
+            "1 to 200 bytes",
+        ),
+        (json!({"name": []}), "display.name", "1 to 4 patterns"),
+        (
+            json!({"name": ["a", "b", "c", "d", "e"]}),
+            "display.name",
+            "1 to 4 patterns",
+        ),
+        (json!({"icon": ""}), "display.icon", "a-z, 0-9 or -"),
+        (json!({"icon": "Bell"}), "display.icon", "a-z, 0-9 or -"),
+        (
+            json!({"icon": "bell_ring"}),
+            "display.icon",
+            "a-z, 0-9 or -",
+        ),
+        (
+            json!({"icon": "a".repeat(65)}),
+            "display.icon",
+            "a-z, 0-9 or -",
+        ),
+    ];
+    for (display, field, reason) in cases {
+        let mut value = template();
+        value["display"] = display.clone();
+        let (got_field, got_reason) = refused(&value);
+        assert_eq!(got_field, field, "{display}");
+        assert!(got_reason.contains(reason), "{display}: {got_reason}");
+    }
+    let mut value = template();
+    value["display"] = json!({"icon": "bell", "color": "red"});
+    assert!(matches!(intake(&value), Err(ManifestError::Decode(_))));
+}
+
+#[test]
+fn intake_refuses_bad_parameter_titles_and_labels() {
+    let cases: Vec<(&str, &str, Value, &str, &str)> = vec![
+        ("note", "title", json!(""), "params.note.title", "empty"),
+        (
+            "note",
+            "title",
+            json!(" Note"),
+            "params.note.title",
+            "whitespace",
+        ),
+        (
+            "note",
+            "title",
+            json!("A\nB"),
+            "params.note.title",
+            "control character",
+        ),
+        (
+            "note",
+            "title",
+            json!("T".repeat(65)),
+            "params.note.title",
+            "longer than 64",
+        ),
+        (
+            "note",
+            "labels",
+            json!({"x": "y"}),
+            "params.note.labels",
+            "only enum parameters",
+        ),
+        (
+            "kind",
+            "labels",
+            json!({"pr": "PR"}),
+            "params.kind.labels.pr",
+            "not one of",
+        ),
+        (
+            "kind",
+            "labels",
+            json!({"issue": ""}),
+            "params.kind.labels.issue",
+            "empty",
+        ),
+        (
+            "kind",
+            "labels",
+            json!({"issue": "x".repeat(65)}),
+            "params.kind.labels.issue",
+            "longer than 64",
+        ),
+    ];
+    for (param, member, wording, field, reason) in cases {
+        let mut value = template();
+        value["params"][param][member] = wording.clone();
+        let (got_field, got_reason) = refused(&value);
+        assert_eq!(got_field, field, "{param}.{member} = {wording}");
+        assert!(got_reason.contains(reason), "{wording}: {got_reason}");
+    }
+    // Wording of the wrong JSON type fails decoding like any other bound.
+    let mut value = template();
+    value["params"]["note"]["title"] = json!(7);
+    assert!(matches!(
+        intake(&value),
+        Err(ManifestError::TemplateBoundInvalid { field, .. }) if field == "params.note"
+    ));
+}
+
+#[test]
+fn agent_is_the_owner_so_a_parameter_named_agent_cannot_be_placed() {
+    let mut value = template();
+    value["params"]["agent"] = json!({"type": "string", "max_bytes": 64});
+    value["display"] = json!({"name": ["For {agent}"]});
+    let (field, reason) = refused(&value);
+    assert_eq!(field, "display.name[0]");
+    assert!(reason.contains("owning agent's name"), "{reason}");
+    value["display"] = json!({"name": ["For {note}"]});
+    intake(&value).unwrap();
+}
+
+#[test]
+fn a_plain_flow_cannot_declare_display() {
+    let flow = json!({
+        "id": "plain-flow",
+        "version": 1,
+        "purpose": "A plain flow.",
+        "explanation": "Wakes its author every five minutes and changes nothing.",
+        "trigger": {"schedule": {"interval": "5m"}},
+        "sinks": [{"agent": "ag_author", "digest_max": "wake"}],
+        "display": {"icon": "bell"}
+    });
+    let expected = ManifestError::ParamsRequirePackage {
+        field: "display".into(),
+    };
+    assert_eq!(
+        Manifest::parse_ordinary(&flow.to_string()).unwrap_err(),
+        expected
+    );
+    let decoded = Manifest::decode(&flow.to_string()).unwrap();
+    assert_eq!(decoded.check_ordinary().unwrap_err(), expected);
+    assert_eq!(
+        expected.to_string(),
+        "display is available only in package manifests"
+    );
+}
+
+#[test]
+fn stored_manifests_decode_with_or_without_display_wording() {
+    // Without the new fields, a stored template decodes exactly as before.
+    let plain = Manifest::parse_stored(&template().to_string()).unwrap();
+    assert_eq!(plain.display, None);
+    let decls = crate::templates::declarations(&plain).unwrap();
+    assert!(matches!(&decls["kind"], Parameter::Enum { values } if values.len() == 2));
+
+    // Intake limits are not reapplied to stored rows: only their shape is read.
+    let mut value = template();
+    value["params"]["note"]["title"] = json!("T".repeat(100));
+    value["params"]["kind"]["labels"]["gone"] = json!("a value since removed");
+    value["display"] = json!({"icon": "Not-A-Shape", "name": ["{removed} {note}", "{note}"]});
+    assert!(intake(&value).is_err());
+    let stored = Manifest::parse_stored(&value.to_string()).unwrap();
+    let wording = param_display(&stored);
+    let title = "T".repeat(100);
+    assert_eq!(wording["note"].title.as_deref(), Some(title.as_str()));
+    let kind = crate::templates::declarations(&stored).unwrap()["kind"].clone();
+    assert_eq!(format!("{kind:?}"), format!("{:?}", decls["kind"]));
+    // A pattern naming a parameter that no longer exists simply never fits.
+    assert_eq!(
+        text(&stored, json!({"note": "x"}), None).as_deref(),
+        Some("x")
+    );
+}
+
+/// The template id, its manifest, bound values, the owner's name and the expected name.
+type ShippedCase = (
+    &'static str,
+    &'static str,
+    Value,
+    Option<&'static str>,
+    Option<&'static str>,
+);
+
+/// Each shipped template's manifest passes package intake and words a copy
+/// as expected. All values are synthetic.
+#[test]
+fn shipped_templates_name_their_copies() {
+    let cases: Vec<ShippedCase> = vec![
+        (
+            "remind-at",
+            include_str!("../../../templates/remind-at/manifest.json"),
+            json!({"note": "Check the release rollout", "at": "2027-01-01T09:00:00Z"}),
+            Some("MC"),
+            Some("Remind MC at 2027-01-01 09:00Z: Check the release rollout"),
+        ),
+        (
+            "remind-at",
+            include_str!("../../../templates/remind-at/manifest.json"),
+            json!({"note": "", "at": "2027-01-01T09:00:00Z"}),
+            Some("MC"),
+            Some("Remind MC at 2027-01-01 09:00Z"),
+        ),
+        (
+            "watch-file",
+            include_str!("../../../templates/watch-file/manifest.json"),
+            json!({"note": "Review the report", "path": "/Users/example/Work/project/report.txt",
+                   "condition": "contains", "text": "READY", "every": "5m"}),
+            None,
+            Some("/Users/example/Work/project/report.txt contains “READY”"),
+        ),
+        (
+            "watch-file",
+            include_str!("../../../templates/watch-file/manifest.json"),
+            json!({"note": "Review the report", "path": "/Users/example/Work/project/report.txt",
+                   "condition": "exists", "text": "", "every": "5m"}),
+            None,
+            Some("/Users/example/Work/project/report.txt exists"),
+        ),
+        (
+            "watch-git",
+            include_str!("../../../templates/watch-git/manifest.json"),
+            json!({"note": "Start the release review", "repo": "/Users/example/Work/project",
+                   "condition": "commit_matching", "ref": "main", "pattern": "Release", "every": "5m"}),
+            None,
+            Some("/Users/example/Work/project on main: new commit with “Release”"),
+        ),
+        (
+            "watch-git",
+            include_str!("../../../templates/watch-git/manifest.json"),
+            json!({"note": "Tag landed", "repo": "/Users/example/Work/project",
+                   "condition": "ref_exists", "ref": "refs/tags/v1", "pattern": "", "every": "1h"}),
+            None,
+            Some("/Users/example/Work/project on refs/tags/v1: ref exists"),
+        ),
+        (
+            "watch-git",
+            include_str!("../../../templates/watch-git/manifest.json"),
+            json!({"note": "Anything new", "repo": "/Users/example/Work/project",
+                   "condition": "commit_matching", "ref": "", "pattern": "", "every": "1h"}),
+            None,
+            Some("/Users/example/Work/project: new commit"),
+        ),
+        (
+            "watch-github",
+            include_str!("../../../templates/watch-github/manifest.json"),
+            json!({"note": "The fix can ship now", "repo": "owner/project", "kind": "pr",
+                   "number": 42, "state": "merged"}),
+            None,
+            Some("owner/project PR #42 merged"),
+        ),
+        (
+            "watch-github",
+            include_str!("../../../templates/watch-github/manifest.json"),
+            json!({"note": "Triage it", "repo": "owner/project", "kind": "issue",
+                   "number": 7, "state": "any_change"}),
+            None,
+            Some("owner/project issue #7 changed"),
+        ),
+        (
+            "github-ci-watch",
+            include_str!("../../../templates/github-ci-watch/manifest.json"),
+            json!({"note": "Watch CI for the release", "repo": "example/*", "branch": "main",
+                   "main_branch": "main"}),
+            None,
+            Some("CI failures in example/* on main"),
+        ),
+        (
+            "github-repo-events",
+            include_str!("../../../templates/github-repo-events/manifest.json"),
+            json!({"repo": "owner/project"}),
+            None,
+            Some("GitHub activity in owner/project"),
+        ),
+        (
+            "review-findings",
+            include_str!("../../../templates/review-findings/manifest.json"),
+            json!({"repo": "owner/project"}),
+            None,
+            Some("Review feedback on owner/project PRs"),
+        ),
+        (
+            "docs-proposals",
+            include_str!("../../../templates/docs-proposals/manifest.json"),
+            json!({"project_id": "proj_example"}),
+            None,
+            Some("Docs proposals for proj_example"),
+        ),
+        (
+            "board-tidy",
+            include_str!("../../../templates/board-tidy/manifest.json"),
+            json!({}),
+            Some("MC"),
+            Some("Tidy MC's board"),
+        ),
+        (
+            "board-tidy",
+            include_str!("../../../templates/board-tidy/manifest.json"),
+            json!({}),
+            None,
+            None,
+        ),
+    ];
+    for (id, source, params, agent, expected) in cases {
+        let manifest = Manifest::decode(source).unwrap();
+        manifest
+            .check_for_intake(IntakeKind::Package)
+            .unwrap_or_else(|error| panic!("{id}: {error}"));
+        assert_eq!(manifest.id, id);
+        let display = manifest.display.as_ref().unwrap();
+        assert!(display.icon.is_some(), "{id}");
+        assert!(manifest.title.is_some(), "{id}");
+        assert!(manifest.explanation.is_some(), "{id}");
+        assert_eq!(
+            render_name(&manifest, &params, agent).map(|name| name.text),
+            expected.map(str::to_owned),
+            "{id}"
+        );
+    }
+}

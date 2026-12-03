@@ -102,6 +102,10 @@ pub struct Manifest {
         deserialize_with = "crate::templates::decode_template"
     )]
     pub template: Option<serde_json::Value>,
+    /// How the apps word a template or package and its copies. It grants
+    /// nothing; see [`crate::display`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<crate::display::Display>,
     /// Admission-time path boundaries, attached only to an effective instance
     /// manifest. They are not caller-supplied manifest fields or hashed bytes.
     #[serde(skip)]
@@ -965,7 +969,7 @@ impl Manifest {
         }
         let value: serde_json::Value =
             serde_json::from_str(text).map_err(|error| ManifestError::Decode(error.to_string()))?;
-        for field in ["params", "template"] {
+        for field in ["params", "template", "display"] {
             if value.get(field).is_some() {
                 return Err(ManifestError::ParamsRequirePackage {
                     field: field.into(),
@@ -979,17 +983,18 @@ impl Manifest {
     }
 
     pub(crate) fn check_ordinary(&self) -> Result<(), ManifestError> {
-        if self.params.is_some() || self.template.is_some() {
-            return Err(ManifestError::ParamsRequirePackage {
-                field: if self.params.is_some() {
-                    "params"
-                } else {
-                    "template"
-                }
-                .into(),
-            });
-        }
-        Ok(())
+        let field = if self.params.is_some() {
+            "params"
+        } else if self.template.is_some() {
+            "template"
+        } else if self.display.is_some() {
+            "display"
+        } else {
+            return Ok(());
+        };
+        Err(ManifestError::ParamsRequirePackage {
+            field: field.into(),
+        })
     }
 
     /// Decodes a manifest's exact bytes without checking it. Package
@@ -1214,6 +1219,7 @@ impl Manifest {
                 "requires prefrontal board.read in ops",
             ));
         }
+        crate::display::check_intake(self)?;
         self.check_pack_intake()
     }
 

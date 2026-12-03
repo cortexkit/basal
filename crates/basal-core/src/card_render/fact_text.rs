@@ -252,11 +252,13 @@ pub(super) fn parameter(declaration: &Value) -> String {
             .and_then(Value::as_array)
             .map(|items| items.iter().map(words).collect::<Vec<_>>().join(joiner))
     };
+    // A parameter's title and labels are wording for the apps and bound
+    // nothing, so the card describes the declaration without them.
     let known = |keys: &[&str]| {
         fields.is_some_and(|fields| {
-            fields
-                .keys()
-                .all(|key| key == "type" || keys.contains(&key.as_str()))
+            fields.keys().all(|key| {
+                matches!(key.as_str(), "type" | "title" | "labels") || keys.contains(&key.as_str())
+            })
         })
     };
     let range = |noun: &str, show: &dyn Fn(&Value) -> String| match (field("min"), field("max")) {
