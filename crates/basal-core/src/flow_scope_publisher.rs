@@ -12,6 +12,10 @@ use subc_protocol::scope::{ScopeEnd, ScopeRecord, ScopeRecordOutcome};
 use super::source::{self, Candidate};
 use crate::{CoreError, Result, Runtime};
 
+const BASELINE_ATTEMPTS: u8 = 3;
+// Surface sustained contention, not a single pass interrupted by normal store writes.
+const BUSY_ISSUE_THRESHOLD: u8 = 3;
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ScopeIssue {
     pub code: String,
@@ -34,6 +38,7 @@ pub(crate) struct ScopeProgress {
 pub struct ScopePublisher {
     connection: Option<u64>,
     published: BTreeMap<String, ScopeRecord>,
+    busy_passes: u8,
 }
 
 struct Head {
@@ -45,6 +50,16 @@ struct Plan {
     heads: Vec<Head>,
     ends: Vec<ScopeEnd>,
     issues: Vec<(ScopeIssue, bool)>,
+}
+
+enum Attempt<T> {
+    Stable(T),
+    InputsChanged(&'static str),
+}
+
+enum PassFailure {
+    InputsBusy(ScopeIssue),
+    Issue(ScopeIssue),
 }
 
 pub(super) fn epoch(conn: &Connection) -> Result<u64> {
@@ -155,6 +170,7 @@ impl ScopePublisher {
     pub fn reconcile(&mut self, rt: &Runtime, transport: &dyn Transport) -> bool {
         match self.pass(rt, transport) {
             Ok(issues) => {
+                self.busy_passes = 0;
                 let retry = !issues.is_empty();
                 rt.set_scope_issues(
                     issues
@@ -164,7 +180,18 @@ impl ScopePublisher {
                 );
                 retry
             }
-            Err(issue) => {
+            Err(PassFailure::InputsBusy(issue)) => {
+                self.busy_passes = self.busy_passes.saturating_add(1);
+                if self.busy_passes == BUSY_ISSUE_THRESHOLD {
+                    tracing::warn!(code=%issue.code, message=%issue.message, "flow scope publication repeatedly deferred");
+                    rt.set_scope_issues(vec![issue]);
+                } else {
+                    tracing::debug!(code=%issue.code, message=%issue.message, "flow scope publication deferred");
+                }
+                false
+            }
+            Err(PassFailure::Issue(issue)) => {
+                self.busy_passes = 0;
                 tracing::warn!(code=%issue.code, message=%issue.message, "flow scope publication deferred");
                 rt.set_scope_issues(vec![issue]);
                 true
@@ -176,7 +203,31 @@ impl ScopePublisher {
         &mut self,
         rt: &Runtime,
         transport: &dyn Transport,
-    ) -> std::result::Result<Vec<(ScopeIssue, bool)>, ScopeIssue> {
+    ) -> std::result::Result<Vec<(ScopeIssue, bool)>, PassFailure> {
+        for attempt in 1..=BASELINE_ATTEMPTS {
+            match self.try_pass(rt, transport).map_err(PassFailure::Issue)? {
+                Attempt::Stable(issues) => return Ok(issues),
+                Attempt::InputsChanged(input) => {
+                    tracing::debug!(
+                        attempt,
+                        input,
+                        "Basal flow-scope inputs changed during baseline read"
+                    );
+                }
+            }
+        }
+        Err(PassFailure::InputsBusy(scope_issue(
+            "scope_inputs_busy",
+            "Basal flow-scope inputs kept changing while preparing publication.",
+            None,
+        )))
+    }
+
+    fn try_pass(
+        &mut self,
+        rt: &Runtime,
+        transport: &dyn Transport,
+    ) -> std::result::Result<Attempt<Vec<(ScopeIssue, bool)>>, ScopeIssue> {
         let session = transport.flow_scope_session().ok_or_else(|| {
             scope_issue(
                 "scope_sync_pending",
@@ -227,8 +278,8 @@ impl ScopePublisher {
         let mut heads = Vec::new();
         let mut issues = Vec::new();
         for candidate in &stored {
-            let manifest = candidate.manifest().map_err(store_unavailable)?;
-            let mut targets = match candidate.targets(&manifest) {
+            let inputs = candidate.scope_inputs().map_err(store_unavailable)?;
+            let mut targets = match inputs.targets {
                 Ok(targets) => targets,
                 Err(WireError::Refused { code, message })
                     if matches!(
@@ -245,8 +296,9 @@ impl ScopePublisher {
                 Err(error) => return Err(publication_error(error, "scope_manifest_unavailable")),
             };
             targets.insert("striatum".into());
-            let agent = candidate
-                .scope_agent(&manifest, |owner| {
+            let agent = inputs
+                .agent
+                .resolve(|owner| {
                     Ok::<_, std::convert::Infallible>(agents.get(owner).cloned().flatten())
                 })
                 .unwrap_or_else(|never| match never {});
@@ -268,18 +320,29 @@ impl ScopePublisher {
             .flow_scope_progress
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let mut plan = rt
+        let attempt = rt
             .store()
             .write(|tx| {
-                // Neither catalog nor identity reads may take place under SQLite's writer.
-                if source::all(tx, now)? != stored {
-                    return Err(CoreError::Unavailable(
-                        "scope inputs changed during baseline read".into(),
-                    ));
+                // At the same `now`, membership captures eligibility. For each row, the
+                // plan uses its identity, lifecycle flags, and the agent and target inputs
+                // (including target errors), not the rest of the manifest or bindings.
+                // Recheck those inputs without reading the catalog or registry under the writer.
+                let current = source::all(tx, now)?;
+                if current.len() != stored.len() {
+                    return Ok(Attempt::InputsChanged("candidate_set"));
                 }
-                plan(tx, now, new_session, heads, issues)
+                for (before, after) in stored.iter().zip(&current) {
+                    if let Some(input) = before.changed_scope_input(after) {
+                        return Ok(Attempt::InputsChanged(input));
+                    }
+                }
+                plan(tx, now, new_session, heads, issues).map(Attempt::Stable)
             })
             .map_err(store_unavailable)?;
+        let mut plan = match attempt {
+            Attempt::Stable(plan) => plan,
+            Attempt::InputsChanged(input) => return Ok(Attempt::InputsChanged(input)),
+        };
         if new_session {
             self.connection = Some(session.connection);
             self.published.clear();
@@ -296,7 +359,7 @@ impl ScopePublisher {
         progress.connection = Some(session.connection);
         drop(progress);
         self.send(rt, transport, session, &mut plan)?;
-        Ok(plan.issues)
+        Ok(Attempt::Stable(plan.issues))
     }
 }
 
