@@ -43,6 +43,11 @@ pub const OPERATIONS: &[(&str, ManagementOperationKind, &str)] = &[
         "Read a flow's manifest, installs and bounded run history; operator only.",
     ),
     (
+        "flow.display",
+        ManagementOperationKind::Query,
+        "Read a flow title for display only; reserved:callosum only.",
+    ),
+    (
         "flow.uninstall",
         ManagementOperationKind::Mutate,
         "Remove an operator-managed flow, retaining history; operator only.",
@@ -120,7 +125,7 @@ pub const OPERATIONS: &[(&str, ManagementOperationKind, &str)] = &[
     (
         "flow.audience",
         ManagementOperationKind::Query,
-        "Return the currently approved manifest's delivery audience; attested unscoped modules only.",
+        "Return the approved delivery audience and its revision; reserved:plexus only.",
     ),
     (
         "flow.private_content_providers",

@@ -189,6 +189,13 @@ pub trait Catalog: Send + Sync {
             "workspace registry unavailable".into(),
         ))
     }
+    /// Project IDs registered under a workspace, not just projects with agents.
+    fn workspace_project_ids(&self, _id: &str) -> Result<Vec<String>, crate::transport::WireError> {
+        Err(crate::transport::WireError::Unreadable(
+            "workspace membership unavailable".into(),
+        ))
+    }
+
     /// The display name from the workspace registry, not a caller's label.
     fn workspace_name(&self, _id: &str) -> Result<Option<String>, crate::transport::WireError> {
         Err(crate::transport::WireError::Unreadable(

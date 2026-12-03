@@ -324,7 +324,7 @@ impl SubcCatalog {
         Ok(self.workspace_entry(id)?.is_some())
     }
 
-    fn workspace_entry(&self, id: &str) -> Result<Option<Value>, WireError> {
+    fn enumerate_workspace(&self, id: &str) -> Result<Value, WireError> {
         let Some(op) = self.resolve("entorhinal", "enumerate")? else {
             return Err(WireError::Unreadable("entorhinal.enumerate missing".into()));
         };
@@ -333,9 +333,16 @@ impl SubcCatalog {
                 "entorhinal.enumerate is not a management query".into(),
             ));
         }
-        let reply =
-            self.transport
-                .management("entorhinal", "enumerate", json!({"workspaceId": id}))?;
+        self.transport
+            .management("entorhinal", "enumerate", json!({"workspaceId": id}))
+    }
+
+    fn workspace_entry(&self, id: &str) -> Result<Option<Value>, WireError> {
+        let reply = self.enumerate_workspace(id)?;
+        Ok(Self::find_workspace(&reply, id)?.cloned())
+    }
+
+    fn find_workspace<'a>(reply: &'a Value, id: &str) -> Result<Option<&'a Value>, WireError> {
         let workspaces = reply["workspaces"].as_array().ok_or_else(|| {
             WireError::Unreadable("entorhinal.enumerate workspaces missing".into())
         })?;
@@ -348,7 +355,7 @@ impl SubcCatalog {
                     WireError::Unreadable("entorhinal.enumerate workspaceId missing".into())
                 })?;
             if workspace_id == id {
-                found = Some(workspace.clone());
+                found = Some(workspace);
             }
         }
         Ok(found)
@@ -520,6 +527,38 @@ impl Catalog for SubcCatalog {
     }
     fn project_workspaces_of(&self, agent_id: &str) -> Result<Vec<String>, WireError> {
         self.fleet_workspace_membership(agent_id, true)
+    }
+    fn workspace_project_ids(&self, id: &str) -> Result<Vec<String>, WireError> {
+        let reply = self.enumerate_workspace(id)?;
+        if Self::find_workspace(&reply, id)?.is_none() {
+            return Err(WireError::Unreadable("workspace is not registered".into()));
+        }
+        let projects = reply["projects"]
+            .as_array()
+            .ok_or_else(|| WireError::Unreadable("entorhinal.enumerate projects missing".into()))?;
+        let mut ids = Vec::new();
+        for project in projects {
+            let project = project.as_object().ok_or_else(|| {
+                WireError::Unreadable("entorhinal.enumerate project is not an object".into())
+            })?;
+            let workspace = project.get("workspaceId").filter(|value| !value.is_null());
+            let Some(workspace) = workspace else {
+                continue;
+            };
+            let workspace = workspace
+                .as_str()
+                .filter(|id| !id.trim().is_empty())
+                .ok_or_else(|| WireError::Unreadable("project workspaceId invalid".into()))?;
+            if workspace == id {
+                let project_id = project
+                    .get("projectId")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.trim().is_empty())
+                    .ok_or_else(|| WireError::Unreadable("project projectId missing".into()))?;
+                ids.push(project_id.to_owned());
+            }
+        }
+        Ok(ids)
     }
     fn workspace_agents(
         &self,

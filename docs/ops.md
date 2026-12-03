@@ -462,8 +462,8 @@ A one-shot template replay has window shape `{"kind":"at","at":"string","replaye
 
 Read-only management query for broca's private-content model-call gate. Only
 the daemon-attested module principal `reserved:broca` on a verified unscoped
-route may call it. Every other caller receives `not_permitted`, as for an
-unauthorized `flow.audience` call. Request parameters cannot supply identity.
+route may call it. Every other caller receives `not_permitted`. Request
+parameters cannot supply identity.
 
 Params:
 ```json
@@ -486,11 +486,9 @@ write lock and makes no network call. See the
 
 ## flow.audience
 
-This management query is not agent-relayed. Only daemon-attested reserved
-module principals on unscoped routes (for example prefrontal, plexus, or
-callosum) may call it. Agents, scoped module routes, direct local callers and
-unverified routes receive `not_permitted`. A request cannot claim a module
-identity in its parameters.
+Only daemon-attested `reserved:plexus` may call this query with `call_service`
+and no flow scope. Other routes receive `flow_audience_caller_refused`.
+Unknown fields and malformed parameters receive `flow_audience_invalid_request`.
 
 Params:
 ```json
@@ -499,24 +497,34 @@ Params:
 
 Reply (machine-checked by `audience::audience_reply_matches_documented_shape`):
 ```json
-{"audience":"audience shape below|null"}
+{"flow_id":"string","audience":"audience shape below","revision":"sha256:<hex>"}
 ```
 The audience shapes are:
 ```json
 {"kind":"global"}
 ```
 ```json
-{"kind":"workspace","id":"string"}
+{"kind":"workspace","workspace_id":"string","project_ids":["string"]}
 ```
 ```json
-{"kind":"agent","id":"string"}
+{"kind":"agent","agent_id":"string"}
 ```
 
 The audience comes from the currently approved version's exact manifest, not a
-newer pending install. No audience means `null`; callers then apply the default
-static sink rules. Unknown flows and known flows without an approved version
-both receive `flow_not_approved` with the same message, so the query cannot
-distinguish them. The query does not resolve or rewrite a stored audience id.
+newer pending install. An unknown flow receives `flow_unknown`; a known flow
+without an approved version, or whose approved version declares no delivery
+audience, receives `flow_not_approved`. Basal enforces one approved head per
+flow, so it cannot return Prefrontal's `flow_audience_conflict`.
+
+For a workspace audience, `project_ids` lists that workspace's registered
+projects, sorted with duplicates removed. If membership cannot be read, the
+query refuses with `flow_audience_unavailable`. The query does not rewrite a
+stored audience ID. `revision` is `sha256:` followed by the lowercase SHA-256
+of compact, key-sorted JSON containing only `audience` and `flow_id`. Approval
+of another version with the same audience leaves the revision unchanged;
+a change to the audience or its workspace project IDs changes the revision.
+
+See [flow audience wire samples](../test-vectors/flow-audience-v1/).
 
 ## flow.disable
 
@@ -741,6 +749,29 @@ Params:
   detail is rendered as one plain line of at most 200 UTF-8 bytes, removing
   terminal escape sequences and control characters. No script, run output,
   result payload or call journal is returned.
+
+## flow.display
+
+Title lookup for Callosum's incoming call cards. Only daemon-attested
+`reserved:callosum` may call it, using `call_management` with no scope
+selector and a 2-second client timeout. Other callers receive `not_permitted`.
+It is for display only, not for admitting or rejecting a flow-scoped call.
+
+Params:
+```json
+{"flow_id":"string","flow_version?":"integer|null"}
+```
+
+Reply:
+```json
+{"title":"string"}
+```
+
+Omit `flow_version` or send `null` to get the same title as `flow.overview`
+and `flow.details`. With a version, the title comes only from that flow
+version's stored manifest, falling back to the flow ID if it has no title.
+An unknown flow or a version not stored for that flow receives `flow_unknown`.
+See [flow display wire samples](../test-vectors/flow-display-v1/).
 
 ## flow.uninstall
 

@@ -139,6 +139,61 @@ impl Module {
         Ok(entry.value)
     }
 
+    pub(super) fn op_display(&self, caller: &Caller, params: Value) -> OpResult {
+        if !matches!(caller, Caller::Operator) {
+            return Err(OpError::new(
+                "not_permitted",
+                "flow.display requires an attested unscoped callosum route",
+            ));
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Params {
+            flow_id: String,
+            flow_version: Option<u32>,
+        }
+        let p: Params = serde_json::from_value(params).map_err(invalid_params)?;
+        let row = self.rt.store().read(|c| {
+            Ok(c.query_row(
+                &format!("SELECT COALESCE(i.manifest,p.manifest),
+                         CASE WHEN ?2 IS NULL THEN {PENDING_DISPLAY_MANIFEST} END,
+                         f.approved_version IS NOT NULL
+                     FROM flows f
+                     LEFT JOIN installs i ON i.flow_id=f.flow_id AND i.version=COALESCE(?2,{DEFAULT_DISPLAY_VERSION})
+                     LEFT JOIN package_versions p ON p.package=f.package AND p.version=f.approved_version
+                         AND (?2 IS NULL OR p.version=?2)
+                     WHERE f.flow_id=?1"),
+                rusqlite::params![p.flow_id, p.flow_version],
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, bool>(2)?)),
+            ).optional()?)
+        }).map_err(|e| self.core_error(e))?;
+        let Some((manifest, pending, approved)) = row else {
+            return Err(OpError::new(
+                "flow_unknown",
+                format!("no flow {}", p.flow_id),
+            ));
+        };
+        let Some(manifest) = manifest else {
+            return match p.flow_version {
+                Some(version) => Err(OpError::new(
+                    "flow_unknown",
+                    format!("no version {version} of flow {}", p.flow_id),
+                )),
+                None => Ok(json!({"title":p.flow_id})),
+            };
+        };
+        let manifest = Manifest::parse_stored(&manifest)
+            .map_err(|e| self.core_error(CoreError::Corrupt(e.to_string())))?;
+        let title = display_title(
+            &p.flow_id,
+            &manifest,
+            approved || p.flow_version.is_some(),
+            pending.as_deref(),
+        )
+        .map_err(|e| self.core_error(e))?;
+        Ok(json!({"title":title}))
+    }
+
     fn log_reconcile_flows(&self) -> Result<std::collections::BTreeSet<String>, OpError> {
         Ok(self
             .rt
@@ -232,6 +287,30 @@ fn parse_json(text: &str) -> basal_core::Result<Value> {
     serde_json::from_str(text).map_err(|e| CoreError::Corrupt(e.to_string()))
 }
 
+const DEFAULT_DISPLAY_VERSION: &str = "COALESCE(f.approved_version,
+    (SELECT MAX(version) FROM installs WHERE flow_id=f.flow_id))";
+
+const PENDING_DISPLAY_MANIFEST: &str = "(SELECT manifest FROM installs pending
+    WHERE pending.flow_id=f.flow_id AND pending.version>COALESCE(f.approved_version,0)
+    AND pending.state='validated' AND NOT EXISTS(SELECT 1 FROM install_cards
+        WHERE flow_id=pending.flow_id AND version=pending.version AND state<>'pending')
+    ORDER BY version DESC LIMIT 1)";
+
+fn display_title(
+    flow_id: &str,
+    manifest: &Manifest,
+    use_manifest_title: bool,
+    pending: Option<&str>,
+) -> basal_core::Result<String> {
+    let pending = pending.map(parse_json).transpose()?;
+    Ok(use_manifest_title
+        .then_some(manifest.title.as_deref())
+        .flatten()
+        .or_else(|| pending.as_ref().and_then(|p| p["title"].as_str()))
+        .unwrap_or(flow_id)
+        .to_owned())
+}
+
 fn entries(
     c: &rusqlite::Connection,
     flow_id: Option<&str>,
@@ -243,11 +322,10 @@ fn entries(
         "SELECT f.flow_id,f.approved_version,f.state,f.removed,f.owner,f.disabled_by,f.disabled_reason,
             COALESCE(i.manifest,p.manifest),i.author,COALESCE(i.version,f.approved_version),f.package,t.params,t.expires_at,
              {reconcile_sql},
-            (SELECT manifest FROM installs pending WHERE pending.flow_id=f.flow_id AND pending.version>COALESCE(f.approved_version,0) AND pending.state='validated'
-             AND NOT EXISTS(SELECT 1 FROM install_cards WHERE flow_id=pending.flow_id AND version=pending.version AND state<>'pending') ORDER BY version DESC LIMIT 1),
+             {PENDING_DISPLAY_MANIFEST},
             pp.persona_id,json_extract(pp.source,'$.kind'),po.persona_id IS NOT NULL,pp.reason
          FROM flows f
-         LEFT JOIN installs i ON i.flow_id=f.flow_id AND i.version=COALESCE(f.approved_version,(SELECT MAX(version) FROM installs WHERE flow_id=f.flow_id))
+          LEFT JOIN installs i ON i.flow_id=f.flow_id AND i.version={DEFAULT_DISPLAY_VERSION}
          LEFT JOIN package_versions p ON p.package=f.package AND p.version=f.approved_version
          LEFT JOIN template_instances t ON t.flow_id=f.flow_id
           LEFT JOIN package_personas pp ON pp.package=f.package AND pp.version=f.approved_version
@@ -302,14 +380,7 @@ fn entries(
                 value["template"] = json!(package);
                 value["expires_at_ms"] = json!(expires_at);
             }
-            let pending = pending.as_deref().map(parse_json).transpose()?;
-            value["title"] = json!(
-                approved
-                    .then_some(m.title.as_deref())
-                    .flatten()
-                    .or_else(|| pending.as_ref().and_then(|p| p["title"].as_str()))
-                    .unwrap_or(&flow_id)
-            );
+            value["title"] = json!(display_title(&flow_id, m, approved, pending.as_deref())?);
             value["purpose"] = json!(m.purpose);
             value["trigger"] = json!(render_trigger(&m.trigger));
             value["audience"] = json!(m.audience);

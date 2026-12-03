@@ -7,6 +7,8 @@
 //! | `flow.dry_run` live | yes | no | no | no | no |
 //! | `flow.health` | yes | no | no | no | yes |
 //! | `flow.list` | all flows | locally authored flows | own flows | own flows only | no |
+//! | `flow.display` | yes (attested `reserved:callosum` only) | no | no | no | no |
+//! | `flow.audience` | no | no | no | no | no (only attested `reserved:plexus`) |
 //! | `flow.reconcile` | yes | no | no | no | no |
 //! | `flow.drain` | yes | no | no | no | no |
 //! | `flow.disable` | yes | no | yes | no | no |
@@ -46,7 +48,7 @@ use std::{
 
 use basal_core::card_render;
 use basal_core::cards::{Filing, FilingAttempt};
-use basal_core::manifest::{Manifest, ManifestError, duration_ms};
+use basal_core::manifest::{Audience, Manifest, ManifestError, duration_ms};
 use basal_core::packages::{CatalogPinState, PackageError, PackageReconciler, PackageRegistrar};
 use basal_core::persona::{Persona, PersonaSource, PersonaStatus};
 use basal_core::switch_refile::{Refile, Subject};
@@ -57,6 +59,7 @@ use basal_proto::{JsonText, Settlement};
 use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::caller::{Caller, OPERATOR_MODULE, PERSONA_MODULES};
 use crate::card::{self, CardInput, code_hash_hex};
@@ -544,6 +547,7 @@ impl Module {
             "flow.health" => self.op_health(caller, params),
             "flow.overview" => self.op_overview(caller, params),
             "flow.details" => self.op_details(caller, params),
+            "flow.display" => self.op_display(caller, params),
             "flow.uninstall" => self.op_uninstall(caller, params),
             "flow.audience" => self.op_audience(caller, params),
             "flow.private_content_providers" => self.op_private_content_providers(caller, params),
@@ -2244,36 +2248,74 @@ impl Module {
     }
 
     fn op_audience(&self, caller: &Caller, params: Value) -> OpResult {
-        if !matches!(
-            caller,
-            Caller::Core | Caller::Operator | Caller::Module { .. }
-        ) {
+        if !matches!(caller, Caller::Module { module_id } if module_id == "plexus") {
             return Err(OpError::new(
-                "not_permitted",
-                "flow.audience requires an attested unscoped module route",
+                "flow_audience_caller_refused",
+                format!(
+                    "flow.audience requires reserved:plexus; caller was {}",
+                    caller.label()
+                ),
             ));
         }
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Params {
-            flow_id: String,
+        let invalid = |message: String| OpError::new("flow_audience_invalid_request", message);
+        let fields = params
+            .as_object()
+            .ok_or_else(|| invalid("flow.audience params must be an object".into()))?;
+        if let Some(extra) = fields.keys().find(|key| *key != "flow_id") {
+            return Err(invalid(format!("unknown field {extra}")));
         }
-        let p: Params = serde_json::from_value(params).map_err(invalid_params)?;
-        let manifest = self.rt.store().read(|c| {
-            Ok(c.query_row(
-                "SELECT i.manifest FROM flows f JOIN installs i ON i.flow_id=f.flow_id AND i.version=f.approved_version WHERE f.flow_id=?1 AND i.state='approved'",
-                [p.flow_id.as_str()], |r| r.get::<_, String>(0),
-            ).optional()?)
-        }).map_err(|e| self.core_error(e))?;
-        let Some(manifest) = manifest else {
-            return Err(OpError::new(
-                "flow_not_approved",
-                "no approved flow audience",
-            ));
+        let flow_id = params["flow_id"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| invalid("flow_id must be a nonempty string".into()))?;
+        let manifest = self
+            .rt
+            .store()
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT i.manifest FROM flows f LEFT JOIN installs i
+                 ON i.flow_id=f.flow_id AND i.version=f.approved_version AND i.state='approved'
+                 WHERE f.flow_id=?1",
+                    [flow_id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()?)
+            })
+            .map_err(|e| self.core_error(e))?;
+        let no_install = || format!("flow {flow_id} has no approved installation");
+        let manifest = match manifest {
+            Some(Some(manifest)) => manifest,
+            Some(None) => return Err(OpError::new("flow_not_approved", no_install())),
+            None => return Err(OpError::new("flow_unknown", no_install())),
         };
         let parsed = Manifest::parse_stored(&manifest)
             .map_err(|e| OpError::new("internal", format!("approved manifest: {e}")))?;
-        Ok(json!({"audience": parsed.audience}))
+        let audience = match parsed.audience {
+            Some(Audience::Global {}) => json!({"kind":"global"}),
+            Some(Audience::Agent { id }) => json!({"agent_id":id,"kind":"agent"}),
+            Some(Audience::Workspace { id }) => {
+                let mut projects = self.catalog.workspace_project_ids(&id).map_err(|_| {
+                    OpError::new(
+                        "flow_audience_unavailable",
+                        "workspace membership is unavailable",
+                    )
+                })?;
+                projects.sort_unstable();
+                projects.dedup();
+                json!({"kind":"workspace","project_ids":projects,"workspace_id":id})
+            }
+            None => {
+                return Err(OpError::new(
+                    "flow_not_approved",
+                    format!("flow {flow_id}'s approved version declares no delivery audience"),
+                ));
+            }
+        };
+        // Plexus keys its cache on the delivery audience, not on the install version.
+        let mut reply = json!({"audience":audience,"flow_id":flow_id});
+        reply.sort_all_objects();
+        reply["revision"] = json!(format!("sha256:{:x}", Sha256::digest(reply.to_string())));
+        Ok(reply)
     }
 
     // ---- flow.list -----------------------------------------------------

@@ -1,10 +1,16 @@
 mod common;
+mod reader_vectors;
 mod wire;
 
 use basal_core::{InstallRequest, Manifest};
+use basal_host::subc_catalog::SubcCatalog;
+use basal_host::transport::WireError;
 use basal_module::caller::{self, Caller};
-use common::{Options, T0, agent, events_manifest, fixture, install, install_approved};
+use basal_module::module::Hosts;
+use common::{Fixture, Options, T0, agent, events_manifest, fixture, install, install_approved};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
 use subc_protocol::Principal;
 
 fn audience_manifest(id: &str, audience: Value) -> Value {
@@ -25,7 +31,7 @@ fn reserved(module_id: &str) -> Caller {
 }
 
 #[test]
-fn audience_op_requires_verified_unscoped_module_route() {
+fn audience_op_requires_verified_unscoped_plexus_route() {
     let f = fixture("audience-caller", Options::default());
     install_approved(
         &f,
@@ -33,21 +39,22 @@ fn audience_op_requires_verified_unscoped_module_route() {
         "return 1;",
         &audience_manifest("reach", json!({"kind":"global"})),
     );
+    let reply = f
+        .module
+        .handle(
+            &reserved("plexus"),
+            "flow.audience",
+            json!({"flow_id":"reach"}),
+        )
+        .unwrap();
+    assert_eq!(reply["flow_id"], "reach");
+    assert_eq!(reply["audience"], json!({"kind":"global"}));
     for caller in [
         reserved("prefrontal"),
-        reserved("plexus"),
         reserved("callosum"),
         reserved("aft"),
-    ] {
-        assert_eq!(
-            f.module
-                .handle(&caller, "flow.audience", json!({"flow_id":"reach"}))
-                .unwrap(),
-            json!({"audience":{"kind":"global"}})
-        );
-    }
-    for caller in [
         Caller::Local,
+        Caller::OperatorApp,
         agent("SYNAPSE"),
         Caller::Other("reserved:plexus".into()),
         caller::from_route(Some(&Principal::Unverified), None),
@@ -59,7 +66,7 @@ fn audience_op_requires_verified_unscoped_module_route() {
                     .handle(&caller, "flow.audience", json!({"flow_id":flow}))
                     .unwrap_err()
                     .code,
-                "not_permitted"
+                "flow_audience_caller_refused"
             );
         }
     }
@@ -86,12 +93,12 @@ fn audience_op_requires_verified_unscoped_module_route() {
             .handle(&scoped, "flow.audience", json!({"flow_id":"reach"}))
             .unwrap_err()
             .code,
-        "not_permitted"
+        "flow_audience_caller_refused"
     );
 }
 
 #[test]
-fn audience_op_unknown_and_unapproved_have_same_refusal() {
+fn audience_op_distinguishes_unknown_and_unapproved() {
     let f = fixture("audience-hidden", Options::default());
     install(
         &f,
@@ -101,51 +108,62 @@ fn audience_op_unknown_and_unapproved_have_same_refusal() {
     );
     let unknown = f
         .module
-        .handle(&Caller::Core, "flow.audience", json!({"flow_id":"unknown"}))
+        .handle(
+            &reserved("plexus"),
+            "flow.audience",
+            json!({"flow_id":"unknown"}),
+        )
         .unwrap_err();
     let pending = f
         .module
-        .handle(&Caller::Core, "flow.audience", json!({"flow_id":"pending"}))
+        .handle(
+            &reserved("plexus"),
+            "flow.audience",
+            json!({"flow_id":"pending"}),
+        )
         .unwrap_err();
-    assert_eq!(unknown, pending);
-    assert_eq!(unknown.code, "flow_not_approved");
+    assert_eq!(unknown.code, "flow_unknown");
+    assert_eq!(pending.code, "flow_not_approved");
 }
 
 #[test]
-fn audience_op_reads_approved_version_not_pending() {
+fn audience_op_revision_tracks_the_approved_audience_not_the_version() {
     let f = fixture("audience-version", Options::default());
     let m = audience_manifest("versions", json!({"kind":"agent","id":"SYNAPSE"}));
     install_approved(&f, &Caller::Operator, "return 1;", &m);
-    let mut v2 = audience_manifest("versions", json!({"kind":"global"}));
+    let read = || {
+        f.module
+            .handle(
+                &reserved("plexus"),
+                "flow.audience",
+                json!({"flow_id":"versions"}),
+            )
+            .unwrap()
+    };
+    let initial = read();
+    assert_eq!(
+        initial["audience"],
+        json!({"kind":"agent","agent_id":"SYNAPSE"})
+    );
+    let mut v2 = m.clone();
     v2["version"] = json!(2);
     v2["changes"] =
         json!("Changes the test behavior to exercise an upgrade while retaining its state.");
-    let pending = install(&f, &Caller::Operator, "return 2;", &v2);
-    assert_eq!(
-        f.module
-            .handle(
-                &Caller::Core,
-                "flow.audience",
-                json!({"flow_id":"versions"})
-            )
-            .unwrap(),
-        json!({"audience":{"kind":"agent","id":"SYNAPSE"}})
-    );
+    install_approved(&f, &Caller::Operator, "return 2;", &v2);
+    assert_eq!(read(), initial);
+    let mut v3 = v2;
+    v3["version"] = json!(3);
+    v3["audience"] = json!({"kind":"global"});
+    let pending = install(&f, &Caller::Operator, "return 3;", &v3);
+    assert_eq!(read(), initial);
     assert!(f.consent.decide(
         pending["card_id"].as_str().unwrap(),
         basal_host::CardDecision::Approve,
         "operator"
     ));
-    assert_eq!(
-        f.module
-            .handle(
-                &Caller::Core,
-                "flow.audience",
-                json!({"flow_id":"versions"})
-            )
-            .unwrap(),
-        json!({"audience":{"kind":"global"}})
-    );
+    let changed = read();
+    assert_eq!(changed["audience"], json!({"kind":"global"}));
+    assert_ne!(changed["revision"], initial["revision"]);
 }
 
 #[test]
@@ -167,45 +185,25 @@ fn audience_reply_matches_documented_shape() {
         shapes,
         [
             json!({"flow_id":"string"}),
-            json!({"audience":"audience shape below|null"}),
+            json!({"flow_id":"string","audience":"audience shape below","revision":"sha256:<hex>"}),
             json!({"kind":"global"}),
-            json!({"kind":"workspace","id":"string"}),
-            json!({"kind":"agent","id":"string"})
+            json!({"kind":"workspace","workspace_id":"string","project_ids":["string"]}),
+            json!({"kind":"agent","agent_id":"string"})
         ]
     );
     let f = fixture("audience-shape", Options::default());
-    f.catalog.add_workspace("team");
-    let audiences = [
-        None,
-        Some(json!({"kind":"global"})),
-        Some(json!({"kind":"workspace","id":"team"})),
-        Some(json!({"kind":"agent","id":"SYNAPSE"})),
-    ];
-    for (n, audience) in audiences.into_iter().enumerate() {
-        let id = format!("shape-{n}");
-        let m = match &audience {
-            None => events_manifest(&id),
-            Some(a) => audience_manifest(&id, a.clone()),
-        };
-        install_approved(&f, &Caller::Operator, "return 1;", &m);
-        assert_eq!(
-            f.module
-                .handle(&Caller::Core, "flow.audience", json!({"flow_id":id}))
-                .unwrap(),
-            json!({"audience":audience})
-        );
-    }
     for params in [
         json!({}),
+        json!({"flow_id":""}),
         json!({"flow_id":42}),
         json!({"flow_id":"shape-0","extra":true}),
     ] {
         assert_eq!(
             f.module
-                .handle(&Caller::Core, "flow.audience", params)
+                .handle(&reserved("plexus"), "flow.audience", params)
                 .unwrap_err()
                 .code,
-            "invalid_params"
+            "flow_audience_invalid_request"
         );
     }
     let decl = basal_module::manifest::OPERATIONS
@@ -216,6 +214,169 @@ fn audience_reply_matches_documented_shape() {
         decl.1,
         subc_protocol::manifest::ManagementOperationKind::Query
     );
+}
+
+fn seed_approved(f: &Fixture, id: &str, audience: Option<Value>) {
+    let m = audience.map_or_else(|| events_manifest(id), |a| audience_manifest(id, a));
+    f.module.rt.store().write(|tx| {
+        tx.execute("INSERT INTO flows(flow_id,owner,state,approved_version,created_at)
+            VALUES (?1,'operator','enabled',1,?2)", rusqlite::params![id, T0])?;
+        tx.execute("INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,state,installed_at,approved_at,approval_ref,approval_kind)
+            VALUES (?1,1,zeroblob(32),?2,'return 1;','operator','approved',?3,?3,'synthetic-card','card')",
+            rusqlite::params![id, m.to_string(), T0])?;
+        Ok(())
+    }).unwrap();
+}
+
+fn workspace_fixture(name: &str) -> (Fixture, Arc<wire::Fake>) {
+    let fake = wire::Fake::new();
+    fake.catalog.lock().unwrap()["modules"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "module_id":"entorhinal","roles":[{"role":"management_surface",
+            "operations":[{"name":"enumerate","kind":"query"}],"config_schema":{},
+            "observability":[],"identity_scope":[],"concurrency":"serial"}]
+        }));
+    let f = fixture(
+        name,
+        Options {
+            hosts: Some(Hosts {
+                transport: fake.clone(),
+                catalog: Arc::new(SubcCatalog::new(fake.clone())),
+                host: Arc::new(basal_host::mock::MockHost::new()),
+                consent: Arc::new(basal_host::MockConsent::new()),
+                hooks: Arc::new(basal_core::NoHooks),
+            }),
+            ..Options::default()
+        },
+    );
+    seed_approved(&f, "flow-x", Some(json!({"kind":"workspace","id":"ws-a"})));
+    (f, fake)
+}
+
+fn project_listing(ids: &[&str]) -> Value {
+    let mut projects = vec![
+        json!({"projectId":"outside","workspaceId":"ws-b"}),
+        json!({"projectId":"unassigned"}),
+    ];
+    projects.extend(
+        ids.iter()
+            .map(|id| json!({"projectId":id,"workspaceId":"ws-a"})),
+    );
+    json!({"workspaces":[{"workspaceId":"ws-a"},{"workspaceId":"ws-b"}],"projects":projects})
+}
+
+#[test]
+fn audience_op_workspace_revision_tracks_the_sorted_membership_set() {
+    let (f, fake) = workspace_fixture("audience-workspace-revision");
+    fake.enqueue(
+        "enumerate",
+        vec![
+            Ok(project_listing(&["project-b", "project-a", "project-b"])),
+            Ok(project_listing(&["project-a", "project-b"])),
+            Ok(project_listing(&["project-a"])),
+            Ok(json!({"workspaces":[{"workspaceId":"ws-a"}]})),
+        ],
+    );
+    let read = || {
+        f.module.handle(
+            &reserved("plexus"),
+            "flow.audience",
+            json!({"flow_id":"flow-x"}),
+        )
+    };
+    let first = read().unwrap();
+    assert_eq!(
+        first["audience"]["project_ids"],
+        json!(["project-a", "project-b"])
+    );
+    assert_eq!(read().unwrap(), first);
+    let changed = read().unwrap();
+    assert_eq!(changed["audience"]["project_ids"], json!(["project-a"]));
+    assert_ne!(changed["revision"], first["revision"]);
+    assert_eq!(read().unwrap_err().code, "flow_audience_unavailable");
+    for call in fake.calls("enumerate") {
+        assert_eq!(call["params"], json!({"workspaceId":"ws-a"}));
+    }
+}
+
+#[test]
+fn audience_op_vectors_match_plexus_records() {
+    const REFERENCE: &[u8] = include_bytes!("fixtures/plexus-flow-audience-v1.json");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(REFERENCE)),
+        "f9460cd1f47b5d94cb55d6a20ae68208e144e46e978186d6ae453068be9dc080"
+    );
+    let reference: Value = serde_json::from_slice(REFERENCE).unwrap();
+    assert_eq!(reference["version"], 1);
+    let cases = reference["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 9);
+    let mut vectors = Vec::new();
+    let mut waived = Vec::new();
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let f = match name {
+            "workspace" | "membership-unavailable" => {
+                let (f, fake) = workspace_fixture(name);
+                fake.enqueue(
+                    "enumerate",
+                    vec![if name == "workspace" {
+                        Ok(project_listing(&["project-b", "project-a", "project-b"]))
+                    } else {
+                        Err(WireError::NeverSent("registry offline".into()))
+                    }],
+                );
+                f
+            }
+            "flow-audience-conflict" => {
+                // Waived: Basal enforces one approved head per flow.
+                waived.push(name);
+                continue;
+            }
+            _ => {
+                let f = fixture(name, Options::default());
+                match name {
+                    "global" | "caller-refused" | "unknown-field" => {
+                        seed_approved(&f, "flow-x", Some(json!({"kind":"global"})));
+                    }
+                    "agent" => {
+                        seed_approved(&f, "flow-x", Some(json!({"kind":"agent","id":"ag_b"})))
+                    }
+                    "flow-not-approved" => {
+                        let declined = install(
+                            &f,
+                            &Caller::Operator,
+                            "return 1;",
+                            &audience_manifest("pending-flow", json!({"kind":"global"})),
+                        );
+                        assert!(f.consent.decide(
+                            declined["card_id"].as_str().unwrap(),
+                            basal_host::CardDecision::Reject,
+                            "operator"
+                        ));
+                    }
+                    "flow-unknown" => {}
+                    _ => panic!("unrecognized reference case {name}"),
+                }
+                f
+            }
+        };
+        let mut actual = case.clone();
+        actual["reply"] = reader_vectors::replay(&f.module, case);
+        assert_eq!(&actual["reply"], &case["reply"], "{name}");
+        vectors.push(actual);
+    }
+    assert_eq!(waived, ["flow-audience-conflict"]);
+    assert_eq!(vectors.len(), 8);
+    let f = fixture("audience-absent", Options::default());
+    seed_approved(&f, "no-audience", None);
+    let mut absent = json!({"name":"no-audience","caller":"reserved:plexus",
+        "request":{"method":"flow.audience","params":{"flow_id":"no-audience"}}});
+    absent["reply"] = reader_vectors::replay(&f.module, &absent);
+    assert_eq!(absent["reply"]["error"]["code"], "flow_not_approved");
+    vectors.push(absent);
+    reader_vectors::check_vectors("flow-audience-v1", vectors);
 }
 
 #[test]

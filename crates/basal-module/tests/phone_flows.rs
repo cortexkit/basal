@@ -1167,6 +1167,7 @@ fn phone_operator_app_is_refused_other_operator_only_ops() {
         ("flow.drain", Value::Null),
         ("flow.disable", json!({"flow_id":"flow-refuse"})),
         ("flow.enable", json!({"flow_id":"flow-refuse"})),
+        ("flow.display", json!({"flow_id":"flow-refuse"})),
         ("flow.audience", json!({"flow_id":"flow-refuse"})),
         (
             "flow.private_content_providers",
@@ -1178,12 +1179,16 @@ fn phone_operator_app_is_refused_other_operator_only_ops() {
         ),
     ] {
         let err = f.module.handle(&admitted, method, params).unwrap_err();
-        assert!(
-            matches!(
-                err.code.as_str(),
-                "operator_attestation_required" | "not_permitted"
-            ),
-            "{method} as desktop: {err:?}"
-        );
+        if method == "flow.audience" {
+            assert_eq!(err.code, "flow_audience_caller_refused");
+        } else {
+            assert!(
+                matches!(
+                    err.code.as_str(),
+                    "operator_attestation_required" | "not_permitted"
+                ),
+                "{method} as desktop: {err:?}"
+            );
+        }
     }
 }

@@ -1,0 +1,132 @@
+{
+  "cases": [
+    {
+      "caller": "reserved:callosum",
+      "name": "ordinary",
+      "reply": {
+        "result": {
+          "title": "Current flow title"
+        }
+      },
+      "request": {
+        "method": "flow.display",
+        "params": {
+          "flow_id": "display-flow"
+        }
+      }
+    },
+    {
+      "caller": "reserved:callosum",
+      "name": "ordinary-null-version",
+      "reply": {
+        "result": {
+          "title": "Current flow title"
+        }
+      },
+      "request": {
+        "method": "flow.display",
+        "params": {
+          "flow_id": "display-flow",
+          "flow_version": null
+        }
+      }
+    },
+    {
+      "caller": "reserved:callosum",
+      "name": "ordinary-earlier-version",
+      "reply": {
+        "result": {
+          "title": "Earlier flow title"
+        }
+      },
+      "request": {
+        "method": "flow.display",
+        "params": {
+          "flow_id": "display-flow",
+          "flow_version": 1
+        }
+      }
+    },
+    {
+      "caller": "reserved:callosum",
+      "name": "template-instance",
+      "reply": {
+        "result": {
+          "title": "Template instance title"
+        }
+      },
+      "request": {
+        "method": "flow.display",
+        "params": {
+          "flow_id": "display-template_d4aa7b0774bf51d7"
+        }
+      }
+    },
+    {
+      "caller": "reserved:callosum",
+      "name": "template-instance-version",
+      "reply": {
+        "result": {
+          "title": "Template instance title"
+        }
+      },
+      "request": {
+        "method": "flow.display",
+        "params": {
+          "flow_id": "display-template_d4aa7b0774bf51d7",
+          "flow_version": 1
+        }
+      }
+    },
+    {
+      "caller": "reserved:callosum",
+      "name": "flow-unknown",
+      "reply": {
+        "error": {
+          "code": "flow_unknown",
+          "message": "no flow missing-flow"
+        }
+      },
+      "request": {
+        "method": "flow.display",
+        "params": {
+          "flow_id": "missing-flow"
+        }
+      }
+    },
+    {
+      "caller": "reserved:callosum",
+      "name": "version-unknown",
+      "reply": {
+        "error": {
+          "code": "flow_unknown",
+          "message": "no version 99 of flow display-flow"
+        }
+      },
+      "request": {
+        "method": "flow.display",
+        "params": {
+          "flow_id": "display-flow",
+          "flow_version": 99
+        }
+      }
+    },
+    {
+      "caller": "reserved:plexus",
+      "name": "caller-refused",
+      "reply": {
+        "error": {
+          "code": "not_permitted",
+          "message": "flow.display requires an attested unscoped callosum route"
+        }
+      },
+      "request": {
+        "method": "flow.display",
+        "params": {
+          "flow_id": "display-flow"
+        }
+      }
+    }
+  ],
+  "version": 1
+}
