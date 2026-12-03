@@ -828,8 +828,16 @@ auto-disable gets its own episode without clearing an outstanding failing latch.
 The outbox publisher sends notices to prefrontal over the bus on
 `ck.<account>.event.basal.flow_owner_notice.v1`, without a reader token.
 The payload contains exactly `notice_id` (`<flow_id>:<episode>:<kind>`), `flow_id`,
-`version`, `kind` (`failing|auto_disabled|recovered`), `consecutive_failures`,
-`error_kind`, `phase`, `failing_since_ms`, `run_id` and `at_ms`. Times are Unix
+`owner`, `version`, `kind` (`failing|auto_disabled|recovered`), `consecutive_failures`,
+`error_kind`, `phase`, `failing_since_ms`, `run_id` and `at_ms`. `owner` names the
+flow's owner from basal's own record when the notice is enqueued: `{"kind":"agent","agent_id":"<id>"}`
+for an agent-owned flow, `{"kind":"operator"}` for an operator install, and
+`{"kind":"local"}` for an unverified local install. A template or package instance
+names the agent the instance runs for. When basal has no stored owner, the
+notice omits `owner` (never null) so prefrontal falls back to its own install-table
+lookup as before.
+Rows already in the outbox keep their old
+body. Times are Unix
 milliseconds. Error kinds contain only an error **code**, never failure
 detail text: it is truncated to 128 bytes and bytes outside `[a-z0-9_.:-]` become
 `_`. `phase` is `preamble` before script activation or `script` afterward; it is
