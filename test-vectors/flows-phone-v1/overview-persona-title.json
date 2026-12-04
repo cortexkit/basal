@@ -10,6 +10,10 @@
         "kind": "module",
         "module": "magic-context"
       },
+      "managed_by": {
+        "kind": "module",
+        "module": "magic-context"
+      },
       "owner": "agent_phone_owner",
       "params": {},
       "persona": {

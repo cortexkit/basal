@@ -1,6 +1,6 @@
 mod common;
 
-use basal_host::transport::WireError;
+use basal_host::{CardDecision, transport::WireError};
 use basal_module::caller::Caller;
 use common::{Fixture, Options, T0, agent, events_manifest, fixture, install, install_approved};
 use rusqlite::params;
@@ -944,8 +944,242 @@ fn persona_title_vectors() -> BTreeMap<String, Value> {
     ])
 }
 
-const PHONE_TEMPLATE: &str = "phone-template";
+fn managed_copy_manifest(package: &str, title: &str) -> Value {
+    let mut m = manifest(package, Some(json!({"kind":"agent","id":"$self"})));
+    m["title"] = json!(title);
+    m
+}
+
+fn register_copy_package(f: &Fixture, caller: &Caller, m: &Value, persona: Option<&Value>) {
+    let mut args = json!({"script":"return 1;","manifest":m.to_string()});
+    if let Some(persona) = persona {
+        args["persona"] = persona.clone();
+    }
+    let registered = f.module.handle(caller, "package.register", args).unwrap();
+    if let Some(card_id) = registered["card_id"].as_str() {
+        assert!(f.consent.decide(card_id, CardDecision::Approve, "operator"));
+    }
+}
+
+fn ensure_copy(f: &Fixture, caller: &Caller, m: &Value, persona: Option<&Value>) -> Value {
+    let mut args =
+        json!({"package":m["id"],"version":m["version"],"agent_id":OWNER,"generation":1});
+    if let Some(persona) = persona {
+        args["persona"] = persona.clone();
+    }
+    f.module
+        .handle(caller, "flow.instance.ensure", args)
+        .unwrap()
+}
+
+fn own_copy(f: &Fixture, m: &Value, params: Value) -> Value {
+    f.module
+        .handle(
+            &agent(OWNER),
+            "flow.instantiate",
+            json!({"template":m["id"],"version":m["version"],"params":params,"expires_in":"1h"}),
+        )
+        .unwrap()
+}
+
+fn managed_copy_views(f: &Fixture, copy: &Value) -> (Value, Value) {
+    let overview = op(f, "flow.overview", json!({}));
+    assert_eq!(overview["flows"].as_array().unwrap().len(), 1);
+    assert_eq!(overview["flows"][0]["flow_id"], copy["flow_id"]);
+    let detail = op(f, "flow.details", json!({"flow_id":copy["flow_id"]}));
+    (overview, detail)
+}
+
+fn alfonso_persona(title: Option<&str>) -> Value {
+    let mut persona = json!({"id":"alfonso","digest":"a".repeat(64),
+        "source":{"kind":"module","module":"prefrontal"}});
+    if let Some(title) = title {
+        persona["title"] = json!(title);
+    }
+    persona
+}
+
+fn board_tidy_views(title: Option<&str>) -> (Value, Value) {
+    let f = setup("phone-managed-board-tidy");
+    let m = managed_copy_manifest("board-tidy", "Tidy the board");
+    let persona = alfonso_persona(title);
+    register_copy_package(&f, &Caller::Core, &m, Some(&persona));
+    let reply = ensure_copy(&f, &Caller::Core, &m, Some(&persona));
+    managed_copy_views(&f, &reply)
+}
+
+fn module_managed_views() -> (Value, Value) {
+    let f = setup("phone-managed-module");
+    let caller = Caller::Module {
+        module_id: "magic-context".into(),
+    };
+    let m = managed_copy_manifest("module-notes", "File module notes");
+    register_copy_package(&f, &caller, &m, None);
+    let reply = ensure_copy(&f, &caller, &m, None);
+    managed_copy_views(&f, &reply)
+}
+
 const COPY_AT: &str = "2026-05-01T00:30:00Z";
+
+fn remind_at_views() -> (Value, Value) {
+    let f = setup("phone-managed-remind-at");
+    let mut m = managed_copy_manifest("remind-at", "Send a reminder");
+    m["trigger"] = json!({"schedule":{"at":"$params.at"}});
+    m["params"] = json!({"at":{"type":"timestamp","max_ahead":"1d"}});
+    m["template"] = json!({"max_per_agent":4,"max_lifetime":"1d"});
+    // Bind the persona after approval; a parameterized template cannot gain
+    // approval through the persona policy alone.
+    register_copy_package(&f, &Caller::Core, &m, None);
+    register_copy_package(
+        &f,
+        &Caller::Core,
+        &m,
+        Some(&alfonso_persona(Some("Alfonso"))),
+    );
+    let reply = own_copy(&f, &m, json!({"at":COPY_AT}));
+    managed_copy_views(&f, &reply)
+}
+
+fn docs_proposals_manifest() -> Value {
+    let mut m = managed_copy_manifest("docs-proposals", "Review docs proposals");
+    m["params"] = json!({"limit":{"type":"integer","min":1,"max":5}});
+    m["template"] = json!({"max_per_agent":4,"max_lifetime":"1d"});
+    m
+}
+
+fn docs_proposals_views() -> (Value, Value) {
+    let f = setup("phone-managed-docs-proposals");
+    let m = docs_proposals_manifest();
+    register_copy_package(&f, &Caller::Core, &m, None);
+    let reply = own_copy(&f, &m, json!({"limit":2}));
+    managed_copy_views(&f, &reply)
+}
+
+#[test]
+fn managed_by_persona_names_the_binding_and_omits_a_missing_title() {
+    for title in [Some("Alfonso"), None] {
+        let (overview, detail) = board_tidy_views(title);
+        let mut manager = json!({"kind":"persona","persona_id":"alfonso"});
+        if let Some(title) = title {
+            manager["title"] = json!(title);
+        }
+        for row in [&overview["flows"][0], &detail] {
+            assert_eq!(row["managed_by"], manager);
+            assert_eq!(
+                row["made_by"],
+                json!({"kind":"module","module":"prefrontal"})
+            );
+            assert_eq!(row["persona"]["id"], "alfonso");
+        }
+    }
+}
+
+#[test]
+fn managed_by_module_names_the_reconciler() {
+    let (overview, detail) = module_managed_views();
+    for row in [&overview["flows"][0], &detail] {
+        let manager = json!({"kind":"module","module":"magic-context"});
+        assert_eq!(row["managed_by"], manager);
+        assert_eq!(row["made_by"], manager);
+        assert!(row.get("persona").is_none());
+    }
+}
+
+#[test]
+fn managed_by_legacy_operator_owned_copy_names_core() {
+    let f = setup("phone-managed-legacy-operator");
+    let m = managed_copy_manifest("operator-notes", "File operator notes");
+    register_copy_package(&f, &Caller::Operator, &m, None);
+    let reply = ensure_copy(&f, &Caller::Core, &m, None);
+    let flow_id = reply["flow_id"].as_str().unwrap();
+    // Older stores recorded the ensure but not the copy's maker.
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute("UPDATE flows SET made_by=NULL WHERE flow_id=?1", [flow_id])?;
+            Ok(())
+        })
+        .unwrap();
+    let (overview, detail) = managed_copy_views(&f, &reply);
+    for row in [&overview["flows"][0], &detail] {
+        assert_eq!(
+            row["managed_by"],
+            json!({"kind":"module","module":"prefrontal"})
+        );
+        assert!(row.get("made_by").is_none());
+    }
+}
+
+#[test]
+fn managed_by_is_absent_on_an_agents_persona_bound_copy() {
+    let (overview, detail) = remind_at_views();
+    for row in [&overview["flows"][0], &detail] {
+        assert_eq!(row["persona"]["id"], "alfonso");
+        assert!(row.get("managed_by").is_none());
+        assert!(row.get("made_by").is_none());
+    }
+}
+
+#[test]
+fn managed_by_is_absent_when_a_package_has_never_been_ensured() {
+    let (overview, detail) = docs_proposals_views();
+    for row in [&overview["flows"][0], &detail] {
+        assert_eq!(row["template"], "docs-proposals");
+        assert!(row.get("managed_by").is_none());
+        assert!(row.get("persona").is_none());
+    }
+}
+
+#[test]
+fn managed_by_matches_the_current_ensure_reply_not_just_package_and_owner() {
+    let f = setup("phone-managed-sibling");
+    let template = docs_proposals_manifest();
+    register_copy_package(&f, &Caller::Core, &template, None);
+    let own = own_copy(&f, &template, json!({"limit":2}));
+    // Instantiate requires parameters and ensure forbids them, so use two
+    // revisions of the same package and keep the first copy pinned.
+    let mut package = managed_copy_manifest("docs-proposals", "Review docs proposals");
+    package["version"] = json!(2);
+    package["changes"] = json!("Review docs proposals without parameters.");
+    register_copy_package(&f, &Caller::Core, &package, None);
+    let ensured = ensure_copy(&f, &Caller::Core, &package, None);
+    assert_ne!(own["flow_id"], ensured["flow_id"]);
+    let overview = || op(&f, "flow.overview", json!({"include_removed":true}));
+    let details = |reply: &Value| op(&f, "flow.details", json!({"flow_id":reply["flow_id"]}));
+    let check = |ensured_manager: Option<Value>| {
+        let overview = overview();
+        let rows = overview["flows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for (copy, expected) in [(&own, None), (&ensured, ensured_manager)] {
+            let row = rows
+                .iter()
+                .find(|row| row["flow_id"] == copy["flow_id"])
+                .unwrap();
+            for view in [row, &details(copy)] {
+                assert_eq!(view["owner"], OWNER);
+                assert_eq!(view.get("managed_by"), expected.as_ref());
+            }
+        }
+    };
+    check(Some(json!({"kind":"module","module":"prefrontal"})));
+
+    let removed = f
+        .module
+        .handle(
+            &Caller::Core,
+            "flow.instance.remove",
+            json!({
+                "package":"docs-proposals","agent_id":OWNER,"generation":2
+            }),
+        )
+        .unwrap();
+    assert_eq!(removed["flow_id"], ensured["flow_id"]);
+    assert_eq!(removed["removed"], true);
+    check(None);
+}
+
+const PHONE_TEMPLATE: &str = "phone-template";
 
 fn template_manifest(version: u32) -> String {
     let mut m = events_manifest(PHONE_TEMPLATE);
@@ -1131,6 +1365,10 @@ fn migrated_existing_instance_omits_maker_even_after_ensure() {
     let details = op(&f, "flow.details", json!({"flow_id":flow_id}));
     assert_eq!(details["params"], json!({}));
     assert!(details.get("made_by").is_none());
+    assert_eq!(
+        details["managed_by"],
+        json!({"kind":"module","module":"magic-context"})
+    );
 }
 
 #[test]
@@ -1333,6 +1571,21 @@ fn vectors() -> BTreeMap<String, Value> {
     values.extend(persona_vectors());
     values.extend(persona_title_vectors());
     values.extend(catalog_vectors());
+    values.extend([
+        (
+            "overview-managed-by-persona.json".into(),
+            board_tidy_views(Some("Alfonso")).0,
+        ),
+        (
+            "overview-managed-by-module.json".into(),
+            module_managed_views().0,
+        ),
+        ("overview-own-remind-at.json".into(), remind_at_views().0),
+        (
+            "overview-own-docs-proposals.json".into(),
+            docs_proposals_views().0,
+        ),
+    ]);
     values
 }
 

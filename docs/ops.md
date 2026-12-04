@@ -660,6 +660,14 @@ reads are integer Unix epoch milliseconds, with `*_at_ms` names
   A NULL maker in the store means "not recorded", as for instances that predate
   creator tracking. Extending or re-ensuring an existing instance does not
   change its recorded maker.
+- An ensured template or package copy has `managed_by` in both overview and
+  details while the current `flow.instance.ensure` record names that copy.
+  `{kind:"persona", persona_id, title?}` names the persona that keeps the
+  copy in place; `title` is omitted if not recorded for the copy's version.
+  `{kind:"module", module}` names the reconciling module when the ensure is
+  not tied to a persona. A copy made with `flow.instantiate` omits `managed_by`,
+  even if it runs a persona-bound version or the same agent also has an
+  ensured copy of that package. Plain flows omit it too.
 - Copies also have `icon` when declared and `name: {text, parts}` when a
   display pattern fits. Both come from the newest approved template or package
   version, even if the copy runs an older version. The patterns use the copy's

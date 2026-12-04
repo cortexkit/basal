@@ -1,0 +1,27 @@
+{
+  "as_of_ms": 1777593600000,
+  "flows": [
+    {
+      "audience": {
+        "id": "agent_phone_owner",
+        "kind": "agent"
+      },
+      "disabled": null,
+      "expires_at_ms": 1777597200000,
+      "flow_id": "docs-proposals_a2d07d61b3922cc4",
+      "last_run": null,
+      "owner": "agent_phone_owner",
+      "params": {
+        "limit": 2
+      },
+      "purpose": "A test flow.",
+      "state": "enabled",
+      "template": "docs-proposals",
+      "title": "Review docs proposals",
+      "trigger": "on plexus pull_request_review",
+      "version": 1
+    }
+  ],
+  "removed_count": 0,
+  "removed_next_cursor": null
+}

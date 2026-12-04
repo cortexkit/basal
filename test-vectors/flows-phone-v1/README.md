@@ -47,6 +47,28 @@ was registered with a display title. `templates-persona-title.json` shows
 the same persona's title under `made_by.persona_titles`, alongside the
 unchanged `made_by.personas` ID list. The untitled samples omit both new fields.
 
+## Managed copies
+
+Each of these `flow.overview {}` replies contains one copy:
+
+| File | What the entry shows |
+| --- | --- |
+| `overview-managed-by-persona.json` | An ensured board-tidy copy with `managed_by.kind: "persona"` and the persona's id and title. |
+| `overview-managed-by-module.json` | An ensured copy with `managed_by.kind: "module"` and the reconciling module's id. |
+| `overview-own-remind-at.json` | An agent's own remind-at copy still shows the version's `persona` binding but omits `managed_by`. |
+| `overview-own-docs-proposals.json` | An agent instantiated a docs-proposals copy before any ensure. It omits `managed_by`. |
+
+### Changes to existing vectors
+
+The following existing vectors gained only `managed_by` on ensured copies;
+clients pinning these vectors should update the corresponding hashes:
+
+- `details-persona-owner-disabled.json`
+- `details-persona-switch-disabled.json`
+- `overview-copies-and-removed.json`
+- `overview-persona-off.json`
+- `overview-persona-title.json`
+
 ## Templates and removed flows
 
 `overview-copies-and-removed.json` is the result of `flow.overview`

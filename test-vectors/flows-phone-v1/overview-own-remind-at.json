@@ -1,0 +1,36 @@
+{
+  "as_of_ms": 1777593600000,
+  "flows": [
+    {
+      "audience": {
+        "id": "agent_phone_owner",
+        "kind": "agent"
+      },
+      "disabled": null,
+      "expires_at_ms": 1777597200000,
+      "flow_id": "remind-at_06b2bde9b081749c",
+      "last_run": null,
+      "owner": "agent_phone_owner",
+      "params": {
+        "at": "2026-05-01T00:30:00Z"
+      },
+      "persona": {
+        "id": "alfonso",
+        "module": "prefrontal",
+        "off": false,
+        "package": "remind-at",
+        "reason": null,
+        "source_kind": "module",
+        "title": "Alfonso"
+      },
+      "purpose": "A test flow.",
+      "state": "enabled",
+      "template": "remind-at",
+      "title": "Send a reminder",
+      "trigger": "at 2026-05-01 00:30:00 UTC",
+      "version": 1
+    }
+  ],
+  "removed_count": 0,
+  "removed_next_cursor": null
+}

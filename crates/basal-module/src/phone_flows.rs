@@ -4,6 +4,7 @@
 use super::*;
 use basal_core::manifest::{Audience, Trigger};
 use basal_host::catalog::AgentProfile;
+use basal_host::core_identity::CORE_MODULE;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Serialize;
 use std::cell::OnceCell;
@@ -630,13 +631,16 @@ fn entries(
     log_reconcile: &std::collections::BTreeSet<String>,
 ) -> basal_core::Result<Vec<Entry>> {
     let reconcile_sql = { "0" };
+    // An agent can also instantiate its own copies of the package. Only the
+    // flow id in the current ensure reply identifies the reconciled copy.
     let mut statement = c.prepare(&format!(
         "SELECT f.flow_id,f.approved_version,f.state,f.removed,f.owner,f.disabled_by,f.disabled_reason,
             COALESCE(i.manifest,p.manifest),i.author,COALESCE(i.version,f.approved_version),f.package,t.params,t.expires_at,
              {reconcile_sql},
              {PENDING_DISPLAY_MANIFEST},
             pp.persona_id,json_extract(pp.source,'$.kind'),po.persona_id IS NOT NULL,pp.reason,
-             json_extract(pp.source,'$.module'),f.made_by,f.removed_at,pp.title
+              json_extract(pp.source,'$.module'),f.made_by,f.removed_at,pp.title,
+              g.package IS NOT NULL,f.persona_id,pkg_owner.owner
          FROM flows f
           LEFT JOIN installs i ON i.flow_id=f.flow_id AND i.version={DEFAULT_DISPLAY_VERSION}
          LEFT JOIN package_versions p ON p.package=f.package AND p.version=f.approved_version
@@ -645,6 +649,9 @@ fn entries(
            AND pp.persona_id=COALESCE(f.persona_id, (SELECT CASE WHEN COUNT(*)=1 THEN MIN(pins.persona_id) END
                FROM package_personas pins WHERE pins.package=f.package AND pins.version=f.approved_version))
          LEFT JOIN persona_off po ON po.package=pp.package AND po.persona_id=pp.persona_id
+         LEFT JOIN instance_generations g ON g.package=f.package AND g.agent_id=f.owner
+            AND g.operation='ensure' AND json_extract(g.reply,'$.flow_id')=f.flow_id
+         LEFT JOIN package_owners pkg_owner ON pkg_owner.package=g.package
           WHERE (?1 IS NULL OR f.flow_id=?1)
           ORDER BY f.removed, CASE WHEN f.removed=1 THEN f.removed_at END DESC,
                    CASE WHEN f.removed=1 THEN f.flow_id END DESC, f.flow_id"))?;
@@ -665,6 +672,7 @@ fn entries(
             "disabled":disabled_by.map(|by|json!({"by":disabled_kind(&by),"reason":disabled_reason})),
             "audience":null,"last_run":null,
         });
+        let persona_title: Option<String> = r.get(22)?;
         if let Some(id) = r.get::<_, Option<String>>(15)? {
             let source_kind: String = r.get(16)?;
             value["persona"] = json!({
@@ -677,16 +685,33 @@ fn entries(
             if source_kind == "module" {
                 value["persona"]["module"] = json!(r.get::<_, String>(19)?);
             }
-            if let Some(title) = r.get::<_, Option<String>>(22)? {
+            if let Some(title) = &persona_title {
                 value["persona"]["title"] = json!(title);
             }
         }
+        let manager = if r.get::<_, bool>(23)? {
+            Some((r.get::<_, Option<String>>(24)?, persona_title, r.get::<_, Option<String>>(25)?))
+        } else {
+            None
+        };
         let removal = if removed { Some(RemovedKey(r.get(21)?, flow_id)) } else { None };
-        Ok((value, r.get::<_,Option<String>>(7)?, package, r.get::<_,Option<String>>(11)?, r.get::<_,Option<i64>>(12)?,r.get::<_,Option<String>>(14)?,approved.is_some(),r.get::<_,Option<String>>(20)?,removal))
+        Ok((value, r.get::<_,Option<String>>(7)?, package, r.get::<_,Option<String>>(11)?, r.get::<_,Option<i64>>(12)?,r.get::<_,Option<String>>(14)?,approved.is_some(),r.get::<_,Option<String>>(20)?,manager,removal))
     })?.collect::<rusqlite::Result<Vec<_>>>()?;
     let mut entries = Vec::new();
     let mut display_cache = copy_display::ApprovedDisplays::default();
-    for (mut value, text, package, params, expires_at, pending, approved, maker, removal) in rows {
+    for (
+        mut value,
+        text,
+        package,
+        params,
+        expires_at,
+        pending,
+        approved,
+        maker,
+        manager,
+        removal,
+    ) in rows
+    {
         let flow_id = value["flow_id"].as_str().expect("flow id").to_owned();
         let raw_manifest = text
             .as_deref()
@@ -701,11 +726,15 @@ fn entries(
         let params = params.as_deref().map(parse_json).transpose()?;
         let copy_display = if let Some(package) = &package {
             value["params"] = params.clone().unwrap_or_else(|| json!({}));
-            if let Some(maker) = maker {
-                let maker = parse_json(&maker)?;
-                if maker["kind"] != "agent" || maker["agent_id"] != value["owner"] {
-                    value["made_by"] = maker;
-                }
+            let maker = maker.as_deref().map(parse_json).transpose()?;
+            if let Some((persona_id, title, package_owner)) = manager {
+                value["managed_by"] =
+                    copy_manager(persona_id, title, maker.as_ref(), package_owner.as_deref());
+            }
+            if let Some(maker) = maker
+                && (maker["kind"] != "agent" || maker["agent_id"] != value["owner"])
+            {
+                value["made_by"] = maker;
             }
             display_cache.get(c, package)?
         } else {
@@ -751,6 +780,30 @@ fn entries(
         });
     }
     Ok(entries)
+}
+
+fn copy_manager(
+    persona_id: Option<String>,
+    title: Option<String>,
+    maker: Option<&Value>,
+    package_owner: Option<&str>,
+) -> Value {
+    if let Some(id) = persona_id {
+        let mut manager = json!({"kind":"persona","persona_id":id});
+        if let Some(title) = title {
+            manager["title"] = json!(title);
+        }
+        return manager;
+    }
+    // Older copies can lack a recorded maker. Infer who reconciles them from
+    // ensure admission: the reserved package owner, or Core for operator-owned
+    // and ownerless packages.
+    let module = maker
+        .filter(|maker| maker["kind"] == "module")
+        .and_then(|maker| maker["module"].as_str())
+        .or_else(|| package_owner.and_then(|owner| owner.strip_prefix("reserved:")))
+        .unwrap_or(CORE_MODULE);
+    json!({"kind":"module","module":module})
 }
 
 fn last_runs(c: &rusqlite::Connection, flows: &mut [Value]) -> basal_core::Result<()> {

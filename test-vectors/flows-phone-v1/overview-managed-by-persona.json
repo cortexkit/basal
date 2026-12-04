@@ -1,0 +1,41 @@
+{
+  "as_of_ms": 1777593600000,
+  "flows": [
+    {
+      "audience": {
+        "id": "agent_phone_owner",
+        "kind": "agent"
+      },
+      "disabled": null,
+      "flow_id": "board-tidy_07c544b3a1b95f5e",
+      "last_run": null,
+      "made_by": {
+        "kind": "module",
+        "module": "prefrontal"
+      },
+      "managed_by": {
+        "kind": "persona",
+        "persona_id": "alfonso",
+        "title": "Alfonso"
+      },
+      "owner": "agent_phone_owner",
+      "params": {},
+      "persona": {
+        "id": "alfonso",
+        "module": "prefrontal",
+        "off": false,
+        "package": "board-tidy",
+        "reason": null,
+        "source_kind": "module",
+        "title": "Alfonso"
+      },
+      "purpose": "A test flow.",
+      "state": "enabled",
+      "title": "Tidy the board",
+      "trigger": "on plexus pull_request_review",
+      "version": 1
+    }
+  ],
+  "removed_count": 0,
+  "removed_next_cursor": null
+}

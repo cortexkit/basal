@@ -11,6 +11,10 @@
     "kind": "module",
     "module": "magic-context"
   },
+  "managed_by": {
+    "kind": "module",
+    "module": "magic-context"
+  },
   "manifest": {
     "explanation": "Exercises the declared trigger and grants for a test, without additional effects.",
     "id": "phone-persona",

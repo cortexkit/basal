@@ -13,6 +13,10 @@
         "kind": "module",
         "module": "magic-context"
       },
+      "managed_by": {
+        "kind": "module",
+        "module": "magic-context"
+      },
       "owner": "agent_phone_owner",
       "params": {},
       "persona": {
@@ -38,6 +42,10 @@
       "flow_id": "phone-persona_a0c3dd5f86ad493f",
       "last_run": null,
       "made_by": {
+        "kind": "module",
+        "module": "magic-context"
+      },
+      "managed_by": {
         "kind": "module",
         "module": "magic-context"
       },
