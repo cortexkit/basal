@@ -10,6 +10,9 @@ use crate::templates::is_placeholder;
 const CHOSEN_MODULE: &str = "$params.module";
 /// The manifest's placeholder for the agent that installed the flow.
 const SELF_AGENT: &str = "$self";
+/// The manifest's placeholder for the agents of an audience-scoped flow; each
+/// write names one of them.
+const AUDIENCE_AGENT: &str = "$audience";
 
 pub(super) fn label(key: &Key) -> String {
     match key {
@@ -149,6 +152,7 @@ pub(super) fn op(op: &Op) -> String {
 pub(super) fn sink(sink: &Sink) -> String {
     let target = match (&sink.agent, &sink.room) {
         (Some(agent), _) if agent == SELF_AGENT => "This agent".to_owned(),
+        (Some(agent), _) if agent == AUDIENCE_AGENT => "An agent in its audience".to_owned(),
         (Some(agent), _) => agent.clone(),
         (None, Some(room)) => format!("The room {room}"),
         (None, None) => "Its owner".to_owned(),
@@ -192,5 +196,30 @@ pub(super) fn missing_event(event: &Event, backup: Option<&Schedule>) -> String 
             "{who} doesn't send its {} event yet, so this flow won't run until it does.",
             event.name
         ),
+    }
+}
+
+#[cfg(test)]
+mod sink_words_tests {
+    use super::*;
+
+    fn sink(agent: &str) -> Sink {
+        Sink {
+            kind: Some("digest".into()),
+            agent: Some(agent.into()),
+            room: None,
+            delivery: Some("wake".into()),
+            break_through: false,
+        }
+    }
+
+    #[test]
+    fn manifest_placeholders_are_said_in_words() {
+        assert_eq!(super::sink(&sink("$self")), "This agent, waking it");
+        assert_eq!(
+            super::sink(&sink("$audience")),
+            "An agent in its audience, waking it"
+        );
+        assert_eq!(super::sink(&sink("ag_1")), "ag_1, waking it");
     }
 }
