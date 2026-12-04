@@ -10,7 +10,7 @@ The [Release workflow](../.github/workflows/release.yml) uses [`script/release-b
 
 The five targets are built and verified on native runners: `darwin-arm64`, `linux-x64`, `linux-arm64`, `windows-x64` and `windows-arm64`. There is no Intel Mac release.
 
-The Linux release binaries require glibc 2.34 or newer.
+The Linux release binaries support glibc 2.28 or newer. The release builds target that version and check the glibc requirements of both binaries before packaging.
 
 On macOS, both programs use Developer ID signing with the hardened runtime. The worker has the signing identifier `ck-basal-worker` and no entitlements. The workflow notarizes the signed archives and runs the worker's confinement gate on the signed bytes extracted from its ZIP.
 

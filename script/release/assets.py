@@ -8,7 +8,6 @@ from pathlib import Path
 import re
 import shutil
 import stat
-import struct
 import subprocess
 import tempfile
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
@@ -18,7 +17,7 @@ BINARIES = ("ck-basal", "ck-basal-worker")
 TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
 TRIPLET = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 WORKER_GATE = Path(__file__).resolve().parents[1] / "sign-worker.sh"
-GLIBC_FLOOR = (2, 34)
+GLIBC_FLOOR = (2, 28)
 # The public module page is published beside the binaries under this name.
 MODULE_PAGE = Path(__file__).resolve().parents[2] / "docs" / "module" / "basal.md"
 MODULE_PAGE_ASSET = "module-basal.md"
@@ -63,71 +62,34 @@ def probe(path, flag):
     return subprocess.check_output([str(path), flag], text=True, timeout=15).strip()
 
 
-def elf_version_needs(data):
-    # Both Linux release targets use little-endian ELF64. The section table
-    # locates SHT_GNU_verneed (.gnu.version_r) and its linked string table.
-    if data[:6] != b"\x7fELF\x02\x01":
-        raise ValueError("expected a little-endian 64-bit ELF binary")
-    table, = struct.unpack_from("<Q", data, 40)
-    entry_size, count = struct.unpack_from("<HH", data, 58)
-    if not table or entry_size != 64 or not count or table + count * entry_size > len(data):
-        raise ValueError("invalid ELF section table")
+def verify_glibc(executable, label):
+    result = subprocess.run(
+        ["readelf", "--wide", "--version-info", "--", str(executable)],
+        env=dict(os.environ, LC_ALL="C"), capture_output=True, text=True, check=False,
+    )
+    # readelf can report malformed ELF sections on stderr even when it exits zero.
+    if result.returncode or result.stderr:
+        detail = result.stderr.strip() or f"exited with status {result.returncode}"
+        raise ValueError(f"{label}: readelf: {detail}")
+    # Version needs entries have Name before Flags; version definitions
+    # are exports, not requirements, and have Flags first.
+    versions = re.findall(r"^\s*0x[0-9a-f]+:\s+Name: GLIBC_(\S+)\s+Flags:", result.stdout, re.M)
+    floor = ".".join(map(str, GLIBC_FLOOR))
+    required = None
+    for version in versions:
+        if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", version):
+            # Private and feature-specific requirements do not establish floor compatibility.
+            raise ValueError(f"{label}: requires GLIBC_{version}, not supported by glibc {floor}")
+        numeric = tuple(map(int, version.split(".")))
+        required = numeric if required is None else max(required, numeric)
 
-    def section(index):
-        return struct.unpack_from("<4xI16xQQII", data, table + index * entry_size)
-
-    def contents(offset, size):
-        if offset + size > len(data):
-            raise ValueError("truncated ELF section")
-        return data[offset:offset + size]
-
-    def next_record(offset, delta, has_more):
-        if (has_more and delta < 16) or (not has_more and delta):
-            raise ValueError("invalid ELF version record chain")
-        return offset + delta
-
-    for index in range(count):
-        kind, offset, size, link, need_count = section(index)
-        if kind != 0x6fff_fffe:  # SHT_GNU_verneed
-            continue
-        if link >= count or not need_count:
-            raise ValueError("invalid ELF version needs section")
-        kind, string_offset, string_size, _, _ = section(link)
-        if kind != 3:  # SHT_STRTAB
-            raise ValueError("ELF version needs must link to a string table")
-        strings = contents(string_offset, string_size)
-        needs = contents(offset, size)
-        need_offset = 0
-        # Each dependency has one Verneed record, followed by its Vernaux
-        # version records. Links are relative to the record that holds them.
-        for need_index in range(need_count):
-            version, aux_count, _, aux_delta, next_need = struct.unpack_from("<HHIII", needs, need_offset)
-            if version != 1 or not aux_count or aux_delta < 16:
-                raise ValueError("invalid ELF version need entry")
-            aux_offset = need_offset + aux_delta
-            for aux_index in range(aux_count):
-                name_offset, next_aux = struct.unpack_from("<8xII", needs, aux_offset)
-                end = strings.find(b"\0", name_offset)
-                if end <= name_offset:
-                    raise ValueError("invalid ELF version name")
-                yield strings[name_offset:end]
-                aux_offset = next_record(aux_offset, next_aux, aux_index + 1 < aux_count)
-            need_offset = next_record(need_offset, next_need, need_index + 1 < need_count)
-
-
-def verify_glibc(executable, archive):
-    try:
-        for version in elf_version_needs(executable.read_bytes()):
-            if not version.startswith(b"GLIBC_"):
-                continue
-            numeric = re.fullmatch(rb"GLIBC_([0-9]+(?:\.[0-9]+)+)", version)
-            if not numeric or tuple(map(int, numeric[1].split(b"."))) > GLIBC_FLOOR:
-                # Private or feature-specific version names also do not
-                # establish compatibility with the supported glibc floor.
-                floor = ".".join(map(str, GLIBC_FLOOR))
-                raise ValueError(f"requires {version.decode('ascii', 'backslashreplace')}, not supported by glibc {floor}")
-    except (struct.error, ValueError) as error:
-        raise ValueError(f"{archive}: {error}") from error
+    if required is None:
+        print(f"{label}: no GLIBC version requirements")
+        return
+    version = ".".join(map(str, required))
+    print(f"{label}: requires GLIBC_{version} (limit GLIBC_{floor})")
+    if required > GLIBC_FLOOR:
+        raise ValueError(f"{label}: requires GLIBC_{version}, not supported by glibc {floor}")
 
 
 def verify_target(args):
@@ -243,6 +205,8 @@ def main():
     verification.add_argument("target", choices=TARGETS)
     verification.add_argument("version")
     verification.add_argument("revision")
+    glibc = commands.add_parser("check-glibc")
+    glibc.add_argument("binaries", nargs="+", type=Path)
     assembly = commands.add_parser("assemble")
     assembly.add_argument("directory", type=Path)
     assembly.add_argument("output", type=Path)
@@ -256,6 +220,9 @@ def main():
             pack(args)
         elif args.command == "verify-target":
             verify_target(args)
+        elif args.command == "check-glibc":
+            for binary in args.binaries:
+                verify_glibc(binary, binary)
         elif args.command == "assemble":
             assemble(args)
         elif args.command == "check-floor":

@@ -22,8 +22,21 @@ if [ -n "$dirty" ]; then
   exit 1
 fi
 
+build=(build --locked --release)
+release_dir=target/release
+case "${1:-}" in
+  '') ;;
+  x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu)
+    # aws-lc-sys builds C code. Link it and the Rust code against glibc 2.28
+    # rather than the runner's newer glibc so older Linux hosts can run both binaries.
+    build=(zigbuild --locked --release --target "$1.2.28")
+    release_dir="target/$1/release"
+    ;;
+  *) die "unsupported Linux release target: $1" ;;
+esac
+
 echo "building at $REV"
-CK_BUILD_GIT_SHA="$REV" CK_BUILD_GIT_DIRTY=false CARGO_TARGET_DIR=target cargo build --locked --release \
+CK_BUILD_GIT_SHA="$REV" CK_BUILD_GIT_DIRTY=false CARGO_TARGET_DIR=target cargo "${build[@]}" \
   -p basal-module --bin ck-basal -p basal-worker --bin ck-basal-worker
 
 after_rev=$(git rev-parse HEAD)
@@ -33,7 +46,7 @@ if [[ "$after_rev" != "$REV" || -n "$dirty" ]]; then
   exit 1
 fi
 
-check_release_binaries target/release
+check_release_binaries "$release_dir"
 
 echo
 # Reserve ck- process names for installed programs. Probing under a ckdev-
@@ -61,7 +74,7 @@ case "$(uname -s)" in
 esac
 paths=()
 for bin in ck-basal ck-basal-worker; do
-  built="target/release/$bin$suffix"
+  built="$release_dir/$bin$suffix"
   paths+=("$built")
   link="$probe_dir/ckdev-${bin#ck-}$suffix"
   ln "$built" "$link" 2>/dev/null || cp "$built" "$link"
@@ -81,10 +94,10 @@ echo "sha256:"
 # `shasum` is available on macOS; the other runners also have `sha256sum`.
 if command -v shasum >/dev/null 2>&1; then
   shasum -a 256 "${paths[@]}" \
-    | sed 's|target/release/||'
+    | sed "s|$release_dir/||"
 elif command -v sha256sum >/dev/null 2>&1; then
   sha256sum "${paths[@]}" \
-    | sed 's|target/release/||'
+    | sed "s|$release_dir/||"
 else
   # Refuse rather than print nothing: a provenance block that silently omits
   # the hashes is worse than a failure, because the omission is invisible in
