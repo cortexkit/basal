@@ -103,15 +103,15 @@ fn settings_schema() -> Value {
             "properties":{
                 "self":{"title":"Own automations need no approval",
                     "type":"string", "enum":["allow","ask"], "default":"allow",
-                    "description":"Whether a head can install for its own agent without a card.",
+                    "description":"Allow lets an Alfonso start an automation that reports only to itself without asking you first.",
                     "x-ck-apply":"live", "x-ck-layers":["user"]},
                 "workspace":{"title":"Workspace automations need no approval",
                     "type":"string", "enum":["allow","ask"], "default":"ask",
-                    "description":"Whether a live project head can install for its project's workspace without a card.",
+                    "description":"Allow lets an Alfonso start an automation that reports to the Alfonsos of its workspace without asking you first.",
                     "x-ck-apply":"live", "x-ck-layers":["user"]},
                 "net_hosts":{"title":"Websites reachable without approval",
-                    "type":"array", "items":{"type":"string", "description":"An exact host name.", "x-ck-required":true}, "default":[],
-                    "description":"Exact net.fetch hosts eligible for installation without a card.",
+                    "type":"array", "items":{"type":"string", "description":"A website's exact name, such as api.github.com.", "x-ck-required":true}, "default":[],
+                    "description":"Websites an automation may reach without asking you first. Any other website needs your approval.",
                     "x-ck-apply":"live", "x-ck-layers":["user"]}
             }
         }}
