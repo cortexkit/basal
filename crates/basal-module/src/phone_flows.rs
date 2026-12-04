@@ -123,11 +123,8 @@ impl Module {
         let membership_unavailable = membership.as_ref().is_some_and(Result::is_err);
         let workspaces = membership.and_then(Result::ok).unwrap_or_default();
         let now = self.rt.config().clock.now_ms();
-        // Reconcile candidates are an in-memory snapshot; timed so a stall
-        // there still shows up in the total even though it has no log column.
-        let candidates_start = Instant::now();
+        // Reconcile candidates are an in-memory snapshot, counted only in the total.
         let candidates = self.rt.reconcile_candidates();
-        let _candidates_ms = candidates_start.elapsed().as_millis() as u64;
         let entries_start = Instant::now();
         let entries = self
             .rt
@@ -288,9 +285,7 @@ impl Module {
         // inside the entries transaction stays in entries_ms.
         let total_start = Instant::now();
         let membership_ms: u64 = 0;
-        let candidates_start = Instant::now();
         let candidates = self.rt.reconcile_candidates();
-        let _candidates_ms = candidates_start.elapsed().as_millis() as u64;
         let last_runs_start = Instant::now();
         let log_runs = self
             .rt
