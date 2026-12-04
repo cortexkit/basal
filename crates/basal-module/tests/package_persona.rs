@@ -220,7 +220,10 @@ fn persona_title_only_register_preserves_binding_and_generation() {
 
     assert_eq!(register(&f, &manifest, &untitled)["reply"], expected_reply);
     expected["persona"].as_object_mut().unwrap().remove("title");
-    expected["managed_by"].as_object_mut().unwrap().remove("title");
+    expected["managed_by"]
+        .as_object_mut()
+        .unwrap()
+        .remove("title");
     assert_eq!(details(), expected);
 }
 
