@@ -61,6 +61,7 @@ CREATE TABLE run_history (
         REFERENCES run_snapshots(snapshot_id, flow_id, flow_version)
 );
 CREATE INDEX run_history_flow_order ON run_history(flow_id, admit_seq DESC, run_id DESC);
+CREATE INDEX IF NOT EXISTS run_history_flow_ended ON run_history(flow_id, ended_at DESC, admit_seq DESC, run_id DESC);
 CREATE INDEX run_history_retention ON run_history(ended_at, run_id);
 
 -- Identity follows the run through the atomic live-to-history transition.

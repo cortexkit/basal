@@ -392,6 +392,15 @@ impl Runtime {
             .ok_or_else(|| CoreError::Invalid("store needs a directory".into()))?
             .join("run-log");
         crate::run_cutover::Migration::new(store.clone(), &directory, hooks.clone()).run()?;
+        // Existing run-log stores may predate this index. It is additive, so
+        // no version bump is needed and older builds can still open the store.
+        store.write(|tx| {
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS run_history_flow_ended
+                 ON run_history(flow_id, ended_at DESC, admit_seq DESC, run_id DESC);",
+            )?;
+            Ok(())
+        })?;
         let meta = store.read(crate::run_store_sql::meta)?;
         let (writer, recovered) =
             crate::run_log::RunLog::<crate::run_records::Record>::open_restoring(

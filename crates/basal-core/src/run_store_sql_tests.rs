@@ -1,7 +1,8 @@
 use super::*;
 use crate::schema::MIGRATIONS;
-use crate::{Durability, Store};
+use crate::{Config, Durability, NoHooks, Runtime, Store};
 use serde_json::json;
+use std::sync::Arc;
 
 fn initial_meta() -> Meta {
     Meta {
@@ -327,6 +328,95 @@ fn production_open_keeps_the_legacy_schema_and_meta() {
         66
     );
     drop(reopened);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn seed_completion_history(store: &Store) {
+    store
+        .write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO run_snapshots(snapshot_id,flow_id,flow_version,code_hash,script,manifest)
+                 VALUES (1,'flow',1,zeroblob(32),'return 1','{}');
+                 WITH finished(run_id,admit_seq,ended_at,state) AS (VALUES
+                    ('newer-cancelled',3,20,'cancelled'),
+                    ('oldest',1,30,'cancelled'),
+                    ('same-admit-a',2,30,'failed'),
+                    ('same-admit-b',2,30,'succeeded'))
+                 INSERT INTO run_history(run_id,flow_id,flow_version,snapshot_id,trigger_id,
+                    trigger_kind,trigger,admitted_at,admit_seq,ended_at,state,result_size,call_counts,
+                    writes_sent,tokens_charged,cost_microusd,broken,activation_count,script_started,
+                    phase,deadline_exempt,history_lost,commit_seq)
+                 SELECT run_id,'flow',1,1,run_id,'manual','null',0,admit_seq,ended_at,state,0,'{}',
+                    0,0,0,0,0,0,'done',0,0,1 FROM finished;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn assert_completion_history_plan(store: &Store) {
+    // Match basal-module's phone_flows::last_runs (overview and details).
+    let sql = "SELECT ended_at,state FROM run_history WHERE flow_id=?1 ORDER BY ended_at DESC,admit_seq DESC,run_id DESC LIMIT 1";
+    store
+        .read(|conn| {
+            let last: (i64, String) =
+                conn.query_row(sql, ["flow"], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            assert_eq!(last, (30, "succeeded".into()));
+            let plan = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+                .query_map(["flow"], |r| r.get::<_, String>(3))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert!(
+                plan.iter().any(|step| step.starts_with("SEARCH ")
+                    && step.contains("run_history_flow_ended (flow_id=?)")),
+                "expected an indexed flow lookup: {plan:?}"
+            );
+            assert!(
+                !plan.iter().any(|step| step.contains("TEMP B-TREE")),
+                "unexpected sort in last-run lookup: {plan:?}"
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn run_history_completion_index_on_fresh_run_log() {
+    let dir = crate::test_support::timestamp_scratch("run-store-sql", "fresh-completion-history");
+    let store = Arc::new(Store::open(dir.join("core.db"), Durability::throwaway()).unwrap());
+    crate::run_cutover::Migration::new(store.clone(), dir.join("run-log"), Arc::new(NoHooks))
+        .run()
+        .unwrap();
+    seed_completion_history(&store);
+    assert_completion_history_plan(&store);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn run_history_completion_index_on_reopen() {
+    let dir = crate::test_support::timestamp_scratch("run-store-sql", "reopen-completion-history");
+    let path = dir.join("core.db");
+    let store = Arc::new(Store::open(&path, Durability::throwaway()).unwrap());
+    crate::run_cutover::Migration::new(store.clone(), dir.join("run-log"), Arc::new(NoHooks))
+        .run()
+        .unwrap();
+    seed_completion_history(&store);
+    // Leave a populated run-log store with the index inventory of an older build.
+    store
+        .write(|tx| {
+            tx.execute_batch("DROP INDEX IF EXISTS run_history_flow_ended")?;
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+
+    let store = Arc::new(Store::open(&path, Durability::throwaway()).unwrap());
+    let recovered =
+        Runtime::recover_hosts(store.clone(), Arc::new(NoHooks), &Config::default()).unwrap();
+    assert_completion_history_plan(&store);
+    drop(recovered);
+    drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
