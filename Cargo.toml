@@ -78,7 +78,7 @@ unicode-general-category = "1.1"
 # here; the rest stay pinned exactly.
 subc-client-rs = ">=0.47.1, <0.48"
 subc-os = "=0.1.61"
-subc-protocol = "=0.39.0"
+subc-protocol = "=0.39.3"
 subc-transport = "=0.19.0"
 async-trait = "0.1"
 async-nats = { version = "0.50", default-features = false, features = ["jetstream", "kv", "nkeys", "nuid", "ring", "server_2_10"] }

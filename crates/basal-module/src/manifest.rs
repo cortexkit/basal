@@ -173,6 +173,8 @@ pub fn manifest() -> ModuleManifest {
     ModuleManifest::builder(MODULE_ID, env!("CARGO_PKG_VERSION"))
         .display_name(Some("Automations".into()))
         .expect("static module display name")
+        .module_name(Some("Basal".into()))
+        .expect("static module name")
         .protocol_ver(PROTOCOL_VERSION)
         .provides(vec![
             ProviderRole::ToolProvider {
