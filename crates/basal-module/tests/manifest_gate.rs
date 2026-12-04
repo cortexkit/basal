@@ -198,12 +198,9 @@ fn the_manifest_and_version_declare_the_embedded_build_revision() {
 
 #[test]
 fn anything_but_the_manifest_or_version_flag_or_a_subc_connection_is_refused() {
-    for args in [
-        vec![],
-        vec!["--help"],
-        vec!["serve"],
-        vec!["--version", "x"],
-    ] {
+    // `--help` and `-h` now print usage with exit 0 (see cli_help.rs) and
+    // no longer belong in this refusal list.
+    for args in [vec![], vec!["serve"], vec!["--version", "x"]] {
         let output = Command::new(dev_binary(env!("CARGO_BIN_EXE_ck-basal")))
             .args(&args)
             .output()

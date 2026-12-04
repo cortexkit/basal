@@ -17,8 +17,36 @@ use std::process::ExitCode;
 
 use basal_worker::{confinement, probe, serve};
 
+/// Prints the worker usage to stdout. Help returns before confinement and
+/// before any frame is read, and it never falls through to serving, so it
+/// cannot be used to skip confinement for a run that then executes scripts.
+fn print_help() {
+    println!(
+        "usage: ck-basal-worker (--landlock=required|--landlock=optional | --package-sid=<SID>) | ck-basal-worker --confinement-probe [...] | ck-basal-worker --version | ck-basal-worker --help"
+    );
+    println!("  started only by ck-basal; do not run directly");
+    println!(
+        "  --landlock=required|--landlock=optional  confine the engine with Linux Landlock (Linux)"
+    );
+    println!(
+        "  --package-sid=<SID>                     confine the engine under the AppContainer package (Windows)"
+    );
+    println!("  --confinement-probe [...]               run the confinement probe and exit");
+    println!(
+        "  --version                               print the version and build revision and exit"
+    );
+    println!("  --help, -h                              print this help and exit");
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Help wins over every other mode, including engine and probe modes,
+    // and exits without confining or reading frames. `--json` is not a
+    // worker option and stays an unknown argument below.
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print_help();
+        return ExitCode::SUCCESS;
+    }
     match args.first().map(String::as_str) {
         None => {}
         Some("--confinement-probe") => return ExitCode::from(probe::run(&args[1..])),

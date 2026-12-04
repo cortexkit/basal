@@ -24,16 +24,35 @@ use basal_module::serve::BasalHandler;
 #[cfg(target_os = "macos")]
 use subc_os::privacy_identity;
 
+/// Prints the one-line-per-option usage to stdout. Help exits before the
+/// privacy trampoline, the store, the daemon connection and any worker
+/// startup, so offline `--help` never needs a daemon connection.
+fn print_help() {
+    println!(
+        "usage: ck-basal --manifest | ck-basal --version | ck-basal --subc <connection file> | ck-basal --help"
+    );
+    println!("  --subc <connection file>  started by the daemon; serve over the connection file");
+    println!("  --manifest                print the module manifest as JSON and exit");
+    println!("  --version                 print the version and build revision and exit");
+    println!("  --help, -h                print this help and exit");
+}
+
 fn main() -> ExitCode {
     // Both AWS-LC and ring are linked, so rustls cannot infer a process default.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     basal_host::retain_test_support_marker();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Help wins over every other mode and returns before any store, daemon
+    // or worker work, so a hand-typed `--help` never starts serving.
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print_help();
+        return ExitCode::SUCCESS;
+    }
     #[cfg(target_os = "macos")]
     {
         let args: Vec<_> = std::env::args_os().skip(1).collect();
         privacy_identity::trampoline_main(&args);
     }
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let serving = args
         .iter()
         .any(|a| a == "--subc" || a.starts_with("--subc="));
@@ -54,9 +73,15 @@ fn main() -> ExitCode {
         }
         _ if serving => serve(),
         _ => {
-            eprintln!(
-                "usage: ck-basal --manifest | ck-basal --version | ck-basal --subc <connection file>"
-            );
+            // Name the offending flag so a mistyped option is actionable.
+            // `--json` is not a ck-basal option and is refused the same way.
+            if let Some(unknown) = args.iter().find(|a| a.starts_with('-')) {
+                eprintln!("ck-basal: unknown option {unknown}; see ck-basal --help");
+            } else {
+                eprintln!(
+                    "usage: ck-basal --manifest | ck-basal --version | ck-basal --subc <connection file>"
+                );
+            }
             ExitCode::from(64)
         }
     }
