@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 const MANIFEST: &str = include_str!("../../../templates/board-tidy/manifest.json");
 const SCRIPT: &str = include_str!("../../../templates/board-tidy/flow.js");
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const V1_MANIFEST: &str = include_str!("fixtures/board-tidy-v1/manifest.json");
 const V1_SCRIPT: &str = include_str!("fixtures/board-tidy-v1/flow.js");
 const LEGACY_MANIFEST: &str = include_str!("../../../flows/board-hygiene/manifest.json");
@@ -552,10 +552,144 @@ fn owner_rules_match_v22_wording_and_age_thresholds() {
                 .collect::<Vec<_>>();
             assert_eq!(legacy.len(), 3);
             assert_eq!(current, [legacy[0], legacy[2], legacy[1]]);
+        } else if matches!(rule, "eta_passed" | "stale_pending") {
+            // Planned items have new instructions, but their entry lines stay the same.
+            let entries = |body: &Value| {
+                body.as_str()
+                    .unwrap()
+                    .lines()
+                    .skip(1)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            assert_eq!(
+                entries(&prior["body"]),
+                entries(&write["item"]["body"]),
+                "{rule}"
+            );
         } else {
             assert_eq!(prior["body"], write["item"]["body"], "{rule}");
         }
     }
+}
+
+#[test]
+fn idle_pending_starts_at_a_day_and_yields_to_eta_passed() {
+    let mut planned = item("planned", "pending", NOW - 24 * HOUR);
+    planned["eta_ms"] = json!(NOW + HOUR);
+    let mut t = Test::new(vec![board(OWNER, vec![lane("Work", vec![planned])])]);
+
+    assert!(t.run(NOW - HOUR).is_empty(), "23 hours is not a day");
+    let writes = t.run(NOW);
+    let idle = digest(&writes, "idle_pending");
+    assert_eq!(item_ids(idle), ["planned"]);
+    assert_eq!(writes[0]["action"], "wake");
+    assert_eq!(idle["data"]["entries"][0]["since_ms"], NOW - 24 * HOUR);
+    assert_eq!(idle["title"], "1 planned board item untouched for a day.");
+    assert!(
+        idle["body"]
+            .as_str()
+            .unwrap()
+            .contains("planned, unchanged 24 h, due 23:13Z")
+    );
+    assert!(t.run(NOW + MIN).is_empty());
+
+    let writes = t.run(NOW + HOUR);
+    let overdue = digest(&writes, "eta_passed");
+    assert_eq!(item_ids(overdue), ["planned"]);
+    assert!(overdue["body"].as_str().unwrap().starts_with(
+        "Start each planned item, or block it on what it waits for (a peer, or an ask for the user). Moving the date doesn't count.\n"
+    ));
+    let withdrawn = writes
+        .iter()
+        .find(|write| write["replace_key"] == "board_nudge:ag_test:idle_pending")
+        .expect("the idle digest should be withdrawn when the ETA passes");
+    assert_eq!(withdrawn["withdraw"], true);
+    assert!(t.run(NOW + HOUR + MIN).is_empty());
+}
+
+#[test]
+fn pending_uses_content_age_after_a_date_change() {
+    let mut dated = item("pushed", "pending", NOW - MIN);
+    dated["eta_ms"] = json!(NOW + HOUR);
+    dated["content_changed_at_ms"] = json!(NOW - 25 * HOUR);
+    let mut undated = item("cleared", "pending", NOW - MIN);
+    undated["content_changed_at_ms"] = json!(NOW - 6 * HOUR);
+    let mut t = Test::new(vec![board(OWNER, vec![lane("Work", vec![dated, undated])])]);
+
+    let writes = t.run(NOW);
+    for (rule, id, since) in [
+        ("idle_pending", "pushed", NOW - 25 * HOUR),
+        ("stale_pending", "cleared", NOW - 6 * HOUR),
+    ] {
+        let reminder = digest(&writes, rule);
+        assert_eq!(item_ids(reminder), [id]);
+        assert_eq!(reminder["data"]["entries"][0]["since_ms"], since);
+        assert!(reminder["body"].as_str().unwrap().starts_with(
+            "Start each, or block it on what it waits for (a peer, or an ask for the user). Moving the date doesn't count. If an item is no longer wanted, remove it.\n"
+        ));
+    }
+}
+
+#[test]
+fn eta_passed_separates_planned_from_active_actions() {
+    let mut active = item("active", "active", NOW);
+    active["eta_ms"] = json!(NOW);
+    let mut planned = item("planned", "pending", NOW);
+    planned["eta_ms"] = json!(NOW + MIN);
+    let mut t = Test::new(vec![board(
+        OWNER,
+        vec![lane("Work", vec![active, planned])],
+    )]);
+
+    let writes = t.run(NOW);
+    let active_only = digest(&writes, "eta_passed");
+    assert_eq!(item_ids(active_only), ["active"]);
+    assert!(
+        active_only["body"]
+            .as_str()
+            .unwrap()
+            .starts_with("Mark each done, or set a new ETA.\n")
+    );
+
+    let writes = t.run(NOW + MIN);
+    let mixed = digest(&writes, "eta_passed");
+    assert_eq!(item_ids(mixed), ["active", "planned"]);
+    assert!(mixed["body"].as_str().unwrap().starts_with(concat!(
+        "Start each planned item, or block it on what it waits for (a peer, or an ask for the user). Moving the date doesn't count. ",
+        "For other items on your board, mark each done or set a new ETA.\n"
+    )));
+}
+
+#[test]
+fn second_eta_pushback_changes_the_digest_for_an_existing_item() {
+    let mut active = item("active", "active", NOW);
+    active["eta_ms"] = json!(NOW);
+    active["eta_pushback_count"] = json!(1);
+    let mut t = Test::new(vec![board(OWNER, vec![lane("Work", vec![active])])]);
+
+    let writes = t.run(NOW);
+    let once = digest(&writes, "eta_passed");
+    assert!(
+        once["data"]["entries"][0]
+            .get("eta_pushback_count")
+            .is_none()
+    );
+    assert!(!once["body"].as_str().unwrap().contains("date pushed back"));
+
+    t.host.boards.lock().unwrap()[0]["board"]["laneBlocks"][0]["items"][0]["eta_pushback_count"] =
+        json!(2);
+    let writes = t.run(NOW + MIN);
+    let twice = digest(&writes, "eta_passed");
+    assert_eq!(writes[0]["action"], "silent");
+    assert_eq!(twice["data"]["entries"][0]["eta_pushback_count"], 2);
+    assert!(
+        twice["body"]
+            .as_str()
+            .unwrap()
+            .contains(", date pushed back 2 times")
+    );
+    assert!(t.run(NOW + 2 * MIN).is_empty());
 }
 
 #[test]
@@ -673,6 +807,40 @@ fn waits_on_me_keeps_direct_peer_waits() {
             "- \"Review\": \"Confirm the handoff\" (62968ff2): OTHER waits on you (item on OTHER's board), ETA passed 06:00Z. Commit with an item of your own, or decline with ref item:ag_other/62968ff2.\n",
             "- \"Review\": \"Get a review\" (ac54ea9d): OTHER waits on you (item on OTHER's board), ETA passed 06:00Z. Commit with an item of your own, or decline with ref item:ag_other/ac54ea9d."
         )
+    );
+}
+
+#[test]
+fn eta_passed_overflow_points_to_the_full_list_when_peers_wait() {
+    let items = (0..35)
+        .map(|n| {
+            let mut active = item(&format!("own-{n}"), "active", NOW);
+            active["text"] = json!("x".repeat(220));
+            active["eta_ms"] = json!(NOW - MIN);
+            active
+        })
+        .collect();
+    let mut t = Test::new(vec![board(OWNER, vec![lane("Work", items)])]);
+
+    let writes = t.run(NOW);
+    let own = digest(&writes, "eta_passed");
+    let more = own["data"]["more_count"].as_u64().unwrap();
+    assert!(more > 0);
+    assert_eq!(
+        own["body"].as_str().unwrap().lines().last().unwrap(),
+        format!("and {more} more")
+    );
+
+    *t.host.waits.lock().unwrap() = vec![parse(waits_vector!("peer-wait.json"))["reply"].clone()];
+    let writes = t.run(NOW + MIN);
+    let mixed = digest(&writes, "eta_passed");
+    let more = mixed["data"]["more_count"].as_u64().unwrap();
+    assert!(more > 0);
+    let body = mixed["body"].as_str().unwrap();
+    assert!(body.contains("OTHER waits on you"));
+    assert_eq!(
+        body.lines().last().unwrap(),
+        format!("and {more} more; board(verb=\"show\", waits_on_me=true) lists every wait on you")
     );
 }
 

@@ -1,6 +1,6 @@
 const MINUTE = 60 * 1000;
 const HOUR = 60 * MINUTE;
-const RULES = ['wait_ended', 'eta_passed', 'stale_wait', 'stale_pending', 'stale_active',
+const RULES = ['wait_ended', 'eta_passed', 'stale_wait', 'stale_pending', 'idle_pending', 'stale_active',
   'lane_done', 'unreviewed_delivery', 'unsettled_merged'];
 // An entry rule within the shared ETA digest, not a separate list.
 const MISSING_WAIT_ITEM = 'missing_wait_item';
@@ -156,6 +156,7 @@ function itemCondition(rule, item, since, now) {
   }
   if (rule === 'eta_passed') return `ETA passed ${etaTime(now, since)}`;
   if (rule === 'stale_pending') return `planned, idle ${span(now, since)}, no ETA`;
+  if (rule === 'idle_pending') return `planned, unchanged ${span(now, since)}, due ${etaTime(now, item.eta_ms)}`;
   if (rule === 'stale_wait') {
     if (item.wait?.on === 'user' && item.wait?.ref == null) {
       return `waiting ${span(now, since)} on the user with no ask`;
@@ -166,23 +167,32 @@ function itemCondition(rule, item, since, now) {
   return `all items done ${age(now, since)}`;
 }
 
+function startPlanned(target) {
+  return `Start ${target}, or block it on what it waits for (a peer, or an ask for the user). Moving the date doesn't count.`;
+}
+
 function digestInstruction(rule, entries) {
   if (rule === 'wait_ended') return 'Update each item to done.';
   if (rule === 'eta_passed') {
     const directWaits = entries.some(({peer, missingItemId}) => peer && missingItemId === undefined);
     const missingItems = entries.some(({missingItemId}) => missingItemId !== undefined);
+    const plannedItems = entries.some(({item}) => item?.state === 'pending');
     const directAction = 'commit with an item on your own board with an ETA, or decline with the ref shown.';
-    if (!missingItems) return directWaits ?
+    if (!missingItems && !plannedItems) return directWaits ?
       `For your items, mark each done or set a new ETA; for peer waits, ${directAction}` :
       'Mark each done, or set a new ETA.';
     const instructions = [];
-    if (entries.some(({item}) => item)) instructions.push('For items on your board, mark each done or set a new ETA.');
+    if (plannedItems) instructions.push(startPlanned('each planned item'));
+    if (entries.some(({item}) => item && item.state !== 'pending')) {
+      instructions.push(plannedItems ? 'For other items on your board, mark each done or set a new ETA.' :
+        'For items on your board, mark each done or set a new ETA.');
+    }
     if (directWaits) instructions.push(`For direct peer waits, ${directAction}`);
-    instructions.push('Restore the missing items, or tell the waiting agents they are dropped.');
+    if (missingItems) instructions.push('Restore the missing items, or tell the waiting agents they are dropped.');
     return instructions.join(' ');
   }
-  if (rule === 'stale_pending') {
-    return 'Start each, make it wait on whoever it depends on (a peer, or an ask for the user), set an ETA, or remove it.';
+  if (rule === 'stale_pending' || rule === 'idle_pending') {
+    return `${startPlanned('each')} If an item is no longer wanted, remove it.`;
   }
   if (rule === 'stale_wait') {
     return entries.some(({item}) => item?.wait?.on === 'user' && item.wait?.ref == null) ?
@@ -247,6 +257,9 @@ function entry(rule, agent, lane, item, since, now) {
     for (const key of ['eta_ms', 'follow_up', 'note_ref']) {
       if (item[key] !== undefined) data[key] = item[key];
     }
+    if (Number.isInteger(item.eta_pushback_count) && item.eta_pushback_count >= 2) {
+      data.eta_pushback_count = item.eta_pushback_count;
+    }
     if (item.wait?.ref !== undefined) data.ref = item.wait.ref;
     if (item.wait?.ref_terminal_at_ms !== undefined) data.ref_terminal_at_ms = item.wait.ref_terminal_at_ms;
   }
@@ -256,7 +269,7 @@ function entry(rule, agent, lane, item, since, now) {
     title = `Wait ended: ${text}`;
   } else if (rule === 'eta_passed') {
     title = `ETA passed: ${text}`;
-  } else if (rule === 'stale_pending') {
+  } else if (rule === 'stale_pending' || rule === 'idle_pending') {
     title = `Planned item idle: ${text}`;
   } else if (rule === 'stale_wait') {
     title = `Wait unchanged: ${text}`;
@@ -266,7 +279,8 @@ function entry(rule, agent, lane, item, since, now) {
     title = `Lane complete: ${text}`;
   }
   const laneTitle = shortText(lane.title ?? lane.id);
-  const condition = item ? itemCondition(rule, item, since, now) : `all items done ${age(now, since)}`;
+  const pushbacks = data.eta_pushback_count === undefined ? '' : `, date pushed back ${data.eta_pushback_count} times`;
+  const condition = item ? itemCondition(rule, item, since, now) + pushbacks : `all items done ${age(now, since)}`;
   const body = rule === 'lane_done' ?
     `- ${JSON.stringify(laneTitle)}: ${condition}` :
     `- ${JSON.stringify(laneTitle)}: ${JSON.stringify(shortText(item?.text ?? lane.title ?? lane.id))} (${item.id}): ${condition}`;
@@ -289,16 +303,20 @@ function peerEntry({peer, missingItemId, since}, now) {
 
 // What a list shows apart from its ages: an edit to an item's text, lane or
 // start time changes it, while time passing does not. FNV-1a, 32 bits.
-function contentFingerprint(entries) {
+function contentFingerprint(rule, entries) {
   // Rewrite an existing missing-item reminder once to replace its old decline
   // wording, without changing its membership or re-waking the agent.
+  // Likewise, replace old reminders that told planned items to set a new date.
+  const rewordPlanned = rule === 'eta_passed' || rule === 'stale_pending';
   const parts = entries.map(({member, lane, item, work, peer, missingItemId, since}) => peer ?
     JSON.stringify([member, peer.name ?? null, peer.lane_title, peer.text, peer.wait_ref, since,
       ...(missingItemId === undefined ? [] : [MISSING_WAIT_ITEM])]) : work ?
     JSON.stringify([member, work.title, work.delivery === 'merged' ? work.merged_ref : work.delivery, work.campaign_id ?? null,
       workBlocks(work).map(block => [block.item_id, block.title ?? null]), since]) :
     JSON.stringify([member, lane.id, lane.title, item?.text ?? null, item?.state ?? null,
-      item?.eta_ms ?? null, item?.wait?.ref ?? null, since]));
+      item?.eta_ms ?? null, item?.wait?.ref ?? null, since,
+      ...(Number.isInteger(item?.eta_pushback_count) && item.eta_pushback_count > 0 ? [item.eta_pushback_count] : []),
+      ...(rewordPlanned && item?.state === 'pending' ? ['start_or_block'] : [])]));
   parts.sort();
   let hash = 0x811c9dc5;
   for (const ch of parts.join('\n')) {
@@ -316,6 +334,7 @@ function digest(agent, rule, entries, now) {
     rule === 'wait_ended' ? `${count} ${noun} with ended waits.` :
     rule === 'stale_wait' ? `${count} ${noun} waiting with no ETA.` :
     rule === 'stale_pending' ? `${count} planned ${noun} idle with no ETA.` :
+    rule === 'idle_pending' ? `${count} planned ${noun} untouched for a day.` :
     rule === 'stale_active' ? `${count} stale active ${noun}.` :
     rule === 'unsettled_merged' ? `${count} merged ${count === 1 ? 'delivery is' : 'deliveries are'} waiting to be settled.` :
     review ? `${count} ${count === 1 ? 'delivery is' : 'deliveries are'} waiting for review.` :
@@ -324,7 +343,9 @@ function digest(agent, rule, entries, now) {
     entries: [], total_count: count, more_count: count}};
   const instruction = digestInstruction(rule, entries);
   const lines = [];
-  const moreLine = remaining => `and ${remaining} more${review ? ' waiting for review' : ''}`;
+  const moreSuffix = review ? ' waiting for review' : rule === 'eta_passed' && entries.some(({peer}) => peer) ?
+    '; board(verb="show", waits_on_me=true) lists every wait on you' : '';
+  const moreLine = remaining => `and ${remaining} more${moreSuffix}`;
   const size = value => utf8Bytes(JSON.stringify(value));
   const emptyDataBytes = size(result.data);
   const envelopeBytes = size(result) - emptyDataBytes - size('');
@@ -556,12 +577,14 @@ async function run() {
                 item.wait.ref.startsWith('item:'))) &&
             Number.isFinite(waitSince),
           waitSince, 24 * HOUR);
-        // A planned item with no ETA that nobody has touched for 6 hours
-        // usually needs a decision now: start it, wait it on its dependency
-        // (a peer, or an ask for the user), date it, or drop it.
+        // Moving the date is not progress on a planned item. Older board
+        // replies only report the time of the last change of any kind.
+        const pendingSince = item.content_changed_at_ms ?? item.changed_at_ms;
+        const planned = item.state === 'pending' && Number.isFinite(pendingSince);
         check('stale_pending', lane, item,
-          item.state === 'pending' && !Number.isFinite(item.eta_ms) && Number.isFinite(item.changed_at_ms),
-          item.changed_at_ms, 6 * HOUR);
+          planned && !Number.isFinite(item.eta_ms), pendingSince, 6 * HOUR);
+        check('idle_pending', lane, item,
+          planned && Number.isFinite(item.eta_ms) && item.eta_ms > now, pendingSince, 24 * HOUR);
         check('stale_active', lane, item,
           item.state === 'active' && Number.isFinite(item.changed_at_ms) &&
             activity?.status === 'ok' && Number.isFinite(activity.value) && activity.value > item.changed_at_ms,
@@ -706,7 +729,7 @@ async function run() {
       const previousMembers = new Set(previous?.members ?? []);
       const joined = members.some(member => !previousMembers.has(member));
       const action = joined ? 'wake' : 'silent';
-      const fingerprint = contentFingerprint([...entries.values()]);
+      const fingerprint = contentFingerprint(rule, [...entries.values()]);
       // Write only when the list changed. Rewriting an unchanged list every
       // five minutes replaced a still-undelivered wake with a silent update.
       if (!joined && members.length === previousMembers.size && previous?.fingerprint === fingerprint) continue;
