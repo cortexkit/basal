@@ -8,6 +8,42 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Serialize;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
+use std::time::Instant;
+
+/// A flow read slower than this logs one WARN line naming its slow stage.
+/// The desktop waits 10 s before it reports a stall; basal reports at 2 s
+/// so the slow stage is visible while the desktop is still waiting.
+const SLOW_FLOW_READ_MS: u64 = 2_000;
+
+/// Log one line for a slow `flow.overview` or `flow.details` call. Only
+/// counts and timings are logged, never agent ids, names or flow ids.
+#[allow(clippy::too_many_arguments)]
+fn log_slow_flow_read(
+    op: &str,
+    total_ms: u64,
+    entries_ms: u64,
+    agents_ms: u64,
+    workspaces: usize,
+    workspaces_ms: u64,
+    membership_ms: u64,
+    last_runs_ms: u64,
+    rows: usize,
+) {
+    if total_ms > SLOW_FLOW_READ_MS {
+        tracing::warn!(
+            op = op,
+            total_ms = total_ms,
+            entries_ms = entries_ms,
+            agents_ms = agents_ms,
+            workspaces = workspaces,
+            workspaces_ms = workspaces_ms,
+            membership_ms = membership_ms,
+            last_runs_ms = last_runs_ms,
+            rows = rows,
+            "slow flow read"
+        );
+    }
+}
 
 struct Entry {
     value: Value,
@@ -73,16 +109,26 @@ impl Module {
 
     pub(super) fn op_overview(&self, caller: &Caller, params: Value) -> OpResult {
         let (p, cursor) = overview_params(caller, params)?;
+        // Stage timings use a monotonic clock so a slow stage cannot hide
+        // behind a wall-clock step. The runtime clock still stamps as_of_ms.
+        let total_start = Instant::now();
         // Entorhinal owns live placement. Read it once, before opening even a
         // read snapshot, so a slow registry never holds the store connection.
+        let membership_start = Instant::now();
         let membership = p
             .agent_id
             .as_deref()
             .map(|id| self.catalog.workspaces_of(id));
+        let membership_ms = membership_start.elapsed().as_millis() as u64;
         let membership_unavailable = membership.as_ref().is_some_and(Result::is_err);
         let workspaces = membership.and_then(Result::ok).unwrap_or_default();
         let now = self.rt.config().clock.now_ms();
+        // Reconcile candidates are an in-memory snapshot; timed so a stall
+        // there still shows up in the total even though it has no log column.
+        let candidates_start = Instant::now();
         let candidates = self.rt.reconcile_candidates();
+        let _candidates_ms = candidates_start.elapsed().as_millis() as u64;
+        let entries_start = Instant::now();
         let entries = self
             .rt
             .store()
@@ -91,16 +137,21 @@ impl Module {
                 entries(c, None, &reconcile)
             })
             .map_err(|e| self.core_error(e))?;
+        let entries_ms = entries_start.elapsed().as_millis() as u64;
         // The same scan supplies copy-owner names and resolves digest-sink
         // agent names for flows without an explicit audience.
         // Most requests do not need either, and none of these calls hold SQLite.
-        let agents = OnceCell::new();
-        let directory = || {
-            agents
-                .get_or_init(|| self.catalog.agent_directory())
-                .as_ref()
+        let agents: OnceCell<Option<basal_host::catalog::AgentDirectory>> = OnceCell::new();
+        let mut agents_ms: u64 = 0;
+        let mut directory = || -> Option<&basal_host::catalog::AgentDirectory> {
+            let start = Instant::now();
+            let scanned = agents.get_or_init(|| self.catalog.agent_directory());
+            // Cached hits add ~0 ms; the first scan dominates the total.
+            agents_ms += start.elapsed().as_millis() as u64;
+            scanned.as_ref()
         };
         let mut workspace_names = BTreeMap::new();
+        let mut workspaces_ms: u64 = 0;
         let mut agent_names = BTreeMap::new();
         let mut flows = Vec::new();
         let mut removed_count = 0;
@@ -167,6 +218,7 @@ impl Module {
                     Some(agents) => agents.profile(id),
                     None => self.agent_display_profile(id),
                 },
+                &mut workspaces_ms,
             );
             flows.push(entry.value);
         }
@@ -175,10 +227,25 @@ impl Module {
             .map(|key| key.encode());
         // Filtering may need the live catalog. Look up history only after it
         // has picked the visible rows, with no catalog I/O in the store read.
+        let last_runs_start = Instant::now();
         self.rt
             .store()
             .read(|c| last_runs(c, &mut flows))
             .map_err(|e| self.core_error(e))?;
+        let last_runs_ms = last_runs_start.elapsed().as_millis() as u64;
+        let total_ms = total_start.elapsed().as_millis() as u64;
+        let rows = flows.len();
+        log_slow_flow_read(
+            "flow.overview",
+            total_ms,
+            entries_ms,
+            agents_ms,
+            workspace_names.len(),
+            workspaces_ms,
+            membership_ms,
+            last_runs_ms,
+            rows,
+        );
         let mut reply = json!({"as_of_ms":now,"flows":flows,"removed_count":removed_count,"removed_next_cursor":removed_next_cursor});
         if membership_unavailable {
             reply["workspace_membership"] = json!("unavailable");
@@ -214,11 +281,23 @@ impl Module {
         if !(1..=50).contains(&limit) {
             return Err(invalid_params("runs must be from 1 to 50"));
         }
+        // Details has no membership filter and no shared directory scan:
+        // per-agent names come from direct profile lookups. The run-history
+        // page is the details equivalent of the overview's last-run read, so
+        // its store read is the last_runs stage; the single-row last_run fill
+        // inside the entries transaction stays in entries_ms.
+        let total_start = Instant::now();
+        let membership_ms: u64 = 0;
+        let candidates_start = Instant::now();
         let candidates = self.rt.reconcile_candidates();
+        let _candidates_ms = candidates_start.elapsed().as_millis() as u64;
+        let last_runs_start = Instant::now();
         let log_runs = self
             .rt
             .recent_runs_for_flow(&p.flow_id, limit)
             .map_err(|e| self.core_error(e))?;
+        let last_runs_ms = last_runs_start.elapsed().as_millis() as u64;
+        let entries_start = Instant::now();
         let result = self
             .rt
             .store()
@@ -234,14 +313,31 @@ impl Module {
                 Ok(Some(entry))
             })
             .map_err(|e| self.core_error(e))?;
+        let entries_ms = entries_start.elapsed().as_millis() as u64;
+        let agents_ms: u64 = 0;
         let Some(mut entry) = result else {
             return Err(OpError::new("not_found", format!("no flow {}", p.flow_id)));
         };
+        let mut workspace_names = BTreeMap::new();
+        let mut workspaces_ms: u64 = 0;
         self.decorate(
             &mut entry,
-            &mut BTreeMap::new(),
+            &mut workspace_names,
             &mut BTreeMap::new(),
             |id| self.agent_display_profile(id),
+            &mut workspaces_ms,
+        );
+        let total_ms = total_start.elapsed().as_millis() as u64;
+        log_slow_flow_read(
+            "flow.details",
+            total_ms,
+            entries_ms,
+            agents_ms,
+            workspace_names.len(),
+            workspaces_ms,
+            membership_ms,
+            last_runs_ms,
+            1,
         );
         Ok(entry.value)
     }
@@ -330,6 +426,7 @@ impl Module {
         workspace_names: &mut BTreeMap<String, Option<String>>,
         agent_names: &mut BTreeMap<String, Option<String>>,
         agent_profile: impl FnOnce(&str) -> Option<AgentProfile>,
+        workspaces_ms: &mut u64,
     ) {
         if let (Some(flow), Some(version)) = (
             entry.value["flow_id"].as_str(),
@@ -341,9 +438,17 @@ impl Module {
         if let Some(Audience::Workspace { id }) =
             entry.manifest.as_ref().and_then(|m| m.audience.as_ref())
         {
-            let name = workspace_names
-                .entry(id.clone())
-                .or_insert_with(|| self.catalog.workspace_name(id).ok().flatten());
+            // Time each distinct workspace-name lookup so a slow registry
+            // shows up as workspaces_ms rather than inflating entries_ms.
+            let name = if let Some(cached) = workspace_names.get(id) {
+                cached.clone()
+            } else {
+                let start = Instant::now();
+                let name = self.catalog.workspace_name(id).ok().flatten();
+                *workspaces_ms += start.elapsed().as_millis() as u64;
+                workspace_names.insert(id.clone(), name.clone());
+                name
+            };
             entry.value["audience"]["name"] = json!(name);
         }
         if let Some(manifest) = &entry.copy_display {
@@ -921,5 +1026,141 @@ mod tests {
         let cut = failure_line(&format!("{exact}x"));
         assert_eq!(cut.chars().count(), FAILURE_LINE_CHARS);
         assert_eq!(cut, format!("{}…", "é".repeat(FAILURE_LINE_CHARS - 1)));
+    }
+
+    struct SlowMembershipCatalog {
+        inner: basal_host::MockCatalog,
+        delay: std::time::Duration,
+    }
+
+    impl basal_host::Catalog for SlowMembershipCatalog {
+        fn event(
+            &self,
+            module: &str,
+            name: &str,
+            version: u32,
+        ) -> Option<basal_host::catalog::EventDecl> {
+            self.inner.event(module, name, version)
+        }
+        fn op(&self, module: &str, op: &str) -> Option<basal_host::catalog::OpDecl> {
+            self.inner.op(module, op)
+        }
+        fn agent_known(&self, agent: &str) -> Result<bool, basal_host::transport::WireError> {
+            self.inner.agent_known(agent)
+        }
+        fn agent_id(
+            &self,
+            agent: &str,
+        ) -> Result<Option<String>, basal_host::transport::WireError> {
+            self.inner.agent_id(agent)
+        }
+        fn resolve_agents(
+            &self,
+            agents: &[&str],
+        ) -> Result<Vec<Option<String>>, basal_host::transport::WireError> {
+            self.inner.resolve_agents(agents)
+        }
+        fn workspaces_of(
+            &self,
+            agent_id: &str,
+        ) -> Result<Vec<String>, basal_host::transport::WireError> {
+            std::thread::sleep(self.delay);
+            self.inner.workspaces_of(agent_id)
+        }
+    }
+
+    fn slow_read_module(catalog: std::sync::Arc<dyn basal_host::Catalog>) -> Module {
+        use crate::module::{Hosts, ModuleConfig};
+        use crate::pool::{PoolConfig, ProcessSpawner};
+        use crate::process::WorkerLaunch;
+        use basal_core::{Clock, Config, Durability, InstallGate, NoHooks};
+        use std::sync::Arc;
+        let dir = basal_core::test_support::timestamp_scratch("phone-flows-slow", "sdk");
+        let mut pool = PoolConfig::new(dir.join("unused-worker"), WorkerLaunch::Plain);
+        pool.warm_spares = 0;
+        let spawner = Arc::new(ProcessSpawner::new(&pool));
+        Module::start(
+            ModuleConfig {
+                store_path: dir.join("store.db"),
+                durability: Durability::throwaway(),
+                runtime: Config {
+                    clock: Clock::manual(1_777_593_600_000),
+                    install_gate: InstallGate::Off,
+                    ..Config::default()
+                },
+                pool,
+                engine: Default::default(),
+                dry_run: crate::dryrun::DryRunConfig::new(dir.join("dry-run")),
+            },
+            Hosts {
+                host: Arc::new(basal_host::mock::MockHost::new()),
+                transport: Arc::new(crate::unconfigured::UnconfiguredTransport),
+                catalog,
+                consent: Arc::new(basal_host::MockConsent::new()),
+                hooks: Arc::new(NoHooks),
+            },
+            spawner,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn slow_membership_lookup_logs_one_slow_flow_read_line() {
+        use basal_host::test_support::logs::CapturedLogs;
+        use std::sync::Arc;
+        let catalog: Arc<dyn basal_host::Catalog> = Arc::new(SlowMembershipCatalog {
+            inner: basal_host::MockCatalog::standard(),
+            delay: std::time::Duration::from_millis(2_100),
+        });
+        let module = slow_read_module(catalog);
+        let logs = CapturedLogs::default();
+        let reply = module
+            .handle(
+                &Caller::Operator,
+                "flow.overview",
+                json!({"agent_id": "agent_slow"}),
+            )
+            .unwrap();
+        assert!(reply.get("flows").is_some());
+        let events = logs.0.lock().unwrap();
+        assert_eq!(
+            events.len(),
+            1,
+            "expected one slow-read line, got {events:?}"
+        );
+        assert_eq!(events[0].0, tracing::Level::WARN);
+        let line = &events[0].1;
+        for field in [
+            "slow flow read",
+            "flow.overview",
+            "total_ms=",
+            "entries_ms=",
+            "agents_ms=",
+            "workspaces=",
+            "workspaces_ms=",
+            "membership_ms=",
+            "last_runs_ms=",
+            "rows=",
+        ] {
+            assert!(line.contains(field), "missing {field}: {line}");
+        }
+        assert!(
+            !line.contains("agent_slow"),
+            "slow line must not carry agent ids: {line}"
+        );
+    }
+
+    #[test]
+    fn fast_overview_logs_nothing() {
+        use basal_host::test_support::logs::CapturedLogs;
+        use std::sync::Arc;
+        let catalog: Arc<dyn basal_host::Catalog> = Arc::new(basal_host::MockCatalog::standard());
+        let module = slow_read_module(catalog);
+        let logs = CapturedLogs::default();
+        module
+            .handle(&Caller::Operator, "flow.overview", json!({}))
+            .unwrap();
+        let events = logs.0.lock().unwrap();
+        assert!(events.is_empty(), "fast call must log nothing: {events:?}");
     }
 }
