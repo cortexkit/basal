@@ -205,6 +205,7 @@ fn persona_title_only_register_preserves_binding_and_generation() {
     assert_eq!(snapshot(), before);
     assert!(f.consent.cards().is_empty());
     expected["persona"]["title"] = json!("Sample Alfonso");
+    expected["managed_by"]["title"] = json!("Sample Alfonso");
     assert_eq!(details(), expected);
 
     assert_eq!(ensure(&f, ALFONSO_AGENT, 1, &original), ensured);
