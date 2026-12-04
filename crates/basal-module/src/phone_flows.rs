@@ -796,7 +796,7 @@ fn copy_manager(
         return manager;
     }
     // Older copies can lack a recorded maker. Infer who reconciles them from
-    // ensure admission: the reserved package owner, or Core for operator-owned
+    // ensure admission: the reserved package owner, or prefrontal for operator-owned
     // and ownerless packages.
     let module = maker
         .filter(|maker| maker["kind"] == "module")
