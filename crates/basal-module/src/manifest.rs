@@ -175,6 +175,11 @@ pub fn manifest() -> ModuleManifest {
         .expect("static module display name")
         .module_name(Some("Basal".into()))
         .expect("static module name")
+        // ck-basal itself hosts no third-party code: it loads no plugin,
+        // script engine or outside library at run time. Flow and program
+        // scripts run only in the separate sandboxed ck-basal-worker
+        // process, so the parent must not link the QuickJS engine.
+        .hosts_third_party_code(false)
         .protocol_ver(PROTOCOL_VERSION)
         .provides(vec![
             ProviderRole::ToolProvider {
@@ -263,6 +268,24 @@ pub fn manifest() -> ModuleManifest {
             subc_protocol::manifest::OperationDelivery::WATCH,
         )]))
         .flow_operations(Some(vec!["diagnostics.findings".into()]))
+        // A phone is granted every operation basal declares for phones.
+        // These four are the phone Flows screens; Callosum owns the entry's
+        // schema, so the block stays opaque to the daemon.
+        .provider_declarations(Some(std::collections::BTreeMap::from([(
+            "callosum".to_owned(),
+            serde_json::json!({
+                "version": 1,
+                "phone_operations": [
+                    {"surface": "management", "name": "flow.details", "audience": ["phone"]},
+                    {"surface": "management", "name": "flow.overview", "audience": ["phone"]},
+                    {"surface": "management", "name": "flow.templates", "audience": ["phone"]},
+                    {"surface": "management", "name": "flow.uninstall", "audience": ["phone"]}
+                ]
+            })
+            .as_object()
+            .expect("callosum declaration is an object")
+            .clone(),
+        )])))
         .events(Some(
             basal_core::template_events::EVENTS
                 .iter()
