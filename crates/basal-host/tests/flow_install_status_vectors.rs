@@ -5,8 +5,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const SUMS: &str = include_str!("../../../test-vectors/flow-install-status-v1/SHA256SUMS");
-const SUMS_SHA256: &str = "1d25404bd08c53957245b361bdee9f34adb7badf7d1b53edf64e5cf0c91e4d99";
-const README_SHA256: &str = "81f42a020f5b5570ed49a84b8125bc06fdb80ba7787c825a097ef1e362b6c8f8";
+const SUMS_SHA256: &str = "0848b1cede2697b4a16a60398a1facafdda9dfd0b066cd35e0df829760da0cf6";
+const README_SHA256: &str = "a8473ff79fbd72a8ef907642899a4a2ed66ce56a37c38e4b6b59719827c389ae";
 
 fn directory() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/flow-install-status-v1")
@@ -45,7 +45,7 @@ fn install_status_manifest_and_every_file_match_pinned_hashes() {
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     assert_eq!(covered, actual);
-    assert_eq!(covered.len(), 7);
+    assert_eq!(covered.len(), 10);
 }
 
 #[test]
@@ -70,6 +70,37 @@ fn catalog_active_revoked_and_unknown_samples_decode() {
     assert_eq!(
         decode_install_status(&sample("unknown.json")),
         Ok(InstallStatus::Unknown)
+    );
+}
+
+#[test]
+fn card_pending_declined_and_expired_samples_decode() {
+    let pending = sample("pending.json");
+    assert!(pending.get("pack").is_some());
+    assert!(pending.get("scope").is_none());
+    assert_eq!(
+        decode_install_status(&pending),
+        Ok(InstallStatus::Pending {
+            code_hash: pending["code_hash"].as_str().unwrap().to_owned(),
+        })
+    );
+    let declined = sample("declined.json");
+    assert!(declined.get("pack").is_some());
+    assert!(declined.get("scope").is_none());
+    assert_eq!(
+        decode_install_status(&declined),
+        Ok(InstallStatus::Declined {
+            code_hash: declined["code_hash"].as_str().unwrap().to_owned(),
+        })
+    );
+    let expired = sample("expired.json");
+    assert!(expired.get("pack").is_some());
+    assert!(expired.get("scope").is_none());
+    assert_eq!(
+        decode_install_status(&expired),
+        Ok(InstallStatus::Expired {
+            code_hash: expired["code_hash"].as_str().unwrap().to_owned(),
+        })
     );
 }
 

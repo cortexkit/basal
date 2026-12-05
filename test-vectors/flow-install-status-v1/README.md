@@ -23,6 +23,12 @@ envelope:
   read returns `state` to `active`.
 - `revoked.json`: the pin was revoked, so core revoked that package version;
   `catalog` names the registry state and reason.
+- `pending.json`: the card for the requested package version is filed and
+  unanswered; keep waiting and poll again later.
+- `declined.json`: the card for the requested package version was declined;
+  final, so stop waiting for that version.
+- `expired.json`: the card for the requested package version expired
+  unanswered; final, so stop waiting for that version.
 - `unknown.json`: a flow id with no pinned catalog version.
 
 A request with `version` keeps today's reply for that version; for an approved
@@ -31,6 +37,10 @@ catalog version it adds the same `pack` and `catalog` members. Basal, Cerebellum
 
 Fixture values: package `@example/hello-flow@1.0.0`, Basal id
 `example--hello-flow`, flow version 3, and an install id fixed by the test
-because core mints package install ids at random. Files are compact sorted-key
-JSON plus one LF; `SHA256SUMS` lists their digests. Regenerate with
-`PREFRONTAL_WRITE_VECTORS=1` on that test and review the diff.
+because core mints package install ids at random. `pending.json`,
+`declined.json` and `expired.json` cover flow versions 4, 5 and 6 (semvers
+`1.0.1`, `1.0.2`, `1.0.3`) with install ids `install-example--hello-flow-4`
+through `-6`, each read with an explicit `version` as `reserved:prefrontal`.
+Files are compact sorted-key JSON plus one LF; `SHA256SUMS` lists their
+digests. Regenerate with `PREFRONTAL_WRITE_VECTORS=1` on that test and review
+the diff.

@@ -2860,6 +2860,15 @@ mod catalog_status_tests {
         let unknown = parse(include_str!(
             "../../../test-vectors/flow-install-status-v1/unknown.json"
         ));
+        let pending_sample = parse(include_str!(
+            "../../../test-vectors/flow-install-status-v1/pending.json"
+        ));
+        let declined_sample = parse(include_str!(
+            "../../../test-vectors/flow-install-status-v1/declined.json"
+        ));
+        let expired_sample = parse(include_str!(
+            "../../../test-vectors/flow-install-status-v1/expired.json"
+        ));
         let pack = &bound["pack"];
         let package = "example--hello-flow";
         let catalog = serde_json::from_value(json!({
@@ -2974,6 +2983,147 @@ mod catalog_status_tests {
             assert_eq!(read(&Caller::Core, "missing", version).unwrap(), unknown);
         }
         assert_eq!(read(&Caller::Core, instance, Some(4)).unwrap(), unknown);
+        // Newer catalog versions awaiting cards are not pinned; an explicit
+        // version names them. Pending keeps waiting, declined and expired
+        // are final. The cards are filed through the real core paths, and
+        // the replies below are read through the real handler as
+        // `reserved:prefrontal` (Caller::Core).
+        let manifest_for = |version: u32| {
+            json!({
+                "id": package, "version": version,
+                "purpose": "Verify status projection",
+                "explanation": "Exercise status reads after local package registration.",
+                "changes": "Adds a scheduled readout for card-state coverage.",
+                "trigger": {"schedule": {"interval": "1m"}}
+            })
+            .to_string()
+        };
+        let catalog_for = |install_id: &str, semver: &str| {
+            serde_json::from_value(json!({
+                "install_id": install_id, "name": pack["name"],
+                "version": semver, "abilities": pack["abilities"]
+            }))
+            .unwrap()
+        };
+        for (version, install_id, semver) in [
+            (4, "install-example--hello-flow-4", "1.0.1"),
+            (5, "install-example--hello-flow-5", "1.0.2"),
+            (6, "install-example--hello-flow-6", "1.0.3"),
+        ] {
+            let catalog = catalog_for(install_id, semver);
+            module
+                .rt
+                .register_package_with_catalog("return 1;", &manifest_for(version), Some(&catalog))
+                .unwrap();
+        }
+        let file_card = |version: u32, dedup: &str, request_id: &str| {
+            let attempt = match module
+                .rt
+                .begin_install_filing(
+                    InstallKind::Package,
+                    package,
+                    version,
+                    "mock-consent",
+                    &Value::Null,
+                )
+                .unwrap()
+            {
+                Filing::Send(attempt) => attempt,
+                other => panic!("expected a sendable card for {package} v{version}, got {other:?}"),
+            };
+            let binding = json!({"package": package});
+            assert!(
+                module
+                    .rt
+                    .store_install_request(
+                        &attempt,
+                        &json!({"binding": binding, "dedup_key": dedup}),
+                        &[]
+                    )
+                    .unwrap()
+            );
+            assert!(module.rt.mark_install_sending(&attempt).unwrap().is_some());
+            assert!(
+                !module
+                    .rt
+                    .finish_install_send(&attempt, &Ok(request_id.to_owned()))
+                    .unwrap()
+            );
+            attempt
+        };
+        let answer_card = |attempt: &FilingAttempt, dedup: &str, request_id: &str, choice| {
+            let answer = basal_host::consent::InstallAnswer {
+                kind: InstallKind::Package,
+                elicitation_id: request_id.to_owned(),
+                dedup_key: Some(dedup.to_owned()),
+                subject: package.to_owned(),
+                version: attempt.card.version,
+                code_hash: code_hash_hex(&attempt.card.code_hash),
+                binding: json!({"package": package}),
+                attempt: attempt.attempt,
+                choice,
+            };
+            assert!(
+                module
+                    .rt
+                    .answer_install_on(
+                        &basal_host::DecisionPath::Consent("mock-consent".into()),
+                        &answer
+                    )
+                    .unwrap()
+            );
+        };
+        let pending_attempt = file_card(
+            4,
+            "pending-example--hello-flow-4",
+            "mock-install:pending-4:1",
+        );
+        assert_eq!(pending_attempt.card.version, 4);
+        let declined_attempt = file_card(
+            5,
+            "declined-example--hello-flow-5",
+            "mock-install:declined-5:1",
+        );
+        answer_card(
+            &declined_attempt,
+            "declined-example--hello-flow-5",
+            "mock-install:declined-5:1",
+            basal_host::consent::InstallChoice::Declined,
+        );
+        let expired_attempt = file_card(
+            6,
+            "expired-example--hello-flow-6",
+            "mock-install:expired-6:1",
+        );
+        answer_card(
+            &expired_attempt,
+            "expired-example--hello-flow-6",
+            "mock-install:expired-6:1",
+            basal_host::consent::InstallChoice::Expired,
+        );
+        for caller in [
+            Caller::Core,
+            Caller::Operator,
+            Caller::Module {
+                module_id: "cerebellum".into(),
+            },
+        ] {
+            assert_eq!(
+                &read(&caller, package, Some(4)).unwrap(),
+                &pending_sample,
+                "pending {caller:?}"
+            );
+            assert_eq!(
+                &read(&caller, package, Some(5)).unwrap(),
+                &declined_sample,
+                "declined {caller:?}"
+            );
+            assert_eq!(
+                &read(&caller, package, Some(6)).unwrap(),
+                &expired_sample,
+                "expired {caller:?}"
+            );
+        }
         drop(module);
         std::fs::remove_dir_all(dir).unwrap();
     }
