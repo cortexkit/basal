@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 const MANIFEST: &str = include_str!("../../../templates/board-tidy/manifest.json");
 const SCRIPT: &str = include_str!("../../../templates/board-tidy/flow.js");
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 const V1_MANIFEST: &str = include_str!("fixtures/board-tidy-v1/manifest.json");
 const V1_SCRIPT: &str = include_str!("fixtures/board-tidy-v1/flow.js");
 const LEGACY_MANIFEST: &str = include_str!("../../../flows/board-hygiene/manifest.json");
@@ -571,6 +571,114 @@ fn owner_rules_match_v22_wording_and_age_thresholds() {
             assert_eq!(prior["body"], write["item"]["body"], "{rule}");
         }
     }
+}
+
+#[test]
+fn item_wait_removed_target_updates_the_ended_wait_digest() {
+    let target = "item:ag_other/dropped";
+    let blocked = waiting(
+        "removed-wait",
+        NOW - 4 * HOUR,
+        json!({"ref":target,"since_ms":NOW-4*HOUR,"ref_state":"terminal",
+            "ref_terminal_at_ms":NOW-3*HOUR,"ref_end":"removed"}),
+        None,
+    );
+    let finished = waiting(
+        "finished-wait",
+        NOW - 4 * HOUR,
+        json!({"ref":"item:ag_other/finished","since_ms":NOW-4*HOUR,"ref_state":"terminal",
+            "ref_terminal_at_ms":NOW-2*HOUR,"ref_end":"finished"}),
+        None,
+    );
+    let mut t = Test::new(vec![board(
+        OWNER,
+        vec![lane("Work", vec![blocked, finished])],
+    )]);
+
+    let writes = t.run(NOW);
+    let ended = digest(&writes, "wait_ended");
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["replace_key"], "board_nudge:ag_test:wait_ended");
+    assert_eq!(ended["data"]["total_count"], 2);
+    assert_eq!(item_ids(ended), ["removed-wait", "finished-wait"]);
+    let body = ended["body"].as_str().unwrap();
+    assert!(
+        body.contains("the item it waits on (item:ag_other/dropped) was removed 3 h ago"),
+        "{body}"
+    );
+    assert!(
+        body.contains("wait on item:ag_other/finished ended 2 h ago"),
+        "{body}"
+    );
+    assert!(body.contains("Re-point the wait at what you now wait for, or mark the item done if it no longer needs it."), "{body}");
+    assert!(
+        body.starts_with("For other ended waits, update each item to done."),
+        "{body}"
+    );
+
+    // Older board replies did not distinguish a removed target from other ended waits.
+    t.host.boards.lock().unwrap()[0]["board"]["laneBlocks"][0]["items"][0]["wait"]
+        .as_object_mut()
+        .unwrap()
+        .remove("ref_end");
+    let writes = t.run(NOW + MIN);
+    let ended = digest(&writes, "wait_ended");
+    assert_eq!(writes[0]["action"], "silent");
+    assert_eq!(writes[0]["replace_key"], "board_nudge:ag_test:wait_ended");
+    assert_eq!(item_ids(ended), ["removed-wait", "finished-wait"]);
+    assert!(
+        ended["body"]
+            .as_str()
+            .unwrap()
+            .starts_with("Update each item to done.\n")
+    );
+}
+
+#[test]
+fn item_wait_unresolved_nudges_at_the_effective_eta() {
+    let since = NOW - 6 * HOUR;
+    let mut blocked = waiting(
+        "unresolved-wait",
+        since,
+        json!({"ref":"item:ag_other/missing","since_ms":since}),
+        Some(NOW),
+    );
+    blocked["eta_source"] = json!("wait_unresolved");
+    let mut t = Test::new(vec![board(OWNER, vec![lane("Work", vec![blocked])])]);
+
+    assert!(t.run(NOW - 1).is_empty());
+    let writes = t.run(NOW);
+    let overdue = digest(&writes, "eta_passed");
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["action"], "wake");
+    assert_eq!(writes[0]["replace_key"], "board_nudge:ag_test:eta_passed");
+    assert_eq!(item_ids(overdue), ["unresolved-wait"]);
+    assert_eq!(overdue["data"]["entries"][0]["since_ms"], NOW);
+    let body = overdue["body"].as_str().unwrap();
+    assert!(body.contains("waits on item:ag_other/missing, which can't be found; check with its owner or re-point the wait"), "{body}");
+}
+
+#[test]
+fn item_wait_other_eta_sources_still_do_not_nudge() {
+    let since = NOW - 7 * HOUR;
+    let items = [None, Some("wait"), Some("manual")]
+        .into_iter()
+        .map(|source| {
+            let mut blocked = waiting(
+                source.unwrap_or("no-source"),
+                since,
+                json!({"ref":"item:ag_other/existing","since_ms":since}),
+                Some(NOW - MIN),
+            );
+            if let Some(source) = source {
+                blocked["eta_source"] = json!(source);
+            }
+            blocked
+        })
+        .collect();
+    let mut t = Test::new(vec![board(OWNER, vec![lane("Work", items)])]);
+
+    assert!(t.run(NOW).is_empty());
 }
 
 #[test]
