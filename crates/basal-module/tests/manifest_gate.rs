@@ -12,7 +12,8 @@ use basal_module::manifest::{BUILD_GIT_DIRTY, BUILD_GIT_SHA, MODULE_ID, OPERATIO
 use serde_json::Value;
 use subc_protocol::PROTOCOL_VERSION;
 use subc_protocol::manifest::{
-    ManagementOperationKind, ModuleManifest, ProviderRole, validate_manifest_capability_grammar,
+    ManagementOperationKind, ModuleManifest, ProviderRole, validate_hello_provider_declarations,
+    validate_manifest_capability_grammar,
 };
 
 #[test]
@@ -21,6 +22,59 @@ fn basal_declares_no_routing_consumers() {
     // consumer names, so basal's manifest carries no routing declarations.
     let manifest = basal_module::manifest::manifest();
     assert!(manifest.role_declarations.is_empty());
+}
+
+#[test]
+fn declares_callosum_phone_operations_and_no_third_party_code() {
+    // The expected Callosum declaration block, copied inline so the test
+    // does not read an external file to pass.
+    let expected = serde_json::json!({
+        "provider_declarations": {
+            "callosum": {
+                "version": 1,
+                "phone_operations": [
+                    {"surface": "management", "name": "flow.details", "audience": ["phone"]},
+                    {"surface": "management", "name": "flow.overview", "audience": ["phone"]},
+                    {"surface": "management", "name": "flow.templates", "audience": ["phone"]},
+                    {"surface": "management", "name": "flow.uninstall", "audience": ["phone"]}
+                ]
+            }
+        },
+        "hosts_third_party_code": false
+    });
+    let manifest = basal_module::manifest::manifest();
+    // ck-basal runs no third-party code itself; scripts run only in the
+    // separate ck-basal-worker process.
+    assert_eq!(manifest.hosts_third_party_code, Some(false));
+    let actual = serde_json::to_value(&manifest).expect("manifest serializes");
+    assert_eq!(
+        actual["provider_declarations"], expected["provider_declarations"],
+        "callosum phone declarations differ"
+    );
+    assert_eq!(
+        actual["hosts_third_party_code"],
+        expected["hosts_third_party_code"],
+    );
+    // Every declared phone operation is a management operation basal serves.
+    let served: BTreeSet<&str> = OPERATIONS.iter().map(|(name, _, _)| *name).collect();
+    let phone_operations = actual["provider_declarations"]["callosum"]["phone_operations"]
+        .as_array()
+        .expect("phone_operations is an array");
+    assert_eq!(phone_operations.len(), 4);
+    for operation in phone_operations {
+        assert_eq!(operation["surface"], "management");
+        assert_eq!(operation["audience"], serde_json::json!(["phone"]));
+        let name = operation["name"]
+            .as_str()
+            .expect("phone operation has a name");
+        assert!(
+            served.contains(name),
+            "{name} is not a management operation basal serves"
+        );
+    }
+    // The daemon's HELLO checks accept the declaration block.
+    let hello = serde_json::json!({"manifest": {"provider_declarations": actual["provider_declarations"].clone()}});
+    validate_hello_provider_declarations(&hello).expect("HELLO provider declarations");
 }
 
 #[test]
@@ -60,6 +114,15 @@ fn the_built_binary_prints_a_manifest_subc_protocol_accepts() {
     assert_eq!(manifest.module_id, MODULE_ID);
     assert_eq!(manifest.display_name.as_deref(), Some("Automations"));
     assert_eq!(manifest.module_name.as_deref(), Some("Basal"));
+    // ck-basal runs no third-party code itself; scripts run only in the
+    // separate ck-basal-worker process.
+    assert_eq!(manifest.hosts_third_party_code, Some(false));
+    assert!(
+        manifest
+            .provider_declarations
+            .as_ref()
+            .is_some_and(|declarations| declarations.contains_key("callosum"))
+    );
     assert!(
         manifest
             .capabilities
