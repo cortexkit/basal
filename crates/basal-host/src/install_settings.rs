@@ -102,11 +102,11 @@ fn settings_schema() -> Value {
             "type":"object", "unevaluatedProperties":false,
             "properties":{
                 "self":{"title":"Own automations need no approval",
-                    "type":"string", "enum":["allow","ask"], "default":"allow",
+                    "type":"string", "oneOf":[{"const":"allow","title":"Don't ask"},{"const":"ask","title":"Ask me first"}], "default":"allow",
                     "description":"Allow lets an Alfonso start an automation that reports only to itself without asking you first.",
                     "x-ck-apply":"live", "x-ck-layers":["user"]},
                 "workspace":{"title":"Workspace automations need no approval",
-                    "type":"string", "enum":["allow","ask"], "default":"ask",
+                    "type":"string", "oneOf":[{"const":"allow","title":"Don't ask"},{"const":"ask","title":"Ask me first"}], "default":"ask",
                     "description":"Allow lets an Alfonso start an automation that reports to the Alfonsos of its workspace without asking you first.",
                     "x-ck-apply":"live", "x-ck-layers":["user"]},
                 "net_hosts":{"title":"Websites reachable without approval",
