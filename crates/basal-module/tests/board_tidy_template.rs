@@ -23,6 +23,9 @@ const V1_SCRIPT: &str = include_str!("fixtures/board-tidy-v1/flow.js");
 const LEGACY_MANIFEST: &str = include_str!("../../../flows/board-hygiene/manifest.json");
 const LEGACY_SCRIPT: &str = include_str!("../../../flows/board-hygiene/flow.js");
 const OWNER: &str = "ag_test";
+const WAIT_ROOT_REPLY: &str = include_str!("fixtures/board-wait-root-v1/read.json");
+const WAIT_ROOT_AGENT: &str = "ag_root_waiter";
+const WAIT_ROOT_SHA256: &str = "3c33d9f9dbd913425006cc786d2a2cd44e72a8e92d3a9a6a92ce09d2c5227bb9";
 const MIN: u64 = 60_000;
 const HOUR: u64 = 60 * MIN;
 const NOW: u64 = 1_700_000_000_000;
@@ -155,6 +158,7 @@ struct Test {
     f: Fixture,
     host: Arc<BoardHost>,
     flow: String,
+    owner: String,
     runs: usize,
     result: Value,
     hash: Value,
@@ -162,14 +166,28 @@ struct Test {
 
 impl Test {
     fn new(boards: Vec<Value>) -> Self {
-        Self::with_package(boards, SCRIPT, MANIFEST, VERSION)
+        Self::new_for(OWNER, boards)
+    }
+
+    fn new_for(owner: &str, boards: Vec<Value>) -> Self {
+        Self::with_package_for(owner, boards, SCRIPT, MANIFEST, VERSION)
     }
 
     fn with_package(boards: Vec<Value>, script: &str, manifest: &str, version: u32) -> Self {
+        Self::with_package_for(OWNER, boards, script, manifest, version)
+    }
+
+    fn with_package_for(
+        owner: &str,
+        boards: Vec<Value>,
+        script: &str,
+        manifest: &str,
+        version: u32,
+    ) -> Self {
         let host = Arc::new(BoardHost::default());
         *host.boards.lock().unwrap() = boards;
         let catalog = MockCatalog::standard();
-        catalog.add_named_agent(OWNER, "TEST");
+        catalog.add_named_agent(owner, "TEST");
         catalog.set_flow_capable("prefrontal", true);
         for op in ["board.read", "board.waits_on_me", "work.unsettled"] {
             catalog.set_op(
@@ -197,8 +215,8 @@ impl Test {
             },
         );
         let hash = register_package(&f, script, manifest, version);
-        let ensured = ensure_instance(&f, version, 1);
-        let flow = basal_core::packages::instance_id("board-tidy", OWNER);
+        let ensured = ensure_instance_for(&f, owner, version, 1);
+        let flow = basal_core::packages::instance_id("board-tidy", owner);
         assert_eq!(ensured["flow_id"], flow);
         assert_eq!(ensured["new"], true);
         assert!(f.module.rt.cards(&flow).unwrap().is_empty());
@@ -206,6 +224,7 @@ impl Test {
             f,
             host,
             flow,
+            owner: owner.into(),
             runs: 0,
             result: Value::Null,
             hash,
@@ -227,7 +246,7 @@ impl Test {
         self.result = parse(done.result.as_deref().unwrap());
         let writes = self.host.args("sink.digest");
         assert!(
-            writes.iter().all(|args| args["agent"] == OWNER),
+            writes.iter().all(|args| args["agent"] == self.owner),
             "{writes:#?}"
         );
         writes
@@ -266,12 +285,16 @@ fn register_package(f: &Fixture, script: &str, manifest: &str, version: u32) -> 
 }
 
 fn ensure_instance(f: &Fixture, version: u32, generation: i64) -> Value {
+    ensure_instance_for(f, OWNER, version, generation)
+}
+
+fn ensure_instance_for(f: &Fixture, owner: &str, version: u32, generation: i64) -> Value {
     f.module
         .handle(
             &Caller::Core,
             "flow.instance.ensure",
             json!({
-                "package":"board-tidy","version":version,"agent_id":OWNER,"generation":generation,
+                "package":"board-tidy","version":version,"agent_id":owner,"generation":generation,
             }),
         )
         .unwrap()
@@ -679,6 +702,58 @@ fn item_wait_other_eta_sources_still_do_not_nudge() {
     let mut t = Test::new(vec![board(OWNER, vec![lane("Work", items)])]);
 
     assert!(t.run(NOW).is_empty());
+}
+
+#[test]
+fn board_wait_root_sample_nudges_removed_and_unresolved_only() {
+    // The fixture is pinned byte for byte to the published prefrontal reply.
+    assert_eq!(
+        format!("{:x}", Sha256::digest(WAIT_ROOT_REPLY.as_bytes())),
+        WAIT_ROOT_SHA256
+    );
+    let reply = parse(WAIT_ROOT_REPLY);
+    assert_eq!(reply["agentId"], WAIT_ROOT_AGENT);
+    let items = reply["laneBlocks"][0]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 5);
+    // board-tidy v5 does not read `wait.root`; the sample carries it on both
+    // pending chains, so reaching a verdict below proves it decodes past it.
+    assert!(items[0]["wait"]["root"].is_object());
+    assert!(items[1]["wait"]["root"].is_object());
+    // The published reply is the single-board form; the harness answers the
+    // paged form, so wrap it as the paged entry for its agent.
+    let mut t = Test::new_for(
+        WAIT_ROOT_AGENT,
+        vec![json!({"agent_id": WAIT_ROOT_AGENT, "board": reply})],
+    );
+    // Past the removed target's 30-minute grace (ref_terminal_at_ms
+    // 1700000000025) and at the unresolved item's eta_ms, six hours after
+    // its wait started.
+    let now = 1_700_021_600_000u64;
+    let writes = t.run(now);
+    assert_eq!(t.result["boards_scanned"], 1);
+    assert_eq!(writes.len(), 2, "{writes:#?}");
+    assert!(
+        writes.iter().all(|write| write["action"] == "wake"),
+        "{writes:#?}"
+    );
+    let ended = digest(&writes, "wait_ended");
+    assert_eq!(item_ids(ended), ["it_0000000000000003"]);
+    let body = ended["body"].as_str().unwrap();
+    assert!(
+        body.contains("the item it waits on (item:ag_root_leaf/it_0000000000000008) was removed"),
+        "{body}"
+    );
+    let overdue = digest(&writes, "eta_passed");
+    assert_eq!(item_ids(overdue), ["it_0000000000000004"]);
+    assert_eq!(overdue["data"]["entries"][0]["since_ms"], now);
+    let body = overdue["body"].as_str().unwrap();
+    assert!(
+        body.contains("waits on item:ag_root_leaf/it_0000000000000099, which can't be found; check with its owner or re-point the wait"),
+        "{body}"
+    );
+    // The two `item:` chains stay pending (`eta_source: "wait"`) and the
+    // external wait carries no ETA yet, so neither rule may mention them:
+    // exactly these two digests were sent.
 }
 
 #[test]
