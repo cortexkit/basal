@@ -974,7 +974,12 @@ async fn response(route: &Route, body: Value) -> Value {
 async fn complete(route: &Route, key: &str) -> Value {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
     loop {
-        let result = response(route,json!({"name":"codemode","arguments":{"code":"console.log('kept'); return 42;"},"call_key":key})).await;
+        // The short loop keeps the program running past a zero foreground
+        // window, so the first answer is always `running` and the run owes a
+        // late result. Without it a fast worker can finish before the first
+        // answer, which then reports the result inline and owes none. (`sleep`
+        // would follow the test's paused clock and never wake.)
+        let result = response(route,json!({"name":"codemode","arguments":{"code":"console.log('kept'); for (let i = 0; i < 2000000; i++) {} return 42;"},"call_key":key})).await;
         if result["structuredContent"]["status"] != "running" {
             assert_eq!(
                 result["structuredContent"]["status"], "completed",
