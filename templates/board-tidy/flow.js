@@ -110,14 +110,25 @@ function boardLanes(board, skipped) {
   return lanes;
 }
 
-// Without a global board-owner lookup, only board.waits_on_me can route an
-// overdue wait to a peer. Explicit peer and item refs do not nudge the waiting
-// owner; ambiguous ref-less waits stay with that owner. As with other ended
-// waits, a terminal or declined peer ref leaves the next step to the owner.
+function itemWait(wait) {
+  return typeof wait?.ref === 'string' && /^item:([^/]+)\/(.+)$/.test(wait.ref);
+}
+
+function unresolvedItemWait(item) {
+  return item?.eta_source === 'wait_unresolved' && itemWait(item.wait);
+}
+
+function removedWaitTarget(item) {
+  return item?.wait?.ref_end === 'removed';
+}
+
+// board.waits_on_me routes overdue peer waits to the peer. Resolved item waits
+// follow the target item's ETA; ref-less waits and terminal or declined peer
+// waits leave the next step to the waiting owner.
 function etaBelongsToWait(wait) {
   const ref = wait?.ref;
-  return typeof ref === 'string' && (/^item:([^/]+)\/(.+)$/.test(ref) ||
-    (ref.startsWith('peer:') && wait.ref_state !== 'terminal' && wait.declined_by == null));
+  return itemWait(wait) || (typeof ref === 'string' && ref.startsWith('peer:') &&
+    wait.ref_state !== 'terminal' && wait.declined_by == null);
 }
 
 // A duration for prose: minutes under an hour, hours under two days, then days.
@@ -152,9 +163,15 @@ function etaTime(now, eta) {
 
 function itemCondition(rule, item, since, now) {
   if (rule === 'wait_ended') {
-    return `wait on ${shortText(item.wait?.ref ?? item.wait?.on ?? 'its wait')} ended ${age(now, since)}`;
+    const ref = shortText(item.wait?.ref ?? item.wait?.on ?? 'its wait');
+    return removedWaitTarget(item) ? `the item it waits on (${ref}) was removed ${age(now, since)}` :
+      `wait on ${ref} ended ${age(now, since)}`;
   }
-  if (rule === 'eta_passed') return `ETA passed ${etaTime(now, since)}`;
+  if (rule === 'eta_passed') {
+    return unresolvedItemWait(item) ?
+      `waits on ${shortText(item.wait.ref)}, which can't be found; check with its owner or re-point the wait` :
+      `ETA passed ${etaTime(now, since)}`;
+  }
   if (rule === 'stale_pending') return `planned, idle ${span(now, since)}, no ETA`;
   if (rule === 'idle_pending') return `planned, unchanged ${span(now, since)}, due ${etaTime(now, item.eta_ms)}`;
   if (rule === 'stale_wait') {
@@ -172,23 +189,30 @@ function startPlanned(target) {
 }
 
 function digestInstruction(rule, entries) {
-  if (rule === 'wait_ended') return 'Update each item to done.';
+  if (rule === 'wait_ended') {
+    if (!entries.some(({item}) => removedWaitTarget(item))) return 'Update each item to done.';
+    const removedAction = 'Re-point the wait at what you now wait for, or mark the item done if it no longer needs it.';
+    return entries.every(({item}) => removedWaitTarget(item)) ? removedAction :
+      `For other ended waits, update each item to done. For waits on removed items: ${removedAction}`;
+  }
   if (rule === 'eta_passed') {
     const directWaits = entries.some(({peer, missingItemId}) => peer && missingItemId === undefined);
     const missingItems = entries.some(({missingItemId}) => missingItemId !== undefined);
-    const plannedItems = entries.some(({item}) => item?.state === 'pending');
+    const unresolvedWaits = entries.some(({item}) => unresolvedItemWait(item));
+    const plannedItems = entries.some(({item}) => item?.state === 'pending' && !unresolvedItemWait(item));
     const directAction = 'commit with an item on your own board with an ETA, or decline with the ref shown.';
-    if (!missingItems && !plannedItems) return directWaits ?
+    if (!missingItems && !plannedItems && !unresolvedWaits) return directWaits ?
       `For your items, mark each done or set a new ETA; for peer waits, ${directAction}` :
       'Mark each done, or set a new ETA.';
     const instructions = [];
     if (plannedItems) instructions.push(startPlanned('each planned item'));
-    if (entries.some(({item}) => item && item.state !== 'pending')) {
+    if (entries.some(({item}) => item && item.state !== 'pending' && !unresolvedItemWait(item))) {
       instructions.push(plannedItems ? 'For other items on your board, mark each done or set a new ETA.' :
         'For items on your board, mark each done or set a new ETA.');
     }
     if (directWaits) instructions.push(`For direct peer waits, ${directAction}`);
     if (missingItems) instructions.push('Restore the missing items, or tell the waiting agents they are dropped.');
+    if (unresolvedWaits) instructions.push('Check with the owners of the missing items, or re-point those waits.');
     return instructions.join(' ');
   }
   if (rule === 'stale_pending' || rule === 'idle_pending') {
@@ -302,7 +326,7 @@ function peerEntry({peer, missingItemId, since}, now) {
 }
 
 // What a list shows apart from its ages: an edit to an item's text, lane or
-// start time changes it, while time passing does not. FNV-1a, 32 bits.
+// wait status changes it, while time passing does not. FNV-1a, 32 bits.
 function contentFingerprint(rule, entries) {
   // Rewrite an existing missing-item reminder once to replace its old decline
   // wording, without changing its membership or re-waking the agent.
@@ -316,7 +340,8 @@ function contentFingerprint(rule, entries) {
     JSON.stringify([member, lane.id, lane.title, item?.text ?? null, item?.state ?? null,
       item?.eta_ms ?? null, item?.wait?.ref ?? null, since,
       ...(Number.isInteger(item?.eta_pushback_count) && item.eta_pushback_count > 0 ? [item.eta_pushback_count] : []),
-      ...(rewordPlanned && item?.state === 'pending' ? ['start_or_block'] : [])]));
+      ...(rewordPlanned && item?.state === 'pending' ? ['start_or_block'] : []),
+      ...(rule === 'wait_ended' && removedWaitTarget(item) ? ['removed_target'] : [])]));
   parts.sort();
   let hash = 0x811c9dc5;
   for (const ch of parts.join('\n')) {
@@ -547,12 +572,12 @@ async function run() {
             Number.isFinite(terminal) &&
             now >= Math.max(terminal, Number.isFinite(item.changed_at_ms) ? item.changed_at_ms : terminal) + 30 * MINUTE,
           terminal, 0);
-        // A wait-derived date belongs to the wait, not its blocked owner.
-        // The owner cannot move that date; once the wait ends, wait_ended
-        // owns the reminder, so an overdue-ETA nudge would duplicate it.
+        // A wait-derived date belongs to the target, and wait_ended covers
+        // terminal item waits. If the target cannot be found, the effective ETA
+        // instead limits how long the owner should wait before checking the ref.
         check('eta_passed', lane, item,
           item.state !== 'done' && Number.isFinite(item.eta_ms) &&
-            item.eta_source !== 'wait' && !etaBelongsToWait(item.wait),
+            item.eta_source !== 'wait' && (unresolvedItemWait(item) || !etaBelongsToWait(item.wait)),
           item.eta_ms, 0);
         // A blocked item whose wait has not changed for a day, with no ETA to
         // bound it, may be waiting on something that went silent (a worker that
