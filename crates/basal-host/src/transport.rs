@@ -647,8 +647,9 @@ impl SubcTransport {
                     .open_route_scoped(target.clone(), bind, plan.scope.selector(), options)
                     .await
                     .map_err(|e| {
-                        // The event preamble needs the bind's code and message to
-                        // distinguish a refusal from an unavailable transport.
+                        // Fetching an event's body before a flow run starts keeps the
+                        // target's own refusal code and message, so the run can end
+                        // with that reason instead of treating it as a transport outage.
                         if preserve_bind_refusal && let Some(body) = e.route_open_refusal() {
                             return refusal(body.clone());
                         }
@@ -3138,7 +3139,8 @@ mod tests {
             scope.selector.owner = crate::flow_scope::basal_principal();
             scope.targets.insert(module.into());
             let selector = serde_json::to_value(scope.selector.selector()).unwrap();
-            // Install the route-table entry that an accepted scope sync would publish.
+            // Install the route-table entry basal publishes once the daemon
+            // accepts this flow's access record.
             transport
                 .routes
                 .lock()
