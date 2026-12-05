@@ -1206,8 +1206,9 @@ fn transient_provider_warning_is_logged_once_across_retries() {
     for field in [
         "flow_id=flow",
         "provider=plexus",
+        "event_name=github_pr_changed",
         "reason=\"store_failure\"",
-        "waiting for the provider",
+        "event body fetch was refused",
     ] {
         assert!(
             events[0].1.contains(field),
@@ -1262,6 +1263,97 @@ fn unavailable_body_is_deferred_with_backoff_until_deadline() {
         matches!(f.rt.event_preamble(&run,&manifest).unwrap(), Preamble::Failed {kind,..} if kind == "deadline")
     );
     assert_eq!(f.source.calls.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn event_body_bind_refusal_fails_run_before_script_and_warns() {
+    let f = Fixture::new(60);
+    let run = f.run();
+    let refusal = json!({
+        "code":"scope_owner_mismatch",
+        "message":"provider does not accept a Basal-owned scope"
+    });
+    f.reply(refusal.clone(), Settlement::Rejected);
+    let mut worker = crate::test_support::ScriptedWorker::new(vec![]);
+    let logs = CapturedLogs::default();
+    let end = f.rt.activate(&run.run_id, &mut worker).unwrap();
+    assert!(
+        matches!(end, crate::ActivationEnd::Failed { .. }),
+        "{end:?}"
+    );
+    let failed = f.rt.run(&run.run_id).unwrap();
+    assert_eq!(failed.state, crate::RunState::Failed);
+    assert_eq!(failed.error_kind.as_deref(), Some("scope_owner_mismatch"));
+    assert_eq!(failed.error_detail, Some(refusal.to_string()));
+    assert!(worker.sent.is_empty(), "the script must not have started");
+    let events = logs.0.lock().unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].0, tracing::Level::WARN);
+    for field in [
+        "flow_id=flow",
+        "event_name=github_pr_changed",
+        "reason=\"scope_owner_mismatch\"",
+    ] {
+        assert!(
+            events[0].1.contains(field),
+            "missing {field}: {:?}",
+            events[0]
+        );
+    }
+}
+
+#[test]
+fn repeated_event_body_readiness_refusal_survives_run_deadline_and_warns_once() {
+    use basal_host::flow_refusal::{FlowRefusal, RefusalReason};
+
+    let f = Fixture::new(60);
+    let run = f.run();
+    let mut refusal = FlowRefusal::new(
+        RefusalReason::TargetFlowUnsupported,
+        "plexus",
+        basal_host::catalog::EVENT_BODY_OP,
+    );
+    refusal.message = Some("target has not finished registering".into());
+    *f.source.readiness_refusal.lock().unwrap() = Some(refusal);
+    let mut worker = crate::test_support::ScriptedWorker::new(vec![]);
+    let logs = CapturedLogs::default();
+    for _ in 0..2 {
+        let end = f.rt.activate(&run.run_id, &mut worker).unwrap();
+        assert!(matches!(end, crate::ActivationEnd::Requeued), "{end:?}");
+        let saved = f.rt.saved_event_body(&run.run_id).unwrap().unwrap();
+        f.rt.config.clock.set(saved.2.unwrap());
+    }
+    let deadline = f.rt.run(&run.run_id).unwrap().deadline_at.unwrap();
+    f.rt.config.clock.set(deadline);
+    assert_eq!(f.rt.enforce_deadlines().unwrap(), [run.run_id.as_str()]);
+
+    let failed = f.rt.run(&run.run_id).unwrap();
+    assert_eq!(failed.state, crate::RunState::Failed);
+    assert_eq!(
+        failed.error_kind.as_deref(),
+        Some("target_flow_unsupported")
+    );
+    assert!(
+        failed
+            .error_detail
+            .unwrap()
+            .contains("target has not finished registering")
+    );
+    assert!(worker.sent.is_empty(), "the script must not have started");
+    let events = logs.0.lock().unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].0, tracing::Level::WARN);
+    for field in [
+        "flow_id=flow",
+        "event_name=github_pr_changed",
+        "reason=\"target_flow_unsupported\"",
+    ] {
+        assert!(
+            events[0].1.contains(field),
+            "missing {field}: {:?}",
+            events[0]
+        );
+    }
 }
 
 #[test]

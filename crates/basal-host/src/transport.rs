@@ -568,12 +568,15 @@ impl SubcTransport {
         &self,
         flow: &str,
         target: &RouteTarget,
+        action: &str,
     ) -> Result<Option<subc_client_rs::RouteHandle>, WireError> {
-        self.open_scoped_handle(
+        self.open_scoped_handle_with_budget(
             flow,
             target,
             None,
             BindIdentity::new("basal", format!("basal:flow:{flow}")),
+            None,
+            action == crate::catalog::EVENT_BODY_OP,
         )
         .map(Some)
     }
@@ -585,7 +588,7 @@ impl SubcTransport {
         identity: Option<&BindIdentity>,
         bind: BindIdentity,
     ) -> Result<subc_client_rs::RouteHandle, WireError> {
-        self.open_scoped_handle_with_budget(flow, target, identity, bind, None)
+        self.open_scoped_handle_with_budget(flow, target, identity, bind, None, false)
     }
 
     /// Custody bounds the entire open attempt, including a wait behind another
@@ -597,6 +600,7 @@ impl SubcTransport {
         identity: Option<&BindIdentity>,
         bind: BindIdentity,
         budget: Option<Duration>,
+        preserve_bind_refusal: bool,
     ) -> Result<subc_client_rs::RouteHandle, WireError> {
         let consumer = self.consumer()?;
         self.handle.block_on(async {
@@ -642,7 +646,14 @@ impl SubcTransport {
                 let handle = consumer
                     .open_route_scoped(target.clone(), bind, plan.scope.selector(), options)
                     .await
-                    .map_err(|e| bind_error(map_error(e), flow.starts_with("codemode:")))?;
+                    .map_err(|e| {
+                        // The event preamble needs the bind's code and message to
+                        // distinguish a refusal from an unavailable transport.
+                        if preserve_bind_refusal && let Some(body) = e.route_open_refusal() {
+                            return refusal(body.clone());
+                        }
+                        bind_error(map_error(e), flow.starts_with("codemode:"))
+                    })?;
                 let result = self
                     .routes
                     .lock()
@@ -673,7 +684,7 @@ impl SubcTransport {
         action: &str,
     ) -> Result<Value, WireError> {
         let result = match self
-            .scoped_handle(flow, &target)
+            .scoped_handle(flow, &target, action)
             .map_err(|e| contextual(e, module, action))?
         {
             Some(handle) => {
@@ -1502,6 +1513,7 @@ impl Transport for SubcTransport {
             Some(&options.identity),
             options.identity.clone(),
             Some(custody_deadline.saturating_duration_since(std::time::Instant::now())),
+            false,
         )?;
         // Custody requests carry no preset: the tool-provider role gives it
         // no meaning on these ops.
@@ -1967,6 +1979,7 @@ mod tests {
                     &RouteTarget::ManagementSurface {
                         module_id: "broca".into(),
                     },
+                    "echo",
                 )
             });
             received.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -1989,7 +2002,10 @@ mod tests {
             let target = RouteTarget::ManagementSurface {
                 module_id: "broca".into(),
             };
-            let handle = transport.scoped_handle("a", &target).unwrap().unwrap();
+            let handle = transport
+                .scoped_handle("a", &target, "echo")
+                .unwrap()
+                .unwrap();
             transport
                 .handle
                 .block_on(
@@ -2024,6 +2040,7 @@ mod tests {
                     &RouteTarget::ManagementSurface {
                         module_id: "broca".into(),
                     },
+                    "echo",
                 )
                 .unwrap()
                 .unwrap();
@@ -3109,6 +3126,46 @@ mod tests {
             assert_eq!(
                 opens.lock().unwrap()[2]["scope"],
                 serde_json::to_value(next.selector()).unwrap()
+            );
+        });
+    }
+
+    #[test]
+    fn event_body_bind_refusal_keeps_provider_code_and_message() {
+        with_scoped_transport(|transport, opens, calls, _| {
+            let module = "refuse-scope_owner_mismatch";
+            let mut scope = registered();
+            scope.selector.owner = crate::flow_scope::basal_principal();
+            scope.targets.insert(module.into());
+            let selector = serde_json::to_value(scope.selector.selector()).unwrap();
+            // Install the route-table entry that an accepted scope sync would publish.
+            transport
+                .routes
+                .lock()
+                .unwrap()
+                .configure("flow-a", Some(scope));
+
+            assert_eq!(
+                transport.management_for_flow(
+                    "flow-a",
+                    module,
+                    crate::catalog::EVENT_BODY_OP,
+                    json!({"event_key":"fixture"}),
+                ),
+                Err(WireError::Refused {
+                    code: "scope_owner_mismatch".into(),
+                    message: "opaque route refusal".into(),
+                })
+            );
+            let opens = opens.lock().unwrap();
+            assert_eq!(opens.len(), 1);
+            assert_eq!(opens[0]["scope"], selector);
+            assert!(
+                !calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(_, body)| { body["method"] == crate::catalog::EVENT_BODY_OP })
             );
         });
     }

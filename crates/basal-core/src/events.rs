@@ -382,7 +382,7 @@ pub fn prune_receipts(tx: &Transaction, now: i64) -> Result<usize> {
 }
 
 /// A run's saved body-fetch row: the body once fetched, the attempt count,
-/// the next retry time, and the provider's last refusal while retrying.
+/// the next retry time, and the last refusal while fetching it.
 type SavedBody = (Option<Vec<u8>>, i64, Option<i64>, Option<String>);
 
 /// Outcome before any script instruction executes. Retry times are durable,
@@ -675,7 +675,6 @@ impl Runtime {
             module: module.into(),
             op: op.into(),
         };
-        let first_provider_refusal = saved.as_ref().is_none_or(|(_, _, _, last)| last.is_none());
         let last_refusal = saved
             .as_ref()
             .and_then(|(_, _, _, refusal)| refusal.clone());
@@ -709,44 +708,28 @@ impl Runtime {
                 .dispatch_classified(&request, CallClass::Query),
             Err(refusal) => Err(TransportError::Refused(refusal)),
         };
-        if let Err(TransportError::Refused(refusal)) = &dispatched
-            && refusal.reason == basal_host::flow_refusal::RefusalReason::NoFlowScope
-        {
-            let should_warn = self.mark_event_scope_warning(&run.run_id);
-            if should_warn {
-                tracing::warn!(
-                    flow_id = %run.flow_id,
-                    run_id = %run.run_id,
-                    provider = %refusal.provider,
-                    reason = refusal.reason.as_str(),
-                    "event body fetch is waiting for the flow scope"
-                );
-            }
-        }
         let past_deadline = run
             .deadline_at
             .is_some_and(|deadline| self.config.clock.now_ms() >= deadline);
-        let mut provider_refusal = None;
-        let mut retry_after_ms = 0;
-        match dispatched {
+        let refusal = match dispatched {
             Ok(Dispatched::Completed(outcome)) => {
                 let reply: serde_json::Value = match serde_json::from_str(outcome.value.as_str()) {
                     Ok(reply) => reply,
                     Err(e) => return Ok(mismatch(e.to_string())),
                 };
                 if outcome.settlement == Settlement::Rejected || reply.get("error").is_some() {
-                    let code = provider_refusal_code(&reply);
-                    if !transient_body_refusal(&reply) || past_deadline {
-                        return Ok(Preamble::Failed {
-                            kind: code.into(),
-                            detail: reply.to_string(),
-                        });
-                    }
-                    retry_after_ms = reply.get("error").unwrap_or(&reply)["retry_after_ms"]
+                    let retry_after_ms = reply.get("error").unwrap_or(&reply)["retry_after_ms"]
                         .as_u64()
                         .unwrap_or(0);
-                    provider_refusal = Some((code.to_owned(), reply.to_string()));
-                } else if !past_deadline {
+                    Some((
+                        provider_refusal_code(&reply).to_owned(),
+                        reply.to_string(),
+                        transient_body_refusal(&reply),
+                        retry_after_ms,
+                    ))
+                } else if past_deadline {
+                    None
+                } else {
                     let body = match verify_body(&notice, &reply) {
                         Ok(body) => body,
                         Err(kind) => return Ok(mismatch(kind)),
@@ -765,14 +748,41 @@ impl Runtime {
                     return Ok(Preamble::Ready(trigger));
                 }
             }
-            Err(TransportError::Refused(refusal)) if !refusal.readiness() => {
-                return Ok(Preamble::Failed {
-                    kind: refusal.reason.as_str().into(),
-                    detail: refusal.message().into(),
-                });
+            Err(TransportError::Refused(refusal)) => {
+                let code = refusal.reason.as_str();
+                let message = refusal
+                    .message
+                    .as_deref()
+                    .unwrap_or_else(|| refusal.message());
+                Some((
+                    code.to_owned(),
+                    serde_json::json!({"code":code,"message":message,"detail":refusal.detail})
+                        .to_string(),
+                    refusal.readiness() || cortexkit_role_tool_provider::errors::is_transient(code),
+                    refusal.retry_after_ms.unwrap_or(0),
+                ))
             }
-            _ => {}
-        }
+            _ => None,
+        };
+        let (last_refusal, retry_after_ms) = match refusal {
+            Some((code, detail, retryable, retry_after_ms)) => {
+                if last_refusal.is_none() && self.mark_event_scope_warning(&run.run_id) {
+                    tracing::warn!(
+                        flow_id = %run.flow_id,
+                        run_id = %run.run_id,
+                        provider = %module,
+                        event_name = %name,
+                        reason = code.as_str(),
+                        "event body fetch was refused"
+                    );
+                }
+                if !retryable || past_deadline {
+                    return Ok(Preamble::Failed { kind: code, detail });
+                }
+                (Some(detail), retry_after_ms)
+            }
+            None => (last_refusal, 0),
+        };
         if past_deadline {
             let (kind, detail) = self
                 .event_body_deadline_failure(&run.run_id)?
@@ -799,30 +809,11 @@ impl Runtime {
             .now_ms()
             .saturating_add(i64::try_from(delay.as_millis()).unwrap_or(i64::MAX))
             .min(run.deadline_at.unwrap_or(i64::MAX));
-        {
-            self.save_staged_event_body(
-                run,
-                &notice.digest,
-                (
-                    None,
-                    attempt,
-                    Some(retry),
-                    provider_refusal
-                        .as_ref()
-                        .map(|(_, detail)| detail.clone())
-                        .or(last_refusal),
-                ),
-            )?;
-        }
-        if first_provider_refusal && let Some((code, _)) = provider_refusal {
-            tracing::warn!(
-                flow_id = %run.flow_id,
-                run_id = %run.run_id,
-                provider = %module,
-                reason = code.as_str(),
-                "event body fetch is waiting for the provider"
-            );
-        }
+        self.save_staged_event_body(
+            run,
+            &notice.digest,
+            (None, attempt, Some(retry), last_refusal),
+        )?;
         Ok(Preamble::Retry)
     }
 }
