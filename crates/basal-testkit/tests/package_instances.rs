@@ -309,7 +309,7 @@ impl basal_host::Catalog for WriterProbeCatalog {
         self.catalog.agent_known(agent)
     }
     fn agent_id(&self, agent: &str) -> Result<Option<String>, basal_host::transport::WireError> {
-        let conn = rusqlite::Connection::open(&self.store_path).unwrap();
+        let conn = basal_core::sqlite::open(&self.store_path).unwrap();
         conn.busy_timeout(std::time::Duration::ZERO).unwrap();
         assert!(
             conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK;").is_ok(),

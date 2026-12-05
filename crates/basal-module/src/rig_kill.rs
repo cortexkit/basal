@@ -21,7 +21,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use basal_core::hooks::{Boundary, Hooks, Step};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use basal_core::sqlite;
+use rusqlite::{OpenFlags, OptionalExtension};
 use serde::Deserialize;
 
 /// The environment variable naming the arming file.
@@ -95,17 +96,21 @@ impl RigKillHook {
     /// The hook armed by the file `$BASAL_RIG_KILL_FILE` names, or `None`
     /// when the variable is unset or empty. `store` is filled with the
     /// store's path when the module learns it.
-    pub fn from_env(store: Arc<OnceLock<PathBuf>>) -> Option<Self> {
-        let path = std::env::var_os(KILL_FILE_ENV).filter(|v| !v.is_empty())?;
-        Some(Self {
+    pub fn from_env(store: Arc<OnceLock<PathBuf>>) -> rusqlite::Result<Option<Self>> {
+        let Some(path) = std::env::var_os(KILL_FILE_ENV).filter(|v| !v.is_empty()) else {
+            return Ok(None);
+        };
+        // Report initialization errors at startup; hook callbacks are best-effort reads.
+        sqlite::initialize()?;
+        Ok(Some(Self {
             path: PathBuf::from(path),
             store,
-        })
+        }))
     }
 
     /// Resolve full run identity through the live/history union projection.
     fn flow_of(&self, run_id: &str) -> Option<String> {
-        let connection = Connection::open_with_flags(
+        let connection = sqlite::open_with_flags(
             self.store.get()?,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
@@ -164,7 +169,7 @@ impl Hooks for RigKillHook {
         }
         if matches!(boundary, Boundary::HostArrived { .. })
             && let Some(path) = self.store.get()
-            && let Ok(c) = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            && let Ok(c) = sqlite::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             && c.query_row(
                 "SELECT EXISTS(SELECT 1 FROM live_runs WHERE run_id=?1)",
                 [run_id],

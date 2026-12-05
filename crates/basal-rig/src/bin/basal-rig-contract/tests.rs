@@ -349,7 +349,7 @@ fn seeded_fixture_rejects_foreign_paths_and_symlinked_stores() {
 
 #[test]
 fn authorship_fingerprint_allows_only_the_one_author_cell() {
-    let c = rusqlite::Connection::open_in_memory().unwrap();
+    let c = basal_core::sqlite::open_in_memory().unwrap();
     c.execute_batch("CREATE TABLE flow_install(flow_id TEXT,version INTEGER,author_agent_id TEXT,code_hash TEXT);
         CREATE TABLE flow_install_grant(agent_id TEXT);
         INSERT INTO flow_install VALUES ('flow',1,NULL,'hash'),('other',1,NULL,'hash');

@@ -12,7 +12,7 @@ fn strings(conn: &Connection, sql: &str) -> Vec<String> {
 
 #[test]
 fn migration_50_preserves_outbox_and_admits_exact_lifecycle_event_set() {
-    let mut conn = Connection::open_in_memory().unwrap();
+    let mut conn = crate::sqlite::open_in_memory().unwrap();
     conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
     for migration in MIGRATIONS.iter().filter(|m| m.version <= 49) {
         conn.execute_batch(migration.statements).unwrap();

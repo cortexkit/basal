@@ -505,7 +505,7 @@ fn timestamps_normalize_utc_milliseconds_and_reject_finer_precision() {
 #[test]
 fn template_migration_preserves_persona_flow_run_state_and_foreign_keys() {
     use basal_core::schema::MIGRATIONS;
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    let conn = basal_core::sqlite::open_in_memory().unwrap();
     conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
     let migration = MIGRATIONS
         .iter()
@@ -588,7 +588,7 @@ fn admission_boundaries_are_not_manifest_input_fields() {
 #[test]
 fn lifecycle_migration_preserves_existing_instances_and_adds_outbox() {
     use basal_core::schema::MIGRATIONS;
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    let conn = basal_core::sqlite::open_in_memory().unwrap();
     conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
     for migration in MIGRATIONS.iter().filter(|m| m.version < 27) {
         conn.execute_batch(migration.statements).unwrap();

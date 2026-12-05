@@ -7,7 +7,7 @@ use serde_json::json;
 // These fixtures build partial schemas, not basal-core stores. They are
 // disposable and need no power-loss safety, just like Durability::throwaway.
 fn throwaway_connection(path: impl AsRef<std::path::Path>) -> Connection {
-    let connection = Connection::open(path).unwrap();
+    let connection = basal_core::sqlite::open(path).unwrap();
     connection
         .pragma_update(None, "synchronous", "OFF")
         .unwrap();

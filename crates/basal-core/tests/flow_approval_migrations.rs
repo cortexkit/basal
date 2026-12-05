@@ -34,6 +34,7 @@ impl Drop for TempDir {
 }
 
 fn v55(path: &Path) -> SqliteStore {
+    basal_core::sqlite::initialize().unwrap();
     let store = open_sqlite(&StorageDescriptor {
         module_id: "basal".into(),
         storage_namespace: "core".into(),

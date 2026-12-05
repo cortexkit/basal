@@ -1,9 +1,8 @@
 use basal_core::schema::MIGRATIONS;
-use rusqlite::Connection;
 
 #[test]
 fn phone_removal_migration_preserves_populated_history() {
-    let c = Connection::open_in_memory().unwrap();
+    let c = basal_core::sqlite::open_in_memory().unwrap();
     c.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
     for migration in MIGRATIONS.iter().filter(|m| m.version < 39) {
         c.execute_batch(migration.statements).unwrap();

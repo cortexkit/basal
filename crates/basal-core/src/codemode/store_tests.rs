@@ -569,7 +569,7 @@ fn migration_49_preserves_codemode_runs_and_defaults_value_head_to_null() {
             .unwrap()
     }
 
-    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+    let mut conn = crate::sqlite::open_in_memory().unwrap();
     conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
     for migration in crate::schema::MIGRATIONS.iter().filter(|m| m.version < 49) {
         conn.execute_batch(migration.statements).unwrap();
@@ -614,7 +614,7 @@ fn migration_49_preserves_codemode_runs_and_defaults_value_head_to_null() {
 
 #[test]
 fn withdrawn_migration_preserves_calls_model_children_and_finality() {
-    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+    let mut conn = crate::sqlite::open_in_memory().unwrap();
     conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
     for migration in crate::schema::MIGRATIONS.iter().filter(|m| m.version < 35) {
         conn.execute_batch(migration.statements).unwrap();
@@ -702,7 +702,7 @@ fn held_migration_backfills_person_waits_and_preserves_calls_children_and_trigge
     }
     const TRIGGERS: &str =
         "SELECT name, tbl_name, sql FROM sqlite_master WHERE type='trigger' ORDER BY name";
-    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+    let mut conn = crate::sqlite::open_in_memory().unwrap();
     conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
     for migration in crate::schema::MIGRATIONS.iter().filter(|m| m.version < 38) {
         conn.execute_batch(migration.statements).unwrap();

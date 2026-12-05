@@ -741,7 +741,7 @@ async fn flow_list_hides_ended_remind_at_instances() {
     let revoked = call(&route, args("revoked reminder")).await;
     let revoked_id = revoked["structuredContent"]["flow_id"].as_str().unwrap();
     {
-        let mut store = rusqlite::Connection::open(root.join("basal.db")).unwrap();
+        let mut store = basal_core::sqlite::open(root.join("basal.db")).unwrap();
         let tx = store.transaction().unwrap();
         assert!(
             basal_core::install::revoke(&tx, revoked_id, 1, "revoked for test", common::T0)

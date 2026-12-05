@@ -157,7 +157,6 @@ fn serve() -> ExitCode {
     tracing::info!("basal module starting");
     let daemon_capabilities = Arc::new(basal_host::subc_catalog::DaemonCapabilities::default());
     let catalog_capabilities = daemon_capabilities.clone();
-    let startup_store_path_cell = store_path_cell.clone();
     let install_settings_file =
         std::path::PathBuf::from(cortexkit_store_types::resolve_config_home())
             .join("cortexkit/basal.jsonc");
@@ -189,7 +188,6 @@ fn serve() -> ExitCode {
         }),
     )
     .with_daemon_capabilities(daemon_capabilities)
-    .with_startup_hooks(Box::new(move || runtime_hooks(&startup_store_path_cell)))
     .with_store_initializer(Box::new(move |_shared, _recovered| {
         // Store::open has created the private data directory by this point. Write the
         // catalog before the handler becomes ready.
@@ -204,6 +202,18 @@ fn serve() -> ExitCode {
         Ok(())
     }))
     .with_event_reader(event_transport);
+    #[cfg(feature = "rig-kill-hook")]
+    let handler = match basal_module::rig_kill::RigKillHook::from_env(store_path_cell) {
+        Ok(Some(hook)) => {
+            let hook = Arc::new(hook);
+            handler.with_startup_hooks(Box::new(move || hook.clone()))
+        }
+        Ok(None) => handler,
+        Err(error) => {
+            tracing::error!("cannot prepare the rig kill hook: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let handler = match install_settings_file
         .to_str()
         .filter(|_| install_settings_file.is_absolute())
@@ -242,21 +252,6 @@ fn production_config(
         engine: EngineConfig::default(),
         dry_run: DryRunConfig::new(scratch),
     }
-}
-
-/// The runtime's hooks: none in production. Only the isolated test rig's own
-/// build (feature `rig-kill-hook`, see `rig_kill`) adds a kill switch, which
-/// its crash test uses to end the process at a chosen runtime boundary.
-fn runtime_hooks(
-    store: &Arc<std::sync::OnceLock<std::path::PathBuf>>,
-) -> Arc<dyn basal_core::Hooks> {
-    #[cfg(feature = "rig-kill-hook")]
-    if let Some(hook) = basal_module::rig_kill::RigKillHook::from_env(store.clone()) {
-        return Arc::new(hook);
-    }
-    #[cfg(not(feature = "rig-kill-hook"))]
-    let _ = store;
-    Arc::new(NoHooks)
 }
 
 #[tokio::main]

@@ -1,9 +1,8 @@
 use super::MIGRATIONS;
-use rusqlite::Connection;
 
 #[test]
 fn migration_51_preserves_old_delivery_and_skips_historical_owner_notices() {
-    let conn = Connection::open_in_memory().unwrap();
+    let conn = crate::sqlite::open_in_memory().unwrap();
     for migration in MIGRATIONS.iter().filter(|m| m.version <= 50) {
         conn.execute_batch(migration.statements).unwrap();
     }

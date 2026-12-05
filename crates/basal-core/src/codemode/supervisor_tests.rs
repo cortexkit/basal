@@ -2272,7 +2272,7 @@ fn intent_to_entry_delay_is_not_provider_time_and_unentered_intents_have_no_dura
 
 #[test]
 fn entry_time_migration_preserves_old_calls_and_reinstalls_guards() {
-    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+    let mut conn = crate::sqlite::open_in_memory().unwrap();
     for migration in &crate::schema::MIGRATIONS[..17] {
         conn.execute_batch(migration.statements).unwrap();
     }
@@ -2978,7 +2978,7 @@ fn restart_leaves_an_expired_leftover_scope_alone() {
 
 #[test]
 fn tool_provider_migration_preserves_calls_and_schedules_legacy_scope_close() {
-    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+    let mut conn = crate::sqlite::open_in_memory().unwrap();
     conn.pragma_update(None, "foreign_keys", true).unwrap();
     for migration in &crate::schema::MIGRATIONS[..19] {
         conn.execute_batch(migration.statements).unwrap();

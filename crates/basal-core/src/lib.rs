@@ -107,6 +107,7 @@ mod secret_revocation;
 mod staged_runtime;
 #[cfg(any(test, feature = "test-support"))]
 pub use staged_runtime::fixtures::CallInspection;
+pub mod sqlite;
 pub mod state_epoch;
 pub mod store;
 mod stored_secret;

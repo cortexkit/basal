@@ -65,7 +65,7 @@ const EXPECTED_INDEXES: &[(&str, &str)] = &[
 ];
 
 fn populated_schema_11() -> Connection {
-    let conn = Connection::open_in_memory().unwrap();
+    let conn = crate::sqlite::open_in_memory().unwrap();
     conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
     for migration in MIGRATIONS.iter().filter(|m| m.version <= 11) {
         conn.execute_batch(migration.statements).unwrap();
@@ -205,7 +205,7 @@ fn additive_retention_indexes_preserve_populated_tables_in_every_state() {
 
 #[test]
 fn refusal_expression_preserves_run_id_text_affinity() {
-    let conn = Connection::open_in_memory().unwrap();
+    let conn = crate::sqlite::open_in_memory().unwrap();
     conn.execute_batch("CREATE TABLE runs(run_id TEXT PRIMARY KEY); INSERT INTO runs VALUES ('1'),('1.5'),('text'),('null'),('01'),('[1]'),('{\"a\":1}');").unwrap();
     // json_extract returns SQL NULL, integer, real or text. The explicit cast
     // must preserve the implicit TEXT affinity of comparison to runs.run_id.

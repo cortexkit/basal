@@ -1,9 +1,9 @@
 use super::*;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::OptionalExtension;
 
 #[test]
 fn install_id_migration_preserves_legacy_cards_and_backfills_before_retry() {
-    let mut conn = Connection::open_in_memory().unwrap();
+    let mut conn = crate::sqlite::open_in_memory().unwrap();
     for migration in MIGRATIONS.iter().filter(|m| m.version < 43) {
         conn.execute_batch(migration.statements).unwrap();
     }
@@ -51,7 +51,7 @@ fn install_id_migration_preserves_legacy_cards_and_backfills_before_retry() {
 
 #[test]
 fn decision_path_migration_preserves_all_legacy_intents_and_withdrawals() {
-    let conn = Connection::open_in_memory().unwrap();
+    let conn = crate::sqlite::open_in_memory().unwrap();
     for migration in MIGRATIONS.iter().filter(|m| m.version <= 18) {
         conn.execute_batch(migration.statements).unwrap();
     }
@@ -87,7 +87,7 @@ fn decision_path_migration_preserves_all_legacy_intents_and_withdrawals() {
 
 #[test]
 fn consent_only_migration_reraises_open_legacy_cards_and_refuses_legacy_paths() {
-    let conn = Connection::open_in_memory().unwrap();
+    let conn = crate::sqlite::open_in_memory().unwrap();
     conn.pragma_update(None, "foreign_keys", true).unwrap();
     for migration in MIGRATIONS
         .iter()
@@ -169,7 +169,7 @@ fn consent_only_migration_reraises_open_legacy_cards_and_refuses_legacy_paths() 
 
 #[test]
 fn install_request_migration_preserves_history_without_inventing_attempts() {
-    let conn = Connection::open_in_memory().unwrap();
+    let conn = crate::sqlite::open_in_memory().unwrap();
     conn.pragma_update(None, "foreign_keys", true).unwrap();
     for migration in MIGRATIONS
         .iter()

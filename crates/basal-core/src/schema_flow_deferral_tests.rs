@@ -2,7 +2,7 @@ use super::*;
 use rusqlite::{Connection, types::Value};
 
 fn old_store() -> Connection {
-    let conn = Connection::open_in_memory().unwrap();
+    let conn = crate::sqlite::open_in_memory().unwrap();
     conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
     for migration in MIGRATIONS.iter().filter(|m| m.version < 9) {
         conn.execute_batch(migration.statements).unwrap();

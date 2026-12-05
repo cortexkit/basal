@@ -259,7 +259,7 @@ fn describe_can_write_while_admission_is_attesting() {
         // A separate connection probes SQLite's actual write lock, with no
         // busy wait. Calling Store::write here could instead deadlock on the
         // store's connection mutex and hide the regression behind a timeout.
-        let mut connection = rusqlite::Connection::open(&path).unwrap();
+        let mut connection = crate::sqlite::open(&path).unwrap();
         connection
             .pragma_update(None, "synchronous", "OFF")
             .unwrap();
@@ -316,7 +316,7 @@ fn known_id_needs_no_write_lock_or_describe() {
             Ok(())
         })
         .unwrap();
-    let mut connection = rusqlite::Connection::open(path).unwrap();
+    let mut connection = crate::sqlite::open(path).unwrap();
     connection
         .pragma_update(None, "synchronous", "OFF")
         .unwrap();

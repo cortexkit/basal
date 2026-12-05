@@ -14,7 +14,7 @@ fn snapshot(conn: &Connection, table: &str) -> Vec<Vec<Value>> {
 
 #[test]
 fn stale_counter_migration_preserves_existing_event_health() {
-    let conn = Connection::open_in_memory().unwrap();
+    let conn = crate::sqlite::open_in_memory().unwrap();
     for migration in MIGRATIONS.iter().filter(|m| m.version < 40) {
         conn.execute_batch(migration.statements).unwrap();
     }
@@ -36,7 +36,7 @@ fn stale_counter_migration_preserves_existing_event_health() {
 
 #[test]
 fn additive_health_indexes_preserve_populated_tables_in_every_state() {
-    let conn = Connection::open_in_memory().unwrap();
+    let conn = crate::sqlite::open_in_memory().unwrap();
     conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
     for m in MIGRATIONS.iter().filter(|m| m.version <= 10) {
         conn.execute_batch(m.statements).unwrap();

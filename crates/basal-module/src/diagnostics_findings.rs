@@ -455,7 +455,7 @@ mod tests {
 
     #[test]
     fn sql_samples_do_not_render_omitted_rows() {
-        let c = rusqlite::Connection::open_in_memory().unwrap();
+        let c = basal_core::sqlite::open_in_memory().unwrap();
         let mut rendered = 0;
         let f = aggregate(&c, "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<1000) SELECT x FROM n ORDER BY x", [], finding("test","test","warn","test","test"), |r| { rendered += 1; let at: i64 = r.get(0)?; Ok((at,json!({"at":at}))) }, None).unwrap().unwrap();
         assert_eq!(rendered, SAMPLE_CAP);

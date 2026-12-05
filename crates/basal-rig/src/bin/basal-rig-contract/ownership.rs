@@ -220,7 +220,7 @@ fn seed_authorship(rig: &Rig, flow_id: &str, author: &str, core: &str) -> Result
     }
     super::seeded::no_store_handles(&path)?;
     let mut c =
-        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+        basal_core::sqlite::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
             .map_err(|e| e.to_string())?;
     let tx = c.transaction().map_err(|e| e.to_string())?;
     let before=tx.query_row("SELECT author_agent_id FROM flow_install WHERE flow_id=?1 AND version=1 AND revoked_at_ms IS NULL",[flow_id],|r|r.get::<_,Option<String>>(0)).map_err(|e|e.to_string())?;

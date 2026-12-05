@@ -58,7 +58,7 @@ fn head_scope(agent: &str) -> Option<ScopeStamp> {
 }
 
 fn read_db(live: &Live) -> rusqlite::Connection {
-    rusqlite::Connection::open_with_flags(&live.db_file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    basal_core::sqlite::open_with_flags(&live.db_file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .unwrap()
 }
 

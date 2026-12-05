@@ -1,7 +1,7 @@
 use super::*;
 
 fn database(version: u32) -> Connection {
-    let c = Connection::open_in_memory().unwrap();
+    let c = crate::sqlite::open_in_memory().unwrap();
     for m in crate::schema::MIGRATIONS
         .iter()
         .filter(|m| m.version <= version)

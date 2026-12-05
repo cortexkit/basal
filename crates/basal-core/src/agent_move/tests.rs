@@ -13,7 +13,7 @@ const BACK: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 /// A store at `version`, with the run-log tables the one-time cutover adds
 /// to every live store.
 fn migrated_to(version: u32) -> Connection {
-    let mut conn = Connection::open_in_memory().unwrap();
+    let mut conn = crate::sqlite::open_in_memory().unwrap();
     conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
     for migration in MIGRATIONS.iter().filter(|m| m.version <= version) {
         conn.execute_batch(migration.statements).unwrap();

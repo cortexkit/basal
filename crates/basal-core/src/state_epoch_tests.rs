@@ -320,7 +320,7 @@ fn epoch_reset_preserves_token_rate_and_runtime_records() {
 
 #[test]
 fn epoch_migration_defaults_existing_kv_to_one_without_changing_it() {
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    let conn = crate::sqlite::open_in_memory().unwrap();
     for m in basal_core::schema::MIGRATIONS
         .iter()
         .filter(|m| m.version < 29)

@@ -13,7 +13,7 @@ fn rows(conn: &Connection, table: &str, columns: usize) -> Vec<Vec<Value>> {
 
 #[test]
 fn additive_package_migration_preserves_rows_in_every_schema_nine_table() {
-    let mut conn = Connection::open_in_memory().unwrap();
+    let mut conn = crate::sqlite::open_in_memory().unwrap();
     conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
     for m in MIGRATIONS.iter().filter(|m| m.version <= 9) {
         conn.execute_batch(m.statements).unwrap();

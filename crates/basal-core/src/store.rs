@@ -160,6 +160,7 @@ impl Store {
         durability: Durability,
         after_bootstrap: impl FnOnce() -> Result<()>,
     ) -> Result<Self> {
+        crate::sqlite::initialize()?;
         let inner = open_sqlite(&descriptor(path, storage_namespace)).map_err(backend)?;
         let overview_changes =
             std::sync::Arc::new(crate::overview_changes::OverviewChanges::default());
@@ -470,7 +471,7 @@ mod tests {
 
     #[test]
     fn sqlite_unsigned_values_are_checked_at_the_boundary() {
-        let conn = Connection::open_in_memory().unwrap();
+        let conn = crate::sqlite::open_in_memory().unwrap();
         let max = u64::try_from(i64::MAX).unwrap();
         assert_eq!(
             conn.query_row("SELECT ?1", [sqlite_integer(max).unwrap()], |row| {
@@ -527,6 +528,7 @@ mod approval_migrations {
         ));
         let db = path.join("store.db");
         {
+            crate::sqlite::initialize().unwrap();
             let inner = open_sqlite(&descriptor(&db, STORE_OWNER_NAMESPACE)).unwrap();
             // Only the shared version ledger committed, not the meta table.
             assert_eq!(inner.migrate(NAMESPACE, &[]).unwrap().recorded, 0);
@@ -543,7 +545,7 @@ mod approval_migrations {
             Err(CoreError::Cut)
         ));
         {
-            let conn = Connection::open(&db).unwrap();
+            let conn = crate::sqlite::open(&db).unwrap();
             assert!(has_table(&conn, "meta").unwrap());
             assert!(!has_table(&conn, "flows").unwrap());
             assert_no_import_marker(&conn);
@@ -588,6 +590,7 @@ mod approval_migrations {
         ));
         let db = path.join("store.db");
         {
+            crate::sqlite::initialize().unwrap();
             let inner = open_sqlite(&descriptor(&db, STORE_OWNER_NAMESPACE)).unwrap();
             inner.migrate(NAMESPACE, &[OLD_BOOTSTRAP]).unwrap();
         }

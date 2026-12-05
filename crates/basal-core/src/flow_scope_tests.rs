@@ -76,7 +76,7 @@ impl ScopeDaemon {
     }
 
     fn writer_probe(&self) -> rusqlite::Connection {
-        let conn = rusqlite::Connection::open(&self.database).unwrap();
+        let conn = crate::sqlite::open(&self.database).unwrap();
         conn.busy_timeout(std::time::Duration::ZERO).unwrap();
         conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK;")
             .expect("no scope network call may run while Basal holds the store writer");

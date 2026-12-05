@@ -29,7 +29,7 @@ impl Transport for ProviderProbe {
         call_key: &str,
     ) -> Result<Value, WireError> {
         if let Some(path) = self.store.lock().unwrap().as_ref() {
-            let conn = rusqlite::Connection::open(path).unwrap();
+            let conn = basal_core::sqlite::open(path).unwrap();
             conn.busy_timeout(std::time::Duration::ZERO).unwrap();
             assert!(
                 conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK;").is_ok(),

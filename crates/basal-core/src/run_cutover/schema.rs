@@ -1607,7 +1607,7 @@ mod version_event_migration_tests {
 
     #[test]
     fn v60_preserves_every_row_of_populated_v59() {
-        let mut db = Connection::open_in_memory().unwrap();
+        let mut db = crate::sqlite::open_in_memory().unwrap();
         db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
         let v60 = MIGRATIONS.iter().position(|m| m.version == 60).unwrap();
         let (previous, from_v60) = MIGRATIONS.split_at(v60);
@@ -1678,7 +1678,7 @@ mod version_event_migration_tests {
 
     #[test]
     fn v61_preserves_and_backfills_template_instances() {
-        let mut db = Connection::open_in_memory().unwrap();
+        let mut db = crate::sqlite::open_in_memory().unwrap();
         db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
         let v61 = MIGRATIONS.iter().position(|m| m.version == 61).unwrap();
         for migration in &MIGRATIONS[..v61] {

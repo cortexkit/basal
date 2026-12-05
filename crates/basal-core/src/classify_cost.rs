@@ -375,7 +375,7 @@ mod tests {
     use serde_json::json;
 
     fn migrated() -> Connection {
-        let conn = Connection::open_in_memory().unwrap();
+        let conn = crate::sqlite::open_in_memory().unwrap();
         for migration in crate::schema::MIGRATIONS {
             conn.execute_batch(migration.statements).unwrap();
         }

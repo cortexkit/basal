@@ -3,7 +3,7 @@ use rusqlite::{Connection, types::Value};
 
 #[test]
 fn v62_adds_persona_storage_without_rewriting_existing_rows() {
-    let mut db = Connection::open_in_memory().unwrap();
+    let mut db = crate::sqlite::open_in_memory().unwrap();
     db.pragma_update(None, "foreign_keys", true).unwrap();
     let v62 = MIGRATIONS.iter().position(|m| m.version == 62).unwrap();
     let (previous, from_v62) = MIGRATIONS.split_at(v62);

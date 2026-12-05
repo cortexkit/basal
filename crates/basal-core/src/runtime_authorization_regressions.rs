@@ -11,7 +11,7 @@ use serde_json::json;
 use crate::*;
 
 pub(crate) fn connection() -> Connection {
-    let conn = Connection::open_in_memory().unwrap();
+    let conn = crate::sqlite::open_in_memory().unwrap();
     for migration in schema::MIGRATIONS {
         conn.execute_batch(migration.statements).unwrap();
     }

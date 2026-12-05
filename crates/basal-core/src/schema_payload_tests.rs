@@ -6,7 +6,7 @@ use rusqlite::{Connection, params};
 
 #[test]
 fn migration_47_preserves_populated_history_and_in_progress_replay() {
-    let mut conn = Connection::open_in_memory().unwrap();
+    let mut conn = crate::sqlite::open_in_memory().unwrap();
     conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
     for m in MIGRATIONS.iter().filter(|m| m.version < 47) {
         conn.execute_batch(m.statements).unwrap();
@@ -215,7 +215,7 @@ fn migration_47_preserves_populated_history_and_in_progress_replay() {
 
 #[test]
 fn migration_47_preserves_deleted_mailbox_sequence_and_refuses_conflicting_code() {
-    let mut conn = Connection::open_in_memory().unwrap();
+    let mut conn = crate::sqlite::open_in_memory().unwrap();
     conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
     for m in MIGRATIONS.iter().filter(|m| m.version < 47) {
         conn.execute_batch(m.statements).unwrap();

@@ -8,7 +8,7 @@ use rusqlite::{Connection, params};
 
 /// A connection with the schema migrated up to, not including, `upto`.
 fn migrated(upto: u32) -> Connection {
-    let conn = Connection::open_in_memory().expect("memory db");
+    let conn = basal_core::sqlite::open_in_memory().expect("memory db");
     for m in MIGRATIONS.iter().filter(|m| m.version < upto) {
         conn.execute_batch(m.statements)
             .unwrap_or_else(|e| panic!("migration {}: {e}", m.version));

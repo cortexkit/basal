@@ -1130,7 +1130,7 @@ fn provider_body_retries_preserve_the_last_code_at_the_deadline() {
 
 #[test]
 fn body_refusal_migration_preserves_existing_fetch_journal() {
-    let c = rusqlite::Connection::open_in_memory().unwrap();
+    let c = crate::sqlite::open_in_memory().unwrap();
     c.execute_batch("PRAGMA foreign_keys=ON").unwrap();
     for migration in crate::schema::MIGRATIONS.iter().filter(|m| m.version < 46) {
         c.execute_batch(migration.statements).unwrap();
@@ -1572,7 +1572,7 @@ fn package_instance_first_approval_survives_version_changes() {
 
 #[test]
 fn migration_22_backfills_first_approval_without_using_latest_version_time() {
-    let c = rusqlite::Connection::open_in_memory().unwrap();
+    let c = crate::sqlite::open_in_memory().unwrap();
     c.execute_batch("PRAGMA foreign_keys=ON").unwrap();
     for m in crate::schema::MIGRATIONS.iter().filter(|m| m.version < 22) {
         c.execute_batch(m.statements).unwrap();

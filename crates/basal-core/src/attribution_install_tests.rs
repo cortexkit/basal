@@ -3,7 +3,7 @@ use serde_json::json;
 
 #[test]
 fn attribution_flow_approval_is_atomic_and_owner_changes_supersede() {
-    let mut c = rusqlite::Connection::open_in_memory().unwrap();
+    let mut c = crate::sqlite::open_in_memory().unwrap();
     for m in crate::schema::MIGRATIONS {
         c.execute_batch(m.statements).unwrap();
     }

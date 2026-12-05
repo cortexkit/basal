@@ -43,7 +43,7 @@ fn initial_meta() -> Meta {
 }
 
 fn legacy() -> Connection {
-    let conn = Connection::open_in_memory().unwrap();
+    let conn = crate::sqlite::open_in_memory().unwrap();
     conn.pragma_update(None, "foreign_keys", true).unwrap();
     for m in MIGRATIONS {
         conn.execute_batch(m.statements).unwrap();
@@ -61,6 +61,7 @@ fn install_card_retry_migration_preserves_populated_store() {
         .expect("install card retry migration");
     let dir = crate::test_support::timestamp_scratch("run-store-sql", "install-card-upgrade");
     let path = dir.join("core.db");
+    crate::sqlite::initialize().unwrap();
     let old = cortexkit_store::open_sqlite(&StorageDescriptor {
         module_id: "basal".into(),
         storage_namespace: "core".into(),
@@ -311,6 +312,7 @@ fn production_open_keeps_the_legacy_schema_and_meta() {
     drop(store);
     // The production open applied the whole chain: the store records the
     // newest migration.
+    crate::sqlite::initialize().unwrap();
     let reopened = cortexkit_store::open_sqlite(&cortexkit_store_types::StorageDescriptor {
         module_id: "basal".into(),
         storage_namespace: "core".into(),
@@ -422,7 +424,7 @@ fn run_history_completion_index_on_reopen() {
 
 #[test]
 fn migration_65_preserves_populated_v64_instances_without_a_maker() {
-    let conn = Connection::open_in_memory().unwrap();
+    let conn = crate::sqlite::open_in_memory().unwrap();
     conn.pragma_update(None, "foreign_keys", true).unwrap();
     let at = MIGRATIONS.iter().position(|m| m.version == 65).unwrap();
     let (earlier, from_v65) = MIGRATIONS.split_at(at);
@@ -483,7 +485,7 @@ fn migration_65_preserves_populated_v64_instances_without_a_maker() {
 
 #[test]
 fn migration_66_preserves_populated_v65_persona_bindings_without_a_title() {
-    let conn = Connection::open_in_memory().unwrap();
+    let conn = crate::sqlite::open_in_memory().unwrap();
     conn.pragma_update(None, "foreign_keys", true).unwrap();
     let at = MIGRATIONS.iter().position(|m| m.version == 66).unwrap();
     let (earlier, from_v66) = MIGRATIONS.split_at(at);
@@ -533,7 +535,7 @@ fn migration_66_preserves_populated_v65_persona_bindings_without_a_title() {
 fn migration_63_adds_a_nullable_codemode_target_to_populated_v62() {
     use crate::codemode::store::{self, CallStart, NewRun};
 
-    let mut conn = Connection::open_in_memory().unwrap();
+    let mut conn = crate::sqlite::open_in_memory().unwrap();
     conn.pragma_update(None, "foreign_keys", true).unwrap();
     let at = MIGRATIONS.iter().position(|m| m.version == 63).unwrap();
     let (earlier, from_v63) = MIGRATIONS.split_at(at);
@@ -594,7 +596,7 @@ fn migration_63_adds_a_nullable_codemode_target_to_populated_v62() {
 
 #[test]
 fn migration_64_keeps_populated_v63_holds_and_admits_archived_ones() {
-    let conn = Connection::open_in_memory().unwrap();
+    let conn = crate::sqlite::open_in_memory().unwrap();
     conn.pragma_update(None, "foreign_keys", true).unwrap();
     let at = MIGRATIONS.iter().position(|m| m.version == 64).unwrap();
     let (earlier, from_v64) = MIGRATIONS.split_at(at);
@@ -674,7 +676,7 @@ fn migration_64_keeps_populated_v63_holds_and_admits_archived_ones() {
 
 #[test]
 fn migration_54_preserves_v53_late_feeds_and_indexes_due_probes() {
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    let conn = crate::sqlite::open_in_memory().unwrap();
     for migration in MIGRATIONS.iter().filter(|migration| migration.version < 54) {
         conn.execute_batch(migration.statements).unwrap();
     }
@@ -1412,7 +1414,7 @@ fn settled_receipts_share_history_and_late_settlement_moves_atomically() {
 
 #[test]
 fn consent_filing_migration_preserves_cards_and_owes_existing_cursor_ack() {
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    let conn = crate::sqlite::open_in_memory().unwrap();
     for migration in MIGRATIONS.iter().filter(|migration| migration.version < 59) {
         conn.execute_batch(migration.statements).unwrap();
     }
