@@ -776,6 +776,17 @@ declared bounds or enum values. A parameter includes `title` and an enum
 includes a `labels` map from values to display text when declared. Packages
 without parameters have `params: []`.
 
+`requires.modules` is the sorted, de-duplicated list of external module IDs
+explicitly named in the newest approved manifest's op grants (`ops[].module`)
+and event triggers (`trigger.events[].module`). It is `[]` when there are no
+fixed external requirements. Module settings written as `$params.*` are left
+out because they are chosen per instance. The list omits Basal itself and
+Prefrontal (including its legacy name `prefrontal-core`) because both are
+always present. It also excludes sinks, which describe output delivery, and
+`private_content_providers`, which are for Model Runner routing rather than
+module calls made by the template. Clients compare these IDs with the daemon
+catalog themselves; `flow.templates` does not report module availability.
+
 `copies` counts live instances across all versions of that name. Removed and
 expired copies do not count; disabled copies do. `made_by.agents: true` means
 the approved version has a template parameter declaration and is eligible for

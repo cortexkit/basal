@@ -11,6 +11,7 @@ mod source;
 mod target;
 pub(crate) use publisher::ScopeProgress;
 pub use publisher::{ScopeIssue, ScopePublisher};
+pub use source::template_required_modules;
 
 const LIVE_RUN_VERSIONS_SQL: &str = "SELECT DISTINCT flow_version FROM live_runs WHERE flow_id=?1";
 const OPEN_OBLIGATION_VERSIONS_SQL: &str = "SELECT DISTINCT h.flow_version FROM run_history h JOIN obligations o USING(run_id) WHERE h.flow_id=?1 AND o.state<>'settled'";

@@ -536,6 +536,8 @@ fn display_title(
 struct TemplateListing {
     #[serde(default, deserialize_with = "parameter_rows")]
     params: Vec<Value>,
+    #[serde(flatten)]
+    manifest_fields: Value,
 }
 
 fn parameter_rows<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Value>, D::Error> {
@@ -596,6 +598,7 @@ fn templates(c: &rusqlite::Connection, now: i64) -> basal_core::Result<Vec<Value
             Manifest::parse_stored(&text).map_err(|e| CoreError::Corrupt(e.to_string()))?;
         let listing: TemplateListing =
             serde_json::from_str(&text).map_err(|e| CoreError::Corrupt(e.to_string()))?;
+        let modules = basal_core::flow_scope::template_required_modules(&listing.manifest_fields)?;
         let mut made_by = json!({});
         if basal_core::templates::agent_instantiable(&manifest) {
             made_by["agents"] = json!(true);
@@ -616,7 +619,8 @@ fn templates(c: &rusqlite::Connection, now: i64) -> basal_core::Result<Vec<Value
             made_by["persona_titles"] = json!(titles);
         }
         let mut entry = json!({"name":name,"version":version,"title":manifest.title,
-            "purpose":manifest.purpose,"params":listing.params,"copies":copies,"made_by":made_by});
+            "purpose":manifest.purpose,"params":listing.params,"copies":copies,"made_by":made_by,
+            "requires":{"modules":modules}});
         if let Some(icon) = display_icon(&manifest) {
             entry["icon"] = json!(icon);
         }

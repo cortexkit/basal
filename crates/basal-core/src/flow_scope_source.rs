@@ -252,11 +252,63 @@ pub(super) fn target_modules(
     {
         targets.insert("cerebellum".into());
     }
+    let add_target = |module: &str| {
+        let module = if let Some((bindings, name)) = bindings.zip(module.strip_prefix("$params.")) {
+            bindings[name].as_str()
+                .filter(|value| !value.is_empty() && !value.starts_with("$params."))
+                .ok_or_else(|| refused("flow_scope_param_invalid", format!("the flow's `{name}` setting must name a module; this instance has no usable value for it, so its scope stays withdrawn until the setting is bound")))?
+        } else {
+            module
+        };
+        targets.insert(canonical_module(module).into());
+        Ok(())
+    };
+    visit_granted_modules(|path| manifest.pointer(path), add_target)?;
+    if targets.len() > 16 {
+        return Err(refused(
+            "flow_scope_too_many_targets",
+            format!("flow needs {} target modules; maximum is 16", targets.len()),
+        ));
+    }
+    Ok(targets)
+}
+
+/// Fixed external modules named in a validated, approved template manifest.
+pub fn template_required_modules(manifest: &Value) -> Result<BTreeSet<String>> {
+    let mut modules = BTreeSet::new();
+    visit_granted_modules(
+        |path| manifest.pointer(path).filter(|entries| !entries.is_null()),
+        |module| {
+            let module = canonical_module(module);
+            if !matches!(module, "basal" | basal_host::core_identity::CORE_MODULE)
+                && !crate::templates::is_placeholder(module)
+            {
+                modules.insert(module.into());
+            }
+            Ok(())
+        },
+    )
+    .map_err(|error| CoreError::Corrupt(format!("approved template module grants: {error:?}")))?;
+    Ok(modules)
+}
+
+fn canonical_module(module: &str) -> &str {
+    if module == crate::manifest::LEGACY_PREFRONTAL {
+        basal_host::core_identity::CORE_MODULE
+    } else {
+        module
+    }
+}
+
+fn visit_granted_modules<'a>(
+    entries_at: impl Fn(&str) -> Option<&'a Value>,
+    mut visit: impl FnMut(&str) -> std::result::Result<(), WireError>,
+) -> std::result::Result<(), WireError> {
     for (path, field, entry) in [
         ("/ops", "ops", "op"),
         ("/trigger/events", "trigger.events", "event trigger"),
     ] {
-        let Some(entries) = manifest.pointer(path) else {
+        let Some(entries) = entries_at(path) else {
             continue;
         };
         let entries = entries.as_array().ok_or_else(|| {
@@ -275,27 +327,8 @@ pub(super) fn target_modules(
                         format!("each {entry} needs a target module"),
                     )
                 })?;
-            let module = if let Some((bindings, name)) =
-                bindings.zip(module.strip_prefix("$params."))
-            {
-                bindings[name].as_str()
-                    .filter(|value| !value.is_empty() && !value.starts_with("$params."))
-                    .ok_or_else(|| refused("flow_scope_param_invalid", format!("the flow's `{name}` setting must name a module; this instance has no usable value for it, so its scope stays withdrawn until the setting is bound")))?
-            } else {
-                module
-            };
-            targets.insert(if module == "prefrontal-core" {
-                basal_host::core_identity::CORE_MODULE.into()
-            } else {
-                module.into()
-            });
+            visit(module)?;
         }
     }
-    if targets.len() > 16 {
-        return Err(refused(
-            "flow_scope_too_many_targets",
-            format!("flow needs {} target modules; maximum is 16", targets.len()),
-        ));
-    }
-    Ok(targets)
+    Ok(())
 }

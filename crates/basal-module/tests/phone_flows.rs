@@ -1372,6 +1372,54 @@ fn migrated_existing_instance_omits_maker_even_after_ensure() {
 }
 
 #[test]
+fn templates_lists_only_fixed_external_module_requirements() {
+    let f = setup("phone-template-requirements");
+    let mut fixed = events_manifest("fixed-modules");
+    fixed["ops"] = json!([{"module":"plexus","op":"pull_request.get"}]);
+
+    let mut parameterized = events_manifest("parameterized-module");
+    parameterized["trigger"]["events"][0]["module"] = json!("$params.module");
+    parameterized["ops"] = json!([{"module":"$params.module","op":"pull_request.get"}]);
+    parameterized["params"] = json!({"module":{"type":"enum","values":["plexus","mock"]}});
+    parameterized["template"] = json!({"max_per_agent":4,"max_lifetime":"1d"});
+
+    let mut local = events_manifest("local-only");
+    local["trigger"] = json!({"events":null,"schedule":{"interval":"1h","missed":"skip"}});
+    local["ops"] = json!([
+        {"module":"basal","op":"flow.details"},
+        {"module":"prefrontal-core","op":"board.read"},
+        {"module":"prefrontal","op":"board.read"}
+    ]);
+    local["private_content_providers"] = json!(["provider-only"]);
+    local["llm"] = json!({});
+
+    for manifest in [fixed, parameterized, local] {
+        basal_core::test_support::seed_stored_version(
+            &f.module.rt,
+            "return 1;",
+            &manifest.to_string(),
+            true,
+        )
+        .unwrap();
+    }
+
+    let reply = op(&f, "flow.templates", json!({}));
+    let rows = reply["templates"].as_array().unwrap();
+    let requirements: BTreeMap<_, _> = rows
+        .iter()
+        .map(|row| (row["name"].as_str().unwrap(), &row["requires"]))
+        .collect();
+    assert_eq!(
+        requirements,
+        BTreeMap::from([
+            ("fixed-modules", &json!({"modules":["plexus"]})),
+            ("local-only", &json!({"modules":[]})),
+            ("parameterized-module", &json!({"modules":[]})),
+        ])
+    );
+}
+
+#[test]
 fn templates_lists_newest_approved_versions_and_live_copies_by_maker() {
     let f = setup("phone-templates-catalog");
     let ensure = register_persona(&f, None);

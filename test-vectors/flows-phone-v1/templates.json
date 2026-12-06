@@ -10,6 +10,12 @@
       "name": "phone-persona",
       "params": [],
       "purpose": "A test flow.",
+      "requires": {
+        "modules": [
+          "mock",
+          "plexus"
+        ]
+      },
       "title": null,
       "version": 1
     },
@@ -52,6 +58,12 @@
         }
       ],
       "purpose": "A test flow.",
+      "requires": {
+        "modules": [
+          "mock",
+          "plexus"
+        ]
+      },
       "title": null,
       "version": 2
     }
