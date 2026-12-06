@@ -157,7 +157,7 @@ fn growth_is_recomputed_when_the_approved_baseline_changes_before_decide() {
             REGISTRAR,
             SCRIPT,
             &manifest(3, &["echo", "fail"]),
-            None,
+            (None, None),
             Some(&persona()),
             || {
                 rt.approve_package_fixture(PACKAGE, 2).unwrap();

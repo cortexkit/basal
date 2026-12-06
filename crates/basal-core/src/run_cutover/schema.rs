@@ -494,6 +494,10 @@ INSERT OR IGNORE INTO package_tool_policies(package,version,module,op,policy)
                      CREATE INDEX codemode_tool_calls_withdrawal_result ON codemode_tool_calls(run_id)
                          WHERE json_type(withdrawal,'$.result') IS NOT NULL;",
     },
+    Migration {
+        version: 68,
+        statements: include_str!("catalog_card_approvals_v68.sql"),
+    },
 ];
 
 // A worker run (a codemode run asked for by a worker session, such as a mason,

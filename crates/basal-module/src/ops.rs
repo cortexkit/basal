@@ -17,7 +17,7 @@
 //! | `flow.instantiate` | yes, with `agent_id` | no | for itself only | for itself only | yes, with `agent_id` |
 //! | `flow.instance.end` | any template instance | no | own template instances | no | any template instance |
 //! | `package.register` | yes | no | no | no | yes |
-//! | `package.get`, `package.catalog_status` | no | no | no | no | yes |
+//! | `package.get`, `package.catalog_status`, `flow.card_preview` | no | no | no | no | yes |
 //! | `flow.instance.ensure`, `flow.instance.remove` | no | no | no | no | yes |
 //! | `attribution.read` | no | no | no | no | no (only attested `reserved:astrocyte`) |
 //!
@@ -73,6 +73,9 @@ use crate::module::Module;
 mod copy_display;
 #[path = "phone_flows.rs"]
 mod phone_flows;
+
+#[path = "catalog_card.rs"]
+mod catalog_card;
 
 #[derive(Default)]
 pub(crate) struct FlowListText {
@@ -543,6 +546,7 @@ impl Module {
             | "flow.instance.ensure"
             | "flow.instance.remove" => self.op_package(caller, method, params),
             "package.catalog_status" => self.op_package_catalog_status(caller, params),
+            "flow.card_preview" => self.op_card_preview(caller, params),
             "flow.instantiate" => self.op_instantiate(caller, params),
             "flow.instance.end" => self.op_end_instance(caller, params),
             "flow.instance.live" => self.op_live_instances(caller, params),
@@ -854,6 +858,8 @@ impl Module {
             script: String,
             manifest: String,
             catalog: Option<basal_core::packages::CatalogRegistration>,
+            catalog_card: Option<catalog_card::CatalogCardSource>,
+            agent_id: Option<String>,
             #[serde(default, deserialize_with = "decode_persona")]
             persona: Option<Persona>,
         }
@@ -897,29 +903,70 @@ impl Module {
                             return Err(invalid_params("catalog must be an object"));
                         }
                     }
+                    if params.get("catalog_card").is_some() && *caller != Caller::Core {
+                        return Err(invalid_params("only core may supply catalog_card"));
+                    }
+                    let sent_agent = params.get("agent_id").is_some();
                     let p: Register = serde_json::from_value(params).map_err(invalid_params)?;
+                    if sent_agent
+                        && (p.catalog_card.is_none()
+                            || p.agent_id.as_deref().is_none_or(str::is_empty))
+                    {
+                        return Err(invalid_params(
+                            "agent_id must be a nonempty string and requires catalog_card",
+                        ));
+                    }
                     Ok((registrar, p))
                 })()
                 .map_err(|error| add_persona_if_sent(error, sent_persona))?;
+                // Entorhinal may be unavailable. Resolve on Basal's unscoped route
+                // before registration takes a store lock, then fall back as usual.
+                let card = p
+                    .catalog_card
+                    .and_then(|source| self.read_catalog_card(source, p.agent_id));
                 let registered = self
                     .rt
-                    .register_package_with_persona(
+                    .register_package_with_catalog_card(
                         registrar,
                         &p.script,
                         &p.manifest,
                         p.catalog.as_ref(),
                         p.persona.as_ref(),
+                        card.as_ref(),
                     )
                     .map_err(|e| self.package_request_error(e, sent_persona))?;
                 self.rt
                     .recheck_moved_flows_after(None, Some(&registered.package));
-                let filing = self.file_package_card_inner(
-                    &registered.package,
-                    registered.version,
-                    &registered.code_hash,
-                    registered.new,
-                    registered.validated_for_card,
-                );
+                let filing = if let Some(card_id) = registered.scoped_catalog_card_id {
+                    self.install_filer
+                        .finish_filing(
+                            InstallKind::Package,
+                            &registered.package,
+                            registered.version,
+                            &registered.code_hash,
+                            registered.new,
+                            Filing::Approved {
+                                card: None,
+                                approval: json!({"kind":"catalog_card","card_id":card_id}),
+                            },
+                        )
+                        .map(|mut reply| {
+                            reply
+                                .as_object_mut()
+                                .expect("install reply is an object")
+                                .remove("flow_id");
+                            reply["package"] = json!(registered.package);
+                            reply
+                        })
+                } else {
+                    self.file_package_card_inner(
+                        &registered.package,
+                        registered.version,
+                        &registered.code_hash,
+                        registered.new,
+                        registered.validated_for_card,
+                    )
+                };
                 let Some(mut status) = registered.persona else {
                     return filing;
                 };
@@ -1622,6 +1669,16 @@ impl InstallFiler {
         id: &str,
         version: u32,
     ) -> Result<CardVersions, OpError> {
+        self.card_versions_with_input(kind, id, version, None)
+    }
+
+    fn card_versions_with_input(
+        &self,
+        kind: InstallKind,
+        id: &str,
+        version: u32,
+        input: Option<(&str, &str)>,
+    ) -> Result<CardVersions, OpError> {
         self.rt.store().read(|conn| {
             let (current, prior, earlier) = match kind {
                 InstallKind::Flow => (
@@ -1635,7 +1692,10 @@ impl InstallFiler {
                     card_render::earlier_package_version(conn, id, version)?,
                 ),
             };
-            let (manifest, script) = conn.query_row(current, rusqlite::params![id,version], |r| Ok((r.get(0)?,r.get(1)?)))?;
+            let (manifest, script) = match input {
+                Some((manifest, script)) => (manifest.to_owned(), script.to_owned()),
+                None => conn.query_row(current, rusqlite::params![id,version], |r| Ok((r.get(0)?,r.get(1)?)))?,
+            };
             let approved = conn.query_row(prior, rusqlite::params![id,version], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
             Ok(CardVersions { manifest, script, earlier, approved })
         }).map_err(|e| self.core_error(e))
@@ -1748,7 +1808,10 @@ impl InstallFiler {
             .and_then(|c| serde_json::from_str(&c.card).ok())
             .unwrap_or(Value::Null);
         let no_card = approval.as_ref().is_some_and(|approval| {
-            matches!(approval["kind"].as_str(), Some("policy" | "persona"))
+            matches!(
+                approval["kind"].as_str(),
+                Some("policy" | "persona" | "catalog_card")
+            )
         });
         let mut reply = json!({
             "flow_id": id, "version": version, "code_hash": code_hash_hex(hash),

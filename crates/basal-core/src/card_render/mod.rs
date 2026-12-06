@@ -196,6 +196,60 @@ pub fn package(input: &CardInput<'_>) -> Result<Value, RenderError> {
     render(input, None)
 }
 
+/// Text surface for the package presentation embedded in a catalog card.
+pub fn package_section(
+    version: Version<'_>,
+    history: History<'_>,
+    catalog: &[Value],
+) -> Result<String, RenderError> {
+    let Prepared { presentation, .. } = prepare(version, &history, catalog, None)?;
+    let mut lines = vec![presentation.title, presentation.prompt];
+    let fact_line = |fact: Fact| format!("{}: {}", fact.label, fact.value);
+    lines.extend(presentation.facts.into_iter().map(fact_line));
+    for preview in [presentation.explanation, presentation.changes]
+        .into_iter()
+        .flatten()
+    {
+        lines.push(format!("{}: {}", preview.label, preview.text));
+    }
+    lines.extend(presentation.warnings.into_iter().flatten());
+    if let Some(capabilities) = presentation.capabilities {
+        lines.extend(capabilities.rows.into_iter().map(fact_line));
+    }
+    if let Some(comparison) = presentation.comparison {
+        lines.push(comparison.against);
+        for row in comparison.rows {
+            let change = match (row.before, row.after) {
+                (Some(before), Some(after)) => format!("{before} → {after}"),
+                (Some(before), None) => format!("− {before}"),
+                (None, Some(after)) => format!("+ {after}"),
+                (None, None) => row.change,
+            };
+            lines.push(format!("{}: {change}", row.label));
+        }
+    }
+    // A backtick run in the source must not close the card's Markdown fence.
+    let fence = "`".repeat(
+        version
+            .script
+            .as_bytes()
+            .split(|&byte| byte != b'`')
+            .map(<[u8]>::len)
+            .max()
+            .map_or(3, |len| (len + 1).max(3)),
+    );
+    let newline = if version.script.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    lines.push(format!(
+        "Source (JavaScript)\n{fence}javascript\n{}{newline}{fence}",
+        version.script,
+    ));
+    Ok(lines.join("\n"))
+}
+
 /// Match a capability only on the selected provider's daemon catalog entry.
 pub fn provider_advertises(catalog: &[Value], provider: &str, capability: &str) -> bool {
     catalog.iter().any(|entry| {
@@ -248,20 +302,28 @@ fn check_text(raw: &Value, update: bool) -> Result<(), RenderError> {
     Ok(())
 }
 
-fn render(input: &CardInput<'_>, flow: Option<&FlowDetails<'_>>) -> Result<Value, RenderError> {
-    let version = &input.version;
+struct Prepared {
+    manifest: Identity,
+    raw: Value,
+    hash: String,
+    presentation: Presentation,
+}
+
+fn prepare(
+    version: Version<'_>,
+    history: &History<'_>,
+    catalog: &[Value],
+    flow: Option<&FlowDetails<'_>>,
+) -> Result<Prepared, RenderError> {
     let (manifest, raw) = stored_manifest(version.manifest_json)?;
-    let prior = input
-        .history
+    let prior = history
         .approved
         .as_ref()
         .map(|version| stored_manifest(version.manifest_json))
         .transpose()?;
-    let update = input.history.has_earlier_version || prior.is_some();
+    let update = history.has_earlier_version || prior.is_some();
     check_text(&raw, update)?;
 
-    let id = &manifest.id;
-    let number = manifest.version;
     let hash = hex(&code_hash(version.script, version.manifest_json));
     let explanation = raw["explanation"]
         .as_str()
@@ -281,13 +343,43 @@ fn render(input: &CardInput<'_>, flow: Option<&FlowDetails<'_>>) -> Result<Value
         version.script,
         update,
         prior.as_ref().map(|(_, raw)| raw),
-        input.history.approved.as_ref().map(|prior| prior.script),
-        input.catalog,
+        history.approved.as_ref().map(|prior| prior.script),
+        catalog,
     );
 
     let reset = prior
         .as_ref()
         .is_some_and(|(prior, _)| prior.state_epoch != manifest.state_epoch);
+    if let Some(flow) = flow {
+        facts::observed(&mut presentation.facts, flow);
+        if reset {
+            facts::reset(&mut presentation.facts, raw["template"].is_object());
+        }
+        facts::delivery(&mut presentation.facts, flow.deferred_digest_agents);
+    } else {
+        if reset {
+            facts::reset(&mut presentation.facts, true);
+        }
+        facts::package_runs_as(&mut presentation.facts);
+    }
+    Ok(Prepared {
+        manifest,
+        raw,
+        hash,
+        presentation,
+    })
+}
+
+fn render(input: &CardInput<'_>, flow: Option<&FlowDetails<'_>>) -> Result<Value, RenderError> {
+    let version = input.version;
+    let Prepared {
+        manifest,
+        raw,
+        hash,
+        mut presentation,
+    } = prepare(version, &input.history, input.catalog, flow)?;
+    let id = &manifest.id;
+    let number = manifest.version;
     let mut card = json!({"version":number,"code_hash":hash,"script":version.script,"manifest_json":version.manifest_json});
     let mut binding = json!({"version":number,"code_hash":hash,"attempt":input.attempt});
     let (kind, target, dedup_key, approve, decline) = if let Some(flow) = flow {
@@ -302,11 +394,6 @@ fn render(input: &CardInput<'_>, flow: Option<&FlowDetails<'_>>) -> Result<Value
             card["flow_identity"] = json!({"flow_id":id,"version":number,"code_hash":hash,"install_id":input.install_id});
             card["secrets"] = json!(flow.secrets);
         }
-        facts::observed(&mut presentation.facts, flow);
-        if reset {
-            facts::reset(&mut presentation.facts, raw["template"].is_object());
-        }
-        facts::delivery(&mut presentation.facts, flow.deferred_digest_agents);
         (
             "flow_install",
             "flow",
@@ -317,10 +404,6 @@ fn render(input: &CardInput<'_>, flow: Option<&FlowDetails<'_>>) -> Result<Value
     } else {
         binding["package"] = json!(id);
         card["package"] = json!(id);
-        if reset {
-            facts::reset(&mut presentation.facts, true);
-        }
-        facts::package_runs_as(&mut presentation.facts);
         // Cingulate deduplicates pending cards only, scoped to the filing
         // module. A card withdrawn by prefrontal cannot match basal's key.
         // The binding still identifies this exact attempt.

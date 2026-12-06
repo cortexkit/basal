@@ -305,6 +305,18 @@ impl Module {
                 last_runs(c, std::slice::from_mut(&mut entry.value))?;
                 entry.value["manifest"] = entry.raw_manifest.clone();
                 entry.value["installs"] = json!(installs(c, &p.flow_id)?);
+                let catalog_card: Option<String> = c.query_row(
+                    "SELECT ca.card_id FROM flows f JOIN package_approvals a
+                        ON a.package=f.package AND a.version=f.approved_version
+                     JOIN package_catalog_card_approvals ca ON ca.package=a.package AND ca.version=a.version
+                        AND ca.agent_id=CASE WHEN a.state='approved' THEN '' ELSE f.owner END
+                     WHERE f.flow_id=?1 AND a.state<>'revoked' AND NOT EXISTS (
+                        SELECT 1 FROM instance_revocations r WHERE r.flow_id=f.flow_id AND r.version=a.version)",
+                    [&p.flow_id], |r| r.get(0),
+                ).optional()?;
+                if let Some(card_id) = catalog_card {
+                    entry.value["approval"] = json!({"kind":"catalog_card","card_id":card_id});
+                }
                 entry.value["runs"] = json!(runs(limit, &log_runs)?);
                 Ok(Some(entry))
             })

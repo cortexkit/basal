@@ -23,15 +23,17 @@ const CANDIDATES: &str = "WITH work AS (
       AND (f.approved_version=i.version OR w.version IS NOT NULL)
     UNION ALL
     SELECT f.flow_id,i.version,p.code_hash,i.install_id,f.owner,p.manifest,t.params,
-        COALESCE(t.incarnation,0),w.version IS NOT NULL,a.state='approved',1
+        COALESCE(t.incarnation,0),w.version IS NOT NULL,(a.state='approved' OR ca.card_id IS NOT NULL),1
     FROM instance_install_ids i JOIN flows f USING(flow_id)
     JOIN package_versions p ON p.package=f.package AND p.version=i.version
     JOIN package_approvals a ON a.package=p.package AND a.version=p.version AND a.code_hash=p.code_hash
+    LEFT JOIN package_catalog_card_approvals ca ON ca.package=p.package AND ca.version=p.version
+        AND ca.agent_id=f.owner AND ca.agent_id<>''
     LEFT JOIN template_instances t USING(flow_id)
     LEFT JOIN work w ON w.flow_id=i.flow_id AND w.version=i.version
     WHERE f.removed=0 AND (t.expires_at IS NULL OR t.expires_at>?1)
       AND (f.approved_version=i.version OR w.version IS NOT NULL)
-      AND (a.state='approved' OR (a.state='pending' AND w.version IS NOT NULL))
+      AND a.state<>'revoked' AND (a.state='approved' OR ca.card_id IS NOT NULL OR (a.state='pending' AND w.version IS NOT NULL))
       AND NOT EXISTS(SELECT 1 FROM revoked_install_ids r WHERE r.install_id=a.install_id)
       AND NOT EXISTS(SELECT 1 FROM instance_revocations r WHERE r.flow_id=i.flow_id AND r.version=i.version)
 ) SELECT * FROM candidates c WHERE NOT EXISTS(

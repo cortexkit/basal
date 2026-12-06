@@ -1,0 +1,190 @@
+use super::{PackageError, RegistrationIntake};
+use crate::{cards, install};
+use basal_host::consent::InstallKind;
+use rusqlite::{OptionalExtension, Transaction, params};
+use serde_json::Value;
+
+/// Facts from an approved status read by Basal on its own Entorhinal route.
+/// Registration still checks them against the bytes and requested scope.
+pub struct CatalogCardProof {
+    pub card_id: String,
+    pub agent_id: Option<String>,
+    pub facts: Value,
+}
+
+impl CatalogCardProof {
+    pub(super) fn matches(&self, intake: &RegistrationIntake) -> bool {
+        !self.card_id.is_empty()
+            && !self.card_id.contains('\0')
+            && self.agent_id.as_deref() != Some("")
+            && self.facts == intake.card_facts(self.agent_id.as_deref())
+    }
+}
+
+pub(super) fn record(
+    tx: &Transaction<'_>,
+    intake: &RegistrationIntake,
+    card: &CatalogCardProof,
+    now_ms: i64,
+) -> Result<Option<String>, PackageError> {
+    let manifest = &intake.manifest;
+    let (package, version) = (&manifest.id, manifest.version);
+    let agent = card.agent_id.as_deref().unwrap_or_default();
+    let filing =
+        cards::filing(tx, InstallKind::Package, package, version).map_err(PackageError::Install)?;
+    if matches!(filing, cards::Filing::Approved { .. }) {
+        // Keep the existing package-wide source of approval.
+        return Ok(None);
+    }
+    if !agent.is_empty() {
+        let prior = tx.query_row(
+            "SELECT card_id FROM package_catalog_card_approvals WHERE package=?1 AND version=?2 AND agent_id=?3",
+            params![package, version, agent],
+            |r| r.get::<_, String>(0),
+        ).optional()?;
+        if prior.is_some() {
+            return Ok(prior);
+        }
+    }
+    if matches!(
+        filing,
+        cards::Filing::Declined(_) | cards::Filing::DeferredPersonaOff { .. }
+    ) {
+        return Ok(None);
+    }
+    if manifest.params.is_some() {
+        let earlier_template: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM package_versions v JOIN package_approvals a USING(package,version)
+              WHERE v.package=?1 AND v.version<?2 AND a.state='approved' AND a.code_hash=v.code_hash
+                AND json_type(v.manifest,'$.params')='object')",
+            params![package, version],
+            |r| r.get(0),
+        )?;
+        if !agent.is_empty() || !earlier_template {
+            return Ok(None);
+        }
+    }
+    if agent.is_empty() {
+        // Do not supersede a Basal card already open or a persona decision.
+        if !matches!(filing, cards::Filing::New)
+            || !cards::approve_package(
+                tx,
+                package,
+                version,
+                &intake.hash,
+                (&card.card_id, install::ApprovalProvenance::Card),
+                install::ApprovalProof::Card,
+                now_ms,
+            )?
+        {
+            return Ok(None);
+        }
+    }
+    tx.execute(
+        "INSERT INTO package_catalog_card_approvals(package,version,agent_id,card_id) VALUES (?1,?2,?3,?4)",
+        params![package, version, agent, card.card_id],
+    )?;
+    if agent.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(card.card_id.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Admission;
+    use crate::packages::{
+        CatalogPinState, PackageReconciler, PackageRegistrar, instance_id, materialize_version,
+    };
+    use crate::run_driver::Gate;
+    use crate::runtime_authorization_regressions::TestRuntime;
+    use basal_proto::JsonText;
+    use serde_json::json;
+
+    #[test]
+    fn catalog_card_gate_checks_copy_owner_hold_and_revocation() {
+        let fixture = TestRuntime::new();
+        let rt = &fixture.rt;
+        rt.recover().unwrap();
+        let manifest = json!({
+            "id":"watch", "version":1, "purpose":"Test scoped approval",
+            "explanation":"Exercises the run gate with two copies of the same version.",
+            "trigger":{"schedule":{"interval":"1m"}}
+        })
+        .to_string();
+        let script = "return 1;";
+        let hash = crate::ids::hex(&crate::ids::code_hash(script, &manifest));
+        let p = CatalogCardProof {
+            card_id: "only-alf".into(),
+            agent_id: Some("ALF".into()),
+            facts: json!({"basal_id":"watch","version":1,"code_hash":hash,"audience":null,"agent_id":"ALF"}),
+        };
+        let got = rt
+            .register_package_with_catalog_card(
+                PackageRegistrar::Reconciler(PackageReconciler::Core),
+                script,
+                &manifest,
+                None,
+                None,
+                Some(&p),
+            )
+            .unwrap();
+        assert_eq!(got.scoped_catalog_card_id.as_deref(), Some("only-alf"));
+        let alf = rt.ensure_instance("watch", 1, "ALF", 1).unwrap();
+        let owner = alf["flow_id"].as_str().unwrap();
+        assert!(rt.ensure_instance("watch", 1, "SYNAPSE", 1).is_err());
+
+        // Even a materialized copy cannot run on another agent's proof.
+        let other = instance_id("watch", "SYNAPSE");
+        rt.store()
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO flows(flow_id,owner,package,approved_version,created_at)
+                        VALUES (?1,'SYNAPSE','watch',1,0)",
+                    [&other],
+                )?;
+                materialize_version(tx, &other, 1, 0)
+            })
+            .unwrap();
+        let load = |flow: &str| {
+            rt.set_test_flow_head_ready(flow, 1, true);
+            let Admission::Admitted { run_id } =
+                rt.admit_trigger(flow, "queued", JsonText::null()).unwrap()
+            else {
+                panic!("expected a queued run for {flow}");
+            };
+            rt.store()
+                .read(|c| crate::run_store_sql::live(c, &run_id))
+                .unwrap()
+                .unwrap()
+        };
+        let allowed = load(owner);
+        let denied = load(&other);
+        assert!(matches!(
+            rt.check_install_gate(&allowed).unwrap(),
+            Gate::Open
+        ));
+        assert!(matches!(
+            rt.check_install_gate(&denied).unwrap(),
+            Gate::Deferred
+        ));
+        assert!(
+            rt.report_package_catalog_status("watch", 1, CatalogPinState::Stale, 1, None)
+                .unwrap()
+        );
+        assert!(matches!(
+            rt.check_install_gate(&allowed).unwrap(),
+            Gate::Deferred
+        ));
+        assert!(
+            rt.report_package_catalog_status("watch", 1, CatalogPinState::Revoked, 2, None)
+                .unwrap()
+        );
+        assert!(matches!(
+            rt.check_install_gate(&allowed).unwrap(),
+            Gate::Revoked { .. }
+        ));
+    }
+}

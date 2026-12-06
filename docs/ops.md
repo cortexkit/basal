@@ -147,16 +147,38 @@ Both explicit-version `flow.instantiate` and `flow.instance.ensure` refuse `not_
 
 If a template's `on_create` run cannot be admitted, `flow.instantiate` refuses with `on_create_not_admitted` and `detail.reason` (for example `persona_off`, `disabled`, `draining`, or `rate_limited`). The instance is not created or reopened. Try again after the condition clears.
 
+## flow.card_preview
+
+Read-only management query for unscoped `reserved:prefrontal`. It runs
+package registration intake without registering a version, making a copy or
+filing a card. `package` and `version` must match the Basal id and integer
+version inside the manifest. The inputs are exact UTF-8 bytes in JSON strings,
+as for `package.register`.
+
+```json
+{"package":"string","version":"integer","manifest":"string","script":"string","agent_id?":"string"}
+```
+
+```json
+{"card_section":"string","card_facts":{"basal_id":"string","version":"integer","code_hash":"string","audience":"object|null","agent_id?":"string"}}
+```
+
+The section is plain text from Basal's package approval presentation, followed
+by the full JavaScript source in a fenced block. The
+facts carry the BLAKE3 hash of the exact script and manifest, the manifest's
+stored audience (`null` when absent), and the agent id only for a named
+copy. The JSON facts may not exceed 4 KiB. Intake refusals return no section.
+
 ## package.register
 
 Registers exact, immutable package or template bytes. The operator, core and
 admitted reserved modules may register, subject to [package ownership](packages.md#packageregister).
-Only core may supply `catalog`.
+Only core may supply `catalog` or `catalog_card`.
 
 Package registration and ordinary `flow.install` refuse `trigger.on_create` outside a template with `trigger_on_create_requires_template`. A template with `on_create` but neither events nor a schedule gets `trigger_kinds`.
 
 ```json
-{"script":"string","manifest":"string","catalog?":{"install_id":"string","name":"string","version":"string","abilities":["string"]},"persona?":"object"}
+{"script":"string","manifest":"string","catalog?":{"install_id":"string","name":"string","version":"string","abilities":["string"]},"persona?":"object","catalog_card?":{"card_id":"string"},"agent_id?":"string"}
 ```
 
 The reply includes `package`, `version`, `code_hash`, `new`, and `outcome`:
@@ -167,6 +189,15 @@ asks for consent, even if policy would auto-approve a plain flow. An eligible
 `approval:{kind:"persona"}` and `card_id:null`. Approval applies to that
 version only and does not create instances or schedules. Several personas
 can bind the same version without changing its approval kind.
+
+`catalog_card` asks Basal to read the install card from Entorhinal. Basal accepts
+only an approved card whose `facts.prefrontal` matches those it computes for
+the exact bytes and optional agent id. `agent_id` requires `catalog_card`;
+when omitted, the card facts must also omit it. A match can approve a package
+version only for that agent, or package-wide when unbound. The reply then
+reports `approval:{kind:"catalog_card",card_id:"string"}` and a null top-level
+`card_id` (no Basal card). An unreadable, mismatched or unapproved card leaves
+the usual Basal filing path in place. See [eligibility and scope](packages.md#catalog-install-card).
 
 `catalog.abilities` must name keys declared by the manifest, or the call refuses `invalid_params`. The catalog values and `install_id` are fixed by the first registration; basal mints the id if `catalog` is omitted. Supplying different catalog values on a repeat (including adding them later), or supplying an id already held by another version, refuses `catalog_conflict`. A package cannot use an installed flow's id, and `flow.install` cannot use a package's id; both refuse `flow_id_taken`.
 
@@ -815,10 +846,13 @@ Params:
   `decided_at_ms` is present only when stored on the card or install.
   Superseded approvals remain `approved` history. A recorded card identifies
   the card approval path even while pending; absent provenance is `unknown`.
-  Policy approval includes its stored rule. Package/template instances have
-  no per-instance install/card request records, so their `installs` is empty:
-  requester, request time and approval provenance are not fabricated from
-  package registration.
+   Policy approval includes its stored rule. Package/template instances have
+   no per-instance install/card request records, so their `installs` is empty:
+   requester, request time and approval provenance are not fabricated from
+   package registration.
+- For a copy approved on the catalog install card, the top-level `approval`
+   is `{kind:"catalog_card",card_id:"string"}`. This is the approval for the
+   copy's version, not a Basal install history entry.
 - `runs`: newest admission first, bounded by `runs`, with `run_id`, `trigger`
   (`schedule`, the event name, or `manual`), `admitted_at_ms`, `ended_at_ms`,
   `outcome` (stored run state), `error_kind`, and `error`. Nullable values are

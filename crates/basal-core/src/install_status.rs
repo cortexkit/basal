@@ -71,6 +71,7 @@ fn package_status(
     package: &str,
     version: Option<u32>,
     instance_revoked: bool,
+    instance: Option<&str>,
 ) -> Result<Option<Value>> {
     let stored = conn
         .query_row(
@@ -78,11 +79,13 @@ fn package_status(
                 CASE WHEN a.approval_kind='policy' AND a.approval_rule='persona' AND EXISTS (
                     SELECT 1 FROM package_personas p WHERE p.package=a.package AND p.version=a.version
                 ) THEN 'persona' ELSE a.approval_kind END,a.approval_rule,c.state,c.rejected_reason,
-                a.version,a.catalog_held,a.catalog_values,a.catalog,a.install_id
+                a.version,a.catalog_held,a.catalog_values,a.catalog,a.install_id,
+                (SELECT card_id FROM package_catalog_card_approvals ca WHERE ca.package=a.package AND ca.version=a.version
+                 AND ca.agent_id=CASE WHEN a.state='approved' THEN '' ELSE (SELECT owner FROM flows WHERE flow_id=?3) END)
          FROM package_approvals a LEFT JOIN package_cards c USING(package,version)
          WHERE a.package=?1 AND (?2 IS NULL OR a.version=?2)
          ORDER BY (a.state='approved') DESC,a.version DESC LIMIT 1",
-            params![package, version],
+            params![package, version, instance],
             |row| {
                 Ok((
                     VersionStatus::read(row)?,
@@ -91,14 +94,22 @@ fn package_status(
                     row.get::<_, Option<String>>(8)?,
                     row.get::<_, Option<String>>(9)?,
                     row.get::<_, Option<String>>(10)?,
+                    row.get::<_, Option<String>>(11)?,
                 ))
             },
         )
         .optional()?;
-    let Some((status, version, held, values, catalog, install_id)) = stored else {
+    let Some((mut status, version, held, values, catalog, install_id, card_id)) = stored else {
         return Ok(None);
     };
+    if card_id.is_some() && status.state != "revoked" {
+        status.state = "approved".into();
+        status.approval_kind = Some("catalog_card".into());
+    }
     let mut reply = status.reply(instance_revoked, held)?;
+    if reply["approval"]["kind"] == "catalog_card" {
+        reply["approval"]["card_id"] = json!(card_id);
+    }
     if let Some(values) = values {
         // The integer version distinguishes Basal's code from the catalog semver.
         let mut pack = parse_catalog(&values)?;
@@ -145,12 +156,12 @@ impl Runtime {
             match package {
                 Some(Some(package)) => match instance_version(conn, flow, version)? {
                     Some((version, revoked)) => {
-                        package_status(conn, &package, Some(version), revoked)
+                        package_status(conn, &package, Some(version), revoked, Some(flow))
                     }
                     None => Ok(None),
                 },
                 Some(None) => flow_status(conn, flow, version),
-                None => package_status(conn, flow, version, false),
+                None => package_status(conn, flow, version, false, None),
             }
         })?;
         Ok(found.unwrap_or_else(|| json!({"state":"unknown","code_hash":null})))

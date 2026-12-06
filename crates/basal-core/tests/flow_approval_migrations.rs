@@ -49,6 +49,43 @@ fn v55(path: &Path) -> SqliteStore {
     store
 }
 
+#[test]
+fn catalog_card_approval_migrates_v67_without_changing_package_approval() {
+    let dir = TempDir::new();
+    let store = v55(&dir.db());
+    let at = MIGRATIONS.partition_point(|m| m.version < 68);
+    assert_eq!(MIGRATIONS[at].version, 68);
+    assert_eq!(
+        store
+            .migrate(NAMESPACE, &MIGRATIONS[..at])
+            .unwrap()
+            .recorded,
+        67
+    );
+    let conn = Connection::open(dir.db()).unwrap();
+    conn.execute_batch("INSERT INTO package_versions(package,version,script,manifest,code_hash,registered_at)
+          VALUES ('watch',1,'return 1','{}',zeroblob(32),1);
+        INSERT INTO package_approvals(package,version,code_hash,state,install_id,approval_kind,approval_ref)
+          VALUES ('watch',1,zeroblob(32),'approved','watch-v1','card','old-card');").unwrap();
+    assert_eq!(store.migrate(NAMESPACE, MIGRATIONS).unwrap().recorded, 68);
+    let stored: (String, String, String) = conn.query_row(
+        "SELECT state,approval_kind,approval_ref FROM package_approvals WHERE package='watch' AND version=1",
+        [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+    ).unwrap();
+    assert_eq!(
+        stored,
+        ("approved".into(), "card".into(), "old-card".into())
+    );
+    let proofs: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM package_catalog_card_approvals",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(proofs, 0);
+}
+
 const LEGACY_APPROVALS: &str = r#"
 INSERT INTO meta(key,value) VALUES('store_id','0123456789abcdef');
 INSERT INTO flows(flow_id,owner,created_at,approved_version,state,disabled_by,disabled_reason,disabled_at)

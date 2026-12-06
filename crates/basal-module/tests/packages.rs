@@ -1,3 +1,5 @@
+#[path = "packages/catalog_card.rs"]
+mod catalog_card;
 mod common;
 #[path = "packages/ownership.rs"]
 mod ownership;

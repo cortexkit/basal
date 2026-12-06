@@ -20,8 +20,11 @@ use crate::{CoreError, InstallError, Runtime};
 const INSTANCE_SUFFIX_BYTES: usize = 16;
 const MAX_PACKAGE_ID_BYTES: usize = crate::manifest::MAX_FLOW_ID_BYTES - 1 - INSTANCE_SUFFIX_BYTES;
 
+#[path = "catalog_card_approval.rs"]
+mod catalog_card_approval;
 #[path = "package_persona.rs"]
 mod persona_admission;
+pub use catalog_card_approval::CatalogCardProof;
 
 #[cfg(test)]
 #[path = "package_persona_tests.rs"]
@@ -195,6 +198,7 @@ pub struct Registration {
     pub new: bool,
     pub validated_for_card: bool,
     pub persona: Option<PersonaStatus>,
+    pub scoped_catalog_card_id: Option<String>,
 }
 
 impl From<CoreError> for PackageError {
@@ -283,12 +287,24 @@ pub(crate) fn version_refusal(
     version: u32,
     allow_held: bool,
 ) -> crate::Result<Option<&'static str>> {
+    version_refusal_for_agent(conn, package, version, allow_held, None)
+}
+
+fn version_refusal_for_agent(
+    conn: &Connection,
+    package: &str,
+    version: u32,
+    allow_held: bool,
+    agent: Option<&str>,
+) -> crate::Result<Option<&'static str>> {
     let row = conn
         .query_row(
-            "SELECT a.state, a.catalog_held, a.code_hash=v.code_hash, c.state, c.rejected_reason \
+            "SELECT a.state, a.catalog_held, a.code_hash=v.code_hash, c.state, c.rejected_reason, \
+                EXISTS (SELECT 1 FROM package_catalog_card_approvals ca WHERE ca.package=a.package \
+                        AND ca.version=a.version AND ca.agent_id=?3 AND ca.agent_id<>'') \
          FROM package_versions v JOIN package_approvals a USING(package,version) \
          LEFT JOIN package_cards c USING(package,version) WHERE v.package=?1 AND v.version=?2",
-            params![package, version],
+            params![package, version, agent],
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -296,15 +312,16 @@ pub(crate) fn version_refusal(
                     r.get::<_, bool>(2)?,
                     r.get::<_, Option<String>>(3)?,
                     r.get::<_, Option<String>>(4)?,
+                    r.get::<_, bool>(5)?,
                 ))
             },
         )
         .optional()?;
     Ok(match row {
         None => Some("not_found"),
-        Some((state, held, exact, card, reason)) => match state.as_str() {
+        Some((state, held, exact, card, reason, scoped)) => match state.as_str() {
             "revoked" => Some("version_revoked"),
-            "approved" if exact && (allow_held || !held) => None,
+            _ if (state == "approved" || scoped) && exact && (allow_held || !held) => None,
             "pending"
                 if exact
                     && !matches!(card.as_deref(), Some("declined" | "expired"))
@@ -515,6 +532,50 @@ impl CatalogRegistration {
     }
 }
 
+struct RegistrationIntake {
+    manifest: Manifest,
+    hash: [u8; 32],
+    intake_error: Option<crate::manifest::ManifestError>,
+}
+
+impl RegistrationIntake {
+    fn new(script: &str, text: &str) -> Result<Self, PackageError> {
+        if script.len() > basal_proto::MAX_SCRIPT_BYTES {
+            return Err(PackageError::Install(InstallError::ScriptTooLarge {
+                bytes: script.len(),
+                cap: basal_proto::MAX_SCRIPT_BYTES,
+            }));
+        }
+        let manifest =
+            Manifest::decode(text).map_err(|e| PackageError::Install(InstallError::Manifest(e)))?;
+        if manifest.id.len() > MAX_PACKAGE_ID_BYTES {
+            return Err(refused("package_id_too_long"));
+        }
+        let hash = code_hash(script, text);
+        let intake_error = manifest
+            .check_for_intake(crate::manifest::IntakeKind::Package)
+            .err();
+        Ok(Self {
+            manifest,
+            hash,
+            intake_error,
+        })
+    }
+
+    fn card_facts(&self, agent: Option<&str>) -> Value {
+        let mut facts = json!({
+            "basal_id": self.manifest.id,
+            "version": self.manifest.version,
+            "code_hash": hex(&self.hash),
+            "audience": self.manifest.audience,
+        });
+        if let Some(agent) = agent {
+            facts["agent_id"] = json!(agent);
+        }
+        facts
+    }
+}
+
 // A stored version skips intake: its bytes were accepted under the rules of
 // their day, so an identical re-send (for example to bind it to one more
 // persona) must not fail rules added since, such as the required explanation.
@@ -565,6 +626,37 @@ fn registration_needs_validation(
 impl Runtime {
     pub fn package_registered(&self, id: &str) -> crate::Result<bool> {
         self.store().read(|conn| Ok(is_registered(conn, id)?))
+    }
+
+    pub fn preview_package_card_facts(
+        &self,
+        package: &str,
+        version: u32,
+        script: &str,
+        text: &str,
+        agent: Option<&str>,
+    ) -> Result<Value, PackageError> {
+        let intake = RegistrationIntake::new(script, text)?;
+        let manifest = &intake.manifest;
+        if (package, version) != (manifest.id.as_str(), manifest.version) {
+            return Err(refused("invalid_params"));
+        }
+        let (_, needs_validation) = self.store().read(|conn| {
+            Ok((|| {
+                PackageRegistrar::Reconciler(PackageReconciler::Core).check_owner(conn, package)?;
+                registration_needs_validation(
+                    conn,
+                    manifest,
+                    &intake.hash,
+                    intake.intake_error.as_ref(),
+                    None,
+                )
+            })())
+        })??;
+        if needs_validation {
+            self.validate_package_catalog(manifest)?;
+        }
+        Ok(intake.card_facts(agent))
     }
 
     pub fn validate_package_for_card(
@@ -636,11 +728,23 @@ impl Runtime {
         catalog: Option<&CatalogRegistration>,
         persona: Option<&Persona>,
     ) -> Result<Registration, PackageError> {
+        self.register_package_with_catalog_card(caller, script, text, catalog, persona, None)
+    }
+
+    pub fn register_package_with_catalog_card(
+        &self,
+        caller: PackageRegistrar<'_>,
+        script: &str,
+        text: &str,
+        catalog: Option<&CatalogRegistration>,
+        persona: Option<&Persona>,
+        card: Option<&CatalogCardProof>,
+    ) -> Result<Registration, PackageError> {
         self.register_package_inner(
             caller,
             script,
             text,
-            catalog,
+            (catalog, card),
             persona,
             #[cfg(test)]
             || {},
@@ -652,25 +756,20 @@ impl Runtime {
         caller: PackageRegistrar<'_>,
         script: &str,
         text: &str,
-        catalog: Option<&CatalogRegistration>,
+        (catalog, card): (Option<&CatalogRegistration>, Option<&CatalogCardProof>),
         persona: Option<&Persona>,
         #[cfg(test)] before_decide: impl FnOnce(),
     ) -> Result<Registration, PackageError> {
-        if script.len() > basal_proto::MAX_SCRIPT_BYTES {
-            return Err(PackageError::Install(InstallError::ScriptTooLarge {
-                bytes: script.len(),
-                cap: basal_proto::MAX_SCRIPT_BYTES,
-            }));
-        }
-        let manifest =
-            Manifest::decode(text).map_err(|e| PackageError::Install(InstallError::Manifest(e)))?;
-        if manifest.id.len() > MAX_PACKAGE_ID_BYTES {
-            return Err(refused("package_id_too_long"));
-        }
-        let hash = code_hash(script, text);
-        let intake_error = manifest
-            .check_for_intake(crate::manifest::IntakeKind::Package)
-            .err();
+        let intake = RegistrationIntake::new(script, text)?;
+        let manifest = &intake.manifest;
+        let hash = intake.hash;
+        let card = card.filter(|card| {
+            matches!(
+                caller,
+                PackageRegistrar::Reconciler(PackageReconciler::Core)
+            ) && manifest.secrets.is_none()
+                && card.matches(&intake)
+        });
         let check = |conn: &Connection| -> Result<_, PackageError> {
             let unowned = caller.check_owner(conn, &manifest.id)?;
             if let Some(persona) = persona {
@@ -678,13 +777,13 @@ impl Runtime {
             }
             let validate = || {
                 if let Some(catalog) = catalog {
-                    catalog.validate(&manifest)?;
+                    catalog.validate(manifest)?;
                 }
                 registration_needs_validation(
                     conn,
-                    &manifest,
+                    manifest,
                     &hash,
-                    intake_error.as_ref(),
+                    intake.intake_error.as_ref(),
                     catalog,
                 )
             };
@@ -698,29 +797,31 @@ impl Runtime {
             Ok((new, needs_validation, unowned))
         };
         let (new, needs_validation, unowned) = self.store().read(|conn| Ok(check(conn)))??;
-        let registration = |new, validated_for_card, persona| Registration {
-            package: manifest.id.clone(),
-            version: manifest.version,
-            code_hash: hash,
-            new,
-            validated_for_card,
-            persona,
-        };
+        let registration =
+            |new, validated_for_card, persona, scoped_catalog_card_id| Registration {
+                package: manifest.id.clone(),
+                version: manifest.version,
+                code_hash: hash,
+                new,
+                validated_for_card,
+                persona,
+                scoped_catalog_card_id,
+            };
         let validated_for_card = if persona.is_some() {
             new
         } else {
             needs_validation
         };
         let validation = validated_for_card
-            .then(|| self.validate_package_catalog(&manifest))
+            .then(|| self.validate_package_catalog(manifest))
             .transpose()?;
-        if persona.is_none() && !new && !unowned {
-            return Ok(registration(false, validated_for_card, None));
+        if persona.is_none() && card.is_none() && !new && !unowned {
+            return Ok(registration(false, validated_for_card, None, None));
         }
         let prepared = if let Some(persona) = persona {
             persona_admission::prepare(
                 self,
-                &manifest,
+                manifest,
                 persona,
                 validation.as_ref().map(|v| &v.tool_policies),
             )?
@@ -735,7 +836,7 @@ impl Runtime {
                 .map(|persona| {
                     Ok::<_, PackageError>((
                         persona,
-                        persona_admission::transition(tx, &manifest, persona, prepared)?,
+                        persona_admission::transition(tx, manifest, persona, prepared)?,
                     ))
                 })
                 .transpose()?;
@@ -766,11 +867,16 @@ impl Runtime {
                 )?;
             }
             let status = if let Some((persona, transition)) = transition {
-                transition.apply(tx, &manifest, persona, self.config().clock.now_ms())?
+                transition.apply(tx, manifest, persona, self.config().clock.now_ms())?
             } else {
                 None
             };
-            Ok(registration(new, validated_for_card, status))
+            let scoped_card = if let Some(card) = card {
+                catalog_card_approval::record(tx, &intake, card, self.config().clock.now_ms())?
+            } else {
+                None
+            };
+            Ok(registration(new, validated_for_card, status, scoped_card))
         })
     }
 
@@ -791,8 +897,9 @@ impl Runtime {
         decide(self, |tx| {
             let row = tx
                 .query_row(
-                    "SELECT catalog_values IS NOT NULL, state='revoked', catalog_observed_at_ms \
-                     FROM package_approvals WHERE package=?1 AND version=?2",
+                    "SELECT catalog_values IS NOT NULL OR EXISTS (SELECT 1 FROM package_catalog_card_approvals c \
+                         WHERE c.package=a.package AND c.version=a.version), state='revoked', catalog_observed_at_ms \
+                     FROM package_approvals a WHERE package=?1 AND version=?2",
                     params![package, version],
                     |r| {
                         Ok((
@@ -902,11 +1009,14 @@ impl Runtime {
         persona: Option<&Persona>,
         #[cfg(test)] before_commit: impl FnOnce(),
     ) -> Result<Value, PackageError> {
+        let version_refusal = |conn: &Connection| {
+            version_refusal_for_agent(conn, package, version, true, Some(agent))
+        };
         let preflight = |conn: &Connection| -> Result<_, PackageError> {
             check_instance_owner(conn, package, caller)?;
             if let Some(persona) = persona {
                 PackageRegistrar::Reconciler(caller).check_persona_source(persona)?;
-                if let Some(code) = version_refusal(conn, package, version, true)? {
+                if let Some(code) = version_refusal(conn)? {
                     if code == "not_found" {
                         return Err(refused(code));
                     }
@@ -924,7 +1034,7 @@ impl Runtime {
                     Err(PackageError::Store(e)) => return Err(e.into()),
                     Ok(Some(_)) | Err(_) => {}
                 }
-            } else if let Some(code) = version_refusal(conn, package, version, true)? {
+            } else if let Some(code) = version_refusal(conn)? {
                 return Err(refused(code));
             }
             Ok(None)
@@ -970,7 +1080,7 @@ impl Runtime {
             } else {
                 None
             };
-            if let Some(code) = version_refusal(tx, package, version, true)? {
+            if let Some(code) = version_refusal(tx)? {
                 return Err(refused(code));
             }
             let id = instance_id(package, agent);
