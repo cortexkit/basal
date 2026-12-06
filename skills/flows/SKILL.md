@@ -1,0 +1,228 @@
+---
+name: Write and install a flow (basal)
+description: Automate a recurring or event-driven job as a basal flow instead of a bash loop, cron job or polling watcher; covers the manifest, the script, the flow tool, approval, schedules versus GitHub/CI event triggers, digest and status sinks, and templates.
+keywords: flow, flows, basal, automation, watcher, poll, polling, cron, schedule, recurring, event, trigger, plexus, github, ci, workflow, run, failure, notify, digest, status, replace_key, template, instantiate, remind, reminder, watch, install, manifest, dry run
+---
+
+# Write and install a flow
+
+Use a flow whenever you would otherwise leave something running to watch or
+repeat: a bash loop, `sleep` polling, a cron job, a script that checks
+`gh run list`, a reminder. A flow is a small JavaScript script plus a JSON
+manifest. basal runs it in a confined worker on a schedule or when a module
+event arrives, and checks every call against the approved manifest. It survives
+restarts and can deliver to your digest, which can wake you without a terminal
+you have to watch.
+
+Check first whether a **template** already does the job (end of this page):
+instantiating an approved template needs no approval card.
+
+## The flow tool
+
+| Action | Arguments | What it does |
+|---|---|---|
+| `install` | `script_path`, `manifest_path` | Submits a new version. Use paths readable from your agent's file-read scope. Re-installing identical files reuses the recorded version. |
+| `dry_run` | `flow_id`, `version?`, `window?` (e.g. `"6h"`) or `trigger` | Previews an installed version in capture mode. External calls are recorded but not sent; the script can stop when it needs a captured reply. Schedule replay covers 24 hours by default, up to 7 days and 10 fires. |
+| `list` | `flow_ids?` | Lists your flows and their state, approved and pending versions, and last run. |
+| `disable` | `flow_id`, `reason?` | Stops a flow. |
+| `enable` | `flow_id` | Resumes a flow you disabled, subject to any other disables. |
+| `instantiate` | `template`, `version?`, `params`, `expires_in` (e.g. `"7d"`) | Creates your instance of an approved template. Omit `version` to use the newest approved version. No card. |
+| `end` | `flow_id` | Ends your template instance. |
+
+Use `flow(action="events")` to list every module's declared events. Check the
+module, event name and version before writing a trigger.
+
+## Approval: what gets a card
+
+- **Self install**: eligible for automatic approval, with a notice to the
+  operator, when the manifest declares
+  `"audience": {"kind": "agent", "id": "agent_…"}` with **your own stable
+  agent id** (not your display name). Without an audience, even a flow whose
+  only sink is you needs a card. Fixed recipients and secret grants also
+  need a card. For automatic approval, each `net.fetch` host must be on the
+  operator's allowlist, which is empty by default.
+- **Workspace audience**: a card by default.
+- **Global audience**: always a card. Only the operator's answer approves it.
+
+With an audience, use `"agent": "$audience"` in digest and board lane grants,
+and `"$audience"` in `status` and `board_read` entries. `$audience` is
+manifest-only: in the script, pass the recipient's concrete agent id to
+`sink.digest`, `sink.digest.withdraw`, `sink.status` and `sink.board` methods.
+A placeholder passed as a recipient is refused with `sink_target_placeholder`.
+Notice calls take no recipient argument; they require a notice grant and the
+author as the agent audience.
+
+Approval binds to the exact bytes of script and manifest. **Any edit,
+whitespace included, needs a higher `version` and a new approval.** When a
+card is needed, `list` shows the version as pending until it is approved.
+
+## Minimal working flow
+
+`manifest.json`: replace the synthetic `agent_0000000000000000` with your own
+stable agent id here and in the script.
+
+```json
+{
+  "format": 1,
+  "id": "weekday-standup",
+  "version": 1,
+  "purpose": "Remind me to post the standup summary at 09:30 on weekdays.",
+  "explanation": "I forget the standup summary on busy mornings. This wakes me at 09:30 on weekdays so the team gets it on time.",
+  "trigger": { "schedule": { "cron": "30 9 * * 1-5", "tz": "Europe/Madrid", "missed": "once" } },
+  "audience": { "kind": "agent", "id": "agent_0000000000000000" },
+  "sinks": [ { "agent": "$audience", "digest_max": "wake" } ]
+}
+```
+
+`flow.js` (the body of an async function, so `await` works at top level):
+
+```js
+await sink.digest('agent_0000000000000000', {
+  title: 'Standup summary due',
+  body: 'Post yesterday\'s summary in the team room.',
+}, 'wake');
+```
+
+Then: `flow(action="install", script_path="flow.js", manifest_path="manifest.json")`,
+`flow(action="dry_run", flow_id="weekday-standup", version=1, window="7d")`,
+and `flow(action="list")` to check approval.
+
+## Manifest rules that trip people up
+
+- Unknown or misspelt fields are refused, never ignored. Use one JSON object
+  (at most 64 KiB); the UTF-8 script may be at most 1 MiB.
+- `explanation` is required on every new version: 1 to 1,500 Unicode scalar
+  values saying why the flow exists. If basal already stores an earlier
+  version of the same id in any state, `changes` is also required: 1 to 600
+  scalars and at most 1,200 UTF-8 bytes, saying what changed and why. Without
+  an earlier stored version, `changes` is optional regardless of `version`.
+  Both notes must be nonblank plain text; newline is the only allowed control
+  character. Approval cards show the explanation and, on updates, the change note.
+- `id`: 1 to 63 of `a-z 0-9 - _`. Don't end it in `_` plus 16 lowercase hex
+  characters (reserved for package instances).
+- `trigger` needs a `schedule`, nonempty `events`, or both. Each starts its own
+  run; a schedule combined with events is not an inactivity timer.
+- Every module op the script calls must be listed in `ops` as `{module, op}`.
+  The grant is for the whole op, so use a provider's read-only op when one exists.
+- `fs.read`, `fs.write` and `git.read` roots must be absolute after `~`
+  expansion and exist at install. `net.fetch` allows lowercase DNS host names
+  over HTTPS on port 443 only, with no wildcards or IP literals.
+- `deadline` defaults to 10 minutes (`"1s"` to `"24h"`, or at most `"12h"`
+  with an audience). Runs of one flow never overlap.
+- Without an audience, an agent-owned flow may name only its own agent in
+  `sinks`, `status`, `board`, `board_read`, `claims` and `facts.targets`.
+  To deliver to others, request a workspace or global audience; claims and
+  named facts targets stay owner-only. Only a global audience can use
+  `facts: {"targets": ["$audience"]}` for public facts, without `text: true`.
+
+## Schedules versus events
+
+**Prefer events** when a module publishes what you're waiting for. Polling
+spends runs and lags; an event run starts when it happens.
+
+- Schedule: `{"cron": "*/15 * * * *", "tz": "UTC"}` (five fields, minute
+  granularity), or `{"interval": "15m"}` (60 s to 365 d). `missed` is `"once"`
+  (default: one catch-up after downtime), `"skip"` or `"each"` (one per missed
+  fire, up to the catch-up cap). Use `interval` for exact spacing across
+  daylight-saving changes.
+- Events: e.g. `{"events": [{"module": "plexus", "name": "github_pr_changed", "version": 2}]}`
+  inside `trigger`. If the event declares a body resolver, grant that query in
+  `ops`: for Plexus, `{"module": "plexus", "op": "events_get"}`. basal fetches
+  and verifies the event body before your script starts. Plexus also publishes
+  `github_issue_changed`, `github_release_published`, `github_ci_job_completed`
+  and `github_ci_job_failed`. Install refuses an event or version the module
+  doesn't declare. Plexus v2 bodies include every field defined for the event
+  kind, using `null` for unknown values.
+- The script sees `trigger`: `{kind: "schedule", due}` for a fire, or
+  `{kind: "event", event: {module, name, version, event_key, headers, body}}`
+  for an event with a resolved body. `headers` (such as `repo`, `branch`, `pr`,
+  `conclusion`) are hints; check the verified `body` before acting.
+- An event flow only receives events published **after its first approval**.
+  There is no backfill. Dry-run an event flow by passing a complete synthetic
+  `{event: {...}}` as `trigger`, including the sample `body`; this does not
+  test live notice admission or fetch a body.
+
+## Delivering: digest and status
+
+- `sink.digest(agent, item, action, options)`: `action` is `silent`,
+  `piggyback` or `wake`, capped by the sink's `digest_max`. `item` is
+  `{title, body, data?, links?}`: title up to 200 characters, body up to
+  4,096 bytes (not both empty), `data` an object up to 8 KiB, at most 8 links
+  (`{kind: "url", url: "https://..."}` or `{kind: "work", id: "wi_…"}`), and
+  16 KiB in total as canonical JSON. Extra fields are refused.
+- `options.replace_key` (1 to 200 UTF-8 bytes, no control characters): a later
+  write with the same key replaces that agent's earlier undelivered item from
+  this flow. Requires core's `flow-digest-replace-key/v1` capability.
+- `await sink.digest.withdraw(agent, { replace_key })` removes that agent's
+  undelivered item with that key, for example when an alert clears. Requires
+  core's `flow-digest-withdraw/v1` capability.
+- `sink.status(agent, value)` sets the agent's status line. Grant the target in
+  `status` (a concrete agent without an audience, `"$audience"` with one).
+
+## Other script calls
+
+- `kv.get(key)`, `kv.set(key, value)` and `kv.delete(key)`: small per-flow
+  state that persists across runs, for example the last run you reported.
+- `ops.call(module, op, args)`: a granted module op.
+- `facts(agent, {fields: [...]})`: needs a `facts` grant. `include: ["text"]`
+  opts into private text and requires a grant that permits it.
+- For model calls, grant the Broca op (for example `broca/llm_complete`) in
+  `ops` and set `model_cost_usd` to per-run and rolling dollar caps, e.g.
+  `{"per_run": 0.1, "usd": 1, "window": "1d"}`. Call it with `ops.call`,
+  not `llm` or `classify` globals.
+- `fs.read`, `fs.list`, `fs.stat`, `fs.write`, `git.*`, `net.fetch`: only under
+  their declared roots and hosts. `fs.write` replaces a whole file; it cannot
+  append or delete. A `net.fetch` grant defaults to `GET` and `HEAD`.
+- `Date.now()` and `Math.random()` work, and recorded values replay.
+- A refused host call throws; its code is in `e.data.code`. A flow run allows
+  at most 10,000 calls, 256 KiB for one call's arguments, 512 KiB for its result,
+  and 16 MiB for its call journal.
+
+## Templates
+
+A template is a flow package with bounded parameters. The operator approves
+each template version once; any agent can then `instantiate` it with its own
+values, with no card. Each instance runs as its creator, has an expiry
+(`expires_in`, up to the template's lifetime cap), and has an id tied to the
+template, agent and validated values. Instantiating again with the same values
+returns the same id; it can extend the expiry or select a newer approved version.
+
+| Template | Params | Use |
+|---|---|---|
+| `remind-at` | `note`, `at` (RFC 3339 UTC, up to 365 d ahead) | One-shot reminder. Set the expiry to cover the reminder time. |
+| `watch-file` | `note`, `path` under `~/Work`, `condition` (`exists`, `contains`, `lacks`), `text`, `every` (`5m` to `1d`) | Wake once when a file matches. |
+| `watch-git` | `note`, `repo` under `~/Work`, `condition` (`ref_exists`, `commit_matching`), `ref`, `pattern`, `every` (`5m` to `1d`) | Wake once when a ref exists or a new commit subject contains the pattern. |
+| `watch-github` | `note`, `repo`, `kind` (`pr`, `issue`, `release`), `number`, `state` (`merged`, `closed`, `any_change`) | Wake once for a matching PR, issue or release. Outside watches may start with at most 30 d to expiry. |
+| `github-ci-watch` | `repo`, `branch`, `main_branch`, `note` | Watch GitHub CI failures, updating one digest item per run attempt. |
+| `github-repo-events` | `repo` | Standing digest of GitHub issues, pull requests and releases for a connected repository. |
+| `review-findings` | `repo` | Standing watch for review feedback on pull requests in one repository. |
+| `docs-proposals` | `project_id` | Wake when edits are proposed to the project's architecture or structure docs. |
+
+These checked-in templates allow up to 100 live instances per agent per
+template, for up to 365 days each. `board-tidy`, also checked in under
+`templates/`, has no parameters: it is a persona package, not an `instantiate`
+template.
+
+Example (choose a future UTC time within the next two days):
+
+```
+flow(action="instantiate", template="remind-at",
+     params={"note": "Check the deploy rehearsal results.", "at": "<future UTC timestamp>"},
+     expires_in="2d")
+```
+
+One-shot watches end themselves; standing watches stay until expiry or until
+ended. Use `flow(action="dry_run", flow_id="<instance-id>", trigger=...)` to
+preview an existing instance with its bound parameters. Previewing a template
+before instantiation requires the `flow.dry_run` management op with `params`;
+the `flow` tool's `dry_run` action does not accept `params`.
+
+## When something is refused
+
+The refusal names a code and usually the field. Common ones:
+`foreign_agent_target` (the flow may not name another agent in that field),
+an undeclared event or version, a new `version` not above the approved one,
+`params_require_package` (`params` only belong in templates), and
+`sink_target_not_in_audience` (recipient outside your approved audience,
+reported at delivery). The full contracts are in the basal repository's
+`docs/manifest.md`, `docs/script.md`, `docs/templates.md` and `docs/ops.md`.

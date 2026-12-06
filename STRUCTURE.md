@@ -9,6 +9,7 @@ The directory map, and where new code goes. `ARCHITECTURE.md` explains how the p
 | `crates/` | The Rust workspace: eight crates, below. |
 | `flows/` | Checked-in flows the fleet installs (`board-hygiene`, `ci-failure-router`, `github-events`), each a `flow.js` and `manifest.json`. |
 | `templates/` | Parameterised templates core registers (`remind-at`, `watch-file`, `watch-git`, `watch-github`, `github-ci-watch`). |
+| `skills/` | Public agent skills for using basal, including how to write and install a flow. |
 | `docs/` | Contracts and operating notes: manifest, script runtime, built-ins, ops, codemode, templates, packages, sandbox, deploy, testing. |
 | `test-vectors/` | Pinned samples shared with peer modules, one directory per contract (for example `flows-phone-v1`, `flow-room-post-v1`, `diagnostics-findings-v1`), most with a `SHA256SUMS`. |
 | `script/` | `gate.sh` (the CI-matching gate), `stage.sh` (stages a deploy card), `sign-worker.sh`, `flows-rig.sh` (the isolated ckdev-flows rig), the Python checks, and their tests in `script/tests/`. |
