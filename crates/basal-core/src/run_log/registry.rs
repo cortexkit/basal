@@ -11,6 +11,12 @@ use rusqlite::{Connection, OptionalExtension};
 pub struct SqliteRegistry {
     store: Arc<Store>,
     epoch: u64,
+    fence_read: FenceRead,
+}
+
+enum FenceRead {
+    Pool,
+    Writer,
 }
 
 fn error(e: CoreError) -> Error {
@@ -43,6 +49,17 @@ impl SqliteRegistry {
         Self {
             store,
             epoch: log_epoch,
+            fence_read: FenceRead::Pool,
+        }
+    }
+
+    pub(crate) fn for_cutover(store: Arc<Store>, log_epoch: u64) -> Self {
+        // Cutover leaves WAL to resize the database pages. Even a pooled
+        // reader with no active transaction prevents that journal-mode change.
+        // Use the writer connection for the same fresh fence check instead.
+        Self {
+            fence_read: FenceRead::Writer,
+            ..Self::new(store, log_epoch)
         }
     }
 
@@ -88,17 +105,14 @@ impl SegmentRegistry for SqliteRegistry {
         if expected != self.store.lease_epoch() {
             return Err(Error::Fenced);
         }
-        let valid = self
-            .store
-            .read(|conn| {
-                let fence: u64 =
-                    conn.query_row("SELECT epoch FROM cortexkit_fence WHERE id=0", [], |r| {
-                        crate::store::read_unsigned(r, 0)
-                    })?;
-                Ok(fence <= expected)
-            })
-            .map_err(error)?;
-        if valid { Ok(()) } else { Err(Error::Fenced) }
+        let epoch = match self.fence_read {
+            FenceRead::Pool => self.store.persisted_lease_epoch(),
+            FenceRead::Writer => self.store.persisted_lease_epoch_on_writer(),
+        };
+        if epoch.map_err(error)? > expected {
+            return Err(Error::Fenced);
+        }
+        Ok(())
     }
 
     fn snapshot(&self) -> Result<RegistrySnapshot> {

@@ -62,6 +62,20 @@ enum PassFailure {
     Issue(ScopeIssue),
 }
 
+#[derive(PartialEq, Eq)]
+struct StoreStamp(u64, i64);
+
+impl StoreStamp {
+    fn read(conn: &Connection) -> rusqlite::Result<Self> {
+        // SQLite's data_version detects other connections; total_changes
+        // covers writes on the connection that reads the candidates.
+        Ok(Self(
+            conn.total_changes(),
+            conn.pragma_query_value(None, "data_version", |row| row.get(0))?,
+        ))
+    }
+}
+
 pub(super) fn epoch(conn: &Connection) -> Result<u64> {
     Ok(conn.query_row(
         "UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='flow_scope_epoch' RETURNING CAST(value AS INTEGER)",
@@ -236,9 +250,17 @@ impl ScopePublisher {
             )
         })?;
         let now = rt.config.clock.now_ms();
-        let stored = rt
+        let new_session = self.connection != Some(session.connection);
+        let (stored, stamp) = rt
             .store()
-            .read(|conn| source::all(conn, now))
+            .read(|conn| {
+                let stamp = if session.synced && !new_session {
+                    StoreStamp::read(conn).ok()
+                } else {
+                    None
+                };
+                Ok((source::all(conn, now)?, stamp))
+            })
             .map_err(store_unavailable)?;
         let catalog_error = |error| publication_error(error, "scope_catalog_unavailable");
         let catalog = transport.catalog_snapshot().map_err(catalog_error)?;
@@ -314,12 +336,35 @@ impl ScopePublisher {
                 },
             ));
         }
-        let new_session = self.connection != Some(session.connection);
+        let quiet_session = stamp.filter(|_| {
+            issues.is_empty()
+                && self.matches_published(&heads)
+                && transport
+                    .flow_scope_session()
+                    .is_some_and(|s| s.synced && s.connection == session.connection)
+        });
         let mut progress = rt
             .shared
             .flow_scope_progress
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        if let Some(stamp) = quiet_session {
+            let current_now = rt.config.clock.now_ms();
+            let still_quiet = rt.store().read(|conn| {
+                self.can_skip(
+                    conn,
+                    stamp,
+                    &heads,
+                    now,
+                    current_now,
+                    rt.store().lease_epoch(),
+                )
+            });
+            if matches!(still_quiet, Ok(true)) {
+                retain_target_issues(&mut progress, &stored, current_now);
+                return Ok(Attempt::Stable(issues));
+            }
+        }
         let attempt = rt
             .store()
             .write(|tx| {
@@ -348,23 +393,99 @@ impl ScopePublisher {
             self.published.clear();
             progress.target_issues.clear();
         }
-        progress
-            .target_issues
-            .retain(|(flow, version, _), (expiry, _)| {
-                *expiry > now
-                    && stored.iter().any(|source| {
-                        source.required && &source.flow == flow && &source.version == version
-                    })
-            });
+        retain_target_issues(&mut progress, &stored, now);
         progress.connection = Some(session.connection);
         drop(progress);
         self.send(rt, transport, session, &mut plan)?;
         Ok(Attempt::Stable(plan.issues))
     }
+
+    fn matches_published(&self, heads: &[(Candidate, HeadScope)]) -> bool {
+        self.published.len() == heads.len()
+            && heads.iter().all(|(source, head)| {
+                let reference = format!("{}/{}", head.reference(), source.incarnation);
+                self.published
+                    .get(&reference)
+                    .is_some_and(|current| *current == head.record(reference, current.scope_epoch))
+            })
+    }
+
+    fn can_skip(
+        &self,
+        conn: &Connection,
+        stamp: StoreStamp,
+        heads: &[(Candidate, HeadScope)],
+        then: i64,
+        now: i64,
+        lease: u64,
+    ) -> Result<bool> {
+        // This path can only skip a pass. An uncertain read or any scope
+        // change still takes the fenced writer path and rechecks candidates.
+        if now < then || StoreStamp::read(conn)? != stamp {
+            return Ok(false);
+        }
+        let due: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM flow_scope_sessions WHERE ended_at_ms IS NOT NULL AND end_sent=0)
+               OR EXISTS(SELECT 1 FROM template_instances WHERE expires_at > ?1 AND expires_at <= ?2)",
+            params![then, now],
+            |row| row.get(0),
+        )?;
+        if due {
+            return Ok(false);
+        }
+
+        let mut active_heads = 0;
+        for (reference, epoch, install, incarnation, expiry) in active_sessions(conn)? {
+            if let Some(expiry) = expiry {
+                if expiry <= now
+                    || !heads.iter().any(|(source, _)| {
+                        source.approved
+                            && source.install == install
+                            && source.incarnation == incarnation
+                    })
+                {
+                    return Ok(false);
+                }
+            } else {
+                active_heads += 1;
+                if self
+                    .published
+                    .get(&reference)
+                    .is_none_or(|head| head.scope_epoch != epoch)
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        let fence: u64 =
+            conn.query_row("SELECT epoch FROM cortexkit_fence WHERE id=0", [], |row| {
+                crate::store::read_unsigned(row, 0)
+            })?;
+        Ok(active_heads == heads.len() && fence <= lease && StoreStamp::read(conn)? == stamp)
+    }
+}
+
+fn retain_target_issues(progress: &mut ScopeProgress, stored: &[Candidate], now: i64) {
+    progress
+        .target_issues
+        .retain(|(flow, version, _), (expiry, _)| {
+            *expiry > now
+                && stored.iter().any(|source| {
+                    source.required && &source.flow == flow && &source.version == version
+                })
+        });
 }
 
 fn store_unavailable(error: CoreError) -> ScopeIssue {
     scope_issue("scope_store_unavailable", error.to_string(), None)
+}
+
+type ActiveSession = (String, u64, String, u64, Option<i64>);
+
+fn active_sessions(conn: &Connection) -> Result<Vec<ActiveSession>> {
+    Ok(conn.prepare("SELECT ref,epoch,install_id,incarnation,expires_at_ms FROM flow_scope_sessions WHERE ended_at_ms IS NULL")?
+        .query_map([], |row| Ok((row.get(0)?,crate::store::read_unsigned(row, 1)?,row.get(2)?, crate::store::read_unsigned(row, 3)?,row.get(4)?)))?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 fn plan(
@@ -387,9 +508,7 @@ fn plan(
             (reference, (source, scope))
         })
         .collect::<BTreeMap<_, _>>();
-    let active = tx.prepare("SELECT ref,epoch,install_id,incarnation,expires_at_ms FROM flow_scope_sessions WHERE ended_at_ms IS NULL")?
-        .query_map([], |row| Ok((row.get::<_,String>(0)?,crate::store::read_unsigned::<u64>(row, 1)?,row.get::<_,String>(2)?, crate::store::read_unsigned::<u64>(row, 3)?,row.get::<_,Option<i64>>(4)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let active = active_sessions(tx)?;
     let eligible_installs = heads
         .values()
         .filter(|(source, _)| source.approved)

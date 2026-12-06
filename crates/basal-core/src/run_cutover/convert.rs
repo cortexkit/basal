@@ -560,7 +560,10 @@ fn log_error(error: run_log::Error) -> crate::CoreError {
 pub(super) fn live(store: &Arc<Store>, directory: &Path) -> Result<LiveImage> {
     let meta = store.read(sql::meta)?;
     let config = config(store, directory, &meta)?;
-    let registry = Arc::new(run_log::SqliteRegistry::new(store.clone(), meta.log_epoch));
+    let registry = Arc::new(run_log::SqliteRegistry::for_cutover(
+        store.clone(),
+        meta.log_epoch,
+    ));
     let reset = store.clone();
     let log = RunLog::<Record>::create_migration(config, registry, move || {
         reset
@@ -654,7 +657,10 @@ pub(super) fn snapshots(
     let meta = store.read(sql::meta)?;
     let (log, recovered) = RunLog::<Record>::open(
         config(store, directory, &meta)?,
-        Arc::new(run_log::SqliteRegistry::new(store.clone(), meta.log_epoch)),
+        Arc::new(run_log::SqliteRegistry::for_cutover(
+            store.clone(),
+            meta.log_epoch,
+        )),
     )
     .map_err(log_error)?;
     drop(log);

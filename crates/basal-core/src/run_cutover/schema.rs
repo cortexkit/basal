@@ -485,6 +485,15 @@ INSERT OR IGNORE INTO package_tool_policies(package,version,module,op,policy)
         version: 66,
         statements: "ALTER TABLE package_personas ADD COLUMN title TEXT;",
     },
+    Migration {
+        version: 67,
+        // The codemode sweep joins only rows that still contain sensitive
+        // bodies to the tombstones, not the entire retained call history.
+        statements: "CREATE INDEX classify_costs_program_args ON classify_costs(run_id)
+                         WHERE kind='program' AND args <> '{}';
+                     CREATE INDEX codemode_tool_calls_withdrawal_result ON codemode_tool_calls(run_id)
+                         WHERE json_type(withdrawal,'$.result') IS NOT NULL;",
+    },
 ];
 
 // A worker run (a codemode run asked for by a worker session, such as a mason,

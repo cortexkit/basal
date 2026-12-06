@@ -416,3 +416,89 @@ fn run_retention_removes_model_and_withdrawal_bodies_but_keeps_metadata() {
     assert_eq!(cached["result_retained"], false);
     assert!(cached.get("result").is_none());
 }
+
+#[test]
+fn migration_67_indexes_legacy_payload_cleanup_on_populated_v66() {
+    use crate::schema::MIGRATIONS;
+    use rusqlite::StatementStatus;
+
+    let f = fixture(ENDED_AT);
+    let conn = crate::sqlite::open(f.dir.join("v66.db")).unwrap();
+    conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+    let at = MIGRATIONS.partition_point(|migration| migration.version <= 66);
+    assert_eq!(MIGRATIONS[at - 1].version, 66);
+    for migration in &MIGRATIONS[..at] {
+        conn.execute_batch(migration.statements).unwrap();
+    }
+    conn.execute_batch(
+        "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<12000)
+             INSERT INTO classify_costs(kind,run_id,position,created_at,reserved,args)
+             SELECT CASE WHEN n%4=0 THEN 'program' ELSE 'flow' END,
+                    'run-'||n,0,100,0.5,CASE WHEN n%128=0 THEN '{\"input\":true}' ELSE '{}' END
+             FROM seq;
+             WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<12000)
+             INSERT INTO codemode_tool_calls(carrier,call_key,run_id,scope,custodian,withdrawal)
+             SELECT 'direct','key-'||n,'run-'||n,'null','reserved:prefrontal',
+                    CASE WHEN n%128=0 THEN '{\"result\":true}' END FROM seq;
+             INSERT INTO codemode_tombstones(run_id,pruned_at)
+             SELECT run_id,200 FROM classify_costs WHERE kind='program' AND args='{}';",
+    )
+    .unwrap();
+
+    let sql = format!("SELECT EXISTS({MODEL}) OR EXISTS({WITHDRAWAL})");
+    let old_sql = sql.replace(" INDEXED BY classify_costs_program_args", "");
+    let explain = |sql: &str| {
+        conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    let steps = |sql: &str| {
+        let mut stmt = conn.prepare(sql).unwrap();
+        assert!(!stmt.query_row([], |row| row.get::<_, bool>(0)).unwrap());
+        stmt.get_status(StatementStatus::VmStep)
+    };
+    let before = steps(&old_sql);
+    eprintln!(
+        "v66 plan: {:?}; probe VM steps: {before}",
+        explain(&old_sql)
+    );
+
+    assert_eq!(MIGRATIONS[at].version, 67);
+    conn.execute_batch(MIGRATIONS[at].statements).unwrap();
+    let after = steps(&sql);
+    let plan = explain(&sql);
+    eprintln!("v67 plan: {plan:?}; probe VM steps: {after}");
+    for index in [
+        "classify_costs_program_args",
+        "codemode_tool_calls_withdrawal_result",
+    ] {
+        assert!(plan.iter().any(|line| line.contains(index)), "{plan:?}");
+    }
+    assert!(after < before / 10, "v66={before}, v67={after}");
+
+    conn.execute(
+        "INSERT INTO codemode_tombstones(run_id,pruned_at) VALUES ('run-128',200)",
+        [],
+    )
+    .unwrap();
+    for candidate in [MODEL, WITHDRAWAL] {
+        let run: String = conn
+            .query_row(
+                &format!(
+                    "SELECT c.run_id FROM ({candidate}) due JOIN {} c ON c.rowid=due.rowid",
+                    if candidate == MODEL {
+                        "classify_costs"
+                    } else {
+                        "codemode_tool_calls"
+                    }
+                ),
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(run, "run-128");
+    }
+}

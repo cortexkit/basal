@@ -49,6 +49,7 @@ type CatalogEdit = Box<dyn FnMut(&rusqlite::Connection) + Send>;
 struct ScopeDaemon {
     database: String,
     catalog_down: AtomicBool,
+    hide_plexus: AtomicBool,
     catalog_reads: AtomicU64,
     catalog_edit: Mutex<Option<CatalogEdit>>,
     synced: AtomicBool,
@@ -66,6 +67,7 @@ impl ScopeDaemon {
         Arc::new(Self {
             database,
             catalog_down: false.into(),
+            hide_plexus: false.into(),
             catalog_reads: 0.into(),
             catalog_edit: Default::default(),
             synced: false.into(),
@@ -101,10 +103,15 @@ impl Transport for ScopeDaemon {
         if self.catalog_down.load(Ordering::SeqCst) {
             return Err(WireError::NeverSent("catalog unavailable".into()));
         }
+        let plexus = if self.hide_plexus.load(Ordering::SeqCst) {
+            Vec::new()
+        } else {
+            vec!["flow-scopes/v1"]
+        };
         Ok(json!({"modules":[
             {"module_id":"prefrontal","capabilities":{"provides":["flow-scopes/v1"]}},
             {"module_id":"striatum","capabilities":{"provides":["call-modes/v1"]}},
-            {"module_id":"plexus","capabilities":{"provides":["flow-scopes/v1"]}},
+            {"module_id":"plexus","capabilities":{"provides":plexus}},
             {"module_id":"synapse","capabilities":{"provides":["call-modes/v1"]}},
             {"module_id":"without-flow-support"}
         ]}))
@@ -190,6 +197,138 @@ fn set_bound_module(conn: &rusqlite::Connection, module: &str) {
         [module],
     )
     .unwrap();
+}
+
+#[test]
+fn scope_publisher_skips_writer_for_exactly_published_heads() {
+    let fixture = TestRuntime::new();
+    let rt = &fixture.rt;
+    seed(rt, "stable", "{}", true);
+    let daemon = ScopeDaemon::new(rt);
+    let mut publisher = ScopePublisher::default();
+    assert!(!publisher.reconcile(rt, daemon.as_ref()));
+    assert_eq!(daemon.sent.lock().unwrap()[0].records.len(), 1);
+
+    let writes = rt.store().write_transactions_for_test();
+    assert!(!publisher.reconcile(rt, daemon.as_ref()));
+    assert_eq!(rt.store().write_transactions_for_test(), writes);
+    assert_eq!(daemon.sent.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn scope_publisher_updates_published_heads_after_catalog_agent_and_connection_changes() {
+    let fixture = TestRuntime::new();
+    let rt = &fixture.rt;
+    seed(rt, "stable", r#"{"ops":[{"module":"plexus"}]}"#, true);
+    rt.store()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE installs SET author='scope-owner' WHERE flow_id='stable'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    fixture.catalog.add_named_agent("ALF", "scope-owner");
+    let daemon = ScopeDaemon::new(rt);
+    let mut publisher = ScopePublisher::default();
+    assert!(!publisher.reconcile(rt, daemon.as_ref()));
+    assert_eq!(
+        daemon.sent.lock().unwrap()[0].records[0]
+            .attributes
+            .agent_id
+            .as_deref(),
+        Some("ALF")
+    );
+
+    daemon.hide_plexus.store(true, Ordering::SeqCst);
+    assert!(!publisher.reconcile(rt, daemon.as_ref()));
+    assert_eq!(
+        daemon.sent.lock().unwrap()[1].records[0].carriers[0]
+            .targets
+            .as_ref()
+            .unwrap(),
+        &["prefrontal", "striatum"]
+    );
+
+    fixture.catalog.add_named_agent("SYNAPSE", "scope-owner");
+    assert!(!publisher.reconcile(rt, daemon.as_ref()));
+    assert_eq!(
+        daemon.sent.lock().unwrap()[2].records[0]
+            .attributes
+            .agent_id
+            .as_deref(),
+        Some("SYNAPSE")
+    );
+
+    daemon.connection.fetch_add(1, Ordering::SeqCst);
+    daemon.synced.store(false, Ordering::SeqCst);
+    assert!(!publisher.reconcile(rt, daemon.as_ref()));
+    let sent = daemon.sent.lock().unwrap();
+    assert!(sent[3].full);
+    assert_eq!(sent[3].records.len(), 1);
+    assert!(sent[3].records[0].scope_epoch > sent[2].records[0].scope_epoch);
+}
+
+#[test]
+fn scope_publisher_rechecks_published_heads_changed_during_lookup() {
+    let fixture = TestRuntime::new();
+    let rt = &fixture.rt;
+    seed_bound_instance(rt);
+    let daemon = ScopeDaemon::new(rt);
+    let mut publisher = ScopePublisher::default();
+    assert!(!publisher.reconcile(rt, daemon.as_ref()));
+    *daemon.catalog_edit.lock().unwrap() = Some(Box::new(|conn| set_bound_module(conn, "synapse")));
+
+    assert!(!publisher.reconcile(rt, daemon.as_ref()));
+    assert_eq!(daemon.catalog_reads.load(Ordering::SeqCst), 3);
+    let sent = daemon.sent.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(
+        sent[1].records[0].carriers[0].targets.as_ref().unwrap(),
+        &["prefrontal", "striatum", "synapse"]
+    );
+}
+
+#[test]
+fn scope_publisher_reports_target_expiry_and_unsent_ends_with_unchanged_heads() {
+    let mut fixture = TestRuntime::new();
+    let clock = crate::Clock::manual(0);
+    Arc::make_mut(&mut fixture.rt.config).clock = clock.clone();
+    let rt = &fixture.rt;
+    seed(rt, "stable", "{}", true);
+    let daemon = ScopeDaemon::new(rt);
+    let mut publisher = ScopePublisher::default();
+    assert!(!publisher.reconcile(rt, daemon.as_ref()));
+    rt.store().write(|tx| {
+        tx.execute("INSERT INTO flow_scope_sessions(ref,epoch,flow_id,version,install_id,incarnation,agent_id,expires_at_ms)
+              VALUES('target',100,'stable',1,'install-stable',0,'ALF',100)", [])?;
+        Ok(())
+    }).unwrap();
+    let writes = rt.store().write_transactions_for_test();
+    assert!(!publisher.reconcile(rt, daemon.as_ref()));
+    assert_eq!(rt.store().write_transactions_for_test(), writes);
+
+    clock.set(100);
+    assert!(!publisher.reconcile(rt, daemon.as_ref()));
+    assert_eq!(
+        daemon.sent.lock().unwrap()[1].ends,
+        [ScopeEnd::new("target", 100)]
+    );
+    rt.store()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE flow_scope_sessions SET end_sent=0 WHERE ref='target'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(!publisher.reconcile(rt, daemon.as_ref()));
+    assert_eq!(
+        daemon.sent.lock().unwrap()[2].ends,
+        [ScopeEnd::new("target", 100)]
+    );
 }
 
 #[test]

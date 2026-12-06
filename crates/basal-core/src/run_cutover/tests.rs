@@ -201,6 +201,29 @@ fn every_migration_phase_resumes_with_durable_post_checks() {
         migration_case(boundary.clone());
     }
 }
+
+#[test]
+fn cutover_log_checks_leave_wal_exit_available_for_page_resize() {
+    let fixture = Fixture::new();
+    let migration = fixture.migration(Arc::new(NoHooks));
+    while migration.phase().unwrap() != Phase::PageSize {
+        assert_ne!(migration.phase().unwrap(), Phase::Done);
+        migration.advance().unwrap();
+    }
+    let store = fixture.store();
+    assert_eq!(
+        store
+            .read(|conn| Ok(conn.pragma_query_value(None, "page_size", |r| r.get::<_, i64>(0))?))
+            .unwrap(),
+        4096
+    );
+
+    migration
+        .advance()
+        .expect("page-size phase must leave WAL after migration appends and syncs");
+    assert_eq!(migration.phase().unwrap(), Phase::Finish);
+    store.read(pages::verify).unwrap();
+}
 #[test]
 fn older_populated_store_without_store_id_uses_legacy_cutover() {
     let mut fixture = Fixture::new();
