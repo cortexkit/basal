@@ -109,6 +109,12 @@ fn flow_catalog_has_exact_capability_tag() {
             .unwrap()
             .contains("newest approved")
     );
+    assert!(
+        flow["description"]
+            .as_str()
+            .unwrap()
+            .ends_with("\nevents: discover declared events, optionally filtered by module.")
+    );
     let manifest = serde_json::to_value(basal_module::manifest::manifest()).unwrap();
     assert!(
         manifest["provides"][0]["tools"]
@@ -158,6 +164,22 @@ fn flow_trigger_schema_declares_an_object() {
         assert!(!validator.is_valid(&arguments), "{arguments}");
     }
     assert!(validator.is_valid(&json!({"action":"dry_run","flow_id":"head-flow"})));
+}
+
+#[test]
+fn flow_events_schema_accepts_optional_module() {
+    let catalog = basal_module::tool::catalog(json!({"params":{}})).unwrap();
+    let flow = catalog["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "flow")
+        .unwrap();
+    let validator =
+        basal_core::codemode::catalog::compile_input_schema(&flow["input_schema"]).unwrap();
+    assert!(validator.is_valid(&json!({"action":"events"})));
+    assert!(validator.is_valid(&json!({"action":"events","module":"alpha"})));
+    assert!(!validator.is_valid(&json!({"action":"events","module":false})));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -536,6 +558,89 @@ async fn flow_caller_guard_uses_stamp_not_arguments() {
     let exchange = other.request(key).await.unwrap();
     assert!(
         matches!(cortexkit_role_tool_provider_conformance::single_terminal(&exchange).unwrap(), ObservedFrame::Error(e) if e.code == "invalid_request")
+    );
+    drop(live);
+    subject.join_stopped().await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn flow_events_lists_cached_declarations_and_filters_by_exact_module() {
+    let root = common::scratch("flow-events");
+    let subject = Subject::default();
+    let live = subject.spawn(&root).await.unwrap();
+    *live.core.cached_catalog.lock().unwrap() = Some(
+        CatalogSnapshot::from_value(json!({"modules":[
+            {"module_id":"zeta","events":[{"name":"completed","version":1}]},
+            {"module_id":"quiet","events":[]},
+            {"module_id":"alpha","events":[
+                {"name":"changed","version":2,"summary":"A review changed.","headers":["repo","action"]},
+                {"name":"changed","version":1,"headers":["repo"]}
+            ]}
+        ]}))
+        .unwrap(),
+    );
+    let route = content_route(&subject, &live, &stamp()).await;
+    let reply = call(&route, json!({"action":"events"})).await;
+    let modules = json!([
+        {"module":"alpha","events":[
+            {"name":"changed","version":2,"summary":"A review changed.","headers":["repo","action"]},
+            {"name":"changed","version":1,"headers":["repo"]}
+        ]},
+        {"module":"zeta","events":[{"name":"completed","version":1,"headers":[]}]}
+    ]);
+    assert_eq!(reply["structuredContent"], json!({"modules":modules}));
+    assert_eq!(
+        reply["content"][0]["text"],
+        concat!(
+            "alpha:\n",
+            "  changed v2 — A review changed. (filter headers: repo, action)\n",
+            "  changed v1 (filter headers: repo)\n",
+            "zeta:\n",
+            "  completed v1 (filter headers: none)\n\n",
+            "In your manifest, add an entry to trigger.events[] with module, name, and version; ",
+            "use optional match to filter on the listed headers."
+        )
+    );
+    // A discovery request with a call key must not replay a saved reply.
+    for (module, index) in [("zeta", 1), ("alpha", 0)] {
+        let filtered = response(
+            &route,
+            json!({"name":"flow","arguments":{"action":"events","module":module},"call_key":"discover"}),
+        )
+        .await;
+        assert_eq!(
+            filtered["structuredContent"],
+            json!({"modules":[modules[index]]})
+        );
+    }
+    let unknown = call(&route, json!({"action":"events","module":"Alpha"})).await;
+    assert_eq!(unknown["structuredContent"], json!({"modules":[]}));
+    assert_eq!(
+        unknown["content"][0]["text"],
+        "Unknown module \"Alpha\". Modules declaring events: alpha, zeta."
+    );
+    let quiet = call(&route, json!({"action":"events","module":"quiet"})).await;
+    assert_eq!(quiet["structuredContent"], json!({"modules":[]}));
+    assert_eq!(
+        quiet["content"][0]["text"],
+        "Module \"quiet\" declares no events."
+    );
+    for (args, field) in [
+        (json!({"action":"events","module":false}), "module"),
+        (json!({"action":"events","flow_id":"mine"}), "flow_id"),
+        (json!({"action":"list","module":"alpha"}), "module"),
+    ] {
+        let error = refusal(&route, args).await;
+        assert_eq!(error.code, "invalid_request");
+        assert_eq!(error.detail.unwrap()["field"], field);
+    }
+    *live.core.cached_catalog.lock().unwrap() = None;
+    let unavailable = call(&route, json!({"action":"events"})).await;
+    assert_eq!(unavailable["structuredContent"], json!({"modules":[]}));
+    assert_eq!(
+        unavailable["content"][0]["text"],
+        "No current daemon catalog snapshot is available."
     );
     drop(live);
     subject.join_stopped().await;

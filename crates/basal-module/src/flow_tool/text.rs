@@ -5,6 +5,8 @@ use crate::ops::FlowListText;
 use basal_core::dry_run_text::{CAPTURED_CODE, CAPTURED_MESSAGE};
 use serde_json::Value;
 
+use super::EventGroup;
+
 const MAX_OUTCOMES: usize = 5;
 const MAX_PARAM_CHARS: usize = 80;
 
@@ -284,6 +286,50 @@ fn list_params(value: &Value) -> Value {
                 .collect(),
         ),
         _ => value.clone(),
+    }
+}
+
+pub(super) fn events(groups: &[EventGroup<'_>], requested: Option<&str>) -> String {
+    use std::fmt::Write as _;
+
+    if groups.is_empty() {
+        return match requested {
+            Some(id) => format!("Module {id:?} declares no events."),
+            None => "No modules declare events.".into(),
+        };
+    }
+    let mut text = String::new();
+    for group in groups {
+        let _ = writeln!(text, "{}:", group.module);
+        for event in group.events {
+            let _ = write!(text, "  {} v{}", event.name, event.version);
+            if let Some(summary) = &event.summary {
+                let _ = write!(text, " — {}", summary.replace(['\n', '\r'], " "));
+            }
+            let headers = if event.headers.is_empty() {
+                "none".into()
+            } else {
+                event.headers.join(", ")
+            };
+            let _ = writeln!(text, " (filter headers: {headers})");
+        }
+    }
+    text.push_str(
+        "\nIn your manifest, add an entry to trigger.events[] with module, name, and version; \
+         use optional match to filter on the listed headers.",
+    );
+    text
+}
+
+pub(super) fn unknown_event_module(module: &str, groups: &[EventGroup<'_>]) -> String {
+    let available: Vec<_> = groups.iter().map(|group| group.module).collect();
+    if available.is_empty() {
+        format!("Unknown module {module:?}. No modules declare events.")
+    } else {
+        format!(
+            "Unknown module {module:?}. Modules declaring events: {}.",
+            available.join(", ")
+        )
     }
 }
 

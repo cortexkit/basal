@@ -8,10 +8,11 @@ use cortexkit_role_tool_provider::{
     catalog::{CatalogTool, schema_digest},
 };
 use rusqlite::OptionalExtension;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use subc_protocol::{
     ErrorBody, Principal,
+    manifest::EventDeclaration,
     scope::{ScopeKind, ScopeSelector},
 };
 
@@ -19,7 +20,7 @@ use crate::{caller::Caller, module::Module, ops::FlowListText, tool::Context};
 
 mod text;
 
-pub const DESCRIPTION: &str = "Manage your own flows; installs need operator approval before running.\ninstall: read script_path and manifest_path from your files and submit the exact bytes for approval, with a capture dry run.\ndry_run: preview flow_id with optional version and window (for example 6h) or a sample trigger; no live effects.\ndisable: stop flow_id, with an optional reason.\nenable: resume flow_id if you disabled it yourself.\nlist: show your flows, optionally filtered by flow_ids.\ninstantiate: create or extend a bounded template with params and expires_in; version is optional and defaults to the newest approved.\nend: end your template instance by flow_id.";
+pub const DESCRIPTION: &str = "Manage your own flows; installs need operator approval before running.\ninstall: read script_path and manifest_path from your files and submit the exact bytes for approval, with a capture dry run.\ndry_run: preview flow_id with optional version and window (for example 6h) or a sample trigger; no live effects.\ndisable: stop flow_id, with an optional reason.\nenable: resume flow_id if you disabled it yourself.\nlist: show your flows, optionally filtered by flow_ids.\ninstantiate: create or extend a bounded template with params and expires_in; version is optional and defaults to the newest approved.\nend: end your template instance by flow_id.\nevents: discover declared events, optionally filtered by module.";
 
 const FILE_READ_EXCERPT_BYTES: usize = 200;
 
@@ -58,12 +59,13 @@ pub fn schema() -> Value {
     // which is always an object (`{kind, ...}` or `{event: {...}}`). Omit it to
     // replay the flow's scheduled fires over the chosen window instead.
     json!({"type":"object","properties":{
-        "action":{"type":"string","enum":["install","dry_run","disable","enable","list","instantiate","end"]},
+        "action":{"type":"string","enum":["install","dry_run","disable","enable","list","instantiate","end","events"]},
         "script_path":{"type":"string"},"manifest_path":{"type":"string"},
         "flow_id":{"type":"string"},"version":{"type":"integer","minimum":1,"maximum":u32::MAX},
         "window":{"type":"string"},"trigger":{"type":"object"},"reason":{"type":"string"},
         "flow_ids":{"type":"array","items":{"type":"string"}},
-        "template":{"type":"string"},"params":{"type":"object"},"expires_in":{"type":"string"}
+        "template":{"type":"string"},"params":{"type":"object"},"expires_in":{"type":"string"},
+        "module":{"type":"string"}
     },"required":["action"],"additionalProperties":false})
 }
 
@@ -84,6 +86,38 @@ pub fn catalog_tool() -> CatalogTool {
 
 fn storage(error: impl std::fmt::Display) -> ErrorBody {
     ErrorBody::new("storage", error.to_string())
+}
+
+#[derive(serde::Serialize)]
+struct EventGroup<'a> {
+    module: &'a str,
+    events: &'a [EventDeclaration],
+}
+
+fn action_params(arguments: &Value, allowed: &[&str]) -> Result<Map<String, Value>, ErrorBody> {
+    let mut params = arguments
+        .as_object()
+        .cloned()
+        .ok_or_else(|| crate::tool::invalid("arguments", "expected an object"))?;
+    params.remove("action");
+    if let Some(key) = params.keys().find(|key| !allowed.contains(&key.as_str())) {
+        return Err(crate::tool::invalid(
+            key,
+            "argument is not accepted for this action",
+        ));
+    }
+    Ok(params)
+}
+
+fn reply(summary: String, result: Value) -> Result<Value, ErrorBody> {
+    use cortexkit_role_tool_provider::result::{ContentPart, ToolResult};
+    let reply = ToolResult::new(vec![ContentPart::text(summary)]).with_structured_content(
+        result
+            .as_object()
+            .cloned()
+            .expect("flow action returns an object"),
+    );
+    serde_json::to_value(reply).map_err(storage)
 }
 
 pub(crate) fn wire(error: basal_host::transport::WireError) -> ErrorBody {
@@ -176,6 +210,11 @@ impl Module {
             ));
         };
         let carrier = crate::tool::principal(&context.principal)?;
+        // Discovery always reads the current catalog, so do not save or replay
+        // a result even when the caller supplied a call key.
+        if action == "events" {
+            return self.flow_events(&request.arguments);
+        }
         // One carrier's call_key identifies one invocation and its saved reply.
         // Serialize duplicate calls without keeping a SQLite transaction open
         // during file reads, dry runs or consent-plane calls.
@@ -220,7 +259,7 @@ impl Module {
                 })
                 .map_err(storage)?;
         }
-        let result = self.flow_action(context, &caller, action, request.arguments.clone());
+        let result = self.flow_action(context, &caller, action, &request.arguments);
         if let Some(key) = &request.call_key {
             let encoded = serde_json::to_string(&result).map_err(storage)?;
             self.rt
@@ -235,6 +274,48 @@ impl Module {
                 .map_err(storage)?;
         }
         result
+    }
+
+    fn flow_events(&self, arguments: &Value) -> Result<Value, ErrorBody> {
+        let params = action_params(arguments, &["module"])?;
+        let requested = params
+            .get("module")
+            .map(|value| {
+                value
+                    .as_str()
+                    .ok_or_else(|| crate::tool::invalid("module", "expected a module id"))
+            })
+            .transpose()?;
+        let Some(snapshot) = self.flow_transport.cached_catalog_snapshot() else {
+            return reply(
+                "No current daemon catalog snapshot is available.".into(),
+                json!({"modules":[]}),
+            );
+        };
+        let groups: Vec<_> = snapshot
+            .modules()
+            .filter_map(|(module, entry)| {
+                let events = entry.events.as_deref()?;
+                (!events.is_empty()).then_some(EventGroup { module, events })
+            })
+            .collect();
+        let selected: &[_] = match requested {
+            Some(id) => match groups.iter().find(|group| group.module == id) {
+                Some(group) => std::slice::from_ref(group),
+                None if snapshot.module(id).is_some() => &[],
+                None => {
+                    return reply(
+                        text::unknown_event_module(id, &groups),
+                        json!({"modules":[]}),
+                    );
+                }
+            },
+            None => &groups,
+        };
+        reply(
+            text::events(selected, requested),
+            json!({"modules":selected}),
+        )
     }
 
     fn read_flow_file(
@@ -289,7 +370,7 @@ impl Module {
         context: &Context,
         caller: &Caller,
         action: &str,
-        arguments: Value,
+        arguments: &Value,
     ) -> Result<Value, ErrorBody> {
         let (method, allowed): (&str, &[&str]) = match action {
             "install" => ("flow.install", &["script_path", "manifest_path"]),
@@ -304,17 +385,7 @@ impl Module {
             "end" => ("flow.instance.end", &["flow_id"]),
             _ => return Err(crate::tool::invalid("action", "unknown flow action")),
         };
-        let mut params = arguments
-            .as_object()
-            .cloned()
-            .ok_or_else(|| crate::tool::invalid("arguments", "expected an object"))?;
-        params.remove("action");
-        if let Some(key) = params.keys().find(|key| !allowed.contains(&key.as_str())) {
-            return Err(crate::tool::invalid(
-                key,
-                "argument is not accepted for this action",
-            ));
-        }
+        let mut params = action_params(arguments, allowed)?;
         if action == "install" {
             let path = |field: &str| {
                 params
@@ -339,17 +410,7 @@ impl Module {
             body.detail = error.detail;
             body
         })?;
-        use cortexkit_role_tool_provider::result::{ContentPart, ToolResult};
-        let reply = ToolResult::new(vec![ContentPart::text(text::summary(
-            action, &result, &list_text,
-        ))])
-        .with_structured_content(
-            result
-                .as_object()
-                .cloned()
-                .expect("flow op returns an object"),
-        );
-        serde_json::to_value(reply).map_err(storage)
+        reply(text::summary(action, &result, &list_text), result)
     }
 }
 

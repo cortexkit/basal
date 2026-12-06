@@ -247,6 +247,10 @@ fn a_generation_push_triggers_exactly_one_reread_and_feeds_change_subscribers() 
         "one push of a new generation costs exactly one catalog read"
     );
     assert_eq!(wire.transport.catalog_snapshot().unwrap().generation, 2);
+    assert_eq!(
+        wire.transport.cached_catalog_snapshot().unwrap().generation,
+        2
+    );
     assert_eq!(wire.daemon.lists.load(Ordering::SeqCst), 2);
     assert_eq!(changes.load(Ordering::SeqCst), changes_before + 1);
 }
@@ -291,6 +295,8 @@ fn without_a_watch_every_request_reads_the_catalog() {
     eventually("the refused watch", || {
         wire.daemon.watches.load(Ordering::SeqCst) >= 1
     });
+    assert!(wire.transport.cached_catalog_snapshot().is_none());
+    assert_eq!(wire.daemon.lists.load(Ordering::SeqCst), 0);
     for n in 1..=100u64 {
         wire.daemon.generation.store(n, Ordering::SeqCst);
         assert_eq!(

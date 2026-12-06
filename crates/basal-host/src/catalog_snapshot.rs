@@ -114,4 +114,10 @@ impl CatalogSnapshot {
     pub fn module(&self, id: &str) -> Option<&Module> {
         self.modules.get(id)
     }
+
+    pub fn modules(&self) -> impl Iterator<Item = (&str, &Module)> {
+        self.modules
+            .iter()
+            .map(|(id, module)| (id.as_str(), module))
+    }
 }

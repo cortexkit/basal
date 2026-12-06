@@ -15,6 +15,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use basal_host::{
     MockCatalog, MockConsent,
+    catalog_snapshot::CatalogSnapshot,
     mock::MockHost,
     run_scope::Open,
     transport::{Transport, WireError},
@@ -39,6 +40,7 @@ use tokio::sync::mpsc;
 #[derive(Default)]
 struct MockCore {
     host: MockHost,
+    cached_catalog: Mutex<Option<Arc<CatalogSnapshot>>>,
     scopes: basal_testkit::run_scopes::RunScopes,
     clock: basal_core::Clock,
     marker_root: std::path::PathBuf,
@@ -86,6 +88,9 @@ impl Transport for MockCore {
             "role":"tool_provider","identity_scope":[],"concurrency":"module_managed","emits_push":false,"sub_supervises":false,
             "tools":[{"name":"write_marker","execution_mode":"mutating","schema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}]}]}]}),
         )
+    }
+    fn cached_catalog_snapshot(&self) -> Option<Arc<CatalogSnapshot>> {
+        self.cached_catalog.lock().unwrap().clone()
     }
     fn management(&self, module: &str, op: &str, params: Value) -> Result<Value, WireError> {
         assert_eq!(module, "prefrontal");

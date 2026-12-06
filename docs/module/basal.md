@@ -47,6 +47,9 @@ Automations reads the exact bytes of both files, runs a dry run with captured ca
 | `list` | Show the agent's automations. |
 | `instantiate` | Create or extend a watch from an approved template. |
 | `end` | End one of the agent's template watches. |
+| `events` | Discover the events you can name in a flow trigger, optionally filtered by exact `module` ID. |
+
+Call `{"action":"events"}` to list event names, versions, summaries when provided, and filter headers from the daemon catalog. In your [manifest trigger](../manifest.md#trigger), add an entry to `trigger.events` with `module`, `name`, and `version`; use the listed headers as keys in the optional `match` object. This lists declarations only: access to event bodies is still checked by the publisher at fetch time (`events_get`).
 
 ### Approve an automation
 

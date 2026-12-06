@@ -173,18 +173,20 @@ fn tool_names(answer: &Value) -> Vec<&str> {
 fn catalog_answers_without_a_filter_keep_their_exact_bytes() {
     // Pin SHA-256 of complete replies to catch wire changes beyond tool definitions and text.
     let default_digests = [
-        "ae0a80096497467169d5a6d9ddcdfea43dea1736ffdf7067f945623a45f41adb",
-        "a69dd73166692729fb0f054600687f7f7f71990f8c65e2bc463b160f59780bf9",
+        "cb739f31ddbcd8bc77e53098b697c54138c8daa8e089d92b751cb1dfaa623e06",
+        "913b2f843b7904523e758a282d7da150ad6154ead758a84750b01d0af81b3536",
     ];
+    // Worker and reader replies omit `flow` but still carry the generation
+    // computed from the full catalog, before preset filtering.
     let preset_digests = [
-        "1a350cbc807bf4918faa29008531a6df94796a5fcab71f1054c43d7c42410c21",
-        "7c4a813946c609d9c098ab276f1c2a75ab8215ea303effb2e19bf672b582c81e",
+        "105c9d31d0e98855f6db13505b25cb5b46701506a33334a550e4058a4bcb6a40",
+        "b810fae2813b818767db8e0e58cfdd0d15fb6ee4831ab2153ce3f3c7d5f97832",
     ];
     // The head preset also carries `flow`, which basal serves to main agent
     // sessions directly; worker and reader sessions get `codemode` only.
     let head_digests = [
-        "de37a8c1865e282903a5681e6eed0af45b64259de0e509d6c20c9ce039abd725",
-        "0fe14c18a60cd1b4f2676f44adf1e278347dcb9df2f384303f4dd4206a3d1f24",
+        "f5f4b61ba9d1e72c1cd13274a1da9f102ba1c73ed8a5023fef9c19f0f4abea56",
+        "7b2e8c552688deeb96dc7971897e134573f71cd391102755ed4287a313639a4d",
     ];
     for preset in [None, Some("head"), Some("worker"), Some("reader")] {
         let digests = match preset {
@@ -258,7 +260,7 @@ fn catalog_tool_bytes_are_unchanged_by_system_text_support() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&with_text["tools"]).unwrap())
         ),
-        "9b40e4549f3b07bbb50362434b616030607a1759176987473c87ac695bd83ca2"
+        "e0ed905d62e3a46e37fe704adae13930a92b41cb30aa52acedd9d2d41c101dbc"
     );
 }
 
@@ -268,19 +270,19 @@ fn catalog_response_bytes_are_pinned_for_each_preset() {
     for (preset, expected_digest) in [
         (
             None,
-            "ae0a80096497467169d5a6d9ddcdfea43dea1736ffdf7067f945623a45f41adb",
+            "cb739f31ddbcd8bc77e53098b697c54138c8daa8e089d92b751cb1dfaa623e06",
         ),
         (
             Some("head"),
-            "de37a8c1865e282903a5681e6eed0af45b64259de0e509d6c20c9ce039abd725",
+            "f5f4b61ba9d1e72c1cd13274a1da9f102ba1c73ed8a5023fef9c19f0f4abea56",
         ),
         (
             Some("worker"),
-            "1a350cbc807bf4918faa29008531a6df94796a5fcab71f1054c43d7c42410c21",
+            "105c9d31d0e98855f6db13505b25cb5b46701506a33334a550e4058a4bcb6a40",
         ),
         (
             Some("reader"),
-            "1a350cbc807bf4918faa29008531a6df94796a5fcab71f1054c43d7c42410c21",
+            "105c9d31d0e98855f6db13505b25cb5b46701506a33334a550e4058a4bcb6a40",
         ),
     ] {
         let mut request = json!({"params": {}});

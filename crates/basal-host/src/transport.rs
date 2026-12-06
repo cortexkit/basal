@@ -194,6 +194,10 @@ pub trait Transport: Send + Sync {
     fn catalog_snapshot(&self) -> Result<Arc<crate::catalog_snapshot::CatalogSnapshot>, WireError> {
         crate::catalog_snapshot::CatalogSnapshot::from_value(self.catalog()?)
     }
+    /// Return the current watch-fed catalog without making a daemon request.
+    fn cached_catalog_snapshot(&self) -> Option<Arc<crate::catalog_snapshot::CatalogSnapshot>> {
+        None
+    }
     /// One fresh read after a module was missing from `seen`, when `seen`
     /// came from a shared cached copy that may lag a module's registration.
     /// `None` means a fresh read would show nothing new: `seen` was itself
@@ -1558,10 +1562,13 @@ impl Transport for SubcTransport {
     }
     /// The shared watch-fed copy when it is current, otherwise one read.
     fn catalog_snapshot(&self) -> Result<Arc<crate::catalog_snapshot::CatalogSnapshot>, WireError> {
-        if let Some(snapshot) = self.shared_catalog.current() {
+        if let Some(snapshot) = self.cached_catalog_snapshot() {
             return Ok(snapshot);
         }
         self.read_catalog_snapshot(false)
+    }
+    fn cached_catalog_snapshot(&self) -> Option<Arc<crate::catalog_snapshot::CatalogSnapshot>> {
+        self.shared_catalog.current()
     }
     fn refresh_catalog_snapshot(
         &self,
