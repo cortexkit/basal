@@ -571,6 +571,10 @@ fn sqlite_registry_fences_each_mutation_and_filters_other_epochs() {
         })
         .unwrap();
     assert_eq!(f.registry.check_lease(lease), Err(Error::Fenced));
+    assert_eq!(
+        SqliteRegistry::for_cutover(f.store.clone(), 3).check_lease(lease),
+        Err(Error::Fenced)
+    );
     assert!(f.registry.reserve(lease, 10).is_err());
     assert!(
         f.registry
@@ -625,6 +629,37 @@ fn append_checks_the_latest_fence_without_waiting_for_the_writer_connection() {
         let before = std::fs::read(&file).unwrap();
         assert_eq!(append_while_holding_writer(true), Err(Error::Fenced));
         assert_eq!(std::fs::read(file).unwrap(), before);
+    });
+}
+
+#[test]
+fn append_and_sync_use_the_committed_fence_beside_an_open_write() {
+    let f = Fixture::new();
+    let log = RunLog::<RunFact>::create(f.config(Arc::new(NoHooks)), f.registry.clone()).unwrap();
+    let lease = f.store.lease_epoch();
+    thread::scope(|scope| {
+        let log = &log;
+        let (send, receive) = mpsc::channel();
+        let reply = f.store.write(|tx| {
+            tx.execute(
+                "UPDATE cortexkit_fence SET epoch=?1 WHERE id=0",
+                [crate::store::sqlite_integer(lease + 1)?],
+            )?;
+            scope.spawn(move || {
+                let result = log
+                    .append(vec![RunFact::live()])
+                    .and_then(|end| log.sync_through(end).map(|synced| (end, synced)));
+                let _ = send.send(result);
+            });
+            Ok(receive.recv_timeout(std::time::Duration::from_secs(5)))
+        });
+        // The reply was received before the write closure returned to commit.
+        let (end, synced) = reply
+            .unwrap()
+            .expect("WAL fence reader waited for the open writer transaction")
+            .unwrap();
+        assert_eq!(synced, end);
+        assert_eq!(log.sync_through(end), Err(Error::Fenced));
     });
 }
 

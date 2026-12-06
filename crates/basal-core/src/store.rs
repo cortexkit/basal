@@ -310,6 +310,10 @@ impl Store {
         self.inner.epoch()
     }
 
+    pub(crate) fn persisted_lease_epoch_on_writer(&self) -> Result<u64> {
+        self.read(|conn| Ok(persisted_lease_epoch(conn)?))
+    }
+
     pub(crate) fn persisted_lease_epoch(&self) -> Result<u64> {
         let _order =
             crate::run_store::lock_order::enter(crate::run_store::lock_order::Lock::Sqlite);
@@ -324,8 +328,7 @@ impl Store {
             .with_read(|conn| {
                 #[cfg(any(test, feature = "test-support"))]
                 self.observe_burst_fence(started);
-                conn.prepare_cached("SELECT epoch FROM cortexkit_fence WHERE id=0")?
-                    .query_row([], |row| read_unsigned(row, 0))
+                persisted_lease_epoch(conn)
             })
             .map_err(backend)
     }
@@ -465,6 +468,11 @@ impl Store {
     pub fn write_transactions_for_test(&self) -> u64 {
         self.write_transactions.load(Ordering::Relaxed)
     }
+}
+
+fn persisted_lease_epoch(conn: &Connection) -> rusqlite::Result<u64> {
+    conn.prepare_cached("SELECT epoch FROM cortexkit_fence WHERE id=0")?
+        .query_row([], |row| read_unsigned(row, 0))
 }
 
 pub(crate) fn has_table(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
