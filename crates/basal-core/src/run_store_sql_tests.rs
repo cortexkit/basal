@@ -327,7 +327,7 @@ fn production_open_keeps_the_legacy_schema_and_meta() {
             .migrate(crate::schema::NAMESPACE, &[])
             .unwrap()
             .recorded,
-        67
+        68
     );
     drop(reopened);
     std::fs::remove_dir_all(dir).unwrap();
