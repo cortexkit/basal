@@ -21,6 +21,7 @@ pub(crate) fn connection() -> Connection {
 
 pub(crate) struct TestRuntime {
     pub rt: Runtime,
+    pub catalog: Arc<MockCatalog>,
     // Declared after the runtime so it drops after it: on Windows an open
     // file blocks deleting its directory, so the store must close first.
     _dir: ScratchDir,
@@ -53,10 +54,11 @@ impl TestRuntime {
         let store =
             Arc::new(Store::open(path.join("store.sqlite"), Durability::throwaway()).unwrap());
         let host = build(store.clone());
+        let catalog = Arc::new(MockCatalog::standard());
         let rt = Runtime::new(
             store,
             host,
-            Arc::new(MockCatalog::standard()),
+            catalog.clone(),
             Arc::new(NoHooks),
             None,
             Config::default(),
@@ -64,6 +66,7 @@ impl TestRuntime {
         .expect("runtime startup");
         Self {
             rt,
+            catalog,
             _dir: ScratchDir(path),
         }
     }

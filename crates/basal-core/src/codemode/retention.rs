@@ -64,15 +64,18 @@ pub fn sweep(store: &Store, now_ms: i64) -> Result<Vec<String>> {
     Ok(pruned)
 }
 
+// Include runs pruned by older builds. Their tombstones prove that no model
+// retry can need the saved request, even if spend is still uncertain.
+// SQLite can prefer searching classify_costs by kind alone, which visits
+// every program row. Require the partial index over rows with saved input.
+const MODEL: &str = "SELECT c.rowid FROM classify_costs c INDEXED BY classify_costs_program_args
+                    JOIN codemode_tombstones t USING(run_id)
+                    WHERE c.kind='program' AND c.args <> '{}'";
+const WITHDRAWAL: &str =
+    "SELECT c.rowid FROM codemode_tool_calls c JOIN codemode_tombstones t USING(run_id)
+                         WHERE json_type(c.withdrawal,'$.result') IS NOT NULL";
+
 fn sweep_pruned_payloads(store: &Store) -> Result<()> {
-    // Include runs pruned by older builds. Their tombstones prove that no
-    // model retry can need the saved request, even if spend is still uncertain.
-    const MODEL: &str =
-        "SELECT c.rowid FROM classify_costs c JOIN codemode_tombstones t USING(run_id)
-                        WHERE c.kind='program' AND c.args <> '{}'";
-    const WITHDRAWAL: &str =
-        "SELECT c.rowid FROM codemode_tool_calls c JOIN codemode_tombstones t USING(run_id)
-                             WHERE json_type(c.withdrawal,'$.result') IS NOT NULL";
     let due = store.read(|conn| {
         Ok(conn.query_row(
             &format!("SELECT EXISTS({MODEL}) OR EXISTS({WITHDRAWAL})"),

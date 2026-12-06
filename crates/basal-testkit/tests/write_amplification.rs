@@ -53,6 +53,191 @@ await kv.set('cpu', { cpu: sample.cpu, detail: sample.detail });
 return { ok: true, seen: previous !== null };
 "#;
 
+#[test]
+#[ignore = "single 45-run production-shaped CPU and store-operation measurement"]
+fn scheduled_burst_cpu_and_store_operations() {
+    use basal_core::{codemode::retention::sweep, flow_scope::ScopePublisher};
+    use std::{sync::Barrier, time::Instant};
+
+    const BURST: usize = 45;
+    let dir = basal_testkit::harness::scratch("scheduled-burst-cpu");
+    let store = Arc::new(Store::open(dir.join("basal.db"), Durability::default()).unwrap());
+    let clock = Clock::manual(T0);
+    let rt = Runtime::new(
+        store.clone(),
+        Arc::new(SmallHost(MockHost::new())),
+        Arc::new(MockCatalog::standard()),
+        Arc::new(NoHooks),
+        Some(Arc::new(ProcessSource::new(worker_binary()))),
+        Config {
+            clock: clock.clone(),
+            install_gate: InstallGate::Off,
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    for i in 0..550 {
+        approve_spec(
+            &rt,
+            READ_ONLY_SCRIPT,
+            &json!({
+                "id": format!("scheduled-{i:03}"), "version": 1,
+                "explanation": "Exercise the scheduled read with no external service.",
+                "purpose": "Measure one scheduled burst.",
+                "trigger": { "schedule": { "interval": if i < BURST { "5m" } else { "1h" } } },
+                "ops": [{"module": "mock", "op": "echo"}]
+            }),
+            "unused",
+            JsonText::null(),
+        )
+        .unwrap();
+    }
+    seed_burst_codemode_history(&store);
+    rt.enforce_deadlines().unwrap();
+    let cpu = cpu_ns(libc::CLOCK_THREAD_CPUTIME_ID);
+    assert!(sweep(&store, clock.now_ms()).unwrap().is_empty());
+    eprintln!(
+        "idle sweep CPU us: {}",
+        (cpu_ns(libc::CLOCK_THREAD_CPUTIME_ID) - cpu) / 1000
+    );
+
+    let mut publisher = ScopePublisher::default();
+    let daemon = BurstScopeDaemon::default();
+    assert!(!publisher.reconcile(&rt, &daemon));
+    let writes = store.write_transactions_for_test();
+    let cpu = cpu_ns(libc::CLOCK_THREAD_CPUTIME_ID);
+    assert!(!publisher.reconcile(&rt, &daemon));
+    eprintln!(
+        "idle reconcile CPU us: {}; writes: {}",
+        (cpu_ns(libc::CLOCK_THREAD_CPUTIME_ID) - cpu) / 1000,
+        store.write_transactions_for_test() - writes
+    );
+
+    let (reads, fences, wait) = store.burst_reads_for_test();
+    let writes = store.write_transactions_for_test();
+    let wall = Instant::now();
+    let cpu = cpu_ns(libc::CLOCK_PROCESS_CPUTIME_ID);
+    clock.set(T0 + 300_000);
+    let tick = rt.scheduler().unwrap().tick().unwrap();
+    assert_eq!(tick.admitted.len(), BURST);
+    let barrier = Barrier::new(BURST + 1);
+    std::thread::scope(|scope| {
+        for admitted in &tick.admitted {
+            let id = admitted.admission.run_id().unwrap();
+            let (rt, barrier) = (&rt, &barrier);
+            scope.spawn(move || {
+                barrier.wait();
+                let end = rt.resume(id).unwrap();
+                assert!(
+                    matches!(end, ActivationEnd::Succeeded { .. }),
+                    "{id}: {end:?}"
+                );
+            });
+        }
+        barrier.wait();
+        rt.enforce_deadlines().unwrap();
+        assert!(!publisher.reconcile(&rt, &daemon));
+    });
+    rt.quiesce();
+    let (new_reads, new_fences, new_wait) = store.burst_reads_for_test();
+    eprintln!(
+        "burst runs: {BURST}; parent CPU us: {}; wall us: {}; shared reads: {}; fence reads: {}; fence wait us: {}; writes: {}",
+        (cpu_ns(libc::CLOCK_PROCESS_CPUTIME_ID) - cpu) / 1000,
+        wall.elapsed().as_micros(),
+        new_reads - reads,
+        new_fences - fences,
+        (new_wait - wait) / 1000,
+        store.write_transactions_for_test() - writes
+    );
+    assert_eq!(count(&store, "run_history"), BURST as i64);
+    drop(rt);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn cpu_ns(clock: libc::clockid_t) -> u64 {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes only the initialized timespec at this address.
+    assert_eq!(unsafe { libc::clock_gettime(clock, &mut time) }, 0);
+    time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
+}
+
+fn seed_burst_codemode_history(store: &Store) {
+    store
+        .write(|tx| {
+            tx.execute_batch(
+                "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<12000)
+             INSERT INTO classify_costs(kind,run_id,position,created_at,reserved,args)
+             SELECT CASE WHEN n%4=0 THEN 'program' ELSE 'flow' END,
+                    'run-'||n,0,100,0.5,
+                    CASE WHEN n%128=0 THEN json_object('input', printf('%01000d',n)) ELSE '{}' END
+             FROM seq;
+             WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<12000)
+             INSERT INTO codemode_tool_calls(carrier,call_key,run_id,scope,custodian,withdrawal)
+             SELECT 'direct','key-'||n,'run-'||n,'null','reserved:prefrontal',
+                    CASE WHEN n%128=0 THEN json_object('result', printf('%01000d',n)) END FROM seq;
+             INSERT INTO codemode_tombstones(run_id,pruned_at)
+             SELECT run_id,200 FROM classify_costs WHERE kind='program' AND args='{}';",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[derive(Default)]
+struct BurstScopeDaemon(std::sync::atomic::AtomicBool);
+
+impl basal_host::transport::Transport for BurstScopeDaemon {
+    fn flow_scope_session(&self) -> Option<basal_host::flow_scope::ScopeSession> {
+        Some(basal_host::flow_scope::ScopeSession {
+            connection: 1,
+            synced: self.0.load(std::sync::atomic::Ordering::Relaxed),
+        })
+    }
+
+    fn publish_flow_scopes(
+        &self,
+        _: basal_host::flow_scope::ScopeSession,
+        records: Vec<subc_protocol::scope::ScopeRecord>,
+        _: Vec<subc_protocol::scope::ScopeEnd>,
+    ) -> Result<Vec<subc_protocol::scope::ScopeRecordResult>, basal_host::transport::WireError>
+    {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(records.into_iter().map(|record| serde_json::from_value(json!({
+            "ref":record.scope_ref, "scope_epoch":record.scope_epoch, "outcome":"created", "version":1
+        })).unwrap()).collect())
+    }
+
+    fn catalog(&self) -> Result<Value, basal_host::transport::WireError> {
+        Ok(json!({"modules":[
+            {"module_id":"prefrontal","capabilities":{"provides":["flow-scopes/v1"]}},
+            {"module_id":"striatum","capabilities":{"provides":["call-modes/v1"]}},
+        ]}))
+    }
+
+    fn management(
+        &self,
+        _: &str,
+        _: &str,
+        _: Value,
+    ) -> Result<Value, basal_host::transport::WireError> {
+        unreachable!("scope publication does not call management")
+    }
+
+    fn tool(
+        &self,
+        _: &str,
+        _: &str,
+        _: Value,
+        _: &str,
+    ) -> Result<Value, basal_host::transport::WireError> {
+        unreachable!("scope publication does not call tools")
+    }
+}
+
 /// External services are in memory; digest returns a small stored receipt,
 /// rather than MockHost's generic mutation reply that echoes the whole body.
 struct SmallHost(MockHost);

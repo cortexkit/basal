@@ -595,6 +595,40 @@ fn sqlite_registry_fences_each_mutation_and_filters_other_epochs() {
 pub(crate) mod restore;
 
 #[test]
+fn append_checks_the_latest_fence_without_waiting_for_the_writer_connection() {
+    let f = Fixture::new();
+    let log = RunLog::<RunFact>::create(f.config(Arc::new(NoHooks)), f.registry.clone()).unwrap();
+    let file = f.scratch.file(0);
+    let lease = f.store.lease_epoch();
+    thread::scope(|scope| {
+        let append_while_holding_writer = |bump| {
+            let (send, receive) = mpsc::channel();
+            let log = &log;
+            let reply = f.store.with_writer_for_test(|conn| {
+                if bump {
+                    conn.execute(
+                        "UPDATE cortexkit_fence SET epoch=?1 WHERE id=0",
+                        [crate::store::sqlite_integer(lease + 1)?],
+                    )?;
+                }
+                scope.spawn(move || {
+                    let _ = send.send(log.append(vec![RunFact::live()]));
+                });
+                Ok(receive.recv_timeout(std::time::Duration::from_secs(3)))
+            });
+            reply
+                .unwrap()
+                .expect("append waited for the SQLite writer mutex")
+        };
+
+        append_while_holding_writer(false).unwrap();
+        let before = std::fs::read(&file).unwrap();
+        assert_eq!(append_while_holding_writer(true), Err(Error::Fenced));
+        assert_eq!(std::fs::read(file).unwrap(), before);
+    });
+}
+
+#[test]
 fn sqlite_lease_check_reads_only_the_fence() {
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 

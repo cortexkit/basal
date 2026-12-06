@@ -88,17 +88,10 @@ impl SegmentRegistry for SqliteRegistry {
         if expected != self.store.lease_epoch() {
             return Err(Error::Fenced);
         }
-        let valid = self
-            .store
-            .read(|conn| {
-                let fence: u64 =
-                    conn.query_row("SELECT epoch FROM cortexkit_fence WHERE id=0", [], |r| {
-                        crate::store::read_unsigned(r, 0)
-                    })?;
-                Ok(fence <= expected)
-            })
-            .map_err(error)?;
-        if valid { Ok(()) } else { Err(Error::Fenced) }
+        if self.store.persisted_lease_epoch().map_err(error)? > expected {
+            return Err(Error::Fenced);
+        }
+        Ok(())
     }
 
     fn snapshot(&self) -> Result<RegistrySnapshot> {

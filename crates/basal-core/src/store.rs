@@ -122,6 +122,12 @@ pub struct Store {
     fresh: bool,
     #[cfg(any(test, feature = "test-support"))]
     write_transactions: std::sync::atomic::AtomicU64,
+    #[cfg(any(test, feature = "test-support"))]
+    burst_reads: std::sync::atomic::AtomicU64,
+    #[cfg(any(test, feature = "test-support"))]
+    burst_fences: std::sync::atomic::AtomicU64,
+    #[cfg(any(test, feature = "test-support"))]
+    burst_fence_wait_ns: std::sync::atomic::AtomicU64,
 }
 
 fn backend(e: StoreError) -> CoreError {
@@ -190,6 +196,12 @@ impl Store {
             fresh: false,
             #[cfg(any(test, feature = "test-support"))]
             write_transactions: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            burst_reads: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            burst_fences: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            burst_fence_wait_ns: std::sync::atomic::AtomicU64::new(0),
         };
         let has_meta = store.read(|c| Ok(has_table(c, "meta")?))?;
         if has_meta {
@@ -298,6 +310,44 @@ impl Store {
         self.inner.epoch()
     }
 
+    pub(crate) fn persisted_lease_epoch(&self) -> Result<u64> {
+        let _order =
+            crate::run_store::lock_order::enter(crate::run_store::lock_order::Lock::Sqlite);
+        self.check_cut()?;
+        #[cfg(any(test, feature = "test-support"))]
+        let started = std::time::Instant::now();
+        // The pool belongs to this leased SqliteStore and opens the same resolved
+        // database read-only. Reopening a restored store creates a new pool along
+        // with the writer. Each with_read starts and ends its own read transaction:
+        // a committed replacement epoch is visible on the very next check.
+        self.inner
+            .with_read(|conn| {
+                #[cfg(any(test, feature = "test-support"))]
+                self.observe_burst_fence(started);
+                conn.prepare_cached("SELECT epoch FROM cortexkit_fence WHERE id=0")?
+                    .query_row([], |row| read_unsigned(row, 0))
+            })
+            .map_err(backend)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn observe_burst_fence(&self, started: std::time::Instant) {
+        self.burst_fences.fetch_add(1, Ordering::Relaxed);
+        self.burst_fence_wait_ns
+            .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    /// Counts ordinary reads, separate fence reads, and nanoseconds to enter
+    /// the fence read callback. The wait count does not include the query.
+    pub fn burst_reads_for_test(&self) -> (u64, u64, u64) {
+        (
+            self.burst_reads.load(Ordering::Relaxed),
+            self.burst_fences.load(Ordering::Relaxed),
+            self.burst_fence_wait_ns.load(Ordering::Relaxed),
+        )
+    }
+
     pub(crate) fn set_clock(&self, clock: crate::clock::Clock) {
         *self.clock.lock().unwrap_or_else(|p| p.into_inner()) = clock;
     }
@@ -350,6 +400,8 @@ impl Store {
                 Ok(None)
             }
         });
+        #[cfg(any(test, feature = "test-support"))]
+        self.burst_reads.fetch_add(1, Ordering::Relaxed);
         match (out, failure) {
             (_, Some(e)) => Err(e),
             (Ok(Some(v)), None) => Ok(v),
