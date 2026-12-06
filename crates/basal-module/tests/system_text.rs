@@ -1,9 +1,173 @@
+use std::collections::HashMap;
+
 use basal_module::{manifest, tool};
-use cortexkit_role_tool_provider::SYSTEM_TEXT_DEFAULT;
+use cortexkit_role_tool_provider::{
+    SYSTEM_TEXT_DEFAULT,
+    vectors::{CATALOG_DIRECT_JSON, CATALOG_TOOLS_JSON},
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const TEXT_DIGEST: &str = "ac2a3af84c4039603f45e90c8ae1b28fd8c9a4b40e9b6cc3cdef316bf82dc5d0";
+
+#[test]
+fn catalog_tools_only_returns_codemode_for_a_head_that_requests_it() {
+    let answer = tool::catalog(json!({
+        "preset": "head",
+        "params": {"tools": ["codemode"]},
+        "system_text": {"preset": "head", "params": {}}
+    }))
+    .unwrap();
+    assert_eq!(tool_names(&answer), ["codemode"]);
+    assert_eq!(answer["system_text"]["tool_names"], json!(["codemode"]));
+    assert_eq!(answer["system_text"]["item_digest"], TEXT_DIGEST);
+}
+
+#[test]
+fn catalog_direct_selects_reply_tools_but_not_which_guidance_to_serve() {
+    let guidance = include_str!("../src/codemode_system_text.md");
+    for (params, direct_names, text) in [
+        (
+            json!({"tools":["codemode","flow"],"direct":["flow"]}),
+            json!(["flow"]),
+            guidance,
+        ),
+        (
+            json!({"tools":["codemode"],"direct":[]}),
+            json!([]),
+            guidance,
+        ),
+        (json!({"tools":["flow"]}), json!(["flow"]), ""),
+        (
+            json!({"tools":["flow"],"direct":["flow"]}),
+            json!(["flow"]),
+            "",
+        ),
+    ] {
+        let mut request = json!({
+            "preset":"head","params":params,"system_text":{"preset":"head","params":{}}
+        });
+        let answer = tool::catalog(request.clone()).unwrap();
+        assert_eq!(json!(tool_names(&answer)), direct_names, "{params}");
+        let system_text = &answer["system_text"];
+        assert_eq!(system_text["tool_names"], direct_names, "{params}");
+        assert_eq!(system_text["text"], text, "{params}");
+        let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
+        assert_eq!(system_text["item_digest"], digest, "{params}");
+        assert_eq!(system_text["preflight_digest"], digest, "{params}");
+        request["digest_only"] = json!(true);
+        assert_eq!(
+            tool::catalog(request).unwrap(),
+            json!({"generation":answer["generation"],"catalog_digest":answer["catalog_digest"]})
+        );
+    }
+}
+
+#[test]
+fn catalog_digest_covers_only_the_returned_tool_definitions() {
+    let direct = tool::catalog(json!({
+        "preset":"head", "params":{"tools":["codemode","flow"],"direct":["flow"]}
+    }))
+    .unwrap();
+    let flow_only = tool::catalog(json!({"preset":"head", "params":{"tools":["flow"]}})).unwrap();
+    let full = tool::catalog(json!({"preset":"head"})).unwrap();
+    assert_eq!(direct, flow_only);
+    assert_ne!(direct["catalog_digest"], full["catalog_digest"]);
+}
+
+#[test]
+fn catalog_tools_refuses_a_name_not_in_the_requested_preset() {
+    let error = tool::catalog(json!({
+        "preset":"worker", "params":{"tools":["codemode","flow",false]}
+    }))
+    .unwrap_err();
+    assert_eq!(error.code, "invalid_request");
+    assert_eq!(error.detail.unwrap()["field"], "params.tools[1]");
+}
+
+#[test]
+fn catalog_tools_matches_contract_vectors() {
+    check_catalog_selector_vectors(CATALOG_TOOLS_JSON);
+}
+
+#[test]
+fn catalog_direct_matches_contract_vectors() {
+    check_catalog_selector_vectors(CATALOG_DIRECT_JSON);
+}
+
+fn check_catalog_selector_vectors(raw: &str) {
+    let vectors: Value = serde_json::from_str(raw).unwrap();
+    let cases = ["accept", "refuse"]
+        .into_iter()
+        .flat_map(|key| vectors[key].as_array().unwrap())
+        .chain(vectors.get("unserved"));
+    for case in cases {
+        let label = case["name"].as_str().unwrap();
+        let mut params = case["params"].clone();
+        let entries: Vec<_> = ["tools", "direct"]
+            .into_iter()
+            .filter_map(|key| params[key].as_array())
+            .flatten()
+            .collect();
+        // Map the fixture's served names to Basal's in provider order, leaving
+        // malformed elements and unserved names alone.
+        let served: Vec<_> = vectors["served"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|name| entries.is_empty() || entries.contains(name))
+            .map(|name| name.as_str().unwrap())
+            .collect();
+        if !entries.is_empty() && served.len() > 2 {
+            // This vector needs three distinct served names. Basal has two;
+            // the Basal-specific direct subset test covers actual narrowing.
+            assert_eq!(label, "direct subset uses provider order");
+            continue;
+        }
+        let aliases: HashMap<_, _> = served.into_iter().zip(["codemode", "flow"]).collect();
+        for key in ["tools", "direct"] {
+            if let Some(list) = params.get_mut(key).and_then(Value::as_array_mut) {
+                for entry in list {
+                    if let Some(alias) = entry.as_str().and_then(|name| aliases.get(name)) {
+                        *entry = json!(alias);
+                    }
+                }
+            }
+        }
+
+        let answer = tool::catalog(json!({"preset":"head","params":params}));
+        if let Some(selected) = case["selected"].as_array() {
+            let selected = if case["params"].get("tools").is_none() {
+                // The optional-list case expects the ordinary two-tool catalog.
+                &selected[..aliases.len()]
+            } else {
+                selected.as_slice()
+            };
+            let expected: Vec<_> = selected
+                .iter()
+                .map(|name| aliases[name.as_str().unwrap()])
+                .collect();
+            assert_eq!(tool_names(&answer.expect(label)), expected, "{label}");
+        } else {
+            let error = answer.expect_err(label);
+            assert_eq!(
+                error.code,
+                case["error"]["code"].as_str().unwrap(),
+                "{label}"
+            );
+            assert_eq!(error.detail.unwrap(), case["error"]["detail"], "{label}");
+        }
+    }
+}
+
+fn tool_names(answer: &Value) -> Vec<&str> {
+    answer["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect()
+}
 
 #[test]
 fn catalog_answers_without_a_filter_keep_their_exact_bytes() {
@@ -39,9 +203,11 @@ fn catalog_answers_without_a_filter_keep_their_exact_bytes() {
                     request["system_text"]["preset"] = json!(preset);
                 }
             }
-            let answer = tool::catalog(request).unwrap();
+            let answer = tool::catalog(request.clone()).unwrap();
             let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&answer).unwrap()));
             assert_eq!(digest, expected, "{preset:?}, with text {with_text}");
+            request.as_object_mut().unwrap().remove("params");
+            assert_eq!(tool::catalog(request).unwrap(), answer);
         }
     }
 }

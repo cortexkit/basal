@@ -798,6 +798,10 @@ async fn basal_tool_provider_conforms_for_declared_capabilities() {
         "system_text_default_served",
         "catalog_listed_presets_served",
         "catalog_unknown_preset_refused",
+        "catalog_tools_narrowed",
+        "catalog_tools_refused",
+        "catalog_direct_narrowed",
+        "catalog_direct_refused",
         "stop_session_other_principal_isolated",
         "stop_session_body_address_refused",
         "stop_session_label_bounded",
@@ -871,10 +875,6 @@ async fn basal_tool_provider_conforms_for_declared_capabilities() {
             "tool_versions_different_major_refused",
             "tool_versions_malformed_pin_refused",
             "tool_versions_shipped_tp1_admitted",
-            // Basal does not declare tool-catalog-tools/v1, so its catalog is
-            // never narrowed to named tools (cases added in 0.15.25).
-            "catalog_tools_narrowed",
-            "catalog_tools_refused",
         ]
         .into_iter()
         .collect()
@@ -1280,6 +1280,14 @@ fn role_describe_keeps_the_tool_capability_index_without_the_filter() {
         serde_json::to_vec(&describe["tool_capabilities"]).unwrap(),
         br#"["basal:codemode/v1","basal:flow.manage/v1"]"#
     );
+}
+
+#[test]
+fn role_describe_advertises_tool_and_direct_catalog_selectors() {
+    let describe = basal_module::tool::describe();
+    let capabilities = describe["capabilities"].as_array().unwrap();
+    assert!(capabilities.contains(&json!("tool-catalog-tools/v1")));
+    assert!(capabilities.contains(&json!("tool-catalog-direct/v1")));
 }
 
 #[test]

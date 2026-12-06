@@ -2,11 +2,11 @@
 //! on the inbound route supply caller authority; model arguments never do.
 
 use cortexkit_role_tool_provider::{
-    CallMode, STOP_SESSION_V1,
+    CATALOG_DIRECT, CATALOG_TOOLS, CallMode, STOP_SESSION_V1,
     catalog::{
         CatalogAnswer, CatalogRequest, CatalogTool, SystemTextAnswer, check_modes,
-        check_notice_templates_request, composition_digest, schema_digest, serves_call_mode,
-        system_text_digest,
+        check_notice_templates_request, composition_digest, schema_digest, select_direct,
+        select_tools, serves_call_mode, system_text_digest,
     },
     describe::{Major, RoleDescribe},
     ops::TOOL_STOP_SESSION,
@@ -112,7 +112,11 @@ pub fn describe() -> Value {
         }],
         env!("CARGO_PKG_VERSION"),
     )
-    .with_capabilities(vec![STOP_SESSION_V1.into()])
+    .with_capabilities(vec![
+        STOP_SESSION_V1.into(),
+        CATALOG_TOOLS.into(),
+        CATALOG_DIRECT.into(),
+    ])
     .with_tool_capabilities(
         tools
             .iter()
@@ -173,13 +177,18 @@ pub fn catalog(arguments: Value) -> Result<Value, ErrorBody> {
     )
     .to_hex()
     .to_string();
-    let tools = full_tools
+    let preset_tools: Vec<_> = full_tools
         .into_iter()
         .filter(|tool| {
             request.preset.is_none()
                 || tool.name == "codemode"
                 || (request.preset.as_deref() == Some("head") && tool.name == "flow")
         })
+        .collect();
+    let selected = select_tools(&request.params, &preset_tools)?;
+    let tools = select_direct(&request.params, &selected)?
+        .into_iter()
+        .cloned()
         .collect();
     let mut answer = CatalogAnswer::new(generation, "").with_tools(tools);
     if request.preset.is_none() {
@@ -196,9 +205,16 @@ pub fn catalog(arguments: Value) -> Result<Value, ErrorBody> {
         );
     }
     if request.system_text.is_some() {
-        let digest = system_text_digest(SYSTEM_TEXT);
+        // The full selection determines the guidance. Only direct tools go
+        // in tool_names, which the runner compares with the returned catalog.
+        let guidance = if selected.iter().any(|tool| tool.name == "codemode") {
+            SYSTEM_TEXT
+        } else {
+            ""
+        };
+        let digest = system_text_digest(guidance);
         let mut text = SystemTextAnswer::new(&digest, &digest)
-            .with_text(SYSTEM_TEXT)
+            .with_text(guidance)
             .with_tool_names(answer.tools.iter().map(|tool| tool.name.clone()));
         text.composition_digest = answer.composition_digest.clone();
         answer.system_text = Some(text);
