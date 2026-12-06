@@ -453,6 +453,54 @@ fn attaching_personas_preserves_existing_card_approval() {
 }
 
 #[test]
+fn reregistering_a_card_approved_template_reports_no_pending_card() {
+    let f = setup("persona-card-approved-reregister");
+    let id = "persona-card-approved-reregister";
+    let mut m = package(id);
+    m["params"] = json!({"count":{"type":"integer","min":1,"max":2}});
+    m["template"] = json!({"max_per_agent":1,"max_lifetime":"1h"});
+    // The first registration files a card because a template exceeds the
+    // persona bound; the operator approves it.
+    let first = f
+        .module
+        .handle(
+            &Caller::Core,
+            "package.register",
+            register_args(SCRIPT, &m, person()),
+        )
+        .unwrap();
+    assert_eq!(first["outcome"], "card_raised");
+    assert_eq!(
+        first["persona"],
+        json!({"approved":false,"reason":"bound_template","grew":[],"card":"filed"})
+    );
+    let card = first["card_id"].as_str().unwrap().to_owned();
+    assert!(f.consent.decide(&card, CardDecision::Approve, "operator"));
+    assert_eq!(count(&f, "package_cards"), 1);
+    // Re-registering the same approved bytes with a revised persona (a new
+    // digest, as when its text is edited) keeps the binding without filing
+    // another card.
+    let mut revised = person();
+    revised["digest"] = json!("b".repeat(64));
+    let reply = f
+        .module
+        .handle(
+            &Caller::Core,
+            "package.register",
+            register_args(SCRIPT, &m, revised),
+        )
+        .unwrap();
+    assert_eq!(reply["outcome"], "approved");
+    assert_eq!(reply["card_id"], card);
+    assert_eq!(
+        reply["persona"],
+        json!({"approved":false,"reason":"bound_template","grew":[],"card":"none"})
+    );
+    assert_eq!(count(&f, "package_cards"), 1);
+    assert_eq!(f.consent.cards().len(), 1);
+}
+
+#[test]
 fn template_uses_only_intake_lookup_and_requires_card_approval() {
     let f = setup("persona-template");
     let mut m = package("persona-template");

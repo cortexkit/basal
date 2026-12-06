@@ -927,7 +927,11 @@ impl Module {
                     Ok(mut reply) => {
                         if reply["outcome"] == "deferred_persona_off" {
                             status.card = "deferred_persona_off";
-                        } else if !reply["card_id"].is_null() {
+                        } else if reply["outcome"] == "card_raised" {
+                            // A card is pending for this version. An already-answered
+                            // card still travels on the reply as card_id, but the
+                            // persona member reads "none" then; the outcome
+                            // carries the decision.
                             status.card = "filed";
                         }
                         reply["persona"] = json!(status);

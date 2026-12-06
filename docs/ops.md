@@ -181,7 +181,9 @@ version's persona result, when present in the reply or
 refusal detail, is `{approved, reason, grew, card}`. `approved` identifies an
 approval by persona (not a binding to an already card-approved version).
 `reason` is a code or null, `grew` is an array, and `card` is `filed`,
-`deferred_persona_off`, or `none`. Declined and revoked versions omit this
+`deferred_persona_off`, or `none`. `filed` means a card is pending for this
+version, while an already-answered card reads `none` with the reply's
+`outcome` giving the decision. Declined and revoked versions omit this
 member.
 
 Refusals:
