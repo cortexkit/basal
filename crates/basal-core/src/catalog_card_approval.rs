@@ -36,6 +36,9 @@ pub(super) fn record(
         // Keep the existing package-wide source of approval.
         return Ok(None);
     }
+    if matches!(filing, cards::Filing::Declined(_)) {
+        return Ok(None);
+    }
     if !agent.is_empty() {
         let prior = tx.query_row(
             "SELECT card_id FROM package_catalog_card_approvals WHERE package=?1 AND version=?2 AND agent_id=?3",
@@ -46,10 +49,7 @@ pub(super) fn record(
             return Ok(prior);
         }
     }
-    if matches!(
-        filing,
-        cards::Filing::Declined(_) | cards::Filing::DeferredPersonaOff { .. }
-    ) {
+    if matches!(filing, cards::Filing::DeferredPersonaOff { .. }) {
         return Ok(None);
     }
     if manifest.params.is_some() {
@@ -100,6 +100,8 @@ mod tests {
     };
     use crate::run_driver::Gate;
     use crate::runtime_authorization_regressions::TestRuntime;
+    use basal_host::DecisionPath;
+    use basal_host::consent::{InstallAnswer, InstallChoice};
     use basal_proto::JsonText;
     use serde_json::json;
 
@@ -179,7 +181,72 @@ mod tests {
             Gate::Deferred
         ));
         assert!(
-            rt.report_package_catalog_status("watch", 1, CatalogPinState::Revoked, 2, None)
+            rt.report_package_catalog_status("watch", 1, CatalogPinState::Fresh, 2, None)
+                .unwrap()
+        );
+        assert!(matches!(
+            rt.check_install_gate(&allowed).unwrap(),
+            Gate::Open
+        ));
+
+        let cards::Filing::Send(attempt) = rt
+            .begin_install_filing(InstallKind::Package, "watch", 1, "cingulate", &Value::Null)
+            .unwrap()
+        else {
+            panic!("expected a Basal card for package-wide approval");
+        };
+        let binding = json!({"package":"watch"});
+        assert!(
+            rt.store_install_request(
+                &attempt,
+                &json!({"binding":binding,"dedup_key":"watch-test"}),
+                &[],
+            )
+            .unwrap()
+        );
+        assert!(rt.mark_install_sending(&attempt).unwrap().is_some());
+        assert!(
+            rt.answer_install_on(
+                &DecisionPath::Consent("cingulate".into()),
+                &InstallAnswer {
+                    kind: InstallKind::Package,
+                    elicitation_id: "basal-decline".into(),
+                    dedup_key: Some("watch-test".into()),
+                    subject: "watch".into(),
+                    version: 1,
+                    code_hash: hash,
+                    binding,
+                    attempt: attempt.attempt,
+                    choice: InstallChoice::Declined,
+                },
+            )
+            .unwrap()
+        );
+        assert!(
+            matches!(rt.check_install_gate(&allowed).unwrap(), Gate::Deferred),
+            "Basal's declined card must block an earlier scoped approval"
+        );
+        assert!(matches!(
+            rt.ensure_instance("watch", 1, "ALF", 2),
+            Err(PackageError::Refused {
+                code: "version_not_approved",
+                ..
+            })
+        ));
+        let resend = rt
+            .register_package_with_catalog_card(
+                PackageRegistrar::Reconciler(PackageReconciler::Core),
+                script,
+                &manifest,
+                None,
+                None,
+                Some(&p),
+            )
+            .unwrap();
+        assert_eq!(resend.scoped_catalog_card_id, None);
+
+        assert!(
+            rt.report_package_catalog_status("watch", 1, CatalogPinState::Revoked, 3, None)
                 .unwrap()
         );
         assert!(matches!(

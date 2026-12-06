@@ -105,6 +105,18 @@ fn answer(state: &str, proof: Value) -> Value {
     json!({"state":state,"subject":{"name":"@example/flow","version":"1.0.0"},"answered_at_ms":1,"facts":{"prefrontal":proof}})
 }
 
+fn pinned_reply(name: &str) -> Value {
+    let vectors: Value =
+        serde_json::from_str(include_str!("../vectors/ck-catalog-v1/card-proof.json")).unwrap();
+    vectors["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["name"] == name)
+        .unwrap()["reply"]
+        .clone()
+}
+
 fn register(f: &Fixture, m: &Value, agent: Option<&str>, source: bool) -> Value {
     f.module
         .handle(&Caller::Core, "package.register", request(m, agent, source))
@@ -231,6 +243,38 @@ fn catalog_preview_refuses_bad_manifests_and_registration_refuses_secrets() {
 }
 
 #[test]
+fn catalog_preview_matches_tagged_fact_types() {
+    let (f, _, _) = setup("catalog-fact-types");
+    let check = pinned_reply("card_facts_pass_through");
+    let approved = pinned_reply("card_status_approved");
+    assert_eq!(approved["facts"]["prefrontal"], check["card_facts"]);
+    let agent = check["card_facts"]["agent_id"].as_str().unwrap();
+    let m = json!({
+        "id":check["card_facts"]["basal_id"], "version":3,
+        "purpose":"Compare catalog approval facts.",
+        "explanation":"Tests the catalog card fact shapes.",
+        "trigger":{"schedule":{"interval":"1m"}},
+        "audience":{"kind":"agent","id":"$self"}
+    });
+    let mut input = request(&m, Some(agent), false);
+    input["package"] = m["id"].clone();
+    input["version"] = m["version"].clone();
+    let preview = f
+        .module
+        .handle(&Caller::Core, "flow.card_preview", input)
+        .unwrap();
+
+    // The sample supplies no matching source bytes. Compare the fact shape
+    // using the test package's hash and its stored $self audience placeholder.
+    let mut expected = approved["facts"]["prefrontal"].clone();
+    assert!(expected["code_hash"].is_string());
+    assert!(expected["audience"]["id"].is_string());
+    expected["code_hash"] = json!(hex(&code_hash(SCRIPT, &m.to_string())));
+    expected["audience"]["id"] = json!("$self");
+    assert_eq!(preview["card_facts"], expected);
+}
+
+#[test]
 fn catalog_card_approves_only_the_named_copy_and_remembers_the_card() {
     let (f, status, cards) = setup("catalog-scoped");
     let m = manifest(1);
@@ -317,7 +361,9 @@ fn catalog_card_unusable_proofs_fall_back_to_basal() {
         let agent = (case != "agent_extra").then_some(OWNER);
         let mut proof = facts(&m, Some(OWNER));
         let mut reply = match case {
-            "pending" | "declined" | "expired" | "unknown" => answer(case, proof),
+            "pending" | "declined" | "expired" | "unknown" => {
+                pinned_reply(&format!("card_status_{case}"))
+            }
             "agent_extra" => answer("approved", proof),
             "agent_missing" => answer("approved", facts(&m, None)),
             "failed_read" | "wrong_module" => answer("approved", proof),

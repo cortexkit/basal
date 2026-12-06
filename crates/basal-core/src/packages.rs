@@ -319,18 +319,20 @@ fn version_refusal_for_agent(
         .optional()?;
     Ok(match row {
         None => Some("not_found"),
-        Some((state, held, exact, card, reason, scoped)) => match state.as_str() {
-            "revoked" => Some("version_revoked"),
-            _ if (state == "approved" || scoped) && exact && (allow_held || !held) => None,
-            "pending"
-                if exact
-                    && !matches!(card.as_deref(), Some("declined" | "expired"))
-                    && !(card.as_deref() == Some("rejected") && reason.is_none()) =>
-            {
-                Some("version_pending")
+        Some((state, held, exact, card, reason, scoped)) => {
+            let declined = card.as_deref() == Some("declined")
+                || (card.as_deref() == Some("rejected") && reason.is_none());
+            let eligible = exact && (allow_held || !held);
+            match state.as_str() {
+                "revoked" => Some("version_revoked"),
+                "approved" if eligible => None,
+                "pending" if scoped && !declined && eligible => None,
+                "pending" if exact && !declined && card.as_deref() != Some("expired") => {
+                    Some("version_pending")
+                }
+                _ => Some("version_not_approved"),
             }
-            _ => Some("version_not_approved"),
-        },
+        }
     })
 }
 

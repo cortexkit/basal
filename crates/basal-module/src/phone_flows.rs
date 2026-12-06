@@ -311,7 +311,10 @@ impl Module {
                      JOIN package_catalog_card_approvals ca ON ca.package=a.package AND ca.version=a.version
                         AND ca.agent_id=CASE WHEN a.state='approved' THEN '' ELSE f.owner END
                      WHERE f.flow_id=?1 AND a.state<>'revoked' AND NOT EXISTS (
-                        SELECT 1 FROM instance_revocations r WHERE r.flow_id=f.flow_id AND r.version=a.version)",
+                        SELECT 1 FROM instance_revocations r WHERE r.flow_id=f.flow_id AND r.version=a.version)
+                     AND (a.state='approved' OR (a.state='pending' AND NOT EXISTS (
+                        SELECT 1 FROM package_cards c WHERE c.package=a.package AND c.version=a.version
+                        AND (c.state='declined' OR (c.state='rejected' AND c.rejected_reason IS NULL)))))",
                     [&p.flow_id], |r| r.get(0),
                 ).optional()?;
                 if let Some(card_id) = catalog_card {

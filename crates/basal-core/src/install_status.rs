@@ -81,7 +81,10 @@ fn package_status(
                 ) THEN 'persona' ELSE a.approval_kind END,a.approval_rule,c.state,c.rejected_reason,
                 a.version,a.catalog_held,a.catalog_values,a.catalog,a.install_id,
                 (SELECT card_id FROM package_catalog_card_approvals ca WHERE ca.package=a.package AND ca.version=a.version
-                 AND ca.agent_id=CASE WHEN a.state='approved' THEN '' ELSE (SELECT owner FROM flows WHERE flow_id=?3) END)
+                 AND ca.agent_id=CASE WHEN a.state='approved' THEN ''
+                    WHEN a.state='pending' AND c.state IS NOT 'declined'
+                      AND NOT (c.state IS 'rejected' AND c.rejected_reason IS NULL)
+                    THEN (SELECT owner FROM flows WHERE flow_id=?3) END)
          FROM package_approvals a LEFT JOIN package_cards c USING(package,version)
          WHERE a.package=?1 AND (?2 IS NULL OR a.version=?2)
          ORDER BY (a.state='approved') DESC,a.version DESC LIMIT 1",

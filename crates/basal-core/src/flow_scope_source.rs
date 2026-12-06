@@ -27,8 +27,10 @@ const CANDIDATES: &str = "WITH work AS (
     FROM instance_install_ids i JOIN flows f USING(flow_id)
     JOIN package_versions p ON p.package=f.package AND p.version=i.version
     JOIN package_approvals a ON a.package=p.package AND a.version=p.version AND a.code_hash=p.code_hash
+    LEFT JOIN package_cards c ON c.package=p.package AND c.version=p.version
     LEFT JOIN package_catalog_card_approvals ca ON ca.package=p.package AND ca.version=p.version
-        AND ca.agent_id=f.owner AND ca.agent_id<>''
+        AND ca.agent_id=f.owner AND ca.agent_id<>'' AND a.state='pending'
+        AND c.state IS NOT 'declined' AND NOT (c.state IS 'rejected' AND c.rejected_reason IS NULL)
     LEFT JOIN template_instances t USING(flow_id)
     LEFT JOIN work w ON w.flow_id=i.flow_id AND w.version=i.version
     WHERE f.removed=0 AND (t.expires_at IS NULL OR t.expires_at>?1)

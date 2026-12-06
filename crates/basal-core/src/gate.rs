@@ -312,16 +312,18 @@ fn local_gate(conn: &Connection, live: &LiveRun) -> Result<Gate> {
         // on the parent version that supplied its snapshot.
         conn.query_row(
             "SELECT v.code_hash,
-                    COALESCE(a.state<>'revoked' AND a.catalog_held=0 AND a.code_hash=v.code_hash AND (
-                        a.state='approved' OR EXISTS (
+                    COALESCE(a.catalog_held=0 AND a.code_hash=v.code_hash AND (
+                        a.state='approved' OR (a.state='pending' AND c.state IS NOT 'declined'
+                            AND NOT (c.state IS 'rejected' AND c.rejected_reason IS NULL) AND EXISTS (
                             SELECT 1 FROM package_catalog_card_approvals ca JOIN flows f ON f.owner=ca.agent_id
                             WHERE ca.package=v.package AND ca.version=v.version AND f.flow_id=?4 AND ca.agent_id<>''
-                        )), 0),
+                        ))), 0),
                     COALESCE(a.state='revoked', 0),
                     COALESCE(a.state='declined' AND a.code_hash=v.code_hash AND EXISTS(
                         SELECT 1 FROM package_personas p WHERE p.package=v.package AND p.version=v.version AND p.reason=?3
                     ), 0)
-              FROM package_versions v LEFT JOIN package_approvals a USING(package, version)
+               FROM package_versions v LEFT JOIN package_approvals a USING(package, version)
+               LEFT JOIN package_cards c USING(package, version)
              WHERE v.package=?1 AND v.version=?2",
             params![package, version, BOUND_OP_UNRESOLVED, flow],
             |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?, r.get::<_, bool>(3)?)),
