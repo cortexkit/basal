@@ -502,6 +502,66 @@ fn prepare_and_export_map_door_failures_to_their_allowed_codes() {
 }
 
 #[test]
+fn door_stop_codes_end_the_step_as_participant_failed() {
+    let door = FakeDoor::new();
+    let a = Computer::new("session-source-stop", &door);
+    a.flow("f-alpha");
+    // Engram's writer-contract Stop codes fail the step with the door's
+    // code as the reason, on the same path as the other final codes.
+    for wire_code in [
+        "record_too_large",
+        "invalid_request",
+        "restore_recovery_pending",
+    ] {
+        door.refuse_next("session.admit", wire_code);
+        let error = allowed_refusal(
+            a.sample("source", "agent_data.prepare", CUT),
+            Op::Prepare,
+            RefusalCode::ParticipantFailed,
+        );
+        assert_eq!(error.detail, Some(json!({"reason": wire_code})));
+    }
+    // Retry codes still ask the caller to retry.
+    for wire_code in ["busy", "lease_acquiring"] {
+        door.refuse_next("session.admit", wire_code);
+        allowed_refusal(
+            a.sample("source", "agent_data.prepare", CUT),
+            Op::Prepare,
+            RefusalCode::Unavailable,
+        );
+    }
+    // The cut still prepares once the door answers.
+    a.sample("source", "agent_data.prepare", CUT).unwrap();
+    // The same Stop mapping covers the door's other ops.
+    door.refuse_next("session.cover", "record_too_large");
+    let error = allowed_refusal(
+        a.sample("source", "agent_data.export", CUT),
+        Op::Export,
+        RefusalCode::ParticipantFailed,
+    );
+    assert_eq!(error.detail, Some(json!({"reason": "record_too_large"})));
+    a.sample("source", "agent_data.export", CUT).unwrap();
+
+    let b = Computer::new("session-receiver-stop", &door);
+    door.refuse_next("session.read", "restore_recovery_pending");
+    let error = allowed_refusal(
+        b.sample("receiver", "agent_data.import", CUT),
+        Op::Import,
+        RefusalCode::ParticipantFailed,
+    );
+    assert_eq!(
+        error.detail,
+        Some(json!({"reason": "restore_recovery_pending"}))
+    );
+    door.refuse_next("session.read", "busy");
+    allowed_refusal(
+        b.sample("receiver", "agent_data.import", CUT),
+        Op::Import,
+        RefusalCode::Unavailable,
+    );
+}
+
+#[test]
 fn describe_names_one_agent_ref_and_one_agent_store() {
     let door = FakeDoor::new();
     let a = Computer::new("describe", &door);

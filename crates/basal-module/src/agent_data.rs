@@ -109,7 +109,14 @@ fn door_read_failure(error: &WireError) -> DoorReadFailure<'_> {
             code @ ("cut_not_published"
             | "cut_takeover_closed"
             | "cut_range_not_local"
-            | "verify_failed"),
+            | "verify_failed"
+            // Engram's writer-contract Stop codes: final, never retried.
+            // `busy` and `lease_acquiring` stay out, so they keep mapping
+            // to a retried refusal (`unavailable`, or `cut_not_ready` on
+            // the receiver's first read).
+            | "record_too_large"
+            | "invalid_request"
+            | "restore_recovery_pending"),
         ) => DoorReadFailure::Final(code),
         _ => DoorReadFailure::Other,
     }
