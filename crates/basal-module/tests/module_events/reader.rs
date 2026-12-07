@@ -608,6 +608,28 @@ async fn disconnected_idle_reader_reconnects_and_publishes_committed_rows() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auth_rejected_connection_surfaces_under_basal_target() {
+    let logs = captured_logs();
+    let server = Server::start_with_auth("reader-fixture-token").await;
+    let (rt, transport) = fixture(&server).await;
+    let reader = Reader::start(rt.clone(), transport);
+    // Basal has no token, so every session fails at the handshake; the
+    // client's own ERROR is filtered, but basal's WARN must name the cause.
+    let failed = wait_health(&reader, |h| {
+        h.error
+            .as_deref()
+            .is_some_and(|error| error.contains("uthorization"))
+    })
+    .await;
+    assert!(!failed.connected, "{failed:?}");
+    assert!(
+        logged_at(logs, tracing::Level::WARN, "events", "uthorization"),
+        "an auth failure must still show under basal's own target"
+    );
+    drop(reader);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn malformed_bus_row_advances_retry_and_publisher_parks() {
     let server = Server::start().await;
     let (rt, transport) = fixture(&server).await;

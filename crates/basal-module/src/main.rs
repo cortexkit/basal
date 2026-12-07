@@ -23,6 +23,7 @@ use basal_module::pool::PoolConfig;
 use basal_module::serve::BasalHandler;
 #[cfg(target_os = "macos")]
 use subc_os::privacy_identity;
+use tracing_subscriber::{Layer as _, layer::SubscriberExt as _, registry::Registry};
 
 /// Prints the one-line-per-option usage to stdout. Help exits before the
 /// privacy trampoline, the store, the daemon connection and any worker
@@ -87,11 +88,56 @@ fn main() -> ExitCode {
     }
 }
 
+/// Whether an event reaches the log: everything except the bus client's own
+/// ERRORs.
+///
+/// `async-nats` reports every failed handshake with `tracing::error!` on a
+/// target under `async_nats` (for example `expected INFO, got nothing` from
+/// `async_nats::connector` while the bus is down, once per reconnect
+/// attempt). The fleet logger files any `::` target under the bare module
+/// id, so those lines read as basal errors, and the fleet logger's level
+/// filter (the `CK_LOG` environment variable) works on those logger names
+/// and cannot single the client out. A level cap cannot help either: in
+/// `tracing`'s ordering every cap that keeps WARN also keeps ERROR. So this
+/// predicate drops exactly the client's ERROR events. Basal already reports
+/// a lost bus itself (`event bus disconnected`, plus the 60 s
+/// `bus_unreachable` health rule), so the client's duplicates only hide real
+/// errors; everything else keeps exactly the level `CK_LOG` selects.
+fn bus_client_event_allowed(metadata: &tracing::Metadata<'_>) -> bool {
+    let target = metadata.target();
+    let from_bus_client = target == "async_nats" || target.starts_with("async_nats::");
+    !(from_bus_client && *metadata.level() == tracing::Level::ERROR)
+}
+
+/// The fleet layer with the bus client's ERRORs filtered out (see
+/// [`bus_client_event_allowed`]). One construction site, shared by the
+/// production install below and the ceiling test.
+fn with_bus_client_ceiling(
+    layer: cortexkit_log::LogLayer,
+) -> impl tracing_subscriber::Layer<tracing_subscriber::registry::Registry> {
+    layer.with_filter(tracing_subscriber::filter::filter_fn(
+        bus_client_event_allowed,
+    ))
+}
+
+/// Installs the fleet logger from the supervisor's environment, as
+/// `cortexkit_log::init_from_env` would, but with the bus client's own
+/// ERRORs filtered out (see [`with_bus_client_ceiling`]).
+fn init_fleet_logger() -> Result<cortexkit_log::Handle, cortexkit_log::InitError> {
+    let config = cortexkit_log::Config::from_env()?;
+    let (layer, handle) = cortexkit_log::layer(config)?;
+    let subscriber = Registry::default().with(with_bus_client_ceiling(layer));
+    tracing::subscriber::set_global_default(subscriber)
+        .map_err(|_| cortexkit_log::InitError::GlobalSubscriberAlreadySet)?;
+    handle.install_panic_hook();
+    Ok(handle)
+}
+
 fn serve() -> ExitCode {
     // Module mode logs through the fleet logger, which needs the
     // supervisor's environment; a hand-launched module has none, and stderr
     // is the only place that refusal can go.
-    let _logger = match cortexkit_log::init_from_env() {
+    let _logger = match init_fleet_logger() {
         Ok(handle) => handle,
         Err(e) => {
             eprintln!("ck-basal: cannot start the fleet logger: {e}");
@@ -317,6 +363,54 @@ mod tests {
         assert!(pragmas.checkpoint_fullfsync);
         assert!(pragmas.journal_mode_wal);
         drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bus_client_attempts_cannot_reach_error() {
+        // The ceiling under test ANDs with the fleet layer's own level
+        // filter (the `CK_LOG` environment variable), so pin that side to
+        // `info` and read only the ceiling.
+        let dir = basal_core::test_support::timestamp_scratch("fleet-filter", "ceiling");
+        let mut config = cortexkit_log::Config::in_dir("basal", &dir);
+        config.spec = Some("info".to_owned());
+        let (layer, handle) = cortexkit_log::layer(config).expect("fleet layer for test");
+        let dispatch = tracing::dispatcher::Dispatch::new(
+            Registry::default().with(super::with_bus_client_ceiling(layer)),
+        );
+        // A `Subscriber::enabled` probe cannot see per-layer filters: the
+        // composed subscriber reports a callsite enabled when any layer
+        // allows it, and the ceiling drops the event later. Emit through the
+        // real dispatch and read the segment instead.
+        tracing::dispatcher::with_default(&dispatch, || {
+            tracing::error!(target: "async_nats::connector", "expected INFO, got nothing");
+            tracing::warn!(target: "async_nats::connector", "reconnect delay");
+            tracing::warn!(
+                target: "events",
+                retry_in_ms = 250u64,
+                "event reader: event bus disconnected"
+            );
+            tracing::error!("basal module starting");
+        });
+        let segment = std::fs::read_to_string(handle.path()).expect("read ceiling test segment");
+        // The bus client's failed handshake stays out of the log ...
+        assert!(
+            !segment.contains("expected INFO, got nothing"),
+            "async-nats ERROR must not reach the log: {segment}"
+        );
+        // ... while its warnings and basal's own targets are untouched.
+        assert!(
+            segment.contains("reconnect delay"),
+            "async-nats WARN still logs: {segment}"
+        );
+        assert!(
+            segment.contains("event bus disconnected"),
+            "basal's own WARN still logs: {segment}"
+        );
+        assert!(
+            segment.contains("basal module starting"),
+            "basal's own ERROR still logs: {segment}"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

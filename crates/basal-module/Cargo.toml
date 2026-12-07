@@ -62,6 +62,7 @@ subc-os.workspace = true
 # The connection-end drain is bounded with a Tokio timer.
 tokio = { workspace = true, features = ["time"] }
 tracing.workspace = true
+tracing-subscriber.workspace = true
 
 # Windows workers are started and owned by the launcher.
 [target.'cfg(windows)'.dependencies]
