@@ -266,6 +266,64 @@ mod tests {
     }
 
     #[test]
+    fn catalog_card_decoder_reads_pinned_entorhinal_status_replies() {
+        use sha2::{Digest, Sha256};
+        // Byte-for-byte copy of Entorhinal's published `catalog.card_status`
+        // handler replies at tag `catalog-card-status-v1`.
+        let bytes: &[u8] = include_bytes!("../tests/vectors/catalog-card-status-v1/records.json");
+        assert_eq!(
+            format!("{:x}", Sha256::digest(bytes)),
+            "63bf3a0e545a4a0f2bfd01acf77e83f36997a338f54767c3e2ce9816db336419",
+            "pinned Entorhinal records changed"
+        );
+        let records: Value = serde_json::from_slice(bytes).unwrap();
+        let records = records.as_array().unwrap();
+        assert_eq!(records.len(), 4);
+        let mut seen: Vec<&str> = Vec::new();
+        for record in records {
+            let case = record["case"].as_str().unwrap();
+            seen.push(case);
+            let request: Value =
+                serde_json::from_str(record["request_bytes"].as_str().unwrap()).unwrap();
+            assert_eq!(request["method"], "catalog.card_status", "{case}");
+            let card_id = request["params"]["card_id"].as_str().unwrap();
+            assert_eq!(record["outcome"], "response", "{case}");
+            // The transport unwraps the reply envelope's `result` member
+            // before the status decoder sees it.
+            let envelope: Value =
+                serde_json::from_str(record["reply_bytes"].as_str().unwrap()).unwrap();
+            let result = envelope["result"].clone();
+            let agent = result["facts"]["prefrontal"]["agent_id"]
+                .as_str()
+                .map(str::to_owned);
+            let proof = decode_catalog_card(
+                CatalogCardSource {
+                    card_id: card_id.into(),
+                },
+                agent.clone(),
+                result.clone(),
+            );
+            match case {
+                "approved_with_facts" => {
+                    let proof = proof.unwrap();
+                    assert_eq!(proof.card_id, card_id, "{case}");
+                    assert_eq!(proof.agent_id, agent, "{case}");
+                    assert_eq!(proof.facts, result["facts"]["prefrontal"], "{case}");
+                }
+                "declined" | "pending" | "unknown" => {
+                    assert!(proof.is_none(), "{case}");
+                }
+                _ => panic!("unexpected pinned case {case}"),
+            }
+        }
+        seen.sort_unstable();
+        assert_eq!(
+            seen,
+            ["approved_with_facts", "declined", "pending", "unknown"]
+        );
+    }
+
+    #[test]
     fn catalog_card_decoder_enforces_tagged_size_boundary() {
         let vectors = pinned_vectors();
         for (name, bytes, accepted) in [
