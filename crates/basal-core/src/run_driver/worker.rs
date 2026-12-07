@@ -563,18 +563,23 @@ impl Activation {
                         return Ok(ActivationEnd::Requeued);
                     }
                 } else {
-                    let positions: Vec<_> =
-                        self.with_state(|state| {
-                            awaiting
-                                .iter()
-                                .copied()
-                                .filter(|p| {
-                                    state.calls.get(p).is_some_and(|c| {
-                                        c.accepted.is_some() || c.deferred.is_some()
-                                    }) && reported.insert(*p)
-                                })
-                                .collect()
-                        })?;
+                    #[cfg(test)]
+                    self.driver.services.after_worker_release_miss();
+                    // A refusal can arrive after release found nothing. It
+                    // retains a deferral as proof the call was never sent,
+                    // but the outcome is ready to deliver, not long-running.
+                    let positions: Vec<_> = self.with_state(|state| {
+                        awaiting
+                            .iter()
+                            .copied()
+                            .filter(|p| {
+                                state.calls.get(p).is_some_and(|c| {
+                                    c.arrival.is_none()
+                                        && (c.accepted.is_some() || c.deferred.is_some())
+                                }) && reported.insert(*p)
+                            })
+                            .collect()
+                    })?;
                     if !positions.is_empty()
                         && io.send(ParentMessage::LongRunning { positions }).is_err()
                     {

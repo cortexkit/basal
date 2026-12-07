@@ -94,6 +94,7 @@ struct Service {
     file_log: Mutex<Option<Arc<crate::run_log::RunLog<Record>>>>,
     dispatch_revoked: AtomicBool,
     before_release: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    after_release_miss: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     held_dispatches: Mutex<Option<Vec<DispatchJob>>>,
     poll: Mutex<Duration>,
     force_expired_drain: AtomicBool,
@@ -247,6 +248,12 @@ impl Services for Service {
     }
     fn before_worker_release(&self) {
         let hook = self.before_release.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+    fn after_worker_release_miss(&self) {
+        let hook = self.after_release_miss.lock().unwrap().take();
         if let Some(hook) = hook {
             hook();
         }
@@ -851,8 +858,8 @@ fn blocked_frame_flood_fills_the_writer_queue_and_retires_the_worker() {
 }
 
 /// A worker read through a split receiver, as the driver reads real workers:
-/// it issues `calls` queries one at a time, blocking on each, and finishes
-/// once the last outcome arrives.
+/// it issues `calls` queries one at a time, blocking on each. It completes
+/// once the last outcome arrives, or suspends if the blocked call is long-running.
 struct SplitWorker {
     welcome: basal_proto::Welcome,
     input: Option<SplitInput>,
@@ -958,6 +965,12 @@ impl crate::channel::WorkerWriter for SplitInput {
                     }]
                 }
             }
+            ParentMessage::LongRunning { positions } => vec![WorkerMessage::Finished {
+                activation_id: self.generation,
+                result: ActivationResult::Suspended {
+                    awaited: positions.clone(),
+                },
+            }],
             other => panic!("unexpected parent message {other:?}"),
         };
         for frame in reply {
@@ -1046,6 +1059,46 @@ fn finished_dispatch_wakes_the_frame_wait_and_keeps_synced_release_order() {
         .collect();
     assert_eq!(order, vec!["intent:0", "arrived:0", "released:0:0"]);
     assert_eq!(*f.service.acks.lock().unwrap(), vec![0]);
+}
+
+#[test]
+fn refusal_arriving_after_release_miss_is_delivered_without_suspending() {
+    use basal_host::flow_refusal::{FlowRefusal, RefusalReason};
+
+    let f = Fixture::new();
+    let refusal = FlowRefusal::new(RefusalReason::SinkTargetNotInAudience, "test", "query");
+    let value = refusal.outcome().value;
+    f.service
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(Reply::Refused(Box::new(refusal)));
+    *f.service.held_dispatches.lock().unwrap() = Some(Vec::new());
+    let service = f.service.clone();
+    *f.service.after_release_miss.lock().unwrap() = Some(Box::new(move || {
+        // Record the refusal after release found no arrival, but before the
+        // driver checks whether to report the blocked call as long-running.
+        let mut jobs = service.held_dispatches.lock().unwrap().take().unwrap();
+        assert_eq!(jobs.len(), 1);
+        jobs.pop().unwrap()();
+    }));
+    // Only the recorded reply's wake, not a frame poll, should resume the loop.
+    *f.service.poll.lock().unwrap() = Duration::from_secs(600);
+    let a = f.claim(0);
+    let mut worker = SplitWorker::new(&f, a.generation, 1);
+    let end = a
+        .drive(
+            &mut worker,
+            request(),
+            Arc::new(Effects),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    assert_eq!(end, crate::ActivationEnd::Succeeded { value: "1".into() });
+    let delivered = worker.delivered.lock().unwrap();
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].settlement, Settlement::Rejected);
+    assert_eq!(delivered[0].value, value);
 }
 
 #[test]
@@ -1158,6 +1211,7 @@ impl Fixture {
             file_log: Mutex::new(None),
             dispatch_revoked: AtomicBool::new(false),
             before_release: Mutex::new(None),
+            after_release_miss: Mutex::new(None),
             held_dispatches: Mutex::new(None),
             poll: Mutex::new(worker::WORKER_POLL),
             force_expired_drain: AtomicBool::new(false),

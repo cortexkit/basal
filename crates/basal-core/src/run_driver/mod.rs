@@ -70,6 +70,8 @@ pub trait Services: CloseDriver + Send + Sync + 'static {
     fn now_ms(&self) -> i64;
     #[cfg(test)]
     fn before_worker_release(&self) {}
+    #[cfg(test)]
+    fn after_worker_release_miss(&self) {}
     /// Longest wait for a worker frame between the activation loop's checks.
     /// Tests lengthen it to prove that a finished dispatch wakes the loop
     /// without relying on this poll.
