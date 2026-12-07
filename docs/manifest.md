@@ -125,10 +125,10 @@ that needs its own approval.
 ### Automation packs: `abilities` and `destinations`
 
 These optional members declare a catalog flow's narrow inputs and card-bound
-outputs. **Pack runtime is not available yet.** After shape and static checks
-pass, install and dry run refuse any manifest containing either member with
-`pack_runtime_unavailable`, even when its list is empty. The declarations can
-be decoded from stored versions without reapplying current intake policy.
+outputs. **Pack runtime is not available yet.** Prefrontal can preview and
+register a [catalog pack](packages.md#automation-packs) and record its binding,
+but its runs are held. Ordinary installs and dry runs refuse either member
+with `pack_runtime_unavailable`, even when the list is empty.
 
 ```json
 {
@@ -161,9 +161,8 @@ be decoded from stored versions without reapplying current intake policy.
 
 Any ability entry combined with a `net.fetch` grant is refused with
 `pack_net_fetch_forbidden`. Either member combined with nonempty literal
-`sinks` or `ops` grants is refused with `pack_literal_grant`. A package or
-template declaring `abilities` is refused at registration with
-`pack_template_unsupported`: packs are catalog flows, not templates, in v1.
+`sinks` or `ops` grants is refused with `pack_literal_grant`. Pack declarations
+aren't supported on templates or non-catalog packages.
 Malformed declarations use the existing `install_refused` field-error family,
 with a path such as `abilities[0].token` or
 `destinations[2].severity_max` in the message. Fresh dry-run field errors use

@@ -6,7 +6,7 @@ The daemon delivers agent-facing `codemode` calls directly to basal; prefrontal 
 
 Basal routes to `prefrontal` and admits only `reserved:prefrontal` as that module. Stored flow, template and package versions may still name `prefrontal-core` in their approved bytes; basal uses `prefrontal` when running those versions without changing their bytes or approval hash. New manifest bytes must use `prefrontal`. Re-sending an identical stored version remains idempotent.
 
-Package management is not agent-relayed: `package.register` is available to the attested operator and core; `package.get`, `package.catalog_status`, `flow.instance.ensure`, and `flow.instance.remove` are core-only. The attested operator is a caller on a route the daemon stamps as the reserved `callosum` module, the operator's own module. A plain local caller is a process holding the daemon's direct connection key, on a route with no scope, which the daemon cannot vouch for. A plain local caller refused any of these receives `operator_attestation_required`, consistently with the other management operations; other unauthorized callers receive `not_permitted`. See [package manifests](packages.md).
+Package management is not agent-relayed: `package.register` is available to the attested operator and core; `package.get`, `package.catalog_status`, `package.pack_binding`, `flow.instance.ensure`, and `flow.instance.remove` are core-only. The attested operator is a caller on a route the daemon stamps as the reserved `callosum` module, the operator's own module. A plain local caller is a process holding the daemon's direct connection key, on a route with no scope, which the daemon cannot vouch for. A plain local caller refused any of these receives `operator_attestation_required`, consistently with the other management operations; other unauthorized callers receive `not_permitted`. See [package manifests](packages.md).
 
 Shapes below use type names, `|` for alternatives, and a one-element array to describe each array item. `?` on a request key means optional. Reply keys are always present unless a key is marked optional with `?`. `object` and `any` describe open JSON values.
 
@@ -276,7 +276,47 @@ Only the daemon-attested `reserved:prefrontal` caller may report the status of a
 
 The reply is `{"applied":true}` if the report took effect, or `{"applied":false}` if the observation is no newer than the stored one or the version is already revoked. `revoked` applies even if its observation time is older than or equal to the stored one. It revokes the version and its instances and stops their schedules for that version. No later report can undo a revocation.
 
-An unregistered version refuses `version_unregistered` with `{"retryable":true}`; retry after registering it. A version registered without `catalog` values refuses `invalid_params`.
+An unregistered version refuses `version_unregistered` with `{"retryable":true}`; retry after registering it. A version without `catalog` values or a recorded catalog card approval refuses `invalid_params`.
+
+## package.pack_binding
+
+Only the daemon-attested `reserved:prefrontal` caller may record an automation
+pack's binding. The binding is not approval and cannot undo a revocation.
+
+```json
+{
+  "package": "cortexkit--flow-board-tidy",
+  "version": 3,
+  "code_hash": "<hash of the registered script and manifest>",
+  "agent_id": "test-agent",
+  "abilities": {
+    "cap/calendar.read@1": {"state": "granted", "scope": {"calendars": ["cal-personal"]}}
+  },
+  "destinations": {
+    "digest": {"kind": "room", "room_id": "room-updates"},
+    "alert": {"kind": "notice", "severity_max": "attention"}
+  }
+}
+```
+
+Omit `agent_id` to write the package-wide binding. A scoped binding overrides
+that fallback in full for its agent. Keys in `abilities` are manifest tokens,
+not install-card section keys. Each ability has `state` (`granted`,
+`not_required`, `pending`, or `refused`) and may carry an opaque `scope` value.
+Bindings currently accept `room` and `notice` destinations. Each key and kind
+must match a manifest declaration. A notice cap must be `info` or `attention`
+and no higher than its declared cap. Missing entries are allowed, but leave an
+approved copy waiting for its binding.
+
+The reply is `{"applied":true}` for a new or replaced binding on that version
+and scope, and `{"applied":false}` if it is unchanged. Other callers receive
+`not_permitted`, or `operator_attestation_required` on a direct route without
+Prefrontal's attestation. Invalid requests use `pack_binding_invalid_params`, and version
+checks use `pack_binding_version_unregistered`, `pack_binding_hash_mismatch`, or
+`pack_binding_not_pack`. An undeclared token or destination key uses
+`pack_binding_undeclared_ability` or `pack_binding_undeclared_destination`.
+Other target checks use `pack_binding_destination_kind_mismatch`,
+`pack_binding_invalid_room`, or `pack_binding_invalid_severity`.
 
 ## flow.instance.end
 

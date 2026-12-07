@@ -17,7 +17,7 @@
 //! | `flow.instantiate` | yes, with `agent_id` | no | for itself only | for itself only | yes, with `agent_id` |
 //! | `flow.instance.end` | any template instance | no | own template instances | no | any template instance |
 //! | `package.register` | yes | no | no | no | yes |
-//! | `package.get`, `package.catalog_status`, `flow.card_preview` | no | no | no | no | yes |
+//! | `package.get`, `package.catalog_status`, `package.pack_binding`, `flow.card_preview` | no | no | no | no | yes |
 //! | `flow.instance.ensure`, `flow.instance.remove` | no | no | no | no | yes |
 //! | `attribution.read` | no | no | no | no | no (only attested `reserved:astrocyte`) |
 //!
@@ -546,6 +546,7 @@ impl Module {
             | "flow.instance.ensure"
             | "flow.instance.remove" => self.op_package(caller, method, params),
             "package.catalog_status" => self.op_package_catalog_status(caller, params),
+            "package.pack_binding" => self.op_package_pack_binding(caller, params),
             "flow.card_preview" => self.op_card_preview(caller, params),
             "flow.instantiate" => self.op_instantiate(caller, params),
             "flow.instance.end" => self.op_end_instance(caller, params),
@@ -1039,6 +1040,25 @@ impl Module {
             _ => unreachable!(),
         };
         result.map_err(|e| self.package_error(e))
+    }
+
+    fn op_package_pack_binding(&self, caller: &Caller, params: Value) -> OpResult {
+        if *caller != Caller::Core {
+            return Err(OpError::not_permitted("package.pack_binding", caller));
+        }
+        if params.get("agent_id").is_some_and(Value::is_null) {
+            return Err(OpError::new(
+                "pack_binding_invalid_params",
+                "omit agent_id for a package-wide binding",
+            ));
+        }
+        let request = serde_json::from_value(params)
+            .map_err(|e| OpError::new("pack_binding_invalid_params", e.to_string()))?;
+        let applied = self
+            .rt
+            .record_pack_binding(request)
+            .map_err(|e| self.package_error(e))?;
+        Ok(json!({"applied":applied}))
     }
 
     fn op_package_catalog_status(&self, caller: &Caller, params: Value) -> OpResult {

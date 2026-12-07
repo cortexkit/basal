@@ -873,9 +873,11 @@ fn decode_secrets<'de, D: serde::Deserializer<'de>>(
 pub(crate) enum IntakeKind {
     OrdinaryFlow,
     Package,
+    CatalogPackage,
 }
 
 pub(crate) const LEGACY_PREFRONTAL: &str = "prefrontal-core";
+pub(crate) const PACK_RUNTIME_UNAVAILABLE: &str = "pack_runtime_unavailable";
 const PREFRONTAL_NAME_ERROR: &str = "the module is now `prefrontal`";
 
 pub(crate) fn is_prefrontal_name_error(error: &ManifestError) -> bool {
@@ -1123,9 +1125,11 @@ impl Manifest {
                 });
             }
         }
-        if matches!(kind, IntakeKind::Package) {
+        if matches!(kind, IntakeKind::Package | IntakeKind::CatalogPackage) {
             self.check_package_secret_eligibility()?;
-            if self.abilities.is_some() {
+            if self.abilities.is_some()
+                && (matches!(kind, IntakeKind::Package) || self.params.is_some())
+            {
                 return Err(packs::refused(
                     "pack_template_unsupported",
                     "abilities: automation packs cannot be registered as packages or templates",
@@ -1162,7 +1166,7 @@ impl Manifest {
                     });
                 }
             }
-            if matches!(kind, IntakeKind::Package) {
+            if matches!(kind, IntakeKind::Package | IntakeKind::CatalogPackage) {
                 self.check_package_notice_eligibility()?;
             }
             if !matches!(self.audience, Some(Audience::Agent { .. })) {
@@ -1220,7 +1224,11 @@ impl Manifest {
             ));
         }
         crate::display::check_intake(self)?;
-        self.check_pack_intake()
+        if matches!(kind, IntakeKind::CatalogPackage) && self.params.is_none() {
+            packs::check(self)
+        } else {
+            self.check_pack_intake()
+        }
     }
 
     /// Checks only pack declarations, including the temporary runtime gate.
@@ -1233,13 +1241,17 @@ impl Manifest {
     fn check_pack_runtime(&self) -> Result<(), ManifestError> {
         // Remove this last gate when ability calls and bound destinations have
         // a runtime implementation. Valid pack bytes must not execute before then.
-        if self.abilities.is_some() || self.destinations.is_some() {
+        if self.is_pack() {
             return Err(packs::refused(
-                "pack_runtime_unavailable",
+                PACK_RUNTIME_UNAVAILABLE,
                 "automation pack runtime is not available yet",
             ));
         }
         Ok(())
+    }
+
+    pub(crate) fn is_pack(&self) -> bool {
+        self.abilities.is_some() || self.destinations.is_some()
     }
 
     /// Require `changes` on intake when an earlier version is stored. A

@@ -67,7 +67,13 @@ fn catalog_card_approval_migrates_v67_without_changing_package_approval() {
           VALUES ('watch',1,'return 1','{}',zeroblob(32),1);
         INSERT INTO package_approvals(package,version,code_hash,state,install_id,approval_kind,approval_ref)
           VALUES ('watch',1,zeroblob(32),'approved','watch-v1','card','old-card');").unwrap();
-    assert_eq!(store.migrate(NAMESPACE, MIGRATIONS).unwrap().recorded, 68);
+    assert_eq!(
+        store
+            .migrate(NAMESPACE, &MIGRATIONS[..=at])
+            .unwrap()
+            .recorded,
+        68
+    );
     let stored: (String, String, String) = conn.query_row(
         "SELECT state,approval_kind,approval_ref FROM package_approvals WHERE package='watch' AND version=1",
         [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),

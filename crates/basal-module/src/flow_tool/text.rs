@@ -405,10 +405,12 @@ pub(super) fn summary(action: &str, result: &Value, list_text: &FlowListText) ->
                     Some(reason) => format!(
                         "{}; held: {}",
                         field(flow, "state"),
-                        if reason == "catalog_status_stale" {
-                            "catalog status stale"
-                        } else {
-                            reason
+                        match reason {
+                            "catalog_status_stale" => "catalog status stale",
+                            "pack_binding_incomplete" => "waiting for the automation pack binding",
+                            "pack_runtime_unavailable" =>
+                                "automation pack runtime is not available yet",
+                            _ => reason,
                         }
                     ),
                     None => field(flow, "state").to_owned(),

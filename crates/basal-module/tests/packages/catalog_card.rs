@@ -12,6 +12,303 @@ use std::sync::{Arc, Mutex};
 const SCRIPT: &str = "/*\n```\n*/\nreturn 1;\n";
 const CARD: &str = "catalog-install-card";
 const OTHER: &str = "agent_d1e7002e2c9b9f43";
+const PACK: &str = "cortexkit--flow-board-tidy";
+
+fn pack_manifest() -> Value {
+    json!({
+        "id":PACK, "version":3, "purpose":"Tidy a board",
+        "explanation":"Reads a chosen calendar and posts a digest to the chosen room.",
+        "trigger":{"schedule":{"interval":"1h"}},
+        "abilities":[{"key":"calendar","token":"cap/calendar.read@1","scope":["calendars"]}],
+        "destinations":[{"key":"digest","kind":"room"},
+            {"key":"alert","kind":"notice","severity_max":"attention"}]
+    })
+}
+
+fn pack_preview(m: &Value) -> Value {
+    json!({"package":PACK,"version":3,"manifest":m.to_string(),"script":SCRIPT})
+}
+
+#[test]
+fn pack_catalog_preview_and_registration_are_catalog_only() {
+    let (f, status, cards) = setup("pack-catalog-preview");
+    let m = pack_manifest();
+    let preview = f
+        .module
+        .handle(&Caller::Core, "flow.card_preview", pack_preview(&m))
+        .unwrap();
+    assert_eq!(preview["card_facts"], facts(&m, None));
+    assert!(f.module.rt.get_package(PACK, 3).is_err());
+
+    let plain = request(&m, None, false);
+    for caller in [Caller::Core, Caller::Operator] {
+        assert_eq!(
+            f.module
+                .handle(&caller, "package.register", plain.clone())
+                .unwrap_err()
+                .code,
+            "pack_template_unsupported"
+        );
+    }
+    let mut template = m.clone();
+    template["params"] = json!({"limit":{"type":"integer","min":1,"max":2}});
+    template["template"] = json!({"max_per_agent":1,"max_lifetime":"1h"});
+    assert_eq!(
+        f.module
+            .handle(&Caller::Core, "flow.card_preview", pack_preview(&template))
+            .unwrap_err()
+            .code,
+        "pack_template_unsupported"
+    );
+
+    let mut catalog_request = plain;
+    catalog_request["catalog"] = json!({"install_id":"board-tidy-v3","name":"@cortexkit/flow-board-tidy",
+        "version":"3.0.0","abilities":["calendar"]});
+    assert_eq!(
+        f.module
+            .handle(&Caller::Core, "package.register", catalog_request.clone())
+            .unwrap()["outcome"],
+        "card_raised",
+        "catalog metadata and binding are not an approval"
+    );
+    assert_eq!(cards.0.lock().unwrap().len(), 1);
+    assert_eq!(
+        f.module
+            .handle(
+                &Caller::Core,
+                "flow.instance.ensure",
+                json!({
+                    "package":PACK,"version":3,"agent_id":OWNER,"generation":1
+                })
+            )
+            .unwrap_err()
+            .code,
+        "version_pending"
+    );
+    *status.0.lock().unwrap() = Some(answer("approved", facts(&m, Some(OWNER))));
+    catalog_request["catalog_card"] = json!({"card_id":CARD});
+    catalog_request["agent_id"] = json!(OWNER);
+    assert_eq!(
+        f.module
+            .handle(&Caller::Core, "package.register", catalog_request)
+            .unwrap()["approval"],
+        json!({"kind":"catalog_card","card_id":CARD})
+    );
+}
+
+fn pinned_pack_binding() -> Value {
+    // The pack_binding_request case from test-vectors/ck-catalog-v1/card-picks.json
+    // in the Prefrontal repository at commit 3afba4a90d (tag ck-catalog-v1-card-picks-r2).
+    // File SHA-256: 2d6fcc25e50b1c157dee25f2e1d8ea089a5b15a304fc0835add4bf319cbc13be.
+    json!({
+        "package": "cortexkit--flow-board-tidy", "version": 3,
+        "code_hash": "db66caa727b9af9da0828b87c7bc8ed6ed08896f6fbd33236c9aaf327d62d909",
+        "agent_id": "test-agent",
+        "abilities": {"cap/calendar.read@1": {"state": "granted", "scope": {
+            "calendars": ["cal-personal", "also-bound"]
+        }}},
+        "destinations": {
+            "digest": {"kind": "room", "room_id": "room-updates"},
+            "alert": {"kind": "notice", "severity_max": "attention"}
+        }
+    })
+}
+
+#[test]
+fn pack_binding_checks_the_vector_against_immutable_bytes() {
+    let (f, status, _) = setup("pack-binding-vector");
+    let m = pack_manifest();
+    *status.0.lock().unwrap() = Some(answer("approved", facts(&m, None)));
+    let registered = register(&f, &m, None, true);
+    let apply = |input| {
+        f.module
+            .handle(&Caller::Core, "package.pack_binding", input)
+    };
+    let mut vector = pinned_pack_binding();
+    assert_eq!(
+        apply(vector.clone()).unwrap_err().code,
+        "pack_binding_hash_mismatch"
+    );
+    // The vector does not supply the bytes it hashes. Exercise the same request
+    // using the hash of the registered script and manifest instead.
+    vector["code_hash"] = registered["code_hash"].clone();
+    let mut bad = vector.clone();
+    bad["destinations"]["alert"]["severity_max"] = json!("warn");
+    assert_eq!(
+        apply(bad).unwrap_err().code,
+        "pack_binding_invalid_severity"
+    );
+    for (caller, expected) in [
+        (Caller::Operator, "not_permitted"),
+        (Caller::Local, "operator_attestation_required"),
+        (Caller::OperatorApp, "operator_attestation_required"),
+        (
+            Caller::Module {
+                module_id: "cerebellum".into(),
+            },
+            "not_permitted",
+        ),
+        (crate::common::agent(OWNER), "not_permitted"),
+    ] {
+        assert_eq!(
+            f.module
+                .handle(&caller, "package.pack_binding", vector.clone())
+                .unwrap_err()
+                .code,
+            expected
+        );
+    }
+    let mut bad = vector.clone();
+    bad["abilities"]["cap/undeclared@1"] = json!({"state":"not_required"});
+    assert_eq!(
+        apply(bad).unwrap_err().code,
+        "pack_binding_undeclared_ability"
+    );
+    let mut bad = vector.clone();
+    bad["destinations"]["unknown"] = bad["destinations"]["digest"].clone();
+    assert_eq!(
+        apply(bad).unwrap_err().code,
+        "pack_binding_undeclared_destination"
+    );
+    let mut bad = vector.clone();
+    bad["destinations"]["digest"] = bad["destinations"]["alert"].clone();
+    assert_eq!(
+        apply(bad).unwrap_err().code,
+        "pack_binding_destination_kind_mismatch"
+    );
+    assert_eq!(apply(vector.clone()).unwrap(), json!({"applied":true}));
+    assert_eq!(apply(vector.clone()).unwrap(), json!({"applied":false}));
+
+    let stored = f
+        .module
+        .rt
+        .store()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT binding FROM package_pack_bindings
+            WHERE package=?1 AND version=3 AND agent_id='test-agent'",
+                [PACK],
+                |row| row.get::<_, String>(0),
+            )?)
+        })
+        .unwrap();
+    let stored: Value = serde_json::from_str(&stored).unwrap();
+    assert_eq!(
+        stored,
+        json!({"abilities":vector["abilities"],"destinations":vector["destinations"]})
+    );
+}
+
+#[test]
+fn pack_copies_stay_held_including_after_binding_and_stop_on_revocation() {
+    let (f, status, _) = setup("pack-copied-hold");
+    let m = pack_manifest();
+    *status.0.lock().unwrap() = Some(answer("approved", facts(&m, None)));
+    let registered = register(&f, &m, None, true);
+    assert_eq!(registered["outcome"], "approved");
+    let ensure_copy = |agent| {
+        f.module
+            .handle(
+                &Caller::Core,
+                "flow.instance.ensure",
+                json!({
+                    "package":PACK,"version":3,"agent_id":agent,"generation":1
+                }),
+            )
+            .unwrap()["flow_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let owner = ensure_copy(OWNER);
+    let other = ensure_copy(OTHER);
+    let run = crate::common::admit(&f, &owner, "one");
+    let check_waiting = || {
+        f.module.engine.run_until_idle(20).unwrap();
+        assert_eq!(
+            f.module.rt.run(&run).unwrap().state,
+            basal_core::RunState::Pending
+        );
+        assert_eq!(f.module.rt.activation_count(&run).unwrap(), 0);
+    };
+    let check_hold = |flow: &str, reason: &str| {
+        let expected = json!({"reason":reason});
+        let details = f
+            .module
+            .handle(&Caller::Operator, "flow.details", json!({"flow_id":flow}))
+            .unwrap();
+        assert_eq!(details["install_hold"], expected);
+        for op in ["flow.overview", "flow.list"] {
+            let result = f.module.handle(&Caller::Operator, op, json!({})).unwrap();
+            let row = result["flows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["flow_id"] == flow)
+                .unwrap();
+            assert_eq!(row["install_hold"], expected, "{op}");
+            assert_eq!(row["state"], "enabled", "{op}");
+        }
+    };
+    check_hold(&owner, "pack_binding_incomplete");
+    check_waiting();
+
+    let mut binding = pinned_pack_binding();
+    binding["code_hash"] = registered["code_hash"].clone();
+    binding["destinations"]["alert"]["severity_max"] = json!("info");
+    binding.as_object_mut().unwrap().remove("agent_id");
+    let apply = |input| {
+        assert_eq!(
+            f.module
+                .handle(&Caller::Core, "package.pack_binding", input)
+                .unwrap(),
+            json!({"applied":true})
+        )
+    };
+    apply(binding.clone());
+    check_hold(&owner, "pack_runtime_unavailable");
+    check_hold(&other, "pack_runtime_unavailable");
+    f.clock.advance(10_000);
+    check_waiting();
+
+    binding["agent_id"] = json!(OWNER);
+    binding["abilities"]["cap/calendar.read@1"]["state"] = json!("pending");
+    apply(binding.clone());
+    check_hold(&owner, "pack_binding_incomplete");
+    check_hold(&other, "pack_runtime_unavailable");
+    binding["abilities"]["cap/calendar.read@1"] = json!({"state":"not_required"});
+    let notice = binding["destinations"]
+        .as_object_mut()
+        .unwrap()
+        .remove("alert")
+        .unwrap();
+    apply(binding.clone());
+    check_hold(&owner, "pack_binding_incomplete");
+    binding["destinations"]["alert"] = notice;
+    apply(binding);
+    check_hold(&owner, "pack_runtime_unavailable");
+
+    assert_eq!(
+        f.module
+            .handle(
+                &Caller::Core,
+                "package.catalog_status",
+                json!({
+                    "package":PACK,"version":3,"state":"revoked","observed_at_ms":3
+                })
+            )
+            .unwrap(),
+        json!({"applied":true})
+    );
+    f.clock.advance(10_000);
+    f.module.engine.run_until_idle(20).unwrap();
+    assert_eq!(
+        f.module.rt.run(&run).unwrap().state,
+        basal_core::RunState::Cancelled
+    );
+    assert_eq!(f.module.rt.activation_count(&run).unwrap(), 0);
+    assert!(f.module.rt.install_hold(&owner, 3).is_none());
+}
 
 #[derive(Default)]
 struct EntorhinalStatusStandIn(Mutex<Option<Value>>);

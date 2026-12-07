@@ -2,8 +2,8 @@
 //! handing anything to a worker. Approval of newer code does not invalidate
 //! a previously approved version. Revocation, a hash mismatch, or a persona
 //! approval that lost a granted op cancels the run. An incomplete import,
-//! missing approval, catalog hold, or unconfigured head slot defers it with
-//! backoff. Trigger admission is independent of this check.
+//! missing approval, catalog or pack hold, or an unconfigured execution route
+//! defers it with backoff. Trigger admission is independent of this check.
 //!
 //! Dispatch also checks revocation, which can land during an activation.
 //! Calls authorized before revocation keep their obligations, as for every
@@ -21,8 +21,7 @@ use crate::{
     run_store_sql::{self as sql, LiveRun},
 };
 
-/// The current catalog hold on a package version. It does not change the
-/// flow's enable state and clears when the catalog confirms the pin again.
+/// A temporary block on an approved package copy, independent of enable state.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct InstallHold {
     pub reason: String,
@@ -195,17 +194,6 @@ impl Runtime {
         }
     }
 
-    pub fn install_hold(&self, flow: &str, version: u32) -> Option<InstallHold> {
-        let status = self.install_status(flow, Some(version)).ok()?;
-        (status["state"] == "held").then(|| InstallHold {
-            reason: status["catalog"]["code"]
-                .as_str()
-                .unwrap_or("catalog_status_stale")
-                .to_owned(),
-            since_ms: status["catalog"]["stale_since_ms"].as_i64(),
-        })
-    }
-
     /// How long `run_id` still waits before its gate may be checked again,
     /// if it waits at all.
     pub(crate) fn gate_wait(&self, run_id: &str) -> Option<Duration> {
@@ -321,12 +309,14 @@ fn local_gate(conn: &Connection, live: &LiveRun) -> Result<Gate> {
                     COALESCE(a.state='revoked', 0),
                     COALESCE(a.state='declined' AND a.code_hash=v.code_hash AND EXISTS(
                         SELECT 1 FROM package_personas p WHERE p.package=v.package AND p.version=v.version AND p.reason=?3
-                    ), 0)
+                     ), 0),
+                    json_type(v.manifest, '$.abilities') IS NOT NULL
+                        OR json_type(v.manifest, '$.destinations') IS NOT NULL
                FROM package_versions v LEFT JOIN package_approvals a USING(package, version)
                LEFT JOIN package_cards c USING(package, version)
              WHERE v.package=?1 AND v.version=?2",
             params![package, version, BOUND_OP_UNRESOLVED, flow],
-            |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?, r.get::<_, bool>(3)?)),
+            |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?, r.get::<_, bool>(3)?, r.get::<_, bool>(4)?)),
         )
         .optional()?
     } else {
@@ -334,14 +324,14 @@ fn local_gate(conn: &Connection, live: &LiveRun) -> Result<Gate> {
         // rows that were actually approved may resume under an old version.
         conn.query_row(
             "SELECT code_hash,
-                    state='approved' OR (state='superseded' AND approved_at IS NOT NULL), 0, 0
+                    state='approved' OR (state='superseded' AND approved_at IS NOT NULL), 0, 0, 0
              FROM installs WHERE flow_id=?1 AND version=?2",
             params![flow, version],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?
     };
-    let Some((hash, approved, parent_revoked, persona_held)) = stored else {
+    let Some((hash, approved, parent_revoked, persona_held, pack)) = stored else {
         return Ok(Gate::Deferred);
     };
     if parent_revoked {
@@ -367,7 +357,8 @@ fn local_gate(conn: &Connection, live: &LiveRun) -> Result<Gate> {
             detail: format!("persona-approved package version {version} grants an unresolved op"),
         });
     }
-    if !approved || crate::agent_move::flow_held(conn, flow)? {
+    // Bindings can be recorded before the corresponding runtime is available.
+    if !approved || pack || crate::agent_move::flow_held(conn, flow)? {
         return Ok(Gate::Deferred);
     }
     Ok(Gate::Open)

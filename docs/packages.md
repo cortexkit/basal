@@ -127,6 +127,27 @@ template appearance or a card bound to an agent for a template follows the
 ordinary Basal card path. Packages still refuse manifests that declare
 secrets; those need ordinary flow install and its vault approval.
 
+### Automation packs
+
+An automation pack is a non-template catalog package that declares
+[`abilities` or `destinations`](manifest.md#automation-packs-abilities-and-destinations).
+Prefrontal can preview its install card and register it with catalog metadata
+or a matching catalog card proof. Approval and revocation follow the existing
+catalog rules. Ordinary installs, templates, and dry runs still refuse packs.
+
+After the user makes the install-card selections, Prefrontal sets up the
+abilities and writes the result with [`package.pack_binding`](ops.md#packagepack_binding).
+The binding belongs to the exact registered version. An agent's binding takes
+precedence over the package-wide binding; they are never combined.
+In `flow.overview`, `flow.details`, and `flow.list`, an approved copy reports
+`install_hold.reason: "pack_binding_incomplete"` until its binding has each
+declared ability `granted` or `not_required` and each destination bound.
+
+Packs cannot run yet. Even with complete bindings, copies remain held with
+`install_hold.reason: "pack_runtime_unavailable"`. Basal stores scopes and
+room and notice destinations but does not yet invoke abilities or resolve
+`$dest:<key>` in sink calls. Catalog revocation still stops held copies.
+
 ### Persona approval
 
 `package.register` and `flow.instance.ensure` accept an optional `persona`

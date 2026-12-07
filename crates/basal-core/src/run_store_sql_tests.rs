@@ -52,6 +52,47 @@ fn legacy() -> Connection {
 }
 
 #[test]
+fn pack_binding_migration_preserves_existing_approvals() {
+    let conn = crate::sqlite::open_in_memory().unwrap();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    let (migration, earlier) = MIGRATIONS.split_last().unwrap();
+    assert_eq!(migration.version, 69);
+    for m in earlier {
+        conn.execute_batch(m.statements).unwrap();
+    }
+    conn.execute_batch(
+        "INSERT INTO package_versions(package,version,script,manifest,code_hash,registered_at)
+         VALUES ('pack',1,'return 1','{}',zeroblob(32),9);
+         INSERT INTO package_approvals(package,version,code_hash,state)
+         VALUES ('pack',1,zeroblob(32),'approved');
+         INSERT INTO package_catalog_card_approvals(package,version,agent_id,card_id)
+         VALUES ('pack',1,'agent','approved-card');",
+    )
+    .unwrap();
+
+    conn.execute_batch(migration.statements).unwrap();
+    let approval: (String, String, i64) = conn
+        .query_row(
+            "SELECT a.state,c.card_id,(SELECT COUNT(*) FROM package_pack_bindings)
+             FROM package_approvals a JOIN package_catalog_card_approvals c USING(package,version)
+             WHERE a.package='pack' AND a.version=1 AND c.agent_id='agent'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(approval, ("approved".into(), "approved-card".into(), 0));
+    conn.execute_batch(
+        "INSERT INTO package_pack_bindings VALUES ('pack',1,'','{}'), ('pack',1,'agent','{}');",
+    )
+    .unwrap();
+    assert!(matches!(
+        conn.execute("INSERT INTO package_pack_bindings VALUES ('pack',2,'','{}')", []),
+        Err(rusqlite::Error::SqliteFailure(e, _))
+            if e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY
+    ));
+}
+
+#[test]
 fn install_card_retry_migration_preserves_populated_store() {
     use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
 
@@ -327,7 +368,7 @@ fn production_open_keeps_the_legacy_schema_and_meta() {
             .migrate(crate::schema::NAMESPACE, &[])
             .unwrap()
             .recorded,
-        68
+        69
     );
     drop(reopened);
     std::fs::remove_dir_all(dir).unwrap();

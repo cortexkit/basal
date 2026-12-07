@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use crate::cards::{self, Filing};
 use crate::ids::{code_hash, hex};
 use crate::install::{self, Approved};
-use crate::manifest::Manifest;
+use crate::manifest::{IntakeKind, Manifest};
 use crate::persona::{Persona, PersonaSource, PersonaStatus};
 use crate::schedule::{self, ScheduledFlow};
 use crate::{CoreError, InstallError, Runtime};
@@ -22,9 +22,12 @@ const MAX_PACKAGE_ID_BYTES: usize = crate::manifest::MAX_FLOW_ID_BYTES - 1 - INS
 
 #[path = "catalog_card_approval.rs"]
 mod catalog_card_approval;
+#[path = "pack_binding.rs"]
+pub(crate) mod pack_binding;
 #[path = "package_persona.rs"]
 mod persona_admission;
 pub use catalog_card_approval::CatalogCardProof;
+pub use pack_binding::PackBindingRequest;
 
 #[cfg(test)]
 #[path = "package_persona_tests.rs"]
@@ -537,7 +540,6 @@ impl CatalogRegistration {
 struct RegistrationIntake {
     manifest: Manifest,
     hash: [u8; 32],
-    intake_error: Option<crate::manifest::ManifestError>,
 }
 
 impl RegistrationIntake {
@@ -554,14 +556,7 @@ impl RegistrationIntake {
             return Err(refused("package_id_too_long"));
         }
         let hash = code_hash(script, text);
-        let intake_error = manifest
-            .check_for_intake(crate::manifest::IntakeKind::Package)
-            .err();
-        Ok(Self {
-            manifest,
-            hash,
-            intake_error,
-        })
+        Ok(Self { manifest, hash })
     }
 
     fn card_facts(&self, agent: Option<&str>) -> Value {
@@ -600,7 +595,7 @@ fn registration_needs_validation(
     let existing = get(conn, &manifest.id, manifest.version)?;
     let same_bytes = existing.as_ref().is_some_and(|p| &p.code_hash == hash);
     if let Some(error) = intake_error
-        && !same_bytes
+        && (!same_bytes || manifest.is_pack())
     {
         return Err(PackageError::Install(InstallError::Manifest(error.clone())));
     }
@@ -643,6 +638,7 @@ impl Runtime {
         if (package, version) != (manifest.id.as_str(), manifest.version) {
             return Err(refused("invalid_params"));
         }
+        let intake_error = manifest.check_for_intake(IntakeKind::CatalogPackage).err();
         let (_, needs_validation) = self.store().read(|conn| {
             Ok((|| {
                 PackageRegistrar::Reconciler(PackageReconciler::Core).check_owner(conn, package)?;
@@ -650,7 +646,7 @@ impl Runtime {
                     conn,
                     manifest,
                     &intake.hash,
-                    intake.intake_error.as_ref(),
+                    intake_error.as_ref(),
                     None,
                 )
             })())
@@ -772,6 +768,18 @@ impl Runtime {
             ) && manifest.secrets.is_none()
                 && card.matches(&intake)
         });
+        let catalog_intake = matches!(
+            caller,
+            PackageRegistrar::Reconciler(PackageReconciler::Core)
+        ) && persona.is_none()
+            && (catalog.is_some() || card.is_some());
+        let intake_error = manifest
+            .check_for_intake(if catalog_intake {
+                IntakeKind::CatalogPackage
+            } else {
+                IntakeKind::Package
+            })
+            .err();
         let check = |conn: &Connection| -> Result<_, PackageError> {
             let unowned = caller.check_owner(conn, &manifest.id)?;
             if let Some(persona) = persona {
@@ -781,13 +789,7 @@ impl Runtime {
                 if let Some(catalog) = catalog {
                     catalog.validate(manifest)?;
                 }
-                registration_needs_validation(
-                    conn,
-                    manifest,
-                    &hash,
-                    intake.intake_error.as_ref(),
-                    catalog,
-                )
+                registration_needs_validation(conn, manifest, &hash, intake_error.as_ref(), catalog)
             };
             let (new, needs_validation) = validate().map_err(|error| {
                 if let Some(persona) = persona {

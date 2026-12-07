@@ -3,7 +3,7 @@
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Value, json};
 
-use crate::{CoreError, Result, Runtime};
+use crate::{CoreError, Result, Runtime, gate::InstallHold, packages::pack_binding};
 
 struct VersionStatus {
     code_hash: Vec<u8>,
@@ -146,28 +146,59 @@ fn instance_version(
     ).optional()?)
 }
 
+fn status(conn: &Connection, flow: &str, version: Option<u32>) -> Result<Option<Value>> {
+    let package = conn
+        .query_row(
+            "SELECT package FROM flows WHERE flow_id=?1",
+            [flow],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?;
+    match package {
+        Some(Some(package)) => match instance_version(conn, flow, version)? {
+            Some((version, revoked)) => {
+                package_status(conn, &package, Some(version), revoked, Some(flow))
+            }
+            None => Ok(None),
+        },
+        Some(None) => flow_status(conn, flow, version),
+        None => package_status(conn, flow, version, false, None),
+    }
+}
+
 impl Runtime {
     pub fn install_status(&self, flow: &str, version: Option<u32>) -> Result<Value> {
-        let found = self.store().read(|conn| {
-            let package = conn
-                .query_row(
-                    "SELECT package FROM flows WHERE flow_id=?1",
-                    [flow],
-                    |row| row.get::<_, Option<String>>(0),
-                )
-                .optional()?;
-            match package {
-                Some(Some(package)) => match instance_version(conn, flow, version)? {
-                    Some((version, revoked)) => {
-                        package_status(conn, &package, Some(version), revoked, Some(flow))
-                    }
-                    None => Ok(None),
-                },
-                Some(None) => flow_status(conn, flow, version),
-                None => package_status(conn, flow, version, false, None),
-            }
-        })?;
+        let found = self.store().read(|conn| status(conn, flow, version))?;
         Ok(found.unwrap_or_else(|| json!({"state":"unknown","code_hash":null})))
+    }
+
+    pub fn install_hold(&self, flow: &str, version: u32) -> Option<InstallHold> {
+        self.store()
+            .read(|conn| {
+                let Some(status) = status(conn, flow, Some(version))? else {
+                    return Ok(None);
+                };
+                if status["state"] == "held" {
+                    return Ok(Some(InstallHold {
+                        reason: status["catalog"]["code"]
+                            .as_str()
+                            .unwrap_or("catalog_status_stale")
+                            .to_owned(),
+                        since_ms: status["catalog"]["stale_since_ms"].as_i64(),
+                    }));
+                }
+                if status["state"] == "active"
+                    && let Some(reason) = pack_binding::hold_reason(conn, flow, version)?
+                {
+                    return Ok(Some(InstallHold {
+                        reason: reason.into(),
+                        since_ms: None,
+                    }));
+                }
+                Ok(None)
+            })
+            .ok()
+            .flatten()
     }
 }
 
