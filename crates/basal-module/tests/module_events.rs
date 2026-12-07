@@ -67,9 +67,14 @@ fn bound_client_url(dir: &std::path::Path) -> Option<String> {
 }
 
 #[cfg(unix)]
-fn start_server(dir: &std::path::Path, log: std::fs::File) -> Child {
+fn start_server(dir: &std::path::Path, log: std::fs::File, auth: Option<&str>) -> Child {
+    let mut args = server_args(dir);
+    if let Some(token) = auth {
+        args.push("--auth".into());
+        args.push(token.into());
+    }
     std::process::Command::new("nats-server")
-        .args(server_args(dir))
+        .args(args)
         .stdout(log.try_clone().unwrap())
         .stderr(log)
         .spawn()
@@ -89,11 +94,22 @@ impl Server {
         Self::with_ack_wait(Duration::from_millis(150)).await
     }
 
+    /// A server that demands an authorization token. Basal connects with its
+    /// credential JWT and no token, so every handshake fails with an
+    /// authorization violation; the harness's own `bus` carries the token.
+    async fn start_with_auth(auth: &str) -> Self {
+        Self::with_subject_auth(Duration::from_millis(150), "ck.account.event.>", Some(auth)).await
+    }
+
     async fn with_ack_wait(ack_wait: Duration) -> Self {
         Self::with_subject(ack_wait, "ck.account.event.>").await
     }
 
     async fn with_subject(ack_wait: Duration, subject: &str) -> Self {
+        Self::with_subject_auth(ack_wait, subject, None).await
+    }
+
+    async fn with_subject_auth(ack_wait: Duration, subject: &str, auth: Option<&str>) -> Self {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let dir = std::env::temp_dir().join(format!(
             "basal-nats-{}-{}",
@@ -102,7 +118,7 @@ impl Server {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let log = std::fs::File::create(dir.join("server.log")).unwrap();
-        let mut child = start_server(&dir, log);
+        let mut child = start_server(&dir, log, auth);
         let until = Instant::now() + Duration::from_secs(10);
         let fail = |child: &mut Child, error: &dyn std::fmt::Display| -> ! {
             let _ = child.kill();
@@ -121,12 +137,13 @@ impl Server {
             tokio::time::sleep(Duration::from_millis(25)).await;
         };
         let bus = loop {
-            match NatsConnection::connect(
-                url.clone(),
-                async_nats::ConnectOptions::new().connection_timeout(Duration::from_millis(200)),
-                ConnectConfig::new("TEST").unwrap(),
-            )
-            .await
+            let mut options =
+                async_nats::ConnectOptions::new().connection_timeout(Duration::from_millis(200));
+            if let Some(token) = auth {
+                options = options.token(token.to_string());
+            }
+            match NatsConnection::connect(url.clone(), options, ConnectConfig::new("TEST").unwrap())
+                .await
             {
                 Ok(bus) => break bus,
                 Err(error) => {

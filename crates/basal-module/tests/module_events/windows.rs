@@ -22,7 +22,7 @@ impl Child {
     }
 }
 
-pub fn start_server(dir: &Path, log: File) -> Child {
+pub fn start_server(dir: &Path, log: File, auth: Option<&str>) -> Child {
     let program = std::env::var_os("PATH")
         .and_then(|path| {
             std::env::split_paths(&path)
@@ -35,7 +35,12 @@ pub fn start_server(dir: &Path, log: File) -> Child {
         .canonicalize()
         .unwrap();
     let mut command = PlainCommand::new(program);
-    command.args = super::server_args(dir);
+    let mut args = super::server_args(dir);
+    if let Some(token) = auth {
+        args.push("--auth".into());
+        args.push(token.into());
+    }
+    command.args = args;
     command.env = std::env::vars_os().collect();
     command.stdout = PlainStdio::Piped;
     command.stderr = PlainStdio::Piped;

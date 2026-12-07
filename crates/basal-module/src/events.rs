@@ -443,9 +443,12 @@ async fn connect(
         }
     })
     // The reader session owns reconnects for both intake and publishing.
-    // Disable client reconnects so replacing a disconnected session cannot
-    // leave another connection retrying with its old credential.
-    .max_reconnects(0)
+    // async-nats gives up once attempts exceed max_reconnects, and `0`
+    // means unlimited, so `1` is the smallest working bound: the client
+    // makes one immediate retry, then its task ends and the state watch
+    // stays Disconnected. The session replaces the connection with a fresh
+    // credential instead of leaving the old client retrying with its old one.
+    .max_reconnects(1)
     .connection_timeout(Duration::from_secs(2));
     NatsConnection::connect(
         &credential.server_url,
@@ -1516,5 +1519,202 @@ mod tests {
         assert_eq!(h.error.as_deref(), Some(expected));
         assert_eq!(h.retry_in_ms, 250);
         assert!(start.elapsed() >= Duration::from_millis(250));
+    }
+
+    /// A transport that only answers the bus credential calls, with a fixed
+    /// credential pointing at the test server.
+    struct ReconnectTransport {
+        url: String,
+    }
+
+    impl basal_host::transport::Transport for ReconnectTransport {
+        fn catalog(&self) -> Result<Value, basal_host::transport::WireError> {
+            panic!("the reconnect bound test needs no catalog");
+        }
+
+        fn management(
+            &self,
+            module: &str,
+            op: &str,
+            _: Value,
+        ) -> Result<Value, basal_host::transport::WireError> {
+            assert_eq!(module, "ckbus");
+            match op {
+                "ckbus.credential" | "ckbus.credential_renew" => Ok(json!({
+                    "jwt": "",
+                    "exp": now_ms() / 1000 + 3600,
+                    "acct": "account",
+                    "inbox_prefix": ConnectConfig::new("TEST").unwrap().inbox_prefix(),
+                    "server_url": self.url,
+                    "credential_public": "TEST",
+                    "spawn_generation": 1,
+                    "credential_epoch": 1,
+                })),
+                "ckbus.nonce_sign" => {
+                    use base64::Engine as _;
+                    Ok(json!({"signature_b64": STANDARD.encode([0u8; 64])}))
+                }
+                _ => panic!("unexpected credential op {op}"),
+            }
+        }
+
+        fn tool(
+            &self,
+            _: &str,
+            _: &str,
+            _: Value,
+            _: &str,
+        ) -> Result<Value, basal_host::transport::WireError> {
+            panic!("the reconnect bound test resolves no event bodies");
+        }
+    }
+
+    /// A real NATS server for the reconnect bound, killed and removed on
+    /// drop even when the test panics.
+    struct ReconnectServer {
+        child: std::process::Child,
+        dir: std::path::PathBuf,
+        url: String,
+    }
+
+    impl ReconnectServer {
+        /// Starts a plain server: a free port on first start, the same port
+        /// afterwards.
+        async fn start(dir: std::path::PathBuf, port: Option<String>) -> Self {
+            std::fs::create_dir_all(&dir).unwrap();
+            let log = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("server.log"))
+                .unwrap();
+            let mut command = std::process::Command::new("nats-server");
+            command.args(["-a", "127.0.0.1", "-p", port.as_deref().unwrap_or("-1")]);
+            if port.is_none() {
+                command.arg("--ports_file_dir").arg(&dir);
+            }
+            let mut child = command
+                .stdout(log.try_clone().unwrap())
+                .stderr(log)
+                .spawn()
+                .expect("the reconnect bound test needs nats-server on PATH");
+            let url = match port {
+                Some(port) => format!("nats://127.0.0.1:{port}"),
+                None => {
+                    let until = Instant::now() + Duration::from_secs(10);
+                    loop {
+                        if let Some(url) = ports_url(&dir) {
+                            break url;
+                        }
+                        if Instant::now() >= until || child.try_wait().unwrap().is_some() {
+                            let _ = child.kill();
+                            panic!("real NATS server failed to start");
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                }
+            };
+            Self { child, dir, url }
+        }
+
+        fn stop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    impl Drop for ReconnectServer {
+        fn drop(&mut self) {
+            self.stop();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn ports_url(dir: &std::path::Path) -> Option<String> {
+        let entry = std::fs::read_dir(dir)
+            .ok()?
+            .filter_map(Result::ok)
+            .find(|e| e.path().extension().is_some_and(|x| x == "ports"))?;
+        let ports: Value = serde_json::from_slice(&std::fs::read(entry.path()).ok()?).ok()?;
+        ports["nats"][0].as_str().map(str::to_owned)
+    }
+
+    static RECONNECT_DIR_NEXT: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    /// The bound on the client's own retries, shown through the connection
+    /// state basal watches: after the server stops, the replaced client
+    /// makes its single retry and then stays Disconnected, and a new
+    /// connection works once the server is back. With `max_reconnects(0)`
+    /// the old client reconnects on its own instead.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bounded_client_gives_up_and_reconnect_uses_a_new_connection() {
+        let dir = std::env::temp_dir().join(format!(
+            "basal-reconnect-{}-{}",
+            std::process::id(),
+            RECONNECT_DIR_NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        let mut server = ReconnectServer::start(dir.clone(), None).await;
+        let transport = Arc::new(ReconnectTransport {
+            url: server.url.clone(),
+        });
+        let initial = credential(transport.clone(), None)
+            .await
+            .map_err(SessionError::into_message)
+            .expect("credential issuance needs no bus");
+        let connection = connect(transport.clone(), &initial)
+            .await
+            .expect("initial connect");
+        assert!(matches!(
+            *connection.connection_state().borrow(),
+            NatsConnectionState::Connected
+        ));
+        server.stop();
+        // The state watch basal's session waits on must report the loss.
+        let until = Instant::now() + Duration::from_secs(10);
+        while matches!(
+            *connection.connection_state().borrow(),
+            NatsConnectionState::Connected
+        ) {
+            assert!(
+                Instant::now() < until,
+                "disconnect did not reach the state watch"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        // Hold the outage past the old client's whole retry budget: one
+        // immediate attempt, then its task ends while the server is down.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let port = server.url.rsplit(':').next().unwrap().to_owned();
+        drop(server);
+        let _restarted = ReconnectServer::start(dir, Some(port)).await;
+        // With the server back, any retry would succeed, so staying
+        // Disconnected proves the bound ended the old client's task.
+        let until = Instant::now() + Duration::from_secs(8);
+        loop {
+            assert!(
+                !matches!(
+                    *connection.connection_state().borrow(),
+                    NatsConnectionState::Connected
+                ),
+                "the replaced client reconnected with its old credential"
+            );
+            if Instant::now() >= until {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // A new connection, as the rebuilt session makes, works at once.
+        let fresh = credential(transport.clone(), None)
+            .await
+            .map_err(SessionError::into_message)
+            .expect("fresh credential issuance needs no bus");
+        let rebuilt = connect(transport, &fresh)
+            .await
+            .expect("rebuilt session connection");
+        assert!(matches!(
+            *rebuilt.connection_state().borrow(),
+            NatsConnectionState::Connected
+        ));
     }
 }
