@@ -19,6 +19,7 @@ use basal_host::transport::{Transport, WireError};
 use basal_host::{ConsentError, InstallCard, MockCatalog};
 use basal_module::{caller::Caller, module::Hosts};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::sync::{
     Arc, Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
@@ -271,6 +272,77 @@ fn pack_binding_checks_keyed_requests_against_immutable_bytes() {
     assert_eq!(
         stored,
         json!({"abilities":vector["abilities"],"destinations":vector["destinations"]})
+    );
+}
+
+const PREFRONTAL_PACK_BINDING_REQUEST_SHA256: &str =
+    "014b501b41a639b6c2d7aff8bfce36ba5a1805866bf5655167d9faf552898202";
+
+#[test]
+fn pack_binding_accepts_prefrontal_card_picks_request() {
+    // Pinned package.pack_binding request from Prefrontal's
+    // ck-catalog-v1/card-picks sample (see the README next to the file).
+    // Hash the file bytes before parsing so a silent edit fails here
+    // instead of weakening the contract check.
+    let bytes = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/vectors/prefrontal-card-picks-v1/pack-binding-request.json"),
+    )
+    .unwrap();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&bytes)),
+        PREFRONTAL_PACK_BINDING_REQUEST_SHA256
+    );
+    let mut request: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(request["package"], PACK);
+    assert_eq!(request["version"], 3);
+    // The smallest manifest the recorded request binds against: the ability
+    // key, token and scope names it names, and the destination keys, kinds
+    // and notice ceiling it binds.
+    let m = json!({
+        "id": PACK, "version": 3, "purpose": "Tidy a board",
+        "explanation": "Reads a chosen calendar and posts a digest to the chosen room.",
+        "trigger": {"schedule": {"interval": "1h"}},
+        "abilities": [{"key": "calendar", "token": "cap/calendar.read@1", "scope": ["calendar"]}],
+        "destinations": [{"key": "digest", "kind": "room"},
+            {"key": "alert", "kind": "notice", "severity_max": "attention"}]
+    });
+    let (f, status, _) = setup("prefrontal-card-picks-binding");
+    *status.0.lock().unwrap() = Some(answer("approved", facts(&m, None)));
+    let registered = register(&f, &m, None, true);
+    // code_hash pins the request to the registered immutable bytes, so it
+    // comes from this registration; the sample's hash is Prefrontal's own
+    // source bytes. Everything else is sent exactly as recorded.
+    request["code_hash"] = registered["code_hash"].clone();
+    assert_eq!(
+        f.module
+            .handle(&Caller::Core, "package.pack_binding", request.clone())
+            .unwrap(),
+        json!({"applied": true}),
+        "recorded request: {request}"
+    );
+    let stored: String = f
+        .module
+        .rt
+        .store()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT binding FROM package_pack_bindings
+            WHERE package=?1 AND version=?2 AND agent_id=?3",
+                (
+                    request["package"].as_str().unwrap(),
+                    request["version"].as_u64().unwrap() as i64,
+                    request["agent_id"].as_str().unwrap_or_default(),
+                ),
+                |row| row.get::<_, String>(0),
+            )?)
+        })
+        .unwrap();
+    let stored: Value = serde_json::from_str(&stored).unwrap();
+    assert_eq!(
+        stored,
+        json!({"abilities": request["abilities"], "destinations": request["destinations"]}),
+        "stored binding must match the recorded request"
     );
 }
 
