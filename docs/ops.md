@@ -525,9 +525,11 @@ An ordinary-flow request carrying `params` returns `params_require_package`, wit
 
 Dry run validates the stored manifest under its author with the same self-only rule and `foreign_agent_target` refusal as install, including versions recorded before the rule was enforced.
 
+When a synthetic event trigger includes a `body`, Basal checks it against the publisher's declared schema for that module, event name, and version, if present. A mismatch returns `trigger_body_invalid` before the script runs and names the first failing path. If Basal cannot compile the schema, it skips the check and returns a `trigger_body_schema_unusable` warning. This check applies to synthetic samples in either dry-run mode, not to real event deliveries.
+
 Reply:
 ```json
-{"flow_id":"string","version":"integer","summary":"any","state_reset":"boolean"}
+{"flow_id":"string","version":"integer","warnings":[{"kind":"string","text":"string"}],"summary":"any","state_reset":"boolean"}
 ```
 `state_reset` is always present: true when the selected version's declared
 `state_epoch` differs from the flow's recorded epoch, or from any retained

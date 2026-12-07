@@ -596,6 +596,20 @@ impl Catalog for SubcCatalog {
         let catalog = self.snapshot_for(module).ok()?;
         declared_event(catalog.module(module)?.events.as_ref()?, name, version)
     }
+    fn event_body_schema(&self, module: &str, name: &str, version: u32) -> Option<Value> {
+        if !self.daemon_capabilities.supports_catalog_events() {
+            return None;
+        }
+        let catalog = self.snapshot_for(module).ok()?;
+        catalog
+            .module(module)?
+            .events
+            .as_ref()?
+            .iter()
+            .find(|event| event.name == name && event.version == version)?
+            .body_schema
+            .clone()
+    }
     fn op(&self, module: &str, op: &str) -> Option<OpDecl> {
         self.lookup_op(module, op).ok().flatten()
     }

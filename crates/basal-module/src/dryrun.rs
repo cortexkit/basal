@@ -35,6 +35,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use basal_core::channel::{ChannelError, WorkerChannel, WorkerReceiver, WorkerWriter};
+use basal_core::codemode::catalog::{SchemaError, compile_input_schema};
 use basal_core::manifest::{DigestAction, Manifest};
 use basal_core::schedule::{self, fire_trigger_id};
 use basal_core::{
@@ -156,6 +157,8 @@ pub enum DryRunError {
     /// The request itself is wrong (a window too long, a manifest that does
     /// not parse).
     Invalid(String),
+    /// A synthetic event body does not match its publisher's schema.
+    TriggerBodyInvalid(String),
     /// The scratch store or a worker failed. The flow's real state is not
     /// involved either way.
     Failed(String),
@@ -166,6 +169,7 @@ impl std::fmt::Display for DryRunError {
         match self {
             Self::InstallRefused(e) => write!(f, "dry run install refused: {e}"),
             Self::Invalid(e) => write!(f, "invalid dry run: {e}"),
+            Self::TriggerBodyInvalid(e) => f.write_str(e),
             Self::Failed(e) => write!(f, "dry run failed: {e}"),
         }
     }
@@ -328,6 +332,7 @@ impl DryRunner {
             basal_core::templates::effective(&mut manifest, &template.params);
             basal_core::authorize::resolve_self(&mut manifest, &template.agent_id);
         }
+        let schema_warning = self.check_sample_body(request.trigger)?;
         let (fires, window) = self.fires(&manifest, request)?;
         Metrics::bump(&self.metrics.dry_runs);
 
@@ -349,9 +354,55 @@ impl DryRunner {
             "mode": request.mode.as_str(),
             "window": window,
             "partial": partial,
-            "warnings": warnings.iter().map(crate::card::warning).collect::<Vec<_>>(),
+            "warnings": warnings.iter().map(crate::card::warning).chain(schema_warning).collect::<Vec<_>>(),
             "runs": runs,
         }))
+    }
+
+    fn check_sample_body(&self, trigger: &DryTrigger) -> Result<Option<Value>, DryRunError> {
+        let DryTrigger::Synthetic(payload) = trigger else {
+            return Ok(None);
+        };
+        if payload.get("kind").is_some_and(|kind| kind != "event") {
+            return Ok(None);
+        }
+        let event = &payload["event"];
+        let (Some(module), Some(name), Some(version), Some(body)) = (
+            event["module"].as_str(),
+            event["name"].as_str(),
+            event["version"]
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok()),
+            event.get("body"),
+        ) else {
+            return Ok(None);
+        };
+        let Some(schema) = self.catalog.event_body_schema(module, name, version) else {
+            return Ok(None);
+        };
+        let validator = match compile_input_schema(&schema) {
+            Ok(validator) => validator,
+            Err(error) => {
+                let reason = match error {
+                    SchemaError::OtherDraft(draft) => {
+                        format!("unsupported JSON Schema draft {draft:?}; expected 2020-12")
+                    }
+                    other => other.to_string(),
+                };
+                return Ok(Some(json!({
+                    "kind": "trigger_body_schema_unusable",
+                    "text": format!("Skipped sample body validation for {module}.{name} v{version}: {reason}"),
+                })));
+            }
+        };
+        validator.validate(body).map_err(|error| {
+            let path = format!("/trigger/event/body{}", error.instance_path());
+            DryRunError::TriggerBodyInvalid(format!(
+                "Sample body for {module}.{name} v{version} fails {:?} at {path:?}",
+                error.kind().keyword(),
+            ))
+        })?;
+        Ok(None)
     }
 
     /// The fires to replay, oldest first, and the summary's description of

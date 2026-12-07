@@ -49,7 +49,7 @@ Automations reads the exact bytes of both files, runs a dry run with captured ca
 | `end` | End one of the agent's template watches. |
 | `events` | Discover the events you can name in a flow trigger, optionally filtered by exact `module` ID. |
 
-Call `{"action":"events"}` to list event names, versions, summaries when provided, and filter headers from the daemon catalog. In your [manifest trigger](../manifest.md#trigger), add an entry to `trigger.events` with `module`, `name`, and `version`; use the listed headers as keys in the optional `match` object. This lists declarations only: access to event bodies is still checked by the publisher at fetch time (`events_get`).
+Call `{"action":"events"}` to list event names, versions, summaries when provided, and filter headers from the daemon catalog. For events with a declared body schema, the text lists required top-level members with their types and enum values; `structuredContent.modules[].events[]` includes the full JSON Schema as `body_schema`. In your [manifest trigger](../manifest.md#trigger), add an entry to `trigger.events` with `module`, `name`, and `version`; use the listed headers as keys in the optional `match` object. Body schemas help you write [dry-run samples](../script.md#module-event-triggers). This lists declarations only: access to event bodies is still checked by the publisher at fetch time (`events_get`).
 
 ### Approve an automation
 

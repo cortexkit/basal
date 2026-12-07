@@ -658,12 +658,22 @@ async fn flow_events_lists_cached_declarations_and_filters_by_exact_module() {
     let root = common::scratch("flow-events");
     let subject = Subject::default();
     let live = subject.spawn(&root).await.unwrap();
+    let body_schema = json!({
+        "type":"object",
+        "required":["id","action","meta"],
+        "properties":{
+            "id":{"type":"integer"},
+            "action":{"type":"string","enum":["opened","closed"]},
+            "meta":{"type":["object","null"]},
+            "note":{"type":"string"}
+        }
+    });
     *live.core.cached_catalog.lock().unwrap() = Some(
         CatalogSnapshot::from_value(json!({"modules":[
             {"module_id":"zeta","events":[{"name":"completed","version":1}]},
             {"module_id":"quiet","events":[]},
             {"module_id":"alpha","events":[
-                {"name":"changed","version":2,"summary":"A review changed.","headers":["repo","action"]},
+                {"name":"changed","version":2,"summary":"A review changed.","headers":["repo","action"],"body_schema":body_schema},
                 {"name":"changed","version":1,"headers":["repo"]}
             ]}
         ]}))
@@ -673,7 +683,7 @@ async fn flow_events_lists_cached_declarations_and_filters_by_exact_module() {
     let reply = call(&route, json!({"action":"events"})).await;
     let modules = json!([
         {"module":"alpha","events":[
-            {"name":"changed","version":2,"summary":"A review changed.","headers":["repo","action"]},
+            {"name":"changed","version":2,"summary":"A review changed.","headers":["repo","action"],"body_schema":body_schema},
             {"name":"changed","version":1,"headers":["repo"]}
         ]},
         {"module":"zeta","events":[{"name":"completed","version":1,"headers":[]}]}
@@ -684,6 +694,7 @@ async fn flow_events_lists_cached_declarations_and_filters_by_exact_module() {
         concat!(
             "alpha:\n",
             "  changed v2 — A review changed. (filter headers: repo, action)\n",
+            "    Body schema (required): \"id\": integer; \"action\": string [\"opened\",\"closed\"]; \"meta\": object | null\n",
             "  changed v1 (filter headers: repo)\n",
             "zeta:\n",
             "  completed v1 (filter headers: none)\n\n",

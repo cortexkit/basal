@@ -2067,6 +2067,7 @@ impl Module {
         .map_err(|e| match e {
             DryRunError::InstallRefused(e) => self.install_error(e),
             DryRunError::Invalid(m) => invalid_params(m),
+            DryRunError::TriggerBodyInvalid(m) => OpError::new("trigger_body_invalid", m),
             DryRunError::Failed(m) => OpError::new("dry_run_failed", m),
         })?;
         let epoch = basal_core::Manifest::parse_stored(&request.manifest)

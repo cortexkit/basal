@@ -300,20 +300,69 @@ pub fn manifest() -> ModuleManifest {
             basal_core::template_events::EVENTS
                 .iter()
                 .map(|name| {
-                    EventDeclaration::new(*name, 1).with_headers(vec![
+                    let mut event = EventDeclaration::new(*name, 1).with_headers(vec![
                         "flow_id".into(),
                         "agent".into(),
                         "seq".into(),
-                    ])
+                    ]);
+                    event.body_schema = Some(lifecycle_body_schema(name));
+                    event
                 })
-                .chain(std::iter::once(
-                    EventDeclaration::new(basal_core::template_events::FLOW_VERSION_CHANGED, 1)
-                        .with_headers(vec!["flow_id".into(), "seq".into()]),
-                ))
+                .chain(std::iter::once(version_changed_event()))
                 .collect(),
         ))
         .provenance(Some(build_provenance()))
         .build()
+}
+
+fn lifecycle_body_schema(name: &str) -> serde_json::Value {
+    let mut required = vec![
+        "flow_id",
+        "template",
+        "version",
+        "agent_id",
+        "expires_at",
+        "seq",
+        "next_fire_at_ms",
+        "fire_is_due",
+    ];
+    let properties = json!({
+        "flow_id":{"type":"string"},
+        "template":{"type":"string"},
+        "version":{"type":"integer"},
+        "agent_id":{"type":"string"},
+        "expires_at":{"type":"integer"},
+        "seq":{"type":"integer"},
+        "next_fire_at_ms":{"type":["integer","null"]},
+        "fire_is_due":{"type":"boolean"}
+    });
+    let mut schema = json!({"type":"object","properties":properties});
+    if name == "flow_instance_expired" {
+        required.push("params");
+        schema["properties"]["params"] = json!({"type":"object"});
+    }
+    schema["required"] = json!(required);
+    schema
+}
+
+fn version_changed_event() -> EventDeclaration {
+    let mut event = EventDeclaration::new(basal_core::template_events::FLOW_VERSION_CHANGED, 1)
+        .with_headers(vec!["flow_id".into(), "seq".into()]);
+    event.body_schema = Some(json!({
+        "type":"object",
+        "required":["kind","flow_id","version","code_hash","install_id","state","at_ms","seq"],
+        "properties":{
+            "kind":{"type":"string","enum":["flow","package"]},
+            "flow_id":{"type":"string"},
+            "version":{"type":"integer"},
+            "code_hash":{"type":"string"},
+            "install_id":{"type":"string"},
+            "state":{"type":"string","enum":["active","revoked"]},
+            "at_ms":{"type":"integer"},
+            "seq":{"type":"integer"}
+        }
+    }));
+    event
 }
 
 /// The commit this binary was built from, as `build.rs` embedded it.
