@@ -44,6 +44,7 @@ pub mod process;
 mod flow_tool;
 #[cfg(any(test, feature = "rig-kill-hook"))]
 pub mod rig_kill;
+mod schema_history;
 pub mod scope_connection;
 pub mod serve;
 pub mod tool;

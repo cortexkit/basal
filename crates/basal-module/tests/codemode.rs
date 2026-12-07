@@ -1543,6 +1543,44 @@ fn catalog_generation_tracks_content_and_schema_pins_refuse_changes() {
 }
 
 #[test]
+fn shipped_schema_pins_codemode() {
+    use cortexkit_role_tool_provider::{call::SchemaPin, catalog::schema_digest};
+
+    let schema =
+        serde_json::from_str(include_str!("../src/schema_history/codemode-c917d2eb.json")).unwrap();
+    let old = schema_digest(&schema).unwrap();
+    let current = basal_module::tool::catalog_tool().schema_digest;
+    assert_ne!(old, current);
+    let rig = rig("shipped-schema-pins", false);
+    let pinned = |digest: &str, key: &str| {
+        ToolCallRequest::new(
+            "codemode",
+            json!({"code":"return 42;","limits":{"tool_calls":1}}),
+        )
+        .with_schema_pin(&SchemaPin::new("codemode", digest, 1))
+        .with_call_key(key)
+    };
+    let reply = rig
+        .fixture
+        .module
+        .handle_tool(&context(), pinned(&old, "old"), Duration::from_secs(180))
+        .unwrap();
+    assert_eq!(reply["structuredContent"]["status"], "completed");
+
+    let unknown = "0".repeat(64);
+    let error = rig
+        .fixture
+        .module
+        .handle_tool(&context(), pinned(&unknown, "unknown"), Duration::ZERO)
+        .unwrap_err();
+    assert_eq!(error.code, "tool_schema_changed");
+    assert_eq!(
+        error.detail,
+        Some(json!({"tool":"codemode","expected":unknown,"current":current}))
+    );
+}
+
+#[test]
 fn forwarded_bind_identity_is_configuration_not_agent_authority() {
     let rig = rig("bind-identity", false);
     rig.core.release();

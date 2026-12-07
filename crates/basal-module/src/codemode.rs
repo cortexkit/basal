@@ -211,7 +211,9 @@ impl Codemode {
         let pin = call::check_call(request)?;
         if let Some(pin) = pin {
             let current = crate::tool::catalog_tool();
-            if pin.schema_digest != current.schema_digest {
+            if pin.schema_digest != current.schema_digest
+                && !crate::schema_history::CODEMODE.contains(&pin.schema_digest)
+            {
                 return Err(ErrorBody::new("tool_schema_changed","codemode input schema changed")
                     .with_detail(json!({"tool":"codemode","expected":pin.schema_digest,"current":current.schema_digest})));
             }
