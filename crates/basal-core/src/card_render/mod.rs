@@ -201,8 +201,11 @@ pub fn package_section(
     version: Version<'_>,
     history: History<'_>,
     catalog: &[Value],
+    self_audience_name: Option<&str>,
 ) -> Result<String, RenderError> {
-    let Prepared { presentation, .. } = prepare(version, &history, catalog, None)?;
+    let self_audience = self_audience_name.unwrap_or("the Alfonso it's installed for");
+    let Prepared { presentation, .. } =
+        prepare(version, &history, catalog, None, Some(self_audience))?;
     let mut lines = vec![presentation.title, presentation.prompt];
     let fact_line = |fact: Fact| format!("{}: {}", fact.label, fact.value);
     lines.extend(presentation.facts.into_iter().map(fact_line));
@@ -314,6 +317,7 @@ fn prepare(
     history: &History<'_>,
     catalog: &[Value],
     flow: Option<&FlowDetails<'_>>,
+    catalog_self_audience: Option<&str>,
 ) -> Result<Prepared, RenderError> {
     let (manifest, raw) = stored_manifest(version.manifest_json)?;
     let prior = history
@@ -330,7 +334,7 @@ fn prepare(
         .filter(|text| !text.is_empty())
         .or_else(|| raw["purpose"].as_str().filter(|text| !text.is_empty()));
     let mut presentation = Presentation {
-        facts: facts::manifest_facts(&raw, &hash, flow)?,
+        facts: facts::manifest_facts(&raw, &hash, flow, catalog_self_audience)?,
         explanation: explanation.map(|text| Preview {
             label: "What it does",
             text: text.into(),
@@ -377,7 +381,7 @@ fn render(input: &CardInput<'_>, flow: Option<&FlowDetails<'_>>) -> Result<Value
         raw,
         hash,
         mut presentation,
-    } = prepare(version, &input.history, input.catalog, flow)?;
+    } = prepare(version, &input.history, input.catalog, flow, None)?;
     let id = &manifest.id;
     let number = manifest.version;
     let mut card = json!({"version":number,"code_hash":hash,"script":version.script,"manifest_json":version.manifest_json});

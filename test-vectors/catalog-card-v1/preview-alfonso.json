@@ -11,7 +11,7 @@
         "code_hash": "e0b3a89b84b1097dc62c9a8a429f6b1ac3f2dec8b3761b7e1afcb68f9a2e9998",
         "version": 1
       },
-      "card_section": "New flow\nInstall sample alfonso review?\nCode hash: e0b3a89b84b1097dc62c9a8a429f6b1ac3f2dec8b3761b7e1afcb68f9a2e9998\nAudience: agent $self\nActs for at most: 64 agents per run\nPackage: sample-alfonso-review\nVersion: 1\nSends digests to: An agent in that audience, chosen per write, kept silent, never wakes it\nRuns as: This flow runs as each agent whose persona lists it. Agent-scoped grants apply to this agent's own data only.\nWhat it does: Handles review events for the assigned agent.\nplexus doesn't send its pull_request_review event yet, so this flow won't run until it does.\nRuns: When plexus sends its pull_request_review event\nCan read: Nothing\nCan change: Nothing\nNotifies: An agent in its audience, quietly\nSource (JavaScript)\n```javascript\nreturn 1;\n```"
+      "card_section": "New flow\nInstall sample alfonso review?\nAudience: Sample Alfonso\nActs for at most: 64 agents per run\nPackage: sample-alfonso-review\nVersion: 1\nSends digests to: An agent in that audience, chosen per write, kept silent, never wakes it\nRuns as: This flow runs as each agent whose persona lists it. Agent-scoped grants apply to this agent's own data only.\nWhat it does: Handles review events for the assigned agent.\nplexus doesn't send its pull_request_review event yet, so this flow won't run until it does.\nRuns: When plexus sends its pull_request_review event\nCan read: Nothing\nCan change: Nothing\nNotifies: An agent in its audience, quietly\nSource (JavaScript)\n```javascript\nreturn 1;\n```"
     }
   },
   "request": {

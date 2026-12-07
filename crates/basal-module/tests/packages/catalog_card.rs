@@ -936,6 +936,34 @@ fn catalog_provider_secret_requires_connect_inputs() {
 }
 
 #[test]
+fn catalog_preview_words_self_audience_without_showing_the_code_hash() {
+    let (f, _, _) = setup("catalog-preview-self-audience");
+    let mut m = crate::common::events_manifest("dark-wake");
+    m["audience"] = json!({"kind":"agent","id":"$self"});
+    m["sinks"][0]["agent"] = json!("$audience");
+    for (agent, audience) in [
+        (Some(OWNER), "Audience: Owner"),
+        (
+            Some("agent_0000000000000000"),
+            "Audience: the Alfonso it's installed for",
+        ),
+        (None, "Audience: the Alfonso it's installed for"),
+    ] {
+        let input = preview_input(&m, agent);
+        for input in [input.clone(), json!({"flows":[input]})] {
+            let reply = f
+                .module
+                .handle(&Caller::Core, "flow.card_preview", input)
+                .unwrap();
+            let section = reply["card_section"].as_str().unwrap();
+            assert!(section.lines().any(|line| line == audience), "{section}");
+            assert!(!section.contains("$self"), "{section}");
+            assert!(!section.contains("Code hash"), "{section}");
+        }
+    }
+}
+
+#[test]
 fn catalog_preview_uses_the_basal_presentation_without_registering() {
     let (f, _, cards) = setup("catalog-preview");
     let m = manifest(1);
@@ -972,7 +1000,18 @@ fn catalog_preview_uses_the_basal_presentation_without_registering() {
             r["value"].as_str().unwrap()
         )
     };
-    lines.extend(card["facts"].as_array().unwrap().iter().map(row));
+    let captured_facts = card["facts"].as_array().unwrap();
+    assert!(
+        captured_facts
+            .iter()
+            .any(|fact| fact["label"] == "Code hash")
+    );
+    lines.extend(
+        captured_facts
+            .iter()
+            .filter(|fact| fact["label"] != "Code hash")
+            .map(row),
+    );
     lines.push(format!(
         "What it does: {}",
         card["explanation"]["text"].as_str().unwrap()
