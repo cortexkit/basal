@@ -122,8 +122,8 @@ impl fmt::Debug for PreludeHash {
 
 use crate::util::hex;
 
-/// Which host-call primitives a script is given. Only flows get `ability.call`;
-/// only codemode gets the shell and sleep.
+/// Which host-call primitives a script is given. Only [`Profile::Codemode`]
+/// scripts get the shell and sleep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Profile {
     /// Unattended flows: every host call journaled, and no shell by any route.
@@ -171,11 +171,10 @@ pub enum Primitive {
     /// the parent. Flows never get it, because a flow activation is journaled
     /// and replayed and a pause has no recorded outcome to replay.
     Sleep,
-    AbilityCall,
 }
 
 impl Primitive {
-    pub const ALL: [Primitive; 27] = [
+    pub const ALL: [Primitive; 26] = [
         Self::Now,
         Self::Random,
         Self::Facts,
@@ -202,10 +201,9 @@ impl Primitive {
         Self::NetFetch,
         Self::InstanceEnd,
         Self::Sleep,
-        Self::AbilityCall,
     ];
 
-    /// The wire code. Zero is reserved for module ops in [`CallKind`].
+    /// The wire code. Zero is reserved for module ops in [`CallKind`], and 31 is retired.
     pub fn code(self) -> u8 {
         match self {
             Self::Now => 1,
@@ -235,7 +233,6 @@ impl Primitive {
             Self::SinkRoomPost => 28,
             Self::SinkNoticeSend => 29,
             Self::SinkNoticeResolve => 30,
-            Self::AbilityCall => 31,
         }
     }
 
@@ -272,7 +269,6 @@ impl Primitive {
             Self::NetFetch => "net.fetch",
             Self::InstanceEnd => "instance.end",
             Self::Sleep => "sleep",
-            Self::AbilityCall => "ability.call",
         }
     }
 

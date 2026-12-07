@@ -303,7 +303,7 @@ write_file() {
   dest=$1
   guard_path "$dest"
   if [ "$DRY" = 1 ]; then
-    say "+ write $dest:"
+    say "+ write ${dest}:"
     sed 's/^/|   /'
     return
   fi

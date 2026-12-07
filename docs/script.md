@@ -287,48 +287,13 @@ receives `args` unchanged on that agent's core-owned scope. Targeted queries
 read as the agent; mutations require the op's own `for_target: "delegate"`
 grant. See [the manifest rules](manifest.md#audience) for limits and refusals.
 
+Call tools installed in Cerebellum with `ops.call("cerebellum", "<tool>", args)`
+and declare each tool in the manifest's `ops` grants.
+
 There is no script-triggered lazy fetch of `trigger.event.body`: basal resolves
 it before the script starts, on the flow scope. A script that explicitly calls
 a granted body resolver such as `events_get` can use the same fourth argument
 as any other module query.
-
-## Calls in automation packs
-
-An [automation pack](packages.md#automation-packs) uses manifest keys rather
-than module names and literal destinations:
-
-```js
-const events = await ability.call('family_calendar', 'events.list', {since});
-await sink.room.post('$dest:planning', 'The calendar has been checked.');
-await sink.notice.send({
-  destination: '$dest:alerts',
-  key: 'calendar:changes',
-  title: 'The calendar changed',
-  severity: 'info',
-});
-```
-
-Basal sends `ability.call(key, op, args)` as a read on the flow's own scope.
-The provider, allowed ops, and scope values come from the binding for that key;
-the script cannot supply or widen them. An ungranted or unknown key fails
-with `ability_unbound`, an unlisted op with `ability_op_unknown`, and a provider
-that no longer serves the token with `ability_provider_changed`. A refusal from
-the provider keeps its code in `error.code`.
-
-`$dest:<key>` selects a bound destination. `sink.room.post` needs a `room`
-destination. A room binding doesn't grant individual mentions. Both
-`sink.notice.send` and `sink.notice.resolve` require the
-pack-only `destination` field and a `notice` destination; Basal removes that
-field before sending to core and enforces the bound severity cap on sends.
-An unknown or unbound key fails with `destination_unbound`; a key for another
-kind of sink fails with `destination_kind_mismatch`. `sink.digest('$dest:me', …)`
-would require an `agent_inbox` binding, which isn't supported yet
-(`destination_kind_unsupported`). Ordinary flows cannot use `$dest:<key>` or
-the notice `destination` field.
-
-Dry runs capture pack calls with their keys instead of sending them. They
-check ability ops when a binding supplies an op list and note when that check
-was unavailable.
 
 ## Resolving board waits
 

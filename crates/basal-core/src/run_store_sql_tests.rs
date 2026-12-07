@@ -55,8 +55,8 @@ fn legacy() -> Connection {
 fn pack_binding_migration_preserves_existing_approvals() {
     let conn = crate::sqlite::open_in_memory().unwrap();
     conn.pragma_update(None, "foreign_keys", true).unwrap();
-    let (migration, earlier) = MIGRATIONS.split_last().unwrap();
-    assert_eq!(migration.version, 69);
+    let index = MIGRATIONS.iter().position(|m| m.version == 69).unwrap();
+    let (earlier, from_v69) = MIGRATIONS.split_at(index);
     for m in earlier {
         conn.execute_batch(m.statements).unwrap();
     }
@@ -70,7 +70,7 @@ fn pack_binding_migration_preserves_existing_approvals() {
     )
     .unwrap();
 
-    conn.execute_batch(migration.statements).unwrap();
+    conn.execute_batch(from_v69[0].statements).unwrap();
     let approval: (String, String, i64) = conn
         .query_row(
             "SELECT a.state,c.card_id,(SELECT COUNT(*) FROM package_pack_bindings)
@@ -90,6 +90,94 @@ fn pack_binding_migration_preserves_existing_approvals() {
         Err(rusqlite::Error::SqliteFailure(e, _))
             if e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY
     ));
+}
+
+#[test]
+fn retired_pack_table_is_dropped_on_upgrade_and_not_recreated() {
+    use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
+
+    let dir = crate::test_support::timestamp_scratch("run-store-sql", "retire-pack-table");
+    let path = dir.join("core.db");
+    crate::sqlite::initialize().unwrap();
+    let descriptor = StorageDescriptor {
+        module_id: "basal".into(),
+        storage_namespace: "core".into(),
+        isolation: Isolation::Module,
+        backend: StorageBackend::Sqlite {
+            path: path.to_string_lossy().into_owned(),
+        },
+    };
+    let old = cortexkit_store::open_sqlite(&descriptor).unwrap();
+    let end = MIGRATIONS.iter().position(|m| m.version == 69).unwrap();
+    old.migrate(crate::schema::NAMESPACE, &MIGRATIONS[..=end])
+        .unwrap();
+
+    let package_tables = |conn: &Connection| {
+        conn.prepare(
+            "SELECT name, rootpage, sql FROM sqlite_schema
+             WHERE type='table' AND name GLOB 'package*'
+               AND name <> 'package_pack_bindings' ORDER BY name",
+        )?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()
+    };
+    let expected_tables = old
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO package_versions(package,version,script,manifest,code_hash,registered_at)
+                 VALUES ('sample',1,'return 1','{}',zeroblob(32),9);
+                 INSERT INTO package_approvals(package,version,code_hash,state)
+                 VALUES ('sample',1,zeroblob(32),'approved');
+                 INSERT INTO package_catalog_card_approvals(package,version,agent_id,card_id)
+                 VALUES ('sample',1,'agent','approved-card');
+                 INSERT INTO package_pack_bindings VALUES ('sample',1,'agent','{}');",
+            )?;
+            package_tables(conn)
+        })
+        .unwrap();
+    drop(old);
+
+    let check = |store: &Store| {
+        store
+            .read(|conn| {
+                let objects: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM sqlite_schema
+                     WHERE tbl_name='package_pack_bindings' OR sql LIKE '%package_pack_bindings%'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(objects, 0);
+                assert_eq!(package_tables(conn)?, expected_tables);
+                let row: (String, String, String) = conn.query_row(
+                    "SELECT v.script,a.state,c.card_id FROM package_versions v
+                     JOIN package_approvals a USING(package,version)
+                     JOIN package_catalog_card_approvals c USING(package,version)
+                     WHERE v.package='sample' AND v.version=1 AND c.agent_id='agent'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?;
+                assert_eq!(
+                    row,
+                    ("return 1".into(), "approved".into(), "approved-card".into())
+                );
+                conn.pragma_query_value(None, "schema_version", |r| r.get::<_, i64>(0))
+                    .map_err(Into::into)
+            })
+            .unwrap()
+    };
+    let store = Store::open(&path, Durability::throwaway()).unwrap();
+    let schema_cookie = check(&store);
+    drop(store);
+    let store = Store::open(&path, Durability::throwaway()).unwrap();
+    assert_eq!(check(&store), schema_cookie);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -293,6 +381,7 @@ fn production_open_keeps_the_legacy_schema_and_meta() {
     store
         .read(|conn| {
             for name in [
+                "package_pack_bindings",
                 "live_runs",
                 "run_history",
                 "run_identities",
@@ -368,7 +457,7 @@ fn production_open_keeps_the_legacy_schema_and_meta() {
             .migrate(crate::schema::NAMESPACE, &[])
             .unwrap()
             .recorded,
-        69
+        70
     );
     drop(reopened);
     std::fs::remove_dir_all(dir).unwrap();

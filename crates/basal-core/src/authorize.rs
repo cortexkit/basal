@@ -376,18 +376,6 @@ pub fn check(
     kind: &CallKind,
     args: &Value,
 ) -> Result<(), Refusal> {
-    check_with_destination(manifest, denylist, catalog, kind, args, None)
-}
-
-pub(crate) fn check_with_destination(
-    manifest: &Manifest,
-    denylist: &ShellDenylist,
-    catalog: &dyn Catalog,
-    kind: &CallKind,
-    args: &Value,
-    destination: Option<&crate::packages::pack_binding::BoundDestination>,
-) -> Result<(), Refusal> {
-    use crate::packages::pack_binding::BoundDestination;
     match kind {
         CallKind::RetiredModel(_) => Err(Refusal::denied("retired model primitive")),
         CallKind::Tool { .. } => Err(Refusal::new(
@@ -427,10 +415,6 @@ pub(crate) fn check_with_destination(
             Ok(())
         }
         CallKind::Primitive(p) => match p {
-            Primitive::AbilityCall => Err(Refusal::new(
-                "ability_unbound",
-                "the ability is not granted",
-            )),
             Primitive::Now
             | Primitive::Random
             | Primitive::KvGet
@@ -627,15 +611,12 @@ pub(crate) fn check_with_destination(
                         "key must be 1–128 ASCII letters, digits or ._:-",
                     ));
                 }
-                let cap = match destination {
-                    Some(BoundDestination::Notice { severity_max }) => Some(severity_max.as_str()),
-                    _ => manifest
-                        .notice_sink()
-                        .map(|grant| grant.severity_max.as_str()),
-                }
-                .ok_or_else(|| {
-                    Refusal::new("notice_not_granted", "the manifest grants no notice sink")
-                })?;
+                let cap = manifest
+                    .notice_sink()
+                    .map(|grant| grant.severity_max.as_str())
+                    .ok_or_else(|| {
+                        Refusal::new("notice_not_granted", "the manifest grants no notice sink")
+                    })?;
                 if send {
                     if !args["title"]
                         .as_str()
@@ -691,16 +672,10 @@ pub(crate) fn check_with_destination(
                         "a room post needs a room id and text",
                     ));
                 };
-                let Some(allowed) = args["room_id"].as_str().and_then(|room_id| {
-                    match destination {
-                        // Pack destinations bind only a room, not explicit mentions.
-                        Some(BoundDestination::Room { room_id: bound }) if room_id == bound => {
-                            Some(&[][..])
-                        }
-                        _ if !room_id.starts_with("$dest:") => manifest.room_mentions(room_id),
-                        _ => None,
-                    }
-                }) else {
+                let Some(allowed) = args["room_id"]
+                    .as_str()
+                    .and_then(|room_id| manifest.room_mentions(room_id))
+                else {
                     return Err(Refusal::new(
                         codes::ROOM_NOT_GRANTED,
                         "the manifest grants no room with that id",
@@ -800,54 +775,6 @@ pub(crate) fn check_with_destination(
             | Primitive::NetFetch => builtin_grant(manifest, *p, args).map(|_| ()),
         },
     }
-}
-
-pub(crate) fn ability_op<'a>(
-    manifest: &'a Manifest,
-    args: &'a Value,
-) -> Result<(&'a crate::manifest::Ability, &'a str), Refusal> {
-    let key = args["key"].as_str().unwrap_or_default();
-    let declared = manifest
-        .abilities
-        .iter()
-        .flatten()
-        .find(|ability| ability.key == key)
-        .ok_or_else(|| Refusal::new("ability_unbound", "the ability key is not declared"))?;
-    let op = args["op"]
-        .as_str()
-        .filter(|op| !op.is_empty())
-        .ok_or_else(|| Refusal::new("ability_op_unknown", "the ability op is missing"))?;
-    Ok((declared, op))
-}
-
-pub(crate) fn ability_bound<'a>(
-    declared: &crate::manifest::Ability,
-    op: &str,
-    binding: Option<&'a crate::packages::pack_binding::Binding>,
-    denylist: &ShellDenylist,
-    catalog: &dyn Catalog,
-) -> Result<&'a crate::packages::pack_binding::AbilityBinding, Refusal> {
-    use crate::packages::pack_binding::AbilityState;
-    let bound = binding
-        .and_then(|binding| binding.abilities.get(&declared.key))
-        .filter(|binding| binding.state == AbilityState::Granted && binding.token == declared.token)
-        .ok_or_else(|| Refusal::new("ability_unbound", "the ability key is not granted"))?;
-    if !bound.ops.iter().any(|name| name == op) {
-        return Err(Refusal::new(
-            "ability_op_unknown",
-            "the binding does not list this op",
-        ));
-    }
-    if !catalog.cached_provides(&bound.provider, &bound.token) {
-        return Err(Refusal::new(
-            "ability_provider_changed",
-            "the bound provider no longer advertises the ability token",
-        ));
-    }
-    if denylist.contains(&bound.provider, "ability.call") {
-        return Err(Refusal::denied("flows cannot run shell operations"));
-    }
-    Ok(bound)
 }
 
 #[cfg(test)]

@@ -130,30 +130,6 @@ Alfonso; the card carries the vault's statement for that Alfonso's copy. A
 package-wide card refuses them with `secret_requires_agent`, and the named form
 still needs ordinary flow install and its own vault card.
 
-### Automation packs
-
-An automation pack is a non-template catalog package that declares
-[`abilities` or `destinations`](manifest.md#automation-packs-abilities-and-destinations).
-Prefrontal can preview its install card and register it with catalog metadata
-or a matching [catalog card proof](#catalog-install-card). Revocation uses
-[`package.catalog_status`](ops.md#packagecatalog_status). Ordinary installs
-and templates still refuse packs.
-
-After the user makes the install-card selections, Prefrontal sets up the
-abilities and writes the result with [`package.pack_binding`](ops.md#packagepack_binding).
-The binding belongs to the exact registered version. An agent's binding takes
-precedence over the package-wide binding; they are never combined.
-In `flow.overview`, `flow.details`, and `flow.list`, an approved copy reports
-`install_hold.reason: "pack_binding_incomplete"` until its binding has each
-declared ability `granted` or `not_required` and each destination bound.
-
-With a complete binding, copies can run abilities and send to bound room and
-notice destinations. After a new grant, a run waits until the published flow
-scope includes the bound provider. Copies that declare `agent_inbox` or
-`plexus_action` stay held with `install_hold.reason: "pack_runtime_unavailable"`. Catalog
-revocation still stops copies. Dry runs capture pack calls by their manifest
-keys and do not send them.
-
 ### Persona approval
 
 `package.register` and `flow.instance.ensure` accept an optional `persona`

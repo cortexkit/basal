@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -266,7 +266,6 @@ pub(crate) struct Shared {
     threads: Mutex<Vec<JoinHandle<()>>>,
     pub(crate) retention_next: Mutex<Option<i64>>,
     pub(crate) refusal_flush: Mutex<()>,
-    pub(crate) preview_pack_ops: OnceLock<BTreeMap<String, Vec<String>>>,
     /// The `fs.write` temporary files this process is writing now.
     pub(crate) fs_temps: crate::retention::FsTemps,
 }
@@ -513,7 +512,6 @@ impl Runtime {
             threads: Mutex::new(Vec::new()),
             retention_next: Mutex::new(None),
             refusal_flush: Mutex::new(()),
-            preview_pack_ops: OnceLock::new(),
             fs_temps: crate::retention::FsTemps::default(),
         });
         let config = Arc::new(config);
@@ -940,12 +938,6 @@ impl Runtime {
         // A built-in's class is basal's own rule, not the host's, and for
         // `net.fetch` it depends on the method in the arguments. Arguments
         // over the cap are refused before dispatch, so they are not parsed.
-        if matches!(
-            kind,
-            basal_proto::CallKind::Primitive(basal_proto::Primitive::AbilityCall)
-        ) {
-            return StoredClass::Query;
-        }
         let class = args.and_then(|parsed| basal_host::builtins::class(kind, parsed));
         match class.unwrap_or_else(|| self.shared.host.classify(kind)) {
             basal_host::CallClass::Query => StoredClass::Query,

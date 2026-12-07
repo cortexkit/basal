@@ -116,12 +116,6 @@ fn bound_09_claims() {
 }
 
 #[test]
-fn bound_10_destinations() {
-    let m = manifest(json!({"destinations": [{"key": "main", "kind": "board"}]}));
-    assert_bound(&m, &OpKinds::new(), "bound_destinations");
-}
-
-#[test]
 fn bound_11_facts_about_another_agent() {
     let m = manifest(json!({"facts": {"targets": ["$self", "agent_a"]}}));
     assert_bound(&m, &OpKinds::new(), "bound_facts");
@@ -233,7 +227,7 @@ fn bound_unresolved_precedes_model_tool_even_if_listed_second() {
 #[test]
 fn bound_allows_empty_grants_and_self_targets() {
     let m = manifest(json!({
-        "fs": {}, "git": {}, "net": {}, "destinations": [], "facts": {"targets": []},
+        "fs": {}, "git": {}, "net": {}, "facts": {"targets": []},
         "ops": [{"module": "demo", "op": "write"}],
         "sinks": [{"agent": "$self", "digest_max": "wake"}, {"kind": "wait"}],
         "board": [{"agent": "$self", "title": "My work"}],

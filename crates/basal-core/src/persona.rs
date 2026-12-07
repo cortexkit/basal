@@ -129,13 +129,6 @@ pub fn persona_bound(manifest: &Manifest, kinds: &OpKinds) -> Result<(), BoundVi
     if !manifest.claims.is_empty() {
         return violation("bound_claims");
     }
-    if manifest
-        .destinations
-        .as_ref()
-        .is_some_and(|grants| !grants.is_empty())
-    {
-        return violation("bound_destinations");
-    }
     let own_agent_audience =
         matches!(&manifest.audience, Some(Audience::Agent { id }) if id == "$self");
     let is_self_target =

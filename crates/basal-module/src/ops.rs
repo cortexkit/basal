@@ -17,7 +17,7 @@
 //! | `flow.instantiate` | yes, with `agent_id` | no | for itself only | for itself only | yes, with `agent_id` |
 //! | `flow.instance.end` | any template instance | no | own template instances | no | any template instance |
 //! | `package.register` | yes | no | no | no | yes |
-//! | `package.get`, `package.catalog_status`, `package.pack_binding`, `flow.card_preview` | no | no | no | no | yes |
+//! | `package.get`, `package.catalog_status`, `flow.card_preview` | no | no | no | no | yes |
 //! | `flow.instance.ensure`, `flow.instance.remove` | no | no | no | no | yes |
 //! | `attribution.read` | no | no | no | no | no (only attested `reserved:astrocyte`) |
 //!
@@ -356,10 +356,9 @@ impl InstallFiler {
             InstallError::Manifest(ref error @ ManifestError::LlmGrantRemoved) => {
                 OpError::new("llm_grant_removed", error.to_string())
             }
-            InstallError::Manifest(
-                ManifestError::Notice { code, ref reason }
-                | ManifestError::Pack { code, ref reason },
-            ) => OpError::new(code, reason.clone()),
+            InstallError::Manifest(ManifestError::Notice { code, ref reason }) => {
+                OpError::new(code, reason.clone())
+            }
             InstallError::Manifest(ManifestError::CombinedTriggerAt) => {
                 OpError::new("trigger_combined_at", e.to_string())
             }
@@ -550,7 +549,6 @@ impl Module {
             | "flow.instance.ensure"
             | "flow.instance.remove" => self.op_package(caller, method, params),
             "package.catalog_status" => self.op_package_catalog_status(caller, params),
-            "package.pack_binding" => self.op_package_pack_binding(caller, params),
             "flow.card_preview" => self.op_card_preview(caller, params),
             "flow.instantiate" => self.op_instantiate(caller, params),
             "flow.instance.end" => self.op_end_instance(caller, params),
@@ -1051,25 +1049,6 @@ impl Module {
         result.map_err(|e| self.package_error(e))
     }
 
-    fn op_package_pack_binding(&self, caller: &Caller, params: Value) -> OpResult {
-        if *caller != Caller::Core {
-            return Err(OpError::not_permitted("package.pack_binding", caller));
-        }
-        if params.get("agent_id").is_some_and(Value::is_null) {
-            return Err(OpError::new(
-                "pack_binding_invalid_params",
-                "omit agent_id for a package-wide binding",
-            ));
-        }
-        let request = serde_json::from_value(params)
-            .map_err(|e| OpError::new("pack_binding_invalid_params", e.to_string()))?;
-        let applied = self
-            .rt
-            .record_pack_binding(request)
-            .map_err(|e| self.package_error(e))?;
-        Ok(json!({"applied":applied}))
-    }
-
     fn op_package_catalog_status(&self, caller: &Caller, params: Value) -> OpResult {
         if *caller != Caller::Core {
             return Err(OpError::not_permitted("package.catalog_status", caller));
@@ -1169,7 +1148,6 @@ impl Module {
                     | ManifestError::ApprovalTextTooLong { .. }
                     | ManifestError::SecretIntake { .. }
                     | ManifestError::Notice { .. }
-                    | ManifestError::Pack { .. }
                     | ManifestError::AudienceSinkNamed
                     | ManifestError::AudienceFactsRequiresGlobal
                     | ManifestError::AudienceFactsPrivateText
@@ -2072,7 +2050,7 @@ impl Module {
         };
         let summary = match &template {
             Some(template) => self.dry.run_template(&request, template),
-            None => self.dry.run_stored(&request, &p.flow_id, version.version),
+            None => self.dry.run_stored(&request),
         }
         .map_err(|e| match e {
             DryRunError::InstallRefused(e) => self.install_error(e),
@@ -2115,16 +2093,9 @@ impl Module {
             .rt
             .store()
             .read(|c| {
-                let sql = "SELECT version, script, manifest, author, loop_override FROM (
-                    SELECT version, script, manifest, author, loop_override, state='approved' AS approved
-                      FROM installs WHERE flow_id=?1
-                    UNION ALL
-                    SELECT v.version, v.script, v.manifest, f.owner, 0, v.version=f.approved_version
-                      FROM flows f JOIN instance_install_ids i USING(flow_id)
-                      JOIN package_versions v ON v.package=f.package AND v.version=i.version
-                      WHERE f.flow_id=?1 AND (json_type(v.manifest, '$.abilities') IS NOT NULL
-                          OR json_type(v.manifest, '$.destinations') IS NOT NULL)
-                    ) WHERE ?2 IS NULL OR version=?2 ORDER BY approved DESC, version DESC LIMIT 1";
+                let sql = "SELECT version, script, manifest, author, loop_override
+                    FROM installs WHERE flow_id=?1 AND (?2 IS NULL OR version=?2)
+                    ORDER BY (state='approved') DESC, version DESC LIMIT 1";
                 Ok(c.query_row(
                     sql,
                     rusqlite::params![flow_id, version.map(i64::from)],

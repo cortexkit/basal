@@ -541,7 +541,7 @@ fn scope_target_modules_match_prefrontal_manifest_cases() {
         ),
     ] {
         assert_eq!(
-            source::target_modules(&manifest, bindings.as_ref(), None)
+            source::target_modules(&manifest, bindings.as_ref())
                 .unwrap()
                 .into_iter()
                 .collect::<Vec<_>>(),
@@ -552,7 +552,7 @@ fn scope_target_modules_match_prefrontal_manifest_cases() {
         .map(|i| json!({"module":format!("target-{i}"),"op":"read"}))
         .collect();
     assert_eq!(
-        source::target_modules(&json!({"ops":ops}), None, None)
+        source::target_modules(&json!({"ops":ops}), None)
             .unwrap_err()
             .refusal_code(),
         Some("flow_scope_too_many_targets")
@@ -561,7 +561,6 @@ fn scope_target_modules_match_prefrontal_manifest_cases() {
         source::target_modules(
             &json!({"ops":[{"module":"$params.module"}]}),
             Some(&json!({})),
-            None,
         )
         .unwrap_err()
         .refusal_code(),

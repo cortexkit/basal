@@ -179,10 +179,6 @@ impl ScriptHost {
                     Settlement::Rejected,
                     text(&json!({"code":"not_a_template_instance"})),
                 ),
-                Primitive::AbilityCall => ready(
-                    Settlement::Rejected,
-                    text(&json!({"code":"ability_unbound"})),
-                ),
                 Primitive::Now | Primitive::Random => ready(
                     Settlement::Rejected,
                     text(&json!({"message": "synchronous call issued asynchronously"})),

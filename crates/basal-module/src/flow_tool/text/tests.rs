@@ -266,14 +266,6 @@ fn list_shortens_long_template_params_and_flattens_newlines() {
 fn list_names_temporary_install_holds_without_hiding_enable_state() {
     for (reason, display) in [
         ("catalog_status_stale", "catalog status stale"),
-        (
-            "pack_binding_incomplete",
-            "waiting for the automation pack binding",
-        ),
-        (
-            "pack_runtime_unavailable",
-            "automation pack runtime is not available yet",
-        ),
         ("ability_setup_pending", "ability_setup_pending"),
         ("ability_permission_denied", "ability_permission_denied"),
         ("future_reason", "future_reason"),

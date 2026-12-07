@@ -447,9 +447,6 @@ pub(super) fn summary(action: &str, result: &Value, list_text: &FlowListText) ->
                         field(flow, "state"),
                         match reason {
                             "catalog_status_stale" => "catalog status stale",
-                            "pack_binding_incomplete" => "waiting for the automation pack binding",
-                            "pack_runtime_unavailable" =>
-                                "automation pack runtime is not available yet",
                             _ => reason,
                         }
                     ),

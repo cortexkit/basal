@@ -245,11 +245,6 @@ impl Shared {
         if bridge.profile == Profile::Flow && kind.is_sleep() {
             return Err(failed(Failure::ProfileViolation { kind }));
         }
-        if bridge.profile == Profile::Codemode
-            && matches!(kind, CallKind::Primitive(Primitive::AbilityCall))
-        {
-            return Err(failed(Failure::ProfileViolation { kind }));
-        }
         if args.len() > bridge.max_value {
             return Err(failed(Failure::ArgumentsTooLarge {
                 bytes: args.len() as u64,

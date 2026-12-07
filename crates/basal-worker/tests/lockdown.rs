@@ -58,7 +58,6 @@ const ALLOWED_GLOBALS: &[&str] = &[
     "Uint8ClampedArray",
     "WeakMap",
     "WeakSet",
-    "ability",
     "decodeURI",
     "decodeURIComponent",
     "encodeURI",
@@ -103,7 +102,7 @@ fn removed_globals_are_absent() {
         const names = ['eval', 'Function', 'WeakRef', 'FinalizationRegistry', 'Atomics',
             'SharedArrayBuffer', 'Intl', 'performance', 'setTimeout', 'setInterval',
             'clearTimeout', 'clearInterval', 'setImmediate', 'queueMicrotask', 'gc', 'os', 'std',
-            'navigator', 'WebAssembly', 'console', 'print', 'structuredClone',
+            'navigator', 'WebAssembly', 'console', 'print', 'structuredClone', 'ability',
             // Names that would give a script the host-call bridge's
             // internals; none may be reachable.
             'pending', 'issueOp', 'issuePrimitive', 'issueSync', 'deliver', 'native', 'start',

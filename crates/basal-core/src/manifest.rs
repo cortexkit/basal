@@ -12,9 +12,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::schedule::ScheduleSpec;
 
-#[path = "pack_manifest.rs"]
-mod packs;
-
 /// The manifest format this build reads.
 pub const MANIFEST_FORMAT: u32 = 1;
 /// The largest manifest accepted, checked before it is parsed.
@@ -116,20 +113,6 @@ pub struct Manifest {
     /// and widening it needs a new version and a new approval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audience: Option<Audience>,
-    /// Capability tokens and scope keys whose values the install card binds.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "decode_abilities"
-    )]
-    pub abilities: Option<Vec<Ability>>,
-    /// Named output destinations whose recipients the install card binds.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "decode_destinations"
-    )]
-    pub destinations: Option<Vec<Destination>>,
     /// Extra model providers approved to receive private content, in manifest order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub private_content_providers: Vec<String>,
@@ -197,39 +180,6 @@ fn decode_string<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
     String::deserialize(deserializer).map(Some)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Ability {
-    pub key: String,
-    pub token: String,
-    pub scope: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Destination {
-    pub key: String,
-    pub kind: String,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "decode_string"
-    )]
-    pub severity_max: Option<String>,
-}
-
-fn decode_abilities<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Vec<Ability>>, D::Error> {
-    Vec::deserialize(deserializer).map(Some)
-}
-
-fn decode_destinations<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Vec<Destination>>, D::Error> {
-    Vec::deserialize(deserializer).map(Some)
 }
 
 /// What starts a run: module events, a schedule, or creating a template instance.
@@ -600,10 +550,6 @@ pub enum ManifestError {
         reason: &'static str,
     },
     LlmGrantRemoved,
-    Pack {
-        code: &'static str,
-        reason: String,
-    },
     Notice {
         code: &'static str,
         reason: String,
@@ -720,7 +666,6 @@ impl std::fmt::Display for ManifestError {
             Self::AudiencePlaceholderWithoutAudience => {
                 write!(f, "$audience requires an audience in the manifest")
             }
-            Self::Pack { reason, .. } => f.write_str(reason),
             Self::Invalid { field, reason } => write!(f, "{field}: {reason}"),
             Self::Duplicate { field, value } => write!(f, "{field}: {value} is listed twice"),
         }
@@ -882,7 +827,6 @@ pub(crate) enum IntakeKind {
 }
 
 pub(crate) const LEGACY_PREFRONTAL: &str = "prefrontal-core";
-pub(crate) const PACK_RUNTIME_UNAVAILABLE: &str = "pack_runtime_unavailable";
 const PREFRONTAL_NAME_ERROR: &str = "the module is now `prefrontal`";
 
 pub(crate) fn is_prefrontal_name_error(error: &ManifestError) -> bool {
@@ -1034,7 +978,6 @@ impl Manifest {
         if !stored && value.get("llm").is_some() {
             return Err(ManifestError::LlmGrantRemoved);
         }
-        packs::check_decode_shape(&value)?;
         for sink in value["sinks"].as_array().into_iter().flatten() {
             if sink["kind"] == "notice" {
                 serde_json::from_value::<NoticeGrant>(sink.clone()).map_err(|e| {
@@ -1178,21 +1121,11 @@ impl Manifest {
                 });
             }
         }
-        if matches!(kind, IntakeKind::Package | IntakeKind::CatalogPackage) {
-            if !matches!(kind, IntakeKind::CatalogPackage)
-                || !self.has_provider_secrets()
-                || self.params.is_some()
-            {
-                self.check_package_secret_eligibility()?;
-            }
-            if self.abilities.is_some()
-                && (matches!(kind, IntakeKind::Package) || self.params.is_some())
-            {
-                return Err(packs::refused(
-                    "pack_template_unsupported",
-                    "abilities: automation packs cannot be registered as packages or templates",
-                ));
-            }
+        if matches!(kind, IntakeKind::Package)
+            || (matches!(kind, IntakeKind::CatalogPackage)
+                && (!self.has_provider_secrets() || self.params.is_some()))
+        {
+            self.check_package_secret_eligibility()?;
         }
         let notices: Vec<_> = self
             .sinks
@@ -1281,37 +1214,7 @@ impl Manifest {
                 "requires prefrontal board.read in ops",
             ));
         }
-        crate::display::check_intake(self)?;
-        if matches!(kind, IntakeKind::CatalogPackage) && self.params.is_none() {
-            packs::check(self)
-        } else {
-            self.check_pack_intake()
-        }
-    }
-
-    /// Checks pack declarations and the ordinary-install gate.
-    pub fn check_pack_intake(&self) -> Result<(), ManifestError> {
-        self.check_pack_declarations()?;
-        self.check_pack_runtime()
-    }
-
-    /// Validates pack grammar without reapplying other intake policy to stored bytes.
-    pub fn check_pack_declarations(&self) -> Result<(), ManifestError> {
-        packs::check(self)
-    }
-
-    fn check_pack_runtime(&self) -> Result<(), ManifestError> {
-        if self.is_pack() {
-            return Err(packs::refused(
-                PACK_RUNTIME_UNAVAILABLE,
-                "automation packs can only be installed as catalog packages",
-            ));
-        }
-        Ok(())
-    }
-
-    pub fn is_pack(&self) -> bool {
-        self.abilities.is_some() || self.destinations.is_some()
+        crate::display::check_intake(self)
     }
 
     /// Require `changes` on intake when an earlier version is stored. A
@@ -1910,10 +1813,6 @@ mod board_sink_tests;
 mod flow_secrets_tests;
 
 #[cfg(test)]
-#[path = "pack_manifest_tests.rs"]
-mod pack_manifest_tests;
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1922,6 +1821,27 @@ mod tests {
             "id":"health", "version":1, "explanation":"Exercises the declared trigger and grants for a test, without additional effects.","purpose":"Check the build server's health",
             "trigger":{"events":[{"module":"broca","name":"run.started","version":1}]}
         })
+    }
+
+    #[test]
+    fn retired_manifest_fields_are_unknown_at_decode() {
+        let ordinary = title_manifest();
+        assert!(Manifest::parse_stored(&ordinary.to_string()).is_ok());
+        assert!(Manifest::parse_ordinary(&ordinary.to_string()).is_ok());
+        for field in ["abilities", "destinations"] {
+            for value in [serde_json::json!([]), serde_json::Value::Null] {
+                let mut manifest = ordinary.clone();
+                manifest[field] = value;
+                let text = manifest.to_string();
+                for error in [
+                    Manifest::parse_ordinary(&text).unwrap_err(),
+                    Manifest::decode(&text).unwrap_err(),
+                ] {
+                    assert!(matches!(error, ManifestError::Decode(reason)
+                        if reason.contains(&format!("unknown field `{field}`"))));
+                }
+            }
+        }
     }
 
     #[test]

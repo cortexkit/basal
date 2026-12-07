@@ -792,10 +792,6 @@ fn register_files_cards_for_each_reachable_bound_violation() {
     }
     assert_eq!(f.consent.cards().len(), expected);
     for (code, grants) in [
-        (
-            "pack_runtime_unavailable",
-            json!({"destinations":[{"key":"main","kind":"room"}]}),
-        ),
         ("package_names_agent", json!({"status":[OWNER]})),
         (
             "install_refused",

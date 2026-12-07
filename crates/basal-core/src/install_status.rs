@@ -3,7 +3,7 @@
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Value, json};
 
-use crate::{CoreError, Result, Runtime, gate::InstallHold, packages::pack_binding};
+use crate::{CoreError, Result, Runtime, gate::InstallHold};
 
 struct VersionStatus {
     code_hash: Vec<u8>,
@@ -185,14 +185,6 @@ impl Runtime {
                             .unwrap_or("catalog_status_stale")
                             .to_owned(),
                         since_ms: status["catalog"]["stale_since_ms"].as_i64(),
-                    }));
-                }
-                if status["state"] == "active"
-                    && let Some(reason) = pack_binding::hold_reason(conn, flow, version)?
-                {
-                    return Ok(Some(InstallHold {
-                        reason: reason.into(),
-                        since_ms: None,
                     }));
                 }
                 Ok(None)

@@ -22,12 +22,9 @@ const MAX_PACKAGE_ID_BYTES: usize = crate::manifest::MAX_FLOW_ID_BYTES - 1 - INS
 
 #[path = "catalog_card_approval.rs"]
 mod catalog_card_approval;
-#[path = "pack_binding.rs"]
-pub(crate) mod pack_binding;
 #[path = "package_persona.rs"]
 mod persona_admission;
 pub use catalog_card_approval::CatalogCardProof;
-pub use pack_binding::PackBindingRequest;
 
 /// A request for a catalog card whose status may be unreadable or not approved.
 pub struct CatalogCardRegistration<'a> {
@@ -189,6 +186,7 @@ pub struct CatalogRegistration {
     install_id: String,
     name: String,
     version: String,
+    #[serde(default)]
     abilities: Vec<String>,
 }
 
@@ -565,17 +563,9 @@ impl CatalogRegistration {
         json!({"name":self.name,"version":self.version,"abilities":self.abilities})
     }
 
-    fn validate(&self, manifest: &Manifest) -> Result<(), PackageError> {
-        if !valid_catalog_install_id(&self.install_id)
-            || self.abilities.iter().any(|key| {
-                !manifest
-                    .abilities
-                    .as_deref()
-                    .unwrap_or_default()
-                    .iter()
-                    .any(|ability| ability.key == *key)
-            })
-        {
+    fn validate(&self) -> Result<(), PackageError> {
+        // The catalog envelope still accepts this member until Prefrontal stops sending it.
+        if !valid_catalog_install_id(&self.install_id) || !self.abilities.is_empty() {
             return Err(refused("invalid_params"));
         }
         Ok(())
@@ -655,9 +645,7 @@ fn registration_needs_validation(
     let existing = get(conn, &manifest.id, manifest.version)?;
     let same_bytes = existing.as_ref().is_some_and(|p| &p.code_hash == hash);
     if let Some(error) = intake_error
-        && (!same_bytes
-            || manifest.is_pack()
-            || matches!(error, crate::manifest::ManifestError::SecretIntake { .. }))
+        && (!same_bytes || matches!(error, crate::manifest::ManifestError::SecretIntake { .. }))
     {
         return Err(PackageError::Install(InstallError::Manifest(error.clone())));
     }
@@ -894,7 +882,7 @@ impl Runtime {
             }
             let validate = || {
                 if let Some(catalog) = catalog {
-                    catalog.validate(manifest)?;
+                    catalog.validate()?;
                 }
                 registration_needs_validation(conn, manifest, &hash, intake_error.as_ref(), catalog)
             };

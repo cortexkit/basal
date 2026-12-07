@@ -103,11 +103,6 @@ pub const OPERATIONS: &[(&str, ManagementOperationKind, &str)] = &[
         "Report a fresh, stale or revoked catalog pin for a registered package version; prefrontal only. Does not grant approval.",
     ),
     (
-        "package.pack_binding",
-        ManagementOperationKind::Mutate,
-        "Record the ability and destination binding for a registered automation pack version; prefrontal only. Does not grant approval.",
-    ),
-    (
         "flow.instance.ensure",
         ManagementOperationKind::Mutate,
         "Ensure an agent's approved package version, ordered by generation; core only. A pending version is retryable.",

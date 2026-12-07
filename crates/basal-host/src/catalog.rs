@@ -131,11 +131,6 @@ impl AgentDirectory {
 /// The declarations basal validates manifests against. Implementations
 /// must be safe to call from several threads.
 pub trait Catalog: Send + Sync {
-    /// Capability advertised by a module in the cached daemon catalog.
-    fn cached_provides(&self, _module: &str, _capability: &str) -> bool {
-        false
-    }
-
     /// Freeze daemon declarations for this request. Static catalogs need no
     /// replacement. Callers must acquire this outside the store write lock.
     fn request_snapshot(&self) -> Option<Arc<dyn Catalog>> {
@@ -302,7 +297,6 @@ struct Entries {
     flow_call_support: BTreeMap<String, bool>,
     events: BTreeMap<(String, String, u32), EventDecl>,
     ops: BTreeMap<(String, String), OpDecl>,
-    capabilities: BTreeSet<(String, String)>,
     op_lookup_failure: Option<crate::transport::WireError>,
     /// What each tool declares for `emits_events`, or the error reading it
     /// returns. A tool without an entry declares nothing.
@@ -451,15 +445,6 @@ impl MockCatalog {
             .insert((module.to_owned(), op.to_owned()), decl);
     }
 
-    pub fn set_capability(&self, module: &str, capability: &str, provided: bool) {
-        let key = (module.to_owned(), capability.to_owned());
-        if provided {
-            self.write().capabilities.insert(key);
-        } else {
-            self.write().capabilities.remove(&key);
-        }
-    }
-
     /// Sets what `module`'s tool `op` declares for `emits_events`; `None`
     /// leaves the field absent.
     pub fn set_emits_events(&self, module: &str, op: &str, emits_events: Option<bool>) {
@@ -524,12 +509,6 @@ impl MockCatalog {
 
 #[cfg(any(test, feature = "test-support"))]
 impl Catalog for MockCatalog {
-    fn cached_provides(&self, module: &str, capability: &str) -> bool {
-        self.read()
-            .capabilities
-            .contains(&(module.into(), capability.into()))
-    }
-
     fn tool_contract(
         &self,
         module: &str,

@@ -502,6 +502,10 @@ INSERT OR IGNORE INTO package_tool_policies(package,version,module,op,policy)
         version: 69,
         statements: include_str!("pack_bindings_v69.sql"),
     },
+    Migration {
+        version: 70,
+        statements: include_str!("drop_pack_bindings_v70.sql"),
+    },
 ];
 
 // A worker run (a codemode run asked for by a worker session, such as a mason,
