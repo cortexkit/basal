@@ -183,6 +183,95 @@ fn flow_events_schema_accepts_optional_module() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shipped_schema_pins_flow() {
+    use cortexkit_role_tool_provider::{
+        call::{SchemaPin, ToolCallRequest, ToolCallRequestExt},
+        catalog::schema_digest,
+    };
+
+    let root = common::scratch("flow-schema-pins");
+    let subject = Subject::default();
+    let live = subject.spawn(&root).await.unwrap();
+    files(&live);
+    live.core.files.lock().unwrap().insert(
+        "head.js".into(),
+        Ok(read_reply(b"return {sample: trigger};")),
+    );
+    let route = content_route(&subject, &live, &stamp()).await;
+    let installed = call(&route, install()).await;
+    assert!(live.core.consent.decide(
+        installed["structuredContent"]["card_id"].as_str().unwrap(),
+        basal_host::CardDecision::Approve,
+        "operator"
+    ));
+
+    let catalog = basal_module::tool::catalog(json!({"params":{}})).unwrap();
+    let current = catalog["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "flow")
+        .unwrap()["schema_digest"]
+        .as_str()
+        .unwrap();
+    let pinned = |digest: &str, arguments| {
+        serde_json::to_value(
+            ToolCallRequest::new("flow", arguments)
+                .with_schema_pin(&SchemaPin::new("flow", digest, 1)),
+        )
+        .unwrap()
+    };
+    for (schema, trigger) in [
+        (
+            include_str!("../../src/schema_history/flow-f562e8b9.json"),
+            json!([1, "sample"]),
+        ),
+        (
+            include_str!("../../src/schema_history/flow-52afe0a4.json"),
+            json!(false),
+        ),
+        (
+            include_str!("../../src/schema_history/flow-8a9a9830.json"),
+            json!({"sample":true}),
+        ),
+    ] {
+        let digest = schema_digest(&serde_json::from_str(schema).unwrap()).unwrap();
+        assert_ne!(digest, current);
+        let reply = response(
+            &route,
+            pinned(
+                &digest,
+                json!({"action":"dry_run","flow_id":"head-flow","trigger":trigger}),
+            ),
+        )
+        .await;
+        assert_eq!(
+            reply["structuredContent"]["summary"]["runs"][0]["result"]["sample"],
+            trigger
+        );
+    }
+
+    let unknown = "0".repeat(64);
+    let exchange = route
+        .request(pinned(&unknown, json!({"action":"list"})))
+        .await
+        .unwrap();
+    match cortexkit_role_tool_provider_conformance::single_terminal(&exchange).unwrap() {
+        ObservedFrame::Error(error) => {
+            assert_eq!(error.code, "tool_schema_changed");
+            assert_eq!(
+                error.detail,
+                Some(json!({"tool":"flow","expected":unknown,"current":current}))
+            );
+        }
+        other => panic!("expected flow pin refusal, got {other:?}"),
+    }
+    drop(live);
+    subject.join_stopped().await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn install_reads_exact_head_bytes_on_stamped_scope_and_deduplicates() {
     let root = common::scratch("flow-exact");
     let subject = Subject::default();

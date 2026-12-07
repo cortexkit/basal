@@ -183,11 +183,18 @@ impl Module {
     ) -> Result<Value, ErrorBody> {
         if let Some(pin) = cortexkit_role_tool_provider::call::check_call(request)? {
             let tool = catalog_tool();
-            if pin.schema_digest != tool.schema_digest {
-                return Err(ErrorBody::new(
-                    "tool_schema_changed",
-                    "flow input schema changed",
-                ));
+            if pin.schema_digest != tool.schema_digest
+                && !crate::schema_history::FLOW.contains(&pin.schema_digest)
+            {
+                return Err(
+                    ErrorBody::new("tool_schema_changed", "flow input schema changed").with_detail(
+                        json!({
+                            "tool": "flow",
+                            "expected": pin.schema_digest,
+                            "current": tool.schema_digest,
+                        }),
+                    ),
+                );
             }
             if pin.semantics != tool.semantics {
                 return Err(ErrorBody::new(
