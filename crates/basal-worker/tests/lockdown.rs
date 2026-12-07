@@ -58,6 +58,7 @@ const ALLOWED_GLOBALS: &[&str] = &[
     "Uint8ClampedArray",
     "WeakMap",
     "WeakSet",
+    "ability",
     "decodeURI",
     "decodeURIComponent",
     "encodeURI",
