@@ -20,6 +20,7 @@ not include transport framing. All package, card, and agent IDs are synthetic.
 | `register-mismatch.json` | Refuse catalog approval when the approved proof's code hash differs. Registration still succeeds with `outcome: "card_raised"`: Basal files its own card. |
 | `preview-alfonso.json` | Preview for a synthetic Alfonso agent; `agent_id` is in the request and facts. |
 | `register-alfonso-approved.json` | Approve only that agent's copy using the scoped facts and `agent_id`. |
+| `register-catalog.json` | Approve a single-flow package that also carries Prefrontal's `catalog` member. |
 
 For registration, a stand-in returns the approved Entorhinal status shape from
 `crates/basal-module/tests/vectors/ck-catalog-v1/card-proof.json`. Its
@@ -28,7 +29,7 @@ for the mismatch). For that one fallback, the harness pins the install ID in
 the test store before Basal files the card. The handler replies are not edited
 after dispatch.
 
-`SHA256SUMS` covers the eleven exchange files. Regenerate them with:
+`SHA256SUMS` covers the twelve exchange files. Regenerate them with:
 
 ```sh
 BASAL_WRITE_VECTORS=1 RUST_TEST_THREADS=1 cargo test --locked -p basal-module --test packages catalog_card::vectors::catalog_card_vectors_match_real_dispatch_and_sha256sums -- --exact
