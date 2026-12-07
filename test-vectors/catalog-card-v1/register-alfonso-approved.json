@@ -1,0 +1,31 @@
+{
+  "reply": {
+    "result": {
+      "approval": {
+        "card_id": "catalog-install-card",
+        "kind": "catalog_card"
+      },
+      "attempt": null,
+      "card_id": null,
+      "code_hash": "e0b3a89b84b1097dc62c9a8a429f6b1ac3f2dec8b3761b7e1afcb68f9a2e9998",
+      "dry_run": null,
+      "new": true,
+      "outcome": "approved",
+      "package": "sample-alfonso-review",
+      "state": "approved",
+      "version": 1,
+      "warnings": null
+    }
+  },
+  "request": {
+    "method": "package.register",
+    "params": {
+      "agent_id": "agent_1111111111111111",
+      "catalog_card": {
+        "card_id": "catalog-install-card"
+      },
+      "manifest": "{\"audience\":{\"id\":\"$self\",\"kind\":\"agent\"},\"explanation\":\"Handles review events for the assigned agent.\",\"id\":\"sample-alfonso-review\",\"purpose\":\"Summarize review activity.\",\"sinks\":[{\"agent\":\"$audience\",\"digest_max\":\"silent\"}],\"trigger\":{\"events\":[{\"module\":\"plexus\",\"name\":\"pull_request_review\",\"version\":1}]},\"version\":1}",
+      "script": "return 1;"
+    }
+  }
+}

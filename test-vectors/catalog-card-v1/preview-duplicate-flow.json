@@ -1,0 +1,29 @@
+{
+  "reply": {
+    "error": {
+      "code": "duplicate_flow",
+      "message": "flows must not repeat a package and version"
+    }
+  },
+  "request": {
+    "method": "flow.card_preview",
+    "params": {
+      "flows": [
+        {
+          "agent_id": "agent_1111111111111111",
+          "manifest": "{\"audience\":{\"id\":\"$self\",\"kind\":\"agent\"},\"explanation\":\"Handles review events for the assigned agent.\",\"id\":\"sample-review\",\"purpose\":\"Summarize review activity.\",\"sinks\":[{\"agent\":\"$audience\",\"digest_max\":\"silent\"}],\"trigger\":{\"events\":[{\"module\":\"plexus\",\"name\":\"pull_request_review\",\"version\":1}]},\"version\":1}",
+          "package": "sample-review",
+          "script": "return 1;",
+          "version": 1
+        },
+        {
+          "agent_id": "agent_1111111111111111",
+          "manifest": "{\"audience\":{\"id\":\"$self\",\"kind\":\"agent\"},\"explanation\":\"Handles review events for the assigned agent.\",\"id\":\"sample-review\",\"purpose\":\"Summarize review activity.\",\"sinks\":[{\"agent\":\"$audience\",\"digest_max\":\"silent\"}],\"trigger\":{\"events\":[{\"module\":\"plexus\",\"name\":\"pull_request_review\",\"version\":1}]},\"version\":1}",
+          "package": "sample-review",
+          "script": "return 1;",
+          "version": 1
+        }
+      ]
+    }
+  }
+}
