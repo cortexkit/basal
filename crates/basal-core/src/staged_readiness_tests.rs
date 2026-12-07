@@ -31,7 +31,8 @@ fn wait(f: &Fixture, id: &str, first: bool) {
     let mut worker = ScriptedWorker::new(messages);
     assert_eq!(
         f.rt.activate(id, &mut worker).unwrap(),
-        ActivationEnd::Suspended { awaited: vec![0] }
+        ActivationEnd::Suspended { awaited: vec![0] },
+        "expected to park before the readiness cutoff (first activation: {first})"
     );
     assert!(
         !worker
@@ -78,11 +79,28 @@ fn scope_readiness_preparation_retries_then_succeeds_once() {
 
 #[test]
 fn scope_readiness_dispatch_expires_with_original_refusal_and_no_penalty() {
+    use std::sync::mpsc;
+
+    struct HoldFirstDispatch(Mutex<Option<mpsc::Receiver<()>>>);
+    impl crate::Hooks for HoldFirstDispatch {
+        fn at(&self, _: &str, _: &crate::Boundary) -> crate::Step {
+            crate::Step::Continue
+        }
+
+        fn before_dispatch_drop(&self, _: &str, _: u64) {
+            let resume = self.0.lock().unwrap().take();
+            if let Some(resume) = resume {
+                let _ = resume.recv_timeout(Duration::from_secs(5));
+            }
+        }
+    }
+
     for reason in [
         RefusalReason::NoFlowScope,
         RefusalReason::TargetFlowUnsupported,
     ] {
-        let f = Fixture::new(true);
+        let (resume, held) = mpsc::channel();
+        let f = Fixture::with_hooks(true, Arc::new(HoldFirstDispatch(Mutex::new(Some(held)))));
         let id = begin(&f, json!({}));
         let refusal = refusal(reason);
         f.host.transports.lock().unwrap().extend([
@@ -91,12 +109,17 @@ fn scope_readiness_dispatch_expires_with_original_refusal_and_no_penalty() {
         ]);
         let start = f.clock.now_ms();
         wait(&f, &id, true);
+        // Suspension sees the deferral even though the old dispatch is still
+        // registered. Let it exit before making the first retry due.
+        resume.send(()).unwrap();
+        f.rt.quiesce();
         f.clock.advance(59_999);
         wait(&f, &id, false);
         assert_eq!(
             f.rt.fixture_deferral(&id, 0).unwrap().retry_not_before,
             start + 60_000
         );
+        f.rt.quiesce();
         f.clock.advance(1);
         f.host.transports.lock().unwrap().clear();
         let mut worker = ScriptedWorker::new(vec![
@@ -188,12 +211,15 @@ fn scope_readiness_run_deadline_caps_wait_without_auto_disable_count() {
         }
         let start = f.clock.now_ms();
         wait(&f, &id, true);
+        // The retry must not race the previous dispatch's exit.
+        f.rt.quiesce();
         f.clock.advance(995);
         wait(&f, &id, false);
         assert_eq!(
             f.rt.fixture_deferral(&id, 0).unwrap().retry_not_before,
             start + 1_000
         );
+        f.rt.quiesce();
         f.clock.advance(5);
         assert_eq!(f.rt.enforce_deadlines().unwrap(), vec![id.clone()]);
         let call = f.rt.fixture_call_state(&id, 0).unwrap();
