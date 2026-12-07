@@ -2062,7 +2062,7 @@ impl Module {
         };
         let summary = match &template {
             Some(template) => self.dry.run_template(&request, template),
-            None => self.dry.run_stored(&request),
+            None => self.dry.run_stored(&request, &p.flow_id, version.version),
         }
         .map_err(|e| match e {
             DryRunError::InstallRefused(e) => self.install_error(e),
@@ -2104,9 +2104,16 @@ impl Module {
             .rt
             .store()
             .read(|c| {
-                let sql = "SELECT version, script, manifest, author, loop_override FROM installs \
-                           WHERE flow_id = ?1 AND (?2 IS NULL OR version = ?2) \
-                           ORDER BY (state = 'approved') DESC, version DESC LIMIT 1";
+                let sql = "SELECT version, script, manifest, author, loop_override FROM (
+                    SELECT version, script, manifest, author, loop_override, state='approved' AS approved
+                      FROM installs WHERE flow_id=?1
+                    UNION ALL
+                    SELECT v.version, v.script, v.manifest, f.owner, 0, v.version=f.approved_version
+                      FROM flows f JOIN instance_install_ids i USING(flow_id)
+                      JOIN package_versions v ON v.package=f.package AND v.version=i.version
+                      WHERE f.flow_id=?1 AND (json_type(v.manifest, '$.abilities') IS NOT NULL
+                          OR json_type(v.manifest, '$.destinations') IS NOT NULL)
+                    ) WHERE ?2 IS NULL OR version=?2 ORDER BY approved DESC, version DESC LIMIT 1";
                 Ok(c.query_row(
                     sql,
                     rusqlite::params![flow_id, version.map(i64::from)],

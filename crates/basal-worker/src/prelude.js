@@ -28,7 +28,7 @@
     GIT_DESCRIBE_TAGS = 18, GIT_SHOW = 19, GIT_DIFF = 20, NET_FETCH = 21, INSTANCE_END = 24,
     SINK_BOARD = 25,
     SINK_WAIT_RESOLVE = 26,
-    SINK_ROOM_POST = 28, SINK_NOTICE_SEND = 29, SINK_NOTICE_RESOLVE = 30;
+    SINK_ROOM_POST = 28, SINK_NOTICE_SEND = 29, SINK_NOTICE_RESOLVE = 30, ABILITY_CALL = 31;
 
   const G = globalThis;
   const ObjectDefineProperty = Object.defineProperty;
@@ -458,6 +458,14 @@
   if (codemode) {
     api.sh = function sh(command, options) {
       return callPrimitive(SH, { command, options });
+    };
+  } else {
+    api.ability = {
+      call(key, op, args) {
+        requireName(key, 'key');
+        requireName(op, 'op');
+        return callPrimitive(ABILITY_CALL, { key, op, args: args === undefined ? null : args });
+      },
     };
   }
   for (const key of ReflectOwnKeys(api)) {

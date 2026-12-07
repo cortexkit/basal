@@ -13,10 +13,12 @@ use std::collections::HashSet;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use basal_proto::{CallKind, Primitive};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{
     CoreError, Manifest, Result, Runtime,
+    packages::pack_binding::{self, Binding, CopyReadiness},
     run_driver::Gate,
     run_store_sql::{self as sql, LiveRun},
 };
@@ -89,33 +91,21 @@ fn millis(d: Duration) -> i64 {
 
 impl Runtime {
     pub(crate) fn check_install_gate(&self, live: &LiveRun) -> Result<Gate> {
-        let (mut gate, pin) = self.store().read(|c| {
-            let gate = local_gate(c, live)?;
+        let (mut gate, binding, pin) = self.store().read(|c| {
+            let (gate, binding) = local_gate(c, live)?;
             let pin = if matches!(gate, Gate::Open) {
                 persona_pin(c, live)?
             } else {
                 None
             };
-            Ok((gate, pin))
+            Ok((gate, binding, pin))
         })?;
         if let Some(pin) = pin {
             gate = self.check_persona_ops(live, &pin)?;
         }
         if matches!(gate, Gate::Open)
             && self.config.install_gate != InstallGate::Off
-            && (!self
-                .shared
-                .flow_head_slots
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .contains(&(live.flow_id.clone(), live.flow_version))
-                || !self
-                    .shared
-                    .host
-                    .flow_head_configured(&basal_host::flow_scope::flow_route_key(
-                        &live.flow_id,
-                        live.flow_version,
-                    )))
+            && !self.execution_route_ready(live, binding.as_ref())
         {
             gate = Gate::Deferred;
         }
@@ -142,6 +132,33 @@ impl Runtime {
         Ok(gate)
     }
 
+    fn execution_route_ready(&self, live: &LiveRun, binding: Option<&Binding>) -> bool {
+        let configured = self
+            .shared
+            .flow_head_slots
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&(live.flow_id.clone(), live.flow_version));
+        let route = basal_host::flow_scope::flow_route_key(&live.flow_id, live.flow_version);
+        let host = &self.shared.host;
+        // A binding may update before the publisher replaces the old scope.
+        // That scope is configured, but it may not admit a newly granted provider.
+        configured
+            && host.flow_head_configured(&route)
+            && binding.is_none_or(|binding| {
+                binding.granted_providers().all(|provider| {
+                    host.provider_ready(
+                        &route,
+                        &CallKind::Op {
+                            module: provider.into(),
+                            op: Primitive::AbilityCall.name().into(),
+                        },
+                    )
+                    .is_ok()
+                })
+            })
+    }
+
     fn check_persona_ops(&self, live: &LiveRun, pin: &PersonaPin) -> Result<Gate> {
         let manifest = Manifest::parse_stored(&pin.manifest)
             .map_err(|err| CoreError::Corrupt(err.to_string()))?;
@@ -159,7 +176,9 @@ impl Runtime {
         }
         if !unresolved {
             // A concurrent gate may have held the version during catalog lookup.
-            return self.store().read(|c| local_gate(c, live));
+            return self
+                .store()
+                .read(|c| local_gate(c, live).map(|(gate, _)| gate));
         }
         self.store().write(|tx| {
             let changed = tx.execute(
@@ -174,7 +193,7 @@ impl Runtime {
                     params![pin.package, live.flow_version, BOUND_OP_UNRESOLVED],
                 )?;
             }
-            local_gate(tx, live)
+            local_gate(tx, live).map(|(gate, _)| gate)
         })
     }
 
@@ -279,14 +298,15 @@ fn persona_pin(conn: &Connection, live: &LiveRun) -> Result<Option<PersonaPin>> 
         .optional()?)
 }
 
-fn local_gate(conn: &Connection, live: &LiveRun) -> Result<Gate> {
+fn local_gate(conn: &Connection, live: &LiveRun) -> Result<(Gate, Option<Binding>)> {
+    let not_open = |gate| Ok((gate, None));
     if crate::run_removal::removed(conn, live)? {
-        return Ok(Gate::Removed);
+        return not_open(Gate::Removed);
     }
     let flow = &live.flow_id;
     let version = live.flow_version;
     if let Some(detail) = crate::install::revocation(conn, flow, version)? {
-        return Ok(Gate::Revoked {
+        return not_open(Gate::Revoked {
             cause: RevokeCause::AlreadyRevoked,
             detail,
         });
@@ -332,10 +352,10 @@ fn local_gate(conn: &Connection, live: &LiveRun) -> Result<Gate> {
         .optional()?
     };
     let Some((hash, approved, parent_revoked, persona_held, pack)) = stored else {
-        return Ok(Gate::Deferred);
+        return not_open(Gate::Deferred);
     };
     if parent_revoked {
-        return Ok(Gate::Revoked {
+        return not_open(Gate::Revoked {
             cause: RevokeCause::AlreadyRevoked,
             detail: format!("parent version {version} is revoked"),
         });
@@ -346,22 +366,29 @@ fn local_gate(conn: &Connection, live: &LiveRun) -> Result<Gate> {
         let stored = crate::ids::hex(&hash);
         let run = crate::ids::hex(&identity.code_hash);
         let detail = format!("stored code hash {stored}; pinned code hash {run}");
-        return Ok(Gate::Revoked {
+        return not_open(Gate::Revoked {
             cause: RevokeCause::HashMismatch { core: stored, run },
             detail,
         });
     }
     if persona_held {
-        return Ok(Gate::Revoked {
+        return not_open(Gate::Revoked {
             cause: RevokeCause::PersonaBound,
             detail: format!("persona-approved package version {version} grants an unresolved op"),
         });
     }
-    // Bindings can be recorded before the corresponding runtime is available.
-    if !approved || pack || crate::agent_move::flow_held(conn, flow)? {
-        return Ok(Gate::Deferred);
+    if !approved || crate::agent_move::flow_held(conn, flow)? {
+        return not_open(Gate::Deferred);
     }
-    Ok(Gate::Open)
+    let binding = if pack {
+        match pack_binding::check_copy(conn, flow, version)? {
+            CopyReadiness::Ready(binding) => binding,
+            CopyReadiness::Held(_) => return not_open(Gate::Deferred),
+        }
+    } else {
+        None
+    };
+    Ok((Gate::Open, binding))
 }
 
 #[cfg(test)]

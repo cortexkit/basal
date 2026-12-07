@@ -1231,26 +1231,28 @@ impl Manifest {
         }
     }
 
-    /// Checks only pack declarations, including the temporary runtime gate.
-    /// Stored dry runs use this without reapplying other current intake policy.
+    /// Checks pack declarations and the ordinary-install gate.
     pub fn check_pack_intake(&self) -> Result<(), ManifestError> {
-        packs::check(self)?;
+        self.check_pack_declarations()?;
         self.check_pack_runtime()
     }
 
+    /// Validates pack grammar without reapplying other intake policy to stored bytes.
+    pub fn check_pack_declarations(&self) -> Result<(), ManifestError> {
+        packs::check(self)
+    }
+
     fn check_pack_runtime(&self) -> Result<(), ManifestError> {
-        // Remove this last gate when ability calls and bound destinations have
-        // a runtime implementation. Valid pack bytes must not execute before then.
         if self.is_pack() {
             return Err(packs::refused(
                 PACK_RUNTIME_UNAVAILABLE,
-                "automation pack runtime is not available yet",
+                "automation packs can only be installed as catalog packages",
             ));
         }
         Ok(())
     }
 
-    pub(crate) fn is_pack(&self) -> bool {
+    pub fn is_pack(&self) -> bool {
         self.abilities.is_some() || self.destinations.is_some()
     }
 

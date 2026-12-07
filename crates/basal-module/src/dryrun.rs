@@ -134,7 +134,7 @@ pub struct DryRunRequest {
 struct BorrowedRequest<'a> {
     install: &'a InstallRequest,
     template: Option<&'a TemplateDryRun>,
-    stored: bool,
+    source: Option<(&'a str, u32)>,
     mode: Mode,
     trigger: &'a DryTrigger,
     now_ms: i64,
@@ -223,8 +223,12 @@ impl DryRunner {
     }
 
     /// Replays immutable installed bytes without unrelated new intake policy.
-    /// Pack declarations still pass their narrow checks and runtime gate.
-    pub(crate) fn run_stored(&self, request: &DryRunRequest) -> Result<Value, DryRunError> {
+    pub(crate) fn run_stored(
+        &self,
+        request: &DryRunRequest,
+        flow: &str,
+        version: u32,
+    ) -> Result<Value, DryRunError> {
         let install = InstallRequest {
             script: request.script.clone(),
             manifest: request.manifest.clone(),
@@ -237,7 +241,7 @@ impl DryRunner {
             &request.trigger,
             request.now_ms,
             None,
-            true,
+            Some((flow, version)),
         )
     }
 
@@ -250,7 +254,7 @@ impl DryRunner {
         trigger: &DryTrigger,
         now_ms: i64,
     ) -> Result<Value, DryRunError> {
-        self.run_prepared(install, mode, trigger, now_ms, None, false)
+        self.run_prepared(install, mode, trigger, now_ms, None, None)
     }
 
     pub(crate) fn run_template(
@@ -270,7 +274,7 @@ impl DryRunner {
             &request.trigger,
             request.now_ms,
             Some(template),
-            true,
+            None,
         )
     }
 
@@ -281,17 +285,17 @@ impl DryRunner {
         trigger: &DryTrigger,
         now_ms: i64,
         template: Option<&TemplateDryRun>,
-        stored: bool,
+        source: Option<(&str, u32)>,
     ) -> Result<Value, DryRunError> {
-        let request = &BorrowedRequest {
+        let mut request = BorrowedRequest {
             install,
             template,
-            stored,
+            source,
             mode,
             trigger,
             now_ms,
         };
-        let parsed = if request.stored || request.template.is_some() {
+        let parsed = if request.source.is_some() || request.template.is_some() {
             Manifest::parse_stored(&request.install.manifest)
         } else {
             Manifest::parse_ordinary(&request.install.manifest)
@@ -310,12 +314,12 @@ impl DryRunner {
             }
             other => DryRunError::Invalid(format!("manifest: {other}")),
         })?;
-        if request.stored || request.template.is_some() {
+        if request.source.is_some() || request.template.is_some() {
             manifest
-                .check_pack_intake()
+                .check_pack_declarations()
                 .map_err(|e| DryRunError::InstallRefused(basal_core::InstallError::Manifest(e)))?;
         }
-        if !request.stored && request.template.is_none() {
+        if request.source.is_none() && request.template.is_none() {
             // Version history belongs to basal's durable store. The disposable
             // replay store is empty even when this is an upgrade.
             self.intake_runtime
@@ -328,7 +332,10 @@ impl DryRunner {
             basal_core::templates::effective(&mut manifest, &template.params);
             basal_core::authorize::resolve_self(&mut manifest, &template.agent_id);
         }
-        let (fires, window) = self.fires(&manifest, request)?;
+        if manifest.is_pack() {
+            request.mode = Mode::Capture;
+        }
+        let (fires, window) = self.fires(&manifest, &request)?;
         Metrics::bump(&self.metrics.dry_runs);
 
         let n = self.counter.fetch_add(1, Ordering::Relaxed);
@@ -338,7 +345,7 @@ impl DryRunner {
             request.now_ms
         ));
         std::fs::create_dir_all(&dir).map_err(failed)?;
-        let outcome = self.run_in(&dir, &manifest, request, &fires);
+        let outcome = self.run_in(&dir, &manifest, &request, &fires);
         // The scratch store is the dry run's alone; nothing outlives it.
         let _ = std::fs::remove_dir_all(&dir);
         let (runs, warnings) = outcome?;
@@ -498,6 +505,13 @@ impl DryRunner {
             config,
         )
         .map_err(failed)?;
+        if manifest.is_pack()
+            && let Some((flow, version)) = request.source
+        {
+            scratch
+                .capture_pack(&self.intake_runtime, flow, version)
+                .map_err(failed)?;
+        }
         let rt = &*scratch;
         let install_result = if request.template.is_some() {
             let validation = basal_core::install::Validation {
@@ -794,14 +808,22 @@ fn describe_call(call: &CallRow, config: &DryRunConfig) -> Value {
             }
         }
     });
-    json!({
+    let mut trace = json!({
         "position": call.position,
         "kind": kind,
         "module": module,
         "op": op,
         "args": shown,
         "outcome": outcome,
-    })
+    });
+    if matches!(call.kind, CallKind::Primitive(Primitive::AbilityCall))
+        && let Some(request) = call.request.as_ref()
+        && let Ok(value) = serde_json::from_str::<Value>(request.as_str())
+        && value["op_checked"] == false
+    {
+        trace["note"] = json!("op not checked: no bound op list for this ability");
+    }
+    trace
 }
 
 /// The action a digest write would have taken: the less intrusive of what

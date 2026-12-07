@@ -125,10 +125,10 @@ that needs its own approval.
 ### Automation packs: `abilities` and `destinations`
 
 These optional members declare a catalog flow's narrow inputs and card-bound
-outputs. **Pack runtime is not available yet.** Prefrontal can preview and
-register a [catalog pack](packages.md#automation-packs) and record its binding,
-but its runs are held. Ordinary installs and dry runs refuse either member
-with `pack_runtime_unavailable`, even when the list is empty.
+outputs. Prefrontal can preview and register a
+[catalog pack](packages.md#automation-packs) and record its binding. A copy
+needs a complete binding and supported destinations to run. Ordinary installs
+refuse either member with `pack_runtime_unavailable`, even when the list is empty.
 
 ```json
 {

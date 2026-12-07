@@ -10,6 +10,9 @@ use basal_proto::{CallKind, HostCall, JsonText, Primitive};
 use serde_json::{Value, json};
 use std::time::Duration;
 
+#[path = "pack_calls.rs"]
+mod pack_calls;
+
 /// A call ready to journal, including a board call waiting for its registry read.
 #[derive(Debug, Default)]
 pub(crate) struct Prepared {
@@ -148,6 +151,10 @@ impl CallPreparation<'_> {
         let Some(manifest) = self.manifest else {
             return Err(Refusal::denied("the run has no approved manifest"));
         };
+        if matches!(call.kind, CallKind::Primitive(Primitive::AbilityCall)) {
+            return self.prepare_ability(manifest, &args);
+        }
+        let destination = self.resolve_pack_destination(manifest, &call.kind, &mut args)?;
         if matches!(
             call.kind,
             CallKind::Primitive(
@@ -231,12 +238,13 @@ impl CallPreparation<'_> {
             args["action"] = serde_json::to_value(cap)
                 .map_err(|e| Refusal::new(codes::INVALID_ARGUMENTS, e.to_string()))?;
         }
-        if let Err(refusal) = authorize::check(
+        if let Err(refusal) = authorize::check_with_destination(
             manifest,
             &self.rt.config.shell_denylist,
             self.rt.catalog(),
             &call.kind,
             &args,
+            destination.as_ref(),
         ) {
             use basal_host::flow_refusal::{FlowRefusal, RefusalReason};
             let reason = if refusal.code == RefusalReason::ProviderNotCatalogued.as_str() {
@@ -256,6 +264,9 @@ impl CallPreparation<'_> {
                 args: Some(args),
                 ..Prepared::default()
             });
+        }
+        if destination.is_some() && self.rt.shared.preview_pack_ops.get().is_some() {
+            return Ok(Prepared::default());
         }
         if matches!(
             call.kind,

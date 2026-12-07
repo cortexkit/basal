@@ -19,6 +19,23 @@ impl Deref for ScratchRuntime {
     }
 }
 impl ScratchRuntime {
+    /// Validate preview op names when the original copy already has a binding.
+    /// Provider names and concrete scopes and destinations stay out of scratch.
+    pub fn capture_pack(&self, source: &Runtime, flow: &str, version: u32) -> Result<()> {
+        let binding = source
+            .store()
+            .read(|conn| crate::packages::pack_binding::for_copy(conn, flow, version))?;
+        let ops = binding
+            .into_iter()
+            .flat_map(|binding| binding.abilities)
+            .map(|(key, bound)| (key, bound.ops))
+            .collect();
+        self.shared
+            .preview_pack_ops
+            .set(ops)
+            .map_err(|_| CoreError::Invalid("pack preview is already configured".into()))
+    }
+
     /// Approves a just-installed version in this scratch store so the preview
     /// can run it. Only a scratch store offers this; the real store needs card
     /// proof or a policy rule.

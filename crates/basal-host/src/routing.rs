@@ -77,8 +77,21 @@ impl ModuleOpsHost {
         request: &CallRequest,
         expected: Option<CallClass>,
     ) -> Result<Dispatched, TransportError> {
-        let (module, op) = match &request.kind {
-            CallKind::Op { module, op } | CallKind::OpFor { module, op } => (module, op),
+        let ability: serde_json::Value;
+        let (module, op, token) = match &request.kind {
+            CallKind::Op { module, op } | CallKind::OpFor { module, op } => {
+                (module.as_str(), op.as_str(), None)
+            }
+            CallKind::Primitive(Primitive::AbilityCall) => {
+                if request.flow_version.is_none() || !self.transport.supports_flow_authority() {
+                    return Err(TransportError::unsent("ability calls require a flow scope"));
+                }
+                let invalid = || TransportError::unsent("invalid frozen ability call");
+                ability = serde_json::from_str(request.args.as_str()).map_err(|_| invalid())?;
+                let module = ability["provider"].as_str().ok_or_else(invalid)?;
+                let token = ability["body"]["token"].as_str().ok_or_else(invalid)?;
+                (module, "ability.call", Some((token, &ability["body"])))
+            }
             _ => return outcome(Err(WireError::NeverSent("not a module op".into()))),
         };
         // The vault carrier is basal's authority, not an ordinary op grant.
@@ -90,10 +103,13 @@ impl ModuleOpsHost {
             }));
         }
         let result = (|| {
-            let (decl, flow_capable) =
+            let (decl, flow_capable) = if let Some((token, _)) = token {
+                self.catalog.resolve_ability(module, token)?
+            } else {
                 self.catalog.resolve_for_dispatch(module, op).map_err(|e| {
                     WireError::NeverSent(format!("catalog lookup before dispatch: {e:?}"))
-                })?;
+                })?
+            };
             let carrier =
                 is_core_carrier_op(module, op) && matches!(request.kind, CallKind::Op { .. });
             if crate::core_identity::is_core_module(module) && !carrier && !flow_capable {
@@ -122,6 +138,11 @@ impl ModuleOpsHost {
             // deduplicates on its key) is refused if the op's declared class
             // has changed since: its policy may resend it, and that is safe
             // only while the op still behaves as it was declared.
+            let expected = if token.is_some() {
+                Some(CallClass::Query)
+            } else {
+                expected
+            };
             if expected.is_some_and(|class| {
                 class.safe_to_repeat() && class != self.declared_class(module, op, &decl)
             }) {
@@ -131,8 +152,11 @@ impl ModuleOpsHost {
                         .into(),
                 });
             }
-            let args = serde_json::from_str(request.args.as_str())
-                .map_err(|e| WireError::NeverSent(e.to_string()))?;
+            let args = match token {
+                Some((_, body)) => body.clone(),
+                None => serde_json::from_str(request.args.as_str())
+                    .map_err(|e| WireError::NeverSent(e.to_string()))?,
+            };
             let (flow, args) = if matches!(request.kind, CallKind::OpFor { .. }) {
                 let call: crate::target_scope::TargetCall = serde_json::from_value(args)
                     .map_err(|e| WireError::NeverSent(e.to_string()))?;
@@ -247,6 +271,9 @@ impl Host for ModuleOpsHost {
         self.transport.retain_flow_routes(flow_id, live);
     }
     fn classify(&self, kind: &CallKind) -> CallClass {
+        if matches!(kind, CallKind::Primitive(Primitive::AbilityCall)) {
+            return CallClass::Query;
+        }
         if let CallKind::Op { module, op } | CallKind::OpFor { module, op } = kind
             && let Some(decl) = self.catalog.resolve(module, op).ok().flatten()
         {
@@ -292,7 +319,9 @@ impl RoutingHost {
     }
     fn target(&self, kind: &CallKind) -> Option<&dyn Host> {
         match kind {
-            CallKind::Op { .. } | CallKind::OpFor { .. } => Some(self.ops.as_ref()),
+            CallKind::Op { .. }
+            | CallKind::OpFor { .. }
+            | CallKind::Primitive(Primitive::AbilityCall) => Some(self.ops.as_ref()),
             CallKind::Primitive(
                 Primitive::SinkDigest
                 | Primitive::SinkStatus

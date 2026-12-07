@@ -209,6 +209,32 @@ impl SubcCatalog {
                 op,
             )));
         };
+        self.resolve_entry(module, op, entry)
+    }
+
+    pub(crate) fn resolve_ability(
+        &self,
+        module: &str,
+        token: &str,
+    ) -> Result<(Option<CatalogOp>, bool), WireError> {
+        let catalog = self.transport.cached_catalog_snapshot();
+        let entry = catalog
+            .as_ref()
+            .and_then(|catalog| catalog.module(module))
+            .filter(|entry| entry.provides(token))
+            .ok_or_else(|| WireError::Refused {
+                code: "ability_provider_changed".into(),
+                message: "the bound provider no longer advertises the ability token".into(),
+            })?;
+        self.resolve_entry(module, "ability.call", entry)
+    }
+
+    fn resolve_entry(
+        &self,
+        module: &str,
+        op: &str,
+        entry: &crate::catalog_snapshot::Module,
+    ) -> Result<(Option<CatalogOp>, bool), WireError> {
         let mut found = None;
         for role in &entry.roles {
             let candidate = match role {
@@ -502,6 +528,16 @@ impl SubcCatalog {
     }
 }
 impl Catalog for SubcCatalog {
+    fn cached_provides(&self, module: &str, capability: &str) -> bool {
+        self.transport
+            .cached_catalog_snapshot()
+            .is_some_and(|catalog| {
+                catalog
+                    .module(module)
+                    .is_some_and(|entry| entry.provides(capability))
+            })
+    }
+
     fn resolve_agent_identity(
         &self,
         id: &str,

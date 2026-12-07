@@ -149,6 +149,13 @@ fn pack_manifest_vectors_are_generated_from_real_intake() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../test-vectors/pack-manifest-v1");
     let write = std::env::var_os("BASAL_WRITE_VECTORS").is_some();
+    let output = if write {
+        std::env::var_os("BASAL_VECTORS_OUTPUT_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| root.clone())
+    } else {
+        root.clone()
+    };
     let mut files = vec![("README.md", std::fs::read(root.join("README.md")).unwrap())];
     for (name, value, code, field) in cases() {
         let error = f
@@ -185,10 +192,10 @@ fn pack_manifest_vectors_are_generated_from_real_intake() {
     files.push(("SHA256SUMS", sums.into_bytes()));
     for (name, bytes) in files {
         if write {
-            std::fs::write(root.join(name), &bytes).unwrap();
+            std::fs::write(output.join(name), &bytes).unwrap();
         }
         assert_eq!(
-            std::fs::read(root.join(name)).unwrap_or_default(),
+            std::fs::read(output.join(name)).unwrap_or_default(),
             bytes,
             "{name} drifted; regenerate with BASAL_WRITE_VECTORS=1 RUST_TEST_THREADS=1 cargo test --locked -p basal-module --test pack_manifest pack_manifest_vectors"
         );
@@ -236,21 +243,25 @@ fn pack_manifest_registration_refuses_packages_and_templates() {
 }
 
 #[test]
-fn pack_manifest_stored_dry_run_refuses_without_reapplying_other_intake_policy() {
+fn pack_manifest_stored_dry_run_checks_pack_grammar_without_other_intake_policy() {
     let f = fixture("pack-stored-dry", Options::default());
     let mut value = manifest();
     value.as_object_mut().unwrap().remove("explanation");
     value.as_object_mut().unwrap().remove("audience");
-    seed_stored_version(&f.module.rt, "return 1;", &value.to_string(), false).unwrap();
-    let error = f
+    let script = "try { await sink.digest('$dest:me', {title:'Digest'}); } catch (error) { return error.code; }";
+    seed_stored_version(&f.module.rt, script, &value.to_string(), false).unwrap();
+    let preview = f
         .module
         .handle(
             &Caller::Operator,
             "flow.dry_run",
-            json!({"flow_id":"family-planning"}),
+            json!({"flow_id":"family-planning", "trigger":{}}),
         )
-        .unwrap_err();
-    assert_eq!(error.code, "pack_runtime_unavailable");
+        .unwrap();
+    assert_eq!(
+        preview["summary"]["runs"][0]["result"],
+        "destination_kind_unsupported"
+    );
     value["abilities"][0]["scope"] = json!([]);
     value["id"] = json!("invalid-stored-pack");
     seed_stored_version(&f.module.rt, "return 1;", &value.to_string(), false).unwrap();

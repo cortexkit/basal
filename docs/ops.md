@@ -311,7 +311,13 @@ pack's binding. The binding is not approval and cannot undo a revocation.
   "code_hash": "<hash of the registered script and manifest>",
   "agent_id": "test-agent",
   "abilities": {
-    "cap/calendar.read@1": {"state": "granted", "scope": {"calendars": ["cal-personal"]}}
+    "family_calendar": {
+      "token": "cap/calendar.read@1",
+      "provider": "cerebellum",
+      "state": "granted",
+      "scope": {"calendar": "cal-family"},
+      "ops": ["events.list"]
+    }
   },
   "destinations": {
     "digest": {"kind": "room", "room_id": "room-updates"},
@@ -320,10 +326,12 @@ pack's binding. The binding is not approval and cannot undo a revocation.
 }
 ```
 
-Omit `agent_id` to write the package-wide binding. A scoped binding overrides
-that fallback in full for its agent. Keys in `abilities` are manifest tokens,
-not install-card section keys. Each ability has `state` (`granted`,
-`not_required`, `pending`, or `refused`) and may carry an opaque `scope` value.
+Omit `agent_id` to write the package-wide binding. An agent's binding replaces
+that fallback in full. Keys in `abilities` are the manifest's ability keys,
+not tokens. Each entry repeats the token declared for that key, records the
+provider module name, and has a nonempty `ops` list without duplicates. `state`
+is `granted`, `not_required`, `pending`, or `refused`. An optional `scope`
+object can use only the scope keys declared for the ability.
 Bindings currently accept `room` and `notice` destinations. Each key and kind
 must match a manifest declaration. A notice cap must be `info` or `attention`
 and no higher than its declared cap. Missing entries are allowed, but leave an
@@ -334,7 +342,7 @@ and scope, and `{"applied":false}` if it is unchanged. Other callers receive
 `not_permitted`, or `operator_attestation_required` on a direct route without
 Prefrontal's attestation. Invalid requests use `pack_binding_invalid_params`, and version
 checks use `pack_binding_version_unregistered`, `pack_binding_hash_mismatch`, or
-`pack_binding_not_pack`. An undeclared token or destination key uses
+`pack_binding_not_pack`. An undeclared ability or destination key uses
 `pack_binding_undeclared_ability` or `pack_binding_undeclared_destination`.
 Other target checks use `pack_binding_destination_kind_mismatch`,
 `pack_binding_invalid_room`, or `pack_binding_invalid_severity`.
@@ -524,6 +532,11 @@ The effective manifest substitutes grant and timing placeholders before replayin
 An ordinary-flow request carrying `params` returns `params_require_package`, with `{"field":"params"}`. The ordinary dry runner also refuses stored manifests carrying `params` or `template` with `params_require_package`, naming the field.
 
 Dry run validates the stored manifest under its author with the same self-only rule and `foreign_agent_target` refusal as install, including versions recorded before the rule was enforced.
+
+A stored automation-pack copy always runs in capture mode, even when the
+operator requests `live`. Its trace preserves ability and destination keys,
+not the binding's scope values or concrete targets. When an ability has no
+bound op list, its captured call includes a `note` saying the op wasn't checked.
 
 Reply:
 ```json

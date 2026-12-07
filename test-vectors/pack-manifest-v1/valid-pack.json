@@ -48,7 +48,7 @@
   "reply": {
     "error": {
       "code": "pack_runtime_unavailable",
-      "message": "automation pack runtime is not available yet"
+      "message": "automation packs can only be installed as catalog packages"
     }
   }
 }

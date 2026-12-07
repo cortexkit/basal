@@ -1,8 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::{PackageError, refused};
 use crate::manifest::PACK_RUNTIME_UNAVAILABLE;
@@ -20,22 +20,35 @@ pub struct PackBindingRequest {
 }
 
 #[derive(Deserialize, Serialize, PartialEq)]
-struct Binding {
-    abilities: BTreeMap<String, AbilityBinding>,
-    destinations: BTreeMap<String, BoundDestination>,
+pub(crate) struct Binding {
+    pub(crate) abilities: BTreeMap<String, AbilityBinding>,
+    pub(crate) destinations: BTreeMap<String, BoundDestination>,
 }
 
 #[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-struct AbilityBinding {
-    state: AbilityState,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    scope: Option<Value>,
+pub(crate) struct AbilityBinding {
+    pub(crate) token: String,
+    pub(crate) provider: String,
+    pub(crate) state: AbilityState,
+    #[serde(
+        default,
+        deserialize_with = "decode_scope",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) scope: Option<Map<String, Value>>,
+    pub(crate) ops: Vec<String>,
+}
+
+fn decode_scope<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Map<String, Value>>, D::Error> {
+    Map::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
-enum AbilityState {
+pub(crate) enum AbilityState {
     Granted,
     NotRequired,
     Pending,
@@ -44,17 +57,42 @@ enum AbilityState {
 
 #[derive(Deserialize, Serialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum BoundDestination {
+pub(crate) enum BoundDestination {
     Room { room_id: String },
     Notice { severity_max: String },
 }
 
 impl Binding {
+    pub(crate) fn granted_providers(&self) -> impl Iterator<Item = &str> {
+        self.abilities
+            .values()
+            .filter(|binding| binding.state == AbilityState::Granted)
+            .map(|binding| binding.provider.as_str())
+    }
+
     fn validate(&self, manifest: &Manifest) -> std::result::Result<(), PackageError> {
         let abilities = manifest.abilities.as_deref().unwrap_or_default();
-        for token in self.abilities.keys() {
-            if !abilities.iter().any(|a| a.token == *token) {
+        for (key, bound) in &self.abilities {
+            let Some(declared) = abilities.iter().find(|a| a.key == *key) else {
                 return Err(refused("pack_binding_undeclared_ability"));
+            };
+            let mut seen = BTreeSet::new();
+            if bound.token != declared.token
+                || subc_protocol::module_id::module_id_path_hazard(&bound.provider).is_err()
+                || bound.provider.starts_with('$')
+                || bound.provider.chars().any(char::is_whitespace)
+                || bound.ops.is_empty()
+                || bound.ops.iter().any(|op| {
+                    op.is_empty()
+                        || op.chars().any(|c| c.is_control() || c.is_whitespace())
+                        || !seen.insert(op)
+                })
+                || bound
+                    .scope
+                    .as_ref()
+                    .is_some_and(|scope| scope.keys().any(|key| !declared.scope.contains(key)))
+            {
+                return Err(refused("pack_binding_invalid_params"));
             }
         }
         let destinations = manifest.destinations.as_deref().unwrap_or_default();
@@ -84,7 +122,7 @@ impl Binding {
 
     fn complete(&self, manifest: &Manifest) -> bool {
         manifest.abilities.iter().flatten().all(|ability| {
-            self.abilities.get(&ability.token).is_some_and(|binding| {
+            self.abilities.get(&ability.key).is_some_and(|binding| {
                 matches!(
                     binding.state,
                     AbilityState::Granted | AbilityState::NotRequired
@@ -98,7 +136,7 @@ impl Binding {
     }
 }
 
-fn decode_binding(text: &str) -> Result<Binding> {
+pub(crate) fn decode_binding(text: &str) -> Result<Binding> {
     serde_json::from_str(text).map_err(|e| CoreError::Corrupt(format!("pack binding: {e}")))
 }
 
@@ -106,38 +144,80 @@ fn decode_manifest(text: &str) -> Result<Manifest> {
     Manifest::parse_stored(text).map_err(|e| CoreError::Corrupt(e.to_string()))
 }
 
-/// A scoped binding takes precedence as a whole; an incomplete one must not
-/// borrow a capability or destination from the package-wide binding.
+/// A scoped binding takes precedence as a whole, including when incomplete.
+/// The subquery uses `f` for the flow and `v` for its package version.
+pub(crate) const EFFECTIVE_BINDING: &str = "(SELECT b.binding FROM package_pack_bindings b
+    WHERE b.package=v.package AND b.version=v.version AND b.agent_id IN ('', f.owner)
+    ORDER BY (b.agent_id <> '') DESC LIMIT 1)";
+
+pub(crate) fn for_copy(conn: &Connection, flow: &str, version: u32) -> Result<Option<Binding>> {
+    let text: Option<String> = conn
+        .query_row(
+            &format!(
+                "SELECT {EFFECTIVE_BINDING} FROM flows f
+                JOIN package_versions v ON v.package=f.package
+                WHERE f.flow_id=?1 AND v.version=?2"
+            ),
+            params![flow, version],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    text.as_deref().map(decode_binding).transpose()
+}
+
+pub(crate) fn supports_destination(kind: &str) -> bool {
+    matches!(kind, "room" | "notice")
+}
+
 pub(crate) fn hold_reason(
     conn: &Connection,
     flow: &str,
     version: u32,
 ) -> Result<Option<&'static str>> {
+    Ok(match check_copy(conn, flow, version)? {
+        CopyReadiness::Ready(_) => None,
+        CopyReadiness::Held(reason) => Some(reason),
+    })
+}
+
+pub(crate) enum CopyReadiness {
+    Ready(Option<Binding>),
+    Held(&'static str),
+}
+
+pub(crate) fn check_copy(conn: &Connection, flow: &str, version: u32) -> Result<CopyReadiness> {
     let stored = conn
         .query_row(
-            "SELECT v.manifest, (SELECT b.binding FROM package_pack_bindings b
-           WHERE b.package=v.package AND b.version=v.version AND b.agent_id IN ('', f.owner)
-           ORDER BY (b.agent_id <> '') DESC LIMIT 1)
+            &format!(
+                "SELECT v.manifest, {EFFECTIVE_BINDING}
          FROM flows f JOIN package_versions v ON v.package=f.package
          WHERE f.flow_id=?1 AND v.version=?2
            AND (json_type(v.manifest, '$.abilities') IS NOT NULL
-             OR json_type(v.manifest, '$.destinations') IS NOT NULL)",
+              OR json_type(v.manifest, '$.destinations') IS NOT NULL)"
+            ),
             params![flow, version],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
         )
         .optional()?;
     let Some((manifest, binding)) = stored else {
-        return Ok(None);
+        return Ok(CopyReadiness::Ready(None));
     };
-    let complete = match binding {
-        Some(text) => decode_binding(&text)?.complete(&decode_manifest(&manifest)?),
-        None => false,
-    };
-    Ok(Some(if complete {
-        PACK_RUNTIME_UNAVAILABLE
-    } else {
-        "pack_binding_incomplete"
-    }))
+    let manifest = decode_manifest(&manifest)?;
+    if manifest
+        .destinations
+        .iter()
+        .flatten()
+        .any(|d| !supports_destination(&d.kind))
+    {
+        return Ok(CopyReadiness::Held(PACK_RUNTIME_UNAVAILABLE));
+    }
+    if let Some(binding) = binding.as_deref().map(decode_binding).transpose()?
+        && binding.complete(&manifest)
+    {
+        return Ok(CopyReadiness::Ready(Some(binding)));
+    }
+    Ok(CopyReadiness::Held("pack_binding_incomplete"))
 }
 
 impl Runtime {
