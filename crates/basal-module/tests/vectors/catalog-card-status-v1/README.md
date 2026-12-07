@@ -1,7 +1,7 @@
 # Catalog card status replies, v1
 
 Byte-for-byte copy of Entorhinal's published `catalog.card_status` handler
-replies at tag `catalog-card-status-v1` (commit `2a6488b8`).
+replies at tag `catalog-card-status-v1` (commit `2a648b8b`).
 
 - `records.json`:
   `63bf3a0e545a4a0f2bfd01acf77e83f36997a338f54767c3e2ce9816db336419`
