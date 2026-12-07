@@ -1,0 +1,36 @@
+{
+  "reply": {
+    "result": {
+      "approval": {
+        "card_id": "catalog-install-card",
+        "kind": "catalog_card"
+      },
+      "attempt": null,
+      "card_id": null,
+      "code_hash": "b21b50b1d8b190c3f33ba149dbfa20b6e25d4eae6ae10ddef04399effa83f2c4",
+      "dry_run": null,
+      "new": true,
+      "outcome": "approved",
+      "package": "sample-catalog-review",
+      "state": "approved",
+      "version": 1,
+      "warnings": null
+    }
+  },
+  "request": {
+    "method": "package.register",
+    "params": {
+      "catalog": {
+        "abilities": [],
+        "install_id": "00000000000000000000000000000010",
+        "name": "@example/sample-review",
+        "version": "1.0.0"
+      },
+      "catalog_card": {
+        "card_id": "catalog-install-card"
+      },
+      "manifest": "{\"audience\":{\"id\":\"$self\",\"kind\":\"agent\"},\"explanation\":\"Handles review events for the assigned agent.\",\"id\":\"sample-catalog-review\",\"purpose\":\"Summarize review activity.\",\"sinks\":[{\"agent\":\"$audience\",\"digest_max\":\"silent\"}],\"trigger\":{\"events\":[{\"module\":\"plexus\",\"name\":\"pull_request_review\",\"version\":1}]},\"version\":1}",
+      "script": "return 1;"
+    }
+  }
+}

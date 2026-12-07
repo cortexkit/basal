@@ -59,11 +59,25 @@ fn register(
     agent: Option<&str>,
     facts: &Value,
 ) -> Value {
+    register_with_catalog(f, status, manifest, agent, facts, None)
+}
+
+fn register_with_catalog(
+    f: &Fixture,
+    status: &EntorhinalStatusStandIn,
+    manifest: &Value,
+    agent: Option<&str>,
+    facts: &Value,
+    catalog: Option<Value>,
+) -> Value {
     let mut answer = pinned_reply("card_status_approved");
     answer["facts"]["prefrontal"] = facts.clone();
     *status.0.lock().unwrap() = Some(answer);
 
     let mut params = source(manifest, agent);
+    if let Some(catalog) = catalog {
+        params["catalog"] = catalog;
+    }
     params["catalog_card"] = json!({"card_id": CARD});
     exchange(f, REGISTER, params)
 }
@@ -154,6 +168,31 @@ fn approved(
     capture
 }
 
+fn approved_with_catalog(
+    f: &Fixture,
+    status: &EntorhinalStatusStandIn,
+    manifest: &Value,
+    agent: Option<&str>,
+    preview: &Value,
+    catalog: Value,
+) -> Value {
+    let capture = register_with_catalog(
+        f,
+        status,
+        manifest,
+        agent,
+        &preview["reply"]["result"]["card_facts"],
+        Some(catalog),
+    );
+    let result = &capture["reply"]["result"];
+    assert_eq!(result["outcome"], "approved", "{capture}");
+    assert_eq!(
+        result["approval"],
+        json!({"kind": "catalog_card", "card_id": CARD})
+    );
+    capture
+}
+
 fn exchanges() -> BTreeMap<&'static str, Value> {
     let (f, status, cards) = fixture();
     let first = manifest("sample-review");
@@ -210,6 +249,28 @@ fn exchanges() -> BTreeMap<&'static str, Value> {
     assert_eq!(cards.0.lock().unwrap().len(), 1);
 
     captures.insert("register-mismatch.json", fallback);
+
+    // Prefrontal always sends its synthetic catalog member (install id,
+    // name, version, abilities) alongside the card on package.register.
+    // The install id must not collide with the trigger-pinned ids above.
+    let cataloged = manifest("sample-catalog-review");
+    let cataloged_preview = exchange(&f, PREVIEW, preview_params(&cataloged, None));
+    captures.insert(
+        "register-catalog.json",
+        approved_with_catalog(
+            &f,
+            &status,
+            &cataloged,
+            None,
+            &cataloged_preview,
+            json!({
+                "install_id": "00000000000000000000000000000010",
+                "name": "@example/sample-review",
+                "version": "1.0.0",
+                "abilities": [],
+            }),
+        ),
+    );
     captures.insert("preview-single.json", single);
     captures.insert("preview-multi.json", batch);
     captures.insert("preview-alfonso.json", scoped);
