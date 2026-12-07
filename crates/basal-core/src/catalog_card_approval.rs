@@ -1,7 +1,7 @@
 use super::{PackageError, RegistrationIntake};
-use crate::{cards, install};
+use crate::{cards, install, manifest::Manifest};
 use basal_host::consent::InstallKind;
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::Value;
 
 /// Facts from an approved status read by Basal on its own Entorhinal route.
@@ -14,11 +14,47 @@ pub struct CatalogCardProof {
 
 impl CatalogCardProof {
     pub(super) fn matches(&self, intake: &RegistrationIntake) -> bool {
-        !self.card_id.is_empty()
-            && !self.card_id.contains('\0')
-            && self.agent_id.as_deref() != Some("")
-            && self.facts == intake.card_facts(self.agent_id.as_deref())
+        if self.card_id.is_empty()
+            || self.card_id.contains('\0')
+            || self.agent_id.as_deref() == Some("")
+        {
+            return false;
+        }
+        let expected = intake.card_facts(self.agent_id.as_deref());
+        let Some(flows) = self
+            .facts
+            .as_object()
+            .filter(|fields| fields.len() == 1)
+            .and_then(|fields| fields.get("flows"))
+            .and_then(Value::as_array)
+        else {
+            return self.facts == expected;
+        };
+        let mut matching = flows.iter().filter(|entry| {
+            entry["basal_id"] == expected["basal_id"] && entry["version"] == expected["version"]
+        });
+        // Compare the entire entry, not just its hash: audience and agent still
+        // scope the approval, and a marked entry is not approved by this card.
+        matching.next() == Some(&expected) && matching.next().is_none()
     }
+}
+
+pub(super) fn template_requires_basal_approval(
+    conn: &Connection,
+    manifest: &Manifest,
+    agent: &str,
+) -> rusqlite::Result<bool> {
+    if manifest.params.is_none() {
+        return Ok(false);
+    }
+    let earlier_template: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM package_versions v JOIN package_approvals a USING(package,version)
+          WHERE v.package=?1 AND v.version<?2 AND a.state='approved' AND a.code_hash=v.code_hash
+            AND json_type(v.manifest,'$.params')='object')",
+        params![manifest.id, manifest.version],
+        |r| r.get(0),
+    )?;
+    Ok(!agent.is_empty() || !earlier_template)
 }
 
 pub(super) fn record(
@@ -52,17 +88,8 @@ pub(super) fn record(
     if matches!(filing, cards::Filing::DeferredPersonaOff { .. }) {
         return Ok(None);
     }
-    if manifest.params.is_some() {
-        let earlier_template: bool = tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM package_versions v JOIN package_approvals a USING(package,version)
-              WHERE v.package=?1 AND v.version<?2 AND a.state='approved' AND a.code_hash=v.code_hash
-                AND json_type(v.manifest,'$.params')='object')",
-            params![package, version],
-            |r| r.get(0),
-        )?;
-        if !agent.is_empty() || !earlier_template {
-            return Ok(None);
-        }
+    if template_requires_basal_approval(tx, manifest, agent)? {
+        return Ok(None);
     }
     if agent.is_empty() {
         // Do not supersede a Basal card already open or a persona decision.

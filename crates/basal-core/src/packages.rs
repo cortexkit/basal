@@ -632,6 +632,7 @@ impl Runtime {
         script: &str,
         text: &str,
         agent: Option<&str>,
+        include_approval_requirement: bool,
     ) -> Result<Value, PackageError> {
         let intake = RegistrationIntake::new(script, text)?;
         let manifest = &intake.manifest;
@@ -639,22 +640,33 @@ impl Runtime {
             return Err(refused("invalid_params"));
         }
         let intake_error = manifest.check_for_intake(IntakeKind::CatalogPackage).err();
-        let (_, needs_validation) = self.store().read(|conn| {
+        let (needs_validation, requires_basal_approval) = self.store().read(|conn| {
             Ok((|| {
                 PackageRegistrar::Reconciler(PackageReconciler::Core).check_owner(conn, package)?;
-                registration_needs_validation(
+                let (_, needs_validation) = registration_needs_validation(
                     conn,
                     manifest,
                     &intake.hash,
                     intake_error.as_ref(),
                     None,
-                )
+                )?;
+                let requires_basal_approval = include_approval_requirement
+                    && catalog_card_approval::template_requires_basal_approval(
+                        conn,
+                        manifest,
+                        agent.unwrap_or_default(),
+                    )?;
+                Ok::<_, PackageError>((needs_validation, requires_basal_approval))
             })())
         })??;
         if needs_validation {
             self.validate_package_catalog(manifest)?;
         }
-        Ok(intake.card_facts(agent))
+        let mut facts = intake.card_facts(agent);
+        if requires_basal_approval {
+            facts["requires_basal_approval"] = json!(true);
+        }
+        Ok(facts)
     }
 
     pub fn validate_package_for_card(

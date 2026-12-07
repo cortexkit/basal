@@ -1,11 +1,13 @@
-use super::{Caller, Module, OpError, OpResult, consent_refusal, invalid_params};
+use super::{Caller, CardVersions, Module, OpError, OpResult, consent_refusal, invalid_params};
 use basal_core::card_render::{self, History, Version};
 use basal_core::packages::CatalogCardProof;
 use basal_host::consent::InstallKind;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 
-const MAX_FACT_BYTES: usize = 4 * 1024;
+const MAX_FACT_BYTES: usize = 16_384;
+const MAX_PREVIEW_FLOWS: usize = 64;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -15,6 +17,12 @@ struct Preview {
     manifest: String,
     script: String,
     agent_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchPreview {
+    flows: Vec<Preview>,
 }
 
 #[derive(Deserialize)]
@@ -66,6 +74,37 @@ fn decode_catalog_card(
     })
 }
 
+fn check_fact_size(facts: &Value) -> Result<(), OpError> {
+    if facts.to_string().len() > MAX_FACT_BYTES {
+        return Err(OpError::new(
+            "card_facts_too_large",
+            "card_facts exceeds 16,384 bytes",
+        ));
+    }
+    Ok(())
+}
+
+fn render_section(versions: &CardVersions, catalog: &[Value]) -> Result<String, OpError> {
+    card_render::package_section(
+        Version {
+            manifest_json: &versions.manifest,
+            script: &versions.script,
+        },
+        History {
+            has_earlier_version: versions.earlier,
+            approved: versions
+                .approved
+                .as_ref()
+                .map(|(manifest, script)| Version {
+                    manifest_json: manifest,
+                    script,
+                }),
+        },
+        catalog,
+    )
+    .map_err(|error| OpError::new(error.code, error.message))
+}
+
 impl Module {
     pub(super) fn read_catalog_card(
         &self,
@@ -90,49 +129,82 @@ impl Module {
         if *caller != Caller::Core {
             return Err(OpError::not_permitted("flow.card_preview", caller));
         }
+        if params.get("flows").is_some() {
+            let batch: BatchPreview = serde_json::from_value(params).map_err(invalid_params)?;
+            return self.preview_batch(&batch.flows);
+        }
         let p: Preview = serde_json::from_value(params).map_err(invalid_params)?;
+        let facts = self.preview_facts(&p, false)?;
+        check_fact_size(&facts)?;
+        let versions = self.preview_versions(&p)?;
+        let (_, catalog) = self.consent.install_catalog().map_err(consent_refusal)?;
+        let section = render_section(&versions, &catalog)?;
+        Ok(json!({"card_section":section,"card_facts":facts}))
+    }
+
+    fn preview_batch(&self, flows: &[Preview]) -> OpResult {
+        if !(1..=MAX_PREVIEW_FLOWS).contains(&flows.len()) {
+            return Err(invalid_params("flows must contain 1 to 64 entries"));
+        }
+        let agent = &flows[0].agent_id;
+        if flows.iter().any(|entry| &entry.agent_id != agent) {
+            return Err(OpError::new(
+                "mixed_agent_ids",
+                "all flows must name the same agent_id or omit it",
+            ));
+        }
+        let mut keys = HashSet::with_capacity(flows.len());
+        for entry in flows {
+            if !keys.insert((&entry.package, entry.version)) {
+                return Err(OpError::new(
+                    "duplicate_flow",
+                    "flows must not repeat a package and version",
+                ));
+            }
+        }
+
+        let entries = flows
+            .iter()
+            .map(|entry| self.preview_facts(entry, true))
+            .collect::<Result<Vec<_>, _>>()?;
+        let facts = json!({"flows":entries});
+        check_fact_size(&facts)?;
+
+        let (_, catalog) = self.consent.install_catalog().map_err(consent_refusal)?;
+        let mut parts = Vec::with_capacity(flows.len());
+        for (i, entry) in flows.iter().enumerate() {
+            let mut part = render_section(&self.preview_versions(entry)?, &catalog)?;
+            if facts["flows"][i]["requires_basal_approval"] == true {
+                part.push_str("\nNeeds separate Basal approval.");
+            }
+            parts.push(part);
+        }
+        Ok(json!({"card_section":parts.join("\n\n"),"card_facts":facts}))
+    }
+
+    fn preview_facts(&self, p: &Preview, include_approval_requirement: bool) -> OpResult {
         if p.agent_id.as_deref() == Some("") {
             return Err(invalid_params("agent_id must not be empty"));
         }
-        let facts = self
-            .rt
+        self.rt
             .preview_package_card_facts(
                 &p.package,
                 p.version,
                 &p.script,
                 &p.manifest,
                 p.agent_id.as_deref(),
+                include_approval_requirement,
             )
-            .map_err(|error| self.package_error(error))?;
-        if facts.to_string().len() > MAX_FACT_BYTES {
-            return Err(invalid_params("card_facts exceeds 4 KiB"));
-        }
-        let versions = self.install_filer.card_versions_with_input(
+            .map_err(|error| self.package_error(error))
+    }
+
+    fn preview_versions(&self, p: &Preview) -> Result<CardVersions, OpError> {
+        self.install_filer.card_versions_with_input(
             InstallKind::Package,
             &p.package,
             p.version,
             Some((&p.manifest, &p.script)),
-        )?;
-        let (_, catalog) = self.consent.install_catalog().map_err(consent_refusal)?;
-        let section = card_render::package_section(
-            Version {
-                manifest_json: &versions.manifest,
-                script: &versions.script,
-            },
-            History {
-                has_earlier_version: versions.earlier,
-                approved: versions
-                    .approved
-                    .as_ref()
-                    .map(|(manifest, script)| Version {
-                        manifest_json: manifest,
-                        script,
-                    }),
-            },
-            &catalog,
         )
-        .map_err(|error| OpError::new(error.code, error.message))?;
-        Ok(json!({"card_section":section,"card_facts":facts}))
     }
 }
 
@@ -140,15 +212,19 @@ impl Module {
 mod tests {
     use super::*;
 
-    #[test]
-    fn catalog_card_decoder_reads_all_tagged_status_vectors() {
+    fn pinned_vectors() -> Value {
         // Copy of test-vectors/ck-catalog-v1/card-proof.json from the Prefrontal
-        // repository at commit 7f78c8bd27 (tag ck-catalog-v1-plugin-r2).
-        // SHA-256: 94f2034b45fb2adf7c33f59390e439ce1ff836218e8e38ba661430a653527cc3.
-        let vectors: Value = serde_json::from_str(include_str!(
+        // repository at tag ck-catalog-v1-card-picks-r2.
+        // SHA-256: 9bbecce313cdf4e41019061b15d74e066d52386c7660d1a146558aa35cef6ab1.
+        serde_json::from_str(include_str!(
             "../tests/vectors/ck-catalog-v1/card-proof.json"
         ))
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn catalog_card_decoder_reads_all_tagged_status_vectors() {
+        let vectors = pinned_vectors();
         let replies: Vec<_> = vectors["cases"]
             .as_array()
             .unwrap()
@@ -186,6 +262,35 @@ mod tests {
             } else {
                 assert!(proof.is_none(), "{state}");
             }
+        }
+    }
+
+    #[test]
+    fn catalog_card_decoder_enforces_tagged_size_boundary() {
+        let vectors = pinned_vectors();
+        for (name, bytes, accepted) in [
+            ("card_facts_at_16_kib", 16_384, true),
+            ("card_facts_over_16_kib", 16_385, false),
+        ] {
+            let case = vectors["cases"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|case| case["name"] == name)
+                .unwrap();
+            let facts = &case["reply"]["card_facts"];
+            assert_eq!(facts.to_string().len(), bytes);
+            let proof = decode_catalog_card(
+                CatalogCardSource {
+                    card_id: "vector".into(),
+                },
+                None,
+                json!({
+                    "state":"approved", "subject":{"name":"vector","version":"1"},
+                    "answered_at_ms":1, "facts":{"prefrontal":facts}
+                }),
+            );
+            assert_eq!(proof.is_some(), accepted, "{name}");
         }
     }
 }

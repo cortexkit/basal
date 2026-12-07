@@ -166,8 +166,27 @@ as for `package.register`.
 The section is plain text from Basal's package approval presentation, followed
 by the full JavaScript source in a fenced block. The
 facts carry the BLAKE3 hash of the exact script and manifest, the manifest's
-stored audience (`null` when absent), and the agent id only for a named
-copy. The JSON facts may not exceed 4 KiB. Intake refusals return no section.
+stored audience (`null` when absent), and the agent id only for a named copy.
+
+For a shared install card, pass 1 to 64 entries with the same fields as the
+single-flow request:
+
+```json
+{"flows":[{"package":"string","version":"integer","manifest":"string","script":"string","agent_id?":"string"}]}
+```
+
+The reply contains one `card_section` with one part per flow, and
+`card_facts: {"flows": [...]}` with one facts entry per flow, both in request
+order. A template that needs its own Basal approval is still previewed: its
+part says so, and its facts entry includes `requires_basal_approval: true`.
+This applies to a named copy of a template or a template with no earlier
+approved template version. Packages declaring secrets still require
+`flow.install` and cannot be previewed here.
+
+All entries must name the same `agent_id` or all omit it, otherwise the query
+refuses `mixed_agent_ids`. A repeated `(package, version)` refuses
+`duplicate_flow`. In either request form, facts larger than 16,384 bytes of
+serialized JSON refuse `card_facts_too_large`. A refusal returns no section.
 
 ## package.register
 
@@ -192,7 +211,9 @@ can bind the same version without changing its approval kind.
 
 `catalog_card` asks Basal to read the install card from Entorhinal. Basal accepts
 only an approved card whose `facts.prefrontal` matches those it computes for
-the exact bytes and optional agent id. `agent_id` requires `catalog_card`;
+the exact bytes and optional agent id. On a shared card, Basal checks the entry
+for the registered package and version; a missing entry or an entry marked
+`requires_basal_approval` is not a match. `agent_id` requires `catalog_card`;
 when omitted, the card facts must also omit it. A match can approve a package
 version only for that agent, or package-wide when unbound. The reply then
 reports `approval:{kind:"catalog_card",card_id:"string"}` and a null top-level

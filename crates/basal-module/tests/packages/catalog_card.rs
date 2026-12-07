@@ -398,6 +398,13 @@ fn facts(m: &Value, agent: Option<&str>) -> Value {
     facts
 }
 
+fn preview_input(m: &Value, agent: Option<&str>) -> Value {
+    let mut input = request(m, agent, false);
+    input["package"] = m["id"].clone();
+    input["version"] = m["version"].clone();
+    input
+}
+
 fn answer(state: &str, proof: Value) -> Value {
     json!({"state":state,"subject":{"name":"@example/flow","version":"1.0.0"},"answered_at_ms":1,"facts":{"prefrontal":proof}})
 }
@@ -432,9 +439,7 @@ fn ensure(f: &Fixture, agent: &str) -> Result<Value, basal_module::ops::OpError>
 fn catalog_preview_uses_the_basal_presentation_without_registering() {
     let (f, _, cards) = setup("catalog-preview");
     let m = manifest(1);
-    let mut input = request(&m, Some(OWNER), false);
-    input["package"] = m["id"].clone();
-    input["version"] = m["version"].clone();
+    let input = preview_input(&m, Some(OWNER));
     let preview = f
         .module
         .handle(&Caller::Core, "flow.card_preview", input.clone())
@@ -491,13 +496,128 @@ fn catalog_preview_uses_the_basal_presentation_without_registering() {
         "Source (JavaScript)\n````javascript\n{}````",
         card["source"]["text"].as_str().unwrap(),
     ));
-    assert_eq!(preview["card_section"], lines.join("\n"));
+    assert_eq!(
+        preview.to_string(),
+        json!({"card_section":lines.join("\n"),"card_facts":facts(&m, Some(OWNER))}).to_string()
+    );
     assert!(
         lines
             .join("\n")
             .starts_with("New flow\nInstall dark wake?\n")
     );
     println!("sample preview: {} bytes", lines.join("\n").len());
+}
+
+#[test]
+fn catalog_preview_and_register_share_one_card_in_request_order() {
+    let (f, status, cards) = setup("catalog-preview-batch");
+    let first = manifest(1);
+    let mut template = manifest(1);
+    template["id"] = json!("bounded-template");
+    template["params"] = json!({"count":{"type":"integer","min":1,"max":2}});
+    template["template"] = json!({"max_per_agent":1,"max_lifetime":"1h"});
+    let mut last = manifest(1);
+    last["id"] = json!("alpha-flow");
+    let inputs = [&first, &template, &last].map(|m| preview_input(m, Some(OWNER)));
+    let preview = |input| f.module.handle(&Caller::Core, "flow.card_preview", input);
+    let batch = preview(json!({"flows":inputs})).unwrap();
+    let [a, b, c] = inputs.map(|input| {
+        preview(input).unwrap()["card_section"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    });
+    assert_eq!(
+        batch["card_section"],
+        format!("{a}\n\n{b}\nNeeds separate Basal approval.\n\n{c}")
+    );
+    let mut template_facts = facts(&template, Some(OWNER));
+    template_facts["requires_basal_approval"] = json!(true);
+    assert_eq!(
+        batch["card_facts"],
+        json!({"flows":[facts(&first, Some(OWNER)),template_facts,facts(&last, Some(OWNER))]})
+    );
+    for m in [&first, &template, &last] {
+        assert!(
+            f.module
+                .rt
+                .get_package(m["id"].as_str().unwrap(), 1)
+                .is_err()
+        );
+    }
+    assert!(cards.0.lock().unwrap().is_empty());
+
+    *status.0.lock().unwrap() = Some(answer("approved", batch["card_facts"].clone()));
+    for m in [&last, &first] {
+        assert_eq!(
+            register(&f, m, Some(OWNER), true)["approval"],
+            json!({"kind":"catalog_card","card_id":CARD})
+        );
+    }
+    assert!(cards.0.lock().unwrap().is_empty());
+    assert_eq!(
+        register(&f, &template, Some(OWNER), true)["outcome"],
+        "card_raised"
+    );
+    assert_eq!(cards.0.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn catalog_preview_rejects_mixed_agents_duplicates_and_bad_flow_counts() {
+    let (f, _, _) = setup("catalog-preview-batch-invalid");
+    let first = manifest(1);
+    let mut second = manifest(1);
+    second["id"] = json!("second-flow");
+    let code = |flows| {
+        f.module
+            .handle(&Caller::Core, "flow.card_preview", json!({"flows":flows}))
+            .unwrap_err()
+            .code
+    };
+    let named = preview_input(&first, Some(OWNER));
+    for agent in [Some(OTHER), None] {
+        assert_eq!(
+            code(vec![named.clone(), preview_input(&second, agent)]),
+            "mixed_agent_ids"
+        );
+    }
+    assert_eq!(code(vec![named.clone(), named.clone()]), "duplicate_flow");
+    assert_eq!(code(vec![]), "invalid_params");
+    assert_eq!(code(vec![named; 65]), "invalid_params");
+}
+
+#[test]
+fn catalog_preview_enforces_the_serialized_batch_facts_limit() {
+    let (f, status, cards) = setup("catalog-preview-batch-size");
+    let m = manifest(1);
+    let base = json!({"flows":[facts(&m, Some(""))]}).to_string().len();
+    let at_cap = "a".repeat(16_384 - base);
+    let over_cap = format!("{at_cap}a");
+    let preview = |agent| {
+        f.module.handle(
+            &Caller::Core,
+            "flow.card_preview",
+            json!({"flows":[preview_input(&m, Some(agent))]}),
+        )
+    };
+    let proof = preview(&at_cap).unwrap()["card_facts"].clone();
+    assert_eq!(proof.to_string().len(), 16_384);
+    assert_eq!(preview(&over_cap).unwrap_err().code, "card_facts_too_large");
+
+    *status.0.lock().unwrap() = Some(answer(
+        "approved",
+        json!({"flows":[facts(&m, Some(&over_cap))]}),
+    ));
+    assert_eq!(
+        register(&f, &m, Some(&over_cap), true)["outcome"],
+        "card_raised"
+    );
+    *status.0.lock().unwrap() = Some(answer("approved", proof));
+    assert_eq!(
+        register(&f, &m, Some(&at_cap), true)["approval"]["kind"],
+        "catalog_card"
+    );
+    assert_eq!(cards.0.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -681,6 +801,49 @@ fn catalog_card_unusable_proofs_fall_back_to_basal() {
 }
 
 #[test]
+fn catalog_card_batch_checks_identity_bytes_and_scope_before_approving() {
+    let (f, status, cards) = setup("catalog-batch-mismatch");
+    for (index, case) in [
+        "missing",
+        "version",
+        "code_hash",
+        "audience",
+        "agent_id",
+        "duplicate",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut m = manifest(1);
+        m["id"] = json!(format!("batch-{index}"));
+        let proof = facts(&m, Some(OWNER));
+        let mut other = proof.clone();
+        other["basal_id"] = json!("other-flow");
+        let mut entry = proof.clone();
+        let mut flows = vec![other];
+        match case {
+            "missing" => {}
+            "duplicate" => flows.extend([entry, proof]),
+            "version" => {
+                entry["version"] = json!(2);
+                flows.push(entry);
+            }
+            field => {
+                entry[field] = json!("mismatch");
+                flows.push(entry);
+            }
+        }
+        *status.0.lock().unwrap() = Some(answer("approved", json!({"flows":flows})));
+        assert_eq!(
+            register(&f, &m, Some(OWNER), true)["outcome"],
+            "card_raised",
+            "{case}"
+        );
+        assert_eq!(cards.0.lock().unwrap().len(), index + 1, "{case}");
+    }
+}
+
+#[test]
 fn catalog_card_template_needs_an_earlier_approved_template_and_an_unbound_proof() {
     let (f, status, cards) = setup("catalog-template");
     let apply = |m: &Value, agent| {
@@ -693,6 +856,17 @@ fn catalog_card_template_needs_an_earlier_approved_template_and_an_unbound_proof
     m["params"] = json!({"count":{"type":"integer","min":1,"max":2}});
     m["template"] = json!({"max_per_agent":1,"max_lifetime":"1h"});
     m["changes"] = json!("Introduce a bounded template.");
+    let preview = |m: &Value, agent| {
+        f.module
+            .handle(
+                &Caller::Core,
+                "flow.card_preview",
+                json!({"flows":[preview_input(m, agent)]}),
+            )
+            .unwrap()["card_facts"]["flows"][0]
+            .clone()
+    };
+    assert_eq!(preview(&m, None)["requires_basal_approval"], true);
     assert_eq!(
         apply(&m, None)["outcome"],
         "card_raised",
@@ -706,12 +880,14 @@ fn catalog_card_template_needs_an_earlier_approved_template_and_an_unbound_proof
     );
     f.module.rt.approve_package_fixture("dark-wake", 2).unwrap();
     m["version"] = json!(4);
+    assert_eq!(preview(&m, Some(OWNER))["requires_basal_approval"], true);
     assert_eq!(
         apply(&m, Some(OWNER))["outcome"],
         "card_raised",
         "bound template proof"
     );
     m["version"] = json!(5);
+    assert_eq!(preview(&m, None), facts(&m, None));
     assert_eq!(apply(&m, None)["approval"]["kind"], "catalog_card");
     assert_eq!(cards.0.lock().unwrap().len(), 3);
 }
