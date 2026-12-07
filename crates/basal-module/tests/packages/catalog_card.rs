@@ -1,3 +1,6 @@
+#[path = "catalog_card_vectors.rs"]
+mod vectors;
+
 use super::{OWNER, manifest};
 use crate::common::{Fixture, Options, fixture};
 use basal_core::ids::{code_hash, hex};
@@ -366,17 +369,25 @@ fn setup(tag: &str) -> (Fixture, Arc<EntorhinalStatusStandIn>, Arc<BasalCards>) 
     let f = fixture(
         tag,
         Options {
-            hosts: Some(Hosts {
-                transport: status.clone(),
-                host: Arc::new(MockHost::new()),
-                consent: cards.clone(),
-                catalog: Arc::new(catalog),
-                hooks: Arc::new(basal_core::NoHooks),
-            }),
+            hosts: Some(catalog_hosts(status.clone(), cards.clone(), catalog)),
             ..Options::default()
         },
     );
     (f, status, cards)
+}
+
+fn catalog_hosts(
+    status: Arc<EntorhinalStatusStandIn>,
+    cards: Arc<BasalCards>,
+    catalog: MockCatalog,
+) -> Hosts {
+    Hosts {
+        transport: status,
+        host: Arc::new(MockHost::new()),
+        consent: cards,
+        catalog: Arc::new(catalog),
+        hooks: Arc::new(basal_core::NoHooks),
+    }
 }
 
 fn request(m: &Value, agent: Option<&str>, source: bool) -> Value {

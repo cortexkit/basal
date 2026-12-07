@@ -1,0 +1,27 @@
+{
+  "reply": {
+    "result": {
+      "attempt": 1,
+      "card_id": "card:sample-review-mismatch:v1:e31c5f48b0978119",
+      "code_hash": "e31c5f48b0978119f9adb55c948758d7b24dcc9113d0fc35bd62756cfdd1703f",
+      "dry_run": null,
+      "install_id": "00000000000000000000000000000004",
+      "new": true,
+      "outcome": "card_raised",
+      "package": "sample-review-mismatch",
+      "state": "pending",
+      "version": 1,
+      "warnings": null
+    }
+  },
+  "request": {
+    "method": "package.register",
+    "params": {
+      "catalog_card": {
+        "card_id": "catalog-install-card"
+      },
+      "manifest": "{\"audience\":{\"id\":\"$self\",\"kind\":\"agent\"},\"explanation\":\"Handles review events for the assigned agent.\",\"id\":\"sample-review-mismatch\",\"purpose\":\"Summarize review activity.\",\"sinks\":[{\"agent\":\"$audience\",\"digest_max\":\"silent\"}],\"trigger\":{\"events\":[{\"module\":\"plexus\",\"name\":\"pull_request_review\",\"version\":1}]},\"version\":1}",
+      "script": "return 1;"
+    }
+  }
+}

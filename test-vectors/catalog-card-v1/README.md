@@ -1,0 +1,37 @@
+# Catalog card vectors (v1)
+
+Each JSON file is a `{request, reply}` exchange with Basal's real management
+op dispatch as the core caller `reserved:prefrontal`. `request` is the JSON
+body (`method` and `params`). Successful replies show the management response
+body (`result`); refusals record the protocol error as `reply.error`, not as a
+successful response body. The exchange files are pretty-printed JSON; they do
+not include transport framing. All package, card, and agent IDs are synthetic.
+
+| File | Exchange |
+| --- | --- |
+| `preview-single.json` | Preview a plain catalog flow; facts are a single object. |
+| `preview-multi.json` | Preview two flows and a template in request order. The template entry has `requires_basal_approval: true`. |
+| `preview-mixed-agent-ids.json` | Reject a batch that names two different agents. |
+| `preview-duplicate-flow.json` | Reject a batch that repeats a package and version. |
+| `preview-card-facts-too-large.json` | Reject serialized facts larger than 16,384 bytes. The long synthetic agent ID keeps the manifest small. |
+| `preview-secrets.json` | Reject the presence of a `secrets` field at catalog intake, even when it is empty. |
+| `register-single-approved.json` | Approve a package using the single-flow facts. |
+| `register-multi-approved.json` | Approve the second flow using the batch facts. |
+| `register-mismatch.json` | Refuse catalog approval when the approved proof's code hash differs. Registration still succeeds with `outcome: "card_raised"`: Basal files its own card. |
+| `preview-alfonso.json` | Preview for a synthetic Alfonso agent; `agent_id` is in the request and facts. |
+| `register-alfonso-approved.json` | Approve only that agent's copy using the scoped facts and `agent_id`. |
+
+For registration, a stand-in returns the approved Entorhinal status shape from
+`crates/basal-module/tests/vectors/ck-catalog-v1/card-proof.json`. Its
+`facts.prefrontal` comes from the matching preview (with the code hash changed
+for the mismatch). For that one fallback, the harness pins the install ID in
+the test store before Basal files the card. The handler replies are not edited
+after dispatch.
+
+`SHA256SUMS` covers the eleven exchange files. Regenerate them with:
+
+```sh
+BASAL_WRITE_VECTORS=1 RUST_TEST_THREADS=1 cargo test --locked -p basal-module --test packages catalog_card::vectors::catalog_card_vectors_match_real_dispatch_and_sha256sums -- --exact
+```
+
+Run the same command without `BASAL_WRITE_VECTORS=1` to check for drift.

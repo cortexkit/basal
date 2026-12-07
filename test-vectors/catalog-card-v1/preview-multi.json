@@ -1,0 +1,64 @@
+{
+  "reply": {
+    "result": {
+      "card_facts": {
+        "flows": [
+          {
+            "audience": {
+              "id": "$self",
+              "kind": "agent"
+            },
+            "basal_id": "sample-review",
+            "code_hash": "8dc9c57fcb06ee8d89636b3d0c4ef289f1b20e3bbd1a52e6b54a5bdde0021b0d",
+            "version": 1
+          },
+          {
+            "audience": {
+              "id": "$self",
+              "kind": "agent"
+            },
+            "basal_id": "sample-follow-up",
+            "code_hash": "3f8962c577dbaebab559ae4b23dbc2ca60eca46fb5f63ed64f4aa2d400ffa3e2",
+            "version": 1
+          },
+          {
+            "audience": {
+              "id": "$self",
+              "kind": "agent"
+            },
+            "basal_id": "sample-review-template",
+            "code_hash": "1e18af7b96d4ec888d224f8833a9951d064dcfbf02f77b95a71880ea851d8be0",
+            "requires_basal_approval": true,
+            "version": 1
+          }
+        ]
+      },
+      "card_section": "New flow\nInstall sample review?\nCode hash: 8dc9c57fcb06ee8d89636b3d0c4ef289f1b20e3bbd1a52e6b54a5bdde0021b0d\nAudience: agent $self\nActs for at most: 64 agents per run\nPackage: sample-review\nVersion: 1\nSends digests to: An agent in that audience, chosen per write, kept silent, never wakes it\nRuns as: This flow runs as each agent whose persona lists it. Agent-scoped grants apply to this agent's own data only.\nWhat it does: Handles review events for the assigned agent.\nplexus doesn't send its pull_request_review event yet, so this flow won't run until it does.\nRuns: When plexus sends its pull_request_review event\nCan read: Nothing\nCan change: Nothing\nNotifies: An agent in its audience, quietly\nSource (JavaScript)\n```javascript\nreturn 1;\n```\n\nNew flow\nInstall sample follow up?\nCode hash: 3f8962c577dbaebab559ae4b23dbc2ca60eca46fb5f63ed64f4aa2d400ffa3e2\nAudience: agent $self\nActs for at most: 64 agents per run\nPackage: sample-follow-up\nVersion: 1\nSends digests to: An agent in that audience, chosen per write, kept silent, never wakes it\nRuns as: This flow runs as each agent whose persona lists it. Agent-scoped grants apply to this agent's own data only.\nWhat it does: Handles review events for the assigned agent.\nplexus doesn't send its pull_request_review event yet, so this flow won't run until it does.\nRuns: When plexus sends its pull_request_review event\nCan read: Nothing\nCan change: Nothing\nNotifies: An agent in its audience, quietly\nSource (JavaScript)\n```javascript\nreturn 1;\n```\n\nNew template\nInstall sample review template?\nCode hash: 1e18af7b96d4ec888d224f8833a9951d064dcfbf02f77b95a71880ea851d8be0\nAudience: agent $self\nActs for at most: 64 agents per run\nPackage: sample-review-template\nVersion: 1\nSends digests to: An agent in that audience, chosen per write, kept silent, never wakes it\nParameter count: A whole number from 1 to 2\nInstances per agent: At most 1\nInstance lifetime: Up to 1 hour\nRuns as: This flow runs as each agent whose persona lists it. Agent-scoped grants apply to this agent's own data only.\nWhat it does: Handles review events for the assigned agent.\nplexus doesn't send its pull_request_review event yet, so this flow won't run until it does.\nRuns: When plexus sends its pull_request_review event\nCan read: Nothing\nCan change: Nothing\nNotifies: An agent in its audience, quietly\nSource (JavaScript)\n```javascript\nreturn 1;\n```\nNeeds separate Basal approval."
+    }
+  },
+  "request": {
+    "method": "flow.card_preview",
+    "params": {
+      "flows": [
+        {
+          "manifest": "{\"audience\":{\"id\":\"$self\",\"kind\":\"agent\"},\"explanation\":\"Handles review events for the assigned agent.\",\"id\":\"sample-review\",\"purpose\":\"Summarize review activity.\",\"sinks\":[{\"agent\":\"$audience\",\"digest_max\":\"silent\"}],\"trigger\":{\"events\":[{\"module\":\"plexus\",\"name\":\"pull_request_review\",\"version\":1}]},\"version\":1}",
+          "package": "sample-review",
+          "script": "return 1;",
+          "version": 1
+        },
+        {
+          "manifest": "{\"audience\":{\"id\":\"$self\",\"kind\":\"agent\"},\"explanation\":\"Handles review events for the assigned agent.\",\"id\":\"sample-follow-up\",\"purpose\":\"Summarize review activity.\",\"sinks\":[{\"agent\":\"$audience\",\"digest_max\":\"silent\"}],\"trigger\":{\"events\":[{\"module\":\"plexus\",\"name\":\"pull_request_review\",\"version\":1}]},\"version\":1}",
+          "package": "sample-follow-up",
+          "script": "return 1;",
+          "version": 1
+        },
+        {
+          "manifest": "{\"audience\":{\"id\":\"$self\",\"kind\":\"agent\"},\"explanation\":\"Handles review events for the assigned agent.\",\"id\":\"sample-review-template\",\"params\":{\"count\":{\"max\":2,\"min\":1,\"type\":\"integer\"}},\"purpose\":\"Summarize review activity.\",\"sinks\":[{\"agent\":\"$audience\",\"digest_max\":\"silent\"}],\"template\":{\"max_lifetime\":\"1h\",\"max_per_agent\":1},\"trigger\":{\"events\":[{\"module\":\"plexus\",\"name\":\"pull_request_review\",\"version\":1}]},\"version\":1}",
+          "package": "sample-review-template",
+          "script": "return 1;",
+          "version": 1
+        }
+      ]
+    }
+  }
+}
