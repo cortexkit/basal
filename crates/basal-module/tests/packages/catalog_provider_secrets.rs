@@ -57,28 +57,29 @@ fn provider_intake_distinguishes_catalog_and_own_secrets() {
         .unwrap()
         .remove("provider");
     named["secrets"][0]["name"] = json!("my-github-key");
-    assert!(basal_core::manifest::Manifest::parse_ordinary(&named.to_string()).is_ok());
+    let mut credential = named.clone();
+    credential["secrets"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("name");
+    credential["secrets"][0]["credential"] = json!("Key:GH.entry_1-v2");
+    for ordinary in [&named, &provider, &credential] {
+        assert!(basal_core::manifest::Manifest::parse_ordinary(&ordinary.to_string()).is_ok());
+    }
     assert!(basal_core::manifest::Manifest::parse_stored(&provider.to_string()).is_ok());
-    let error = f
-        .module
-        .handle(
-            &Caller::Operator,
-            "flow.install",
-            request(&provider, None, false),
-        )
-        .unwrap_err();
-    assert_eq!(error.code, "secret_provider_catalog_only");
-    for (op, input) in [
-        (
-            "flow.card_preview",
-            connect(preview_input(&named, Some(OWNER))),
-        ),
-        ("package.register", register_input(&named, Some(OWNER))),
+    for (manifest, code) in [
+        (&named, "secret_name_not_allowed_in_catalog"),
+        (&credential, "secret_credential_not_allowed_in_catalog"),
     ] {
-        assert_eq!(
-            call(&f, op, input).unwrap_err().code,
-            "secret_name_not_allowed_in_catalog"
-        );
+        for (op, input) in [
+            (
+                "flow.card_preview",
+                connect(preview_input(manifest, Some(OWNER))),
+            ),
+            ("package.register", register_input(manifest, Some(OWNER))),
+        ] {
+            assert_eq!(call(&f, op, input).unwrap_err().code, code);
+        }
     }
     let mut catalog_without_card = register_input(&provider, None);
     catalog_without_card
@@ -89,7 +90,7 @@ fn provider_intake_distinguishes_catalog_and_own_secrets() {
         call(&f, "package.register", catalog_without_card)
             .unwrap_err()
             .code,
-        "secret_provider_catalog_only"
+        "secrets_require_flow_install"
     );
     for (op, input) in [
         ("flow.card_preview", connect(preview_input(&provider, None))),
@@ -150,6 +151,40 @@ fn provider_intake_distinguishes_catalog_and_own_secrets() {
     );
     assert!(status.1.lock().unwrap().is_empty());
     assert!(cards.0.lock().unwrap().is_empty());
+}
+
+#[test]
+fn provider_intake_checks_credential_ids_and_exactly_one_selector() {
+    use basal_core::manifest::Manifest;
+
+    let mut m = provider_manifest(1);
+    m["secrets"][0].as_object_mut().unwrap().remove("provider");
+    for id in ["".to_owned(), "x".repeat(129), "a/b".into(), "a é".into()] {
+        m["secrets"][0]["credential"] = json!(id);
+        assert!(Manifest::parse_ordinary(&m.to_string()).is_err(), "{id:?}");
+    }
+    for id in [":".to_owned(), ":".repeat(128)] {
+        m["secrets"][0]["credential"] = json!(id);
+        assert!(Manifest::parse_ordinary(&m.to_string()).is_ok(), "{id:?}");
+    }
+    for fields in [
+        vec![],
+        vec!["name", "provider"],
+        vec!["name", "credential"],
+        vec!["provider", "credential"],
+        vec!["name", "provider", "credential"],
+    ] {
+        let mut m = m.clone();
+        let declaration = m["secrets"][0].as_object_mut().unwrap();
+        declaration.remove("credential");
+        for &field in &fields {
+            declaration.insert(field.into(), json!("key"));
+        }
+        assert!(
+            Manifest::parse_ordinary(&m.to_string()).is_err(),
+            "{fields:?}"
+        );
+    }
 }
 
 #[test]

@@ -9,18 +9,24 @@ const response = await net.fetch('https://api.github.com/repos/example/project/i
 });
 ```
 
-`secret` names an entry in the approved manifest's `secrets`: its `name` for
-an ordinary flow, or its `provider` (for example `secret: 'github'`) for a
-catalog flow. The script never receives the key. Basal checks the declaration, URL (scheme, host, port and
-whole-segment path prefix) and method before contacting claustrum. An undeclared
-name gives `secret_not_declared`; a target or method outside the declaration
-gives `secret_out_of_scope`. Ordinary network grants still apply. A script still
-cannot set `Authorization`, cookies or other protected headers itself.
+`secret` is the value of the entry's `name`, `provider`, or `credential` in the
+approved manifest's `secrets`. For example, use `secret: 'github'` for
+`"provider": "github"`, or pass the exact Sign-ins & keys id for a `credential`
+entry. Catalog flows use `provider`; ordinary flows can use any of the three.
+The script never receives the key. Basal checks the declaration, URL (scheme,
+host, port and whole-segment path prefix) and method before contacting claustrum.
+An undeclared reference gives `secret_not_declared`; a target or method outside
+the declaration gives `secret_out_of_scope`. Ordinary network grants still apply.
+A script cannot set `Authorization`, cookies or other protected headers itself.
 
-Basal describes the flow's live scope and relays the daemon's complete stamp,
-unchanged, to `claustrum secret.use` on its own management route. A scope that
-is not ready gives `no_flow_scope`, just like ordinary operations: basal retries
-a not-ready scope for up to 60 s before refusing. The call remains provably
+Basal calls `claustrum secret.use` as the flow's host, forwarding the daemon's
+complete live scope stamp unchanged. When the
+request has a nonempty query, basal passes it to the vault as `target.query`,
+exactly as sent and without the `?`, for the token scope. For an empty or absent
+query, basal omits `target.query`. The query is not part of the manifest's
+`target.path` match. A scope that is not ready gives `no_flow_scope`, just like
+ordinary operations: basal retries a not-ready scope for up to 60 s before
+refusing. The call remains provably
 unsent, and the run's deadline also bounds the wait.
 An epoch change gives `scope_changed` and follows ordinary scope-change retry
 handling. An otherwise ready stamp with missing identity attributes gives

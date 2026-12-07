@@ -325,6 +325,8 @@ pub struct Secret {
     name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    credential: Option<String>,
     pub target: Target,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub methods: Option<Vec<String>>,
@@ -337,6 +339,8 @@ struct SecretWire {
     name: Option<String>,
     #[serde(default, deserialize_with = "decode_key")]
     provider: Option<String>,
+    #[serde(default, deserialize_with = "decode_key")]
+    credential: Option<String>,
     target: Target,
     #[serde(default, deserialize_with = "decode_methods")]
     methods: Option<Vec<String>>,
@@ -346,12 +350,16 @@ impl TryFrom<SecretWire> for Secret {
     type Error = &'static str;
 
     fn try_from(wire: SecretWire) -> Result<Self, Self::Error> {
-        if wire.name.is_some() == wire.provider.is_some() {
-            return Err("a secret declares exactly one of name and provider");
+        if !matches!(
+            (&wire.name, &wire.provider, &wire.credential),
+            (Some(_), None, None) | (None, Some(_), None) | (None, None, Some(_))
+        ) {
+            return Err("a secret declares exactly one of name, provider, or credential");
         }
         Ok(Self {
             name: wire.name,
             provider: wire.provider,
+            credential: wire.credential,
             target: wire.target,
             methods: wire.methods,
         })
@@ -401,6 +409,13 @@ pub fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
+pub(crate) fn valid_credential(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b":._-".contains(&b))
+}
+
 pub fn valid_method(method: &str) -> bool {
     (1..=16).contains(&method.len()) && method.bytes().all(|b| b.is_ascii_uppercase())
 }
@@ -441,18 +456,36 @@ impl Secret {
         self.provider.as_deref()
     }
 
+    pub fn credential(&self) -> Option<&str> {
+        self.credential.as_deref()
+    }
+
     pub fn key(&self) -> &str {
-        self.name
-            .as_deref()
-            .or(self.provider())
-            .expect("a decoded secret always has one key")
+        self.selector().1
+    }
+
+    pub(crate) fn selector(&self) -> (&'static str, &str) {
+        if let Some(provider) = self.provider() {
+            ("provider", provider)
+        } else if let Some(credential) = self.credential() {
+            ("credential", credential)
+        } else {
+            (
+                "name",
+                self.name.as_deref().expect("a decoded secret has one key"),
+            )
+        }
     }
 
     pub fn valid(&self) -> bool {
-        let key = self.key();
-        if !valid_name(key)
-            || (self.provider.is_some() && key.bytes().any(|b| b.is_ascii_uppercase()))
-        {
+        let valid_key = if let Some(credential) = self.credential() {
+            valid_credential(credential)
+        } else if let Some(provider) = self.provider() {
+            valid_name(provider) && !provider.bytes().any(|b| b.is_ascii_uppercase())
+        } else {
+            valid_name(self.key())
+        };
+        if !valid_key {
             return false;
         }
         match &self.target {

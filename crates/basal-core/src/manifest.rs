@@ -1142,6 +1142,17 @@ impl Manifest {
                 .secrets
                 .iter()
                 .flatten()
+                .any(|secret| secret.credential().is_some())
+            {
+                return Err(ManifestError::SecretIntake {
+                    code: "secret_credential_not_allowed_in_catalog",
+                    reason: "catalog manifests must declare secrets by provider, not by credential id",
+                });
+            }
+            if self
+                .secrets
+                .iter()
+                .flatten()
                 .any(|secret| secret.provider().is_none())
             {
                 return Err(ManifestError::SecretIntake {
@@ -1149,11 +1160,6 @@ impl Manifest {
                     reason: "catalog manifests must declare secrets by provider, not by vault name",
                 });
             }
-        } else if self.has_provider_secrets() {
-            return Err(ManifestError::SecretIntake {
-                code: "secret_provider_catalog_only",
-                reason: "provider-form secrets require catalog card intake",
-            });
         }
         if matches!(kind, IntakeKind::Package | IntakeKind::CatalogPackage) {
             if !matches!(kind, IntakeKind::CatalogPackage)

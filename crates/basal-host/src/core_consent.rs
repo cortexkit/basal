@@ -1060,7 +1060,11 @@ impl Consent for CoreConsent {
         secret: &Value,
     ) -> Result<PreparedStatement, ConsentError> {
         use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-        let mut request = json!({"name":secret["name"],"flow":flow,"target":secret["target"]});
+        let (field, key) = ["name", "provider", "credential"]
+            .into_iter()
+            .find_map(|field| secret[field].as_str().map(|key| (field, key)))
+            .ok_or_else(|| ConsentError::Unavailable("missing vault reference".into()))?;
+        let mut request = json!({(field):key,"flow":flow,"target":secret["target"]});
         if let Some(methods) = secret.get("methods") {
             request["methods"] = methods.clone();
         }
@@ -1069,8 +1073,20 @@ impl Consent for CoreConsent {
             .transport
             .management("claustrum", "secret.request_flow_approval", request)
             .map_err(vault_statement_error)?;
-        let malformed =
-            || ConsentError::Unavailable("vault returned an unreadable flow statement".into());
+        let malformed = || {
+            if field == "provider" {
+                ConsentError::Secret {
+                    code: reply["code"]
+                        .as_str()
+                        .filter(|code| !code.is_empty())
+                        .unwrap_or("secret_vault_choice_required")
+                        .into(),
+                    retryable: false,
+                }
+            } else {
+                ConsentError::Unavailable("vault returned an unreadable flow statement".into())
+            }
+        };
         if reply["status"] != "approval_required" {
             return Err(malformed());
         }
