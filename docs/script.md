@@ -230,8 +230,10 @@ existing shape.
 For a capture-mode dry run, supply the complete synthetic `{event: {...}}`
 value above as the `flow.dry_run` request's `trigger`. The supplied `body` is
 already a JSON value, not stored text; it is delivered without a live body
-lookup or any other live call. When a synthetic event payload omits `kind`, basal adds `"kind": "event"`, matching a live event run. Synthetic dry-run triggers exercise script logic,
-not live notice admission. Optional `trigger.events[].match` filters skip
+lookup or any other live call. When a synthetic event payload omits `kind`, basal adds `"kind": "event"`, matching a live event run.
+If the publisher declares a body schema for that module, event name, and version, Basal checks the sample body before running. A mismatch returns `trigger_body_invalid` with the first failing path as a JSON Pointer. Basal uses JSON Schema draft 2020-12 with same-document fragment references only, and does not assert formats such as `email`. If Basal cannot compile the schema, the dry run continues with a warning that names the event and explains why validation was skipped. Real event deliveries are not checked against the schema.
+
+Synthetic dry-run triggers exercise script logic, not live notice admission. Optional `trigger.events[].match` filters skip
 non-matching notices before any run, body lookup, receipt or backlog entry, and
 count skips in `filtered_out` health. Patterns use only `*` (including across
 `/`); `repo` compares ASCII-case-insensitively, other headers exactly, and every

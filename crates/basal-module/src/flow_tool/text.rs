@@ -312,6 +312,13 @@ pub(super) fn events(groups: &[EventGroup<'_>], requested: Option<&str>) -> Stri
                 event.headers.join(", ")
             };
             let _ = writeln!(text, " (filter headers: {headers})");
+            if let Some(schema) = &event.body_schema {
+                let _ = writeln!(
+                    text,
+                    "    Body schema (required): {}",
+                    required_members(schema)
+                );
+            }
         }
     }
     text.push_str(
@@ -319,6 +326,39 @@ pub(super) fn events(groups: &[EventGroup<'_>], requested: Option<&str>) -> Stri
          use optional match to filter on the listed headers.",
     );
     text
+}
+
+fn required_members(schema: &Value) -> String {
+    let required = schema["required"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|name| {
+            let property = &schema["properties"][name];
+            let kind = match &property["type"] {
+                Value::String(kind) => kind.clone(),
+                Value::Array(kinds) => kinds
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" | "),
+                _ => "unspecified".into(),
+            }
+            .replace(['\n', '\r'], " ");
+            let mut description = format!("{}: {kind}", Value::String(name.into()));
+            if property["enum"].is_array() {
+                use std::fmt::Write as _;
+                let _ = write!(description, " {}", property["enum"]);
+            }
+            description
+        })
+        .collect::<Vec<_>>();
+    if required.is_empty() {
+        "none".into()
+    } else {
+        required.join("; ")
+    }
 }
 
 pub(super) fn unknown_event_module(module: &str, groups: &[EventGroup<'_>]) -> String {

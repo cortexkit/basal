@@ -659,9 +659,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-tool-provider"
-version = "0.15.27"
+version = "0.15.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa76535bdec99051f904e890f2cb567e78e0660ca575ceb2d5c2b5929b922aa6"
+checksum = "8ee89294e00023ca988457527df57638cb900a93d9400585efe89395d404285f"
 dependencies = [
  "cortexkit-bus-naming",
  "cortexkit-role-tool-display",
@@ -674,9 +674,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-tool-provider-conformance"
-version = "0.15.31"
+version = "0.15.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e447f1a0996d6afbd2f26aa128deec4b1a7240a6042b4d70d1f8279df0158285"
+checksum = "8e40be687468698d83a92e1b1570d1382b88078955c68d0f16b0df6a603ee429"
 dependencies = [
  "async-trait",
  "cortexkit-role-harness",
@@ -2459,9 +2459,9 @@ dependencies = [
 
 [[package]]
 name = "subc-client-rs"
-version = "0.47.3"
+version = "0.47.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b3040bc90544f6ba4acc29aa3d9418999e0407560e856628de70feb00400d5d5"
+checksum = "1314cfe36dc2282d02c0db9083f9075791ed3893ae6f0f00980db67b3fd425a3"
 dependencies = [
  "async-trait",
  "serde",
@@ -2479,9 +2479,9 @@ dependencies = [
 
 [[package]]
 name = "subc-config"
-version = "0.1.19"
+version = "0.1.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0a456b8780116827cd8aab2b9a141b771f879f048ebce84314746cee20b0fba"
+checksum = "1746a38971c9b238b97fe8606421d86f918513dde1893f218dd7b0d6cd70f2d8"
 dependencies = [
  "regex",
  "ryu",
@@ -2492,9 +2492,9 @@ dependencies = [
 
 [[package]]
 name = "subc-control"
-version = "0.47.4"
+version = "0.47.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e19807c5655736740aa791d3e855df68ed65e06df6d20a1f3ddfc1ebf390ed7e"
+checksum = "dd59bad651e536fc16a0a4785adca575c2992d46f2cfd115c3bfb59ad071fb0f"
 dependencies = [
  "serde",
  "serde_json",
@@ -2527,9 +2527,9 @@ dependencies = [
 
 [[package]]
 name = "subc-protocol"
-version = "0.39.3"
+version = "0.39.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "826f0a8915000edddabfe5a801d298be139f8399bb47d2e274f78beb1d1f19ba"
+checksum = "0c7343bd59b5d05bb7daed5252626896cb0e7953c974f8d84ff9310a6c4a8c72"
 dependencies = [
  "base64",
  "serde",

@@ -69,14 +69,76 @@ fn install(f: &Fixture, name: &str, version: u32) -> Result<Value, basal_module:
 }
 
 fn dry_run(f: &Fixture) -> Result<Value, basal_module::ops::OpError> {
+    dry_run_with_body(f, json!({}))
+}
+
+fn dry_run_with_body(f: &Fixture, body: Value) -> Result<Value, basal_module::ops::OpError> {
     f.module.handle(
         &Caller::Operator,
         "flow.dry_run",
         json!({"flow_id":"catalog-event-flow","trigger":{"event":{
             "module":"plexus","name":"github_pr_changed","version":1,
-            "event_key":"0".repeat(64),"headers":{},"body":{}
+            "event_key":"0".repeat(64),"headers":{},"body":body
         }}}),
     )
+}
+
+#[test]
+fn catalog_event_body_schema_checks_dry_run_samples() {
+    let capabilities = Arc::new(DaemonCapabilities::default());
+    acknowledge(&capabilities, &[CAP_CATALOG_EVENTS_V1]);
+    let mut entry = entry();
+    entry["events"][0]["body_schema"] = json!({
+        "type":"object",
+        "required":["review"],
+        "properties":{"review":{
+            "type":"object",
+            "required":["id"],
+            "properties":{"id":{"type":"integer"}}
+        }}
+    });
+    let (f, _) = fixture(entry, capabilities);
+    install(&f, "github_pr_changed", 1).unwrap();
+
+    let reply = dry_run_with_body(&f, json!({"review":{"id":7},"extra":true})).unwrap();
+    assert_eq!(reply["summary"]["runs"][0]["result"], 7, "{reply}");
+    assert_eq!(reply["warnings"], json!([]));
+
+    for (body, keyword, path) in [
+        (
+            json!({"review":{"id":"7"}}),
+            "type",
+            "/trigger/event/body/review/id",
+        ),
+        (json!(null), "type", "/trigger/event/body"),
+    ] {
+        let error = dry_run_with_body(&f, body).unwrap_err();
+        assert_eq!(error.code, "trigger_body_invalid", "{error:?}");
+        assert_eq!(
+            error.message,
+            format!("Sample body for plexus.github_pr_changed v1 fails {keyword:?} at {path:?}")
+        );
+    }
+}
+
+#[test]
+fn catalog_event_body_schema_warns_and_skips_when_unusable() {
+    let capabilities = Arc::new(DaemonCapabilities::default());
+    acknowledge(&capabilities, &[CAP_CATALOG_EVENTS_V1]);
+    let mut entry = entry();
+    entry["events"][0]["body_schema"] = json!({"$ref":"https://schema.example/review.json"});
+    let (f, _) = fixture(entry, capabilities);
+    install(&f, "github_pr_changed", 1).unwrap();
+
+    let reply = dry_run(&f).unwrap();
+    assert_eq!(reply["summary"]["runs"][0]["result"], 7, "{reply}");
+    assert_eq!(
+        reply["warnings"],
+        json!([{
+            "kind":"trigger_body_schema_unusable",
+            "text":"Skipped sample body validation for plexus.github_pr_changed v1: the schema reference \"https://schema.example/review.json\" is not a same-document fragment (\"#\" or \"#/...\")"
+        }])
+    );
 }
 
 #[test]

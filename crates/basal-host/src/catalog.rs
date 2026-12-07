@@ -159,6 +159,15 @@ pub trait Catalog: Send + Sync {
     }
     /// The declaration of `module`'s event `name` at `version`, if declared.
     fn event(&self, module: &str, name: &str, version: u32) -> Option<EventDecl>;
+    /// Publisher schema for a dry run's sample body. Live delivery does not use it.
+    fn event_body_schema(
+        &self,
+        _module: &str,
+        _name: &str,
+        _version: u32,
+    ) -> Option<serde_json::Value> {
+        None
+    }
     /// The declaration of `module`'s op `op`, if declared.
     fn op(&self, module: &str, op: &str) -> Option<OpDecl>;
     /// A fresh declaration for authorization. `Ok(None)` means the provider

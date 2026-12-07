@@ -41,13 +41,13 @@ cortexkit-test-support = "=0.1.14"
 # busy timeout, and versioned migrations. Pinned exactly, as astrocyte does.
 cortexkit-store = { version = "=0.5.1", features = ["sqlite"] }
 cortexkit-store-types = "0.2.2"
-cortexkit-role-tool-provider = "=0.15.27"
+cortexkit-role-tool-provider = "=0.15.30"
 cortexkit-role-llm-runner = "=0.10.5"
 # The agent-data/v1 participant contract Entorhinal drives when it moves an
 # agent between computers. Pinned exactly so its refusal table can't drift.
 cortexkit-role-agent-data = "=0.4.2"
 cortexkit-llm-tools = "=0.4.0"
-cortexkit-role-tool-provider-conformance = "=0.15.31"
+cortexkit-role-tool-provider-conformance = "=0.15.34"
 # The provider-owned resource-busy refusal is shared across the fleet.
 cortexkit-resource-busy = { git = "https://github.com/cortexkit/commons", rev = "c46f324133c5df6411703714e4c147f7cc8554a0" }
 # The driver cortexkit-store is built on. basal-core writes its own queries
@@ -78,7 +78,7 @@ unicode-general-category = "1.1"
 # here; the rest stay pinned exactly.
 subc-client-rs = ">=0.47.1, <0.48"
 subc-os = "=0.1.61"
-subc-protocol = "=0.39.3"
+subc-protocol = "=0.39.8"
 subc-transport = "=0.19.0"
 async-trait = "0.1"
 async-nats = { version = "0.50", default-features = false, features = ["jetstream", "kv", "nkeys", "nuid", "ring", "server_2_10"] }

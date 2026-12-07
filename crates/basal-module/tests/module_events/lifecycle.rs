@@ -7,6 +7,22 @@ use sha2::{Digest, Sha256};
 
 const OWNER: &str = "agent_47120287c700722b";
 
+fn assert_declared_body_matches(name: &str, body: &str) {
+    let event = basal_module::manifest::manifest()
+        .events
+        .unwrap()
+        .into_iter()
+        .find(|event| event.name == name && event.version == 1)
+        .unwrap();
+    let schema = event
+        .body_schema
+        .expect("published event declares a schema");
+    let validator = basal_core::codemode::catalog::compile_input_schema(&schema).unwrap();
+    validator
+        .validate(&serde_json::from_str(body).unwrap())
+        .unwrap_or_else(|error| panic!("{name} v1 body: {error}"));
+}
+
 fn register(rt: &Runtime, schedule: Option<Value>, script: &str) {
     let mut m = common::events_manifest("watch");
     m["params"] = json!({"note":{"type":"string","max_bytes":4096}});
@@ -177,6 +193,7 @@ async fn rescheduled_outbox_survives_fire_commit_and_publish_ack_crashes() {
             .unwrap()
             .unwrap();
         assert_eq!(stored["body"], event.body);
+        assert_declared_body_matches(&event.event_name, stored["body"].as_str().unwrap());
         assert_eq!(
             stored["digest"],
             format!("{:x}", Sha256::digest(&event.body))
@@ -419,6 +436,7 @@ async fn captured_lifecycle_notices_bodies_and_snapshot_match_vectors() {
         );
         assert_eq!(notice.digest, reply["digest"].as_str().unwrap());
         let body = reply["body"].as_str().unwrap();
+        assert_declared_body_matches(event_name, body);
         assert_eq!(
             notice.digest,
             ContentDigest::of_bytes(body.as_bytes()).to_string()
@@ -966,6 +984,7 @@ mod version_events {
                 .handle(&Caller::Core, "events_get", request.clone())
                 .unwrap();
             let text = reply["body"].as_str().unwrap();
+            assert_declared_body_matches(EVENT, text);
             assert_eq!(
                 headers["Ck-Content-Digest"],
                 ContentDigest::of_bytes(text.as_bytes()).to_string()
