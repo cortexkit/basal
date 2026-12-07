@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use crate::cards::{self, Filing};
 use crate::ids::{code_hash, hex};
 use crate::install::{self, Approved};
+use crate::install_policy::PersonaIntake;
 use crate::manifest::{IntakeKind, Manifest};
 use crate::persona::{Persona, PersonaSource, PersonaStatus};
 use crate::schedule::{self, ScheduledFlow};
@@ -796,7 +797,7 @@ impl Runtime {
         script: &str,
         text: &str,
         catalog: Option<&CatalogRegistration>,
-        persona: Option<&Persona>,
+        persona: Option<PersonaIntake<'_>>,
     ) -> Result<Registration, PackageError> {
         self.register_package_with_catalog_card(caller, script, text, catalog, persona, None)
     }
@@ -807,7 +808,7 @@ impl Runtime {
         script: &str,
         text: &str,
         catalog: Option<&CatalogRegistration>,
-        persona: Option<&Persona>,
+        persona: Option<PersonaIntake<'_>>,
         card: Option<CatalogCardRegistration<'_>>,
     ) -> Result<Registration, PackageError> {
         self.register_package_inner(
@@ -830,9 +831,10 @@ impl Runtime {
             Option<&CatalogRegistration>,
             Option<CatalogCardRegistration<'_>>,
         ),
-        persona: Option<&Persona>,
+        persona_intake: Option<PersonaIntake<'_>>,
         #[cfg(test)] before_decide: impl FnOnce(),
     ) -> Result<Registration, PackageError> {
+        let persona = persona_intake.map(|intake| intake.persona);
         let intake = RegistrationIntake::new(script, text)?;
         let manifest = &intake.manifest;
         let hash = intake.hash;
@@ -931,11 +933,11 @@ impl Runtime {
         before_decide();
         decide(self, |tx| {
             let (new, _, unowned) = check(tx)?;
-            let transition = persona
-                .map(|persona| {
+            let transition = persona_intake
+                .map(|intake| {
                     Ok::<_, PackageError>((
-                        persona,
-                        persona_admission::transition(tx, manifest, persona, prepared)?,
+                        intake.persona,
+                        persona_admission::transition(tx, manifest, intake, prepared)?,
                     ))
                 })
                 .transpose()?;
@@ -1093,7 +1095,7 @@ impl Runtime {
         version: u32,
         agent: &str,
         incoming: i64,
-        persona: Option<&Persona>,
+        persona: Option<PersonaIntake<'_>>,
     ) -> Result<Value, PackageError> {
         self.ensure_instance_inner(
             caller,
@@ -1112,9 +1114,10 @@ impl Runtime {
         (package, version): (&str, u32),
         agent: &str,
         incoming: i64,
-        persona: Option<&Persona>,
+        persona_intake: Option<PersonaIntake<'_>>,
         #[cfg(test)] before_commit: impl FnOnce(),
     ) -> Result<Value, PackageError> {
+        let persona = persona_intake.map(|intake| intake.persona);
         let version_refusal = |conn: &Connection| {
             version_refusal_for_agent(conn, package, version, true, Some(agent))
         };
@@ -1180,13 +1183,13 @@ impl Runtime {
             check_instance_owner(tx, package, caller)?;
             let cached = cached?;
             let mut manifest = None;
-            let status = if let Some(persona) = persona.filter(|_| cached.is_none()) {
+            let status = if let Some(intake) = persona_intake.filter(|_| cached.is_none()) {
                 // A version that stays pending still records why. This does not
                 // consume the generation: an ensure can retry after approval.
                 let stored = stored_manifest(tx, package, version)?;
-                let transition = persona_admission::transition(tx, &stored, persona, prepared)?;
+                let transition = persona_admission::transition(tx, &stored, intake, prepared)?;
                 let status =
-                    transition.apply(tx, &stored, persona, self.config().clock.now_ms())?;
+                    transition.apply(tx, &stored, intake.persona, self.config().clock.now_ms())?;
                 manifest = Some(stored);
                 status
             } else {

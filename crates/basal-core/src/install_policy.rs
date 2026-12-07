@@ -1,12 +1,13 @@
 //! Local install policy and stored approval provenance.
 
 use basal_host::install_settings::{
-    InstallMode, InstallSettings, WorkspaceAuthority, WorkspaceCheck,
+    DaemonInstallSettings, InstallMode, InstallSettings, WorkspaceAuthority, WorkspaceCheck,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::manifest::{Audience, Manifest, TargetAuthority};
+use crate::persona::Persona;
 use crate::{Result, install};
 
 /// Operator choices carried over from prefrontal with its version approvals.
@@ -16,6 +17,22 @@ pub struct PolicyIntake {
     installer: String,
     daemon: Option<InstallSettings>,
     workspace: Option<(String, WorkspaceCheck)>,
+}
+
+/// A persona declaration and the approval setting captured for this request.
+#[derive(Clone, Copy)]
+pub struct PersonaIntake<'a> {
+    pub persona: &'a Persona,
+    pub mode: InstallMode,
+}
+
+impl<'a> PersonaIntake<'a> {
+    pub fn read(persona: &'a Persona, settings: &DaemonInstallSettings) -> Self {
+        Self {
+            persona,
+            mode: settings.persona_mode(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

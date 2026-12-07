@@ -129,7 +129,7 @@ Each run also has a deadline, 60 seconds by default, and CPU and memory budgets.
 These settings decide when a new automation can skip the approval card. Changes apply at once. Stored together, the defaults look like this:
 
 ```json
-{ "flow_install": { "self": "allow", "workspace": "ask", "net_hosts": [] } }
+{ "flow_install": { "self": "allow", "workspace": "ask", "persona": "allow", "net_hosts": [] } }
 ```
 
 ### `/flow_install/self`
@@ -140,9 +140,13 @@ These settings decide when a new automation can skip the approval card. Changes 
 
 **Workspace automations need no approval.** Whether an agent that leads a project can install an automation for that project's workspace without a card. Values: `allow` or `ask`. Default: `ask`. Set it to `allow` if you trust your project leads with shared automations. If Automations cannot confirm the agent leads a project there, it still asks.
 
+### `/flow_install/persona`
+
+**Personality automations need no approval.** Whether automations that an Alfonso's personality names may start without asking you first. Values: `allow` or `ask`. Default: `allow`, which skips the card only for versions within the [persona approval limit](../packages.md#persona-approval). Set it to `ask` to review new versions instead. Previously approved versions stay approved.
+
 ### `/flow_install/net_hosts`
 
-**Websites reachable without approval.** Exact host names, such as `api.example.com`. An automation that fetches only from listed hosts can still skip the card under the two settings above. Default: empty, so any automation that fetches from the web needs a card. `example.com` does not cover `sub.example.com`. Add hosts your agents use often and you trust.
+**Websites reachable without approval.** Exact host names, such as `api.example.com`. An automation that fetches only from listed hosts can still skip the card under the `self` or `workspace` setting. Default: empty, so any automation that fetches from the web needs a card. `example.com` does not cover `sub.example.com`. Add hosts your agents use often and you trust.
 
 ## Commands
 

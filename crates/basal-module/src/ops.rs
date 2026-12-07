@@ -49,6 +49,7 @@ use std::{
 
 use basal_core::card_render;
 use basal_core::cards::{Filing, FilingAttempt};
+use basal_core::install_policy::PersonaIntake;
 use basal_core::manifest::{Audience, Manifest, ManifestError, duration_ms};
 use basal_core::packages::{
     CatalogCardRegistration, CatalogPinState, InstanceMaker, PackageError, PackageReconciler,
@@ -939,7 +940,9 @@ impl Module {
                         &p.script,
                         &p.manifest,
                         p.catalog.as_ref(),
-                        p.persona.as_ref(),
+                        p.persona
+                            .as_ref()
+                            .map(|persona| PersonaIntake::read(persona, &self.install_settings)),
                         card,
                     )
                     .map_err(|e| self.package_request_error(e, sent_persona))?;
@@ -1026,7 +1029,9 @@ impl Module {
                     p.version,
                     &p.agent_id,
                     p.generation,
-                    p.persona.as_ref(),
+                    p.persona
+                        .as_ref()
+                        .map(|persona| PersonaIntake::read(persona, &self.install_settings)),
                 );
                 if ensured.is_ok() {
                     // A moved instance of this package may be approvable now.

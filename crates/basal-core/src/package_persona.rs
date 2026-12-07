@@ -1,11 +1,13 @@
 //! Catalog observations and the store-only persona transition for package versions.
 
 use basal_host::OpKind;
+use basal_host::install_settings::InstallMode;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use super::{PackageError, approval_events, refused};
 use crate::classify_cost::{ToolPolicies, ToolPolicy, is_model_tool};
+use crate::install_policy::PersonaIntake;
 use crate::persona::{Growth, OpKinds, OpObservation, Persona, PersonaSource, PersonaStatus};
 use crate::{CoreError, Manifest, Runtime};
 
@@ -293,7 +295,7 @@ const UNSENT_CARD: &str = "answer_error IS NULL AND sending=0 AND
 pub(super) fn transition(
     tx: &Transaction,
     manifest: &Manifest,
-    persona: &Persona,
+    PersonaIntake { persona, mode }: PersonaIntake<'_>,
     prepared: Option<Prepared>,
 ) -> Result<Transition, PackageError> {
     if let Some(row) = existing(tx, &manifest.id, manifest.version, &persona.id)? {
@@ -352,6 +354,7 @@ pub(super) fn transition(
             reason = Some("persona_card_exists");
         }
     }
+    let reason = reason.or((mode == InstallMode::Ask).then_some("persona_approval_off"));
     Ok(Transition::Attach {
         status: PersonaStatus {
             approved: reason.is_none(),
