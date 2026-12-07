@@ -562,8 +562,8 @@ pub fn parse_request(args: &Value) -> Result<Request, Denial> {
     let options = options(args, "options", &["method", "headers", "body", "secret"])?;
     let secret = match options.and_then(|o| o.get("secret")) {
         None => None,
-        Some(Value::String(name)) if crate::secrets::valid_name(name) => Some(name.clone()),
-        Some(_) => return Err(Denial::invalid("secret must be a vault secret name")),
+        Some(Value::String(key)) if crate::secrets::valid_credential(key) => Some(key.clone()),
+        Some(_) => return Err(Denial::invalid("secret must be a declared vault reference")),
     };
     let mut headers = Vec::new();
     match options.and_then(|o| o.get("headers")) {

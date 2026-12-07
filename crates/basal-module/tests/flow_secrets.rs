@@ -63,7 +63,11 @@ impl<T: Transport> Transport for BoundVault<T> {
             return Ok(reply);
         }
         assert_eq!(module, "claustrum");
-        let request_id = format!("request-{}", params["name"].as_str().unwrap());
+        let key = ["name", "provider", "credential"]
+            .into_iter()
+            .find_map(|field| params[field].as_str())
+            .expect("vault selector");
+        let request_id = format!("request-{key}");
         let statement = json!({"v":"ck-secret-flow-statement/v3","flow":params["flow"],"request_id":request_id});
         let encoded =
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(statement.to_string());
@@ -114,6 +118,93 @@ fn install(f: &common::Fixture, version: u32) -> Result<Value, basal_module::ops
 fn approve(f: &SecretFixture, fake: &Fake, version: u32) {
     fake.settle_install(FLOW, version, Some("approve"));
     f.reader.poll_once().unwrap();
+}
+
+fn install_with_reference(
+    f: &SecretFixture,
+    field: &str,
+    key: &str,
+) -> (String, Result<Value, basal_module::ops::OpError>) {
+    let mut m = manifest(1);
+    let declaration = m["secrets"][0].as_object_mut().unwrap();
+    declaration.remove("name");
+    declaration.insert(field.into(), json!(key));
+    let text = m.to_string();
+    let result = f.module.handle(
+        &common::agent("ag_synapse"),
+        "flow.install",
+        json!({"script":SCRIPT,"manifest":text}),
+    );
+    (text, result)
+}
+
+#[test]
+fn flow_secrets_own_provider_and_credential_file_the_standard_card() {
+    for (field, key) in [("provider", "github"), ("credential", "Key:GH.entry_1-v2")] {
+        let fake = Fake::new().with_consent_provider();
+        let f = fixture(fake.clone());
+        let (manifest, result) = install_with_reference(&f, field, key);
+        let installed = result.unwrap();
+        assert_eq!(installed["state"], "pending");
+        let flow = json!({"flow_id":FLOW,"version":1,"install_id":installed["install_id"],
+            "code_hash":basal_core::ids::hex(&basal_core::ids::code_hash(SCRIPT, &manifest))});
+
+        let vault_calls = fake.calls_to("claustrum", "secret.request_flow_approval");
+        assert_eq!(vault_calls.len(), 1);
+        let target = r#"{"host":"x.test","path":"/repos/a","scheme":"https"}"#;
+        let expected = if field == "provider" {
+            format!(r#"{{"flow":{flow},"methods":["GET"],"provider":"github","target":{target}}}"#)
+        } else {
+            format!(
+                r#"{{"credential":"Key:GH.entry_1-v2","flow":{flow},"methods":["GET"],"target":{target}}}"#
+            )
+        };
+        assert_eq!(vault_calls[0]["params"].to_string(), expected);
+
+        let cards = fake.install_requests();
+        assert_eq!(cards.len(), 1);
+        let card = &cards[0]["flow_install"];
+        let request_id = format!("request-{key}");
+        let statement =
+            json!({"v":"ck-secret-flow-statement/v3","flow":flow,"request_id":request_id});
+        let encoded =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(statement.to_string());
+        assert_eq!(card["flow_identity"], flow);
+        assert_eq!(
+            card["secrets"],
+            json!([{"request_id":request_id,"statement_b64url":encoded}])
+        );
+    }
+}
+
+#[test]
+fn flow_secrets_own_provider_needs_connect_or_choice_refuses_unsent() {
+    for (reply, code) in [
+        (
+            json!({"status":"needs_connect","code":"needs_connect"}),
+            "needs_connect",
+        ),
+        (
+            json!({"status":"pick_entry","entries":[{"id":"Key:GH.entry_1-v2"}]}),
+            "secret_vault_choice_required",
+        ),
+        (
+            json!({"status":"approval_required"}),
+            "secret_vault_choice_required",
+        ),
+    ] {
+        let fake = Fake::new().with_consent_provider();
+        fake.enqueue("secret.request_flow_approval", vec![Ok(reply)]);
+        let f = fixture(fake.clone());
+        let (_, result) = install_with_reference(&f, "provider", "github");
+        assert_eq!(result.unwrap_err().code, code);
+        assert_eq!(fake.calls("secret.request_flow_approval").len(), 1);
+        assert!(fake.calls("consent.request").is_empty());
+        assert_eq!(
+            f.module.rt.cards(FLOW).unwrap()[0].state,
+            basal_core::cards::CardState::Withdrawn
+        );
+    }
 }
 
 #[test]

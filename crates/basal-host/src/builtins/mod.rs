@@ -550,18 +550,19 @@ impl BuiltinHost {
             .clone()
             .ok_or_else(|| Denial::invalid("missing secret name"))?;
         let url = net::parse_url(&request.url)?;
+        let (path, query) = url.target.split_once('?').unwrap_or((&url.target, ""));
         let mut params = serde_json::json!({"target":{"scheme":"https","host":url.host,
-            "port":url.port,"path":url.target.split('?').next().unwrap_or("/")},"method":request.method});
+            "port":url.port,"path":path},"method":request.method});
+        if !query.is_empty() {
+            params["target"]["query"] = serde_json::json!(query);
+        }
         let declaration = grant
             .secrets
             .iter()
             .find(|s| s.key() == name)
             .expect("authorization checked the secret declaration");
-        params[if declaration.provider().is_some() {
-            "provider"
-        } else {
-            "name"
-        }] = serde_json::json!(name);
+        let (field, key) = declaration.selector();
+        params[field] = serde_json::json!(key);
         let host = self
             .secret_host
             .as_ref()

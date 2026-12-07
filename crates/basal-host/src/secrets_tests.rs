@@ -118,10 +118,11 @@ fn flow_secrets_scope_missing_or_mismatched_identity_never_calls_vault() {
     );
 }
 
-struct CountingHost(Mutex<usize>);
-impl Host for CountingHost {
-    fn secret_use(&self, _: &CallRequest, _: &str, _: Value) -> Result<Value, WireError> {
-        *self.0.lock().unwrap() += 1;
+#[derive(Default)]
+struct RecordingHost(Mutex<Vec<Value>>);
+impl Host for RecordingHost {
+    fn secret_use(&self, _: &CallRequest, _: &str, params: Value) -> Result<Value, WireError> {
+        self.0.lock().unwrap().push(params);
         Err(WireError::RefusedDetails {
             code: "not_found".into(),
             message: KEY.into(),
@@ -144,8 +145,49 @@ fn grant() -> Grant {
 }
 
 #[test]
+fn flow_secrets_use_preserves_raw_target_query_and_no_query_bytes() {
+    let carrier = Arc::new(RecordingHost::default());
+    let host = BuiltinHost::default().with_secret_host(carrier.clone());
+    let unchanged = r#"{"method":"GET","name":"key","target":{"host":"x.test","path":"/repos/a","port":443,"scheme":"https"}}"#;
+    let with_query = r#"{"method":"GET","name":"key","target":{"host":"x.test","path":"/repos/a","port":443,"query":"a=%2f+a&a=Z?two&b=","scheme":"https"}}"#;
+    for (suffix, expected) in [
+        ("", unchanged),
+        ("?", unchanged),
+        ("?a=%2f+a&a=Z?two&b=#ignored", with_query),
+    ] {
+        let args =
+            json!({"url":format!("https://x.test/repos/a{suffix}"),"options":{"secret":"key"}});
+        let envelope = crate::builtins::envelope(&args, &grant());
+        host.dispatch(&request(envelope)).unwrap();
+        let actual = carrier.0.lock().unwrap().pop().expect("vault request");
+        assert_eq!(actual.to_string(), expected, "URL suffix {suffix:?}");
+    }
+}
+
+#[test]
+fn flow_secrets_use_sends_credential_instead_of_name() {
+    let carrier = Arc::new(RecordingHost::default());
+    let host = BuiltinHost::default().with_secret_host(carrier.clone());
+    let mut granted = grant();
+    granted.secrets[0] = serde_json::from_value(json!({
+        "credential":"Key:GH.entry_1-v2",
+        "target":{"scheme":"https","host":"x.test","path":"/repos/a"},
+        "methods":["GET"]
+    }))
+    .unwrap();
+    let args = json!({"url":"https://x.test/repos/a","options":{"secret":"Key:GH.entry_1-v2"}});
+    let envelope = crate::builtins::envelope(&args, &granted);
+    host.dispatch(&request(envelope)).unwrap();
+    let actual = carrier.0.lock().unwrap().pop().expect("vault request");
+    assert_eq!(
+        actual.to_string(),
+        r#"{"credential":"Key:GH.entry_1-v2","method":"GET","target":{"host":"x.test","path":"/repos/a","port":443,"scheme":"https"}}"#
+    );
+}
+
+#[test]
 fn flow_secrets_scope_and_declaration_refuse_before_release_and_errors_drop_vault_text() {
-    let carrier = Arc::new(CountingHost(Mutex::new(0)));
+    let carrier = Arc::new(RecordingHost::default());
     let host = BuiltinHost::default().with_secret_host(carrier.clone());
     for (url, method, name, code) in [
         (
@@ -185,7 +227,7 @@ fn flow_secrets_scope_and_declaration_refuse_before_release_and_errors_drop_vaul
             code
         );
     }
-    assert_eq!(*carrier.0.lock().unwrap(), 0);
+    assert!(carrier.0.lock().unwrap().is_empty());
     let envelope = crate::builtins::envelope(
         &json!({"url":"https://x.test/repos/a","options":{"secret":"key"}}),
         &grant(),
@@ -206,7 +248,7 @@ fn flow_secrets_scope_and_declaration_refuse_before_release_and_errors_drop_vaul
     let Dispatched::Completed(outcome) = result.unwrap() else {
         panic!("synchronous refusal")
     };
-    assert_eq!(*carrier.0.lock().unwrap(), 1);
+    assert_eq!(carrier.0.lock().unwrap().len(), 1);
     assert!(!outcome.value.as_str().contains(KEY));
     assert!(!logs.contains(KEY));
     assert_eq!(
@@ -509,7 +551,7 @@ fn flow_secrets_http_echo_is_scrubbed_before_script_delivery_and_never_follows_r
 
 #[test]
 fn review_secret_request_controls_are_refused_before_vault_release() {
-    let carrier = Arc::new(CountingHost(Mutex::new(0)));
+    let carrier = Arc::new(RecordingHost::default());
     let host = BuiltinHost::default().with_secret_host(carrier.clone());
     let mut unsafe_args = Vec::new();
     for header in [
@@ -547,7 +589,7 @@ fn review_secret_request_controls_are_refused_before_vault_release() {
             "secret_request_unsafe"
         );
     }
-    assert_eq!(*carrier.0.lock().unwrap(), 0);
+    assert!(carrier.0.lock().unwrap().is_empty());
     for header in [
         "Accept",
         "Content-Type",
@@ -558,7 +600,7 @@ fn review_secret_request_controls_are_refused_before_vault_release() {
         host.dispatch(&request(crate::builtins::envelope(&args, &granted)))
             .unwrap();
     }
-    assert_eq!(*carrier.0.lock().unwrap(), 4);
+    assert_eq!(carrier.0.lock().unwrap().len(), 4);
     let ordinary = crate::builtins::parse(Primitive::NetFetch, &json!({"url":"https://x.test/repos/a?_method=DELETE","options":{"headers":{"Range":"bytes=0-2"}}})).unwrap();
     assert!(crate::builtins::authorize(&ordinary, &granted).is_ok());
 }
@@ -672,7 +714,7 @@ fn review_unknown_vault_refusals_are_final_and_keep_only_the_code() {
 }
 
 fn second_review_request_result(args: Value) -> (Value, usize) {
-    let carrier = Arc::new(CountingHost(Mutex::new(0)));
+    let carrier = Arc::new(RecordingHost::default());
     let host = BuiltinHost::default().with_secret_host(carrier.clone());
     let mut granted = grant();
     granted.secrets[0].methods = Some(vec!["GET".into(), "POST".into()]);
@@ -680,7 +722,7 @@ fn second_review_request_result(args: Value) -> (Value, usize) {
     let Dispatched::Completed(outcome) = host.dispatch(&request(frozen)).unwrap() else {
         panic!("synchronous refusal")
     };
-    let calls = *carrier.0.lock().unwrap();
+    let calls = carrier.0.lock().unwrap().len();
     (serde_json::from_str(outcome.value.as_str()).unwrap(), calls)
 }
 
