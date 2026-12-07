@@ -1,0 +1,23 @@
+{
+  "format": 1,
+  "id": "cortexkit--flow-docs-proposals",
+  "version": 1,
+  "title": "Docs proposals for your home project",
+  "purpose": "Wake Alfonso when Magic Context proposes edits to its home project's ARCHITECTURE.md or STRUCTURE.md.",
+  "explanation": "Each Alfonso has its own copy of this flow. Magic Context proposes edits to a project's ARCHITECTURE.md and STRUCTURE.md without writing them. The flow wakes Alfonso only for proposals Magic Context addresses to it for its home project. It skips proposals that are no longer pending and sends a digest so Alfonso can decide what to apply. A newer proposal for the same project replaces an older digest that has not been delivered yet. The flow writes no files.",
+  "changes": "First catalog version: one copy per Alfonso, waking for its home project's proposals",
+  "display": {
+    "icon": "file-pen",
+    "name": ["Docs proposals for {agent}"]
+  },
+  "trigger": {
+    "events": [
+      { "module": "magic-context", "name": "docs_proposal", "version": 1, "match": { "agent": "$self" }, "max_age": "24h" }
+    ]
+  },
+  "ops": [
+    { "module": "magic-context", "op": "events_get" },
+    { "module": "magic-context", "op": "docs_proposals.state" }
+  ],
+  "sinks": [{ "agent": "$self", "digest_max": "wake" }]
+}
