@@ -1266,6 +1266,8 @@ when the `head` preset is named. The `worker` and `reader` presets list only
   `codemode`, the requested text is empty. `system_text.tool_names` lists the
   tools returned in the reply, sorted by name.
 
+With `params.tools`, the reply includes Programs and Automations `capability_guides` only for the tools it returns.
+
 Basal refuses malformed selectors with `invalid_request`. `detail.field` is
 `params.tools` or `params.direct` for an invalid list, and names the first
 offending position (for example `params.tools[0]`) for an invalid element,

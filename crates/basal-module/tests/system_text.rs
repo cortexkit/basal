@@ -3,12 +3,77 @@ use std::collections::HashMap;
 use basal_module::{manifest, tool};
 use cortexkit_role_tool_provider::{
     SYSTEM_TEXT_DEFAULT,
+    catalog::{CatalogAnswer, MAX_GUIDE_BYTES, check_capability_guides},
     vectors::{CATALOG_DIRECT_JSON, CATALOG_TOOLS_JSON},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const TEXT_DIGEST: &str = "6f2ac5f17c12ab931c8392b047fed0a8b97a237e76f07b824d84b41d6dc059eb";
+const FLOWS_SKILL: &str = include_str!("../../../skills/flows/SKILL.md");
+
+#[test]
+fn catalog_capability_guides_follow_returned_tools() {
+    let programs = "basal:codemode/v1";
+    let automations = "basal:flow.manage/v1";
+    for (params, tags) in [
+        (
+            json!({"tools":["codemode","flow"]}),
+            &[programs, automations][..],
+        ),
+        (json!({"tools":["codemode"]}), &[programs]),
+        (json!({"tools":["flow"]}), &[automations]),
+        (
+            json!({"tools":["codemode","flow"],"direct":["flow"]}),
+            &[automations],
+        ),
+        (json!({"tools":["codemode","flow"],"direct":[]}), &[]),
+    ] {
+        let wire = tool::catalog(json!({"params":params})).unwrap();
+        let answer: CatalogAnswer = serde_json::from_value(wire.clone()).unwrap();
+        check_capability_guides(&answer).unwrap();
+        assert_eq!(
+            answer
+                .capability_guides
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            tags,
+            "{params}"
+        );
+        if tags.contains(&programs) {
+            let entry = &wire["capability_guides"][programs];
+            assert_eq!(entry["title"], "Programs");
+            assert_eq!(entry["summary"].as_str().unwrap().lines().count(), 1);
+            assert!(entry.get("guide").is_none());
+            assert!(entry.get("sections").is_none());
+        }
+        if tags.contains(&automations) {
+            let entry = &wire["capability_guides"][automations];
+            assert_eq!(entry["title"], "Automations");
+            assert_eq!(entry["guide"], FLOWS_SKILL);
+        }
+    }
+}
+
+#[test]
+fn catalog_capability_guides_are_covered_by_the_digest() {
+    let unfiltered = tool::catalog(json!({})).unwrap();
+    let filtered = tool::catalog(json!({"params":{"tools":["codemode","flow"]}})).unwrap();
+    assert!(unfiltered.get("capability_guides").is_none());
+    assert_eq!(filtered["tools"], unfiltered["tools"]);
+    assert_eq!(filtered["generation"], unfiltered["generation"]);
+    assert_ne!(filtered["catalog_digest"], unfiltered["catalog_digest"]);
+}
+
+#[test]
+fn catalog_capability_guides_fit_the_flow_skill() {
+    assert!(
+        FLOWS_SKILL.len() <= MAX_GUIDE_BYTES,
+        "skills/flows/SKILL.md is {} bytes, exceeding the catalog guide limit of {MAX_GUIDE_BYTES} bytes",
+        FLOWS_SKILL.len()
+    );
+}
 
 #[test]
 fn catalog_tools_only_returns_codemode_for_a_head_that_requests_it() {

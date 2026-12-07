@@ -4,7 +4,7 @@
 use cortexkit_role_tool_provider::{
     CATALOG_DIRECT, CATALOG_TOOLS, CallMode, STOP_SESSION_V1,
     catalog::{
-        CatalogAnswer, CatalogRequest, CatalogTool, SystemTextAnswer, check_modes,
+        CapabilityGuide, CatalogAnswer, CatalogRequest, CatalogTool, SystemTextAnswer, check_modes,
         check_notice_templates_request, composition_digest, schema_digest, select_direct,
         select_tools, serves_call_mode, system_text_digest,
     },
@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use subc_protocol::{ErrorBody, Principal, scope::ScopeStamp};
 
 const SYSTEM_TEXT: &str = include_str!("codemode_system_text.md");
+const FLOWS_SKILL: &str = include_str!("../../../skills/flows/SKILL.md");
 
 /// Catalog requests that carried a capability filter since this process
 /// started, and when the last one arrived. The filter is being retired from the
@@ -129,6 +130,24 @@ fn catalog_tools() -> Vec<CatalogTool> {
     vec![catalog_tool(), crate::flow_tool::catalog_tool()]
 }
 
+fn capability_guide(tag: &str) -> Option<CapabilityGuide> {
+    match tag {
+        "basal:codemode/v1" => Some(CapabilityGuide::titled(
+            "Programs",
+            "Run short JavaScript programs that call your tools.",
+        )),
+        "basal:flow.manage/v1" => {
+            let mut entry = CapabilityGuide::titled(
+                "Automations",
+                "Set up jobs that run on a schedule or when an event arrives.",
+            );
+            entry.guide = FLOWS_SKILL.into();
+            Some(entry)
+        }
+        _ => None,
+    }
+}
+
 fn catalog_content_digest(answer: &CatalogAnswer) -> String {
     let mut content = answer.clone();
     content.catalog_digest.clear();
@@ -191,6 +210,16 @@ pub fn catalog(arguments: Value) -> Result<Value, ErrorBody> {
         .cloned()
         .collect();
     let mut answer = CatalogAnswer::new(generation, "").with_tools(tools);
+    // Keep unfiltered catalogs byte-identical. With an explicit selection,
+    // include guides only for tools that remain after the direct filter.
+    if request.params.contains_key("tools") {
+        answer.capability_guides = answer
+            .tools
+            .iter()
+            .flat_map(|tool| &tool.capabilities)
+            .filter_map(|tag| capability_guide(tag).map(|guide| (tag.clone(), guide)))
+            .collect();
+    }
     if request.preset.is_none() {
         answer = answer.with_presets(PRESETS);
     }
