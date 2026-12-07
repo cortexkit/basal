@@ -807,7 +807,11 @@ pub fn validate_with_policies(
     loop_override: bool,
 ) -> std::result::Result<Validation, InstallError> {
     manifest.check_ordinary().map_err(InstallError::Manifest)?;
-    if manifest.agents().iter().any(|(_, agent)| *agent == "$self") {
+    if manifest.agents().iter().any(|(_, agent)| *agent == "$self")
+        || manifest
+            .event_match_patterns()
+            .any(|pattern| pattern == "$self")
+    {
         return Err(InstallError::SelfRequiresPackage);
     }
     validate_inner(manifest, author, catalog, denylist, loop_override, false)

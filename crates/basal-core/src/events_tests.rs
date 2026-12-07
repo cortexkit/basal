@@ -398,6 +398,71 @@ fn template_header_filter_binds_before_admission_and_keeps_redelivery_idempotent
 }
 
 #[test]
+fn self_header_filters_admit_only_the_instance_owner() {
+    let owner = "agent_47120287c700722b";
+    for template in [false, true] {
+        let f = Fixture::new(60);
+        f.catalog.add_named_agent(owner, "Owner");
+        let mut decl = f.catalog.event("plexus", "github_pr_changed", 1).unwrap();
+        decl.headers.push("agent".into());
+        f.catalog.set_event("plexus", "github_pr_changed", 1, decl);
+        let request = f.request("watch-self");
+        let mut manifest: serde_json::Value = serde_json::from_str(&request.manifest).unwrap();
+        manifest["trigger"]["events"][0]["match"] = json!({"agent":"$self"});
+        if template {
+            manifest["params"] = json!({});
+            manifest["template"] = json!({"max_per_agent":1,"max_lifetime":"1d"});
+        }
+        f.rt.register_approved_package_fixture(&request.script, &manifest.to_string())
+            .unwrap();
+        if template {
+            f.rt.instantiate("watch-self", 1, owner, &json!({}), "1h")
+                .unwrap();
+        } else {
+            f.rt.ensure_instance("watch-self", 1, owner, 1).unwrap();
+        }
+
+        for (index, agent) in [
+            None,
+            Some("agent_d1e7002e2c9b9f43"),
+            Some("$self"),
+            Some(owner),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut notice = notice(index as u64 + 1);
+            if let Some(agent) = agent {
+                notice.headers.insert("agent".into(), agent.into());
+            }
+            let report = f.rt.admit_events(&[notice]).unwrap();
+            let expected = if agent == Some(owner) { (1, 0) } else { (0, 1) };
+            assert_eq!(
+                (report.admitted, report.filtered_out),
+                expected,
+                "template={template} header={agent:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn self_header_placeholder_must_be_the_whole_match_value() {
+    let f = Fixture::new(60);
+    let request = f.request("watch-self");
+    for pattern in ["$self*", "prefix-$self"] {
+        let mut manifest: serde_json::Value = serde_json::from_str(&request.manifest).unwrap();
+        manifest["trigger"]["events"][0]["match"] = json!({"agent":pattern});
+        let manifest = Manifest::decode(&manifest.to_string()).unwrap();
+        assert!(matches!(
+            manifest.check_for_intake(crate::manifest::IntakeKind::Package),
+            Err(crate::manifest::ManifestError::Invalid { field, .. })
+                if field == "trigger.events.match"
+        ));
+    }
+}
+
+#[test]
 fn header_filters_skip_before_receipts_runs_backlog_and_rate() {
     let f = Fixture::new(1);
     let mut request = f.request("flow");

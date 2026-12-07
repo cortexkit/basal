@@ -233,7 +233,7 @@ const comparison = { repo, kind: kind ?? null, number: number ?? null,
   suppressed_reason: null, rule: 'deliver' };
 // events[] keeps the routing decision for every event, delivered or dropped,
 // so a run result still explains why an event did or did not reach its owner.
-const result = { events: [comparison], delivered: 0, unmapped: 0, reaction: null };
+const result = { events: [comparison], delivered: 0, unmapped: 0 };
 const drop = reason => {
   comparison.suppressed_reason = reason;
   comparison.rule = reason;
@@ -360,29 +360,6 @@ const item = boundedDigest(sanitize(`${repo} ${kind} #${number}`), render(repo, 
   fields, { summary }, links);
 await sink.digest(owner, item, comparison.would_action, { replace_key: key });
 result.delivered = 1;
-// React once, on the first delivery of a newly opened issue or PR. Updates and
-// releases never react. The history records the attempt before the call, so
-// a later event for the same item never reacts again, whatever the outcome.
-const react = isNew && !prior?.reacted;
-if (react) history.reacted = true;
 memory.items[key] = history;
 await save(memory);
-if (react) {
-  // Plexus keys the nonce per (agent, nonce) so a retried request replays its
-  // first outcome instead of reacting twice. Admission starts at most one run
-  // of this flow per event_key, so the event_key already identifies the run;
-  // the flow id prefix keeps the nonce distinct from other flows' nonces.
-  const request = { repository: repo, kind: kind === 'pull_request' ? 'pr' : 'issue',
-    target: { number }, reaction: 'eyes', request_nonce: `github-events:${comparison.event_key}` };
-  // The digest is already delivered and the history saved: a refused or
-  // failed reaction is recorded in the run result and never undoes either.
-  let code = null;
-  try {
-    const answer = await ops.call('plexus', 'github_react', request, { for: owner });
-    if (answer?.error) code = String(answer.error.code ?? 'github_react_failed');
-  } catch (error) {
-    code = String(error?.data?.code ?? error?.data?.error?.code ?? 'github_react_failed');
-  }
-  result.reaction = { owner, request_nonce: request.request_nonce, code };
-}
 return result;

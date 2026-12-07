@@ -58,7 +58,7 @@ use basal_host::core_identity::is_core_module;
 pub const OPERATOR_MODULE: &str = "callosum";
 
 /// Reserved module IDs, other than Core, admitted to register and reconcile packages.
-pub const PERSONA_MODULES: &[&str] = &["magic-context"];
+pub const PACKAGE_OWNER_MODULES: &[&str] = &["magic-context", "plexus"];
 
 /// Who called.
 #[derive(Debug, Clone, PartialEq, Eq)]

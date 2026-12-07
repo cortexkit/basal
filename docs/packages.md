@@ -68,14 +68,14 @@ Both lengths are byte lengths. Renaming an agent leaves its instances, and their
 The id doesn't depend on the package version. So an instance keeps its `kv`, rate windows and schedule across upgrades, the same way a flow keeps them across versions. Each agent's instance has its own state, so one agent's instance can't read or exhaust another's.
 
 An instance's owner is its agent's `agent_id`. It acts only as that agent:
-- Every `$self` in its manifest resolves to that `agent_id` when calls are authorized, and sink calls carry that id.
+- The manifest's `$self` resolves to that `agent_id` when matching event headers or authorizing calls, and sink calls carry that id.
 - The script receives the agent in its activation input as `self: {"agent_id": "<agent_id>"}`, recorded in the journal like `trigger`.
 - Core registers the instance's flow scope under the instance flow id, with that agent as owner, as for any agent-owned flow.
 
 ## package.register
 
-Caller: the operator, prefrontal, or an admitted reserved module (Magic Context,
-`reserved:magic-context`). The first registration records the caller as the
+Caller: the operator, prefrontal, or an admitted reserved module
+(`reserved:magic-context` or `reserved:plexus`). The first registration records the caller as the
 package owner. A reserved caller cannot register, ensure, or remove another
 module's package. The operator can register a new version without taking over
 ownership, and prefrontal can ensure or remove operator-owned packages.

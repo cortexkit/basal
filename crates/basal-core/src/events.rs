@@ -2,7 +2,7 @@
 use std::collections::BTreeMap;
 
 use basal_proto::JsonText;
-use rusqlite::{Transaction, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use crate::{Admission, CoreError, Manifest, Result, Runtime, admission, install};
@@ -194,6 +194,21 @@ pub(crate) fn effective_manifest(
 ) -> Result<Manifest> {
     let mut manifest =
         Manifest::parse_stored(text).map_err(|e| CoreError::Corrupt(e.to_string()))?;
+    if manifest
+        .event_match_patterns()
+        .any(|pattern| pattern == "$self")
+    {
+        let owner: Option<String> = conn
+            .query_row(
+                "SELECT owner FROM flows WHERE flow_id=?1 AND package IS NOT NULL",
+                [flow],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(owner) = owner {
+            crate::authorize::resolve_self(&mut manifest, &owner);
+        }
+    }
     if manifest.params.is_some() {
         let text: String = conn.query_row(
             "SELECT params FROM template_instances WHERE flow_id=?1",

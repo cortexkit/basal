@@ -21,7 +21,7 @@
 //! | `flow.instance.ensure`, `flow.instance.remove` | no | no | no | no | yes |
 //! | `attribution.read` | no | no | no | no | no (only attested `reserved:astrocyte`) |
 //!
-//! Modules on [`PERSONA_MODULES`] may also register, ensure and remove their
+//! Modules on [`PACKAGE_OWNER_MODULES`] may also register, ensure and remove their
 //! own packages. Core may reconcile operator-owned packages, and operator
 //! registration does not take ownership of an existing package.
 //!
@@ -64,7 +64,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::caller::{CORE_MODULE, Caller, OPERATOR_MODULE, PERSONA_MODULES};
+use crate::caller::{CORE_MODULE, Caller, OPERATOR_MODULE, PACKAGE_OWNER_MODULES};
 use crate::card::{self, CardInput, code_hash_hex};
 use crate::dryrun::{DryRunError, DryRunRequest, DryRunner, DryTrigger, Mode};
 use crate::fatal::{Fatal, install_is_storage, is_storage};
@@ -852,7 +852,7 @@ impl Module {
     fn op_package(&self, caller: &Caller, method: &str, params: Value) -> OpResult {
         let reconciler = || match caller {
             Caller::Core => Ok(PackageReconciler::Core),
-            Caller::Module { module_id } if PERSONA_MODULES.contains(&module_id.as_str()) => {
+            Caller::Module { module_id } if PACKAGE_OWNER_MODULES.contains(&module_id.as_str()) => {
                 Ok(PackageReconciler::Module(module_id))
             }
             _ => Err(OpError::not_permitted(method, caller)),
