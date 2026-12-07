@@ -168,11 +168,11 @@ by the full JavaScript source in a fenced block. The
 facts carry the BLAKE3 hash of the exact script and manifest, the manifest's
 stored audience (`null` when absent), and the agent id only for a named copy.
 
-For a shared install card, pass 1 to 64 entries with the same fields as the
-single-flow request:
+For a shared install card, pass 1 to 64 flow entries. When needed, one
+top-level `connect_ref` identifies the shared review:
 
 ```json
-{"flows":[{"package":"string","version":"integer","manifest":"string","script":"string","agent_id?":"string"}],"connect_ref?":"string","install_id?":"string"}
+{"flows":[{"package":"string","version":"integer","manifest":"string","script":"string","agent_id?":"string","install_id?":"string"}],"connect_ref?":"string"}
 ```
 
 The reply contains one `card_section` with one part per flow, and
@@ -185,10 +185,13 @@ approved template version.
 [Provider-form secrets](manifest.md#secrets) require a named `agent_id`
 (`secret_requires_agent`), and both `connect_ref` and `install_id`
 (`connect_ref_required` if either is missing). `connect_ref` is an opaque
-string of 1–128 UTF-8 bytes. `install_id` uses the catalog's existing format:
-1–64 ASCII letters, digits, underscores or hyphens. Use the same value as
-`catalog.install_id` when registering. In a batch both members are top-level.
-They are ignored for flows without provider declarations.
+string of 1–128 UTF-8 bytes. Each `install_id` must be 1–64 ASCII letters,
+digits, underscores or hyphens. Use the same value as `catalog.install_id`
+when registering that flow. In a single-flow preview, both members are
+top-level. In a batch, supply each provider flow's `install_id` in its own
+entry; the `connect_ref_required` refusal names the flow if either value is
+missing. A top-level `install_id` in a batch returns `invalid_params`.
+Flows without provider declarations need neither value.
 
 With provider declarations, the reply includes `needs: [{provider}]`, sorted
 by provider and deduplicated across the batch. It also includes `vault`, one

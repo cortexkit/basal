@@ -205,9 +205,10 @@ fn provider_preview_sorts_needs_but_keeps_vault_order_and_objects() {
         .lock()
         .unwrap()
         .extend(replies.iter().cloned().map(Ok));
-    let input = connect(
-        json!({"flows":[preview_input(&first, Some(OWNER)),preview_input(&second, Some(OWNER))]}),
-    );
+    let mut flows = [&first, &second].map(|m| preview_input(m, Some(OWNER)));
+    flows[0]["install_id"] = json!(INSTALL_ID);
+    flows[1]["install_id"] = json!("other-catalog-install");
+    let input = json!({"flows":flows,"connect_ref":CONNECT_REF});
     let out = call(&f, "flow.card_preview", input.clone()).unwrap();
     assert_eq!(
         out["needs"],
@@ -253,11 +254,55 @@ fn provider_preview_sorts_needs_but_keeps_vault_order_and_objects() {
     );
 
     let regular = preview_input(&manifest(1), Some(OWNER));
-    for input in [regular.clone(), json!({"flows":[regular]})] {
-        let plain = call(&f, "flow.card_preview", input.clone()).unwrap();
-        let with_connect = call(&f, "flow.card_preview", connect(input)).unwrap();
+    let mut batch_entry = regular.clone();
+    batch_entry["install_id"] = json!(INSTALL_ID);
+    for (input, with_connect) in [
+        (regular.clone(), connect(regular.clone())),
+        (
+            json!({"flows":[regular]}),
+            json!({"flows":[batch_entry],"connect_ref":CONNECT_REF}),
+        ),
+    ] {
+        let plain = call(&f, "flow.card_preview", input).unwrap();
+        let with_connect = call(&f, "flow.card_preview", with_connect).unwrap();
         assert_eq!(plain.to_string(), with_connect.to_string());
         assert!(with_connect.get("needs").is_none() && with_connect.get("vault").is_none());
+    }
+}
+
+#[test]
+fn provider_batch_preview_validates_install_ids_per_flow() {
+    let (f, _, _) = setup("provider-batch-install-id-validation");
+    let mut flow = preview_input(&manifest(1), Some(OWNER));
+    for top_level in [json!(INSTALL_ID), Value::Null] {
+        let error = call(
+            &f,
+            "flow.card_preview",
+            json!({"flows":[flow],"install_id":top_level}),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "invalid_params");
+        assert!(
+            error
+                .message
+                .contains("flows[].install_id replaces top-level install_id")
+        );
+    }
+    for bad in [
+        Value::Null,
+        json!(1),
+        json!(""),
+        json!("a/b"),
+        json!("a".repeat(65)),
+    ] {
+        flow["install_id"] = bad.clone();
+        let error = call(&f, "flow.card_preview", json!({"flows":[flow]})).unwrap_err();
+        assert_eq!(error.code, "invalid_params", "{bad}");
+        assert_eq!(error.message, "invalid install_id", "{bad}");
+    }
+    for valid in ["A".to_owned(), "_aB-1234".repeat(8)] {
+        flow["install_id"] = json!(valid);
+        call(&f, "flow.card_preview", json!({"flows":[flow]})).unwrap();
     }
 }
 

@@ -7,7 +7,7 @@ use basal_core::packages::{
 use basal_host::consent::InstallKind;
 use basal_host::core_consent::prepare_provider_install_statement;
 use basal_host::secrets::Secret;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashSet};
 
@@ -22,6 +22,8 @@ struct Preview {
     manifest: String,
     script: String,
     agent_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_install_id")]
+    install_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -30,18 +32,30 @@ struct BatchPreview {
     flows: Vec<Preview>,
 }
 
-struct Connect {
-    connect_ref: String,
-    install_id: String,
+fn deserialize_install_id<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::String(id) if valid_catalog_install_id(&id) => Ok(Some(id)),
+        _ => Err(serde::de::Error::custom("invalid install_id")),
+    }
 }
 
-fn required_connect(connect: Option<&Connect>) -> Result<&Connect, OpError> {
-    connect.ok_or_else(|| {
-        OpError::new(
-            "connect_ref_required",
-            "provider-form secrets require connect_ref and install_id",
+fn require_provider_connect(
+    p: &Preview,
+    connect_ref: Option<&str>,
+    batch: bool,
+) -> Result<(), OpError> {
+    if connect_ref.is_some() && p.install_id.is_some() {
+        return Ok(());
+    }
+    let message = if batch {
+        format!(
+            "flow {} (version {}) has provider-form secrets and requires connect_ref and flows[].install_id",
+            p.package, p.version
         )
-    })
+    } else {
+        "provider-form secrets require connect_ref and install_id".into()
+    };
+    Err(OpError::new("connect_ref_required", message))
 }
 
 fn optional_preview_string(
@@ -174,37 +188,40 @@ impl Module {
         }
         let connect_ref =
             optional_preview_string(&mut params, "connect_ref", |s| (1..=128).contains(&s.len()))?;
-        let install_id =
-            optional_preview_string(&mut params, "install_id", valid_catalog_install_id)?;
-        let connect = connect_ref
-            .zip(install_id)
-            .map(|(connect_ref, install_id)| Connect {
-                connect_ref,
-                install_id,
-            });
+        let connect_ref = connect_ref.as_deref();
         if params.get("flows").is_some() {
+            if params.get("install_id").is_some() {
+                return Err(invalid_params(
+                    "flows[].install_id replaces top-level install_id in batch previews",
+                ));
+            }
             let batch: BatchPreview = serde_json::from_value(params).map_err(invalid_params)?;
-            return self.preview_batch(&batch.flows, connect);
+            return self.preview_batch(&batch.flows, connect_ref);
         }
         let p: Preview = serde_json::from_value(params).map_err(invalid_params)?;
         let (facts, secrets) = self.preview_facts(&p, false)?;
         check_fact_size(&facts)?;
-        let connect = (!secrets.is_empty())
-            .then(|| required_connect(connect.as_ref()))
-            .transpose()?;
+        if !secrets.is_empty() {
+            require_provider_connect(&p, connect_ref, false)?;
+        }
         let versions = self.preview_versions(&p)?;
         let (_, catalog) = self.consent.install_catalog().map_err(consent_refusal)?;
         let self_audience_name =
             self.preview_agent_name(p.agent_id.as_deref().filter(|_| is_self_audience(&facts)));
         let section = render_section(&versions, &catalog, self_audience_name.as_deref())?;
         let mut reply = json!({"card_section":section,"card_facts":facts});
-        if let Some(connect) = connect {
-            self.add_provider_approvals(&mut reply, [(&p, secrets.as_slice())], connect, false)?;
+        if let Some(connect_ref) = connect_ref {
+            self.add_provider_approvals(
+                &mut reply,
+                [(&p, secrets.as_slice())],
+                connect_ref,
+                false,
+            )?;
         }
         Ok(reply)
     }
 
-    fn preview_batch(&self, flows: &[Preview], connect: Option<Connect>) -> OpResult {
+    fn preview_batch(&self, flows: &[Preview], connect_ref: Option<&str>) -> OpResult {
         if !(1..=MAX_PREVIEW_FLOWS).contains(&flows.len()) {
             return Err(invalid_params("flows must contain 1 to 64 entries"));
         }
@@ -236,11 +253,11 @@ impl Module {
             .filter(|_| entries.iter().any(is_self_audience));
         let facts = json!({"flows":entries});
         check_fact_size(&facts)?;
-        let connect = secrets
-            .iter()
-            .any(|secrets| !secrets.is_empty())
-            .then(|| required_connect(connect.as_ref()))
-            .transpose()?;
+        for (entry, secrets) in flows.iter().zip(&secrets) {
+            if !secrets.is_empty() {
+                require_provider_connect(entry, connect_ref, true)?;
+            }
+        }
 
         let (_, catalog) = self.consent.install_catalog().map_err(consent_refusal)?;
         let self_audience_name = self.preview_agent_name(self_audience_agent);
@@ -257,11 +274,11 @@ impl Module {
             parts.push(part);
         }
         let mut reply = json!({"card_section":parts.join("\n\n"),"card_facts":facts});
-        if let Some(connect) = connect {
+        if let Some(connect_ref) = connect_ref {
             self.add_provider_approvals(
                 &mut reply,
                 flows.iter().zip(secrets.iter().map(Vec::as_slice)),
-                connect,
+                connect_ref,
                 true,
             )?;
         }
@@ -276,7 +293,7 @@ impl Module {
         &self,
         reply: &mut Value,
         flows: impl IntoIterator<Item = (&'a Preview, &'a [Secret])>,
-        connect: &Connect,
+        connect_ref: &str,
         batch: bool,
     ) -> Result<(), OpError> {
         let mut needs = BTreeSet::new();
@@ -290,8 +307,11 @@ impl Module {
                 .agent_id
                 .as_deref()
                 .expect("provider preview requires an agent");
-            let digest =
-                provider_package_install_id(&connect.install_id, &preview.package, preview.version);
+            let install_id = preview
+                .install_id
+                .as_deref()
+                .expect("provider preview requires an install_id");
+            let digest = provider_package_install_id(install_id, &preview.package, preview.version);
             let facts = if batch {
                 &reply["card_facts"]["flows"][i]
             } else {
@@ -310,7 +330,7 @@ impl Module {
                         &flow,
                         provider,
                         secret,
-                        &connect.connect_ref,
+                        connect_ref,
                     )
                     .map_err(consent_refusal)?,
                 );

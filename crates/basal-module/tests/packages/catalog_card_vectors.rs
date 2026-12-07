@@ -1,7 +1,9 @@
 use super::{BasalCards, CARD, EntorhinalStatusStandIn, catalog_hosts, pinned_reply};
 use crate::common::{Fixture, Options, fixture_with_store};
+use basal_core::packages::{provider_instance_install_id, provider_package_install_id};
 use basal_host::MockCatalog;
 use basal_module::caller::Caller;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
@@ -194,6 +196,91 @@ fn approved_with_catalog(
     capture
 }
 
+fn batch_provider_previews(
+    f: &Fixture,
+    status: &EntorhinalStatusStandIn,
+) -> [(&'static str, Value); 2] {
+    const CONNECT_REF: &str = "sample-batch-connector-ref";
+    let specs = [
+        (
+            "sample-batch-github",
+            "github",
+            "api.github.com",
+            "sample-github-install",
+        ),
+        (
+            "sample-batch-linear",
+            "linear",
+            "api.linear.app",
+            "sample-linear-install",
+        ),
+    ];
+    let bound_ids = specs.map(|(package, _, _, install_id)| {
+        provider_instance_install_id(
+            &provider_package_install_id(install_id, package, 1),
+            ALFONSO_AGENT,
+        )
+    });
+    let mut flows = specs.map(|(package, provider, host, install_id)| {
+        let mut m = manifest(package);
+        m["net"] = json!({"fetch":[{"host":host,"methods":["GET"]}]});
+        m["secrets"] = json!([{
+            "provider":provider, "target":{"scheme":"https","host":host,"path":"/"},
+            "methods":["GET"]
+        }]);
+        let mut flow = preview_params(&m, Some(ALFONSO_AGENT));
+        flow["install_id"] = json!(install_id);
+        flow
+    });
+    let vault = std::array::from_fn::<_, 2, _>(|i| {
+        let provider = specs[i].1;
+        // Encode the expected binding in the synthetic statement so it is visible in the vector.
+        let statement = json!({"flow_install_id":bound_ids[i], "provider":provider});
+        json!({
+            "status":"approval_required", "request_id":format!("sample-{provider}-request"),
+            "statement_b64url":URL_SAFE_NO_PAD.encode(statement.to_string()),
+            "expires_at_ms":2000000000000_i64
+        })
+    });
+    let prior_calls = status.1.lock().unwrap().len();
+    status
+        .2
+        .lock()
+        .unwrap()
+        .extend(vault.iter().cloned().map(Ok));
+    let preview = exchange(f, PREVIEW, json!({"flows":flows,"connect_ref":CONNECT_REF}));
+    let result = &preview["reply"]["result"];
+    assert_eq!(
+        result["needs"],
+        json!([{"provider":"github"},{"provider":"linear"}]),
+        "{preview}"
+    );
+    assert_eq!(result["vault"], json!(vault));
+    {
+        let calls = status.1.lock().unwrap();
+        assert_eq!(calls.len(), prior_calls + flows.len());
+        for (i, request) in calls[prior_calls..].iter().enumerate() {
+            assert_eq!(request["provider"], specs[i].1);
+            assert_eq!(request["connect_ref"], CONNECT_REF);
+            assert_eq!(request["flow"]["install_id"], bound_ids[i]);
+        }
+    }
+
+    flows[1].as_object_mut().unwrap().remove("install_id");
+    let missing = exchange(f, PREVIEW, json!({"flows":flows,"connect_ref":CONNECT_REF}));
+    let error = &missing["reply"]["error"];
+    assert_eq!(error["code"], "connect_ref_required", "{missing}");
+    assert!(
+        error["message"].as_str().unwrap().contains(specs[1].0),
+        "{missing}"
+    );
+    assert_eq!(status.1.lock().unwrap().len(), prior_calls + flows.len());
+    [
+        ("preview-provider-batch.json", preview),
+        ("preview-provider-batch-missing-install-id.json", missing),
+    ]
+}
+
 fn exchanges() -> BTreeMap<&'static str, Value> {
     let (f, status, cards) = fixture();
     let first = manifest("sample-review");
@@ -302,6 +389,7 @@ fn exchanges() -> BTreeMap<&'static str, Value> {
         ),
     );
     captures.insert("preview-provider-secret.json", preview);
+    captures.extend(batch_provider_previews(&f, &status));
     captures
 }
 

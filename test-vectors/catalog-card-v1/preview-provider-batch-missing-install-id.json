@@ -1,0 +1,31 @@
+{
+  "reply": {
+    "error": {
+      "code": "connect_ref_required",
+      "message": "flow sample-batch-linear (version 1) has provider-form secrets and requires connect_ref and flows[].install_id"
+    }
+  },
+  "request": {
+    "method": "flow.card_preview",
+    "params": {
+      "connect_ref": "sample-batch-connector-ref",
+      "flows": [
+        {
+          "agent_id": "agent_1111111111111111",
+          "install_id": "sample-github-install",
+          "manifest": "{\"audience\":{\"id\":\"$self\",\"kind\":\"agent\"},\"explanation\":\"Handles review events for the assigned agent.\",\"id\":\"sample-batch-github\",\"net\":{\"fetch\":[{\"host\":\"api.github.com\",\"methods\":[\"GET\"]}]},\"purpose\":\"Summarize review activity.\",\"secrets\":[{\"methods\":[\"GET\"],\"provider\":\"github\",\"target\":{\"host\":\"api.github.com\",\"path\":\"/\",\"scheme\":\"https\"}}],\"sinks\":[{\"agent\":\"$audience\",\"digest_max\":\"silent\"}],\"trigger\":{\"events\":[{\"module\":\"plexus\",\"name\":\"pull_request_review\",\"version\":1}]},\"version\":1}",
+          "package": "sample-batch-github",
+          "script": "return 1;",
+          "version": 1
+        },
+        {
+          "agent_id": "agent_1111111111111111",
+          "manifest": "{\"audience\":{\"id\":\"$self\",\"kind\":\"agent\"},\"explanation\":\"Handles review events for the assigned agent.\",\"id\":\"sample-batch-linear\",\"net\":{\"fetch\":[{\"host\":\"api.linear.app\",\"methods\":[\"GET\"]}]},\"purpose\":\"Summarize review activity.\",\"secrets\":[{\"methods\":[\"GET\"],\"provider\":\"linear\",\"target\":{\"host\":\"api.linear.app\",\"path\":\"/\",\"scheme\":\"https\"}}],\"sinks\":[{\"agent\":\"$audience\",\"digest_max\":\"silent\"}],\"trigger\":{\"events\":[{\"module\":\"plexus\",\"name\":\"pull_request_review\",\"version\":1}]},\"version\":1}",
+          "package": "sample-batch-linear",
+          "script": "return 1;",
+          "version": 1
+        }
+      ]
+    }
+  }
+}
