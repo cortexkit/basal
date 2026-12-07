@@ -92,6 +92,10 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 # entorhinal does.
 cortexkit-log = "0.3.5"
 tracing = "0.1"
+# Caps the bus client's own connection-attempt logs below ERROR in ck-basal's
+# subscriber (see crates/basal-module/src/main.rs). Already in the lock
+# through cortexkit-log, so this edge adds no new package.
+tracing-subscriber = "0.3"
 # net.fetch, the network built-in. basal writes its own small HTTP/1.1
 # client over rustls so it controls every step the safety rules name:
 # the connection goes to the one address it checked, redirects are

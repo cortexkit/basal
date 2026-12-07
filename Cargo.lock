@@ -221,6 +221,7 @@ dependencies = [
  "syn 2.0.119",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "windows-sys 0.61.2",
 ]
 
