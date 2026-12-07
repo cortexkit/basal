@@ -1,6 +1,8 @@
 #[path = "packages/catalog_card.rs"]
 mod catalog_card;
 mod common;
+#[path = "packages/owner_vectors.rs"]
+mod owner_vectors;
 #[path = "packages/ownership.rs"]
 mod ownership;
 #[path = "packages/persona.rs"]
