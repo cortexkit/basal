@@ -9,9 +9,13 @@ pub(super) fn manifest_facts(
     raw: &Value,
     hash: &str,
     flow: Option<&FlowDetails<'_>>,
+    catalog_self_audience: Option<&str>,
 ) -> Result<Vec<Fact>, RenderError> {
     let mut facts = Vec::new();
-    push(&mut facts, "Code hash", hash.to_owned());
+    // Catalog approval binds the hash in its proof without showing it as text.
+    if catalog_self_audience.is_none() {
+        push(&mut facts, "Code hash", hash.to_owned());
+    }
     if let Some(audience) = Option::<Audience>::deserialize(&raw["audience"])
         .map_err(|err| RenderError::new("elicitation_invalid_request", err.to_string()))?
     {
@@ -29,7 +33,10 @@ pub(super) fn manifest_facts(
                 };
                 format!("every agent in workspace {name}{suffix}")
             }
-            Audience::Agent { id } => format!("agent {}", name.unwrap_or(&id)),
+            Audience::Agent { id } => match catalog_self_audience {
+                Some(audience) if id == "$self" => audience.to_owned(),
+                _ => format!("agent {}", name.unwrap_or(&id)),
+            },
         };
         push(&mut facts, "Audience", text);
         let delegates = raw["ops"]

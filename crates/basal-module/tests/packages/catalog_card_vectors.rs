@@ -312,6 +312,10 @@ fn catalog_card_vectors_match_real_dispatch_and_sha256sums() {
     let exchanges = exchanges();
     let mut sums = String::new();
     for (name, exchange) in &exchanges {
+        if let Some(section) = exchange["reply"]["result"]["card_section"].as_str() {
+            assert!(!section.contains("$self"), "{name}: {section}");
+            assert!(!section.contains("Code hash"), "{name}: {section}");
+        }
         let actual = serde_json::to_string_pretty(exchange).unwrap() + "\n";
         let path = dir.join(name);
         if write {

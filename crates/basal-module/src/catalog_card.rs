@@ -118,7 +118,15 @@ fn check_fact_size(facts: &Value) -> Result<(), OpError> {
     Ok(())
 }
 
-fn render_section(versions: &CardVersions, catalog: &[Value]) -> Result<String, OpError> {
+fn is_self_audience(facts: &Value) -> bool {
+    facts["audience"]["kind"] == "agent" && facts["audience"]["id"] == "$self"
+}
+
+fn render_section(
+    versions: &CardVersions,
+    catalog: &[Value],
+    self_audience_name: Option<&str>,
+) -> Result<String, OpError> {
     card_render::package_section(
         Version {
             manifest_json: &versions.manifest,
@@ -135,6 +143,7 @@ fn render_section(versions: &CardVersions, catalog: &[Value]) -> Result<String, 
                 }),
         },
         catalog,
+        self_audience_name,
     )
     .map_err(|error| OpError::new(error.code, error.message))
 }
@@ -185,7 +194,9 @@ impl Module {
             .transpose()?;
         let versions = self.preview_versions(&p)?;
         let (_, catalog) = self.consent.install_catalog().map_err(consent_refusal)?;
-        let section = render_section(&versions, &catalog)?;
+        let self_audience_name =
+            self.preview_agent_name(p.agent_id.as_deref().filter(|_| is_self_audience(&facts)));
+        let section = render_section(&versions, &catalog, self_audience_name.as_deref())?;
         let mut reply = json!({"card_section":section,"card_facts":facts});
         if let Some(connect) = connect {
             self.add_provider_approvals(&mut reply, [(&p, secrets.as_slice())], connect, false)?;
@@ -220,6 +231,9 @@ impl Module {
             .collect::<Result<Vec<_>, _>>()?
             .into_iter()
             .unzip();
+        let self_audience_agent = agent
+            .as_deref()
+            .filter(|_| entries.iter().any(is_self_audience));
         let facts = json!({"flows":entries});
         check_fact_size(&facts)?;
         let connect = secrets
@@ -229,9 +243,14 @@ impl Module {
             .transpose()?;
 
         let (_, catalog) = self.consent.install_catalog().map_err(consent_refusal)?;
+        let self_audience_name = self.preview_agent_name(self_audience_agent);
         let mut parts = Vec::with_capacity(flows.len());
         for (i, entry) in flows.iter().enumerate() {
-            let mut part = render_section(&self.preview_versions(entry)?, &catalog)?;
+            let mut part = render_section(
+                &self.preview_versions(entry)?,
+                &catalog,
+                self_audience_name.as_deref(),
+            )?;
             if facts["flows"][i]["requires_basal_approval"] == true {
                 part.push_str("\nNeeds separate Basal approval.");
             }
@@ -247,6 +266,10 @@ impl Module {
             )?;
         }
         Ok(reply)
+    }
+
+    fn preview_agent_name(&self, agent_id: Option<&str>) -> Option<String> {
+        agent_id.and_then(|id| self.agent_display_profile(id)?.name)
     }
 
     fn add_provider_approvals<'a>(
