@@ -1,3 +1,5 @@
+#[path = "catalog_provider_secrets.rs"]
+mod provider_secrets;
 #[path = "catalog_card_vectors.rs"]
 mod vectors;
 
@@ -696,7 +698,11 @@ fn pack_runtime_dispatches_granted_keys_after_scope_reconcile() {
 }
 
 #[derive(Default)]
-struct EntorhinalStatusStandIn(Mutex<Option<Value>>);
+struct EntorhinalStatusStandIn(
+    Mutex<Option<Value>>,
+    Mutex<Vec<Value>>,
+    Mutex<std::collections::VecDeque<Result<Value, WireError>>>,
+);
 
 impl Transport for EntorhinalStatusStandIn {
     fn catalog(&self) -> Result<Value, WireError> {
@@ -704,6 +710,15 @@ impl Transport for EntorhinalStatusStandIn {
     }
 
     fn management(&self, module: &str, op: &str, params: Value) -> Result<Value, WireError> {
+        if (module, op) == ("claustrum", "secret.request_flow_approval") {
+            self.1.lock().unwrap().push(params);
+            return self
+                .2
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected vault call");
+        }
         assert_eq!(
             (module, op, params),
             ("entorhinal", "catalog.card_status", json!({"card_id":CARD}))
@@ -826,6 +841,26 @@ fn ensure(f: &Fixture, agent: &str) -> Result<Value, basal_module::ops::OpError>
         "flow.instance.ensure",
         json!({"package":"dark-wake","version":1,"agent_id":agent,"generation":1}),
     )
+}
+
+#[test]
+fn catalog_provider_secret_requires_connect_inputs() {
+    let (f, _, _) = setup("catalog-provider-connect");
+    let mut m = manifest(1);
+    m["secrets"] = json!([{
+        "provider":"github",
+        "target":{"scheme":"https","host":"api.github.com","path":"/repos"},
+        "methods":["GET"]
+    }]);
+    let error = f
+        .module
+        .handle(
+            &Caller::Core,
+            "flow.card_preview",
+            preview_input(&m, Some(OWNER)),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, "connect_ref_required");
 }
 
 #[test]

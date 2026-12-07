@@ -29,6 +29,12 @@ mod persona_admission;
 pub use catalog_card_approval::CatalogCardProof;
 pub use pack_binding::PackBindingRequest;
 
+/// A request for a catalog card whose status may be unreadable or not approved.
+pub struct CatalogCardRegistration<'a> {
+    pub agent_id: Option<&'a str>,
+    pub proof: Option<&'a CatalogCardProof>,
+}
+
 #[cfg(test)]
 #[path = "package_persona_tests.rs"]
 mod persona_tests;
@@ -229,6 +235,36 @@ pub fn instance_id(package: &str, agent_id: &str) -> String {
     )
 }
 
+fn derived_install_id(domain: &[u8], parts: &[&[u8]]) -> String {
+    let mut hash = blake3::Hasher::new();
+    hash.update(domain);
+    for part in parts {
+        hash.update(&(part.len() as u64).to_le_bytes());
+        hash.update(part);
+    }
+    hash.finalize().to_hex()[..32].to_owned()
+}
+
+/// A provider package stores the first digest in its existing install ID slot.
+/// A catalog install can cover several packages, each with a separate digest.
+pub fn provider_package_install_id(catalog_id: &str, package: &str, version: u32) -> String {
+    derived_install_id(
+        b"basal-provider-package-install-id-v1\0",
+        &[
+            catalog_id.as_bytes(),
+            package.as_bytes(),
+            &version.to_le_bytes(),
+        ],
+    )
+}
+
+pub fn provider_instance_install_id(package_install_id: &str, agent_id: &str) -> String {
+    derived_install_id(
+        b"basal-provider-instance-install-id-v1\0",
+        &[package_install_id.as_bytes(), agent_id.as_bytes()],
+    )
+}
+
 pub fn get(conn: &Connection, package: &str, version: u32) -> crate::Result<Option<Approved>> {
     let row = conn.query_row(
         "SELECT code_hash, script, manifest FROM package_versions WHERE package=?1 AND version=?2",
@@ -374,14 +410,28 @@ pub(crate) fn materialize_version(
     version: u32,
     now: i64,
 ) -> crate::Result<()> {
+    materialize_version_with_id(tx, id, version, now, None)
+}
+
+fn materialize_version_with_id(
+    tx: &Transaction,
+    id: &str,
+    version: u32,
+    now: i64,
+    install_id: Option<String>,
+) -> crate::Result<()> {
     if !tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM instance_install_ids WHERE flow_id=?1 AND version=?2)",
         params![id, version],
         |r| r.get::<_, bool>(0),
     )? {
+        let install_id = match install_id {
+            Some(id) => id,
+            None => cards::mint_install_id()?,
+        };
         tx.execute(
             "INSERT INTO instance_install_ids(flow_id,version,install_id) VALUES (?1,?2,?3)",
-            params![id, version, cards::mint_install_id()?],
+            params![id, version, install_id],
         )?;
         install::record_version_change(
             tx,
@@ -480,7 +530,7 @@ fn check_catalog(
     catalog: &CatalogRegistration,
     existing: bool,
 ) -> Result<(), PackageError> {
-    let id = &catalog.install_id;
+    let id = &catalog.stored_install_id(manifest);
     if existing {
         let stored: (Option<String>, Option<String>) = conn.query_row(
             "SELECT install_id,catalog_values FROM package_approvals WHERE package=?1 AND version=?2",
@@ -516,12 +566,7 @@ impl CatalogRegistration {
     }
 
     fn validate(&self, manifest: &Manifest) -> Result<(), PackageError> {
-        if self.install_id.is_empty()
-            || self.install_id.len() > 64
-            || !self
-                .install_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        if !valid_catalog_install_id(&self.install_id)
             || self.abilities.iter().any(|key| {
                 !manifest
                     .abilities
@@ -535,6 +580,21 @@ impl CatalogRegistration {
         }
         Ok(())
     }
+
+    fn stored_install_id(&self, manifest: &Manifest) -> String {
+        if manifest.has_provider_secrets() {
+            provider_package_install_id(&self.install_id, &manifest.id, manifest.version)
+        } else {
+            self.install_id.clone()
+        }
+    }
+}
+
+pub fn valid_catalog_install_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
 struct RegistrationIntake {
@@ -595,7 +655,9 @@ fn registration_needs_validation(
     let existing = get(conn, &manifest.id, manifest.version)?;
     let same_bytes = existing.as_ref().is_some_and(|p| &p.code_hash == hash);
     if let Some(error) = intake_error
-        && (!same_bytes || manifest.is_pack())
+        && (!same_bytes
+            || manifest.is_pack()
+            || matches!(error, crate::manifest::ManifestError::SecretIntake { .. }))
     {
         return Err(PackageError::Install(InstallError::Manifest(error.clone())));
     }
@@ -633,13 +695,20 @@ impl Runtime {
         text: &str,
         agent: Option<&str>,
         include_approval_requirement: bool,
-    ) -> Result<Value, PackageError> {
+    ) -> Result<(Value, Vec<basal_host::secrets::Secret>), PackageError> {
         let intake = RegistrationIntake::new(script, text)?;
         let manifest = &intake.manifest;
         if (package, version) != (manifest.id.as_str(), manifest.version) {
             return Err(refused("invalid_params"));
         }
         let intake_error = manifest.check_for_intake(IntakeKind::CatalogPackage).err();
+        // An identical stored version can bypass ordinary revalidation, but
+        // only declarations that pass catalog intake may reach the vault.
+        if let Some(error) = &intake_error
+            && manifest.secrets.as_ref().is_some_and(|s| !s.is_empty())
+        {
+            return Err(PackageError::Install(InstallError::Manifest(error.clone())));
+        }
         let (needs_validation, requires_basal_approval) = self.store().read(|conn| {
             Ok((|| {
                 PackageRegistrar::Reconciler(PackageReconciler::Core).check_owner(conn, package)?;
@@ -662,11 +731,14 @@ impl Runtime {
         if needs_validation {
             self.validate_package_catalog(manifest)?;
         }
+        if manifest.has_provider_secrets() && agent.is_none() {
+            return Err(refused("secret_requires_agent"));
+        }
         let mut facts = intake.card_facts(agent);
         if requires_basal_approval {
             facts["requires_basal_approval"] = json!(true);
         }
-        Ok(facts)
+        Ok((facts, intake.manifest.secrets.unwrap_or_default()))
     }
 
     pub fn validate_package_for_card(
@@ -748,7 +820,7 @@ impl Runtime {
         text: &str,
         catalog: Option<&CatalogRegistration>,
         persona: Option<&Persona>,
-        card: Option<&CatalogCardProof>,
+        card: Option<CatalogCardRegistration<'_>>,
     ) -> Result<Registration, PackageError> {
         self.register_package_inner(
             caller,
@@ -766,25 +838,34 @@ impl Runtime {
         caller: PackageRegistrar<'_>,
         script: &str,
         text: &str,
-        (catalog, card): (Option<&CatalogRegistration>, Option<&CatalogCardProof>),
+        (catalog, card): (
+            Option<&CatalogRegistration>,
+            Option<CatalogCardRegistration<'_>>,
+        ),
         persona: Option<&Persona>,
         #[cfg(test)] before_decide: impl FnOnce(),
     ) -> Result<Registration, PackageError> {
         let intake = RegistrationIntake::new(script, text)?;
         let manifest = &intake.manifest;
         let hash = intake.hash;
-        let card = card.filter(|card| {
-            matches!(
-                caller,
-                PackageRegistrar::Reconciler(PackageReconciler::Core)
-            ) && manifest.secrets.is_none()
-                && card.matches(&intake)
-        });
-        let catalog_intake = matches!(
+        let provider_secrets = manifest.has_provider_secrets();
+        let core = matches!(
             caller,
             PackageRegistrar::Reconciler(PackageReconciler::Core)
-        ) && persona.is_none()
-            && (catalog.is_some() || card.is_some());
+        );
+        let requested_agent = card.as_ref().and_then(|card| card.agent_id);
+        let matching_card = card
+            .as_ref()
+            .and_then(|card| card.proof)
+            .filter(|proof| requested_agent == proof.agent_id.as_deref() && proof.matches(&intake));
+        let catalog_intake = core
+            && persona.is_none()
+            && ((!provider_secrets && catalog.is_some())
+                || if manifest.secrets.is_some() {
+                    card.is_some()
+                } else {
+                    matching_card.is_some()
+                });
         let intake_error = manifest
             .check_for_intake(if catalog_intake {
                 IntakeKind::CatalogPackage
@@ -792,6 +873,20 @@ impl Runtime {
                 IntakeKind::Package
             })
             .err();
+        let card = if provider_secrets {
+            if let Some(error) = intake_error.as_ref() {
+                return Err(PackageError::Install(InstallError::Manifest(error.clone())));
+            }
+            if requested_agent.is_none() {
+                return Err(refused("secret_requires_agent"));
+            }
+            if catalog.is_none() {
+                return Err(refused("invalid_params"));
+            }
+            Some(matching_card.ok_or_else(|| refused("version_not_approved"))?)
+        } else {
+            matching_card.filter(|_| core && manifest.secrets.is_none())
+        };
         let check = |conn: &Connection| -> Result<_, PackageError> {
             let unowned = caller.check_owner(conn, &manifest.id)?;
             if let Some(persona) = persona {
@@ -859,7 +954,7 @@ impl Runtime {
             if new {
                 let (install_id, values) = match catalog {
                     Some(catalog) => (
-                        catalog.install_id.clone(),
+                        catalog.stored_install_id(manifest),
                         Some(catalog.values().to_string()),
                     ),
                     None => (cards::mint_install_id()?, None),
@@ -892,6 +987,13 @@ impl Runtime {
             } else {
                 None
             };
+            // These declarations are only approved by the catalog card. Do not
+            // leave a pending version for the ordinary package card filer.
+            if provider_secrets && scoped_card.is_none() {
+                return Err(PackageError::Store(CoreError::Invalid(
+                    "provider secrets require a recorded scoped catalog approval".into(),
+                )));
+            }
             Ok(registration(new, validated_for_card, status, scoped_card))
         })
     }
@@ -1046,7 +1148,13 @@ impl Runtime {
                 // A resend or rejected generation cannot write a persona record.
                 // The writer still checks generation and current version state.
                 match generation(conn, package, agent, incoming, "ensure", Some(version)) {
-                    Ok(None) => return stored_manifest(conn, package, version).map(Some),
+                    Ok(None) => {
+                        let manifest = stored_manifest(conn, package, version)?;
+                        manifest
+                            .check_package_secret_eligibility()
+                            .map_err(|e| PackageError::Install(InstallError::Manifest(e)))?;
+                        return Ok(Some(manifest));
+                    }
                     Err(PackageError::Store(e)) => return Err(e.into()),
                     Ok(Some(_)) | Err(_) => {}
                 }
@@ -1132,9 +1240,24 @@ impl Runtime {
             if manifest.params.is_some() {
                 return Err(refused("package_has_params"));
             }
-            manifest
-                .check_package_secret_eligibility()
-                .map_err(|e| PackageError::Install(InstallError::Manifest(e)))?;
+            let provider_install_id = if manifest.has_provider_secrets() {
+                let digest: String = tx
+                    .query_row(
+                        "SELECT install_id FROM package_approvals a
+                     JOIN package_catalog_card_approvals c USING(package,version)
+                     WHERE a.package=?1 AND a.version=?2 AND c.agent_id=?3",
+                        params![package, version, agent],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .ok_or_else(|| refused("version_not_approved"))?;
+                Some(provider_instance_install_id(&digest, agent))
+            } else {
+                manifest
+                    .check_package_secret_eligibility()
+                    .map_err(|e| PackageError::Install(InstallError::Manifest(e)))?;
+                None
+            };
             manifest
                 .check_package_notice_eligibility()
                 .map_err(|e| PackageError::Install(InstallError::Manifest(e)))?;
@@ -1174,7 +1297,7 @@ impl Runtime {
                           AND p.persona_id=flows.persona_id))",
                 params![id, agent, version, now, package, persona.map(|persona| persona.id.as_str()), made_by],
             )?;
-            materialize_version(tx, &id, version, now)?;
+            materialize_version_with_id(tx, &id, version, now, provider_install_id)?;
             crate::attribution::flow_approved(tx, &id, false, now)?;
             // A same-version generation changes only ordering and removal.
             // In particular, a disabled schedule must not be reset by a resend.

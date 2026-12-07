@@ -123,7 +123,8 @@ mod tests {
     use super::*;
     use crate::Admission;
     use crate::packages::{
-        CatalogPinState, PackageReconciler, PackageRegistrar, instance_id, materialize_version,
+        CatalogCardRegistration, CatalogPinState, PackageReconciler, PackageRegistrar, instance_id,
+        materialize_version,
     };
     use crate::run_driver::Gate;
     use crate::runtime_authorization_regressions::TestRuntime;
@@ -157,7 +158,10 @@ mod tests {
                 &manifest,
                 None,
                 None,
-                Some(&p),
+                Some(CatalogCardRegistration {
+                    agent_id: Some("ALF"),
+                    proof: Some(&p),
+                }),
             )
             .unwrap();
         assert_eq!(got.scoped_catalog_card_id.as_deref(), Some("only-alf"));
@@ -267,7 +271,10 @@ mod tests {
                 &manifest,
                 None,
                 None,
-                Some(&p),
+                Some(CatalogCardRegistration {
+                    agent_id: Some("ALF"),
+                    proof: Some(&p),
+                }),
             )
             .unwrap();
         assert_eq!(resend.scoped_catalog_card_id, None);

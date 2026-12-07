@@ -595,6 +595,10 @@ pub enum ManifestError {
         cap: usize,
     },
     SecretsRequireFlowInstall,
+    SecretIntake {
+        code: &'static str,
+        reason: &'static str,
+    },
     LlmGrantRemoved,
     Pack {
         code: &'static str,
@@ -666,6 +670,7 @@ impl std::fmt::Display for ManifestError {
                 f,
                 "secrets are supported only on ordinary flow installs for now"
             ),
+            Self::SecretIntake { reason, .. } => f.write_str(reason),
             Self::LlmGrantRemoved => f.write_str(
                 "Grant Broca's `llm_complete` or `llm_classify` op and declare a `model_cost_usd` dollar cap instead of `llm`.",
             ),
@@ -1098,6 +1103,13 @@ impl Manifest {
         Ok(())
     }
 
+    pub(crate) fn has_provider_secrets(&self) -> bool {
+        self.secrets
+            .iter()
+            .flatten()
+            .any(|secret| secret.provider().is_some())
+    }
+
     pub(crate) fn check_package_notice_eligibility(&self) -> Result<(), ManifestError> {
         if self.notice_sink().is_some() {
             return Err(ManifestError::Notice {
@@ -1125,8 +1137,31 @@ impl Manifest {
                 });
             }
         }
+        if matches!(kind, IntakeKind::CatalogPackage) {
+            if self
+                .secrets
+                .iter()
+                .flatten()
+                .any(|secret| secret.provider().is_none())
+            {
+                return Err(ManifestError::SecretIntake {
+                    code: "secret_name_not_allowed_in_catalog",
+                    reason: "catalog manifests must declare secrets by provider, not by vault name",
+                });
+            }
+        } else if self.has_provider_secrets() {
+            return Err(ManifestError::SecretIntake {
+                code: "secret_provider_catalog_only",
+                reason: "provider-form secrets require catalog card intake",
+            });
+        }
         if matches!(kind, IntakeKind::Package | IntakeKind::CatalogPackage) {
-            self.check_package_secret_eligibility()?;
+            if !matches!(kind, IntakeKind::CatalogPackage)
+                || !self.has_provider_secrets()
+                || self.params.is_some()
+            {
+                self.check_package_secret_eligibility()?;
+            }
             if self.abilities.is_some()
                 && (matches!(kind, IntakeKind::Package) || self.params.is_some())
             {
@@ -1193,7 +1228,7 @@ impl Manifest {
             let mut names = std::collections::BTreeSet::new();
             if secrets
                 .iter()
-                .any(|secret| !secret.valid() || !names.insert(&secret.name))
+                .any(|secret| !secret.valid() || !names.insert(secret.key()))
             {
                 return Err(invalid(
                     "secrets",

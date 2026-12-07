@@ -51,7 +51,8 @@ use basal_core::card_render;
 use basal_core::cards::{Filing, FilingAttempt};
 use basal_core::manifest::{Audience, Manifest, ManifestError, duration_ms};
 use basal_core::packages::{
-    CatalogPinState, InstanceMaker, PackageError, PackageReconciler, PackageRegistrar,
+    CatalogCardRegistration, CatalogPinState, InstanceMaker, PackageError, PackageReconciler,
+    PackageRegistrar,
 };
 use basal_core::persona::{Persona, PersonaSource, PersonaStatus};
 use basal_core::{Actor, CoreError, InstallError, InstallRequest, Resolution};
@@ -349,6 +350,9 @@ impl InstallFiler {
                 "secrets_require_flow_install",
                 ManifestError::SecretsRequireFlowInstall.to_string(),
             ),
+            InstallError::Manifest(ManifestError::SecretIntake { code, reason }) => {
+                OpError::new(code, reason)
+            }
             InstallError::Manifest(ref error @ ManifestError::LlmGrantRemoved) => {
                 OpError::new("llm_grant_removed", error.to_string())
             }
@@ -920,11 +924,16 @@ impl Module {
                     Ok((registrar, p))
                 })()
                 .map_err(|error| add_persona_if_sent(error, sent_persona))?;
-                // Entorhinal may be unavailable. Resolve on Basal's unscoped route
-                // before registration takes a store lock, then fall back as usual.
-                let card = p
+                // Resolve the catalog card before registration takes a store
+                // lock. Provider declarations must have usable card proof.
+                let requested_card = p.catalog_card.is_some();
+                let proof = p
                     .catalog_card
-                    .and_then(|source| self.read_catalog_card(source, p.agent_id));
+                    .and_then(|source| self.read_catalog_card(source, p.agent_id.clone()));
+                let card = requested_card.then_some(CatalogCardRegistration {
+                    agent_id: p.agent_id.as_deref(),
+                    proof: proof.as_ref(),
+                });
                 let registered = self
                     .rt
                     .register_package_with_catalog_card(
@@ -933,7 +942,7 @@ impl Module {
                         &p.manifest,
                         p.catalog.as_ref(),
                         p.persona.as_ref(),
-                        card.as_ref(),
+                        card,
                     )
                     .map_err(|e| self.package_request_error(e, sent_persona))?;
                 self.rt
@@ -1158,6 +1167,7 @@ impl Module {
                     | ManifestError::ExplanationRequired
                     | ManifestError::ChangesRequired
                     | ManifestError::ApprovalTextTooLong { .. }
+                    | ManifestError::SecretIntake { .. }
                     | ManifestError::Notice { .. }
                     | ManifestError::Pack { .. }
                     | ManifestError::AudienceSinkNamed
