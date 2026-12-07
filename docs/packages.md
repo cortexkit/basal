@@ -124,8 +124,11 @@ the version revokes these approvals too.
 At least one lower version of a template must already be approved as a
 template before an unbound catalog proof can approve an update. A first
 template appearance or a card bound to an agent for a template follows the
-ordinary Basal card path. Packages still refuse manifests that declare
-secrets; those need ordinary flow install and its vault approval.
+ordinary Basal card path. A package may declare secrets only in the provider
+form (`{provider, target, methods}`), and only for a catalog card bound to one
+Alfonso; the card carries the vault's statement for that Alfonso's copy. A
+package-wide card refuses them with `secret_requires_agent`, and the named form
+still needs ordinary flow install and its own vault card.
 
 ### Automation packs
 
