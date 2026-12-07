@@ -9,8 +9,9 @@ const response = await net.fetch('https://api.github.com/repos/example/project/i
 });
 ```
 
-`secret` names an entry in the approved manifest's `secrets`. The script never
-receives the key. Basal checks the declaration, URL (scheme, host, port and
+`secret` names an entry in the approved manifest's `secrets`: its `name` for
+an ordinary flow, or its `provider` (for example `secret: 'github'`) for a
+catalog flow. The script never receives the key. Basal checks the declaration, URL (scheme, host, port and
 whole-segment path prefix) and method before contacting claustrum. An undeclared
 name gives `secret_not_declared`; a target or method outside the declaration
 gives `secret_out_of_scope`. Ordinary network grants still apply. A script still
@@ -31,7 +32,10 @@ through fetch. Authenticated fetches return redirects without following them:
 a redirect is a new authorization decision and never receives the released key.
 
 All vault refusal codes other than `store_error`, including unknown future
-codes, are final and reach `error.data.code` without provider detail or retries.
+codes, are final and reach `error.code` and `error.data.code` without provider
+detail or retries. For a catalog flow, `needs_connect` means the provider must
+be connected and `approval_required` means the vault grant still needs approval.
+Both reject the fetch; Basal does not file an approval card for them.
 Vault store/transport failures defer with bounded backoff; route readiness
 follows the ordinary scope rules. No error text
 contains released material. The journal freezes the public request and a

@@ -319,16 +319,49 @@ pub(crate) fn attested_stamp(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "SecretWire")]
 pub struct Secret {
-    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<String>,
     pub target: Target,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "decode_methods"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub methods: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SecretWire {
+    #[serde(default, deserialize_with = "decode_key")]
+    name: Option<String>,
+    #[serde(default, deserialize_with = "decode_key")]
+    provider: Option<String>,
+    target: Target,
+    #[serde(default, deserialize_with = "decode_methods")]
+    methods: Option<Vec<String>>,
+}
+
+impl TryFrom<SecretWire> for Secret {
+    type Error = &'static str;
+
+    fn try_from(wire: SecretWire) -> Result<Self, Self::Error> {
+        if wire.name.is_some() == wire.provider.is_some() {
+            return Err("a secret declares exactly one of name and provider");
+        }
+        Ok(Self {
+            name: wire.name,
+            provider: wire.provider,
+            target: wire.target,
+            methods: wire.methods,
+        })
+    }
+}
+
+fn decode_key<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
 }
 
 fn decode_methods<'de, D: serde::Deserializer<'de>>(
@@ -404,8 +437,22 @@ pub fn valid_path(path: &str) -> bool {
 }
 
 impl Secret {
+    pub fn provider(&self) -> Option<&str> {
+        self.provider.as_deref()
+    }
+
+    pub fn key(&self) -> &str {
+        self.name
+            .as_deref()
+            .or(self.provider())
+            .expect("a decoded secret always has one key")
+    }
+
     pub fn valid(&self) -> bool {
-        if !valid_name(&self.name) {
+        let key = self.key();
+        if !valid_name(key)
+            || (self.provider.is_some() && key.bytes().any(|b| b.is_ascii_uppercase()))
+        {
             return false;
         }
         match &self.target {

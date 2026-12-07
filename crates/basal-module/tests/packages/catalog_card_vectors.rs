@@ -99,7 +99,8 @@ fn fixture() -> (Fixture, Arc<EntorhinalStatusStandIn>, Arc<BasalCards>) {
             store
                 .write(|tx| {
                     tx.execute_batch(
-                        "CREATE TRIGGER vector_package_install_id AFTER INSERT ON package_approvals BEGIN
+                        "CREATE TRIGGER vector_package_install_id AFTER INSERT ON package_approvals
+                         WHEN NEW.catalog_values IS NULL BEGIN
                              UPDATE package_approvals SET install_id=printf('%032x', NEW.rowid)
                              WHERE rowid=NEW.rowid;
                          END;",
@@ -274,6 +275,33 @@ fn exchanges() -> BTreeMap<&'static str, Value> {
     captures.insert("preview-single.json", single);
     captures.insert("preview-multi.json", batch);
     captures.insert("preview-alfonso.json", scoped);
+
+    let mut provider = manifest("sample-review-with-vault");
+    provider["net"] = json!({"fetch":[{"host":"api.github.com","methods":["GET"]}]});
+    provider["secrets"] = json!([{
+        "provider":"github", "target":{"scheme":"https","host":"api.github.com","path":"/repos"},
+        "methods":["GET"]
+    }]);
+    let mut params = preview_params(&provider, Some(ALFONSO_AGENT));
+    params["install_id"] = json!("sample-provider-catalog-install");
+    captures.insert(
+        "preview-provider-secret-missing-connect-ref.json",
+        exchange(&f, PREVIEW, params.clone()),
+    );
+    status.2.lock().unwrap().push_back(Ok(json!({
+        "status":"approval_required", "request_id":"sample-vault-request",
+        "statement_b64url":"c2FtcGxlLXN0YXRlbWVudA", "expires_at_ms":2000000000000_i64
+    })));
+    params["connect_ref"] = json!("sample-connector-ref");
+    let preview = exchange(&f, PREVIEW, params);
+    captures.insert(
+        "register-provider-secret.json",
+        approved_with_catalog(
+            &f, &status, &provider, Some(ALFONSO_AGENT), &preview,
+            json!({"install_id":"sample-provider-catalog-install", "name":"@example/sample-review-with-vault", "version":"1.0.0", "abilities":[]}),
+        ),
+    );
+    captures.insert("preview-provider-secret.json", preview);
     captures
 }
 

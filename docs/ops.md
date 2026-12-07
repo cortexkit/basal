@@ -156,7 +156,7 @@ version inside the manifest. The inputs are exact UTF-8 bytes in JSON strings,
 as for `package.register`.
 
 ```json
-{"package":"string","version":"integer","manifest":"string","script":"string","agent_id?":"string"}
+{"package":"string","version":"integer","manifest":"string","script":"string","agent_id?":"string","connect_ref?":"string","install_id?":"string"}
 ```
 
 ```json
@@ -172,7 +172,7 @@ For a shared install card, pass 1 to 64 entries with the same fields as the
 single-flow request:
 
 ```json
-{"flows":[{"package":"string","version":"integer","manifest":"string","script":"string","agent_id?":"string"}]}
+{"flows":[{"package":"string","version":"integer","manifest":"string","script":"string","agent_id?":"string"}],"connect_ref?":"string","install_id?":"string"}
 ```
 
 The reply contains one `card_section` with one part per flow, and
@@ -180,8 +180,21 @@ The reply contains one `card_section` with one part per flow, and
 order. A template that needs its own Basal approval is still previewed: its
 part says so, and its facts entry includes `requires_basal_approval: true`.
 This applies to a named copy of a template or a template with no earlier
-approved template version. Packages declaring secrets still require
-`flow.install` and cannot be previewed here.
+approved template version.
+
+[Provider-form secrets](manifest.md#secrets) require a named `agent_id`
+(`secret_requires_agent`), and both `connect_ref` and `install_id`
+(`connect_ref_required` if either is missing). `connect_ref` is an opaque
+string of 1–128 UTF-8 bytes. `install_id` uses the catalog's existing format:
+1–64 ASCII letters, digits, underscores or hyphens. Use the same value as
+`catalog.install_id` when registering. In a batch both members are top-level.
+They are ignored for flows without provider declarations.
+
+With provider declarations, the reply includes `needs: [{provider}]`, sorted
+by provider and deduplicated across the batch. It also includes `vault`, one
+unchanged approval reply object per declaration, in flow order and then
+declaration order. A vault refusal refuses the preview with the vault's code.
+If no flow needs a provider, both reply members are omitted.
 
 All entries must name the same `agent_id` or all omit it, otherwise the query
 refuses `mixed_agent_ids`. A repeated `(package, version)` refuses
@@ -218,9 +231,12 @@ when omitted, the card facts must also omit it. A match can approve a package
 version only for that agent, or package-wide when unbound. The reply then
 reports `approval:{kind:"catalog_card",card_id:"string"}` and a null top-level
 `card_id` (no Basal card). An unreadable, mismatched or unapproved card leaves
-the usual Basal filing path in place. See [eligibility and scope](packages.md#catalog-install-card).
+the usual Basal filing path in place, except for provider-form secrets, which
+require a matching approved card and never file a Basal card. The named copy's
+install identity is derived from the same catalog install ID, package, version
+and agent as in preview. See [eligibility and scope](packages.md#catalog-install-card).
 
-`catalog.abilities` must name keys declared by the manifest, or the call refuses `invalid_params`. The catalog values and `install_id` are fixed by the first registration; basal mints the id if `catalog` is omitted. Supplying different catalog values on a repeat (including adding them later), or supplying an id already held by another version, refuses `catalog_conflict`. A package cannot use an installed flow's id, and `flow.install` cannot use a package's id; both refuse `flow_id_taken`.
+`catalog.abilities` must name keys declared by the manifest, or the call refuses `invalid_params`. The catalog values and `install_id` are fixed by the first registration; basal mints the id if `catalog` is omitted. Supplying different catalog values on a repeat (including adding them later), or supplying an id already held by another version, refuses `catalog_conflict`. With provider-form secrets, each package/version derives a separate identity from the catalog install ID, so a shared card can register several versions with that same catalog ID. A package cannot use an installed flow's id, and `flow.install` cannot use a package's id; both refuse `flow_id_taken`.
 
 On a repeat with the same bytes, basal checks the catalog identity first, then refuses `version_revoked` for a revoked version or returns `approved` or `declined` without filing another card. A filed card is returned unchanged; if the send was not confirmed, basal resends the same attempt. An expired, refused, withdrawn or definitively unsent card can be refiled with the same registration id. If consent is unavailable, the version stays pending and the call refuses `consent_unavailable` with `{"retryable":true}`; repeat the registration to retry.
 

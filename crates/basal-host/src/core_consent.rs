@@ -17,6 +17,46 @@ pub const SCOPE_UNKNOWN: &str = "flow_install_scope_unknown";
 /// Core's refusal of a scope author whose scope is no longer live.
 pub const SCOPE_ENDED: &str = "flow_install_scope_ended";
 
+fn vault_statement_error(failure: WireError) -> ConsentError {
+    match failure.refusal_code() {
+        Some(code) => ConsentError::Secret {
+            code: code.into(),
+            retryable: !matches!(
+                code,
+                "invalid_params" | "limit_exceeded" | "not_found" | "secret_setup_incomplete"
+            ),
+        },
+        None => ConsentError::Unavailable("vault did not return a flow statement".into()),
+    }
+}
+
+/// A catalog caller owns the connection and approval UI. Keep the vault's
+/// response opaque so the caller can handle statements and entry selection.
+pub fn prepare_provider_install_statement(
+    transport: &dyn Transport,
+    flow: &Value,
+    provider: &str,
+    secret: &crate::secrets::Secret,
+    connect_ref: &str,
+) -> Result<Value, ConsentError> {
+    let mut request = json!({
+        "provider": provider, "connect_ref": connect_ref,
+        "flow": flow, "target": secret.target,
+    });
+    if let Some(methods) = &secret.methods {
+        request["methods"] = json!(methods);
+    }
+    let reply = transport
+        .management("claustrum", "secret.request_flow_approval", request)
+        .map_err(vault_statement_error)?;
+    if !reply.is_object() {
+        return Err(ConsentError::Unavailable(
+            "vault returned an unreadable flow statement".into(),
+        ));
+    }
+    Ok(reply)
+}
+
 pub(crate) fn error(e: WireError) -> ConsentError {
     match e {
         WireError::Refused { code, .. } | WireError::RefusedDetails { code, .. }
@@ -1028,19 +1068,7 @@ impl Consent for CoreConsent {
             .state
             .transport
             .management("claustrum", "secret.request_flow_approval", request)
-            .map_err(|failure| match failure.refusal_code() {
-                Some(code) => ConsentError::Secret {
-                    code: code.into(),
-                    retryable: !matches!(
-                        code,
-                        "invalid_params"
-                            | "limit_exceeded"
-                            | "not_found"
-                            | "secret_setup_incomplete"
-                    ),
-                },
-                None => ConsentError::Unavailable("vault did not return a flow statement".into()),
-            })?;
+            .map_err(vault_statement_error)?;
         let malformed =
             || ConsentError::Unavailable("vault returned an unreadable flow statement".into());
         if reply["status"] != "approval_required" {

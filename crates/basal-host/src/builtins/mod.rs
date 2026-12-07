@@ -494,7 +494,7 @@ pub fn authorize(call: &Call, grant: &Grant) -> Result<(), Denial> {
                 let secret = grant
                     .secrets
                     .iter()
-                    .find(|s| &s.name == name)
+                    .find(|s| s.key() == name)
                     .ok_or_else(|| {
                         Denial::new(
                             "secret_not_declared",
@@ -550,8 +550,18 @@ impl BuiltinHost {
             .clone()
             .ok_or_else(|| Denial::invalid("missing secret name"))?;
         let url = net::parse_url(&request.url)?;
-        let params = serde_json::json!({"name":name,"target":{"scheme":"https","host":url.host,
+        let mut params = serde_json::json!({"target":{"scheme":"https","host":url.host,
             "port":url.port,"path":url.target.split('?').next().unwrap_or("/")},"method":request.method});
+        let declaration = grant
+            .secrets
+            .iter()
+            .find(|s| s.key() == name)
+            .expect("authorization checked the secret declaration");
+        params[if declaration.provider().is_some() {
+            "provider"
+        } else {
+            "name"
+        }] = serde_json::json!(name);
         let host = self
             .secret_host
             .as_ref()

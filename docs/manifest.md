@@ -176,7 +176,8 @@ bindings are not implemented by these parsing rules.
 
 ### `secrets`
 
-An authenticated fetch names a vault secret, never its value:
+An authenticated fetch names a manifest entry, never a secret value. An
+ordinary `flow.install` declares the entry by its vault `name`:
 
 ```json
 "secrets": [{
@@ -186,8 +187,13 @@ An authenticated fetch names a vault secret, never its value:
 }]
 ```
 
-The optional field, when present, contains 1–16 entries with distinct names.
-Names are 1–64 ASCII bytes matching `[A-Za-z0-9][A-Za-z0-9._-]*`.
+Catalog flows declare entries by `provider` instead of `name`, for example
+`"provider": "github"` in place of `"name": "github-key"`. Each entry must
+have exactly one of the two fields. The optional `secrets` field, when present,
+contains 1–16 entries with distinct keys. Vault names are 1–64 ASCII bytes
+matching `[A-Za-z0-9][A-Za-z0-9._-]*`; providers match
+`[a-z0-9][a-z0-9_.-]{0,63}`. Use the same key in `net.fetch`'s `secret` option.
+
 An API-key target has exactly `scheme`, `host`, optional `port`, and `path`.
 HTTPS and port 443 (the default) are required, with a lowercase DNS host, not
 an IP literal or wildcard. `methods` is required: 1–16 distinct strings, each
@@ -209,14 +215,16 @@ Unknown entry/target fields are refused. These semantic checks apply only at
 intake; stored manifests remain readable without applying new intake policy.
 
 The exact manifest bytes, including `secrets`, enter the code hash. A grant is
-bound to that flow version and install, not to the name alone. Core must
-advertise `flow-install-secrets/v1`; otherwise installation is refused with
-`install_secrets_unsupported`, never silently installed without the secrets.
-All secret-declaring versions require a card answer, including during recovery;
+bound to that flow version and install, not to the entry key alone. Ordinary
+secret installs require their own card answer, including during recovery;
 policy approval is refused. Vault `secret.*` operations are parent-only, not
 ordinary script op grants.
-Secrets are supported only on ordinary flow installs for now; package/template
-registration and instance creation refuse them with `secrets_require_flow_install`.
+
+Provider form is accepted only by catalog preview and registration with a
+catalog card for a named agent. Ordinary intake refuses it with
+`secret_provider_catalog_only`. Catalog intake refuses `name` with
+`secret_name_not_allowed_in_catalog` and an unscoped provider declaration with
+`secret_requires_agent`. Secret declarations are not supported on templates.
 
 ### Stored-value compatibility
 
