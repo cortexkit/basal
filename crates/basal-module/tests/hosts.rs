@@ -991,6 +991,72 @@ fn stored_prefrontal_approval_dispatches_without_changing_manifest_bytes() {
 }
 
 #[test]
+fn digest_store_refusal_defers_twice_under_one_frozen_receipt() {
+    let fake = Fake::new();
+    let f = worker_fixture(
+        fake.clone(),
+        Arc::new(CoreConsent::new(fake.clone())),
+        "digest-retry",
+    );
+    common::install(
+        &f,
+        &Caller::Operator,
+        "const result = await sink.digest('SYNAPSE',{title:'x',body:'y'},'silent'); return result.fire_id;",
+        &manifest(),
+    );
+    approve(&fake, &f.module);
+    fake.enqueue(
+        "sink.digest",
+        vec![
+            Err(WireError::RefusedDetails {
+                code: "sink_store_failed".into(),
+                message: "revocations not loaded; nothing was written".into(),
+                detail: json!({"reason":"sink_revocations_unavailable"}),
+            }),
+            Err(WireError::Refused {
+                code: "sink_store_failed".into(),
+                message: "temporary".into(),
+            }),
+            Ok(json!({"disposition":"stored","fire_id":"wf_1","replayed":false})),
+        ],
+    );
+    let run = common::admit(&f, "host-flow", "digest-retry");
+    let rt = &f.module.rt;
+    for sends in 1..=2 {
+        f.module.engine.run_until_idle(50).unwrap();
+        assert_eq!(fake.calls("sink.digest").len(), sends);
+        let calls = rt.calls(&run).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].dispatch, basal_core::DispatchState::Deferred);
+        let deferred = rt.fixture_call_state(&run, 0).unwrap().deferred.unwrap();
+        assert!(deferred.proven_unsent);
+        f.clock.set(deferred.retry_not_before);
+    }
+    f.module.engine.run_until_idle(50).unwrap();
+    let done = rt.run(&run).unwrap();
+    assert_eq!(done.state, RunState::Succeeded);
+    assert_eq!(done.result.as_deref(), Some("\"wf_1\""));
+
+    let call = rt.fixture_call_state(&run, 0).unwrap();
+    let intent = call.intent.unwrap();
+    assert!(intent.idempotency_key.is_some());
+    assert_eq!(call.prior_intents.len(), 2);
+    for prior in call.prior_intents {
+        assert_eq!(prior.idempotency_key, intent.idempotency_key);
+        assert_eq!(prior.frozen_request, intent.frozen_request);
+    }
+    let sent = fake.calls("sink.digest");
+    assert_eq!(sent.len(), 3);
+    let params: Value = serde_json::from_str(intent.frozen_request.as_str()).unwrap();
+    assert_eq!(params["flow_id"], "host-flow");
+    assert_eq!(params["run_id"], run);
+    assert_eq!(params["call_position"], 0);
+    for request in sent {
+        assert_eq!(request["params"], params);
+    }
+}
+
+#[test]
 fn digest_replace_key_validation_refuses_invalid_values_unsent() {
     let fake = Fake::new();
     let consent = Arc::new(CoreConsent::new(fake.clone()));
