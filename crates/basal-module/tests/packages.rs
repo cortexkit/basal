@@ -126,6 +126,25 @@ fn ordinary_installs_refuse_self_in_every_agent_field() {
 }
 
 #[test]
+fn ordinary_installs_refuse_self_in_event_matches() {
+    let f = setup("pkg-install-self-match");
+    let mut m = events_manifest("ordinary");
+    m["trigger"]["events"][0]["match"] = json!({"agent":"$self"});
+    assert_eq!(
+        f.module
+            .handle(
+                &Caller::Operator,
+                "flow.install",
+                json!({"script":"return 1;","manifest":m.to_string()})
+            )
+            .unwrap_err()
+            .code,
+        "self_requires_package"
+    );
+    assert!(f.module.rt.flow("ordinary").unwrap().is_none());
+}
+
+#[test]
 fn board_read_package_and_template_preserve_self_grants() {
     let f = setup("pkg-board-read");
     f.catalog.set_op(

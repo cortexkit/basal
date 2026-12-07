@@ -4,9 +4,13 @@ use basal_module::caller::from_route;
 use subc_protocol::Principal;
 
 fn magic_context() -> Caller {
+    reserved_module("magic-context")
+}
+
+fn reserved_module(module_id: &str) -> Caller {
     from_route(
         Some(&Principal::Reserved {
-            module_id: "magic-context".into(),
+            module_id: module_id.into(),
         }),
         None,
     )
@@ -58,25 +62,47 @@ fn owner(f: &Fixture, package: &str) -> String {
 }
 
 #[test]
-fn core_and_magic_context_reconcile_only_their_own_packages() {
+fn package_owners_reconcile_only_their_own_packages() {
     let f = setup("pkg-ownership");
     let magic = magic_context();
-    for (package, owning, other, label) in [
-        ("mc-docs", &magic, &Caller::Core, "reserved:magic-context"),
-        ("core-docs", &Caller::Core, &magic, "reserved:prefrontal"),
+    let plexus = reserved_module("plexus");
+    for (package, owning, others, label) in [
+        (
+            "mc-docs",
+            &magic,
+            [&Caller::Core, &plexus],
+            "reserved:magic-context",
+        ),
+        (
+            "core-docs",
+            &Caller::Core,
+            [&magic, &plexus],
+            "reserved:prefrontal",
+        ),
+        (
+            "github-bot",
+            &plexus,
+            [&Caller::Core, &magic],
+            "reserved:plexus",
+        ),
     ] {
         let manifest = package_manifest(package, 1);
         register(&f, owning, &manifest);
         assert_eq!(owner(&f, package), label);
 
-        for (op, params) in [
-            ("package.register", registration(&manifest)),
-            ("flow.instance.ensure", instance(package, Some(1), 100)),
-            ("flow.instance.remove", instance(package, None, 100)),
-        ] {
-            let error = f.module.handle(other, op, params).unwrap_err();
-            assert_eq!(error.code, "package_owned_by_other_module", "{op}");
-            assert_eq!(error.detail, Some(json!({"owner": label})), "{op}");
+        for other in others {
+            for (op, params) in [
+                ("package.register", registration(&manifest)),
+                ("flow.instance.ensure", instance(package, Some(1), 100)),
+                ("flow.instance.remove", instance(package, None, 100)),
+            ] {
+                let error = f.module.handle(other, op, params).unwrap_err();
+                assert_eq!(
+                    error.code, "package_owned_by_other_module",
+                    "{package} {other:?} {op}"
+                );
+                assert_eq!(error.detail, Some(json!({"owner": label})), "{op}");
+            }
         }
         f.module
             .handle(

@@ -1,9 +1,10 @@
-//! Execute the shipped GitHub events flow with synthetic issue/PR event bodies.
-//! The worker resolves each notice and verifies its body digest before routing,
-//! then delivers to the repository's owner and reacts on newly opened items.
+//! Execute the fleet GitHub digests and per-agent GitHub reactions with synthetic
+//! events whose bodies the worker resolves and verifies before running either script.
 mod common;
 #[path = "common/github_bindings.rs"]
 mod github_bindings;
+#[path = "github_events/github_bot.rs"]
+mod github_bot;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -14,7 +15,7 @@ use basal_host::{
     CallClass, CallRequest, CompletionSink, Dispatched, EventBody, EventDecl, EventOrigin, Host,
     HostOutcome, InstallStatus, MockCatalog, MockConsent, OpDecl, OpKind, TransportError,
 };
-use basal_module::{caller::Caller, module::Hosts};
+use basal_module::module::Hosts;
 use basal_proto::{CallKind, JsonText, Primitive};
 use common::{Fixture, Options};
 use serde_json::{Value, json};
@@ -36,8 +37,8 @@ struct GithubHost {
     bodies: Mutex<BTreeMap<String, Value>>,
     writes: Mutex<Vec<Value>>,
     items: Mutex<BTreeMap<String, Value>>,
-    /// Raw journaled envelopes of every targeted `github_react` call.
-    reactions: Mutex<Vec<String>>,
+    /// Flow IDs and journaled arguments of the package's untargeted reactions.
+    reactions: Mutex<Vec<(String, Value)>>,
     /// What `github_react` answers; a fulfilled `{ok:true}` when unset.
     react_outcome: Mutex<Option<HostOutcome>>,
     bindings: github_bindings::MockBindings,
@@ -73,11 +74,11 @@ impl GithubHost {
                     "event_key":args["event_key"], "event_name":args["event_name"]
                 }))))
             }
-            CallKind::OpFor { module, op } if module == "plexus" && op == "github_react" => {
+            CallKind::Op { module, op } if module == "plexus" && op == "github_react" => {
                 self.reactions
                     .lock()
                     .unwrap()
-                    .push(request.args.as_str().to_owned());
+                    .push((request.flow_id.clone(), args));
                 Some(
                     self.react_outcome
                         .lock()
@@ -146,8 +147,6 @@ impl Host for GithubHost {
 struct Test {
     f: Fixture,
     host: Arc<GithubHost>,
-    /// The install card's fields, read before the operator approved it.
-    card: Value,
 }
 
 impl Test {
@@ -156,10 +155,13 @@ impl Test {
     }
 
     fn with_flow(script: &str, manifest: &str, events: &[&str]) -> Self {
-        Self::build(script, manifest, events, false)
+        let (f, host, _) = Self::fixture(events);
+        basal_core::test_support::seed_stored_version(&f.module.rt, script, manifest, false)
+            .unwrap();
+        Self { f, host }
     }
 
-    fn build(script: &str, manifest: &str, events: &[&str], intake: bool) -> Self {
+    fn fixture(events: &[&str]) -> (Fixture, Arc<GithubHost>, MockConsent) {
         let host = Arc::new(GithubHost::default());
         let catalog = MockCatalog::standard();
         catalog.set_op(
@@ -171,9 +173,8 @@ impl Test {
                 shell_capable: false,
             },
         );
-        // A reaction is a mutation on the module whose events trigger this
-        // flow. It does not echo causes; install accepts it because Plexus
-        // declares in its tool catalog that a reaction never emits an event.
+        // Plexus declares that a reaction never emits an event, so the
+        // event-triggered package can register without a loop override.
         catalog.set_op(
             "plexus",
             "github_react",
@@ -193,7 +194,6 @@ impl Test {
                 shell_capable: false,
             },
         );
-        // Targeted calls resolve the owner through the agent registry.
         for (_, owner, _) in github_bindings::routing() {
             catalog.add_agent(&owner);
         }
@@ -203,7 +203,7 @@ impl Test {
                 name,
                 2,
                 EventDecl {
-                    headers: ["kind", "repo"].map(str::to_owned).into(),
+                    headers: ["kind", "repo", "agent"].map(str::to_owned).into(),
                     origin: EventOrigin::External,
                     body: EventBody::Resolved {
                         resolve_op: "events_get".into(),
@@ -225,21 +225,7 @@ impl Test {
                 ..Options::with_worker()
             },
         );
-        let card = if intake {
-            let mut first_version: Value = serde_json::from_str(manifest).unwrap();
-            // Intake in a fresh store refuses change notes without a previous version.
-            first_version.as_object_mut().unwrap().remove("changes");
-            let reply = common::install(&f, &Caller::Operator, script, &first_version);
-            let card_id = reply["card_id"].as_str().unwrap();
-            let card = consent.card(card_id).unwrap().fields;
-            assert!(consent.decide(card_id, basal_host::CardDecision::Approve, "operator"));
-            card
-        } else {
-            basal_core::test_support::seed_stored_version(&f.module.rt, script, manifest, false)
-                .unwrap();
-            Value::Null
-        };
-        Self { f, host, card }
+        (f, host, consent)
     }
 
     fn event(&self, body: Value) -> Value {
@@ -288,26 +274,34 @@ impl Test {
         now: i64,
     ) -> basal_core::Run {
         self.host.mock.set_clock(now as f64);
+        let notice = self.store_notice(body, name, [("kind", name), ("repo", header_repo)]);
+        let report = self.f.module.rt.admit_events(&[notice]).unwrap();
+        assert_eq!(report.admitted, 1);
+        self.finish_run()
+    }
+
+    fn store_notice<'a>(
+        &self,
+        body: Value,
+        name: &str,
+        headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> basal_core::events::Notice {
         let key = body["event_key"].as_str().unwrap().to_owned();
         let bytes = body.to_string();
         self.host.bodies.lock().unwrap().insert(key.clone(), body);
-        let report = self
-            .f
-            .module
-            .rt
-            .admit_events(&[basal_core::events::Notice {
-                published_at_ms: self.f.clock.now_ms(),
-                subject: format!("ck.account.event.plexus.{name}.v2"),
-                event_key: key,
-                digest: format!("{:x}", Sha256::digest(bytes.as_bytes())),
-                headers: [
-                    ("kind".into(), name.into()),
-                    ("repo".into(), header_repo.into()),
-                ]
-                .into(),
-            }])
-            .unwrap();
-        assert_eq!(report.admitted, 1);
+        basal_core::events::Notice {
+            published_at_ms: self.f.clock.now_ms(),
+            subject: format!("ck.account.event.plexus.{name}.v2"),
+            event_key: key,
+            digest: format!("{:x}", Sha256::digest(bytes.as_bytes())),
+            headers: headers
+                .into_iter()
+                .map(|(key, value)| (key.into(), value.into()))
+                .collect(),
+        }
+    }
+
+    fn finish_run(&self) -> basal_core::Run {
         let startable = self.f.module.rt.startable().unwrap();
         assert_eq!(startable.len(), 1);
         let run = startable[0].0.clone();
@@ -317,16 +311,6 @@ impl Test {
 
     fn writes(&self) -> Vec<Value> {
         self.host.writes.lock().unwrap().clone()
-    }
-
-    fn reactions(&self) -> Vec<Value> {
-        self.host
-            .reactions
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|raw| serde_json::from_str(raw).unwrap())
-            .collect()
     }
 
     fn memory(&self) -> Value {
@@ -368,20 +352,12 @@ fn item(kind: &str, action: &str) -> Value {
     body
 }
 
-/// The exact `github_react` arguments, as basal journals them inside the
-/// targeted-call envelope, for an opened item numbered 42 in cortexkit/basal.
-fn pinned_reaction(kind: &str, event: usize) -> String {
-    format!(
-        r#""args":{{"kind":"{kind}","reaction":"eyes","repository":"cortexkit/basal","request_nonce":"github-events:{event:064x}","target":{{"number":42}}}}"#
-    )
-}
-
 #[test]
-fn manifest_declares_v2_repo_events_global_sink_and_only_a_delegated_react_grant() {
+fn manifest_declares_v2_repo_events_global_sink_and_only_read_ops() {
     Manifest::parse_stored(MANIFEST).unwrap();
     let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
-    assert_eq!(manifest["version"], 12);
-    // The trigger, global sink and three operations are the only requested capabilities.
+    assert_eq!(manifest["version"], 13);
+    // The trigger, global sink and two read operations are the only requested capabilities.
     assert_eq!(
         manifest.as_object().unwrap().keys().collect::<Vec<_>>(),
         [
@@ -403,14 +379,11 @@ fn manifest_declares_v2_repo_events_global_sink_and_only_a_delegated_react_grant
         manifest["sinks"],
         json!([{"agent":"$audience", "digest_max":"wake"}])
     );
-    // Only github_react may act as the target agent; the body resolver reads
-    // on the flow's own scope.
     assert_eq!(
         manifest["ops"],
         json!([
             {"module":"plexus", "op":"events_get"},
-            {"module":"plexus", "op":"github_read"},
-            {"module":"plexus", "op":"github_react", "for_target":"delegate"}
+            {"module":"plexus", "op":"github_read"}
         ])
     );
     assert_eq!(
@@ -424,37 +397,6 @@ fn manifest_declares_v2_repo_events_global_sink_and_only_a_delegated_react_grant
             .unwrap()
             .contains("owning agent")
     );
-}
-
-#[test]
-fn install_admits_github_react_by_plexus_declaring_it_emits_no_events() {
-    // The synthetic intake copy installs without the loop override; its card shows which
-    // op passed the loop rule by declaration rather than by cause echo.
-    let test = Test::build(SCRIPT, MANIFEST, &EVENTS, true);
-    let react = test.card["ops"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|op| op["op"] == "github_react")
-        .unwrap();
-    assert_eq!(react["cause_echo"], false);
-    assert_eq!(react["emits_events"], false);
-    let events_get = test.card["ops"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|op| op["op"] == "events_get")
-        .unwrap();
-    assert_eq!(events_get["emits_events"], Value::Null);
-    let loop_warnings: Vec<&Value> = test.card["warnings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|w| w["kind"].as_str().is_some_and(|k| k.starts_with("loop_")))
-        .collect();
-    assert_eq!(loop_warnings.len(), 1, "{loop_warnings:?}");
-    assert_eq!(loop_warnings[0]["kind"], "loop_exempt_no_events");
-    assert_eq!(loop_warnings[0]["op"], "github_react");
 }
 
 #[test]
@@ -562,7 +504,6 @@ fn newly_bound_repo_routes_without_flow_changes_and_uses_its_app_login() {
     t.event(issue.clone());
     assert_eq!(t.writes().len(), 1);
     assert_eq!(t.writes()[0]["agent"], PLEX);
-    assert_eq!(t.reactions()[0]["agent"], PLEX);
 
     issue["number"] = json!(43);
     issue["author"] = json!("BRAND-NEW-APP[bot]");
@@ -672,7 +613,7 @@ fn bindings_read_errors_without_cache_fail_the_run_visibly() {
             "repository owners unknown: Plexus bindings could not be read (store_failure)"
         ));
         assert!(t.writes().is_empty());
-        assert!(t.reactions().is_empty());
+        assert!(t.host.reactions.lock().unwrap().is_empty());
     }
 }
 
@@ -696,7 +637,7 @@ fn live_binding_overrides_an_unbound_repo_fallback() {
 }
 
 #[test]
-fn opened_issue_wakes_its_owner_and_reacts_once_with_the_pinned_request() {
+fn opened_issue_wakes_its_owner_without_reacting() {
     let t = Test::new();
     let result = t.event(item("issue", "opened"));
     let writes = t.writes();
@@ -723,27 +664,11 @@ fn opened_issue_wakes_its_owner_and_reacts_once_with_the_pinned_request() {
             .contains("cortexkit/basal Issue #42 opened observed at")
     );
     assert_eq!(t.memory()["items"].as_object().unwrap().len(), 1);
-    // One reaction, as the owner, with byte-stable arguments and nonce.
-    let raw = t.host.reactions.lock().unwrap().clone();
-    assert_eq!(raw.len(), 1);
-    assert!(raw[0].contains(&pinned_reaction("issue", 1)), "{}", raw[0]);
-    let reaction = &t.reactions()[0];
-    assert_eq!(reaction["agent"], BASAL);
-    assert_eq!(
-        reaction["args"],
-        json!({"repository":"cortexkit/basal", "kind":"issue", "target":{"number":42},
-            "reaction":"eyes", "request_nonce":format!("github-events:{:064x}", 1)})
-    );
-    assert_eq!(
-        result["reaction"],
-        json!({"owner":BASAL, "request_nonce":format!("github-events:{:064x}", 1), "code":null})
-    );
-    // A second opened notice for the same item (a new event key) is still
-    // delivered but never reacts again.
+    assert!(result.get("reaction").is_none());
     let again = t.event(item("issue", "opened"));
     assert_eq!(again["delivered"], 1);
-    assert_eq!(again["reaction"], Value::Null);
-    assert_eq!(t.host.reactions.lock().unwrap().len(), 1);
+    assert!(again.get("reaction").is_none());
+    assert!(t.host.reactions.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -752,7 +677,7 @@ fn updates_and_releases_never_react() {
     for action in ["updated", "created", "closed", "reopened"] {
         let result = t.event(item("issue", action));
         assert_eq!(result["delivered"], 1, "{action}");
-        assert_eq!(result["reaction"], Value::Null, "{action}");
+        assert!(result.get("reaction").is_none(), "{action}");
     }
     let result = t.event(item("pull_request", "synchronize"));
     assert_eq!(result["delivered"], 1);
@@ -762,7 +687,7 @@ fn updates_and_releases_never_react() {
         "author":"someone", "actor_logins":["someone"], "actor_unknown":null});
     let result = t.event(release);
     assert_eq!(result["delivered"], 1);
-    assert_eq!(result["reaction"], Value::Null);
+    assert!(result.get("reaction").is_none());
     assert_eq!(t.writes().len(), 6);
     assert!(
         t.writes()
@@ -770,42 +695,6 @@ fn updates_and_releases_never_react() {
             .all(|write| write["action"] == "piggyback")
     );
     assert!(t.host.reactions.lock().unwrap().is_empty());
-}
-
-#[test]
-fn a_reaction_refusal_still_delivers_the_digest_and_records_its_code() {
-    for (code, outcome) in [
-        (
-            "vendor_rejected",
-            HostOutcome::rejected(text(
-                json!({"code":"vendor_rejected", "message":"rate limited"}),
-            )),
-        ),
-        (
-            "agent_grant_absent",
-            HostOutcome::rejected(text(
-                json!({"code":"agent_grant_absent", "message":"no grant"}),
-            )),
-        ),
-        // A refusal Plexus reports inside a fulfilled tool result.
-        (
-            "policy_blocked",
-            HostOutcome::fulfilled(text(json!({"error":{"code":"policy_blocked"}}))),
-        ),
-    ] {
-        let t = Test::new();
-        *t.host.react_outcome.lock().unwrap() = Some(outcome);
-        let result = t.event(item("pull_request", "opened"));
-        assert_eq!(result["delivered"], 1, "{code}");
-        assert_eq!(result["reaction"]["code"], code);
-        assert_eq!(result["reaction"]["owner"], BASAL);
-        let writes = t.writes();
-        assert_eq!(writes.len(), 1, "{code}");
-        assert_eq!(writes[0]["agent"], BASAL);
-        assert_eq!(writes[0]["action"], "wake");
-        assert_eq!(t.reactions()[0]["args"]["kind"], "pr");
-        assert_eq!(t.memory()["items"].as_object().unwrap().len(), 1);
-    }
 }
 
 #[test]
@@ -833,8 +722,7 @@ fn updates_replace_one_item_and_accumulate_times_with_newest_summary() {
         writes[1]["item"]["body"],
         "- cortexkit/basal Issue #42 updated at 10:00Z and 10:01Z: \"Newest synthetic title\""
     );
-    // Only the opened notice reacted.
-    assert_eq!(t.host.reactions.lock().unwrap().len(), 1);
+    assert!(t.host.reactions.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -1153,7 +1041,7 @@ fn commenter_wake_policy_leaves_echo_and_actor_suppression_in_place() {
     body["actor_logins"] = json!(["someone"]);
     assert_eq!(t.event(body)["events"][0]["suppressed_reason"], "own_echo");
     assert_eq!(t.writes().len(), 5);
-    assert!(t.reactions().is_empty());
+    assert!(t.host.reactions.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -1512,9 +1400,8 @@ fn opened_pr_bypasses_debounce_and_first_update_starts_its_own_window() {
     let update = t.event(item("pull_request", "updated"));
     assert_eq!(update["events"][0]["first_seen_ms"], first + 5 * 60_000);
     assert_eq!(update["events"][0]["due_ms"], first + 35 * 60_000);
-    let raw = t.host.reactions.lock().unwrap().clone();
-    assert_eq!(raw.len(), 1);
-    assert!(raw[0].contains(&pinned_reaction("pr", 1)), "{}", raw[0]);
+    assert!(opened.get("reaction").is_none());
+    assert!(t.host.reactions.lock().unwrap().is_empty());
 }
 
 #[test]

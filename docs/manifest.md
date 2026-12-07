@@ -410,6 +410,9 @@ values compare case-insensitively for ASCII letters; all other values compare
 exactly. Every key must be present with a **non-empty** matching value. An
 absent or empty `match` imposes no filters. Templates may bind whole-string
 `$params.<name>` values of type `string` or `enum` (see [templates](templates.md)).
+Packages and templates may also use `$self` as a whole value, for example
+`"match": {"agent": "$self"}`. It resolves to the instance owner's agent ID
+before matching. Ordinary flows cannot use this placeholder.
 
 Filters run before admission, receipts, rate accounting and backlog insertion.
 A filtered notice is acknowledged without any of that work and increments the

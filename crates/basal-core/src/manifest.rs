@@ -890,6 +890,14 @@ pub(crate) fn is_prefrontal_name_error(error: &ManifestError) -> bool {
 }
 
 impl Manifest {
+    pub(crate) fn event_match_patterns(&self) -> impl Iterator<Item = &String> {
+        self.trigger
+            .events
+            .iter()
+            .flatten()
+            .flat_map(|event| event.header_match.values())
+    }
+
     /// Decodes and validates new manifest bytes for intake.
     pub fn parse(text: &str) -> Result<Self, ManifestError> {
         let manifest = Self::decode(text)?;
@@ -1064,6 +1072,15 @@ impl Manifest {
         // even template grants get the field-specific invalid-id refusal.
         self.check_private_content_providers()?;
         self.check_stored()?;
+        if self
+            .event_match_patterns()
+            .any(|pattern| pattern != "$self" && pattern.contains("$self"))
+        {
+            return Err(invalid(
+                "trigger.events.match",
+                "$self must be the whole value",
+            ));
+        }
         self.check_prefrontal_name()?;
         self.check_intake(kind)
     }

@@ -305,7 +305,7 @@ pub fn placeholder_target(
     Err(Refusal::new(codes::SINK_TARGET_PLACEHOLDER, message))
 }
 
-/// Resolve grants against the admission-time owner, never a mutable agent name.
+/// Resolve grants and event filters against the instance owner, never a mutable agent name.
 pub fn resolve_self(manifest: &mut Manifest, agent_id: &str) {
     let resolve = |agent: &mut String| {
         if agent == "$self" {
@@ -335,6 +335,11 @@ pub fn resolve_self(manifest: &mut Manifest, agent_id: &str) {
     if let Some(facts) = &mut manifest.facts {
         for agent in &mut facts.targets {
             resolve(agent);
+        }
+    }
+    for event in manifest.trigger.events.iter_mut().flatten() {
+        for pattern in event.header_match.values_mut() {
+            resolve(pattern);
         }
     }
 }

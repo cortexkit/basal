@@ -22,39 +22,11 @@ Plexus's repository bindings and the unbound-owner fallbacks:
   the shadow's comparison fields (`would_owner`, `would_action`,
   `suppressed_reason`, `rule`).
 
-**Seen reaction.** On the first delivery of a newly opened issue or PR, and
-only then, the flow reacts 👀 as the owner through Plexus's narrow
-`github_react` tool:
-`ops.call('plexus', 'github_react', request, {for: owner})`, granted in the
-manifest as `{module: "plexus", op: "github_react", for_target: "delegate"}`
-(the only targeted grant; the body resolver `events_get` reads on the flow's
-own scope). The request is exactly
-`{repository, kind: "issue" | "pr", target: {number}, reaction: "eyes",
-request_nonce: "github-events:<event_key>"}`. Plexus keys the nonce per
-(agent, nonce), so a retried request replays rather than reacting twice.
-Scripts cannot see their run id; admission starts at most one run of this flow
-per event key, so the event key already identifies the run, and the flow-id
-prefix keeps the nonce distinct from other flows' nonces. Updates and releases
-never react, and a second `opened` notice for an item already reacted to does
-not react again.
-
-The digest is delivered and the item's history saved **before** the reaction.
-A refused or failed reaction never blocks or undoes that delivery: its code
-(for example `vendor_rejected`, `agent_grant_absent`, `policy_blocked`,
-`outcome_unknown`) is recorded in the run result and the run succeeds.
-
-`github_react` is a mutation on the module whose events trigger this flow, so
-install accepts it only if Plexus's tool catalog declares `emits_events: false`
-on it (a reaction never makes Plexus emit an event), or the operator overrides
-the loop install rule (`docs/manifest.md`, op reference).
-
 Each run returns `events`, a compact comparison record (`repo`, `kind`,
 `number`, `event_key`, `would_owner`, `would_action`, `suppressed_reason`,
 `rule`, plus observation fields when delivered), `delivered` and `unmapped`
-counts, and `reaction`: `null` when no reaction was attempted, otherwise
-`{owner, request_nonce, code}` with `code: null` on success. Suppressed events
-appear in the run result only. Malformed/nonmatching transport bodies are
-ignored before routing.
+counts. Suppressed events appear in the run result only. Malformed/nonmatching
+transport bodies are ignored before routing.
 
 ## Core rules and source references
 
