@@ -4,6 +4,7 @@ use std::sync::{
 };
 
 use basal_host::consent::{Consent, DecisionSink};
+use basal_host::install_settings::{InstallMode, InstallSettings};
 use basal_host::transport::{Transport, WireError};
 use basal_host::{
     CardDecision, Catalog, ConsentError, EventDecl, InstallCard, MockCatalog, MockConsent, OpDecl,
@@ -1232,6 +1233,72 @@ fn next_version(m: &Value) -> Value {
     next["version"] = json!(2);
     next["changes"] = json!("Revises the package grants.");
     next
+}
+
+#[test]
+fn persona_approval_setting_files_a_card_only_for_a_new_decision() {
+    let id = "persona-approval-setting";
+    let f = setup(id);
+    let settings = f.module.install_settings_for_test();
+    let set = |mode| {
+        settings.apply(InstallSettings {
+            persona: Some(mode),
+            ..Default::default()
+        });
+    };
+    set(InstallMode::Allow);
+
+    let v1 = package(id);
+    let approved = register_persona(&f, &v1);
+    assert_eq!(approved["outcome"], "approved");
+    assert_eq!(
+        approved["persona"],
+        json!({"approved":true,"reason":null,"grew":[],"card":"none"})
+    );
+    assert!(f.consent.cards().is_empty());
+
+    set(InstallMode::Ask);
+    let existing = register_persona(&f, &v1);
+    assert_eq!(existing["outcome"], "approved");
+    assert_eq!(existing["persona"], approved["persona"]);
+    assert!(f.consent.cards().is_empty());
+
+    let pending = register_persona(&f, &next_version(&v1));
+    assert_eq!(pending["outcome"], "card_raised");
+    assert!(pending["card_id"].is_string());
+    assert_eq!(
+        pending["persona"],
+        json!({"approved":false,"reason":"persona_approval_off","grew":[],"card":"filed"})
+    );
+    assert_eq!(f.consent.cards().len(), 1);
+}
+
+#[test]
+fn persona_approval_setting_keeps_ensure_pending_without_filing() {
+    let id = "persona-approval-ensure";
+    let f = setup(id);
+    f.module
+        .rt
+        .register_package(SCRIPT, &package(id).to_string())
+        .unwrap();
+    f.module.install_settings_for_test().apply(InstallSettings {
+        persona: Some(InstallMode::Ask),
+        ..Default::default()
+    });
+
+    let mut args = ensure_args(id);
+    args["persona"] = person();
+    let error = f
+        .module
+        .handle(&Caller::Core, "flow.instance.ensure", args)
+        .unwrap_err();
+    assert_eq!(error.code, "version_pending");
+    assert_eq!(
+        error.detail.unwrap()["persona"],
+        json!({"approved":false,"reason":"persona_approval_off","grew":[],"card":"none"})
+    );
+    assert_eq!(count(&f, "instance_generations"), 0);
+    assert_eq!(count(&f, "package_cards"), 0);
 }
 
 #[test]

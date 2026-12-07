@@ -270,10 +270,16 @@ Refusals:
 
 Reasons a version takes the card path: `persona_source_unverified` (catalog
 source), `persona_source_agent` (agent source), a bound violation,
-`persona_grew` (wider grants), or `persona_card_exists` (a card is being sent,
-may already have been sent, or has been decided). Growth entries are
-`{kind, item}` with kinds `op_added`, `op_mutate`, `sink_added`,
-`digest_louder`, and `target_added`.
+`persona_grew` (wider grants), `persona_card_exists` (a card is being sent,
+may already have been sent, or has been decided), or `persona_approval_off`
+(`/flow_install/persona` is `ask` for a new approval decision). Registration
+files the ordinary package card; ensure leaves the version pending and does not
+file a card.
+
+Growth entries are `{kind, item}`. The kinds are `op_added` (new operation),
+`op_mutate` (operation not previously known to make changes), `sink_added`
+(new delivery sink), `digest_louder` (a digest may interrupt the recipient more),
+and `target_added` (new target).
 
 Bound violations, in evaluation order:
 

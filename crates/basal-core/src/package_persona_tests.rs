@@ -3,6 +3,7 @@ use std::sync::Arc;
 use basal_host::{
     DecisionPath, MockCatalog,
     consent::{InstallAnswer, InstallChoice},
+    install_settings::InstallMode,
     mock::MockHost,
 };
 
@@ -35,6 +36,13 @@ fn persona() -> Persona {
     }
 }
 
+fn allow(persona: &Persona) -> Option<PersonaIntake<'_>> {
+    Some(PersonaIntake {
+        persona,
+        mode: InstallMode::Allow,
+    })
+}
+
 #[test]
 fn persona_off_filing_fences_preparation_and_marking_but_not_completion() {
     let f = TestRuntime::new();
@@ -46,7 +54,7 @@ fn persona_off_filing_fences_preparation_and_marking_but_not_completion() {
             SCRIPT,
             &manifest(version, &ops),
             None,
-            Some(&persona),
+            allow(&persona),
         )
         .unwrap();
     }
@@ -114,7 +122,7 @@ fn committed_registration_recovers_after_a_cut_before_filing() {
         SCRIPT,
         &manifest(1, &["echo"]),
         None,
-        Some(&persona()),
+        allow(&persona()),
     )
     .unwrap();
     // Simulate the process stopping after registration commits and before any card can be filed.
@@ -147,7 +155,7 @@ fn growth_is_recomputed_when_the_approved_baseline_changes_before_decide() {
         SCRIPT,
         &manifest(1, &["echo", "fail"]),
         None,
-        Some(&persona()),
+        allow(&persona()),
     )
     .unwrap();
     rt.register_package(SCRIPT, &manifest(2, &["echo"]))
@@ -158,7 +166,7 @@ fn growth_is_recomputed_when_the_approved_baseline_changes_before_decide() {
             SCRIPT,
             &manifest(3, &["echo", "fail"]),
             (None, None),
-            Some(&persona()),
+            allow(&persona()),
             || {
                 rt.approve_package_fixture(PACKAGE, 2).unwrap();
             },
@@ -186,7 +194,7 @@ fn ensure_recomputes_growth_when_the_approved_baseline_changes_before_commit() {
         SCRIPT,
         &manifest(1, &["echo", "fail"]),
         None,
-        Some(&persona()),
+        allow(&persona()),
     )
     .unwrap();
     rt.register_package(SCRIPT, &manifest(2, &["echo"]))
@@ -199,7 +207,7 @@ fn ensure_recomputes_growth_when_the_approved_baseline_changes_before_commit() {
             (PACKAGE, 3),
             "SYNAPSE",
             1,
-            Some(&persona()),
+            allow(&persona()),
             || rt.approve_package_fixture(PACKAGE, 2).unwrap(),
         )
         .unwrap_err();
@@ -270,7 +278,7 @@ fn ensure_cannot_approve_a_card_declined_before_send_completion() {
             1,
             "SYNAPSE",
             1,
-            Some(&persona()),
+            allow(&persona()),
         )
         .unwrap_err();
     assert!(matches!(error, PackageError::PersonaRefused {
@@ -304,7 +312,7 @@ fn stored_pending_version_with_prepared_unsent_card_approves_and_withdraws() {
             .unwrap()
     );
     let registered = rt
-        .register_package_with_persona(REGISTRAR, SCRIPT, &text, None, Some(&persona()))
+        .register_package_with_persona(REGISTRAR, SCRIPT, &text, None, allow(&persona()))
         .unwrap();
     assert!(registered.persona.unwrap().approved);
     assert!(rt.mark_install_sending(&attempt).unwrap().is_none());
@@ -340,7 +348,7 @@ fn identical_resend_of_a_version_stored_before_current_intake_rules_binds_a_pers
     .to_string();
     crate::test_support::seed_stored_version(rt, SCRIPT, &old, true).unwrap();
     let registered = rt
-        .register_package_with_persona(REGISTRAR, SCRIPT, &old, None, Some(&persona()))
+        .register_package_with_persona(REGISTRAR, SCRIPT, &old, None, allow(&persona()))
         .unwrap();
     assert!(!registered.new);
     rt.store()
@@ -360,7 +368,7 @@ fn identical_resend_of_a_version_stored_before_current_intake_rules_binds_a_pers
         "ops":[{"module":"mock","op":"echo"}]})
     .to_string();
     assert!(
-        rt.register_package_with_persona(REGISTRAR, SCRIPT, &new, None, Some(&persona()))
+        rt.register_package_with_persona(REGISTRAR, SCRIPT, &new, None, allow(&persona()))
             .is_err()
     );
 }

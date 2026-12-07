@@ -7,9 +7,10 @@ use subc_client_rs::config::*;
 
 use crate::transport::Transport;
 
-const SETTINGS: [&str; 3] = [
+const SETTINGS: [&str; 4] = [
     "/flow_install/self",
     "/flow_install/workspace",
+    "/flow_install/persona",
     "/flow_install/net_hosts",
 ];
 
@@ -29,24 +30,44 @@ pub struct InstallSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<InstallMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub persona: Option<InstallMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub net_hosts: Option<Vec<String>>,
 }
 
 /// A successful read with no overrides differs from an unavailable read.
 #[derive(Default)]
-pub struct DaemonInstallSettings(Mutex<Option<InstallSettings>>);
+pub struct DaemonInstallSettings(Mutex<DaemonSettingsState>);
+
+#[derive(Default)]
+struct DaemonSettingsState {
+    current: Option<InstallSettings>,
+    last_persona_mode: Option<InstallMode>,
+}
 
 impl DaemonInstallSettings {
     pub fn read(&self) -> Option<InstallSettings> {
-        basal_proto::util::lock(&self.0).clone()
+        basal_proto::util::lock(&self.0).current.clone()
+    }
+
+    pub fn persona_mode(&self) -> InstallMode {
+        // Keep the last known choice when a refresh fails so `ask` cannot turn
+        // into automatic approval. Before the first successful read, keep
+        // approving versions within the existing limit on persona grants so
+        // built-in automations don't flood the person with cards.
+        basal_proto::util::lock(&self.0)
+            .last_persona_mode
+            .unwrap_or(InstallMode::Allow)
     }
 
     pub fn unavailable(&self) {
-        *basal_proto::util::lock(&self.0) = None;
+        basal_proto::util::lock(&self.0).current = None;
     }
 
     pub fn apply(&self, settings: InstallSettings) {
-        *basal_proto::util::lock(&self.0) = Some(settings);
+        let mut state = basal_proto::util::lock(&self.0);
+        state.last_persona_mode = Some(settings.persona.unwrap_or(InstallMode::Allow));
+        state.current = Some(settings);
     }
 
     /// The daemon view includes schema defaults. Only user-sourced values
@@ -104,14 +125,22 @@ fn settings_schema() -> Value {
                 "self":{"title":"Own automations need no approval",
                     "type":"string", "oneOf":[{"const":"allow","title":"Don't ask"},{"const":"ask","title":"Ask me first"}], "default":"allow",
                     "description":"Whether an Alfonso may start an automation that reports only to itself without asking you first.",
+                    "x-ck-bound":"raise_only", "x-ck-ordering":["allow","ask"],
                     "x-ck-apply":"live", "x-ck-layers":["user"]},
                 "workspace":{"title":"Workspace automations need no approval",
                     "type":"string", "oneOf":[{"const":"allow","title":"Don't ask"},{"const":"ask","title":"Ask me first"}], "default":"ask",
                     "description":"Whether an Alfonso may start an automation that reports to the Alfonsos of its workspace without asking you first.",
+                    "x-ck-bound":"raise_only", "x-ck-ordering":["allow","ask"],
+                    "x-ck-apply":"live", "x-ck-layers":["user"]},
+                "persona":{"title":"Personality automations need no approval",
+                    "type":"string", "oneOf":[{"const":"allow","title":"Don't ask"},{"const":"ask","title":"Ask me first"}], "default":"allow",
+                    "description":"Whether automations that an Alfonso's personality names may start without asking you first, within a fixed limit.",
+                    "x-ck-bound":"raise_only", "x-ck-ordering":["allow","ask"],
                     "x-ck-apply":"live", "x-ck-layers":["user"]},
                 "net_hosts":{"title":"Websites reachable without approval",
                     "type":"array", "items":{"type":"string", "description":"A website's exact name, such as api.github.com.", "x-ck-required":true}, "default":[],
                     "description":"Websites an automation may reach without asking you first. Any other website needs your approval.",
+                    "x-ck-bound":"subset_only",
                     "x-ck-apply":"live", "x-ck-layers":["user"]}
             }
         }}
@@ -322,6 +351,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn install_settings_schema_declares_safety_bounds() {
+        let schema = settings_schema();
+        let fields = &schema["properties"]["flow_install"]["properties"];
+        for field in ["self", "workspace", "persona"] {
+            assert_eq!(fields[field]["x-ck-bound"], "raise_only", "{field}");
+            assert_eq!(fields[field]["x-ck-ordering"], json!(["allow", "ask"]));
+        }
+        assert_eq!(fields["net_hosts"]["x-ck-bound"], "subset_only");
+        assert_eq!(fields["persona"]["default"], "allow");
+        Schema::new(schema).expect("the pinned config schema accepts the safety bounds");
+    }
+
+    #[test]
     fn install_settings_review_tracks_sources_even_when_values_equal_defaults() {
         let layer = ConfigLayerSnapshot::file(
             "basal",
@@ -336,7 +378,7 @@ mod tests {
         );
         let baseline = ConfigView::new(
             1,
-            json!({"flow_install":{"self":"allow","workspace":"ask","net_hosts":[]}}),
+            json!({"flow_install":{"self":"allow","workspace":"ask","persona":"allow","net_hosts":[]}}),
             SETTINGS
                 .into_iter()
                 .map(|path| (path.into(), Layer::Default))
@@ -358,8 +400,8 @@ mod tests {
     fn install_settings_applies_only_user_values_and_clears_on_invalid_view() {
         let mut view = ConfigView::new(
             1,
-            json!({"flow_install":{"self":"allow","workspace":"allow","net_hosts":[]}}),
-            [Layer::Default, Layer::User, Layer::User]
+            json!({"flow_install":{"self":"allow","workspace":"allow","persona":"ask","net_hosts":[]}}),
+            [Layer::Default, Layer::User, Layer::User, Layer::User]
                 .into_iter()
                 .zip(SETTINGS)
                 .map(|(source, path)| (path.into(), source))
@@ -375,12 +417,31 @@ mod tests {
             Some(InstallSettings {
                 self_install: None,
                 workspace: Some(InstallMode::Allow),
+                persona: Some(InstallMode::Ask),
                 net_hosts: Some(vec![]),
             })
         );
         view.effective["flow_install"]["workspace"] = json!("not-a-mode");
         assert!(settings.apply_view(&view).is_err());
         assert!(settings.read().is_none());
+    }
+
+    #[test]
+    fn install_settings_keeps_last_persona_mode_when_unavailable() {
+        let settings = DaemonInstallSettings::default();
+        assert_eq!(settings.persona_mode(), InstallMode::Allow);
+
+        settings.apply(InstallSettings {
+            persona: Some(InstallMode::Ask),
+            ..Default::default()
+        });
+        settings.unavailable();
+        assert!(settings.read().is_none());
+        assert_eq!(settings.persona_mode(), InstallMode::Ask);
+
+        settings.apply(InstallSettings::default());
+        settings.unavailable();
+        assert_eq!(settings.persona_mode(), InstallMode::Allow);
     }
 
     #[test]
