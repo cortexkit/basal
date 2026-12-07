@@ -398,11 +398,11 @@ Refusals reach the script as `error.data.code`:
   again automatically. A flow that wants to post again after the window must
   make a new call, in a later run.
 
-`sink_store_failed` is the one retryable room refusal: core refused it before
-recording the key, so basal defers the call with bounded backoff under the same
-receipt, up to the run deadline, and a lost grant or an expired call records the
-typed unsent refusal. Capture and live dry runs record that the flow would post,
-with the room and any mentions, and never send the post.
+For every sink, basal defers `sink_store_failed` with bounded backoff under the
+same receipt, up to the run deadline, because core refused the call before
+recording the receipt. A lost grant or an expired call records the typed unsent
+refusal. Capture and live dry runs record that the flow would post, with the
+room and any mentions, and never send the post.
 
 ## Sending notices to the user
 

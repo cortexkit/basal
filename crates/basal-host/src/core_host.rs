@@ -479,14 +479,13 @@ impl Host for CoreHost {
             reply
                 .map_err(|e| crate::transport::contextual(e, CORE, op))
                 .map_err(|e| {
+                    let e = if op.starts_with("sink.") {
+                        store_failed_refusal(e, op)
+                    } else {
+                        e
+                    };
                     if p == Primitive::SinkBoard {
                         board_refusal(e)
-                    } else if p == Primitive::SinkWaitResolve {
-                        wait_refusal(e)
-                    } else if p == Primitive::SinkRoomPost {
-                        room_refusal(e)
-                    } else if notice {
-                        notice_refusal(e, op)
                     } else {
                         e
                     }
@@ -522,28 +521,9 @@ fn validate_wait_reply(value: Value) -> Result<Value, WireError> {
     }
 }
 
-/// Core's room-post refusals reach the script under core's own code, so the
-/// script can tell a lost room from a rate limit. The storage failure is the
-/// only one retried: core refused it before recording the receipt, so the
-/// same call may be sent again later under the same key, exactly like the
-/// board sink. Core's rate limit is final and never retried: a failure it
-/// reported as retryable could otherwise post the same message twice.
-fn room_refusal(error: WireError) -> WireError {
-    match &error {
-        WireError::Refused { code, .. } | WireError::RefusedDetails { code, .. }
-            if code == "sink_store_failed" =>
-        {
-            WireError::Typed(crate::flow_refusal::FlowRefusal::new(
-                crate::flow_refusal::RefusalReason::SinkStoreFailed,
-                CORE,
-                "sink.room.post",
-            ))
-        }
-        _ => error,
-    }
-}
-
-fn notice_refusal(error: WireError, op: &str) -> WireError {
+/// Core refuses a sink storage failure before recording the receipt, so the
+/// runner can defer and resend the same request under the same receipt.
+fn store_failed_refusal(error: WireError, op: &str) -> WireError {
     match &error {
         WireError::Refused { code, .. } | WireError::RefusedDetails { code, .. }
             if code == "sink_store_failed" =>
@@ -552,21 +532,6 @@ fn notice_refusal(error: WireError, op: &str) -> WireError {
                 crate::flow_refusal::RefusalReason::SinkStoreFailed,
                 CORE,
                 op,
-            ))
-        }
-        _ => error,
-    }
-}
-
-fn wait_refusal(error: WireError) -> WireError {
-    match &error {
-        WireError::Refused { code, .. } | WireError::RefusedDetails { code, .. }
-            if code == "sink_store_failed" =>
-        {
-            WireError::Typed(crate::flow_refusal::FlowRefusal::new(
-                crate::flow_refusal::RefusalReason::SinkStoreFailed,
-                CORE,
-                "sink.wait_resolve",
             ))
         }
         _ => error,
@@ -621,7 +586,6 @@ fn board_refusal(error: WireError) -> WireError {
         _ => return error,
     };
     let reason = match code {
-        "sink_store_failed" => RefusalReason::SinkStoreFailed,
         "sink_audience_unavailable" => RefusalReason::SinkAudienceUnavailable,
         "sink_audience_check_required" => {
             tracing::error!(
