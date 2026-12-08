@@ -2,6 +2,17 @@
 
 pub use basal_host::test_support::logs;
 
+/// Checks that an external read is not running inside a `Store::write` closure.
+#[track_caller]
+pub fn assert_not_in_store_write() {
+    // The write timestamp is scoped to the thread in the transaction. Trying
+    // to acquire SQLite's writer instead would also trip on other threads.
+    assert!(
+        crate::clock::write_time().is_none(),
+        "an external read ran under the SQLite writer"
+    );
+}
+
 /// Seeds exact historical bytes that were approved before current intake rules.
 /// Production intake must never call this helper: it exists only to keep tests
 /// of deployed scripts independent of policy added after their approval.
