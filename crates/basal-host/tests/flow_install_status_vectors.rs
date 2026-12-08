@@ -5,8 +5,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const SUMS: &str = include_str!("../../../test-vectors/flow-install-status-v1/SHA256SUMS");
-const SUMS_SHA256: &str = "0848b1cede2697b4a16a60398a1facafdda9dfd0b066cd35e0df829760da0cf6";
-const README_SHA256: &str = "a8473ff79fbd72a8ef907642899a4a2ed66ce56a37c38e4b6b59719827c389ae";
+const SUMS_SHA256: &str = "c390c1ef2fc82d83aff4c22a8e184a3a6065f8546c02b37e0eed9c660c494ad1";
+const README_SHA256: &str = "ab97db8edc46c7fa04d79e032e86f83835cc2e7848f8aaab9fed77bdaebd5c68";
 
 fn directory() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/flow-install-status-v1")
@@ -21,7 +21,7 @@ fn install_status_manifest_and_every_file_match_pinned_hashes() {
     let manifest = fs::read(directory().join("SHA256SUMS")).unwrap();
     assert_eq!(format!("{:x}", Sha256::digest(&manifest)), SUMS_SHA256);
     assert_eq!(manifest, SUMS.as_bytes());
-    // Core's manifest lists the JSON samples, not its explanatory README.
+    // The manifest lists the JSON samples, not the explanatory README.
     assert_eq!(
         format!(
             "{:x}",
@@ -51,7 +51,7 @@ fn install_status_manifest_and_every_file_match_pinned_hashes() {
 #[test]
 fn catalog_active_revoked_and_unknown_samples_decode() {
     let bound = sample("bound.json");
-    assert!(bound.get("pack").is_some());
+    assert!(bound.get("pack").is_none());
     assert!(bound.get("scope").is_none());
     assert_eq!(
         decode_install_status(&bound),
@@ -76,7 +76,7 @@ fn catalog_active_revoked_and_unknown_samples_decode() {
 #[test]
 fn card_pending_declined_and_expired_samples_decode() {
     let pending = sample("pending.json");
-    assert!(pending.get("pack").is_some());
+    assert!(pending.get("pack").is_none());
     assert!(pending.get("scope").is_none());
     assert_eq!(
         decode_install_status(&pending),
@@ -85,7 +85,7 @@ fn card_pending_declined_and_expired_samples_decode() {
         })
     );
     let declined = sample("declined.json");
-    assert!(declined.get("pack").is_some());
+    assert!(declined.get("pack").is_none());
     assert!(declined.get("scope").is_none());
     assert_eq!(
         decode_install_status(&declined),
@@ -94,7 +94,7 @@ fn card_pending_declined_and_expired_samples_decode() {
         })
     );
     let expired = sample("expired.json");
-    assert!(expired.get("pack").is_some());
+    assert!(expired.get("pack").is_none());
     assert!(expired.get("scope").is_none());
     assert_eq!(
         decode_install_status(&expired),
@@ -107,7 +107,7 @@ fn card_pending_declined_and_expired_samples_decode() {
 #[test]
 fn catalog_held_sample_decodes_as_nonterminal_hold() {
     let held = sample("held.json");
-    assert!(held.get("pack").is_some());
+    assert!(held.get("pack").is_none());
     assert!(held.get("scope").is_none());
     assert_eq!(
         decode_install_status(&held),
