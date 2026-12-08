@@ -872,6 +872,9 @@ impl Runtime {
                     "UPDATE catalog_installs SET revoked_at=?3, catalog_observed_at_ms=?4 WHERE package=?1 AND version=?2",
                     params![package, version, (state == CatalogPinState::Revoked).then_some(now_ms), observed_at_ms.max(watermark.unwrap_or(observed_at_ms))],
                 )?;
+                if state == CatalogPinState::Revoked {
+                    catalog_copies::stop_revoked_version(tx, package, version)?;
+                }
                 return Ok(true);
             }
             let row = tx

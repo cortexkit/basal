@@ -100,6 +100,7 @@ pub(crate) struct Grant {
     pub(crate) version: u32,
     pub(crate) deadline_ms: i64,
     pub(crate) code_hash: [u8; 32],
+    pub(crate) state_epoch: u32,
 }
 
 fn approved_deadline(text: &str, default_ms: i64) -> Result<i64> {
@@ -172,7 +173,7 @@ pub(crate) fn gate_with_slots(
     let epoch = Manifest::parse_stored(&spec.manifest)
         .map_err(|e| CoreError::Corrupt(e.to_string()))?
         .state_epoch;
-    if crate::state_epoch::recorded(tx, &spec.flow_id)? != epoch && holds_slot()? {
+    if !crate::state_epoch::matches(tx, &spec.flow_id, epoch)? && holds_slot()? {
         return Ok(Err(Admission::StateBusy));
     }
     if let Take::Refused { .. } = count_admission()? {
@@ -182,6 +183,7 @@ pub(crate) fn gate_with_slots(
         version: approved.version,
         deadline_ms,
         code_hash: approved.code_hash,
+        state_epoch: epoch,
     }))
 }
 

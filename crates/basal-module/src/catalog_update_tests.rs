@@ -1,4 +1,9 @@
 use super::*;
+use basal_host::{
+    CallClass, CallRequest, CompletionSink, Dispatched, Host, HostOutcome, TransportError,
+    routing::ModuleOpsHost,
+};
+use basal_proto::{CallKind, JsonText, Primitive};
 
 fn generation(f: &Fixture, number: i64, manifest: Value, script: &str) {
     let version = manifest["version"].as_u64().unwrap();
@@ -252,15 +257,8 @@ fn catalog_update_does_not_resume_a_revoked_version_after_the_copy_advances() {
         ..
     } = advance_suspended_copy();
     assert_eq!(pointers(&f.module, &flow), (2, 2, None, None));
-    f.module
-        .handle(
-            &Caller::Core,
-            "package.catalog_status",
-            json!({
-                "package":ID,"version":1,"state":"revoked","observed_at_ms":20001
-            }),
-        )
-        .unwrap();
+    revoke(&f, 1);
+    assert_eq!(scheduled(&f, &flow), (2, "active".into()));
     host.complete_all();
     f.module.engine.run_until_idle(50).unwrap();
     let end = f.module.rt.run(&old_run).unwrap();
@@ -274,6 +272,202 @@ fn catalog_update_does_not_resume_a_revoked_version_after_the_copy_advances() {
         f.module.rt.run(&next).unwrap().result.as_deref(),
         Some("\"v2\"")
     );
+}
+
+fn revoke(f: &Fixture, version: u32) {
+    assert_eq!(
+        f.module
+            .handle(
+                &Caller::Core,
+                "package.catalog_status",
+                json!({
+                    "package":ID,"version":version,"state":"revoked","observed_at_ms":20001
+                }),
+            )
+            .unwrap(),
+        json!({"applied":true})
+    );
+}
+
+fn scheduled(f: &Fixture, flow: &str) -> (u32, String) {
+    f.module
+        .rt
+        .store()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT version,state FROM schedules WHERE flow_id=?1",
+                [flow],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap()
+}
+
+fn next_run(f: &Fixture, flow: &str, trigger: &str) -> basal_core::Admission {
+    f.module
+        .rt
+        .admit_trigger(flow, trigger, basal_proto::JsonText::null())
+        .unwrap()
+}
+
+fn recorded_kv(f: &Fixture, flow: &str) -> (Option<u32>, Option<String>) {
+    f.module.rt.store().read(|c| Ok(c.query_row(
+        "SELECT c.kv_epoch,k.value FROM catalog_copies c LEFT JOIN kv k ON k.flow_id=c.flow_id AND k.key='count' WHERE c.flow_id=?1",
+        [flow], |r| Ok((r.get(0)?,r.get(1)?)),
+    )?)).unwrap()
+}
+
+#[test]
+fn catalog_epoch_waits_for_a_suspended_run_before_resetting_kv() {
+    let f = Fixture::new();
+    let mut v1 = manifest(1);
+    v1["ops"] = json!([{"module":"mock","op":"long"}]);
+    let script = "if (await kv.get('count') === null) { await kv.set('count', 17); return; }
+        await ops.call('mock', 'long', {prompt:'fixture'}); return await kv.get('count');";
+    install(&f, v1.clone(), script);
+    let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
+    let consent = Arc::new(CoreConsent::new(peer.clone()));
+    let host = Arc::new(MockHost::new());
+    let f = reopen(f, consent.clone(), host.clone(), true);
+    let authority: Arc<dyn Transport> = peer.clone();
+    f.module.rt.start_flow_scope_authority(&authority);
+    let mut publisher = basal_core::flow_scope::ScopePublisher::default();
+    let (flow, _) = approve_first(&f, &peer, &consent);
+    assert!(!publisher.reconcile(&f.module.rt, peer.as_ref()));
+    admit(&f.module, &flow, "seed");
+    f.module.engine.run_until_idle(50).unwrap();
+    let old_run = admit(&f.module, &flow, "before-epoch-change");
+    f.module.engine.run_until_idle(50).unwrap();
+    assert_eq!(
+        f.module.rt.run(&old_run).unwrap().state,
+        basal_core::RunState::Suspended
+    );
+
+    v1["version"] = json!(2);
+    v1["changes"] = json!("The catalog fixture starts a new state epoch.");
+    v1["state_epoch"] = json!(2);
+    generation(&f, 2, v1, script);
+    assert!(!publisher.reconcile(&f.module.rt, peer.as_ref()));
+    assert_eq!(pointers(&f.module, &flow), (2, 2, None, None));
+    assert_eq!(count(&f.module, "catalog_copy_cards"), 1);
+    assert!(matches!(
+        next_run(&f, &flow, "after-epoch-change"),
+        basal_core::Admission::StateBusy
+    ));
+    assert_eq!(recorded_kv(&f, &flow), (Some(1), Some("17".into())));
+
+    host.complete_all();
+    f.module.engine.run_until_idle(50).unwrap();
+    assert_eq!(
+        f.module.rt.run(&old_run).unwrap().result.as_deref(),
+        Some("17")
+    );
+    let new_run = admit(&f.module, &flow, "after-epoch-change");
+    assert_eq!(f.module.rt.run(&new_run).unwrap().flow_version, Some(2));
+    assert_eq!(recorded_kv(&f, &flow), (Some(2), None));
+}
+
+#[test]
+fn catalog_epoch_follows_the_values_across_restart_and_skipped_version() {
+    let f = Fixture::new();
+    install(&f, manifest(1), "await kv.set('count', 17); return true;");
+    let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
+    let consent = Arc::new(CoreConsent::new(peer.clone()));
+    let host = Arc::new(MockHost::new());
+    let f = reopen(f, consent.clone(), host.clone(), true);
+    let authority: Arc<dyn Transport> = peer.clone();
+    f.module.rt.start_flow_scope_authority(&authority);
+    let mut publisher = basal_core::flow_scope::ScopePublisher::default();
+    let (flow, _) = approve_first(&f, &peer, &consent);
+    assert!(!publisher.reconcile(&f.module.rt, peer.as_ref()));
+    admit(&f.module, &flow, "seed-before-restart");
+    f.module.engine.run_until_idle(50).unwrap();
+    let mut v2 = update_manifest(2);
+    v2["state_epoch"] = json!(2);
+    generation(&f, 2, v2.clone(), "return await kv.get('count');");
+    assert_eq!(pointers(&f.module, &flow), (2, 2, None, None));
+    assert_eq!(recorded_kv(&f, &flow), (Some(1), Some("17".into())));
+
+    let f = reopen(f, consent, host, false);
+    v2["version"] = json!(3);
+    generation(&f, 3, v2, "return await kv.get('count');");
+    assert_eq!(pointers(&f.module, &flow), (3, 3, None, None));
+    assert_eq!(recorded_kv(&f, &flow), (Some(1), Some("17".into())));
+    let run = admit(&f.module, &flow, "first-v3");
+    assert_eq!(f.module.rt.run(&run).unwrap().flow_version, Some(3));
+    assert_eq!(recorded_kv(&f, &flow), (Some(2), None));
+    assert_eq!(count(&f.module, "catalog_copy_cards"), 1);
+}
+
+#[test]
+fn catalog_revocation_stops_the_serving_schedule_and_fences_kv_with_an_update_open() {
+    use basal_proto::{CallKind, HostCall, JsonText, Primitive, Settlement};
+
+    let f = Fixture::new();
+    install(&f, manifest(1), "return 1;");
+    let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
+    let consent = Arc::new(CoreConsent::new(peer.clone()));
+    let f = reopen(f, consent.clone(), Arc::new(MockHost::new()), false);
+    let authority: Arc<dyn Transport> = peer.clone();
+    f.module.rt.start_flow_scope_authority(&authority);
+    let mut publisher = basal_core::flow_scope::ScopePublisher::default();
+    let (flow, _) = approve_first(&f, &peer, &consent);
+    assert!(!publisher.reconcile(&f.module.rt, peer.as_ref()));
+    let run = admit(&f.module, &flow, "active-before-revoke");
+    let activation = f.module.rt.fixture_activation(&run).unwrap();
+    let mut v2 = update_manifest(2);
+    v2["ops"] = json!([{"module":"mock","op":"echo"}]);
+    generation(&f, 2, v2, "return 2;");
+    let card = update_card(&f.module, &flow, 2);
+    assert_eq!(scheduled(&f, &flow), (1, "active".into()));
+
+    revoke(&f, 1);
+    assert_eq!(count(&f.module, "schedules"), 0);
+    assert!(matches!(
+        next_run(&f, &flow, "after-revoke"),
+        basal_core::Admission::NotApproved
+    ));
+    assert_eq!(read_state(&f.module, &card).0, "pending");
+    activation
+        .issue(HostCall {
+            position: 0,
+            kind: CallKind::Primitive(Primitive::KvGet),
+            args: JsonText::new(r#"{"key":"count"}"#).unwrap(),
+        })
+        .unwrap();
+    let call = f.module.rt.fixture_call_state(&run, 0).unwrap();
+    let refused = call.arrival.unwrap();
+    assert_eq!(refused.settlement, Settlement::Rejected);
+    assert_eq!(
+        serde_json::from_str::<Value>(refused.value.as_str()).unwrap()["code"],
+        "version_revoked"
+    );
+    assert!(activation.release(&[0]).unwrap().is_none());
+
+    decision(&peer, &consent, 2, "approve");
+    assert_eq!(pointers(&f.module, &flow), (2, 2, None, None));
+    assert_eq!(scheduled(&f, &flow), (2, "active".into()));
+}
+
+#[test]
+fn catalog_revocation_of_the_open_update_target_fences_its_approval() {
+    let f = Fixture::new();
+    install(&f, manifest(1), "return 1;");
+    let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
+    let consent = Arc::new(CoreConsent::new(peer.clone()));
+    let f = reopen(f, consent.clone(), Arc::new(MockHost::new()), false);
+    let (flow, _) = approve_first(&f, &peer, &consent);
+    let mut v2 = update_manifest(2);
+    v2["ops"] = json!([{"module":"mock","op":"echo"}]);
+    generation(&f, 2, v2, "return 2;");
+    let card = update_card(&f.module, &flow, 2);
+    revoke(&f, 2);
+    decision(&peer, &consent, 2, "approve");
+    assert_eq!(read_state(&f.module, &card).0, "stale");
+    assert_eq!(pointers(&f.module, &flow), (1, 1, Some(2), None));
+    assert_eq!(scheduled(&f, &flow), (1, "active".into()));
+    assert_eq!(count(&f.module, "catalog_copy_history"), 1);
+    assert_eq!(count(&f.module, "catalog_use_calls"), 1);
 }
 
 #[test]
@@ -306,6 +500,21 @@ fn catalog_update_uses_each_versions_recorded_kind_and_tool_policy() {
             "{facts:?}"
         );
     }
+    let findings = f.diagnostics();
+    assert!(
+        findings
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| finding["key"] == "observation_changed"
+                && finding["samples"] == json!([{"generation":2}])),
+        "{findings}"
+    );
+    let kinds = f.module.rt.store().read(|c| {
+        let mut stmt = c.prepare("SELECT json_extract(op_kinds,'$[0].kind') FROM catalog_installs WHERE package=?1 ORDER BY version")?;
+        Ok(stmt.query_map([ID], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?)
+    }).unwrap();
+    assert_eq!(kinds, ["query", "mutate"]);
 }
 
 fn approve_first(f: &Fixture, peer: &CardPeer, consent: &CoreConsent) -> (String, String) {
@@ -314,6 +523,244 @@ fn approve_first(f: &Fixture, peer: &CardPeer, consent: &CoreConsent) -> (String
     let install_id = read_state(&f.module, card).1;
     decision(peer, consent, 1, "approve");
     (reply["flow_id"].as_str().unwrap().into(), install_id)
+}
+
+#[test]
+fn catalog_update_vault_refusal_keeps_serving_and_retries_the_next_version() {
+    let f = Fixture::new();
+    for version in [2, 3] {
+        generation(
+            &f,
+            i64::from(version - 1),
+            update_manifest(version),
+            "return 2;",
+        );
+        bind_stored_secret(&f, update_manifest(version), "return 2;");
+    }
+    generation(&f, 3, manifest(1), "return 1;");
+    let peer = Arc::new(CardPeer {
+        refuse_version: Some(2),
+        ..CardPeer::new(&f.entorhinal.db)
+    });
+    let consent = Arc::new(CoreConsent::new(peer.clone()));
+    let f = reopen(f, consent.clone(), Arc::new(MockHost::new()), false);
+    let (flow, _) = approve_first(&f, &peer, &consent);
+
+    generation(
+        &f,
+        4,
+        stored_secret_manifest(update_manifest(2)),
+        "return 2;",
+    );
+    let code = "secret_vault_choice_required";
+    wait_for(|| pointers(&f.module, &flow).3.as_deref() == Some(code));
+    assert_eq!(
+        pointers(&f.module, &flow),
+        (1, 1, Some(2), Some(code.into()))
+    );
+    assert_eq!(
+        peer.requests.lock().unwrap().len(),
+        1,
+        "no v2 card was filed"
+    );
+    assert_eq!(peer.vault.lock().unwrap().len(), 1);
+    let reply = ensure(&f.module, ensure_params(2)).unwrap();
+    assert_eq!(
+        (reply["state"].as_str(), reply["version"].as_u64()),
+        (Some("ensured"), Some(1))
+    );
+    assert_eq!(
+        f.module
+            .rt
+            .run(&admit(&f.module, &flow, "serve-old"))
+            .unwrap()
+            .flow_version,
+        Some(1)
+    );
+    let findings = f.diagnostics();
+    assert!(
+        findings
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| finding["key"] == "update_preparation_failed"
+                && finding["samples"][0]["code"] == code
+                && finding["samples"][0]["flow_id"] == flow
+                && finding["samples"][0]["version"] == 2),
+        "{findings}"
+    );
+
+    generation(
+        &f,
+        5,
+        stored_secret_manifest(update_manifest(3)),
+        "return 2;",
+    );
+    update_card(&f.module, &flow, 3);
+    assert_eq!(pointers(&f.module, &flow), (1, 1, Some(3), None));
+    let versions: Vec<_> = peer
+        .vault
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| request["flow"]["version"].as_u64().unwrap())
+        .collect();
+    assert_eq!(versions, [2, 3]);
+    assert_eq!(peer.requests.lock().unwrap().len(), 2);
+}
+
+struct ScopedVaultHost {
+    scopes: ModuleOpsHost,
+    long: MockHost,
+}
+
+impl Host for ScopedVaultHost {
+    fn classify(&self, kind: &CallKind) -> CallClass {
+        self.long.classify(kind)
+    }
+
+    fn dispatch(&self, request: &CallRequest) -> Result<Dispatched, TransportError> {
+        self.long.dispatch(request)
+    }
+
+    fn dispatch_classified_on_route(
+        &self,
+        request: &CallRequest,
+        _: CallClass,
+        route: &str,
+    ) -> Result<Dispatched, TransportError> {
+        if request.kind != CallKind::Primitive(Primitive::NetFetch) {
+            return self.dispatch(request);
+        }
+        // Replace the external HTTPS step only. Scope selection and the vault
+        // call still use the real attested route and the test vault's grant.
+        let envelope: Value = serde_json::from_str(request.args.as_str()).unwrap();
+        let name = &envelope["args"]["options"]["secret"];
+        let released = self.scopes.secret_use_on_route(request, route,
+            envelope["flow_code_hash"].as_str().unwrap(),
+            json!({"name":name,"method":"GET","target":{"scheme":"https","host":"api.example.com","path":"/data","port":443}}),
+        );
+        let released = match released {
+            Ok(released) => released,
+            Err(error) => {
+                return Ok(Dispatched::Completed(HostOutcome::rejected(
+                    basal_host::rejection_text("test_vault", &format!("{error:?}")).unwrap(),
+                )));
+            }
+        };
+        assert_eq!(released["status"], "released");
+        Ok(Dispatched::Completed(HostOutcome::fulfilled(
+            JsonText::new(name.to_string()).unwrap(),
+        )))
+    }
+
+    fn secret_revoke(&self, params: Value) -> Result<Value, WireError> {
+        self.scopes.secret_revoke(params)
+    }
+
+    fn configure_flow(&self, route: &str, scope: Option<basal_host::flow_scope::RegisteredScope>) {
+        self.scopes.configure_flow(route, scope);
+    }
+
+    fn retain_flow_routes(&self, flow: &str, live: &std::collections::HashSet<String>) {
+        self.scopes.retain_flow_routes(flow, live);
+    }
+
+    fn now_ms(&self) -> f64 {
+        self.long.now_ms()
+    }
+
+    fn random(&self) -> f64 {
+        self.long.random()
+    }
+
+    fn attach(&self, sink: Arc<dyn CompletionSink>) {
+        self.long.attach(sink);
+    }
+}
+
+#[test]
+fn catalog_update_resumes_with_the_old_grant_and_retires_it_after_the_run() {
+    use basal_host::subc_catalog::SubcCatalog;
+    let f = Fixture::new();
+    let v2_script =
+        "return await net.fetch('https://api.example.com/data', {secret:'replacement-key'});";
+    let mut v2 = stored_secret_manifest(update_manifest(2));
+    v2["secrets"][0]["name"] = json!("replacement-key");
+    generation(&f, 1, update_manifest(2), v2_script);
+    bind_manifest(&f, v2.clone(), v2_script);
+
+    let mut v1 = manifest(1);
+    v1["ops"] = json!([{"module":"mock","op":"long"}]);
+    let v1_script = "await ops.call('mock','long',{prompt:'fixture'});
+        return await net.fetch('https://api.example.com/data', {secret:'example-key'});";
+    generation(&f, 2, v1.clone(), v1_script);
+    bind_stored_secret(&f, v1, v1_script);
+
+    let peer = Arc::new(CardPeer {
+        check_secret_grants: true,
+        ..CardPeer::new(&f.entorhinal.db)
+    });
+    let consent = Arc::new(CoreConsent::new(peer.clone()));
+    let describe_peer = peer.clone();
+    let host = Arc::new(ScopedVaultHost {
+        long: MockHost::new(),
+        scopes: ModuleOpsHost::new(peer.clone(), Arc::new(SubcCatalog::new(peer.clone())))
+            .with_test_scope_describer(Box::new(move |owner, reference| {
+                describe_peer.describe(owner, reference)
+            })),
+    });
+    let f = reopen(f, consent.clone(), host.clone(), true);
+    let authority: Arc<dyn Transport> = peer.clone();
+    f.module.rt.start_flow_scope_authority(&authority);
+    let mut publisher = basal_core::flow_scope::ScopePublisher::default();
+    let (flow, old) = approve_first(&f, &peer, &consent);
+    assert!(!publisher.reconcile(&f.module.rt, peer.as_ref()));
+    let run1 = admit(&f.module, &flow, "old-grant");
+    f.module.engine.run_until_idle(50).unwrap();
+    assert_eq!(
+        f.module.rt.run(&run1).unwrap().state,
+        basal_core::RunState::Suspended
+    );
+
+    generation(&f, 3, v2, v2_script);
+    let card = update_card(&f.module, &flow, 2);
+    let new = read_state(&f.module, &card).1;
+    assert_ne!(old, new);
+    decision(&peer, &consent, 2, "approve");
+    assert!(!publisher.reconcile(&f.module.rt, peer.as_ref()));
+    assert_eq!(pointers(&f.module, &flow), (2, 2, None, None));
+    f.module.rt.drain_secret_revocations().unwrap();
+    assert!(peer.revokes.lock().unwrap().is_empty());
+
+    host.long.complete_all();
+    f.module.engine.run_until_idle(50).unwrap();
+    let finished = f.module.rt.run(&run1).unwrap();
+    assert_eq!(
+        finished.result.as_deref(),
+        Some("\"example-key\""),
+        "{:?}: {:?}",
+        finished.state,
+        finished.error_detail
+    );
+    let run2 = admit(&f.module, &flow, "new-grant");
+    f.module.engine.run_until_idle(50).unwrap();
+    assert_eq!(
+        f.module.rt.run(&run2).unwrap().result.as_deref(),
+        Some("\"replacement-key\"")
+    );
+    assert_eq!(pinned_install(&f.module, &run1), old);
+    assert_eq!(pinned_install(&f.module, &run2), new);
+    f.module.rt.config().clock.advance(1_000);
+    f.module.rt.drain_secret_revocations().unwrap();
+    assert_eq!(
+        *peer.revokes.lock().unwrap(),
+        [json!({"flow_install_id":old})]
+    );
+    let calls = peer.secret_uses.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["stamp"]["attributes"]["flow_install_id"], old);
+    assert_eq!(calls[1]["stamp"]["attributes"]["flow_install_id"], new);
 }
 
 #[test]
