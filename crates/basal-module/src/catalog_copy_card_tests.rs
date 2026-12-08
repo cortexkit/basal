@@ -38,6 +38,8 @@ struct CardPeer {
     never_sent: AtomicUsize,
     refuse_card: AtomicUsize,
     refuse: bool,
+    refuse_version: Option<u32>,
+    check_secret_grants: bool,
 }
 
 impl CardPeer {
@@ -56,6 +58,8 @@ impl CardPeer {
             never_sent: 0.into(),
             refuse_card: 0.into(),
             refuse: false,
+            refuse_version: None,
+            check_secret_grants: false,
         }
     }
 
@@ -135,6 +139,32 @@ impl Transport for CardPeer {
     fn management(&self, module: &str, method: &str, params: Value) -> Result<Value, WireError> {
         match (module, method) {
             ("claustrum", "secret.use") => {
+                if self.check_secret_grants {
+                    let install = &params["stamp"]["attributes"]["flow_install_id"];
+                    let approved = self.answers.lock().unwrap().iter().any(|answer| {
+                        answer["flow_install"]["flow_identity"]["install_id"] == *install
+                            && answer["answered_choice_id"] == "approve"
+                    });
+                    let matches = self.vault.lock().unwrap().iter().any(|request| {
+                        request["flow"]["install_id"] == *install
+                            && request["name"] == params["name"]
+                    });
+                    let revoked = self
+                        .revokes
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|request| request["flow_install_id"] == *install);
+                    self.secret_uses.lock().unwrap().push(params.clone());
+                    return if approved && matches && !revoked {
+                        Ok(json!({"status":"released"}))
+                    } else {
+                        Err(WireError::Refused {
+                            code: "fixture_grant_missing".into(),
+                            message: "fixture".into(),
+                        })
+                    };
+                }
                 self.secret_uses.lock().unwrap().push(params);
                 // Stop after observing the attested vault request; the test
                 // needs neither a live credential nor an external HTTP call.
@@ -159,7 +189,11 @@ impl Transport for CardPeer {
                     "the vault call must follow the committed request mark"
                 );
                 self.vault.lock().unwrap().push(params.clone());
-                if self.refuse {
+                if self.refuse
+                    || self
+                        .refuse_version
+                        .is_some_and(|version| params["flow"]["version"] == version)
+                {
                     return Err(WireError::Refused {
                         code: "secret_vault_choice_required".into(),
                         message: "choose a credential".into(),
@@ -286,7 +320,11 @@ fn stored_secret_manifest(mut manifest: Value) -> Value {
 }
 
 fn bind_stored_secret(f: &Fixture, manifest: Value, script: &str) {
-    let stored = stored_secret_manifest(manifest).to_string();
+    bind_manifest(f, stored_secret_manifest(manifest), script);
+}
+
+fn bind_manifest(f: &Fixture, manifest: Value, script: &str) {
+    let stored = manifest.to_string();
     let hash = basal_core::ids::code_hash(script, &stored);
     f.module
         .rt

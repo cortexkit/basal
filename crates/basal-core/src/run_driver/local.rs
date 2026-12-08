@@ -35,15 +35,27 @@ pub(super) fn prepare(
     if key.len() > limits.max_key_bytes {
         return Ok(refused("kv_limit", "kv key is too large"));
     }
-    // The flow's single-run slot excludes other runs while the owner reads its own kv.
-    let mut values = store.read(|conn| {
+    // Read the revocation fence and values together, so a call cannot see
+    // values from a snapshot newer than the one that authorized it.
+    let mut values = match store.read(|conn| {
+        if let Some(reason) = crate::install::revocation(conn, &live.flow_id, live.flow_version)? {
+            return Ok(Err(reason));
+        }
         let mut stmt = conn.prepare("SELECT key,value FROM kv WHERE flow_id=?1")?;
-        Ok(stmt
+        Ok(Ok(stmt
             .query_map([&live.flow_id], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })?
-            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?)
-    })?;
+            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?))
+    })? {
+        Ok(values) => values,
+        Err(reason) => {
+            return Ok(Prepared::Revoked {
+                class: StoredClass::Local,
+                reason,
+            });
+        }
+    };
     for (key, value) in &view.overlay {
         if let Some(value) = value {
             values.insert(key.clone(), value.clone());

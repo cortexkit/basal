@@ -54,7 +54,7 @@ fn planned_flow_state_busy(conn: &Connection, flow: &str, now: i64) -> Result<bo
     };
     Ok(
         approved.code_hash == crate::ids::code_hash(&approved.script, &approved.manifest)
-            && crate::state_epoch::recorded(conn, flow)? != manifest.state_epoch,
+            && !crate::state_epoch::matches(conn, flow, manifest.state_epoch)?,
     )
 }
 
@@ -209,7 +209,7 @@ impl RunAdmission {
             Ok(grant) => grant,
             Err(refused) => return Ok(refused),
         };
-        crate::state_epoch::reset(tx, flow, &spec.manifest, ctx.now_ms)?;
+        crate::state_epoch::reset(tx, flow, grant.state_epoch, ctx.now_ms)?;
         let (run_id, seq) = next_run_id(tx, self.store.store_id())?;
         let snapshot = crate::runs::snapshot(
             tx,

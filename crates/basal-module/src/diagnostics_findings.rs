@@ -309,8 +309,20 @@ fn store_findings_with(
             [now.saturating_sub(window)],
             finding("consent_answer", "cards", "warn", "Basal could not apply one or more consent answers.",
                 "An unapproved install remains pending; inspect its card before installing again."),
-            |r| { let at: i64 = r.get(0)?; Ok((at, json!({"at_ms":at,"provider":r.get::<_,Option<String>>(1)?,
-                "subject":r.get::<_,Option<String>>(2)?,"version":r.get::<_,Option<u32>>(3)?,"code":r.get::<_,String>(4)?}))) }, None)?);
+             |r| { let at: i64 = r.get(0)?; Ok((at, json!({"at_ms":at,"provider":r.get::<_,Option<String>>(1)?,
+                 "subject":r.get::<_,Option<String>>(2)?,"version":r.get::<_,Option<u32>>(3)?,"code":r.get::<_,String>(4)?}))) }, None)?);
+        findings.extend(aggregate(conn,
+            "SELECT a.answer_error_at,c.flow_id,a.version,c.update_code
+             FROM catalog_copies c JOIN catalog_copy_cards a ON a.flow_id=c.flow_id AND a.version=c.update_version
+             WHERE a.origin='update' AND a.state='refused' AND a.answer_error=c.update_code AND a.answer_error_at>=?1
+               AND a.attempt=(SELECT MAX(n.attempt) FROM catalog_copy_cards n WHERE n.flow_id=a.flow_id AND n.version=a.version)
+             ORDER BY a.answer_error_at,c.flow_id",
+            [now.saturating_sub(window)],
+            finding("catalog_consumer", "update_preparation_failed", "warn",
+                "A catalog update could not prepare its approval card; the copy keeps its previous version.",
+                "Inspect the update refusal before activating another catalog version."),
+            |r| { let at: i64 = r.get(0)?; Ok((at, json!({"at_ms":at,"flow_id":r.get::<_,String>(1)?,
+                "version":r.get::<_,u32>(2)?,"code":r.get::<_,String>(3)?}))) }, None)?);
         let staged: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='live_runs')", [], |r| r.get(0))?;
         if staged {
             findings.extend(aggregate(conn,

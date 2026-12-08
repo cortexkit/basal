@@ -133,11 +133,13 @@ impl Runtime {
                 tx.execute("UPDATE catalog_copy_cards SET statements_requested=0
                     WHERE card_id=?1 AND request IS NULL", [&attempt.card.card_id])?;
             } else {
-                if sticky {
+                if sticky || retry {
+                    // A retryable vault refusal cannot retry this attempt if
+                    // it already obtained statements that must be revoked.
                     tx.execute("UPDATE catalog_copies SET
-                    first_use_code=CASE WHEN (SELECT origin FROM catalog_copy_cards WHERE card_id=?1)<>'update' THEN ?2 ELSE first_use_code END,
+                    first_use_code=CASE WHEN ?4 AND (SELECT origin FROM catalog_copy_cards WHERE card_id=?1)<>'update' THEN ?2 ELSE first_use_code END,
                     update_code=CASE WHEN (SELECT origin FROM catalog_copy_cards WHERE card_id=?1)='update' THEN ?2 ELSE update_code END
-                    WHERE flow_id=?3", params![attempt.card.card_id,code,attempt.card.flow_id])?;
+                    WHERE flow_id=?3", params![attempt.card.card_id,code,attempt.card.flow_id,sticky])?;
                 }
                 finish(tx, &attempt.card, "refused", Some(code), now)?;
             }
