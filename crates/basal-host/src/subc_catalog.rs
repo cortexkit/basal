@@ -190,6 +190,19 @@ impl SubcCatalog {
         self.daemon_capabilities = capabilities;
         self
     }
+    /// Whether `module` advertises `capability` in the last daemon catalog
+    /// snapshot. Reads only the cached snapshot, so a call path can ask without
+    /// a daemon round trip; no snapshot yet answers false.
+    pub fn cached_provides(&self, module: &str, capability: &str) -> bool {
+        self.transport
+            .cached_catalog_snapshot()
+            .is_some_and(|catalog| {
+                catalog
+                    .module(module)
+                    .is_some_and(|entry| entry.provides(capability))
+            })
+    }
+
     pub fn resolve(&self, module: &str, op: &str) -> Result<Option<CatalogOp>, WireError> {
         self.resolve_for_dispatch(module, op).map(|(decl, _)| decl)
     }

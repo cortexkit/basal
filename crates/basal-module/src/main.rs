@@ -213,8 +213,8 @@ fn serve() -> ExitCode {
         }),
         Box::new(move || {
             use basal_host::{
-                Catalog, cingulate_consent::CingulateConsent, core_host::CoreHost,
-                routing::RoutingHost, subc_catalog::SubcCatalog,
+                cingulate_consent::CingulateConsent, core_host::CoreHost, routing::RoutingHost,
+                subc_catalog::SubcCatalog,
             };
             let transport = transport.clone();
             let catalog = Arc::new(
