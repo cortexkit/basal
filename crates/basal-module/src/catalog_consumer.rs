@@ -69,19 +69,6 @@ struct Package {
     incarnation: Option<String>,
 }
 
-fn is_flow_root(entry: &Value) -> Result<bool, Failure> {
-    if entry["kind"] != "flow" {
-        return Ok(false);
-    }
-    entry["root"].as_bool().ok_or_else(|| {
-        content(
-            entry["name"].as_str().unwrap_or(""),
-            "packages",
-            "a flow entry must name whether it is a root",
-        )
-    })
-}
-
 impl Package {
     fn decode(value: Value) -> Result<Self, Failure> {
         let package = value["name"].as_str().unwrap_or("").to_owned();
@@ -338,23 +325,44 @@ fn prepare_generation(
 ) -> Result<Vec<PreparedRoot>, Failure> {
     let mut roots = Vec::new();
     for value in &target.closure {
-        if !is_flow_root(value)? {
+        if value["kind"] != "flow" {
             continue;
         }
         let package = Package::decode(value.clone())?;
-        let incarnation = read
+        let is_root = value["root"].as_bool().ok_or_else(|| {
+            content(
+                &package.name,
+                "packages",
+                "a flow entry must name whether it is a root",
+            )
+        })?;
+        let from_lock = read
             .locked
             .iter()
             .find(|lock| lock["name"] == package.name)
             .and_then(|lock| lock["incarnation"].as_str())
-            .filter(|inc| !inc.is_empty() && package.incarnation.as_deref() == Some(*inc))
-            .ok_or_else(|| {
+            .filter(|inc| !inc.is_empty());
+        let from_closure = package.incarnation.as_deref().filter(|inc| !inc.is_empty());
+        let incarnation = if is_root {
+            from_lock
+                .filter(|inc| from_closure == Some(*inc))
+                .ok_or_else(|| {
+                    content(
+                        &package.name,
+                        "incarnation",
+                        "flow root does not match the install lock",
+                    )
+                })?
+        } else {
+            // A dependency can appear in the closure without a lock entry.
+            from_lock.or(from_closure).ok_or_else(|| {
                 content(
                     &package.name,
                     "incarnation",
-                    "flow root does not match the install lock",
+                    "flow dependency has no incarnation",
                 )
-            })?;
+            })?
+        };
         let root = package.fetch(transport, incarnation.to_owned())?;
         roots.push(
             rt.prepare_catalog_root(root)

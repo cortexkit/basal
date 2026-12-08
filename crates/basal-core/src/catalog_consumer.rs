@@ -372,8 +372,8 @@ impl Runtime {
                     observation_changed = observation_disagrees(tx, observed)?;
                 }
             }
-            // Replacing a version must retire the old active row before the
-            // new one can take its unique active slot.
+            // Clear active flags before filling each package's unique active
+            // slot from the new closure. Omitted versions keep their history.
             tx.execute("UPDATE catalog_installs SET installed=0 WHERE installed=1", [])?;
             for (entry, stored) in roots.iter().zip(existing) {
                 let root = &entry.root;

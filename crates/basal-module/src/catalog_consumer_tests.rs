@@ -21,6 +21,45 @@ const ID: &str = "example--flow-watch";
 const SECOND: &str = "@example/flow-note";
 const AGENT: &str = "agent_0123456789abcdef";
 
+#[test]
+fn tagged_install_generation_reads_decode() {
+    use sha2::{Digest, Sha256};
+
+    let sums = include_str!("../tests/fixtures/catalog-install-target-v1.1/SHA256SUMS");
+    let served = include_str!("../tests/fixtures/catalog-install-target-v1.1/served.json");
+    let detach =
+        include_str!("../tests/fixtures/catalog-install-target-v1.1/detach-from-lock.json");
+    for (name, bytes) in [
+        ("served.json", served),
+        ("detach-from-lock.json", detach),
+        (
+            "README.md",
+            include_str!("../tests/fixtures/catalog-install-target-v1.1/README.md"),
+        ),
+    ] {
+        let checksum = format!("{:x}  {name}", Sha256::digest(bytes));
+        assert!(sums.lines().any(|line| line == checksum), "{name} checksum");
+    }
+
+    for (capture, expected) in [(served, &[7, 7, 8][..]), (detach, &[10][..])] {
+        let entries: Vec<Value> = serde_json::from_str(capture).unwrap();
+        let mut generations = Vec::new();
+        for entry in entries {
+            let request: Value =
+                serde_json::from_str(entry["request_bytes"].as_str().unwrap()).unwrap();
+            if request["method"] != "catalog.install_generation" {
+                continue;
+            }
+            let reply: Value =
+                serde_json::from_str(entry["reply_bytes"].as_str().unwrap()).unwrap();
+            let read: GenerationRead = serde_json::from_value(reply["result"].clone())
+                .unwrap_or_else(|error| panic!("{}: {error}", entry["case"]));
+            generations.push(read.generation);
+        }
+        assert_eq!(generations, expected);
+    }
+}
+
 fn unlocked(db: &Path) {
     let conn = Connection::open(db).unwrap();
     conn.busy_timeout(Duration::ZERO).unwrap();
@@ -188,7 +227,7 @@ struct Fixture {
 impl Fixture {
     fn open(
         db: &Path,
-        catalog: Arc<CheckedCatalog>,
+        catalog: Arc<dyn Catalog>,
         entorhinal: Arc<Entorhinal>,
         consent: MockConsent,
     ) -> Module {
@@ -406,6 +445,344 @@ fn register(handle: &Module, id: &str) -> OpResult {
         "package.register",
         json!({"manifest":m.to_string(),"script":"return 0;"}),
     )
+}
+
+fn ensure_params(generation: i64) -> Value {
+    json!({"package":ID,"agent_id":AGENT,"generation":generation})
+}
+
+fn ensure(module: &Module, params: Value) -> OpResult {
+    module.handle(&Caller::Core, "flow.instance.ensure", params)
+}
+
+#[test]
+fn catalog_consumer_flow_dependency_installs_and_drop_keeps_history() {
+    let f = Fixture::new();
+    let mut dependency = f.version(NAME, "1.0.0", manifest(1), "return 1;");
+    dependency["root"] = json!(false);
+    dependency["incarnation"] = json!("dependency-incarnation");
+    f.generation(1, vec![plugin(), dependency.clone()]);
+    f.apply().unwrap();
+    assert_eq!(f.installed(), [(ID.into(), 1)]);
+    assert_eq!(
+        ensure(&f.module, ensure_params(1)).unwrap()["state"],
+        "pending"
+    );
+
+    // A lock entry takes precedence over the dependency's own incarnation.
+    f.generation(2, vec![dependency]);
+    f.entorhinal.generation.lock().unwrap()["locked"] =
+        json!([{"name":NAME,"incarnation":"lock-incarnation"}]);
+    f.apply().unwrap();
+    assert_eq!(f.installed(), [(ID.into(), 1)]);
+    assert_eq!(
+        f.count("catalog.read_blob"),
+        2,
+        "the plugin was never fetched"
+    );
+
+    f.generation(3, vec![]);
+    f.apply().unwrap();
+    assert!(f.installed().is_empty());
+    assert_eq!(
+        ensure(&f.module, ensure_params(2)).unwrap()["state"],
+        "not_installed"
+    );
+    f.module
+        .rt
+        .store()
+        .read(|c| {
+            let row: (String, i64, Option<i64>) = c.query_row(
+                "SELECT incarnation,installed,revoked_at FROM catalog_installs WHERE package=?1",
+                [ID],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            assert_eq!(row, ("lock-incarnation".into(), 0, None));
+            let copies: i64 =
+                c.query_row("SELECT count(*) FROM catalog_copies", [], |r| r.get(0))?;
+            assert_eq!(copies, 1, "intake does not change copy intent");
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn catalog_ensure_first_reply_records_intent_and_concurrent_retries_share_the_attempt() {
+    let f = Fixture::new();
+    let id = basal_core::packages::instance_id(ID, AGENT);
+    let before_install = ensure(&f.module, ensure_params(1)).unwrap();
+    assert_eq!(
+        before_install,
+        json!({"flow_id":id,"generation":1,"state":"not_installed"})
+    );
+    f.module.rt.store().read(|c| {
+        let row: (String, String, i64, i64, i64) = c.query_row(
+            "SELECT flow_id,intent,intent_seq,(SELECT generation FROM catalog_ensure_generations),
+               (SELECT count(*) FROM catalog_copy_cards) FROM catalog_copies WHERE package=?1 AND agent_id=?2",
+            rusqlite::params![ID, AGENT], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
+        assert_eq!(row, (id.clone(), "on".into(), 1, 1, 0));
+        Ok(())
+    }).unwrap();
+    f.generation(1, vec![f.version(NAME, "1.0.0", manifest(1), "return 1;")]);
+    f.apply().unwrap();
+    assert_eq!(ensure(&f.module, ensure_params(1)).unwrap(), before_install);
+
+    drop(f.module);
+    // A concurrent request can hold the writer during another's agent read.
+    // Use a catalog double that doesn't probe the lock during that read.
+    let catalog = MockCatalog::standard();
+    catalog.add_agent(AGENT);
+    let module = Fixture::open(
+        &f.catalog.db,
+        Arc::new(catalog),
+        f.entorhinal.clone(),
+        f.consent.clone(),
+    );
+    use basal_host::install_settings::{InstallMode, InstallSettings};
+    module.install_settings.apply(InstallSettings {
+        self_install: Some(InstallMode::Allow),
+        workspace: Some(InstallMode::Allow),
+        persona: Some(InstallMode::Allow),
+        ..Default::default()
+    });
+    let barrier = std::sync::Barrier::new(4);
+    let replies = std::thread::scope(|scope| {
+        let requests: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    ensure(&module, ensure_params(2)).unwrap()
+                })
+            })
+            .collect();
+        requests
+            .into_iter()
+            .map(|request| request.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert!(replies.iter().all(|reply| reply == &replies[0]));
+    let pending = &replies[0];
+    assert_eq!(pending["state"], "pending");
+    assert_eq!(
+        ensure(&module, ensure_params(3)).unwrap()["card_id"],
+        pending["card_id"]
+    );
+    module.rt.store().read(|c| {
+        let row: (i64, String, String, bool) = c.query_row(
+            "SELECT attempt,card_id,install_id,state='pending' AND request IS NULL AND statements_requested=0
+             FROM catalog_copy_cards WHERE flow_id=?1 AND author=?2 AND version=1 AND intent_seq=1",
+            rusqlite::params![id, AGENT], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        assert_eq!(row.0, 1);
+        assert_eq!(row.1, pending["card_id"]);
+        assert!(basal_core::packages::valid_catalog_install_id(&row.2));
+        assert!(row.3);
+        for (table, count) in [("catalog_copy_cards", 1), ("flows", 0), ("catalog_use_calls", 0)] {
+            assert_eq!(c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0))?, count);
+        }
+        Ok(())
+    }).unwrap();
+    assert!(f.consent.cards().is_empty());
+    let stale = ensure(&module, ensure_params(2)).unwrap_err();
+    assert_eq!(
+        (stale.code.as_str(), stale.detail),
+        ("generation_stale", Some(json!({"current":3})))
+    );
+}
+
+#[test]
+fn catalog_ensure_refusals_do_not_record_and_agent_resolution_goes_first() {
+    let f = Fixture::new();
+    f.generation(1, vec![f.version(NAME, "1.0.0", manifest(1), "return 1;")]);
+    f.apply().unwrap();
+    let mut params = ensure_params(1);
+    params["version"] = Value::Null;
+    params["agent_id"] = json!("agent_1111111111111111");
+    assert_eq!(
+        ensure(&f.module, params.clone()).unwrap_err().code,
+        "agent_unknown"
+    );
+    params["agent_id"] = json!(AGENT);
+    f.catalog.agent_failures.store(1, Ordering::Release);
+    let unavailable = ensure(&f.module, params.clone()).unwrap_err();
+    assert_eq!(unavailable.code, "agent_registry_unavailable");
+    assert_eq!(unavailable.detail, Some(json!({"retryable":true})));
+
+    let missing_version = "ordinary-package";
+    register(&f.module, missing_version).unwrap();
+    for (params, field) in [
+        (params, "version"),
+        (
+            json!({"package":ID,"agent_id":AGENT,"generation":1,"persona":{"invalid":"shape"}}),
+            "persona",
+        ),
+        (
+            json!({"package":missing_version,"agent_id":AGENT,"generation":1}),
+            "version",
+        ),
+    ] {
+        let error = ensure(&f.module, params).unwrap_err();
+        assert_eq!(error.code, "invalid_params");
+        assert_eq!(error.detail, Some(json!({"field":field})));
+    }
+
+    let id = basal_core::packages::instance_id(ID, AGENT);
+    // Let an unrelated install claim the derived id during agent resolution.
+    let db = f.catalog.db.clone();
+    *f.catalog.before_agent.lock().unwrap() = Some(Box::new(move || {
+        Connection::open(db)
+            .unwrap()
+            .execute("INSERT INTO flows(flow_id,created_at) VALUES (?1,0)", [&id])
+            .unwrap();
+    }));
+    assert_eq!(
+        ensure(&f.module, ensure_params(1)).unwrap_err().code,
+        "instance_id_conflict"
+    );
+
+    let mut provider = manifest(1);
+    provider["net"] = json!({"fetch":[{"host":"api.github.com","methods":["GET"]}]});
+    provider["secrets"] = json!([{"provider":"github","target":{"scheme":"https","host":"api.github.com","path":"/repos"},"methods":["GET"]}]);
+    f.generation(2, vec![f.version(SECOND, "1.0.0", provider, "return 2;")]);
+    f.apply().unwrap();
+    let mut params = ensure_params(1);
+    params["package"] = json!(wire::map_name(SECOND).unwrap());
+    assert_eq!(
+        ensure(&f.module, params).unwrap_err().code,
+        "connect_ref_required"
+    );
+    f.module
+        .rt
+        .store()
+        .read(|c| {
+            for table in [
+                "catalog_copies",
+                "catalog_copy_cards",
+                "catalog_ensure_generations",
+                "instance_generations",
+            ] {
+                assert_eq!(
+                    c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                        .get::<_, i64>(0))?,
+                    0,
+                    "{table}"
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn catalog_ensure_generation_conflicts_only_with_another_operation() {
+    let f = Fixture::new();
+    let before = ensure(&f.module, ensure_params(1)).unwrap();
+    f.generation(1, vec![f.version(NAME, "1.0.0", manifest(1), "return 1;")]);
+    f.apply().unwrap();
+    assert_eq!(ensure(&f.module, ensure_params(1)).unwrap(), before);
+
+    // Catalog remove is a separate path. Model its recorded reply here.
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE catalog_ensure_generations SET generation=2,operation='remove',reply='{}'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        ensure(&f.module, ensure_params(2)).unwrap_err().code,
+        "generation_conflict"
+    );
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute("UPDATE catalog_ensure_generations SET reply=NULL", [])?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        ensure(&f.module, ensure_params(2)).unwrap_err().code,
+        "generation_stale"
+    );
+    assert_eq!(
+        ensure(&f.module, ensure_params(3)).unwrap()["state"],
+        "pending"
+    );
+}
+
+#[test]
+fn catalog_ensure_revoked_install_records_nothing_even_without_a_copy() {
+    let f = Fixture::new();
+    f.generation(1, vec![f.version(NAME, "1.0.0", manifest(1), "return 1;")]);
+    f.apply().unwrap();
+    f.module
+        .handle(
+            &Caller::Core,
+            "package.catalog_status",
+            json!({
+                "package":ID,"version":1,"state":"revoked","observed_at_ms":20001
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        ensure(&f.module, ensure_params(1)).unwrap_err().code,
+        "version_revoked"
+    );
+    f.module
+        .rt
+        .store()
+        .read(|c| {
+            for table in [
+                "catalog_copies",
+                "catalog_copy_cards",
+                "catalog_ensure_generations",
+            ] {
+                assert_eq!(
+                    c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                        .get::<_, i64>(0))?,
+                    0,
+                    "{table}"
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn catalog_ensure_waits_for_a_new_card_on_a_turned_off_copy() {
+    let f = Fixture::new();
+    f.generation(1, vec![f.version(NAME, "1.0.0", manifest(1), "return 1;")]);
+    f.apply().unwrap();
+    let id = basal_core::packages::instance_id(ID, AGENT);
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO catalog_copies (flow_id,package,agent_id,intent,intent_seq,version)
+            VALUES (?1,?2,?3,'off',2,1)",
+                rusqlite::params![id, ID, AGENT],
+            )?;
+            tx.execute(
+                "INSERT INTO flows(flow_id,package,owner,approved_version,removed,created_at)
+            VALUES (?1,?2,?3,1,1,20000)",
+                rusqlite::params![id, ID, AGENT],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let first = ensure(&f.module, ensure_params(1)).unwrap();
+    let second = ensure(&f.module, ensure_params(2)).unwrap();
+    assert_eq!(first["state"], "pending");
+    assert_eq!(second["state"], "pending");
+    assert_eq!(second["card_id"], first["card_id"]);
 }
 
 #[test]
@@ -760,6 +1137,117 @@ fn vector(name: &str, value: &Value) {
 fn handler_sample(f: &Fixture, method: &str, params: Value) -> Value {
     let result = f.module.handle(&caller(), method, params.clone()).unwrap();
     json!({"request":{"method":method,"params":params},"response":{"result":result}})
+}
+
+fn ensure_sample(f: &Fixture, name: &str, generation: i64) -> OpResult {
+    let params = ensure_params(generation);
+    let result = ensure(&f.module, params.clone());
+    let response = match &result {
+        Ok(value) => json!({"result":value}),
+        Err(error) => {
+            let mut response = json!({"error":{"code":error.code,"message":error.message}});
+            if let Some(detail) = &error.detail {
+                response["error"]["detail"] = detail.clone();
+            }
+            response
+        }
+    };
+    vector(
+        name,
+        &json!({"request":{"method":"flow.instance.ensure","params":params},"response":response}),
+    );
+    result
+}
+
+#[test]
+fn catalog_ensure_records_real_handler_replies() {
+    let f = Fixture::new();
+    let id = basal_core::packages::instance_id(ID, AGENT);
+    assert_eq!(
+        ensure_sample(&f, "ensure-not-installed.json", 1).unwrap()["state"],
+        "not_installed"
+    );
+    f.generation(1, vec![f.version(NAME, "1.0.0", manifest(1), "return 1;")]);
+    f.apply().unwrap();
+    let pending = ensure_sample(&f, "ensure-pending.json", 2).unwrap();
+    assert_eq!(pending["state"], "pending");
+    let card = pending["card_id"].as_str().unwrap();
+
+    // Seed a recorded decline; ensure reads the decision but does not apply it.
+    f.module.rt.store().write(|tx| {
+        tx.execute("UPDATE catalog_copy_cards SET state='declined',decided_at=20000 WHERE card_id=?1", [card])?;
+        tx.execute("UPDATE catalog_copies SET declined_card_id=?1,declined_generation=2 WHERE flow_id=?2", rusqlite::params![card, id])?;
+        Ok(())
+    }).unwrap();
+    let declined = ensure_sample(&f, "ensure-declined.json", 2).unwrap();
+    assert_eq!(
+        declined,
+        json!({"flow_id":id,"generation":2,"state":"declined","card_id":card})
+    );
+    assert_eq!(
+        ensure(&f.module, ensure_params(1)).unwrap()["state"],
+        "declined"
+    );
+    let next = ensure(&f.module, ensure_params(3)).unwrap();
+    assert_eq!(next["state"], "pending");
+    assert_ne!(next["card_id"], pending["card_id"]);
+    let next_card = next["card_id"].as_str().unwrap();
+
+    // Seed the decision and the copy it authorized. Replaying the ensure that
+    // reserved the card must still return its original pending reply.
+    f.module.rt.store().write(|tx| {
+        tx.execute("UPDATE catalog_copy_cards SET state='approved',decided_at=20000 WHERE card_id=?1", [next_card])?;
+        tx.execute("UPDATE catalog_copies SET version=1,approved_card_id=?1,
+            serving_install_id=(SELECT install_id FROM catalog_copy_cards WHERE card_id=?1) WHERE flow_id=?2",
+            rusqlite::params![next_card, id])?;
+        tx.execute("INSERT INTO flows(flow_id,package,owner,approved_version,created_at) VALUES (?1,?2,?3,1,20000)",
+            rusqlite::params![id, ID, AGENT])?;
+        let attempts: i64 = tx.query_row("SELECT count(DISTINCT install_id) FROM catalog_copy_cards", [], |r| r.get(0))?;
+        assert_eq!(attempts, 2);
+        Ok(())
+    }).unwrap();
+    assert_eq!(ensure(&f.module, ensure_params(3)).unwrap(), next);
+    assert_eq!(
+        ensure_sample(&f, "ensure-ensured.json", 4).unwrap(),
+        json!({"flow_id":id,"generation":4,"state":"ensured","version":1})
+    );
+    f.generation(2, vec![f.version(NAME, "2.0.0", manifest(2), "return 2;")]);
+    f.apply().unwrap();
+    assert_eq!(f.installed(), [(ID.into(), 2)]);
+    f.module
+        .handle(
+            &Caller::Core,
+            "package.catalog_status",
+            json!({
+                "package":ID,"version":1,"state":"revoked","observed_at_ms":20001
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        ensure_sample(&f, "ensure-version-revoked.json", 5)
+            .unwrap_err()
+            .code,
+        "version_revoked"
+    );
+    assert_eq!(
+        ensure(&f.module, ensure_params(4)).unwrap()["state"],
+        "ensured"
+    );
+    f.module.rt.store().read(|c| {
+        let row: (i64, i64) = c.query_row("SELECT generation,(SELECT count(*) FROM catalog_copy_cards) FROM catalog_ensure_generations", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        assert_eq!(row, (4, 2));
+        Ok(())
+    }).unwrap();
+    f.generation(3, vec![]);
+    f.apply().unwrap();
+    assert_eq!(
+        ensure(&f.module, ensure_params(5)).unwrap()["state"],
+        "not_installed"
+    );
+    f.module.rt.store().read(|c| {
+        assert!(c.query_row("SELECT revoked_at IS NOT NULL AND installed=0 FROM catalog_installs WHERE package=?1 AND version=1", [ID], |r| r.get::<_, bool>(0))?);
+        Ok(())
+    }).unwrap();
 }
 
 #[test]

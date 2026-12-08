@@ -24,6 +24,9 @@ const MAX_PACKAGE_ID_BYTES: usize = crate::manifest::MAX_FLOW_ID_BYTES - 1 - INS
 #[path = "package_persona.rs"]
 mod persona_admission;
 
+#[path = "catalog_copies.rs"]
+mod catalog_copies;
+
 #[cfg(test)]
 #[path = "package_persona_tests.rs"]
 mod persona_tests;
@@ -34,6 +37,11 @@ pub enum PackageError {
         code: &'static str,
         current: Option<i64>,
     },
+    InvalidField {
+        field: &'static str,
+        message: &'static str,
+    },
+    CatalogFirstUseRefused(String),
     OwnedByOtherModule {
         owner: String,
     },
@@ -286,6 +294,30 @@ pub(crate) fn is_registered(conn: &Connection, package: &str) -> rusqlite::Resul
         [package],
         |r| r.get(0),
     )
+}
+
+/// Verify that the derived id is free or already belongs to this pair.
+pub(crate) fn check_instance_id(
+    conn: &Connection,
+    id: &str,
+    package: &str,
+    agent: &str,
+) -> Result<bool, PackageError> {
+    let identity: Option<(Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT package, owner FROM flows WHERE flow_id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if is_registered(conn, id)?
+        || identity.as_ref().is_some_and(|(p, owner)| {
+            p.as_deref() != Some(package) || owner.as_deref() != Some(agent)
+        })
+    {
+        return Err(refused("instance_id_conflict"));
+    }
+    Ok(identity.is_some())
 }
 
 pub(crate) fn newest_approved(conn: &Connection, package: &str) -> crate::Result<Option<u32>> {
@@ -1035,20 +1067,7 @@ impl Runtime {
                 return Err(refused(code));
             }
             let id = instance_id(package, agent);
-            let identity: Option<(Option<String>, Option<String>)> = tx
-                .query_row(
-                    "SELECT package, owner FROM flows WHERE flow_id=?1",
-                    [&id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            if is_registered(tx, &id)?
-                || identity.as_ref().is_some_and(|(p, owner)| {
-                    p.as_deref() != Some(package) || owner.as_deref() != Some(agent)
-                })
-            {
-                return Err(refused("instance_id_conflict"));
-            }
+            let exists = check_instance_id(tx, &id, package, agent)?;
             if install::revocation(tx, &id, version)?.is_some() {
                 return Err(refused("version_revoked"));
             }
@@ -1088,7 +1107,7 @@ impl Runtime {
                 )
                 .optional()?
                 .flatten();
-            let new = identity.is_none();
+            let new = !exists;
             let was_removed = removed(tx, &id)?;
             liveness_changed = previous != Some(version) || was_removed;
             let now = self.config().clock.now_ms();

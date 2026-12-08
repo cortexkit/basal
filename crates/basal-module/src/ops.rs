@@ -956,6 +956,21 @@ impl Module {
                 self.rt.get_package(&p.package, p.version)
             }
             "flow.instance.ensure" => {
+                if *caller == Caller::Core
+                    && (params.get("version").is_none()
+                        || params
+                            .get("package")
+                            .and_then(Value::as_str)
+                            .map(|package| {
+                                self.rt
+                                    .catalog_owns_package(package)
+                                    .map_err(|e| self.core_error(e))
+                            })
+                            .transpose()?
+                            .unwrap_or(false))
+                {
+                    return self.op_catalog_ensure(params);
+                }
                 let sent_persona = params.get("persona").is_some();
                 let (reconciler, p) = (|| {
                     let reconciler = reconciler()?;
@@ -1003,6 +1018,39 @@ impl Module {
         result.map_err(|e| self.package_error(e))
     }
 
+    fn op_catalog_ensure(&self, mut params: Value) -> OpResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Params {
+            package: String,
+            agent_id: String,
+            generation: i64,
+        }
+        // Check presence without decoding either field: catalog ensure does
+        // not take them, and agent resolution precedes those refusals.
+        let (has_version, has_persona) = params.as_object_mut().map_or((false, false), |fields| {
+            (
+                fields.remove("version").is_some(),
+                fields.remove("persona").is_some(),
+            )
+        });
+        let p: Params = serde_json::from_value(params).map_err(invalid_params)?;
+        self.rt
+            .check_package_instance_owner(PackageReconciler::Core, &p.package)
+            .map_err(|e| self.package_error(e))?;
+        self.refuse_moving(&p.agent_id)?;
+        self.rt
+            .ensure_catalog_instance(
+                PackageReconciler::Core,
+                &p.package,
+                &p.agent_id,
+                p.generation,
+                has_version,
+                has_persona,
+            )
+            .map_err(|e| self.package_error(e))
+    }
+
     fn op_package_catalog_status(&self, caller: &Caller, params: Value) -> OpResult {
         if *caller != Caller::Core {
             return Err(OpError::not_permitted("package.catalog_status", caller));
@@ -1048,6 +1096,10 @@ impl Module {
         match e {
             PackageError::Install(e) => self.install_filer.filing_error(InstallKind::Package, e),
             PackageError::Store(e) => self.core_error(e),
+            PackageError::InvalidField { field, message } => {
+                invalid_params(message).with_detail(Some(json!({"field":field})))
+            }
+            PackageError::CatalogFirstUseRefused(code) => OpError::new(&code, &code),
             PackageError::OwnedByOtherModule { owner } => OpError::new(
                 "package_owned_by_other_module",
                 format!("the package is owned by {owner}"),

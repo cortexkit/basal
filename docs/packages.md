@@ -268,6 +268,10 @@ Core can lose a route while a call is still running inside basal, then send a ne
 - **Equal:** the call is a resend. Nothing changes, and basal answers the same reply as the first time. An equal generation that arrives with a different operation or version is a caller error, and is refused with `generation_conflict`.
 - **Lower:** the call is stale. Nothing changes, and basal refuses it with `generation_stale`, with the stored generation in the refusal detail as `current`. Core treats that as superseded, not as failure.
 
+For catalog packages, `generation_conflict` compares only the operation. A
+first-use decline is the exception to replay and stale-generation handling:
+see [Catalog packages](#catalog-packages) below.
+
 A `flow.instance.remove` for a pair with no instance still records its generation, so a stale `flow.instance.ensure` arriving after it can't create the instance.
 
 ## flow.instance.ensure
@@ -311,6 +315,43 @@ Refusals:
 - `agent_registry_unavailable`, with detail `{"retryable":true}`: core's agent list could not be read (core restarting, a timeout, an unreadable reply). It says nothing about the agent; resend the same generation.
 
 A refused call records no generation.
+
+### Catalog packages
+
+Only prefrontal, the agent-management module, may ensure catalog copies. The
+daemon must attest that caller. Use the Basal package id and omit both `version`
+and `persona`:
+
+```json
+{"package":"string","agent_id":"string","generation":"integer"}
+```
+
+The reply always has the copy's derived `flow_id`, the request's `generation`,
+and a `state`. The other fields are flat and omitted when absent:
+
+| State | Other field | Meaning |
+| --- | --- | --- |
+| `pending` | `card_id` | A first-use card is reserved for the agent named by `agent_id`. No copy can run yet. |
+| `ensured` | `version` | The copy is authorized at this version. |
+| `declined` | `card_id` | The first-use card was declined. No copy can run. |
+| `not_installed` | — | The flow is not in the local catalog install closure. |
+
+Every state records the generation of a new ensure. If an ensure answered
+`not_installed`, use a higher generation after the flow is installed. Approval
+does not change a cached `pending` reply: use a higher generation to see
+`ensured`. A first-use decline is returned for the generation that reserved
+the card and for lower ensure generations. A higher generation after the
+decline requests a fresh card. Catalog copies always require their own card,
+regardless of persona or automatic install settings.
+
+Catalog ensure refuses `invalid_params` naming `version` or `persona` when
+either is sent. A registered non-catalog package still requires `version`.
+While the package is installed, revocation of the installed or approved
+version is refused with `version_revoked` on a new ensure. A first-use copy
+that needs a provider secret is refused with `connect_ref_required` until the
+install target can supply the connection reference. `instance_id_conflict`
+means the derived id is occupied by an unrelated flow or package. Basal checks
+agent resolution first. Refusals record no generation or card.
 
 ## flow.instance.remove
 
