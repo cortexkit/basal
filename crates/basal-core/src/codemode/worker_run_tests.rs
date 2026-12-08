@@ -99,25 +99,41 @@ impl Fixture {
     }
 
     fn admit(&self, run: &str, caller: RunCaller<'_>, invoking: &str) -> Admission {
+        self.admit_with(
+            &self.invocation(run, caller, invoking),
+            &json!({"code":"return 42;"}),
+        )
+    }
+
+    fn invocation<'a>(
+        &'a self,
+        run: &'a str,
+        caller: RunCaller<'a>,
+        invoking: &str,
+    ) -> ToolInvocation<'a> {
+        ToolInvocation {
+            run_id: run,
+            caller,
+            invoking_scope: Scope {
+                reference: invoking.into(),
+                epoch: 3,
+            },
+            carrier: "direct",
+            call_key: None,
+            record_scope: "null",
+            custodian: "reserved:prefrontal",
+            bind_identity: &self.bind,
+        }
+    }
+
+    fn admit_with(&self, invocation: &ToolInvocation<'_>, arguments: &Value) -> Admission {
         admit_tool(
             &self.store.store,
             &self.host,
             &self.core,
             &self.clock,
-            &ToolInvocation {
-                run_id: run,
-                caller,
-                invoking_scope: Scope {
-                    reference: invoking.into(),
-                    epoch: 3,
-                },
-                carrier: "direct",
-                call_key: None,
-                record_scope: "null",
-                custodian: "reserved:prefrontal",
-                bind_identity: &self.bind,
-            },
-            &json!({"code":"return 42;"}),
+            invocation,
+            arguments,
             |_| {},
         )
         .unwrap()
@@ -168,6 +184,7 @@ fn a_worker_run_opens_without_an_agent_id_and_records_its_head_for_audit() {
     let opens = f.core.opens.lock().unwrap();
     assert_eq!(opens.len(), 1);
     assert!(opens[0].get("agent_id").is_none(), "{}", opens[0]);
+    assert!(opens[0].get("outer_call_key").is_none(), "{}", opens[0]);
     assert_eq!(
         opens[0]["invoking_scope"],
         json!({"ref":"task:1","epoch":3})
@@ -196,6 +213,36 @@ fn an_agent_run_is_unchanged() {
     );
     drop(opens);
     assert_eq!(f.recorded("a1"), (None, None, HEAD.to_owned()));
+}
+
+#[test]
+fn run_scope_open_uses_the_invocations_outer_call_key_not_program_arguments() {
+    let f = Fixture::new();
+    describe(&f.host, "a1", json!({"run_id":"a1","agent_id":HEAD}), None);
+    let invocation = ToolInvocation {
+        call_key: Some("provider-codemode-call"),
+        ..f.invocation("a1", RunCaller::Agent(HEAD), "head:1")
+    };
+
+    for field in ["outer_call_key", "call_key"] {
+        let mut arguments = json!({"code":"return 42;"});
+        arguments[field] = json!("program-supplied-key");
+        match f.admit_with(&invocation, &arguments) {
+            Admission::Refused(refusal) => assert_eq!(refusal.code, "invalid_request"),
+            other => panic!("expected a refusal for {field}, got {other:?}"),
+        }
+        assert!(f.core.opens.lock().unwrap().is_empty());
+    }
+
+    started(f.admit_with(&invocation, &json!({"code":"return 42;"})));
+    let opens = f.core.opens.lock().unwrap();
+    assert_eq!(opens.len(), 1);
+    assert_eq!(opens[0]["outer_call_key"], "provider-codemode-call");
+    let captured: Value = serde_json::from_str(include_str!(
+        "../../../../test-vectors/codemode-run-scope-open-v1/open-request.json"
+    ))
+    .unwrap();
+    assert_eq!(opens[0], captured);
 }
 
 #[test]

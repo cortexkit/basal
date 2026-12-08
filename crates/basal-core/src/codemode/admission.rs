@@ -876,6 +876,7 @@ pub fn admit_tool(
         invoking_scope: invocation.invoking_scope.clone(),
         run_id: invocation.run_id.into(),
         expires_at_ms,
+        outer_call_key: invocation.call_key.map(str::to_owned),
     };
     // A worker run's cap is the worker's own, keyed by its scope ref; it has
     // no agent of its own, so its row's agent_id is left empty.

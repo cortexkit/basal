@@ -47,6 +47,10 @@ pub struct Open {
     pub invoking_scope: Scope,
     pub run_id: String,
     pub expires_at_ms: i64,
+    /// The provider key of the call that started the program, so core can
+    /// resolve user-message tags relative to that call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outer_call_key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -663,10 +667,11 @@ mod tests {
             },
             run_id: "run-1".into(),
             expires_at_ms: 2_460_123,
+            outer_call_key: Some("codemode-call-1".into()),
         };
         assert_eq!(
             serde_json::to_value(request).unwrap(),
-            json!({"agent_id":"agent-1","invoking_scope":{"ref":"agent:1","epoch":7},"run_id":"run-1","expires_at_ms":2_460_123})
+            json!({"agent_id":"agent-1","invoking_scope":{"ref":"agent:1","epoch":7},"run_id":"run-1","expires_at_ms":2_460_123,"outer_call_key":"codemode-call-1"})
         );
         let reply = json!({"scope":{"ref":"run:1","epoch":9},"expires_at_ms":2_460_123,"catalog":[{"tool":"read","module":"aft","op":"read"}]});
         assert_eq!(
@@ -743,6 +748,7 @@ mod tests {
             },
             run_id: "run-1".into(),
             expires_at_ms: 2_460_123,
+            outer_call_key: None,
         };
         let wire = serde_json::to_value(&request).unwrap();
         assert_eq!(
@@ -758,6 +764,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(head.agent_id.as_deref(), Some("a"));
+        assert!(head.outer_call_key.is_none());
     }
 }
 
