@@ -7,6 +7,9 @@ use basal_host::flow_scope::ScopeSession;
 use std::sync::atomic::AtomicBool;
 use subc_protocol::scope::{ScopeEnd, ScopeRecord, ScopeRecordResult};
 
+#[path = "catalog_detach_tests.rs"]
+mod detach;
+
 pub(super) fn wait_for(mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !condition() {
@@ -25,6 +28,7 @@ struct CardPeer {
     secret_uses: Mutex<Vec<Value>>,
     revokes: Mutex<Vec<Value>>,
     answers: Mutex<Vec<Value>>,
+    answer_reads: AtomicUsize,
     scopes: Mutex<Vec<ScopeRecord>>,
     ends: Mutex<Vec<ScopeEnd>>,
     synced: AtomicBool,
@@ -42,6 +46,7 @@ impl CardPeer {
             secret_uses: Mutex::default(),
             revokes: Mutex::default(),
             answers: Mutex::default(),
+            answer_reads: 0.into(),
             scopes: Mutex::default(),
             ends: Mutex::default(),
             synced: AtomicBool::default(),
@@ -181,6 +186,7 @@ impl Transport for CardPeer {
                 Ok(json!({"elicitation_id":format!("card-{}", requests.len())}))
             }
             ("cingulate", "consent.answers") => {
+                self.answer_reads.fetch_add(1, Ordering::Relaxed);
                 let since = params["since"].as_u64().unwrap() as usize;
                 let answers = self.answers.lock().unwrap();
                 Ok(json!({"records":&answers[since..],"cursor":answers.len()}))
@@ -198,12 +204,26 @@ impl Transport for CardPeer {
 #[derive(Default)]
 struct RevokeHost {
     calls: Mutex<Vec<Value>>,
+    refusals: AtomicUsize,
+    grants: Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl basal_host::Host for RevokeHost {
     fn secret_revoke(&self, params: Value) -> Result<Value, WireError> {
-        self.calls.lock().unwrap().push(params);
-        Ok(json!({"status":"revoked","grants":0}))
+        assert_not_in_store_write();
+        self.calls.lock().unwrap().push(params.clone());
+        if consume(&self.refusals) {
+            return Err(WireError::Refused {
+                code: "fixture_permanent".into(),
+                message: "revoke refused".into(),
+            });
+        }
+        let removed = self
+            .grants
+            .lock()
+            .unwrap()
+            .remove(params["flow_install_id"].as_str().unwrap());
+        Ok(json!({"status":"revoked","grants":u8::from(removed)}))
     }
 
     fn classify(&self, _: &basal_proto::CallKind) -> basal_host::CallClass {
@@ -248,8 +268,12 @@ fn install_with_stored_secret(f: &Fixture) {
 }
 
 fn install_secret_script(f: &Fixture, script: &str) {
-    let mut manifest = manifest(1);
+    let manifest = manifest(1);
     install(f, manifest.clone(), script);
+    bind_stored_secret(f, manifest, script);
+}
+
+fn bind_stored_secret(f: &Fixture, mut manifest: Value, script: &str) {
     // Published manifests cannot name vault entries. Seed an already bound
     // declaration to exercise the real vault path without relaxing intake.
     manifest["id"] = json!(ID);
@@ -262,7 +286,7 @@ fn install_secret_script(f: &Fixture, script: &str) {
         .store()
         .write(|tx| {
             tx.execute(
-                "UPDATE catalog_installs SET manifest=?2,code_hash=?3 WHERE package=?1",
+                "UPDATE catalog_installs SET manifest=?2,code_hash=?3 WHERE package=?1 AND installed=1",
                 rusqlite::params![ID, stored, hash.as_slice()],
             )?;
             Ok(())

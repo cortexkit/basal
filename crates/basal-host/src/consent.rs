@@ -480,6 +480,11 @@ pub trait Consent: Send + Sync {
     /// A validated card-settled pointer arrived. Reread the answer feed from
     /// the saved cursor; the pointer itself carries no answer or cursor commit.
     fn card_settled(&self) {}
+
+    /// Reread this provider even if the pointer names a retained, closed card.
+    fn card_settled_on(&self, _path: DecisionPath) {
+        self.card_settled();
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]

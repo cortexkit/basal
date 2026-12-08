@@ -200,12 +200,7 @@ pub(super) fn turn_off(
         params![id, package, agent],
     )? != 0;
     if has_intent {
-        let open = tx.prepare("SELECT card_id FROM catalog_copy_cards WHERE flow_id=?1 AND state='pending' ORDER BY version,attempt")?
-            .query_map([&id], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for card in open {
-            catalog_copy_cards::supersede_catalog_attempt(tx, &card, now)?;
-        }
+        supersede_open(tx, &id, now)?;
         enqueue_copy_changed(tx, &id, CopyState::NotInstalled, now)?;
     }
     let removed = tx.execute(
@@ -246,34 +241,156 @@ impl Installed {
     }
 }
 
-pub(crate) fn announce_package_drop(
+fn supersede_open(tx: &Transaction<'_>, flow: &str, now: i64) -> crate::Result<()> {
+    supersede_attempts(tx, flow, now, None)
+}
+
+fn supersede_attempts(
     tx: &Transaction<'_>,
-    package: &str,
+    flow: &str,
     now: i64,
+    replacement: Option<u32>,
 ) -> crate::Result<()> {
-    let copies = tx
-        .prepare("SELECT flow_id FROM catalog_copies WHERE package=?1 ORDER BY flow_id")?
-        .query_map([package], |row| row.get::<_, String>(0))?
+    let open = tx
+        .prepare(
+            "SELECT card_id FROM catalog_copy_cards WHERE flow_id=?1 AND state='pending'
+            AND (?2 IS NULL OR (origin<>'update' AND version<>?2)) ORDER BY version,attempt",
+        )?
+        .query_map(params![flow, replacement], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for flow in copies {
-        enqueue_copy_changed(tx, &flow, CopyState::NotInstalled, now)?;
+    for card in open {
+        catalog_copy_cards::supersede_catalog_attempt(tx, &card, now)?;
     }
     Ok(())
 }
 
-pub(crate) fn retry_refused_first_use(
+pub(crate) fn detach_package(
+    tx: &Transaction<'_>,
+    package: &str,
+    generation: i64,
+    now: i64,
+    runs: &mut Vec<String>,
+    materialized: &mut Vec<String>,
+) -> crate::Result<()> {
+    let copies = tx
+        .prepare("SELECT flow_id,agent_id FROM catalog_copies WHERE package=?1 AND detach_generation IS NULL ORDER BY flow_id")?
+        .query_map([package], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (flow, agent) in copies {
+        let held = match agent_move::hold(tx, &agent)? {
+            Some(agent_move::Hold::Frozen { .. }) => Some("moving"),
+            Some(agent_move::Hold::Archived { .. }) => Some("archived"),
+            None | Some(agent_move::Hold::Moved { .. }) => None,
+        };
+        if let Some(reason) = held {
+            // Leave the move's or archive's flow rows intact. The transaction
+            // settling the hold will detach the copy.
+            tx.execute("UPDATE catalog_copies SET detach_deferred=?2,detach_generation=?3 WHERE flow_id=?1",
+                params![flow, reason, generation])?;
+            enqueue_copy_changed(tx, &flow, CopyState::NotInstalled, now)?;
+        } else {
+            let (detached_runs, had_flow) =
+                detach_copy(tx, &flow, package, &agent, generation, now)?;
+            runs.extend(detached_runs);
+            if had_flow {
+                materialized.push(flow);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn finish_deferred_detaches(
+    tx: &Transaction<'_>,
+    agent: &str,
+    now: i64,
+) -> crate::Result<()> {
+    let copies = tx
+        .prepare(
+            "SELECT flow_id,package,detach_generation FROM catalog_copies
+        WHERE agent_id=?1 AND detach_generation IS NOT NULL ORDER BY flow_id",
+        )?
+        .query_map([agent], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (flow, package, generation) in copies {
+        detach_copy(tx, &flow, &package, agent, generation, now)?;
+    }
+    Ok(())
+}
+
+fn detach_copy(
+    tx: &Transaction<'_>,
+    flow: &str,
+    package: &str,
+    agent: &str,
+    generation: i64,
+    now: i64,
+) -> crate::Result<(Vec<String>, bool)> {
+    let grant = tx
+        .query_row(
+            "SELECT version,serving_install_id FROM catalog_copies
+        WHERE flow_id=?1 AND serving_had_statements=1",
+            [flow],
+            |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    // An intent can exist without a flow, and its flow id might now belong to
+    // an unrelated flow. Only detach rows owned by this copy.
+    let had_flow = tx.execute(
+        "UPDATE flows SET removed=1,removed_by='catalog',removed_at=?4,approved_version=NULL
+        WHERE flow_id=?1 AND package=?2 AND owner=?3",
+        params![flow, package, agent, now],
+    )? != 0;
+    let runs = if had_flow {
+        let runs = crate::run_removal::capture_catalog(tx, flow, now, generation)?;
+        crate::schedule::table::remove(tx, flow)?;
+        tx.execute(
+            "UPDATE event_receipts SET state='refused' WHERE flow_id=?1 AND state='backlog'",
+            [flow],
+        )?;
+        tx.execute("DELETE FROM kv WHERE flow_id=?1", [flow])?;
+        runs
+    } else {
+        Vec::new()
+    };
+    tx.execute("UPDATE catalog_copies SET intent='off',intent_seq=intent_seq+1,version=NULL,
+        approved_card_id=NULL,serving_install_id=NULL,serving_had_statements=0,kv_epoch=NULL,
+        update_version=NULL,update_code=NULL,first_use_code=NULL,declined_card_id=NULL,declined_generation=NULL,
+        removed_by='catalog',detach_deferred=NULL,detach_generation=NULL WHERE flow_id=?1", [flow])?;
+    supersede_open(tx, flow, now)?;
+    if let Some((version, id)) = grant {
+        crate::secret_revocation::retire_catalog_install(tx, flow, &id, version, now)?;
+    }
+    catalog_use::append(tx, catalog_use::Change::Clear, flow, package, agent)?;
+    enqueue_copy_changed(tx, flow, CopyState::NotInstalled, now)?;
+    Ok((runs, had_flow))
+}
+
+pub(crate) fn replace_first_use(
     tx: &Transaction<'_>,
     package: &str,
     now: i64,
 ) -> crate::Result<bool> {
+    let Some(target) = Installed::read(tx, package)? else {
+        return Ok(false);
+    };
     let copies = tx
         .prepare(
             "UPDATE catalog_copies SET first_use_code=NULL
-         WHERE package=?1 AND first_use_code IS NOT NULL AND intent='on'
+         WHERE package=?1 AND intent='on'
          AND detach_generation IS NULL AND detach_deferred IS NULL AND removed_by IS NULL
+         AND (first_use_code IS NOT NULL OR EXISTS (SELECT 1 FROM catalog_copy_cards a
+             WHERE a.flow_id=catalog_copies.flow_id AND a.state='pending' AND a.origin<>'update'
+               AND a.version<>?2))
          RETURNING flow_id,agent_id,intent_seq",
         )?
-        .query_map([package], |row| {
+        .query_map(params![package, target.version], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -284,19 +401,27 @@ pub(crate) fn retry_refused_first_use(
     if copies.is_empty() {
         return Ok(false);
     }
-    let Some(target) = Installed::read(tx, package)? else {
-        return Ok(false);
-    };
     let manifest = Manifest::parse_stored(&target.manifest)
         .map_err(|error| CoreError::Corrupt(error.to_string()))?;
-    if target.revoked || manifest.has_provider_secrets() || manifest.params.is_some() {
-        return Ok(false);
-    }
+    let can_reserve =
+        !target.revoked && !manifest.has_provider_secrets() && manifest.params.is_none();
     let mut reserved = false;
     for (flow, agent, seq) in copies {
-        if agent_move::hold(tx, &agent)?.is_some() {
+        supersede_attempts(tx, &flow, now, Some(target.version))?;
+        if !can_reserve
+            || agent_move::hold(tx, &agent)?.is_some()
+            || identity::for_agent(tx, &agent)?.is_some()
+        {
             continue;
         }
+        let ensure_generation = tx
+            .query_row(
+                "SELECT generation FROM catalog_ensure_generations
+            WHERE package=?1 AND agent_id=?2 AND operation='ensure'",
+                params![package, agent],
+                |r| r.get(0),
+            )
+            .optional()?;
         catalog_copy_cards::reserve(
             tx,
             catalog_copy_cards::Reservation {
@@ -306,7 +431,7 @@ pub(crate) fn retry_refused_first_use(
                 hash: &target.hash,
                 intent_seq: seq,
                 origin: "replacement",
-                ensure_generation: None,
+                ensure_generation,
                 now,
             },
         )?;
@@ -399,6 +524,7 @@ fn ensure_copy(
             }
             check_instance_id(tx, id, package, agent)?;
             record_intent(tx, id, package, agent, seq)?;
+            tx.execute("UPDATE catalog_copies SET removed_by=NULL WHERE flow_id=?1 AND removed_by='catalog'", [id])?;
             let card = reserve_card(tx, id, agent, &target, seq, generation, now)?;
             json!({"flow_id":id,"generation":generation,"state":"pending","card_id":card})
         }

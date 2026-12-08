@@ -1060,7 +1060,7 @@ fn a_frozen_agent_defers_fires_and_events_until_the_move_is_aborted() {
     // Abort lifts the freeze: the missed due times are settled by the
     // schedule's `missed` policy and the queued event runs.
     f.rt.store()
-        .write(|tx| crate::agent_move::lift(tx, "agent_a", cut))
+        .write(|tx| crate::agent_move::lift(tx, "agent_a", cut, 0))
         .unwrap();
     let report = tick(&path, 181_000).unwrap();
     assert!(!report.new_runs().is_empty());

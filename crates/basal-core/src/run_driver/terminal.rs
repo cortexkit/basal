@@ -289,9 +289,12 @@ impl Projection {
     fn apply_run(&self, tx: &Transaction<'_>, history: RunHistory) -> Result<()> {
         sql::finish_live(tx, &history)?;
         let id = &history.run_id;
-        // A re-created template owns a new state domain. Ordinary closes,
-        // including failure/cancellation in the same incarnation, keep overlays.
-        if crate::run_removal::same_incarnation(tx, &history.flow_id, self.incarnation)? {
+        // Turn-off keeps values, but a catalog detach clears them. Check the
+        // captured run id here, even if a fresh approval has since rearmed the copy.
+        if !self.state.overlay.is_empty()
+            && !crate::run_removal::catalog_detached(tx, id)?
+            && crate::run_removal::same_incarnation(tx, &history.flow_id, self.incarnation)?
+        {
             let mut effects: Vec<_> = self
                 .state
                 .calls

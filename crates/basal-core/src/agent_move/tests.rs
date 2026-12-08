@@ -252,12 +252,12 @@ fn a_freeze_holds_every_flow_of_the_agent_and_abort_lifts_it() {
     )
     .unwrap();
     assert!(due.is_empty(), "{due:?}");
-    lift(&t, AGENT, "cccccccccccccccccccccccccccccccc").unwrap();
+    lift(&t, AGENT, "cccccccccccccccccccccccccccccccc", 0).unwrap();
     assert!(
         flow_held(&t, "f-alpha").unwrap(),
         "another cut's abort lifts nothing"
     );
-    lift(&t, AGENT, CUT).unwrap();
+    lift(&t, AGENT, CUT, 0).unwrap();
     assert!(!flow_held(&t, "f-alpha").unwrap());
     let due = crate::schedule::tick::due_flows(
         &t,

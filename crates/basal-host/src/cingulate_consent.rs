@@ -139,6 +139,10 @@ impl Consent for CingulateConsent {
     fn card_settled(&self) {
         self.core.card_settled();
     }
+
+    fn card_settled_on(&self, path: DecisionPath) {
+        self.core.card_settled_on(path);
+    }
 }
 
 #[cfg(test)]

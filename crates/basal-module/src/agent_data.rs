@@ -650,7 +650,7 @@ impl AgentData {
             Err(message) => {
                 // The agent can't move: give its flows back before refusing.
                 rt.store()
-                    .write(|tx| agent_move::lift(tx, agent, cut_id))
+                    .write(|tx| agent_move::lift(tx, agent, cut_id, now))
                     .map_err(store_error)?;
                 rt.agent_move_changed();
                 return Err(refuse(
@@ -1155,7 +1155,7 @@ impl AgentData {
                 if agent_move::local(tx, &agent)? == Local::Advanced {
                     return Ok(Err(advanced(&agent)));
                 }
-                agent_move::reopen(tx, &agent, source)?;
+                agent_move::reopen(tx, &agent, source, now)?;
                 let cut = Cut {
                     step: "activated".into(),
                     fingerprint: Some(agent_move::fingerprint(tx, &agent)?),
@@ -1202,7 +1202,7 @@ impl AgentData {
                 if cut.side != "receiver"
                     && let Some(agent) = &cut.agent
                 {
-                    agent_move::lift(tx, agent, cut_id)?;
+                    agent_move::lift(tx, agent, cut_id, now)?;
                 }
                 agent_move::save_cut(
                     tx,

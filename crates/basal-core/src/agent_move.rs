@@ -55,7 +55,7 @@ const AGENT_FLOWS: &str = "SELECT flow_id FROM agent_move_flow_agents WHERE agen
 
 /// The agent's flows that are not a tombstone of an earlier move away.
 const LIVE_FLOWS: &str = "SELECT a.flow_id FROM agent_move_flow_agents a JOIN flows f USING(flow_id) \
-     WHERE a.agent_id=?1 AND COALESCE(f.removed_by,'') NOT LIKE 'moved:%'";
+     WHERE a.agent_id=?1 AND COALESCE(f.removed_by,'') NOT LIKE 'moved:%' AND f.removed_by IS NOT 'catalog'";
 
 /// Whether an agent's flows may run here.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,8 +66,7 @@ pub enum Hold {
     Moved { cut_id: String, holder: String },
     /// The agent was saved to the archive file `archive`, sealed under
     /// `cut_id`, and no computer runs it. Its flow rows stay here exactly as
-    /// they were at the cut, frozen, so a restore on this computer can
-    /// reopen them as they were ([`reopen`]).
+    /// they were at the cut, frozen, until a restore reopens them ([`reopen`]).
     Archived { cut_id: String, archive: String },
 }
 
@@ -423,11 +422,14 @@ pub fn freeze(
 
 /// Lifts the freeze `cut_id` set. A freeze of another cut, or a tombstone,
 /// stays.
-pub fn lift(tx: &Transaction, agent: &str, cut_id: &str) -> Result<()> {
-    tx.execute(
+pub fn lift(tx: &Transaction, agent: &str, cut_id: &str, now: i64) -> Result<()> {
+    let lifted = tx.execute(
         "DELETE FROM agent_move_holds WHERE agent_id=?1 AND kind='frozen' AND cut_id=?2",
         params![agent, cut_id],
     )?;
+    if lifted != 0 {
+        crate::packages::catalog_copies::finish_deferred_detaches(tx, agent, now)?;
+    }
     Ok(())
 }
 
@@ -749,6 +751,7 @@ pub fn release(
          ON CONFLICT(agent_id) DO UPDATE SET kind='moved',cut_id=excluded.cut_id,holder=excluded.holder,at=excluded.at",
         params![agent, cut_id, holder, now_ms],
     )?;
+    crate::packages::catalog_copies::finish_deferred_detaches(tx, agent, now_ms)?;
     Ok(Released {
         flows,
         queued_events,
@@ -792,14 +795,18 @@ pub fn archive(
     })
 }
 
-/// Lifts the archive hold that the cut `archive_cut` left on the agent, so
-/// its retained flows run again exactly as they were before the archive.
+/// Lifts the archive hold that the cut `archive_cut` left on the agent.
+/// Retained flows resume unless the catalog detached them during the hold.
 /// Returns whether such a hold was there; any other hold stays.
-pub fn reopen(tx: &Transaction, agent: &str, archive_cut: &str) -> Result<bool> {
-    Ok(tx.execute(
+pub fn reopen(tx: &Transaction, agent: &str, archive_cut: &str, now: i64) -> Result<bool> {
+    let reopened = tx.execute(
         "DELETE FROM agent_move_holds WHERE agent_id=?1 AND kind='archived' AND cut_id=?2",
         params![agent, archive_cut],
-    )? > 0)
+    )? > 0;
+    if reopened {
+        crate::packages::catalog_copies::finish_deferred_detaches(tx, agent, now)?;
+    }
+    Ok(reopened)
 }
 
 /// Why `activate` wrote nothing.
@@ -899,6 +906,13 @@ fn write_staged(
     if let Some(collision) = collision(tx, agent, staged)? {
         return Ok(Err(ActivateRefusal::Collision(collision)));
     }
+    // Settle local detaches before writing the incoming copy's values.
+    if matches!(
+        hold(tx, agent)?,
+        Some(Hold::Moved { .. } | Hold::Archived { .. })
+    ) {
+        crate::packages::catalog_copies::finish_deferred_detaches(tx, agent, now_ms)?;
+    }
     let rejected = |m: String| Ok(Err(ActivateRefusal::Rejected(m)));
     let old: Vec<String> = {
         let mut stmt = tx.prepare(AGENT_FLOWS)?;
@@ -914,7 +928,8 @@ fn write_staged(
             // rather than enabled with nothing to run.
             tx.execute(
                 "UPDATE flows SET owner=?2, state='disabled', disabled_by=?3, disabled_reason='replaced_by_move', \
-                 disabled_at=?4, approved_version=NULL, removed=1, removed_by=?5, removed_at=?4 WHERE flow_id=?1",
+                 disabled_at=?4, approved_version=NULL, removed=1, removed_by=?5, removed_at=?4
+                 WHERE flow_id=?1 AND removed_by IS NOT 'catalog'",
                 params![flow, agent, MOVE_ACTOR, now_ms, REPLACED],
             )?;
         }

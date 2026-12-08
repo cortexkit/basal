@@ -699,6 +699,7 @@ struct State {
     /// Paths whose last poll failed. They are polled again even after their
     /// last card closed, until a page is fully applied and acknowledged.
     retries: Mutex<BTreeSet<DecisionPath>>,
+    settled_paths: Mutex<BTreeSet<DecisionPath>>,
     poll_lock: Mutex<()>,
 }
 
@@ -759,6 +760,7 @@ impl CoreConsent {
                 wake: Mutex::new((0, false)),
                 cond: Condvar::new(),
                 retries: Mutex::new(BTreeSet::new()),
+                settled_paths: Mutex::new(BTreeSet::new()),
                 poll_lock: Mutex::new(()),
             }),
             polling: false,
@@ -794,10 +796,17 @@ fn attached_sink(state: &State) -> Result<Arc<dyn DecisionSink>, ConsentError> {
         .ok_or_else(|| ConsentError::Unavailable("decision sink is not attached".into()))
 }
 
-/// Whether any provider has a page to read: a path with an open card, or one
-/// whose last poll failed. With neither, the poller sends nothing.
+/// With no open card, retained-card pointer or owed retry, the poller sends nothing.
 fn poll_allowed(state: &State) -> Result<bool, ConsentError> {
     let sink = attached_sink(state)?;
+    if !state
+        .settled_paths
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_empty()
+    {
+        return Ok(true);
+    }
     if !state
         .retries
         .lock()
@@ -822,6 +831,19 @@ fn poll(state: &State) -> Result<(), ConsentError> {
         .map_err(sink_error)?
         .into_iter()
         .collect();
+    // Take the pointers before reading any pages. A pointer arriving during
+    // the read must survive that read, even when it names the same provider.
+    let settled = std::mem::take(
+        &mut *state
+            .settled_paths
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()),
+    );
+    state
+        .retries
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .extend(settled);
     paths.extend(
         state
             .retries
@@ -1170,6 +1192,16 @@ impl Consent for CoreConsent {
         // pass share that reread through its existing wake counter.
         self.state.card_settled_seen.store(true, Ordering::Release);
         self.state.raised();
+    }
+
+    fn card_settled_on(&self, path: DecisionPath) {
+        self.state
+            .settled_paths
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(path);
+        self.card_settled();
+        self.start_polling();
     }
 }
 
