@@ -1,4 +1,6 @@
-//! Read catalog ustar members in memory. Only regular files are admitted; no
+//! Read the members of a catalog package archive in memory. Catalog archives
+//! are plain POSIX tar files in the "ustar" format (not compressed). Only
+//! regular files are admitted; no
 //! member path is ever passed to the filesystem.
 
 use std::collections::{BTreeMap, BTreeSet};
