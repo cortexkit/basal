@@ -627,20 +627,22 @@ fn start(path: PathBuf, handler: &BasalHandler) {
                 }
                 ready();
                 if let Some(transport) = event_transport.as_ref() {
-                    let catalog = crate::catalog_consumer::Worker::start(
-                        module.rt.clone(),
-                        module.flow_transport.clone(),
-                        module.catalog_findings.clone(),
-                        module.catalog_filer_sender(),
-                    );
+                    let catalog = basal_host::catalog_consumer::FLOW_CONSUMER_ENABLED.then(|| {
+                        crate::catalog_consumer::Worker::start(
+                            module.rt.clone(),
+                            module.flow_transport.clone(),
+                            module.catalog_findings.clone(),
+                            module.catalog_filer_sender(),
+                        )
+                    });
                     *lock(&module.event_reader) = Some(crate::events::Reader::start_with_catalog(
                         module.rt.clone(),
                         transport.clone(),
                         Some(module.codemode.supervisor()),
                         Some(module.consent.clone()),
-                        Some(catalog.wake()),
+                        catalog.as_ref().map(|catalog| catalog.wake()),
                     ));
-                    *lock(&module.catalog_worker) = Some(catalog);
+                    *lock(&module.catalog_worker) = catalog;
                 }
                 module.install_settings = install_settings;
                 let module = Arc::new(module);

@@ -14,6 +14,13 @@ pub mod ustar;
 pub const MODULE: &str = "entorhinal";
 pub const FLOW_CAPABILITY: &str = "ck-catalog-consumer-flow/v1";
 
+/// Whether Basal declares itself the flow consumer and reads the computer's
+/// install set. Off until every computer runs Entorhinal's install-set
+/// release: before it, Entorhinal also asks each flow consumer to accept
+/// per-Alfonso installs, which Basal never acknowledges, so declaring the
+/// consumer would leave those installs waiting.
+pub const FLOW_CONSUMER_ENABLED: bool = false;
+
 // Stay below the management frame limit after base64 and JSON overhead.
 const CHUNK: usize = 64 * 1024;
 
