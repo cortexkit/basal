@@ -7,7 +7,7 @@ use basal_host::catalog::{EventDecl, OpDecl, OpKind};
 use basal_host::{Catalog, MockCatalog, MockConsent, mock::MockHost};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rusqlite::Connection;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -132,6 +132,32 @@ impl Catalog for CheckedCatalog {
 
 type DelayedRead = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 
+struct StatusWatchPeer {
+    opens: std::sync::mpsc::Sender<Option<String>>,
+    streams: VecDeque<tokio::sync::mpsc::UnboundedReceiver<StatusNotice>>,
+}
+
+struct PeerStatusStream {
+    events: tokio::sync::mpsc::UnboundedReceiver<StatusNotice>,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl wire::StatusSubscription for PeerStatusStream {
+    fn next(
+        &mut self,
+        stop: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Option<StatusNotice>, WireError> {
+        self.runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = stop.changed() => Ok(None),
+                notice = self.events.recv() => notice.map(Some)
+                    .ok_or_else(|| WireError::Unknown("status stream disconnected".into())),
+            }
+        })
+    }
+}
+
 struct Entorhinal {
     db: PathBuf,
     blobs: Mutex<BTreeMap<String, Vec<u8>>>,
@@ -141,11 +167,34 @@ struct Entorhinal {
     delayed_read: Mutex<Option<DelayedRead>>,
     blob_failures: AtomicUsize,
     ack_failures: AtomicUsize,
+    ack_replies: Mutex<BTreeMap<String, Result<Value, WireError>>>,
+    status_watch: Mutex<Option<StatusWatchPeer>>,
 }
 
 impl Transport for Entorhinal {
     fn catalog(&self) -> Result<Value, WireError> {
         panic!("the Entorhinal test transport serves only catalog management calls")
+    }
+
+    fn open_catalog_status_watch(
+        &self,
+        token: Option<&str>,
+    ) -> Result<Option<Box<dyn wire::StatusSubscription>>, WireError> {
+        let mut peer = self.status_watch.lock().unwrap();
+        let Some(peer) = peer.as_mut() else {
+            return Ok(None);
+        };
+        let events = peer
+            .streams
+            .pop_front()
+            .expect("unexpected status watch open");
+        peer.opens.send(token.map(str::to_owned)).unwrap();
+        Ok(Some(Box::new(PeerStatusStream {
+            events,
+            runtime: tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap(),
+        })))
     }
 
     fn management(&self, module: &str, method: &str, params: Value) -> Result<Value, WireError> {
@@ -193,6 +242,9 @@ impl Transport for Entorhinal {
                 assert_eq!(pending, 0, "ack must follow the captured run removals");
                 if consume(&self.ack_failures) {
                     return Err(WireError::TimedOut("ack reply lost".into()));
+                }
+                if let Some(reply) = self.ack_replies.lock().unwrap().get(&committed) {
+                    return reply.clone();
                 }
                 Ok(json!({"generation":{"generation_id":committed,"state":"active"}}))
             }
@@ -335,6 +387,8 @@ impl Fixture {
             delayed_read: Mutex::default(),
             blob_failures: 0.into(),
             ack_failures: 0.into(),
+            ack_replies: Mutex::default(),
+            status_watch: Mutex::default(),
         });
         let consent = MockConsent::new();
         let module = Self::open(&db, catalog.clone(), entorhinal.clone(), consent.clone());
@@ -348,10 +402,15 @@ impl Fixture {
     }
 
     fn apply(&self) -> Result<(), Failure> {
+        self.apply_at_status(0)
+    }
+
+    fn apply_at_status(&self, status_revision: u64) -> Result<(), Failure> {
         refresh(
             &self.module.rt,
             self.entorhinal.as_ref(),
             &self.module.catalog_findings,
+            status_revision,
             || self.module.wake_catalog_filer(),
         )
     }
@@ -418,6 +477,336 @@ impl Fixture {
             .unwrap()["findings"]
             .clone()
     }
+}
+
+fn status_cases() -> BTreeMap<String, Value> {
+    let bytes = include_bytes!("../tests/fixtures/catalog-install-target-v1.2/status.json");
+    let sum = include_str!("../tests/fixtures/catalog-install-target-v1.2/SHA256SUMS");
+    assert_eq!(format!("{}  status.json\n", wire::sha256(bytes)), sum);
+    serde_json::from_slice::<Vec<Value>>(bytes)
+        .unwrap()
+        .into_iter()
+        .map(|case| (case["case"].as_str().unwrap().to_owned(), case))
+        .collect()
+}
+
+fn case_reply(case: &Value) -> Value {
+    serde_json::from_str::<Value>(case["reply_bytes"].as_str().unwrap()).unwrap()["result"].clone()
+}
+
+fn case_request(case: &Value) -> Value {
+    serde_json::from_str(case["request_bytes"].as_str().unwrap()).unwrap()
+}
+
+fn replay_ack(f: &Fixture, case: &Value) -> Value {
+    let request = case_request(case);
+    let id = request["params"]["generation"].as_str().unwrap();
+    let reply = if case["outcome"] == "error" {
+        Err(WireError::Refused {
+            code: case["error"]["code"].as_str().unwrap().into(),
+            message: case["error"]["message"].as_str().unwrap().into(),
+        })
+    } else {
+        Ok(case_reply(case))
+    };
+    f.entorhinal
+        .ack_replies
+        .lock()
+        .unwrap()
+        .insert(id.into(), reply);
+    request
+}
+
+#[test]
+fn catalog_consumer_replays_tagged_status_cases_without_retrying_a_blocked_ack() {
+    let cases = status_cases();
+    let available = Fixture::new();
+    let ack = replay_ack(&available, &cases["ack_success"]);
+    for name in ["ready", "active_available", "active_withdrawn"] {
+        let case = &cases[name];
+        *available.entorhinal.generation.lock().unwrap() = case_reply(case);
+        let before = available.entorhinal.requests.lock().unwrap().len();
+        available.apply().unwrap();
+        let requests = available.entorhinal.requests.lock().unwrap();
+        assert_eq!(requests[before], case_request(case));
+        if name == "ready" {
+            assert_eq!(requests[before + 1], ack);
+        } else {
+            assert_eq!(requests.len(), before + 1);
+        }
+    }
+    assert_eq!(available.module.rt.catalog_progress().unwrap().acked, 4);
+    assert_eq!(available.diagnostics(), json!([]));
+
+    let blocked = Fixture::new();
+    let case = &cases["degraded_and_ready_blocked"];
+    let ack = replay_ack(&blocked, &cases["ack_blocked"]);
+    *blocked.entorhinal.generation.lock().unwrap() = case_reply(case);
+    blocked.apply().unwrap();
+    assert_eq!(
+        *blocked.entorhinal.requests.lock().unwrap(),
+        [case_request(case), ack]
+    );
+    let progress = blocked.module.rt.catalog_progress().unwrap();
+    assert_eq!(progress.committed, 4);
+    assert_eq!(progress.acked, 0);
+    assert_eq!(blocked.diagnostics()[0]["key"], "activation_blocked");
+    assert_eq!(
+        blocked.diagnostics()[0]["samples"][0],
+        json!({"generation":4,"generation_id":"generation:blocked","reason":"activation_blocked"}),
+    );
+
+    // The catalog journal can advance without a different ready generation.
+    blocked.entorhinal.generation.lock().unwrap()["generation"] = json!(5);
+    blocked.apply().unwrap();
+    assert_eq!(blocked.module.rt.catalog_progress().unwrap(), progress);
+    assert_eq!(blocked.count("catalog.ack_activation"), 1);
+
+    blocked.apply_at_status(1).unwrap();
+    blocked.apply_at_status(1).unwrap();
+    assert_eq!(blocked.module.rt.catalog_progress().unwrap(), progress);
+    assert_eq!(blocked.count("catalog.ack_activation"), 2);
+
+    blocked.generation(6, vec![]);
+    blocked.apply_at_status(1).unwrap();
+    assert_eq!(blocked.module.rt.catalog_progress().unwrap().acked, 6);
+    assert_eq!(blocked.count("catalog.ack_activation"), 3);
+    assert_eq!(blocked.diagnostics(), json!([]));
+}
+
+#[test]
+fn catalog_consumer_revokes_only_the_matching_pinned_flow_version() {
+    let cases = status_cases();
+    for state in ["revoked", "tombstoned"] {
+        // The Entorhinal status captures contain skills. Use real flow archives in the same
+        // closure so the pin's SemVer is resolved to the independent flow version.
+        let f = Fixture::new();
+        let name = "@example/hello-skill";
+        let package = wire::map_name(name).unwrap();
+        let semver = "1.0.0";
+        let prior = f.version(name, semver, manifest(5), "return 5;");
+        f.generation(1, vec![prior]);
+        f.apply().unwrap();
+        let pinned = f.version(name, semver, manifest(7), "return 7;");
+        let unrelated = f.version(SECOND, "2.3.4", manifest(9), "return 9;");
+        f.generation(4, vec![pinned, unrelated]);
+        f.apply().unwrap();
+        let active = f.entorhinal.generation.lock().unwrap()["ready"][0].clone();
+        let revoked = || {
+            f.module
+                .rt
+                .store()
+                .read(|c| {
+                    let mut stmt =
+                        c.prepare("SELECT revoked_at FROM catalog_installs ORDER BY version")?;
+                    Ok(stmt
+                        .query_map([], |r| r.get::<_, Option<i64>>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?)
+                })
+                .unwrap()
+        };
+
+        let mut withdrawn = case_reply(&cases["active_withdrawn"]);
+        withdrawn["active"]["closure"] = active["closure"].clone();
+        *f.entorhinal.generation.lock().unwrap() = withdrawn;
+        f.apply().unwrap();
+        assert_eq!(revoked(), [None, None, None]);
+
+        let mut degraded = case_reply(&cases["degraded_and_ready_blocked"]);
+        degraded["active"]["closure"] = active["closure"].clone();
+        degraded["active"]["pinned_status"][0]["state"] = json!(state);
+        degraded["ready"] = json!([]);
+        let mut wrong_archive = degraded.clone();
+        wrong_archive["active"]["closure"][0]["archive_sha256"] = json!("0".repeat(64));
+        *f.entorhinal.generation.lock().unwrap() = wrong_archive;
+        f.apply().unwrap();
+        assert_eq!(revoked(), [None, None, None]);
+
+        *f.entorhinal.generation.lock().unwrap() = degraded;
+        f.apply().unwrap();
+        assert_eq!(
+            revoked(),
+            [None, Some(20_000), None],
+            "sticky revocation for {state}"
+        );
+        let error = ensure(
+            &f.module,
+            json!({"package":package,"agent_id":AGENT,"generation":1}),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "version_revoked");
+        f.module.rt.config().clock.advance(1);
+        f.apply().unwrap();
+        assert_eq!(revoked(), [None, Some(20_000), None]);
+        assert_eq!(
+            f.installed(),
+            [(wire::map_name(SECOND).unwrap(), 9), (package, 7)]
+        );
+        assert_eq!(f.count("catalog.ack_activation"), 2);
+        assert_eq!(
+            f.count("catalog.read_blob"),
+            3,
+            "status requires no archive downloads"
+        );
+    }
+}
+
+#[test]
+fn catalog_consumer_matches_legacy_pin_only_in_its_own_activation() {
+    let f = Fixture::new();
+    let v1 = f.version(NAME, "1.0.0", manifest(1), "return 1;");
+    let v2 = f.version(NAME, "2.0.0", manifest(2), "return 2;");
+    f.generation(1, vec![v1]);
+    f.apply().unwrap();
+    let old = f.entorhinal.generation.lock().unwrap()["ready"][0].clone();
+    f.generation(2, vec![v2]);
+    f.apply().unwrap();
+    let installed = f.entorhinal.generation.lock().unwrap()["ready"][0].clone();
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE catalog_installs SET catalog_semver=NULL, archive_sha256=NULL",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let publish_degraded = |mut active: Value| {
+        active["state"] = json!("degraded");
+        active["error"] = json!({"code":"pinned_revoked"});
+        active["pinned_status"] = json!([{
+            "state":"revoked", "name":NAME, "version":active["closure"][0]["version"],
+        }]);
+        *f.entorhinal.generation.lock().unwrap() =
+            json!({"active":active,"generation":2,"locked":[],"ready":[]});
+        f.apply().unwrap();
+        f.module
+            .rt
+            .store()
+            .read(|c| {
+                let mut query =
+                    c.prepare("SELECT version FROM catalog_installs WHERE revoked_at IS NOT NULL")?;
+                Ok(query
+                    .query_map([], |row| row.get::<_, u32>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .unwrap()
+    };
+    assert!(publish_degraded(old).is_empty());
+    assert_eq!(publish_degraded(installed), [2]);
+}
+
+#[test]
+fn catalog_consumer_records_new_revoked_pin_in_the_ready_commit() {
+    let f = Fixture::new();
+    let cases = status_cases();
+    let name = "@example/hello-skill";
+    let flow = f.version(name, "1.0.0", manifest(7), "return 7;");
+    f.generation(4, vec![flow]);
+    let ready_flow = f.entorhinal.generation.lock().unwrap().clone();
+    let mut reply = case_reply(&cases["degraded_and_ready_blocked"]);
+    let closure = &ready_flow["ready"][0]["closure"];
+    reply["active"]["closure"] = closure.clone();
+    reply["ready"][0]["closure"] = closure.clone();
+    reply["locked"] = ready_flow["locked"].clone();
+    replay_ack(&f, &cases["ack_blocked"]);
+    *f.entorhinal.generation.lock().unwrap() = reply;
+
+    let store = f.module.rt.store();
+    let writes = store.write_transactions_for_test();
+    f.apply().unwrap();
+    assert_eq!(f.module.rt.catalog_progress().unwrap().acked, 0);
+    assert_eq!(f.diagnostics()[0]["key"], "activation_blocked");
+    store
+        .read(|conn| {
+            let row = conn.query_row(
+                "SELECT installed, revoked_at FROM catalog_installs WHERE item_id=?1 AND version=7",
+                [name],
+                |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<i64>>(1)?)),
+            )?;
+            assert_eq!(row, (true, Some(20_000)));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        store.write_transactions_for_test(),
+        writes + 2,
+        "only the existing-pin check and the ready commit may write; revocation cannot lag the commit"
+    );
+}
+
+#[test]
+fn catalog_consumer_status_watch_rereads_and_resumes_without_looping_blocked_ack() {
+    let f = Fixture::new();
+    let cases = status_cases();
+    replay_ack(&f, &cases["ack_blocked"]);
+    *f.entorhinal.generation.lock().unwrap() = case_reply(&cases["degraded_and_ready_blocked"]);
+    let (opens, opened) = std::sync::mpsc::channel();
+    let (first, first_stream) = tokio::sync::mpsc::unbounded_channel();
+    let (second, second_stream) = tokio::sync::mpsc::unbounded_channel();
+    *f.entorhinal.status_watch.lock().unwrap() = Some(StatusWatchPeer {
+        opens,
+        streams: VecDeque::from([first_stream, second_stream]),
+    });
+    let worker = Worker::start(
+        f.module.rt.clone(),
+        f.entorhinal.clone(),
+        f.module.catalog_findings.clone(),
+        None,
+    );
+    let timeout = Duration::from_secs(5);
+    let wait = |reads, acks| {
+        let deadline = Instant::now() + timeout;
+        while f.count("catalog.install_generation") < reads
+            || f.count("catalog.ack_activation") < acks
+        {
+            assert!(
+                Instant::now() < deadline,
+                "expected {reads} reads and {acks} acks"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    assert_eq!(opened.recv_timeout(timeout).unwrap(), None);
+    wait(1, 1);
+    first
+        .send(StatusNotice::Resync {
+            token: "old:6".into(),
+        })
+        .unwrap();
+    wait(2, 1);
+    first
+        .send(StatusNotice::Changes {
+            token: "old:7".into(),
+        })
+        .unwrap();
+    wait(3, 2);
+    assert!(opened.try_recv().is_err(), "one subscription at a time");
+
+    drop(first);
+    wait(4, 2);
+    assert_eq!(
+        opened.recv_timeout(timeout).unwrap().as_deref(),
+        Some("old:7")
+    );
+    second
+        .send(StatusNotice::Resync {
+            token: "new:0".into(),
+        })
+        .unwrap();
+    wait(5, 2);
+    second
+        .send(StatusNotice::Changes {
+            token: "new:1".into(),
+        })
+        .unwrap();
+    wait(6, 3);
+    drop(worker);
+    assert_eq!(f.count("catalog.install_generation"), 6);
+    assert_eq!(f.count("catalog.ack_activation"), 3);
 }
 
 fn ustar(members: &[(&str, &str)]) -> Vec<u8> {
@@ -1191,6 +1580,7 @@ fn catalog_consumer_restarts_after_commit_and_retries_only_the_ack() {
         &reopened.rt,
         entorhinal.as_ref(),
         &reopened.catalog_findings,
+        0,
         || reopened.wake_catalog_filer(),
     )
     .unwrap();

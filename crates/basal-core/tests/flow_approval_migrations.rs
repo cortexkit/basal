@@ -54,8 +54,8 @@ fn v55(path: &Path) -> SqliteStore {
 }
 
 #[test]
-fn decision_presence_schema_version_is_72() {
-    assert_eq!(MIGRATIONS.last().unwrap().version, 72);
+fn catalog_pin_schema_version_is_73() {
+    assert_eq!(MIGRATIONS.last().unwrap().version, 73);
 }
 
 #[test]
@@ -63,6 +63,7 @@ fn decision_presence_migrates_a_filed_v71_card_without_requiring_presence() {
     let dir = TempDir::new();
     let store = open_test_store(&dir.db());
     let v71 = &MIGRATIONS[..MIGRATIONS.partition_point(|m| m.version <= 71)];
+    let v72 = &MIGRATIONS[..MIGRATIONS.partition_point(|m| m.version <= 72)];
     assert_eq!(store.migrate(NAMESPACE, v71).unwrap().recorded, 71);
     store.with_conn(|conn| {
         conn.execute_batch("INSERT INTO decision_cards
@@ -70,7 +71,7 @@ fn decision_presence_migrates_a_filed_v71_card_without_requiring_presence() {
             VALUES ('reenable:legacy:1','reenable','legacy',1,1,'{}','open',10,'consent:cingulate',1,'el_legacy');")?;
         Ok(())
     }).unwrap();
-    assert_eq!(store.migrate(NAMESPACE, MIGRATIONS).unwrap().recorded, 72);
+    assert_eq!(store.migrate(NAMESPACE, v72).unwrap().recorded, 72);
     let snapshot = |store: &SqliteStore| {
         store.with_conn(|conn| {
             let cookie = conn.pragma_query_value(None, "schema_version", |r| r.get::<_, i64>(0))?;
@@ -92,20 +93,24 @@ fn decision_presence_migrates_a_filed_v71_card_without_requiring_presence() {
     );
     drop(store);
     let reopened = open_test_store(&dir.db());
-    assert_eq!(
-        reopened.migrate(NAMESPACE, MIGRATIONS).unwrap().recorded,
-        72
-    );
+    assert_eq!(reopened.migrate(NAMESPACE, v72).unwrap().recorded, 72);
     assert_eq!(snapshot(&reopened), migrated);
 }
 
 #[test]
-fn decision_presence_fresh_store_reaches_v72() {
+fn catalog_pin_fresh_store_reaches_v73() {
     let dir = TempDir::new();
     let store = Store::open(dir.db(), Durability::throwaway()).unwrap();
     store
         .read(|conn| {
             assert!(rows(conn, "SELECT require_presence FROM decision_cards").is_empty());
+            assert!(
+                rows(
+                    conn,
+                    "SELECT catalog_semver, archive_sha256 FROM catalog_installs"
+                )
+                .is_empty()
+            );
             Ok(())
         })
         .unwrap();
@@ -115,8 +120,49 @@ fn decision_presence_fresh_store_reaches_v72() {
             .migrate(NAMESPACE, &[])
             .unwrap()
             .recorded,
-        72
+        73
     );
+}
+
+#[test]
+fn catalog_pin_upgrades_populated_v72_store_without_fabricating_identity() {
+    let dir = TempDir::new();
+    let raw = open_test_store(&dir.db());
+    let v72 = &MIGRATIONS[..MIGRATIONS.partition_point(|m| m.version <= 72)];
+    assert_eq!(raw.migrate(NAMESPACE, v72).unwrap().recorded, 72);
+    let installs =
+        "SELECT package,version,item_id,incarnation,code_hash,script,manifest,state_epoch,
+        op_kinds,connect_refs,generation,installed,revoked_at,catalog_observed_at_ms
+        FROM catalog_installs ORDER BY version";
+    let generation = "SELECT committed,committed_id,acked FROM catalog_generation";
+    let before = raw.with_conn(|conn| {
+        conn.execute_batch(
+            "INSERT INTO catalog_installs(package,version,item_id,incarnation,code_hash,script,
+                 manifest,state_epoch,op_kinds,generation,installed,revoked_at,catalog_observed_at_ms)
+             VALUES ('acme--task',1,'@acme/task','pin',zeroblob(32),'return 1','{}',0,'[]',4,0,200,201),
+                    ('acme--task',2,'@acme/task','pin',zeroblob(32),'return 2','{}',1,'[]',5,1,NULL,NULL);
+             UPDATE catalog_generation SET committed=5,committed_id='generation:task',acked=4;",
+        )?;
+        Ok((rows(conn, installs), rows(conn, generation)))
+    }).unwrap();
+    drop(raw);
+    let store = Store::open(dir.db(), Durability::throwaway()).unwrap();
+    store
+        .read(|conn| {
+            assert_eq!((rows(conn, installs), rows(conn, generation)), before);
+            assert_eq!(
+                rows(
+                    conn,
+                    "SELECT catalog_semver, archive_sha256 FROM catalog_installs ORDER BY version"
+                ),
+                [
+                    vec![Value::Null, Value::Null],
+                    vec![Value::Null, Value::Null]
+                ],
+            );
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]

@@ -232,6 +232,12 @@ pub trait Transport: Send + Sync {
     ) -> Result<Box<dyn crate::identity_watch::Subscription>, WireError> {
         Err(WireError::NeverSent("identity watch unavailable".into()))
     }
+    fn open_catalog_status_watch(
+        &self,
+        _token: Option<&str>,
+    ) -> Result<Option<Box<dyn crate::catalog_consumer::StatusSubscription>>, WireError> {
+        Ok(None)
+    }
     fn tool(
         &self,
         module: &str,
@@ -1633,6 +1639,39 @@ impl Transport for SubcTransport {
 
     fn supports_identity_watch(&self) -> bool {
         true
+    }
+
+    fn open_catalog_status_watch(
+        &self,
+        token: Option<&str>,
+    ) -> Result<Option<Box<dyn crate::catalog_consumer::StatusSubscription>>, WireError> {
+        use crate::catalog_consumer::{self, SubcStatusWatch};
+        use subc_client_rs::consumer::SubscribeOptions;
+
+        let body = management_body(
+            catalog_consumer::STATUS_WATCH,
+            catalog_consumer::status_watch_params(token),
+        );
+        let bytes = serde_json::to_vec(&body).map_err(|e| WireError::NeverSent(e.to_string()))?;
+        let subscription = self
+            .handle
+            .block_on(self.consumer()?.subscribe(
+                RouteTarget::ManagementSurface {
+                    module_id: catalog_consumer::MODULE.into(),
+                },
+                self.identity.clone(),
+                bytes,
+                SubscribeOptions {
+                    route_open_timeout: self.timeout,
+                    route_retry_deadline: self.timeout,
+                    ..Default::default()
+                },
+            ))
+            .map_err(map_error)?;
+        Ok(Some(Box::new(SubcStatusWatch {
+            handle: self.handle.clone(),
+            subscription,
+        })))
     }
 
     fn open_identity_watch(

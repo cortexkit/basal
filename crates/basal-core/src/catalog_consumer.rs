@@ -56,10 +56,26 @@ fn validate_error(error: InstallError) -> Error {
 pub struct Root {
     pub item_id: String,
     pub incarnation: String,
+    pub catalog_semver: String,
+    pub archive_sha256: String,
     pub package: String,
     pub version: u32,
     pub script: String,
     pub manifest: String,
+}
+
+pub struct RevokedPin<'a> {
+    pub item_id: &'a str,
+    pub catalog_semver: &'a str,
+    pub archive_sha256: &'a str,
+}
+
+impl RevokedPin<'_> {
+    fn matches_root(&self, root: &Root) -> bool {
+        self.item_id == root.item_id
+            && self.catalog_semver == root.catalog_semver
+            && self.archive_sha256 == root.archive_sha256
+    }
 }
 
 pub struct PreparedRoot {
@@ -378,6 +394,7 @@ impl Runtime {
         number: i64,
         id: &str,
         roots: &[PreparedRoot],
+        revoked_pins: &[RevokedPin<'_>],
     ) -> Result<Commit, Error> {
         let mut detached_runs = Vec::new();
         let mut detached_flows = Vec::new();
@@ -416,18 +433,29 @@ impl Runtime {
                 let root = &entry.root;
                 if stored {
                     tx.execute(
-                        "UPDATE catalog_installs SET item_id=?3, incarnation=?4, generation=?5, installed=1 WHERE package=?1 AND version=?2",
-                        params![root.package, root.version, root.item_id, root.incarnation, number],
+                        "UPDATE catalog_installs SET item_id=?3, incarnation=?4, generation=?5, installed=1,
+                            catalog_semver=?6, archive_sha256=?7 WHERE package=?1 AND version=?2",
+                        params![root.package, root.version, root.item_id, root.incarnation, number,
+                            root.catalog_semver, root.archive_sha256],
                     )?;
                 } else {
                     let observed = entry.observed.as_ref().ok_or_else(|| CoreError::Corrupt("catalog version disappeared after preparation".into()))?;
                     tx.execute(
-                        "INSERT INTO catalog_installs(package,version,item_id,incarnation,code_hash,script,manifest,state_epoch,op_kinds,generation,installed)
-                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,1)",
+                        "INSERT INTO catalog_installs(package,version,item_id,incarnation,code_hash,script,manifest,state_epoch,op_kinds,generation,installed,catalog_semver,archive_sha256)
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,1,?11,?12)",
                         params![root.package, root.version, root.item_id, root.incarnation, entry.hash.as_slice(), root.script,
-                            root.manifest, entry.manifest.state_epoch, observed.encode_kinds()?, number],
+                            root.manifest, entry.manifest.state_epoch, observed.encode_kinds()?, number,
+                            root.catalog_semver, root.archive_sha256],
                     )?;
                     classify_cost::record_catalog(tx, &root.package, root.version, &observed.policies)?;
+                }
+                // A degraded active closure can name a pin that the ready
+                // closure installs for the first time. Do not serve it between
+                // committing the ready generation and recording revocation.
+                if revoked_pins.iter().any(|pin| pin.matches_root(root)) {
+                    let _ = packages::update_catalog_install_pin(
+                        tx, &root.package, root.version, packages::CatalogPinState::Revoked, now, now,
+                    )?;
                 }
                 if previous.get(&root.package).is_some_and(|version| *version != root.version) {
                     reserved_cards |= packages::catalog_copies::replace_first_use(tx, &root.package, now)?;
@@ -450,6 +478,64 @@ impl Runtime {
             }
         }
         Ok(result)
+    }
+
+    pub fn revoke_catalog_pins(
+        &self,
+        number: i64,
+        active_id: &str,
+        pins: &[RevokedPin<'_>],
+    ) -> crate::Result<()> {
+        let now = self.config().clock.now_ms();
+        let (changed, legacy_matches) = self.store().write(|tx| {
+            let progress = progress(tx)?;
+            if number < progress.committed {
+                return Ok((false, Vec::new()));
+            }
+            // A pre-upgrade row has no catalog identity beyond its name. Only
+            // the same activation can confirm the version for such a row.
+            let legacy_generation = (progress.committed_id.as_deref() == Some(active_id))
+                .then_some(progress.committed);
+            let mut changed = false;
+            let mut legacy_matches = Vec::new();
+            let mut lookup = tx.prepare(
+                "SELECT package, version, archive_sha256 IS NULL FROM catalog_installs
+                 WHERE item_id=?1 AND revoked_at IS NULL
+                   AND ((catalog_semver=?2 AND archive_sha256=?3)
+                     OR (catalog_semver IS NULL AND archive_sha256 IS NULL AND installed=1 AND generation=?4))",
+            )?;
+            for pin in pins {
+                let matches = lookup
+                    .query_map(
+                        params![pin.item_id, pin.catalog_semver, pin.archive_sha256, legacy_generation],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?, row.get::<_, bool>(2)?)),
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                for (package, version, legacy) in matches {
+                    if packages::update_catalog_install_pin(
+                        tx, &package, version, packages::CatalogPinState::Revoked, now, now,
+                    )? == Some(true) {
+                        changed = true;
+                        if legacy {
+                            legacy_matches.push((pin.item_id, version));
+                        }
+                    }
+                }
+            }
+            Ok((changed, legacy_matches))
+        })?;
+        for (item_id, version) in legacy_matches {
+            tracing::warn!(
+                item_id,
+                version,
+                active_id,
+                "matched a legacy catalog pin by name in the committed generation"
+            );
+        }
+        if changed {
+            self.shared.signal.bump();
+        }
+        Ok(())
     }
 
     pub fn record_catalog_ack(&self, number: i64, id: &str) -> crate::Result<()> {

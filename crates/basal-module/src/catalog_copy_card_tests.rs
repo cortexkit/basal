@@ -1200,6 +1200,7 @@ fn catalog_copy_interrupted_update_refiles_without_an_ensure() {
         &f.module.rt,
         f.entorhinal.as_ref(),
         &f.module.catalog_findings,
+        0,
         || {},
     )
     .unwrap();

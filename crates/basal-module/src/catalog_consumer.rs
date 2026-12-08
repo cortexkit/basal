@@ -2,9 +2,9 @@
 //! target. Reviews and prefetch never authorize a copy or create an ordinary
 //! package.
 
-use basal_core::catalog_consumer::{Commit, Error as CoreError, PreparedRoot, Root};
+use basal_core::catalog_consumer::{Commit, Error as CoreError, PreparedRoot, RevokedPin, Root};
 use basal_core::{Runtime, card_render};
-use basal_host::catalog_consumer::{self as wire, BlobError};
+use basal_host::catalog_consumer::{self as wire, BlobError, StatusNotice};
 use basal_host::transport::{Transport, WireError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -165,6 +165,8 @@ impl Package {
         Ok(Root {
             item_id: self.name.clone(),
             incarnation,
+            catalog_semver: self.version.clone(),
+            archive_sha256: self.archive_sha256.clone(),
             package,
             version,
             script: text(script, "script", basal_proto::MAX_SCRIPT_BYTES)?,
@@ -293,8 +295,65 @@ impl Module {
 #[derive(Deserialize)]
 struct GenerationRead {
     generation: i64,
+    active: Option<Active>,
     ready: Vec<Target>,
     locked: Vec<Value>,
+}
+
+#[derive(Deserialize)]
+struct Active {
+    #[serde(flatten)]
+    target: Target,
+    state: String,
+    error: Option<Value>,
+    #[serde(default)]
+    pinned_status: Vec<PinnedStatus>,
+}
+
+#[derive(Deserialize)]
+struct PinnedStatus {
+    name: String,
+    version: String,
+    state: String,
+}
+
+fn apply_pinned_status<'a>(
+    rt: &Runtime,
+    reply: &'a GenerationRead,
+) -> Result<Vec<RevokedPin<'a>>, Failure> {
+    let Some(active) = &reply.active else {
+        return Ok(Vec::new());
+    };
+    if active.state != "degraded"
+        || active
+            .error
+            .as_ref()
+            .and_then(|error| error["code"].as_str())
+            != Some("pinned_revoked")
+    {
+        return Ok(Vec::new());
+    }
+    let pins: Vec<_> = active
+        .pinned_status
+        .iter()
+        .filter(|pin| matches!(pin.state.as_str(), "revoked" | "tombstoned"))
+        .filter_map(|pin| {
+            let entry = active.target.closure.iter().find(|entry| {
+                entry["kind"] == "flow"
+                    && entry["name"] == pin.name
+                    && entry["version"] == pin.version
+            })?;
+            Some(RevokedPin {
+                item_id: &pin.name,
+                catalog_semver: &pin.version,
+                archive_sha256: entry["archive_sha256"].as_str()?,
+            })
+        })
+        .collect();
+    if !pins.is_empty() {
+        rt.revoke_catalog_pins(reply.generation, &active.target.generation_id, &pins)?;
+    }
+    Ok(pins)
 }
 
 #[derive(Deserialize)]
@@ -376,13 +435,21 @@ fn prepare_generation(
 pub(crate) struct Finding {
     pub generation: i64,
     pub at_ms: i64,
-    pub field: Option<&'static str>,
+    pub kind: FindingKind,
+}
+
+#[derive(Clone)]
+pub(crate) enum FindingKind {
+    BadGeneration { field: &'static str },
+    ObservationChanged,
+    ActivationBlocked { generation_id: String },
 }
 
 #[derive(Default)]
 pub(crate) struct Findings {
     bad_generation: Option<Finding>,
     observation_changed: Option<Finding>,
+    activation_blocked: Option<(Finding, u64)>,
 }
 
 impl Findings {
@@ -390,22 +457,60 @@ impl Findings {
         self.bad_generation
             .iter()
             .chain(self.observation_changed.iter())
+            .chain(self.activation_blocked.iter().map(|(finding, _)| finding))
     }
 }
 
-fn ack_pending(rt: &Runtime, transport: &dyn Transport) -> Result<(), Failure> {
+fn ack_pending(
+    rt: &Runtime,
+    transport: &dyn Transport,
+    findings: &Mutex<Findings>,
+    status_revision: u64,
+    check_for_replacement: bool,
+) -> Result<(), Failure> {
     let progress = rt.catalog_progress()?;
     if progress.committed > progress.acked
         && let Some(id) = progress.committed_id
     {
+        if findings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .activation_blocked
+            .as_ref()
+            .is_some_and(|(finding, revision)| {
+                matches!(&finding.kind, FindingKind::ActivationBlocked { generation_id } if generation_id == &id)
+                    && (check_for_replacement || *revision == status_revision)
+            })
+        {
+            return Ok(());
+        }
         if !rt.drain_catalog_removals(progress.committed)? {
             return Err(basal_core::CoreError::Unavailable(
                 "catalog detach runs are still closing".into(),
             )
             .into());
         }
-        wire::ack_install(transport, &id)?;
-        rt.record_catalog_ack(progress.committed, &id)?;
+        match wire::ack_install(transport, &id) {
+            Ok(()) => {
+                rt.record_catalog_ack(progress.committed, &id)?;
+                findings
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .activation_blocked = None;
+            }
+            Err(error) if error.refusal_code() == Some("activation_blocked") => {
+                let mut health = findings.lock().unwrap_or_else(|p| p.into_inner());
+                health.activation_blocked = Some((
+                    Finding {
+                        generation: progress.committed,
+                        at_ms: rt.config().clock.now_ms(),
+                        kind: FindingKind::ActivationBlocked { generation_id: id },
+                    },
+                    status_revision,
+                ));
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
     Ok(())
 }
@@ -414,28 +519,35 @@ fn refresh(
     rt: &Runtime,
     transport: &dyn Transport,
     findings: &Mutex<Findings>,
+    status_revision: u64,
     wake_filer: impl FnOnce(),
 ) -> Result<(), Failure> {
     // On restart (or a lost reply), retry the same id from the committed
     // row. Do not fetch the old root bytes or reapply the transaction.
-    ack_pending(rt, transport)?;
+    // If activation was blocked, look for a replacement generation before retrying the ack.
+    ack_pending(rt, transport, findings, status_revision, true)?;
     let reply: GenerationRead = serde_json::from_value(wire::install_generation(transport)?)
         .map_err(|e| WireError::Unreadable(format!("install generation reply: {e}")))?;
+    let revoked = apply_pinned_status(rt, &reply)?;
     let already_bad = findings
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .bad_generation
         .as_ref()
         .is_some_and(|bad| reply.generation <= bad.generation);
-    if already_bad || reply.generation <= rt.catalog_progress()?.committed {
-        return Ok(());
-    }
+    let progress = rt.catalog_progress()?;
     let apply = || {
+        if already_bad || reply.generation <= progress.committed {
+            return Ok(Commit::Ignored);
+        }
         let Some(target) = target(&reply)? else {
             return Ok(Commit::Ignored);
         };
+        if progress.committed_id.as_deref() == Some(&target.generation_id) {
+            return Ok(Commit::Ignored);
+        }
         let roots = prepare_generation(rt, transport, &reply, target)?;
-        rt.commit_catalog_generation(reply.generation, &target.generation_id, &roots)
+        rt.commit_catalog_generation(reply.generation, &target.generation_id, &roots, &revoked)
             .map_err(|error| core_failure("", error))
     };
     let at_ms = rt.config().clock.now_ms();
@@ -453,7 +565,7 @@ fn refresh(
                 health.observation_changed = Some(Finding {
                     generation: reply.generation,
                     at_ms,
-                    field: None,
+                    kind: FindingKind::ObservationChanged,
                 });
             }
         }
@@ -462,19 +574,22 @@ fn refresh(
             health.bad_generation = Some(Finding {
                 generation: reply.generation,
                 at_ms,
-                field: Some(refusal.field),
+                kind: FindingKind::BadGeneration {
+                    field: refusal.field,
+                },
             });
             return Ok(());
         }
         Err(error) => return Err(error),
     }
-    ack_pending(rt, transport)
+    ack_pending(rt, transport, findings, status_revision, false)
 }
 
 #[derive(Default)]
 struct Pending {
     stopped: bool,
     wake: bool,
+    status_revision: u64,
 }
 
 #[derive(Default)]
@@ -485,8 +600,23 @@ pub(crate) struct Wake {
 
 impl Wake {
     pub(crate) fn marker(&self) {
-        self.pending.lock().unwrap_or_else(|p| p.into_inner()).wake = true;
-        self.changed.notify_one();
+        self.push(false);
+    }
+
+    fn push(&self, status_changed: bool) {
+        let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        pending.wake = true;
+        if status_changed {
+            pending.status_revision = pending.status_revision.wrapping_add(1);
+        }
+        self.changed.notify_all();
+    }
+
+    fn status_revision(&self) -> u64 {
+        self.pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .status_revision
     }
 
     fn wait(&self) -> bool {
@@ -499,20 +629,70 @@ impl Wake {
         !pending.stopped
     }
 
-    fn retry_after(&self, delay: Duration) -> bool {
+    fn backoff(&self, delay: Duration) -> std::sync::MutexGuard<'_, Pending> {
         let pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
-        let (mut pending, _) = self
-            .changed
+        self.changed
             .wait_timeout_while(pending, delay, |p| !p.stopped)
-            .unwrap_or_else(|p| p.into_inner());
+            .unwrap_or_else(|p| p.into_inner())
+            .0
+    }
+
+    fn retry_after(&self, delay: Duration) -> bool {
+        let mut pending = self.backoff(delay);
         pending.wake = false;
         !pending.stopped
+    }
+}
+
+fn follow_status(
+    transport: &dyn Transport,
+    wake: &Wake,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
+    let min_delay = Duration::from_millis(250);
+    let mut delay = min_delay;
+    let mut token: Option<String> = None;
+    while !*stop.borrow() {
+        match transport.open_catalog_status_watch(token.as_deref()) {
+            Ok(Some(mut stream)) => loop {
+                match stream.next(&mut stop) {
+                    Ok(Some(StatusNotice::Resync { token: next })) => {
+                        token = Some(next);
+                        delay = min_delay;
+                        wake.marker();
+                    }
+                    Ok(Some(StatusNotice::Changes { token: next })) => {
+                        delay = min_delay;
+                        if token.as_ref() != Some(&next) {
+                            token = Some(next);
+                            wake.push(true);
+                        }
+                    }
+                    Ok(None) => return,
+                    Err(error) => {
+                        tracing::debug!(?error, "Entorhinal catalog status watch ended");
+                        // A close can hide a change. Re-read the install set,
+                        // but wait for an actual status push to retry a refused ack.
+                        wake.marker();
+                        break;
+                    }
+                }
+            },
+            Ok(None) => return,
+            Err(error) => tracing::debug!(?error, "opening Entorhinal catalog status watch"),
+        }
+        if wake.backoff(delay).stopped {
+            return;
+        }
+        delay = (delay * 2).min(Duration::from_secs(30));
     }
 }
 
 pub(crate) struct Worker {
     wake: Arc<Wake>,
     thread: Option<std::thread::JoinHandle<()>>,
+    status_thread: Option<std::thread::JoinHandle<()>>,
+    status_stop: tokio::sync::watch::Sender<bool>,
 }
 
 impl Worker {
@@ -525,14 +705,26 @@ impl Worker {
         let wake = Arc::new(Wake::default());
         wake.marker(); // Startup also resumes a committed but unacknowledged activation.
         let thread_wake = wake.clone();
+        let status_wake = wake.clone();
+        let status_transport = transport.clone();
+        let (status_stop, stop) = tokio::sync::watch::channel(false);
+        let status_thread = std::thread::spawn(move || {
+            follow_status(status_transport.as_ref(), &status_wake, stop);
+        });
         let thread = std::thread::spawn(move || {
             while thread_wake.wait() {
                 let mut delay = Duration::from_millis(250);
-                while let Err(error) = refresh(&rt, transport.as_ref(), &findings, || {
-                    if let Some(filer) = &filer {
-                        let _ = filer.try_send(());
-                    }
-                }) {
+                while let Err(error) = refresh(
+                    &rt,
+                    transport.as_ref(),
+                    &findings,
+                    thread_wake.status_revision(),
+                    || {
+                        if let Some(filer) = &filer {
+                            let _ = filer.try_send(());
+                        }
+                    },
+                ) {
                     tracing::debug!(target: "catalog_consumer", ?error, ?delay, "retrying install target read or acknowledgement");
                     if !thread_wake.retry_after(delay) {
                         return;
@@ -544,6 +736,8 @@ impl Worker {
         Self {
             wake,
             thread: Some(thread),
+            status_thread: Some(status_thread),
+            status_stop,
         }
     }
 
@@ -554,13 +748,17 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        let _ = self.status_stop.send(true);
         self.wake
             .pending
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .stopped = true;
-        self.wake.changed.notify_one();
+        self.wake.changed.notify_all();
         if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        if let Some(thread) = self.status_thread.take() {
             let _ = thread.join();
         }
     }

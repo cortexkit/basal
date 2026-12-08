@@ -34,6 +34,8 @@ fn roots(rt: &Runtime, generation: i64, root: Option<(u32, u32, bool)>) -> Commi
         rt.prepare_catalog_root(Root {
             item_id: format!("item-{version}"),
             incarnation: "fixture".into(),
+            catalog_semver: format!("{version}.0.0"),
+            archive_sha256: "00".repeat(32),
             package: PACKAGE.into(),
             version,
             script: "return 1;".into(),
@@ -44,6 +46,7 @@ fn roots(rt: &Runtime, generation: i64, root: Option<(u32, u32, bool)>) -> Commi
         generation,
         &format!("generation-{generation}"),
         prepared.as_slice(),
+        &[],
     )
     .unwrap()
 }
