@@ -313,7 +313,10 @@ fn catalog_migration_71_upgrades_populated_store_and_reopens_unchanged() {
     let path = dir.join("core.db");
     let observer = populated_v70(&path);
     let store = Store::open(&path, Durability::throwaway()).unwrap();
-    assert_eq!(schema_number(&observer), 71);
+    assert_eq!(
+        schema_number(&observer),
+        MIGRATIONS.last().unwrap().version as i64
+    );
     let objects = observer
         .prepare("SELECT name FROM sqlite_schema WHERE type='table' AND (name LIKE 'catalog_%' OR name='package_catalog_card_approvals') ORDER BY name")
         .unwrap()
