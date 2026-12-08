@@ -136,7 +136,7 @@ impl Transport for CardPeer {
                 })
             }
             ("claustrum", "secret.revoke_flow_grants") => {
-                unlocked(&self.db);
+                assert_not_in_store_write();
                 self.revokes.lock().unwrap().push(params);
                 Ok(json!({"status":"revoked","grants":1}))
             }
@@ -343,7 +343,7 @@ fn turn_off(module: &Module, generation: i64) -> OpResult {
 fn catalog_copy_turn_off_supersedes_first_use_without_a_flow() {
     let f = Fixture::new();
     install_with_stored_secret(&f);
-    let peer = Arc::new(CardPeer::new(&f.catalog.db));
+    let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
     let consent = Arc::new(CoreConsent::new(peer.clone()));
     let host = Arc::new(RevokeHost::default());
     let f = reopen(f, consent.clone(), host.clone(), false);
@@ -404,7 +404,7 @@ fn catalog_copy_turn_off_keeps_grant_and_values_until_same_version_reapproval() 
         &f,
         "const n = (await kv.get('count')) ?? 0; await kv.set('count', n+1); return n+1;",
     );
-    let peer = Arc::new(CardPeer::new(&f.catalog.db));
+    let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
     let consent = Arc::new(CoreConsent::new(peer.clone()));
     let host = Arc::new(RevokeHost::default());
     let f = reopen(f, consent.clone(), host.clone(), true);
@@ -499,7 +499,7 @@ fn catalog_copy_old_run_uses_its_attested_grant_after_same_version_reapproval() 
         &f,
         "return await net.fetch('https://api.example.com/data', {secret:'example-key'}).catch(error => error.data.code);",
     );
-    let peer = Arc::new(CardPeer::new(&f.catalog.db));
+    let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
     let consent = Arc::new(CoreConsent::new(peer.clone()));
     let describe_peer = peer.clone();
     let ops = Arc::new(
@@ -593,7 +593,7 @@ fn catalog_copy_sticky_vault_refusal_retries_after_turn_off_or_new_version() {
         install_with_stored_secret(&f);
         let peer = Arc::new(CardPeer {
             refuse: true,
-            ..CardPeer::new(&f.catalog.db)
+            ..CardPeer::new(&f.entorhinal.db)
         });
         let consent = Arc::new(CoreConsent::new(peer.clone()));
         let f = reopen(f, consent, Arc::new(MockHost::new()), false);
@@ -658,7 +658,7 @@ fn next_copy_event(module: &Module, expected: Value, vector_name: Option<&str>) 
 fn catalog_copy_changed_events_are_ordered_inline_and_skip_replays() {
     let f = Fixture::new();
     install(&f, manifest(1), "return 1;");
-    let peer = Arc::new(CardPeer::new(&f.catalog.db));
+    let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
     let consent = Arc::new(CoreConsent::new(peer.clone()));
     let f = reopen(f, consent.clone(), Arc::new(MockHost::new()), false);
     let pending = ensure(&f.module, ensure_params(1)).unwrap();
