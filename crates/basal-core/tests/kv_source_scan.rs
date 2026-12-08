@@ -988,7 +988,9 @@ fn production_kv_reads_are_run_local() {
             ("fingerprint", 2),
             ("encode", 3),
             ("clear_old_copy", 1),
-            ("write_staged", 2),
+            // The third is the record-kind check that skips carried values
+            // of a catalog copy imported as removed.
+            ("write_staged", 3),
             ("belongs_to_agent", 1),
             ("check", 1),
         ]),
