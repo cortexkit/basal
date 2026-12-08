@@ -5,6 +5,9 @@ use basal_host::{
 };
 use basal_proto::{CallKind, JsonText, Primitive};
 
+#[path = "catalog_phone_tests.rs"]
+mod phone;
+
 fn generation(f: &Fixture, number: i64, manifest: Value, script: &str) {
     let version = manifest["version"].as_u64().unwrap();
     f.generation(

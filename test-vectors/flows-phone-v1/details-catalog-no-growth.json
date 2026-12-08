@@ -1,0 +1,79 @@
+{
+  "approval": {
+    "card_id": "card:example--flow-watch_fa0c99df808d3088:v1:0a36da0e3435459b:a1",
+    "from_version": 2,
+    "kind": "flow_install",
+    "via": "no_growth"
+  },
+  "audience": null,
+  "disabled": null,
+  "flow_id": "example--flow-watch_fa0c99df808d3088",
+  "installs": [
+    {
+      "approval": {
+        "card_id": "card:example--flow-watch_fa0c99df808d3088:v1:0a36da0e3435459b:a1",
+        "from_version": 2,
+        "kind": "flow_install",
+        "via": "no_growth"
+      },
+      "code_hash": "badbe4437abee4abe642392ec9f6b79276e79ebc86bb547acffb17c93e99e2a2",
+      "decided_at_ms": 24000,
+      "requested_at_ms": 24000,
+      "requested_by": "agent_0123456789abcdef",
+      "state": "approved",
+      "version": 3
+    },
+    {
+      "approval": {
+        "card_id": "card:example--flow-watch_fa0c99df808d3088:v1:0a36da0e3435459b:a1",
+        "from_version": 1,
+        "kind": "flow_install",
+        "via": "no_growth"
+      },
+      "code_hash": "4986def47c1166e7e3e334f9f4fa79ac09b397d8a6f6b92b9367fa7842e78369",
+      "decided_at_ms": 23000,
+      "requested_at_ms": 23000,
+      "requested_by": "agent_0123456789abcdef",
+      "state": "approved",
+      "version": 2
+    },
+    {
+      "approval": {
+        "card_id": "card:example--flow-watch_fa0c99df808d3088:v1:0a36da0e3435459b:a1",
+        "kind": "flow_install"
+      },
+      "code_hash": "0a36da0e3435459ba31a4836b147141e722b475dfbafec8fdb523ebb8023a2af",
+      "decided_at_ms": 22000,
+      "requested_at_ms": 21000,
+      "requested_by": "agent_0123456789abcdef",
+      "state": "approved",
+      "version": 1
+    }
+  ],
+  "last_run": null,
+  "made_by": {
+    "kind": "module",
+    "module": "prefrontal"
+  },
+  "manifest": {
+    "changes": "The catalog fixture has a new version.",
+    "explanation": "An automation for checking the install target. It does not run when installed.",
+    "id": "example--flow-watch",
+    "purpose": "Review or install a catalog flow",
+    "title": "Catalog v3",
+    "trigger": {
+      "schedule": {
+        "interval": "1m"
+      }
+    },
+    "version": 3
+  },
+  "owner": "agent_0123456789abcdef",
+  "params": {},
+  "purpose": "Review or install a catalog flow",
+  "runs": [],
+  "state": "enabled",
+  "title": "Catalog v3",
+  "trigger": "every 1 minute",
+  "version": 3
+}
