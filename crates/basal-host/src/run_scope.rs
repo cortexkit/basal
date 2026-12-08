@@ -47,8 +47,8 @@ pub struct Open {
     pub invoking_scope: Scope,
     pub run_id: String,
     pub expires_at_ms: i64,
-    /// The provider key of the call that started the program, so core can
-    /// resolve user-message tags relative to that call.
+    /// The provider key of the `codemode` call that started the program, so
+    /// prefrontal can resolve user-message tags relative to that call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outer_call_key: Option<String>,
 }
