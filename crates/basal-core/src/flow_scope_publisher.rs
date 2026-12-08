@@ -37,8 +37,13 @@ pub(crate) struct ScopeProgress {
 #[derive(Default)]
 pub struct ScopePublisher {
     connection: Option<u64>,
-    published: BTreeMap<String, ScopeRecord>,
+    published: BTreeMap<String, Published>,
     busy_passes: u8,
+}
+
+struct Published {
+    record: ScopeRecord,
+    route: String,
 }
 
 struct Head {
@@ -403,10 +408,10 @@ impl ScopePublisher {
     fn matches_published(&self, heads: &[(Candidate, HeadScope)]) -> bool {
         self.published.len() == heads.len()
             && heads.iter().all(|(source, head)| {
-                let reference = format!("{}/{}", head.reference(), source.incarnation);
-                self.published
-                    .get(&reference)
-                    .is_some_and(|current| *current == head.record(reference, current.scope_epoch))
+                let reference = head_reference(source, head);
+                self.published.get(&reference).is_some_and(|current| {
+                    current.record == head.record(reference, current.record.scope_epoch)
+                })
             })
     }
 
@@ -451,7 +456,7 @@ impl ScopePublisher {
                 if self
                     .published
                     .get(&reference)
-                    .is_none_or(|head| head.scope_epoch != epoch)
+                    .is_none_or(|head| head.record.scope_epoch != epoch)
                 {
                     return Ok(false);
                 }
@@ -482,6 +487,18 @@ fn store_unavailable(error: CoreError) -> ScopeIssue {
 
 type ActiveSession = (String, u64, String, u64, Option<i64>);
 
+fn head_reference(source: &Candidate, scope: &HeadScope) -> String {
+    let reference = format!("{}/{}", scope.reference(), source.incarnation);
+    // The ref already contains the install id. A catalog update that does
+    // not widen permissions can reuse a grant, but every version still needs
+    // its own daemon stamp for the admitted code hash and version.
+    if source.catalog {
+        format!("{reference}/v{}", source.version)
+    } else {
+        reference
+    }
+}
+
 fn active_sessions(conn: &Connection) -> Result<Vec<ActiveSession>> {
     Ok(conn.prepare("SELECT ref,epoch,install_id,incarnation,expires_at_ms FROM flow_scope_sessions WHERE ended_at_ms IS NULL")?
         .query_map([], |row| Ok((row.get(0)?,crate::store::read_unsigned(row, 1)?,row.get(2)?, crate::store::read_unsigned(row, 3)?,row.get(4)?)))?
@@ -504,7 +521,7 @@ fn plan(
     let heads = heads
         .into_iter()
         .map(|(source, scope)| {
-            let reference = format!("{}/{}", scope.reference(), source.incarnation);
+            let reference = head_reference(&source, &scope);
             (reference, (source, scope))
         })
         .collect::<BTreeMap<_, _>>();
@@ -578,7 +595,11 @@ impl ScopePublisher {
                         .ends
                         .iter()
                         .any(|end| end.scope_ref == head.record.scope_ref)
-                        && self.published.get(&head.record.scope_ref) != Some(&head.record))
+                        && self
+                            .published
+                            .get(&head.record.scope_ref)
+                            .map(|p| &p.record)
+                            != Some(&head.record))
             })
             .map(|head| head.record.clone())
             .collect::<Vec<_>>();
@@ -597,12 +618,8 @@ impl ScopePublisher {
             }).map_err(store_unavailable)?;
         }
         for end in &plan.ends {
-            if let Some(record) = self.published.remove(&end.scope_ref)
-                && let (Some(flow), Some(version)) =
-                    (record.attributes.flow_id, record.attributes.flow_version)
-                && let Ok(version) = u32::try_from(version)
-            {
-                rt.configure_flow_version(&flow, version, None);
+            if let Some(published) = self.published.remove(&end.scope_ref) {
+                rt.configure_route(&published.route, None);
             }
         }
         for result in results {
@@ -626,7 +643,7 @@ impl ScopePublisher {
                 plan.issues
                     .push((issue, head.source.required || authority_missing));
                 self.published.remove(&result.scope_ref);
-                rt.configure_flow_version(&head.source.flow, head.source.version, None);
+                rt.configure_route(&head.source.route_key(), None);
                 continue;
             }
             let now = rt.config.clock.now_ms();
@@ -638,7 +655,13 @@ impl ScopePublisher {
             let current = rt
                 .store()
                 .read(|conn| {
-                    let live = source::one(conn, now, &head.source.flow, head.source.version)?;
+                    let live = source::one(
+                        conn,
+                        now,
+                        &head.source.flow,
+                        head.source.version,
+                        head.source.catalog_install(),
+                    )?;
                     Ok(live.is_some_and(|live| {
                         live.install == head.source.install
                             && live.incarnation == head.source.incarnation
@@ -646,12 +669,15 @@ impl ScopePublisher {
                 })
                 .map_err(store_unavailable)?;
             if current {
-                rt.configure_flow_version_locked(
-                    &head.source.flow,
-                    head.source.version,
-                    Some(registered(&head.record)),
+                let route = head.source.route_key();
+                rt.configure_route_locked(&route, Some(registered(&head.record)));
+                self.published.insert(
+                    result.scope_ref,
+                    Published {
+                        route,
+                        record: head.record.clone(),
+                    },
                 );
-                self.published.insert(result.scope_ref, head.record.clone());
             }
         }
         rt.shared.signal.bump();

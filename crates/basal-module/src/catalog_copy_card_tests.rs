@@ -22,6 +22,8 @@ struct CardPeer {
     db: PathBuf,
     requests: Mutex<Vec<Value>>,
     vault: Mutex<Vec<Value>>,
+    secret_uses: Mutex<Vec<Value>>,
+    revokes: Mutex<Vec<Value>>,
     answers: Mutex<Vec<Value>>,
     scopes: Mutex<Vec<ScopeRecord>>,
     ends: Mutex<Vec<ScopeEnd>>,
@@ -37,6 +39,8 @@ impl CardPeer {
             db: db.into(),
             requests: Mutex::default(),
             vault: Mutex::default(),
+            secret_uses: Mutex::default(),
+            revokes: Mutex::default(),
             answers: Mutex::default(),
             scopes: Mutex::default(),
             ends: Mutex::default(),
@@ -58,6 +62,29 @@ impl CardPeer {
         }
         self.answers.lock().unwrap().push(record.clone());
         record
+    }
+
+    fn describe(
+        &self,
+        owner: &subc_protocol::Principal,
+        reference: &str,
+    ) -> Result<basal_host::ScopeDescription, basal_host::ScopeDescribeError> {
+        assert!(
+            !self
+                .ends
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.scope_ref == reference)
+        );
+        let scopes = self.scopes.lock().unwrap();
+        let record = scopes
+            .iter()
+            .find(|r| r.scope_ref == reference)
+            .expect("published head");
+        Ok(serde_json::from_value(json!({"status":"live","scope_epoch":record.scope_epoch,"daemon_incarnation":"test",
+            "owner_synced":true,"owner_configured":true,"scope":{"owner":owner,"ref":reference,
+            "scope_epoch":record.scope_epoch,"kind":"head","owner_authorized":true,"attributes":record.attributes}})).unwrap())
     }
 }
 
@@ -99,6 +126,20 @@ impl Transport for CardPeer {
 
     fn management(&self, module: &str, method: &str, params: Value) -> Result<Value, WireError> {
         match (module, method) {
+            ("claustrum", "secret.use") => {
+                self.secret_uses.lock().unwrap().push(params);
+                // Stop after observing the attested vault request; the test
+                // needs neither a live credential nor an external HTTP call.
+                Err(WireError::Refused {
+                    code: "fixture_vault_refusal".into(),
+                    message: "fixture".into(),
+                })
+            }
+            ("claustrum", "secret.revoke_flow_grants") => {
+                unlocked(&self.db);
+                self.revokes.lock().unwrap().push(params);
+                Ok(json!({"status":"revoked","grants":1}))
+            }
             ("claustrum", "secret.request_flow_approval") => {
                 unlocked(&self.db);
                 let id = params["flow"]["install_id"].as_str().unwrap();
@@ -203,7 +244,10 @@ fn count(module: &Module, table: &str) -> i64 {
 }
 
 fn install_with_stored_secret(f: &Fixture) {
-    let script = "return 1;";
+    install_secret_script(f, "return 1;");
+}
+
+fn install_secret_script(f: &Fixture, script: &str) {
     let mut manifest = manifest(1);
     install(f, manifest.clone(), script);
     // Published manifests cannot name vault entries. Seed an already bound
@@ -285,6 +329,416 @@ fn only_revokes(module: &Module, host: &RevokeHost, ids: &[&str]) {
         assert_eq!(delivered, ids.len() as i64, "grants:0 is an answered revoke");
         Ok(())
     }).unwrap();
+}
+
+fn turn_off(module: &Module, generation: i64) -> OpResult {
+    module.handle(
+        &Caller::Core,
+        "flow.instance.remove",
+        ensure_params(generation),
+    )
+}
+
+#[test]
+fn catalog_copy_turn_off_supersedes_first_use_without_a_flow() {
+    let f = Fixture::new();
+    install_with_stored_secret(&f);
+    let peer = Arc::new(CardPeer::new(&f.catalog.db));
+    let consent = Arc::new(CoreConsent::new(peer.clone()));
+    let host = Arc::new(RevokeHost::default());
+    let f = reopen(f, consent.clone(), host.clone(), false);
+    let pending = ensure(&f.module, ensure_params(1)).unwrap();
+    let card = filed(&f.module, &pending);
+    let old = read_state(&f.module, card).1;
+
+    assert_eq!(count(&f.module, "flows"), 0);
+    assert_eq!(
+        turn_off(&f.module, 1).unwrap_err().code,
+        "generation_conflict"
+    );
+    let off = turn_off(&f.module, 2).unwrap();
+    assert_eq!(turn_off(&f.module, 2).unwrap(), off);
+    f.module
+        .rt
+        .store()
+        .read(|c| {
+            let announced: (String, i64) = c.query_row(
+                "SELECT json_extract(event_state,'$.state'),event_seq FROM catalog_copies",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(announced, ("not_installed".into(), 2));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        ensure(&f.module, ensure_params(2)).unwrap_err().code,
+        "generation_conflict"
+    );
+    assert_eq!(read_state(&f.module, card).0, "superseded");
+    only_revokes(&f.module, &host, &[&old]);
+    peer.answer(1, Some("approve"));
+    consent.poll_once().unwrap();
+    assert_eq!(count(&f.module, "flows"), 0);
+    assert_eq!(count(&f.module, "catalog_use_calls"), 0);
+    only_revokes(&f.module, &host, &[&old, &old]);
+
+    let fresh = ensure(&f.module, ensure_params(3)).unwrap();
+    let fresh = filed(&f.module, &fresh);
+    assert_ne!(card, fresh);
+    assert_ne!(old, read_state(&f.module, fresh).1);
+    peer.answer(2, Some("approve"));
+    consent.poll_once().unwrap();
+    assert_eq!(
+        ensure(&f.module, ensure_params(4)).unwrap()["state"],
+        "ensured"
+    );
+    assert_eq!(count(&f.module, "catalog_use_calls"), 1);
+    only_revokes(&f.module, &host, &[&old, &old]);
+}
+
+#[test]
+fn catalog_copy_turn_off_keeps_grant_and_values_until_same_version_reapproval() {
+    let f = Fixture::new();
+    install_secret_script(
+        &f,
+        "const n = (await kv.get('count')) ?? 0; await kv.set('count', n+1); return n+1;",
+    );
+    let peer = Arc::new(CardPeer::new(&f.catalog.db));
+    let consent = Arc::new(CoreConsent::new(peer.clone()));
+    let host = Arc::new(RevokeHost::default());
+    let f = reopen(f, consent.clone(), host.clone(), true);
+    let authority: Arc<dyn Transport> = peer.clone();
+    f.module.rt.start_flow_scope_authority(&authority);
+    let mut publisher = basal_core::flow_scope::ScopePublisher::default();
+    let pending = ensure(&f.module, ensure_params(1)).unwrap();
+    let flow = pending["flow_id"].as_str().unwrap();
+    let card = filed(&f.module, &pending);
+    let old = read_state(&f.module, card).1;
+    peer.answer(1, Some("approve"));
+    consent.poll_once().unwrap();
+    assert!(!publisher.reconcile(&f.module.rt, peer.as_ref()));
+    let run1 = admit(&f.module, flow, "before-turn-off");
+    f.module.engine.run_until_idle(50).unwrap();
+    assert_eq!(f.module.rt.run(&run1).unwrap().result.as_deref(), Some("1"));
+
+    assert_eq!(turn_off(&f.module, 2).unwrap()["removed"], true);
+    let fresh = ensure(&f.module, ensure_params(3)).unwrap();
+    let fresh_card = filed(&f.module, &fresh);
+    let new = read_state(&f.module, fresh_card).1;
+    assert_ne!(old, new);
+    only_revokes(&f.module, &host, &[]);
+    f.module
+        .rt
+        .store()
+        .read(|c| {
+            let calls = c
+                .prepare("SELECT call FROM catalog_use_calls ORDER BY use_rev")?
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(calls, ["set", "clear"]);
+            let serving: String =
+                c.query_row("SELECT serving_install_id FROM catalog_copies", [], |r| {
+                    r.get(0)
+                })?;
+            assert_eq!(serving, old);
+            Ok(())
+        })
+        .unwrap();
+
+    peer.answer(2, Some("approve"));
+    consent.poll_once().unwrap();
+    only_revokes(&f.module, &host, &[&old]);
+    assert!(!publisher.reconcile(&f.module.rt, peer.as_ref()));
+    let run2 = admit(&f.module, flow, "after-turn-off");
+    f.module.engine.run_until_idle(50).unwrap();
+    assert_eq!(f.module.rt.run(&run2).unwrap().result.as_deref(), Some("2"));
+    assert_eq!(pinned_install(&f.module, &run1), old);
+    assert_eq!(pinned_install(&f.module, &run2), new);
+    assert_eq!(count(&f.module, "catalog_use_calls"), 3);
+}
+
+fn admit(module: &Module, flow: &str, trigger: &str) -> String {
+    let outcome = module
+        .rt
+        .admit_trigger(
+            flow,
+            trigger,
+            basal_proto::JsonText::new("{}".to_owned()).unwrap(),
+        )
+        .unwrap();
+    let basal_core::admission::Admission::Admitted { run_id } = outcome else {
+        panic!("expected admission: {outcome:?}");
+    };
+    run_id
+}
+
+fn pinned_install(module: &Module, run: &str) -> String {
+    module
+        .rt
+        .store()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT install_id FROM catalog_run_installs WHERE run_id=?1",
+                [run],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap()
+}
+
+#[test]
+fn catalog_copy_old_run_uses_its_attested_grant_after_same_version_reapproval() {
+    use basal_host::{
+        core_host::CoreHost,
+        routing::{ModuleOpsHost, RoutingHost},
+        subc_catalog::SubcCatalog,
+    };
+    let f = Fixture::new();
+    install_secret_script(
+        &f,
+        "return await net.fetch('https://api.example.com/data', {secret:'example-key'}).catch(error => error.data.code);",
+    );
+    let peer = Arc::new(CardPeer::new(&f.catalog.db));
+    let consent = Arc::new(CoreConsent::new(peer.clone()));
+    let describe_peer = peer.clone();
+    let ops = Arc::new(
+        ModuleOpsHost::new(peer.clone(), Arc::new(SubcCatalog::new(peer.clone())))
+            .with_test_scope_describer(Box::new(move |owner, reference| {
+                describe_peer.describe(owner, reference)
+            })),
+    );
+    let host = Arc::new(RoutingHost::new(ops, Arc::new(CoreHost::new(peer.clone()))));
+    let f = reopen(f, consent.clone(), host, true);
+    let authority: Arc<dyn Transport> = peer.clone();
+    f.module.rt.start_flow_scope_authority(&authority);
+    let mut publisher = basal_core::flow_scope::ScopePublisher::default();
+    let pending = ensure(&f.module, ensure_params(1)).unwrap();
+    let flow = pending["flow_id"].as_str().unwrap();
+    let card = filed(&f.module, &pending);
+    let old = read_state(&f.module, card).1;
+    peer.answer(1, Some("approve"));
+    consent.poll_once().unwrap();
+    assert!(!publisher.reconcile(&f.module.rt, peer.as_ref()));
+    let old_ref = peer.scopes.lock().unwrap()[0].scope_ref.clone();
+    let run1 = admit(&f.module, flow, "old-grant");
+    assert_eq!(pinned_install(&f.module, &run1), old);
+
+    // Keep the admitted run alive across the approval. Use an update attempt
+    // at the same version: the ordinary turn-off path cancels admitted runs.
+    let fresh = format!("{}a2", card.strip_suffix("a1").unwrap());
+    let new = "install-fixture-replacement";
+    f.module.rt.store().write(|tx| {
+        tx.execute("UPDATE catalog_copies SET update_version=1 WHERE flow_id=?1", [flow])?;
+        tx.execute("INSERT INTO catalog_copy_cards(flow_id,version,attempt,card_id,origin,code_hash,install_id,intent_seq,state,author,created_at)
+            SELECT flow_id,version,2,?2,'update',code_hash,?3,intent_seq,'pending',author,created_at FROM catalog_copy_cards WHERE card_id=?1",
+            rusqlite::params![card, fresh, new])?;
+        Ok(())
+    }).unwrap();
+    f.module.wake_catalog_filer();
+    wait_for(|| read_state(&f.module, &fresh).2);
+    let answer = peer.answer(2, Some("approve"));
+    consent.poll_once().unwrap();
+    f.module.rt.drain_secret_revocations().unwrap();
+    assert!(peer.revokes.lock().unwrap().is_empty());
+    assert!(!publisher.reconcile(&f.module.rt, peer.as_ref()));
+    assert_eq!(peer.scopes.lock().unwrap().len(), 2);
+    assert!(peer.ends.lock().unwrap().is_empty());
+
+    f.module.engine.run_until_idle(50).unwrap();
+    assert_eq!(
+        peer.secret_uses.lock().unwrap()[0]["stamp"]["attributes"]["flow_install_id"],
+        old
+    );
+    let run2 = admit(&f.module, flow, "new-grant");
+    assert_eq!(pinned_install(&f.module, &run2), new);
+    f.module.rt.config().clock.advance(1_000);
+    f.module.rt.drain_secret_revocations().unwrap();
+    assert_eq!(
+        *peer.revokes.lock().unwrap(),
+        [json!({"flow_install_id":old})]
+    );
+    assert!(!publisher.reconcile(&f.module.rt, peer.as_ref()));
+    assert_eq!(
+        peer.ends
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|end| end.scope_ref.as_str())
+            .collect::<Vec<_>>(),
+        [old_ref]
+    );
+    assert!(
+        f.module
+            .rt
+            .answer_install_on(
+                &basal_host::DecisionPath::Consent("cingulate".into()),
+                &record_as_answer(&answer)
+            )
+            .unwrap()
+    );
+    f.module.rt.drain_secret_revocations().unwrap();
+    assert_eq!(peer.revokes.lock().unwrap().len(), 1);
+    f.module.engine.run_until_idle(50).unwrap();
+    assert_eq!(
+        peer.secret_uses.lock().unwrap()[1]["stamp"]["attributes"]["flow_install_id"],
+        new
+    );
+}
+
+#[test]
+fn catalog_copy_sticky_vault_refusal_retries_after_turn_off_or_new_version() {
+    for new_version in [false, true] {
+        let f = Fixture::new();
+        install_with_stored_secret(&f);
+        let peer = Arc::new(CardPeer {
+            refuse: true,
+            ..CardPeer::new(&f.catalog.db)
+        });
+        let consent = Arc::new(CoreConsent::new(peer.clone()));
+        let f = reopen(f, consent, Arc::new(MockHost::new()), false);
+        let pending = ensure(&f.module, ensure_params(1)).unwrap();
+        let card = pending["card_id"].as_str().unwrap();
+        wait_for(|| read_state(&f.module, card).0 == "refused");
+        assert_eq!(
+            ensure(&f.module, ensure_params(2)).unwrap_err().code,
+            "secret_vault_choice_required"
+        );
+        assert_eq!(peer.vault.lock().unwrap().len(), 1);
+        if new_version {
+            f.generation(2, vec![f.version(NAME, "2.0.0", manifest(2), "return 2;")]);
+            f.apply().unwrap();
+            // Generation processing files the replacement without an ensure.
+            wait_for(|| !peer.requests.lock().unwrap().is_empty());
+            let fresh = ensure(&f.module, ensure_params(2)).unwrap();
+            assert_ne!(filed(&f.module, &fresh), card);
+        } else {
+            turn_off(&f.module, 2).unwrap();
+            let fresh = ensure(&f.module, ensure_params(3)).unwrap();
+            let fresh = fresh["card_id"].as_str().unwrap();
+            assert_ne!(fresh, card);
+            wait_for(|| read_state(&f.module, fresh).0 == "refused");
+            assert_eq!(peer.vault.lock().unwrap().len(), 2);
+        }
+        assert_eq!(count(&f.module, "catalog_copy_cards"), 2);
+    }
+}
+
+fn copy_bus_events(module: &Module) -> Vec<basal_core::bus_outbox::BusEvent> {
+    module
+        .rt
+        .pending_bus_events(64)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.name == basal_core::bus_outbox::FLOW_COPY_CHANGED)
+        .collect()
+}
+
+fn copy_bus_body(event: &basal_core::bus_outbox::BusEvent) -> Value {
+    serde_json::from_str(&event.body).unwrap()
+}
+
+fn next_copy_event(module: &Module, expected: Value, vector_name: Option<&str>) {
+    let events = copy_bus_events(module);
+    assert_eq!(events.len(), 1, "one eligible copy event");
+    let event = &events[0];
+    assert_eq!(event.reader, None);
+    let body = copy_bus_body(event);
+    assert_eq!(body, expected);
+    if let Some(name) = vector_name {
+        vector(
+            name,
+            &json!({"subject":format!("ck.account.event.basal.{}.v1", event.name),"body":body}),
+        );
+    }
+    module.rt.bus_event_published(event).unwrap();
+}
+
+#[test]
+fn catalog_copy_changed_events_are_ordered_inline_and_skip_replays() {
+    let f = Fixture::new();
+    install(&f, manifest(1), "return 1;");
+    let peer = Arc::new(CardPeer::new(&f.catalog.db));
+    let consent = Arc::new(CoreConsent::new(peer.clone()));
+    let f = reopen(f, consent.clone(), Arc::new(MockHost::new()), false);
+    let pending = ensure(&f.module, ensure_params(1)).unwrap();
+    let card = filed(&f.module, &pending);
+    let flow = pending["flow_id"].as_str().unwrap();
+    let state = |state: &str, seq: i64, data: Option<(&str, Value)>| {
+        let mut body =
+            json!({"flow_id":flow,"package":ID,"agent_id":AGENT,"state":state,"seq":seq});
+        if let Some((key, value)) = data {
+            body[key] = value;
+        }
+        body
+    };
+    assert_eq!(ensure(&f.module, ensure_params(1)).unwrap(), pending);
+    assert_eq!(
+        ensure(&f.module, ensure_params(2)).unwrap()["card_id"],
+        card
+    );
+    let events = copy_bus_events(&f.module);
+    assert_eq!(events.len(), 1);
+    f.module.rt.bus_event_retry(&events[0]).unwrap();
+    peer.answer(1, Some("decline"));
+    consent.poll_once().unwrap();
+    assert!(
+        copy_bus_events(&f.module).is_empty(),
+        "decline cannot overtake the backoff for pending"
+    );
+    f.module.rt.config().clock.advance(250);
+    assert_eq!(
+        copy_bus_events(&f.module)[0].message_id,
+        events[0].message_id
+    );
+    next_copy_event(
+        &f.module,
+        state("pending", 1, Some(("card_id", json!(card)))),
+        Some("flow-copy-changed-pending.json"),
+    );
+    next_copy_event(
+        &f.module,
+        state("declined", 2, Some(("card_id", json!(card)))),
+        Some("flow-copy-changed-declined.json"),
+    );
+
+    let fresh = ensure(&f.module, ensure_params(3)).unwrap();
+    let fresh = filed(&f.module, &fresh);
+    next_copy_event(
+        &f.module,
+        state("pending", 3, Some(("card_id", json!(fresh)))),
+        None,
+    );
+    peer.answer(2, Some("approve"));
+    consent.poll_once().unwrap();
+    next_copy_event(
+        &f.module,
+        state("ensured", 4, Some(("version", json!(1)))),
+        Some("flow-copy-changed-ensured.json"),
+    );
+    assert_eq!(
+        ensure(&f.module, ensure_params(4)).unwrap()["state"],
+        "ensured"
+    );
+    assert!(copy_bus_events(&f.module).is_empty());
+
+    f.generation(2, vec![]);
+    f.apply().unwrap();
+    next_copy_event(
+        &f.module,
+        state("not_installed", 5, None),
+        Some("flow-copy-changed-not_installed.json"),
+    );
+    assert_eq!(
+        ensure(&f.module, ensure_params(5)).unwrap()["state"],
+        "not_installed"
+    );
+    let off = turn_off(&f.module, 6).unwrap();
+    assert_eq!(turn_off(&f.module, 6).unwrap(), off);
+    assert!(
+        copy_bus_events(&f.module).is_empty(),
+        "off while not installed changes no visible state"
+    );
 }
 
 #[test]

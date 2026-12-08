@@ -50,7 +50,7 @@ impl CallPreparation<'_> {
             .flow_version
             .ok_or_else(|| Refusal::denied("core calls require an installed version"))?;
         self.rt
-            .sink_identity(&self.run.flow_id, version)
+            .sink_identity(&self.run.flow_id, version, &self.run.run_id)
             .map_err(|error| Refusal::denied(error.to_string()))?
             .ok_or_else(|| Refusal::denied("core calls require an approved install identity"))
     }
@@ -326,13 +326,14 @@ impl CallPreparation<'_> {
             ));
         }
         if !matches!(call.kind, CallKind::OpFor { .. }) {
+            let route = self
+                .rt
+                .run_route(&self.run.flow_id, self.run.flow_version, &self.run.run_id)
+                .map_err(|error| Refusal::denied(error.to_string()))?;
             self.rt
                 .shared
                 .host
-                .provider_ready(
-                    &basal_host::flow_scope::route_key(&self.run.flow_id, self.run.flow_version),
-                    &call.kind,
-                )
+                .provider_ready(&route, &call.kind)
                 .map_err(|refusal| {
                     let mut rejected = Refusal::new(refusal.reason.as_str(), refusal.message());
                     rejected.module = Some(refusal.provider);

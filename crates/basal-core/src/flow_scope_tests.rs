@@ -467,7 +467,7 @@ fn scope_publisher_reads_and_persists_outside_wire_and_only_activates_configured
             .flow_head_slots
             .lock()
             .unwrap()
-            .contains(&("other".into(), 1))
+            .contains(&basal_host::flow_scope::flow_route_key("other", 1))
     );
     let initial = {
         let sent = daemon.sent.lock().unwrap();

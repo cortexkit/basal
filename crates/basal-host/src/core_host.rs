@@ -392,6 +392,18 @@ impl Host for CoreHost {
         }
     }
     fn dispatch(&self, request: &CallRequest) -> Result<Dispatched, TransportError> {
+        self.dispatch_classified_on_route(
+            request,
+            self.classify(&request.kind),
+            &request.route_key(),
+        )
+    }
+    fn dispatch_classified_on_route(
+        &self,
+        request: &CallRequest,
+        _class: CallClass,
+        route: &str,
+    ) -> Result<Dispatched, TransportError> {
         let (p, op) = match request.kind {
             CallKind::Primitive(Primitive::SinkDigest) => (Primitive::SinkDigest, "sink.digest"),
             CallKind::Primitive(Primitive::SinkStatus) => (Primitive::SinkStatus, "sink.status"),
@@ -471,8 +483,7 @@ impl Host for CoreHost {
                 && p != Primitive::Facts
                 && self.transport.supports_flow_authority()
             {
-                self.transport
-                    .management_for_flow(&request.route_key(), CORE, op, v)
+                self.transport.management_for_flow(route, CORE, op, v)
             } else {
                 self.transport.management(CORE, op, v)
             };

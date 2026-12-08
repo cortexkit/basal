@@ -4,6 +4,7 @@ use basal_host::consent::{InstallAnswer, InstallChoice, InstallKind};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::Value;
 
+use crate::bus_outbox::{CopyState, enqueue_copy_changed};
 use crate::cards::{self, CardRecord, CardState, Filing, FilingAttempt};
 use crate::{CoreError, Result, Runtime, agent_retirement as identity, catalog_use};
 
@@ -32,8 +33,11 @@ pub(crate) fn reserve(tx: &Transaction<'_>, r: Reservation<'_>) -> Result<String
     tx.execute(
         "INSERT INTO catalog_copy_cards (flow_id,version,attempt,card_id,origin,code_hash,install_id,intent_seq,state,author,created_at,ensure_generation)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'pending',?9,?10,?11)",
-        params![r.flow_id,r.version,attempt,card,r.origin,r.hash.as_slice(),cards::mint_install_id()?,r.intent_seq,r.agent,r.now,r.ensure_generation],
+         params![r.flow_id,r.version,attempt,card,r.origin,r.hash.as_slice(),cards::mint_install_id()?,r.intent_seq,r.agent,r.now,r.ensure_generation],
     )?;
+    if r.origin != "update" {
+        enqueue_copy_changed(tx, r.flow_id, CopyState::Pending(&card), r.now)?;
+    }
     Ok(card)
 }
 
@@ -416,7 +420,13 @@ impl Runtime {
                     } else {
                         tx.execute("UPDATE catalog_copies SET declined_card_id=?2,declined_generation=COALESCE(?3,
                             (SELECT generation FROM catalog_ensure_generations WHERE package=?4 AND agent_id=?5)) WHERE flow_id=?1",
-                            params![card.flow_id,card.card_id,copy.ensure_generation,copy.package,card.author])?;
+                             params![card.flow_id,card.card_id,copy.ensure_generation,copy.package,card.author])?;
+                        enqueue_copy_changed(
+                            tx,
+                            &card.flow_id,
+                            CopyState::Declined(&card.card_id),
+                            now,
+                        )?;
                     }
                     finish(tx, &card, "declined", None, now)
                 }
@@ -493,6 +503,7 @@ struct Target {
     package: String,
     origin: String,
     previous: Option<u32>,
+    previous_grant: Option<String>,
     manifest: String,
     requested_at: i64,
     ensure_generation: Option<i64>,
@@ -505,7 +516,9 @@ fn target(tx: &Transaction<'_>, card: &CardRecord) -> Result<Option<Target>> {
         .query_row(
             &format!(
                 "SELECT c.package,a.origin,c.version,i.manifest,a.created_at,
-            a.ensure_generation,a.install_id,a.had_statements {CURRENT} AND a.card_id=?1"
+            a.ensure_generation,a.install_id,a.had_statements,
+            CASE WHEN c.serving_had_statements=1 THEN c.serving_install_id END
+            {CURRENT} AND a.card_id=?1"
             ),
             [&card.card_id],
             |r| {
@@ -518,6 +531,7 @@ fn target(tx: &Transaction<'_>, card: &CardRecord) -> Result<Option<Target>> {
                     ensure_generation: r.get(5)?,
                     install_id: r.get(6)?,
                     had_statements: r.get(7)?,
+                    previous_grant: r.get(8)?,
                 })
             },
         )
@@ -560,7 +574,13 @@ fn materialize(
     tx.execute("UPDATE catalog_copies SET version=?2,approved_card_id=?3,serving_install_id=?4,
         serving_had_statements=?5,declined_card_id=NULL,declined_generation=NULL,update_version=NULL,
         update_code=NULL,first_use_code=NULL WHERE flow_id=?1",
-        params![card.flow_id,card.version,card.card_id,copy.install_id,copy.had_statements])?;
+         params![card.flow_id,card.version,card.card_id,copy.install_id,copy.had_statements])?;
+    enqueue_copy_changed(tx, &card.flow_id, CopyState::Ensured(card.version), now)?;
+    if let (Some(version), Some(id)) = (copy.previous, &copy.previous_grant)
+        && id != &copy.install_id
+    {
+        crate::secret_revocation::retire_catalog_install(tx, &card.flow_id, id, version, now)?;
+    }
     tx.execute("INSERT INTO catalog_copy_history (flow_id,seq,version,code_hash,via,card_id,install_id,from_version,
         requested_by,requested_at,decided_at,state) VALUES (?1,(SELECT COALESCE(MAX(seq),0)+1 FROM catalog_copy_history WHERE flow_id=?1),
         ?2,?3,'card',?4,?5,?6,?7,?8,?9,'approved')", params![card.flow_id,card.version,card.code_hash.as_slice(),card.card_id,

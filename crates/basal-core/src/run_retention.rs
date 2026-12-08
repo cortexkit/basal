@@ -34,8 +34,8 @@ const HISTORY_PREDICATES: &[(&str, &str)] = &[
     ),
     (
         "outbox",
-        "(kind IN ('flow.owner_notice','codemode.late_result_ready','attribution.fact') AND bus_published_at<=?1) \
-         OR (kind NOT IN ('flow.owner_notice','codemode.late_result_ready','attribution.fact','refusal_committed') AND delivered_at<=?1)",
+        "(kind IN ('flow.owner_notice','codemode.late_result_ready','attribution.fact','flow_copy_changed.v1') AND bus_published_at<=?1) \
+          OR (kind NOT IN ('flow.owner_notice','codemode.late_result_ready','attribution.fact','flow_copy_changed.v1','refusal_committed') AND delivered_at<=?1)",
     ),
     ("schedule_dropped", "at<=?1"),
     (
@@ -100,6 +100,7 @@ fn prune_in(tx: &Transaction<'_>, cutoff: i64, now: i64, run_id: &str) -> Result
     // run identity is deleted.
     tx.execute("DELETE FROM broca_calls WHERE run_id=?1", [run_id])?;
     tx.execute("DELETE FROM trigger_inbox WHERE run_id=?1", [run_id])?;
+    tx.execute("DELETE FROM catalog_run_installs WHERE run_id=?1", [run_id])?;
     crate::run_store_sql::prune_history(tx, run_id)?;
     tx.execute("DELETE FROM run_snapshots WHERE snapshot_id=?1 AND NOT EXISTS(SELECT 1 FROM run_identities WHERE snapshot_id=?1)", [snapshot])?;
     Ok(PruneReport {

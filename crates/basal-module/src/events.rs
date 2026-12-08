@@ -713,15 +713,16 @@ async fn commit_batch_report(
                     }
                     continue;
                 }
-                // Basal's own body-carrying publications (owner notices and
-                // attribution facts) also arrive on its durable. They are
-                // messages for prefrontal and astrocyte, not flow triggers, so
-                // acknowledge them without counting them as malformed notices.
+                // Basal's own inline publications are messages for peer
+                // modules, not flow triggers. Acknowledge them without counting
+                // them as malformed notices.
                 if subject.module == "basal"
                     && subject.version == 1
                     && matches!(
                         subject.event.as_str(),
-                        "flow_owner_notice" | "attribution_fact"
+                        "flow_owner_notice"
+                            | "attribution_fact"
+                            | basal_core::bus_outbox::FLOW_COPY_CHANGED
                     )
                 {
                     continue;

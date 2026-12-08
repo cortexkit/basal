@@ -540,7 +540,12 @@ impl Default for BuiltinHost {
 }
 
 impl BuiltinHost {
-    fn secret_fetch(&self, context: &CallRequest, envelope: &Value) -> Result<Value, Failure> {
+    fn secret_fetch(
+        &self,
+        context: &CallRequest,
+        route: &str,
+        envelope: &Value,
+    ) -> Result<Value, Failure> {
         use base64::Engine;
         let grant: Grant = serde_json::from_value(envelope["grant"].clone())
             .map_err(|_| Denial::invalid("invalid secret fetch grant"))?;
@@ -571,8 +576,9 @@ impl BuiltinHost {
             .secret_host
             .as_ref()
             .ok_or_else(|| vault_failure(crate::secrets::not_ready()))?;
-        let reply = host.secret_use(
+        let reply = host.secret_use_on_route(
             context,
+            route,
             envelope["flow_code_hash"].as_str().unwrap_or(""),
             params,
         );
@@ -676,6 +682,7 @@ impl BuiltinHost {
         &self,
         request: &CallRequest,
         expected: Option<CallClass>,
+        route: &str,
     ) -> Result<Dispatched, TransportError> {
         let CallKind::Primitive(p) = request.kind else {
             return Ok(Dispatched::Completed(
@@ -706,7 +713,7 @@ impl BuiltinHost {
         }
         let secret = envelope["args"]["options"].get("secret").is_some();
         let result = if p == Primitive::NetFetch && secret {
-            self.secret_fetch(request, &envelope)
+            self.secret_fetch(request, route, &envelope)
         } else {
             self.run_call(p, &envelope, Some(&request.idempotency_key))
         };
@@ -777,7 +784,7 @@ impl Host for BuiltinHost {
     }
 
     fn dispatch(&self, request: &CallRequest) -> Result<Dispatched, TransportError> {
-        self.dispatch_checked(request, None)
+        self.dispatch_checked(request, None, &request.route_key())
     }
 
     fn dispatch_classified(
@@ -785,7 +792,16 @@ impl Host for BuiltinHost {
         request: &CallRequest,
         class: CallClass,
     ) -> Result<Dispatched, TransportError> {
-        self.dispatch_checked(request, Some(class))
+        self.dispatch_classified_on_route(request, class, &request.route_key())
+    }
+
+    fn dispatch_classified_on_route(
+        &self,
+        request: &CallRequest,
+        class: CallClass,
+        route: &str,
+    ) -> Result<Dispatched, TransportError> {
+        self.dispatch_checked(request, Some(class), route)
     }
 
     crate::live_host_services!();

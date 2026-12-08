@@ -8,11 +8,21 @@ use basal_proto::{CallKind, Primitive};
 use std::collections::BTreeSet;
 use std::sync::{Arc, RwLock};
 
+#[cfg(feature = "test-support")]
+type TestDescribe = dyn Fn(
+        &subc_protocol::Principal,
+        &str,
+    ) -> Result<crate::ScopeDescription, crate::ScopeDescribeError>
+    + Send
+    + Sync;
+
 pub struct ModuleOpsHost {
     transport: Arc<dyn Transport>,
     catalog: Arc<SubcCatalog>,
     keyed: BTreeSet<(String, String)>,
     scope_describer: RwLock<Option<Arc<crate::scope_describe::ModuleScopeDescriber>>>,
+    #[cfg(feature = "test-support")]
+    test_describe: Option<Box<TestDescribe>>,
     secret_scopes: RwLock<std::collections::HashMap<String, crate::flow_scope::FlowScope>>,
 }
 impl ModuleOpsHost {
@@ -22,8 +32,16 @@ impl ModuleOpsHost {
             catalog,
             keyed: BTreeSet::new(),
             scope_describer: RwLock::new(None),
+            #[cfg(feature = "test-support")]
+            test_describe: None,
             secret_scopes: RwLock::new(std::collections::HashMap::new()),
         }
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn with_test_scope_describer(mut self, describe: Box<TestDescribe>) -> Self {
+        self.test_describe = Some(describe);
+        self
     }
     /// Attach the registered module connection that may read daemon scopes.
     /// The module's serve future must keep running on `runtime`; admission
@@ -76,6 +94,7 @@ impl ModuleOpsHost {
         &self,
         request: &CallRequest,
         expected: Option<CallClass>,
+        route: &str,
     ) -> Result<Dispatched, TransportError> {
         let (module, op) = match &request.kind {
             CallKind::Op { module, op } | CallKind::OpFor { module, op } => {
@@ -140,7 +159,7 @@ impl ModuleOpsHost {
                     .map_err(|e| WireError::NeverSent(e.to_string()))?;
                 (self.transport.target_flow(request, &call)?, call.args)
             } else {
-                (request.route_key(), args)
+                (route.to_owned(), args)
             };
             match decl.surface {
                 Surface::Management
@@ -171,11 +190,20 @@ impl Host for ModuleOpsHost {
         code_hash: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, WireError> {
+        self.secret_use_on_route(request, &request.route_key(), code_hash, params)
+    }
+    fn secret_use_on_route(
+        &self,
+        request: &CallRequest,
+        route: &str,
+        code_hash: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, WireError> {
         let scope = self
             .secret_scopes
             .read()
             .unwrap()
-            .get(&request.route_key())
+            .get(route)
             .cloned()
             .ok_or_else(crate::secrets::not_ready)?;
         crate::secrets::use_attested(
@@ -192,6 +220,10 @@ impl Host for ModuleOpsHost {
         owner: &subc_protocol::Principal,
         scope_ref: &str,
     ) -> Result<crate::ScopeDescription, crate::ScopeDescribeError> {
+        #[cfg(feature = "test-support")]
+        if let Some(describe) = &self.test_describe {
+            return describe(owner, scope_ref);
+        }
         let describer = self.scope_describer.read().unwrap().clone();
         describer
             .ok_or(crate::ScopeDescribeError::Unavailable)?
@@ -259,14 +291,22 @@ impl Host for ModuleOpsHost {
         }
     }
     fn dispatch(&self, request: &CallRequest) -> Result<Dispatched, TransportError> {
-        self.dispatch_checked(request, None)
+        self.dispatch_checked(request, None, &request.route_key())
     }
     fn dispatch_classified(
         &self,
         request: &CallRequest,
         class: CallClass,
     ) -> Result<Dispatched, TransportError> {
-        self.dispatch_checked(request, Some(class))
+        self.dispatch_classified_on_route(request, class, &request.route_key())
+    }
+    fn dispatch_classified_on_route(
+        &self,
+        request: &CallRequest,
+        class: CallClass,
+        route: &str,
+    ) -> Result<Dispatched, TransportError> {
+        self.dispatch_checked(request, Some(class), route)
     }
     crate::live_host_services!();
 }
@@ -396,6 +436,17 @@ impl Host for RoutingHost {
     ) -> Result<Dispatched, TransportError> {
         match self.target(&request.kind) {
             Some(host) => host.dispatch_classified(request, class),
+            None => Err(TransportError::unsent("no host for this call kind")),
+        }
+    }
+    fn dispatch_classified_on_route(
+        &self,
+        request: &CallRequest,
+        class: CallClass,
+        route: &str,
+    ) -> Result<Dispatched, TransportError> {
+        match self.target(&request.kind) {
+            Some(host) => host.dispatch_classified_on_route(request, class, route),
             None => Err(TransportError::unsent("no host for this call kind")),
         }
     }

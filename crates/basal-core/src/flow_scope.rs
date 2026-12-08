@@ -1,6 +1,7 @@
 //! Scope publication and readiness for persisted flow versions.
 use crate::error::Result;
 use basal_host::flow_refusal::FlowRefusal;
+use basal_host::flow_scope::{catalog_flow_route_key, flow_route_key, route_key};
 use rusqlite::{Transaction, params};
 
 #[path = "flow_scope_publisher.rs"]
@@ -21,9 +22,13 @@ impl crate::runtime::Runtime {
         &self,
         flow: &str,
         version: u32,
+        run: &str,
     ) -> Result<Option<basal_host::core_host::FlowIdentity>> {
         let now = self.config.clock.now_ms();
-        let Some(candidate) = self.store().read(|c| source::one(c, now, flow, version))? else {
+        let Some(candidate) = self
+            .store()
+            .read(|c| source::for_run(c, now, flow, version, run))?
+        else {
             return Ok(None);
         };
         let agent_id = candidate
@@ -42,6 +47,17 @@ impl crate::runtime::Runtime {
         }))
     }
 
+    pub(crate) fn run_route(&self, flow: &str, version: Option<u32>, run: &str) -> Result<String> {
+        if let Some(version) = version
+            && let Some(id) = self
+                .store()
+                .read(|c| source::catalog_run_install(c, flow, run))?
+        {
+            return Ok(catalog_flow_route_key(flow, version, &id));
+        }
+        Ok(route_key(flow, version))
+    }
+
     pub(crate) fn configure_flow_version(
         &self,
         flow: &str,
@@ -53,30 +69,37 @@ impl crate::runtime::Runtime {
             .flow_routes
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        self.configure_flow_version_locked(flow, version, scope);
+        self.configure_route_locked(&flow_route_key(flow, version), scope);
     }
 
-    fn configure_flow_version_locked(
+    fn configure_route(&self, key: &str, scope: Option<basal_host::flow_scope::RegisteredScope>) {
+        let _routes = self
+            .shared
+            .flow_routes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        self.configure_route_locked(key, scope);
+    }
+
+    fn configure_route_locked(
         &self,
-        flow: &str,
-        version: u32,
+        key: &str,
         scope: Option<basal_host::flow_scope::RegisteredScope>,
     ) {
-        let key = basal_host::flow_scope::flow_route_key(flow, version);
         let owned = scope
             .as_ref()
             .is_some_and(|s| s.selector.owner == basal_host::flow_scope::basal_principal());
         let clearing = scope.is_none();
-        self.shared.host.configure_flow(&key, scope);
+        self.shared.host.configure_flow(key, scope);
         let mut slots = self
             .shared
             .flow_head_slots
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if owned && self.shared.host.flow_head_configured(&key) {
-            slots.insert((flow.into(), version));
+        if owned && self.shared.host.flow_head_configured(key) {
+            slots.insert(key.into());
         } else if clearing || owned {
-            slots.remove(&(flow.into(), version));
+            slots.remove(key);
         }
     }
 
@@ -109,9 +132,7 @@ impl crate::runtime::Runtime {
                 return Ok(source::all(c, self.config.clock.now_ms())?
                     .into_iter()
                     .filter(|candidate| candidate.flow == flow)
-                    .map(|candidate| {
-                        basal_host::flow_scope::flow_route_key(flow, candidate.version)
-                    })
+                    .map(|candidate| candidate.route_key())
                     .collect());
             }
             let mut live = std::collections::HashSet::new();
@@ -145,13 +166,12 @@ impl crate::runtime::Runtime {
         // After close, outstanding obligations can still retain routes.
         // Route configuration is serialized here; host calls hold no SQLite lock.
         self.shared.host.retain_flow_routes(flow, &live);
+        let prefix = format!("flow:{}:{flow}:", flow.len());
         self.shared
             .flow_head_slots
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .retain(|(id, version)| {
-                id != flow || live.contains(&basal_host::flow_scope::flow_route_key(id, *version))
-            });
+            .retain(|route| !route.starts_with(&prefix) || live.contains(route));
         Ok(())
     }
 }

@@ -85,7 +85,9 @@ impl Runtime {
         }
         let candidate = self
             .store()
-            .read(|conn| source::one(conn, now, &request.flow_id, call.version))
+            .read(|conn| {
+                source::for_run(conn, now, &request.flow_id, call.version, &request.run_id)
+            })
             .map_err(store_error)?
             .filter(|source| source.approved)
             .ok_or_else(not_approved)?;
@@ -171,7 +173,7 @@ impl Runtime {
         }
         let (scope_ref, epoch, expires_at_ms) = self.store().write(|tx| {
             let checked_at = self.config.clock.now_ms();
-            if call.expires_at_ms <= checked_at || !source::one(tx, checked_at, &request.flow_id, call.version)?
+            if call.expires_at_ms <= checked_at || !source::for_run(tx, checked_at, &request.flow_id, call.version, &request.run_id)?
                 .is_some_and(|current| current.approved && current.install == candidate.install
                     && current.hash == candidate.hash && current.incarnation == candidate.incarnation
                     && current.manifest == candidate.manifest && current.bindings == candidate.bindings) {
@@ -207,7 +209,7 @@ impl Runtime {
             verify_current: Box::new(move || {
                 let now = rt.config.clock.now_ms();
                 let current = rt.store().read(|conn| {
-                    let Some(source) = source::one(conn, now, &candidate.flow, candidate.version)? else { return Ok(false); };
+                    let Some(source) = source::one(conn, now, &candidate.flow, candidate.version, candidate.catalog_install())? else { return Ok(false); };
                     Ok(source.approved && source.install == candidate.install && source.incarnation == candidate.incarnation
                         && conn.query_row("SELECT EXISTS(SELECT 1 FROM flow_scope_sessions WHERE ref=?1 AND epoch=?2 AND ended_at_ms IS NULL AND expires_at_ms>?3)",
                             params![reference, crate::store::sqlite_integer(epoch)?, now], |row| row.get::<_, bool>(0))?)

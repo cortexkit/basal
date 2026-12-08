@@ -631,6 +631,7 @@ fn start(path: PathBuf, handler: &BasalHandler) {
                         module.rt.clone(),
                         module.flow_transport.clone(),
                         module.catalog_findings.clone(),
+                        module.catalog_filer_sender(),
                     );
                     *lock(&module.event_reader) = Some(crate::events::Reader::start_with_catalog(
                         module.rt.clone(),

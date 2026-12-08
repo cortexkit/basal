@@ -736,7 +736,11 @@ impl run_driver::Services for Services {
                 "a retired model call cannot dispatch".into(),
             ));
         }
-        let response = rt.shared.host.dispatch_classified(&request, class);
+        let route = rt.run_route(&live.flow_id, Some(live.flow_version), &live.run_id)?;
+        let response = rt
+            .shared
+            .host
+            .dispatch_classified_on_route(&request, class, &route);
         if rt.is_stopping() {
             return Err(CoreError::Cut);
         }

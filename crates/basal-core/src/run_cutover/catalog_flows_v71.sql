@@ -64,9 +64,15 @@ CREATE TABLE catalog_generation (
 CREATE UNIQUE INDEX catalog_generation_singleton ON catalog_generation((1));
 INSERT INTO catalog_generation DEFAULT VALUES;
 
+DROP INDEX outbox_bus_pending;
+CREATE INDEX outbox_bus_pending ON outbox(bus_retry_at,seq)
+WHERE bus_published_at IS NULL AND kind IN ('flow.owner_notice','codemode.late_result_ready','attribution.fact','flow_copy_changed.v1');
+
 -- A copy can hold an intent before it has a flows row or a version.
 CREATE TABLE catalog_copies (
     flow_id TEXT NOT NULL PRIMARY KEY,
+    event_seq INTEGER NOT NULL DEFAULT 0 CHECK (event_seq >= 0),
+    event_state TEXT CHECK (json_valid(event_state)),
     package TEXT NOT NULL,
     agent_id TEXT NOT NULL,
     intent TEXT NOT NULL CHECK (intent IN ('on','off')),
