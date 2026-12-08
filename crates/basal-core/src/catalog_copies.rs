@@ -7,9 +7,10 @@ use super::{
     PackageError, PackageReconciler, check_instance_id, check_instance_owner, instance_id,
     is_registered, refused,
 };
+use crate::bus_outbox::{CopyState, enqueue_copy_changed};
 use crate::{
     CoreError, Runtime, agent_move, agent_retirement as identity, catalog_consumer,
-    catalog_copy_cards, manifest::Manifest,
+    catalog_copy_cards, catalog_use, manifest::Manifest,
 };
 
 type EnsureResult<T> = Result<T, PackageError>;
@@ -121,7 +122,8 @@ fn replay(
     agent: &str,
     id: &str,
     incoming: i64,
-    intent: &CopyIntent,
+    requested: &str,
+    declined: Option<&(String, i64)>,
 ) -> EnsureResult<Option<Value>> {
     let Some((current, operation, reply)) = conn.query_row(
         "SELECT generation,operation,reply FROM catalog_ensure_generations WHERE package=?1 AND agent_id=?2",
@@ -137,11 +139,11 @@ fn replay(
     if incoming <= current && reply.is_none() {
         return Err(stale());
     }
-    if incoming == current && operation != "ensure" {
+    if incoming == current && operation != requested {
         return Err(refused("generation_conflict"));
     }
     // A decline is the one decision that replaces a reserved ensure's reply.
-    if let Some((card, generation)) = &intent.declined
+    if let Some((card, generation)) = declined
         && incoming <= *generation
     {
         return Ok(Some(
@@ -159,6 +161,63 @@ fn replay(
             .transpose();
     }
     Ok(None)
+}
+
+fn record(
+    tx: &Transaction<'_>,
+    package: &str,
+    agent: &str,
+    generation: i64,
+    operation: &str,
+    reply: &Value,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO catalog_ensure_generations (package,agent_id,generation,operation,reply) VALUES (?1,?2,?3,?4,?5)
+         ON CONFLICT(package,agent_id) DO UPDATE SET generation=excluded.generation,operation=excluded.operation,reply=excluded.reply",
+        params![package, agent, generation, operation, reply.to_string()],
+    )?;
+    Ok(())
+}
+
+pub(super) fn turn_off(
+    tx: &Transaction<'_>,
+    package: &str,
+    agent: &str,
+    generation: i64,
+    now: i64,
+) -> EnsureResult<(Value, bool)> {
+    if generation < 0 {
+        return Err(invalid("generation", "generation must be nonnegative"));
+    }
+    let id = instance_id(package, agent);
+    if let Some(reply) = replay(tx, package, agent, &id, generation, "remove", None)? {
+        return Ok((reply, false));
+    }
+    let has_intent = tx.execute(
+        "UPDATE catalog_copies SET intent='off',intent_seq=intent_seq+1,
+         first_use_code=NULL,update_version=NULL,update_code=NULL,
+         declined_card_id=NULL,declined_generation=NULL WHERE flow_id=?1 AND package=?2 AND agent_id=?3",
+        params![id, package, agent],
+    )? != 0;
+    if has_intent {
+        let open = tx.prepare("SELECT card_id FROM catalog_copy_cards WHERE flow_id=?1 AND state='pending' ORDER BY version,attempt")?
+            .query_map([&id], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for card in open {
+            catalog_copy_cards::supersede_catalog_attempt(tx, &card, now)?;
+        }
+        enqueue_copy_changed(tx, &id, CopyState::NotInstalled, now)?;
+    }
+    let removed = tx.execute(
+        "UPDATE flows SET removed=1,removed_at=?4 WHERE flow_id=?1 AND package=?2 AND owner=?3 AND removed=0",
+        params![id, package, agent, now],
+    )? != 0;
+    if removed {
+        catalog_use::append(tx, catalog_use::Change::Clear, &id, package, agent)?;
+    }
+    let reply = json!({"flow_id":id,"generation":generation,"removed":removed});
+    record(tx, package, agent, generation, "remove", &reply)?;
+    Ok((reply, removed))
 }
 
 struct Installed {
@@ -187,6 +246,92 @@ impl Installed {
     }
 }
 
+pub(crate) fn announce_package_drop(
+    tx: &Transaction<'_>,
+    package: &str,
+    now: i64,
+) -> crate::Result<()> {
+    let copies = tx
+        .prepare("SELECT flow_id FROM catalog_copies WHERE package=?1 ORDER BY flow_id")?
+        .query_map([package], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for flow in copies {
+        enqueue_copy_changed(tx, &flow, CopyState::NotInstalled, now)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn retry_refused_first_use(
+    tx: &Transaction<'_>,
+    package: &str,
+    now: i64,
+) -> crate::Result<bool> {
+    let copies = tx
+        .prepare(
+            "UPDATE catalog_copies SET first_use_code=NULL
+         WHERE package=?1 AND first_use_code IS NOT NULL AND intent='on'
+         AND detach_generation IS NULL AND detach_deferred IS NULL AND removed_by IS NULL
+         RETURNING flow_id,agent_id,intent_seq",
+        )?
+        .query_map([package], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if copies.is_empty() {
+        return Ok(false);
+    }
+    let Some(target) = Installed::read(tx, package)? else {
+        return Ok(false);
+    };
+    let manifest = Manifest::parse_stored(&target.manifest)
+        .map_err(|error| CoreError::Corrupt(error.to_string()))?;
+    if target.revoked || manifest.has_provider_secrets() || manifest.params.is_some() {
+        return Ok(false);
+    }
+    let mut reserved = false;
+    for (flow, agent, seq) in copies {
+        if agent_move::hold(tx, &agent)?.is_some() {
+            continue;
+        }
+        catalog_copy_cards::reserve(
+            tx,
+            catalog_copy_cards::Reservation {
+                flow_id: &flow,
+                agent: &agent,
+                version: target.version,
+                hash: &target.hash,
+                intent_seq: seq,
+                origin: "replacement",
+                ensure_generation: None,
+                now,
+            },
+        )?;
+        reserved = true;
+    }
+    Ok(reserved)
+}
+
+fn record_intent(
+    tx: &Transaction<'_>,
+    id: &str,
+    package: &str,
+    agent: &str,
+    seq: i64,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO catalog_copies (flow_id,package,agent_id,intent,intent_seq) VALUES (?1,?2,?3,'on',?4)
+         ON CONFLICT(package,agent_id) DO UPDATE SET intent='on',intent_seq=excluded.intent_seq,
+             first_use_code=NULL,declined_card_id=NULL,declined_generation=NULL
+         WHERE catalog_copies.intent='off'",
+        params![id, package, agent, seq],
+    )?;
+    Ok(())
+}
+
 fn ensure_copy(
     tx: &Transaction<'_>,
     id: &str,
@@ -196,7 +341,15 @@ fn ensure_copy(
     now: i64,
 ) -> EnsureResult<Value> {
     let intent = CopyIntent::read(tx, package, agent)?;
-    if let Some(reply) = replay(tx, package, agent, id, generation, &intent)? {
+    if let Some(reply) = replay(
+        tx,
+        package,
+        agent,
+        id,
+        generation,
+        "ensure",
+        intent.declined.as_ref(),
+    )? {
         return Ok(reply);
     }
     let installed = Installed::read(tx, package)?;
@@ -225,7 +378,10 @@ fn ensure_copy(
         None
     };
     let reply = match (installed, active_version) {
-        (None, _) => json!({"flow_id":id,"generation":generation,"state":"not_installed"}),
+        (None, _) => {
+            record_intent(tx, id, package, agent, seq)?;
+            json!({"flow_id":id,"generation":generation,"state":"not_installed"})
+        }
         (Some(_), Some(version)) => {
             json!({"flow_id":id,"generation":generation,"state":"ensured","version":version})
         }
@@ -242,23 +398,13 @@ fn ensure_copy(
                 return Err(refused("package_has_params"));
             }
             check_instance_id(tx, id, package, agent)?;
+            record_intent(tx, id, package, agent, seq)?;
             let card = reserve_card(tx, id, agent, &target, seq, generation, now)?;
             json!({"flow_id":id,"generation":generation,"state":"pending","card_id":card})
         }
     };
 
-    tx.execute(
-        "INSERT INTO catalog_copies (flow_id,package,agent_id,intent,intent_seq) VALUES (?1,?2,?3,'on',?4)
-         ON CONFLICT(package,agent_id) DO UPDATE SET intent='on',intent_seq=excluded.intent_seq,
-            first_use_code=NULL,declined_card_id=NULL,declined_generation=NULL
-         WHERE catalog_copies.intent='off'",
-        params![id, package, agent, seq],
-    )?;
-    tx.execute(
-        "INSERT INTO catalog_ensure_generations (package,agent_id,generation,operation,reply) VALUES (?1,?2,?3,'ensure',?4)
-         ON CONFLICT(package,agent_id) DO UPDATE SET generation=excluded.generation,operation=excluded.operation,reply=excluded.reply",
-        params![package, agent, generation, reply.to_string()],
-    )?;
+    record(tx, package, agent, generation, "ensure", &reply)?;
     Ok(reply)
 }
 

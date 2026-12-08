@@ -95,7 +95,7 @@ pub(crate) fn enqueue_catalog_attempt(
     now: i64,
     late_approval: bool,
 ) -> Result<()> {
-    let body = json!({"catalog":true,"install_id":id,"request":{"flow_install_id":id},"retirement":false,"version":version});
+    let body = catalog_body(id, version, false);
     if late_approval {
         tx.execute(
             "INSERT INTO outbox(at,kind,flow_id,body,retry_at) VALUES (?1,?2,?3,?4,?1)",
@@ -104,6 +104,20 @@ pub(crate) fn enqueue_catalog_attempt(
         return Ok(());
     }
     enqueue_body(tx, flow, &body, now)
+}
+
+pub(crate) fn retire_catalog_install(
+    tx: &Transaction<'_>,
+    flow: &str,
+    id: &str,
+    version: u32,
+    now: i64,
+) -> Result<()> {
+    enqueue_body(tx, flow, &catalog_body(id, version, true), now)
+}
+
+fn catalog_body(id: &str, version: u32, retirement: bool) -> Value {
+    json!({"catalog":true,"install_id":id,"request":{"flow_install_id":id},"retirement":retirement,"version":version})
 }
 
 fn enqueue_body(tx: &Transaction<'_>, flow: &str, body: &Value, now: i64) -> Result<()> {
@@ -157,8 +171,9 @@ impl Runtime {
         self.shared.signal.bump();
         Ok(())
     }
-    /// Send due revokes without a SQLite lock. Retired versions first wait for
-    /// all admitted runs, durable obligations and executing dispatches to end.
+    /// Send due revokes without a SQLite lock. Retired grants wait for live
+    /// runs to end, pending model-cost charges to post, and committed refusal
+    /// receipts to clear from the outbox.
     pub fn drain_secret_revocations(&self) -> Result<()> {
         let now = self.config().clock.now_ms();
         let rows = self.store().read(|connection| {
@@ -181,8 +196,18 @@ impl Runtime {
                 // secret, so a closed run's obligations and decision cards do
                 // not keep the version busy.
                 busy = self.store().read(|connection| {
-                    crate::run_readers::retirement_busy(connection, &flow, version)
+                    if body["catalog"] == true {
+                        let install = body["install_id"].as_str().ok_or_else(|| {
+                            CoreError::Corrupt("catalog secret revoke install id missing".into())
+                        })?;
+                        crate::run_readers::catalog_retirement_busy(connection, install)
+                    } else {
+                        crate::run_readers::retirement_busy(connection, &flow, version)
+                    }
                 })?;
+                if !busy && body["catalog"] == true {
+                    self.release_unused_flow_routes_for(&flow)?;
+                }
             }
             let result = (!busy).then(|| self.shared.host.secret_revoke(body["request"].clone()));
             let success = result.as_ref().is_some_and(|result| {

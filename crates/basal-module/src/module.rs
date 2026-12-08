@@ -647,6 +647,12 @@ impl Module {
         }
     }
 
+    pub(crate) fn catalog_filer_sender(&self) -> Option<std::sync::mpsc::SyncSender<()>> {
+        basal_proto::util::lock(&self.catalog_card_worker)
+            .as_ref()
+            .and_then(crate::catalog_card_worker::Worker::sender)
+    }
+
     #[cfg(test)]
     pub(crate) fn catalog_filer_passes(&self) -> usize {
         basal_proto::util::lock(&self.catalog_card_worker)

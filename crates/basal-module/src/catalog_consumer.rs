@@ -408,6 +408,7 @@ fn refresh(
     rt: &Runtime,
     transport: &dyn Transport,
     findings: &Mutex<Findings>,
+    wake_filer: impl FnOnce(),
 ) -> Result<(), Failure> {
     // On restart (or a lost reply), retry the same id from the committed
     // row. Do not fetch the old root bytes or reapply the transaction.
@@ -433,21 +434,22 @@ fn refresh(
     };
     let at_ms = rt.config().clock.now_ms();
     match apply() {
-        Ok(
-            Commit::Ignored
-            | Commit::Applied {
-                observation_changed: false,
-            },
-        ) => {}
+        Ok(Commit::Ignored) => {}
         Ok(Commit::Applied {
-            observation_changed: true,
+            observation_changed,
+            reserved_cards,
         }) => {
-            let mut health = findings.lock().unwrap_or_else(|p| p.into_inner());
-            health.observation_changed = Some(Finding {
-                generation: reply.generation,
-                at_ms,
-                field: None,
-            });
+            if reserved_cards {
+                wake_filer();
+            }
+            if observation_changed {
+                let mut health = findings.lock().unwrap_or_else(|p| p.into_inner());
+                health.observation_changed = Some(Finding {
+                    generation: reply.generation,
+                    at_ms,
+                    field: None,
+                });
+            }
         }
         Err(Failure::Content(refusal)) => {
             let mut health = findings.lock().unwrap_or_else(|p| p.into_inner());
@@ -512,6 +514,7 @@ impl Worker {
         rt: Runtime,
         transport: Arc<dyn Transport>,
         findings: Arc<Mutex<Findings>>,
+        filer: Option<std::sync::mpsc::SyncSender<()>>,
     ) -> Self {
         let wake = Arc::new(Wake::default());
         wake.marker(); // Startup also resumes a committed but unacknowledged activation.
@@ -519,7 +522,11 @@ impl Worker {
         let thread = std::thread::spawn(move || {
             while thread_wake.wait() {
                 let mut delay = Duration::from_millis(250);
-                while let Err(error) = refresh(&rt, transport.as_ref(), &findings) {
+                while let Err(error) = refresh(&rt, transport.as_ref(), &findings, || {
+                    if let Some(filer) = &filer {
+                        let _ = filer.try_send(());
+                    }
+                }) {
                     tracing::debug!(target: "catalog_consumer", ?error, ?delay, "retrying install target read or acknowledgement");
                     if !thread_wake.retry_after(delay) {
                         return;

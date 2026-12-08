@@ -315,6 +315,7 @@ pub fn manifest() -> ModuleManifest {
                     event
                 })
                 .chain(std::iter::once(version_changed_event()))
+                .chain(std::iter::once(copy_changed_event()))
                 .collect(),
         ))
         .provenance(Some(build_provenance()))
@@ -366,6 +367,25 @@ fn version_changed_event() -> EventDeclaration {
             "state":{"type":"string","enum":["active","revoked"]},
             "at_ms":{"type":"integer"},
             "seq":{"type":"integer"}
+        }
+    }));
+    event
+}
+
+fn copy_changed_event() -> EventDeclaration {
+    let mut event = EventDeclaration::new(basal_core::bus_outbox::FLOW_COPY_CHANGED, 1);
+    event.summary = Some("A catalog flow copy's activation or approval state changed.".into());
+    event.body_schema = Some(json!({
+        "type":"object",
+        "required":["flow_id","package","agent_id","state","seq"],
+        "properties":{
+            "flow_id":{"type":"string"},
+            "package":{"type":"string"},
+            "agent_id":{"type":"string"},
+            "state":{"enum":["pending","ensured","declined","not_installed"]},
+            "card_id":{"type":"string"},
+            "version":{"type":"integer","minimum":1},
+            "seq":{"type":"integer","minimum":1}
         }
     }));
     event

@@ -13,9 +13,20 @@ const CANDIDATES: &str = "WITH work AS (
     SELECT flow_id,flow_version AS version FROM live_runs
     UNION SELECT h.flow_id,h.flow_version FROM run_history h JOIN obligations o USING(run_id)
         WHERE o.state<>'settled'
+), catalog_work AS (
+    SELECT DISTINCT l.flow_id,l.flow_version AS version,p.install_id
+    FROM live_runs l JOIN catalog_run_installs p USING(run_id,flow_id)
+), catalog_routes AS (
+    SELECT f.flow_id,i.version,c.serving_install_id AS install_id
+    FROM catalog_copies c JOIN flows f ON f.flow_id=c.flow_id AND f.package=c.package AND f.owner=c.agent_id
+    JOIN catalog_installs i ON i.package=c.package AND i.version=c.version AND i.version=f.approved_version
+    WHERE f.removed=0 AND c.intent='on' AND c.approved_card_id IS NOT NULL AND c.serving_install_id IS NOT NULL
+      AND EXISTS(SELECT 1 FROM catalog_installs active WHERE active.package=c.package AND active.installed=1)
+      AND c.detach_generation IS NULL
+    UNION SELECT flow_id,version,install_id FROM catalog_work
 ), candidates AS (
     SELECT f.flow_id,i.version,i.code_hash,i.install_id,i.author AS owner,i.manifest,
-        NULL AS bindings,0 AS incarnation,w.version IS NOT NULL AS required,1 AS approved,0 AS instance
+        NULL AS bindings,0 AS incarnation,w.version IS NOT NULL AS required,1 AS approved,0 AS instance,0 AS catalog
     FROM installs i JOIN flows f USING(flow_id)
     LEFT JOIN work w ON w.flow_id=i.flow_id AND w.version=i.version
     WHERE f.removed=0 AND f.package IS NULL AND i.revoked_at IS NULL AND i.install_id IS NOT NULL
@@ -23,7 +34,7 @@ const CANDIDATES: &str = "WITH work AS (
       AND (f.approved_version=i.version OR w.version IS NOT NULL)
     UNION ALL
     SELECT f.flow_id,i.version,v.code_hash,i.install_id,f.owner,v.manifest,t.params,
-        COALESCE(t.incarnation,0),w.version IS NOT NULL,a.state='approved',1
+        COALESCE(t.incarnation,0),w.version IS NOT NULL,a.state='approved',1,0
     FROM instance_install_ids i JOIN flows f USING(flow_id)
     JOIN package_versions v ON v.package=f.package AND v.version=i.version
     JOIN package_approvals a ON a.package=v.package AND a.version=v.version AND a.code_hash=v.code_hash
@@ -35,13 +46,13 @@ const CANDIDATES: &str = "WITH work AS (
       AND NOT EXISTS(SELECT 1 FROM revoked_install_ids r WHERE r.install_id=a.install_id)
       AND NOT EXISTS(SELECT 1 FROM instance_revocations r WHERE r.flow_id=i.flow_id AND r.version=i.version)
     UNION ALL
-    SELECT f.flow_id,i.version,i.code_hash,c.serving_install_id,c.agent_id,i.manifest,
-        NULL,0,w.version IS NOT NULL,1,1
-    FROM catalog_copies c JOIN flows f ON f.flow_id=c.flow_id AND f.package=c.package AND f.owner=c.agent_id
-    JOIN catalog_installs i ON i.package=c.package AND i.version=c.version AND i.version=f.approved_version
-    LEFT JOIN work w ON w.flow_id=f.flow_id AND w.version=i.version
-    WHERE f.removed=0 AND c.intent='on' AND c.approved_card_id IS NOT NULL AND c.serving_install_id IS NOT NULL
-      AND i.installed=1 AND i.revoked_at IS NULL AND c.detach_generation IS NULL
+    SELECT r.flow_id,i.version,i.code_hash,r.install_id,c.agent_id,i.manifest,
+        NULL,0,w.install_id IS NOT NULL,1,1,1
+    FROM catalog_routes r JOIN flows f USING(flow_id)
+    JOIN catalog_copies c ON c.flow_id=f.flow_id AND c.package=f.package AND c.agent_id=f.owner
+    JOIN catalog_installs i ON i.package=c.package AND i.version=r.version
+    LEFT JOIN catalog_work w ON w.flow_id=r.flow_id AND w.version=r.version AND w.install_id=r.install_id
+    WHERE i.revoked_at IS NULL
       AND NOT EXISTS(SELECT 1 FROM retired_agent_confirmations r WHERE r.agent_id=c.agent_id)
 ) SELECT * FROM candidates c WHERE NOT EXISTS(
     SELECT 1 FROM revoked_install_ids r WHERE r.install_id=c.install_id
@@ -60,6 +71,7 @@ pub(super) struct Candidate {
     pub required: bool,
     pub approved: bool,
     pub instance: bool,
+    pub catalog: bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -100,12 +112,13 @@ fn candidate(row: &rusqlite::Row<'_>) -> rusqlite::Result<Candidate> {
         required: row.get(8)?,
         approved: row.get(9)?,
         instance: row.get(10)?,
+        catalog: row.get(11)?,
     })
 }
 
 pub(super) fn all(conn: &Connection, now: i64) -> Result<Vec<Candidate>> {
     Ok(conn
-        .prepare(&format!("{CANDIDATES} ORDER BY flow_id,version"))?
+        .prepare(&format!("{CANDIDATES} ORDER BY flow_id,version,install_id"))?
         .query_map([now], candidate)?
         .collect::<rusqlite::Result<_>>()?)
 }
@@ -115,17 +128,59 @@ pub(super) fn one(
     now: i64,
     flow: &str,
     version: u32,
+    catalog_install: Option<&str>,
 ) -> Result<Option<Candidate>> {
     Ok(conn
         .query_row(
-            &format!("{CANDIDATES} AND c.flow_id=?2 AND c.version=?3"),
-            params![now, flow, version],
+            &format!(
+                "{CANDIDATES} AND c.flow_id=?2 AND c.version=?3 AND
+                ((?4 IS NULL AND c.catalog=0) OR (c.catalog=1 AND c.install_id=?4))"
+            ),
+            params![now, flow, version, catalog_install],
             candidate,
         )
         .optional()?)
 }
 
+pub(super) fn for_run(
+    conn: &Connection,
+    now: i64,
+    flow: &str,
+    version: u32,
+    run: &str,
+) -> Result<Option<Candidate>> {
+    let install = catalog_run_install(conn, flow, run)?;
+    one(conn, now, flow, version, install.as_deref())
+}
+
+pub(super) fn catalog_run_install(
+    conn: &Connection,
+    flow: &str,
+    run: &str,
+) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT install_id FROM catalog_run_installs WHERE run_id=?1 AND flow_id=?2",
+            params![run, flow],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
 impl Candidate {
+    pub fn catalog_install(&self) -> Option<&str> {
+        self.catalog.then_some(&self.install)
+    }
+
+    pub fn route_key(&self) -> String {
+        use basal_host::flow_scope::{catalog_flow_route_key, flow_route_key};
+        if self.catalog {
+            catalog_flow_route_key(&self.flow, self.version, &self.install)
+        } else {
+            flow_route_key(&self.flow, self.version)
+        }
+    }
+
     pub fn changed_scope_input(&self, current: &Self) -> Option<&'static str> {
         if self == current {
             return None;
@@ -142,6 +197,7 @@ impl Candidate {
             required,
             approved,
             instance,
+            catalog,
         } = self;
         for (input, changed) in [
             (
@@ -155,6 +211,7 @@ impl Candidate {
             ("required", *required != current.required),
             ("approved", *approved != current.approved),
             ("instance", *instance != current.instance),
+            ("catalog", *catalog != current.catalog),
         ] {
             if changed {
                 return Some(input);

@@ -3,11 +3,63 @@ use crate::{CoreError, Result, Runtime};
 use cortexkit_role_tool_provider::{
     LateResultReady, late_result_ready_msg_id, late_result_ready_reader,
 };
-use rusqlite::{Transaction, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 pub const LATE_RESULT_READY: &str = "codemode.late_result_ready";
+pub const FLOW_COPY_CHANGED: &str = "flow_copy_changed";
+const COPY_CHANGED_KIND: &str = "flow_copy_changed.v1";
+
+pub(crate) enum CopyState<'a> {
+    Pending(&'a str),
+    Ensured(u32),
+    Declined(&'a str),
+    NotInstalled,
+}
+
+pub(crate) fn enqueue_copy_changed(
+    tx: &Transaction<'_>,
+    flow: &str,
+    state: CopyState<'_>,
+    now: i64,
+) -> Result<()> {
+    let turns_off = matches!(state, CopyState::NotInstalled);
+    let mut body = match state {
+        CopyState::Pending(id) => json!({"state":"pending","card_id":id}),
+        CopyState::Ensured(version) => json!({"state":"ensured","version":version}),
+        CopyState::Declined(id) => json!({"state":"declined","card_id":id}),
+        CopyState::NotInstalled => json!({"state":"not_installed"}),
+    };
+    // Keep the sequence and the last announced state with the copy. Published
+    // outbox rows can be pruned without losing either.
+    let changed = tx
+        .query_row(
+            "UPDATE catalog_copies SET event_seq=event_seq+1,event_state=?2
+         WHERE flow_id=?1 AND event_state IS NOT ?2 AND (NOT ?3 OR event_state IS NOT NULL)
+         RETURNING package,agent_id,event_seq",
+            params![flow, body.to_string(), turns_off],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    if let Some((package, agent, seq)) = changed {
+        body["flow_id"] = json!(flow);
+        body["package"] = json!(package);
+        body["agent_id"] = json!(agent);
+        body["seq"] = json!(seq);
+        tx.execute(
+            "INSERT INTO outbox(at,kind,flow_id,body,bus_retry_at) VALUES (?1,?2,?3,?4,?1)",
+            params![now, COPY_CHANGED_KIND, flow, body.to_string()],
+        )?;
+    }
+    Ok(())
+}
 
 #[derive(Serialize, Deserialize)]
 struct LateResultWake {
@@ -50,17 +102,19 @@ pub fn enqueue_late_result_wake(
 }
 
 // Match the bus-pending partial index to avoid scanning retained history.
-const BUS_KINDS: &str = "('flow.owner_notice','codemode.late_result_ready','attribution.fact')";
+const BUS_KINDS: &str =
+    "('flow.owner_notice','codemode.late_result_ready','attribution.fact','flow_copy_changed.v1')";
+const ORDERED_KINDS: &str = "('flow.owner_notice','flow_copy_changed.v1')";
 
-// Only the oldest unpublished notice for a flow is eligible, even when it is
-// in backoff. Use the same filter for the wake timer so a blocked sibling does
-// not keep waking the publisher before the head's retry is due.
+// For each ordered kind, a flow's oldest unpublished event blocks later ones
+// even in backoff. Use the same filter for the wake timer so a blocked sibling
+// does not keep waking the publisher before the head's retry is due.
 fn publishable() -> String {
     format!(
         "bus_published_at IS NULL AND kind IN {BUS_KINDS} \
-         AND (kind<>'flow.owner_notice' OR seq IN (\
+         AND (kind NOT IN {ORDERED_KINDS} OR seq IN (\
              SELECT MIN(seq) FROM outbox WHERE bus_published_at IS NULL \
-             AND kind IN {BUS_KINDS} AND kind='flow.owner_notice' GROUP BY flow_id))"
+             AND kind IN {BUS_KINDS} AND kind IN {ORDERED_KINDS} GROUP BY kind,flow_id))"
     )
 }
 
@@ -139,6 +193,11 @@ impl Runtime {
                     ("late_result_ready", Some(target), message_id, payload)
                 } else if kind == "attribution.fact" {
                     ("attribution_fact", None, value["fact_id"].as_str().ok_or_else(|| CoreError::Corrupt("attribution fact lacks id".into()))?.to_owned(), body)
+                } else if kind == COPY_CHANGED_KIND {
+                    // Outbox order is local to this store; include its id so
+                    // JetStream cannot deduplicate another computer's event.
+                    let id = format!("{}:{COPY_CHANGED_KIND}:{seq}", self.store().store_id());
+                    (FLOW_COPY_CHANGED, None, id, body)
                 } else {
                     ("flow_owner_notice", None, value["notice_id"].as_str().ok_or_else(|| CoreError::Corrupt("owner notice lacks id".into()))?.to_owned(), body)
                 };

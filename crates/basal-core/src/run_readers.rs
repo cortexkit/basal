@@ -26,11 +26,24 @@ mod tests;
 /// the vault's own ops, so a closed run cannot use a grant again: its
 /// unsettled obligations only wait to record an outcome, and its decision
 /// cards only settle that record. Neither is checked here.
-pub(crate) fn retirement_busy(conn: &Connection, flow: &str, version: u64) -> Result<bool> {
-    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM run_identities r WHERE r.flow_id=?1 AND r.flow_version=?2 AND (
-        EXISTS(SELECT 1 FROM live_runs l WHERE l.run_id=r.run_id)
+const RETIREMENT_WORK: &str = "EXISTS(SELECT 1 FROM live_runs l WHERE l.run_id=r.run_id)
         OR EXISTS(SELECT 1 FROM classify_costs c WHERE c.kind='flow' AND c.run_id=r.run_id AND c.charged IS NULL)
-        OR EXISTS(SELECT 1 FROM outbox o WHERE o.kind='refusal_committed' AND CAST(json_extract(o.body,'$.run_id') AS TEXT)=r.run_id)))", rusqlite::params![flow,crate::store::sqlite_integer(version)?], |r| r.get(0))?)
+        OR EXISTS(SELECT 1 FROM outbox o WHERE o.kind='refusal_committed' AND CAST(json_extract(o.body,'$.run_id') AS TEXT)=r.run_id)";
+
+pub(crate) fn retirement_busy(conn: &Connection, flow: &str, version: u64) -> Result<bool> {
+    Ok(conn.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM run_identities r WHERE r.flow_id=?1 AND r.flow_version=?2 AND ({RETIREMENT_WORK}))"),
+        rusqlite::params![flow, crate::store::sqlite_integer(version)?],
+        |r| r.get(0),
+    )?)
+}
+
+pub(crate) fn catalog_retirement_busy(conn: &Connection, install: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM catalog_run_installs r WHERE r.install_id=?1 AND ({RETIREMENT_WORK}))"),
+        [install],
+        |r| r.get(0),
+    )?)
 }
 
 pub(crate) fn lifecycle(state: &State, active: bool) -> RunState {

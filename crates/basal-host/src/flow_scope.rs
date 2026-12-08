@@ -252,6 +252,12 @@ pub fn flow_route_key(flow_id: &str, version: u32) -> String {
     format!("flow:{}:{flow_id}:{version}", flow_id.len())
 }
 
+/// A catalog grant can change without a version change. Keep the two host
+/// routes distinct while calls admitted under either grant can still arrive.
+pub fn catalog_flow_route_key(flow: &str, version: u32, install: &str) -> String {
+    format!("{}:catalog:{install}", flow_route_key(flow, version))
+}
+
 /// Codemode and offline simulations have no installed flow version and keep
 /// their own opaque keys. Installed runs always carry a version at admission.
 pub fn route_key(flow_id: &str, version: Option<u32>) -> String {

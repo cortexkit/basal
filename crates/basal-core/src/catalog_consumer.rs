@@ -4,7 +4,7 @@
 use basal_host::catalog::OpKind;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::classify_cost::{self, ToolPolicies, ToolPolicy};
 use crate::grant_growth::{self, GrantVersion, Growth};
@@ -98,7 +98,10 @@ pub struct Progress {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Commit {
     Ignored,
-    Applied { observation_changed: bool },
+    Applied {
+        observation_changed: bool,
+        reserved_cards: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -356,7 +359,7 @@ impl Runtime {
             let mut active = BTreeSet::new();
             let mut existing = Vec::with_capacity(roots.len());
             for entry in roots {
-                if !active.insert(&entry.root.package) {
+                if !active.insert(entry.root.package.as_str()) {
                     return Ok(Err(Error::content("id", format!("generation repeats {}", entry.root.package))));
                 }
                 match check_identity(tx, &entry.root, &entry.hash) {
@@ -374,6 +377,11 @@ impl Runtime {
             }
             // Clear active flags before filling each package's unique active
             // slot from the new closure. Omitted versions keep their history.
+            let previous = tx.prepare("SELECT package,version FROM catalog_installs WHERE installed=1")?
+                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?)))?
+                .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+            let now = self.config().clock.now_ms();
+            let mut reserved_cards = false;
             tx.execute("UPDATE catalog_installs SET installed=0 WHERE installed=1", [])?;
             for (entry, stored) in roots.iter().zip(existing) {
                 let root = &entry.root;
@@ -392,9 +400,15 @@ impl Runtime {
                     )?;
                     classify_cost::record_catalog(tx, &root.package, root.version, &observed.policies)?;
                 }
+                if previous.get(&root.package).is_some_and(|version| *version != root.version) {
+                    reserved_cards |= packages::catalog_copies::retry_refused_first_use(tx, &root.package, now)?;
+                }
+            }
+            for package in previous.keys().filter(|package| !active.contains(package.as_str())) {
+                packages::catalog_copies::announce_package_drop(tx, package, now)?;
             }
             tx.execute("UPDATE catalog_generation SET committed=?1, committed_id=?2", params![number, id])?;
-            Ok(Ok(Commit::Applied { observation_changed }))
+            Ok(Ok(Commit::Applied { observation_changed, reserved_cards }))
         })??;
         if matches!(result, Commit::Applied { .. }) {
             self.shared.signal.bump();

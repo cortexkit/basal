@@ -25,7 +25,7 @@ const MAX_PACKAGE_ID_BYTES: usize = crate::manifest::MAX_FLOW_ID_BYTES - 1 - INS
 mod persona_admission;
 
 #[path = "catalog_copies.rs"]
-mod catalog_copies;
+pub(crate) mod catalog_copies;
 
 #[cfg(test)]
 #[path = "package_persona_tests.rs"]
@@ -1247,11 +1247,22 @@ impl Runtime {
         let mut targets = Vec::new();
         decide(self, |tx| {
             check_instance_owner(tx, package, caller)?;
+            let id = instance_id(package, agent);
+            let now_ms = self.config().clock.now_ms();
+            if crate::catalog_consumer::owns(tx, package)? {
+                let (reply, removed) = catalog_copies::turn_off(tx, package, agent, incoming, now_ms)?;
+                changed_liveness = removed;
+                if removed {
+                    let now = jiff::Timestamp::from_millisecond(now_ms)
+                        .map_err(|e| CoreError::Invalid(e.to_string()))?;
+                    schedule::table::disable(tx, &id, now)?;
+                    targets = crate::run_removal::capture(tx, &id, now_ms)?;
+                }
+                return Ok(reply);
+            }
             if let Some(reply) = generation(tx, package, agent, incoming, "remove", None)? {
                 return Ok(reply);
             }
-            let id = instance_id(package, agent);
-            let now_ms = self.config().clock.now_ms();
             let changed = tx.execute(
                 "UPDATE flows SET removed=1,removed_at=?2 WHERE flow_id=?1 AND package IS NOT NULL AND removed=0",
                 params![id, now_ms],

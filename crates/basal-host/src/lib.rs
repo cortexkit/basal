@@ -526,6 +526,15 @@ pub trait Host: Send + Sync {
     ) -> Result<serde_json::Value, transport::WireError> {
         Err(secrets::not_ready())
     }
+    fn secret_use_on_route(
+        &self,
+        request: &CallRequest,
+        _route: &str,
+        code_hash: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, transport::WireError> {
+        self.secret_use(request, code_hash, params)
+    }
     fn on_catalog_change(&self, _notify: Arc<dyn Fn() + Send + Sync>) {}
     /// Reads the daemon's current scope attestation before admission. The
     /// response keeps the status and optional live stamp together; an absent
@@ -595,6 +604,17 @@ pub trait Host: Send + Sync {
         _class: CallClass,
     ) -> Result<Dispatched, TransportError> {
         self.dispatch(request)
+    }
+
+    /// Like classified dispatch, with a route selected from durable run
+    /// authority rather than derived from the request's flow and version.
+    fn dispatch_classified_on_route(
+        &self,
+        request: &CallRequest,
+        class: CallClass,
+        _route: &str,
+    ) -> Result<Dispatched, TransportError> {
+        self.dispatch_classified(request, class)
     }
 
     /// Invoked after the accepted handle or immediate outcome is durable, so

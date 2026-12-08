@@ -256,6 +256,15 @@ impl RunAdmission {
             },
             &identity,
         )?;
+        // A later approval can change the serving grant without changing the
+        // version. Read it under the same writer as the admission gates.
+        tx.execute(
+            "INSERT INTO catalog_run_installs(run_id,flow_id,install_id)
+             SELECT ?1,c.flow_id,c.serving_install_id FROM catalog_copies c
+             JOIN flows f ON f.flow_id=c.flow_id AND f.package=c.package AND f.owner=c.agent_id
+             WHERE c.flow_id=?2 AND c.version=?3 AND c.intent='on'",
+            params![run_id, flow, grant.version],
+        )?;
         tx.execute("INSERT INTO trigger_inbox(flow_id,trigger_id,attempt,run_id,admitted_at) VALUES (?1,?2,?3,?4,?5)",
             params![flow, trigger_id, attempt, run_id, ctx.now_ms])?;
         self.at(&run_id, Boundary::AdmissionWritten)?;

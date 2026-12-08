@@ -328,6 +328,7 @@ impl Fixture {
             &self.module.rt,
             self.entorhinal.as_ref(),
             &self.module.catalog_findings,
+            || self.module.wake_catalog_filer(),
         )
     }
 
@@ -1053,6 +1054,7 @@ fn catalog_consumer_transients_back_off_then_commit_without_findings() {
         rt.clone(),
         f.entorhinal.clone(),
         f.module.catalog_findings.clone(),
+        f.module.catalog_filer_sender(),
     );
     while rt.catalog_progress().unwrap().acked != 1 {
         assert!(
@@ -1165,6 +1167,7 @@ fn catalog_consumer_restarts_after_commit_and_retries_only_the_ack() {
         &reopened.rt,
         entorhinal.as_ref(),
         &reopened.catalog_findings,
+        || reopened.wake_catalog_filer(),
     )
     .unwrap();
     assert_eq!(reopened.rt.catalog_progress().unwrap().acked, 1);

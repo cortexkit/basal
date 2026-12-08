@@ -101,6 +101,10 @@ impl Worker {
         }
     }
 
+    pub(crate) fn sender(&self) -> Option<mpsc::SyncSender<()>> {
+        self.wake.clone()
+    }
+
     #[cfg(test)]
     pub(crate) fn passes(&self) -> usize {
         self.passes.load(Ordering::Acquire)
@@ -110,7 +114,9 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        self.wake.take();
+        if let Some(wake) = self.wake.take() {
+            let _ = wake.try_send(());
+        }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }

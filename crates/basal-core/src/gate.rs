@@ -72,7 +72,7 @@ struct PersonaPin {
 /// registers flow scopes with the daemon will record a slot only after
 /// configuring its accepted route, and clear the slot when the scope ends.
 /// A fresh runtime has no configured slots.
-pub(crate) type HeadSlots = Mutex<HashSet<(String, u32)>>;
+pub(crate) type HeadSlots = Mutex<HashSet<String>>;
 
 /// A deferred run and when its gate may be checked again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,7 +103,7 @@ impl Runtime {
         }
         if matches!(gate, Gate::Open)
             && self.config.install_gate != InstallGate::Off
-            && !self.execution_route_ready(live)
+            && !self.execution_route_ready(live)?
         {
             gate = Gate::Deferred;
         }
@@ -130,15 +130,15 @@ impl Runtime {
         Ok(gate)
     }
 
-    fn execution_route_ready(&self, live: &LiveRun) -> bool {
+    fn execution_route_ready(&self, live: &LiveRun) -> Result<bool> {
+        let route = self.run_route(&live.flow_id, Some(live.flow_version), &live.run_id)?;
         let configured = self
             .shared
             .flow_head_slots
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .contains(&(live.flow_id.clone(), live.flow_version));
-        let route = basal_host::flow_scope::flow_route_key(&live.flow_id, live.flow_version);
-        configured && self.shared.host.flow_head_configured(&route)
+            .contains(&route);
+        Ok(configured && self.shared.host.flow_head_configured(&route))
     }
 
     fn check_persona_ops(&self, live: &LiveRun, pin: &PersonaPin) -> Result<Gate> {
@@ -185,7 +185,7 @@ impl Runtime {
             .flow_head_slots
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let key = (flow.to_owned(), version);
+        let key = basal_host::flow_scope::flow_route_key(flow, version);
         if ready {
             slots.insert(key);
         } else {

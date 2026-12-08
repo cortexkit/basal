@@ -12,3 +12,10 @@ vault connection chosen during install review.
 `first-use-card-request.json` records the outbound `consent.request` from the
 catalog copy filer. The ordinary `flow_install` card names the copy as its
 subject and preserves the installed catalog manifest and code hash.
+
+`flow-copy-changed-*.json` records the inline `flow_copy_changed.v1` bus
+payloads from a single copy. The test reserves a first-use card, declines it,
+reserves a second card, approves it, then applies an install generation that
+drops the package. The `ensured` sample has sequence 4 because reserving the
+second card produces another `pending` event at sequence 3. Replaying a
+generation or retrying a card send does not create another event.

@@ -2564,7 +2564,7 @@ impl Runtime {
             let mut stmt = c.prepare(
                 "SELECT kind, flow_id, body FROM outbox \
                  WHERE (kind='flow.owner_notice' AND bus_published_at IS NULL) \
-                    OR (delivered_at IS NULL AND kind NOT IN ('flow.owner_notice','refusal_committed','codemode.late_result_ready','attribution.fact')) \
+                     OR (delivered_at IS NULL AND kind NOT IN ('flow.owner_notice','refusal_committed','codemode.late_result_ready','attribution.fact','flow_copy_changed.v1')) \
                  ORDER BY seq",
             )?;
             let rows = stmt
