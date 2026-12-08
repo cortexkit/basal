@@ -190,6 +190,16 @@ impl SubcCatalog {
         self.daemon_capabilities = capabilities;
         self
     }
+    /// Reads an advertised capability without starting a catalog RPC.
+    pub fn cached_provides(&self, module: &str, capability: &str) -> bool {
+        self.transport
+            .cached_catalog_snapshot()
+            .is_some_and(|snapshot| {
+                snapshot
+                    .module(module)
+                    .is_some_and(|m| m.provides(capability))
+            })
+    }
     pub fn resolve(&self, module: &str, op: &str) -> Result<Option<CatalogOp>, WireError> {
         self.resolve_for_dispatch(module, op).map(|(decl, _)| decl)
     }

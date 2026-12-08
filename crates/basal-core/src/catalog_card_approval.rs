@@ -249,6 +249,7 @@ mod tests {
                     binding,
                     attempt: attempt.attempt,
                     choice: InstallChoice::Declined,
+                    presence_verified: false,
                 },
             )
             .unwrap()

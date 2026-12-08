@@ -154,6 +154,7 @@ pub struct DecisionCard {
     pub options: Vec<DecisionOption>,
     /// How long the card stays open. Expiry never applies a choice in basal.
     pub expires_in_ms: u64,
+    pub require_presence: bool,
 }
 
 impl DecisionCard {
@@ -188,6 +189,7 @@ pub struct DecisionAnswer {
     /// The option chosen; `None` when the card expired unanswered, which
     /// never applies its default as an action.
     pub choice: Option<String>,
+    pub presence_verified: bool,
     /// The card's deduplication key, when the consent plane echoes it.
     pub dedup_key: Option<String>,
     pub flow_id: String,
@@ -367,6 +369,7 @@ pub struct InstallAnswer {
     pub binding: serde_json::Value,
     pub attempt: u32,
     pub choice: InstallChoice,
+    pub presence_verified: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -407,6 +410,11 @@ pub trait Consent: Send + Sync {
         Err(ConsentError::Unavailable(
             "no install consent provider".into(),
         ))
+    }
+
+    /// Whether a new card can ask this provider for the person's check.
+    fn supports_card_presence(&self, _provider: &str) -> bool {
+        false
     }
 
     fn prepare_install_statement(
@@ -599,6 +607,7 @@ impl MockConsent {
                     .then(|| card.context.clone()),
                 elicitation_id,
                 choice: choice.map(str::to_owned),
+                presence_verified: false,
                 dedup_key: card.dedup_key.clone(),
                 decision: card.decision(),
                 run_id: card.run_id().map(str::to_owned),
@@ -707,6 +716,7 @@ impl Consent for MockConsent {
                 binding,
                 attempt,
                 choice: InstallChoice::Approved,
+                presence_verified: false,
             },
         );
         Ok(id)

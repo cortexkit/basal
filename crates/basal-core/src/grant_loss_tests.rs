@@ -597,13 +597,15 @@ fn cingulate() -> basal_host::DecisionPath {
 
 fn answer_for(f: &Fixture, choice: Option<&str>) -> basal_host::DecisionAnswer {
     let card = &f.rt.decision_cards().unwrap()[0];
-    f.rt.select_decision_path(card.seq, &cingulate()).unwrap();
+    f.rt.select_decision_path(card.seq, &cingulate(), false)
+        .unwrap();
     f.rt.decision_raised(card.seq, card.revision, "grant-card")
         .unwrap();
     basal_host::DecisionAnswer {
         grant_context: Some(card.context().unwrap()),
         elicitation_id: "grant-card".into(),
         choice: choice.map(str::to_owned),
+        presence_verified: false,
         dedup_key: Some(card.dedup_key.clone()),
         flow_id: card.flow_id.clone(),
         version: 0,
@@ -653,7 +655,8 @@ fn restored_card_withdrawal_is_durable_even_after_a_late_raise_ack() {
     let f = Fixture::new("old-agent");
     f.lose("run", absence(json!("g1.opaque")), json!({}));
     let card = f.rt.decisions_due().unwrap().remove(0);
-    f.rt.select_decision_path(card.seq, &cingulate()).unwrap();
+    f.rt.select_decision_path(card.seq, &cingulate(), false)
+        .unwrap();
     f.host.yes.store(true, Ordering::SeqCst);
     f.rt.poll_lost_grants().unwrap();
     assert_eq!(
@@ -730,7 +733,8 @@ fn retirement_after_unknown_preserves_reconcile_then_not_applied_fails_once() {
     );
     let card = f.rt.decisions_due().unwrap().remove(0);
     assert_eq!(card.kind, basal_host::DecisionKind::Reconcile);
-    f.rt.select_decision_path(card.seq, &cingulate()).unwrap();
+    f.rt.select_decision_path(card.seq, &cingulate(), false)
+        .unwrap();
     f.rt.decision_raised(card.seq, card.revision, "reconcile-card")
         .unwrap();
     f.rt.answer_decision_on(
@@ -739,6 +743,7 @@ fn retirement_after_unknown_preserves_reconcile_then_not_applied_fails_once() {
             grant_context: None,
             elicitation_id: "reconcile-card".into(),
             choice: Some(crate::decisions::NOT_APPLIED.into()),
+            presence_verified: false,
             dedup_key: Some(card.dedup_key.clone()),
             flow_id: "flow".into(),
             version: 1,

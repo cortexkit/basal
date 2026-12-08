@@ -393,6 +393,7 @@ fn approve(f: &Fake, module: &basal_module::module::Module) {
                         .try_into()
                         .unwrap(),
                     choice: InstallChoice::Approved,
+                    presence_verified: false,
                 }
             )
             .unwrap()

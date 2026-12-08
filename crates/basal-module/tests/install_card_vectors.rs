@@ -9,6 +9,7 @@ use basal_core::Store;
 use basal_core::card_render::{CARD_EXPLANATIONS, CARD_TEXT};
 use basal_core::manifest::MAX_EXPLANATION_CHARS;
 use basal_host::MockCatalog;
+use basal_host::catalog_snapshot::CatalogSnapshot;
 use basal_host::cingulate_consent::CingulateConsent;
 use basal_host::mock::MockHost;
 use basal_host::routing::{ModuleOpsHost, RoutingHost};
@@ -28,6 +29,7 @@ const STATUS_REQUEST: &str = "01HF7YAT000000000000000002";
 #[derive(Default)]
 struct Wire {
     requests: Mutex<Vec<Value>>,
+    snapshot: Option<Arc<CatalogSnapshot>>,
 }
 
 impl Wire {
@@ -43,6 +45,10 @@ impl Transport for Wire {
         Ok(json!({"modules":[{"module_id":"cingulate","capabilities":{
             "provides":["consent/v1",CARD_EXPLANATIONS,CARD_TEXT,"consent-no-expiry/v1"]
         }}]}))
+    }
+
+    fn cached_catalog_snapshot(&self) -> Option<Arc<CatalogSnapshot>> {
+        self.snapshot.clone()
     }
 
     fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
@@ -216,7 +222,27 @@ fn first_template_registration_at_v3_does_not_show_changes() {
 
 #[test]
 fn filed_install_requests_match_tagged_vectors() {
-    let wire = Arc::new(Wire::default());
+    check_install_vectors(Wire::default(), "basal-flow-install-cards-v1", false);
+}
+
+#[test]
+fn filed_install_requests_ask_for_presence_except_with_vault_statements() {
+    let wire = Wire {
+        snapshot: Some(
+            CatalogSnapshot::from_value(
+                json!({"modules":[{"module_id":"cingulate", "capabilities":{
+                    "provides":["consent/v1","card-presence/v1"]
+                }}]}),
+            )
+            .unwrap(),
+        ),
+        ..Wire::default()
+    };
+    check_install_vectors(wire, "basal-flow-install-cards-v1.1", true);
+}
+
+fn check_install_vectors(wire: Wire, directory: &str, presence: bool) {
+    let wire = Arc::new(wire);
     let f = fixture(&wire, Some(AGENT_NAME));
     let agent = common::agent(AGENT_ID);
     let mut manifest_v1 = manifest(
@@ -304,19 +330,29 @@ fn filed_install_requests_match_tagged_vectors() {
     let longest = wire.take_request();
     assert_eq!(longest["params"]["explanation"]["text"], explanation);
 
-    compare_vectors([
+    let vectors = [
         ("agent-new.json", new_flow),
         ("agent-update-v2.json", update),
         ("flow-secrets.json", secret_flow),
         ("max-explanation.json", longest),
         ("operator-install.json", operator),
         ("package-register.json", package),
-    ]);
+    ];
+    for (name, request) in &vectors {
+        let expected = (presence && *name != "flow-secrets.json").then_some(Value::Bool(true));
+        assert_eq!(
+            request["params"].get("require_presence"),
+            expected.as_ref(),
+            "{name}"
+        );
+    }
+    compare_vectors(directory, vectors);
 }
 
-fn compare_vectors(vectors: [(&str, Value); 6]) {
+fn compare_vectors(directory: &str, vectors: [(&str, Value); 6]) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-vectors/basal-flow-install-cards-v1");
+        .join("../../test-vectors")
+        .join(directory);
     let write = std::env::var("BASAL_WRITE_VECTORS").as_deref() == Ok("1");
     let mut checksums = String::new();
     for (name, request) in vectors {

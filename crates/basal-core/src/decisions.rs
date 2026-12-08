@@ -177,6 +177,8 @@ pub struct DecisionRecord {
     pub raised_revision: Option<u64>,
     pub elicitation_id: Option<String>,
     pub consent_path: Option<basal_host::DecisionPath>,
+    /// Requirement fixed when this card first claims its consent provider.
+    pub require_presence: bool,
     pub state: CardState,
     pub choice: Option<String>,
 }
@@ -252,7 +254,24 @@ impl DecisionRecord {
             args_digest,
             options: options(self.kind),
             expires_in_ms: DECISION_EXPIRES_IN_MS,
+            require_presence: self.require_presence,
         })
+    }
+
+    pub(crate) fn check_choice_presence(&self, answer: &DecisionAnswer) -> Result<()> {
+        if self.require_presence
+            && !answer.presence_verified
+            && answer.choice.as_ref().is_some_and(|choice| {
+                options(self.kind)
+                    .iter()
+                    .any(|o| &o.id == choice && !o.decline)
+            })
+        {
+            return Err(CoreError::Invalid(
+                "decision approval lacks verified presence".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -471,7 +490,7 @@ mod presentation_tests {
 }
 
 const COLUMNS: &str = "seq, dedup_key, kind, flow_id, version, run_id, position, call_key, \
-                       instance, card, revision, raised_revision, elicitation_id, state, choice, consent_path";
+                       instance, card, revision, raised_revision, elicitation_id, state, choice, consent_path, require_presence";
 
 fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<DecisionRecord>> {
     let seq: i64 = row.get(0)?;
@@ -490,6 +509,7 @@ fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<DecisionRecord>>
     let state: String = row.get(13)?;
     let choice: Option<String> = row.get(14)?;
     let path: Option<String> = row.get(15)?;
+    let require_presence = row.get(16)?;
     let unsigned = |v: i64, what: &str| crate::model::to_u64(v, what);
     Ok((|| {
         Ok(DecisionRecord {
@@ -518,6 +538,7 @@ fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<DecisionRecord>>
                 .transpose()?,
             state: CardState::parse(&state)?,
             choice,
+            require_presence,
         })
     })())
 }
@@ -777,6 +798,7 @@ pub fn answer_on(
         }
         mark_raised(tx, card.seq, card.revision, &answer.elicitation_id)?;
     }
+    card.check_choice_presence(answer)?;
     let options = options(card.kind);
     let declined = options
         .iter()
@@ -896,23 +918,26 @@ impl Runtime {
     }
 
     /// Claim an endpoint before sending. A competing raise or a retry sees the
-    /// original claim, so a lost reply cannot produce cards on two providers.
+    /// original provider and presence requirement, so a lost reply cannot
+    /// change the approval conditions or produce cards on two providers.
     pub fn select_decision_path(
         &self,
         seq: i64,
         path: &basal_host::DecisionPath,
-    ) -> Result<basal_host::DecisionPath> {
+        require_presence: bool,
+    ) -> Result<(basal_host::DecisionPath, bool)> {
         self.store().write(|tx| {
             tx.execute(
-                "UPDATE decision_cards SET consent_path=?2 WHERE seq=?1 AND consent_path IS NULL",
-                params![seq, path.key()],
+                "UPDATE decision_cards SET consent_path=?2,require_presence=?3 WHERE seq=?1 AND consent_path IS NULL",
+                params![seq, path.key(), require_presence],
             )?;
-            let key: String = tx.query_row(
-                "SELECT consent_path FROM decision_cards WHERE seq=?1",
+            let (key, require_presence): (String, bool) = tx.query_row(
+                "SELECT consent_path,require_presence FROM decision_cards WHERE seq=?1",
                 [seq],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             basal_host::DecisionPath::from_key(&key)
+                .map(|path| (path, require_presence))
                 .ok_or_else(|| CoreError::Corrupt(format!("decision path {key:?}")))
         })
     }
@@ -984,6 +1009,7 @@ impl Runtime {
                 let answer = DecisionAnswer {
                     elicitation_id: id.into(),
                     choice: None,
+                    presence_verified: false,
                     dedup_key: Some(card.dedup_key.clone()),
                     flow_id: card.flow_id.clone(),
                     version: card.version,
@@ -1013,6 +1039,7 @@ impl Runtime {
             let answer = DecisionAnswer {
                 elicitation_id: id.into(),
                 choice: None,
+                presence_verified: false,
                 dedup_key: Some(card.dedup_key.clone()),
                 flow_id: card.flow_id.clone(),
                 version: card.version,

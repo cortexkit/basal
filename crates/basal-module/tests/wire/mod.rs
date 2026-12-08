@@ -238,6 +238,7 @@ const REQUEST_KEYS: &[&str] = &[
     "target",
     "facts",
     "preview",
+    "require_presence",
     "expires_in_ms",
     "requestedSchema",
 ];
@@ -393,6 +394,12 @@ fn check_flow_decision(params: &Value) -> Result<(), (&'static str, String)> {
         }
     }
     keys_within(params, REQUEST_KEYS, "request").map_err(invalid)?;
+    if params
+        .get("require_presence")
+        .is_some_and(|v| !v.is_boolean())
+    {
+        return Err(invalid("require_presence must be boolean".into()));
+    }
     if params.get("flow_install").is_some() {
         return Err(invalid("flow_decision cannot carry flow_install".into()));
     }

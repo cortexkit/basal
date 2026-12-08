@@ -233,6 +233,7 @@ fn grant_lost_request_has_closed_body_and_choice_ids() {
         prompt: "Check the existing grant".into(),
         args_digest: None,
         expires_in_ms: 60_000,
+        require_presence: false,
         options: vec![
             crate::DecisionOption {
                 id: "check_now".into(),
@@ -312,6 +313,7 @@ fn flow_decision_card(context: crate::DecisionContext) -> crate::DecisionCard {
         prompt: "Decide".into(),
         args_digest: None,
         expires_in_ms: 60_000,
+        require_presence: false,
         options,
     }
 }

@@ -267,6 +267,7 @@ fn ensure_cannot_approve_a_card_declined_before_send_completion() {
                 binding,
                 attempt: attempt.attempt,
                 choice: InstallChoice::Declined,
+                presence_verified: false,
             }
         )
         .unwrap()

@@ -43,6 +43,7 @@ fn raised(
             grant_context: None,
             elicitation_id: "decision-id".into(),
             choice: Some(choice.into()),
+            presence_verified: false,
             dedup_key: Some(card.dedup_key.clone()),
             flow_id: card.flow_id.clone(),
             version: card.version,

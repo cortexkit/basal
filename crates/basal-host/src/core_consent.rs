@@ -295,6 +295,9 @@ pub fn decision_request(card: &DecisionCard) -> Result<Value, ConsentError> {
     if let Some(digest) = &card.args_digest {
         request["args_digest"] = json!(digest);
     }
+    if card.require_presence {
+        request["require_presence"] = json!(true);
+    }
     let envelope = json!({"method":"consent.request","params":request});
     if serde_json::to_vec(&envelope)
         .map(|bytes| bytes.len() > CONSENT_REQUEST_ENVELOPE_MAX_BYTES)
@@ -626,6 +629,7 @@ pub fn decision_answer(record: &Value) -> Result<DecisionAnswer, ConsentError> {
         return Err(bad("a reconcile answer names no run or call"));
     }
     Ok(DecisionAnswer {
+        presence_verified: record["presence"] == "verified",
         grant_context: if decision == DecisionKind::GrantLost {
             Some(DecisionContext::GrantLost {
                 provider: text("provider").ok_or_else(|| bad("no grant provider"))?,
@@ -739,12 +743,14 @@ impl State {
 /// cards, so on its own this adapter raises none: [`crate::cingulate_consent`]
 /// adds the provider selection.
 pub struct CoreConsent {
+    catalog: crate::subc_catalog::SubcCatalog,
     state: Arc<State>,
     polling: bool,
 }
 impl CoreConsent {
     pub fn new(transport: Arc<dyn Transport>) -> Self {
         Self {
+            catalog: crate::subc_catalog::SubcCatalog::new(transport.clone()),
             state: Arc::new(State {
                 transport,
                 sink: Mutex::new(None),
@@ -888,6 +894,7 @@ fn install_answer(record: &Value) -> Option<InstallAnswer> {
         _ => return None,
     };
     Some(InstallAnswer {
+        presence_verified: record["presence"] == "verified",
         kind,
         elicitation_id: record["elicitation_id"].as_str()?.into(),
         dedup_key: record["dedup_key"].as_str().map(str::to_owned),
@@ -1035,6 +1042,10 @@ fn poll_consent_pages(
     }
 }
 impl Consent for CoreConsent {
+    fn supports_card_presence(&self, provider: &str) -> bool {
+        provider == "cingulate" && self.catalog.cached_provides(provider, "card-presence/v1")
+    }
+
     fn install_catalog(&self) -> Result<(String, Vec<Value>), ConsentError> {
         let catalog = self.state.transport.catalog().map_err(error)?;
         let modules = catalog["modules"]

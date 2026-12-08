@@ -200,6 +200,7 @@ impl RecoveredHosts {
         {
             return Ok((Answered::Superseded, None));
         }
+        card.check_choice_presence(answer)?;
         let id = card
             .run_id
             .as_deref()
