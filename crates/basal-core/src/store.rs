@@ -122,6 +122,8 @@ pub struct Store {
     fresh: bool,
     #[cfg(any(test, feature = "test-support"))]
     write_transactions: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "test-support")]
+    next_write_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(any(test, feature = "test-support"))]
     burst_reads: std::sync::atomic::AtomicU64,
     #[cfg(any(test, feature = "test-support"))]
@@ -196,6 +198,8 @@ impl Store {
             fresh: false,
             #[cfg(any(test, feature = "test-support"))]
             write_transactions: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "test-support")]
+            next_write_hook: Mutex::default(),
             #[cfg(any(test, feature = "test-support"))]
             burst_reads: std::sync::atomic::AtomicU64::new(0),
             #[cfg(any(test, feature = "test-support"))]
@@ -429,6 +433,13 @@ impl Store {
                 .unwrap_or_else(|p| p.into_inner())
                 .now_ms();
             let _time = crate::clock::WriteTime::enter(now);
+            #[cfg(feature = "test-support")]
+            {
+                let hook = self.next_write_hook.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
             let result = f(tx);
             let dirty = self.overview_changes.take_dirty();
             let outbox_dirty = self.overview_changes.take_outbox_dirty();
@@ -467,6 +478,18 @@ impl Store {
     #[cfg(any(test, feature = "test-support"))]
     pub fn write_transactions_for_test(&self) -> u64 {
         self.write_transactions.load(Ordering::Relaxed)
+    }
+
+    /// Runs `hook` on the next writer thread after its transaction has opened.
+    #[cfg(feature = "test-support")]
+    pub fn on_next_write_for_test(&self, hook: impl FnOnce() + Send + 'static) {
+        assert!(
+            self.next_write_hook
+                .lock()
+                .unwrap()
+                .replace(Box::new(hook))
+                .is_none()
+        );
     }
 }
 

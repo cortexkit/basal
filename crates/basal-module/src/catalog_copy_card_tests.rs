@@ -82,7 +82,7 @@ impl Transport for CardPeer {
         records: Vec<ScopeRecord>,
         ends: Vec<ScopeEnd>,
     ) -> Result<Vec<ScopeRecordResult>, WireError> {
-        unlocked(&self.db);
+        assert_not_in_store_write();
         let results = records
             .iter()
             .map(|record| {
@@ -100,7 +100,7 @@ impl Transport for CardPeer {
     fn management(&self, module: &str, method: &str, params: Value) -> Result<Value, WireError> {
         match (module, method) {
             ("claustrum", "secret.request_flow_approval") => {
-                unlocked(&self.db);
+                assert_not_in_store_write();
                 let id = params["flow"]["install_id"].as_str().unwrap();
                 let started: bool = Connection::open(&self.db).unwrap().query_row(
                     "SELECT statements_requested=1 AND request IS NULL FROM catalog_copy_cards WHERE install_id=?1", [id], |r| r.get(0),
@@ -123,7 +123,7 @@ impl Transport for CardPeer {
                 )
             }
             ("cingulate", "consent.request") => {
-                unlocked(&self.db);
+                assert_not_in_store_write();
                 let mut requests = self.requests.lock().unwrap();
                 requests.push(params);
                 if consume(&self.never_sent) {
@@ -258,7 +258,7 @@ fn reopen(
 ) -> Fixture {
     drop(f.module);
     let module = Fixture::open_with(
-        &f.catalog.db,
+        &f.entorhinal.db,
         f.catalog.clone(),
         f.entorhinal.clone(),
         consent,
@@ -298,11 +298,33 @@ fn catalog_copy_filer_is_asleep_on_an_empty_store() {
 }
 
 #[test]
+fn catalog_probe_allows_lookup_while_card_worker_writes() {
+    let f = Fixture::new();
+    install(&f, manifest(1), "return 1;");
+    reserve_without_wake(&f.module);
+    let (entered, writing) = std::sync::mpsc::channel();
+    let (resume, release) = std::sync::mpsc::channel();
+    f.module.rt.store().on_next_write_for_test(move || {
+        if entered.send(std::thread::current().id()).is_ok() {
+            let _ = release.recv_timeout(Duration::from_secs(5));
+        }
+    });
+    f.module.wake_catalog_filer();
+    assert_ne!(
+        writing.recv_timeout(Duration::from_secs(5)).unwrap(),
+        std::thread::current().id()
+    );
+    let agent = f.catalog.agent_id(AGENT).unwrap();
+    resume.send(()).unwrap();
+    assert_eq!(agent.as_deref(), Some(AGENT));
+}
+
+#[test]
 fn catalog_copy_records_real_first_use_card_and_runs_catalog_bytes() {
     let f = Fixture::new();
     f.catalog.mock.add_named_agent(AGENT, "Catalog Alfonso");
     install(&f, manifest(1), "return 'from the catalog';");
-    let peer = Arc::new(CardPeer::new(&f.catalog.db));
+    let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
     let consent = Arc::new(CoreConsent::new(peer.clone()));
     let f = reopen(f, consent.clone(), Arc::new(MockHost::new()), true);
     let authority: Arc<dyn Transport> = peer.clone();
@@ -439,7 +461,7 @@ fn catalog_copy_never_sent_reservation_is_filed_once_after_restart_and_retries_s
     let card = pending["card_id"].as_str().unwrap();
     let old = read_state(&f.module, card);
     assert!(!old.2);
-    let peer = Arc::new(CardPeer::new(&f.catalog.db));
+    let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
     peer.never_sent.store(1, Ordering::Release);
     let consent = Arc::new(CoreConsent::new(peer.clone()));
     let f = reopen(f, consent, Arc::new(MockHost::new()), false);
@@ -480,7 +502,7 @@ fn catalog_copy_interrupted_ensure_waits_for_next_generation_before_refiling() {
     assert_eq!(count(&f.module, "catalog_copy_cards"), 1);
     assert_eq!(read_state(&f.module, card).0, "pending");
     let host = Arc::new(RevokeHost::default());
-    let peer = Arc::new(CardPeer::new(&f.catalog.db));
+    let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
     let consent = Arc::new(CoreConsent::new(peer.clone()));
     let f = reopen(f, consent.clone(), host.clone(), false);
     assert_eq!(count(&f.module, "catalog_copy_cards"), 2);
@@ -526,7 +548,7 @@ fn catalog_copy_records_real_nonretryable_vault_refusal() {
     install_with_stored_secret(&f);
     let peer = Arc::new(CardPeer {
         refuse: true,
-        ..CardPeer::new(&f.catalog.db)
+        ..CardPeer::new(&f.entorhinal.db)
     });
     let consent = Arc::new(CoreConsent::new(peer.clone()));
     let f = reopen(f, consent, Arc::new(MockHost::new()), false);
@@ -559,7 +581,7 @@ fn catalog_copy_decline_survives_restart_and_late_approval_revokes_only_its_atte
     let f = Fixture::new();
     install_with_stored_secret(&f);
     let host = Arc::new(RevokeHost::default());
-    let peer = Arc::new(CardPeer::new(&f.catalog.db));
+    let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
     let consent = Arc::new(CoreConsent::new(peer.clone()));
     let f = reopen(f, consent.clone(), host.clone(), false);
     let pending = ensure(&f.module, ensure_params(1)).unwrap();
@@ -602,7 +624,7 @@ fn catalog_copy_expired_or_refused_attempt_gets_a_new_card_at_next_generation() 
         let f = Fixture::new();
         install_with_stored_secret(&f);
         let host = Arc::new(RevokeHost::default());
-        let peer = Arc::new(CardPeer::new(&f.catalog.db));
+        let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
         if !expired {
             peer.refuse_card.store(1, Ordering::Release);
         }
@@ -642,7 +664,7 @@ fn catalog_copy_interrupted_update_refiles_without_an_ensure() {
         Ok(())
     }).unwrap();
     let host = Arc::new(RevokeHost::default());
-    let peer = Arc::new(CardPeer::new(&f.catalog.db));
+    let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
     let consent = Arc::new(CoreConsent::new(peer.clone()));
     let f = reopen(f, consent, host.clone(), false);
     let fresh: String = f
@@ -736,7 +758,7 @@ fn catalog_copy_supersede_enqueues_revoke_before_and_after_a_late_approval() {
     let f = Fixture::new();
     install_with_stored_secret(&f);
     let host = Arc::new(RevokeHost::default());
-    let peer = Arc::new(CardPeer::new(&f.catalog.db));
+    let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
     let consent = Arc::new(CoreConsent::new(peer.clone()));
     let f = reopen(f, consent.clone(), host.clone(), false);
     let pending = ensure(&f.module, ensure_params(1)).unwrap();

@@ -1,6 +1,8 @@
 use super::*;
 
-use basal_core::{Config, Durability, NoHooks, classify_cost::ToolPolicy};
+use basal_core::{
+    Config, Durability, NoHooks, classify_cost::ToolPolicy, test_support::assert_not_in_store_write,
+};
 use basal_host::catalog::{EventDecl, OpDecl, OpKind};
 use basal_host::{Catalog, MockCatalog, MockConsent, mock::MockHost};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -63,15 +65,7 @@ fn tagged_install_generation_reads_decode() {
     }
 }
 
-fn unlocked(db: &Path) {
-    let conn = Connection::open(db).unwrap();
-    conn.busy_timeout(Duration::ZERO).unwrap();
-    conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK;")
-        .expect("an external read ran under the SQLite writer");
-}
-
 struct CheckedCatalog {
-    db: PathBuf,
     mock: MockCatalog,
     op_failures: AtomicUsize,
     agent_failures: AtomicUsize,
@@ -91,7 +85,7 @@ fn consume(counter: &AtomicUsize) -> bool {
 
 impl Catalog for CheckedCatalog {
     fn event(&self, module: &str, name: &str, version: u32) -> Option<EventDecl> {
-        unlocked(&self.db);
+        assert_not_in_store_write();
         self.mock.event(module, name, version)
     }
     fn supports_flow_calls(&self, module: &str) -> bool {
@@ -101,14 +95,14 @@ impl Catalog for CheckedCatalog {
         self.lookup_op(module, op).ok().flatten()
     }
     fn lookup_op(&self, module: &str, op: &str) -> Result<Option<OpDecl>, WireError> {
-        unlocked(&self.db);
+        assert_not_in_store_write();
         if consume(&self.op_failures) {
             return Err(WireError::TimedOut("module catalog offline".into()));
         }
         self.mock.lookup_op(module, op)
     }
     fn tool_contract(&self, module: &str, op: &str) -> Result<Option<Value>, WireError> {
-        unlocked(&self.db);
+        assert_not_in_store_write();
         self.mock.tool_contract(module, op)
     }
     fn agent_known(&self, agent: &str) -> Result<bool, WireError> {
@@ -118,11 +112,11 @@ impl Catalog for CheckedCatalog {
         &self,
         agent: &str,
     ) -> Result<Option<basal_host::catalog::AgentProfile>, WireError> {
-        unlocked(&self.db);
+        assert_not_in_store_write();
         self.mock.agent_profile(agent)
     }
     fn agent_id(&self, agent: &str) -> Result<Option<String>, WireError> {
-        unlocked(&self.db);
+        assert_not_in_store_write();
         if let Some(hook) = self.before_agent.lock().unwrap().take() {
             hook();
         }
@@ -157,7 +151,7 @@ impl Transport for Entorhinal {
     fn management(&self, module: &str, method: &str, params: Value) -> Result<Value, WireError> {
         let request = json!({"method":method,"params":params});
         assert_eq!(module, wire::MODULE, "unexpected request {request}");
-        unlocked(&self.db);
+        assert_not_in_store_write();
         self.requests.lock().unwrap().push(request.clone());
         match method {
             "catalog.install_generation" => {
@@ -302,7 +296,6 @@ impl Fixture {
         ));
         let db = dir.0.join("store.db");
         let catalog = Arc::new(CheckedCatalog {
-            db: db.clone(),
             mock: MockCatalog::standard(),
             op_failures: 0.into(),
             agent_failures: 0.into(),
@@ -494,6 +487,26 @@ fn ensure(module: &Module, params: Value) -> OpResult {
 }
 
 #[test]
+fn catalog_probe_rejects_lookup_inside_store_write() {
+    let f = Fixture::new();
+    let result = f
+        .module
+        .rt
+        .store()
+        .write(|_| {
+            Ok(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || f.catalog.agent_id(AGENT),
+            )))
+        })
+        .unwrap();
+    let panic = result.expect_err("the probe let a lookup run inside Store::write");
+    assert_eq!(
+        panic.downcast_ref::<&str>().copied(),
+        Some("an external read ran under the SQLite writer")
+    );
+}
+
+#[test]
 fn catalog_consumer_flow_dependency_installs_and_drop_keeps_history() {
     let f = Fixture::new();
     let mut dependency = f.version(NAME, "1.0.0", manifest(1), "return 1;");
@@ -572,7 +585,7 @@ fn catalog_ensure_first_reply_records_intent_and_concurrent_retries_share_the_at
     let catalog = MockCatalog::standard();
     catalog.add_agent(AGENT);
     let module = Fixture::open(
-        &f.catalog.db,
+        &f.entorhinal.db,
         Arc::new(catalog),
         f.entorhinal.clone(),
         f.consent.clone(),
@@ -685,7 +698,7 @@ fn catalog_ensure_refusals_do_not_record_and_agent_resolution_goes_first() {
 
     let id = basal_core::packages::instance_id(ID, AGENT);
     // Let an unrelated install claim the derived id during agent resolution.
-    let db = f.catalog.db.clone();
+    let db = f.entorhinal.db.clone();
     *f.catalog.before_agent.lock().unwrap() = Some(Box::new(move || {
         Connection::open(db)
             .unwrap()
