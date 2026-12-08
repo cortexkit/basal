@@ -335,6 +335,23 @@ fn catalog_migration_71_upgrades_populated_store_and_reopens_unchanged() {
             "catalog_use_calls"
         ]
     );
+    let incarnation: (String, bool, Option<String>) = observer
+        .query_row(
+            "SELECT type, \"notnull\", dflt_value FROM pragma_table_info('catalog_installs')
+             WHERE name='incarnation'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(incarnation, ("TEXT".into(), true, None));
+    let use_order: (i64, i64) = observer
+        .query_row(
+            "SELECT use_rev,synced_rev FROM catalog_generation",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(use_order, (0, 0));
     let ordinary: (String, String, String, u32) = observer
         .query_row(
             "SELECT v.script,a.state,a.install_id,f.approved_version FROM package_versions v

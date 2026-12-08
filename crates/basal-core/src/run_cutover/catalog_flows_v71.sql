@@ -26,6 +26,7 @@ CREATE TABLE catalog_installs (
     package TEXT NOT NULL,
     version INTEGER NOT NULL CHECK (version >= 1),
     item_id TEXT NOT NULL,
+    incarnation TEXT NOT NULL,
     code_hash BLOB NOT NULL CHECK (length(code_hash) = 32),
     script TEXT NOT NULL,
     manifest TEXT NOT NULL CHECK (json_valid(manifest)),
@@ -53,7 +54,9 @@ CREATE TABLE catalog_tool_policies (
 CREATE TABLE catalog_generation (
     committed INTEGER NOT NULL DEFAULT 0 CHECK (committed >= 0),
     acked INTEGER NOT NULL DEFAULT 0 CHECK (acked >= 0),
+    -- Orders this computer's outgoing use-index calls.
     use_rev INTEGER NOT NULL DEFAULT 0 CHECK (use_rev >= 0),
+    -- The last local use_rev included in a successful use_sync.
     synced_rev INTEGER NOT NULL DEFAULT 0 CHECK (synced_rev >= 0),
     use_dirty INTEGER NOT NULL DEFAULT 0 CHECK (use_dirty IN (0,1))
 );
@@ -151,6 +154,7 @@ CREATE TABLE catalog_run_installs (
 );
 CREATE INDEX catalog_run_installs_by_install ON catalog_run_installs(install_id);
 
+-- The request_key for each outbox call derives from its local use_rev.
 CREATE TABLE catalog_use_calls (
     use_rev INTEGER NOT NULL PRIMARY KEY CHECK (use_rev > 0),
     flow_id TEXT NOT NULL,
