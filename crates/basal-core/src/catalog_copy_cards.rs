@@ -412,6 +412,18 @@ impl Runtime {
             }
             match answer.choice {
                 InstallChoice::Approved => {
+                    // A card filed with require_presence is approved only by an
+                    // answer carrying the person's verified check, as for
+                    // standalone flow cards.
+                    let require_presence: bool = tx.query_row(
+                        "SELECT json_type(request, '$.require_presence') IS 'true' FROM catalog_copy_cards WHERE card_id=?1",
+                        [&id],
+                        |r| r.get(0),
+                    )?;
+                    if require_presence && !answer.presence_verified {
+                        tracing::warn!(target: "consent", elicitation = %answer.elicitation_id, "catalog copy answer refused: approval lacks verified presence");
+                        return Ok(());
+                    }
                     materialize(tx, &card, &copy, answer, now, &self.config().schedule)
                 }
                 InstallChoice::Declined => {

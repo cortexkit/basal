@@ -291,6 +291,7 @@ fn record_as_answer(record: &Value) -> InstallAnswer {
             .try_into()
             .unwrap(),
         choice: InstallChoice::Approved,
+        presence_verified: true,
     }
 }
 
