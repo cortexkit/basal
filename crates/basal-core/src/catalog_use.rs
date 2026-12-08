@@ -1,8 +1,19 @@
 //! Catalog use-index requests and the durable queue of local use changes.
 
 use basal_host::transport::WireError;
-use rusqlite::{Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+
+use crate::{CoreError, Store};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -10,13 +21,13 @@ pub enum Owner {
     Basal,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum User {
     Agent { id: String },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct PackageIncarnation {
     /// The catalog name, not the Basal manifest id.
     pub package: String,
@@ -33,6 +44,8 @@ pub struct Use {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct UseMutation {
     pub owner: Owner,
+    pub computer_id: String,
+    pub use_rev: i64,
     pub request_key: String,
     #[serde(flatten)]
     pub report: Use,
@@ -41,6 +54,8 @@ pub struct UseMutation {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct UseSync {
     pub owner: Owner,
+    pub computer_id: String,
+    pub use_rev: i64,
     pub request_key: String,
     pub seen: Vec<PackageIncarnation>,
     pub users: Vec<User>,
@@ -70,9 +85,13 @@ pub enum Change {
     Clear,
 }
 
-/// A move-in changes the local inventory even if it queues no use mutation.
+/// Importing an agent requests a refresh even when no copy enters use. Give
+/// the refresh its own revision so an in-flight sync cannot clear the request.
 pub(crate) fn request_sync(tx: &Transaction<'_>) -> crate::Result<()> {
-    tx.execute("UPDATE catalog_generation SET use_dirty=1", [])?;
+    tx.execute(
+        "UPDATE catalog_generation SET use_rev=use_rev+1,use_dirty=1",
+        [],
+    )?;
     Ok(())
 }
 
@@ -86,7 +105,7 @@ pub fn append(
     agent: &str,
 ) -> crate::Result<i64> {
     let rev = tx.query_row(
-        "UPDATE catalog_generation SET use_rev=use_rev+1,use_dirty=1 RETURNING use_rev",
+        "UPDATE catalog_generation SET use_rev=use_rev+1 RETURNING use_rev",
         [],
         |r| r.get::<_, i64>(0),
     )?;
@@ -99,6 +118,252 @@ pub fn append(
         params![rev, flow_id, package, agent, call],
     )?;
     Ok(rev)
+}
+
+/// Owns the sole use-index sender for a store. Dropping it stops the sender
+/// once any in-flight call finishes.
+pub struct Worker {
+    stopped: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Worker {
+    /// Begin delivery and the startup refresh on a background thread. The
+    /// client must bound the time it spends waiting for replies.
+    pub fn start(
+        store: Arc<Store>,
+        client: Arc<dyn Client>,
+        computer_id: String,
+    ) -> crate::Result<Self> {
+        if store.catalog_use_sender.swap(true, Ordering::AcqRel) {
+            return Err(CoreError::Invalid(
+                "catalog use sender is already running".into(),
+            ));
+        }
+        let registration = Registration(store);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = stopped.clone();
+        let thread = thread::Builder::new()
+            .name("catalog-use".into())
+            .spawn(move || run(registration, client.as_ref(), &computer_id, &stop))
+            .map_err(|error| {
+                CoreError::Unavailable(format!("starting catalog use sender: {error}"))
+            })?;
+        Ok(Self {
+            stopped,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
+            let _ = thread.join();
+        }
+    }
+}
+
+struct Registration(Arc<Store>);
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.0.catalog_use_sender.store(false, Ordering::Release);
+    }
+}
+
+fn run(registration: Registration, client: &dyn Client, computer_id: &str, stop: &AtomicBool) {
+    let mut sender = Sender::new(&registration.0, client, computer_id);
+    let idle = Duration::from_millis(250);
+    let mut delay = idle;
+    while !stop.load(Ordering::Acquire) {
+        match sender.step() {
+            Ok(did_work) => {
+                delay = idle;
+                if !did_work {
+                    thread::park_timeout(idle);
+                }
+            }
+            Err(error) => {
+                tracing::debug!(target: "catalog_use", %error, ?delay, "retrying catalog use reconciliation");
+                thread::park_timeout(delay);
+                delay = (delay * 2).min(Duration::from_secs(30));
+            }
+        }
+    }
+}
+
+struct Sender<'a> {
+    store: &'a Store,
+    client: &'a dyn Client,
+    computer_id: &'a str,
+    startup_sync: bool,
+}
+
+impl<'a> Sender<'a> {
+    fn new(store: &'a Store, client: &'a dyn Client, computer_id: &'a str) -> Self {
+        Self {
+            store,
+            client,
+            computer_id,
+            startup_sync: true,
+        }
+    }
+
+    fn step(&mut self) -> crate::Result<bool> {
+        let (dirty, pending) = self.store.read(|conn| {
+            Ok(conn.query_row(
+                "SELECT use_dirty,EXISTS(SELECT 1 FROM catalog_use_calls) FROM catalog_generation",
+                [],
+                |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)),
+            )?)
+        })?;
+        if !dirty
+            && pending
+            && let Some((change, request)) = self.claim()?
+        {
+            let result = match change {
+                Change::Set => self.client.use_set(&request),
+                Change::Clear => self.client.use_clear(&request),
+            };
+            match result {
+                Ok(_) => self.finish_mutation(request.use_rev)?,
+                // Reconcile rather than sending the mutation again, even if
+                // the peer says it refused the request.
+                Err(error) => {
+                    tracing::debug!(target: "catalog_use", ?error, use_rev = request.use_rev, "reconciling unanswered catalog use mutation")
+                }
+            }
+            return Ok(true);
+        }
+        if dirty || pending || self.startup_sync {
+            // Read the inventory and the revision in the same SQLite snapshot.
+            let request = self.store.write(|tx| self.snapshot(tx))?;
+            self.client
+                .use_sync(&request)
+                .map_err(|error| CoreError::Unavailable(format!("catalog use sync: {error:?}")))?;
+            self.finish_sync(request.use_rev)?;
+            self.startup_sync = false;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn claim(&self) -> crate::Result<Option<(Change, UseMutation)>> {
+        self.store.write(|tx| {
+            let Some((rev, package, agent, call)) = tx
+                .query_row(
+                    "SELECT use_rev,package,agent_id,call FROM catalog_use_calls
+                 WHERE (SELECT use_dirty=0 FROM catalog_generation) ORDER BY use_rev LIMIT 1",
+                    [],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    },
+                )
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            let change = match call.as_str() {
+                "set" => Change::Set,
+                "clear" => Change::Clear,
+                _ => return Err(CoreError::Corrupt("invalid catalog use mutation".into())),
+            };
+            let request = UseMutation {
+                owner: Owner::Basal,
+                computer_id: self.computer_id.into(),
+                use_rev: rev,
+                request_key: format!("{}:use:{rev}", self.computer_id),
+                report: report(tx, &package, agent)?,
+            };
+            // Remove the claim before sending. If the process stops before
+            // recording a reply, the next sender repairs the index by syncing
+            // rather than replaying a possibly delivered mutation.
+            tx.execute("DELETE FROM catalog_use_calls WHERE use_rev=?1", [rev])?;
+            tx.execute("UPDATE catalog_generation SET use_dirty=1", [])?;
+            Ok(Some((change, request)))
+        })
+    }
+
+    fn finish_mutation(&self, rev: i64) -> crate::Result<()> {
+        self.store.write(|tx| {
+            // Ordinary later mutations occupy consecutive queue revisions.
+            // A gap means an agent import requested a refresh while the
+            // mutation was in flight, so leave the dirty flag set.
+            tx.execute(
+                "UPDATE catalog_generation SET use_dirty=0
+                 WHERE use_rev-?1=(SELECT count(*) FROM catalog_use_calls WHERE use_rev>?1)",
+                [rev],
+            )?;
+            Ok(())
+        })
+    }
+
+    fn snapshot(&self, tx: &Transaction<'_>) -> crate::Result<UseSync> {
+        let rev: i64 = tx.query_row("SELECT use_rev FROM catalog_generation", [], |r| r.get(0))?;
+        let mut uses = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut users = BTreeSet::new();
+        let mut stmt = tx.prepare(
+            "SELECT c.package,c.agent_id FROM catalog_copies c JOIN flows f
+             ON f.flow_id=c.flow_id AND f.package=c.package AND f.owner=c.agent_id
+             WHERE c.intent='on' AND c.version=f.approved_version AND f.removed=0
+             ORDER BY c.package,c.agent_id",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (package, agent) = row?;
+            let entry = report(tx, &package, agent)?;
+            seen.insert(entry.package.clone());
+            users.insert(entry.user.clone());
+            uses.push(entry);
+        }
+        Ok(UseSync {
+            owner: Owner::Basal,
+            computer_id: self.computer_id.into(),
+            use_rev: rev,
+            request_key: format!("{}:sync:{rev}", self.computer_id),
+            seen: seen.into_iter().collect(),
+            users: users.into_iter().collect(),
+            uses,
+        })
+    }
+
+    fn finish_sync(&self, rev: i64) -> crate::Result<()> {
+        self.store.write(|tx| {
+            tx.execute("DELETE FROM catalog_use_calls WHERE use_rev<=?1", [rev])?;
+            tx.execute(
+                "UPDATE catalog_generation SET synced_rev=?1,use_dirty=(use_rev<>?1)",
+                [rev],
+            )?;
+            Ok(())
+        })
+    }
+}
+
+fn report(conn: &Connection, package: &str, agent: String) -> crate::Result<Use> {
+    let package = conn.query_row(
+        "SELECT item_id,incarnation FROM catalog_installs WHERE package=?1
+         ORDER BY installed DESC,generation DESC,version DESC LIMIT 1",
+        [package],
+        |r| {
+            Ok(PackageIncarnation {
+                package: r.get(0)?,
+                incarnation: r.get(1)?,
+            })
+        },
+    )?;
+    Ok(Use {
+        package,
+        user: User::Agent { id: agent },
+    })
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -154,6 +419,10 @@ pub mod test_support {
 }
 
 #[cfg(test)]
+#[path = "catalog_use_tests.rs"]
+pub(crate) mod delivery_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{test_support::*, *};
     use serde_json::{json, to_value};
@@ -180,7 +449,7 @@ mod tests {
             .unwrap();
         store.read(|c| {
             let state: (i64, i64, bool) = c.query_row("SELECT use_rev,synced_rev,use_dirty FROM catalog_generation", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-            assert_eq!(state, (2, 0, true));
+            assert_eq!(state, (2, 0, false));
             let mut rows = c.prepare("SELECT use_rev,flow_id,package,agent_id,call FROM catalog_use_calls ORDER BY use_rev")?;
             let values = rows.query_map([], |r| Ok((r.get::<_, i64>(0)?,r.get::<_, String>(1)?,r.get::<_, String>(2)?,r.get::<_, String>(3)?,r.get::<_, String>(4)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -207,11 +476,15 @@ mod tests {
         };
         let mutation = UseMutation {
             owner: Owner::Basal,
+            computer_id: "source".into(),
+            use_rev: 1,
             request_key: "set".into(),
             report: report.clone(),
         };
         let sync = UseSync {
             owner: Owner::Basal,
+            computer_id: "source".into(),
+            use_rev: 2,
             request_key: "sync".into(),
             seen: vec![pkg],
             users: vec![user],
@@ -222,11 +495,11 @@ mod tests {
             json!({"package":"@example/catalog-use","incarnation":"initial","user":identity});
         assert_eq!(
             to_value(&mutation).unwrap(),
-            json!({"owner":"basal","request_key":"set","package":"@example/catalog-use","incarnation":"initial","user":identity})
+            json!({"owner":"basal","computer_id":"source","use_rev":1,"request_key":"set","package":"@example/catalog-use","incarnation":"initial","user":identity})
         );
         assert_eq!(
             to_value(&sync).unwrap(),
-            json!({"owner":"basal","request_key":"sync","seen":[{"package":"@example/catalog-use","incarnation":"initial"}],"users":[identity],"uses":[expected]})
+            json!({"owner":"basal","computer_id":"source","use_rev":2,"request_key":"sync","seen":[{"package":"@example/catalog-use","incarnation":"initial"}],"users":[identity],"uses":[expected]})
         );
 
         let response = serde_json::from_value(

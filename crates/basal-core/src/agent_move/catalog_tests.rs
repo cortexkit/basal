@@ -2,6 +2,10 @@ use basal_host::consent::{InstallAnswer, InstallChoice, InstallKind};
 
 use super::{tests::AGENT, *};
 use crate::catalog_consumer::{Commit, Root};
+use crate::catalog_use::{
+    delivery_tests::{Index, identity},
+    test_support::Call,
+};
 use crate::packages::{PackageError, PackageReconciler, instance_id};
 use crate::runtime_authorization_regressions::TestRuntime;
 use crate::{Admission, Runtime};
@@ -142,6 +146,64 @@ fn seed_kv(rt: &Runtime, epoch: u32) {
             Ok(())
         })
         .unwrap();
+}
+
+#[test]
+fn catalog_index_clears_on_turn_off_move_out_and_detach_and_refreshes_after_move_in() {
+    let source = runtime();
+    let rt = &source.rt;
+    let index = Index::default();
+    let expect = |calls: &[(&str, i64, &str)]| {
+        assert_eq!(
+            index.take_calls().iter().map(identity).collect::<Vec<_>>(),
+            calls
+        );
+    };
+    roots(rt, 1, Some((1, 1, false)));
+    approve(rt, 2, false);
+    index.drain(rt.store(), "source");
+    expect(&[("source", 1, "set"), ("source", 1, "sync")]);
+    assert!(index.contains("item-1", AGENT));
+
+    rt.remove_instance_as(PackageReconciler::Core, PACKAGE, AGENT, 3)
+        .unwrap();
+    index.drain(rt.store(), "source");
+    expect(&[("source", 2, "clear"), ("source", 2, "sync")]);
+    assert!(!index.contains("item-1", AGENT));
+
+    approve(rt, 4, false);
+    let staged = cut(rt, CUT);
+    leave(rt, CUT);
+    index.drain(rt.store(), "source");
+    expect(&[
+        ("source", 3, "set"),
+        ("source", 4, "clear"),
+        ("source", 4, "sync"),
+    ]);
+    assert!(!index.contains("item-1", AGENT));
+
+    let destination = runtime();
+    let rt = &destination.rt;
+    roots(rt, 1, Some((1, 1, false)));
+    let arriving = rt.clone();
+    index.before(move |call| {
+        assert!(matches!(call, Call::Sync(sync) if sync.use_rev == 0 && sync.uses.is_empty()));
+        receive(&arriving, &staged);
+        Ok(())
+    });
+    index.drain(rt.store(), "destination");
+    expect(&[("destination", 0, "sync"), ("destination", 1, "sync")]);
+    assert!(!index.contains("item-1", AGENT));
+
+    approve(rt, 5, false);
+    index.drain(rt.store(), "destination");
+    expect(&[("destination", 2, "set"), ("destination", 2, "sync")]);
+    assert!(index.contains("item-1", AGENT));
+
+    roots(rt, 2, None);
+    index.drain(rt.store(), "destination");
+    expect(&[("destination", 3, "clear"), ("destination", 3, "sync")]);
+    assert!(!index.contains("item-1", AGENT));
 }
 
 #[test]
