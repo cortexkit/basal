@@ -454,6 +454,37 @@ fn decide<T>(
     result
 }
 
+pub(crate) fn update_catalog_install_pin(
+    tx: &Transaction<'_>,
+    package: &str,
+    version: u32,
+    state: CatalogPinState,
+    observed_at_ms: i64,
+    now_ms: i64,
+) -> crate::Result<Option<bool>> {
+    let row = tx.query_row(
+        "SELECT revoked_at, catalog_observed_at_ms FROM catalog_installs WHERE package=?1 AND version=?2",
+        params![package, version],
+        |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
+    ).optional()?;
+    let Some((revoked, watermark)) = row else {
+        return Ok(None);
+    };
+    if revoked.is_some()
+        || (state != CatalogPinState::Revoked && watermark.is_some_and(|at| observed_at_ms <= at))
+    {
+        return Ok(Some(false));
+    }
+    tx.execute(
+        "UPDATE catalog_installs SET revoked_at=?3, catalog_observed_at_ms=?4 WHERE package=?1 AND version=?2",
+        params![package, version, (state == CatalogPinState::Revoked).then_some(now_ms), observed_at_ms.max(watermark.unwrap_or(observed_at_ms))],
+    )?;
+    if state == CatalogPinState::Revoked {
+        catalog_copies::stop_revoked_version(tx, package, version)?;
+    }
+    Ok(Some(true))
+}
+
 fn generation(
     conn: &Connection,
     package: &str,
@@ -854,28 +885,15 @@ impl Runtime {
         let now_ms = self.config().clock.now_ms();
         decide(self, |tx| {
             if crate::catalog_consumer::owns(tx, package)? {
-                let row = tx.query_row(
-                    "SELECT revoked_at, catalog_observed_at_ms FROM catalog_installs WHERE package=?1 AND version=?2",
-                    params![package, version],
-                    |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
-                ).optional()?;
-                let Some((revoked, watermark)) = row else {
-                    return Err(refused("version_unregistered"));
-                };
-                if revoked.is_some()
-                    || (state != CatalogPinState::Revoked
-                        && watermark.is_some_and(|at| observed_at_ms <= at))
-                {
-                    return Ok(false);
-                }
-                tx.execute(
-                    "UPDATE catalog_installs SET revoked_at=?3, catalog_observed_at_ms=?4 WHERE package=?1 AND version=?2",
-                    params![package, version, (state == CatalogPinState::Revoked).then_some(now_ms), observed_at_ms.max(watermark.unwrap_or(observed_at_ms))],
-                )?;
-                if state == CatalogPinState::Revoked {
-                    catalog_copies::stop_revoked_version(tx, package, version)?;
-                }
-                return Ok(true);
+                return update_catalog_install_pin(
+                    tx,
+                    package,
+                    version,
+                    state,
+                    observed_at_ms,
+                    now_ms,
+                )?
+                .ok_or_else(|| refused("version_unregistered"));
             }
             let row = tx
                 .query_row(

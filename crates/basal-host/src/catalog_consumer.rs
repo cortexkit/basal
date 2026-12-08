@@ -13,6 +13,7 @@ pub mod ustar;
 
 pub const MODULE: &str = "entorhinal";
 pub const FLOW_CAPABILITY: &str = "ck-catalog-consumer-flow/v1";
+pub(crate) const STATUS_WATCH: &str = "catalog.status_watch";
 
 /// Whether Basal declares itself the flow consumer and reads the computer's
 /// install set. Off until every computer runs Entorhinal's install-set
@@ -69,6 +70,59 @@ pub fn ack_install(transport: &dyn Transport, generation: &str) -> Result<(), Wi
         json!({"target":"install","generation":generation}),
     )?;
     Ok(())
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StatusNotice {
+    Resync { token: String },
+    Changes { token: String },
+}
+
+pub(crate) fn status_watch_params(token: Option<&str>) -> Value {
+    token.map_or_else(|| json!({}), |token| json!({"token":token}))
+}
+
+fn decode_status_notice(bytes: &[u8]) -> Result<StatusNotice, WireError> {
+    serde_json::from_slice(bytes)
+        .map_err(|error| WireError::Unreadable(format!("Entorhinal status watch notice: {error}")))
+}
+
+pub trait StatusSubscription: Send {
+    /// Returns `None` on shutdown. A stream closure is an error so callers can reopen it.
+    fn next(
+        &mut self,
+        stop: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Option<StatusNotice>, WireError>;
+}
+
+pub(crate) struct SubcStatusWatch {
+    pub handle: tokio::runtime::Handle,
+    pub subscription: subc_client_rs::consumer::Subscription,
+}
+
+impl StatusSubscription for SubcStatusWatch {
+    fn next(
+        &mut self,
+        stop: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Option<StatusNotice>, WireError> {
+        if *stop.borrow() {
+            return Ok(None);
+        }
+        self.handle.block_on(async {
+            tokio::select! {
+                biased;
+                _ = stop.changed() => Ok(None),
+                bytes = self.subscription.events().recv() => match bytes {
+                    Some(bytes) => decode_status_notice(&bytes).map(Some),
+                    None => match self.subscription.closed().await {
+                        Ok(()) => Err(WireError::Unknown("Entorhinal status watch ended".into())),
+                        Err(error) => Err(crate::transport::map_error(error)),
+                    },
+                },
+            }
+        })
+    }
 }
 
 pub fn read_blob(
@@ -143,6 +197,37 @@ pub fn read_blob(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_status_watch_decodes_every_tagged_notice() {
+        let bytes = include_bytes!("../tests/fixtures/catalog-packs-v1.1/status-watch.json");
+        let sum = include_str!("../tests/fixtures/catalog-packs-v1.1/SHA256SUMS");
+        assert_eq!(format!("{}  status-watch.json\n", sha256(bytes)), sum);
+        let cases: Vec<Value> = serde_json::from_slice(bytes).unwrap();
+        assert_eq!(cases.len(), 5);
+        for case in cases {
+            let request: Value =
+                serde_json::from_str(case["request_bytes"].as_str().unwrap()).unwrap();
+            assert_eq!(request["method"], STATUS_WATCH);
+            let (request_token, sequence, resync) = match case["case"].as_str().unwrap() {
+                "opening-resync" => (None, 1, true),
+                "stale-pin-changes" => (None, 2, false),
+                "foreign-token-resync" => (Some("foreign:2"), 2, true),
+                "stale-cleared-changes" => (None, 3, false),
+                "revoked-pin-changes" => (None, 4, false),
+                other => panic!("unexpected case {other}"),
+            };
+            assert_eq!(request["params"], status_watch_params(request_token));
+            let token = format!("0123456789abcdef:{sequence}");
+            let expected = if resync {
+                StatusNotice::Resync { token }
+            } else {
+                StatusNotice::Changes { token }
+            };
+            let reply = case["reply_bytes"].as_str().unwrap();
+            assert_eq!(decode_status_notice(reply.as_bytes()).unwrap(), expected);
+        }
+    }
 
     #[test]
     fn catalog_consumer_matches_catalog_name_vectors() {

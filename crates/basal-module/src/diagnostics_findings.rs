@@ -147,20 +147,26 @@ fn reply_with(
         .iter()
         .filter(|entry| entry.at_ms >= now.saturating_sub(window))
     {
-        let (key, severity, summary, sample) = if let Some(field) = entry.field {
-            (
+        use crate::catalog_consumer::FindingKind;
+        let (key, severity, summary, sample) = match &entry.kind {
+            FindingKind::BadGeneration { field } => (
                 "bad_generation",
                 "error",
                 "A catalog install generation failed content validation.",
                 json!({"generation":entry.generation,"field":field}),
-            )
-        } else {
-            (
+            ),
+            FindingKind::ObservationChanged => (
                 "observation_changed",
                 "warn",
                 "A catalog version observed a different operation kind or tool policy than a stored version.",
                 json!({"generation":entry.generation}),
-            )
+            ),
+            FindingKind::ActivationBlocked { generation_id } => (
+                "activation_blocked",
+                "error",
+                "Entorhinal blocked activation of a committed catalog install generation.",
+                json!({"generation":entry.generation,"generation_id":generation_id,"reason":"activation_blocked"}),
+            ),
         };
         findings.push(Finding {
             check: "catalog_consumer", key: key.into(), severity, count: 1,
