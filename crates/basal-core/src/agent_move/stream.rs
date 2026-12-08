@@ -112,6 +112,23 @@ pub(crate) const GENERATION: Columns = &[
     ("reply", Text),
 ];
 
+pub(crate) const CATALOG_COPY: Columns = &[
+    ("flow_id", Text),
+    ("package", Text),
+    ("intent", Text),
+    ("event_seq", Int),
+    ("kv_epoch", Int),
+    ("generation", Int),
+    ("operation", Text),
+];
+
+const CATALOG_FLOW: Columns = &[
+    ("created_at", Int),
+    ("disabled_by", Text),
+    ("disabled_reason", Text),
+    ("disabled_at", Int),
+];
+
 pub(crate) const KV: Columns = &[
     ("flow_id", Text),
     ("key", Text),
@@ -400,6 +417,7 @@ impl Staged {
     /// The ids of the flows the stream carries.
     pub fn flow_ids(&self) -> Vec<String> {
         self.of_kind("flow")
+            .chain(self.of_kind("catalog_copy"))
             .filter_map(|r| r["flow_id"].as_str().map(str::to_owned))
             .collect()
     }
@@ -530,11 +548,36 @@ pub fn decode(bytes: &[u8]) -> std::result::Result<Staged, DecodeError> {
 /// stream that carried someone else's rows would otherwise write them here
 /// under this agent's move.
 fn belongs_to_agent(staged: &Staged) -> std::result::Result<(), String> {
-    let flows: std::collections::BTreeSet<&str> = staged
+    use std::collections::BTreeSet;
+
+    let mut flows: BTreeSet<&str> = staged
         .of_kind("flow")
         .filter_map(|r| r["flow_id"].as_str())
         .collect();
+    let mut catalog = BTreeSet::new();
+    let mut packages = BTreeSet::new();
+    for copy in staged.of_kind("catalog_copy") {
+        let package = copy["package"].as_str().unwrap_or_default();
+        let id = copy["flow_id"].as_str().unwrap_or_default();
+        if crate::packages::instance_id(package, &staged.agent) != id {
+            return Err(format!(
+                "catalog copy {id:?} does not name this agent's instance"
+            ));
+        }
+        if !packages.insert(package) || !catalog.insert(id) || flows.contains(id) {
+            return Err(format!("the stream carries catalog copy {id:?} twice"));
+        }
+        if copy["flow"].is_object() {
+            flows.insert(id);
+        }
+    }
     for flow in staged.of_kind("flow") {
+        if flow["package"]
+            .as_str()
+            .is_some_and(|p| packages.contains(p))
+        {
+            return Err("a catalog copy carries an ordinary flow for its package".into());
+        }
         match &flow["owner"] {
             Value::Null => {}
             Value::String(owner) if *owner == staged.agent => {}
@@ -549,7 +592,7 @@ fn belongs_to_agent(staged: &Staged) -> std::result::Result<(), String> {
     for kind in ["instance", "kv", "snapshot", "history"] {
         for record in staged.of_kind(kind) {
             let flow = record["flow_id"].as_str().unwrap_or_default();
-            if !flows.contains(flow) {
+            if !flows.contains(flow) || (kind == "instance" && catalog.contains(flow)) {
                 return Err(format!(
                     "a {kind} record names flow {flow:?}, which the stream doesn't carry"
                 ));
@@ -562,6 +605,12 @@ fn belongs_to_agent(staged: &Staged) -> std::result::Result<(), String> {
                 "an instance generation names agent {}, not the moved agent",
                 generation["agent_id"]
             ));
+        }
+        if generation["package"]
+            .as_str()
+            .is_some_and(|p| packages.contains(p))
+        {
+            return Err("a catalog copy carries an ordinary instance generation".into());
         }
     }
     Ok(())
@@ -642,6 +691,37 @@ fn check(record: &Map<String, Value>) -> std::result::Result<(), String> {
         "generation" => {
             values(record, GENERATION, &["kind"], kind)?;
         }
+        "catalog_copy" => {
+            values(record, CATALOG_COPY, &["kind", "flow"], kind)?;
+            let nonnegative = |key| record[key].as_i64().is_some_and(|n| n >= 0);
+            let floor = match record["operation"].as_str() {
+                Some("ensure" | "remove") => nonnegative("generation"),
+                _ => record["operation"].is_null() && record["generation"].is_null(),
+            };
+            if record["package"].as_str().is_none_or(str::is_empty)
+                || !matches!(record["intent"].as_str(), Some("on" | "off"))
+                || !nonnegative("event_seq")
+                || !(record["kv_epoch"].is_null() || nonnegative("kv_epoch"))
+                || !floor
+            {
+                return Err(
+                    "a catalog copy carries invalid intent, epoch, sequence or generation".into(),
+                );
+            }
+            match record.get("flow") {
+                Some(Value::Null) => {}
+                Some(Value::Object(flow)) => {
+                    values(flow, CATALOG_FLOW, &[], "catalog copy flow")?;
+                    if flow["created_at"].as_i64().is_none()
+                        || (!flow["disabled_by"].is_null()
+                            && !flow["disabled_by"].as_str().is_some_and(carries_disable))
+                    {
+                        return Err("a catalog copy carries invalid flow state".into());
+                    }
+                }
+                _ => return Err("catalog_copy.flow is neither null nor an object".into()),
+            }
+        }
         "kv" => {
             values(record, KV, &["kind"], kind)?;
         }
@@ -671,6 +751,10 @@ fn check(record: &Map<String, Value>) -> std::result::Result<(), String> {
         other => return Err(format!("a record has an unknown kind {other:?}")),
     }
     Ok(())
+}
+
+pub(crate) fn carries_disable(actor: &str) -> bool {
+    actor.starts_with(crate::install::OPERATOR_ACTOR_PREFIX) || actor.starts_with("agent:")
 }
 
 #[cfg(test)]

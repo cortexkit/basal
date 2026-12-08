@@ -19,7 +19,8 @@
 //!   the flow was approved on the source; each such flow waits in
 //!   `agent_move_pending` until the same code is approved locally, and is
 //!   then put back in the source's own enable state
-//!   ([`lift_move`]).
+//!   ([`lift_move`]). Catalog copies instead arrive turned off, waiting for
+//!   a fresh ensure and a first-use card for the locally installed version.
 //!
 //! The per-cut checkpoint, the first reply to each state-changing request
 //! and the holds are store rows, so every step survives a restart and a
@@ -34,7 +35,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::{CoreError, Result};
+use crate::{CoreError, Result, catalog_use, packages::catalog_copies, schedule::SchedulerConfig};
 pub use stream::{DecodeError, FORMAT, STREAM_CAP, Staged};
 
 /// How `flows.disabled_by` records a flow that moved in and waits for this
@@ -56,6 +57,17 @@ const AGENT_FLOWS: &str = "SELECT flow_id FROM agent_move_flow_agents WHERE agen
 /// The agent's flows that are not a tombstone of an earlier move away.
 const LIVE_FLOWS: &str = "SELECT a.flow_id FROM agent_move_flow_agents a JOIN flows f USING(flow_id) \
      WHERE a.agent_id=?1 AND COALESCE(f.removed_by,'') NOT LIKE 'moved:%' AND f.removed_by IS NOT 'catalog'";
+
+// First-use intents have no flows row yet. Carry their last ensure generation
+// anyway so the receiver can refuse requests that replay it.
+fn live_catalog_copies() -> String {
+    format!(
+        "c.agent_id=?1 AND c.removed_by IS NULL
+     AND NOT EXISTS (SELECT 1 FROM agent_move_holds WHERE agent_id=?1 AND kind='moved')
+     AND (NOT EXISTS (SELECT 1 FROM flows WHERE flow_id=c.flow_id)
+          OR c.flow_id IN ({LIVE_FLOWS}))"
+    )
+}
 
 /// Whether an agent's flows may run here.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -307,23 +319,34 @@ pub fn fingerprint(conn: &Connection, agent: &str) -> Result<String> {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     };
-    let content = json!({
+    let mut content = json!({
         "flows": list(&format!("SELECT flow_id FROM ({LIVE_FLOWS}) ORDER BY flow_id"))?,
         "versions": list(&format!("SELECT flow_id||':'||version||':'||lower(hex(code_hash)) FROM installs WHERE flow_id IN ({LIVE_FLOWS}) ORDER BY flow_id,version"))?,
         "instances": list(&format!("SELECT flow_id||':'||incarnation||':'||params FROM template_instances WHERE flow_id IN ({LIVE_FLOWS}) ORDER BY flow_id"))?,
         "kv": list(&format!("SELECT flow_id||':'||revision||':'||key FROM kv WHERE flow_id IN ({LIVE_FLOWS}) ORDER BY flow_id,key"))?,
         "runs": list(&format!("SELECT run_id FROM run_history WHERE flow_id IN ({LIVE_FLOWS}) ORDER BY run_id"))?,
     });
+    let copies = list(&format!(
+        "SELECT c.flow_id FROM catalog_copies c WHERE {} ORDER BY c.flow_id",
+        live_catalog_copies()
+    ))?;
+    if !copies.is_empty() {
+        content["catalog_copies"] = json!(copies);
+    }
     Ok(stream::hex(&Sha256::digest(stream::canonical(&content))))
 }
 
 /// Whether the agent has live flows here at all.
 pub fn has_live_flows(conn: &Connection, agent: &str) -> Result<bool> {
-    Ok(
-        conn.query_row(&format!("SELECT EXISTS({LIVE_FLOWS})"), [agent], |r| {
-            r.get(0)
-        })?,
-    )
+    Ok(conn.query_row(
+        &format!(
+            "SELECT EXISTS({LIVE_FLOWS}) OR EXISTS (
+            SELECT 1 FROM catalog_copies c WHERE {})",
+            live_catalog_copies()
+        ),
+        [agent],
+        |r| r.get(0),
+    )?)
 }
 
 /// What this computer holds for the agent, compared with what an incoming
@@ -423,14 +446,24 @@ pub fn freeze(
 /// Lifts the freeze `cut_id` set. A freeze of another cut, or a tombstone,
 /// stays.
 pub fn lift(tx: &Transaction, agent: &str, cut_id: &str, now: i64) -> Result<()> {
+    lift_with_schedule(tx, agent, cut_id, now, &SchedulerConfig::default())?;
+    Ok(())
+}
+
+/// Like [`lift`], using the runtime's schedule settings. Returns whether a
+/// replacement card was reserved and the filer needs a wake after commit.
+pub fn lift_with_schedule(
+    tx: &Transaction,
+    agent: &str,
+    cut_id: &str,
+    now: i64,
+    schedule: &SchedulerConfig,
+) -> Result<bool> {
     let lifted = tx.execute(
         "DELETE FROM agent_move_holds WHERE agent_id=?1 AND kind='frozen' AND cut_id=?2",
         params![agent, cut_id],
     )?;
-    if lifted != 0 {
-        crate::packages::catalog_copies::finish_deferred_detaches(tx, agent, now)?;
-    }
-    Ok(())
+    Ok(lifted != 0 && catalog_copies::settle_local_hold(tx, agent, now, schedule)?)
 }
 
 /// Encodes the agent's live flows as a `basal-flows/1` stream for
@@ -441,9 +474,7 @@ pub fn encode(
     agent: &str,
     cut_id: &str,
 ) -> Result<std::result::Result<Vec<u8>, String>> {
-    use stream::{
-        CALL, FLOW, GENERATION, HISTORY, INSTANCE, KV, POLICY, SCHEDULE, SNAPSHOT, VERSION, rows,
-    };
+    use stream::{CALL, CATALOG_COPY, FLOW, GENERATION, HISTORY, KV, SNAPSHOT, rows};
     let mut writer = stream::Writer::new();
     let mut counts = BTreeMap::from(
         [
@@ -463,113 +494,56 @@ pub fn encode(
         &format!("FROM flows f WHERE f.flow_id IN ({LIVE_FLOWS}) ORDER BY f.flow_id"),
         &[&agent],
     )?;
+    let copies = rows(
+        conn,
+        CATALOG_COPY,
+        "",
+        &format!(
+            "FROM catalog_copies c LEFT JOIN catalog_ensure_generations g USING(package,agent_id)
+            WHERE {} ORDER BY c.flow_id",
+            live_catalog_copies()
+        ),
+        &[&agent],
+    )?;
+    let mut copies: BTreeMap<_, _> = copies
+        .into_iter()
+        .map(|copy| {
+            (
+                copy["flow_id"].as_str().unwrap_or_default().to_owned(),
+                copy,
+            )
+        })
+        .collect();
     let mut snapshots = BTreeSet::new();
     let mut history = Vec::new();
-    for mut flow in flows {
+    for flow in flows {
         let id = flow["flow_id"].as_str().unwrap_or_default().to_owned();
-        let versions = rows(
-            conn,
-            VERSION,
-            "",
-            "FROM installs WHERE flow_id=?1 ORDER BY version",
-            &[&id],
-        )?;
-        let policies = rows(
-            conn,
-            POLICY,
-            "",
-            "FROM install_tool_policies WHERE flow_id=?1 ORDER BY version,module,op",
-            &[&id],
-        )?;
-        let schedule = rows(
-            conn,
-            SCHEDULE,
-            "",
-            "FROM schedules WHERE flow_id=?1",
-            &[&id],
-        )?;
-        let package_hash: Option<Vec<u8>> = conn
-            .query_row(
-                "SELECT p.code_hash FROM flows f JOIN package_versions p ON p.package=f.package AND p.version=f.approved_version WHERE f.flow_id=?1",
-                [&id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        flow.insert("kind".into(), json!("flow"));
-        let mut versions = versions;
-        let mut schedule = schedule;
-        // A flow that moved in and still waits for approval here leaves in
-        // the state it arrived with, so the next computer waits for the
-        // same approval instead of finding it stopped by this move.
-        let waiting: Option<(i64, String, Vec<u8>)> = conn
-            .query_row(
-                "SELECT version,restore,code_hash FROM agent_move_pending WHERE flow_id=?1",
-                [&id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        if let Some((version, restore, _)) = &waiting {
-            let version = *version;
-            let restore: Map<String, Value> = serde_json::from_str(restore)
-                .map_err(|e| CoreError::Corrupt(format!("move restore of {id}: {e}")))?;
-            for key in ["state", "disabled_by", "disabled_reason", "disabled_at"] {
-                flow.insert(key.into(), restore.get(key).cloned().unwrap_or(Value::Null));
-            }
-            flow.insert("approved_version".into(), json!(version));
-            for v in versions
-                .iter_mut()
-                .filter(|v| v["version"].as_i64() == Some(version))
-            {
-                if v["state"] == "validated" {
-                    v.insert("state".into(), json!("approved"));
-                    v.insert("approval_ref".into(), json!("basal:moved"));
+        let wrote = if let Some(copy) = copies.remove(&id) {
+            let keep_disable = flow["disabled_by"]
+                .as_str()
+                .is_some_and(stream::carries_disable);
+            let disable = |key| {
+                if keep_disable {
+                    flow[key].clone()
+                } else {
+                    Value::Null
                 }
-            }
-            if restore.get("state").and_then(Value::as_str) == Some("enabled") {
-                for s in schedule.iter_mut() {
-                    s.insert("state".into(), json!("active"));
-                }
-            }
-        }
-        flow.insert(
-            "versions".into(),
-            Value::Array(versions.into_iter().map(Value::Object).collect()),
-        );
-        flow.insert(
-            "policies".into(),
-            Value::Array(policies.into_iter().map(Value::Object).collect()),
-        );
-        flow.insert(
-            "schedule".into(),
-            schedule
-                .into_iter()
-                .next()
-                .map_or(Value::Null, Value::Object),
-        );
-        let package_hash = match (&waiting, flow["package"].is_string()) {
-            // The code the instance waits to see approved, whether or not
-            // this computer has its template yet.
-            (Some((_, _, waited)), true) => Some(waited.clone()),
-            _ => package_hash,
+            };
+            write_catalog_frame(
+                &mut writer,
+                copy,
+                json!({
+                    "created_at": flow["created_at"],
+                    "disabled_by": disable("disabled_by"),
+                    "disabled_reason": disable("disabled_reason"),
+                    "disabled_at": disable("disabled_at"),
+                }),
+            )
+        } else {
+            write_flow_frames(conn, &mut writer, &id, flow)?
         };
-        flow.insert(
-            "package_code_hash".into(),
-            package_hash.map_or(Value::Null, |h| json!(stream::hex(&h))),
-        );
-        if let Err(message) = writer.frame(&Value::Object(flow)) {
+        if let Err(message) = wrote {
             return Ok(Err(message));
-        }
-        for mut instance in rows(
-            conn,
-            INSTANCE,
-            "",
-            "FROM template_instances WHERE flow_id=?1",
-            &[&id],
-        )? {
-            instance.insert("kind".into(), json!("instance"));
-            if let Err(message) = writer.frame(&Value::Object(instance)) {
-                return Ok(Err(message));
-            }
         }
         for mut entry in rows(
             conn,
@@ -601,11 +575,20 @@ pub fn encode(
             history.push((run_id, hash));
         }
     }
+    for copy in copies.into_values() {
+        if let Err(message) = write_catalog_frame(&mut writer, copy, Value::Null) {
+            return Ok(Err(message));
+        }
+    }
     for mut generation in rows(
         conn,
         GENERATION,
         "",
-        "FROM instance_generations WHERE agent_id=?1 ORDER BY package",
+        "FROM instance_generations g WHERE agent_id=?1
+         AND NOT EXISTS (SELECT 1 FROM catalog_installs i WHERE i.package=g.package)
+         AND NOT EXISTS (SELECT 1 FROM catalog_copies c WHERE c.package=g.package AND c.agent_id=?1)
+         AND NOT EXISTS (SELECT 1 FROM catalog_ensure_generations e WHERE e.package=g.package AND e.agent_id=?1)
+         ORDER BY package",
         &[&agent],
     )? {
         generation.insert("kind".into(), json!("generation"));
@@ -656,6 +639,130 @@ pub fn encode(
     }
     counts.insert("queued_event".into(), queued_events(conn, agent)?);
     Ok(writer.finish(agent, cut_id, counts))
+}
+
+fn write_catalog_frame(
+    writer: &mut stream::Writer,
+    mut copy: Map<String, Value>,
+    flow: Value,
+) -> std::result::Result<(), String> {
+    copy.insert("kind".into(), json!("catalog_copy"));
+    copy.insert("flow".into(), flow);
+    writer.frame(&Value::Object(copy))
+}
+
+fn write_flow_frames(
+    conn: &Connection,
+    writer: &mut stream::Writer,
+    id: &str,
+    mut flow: Map<String, Value>,
+) -> Result<std::result::Result<(), String>> {
+    use stream::{INSTANCE, POLICY, SCHEDULE, VERSION, rows};
+    let versions = rows(
+        conn,
+        VERSION,
+        "",
+        "FROM installs WHERE flow_id=?1 ORDER BY version",
+        &[&id],
+    )?;
+    let policies = rows(
+        conn,
+        POLICY,
+        "",
+        "FROM install_tool_policies WHERE flow_id=?1 ORDER BY version,module,op",
+        &[&id],
+    )?;
+    let schedule = rows(
+        conn,
+        SCHEDULE,
+        "",
+        "FROM schedules WHERE flow_id=?1",
+        &[&id],
+    )?;
+    let package_hash: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT p.code_hash FROM flows f JOIN package_versions p ON p.package=f.package AND p.version=f.approved_version WHERE f.flow_id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+    flow.insert("kind".into(), json!("flow"));
+    let mut versions = versions;
+    let mut schedule = schedule;
+    // A flow that moved in and still waits for approval here leaves in
+    // the state it arrived with, so the next computer waits for the
+    // same approval instead of finding it stopped by this move.
+    let waiting: Option<(i64, String, Vec<u8>)> = conn
+        .query_row(
+            "SELECT version,restore,code_hash FROM agent_move_pending WHERE flow_id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    if let Some((version, restore, _)) = &waiting {
+        let version = *version;
+        let restore: Map<String, Value> = serde_json::from_str(restore)
+            .map_err(|e| CoreError::Corrupt(format!("move restore of {id}: {e}")))?;
+        for key in ["state", "disabled_by", "disabled_reason", "disabled_at"] {
+            flow.insert(key.into(), restore.get(key).cloned().unwrap_or(Value::Null));
+        }
+        flow.insert("approved_version".into(), json!(version));
+        for v in versions
+            .iter_mut()
+            .filter(|v| v["version"].as_i64() == Some(version))
+        {
+            if v["state"] == "validated" {
+                v.insert("state".into(), json!("approved"));
+                v.insert("approval_ref".into(), json!("basal:moved"));
+            }
+        }
+        if restore.get("state").and_then(Value::as_str) == Some("enabled") {
+            for s in schedule.iter_mut() {
+                s.insert("state".into(), json!("active"));
+            }
+        }
+    }
+    flow.insert(
+        "versions".into(),
+        Value::Array(versions.into_iter().map(Value::Object).collect()),
+    );
+    flow.insert(
+        "policies".into(),
+        Value::Array(policies.into_iter().map(Value::Object).collect()),
+    );
+    flow.insert(
+        "schedule".into(),
+        schedule
+            .into_iter()
+            .next()
+            .map_or(Value::Null, Value::Object),
+    );
+    let package_hash = match (&waiting, flow["package"].is_string()) {
+        // The code the instance waits to see approved, whether or not
+        // this computer has its template yet.
+        (Some((_, _, waited)), true) => Some(waited.clone()),
+        _ => package_hash,
+    };
+    flow.insert(
+        "package_code_hash".into(),
+        package_hash.map_or(Value::Null, |h| json!(stream::hex(&h))),
+    );
+    if let Err(message) = writer.frame(&Value::Object(flow)) {
+        return Ok(Err(message));
+    }
+    for mut instance in rows(
+        conn,
+        INSTANCE,
+        "",
+        "FROM template_instances WHERE flow_id=?1",
+        &[&id],
+    )? {
+        instance.insert("kind".into(), json!("instance"));
+        if let Err(message) = writer.frame(&Value::Object(instance)) {
+            return Ok(Err(message));
+        }
+    }
+    Ok(Ok(()))
 }
 
 /// Events waiting in the backlog of the agent's live flows.
@@ -715,6 +822,7 @@ pub fn release(
     holder: &str,
     now_ms: i64,
 ) -> Result<Released> {
+    let already_moved = matches!(hold(tx, agent)?, Some(Hold::Moved { .. }));
     let queued_events = queued_events(tx, agent)?;
     let flows: Vec<String> = {
         let mut stmt = tx.prepare(&format!("{LIVE_FLOWS} ORDER BY flow_id"))?;
@@ -751,7 +859,10 @@ pub fn release(
          ON CONFLICT(agent_id) DO UPDATE SET kind='moved',cut_id=excluded.cut_id,holder=excluded.holder,at=excluded.at",
         params![agent, cut_id, holder, now_ms],
     )?;
-    crate::packages::catalog_copies::finish_deferred_detaches(tx, agent, now_ms)?;
+    catalog_copies::finish_deferred_detaches(tx, agent, now_ms)?;
+    if !already_moved {
+        catalog_copies::release_agent_copies(tx, agent, now_ms)?;
+    }
     Ok(Released {
         flows,
         queued_events,
@@ -799,14 +910,25 @@ pub fn archive(
 /// Retained flows resume unless the catalog detached them during the hold.
 /// Returns whether such a hold was there; any other hold stays.
 pub fn reopen(tx: &Transaction, agent: &str, archive_cut: &str, now: i64) -> Result<bool> {
+    reopen_with_schedule(tx, agent, archive_cut, now, &SchedulerConfig::default())
+        .map(|(reopened, _)| reopened)
+}
+
+/// Like [`reopen`], using the runtime's schedule settings. The second value
+/// says whether the filer needs a wake after commit.
+pub fn reopen_with_schedule(
+    tx: &Transaction,
+    agent: &str,
+    archive_cut: &str,
+    now: i64,
+    schedule: &SchedulerConfig,
+) -> Result<(bool, bool)> {
     let reopened = tx.execute(
         "DELETE FROM agent_move_holds WHERE agent_id=?1 AND kind='archived' AND cut_id=?2",
         params![agent, archive_cut],
     )? > 0;
-    if reopened {
-        crate::packages::catalog_copies::finish_deferred_detaches(tx, agent, now)?;
-    }
-    Ok(reopened)
+    let reserved = reopened && catalog_copies::settle_local_hold(tx, agent, now, schedule)?;
+    Ok((reopened, reserved))
 }
 
 /// Why `activate` wrote nothing.
@@ -855,6 +977,77 @@ fn clear_old_copy(tx: &Transaction, flow_id: &str) -> Result<()> {
     tx.execute("DELETE FROM installs WHERE flow_id=?1", [flow_id])?;
     tx.execute("DELETE FROM agent_move_pending WHERE flow_id=?1", [flow_id])?;
     Ok(())
+}
+
+/// Writes the catalog state this computer can retain, without importing
+/// either a serving approval or a cached ensure reply.
+fn write_catalog_copy(
+    tx: &Transaction,
+    copy: &Map<String, Value>,
+    agent: &str,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    let id = copy["flow_id"].as_str();
+    let package = copy["package"].as_str();
+    let active: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM catalog_installs WHERE package=?1 AND installed=1)",
+        [package],
+        |r| r.get(0),
+    )?;
+    let removed_by = (!active).then_some("catalog");
+    let kv_epoch = copy["kv_epoch"].as_i64().filter(|_| active);
+    tx.execute(
+        "INSERT INTO catalog_copies (flow_id,package,agent_id,intent,intent_seq,event_seq,kv_epoch,removed_by)
+         VALUES (?1,?2,?3,'off',0,?4,?5,?6)
+         ON CONFLICT(package,agent_id) DO UPDATE SET intent='off',event_seq=MAX(event_seq,excluded.event_seq),
+           event_state=NULL,kv_epoch=excluded.kv_epoch,removed_by=excluded.removed_by",
+        params![id, package, agent, copy["event_seq"].as_i64(), kv_epoch, removed_by],
+    )?;
+    if let Some(generation) = copy["generation"].as_i64() {
+        tx.execute(
+            "INSERT INTO catalog_ensure_generations (package,agent_id,generation,operation,reply) VALUES (?1,?2,?3,?4,NULL)
+             ON CONFLICT(package,agent_id) DO UPDATE SET generation=excluded.generation,operation=excluded.operation
+             WHERE excluded.generation>=catalog_ensure_generations.generation",
+            params![package, agent, generation, copy["operation"].as_str()],
+        )?;
+    }
+    tx.execute(
+        "UPDATE catalog_ensure_generations SET reply=NULL WHERE package=?1 AND agent_id=?2",
+        params![package, agent],
+    )?;
+    let flow = &copy["flow"];
+    let disabled_by = flow["disabled_by"].as_str().filter(|_| active);
+    let disabled_reason = flow["disabled_reason"]
+        .as_str()
+        .filter(|_| disabled_by.is_some());
+    let disabled_at = flow["disabled_at"]
+        .as_i64()
+        .filter(|_| disabled_by.is_some());
+    let state = if disabled_by.is_some() {
+        "disabled"
+    } else {
+        "enabled"
+    };
+    let made_by = crate::packages::InstanceMaker::Module {
+        module: basal_host::core_identity::CORE_MODULE,
+    }
+    .stored();
+    // A cut with only an intent need not create a flow. If it replaces a
+    // materialized local copy, keep that row as a stopped placeholder.
+    tx.execute(
+        "INSERT INTO flows (flow_id,owner,package,created_at,state,disabled_by,disabled_reason,disabled_at,
+                            made_by,removed,removed_by,removed_at)
+         SELECT ?1,?2,?3,COALESCE(?4,?10),?5,?6,?7,?8,?9,1,?11,?10
+         WHERE ?4 IS NOT NULL OR EXISTS (SELECT 1 FROM flows WHERE flow_id=?1)
+         ON CONFLICT(flow_id) DO UPDATE SET state=excluded.state,disabled_by=excluded.disabled_by,
+           disabled_reason=excluded.disabled_reason,disabled_at=excluded.disabled_at,made_by=excluded.made_by,
+           approved_version=NULL,first_approved_at=NULL,last_state_reset_at=NULL,
+           state_epoch=excluded.state_epoch,scope_health=NULL,
+           removed=1,removed_by=excluded.removed_by,removed_at=excluded.removed_at",
+        params![id, agent, package, flow["created_at"].as_i64(), state, disabled_by, disabled_reason,
+            disabled_at, made_by, now, removed_by],
+    )?;
+    Ok(active)
 }
 
 /// Writes a decoded stream as the agent's flows on this computer, in the
@@ -907,12 +1100,17 @@ fn write_staged(
         return Ok(Err(ActivateRefusal::Collision(collision)));
     }
     // Settle local detaches before writing the incoming copy's values.
-    if matches!(
-        hold(tx, agent)?,
-        Some(Hold::Moved { .. } | Hold::Archived { .. })
-    ) {
-        crate::packages::catalog_copies::finish_deferred_detaches(tx, agent, now_ms)?;
+    let prior_hold = hold(tx, agent)?;
+    if matches!(prior_hold, Some(Hold::Moved { .. } | Hold::Archived { .. })) {
+        catalog_copies::finish_deferred_detaches(tx, agent, now_ms)?;
     }
+    if !matches!(prior_hold, Some(Hold::Moved { .. })) {
+        catalog_copies::release_agent_copies(tx, agent, now_ms)?;
+    }
+    tx.execute(
+        "UPDATE catalog_copies SET removed_by='catalog',kv_epoch=NULL WHERE agent_id=?1",
+        [agent],
+    )?;
     let rejected = |m: String| Ok(Err(ActivateRefusal::Rejected(m)));
     let old: Vec<String> = {
         let mut stmt = tx.prepare(AGENT_FLOWS)?;
@@ -938,6 +1136,23 @@ fn write_staged(
         "DELETE FROM instance_generations WHERE agent_id=?1",
         [agent],
     )?;
+    let mut dropped_kv = BTreeSet::new();
+    for copy in staged.of_kind("catalog_copy") {
+        let id = copy["flow_id"].as_str().unwrap_or_default();
+        let package = copy["package"].as_str().unwrap_or_default();
+        match crate::packages::check_instance_id(tx, id, package, agent) {
+            Ok(_) => {}
+            Err(crate::packages::PackageError::Store(error)) => return Err(error),
+            Err(_) => return rejected(format!("catalog copy {id} conflicts with a local flow")),
+        }
+        match write_catalog_copy(tx, copy, agent, now_ms) {
+            Ok(true) => {}
+            Ok(false) => {
+                dropped_kv.insert(id);
+            }
+            Err(error) => return Ok(Err(sql_error(error))),
+        }
+    }
     for flow in staged.of_kind("flow") {
         let id = flow["flow_id"].as_str().unwrap_or_default();
         let source_state = json!({
@@ -1117,6 +1332,13 @@ fn write_staged(
         ("kv", "kv", KV),
     ] {
         for record in staged.of_kind(kind) {
+            if kind == "kv"
+                && record["flow_id"]
+                    .as_str()
+                    .is_some_and(|id| dropped_kv.contains(id))
+            {
+                continue;
+            }
             let row = match values(record, columns, &["kind"], kind) {
                 Ok(row) => row,
                 Err(m) => return rejected(m),
@@ -1240,6 +1462,7 @@ fn write_staged(
         "DELETE FROM agent_move_holds WHERE agent_id=?1 AND kind IN ('moved','archived')",
         [agent],
     )?;
+    catalog_use::request_sync(tx)?;
     Ok(Ok(fingerprint(tx, agent)?))
 }
 
@@ -1546,3 +1769,7 @@ impl crate::Runtime {
 #[cfg(test)]
 #[path = "agent_move/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "agent_move/catalog_tests.rs"]
+mod catalog_tests;

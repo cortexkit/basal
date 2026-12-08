@@ -70,6 +70,12 @@ pub enum Change {
     Clear,
 }
 
+/// A move-in changes the local inventory even if it queues no use mutation.
+pub(crate) fn request_sync(tx: &Transaction<'_>) -> crate::Result<()> {
+    tx.execute("UPDATE catalog_generation SET use_dirty=1", [])?;
+    Ok(())
+}
+
 /// Append in the same transaction that changes the local copy's use. The
 /// revision survives restarts so different changes can use different request keys.
 pub fn append(

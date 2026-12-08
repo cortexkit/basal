@@ -296,16 +296,17 @@ impl Module {
         // engine runs, in case an approval arrived while basal was down.
         rt.recheck_moved_flows(None, None)
             .map_err(|e| format!("scheduling moved-flow approval checks: {e}"))?;
+        let catalog_card_worker = crate::catalog_card_worker::Worker::start(install_filer.clone());
         let agent_data = crate::agent_data::AgentData::new(
             Arc::new(basal_host::door::TransportDoor(hosts.transport.clone())),
             config
                 .store_path
                 .parent()
                 .map_or_else(|| PathBuf::from("agent-move"), |dir| dir.join("agent-move")),
-        );
+        )
+        .with_catalog_filer(catalog_card_worker.sender());
         agent_data.sweep(&rt);
         pool.replenish();
-        let catalog_card_worker = crate::catalog_card_worker::Worker::start(install_filer.clone());
         Ok(Self {
             rt,
             pool,

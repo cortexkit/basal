@@ -349,6 +349,68 @@ pub(crate) fn finish_deferred_detaches(
     Ok(())
 }
 
+pub(crate) fn settle_local_hold(
+    tx: &Transaction<'_>,
+    agent: &str,
+    now: i64,
+    schedule: &SchedulerConfig,
+) -> crate::Result<bool> {
+    finish_deferred_detaches(tx, agent, now)?;
+    // Reconcile only serving copies that missed a replacement. A decline
+    // clears update_version, so the latest attempt for the target also has
+    // to be checked before interpreting a version mismatch as missed work.
+    let flows = tx
+        .prepare(
+            "SELECT c.flow_id FROM catalog_copies c JOIN catalog_installs i USING(package)
+         JOIN flows f ON f.flow_id=c.flow_id AND f.package=c.package AND f.owner=c.agent_id
+         WHERE c.agent_id=?1 AND i.installed=1 AND i.revoked_at IS NULL
+         AND c.version<>i.version AND c.update_version IS NOT i.version AND c.intent='on'
+         AND f.removed=0 AND f.approved_version=c.version AND c.removed_by IS NULL
+         AND c.detach_deferred IS NULL AND c.detach_generation IS NULL
+         AND COALESCE((SELECT a.state FROM catalog_copy_cards a WHERE a.flow_id=c.flow_id
+             AND a.origin='update' AND a.version=i.version AND a.code_hash=i.code_hash
+             AND a.intent_seq=c.intent_seq ORDER BY a.attempt DESC LIMIT 1),'')<>'declined'
+         ORDER BY c.flow_id",
+        )?
+        .query_map([agent], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut reserved = false;
+    for flow in flows {
+        reserved |= reconcile_copy_version(tx, &flow, now, schedule)?;
+    }
+    Ok(reserved)
+}
+
+/// Retire the local authority without deleting attempt history. Replies to
+/// cards already sent can still trigger cleanup but can no longer approve.
+pub(crate) fn release_agent_copies(
+    tx: &Transaction<'_>,
+    agent: &str,
+    now: i64,
+) -> crate::Result<()> {
+    let copies = tx.prepare(
+        "SELECT flow_id,package,version,CASE WHEN serving_had_statements=1 THEN serving_install_id END
+         FROM catalog_copies WHERE agent_id=?1 AND removed_by IS NULL ORDER BY flow_id",
+    )?.query_map([agent], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+            row.get::<_, Option<u32>>(2)?, row.get::<_, Option<String>>(3)?))
+    })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for (flow, package, version, grant) in copies {
+        supersede_open(tx, &flow, now)?;
+        if let (Some(version), Some(grant)) = (version, grant) {
+            crate::secret_revocation::retire_catalog_install(tx, &flow, &grant, version, now)?;
+        }
+        tx.execute(
+            "UPDATE catalog_copies SET intent='off',version=NULL,approved_card_id=NULL,serving_install_id=NULL,
+             serving_had_statements=0,update_version=NULL,update_code=NULL,first_use_code=NULL,
+             declined_card_id=NULL,declined_generation=NULL WHERE flow_id=?1",
+            [&flow],
+        )?;
+        catalog_use::append(tx, catalog_use::Change::Clear, &flow, &package, agent)?;
+    }
+    Ok(())
+}
+
 fn detach_copy(
     tx: &Transaction<'_>,
     flow: &str,

@@ -1,0 +1,574 @@
+use basal_host::consent::{InstallAnswer, InstallChoice, InstallKind};
+
+use super::{tests::AGENT, *};
+use crate::catalog_consumer::{Commit, Root};
+use crate::packages::{PackageError, PackageReconciler, instance_id};
+use crate::runtime_authorization_regressions::TestRuntime;
+use crate::{Admission, Runtime};
+
+const PACKAGE: &str = "moving-copy";
+const CUT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const BACK: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const PROVIDER: &str = "cingulate";
+
+fn runtime() -> TestRuntime {
+    let f = TestRuntime::new();
+    f.catalog.add_agent(AGENT);
+    f
+}
+
+fn roots(rt: &Runtime, generation: i64, root: Option<(u32, u32, bool)>) -> Commit {
+    let prepared = root.map(|(version, epoch, wider)| {
+        let mut manifest = json!({
+            "id":PACKAGE,"version":version,"state_epoch":epoch,
+            "purpose":"Test agent moves.","explanation":"A scheduled flow used by an individual agent.",
+            "trigger":{"schedule":{"interval":"1h"}}
+        });
+        if wider {
+            manifest["facts"] = json!({"targets":[AGENT],"text":false});
+        }
+        rt.prepare_catalog_root(Root {
+            item_id: format!("item-{version}"),
+            incarnation: "fixture".into(),
+            package: PACKAGE.into(),
+            version,
+            script: "return 1;".into(),
+            manifest: manifest.to_string(),
+        }).unwrap()
+    });
+    rt.commit_catalog_generation(
+        generation,
+        &format!("generation-{generation}"),
+        prepared.as_slice(),
+    )
+    .unwrap()
+}
+
+fn ensure(rt: &Runtime, generation: i64) -> std::result::Result<Value, PackageError> {
+    rt.ensure_catalog_instance(
+        PackageReconciler::Core,
+        PACKAGE,
+        AGENT,
+        generation,
+        false,
+        false,
+    )
+}
+
+fn pending(rt: &Runtime, generation: i64) -> String {
+    let reply = ensure(rt, generation).unwrap();
+    assert_eq!(reply["state"], "pending");
+    reply["card_id"].as_str().unwrap().into()
+}
+
+// Set up the recorded reply binding without a real card provider; the answer
+// itself takes the same decision path as a provider's answer.
+fn filed(rt: &Runtime, id: &str, choice: InstallChoice, statements: bool) -> InstallAnswer {
+    rt.store().write(|tx| {
+        let (subject, version, code_hash, attempt) = tx.query_row(
+            "UPDATE catalog_copy_cards SET provider=?2,request_id=?1,binding='{}',send_result='filed',
+               had_statements=?3 WHERE card_id=?1 RETURNING flow_id,version,lower(hex(code_hash)),attempt",
+            params![id, PROVIDER, statements],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        Ok(InstallAnswer {
+            kind: InstallKind::Flow, elicitation_id: id.into(), dedup_key: None,
+            subject, version, code_hash, binding: json!({}), attempt, choice, presence_verified: true,
+        })
+    }).unwrap()
+}
+
+fn answer(rt: &Runtime, answer: &InstallAnswer) {
+    assert!(rt.answer_catalog_copy(PROVIDER, answer).unwrap());
+}
+
+fn approve(rt: &Runtime, generation: i64, statements: bool) {
+    let card = pending(rt, generation);
+    answer(rt, &filed(rt, &card, InstallChoice::Approved, statements));
+}
+
+fn cut(rt: &Runtime, id: &str) -> Staged {
+    rt.store()
+        .write(|tx| {
+            freeze(tx, AGENT, id, 1000)?.unwrap();
+            let bytes = encode(tx, AGENT, id)?.unwrap();
+            Ok(stream::decode(&bytes).unwrap())
+        })
+        .unwrap()
+}
+
+fn receive(rt: &Runtime, staged: &Staged) {
+    rt.store()
+        .write(|tx| {
+            activate(tx, AGENT, &staged.cut_id, staged, 2000)?.unwrap();
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn leave(rt: &Runtime, id: &str) {
+    rt.release_agent(AGENT, id, "away", |_, _| Ok(())).unwrap();
+}
+
+fn text(rt: &Runtime, sql: &str) -> Vec<String> {
+    rt.store()
+        .read(|conn| {
+            Ok(conn
+                .prepare(sql)?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+        .unwrap()
+}
+
+fn count(rt: &Runtime, sql: &str) -> i64 {
+    rt.store()
+        .read(|conn| Ok(conn.query_row(sql, [], |r| r.get(0))?))
+        .unwrap()
+}
+
+fn seed_kv(rt: &Runtime, epoch: u32) {
+    rt.store()
+        .write(|tx| {
+            let id = instance_id(PACKAGE, AGENT);
+            tx.execute(
+                "UPDATE catalog_copies SET kv_epoch=?2 WHERE flow_id=?1",
+                params![id, epoch],
+            )?;
+            tx.execute(
+                "INSERT INTO kv(flow_id,key,value,bytes,revision) VALUES (?1,'counter','42',2,1)",
+                [id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn pending_copy_moves_as_a_floor_and_a_late_source_answer_creates_nothing() {
+    let source = runtime();
+    let rt = &source.rt;
+    roots(rt, 1, Some((1, 1, false)));
+    let card = pending(rt, 7);
+    let approval = filed(rt, &card, InstallChoice::Approved, true);
+    assert_eq!(count(rt, "SELECT count(*) FROM flows"), 0);
+    rt.store().write(|tx| {
+        tx.execute("INSERT INTO instance_generations(package,agent_id,generation,operation,version,reply)
+            VALUES ('ordinary',?1,3,'ensure',1,'{\"ordinary\":true}'),(?2,?1,4,'ensure',1,'{\"old_reply\":true}')",
+            params![AGENT, PACKAGE])?;
+        assert!(has_live_flows(tx, AGENT)?);
+        Ok(())
+    }).unwrap();
+
+    let staged = cut(rt, CUT);
+    let copies: Vec<_> = staged.of_kind("catalog_copy").collect();
+    assert_eq!(copies.len(), 1);
+    assert_eq!(
+        json!(copies[0]),
+        json!({
+            "kind":"catalog_copy","flow_id":instance_id(PACKAGE, AGENT),"package":PACKAGE,
+            "intent":"on","event_seq":1,"kv_epoch":null,"generation":7,"operation":"ensure","flow":null
+        })
+    );
+    assert_eq!(staged.of_kind("generation").count(), 1);
+
+    leave(rt, CUT);
+    assert_eq!(
+        text(rt, "SELECT state FROM catalog_copy_cards"),
+        ["superseded"]
+    );
+    assert_eq!(text(rt, "SELECT call FROM catalog_use_calls"), ["clear"]);
+    assert_eq!(
+        count(
+            rt,
+            "SELECT count(*) FROM outbox WHERE kind='secret.revoke_flow_grants'"
+        ),
+        1
+    );
+    answer(rt, &approval);
+    assert_eq!(text(rt, "SELECT state FROM catalog_copy_cards"), ["stale"]);
+    assert_eq!(count(rt, "SELECT count(*) FROM flows"), 0);
+    assert_eq!(text(rt, "SELECT call FROM catalog_use_calls"), ["clear"]);
+
+    let destination = runtime();
+    roots(&destination.rt, 1, Some((1, 1, false)));
+    receive(&destination.rt, &staged);
+    assert_eq!(
+        text(
+            &destination.rt,
+            "SELECT package||':'||reply FROM instance_generations"
+        ),
+        ["ordinary:{\"ordinary\":true}"]
+    );
+    assert_eq!(
+        count(
+            &destination.rt,
+            "SELECT count(*) FROM catalog_ensure_generations WHERE generation=7 AND operation='ensure' AND reply IS NULL"
+        ),
+        1
+    );
+    assert!(matches!(
+        ensure(&destination.rt, 7),
+        Err(PackageError::Refused {
+            code: "generation_stale",
+            current: Some(7)
+        })
+    ));
+    assert_eq!(
+        count(&destination.rt, "SELECT count(*) FROM catalog_copy_cards"),
+        0
+    );
+    assert_eq!(
+        count(&destination.rt, "SELECT use_dirty FROM catalog_generation"),
+        1
+    );
+}
+
+#[test]
+fn turned_off_copy_moves_back_with_its_kv_epoch_and_next_admission_keeps_values() {
+    let source = runtime();
+    let rt = &source.rt;
+    let destination = runtime();
+    for computer in [rt, &destination.rt] {
+        roots(computer, 1, Some((2, 2, false)));
+    }
+    approve(rt, 2, false);
+    seed_kv(rt, 2);
+    rt.remove_instance_as(PackageReconciler::Core, PACKAGE, AGENT, 3)
+        .unwrap();
+
+    let there = cut(rt, CUT);
+    let frame = there.of_kind("catalog_copy").next().unwrap();
+    assert_eq!(frame["intent"], "off");
+    assert_eq!(frame["operation"], "remove");
+    assert_eq!(frame["kv_epoch"], 2);
+    assert!(frame["flow"].get("approved_version").is_none());
+    assert!(frame["flow"].get("package_code_hash").is_none());
+    let seq = frame["event_seq"].as_i64().unwrap();
+    leave(rt, CUT);
+    receive(&destination.rt, &there);
+    assert_eq!(
+        count(&destination.rt, "SELECT event_seq FROM catalog_copies"),
+        seq
+    );
+    let back = cut(&destination.rt, BACK);
+    leave(&destination.rt, BACK);
+    receive(rt, &back);
+    assert_eq!(
+        count(
+            rt,
+            "SELECT count(*) FROM flows WHERE removed=1 AND approved_version IS NULL"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            rt,
+            "SELECT count(*) FROM catalog_copies WHERE version IS NULL AND intent='off' AND kv_epoch=2"
+        ),
+        1
+    );
+    assert_eq!(count(rt, "SELECT count(*) FROM agent_move_pending"), 0);
+    assert_eq!(
+        count(
+            rt,
+            "SELECT count(*) FROM catalog_copy_cards WHERE state='pending'"
+        ),
+        0
+    );
+    assert_eq!(count(rt, "SELECT count(*) FROM schedules"), 0);
+    assert_eq!(text(rt, "SELECT value FROM kv"), ["42"]);
+
+    approve(rt, 4, false);
+    let admission = rt
+        .admit_trigger(
+            &instance_id(PACKAGE, AGENT),
+            "after-move",
+            basal_proto::JsonText::null(),
+        )
+        .unwrap();
+    assert!(
+        matches!(admission, Admission::Admitted { .. }),
+        "{admission:?}"
+    );
+    assert_eq!(text(rt, "SELECT value FROM kv"), ["42"]);
+    assert_eq!(count(rt, "SELECT kv_epoch FROM catalog_copies"), 2);
+    assert!(count(rt, "SELECT event_seq FROM catalog_copies") > seq);
+    assert_eq!(
+        text(
+            rt,
+            "SELECT call FROM catalog_use_calls ORDER BY use_rev DESC LIMIT 1"
+        ),
+        ["set"]
+    );
+}
+
+#[test]
+fn first_use_after_move_targets_the_wider_local_version_and_honors_the_answer() {
+    let source = runtime();
+    let rt = &source.rt;
+    roots(rt, 1, Some((1, 1, false)));
+    approve(rt, 1, false);
+    seed_kv(rt, 1);
+    rt.store().write(|tx| {
+        tx.execute("UPDATE flows SET state='disabled',disabled_by='operator:operator',disabled_reason='paused',disabled_at=100", [])?;
+        Ok(())
+    }).unwrap();
+    let staged = cut(rt, CUT);
+    leave(rt, CUT);
+    for choice in [InstallChoice::Declined, InstallChoice::Approved] {
+        let destination = runtime();
+        let rt = &destination.rt;
+        roots(rt, 1, Some((2, 2, true)));
+        receive(rt, &staged);
+        assert_eq!(
+            count(
+                rt,
+                "SELECT count(*) FROM flows WHERE removed=0 OR approved_version IS NOT NULL"
+            ),
+            0
+        );
+        assert_eq!(
+            count(
+                rt,
+                "SELECT count(*) FROM catalog_copies WHERE version IS NOT NULL"
+            ),
+            0
+        );
+        assert_eq!(count(rt, "SELECT count(*) FROM agent_move_pending"), 0);
+        assert_eq!(count(rt, "SELECT count(*) FROM catalog_use_calls"), 0);
+        assert_eq!(count(rt, "SELECT count(*) FROM catalog_copy_cards"), 0);
+        assert_eq!(count(rt, "SELECT kv_epoch FROM catalog_copies"), 1);
+        let card = pending(rt, 2);
+        let approved = choice == InstallChoice::Approved;
+        let decision = filed(rt, &card, choice, false);
+        assert_eq!(decision.version, 2);
+        assert_eq!(
+            text(rt, "SELECT origin FROM catalog_copy_cards"),
+            ["ensure"]
+        );
+        answer(rt, &decision);
+        if approved {
+            assert_eq!(
+                count(rt, "SELECT count(*) FROM catalog_copies WHERE version=2"),
+                1
+            );
+            assert_eq!(
+                text(
+                    rt,
+                    "SELECT disabled_by FROM flows WHERE approved_version=2 AND removed=0"
+                ),
+                ["operator:operator"]
+            );
+            assert_eq!(text(rt, "SELECT call FROM catalog_use_calls"), ["set"]);
+        } else {
+            assert_eq!(count(rt, "SELECT count(*) FROM catalog_use_calls"), 0);
+            assert_eq!(
+                count(
+                    rt,
+                    "SELECT count(*) FROM flows WHERE removed=0 OR approved_version IS NOT NULL"
+                ),
+                0
+            );
+            assert_eq!(ensure(rt, 2).unwrap()["state"], "declined");
+        }
+        assert_eq!(count(rt, "SELECT kv_epoch FROM catalog_copies"), 1);
+        assert_eq!(
+            count(rt, "SELECT count(*) FROM schedules WHERE state='active'"),
+            0
+        );
+    }
+}
+
+#[test]
+fn a_copy_is_dropped_when_the_destination_has_no_active_root() {
+    let source = runtime();
+    roots(&source.rt, 1, Some((1, 1, false)));
+    approve(&source.rt, 1, false);
+    seed_kv(&source.rt, 1);
+    let staged = cut(&source.rt, CUT);
+    for had_install in [false, true] {
+        let destination = runtime();
+        let rt = &destination.rt;
+        if had_install {
+            roots(rt, 1, Some((1, 1, false)));
+            roots(rt, 2, None);
+            assert_eq!(count(rt, "SELECT count(*) FROM catalog_installs"), 1);
+        }
+        receive(rt, &staged);
+        assert_eq!(
+            count(
+                rt,
+                "SELECT count(*) FROM flows WHERE removed=1 AND removed_by='catalog'"
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                rt,
+                "SELECT count(*) FROM catalog_copies WHERE removed_by='catalog' AND kv_epoch IS NULL"
+            ),
+            1
+        );
+        assert_eq!(count(rt, "SELECT count(*) FROM kv"), 0);
+        assert_eq!(count(rt, "SELECT count(*) FROM catalog_copy_cards"), 0);
+        assert_eq!(count(rt, "SELECT count(*) FROM catalog_use_calls"), 0);
+    }
+}
+
+#[test]
+fn sealed_copy_ignores_source_detach_and_waits_for_ensure_until_locally_detached() {
+    let source = runtime();
+    roots(&source.rt, 1, Some((1, 1, false)));
+    approve(&source.rt, 1, false);
+    seed_kv(&source.rt, 1);
+    let staged = cut(&source.rt, CUT);
+    roots(&source.rt, 2, None);
+    assert_eq!(
+        count(&source.rt, "SELECT detach_generation FROM catalog_copies"),
+        2
+    );
+    leave(&source.rt, CUT);
+    assert_eq!(count(&source.rt, "SELECT count(*) FROM kv"), 0);
+
+    let destination = runtime();
+    let rt = &destination.rt;
+    roots(rt, 1, Some((1, 1, false)));
+    receive(rt, &staged);
+    assert_eq!(text(rt, "SELECT value FROM kv"), ["42"]);
+    assert!(matches!(
+        roots(rt, 2, Some((2, 2, true))),
+        Commit::Applied {
+            reserved_cards: false,
+            ..
+        }
+    ));
+    assert_eq!(
+        count(
+            rt,
+            "SELECT count(*) FROM catalog_copies WHERE version IS NULL AND detach_generation IS NULL AND removed_by IS NULL"
+        ),
+        1
+    );
+    assert_eq!(count(rt, "SELECT kv_epoch FROM catalog_copies"), 1);
+    for table in ["schedules", "catalog_copy_cards", "catalog_use_calls"] {
+        assert_eq!(
+            count(rt, &format!("SELECT count(*) FROM {table}")),
+            0,
+            "{table}"
+        );
+    }
+    roots(rt, 3, None);
+    assert_eq!(
+        count(
+            rt,
+            "SELECT count(*) FROM flows WHERE removed_by='catalog' AND approved_version IS NULL"
+        ),
+        1
+    );
+    assert_eq!(count(rt, "SELECT count(*) FROM kv"), 0);
+    assert_eq!(text(rt, "SELECT call FROM catalog_use_calls"), ["clear"]);
+}
+
+#[test]
+fn release_retires_the_serving_grant_and_revokes_a_pending_update() {
+    let source = runtime();
+    let rt = &source.rt;
+    roots(rt, 1, Some((1, 1, false)));
+    approve(rt, 1, true);
+    let serving = text(rt, "SELECT serving_install_id FROM catalog_copies")
+        .pop()
+        .unwrap();
+    roots(rt, 2, Some((2, 1, true)));
+    let card = text(
+        rt,
+        "SELECT card_id FROM catalog_copy_cards WHERE state='pending'",
+    )
+    .pop()
+    .unwrap();
+    let approval = filed(rt, &card, InstallChoice::Approved, true);
+    let update = text(
+        rt,
+        "SELECT install_id FROM catalog_copy_cards WHERE state='pending'",
+    )
+    .pop()
+    .unwrap();
+    cut(rt, CUT);
+    leave(rt, CUT);
+    assert_eq!(text(rt, "SELECT json_extract(body,'$.request.flow_install_id')||':'||json_extract(body,'$.retirement')
+                         FROM outbox WHERE kind='secret.revoke_flow_grants' ORDER BY seq"), [format!("{update}:0"), format!("{serving}:1")]);
+    assert_eq!(
+        text(rt, "SELECT call FROM catalog_use_calls ORDER BY use_rev"),
+        ["set", "clear"]
+    );
+    answer(rt, &approval);
+    assert_eq!(
+        count(
+            rt,
+            "SELECT count(*) FROM flows WHERE removed=0 OR approved_version=2"
+        ),
+        0
+    );
+}
+
+#[test]
+fn ending_a_hold_does_not_refile_a_declined_update_but_reserves_a_missed_one() {
+    let source = runtime();
+    let rt = &source.rt;
+    roots(rt, 1, Some((1, 1, false)));
+    approve(rt, 1, false);
+    roots(rt, 2, Some((2, 1, true)));
+    let card = text(
+        rt,
+        "SELECT card_id FROM catalog_copy_cards WHERE state='pending'",
+    )
+    .pop()
+    .unwrap();
+    answer(rt, &filed(rt, &card, InstallChoice::Declined, false));
+    cut(rt, CUT);
+    rt.store()
+        .write(|tx| {
+            assert!(!lift_with_schedule(
+                tx,
+                AGENT,
+                CUT,
+                2000,
+                &rt.config().schedule
+            )?);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        count(
+            rt,
+            "SELECT count(*) FROM catalog_copy_cards WHERE version=2"
+        ),
+        1
+    );
+
+    cut(rt, BACK);
+    assert!(matches!(
+        roots(rt, 3, Some((3, 1, true))),
+        Commit::Applied {
+            reserved_cards: false,
+            ..
+        }
+    ));
+    rt.store()
+        .write(|tx| {
+            archive(tx, AGENT, BACK, "archive", 2000)?;
+            assert_eq!(
+                reopen_with_schedule(tx, AGENT, BACK, 3000, &rt.config().schedule)?,
+                (true, true)
+            );
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        count(
+            rt,
+            "SELECT count(*) FROM catalog_copy_cards WHERE version=3 AND state='pending'"
+        ),
+        1
+    );
+}

@@ -192,6 +192,7 @@ pub fn session_ref(agent: &str, cut_id: &str) -> String {
 pub struct AgentData {
     door: Mutex<Arc<dyn Door>>,
     dir: PathBuf,
+    catalog_filer: Option<std::sync::mpsc::SyncSender<()>>,
     /// State-changing ops run one at a time, so two repeats of one request
     /// can't both start its work.
     serial: Mutex<()>,
@@ -202,7 +203,23 @@ impl AgentData {
         Self {
             door: Mutex::new(door),
             dir,
+            catalog_filer: None,
             serial: Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn with_catalog_filer(
+        mut self,
+        sender: Option<std::sync::mpsc::SyncSender<()>>,
+    ) -> Self {
+        self.catalog_filer = sender;
+        self
+    }
+
+    fn hold_ended(&self, rt: &Runtime, reserved: bool) {
+        rt.agent_move_changed();
+        if reserved && let Some(sender) = &self.catalog_filer {
+            let _ = sender.try_send(());
         }
     }
 
@@ -649,10 +666,19 @@ impl AgentData {
             Ok(bytes) => bytes,
             Err(message) => {
                 // The agent can't move: give its flows back before refusing.
-                rt.store()
-                    .write(|tx| agent_move::lift(tx, agent, cut_id, now))
+                let reserved = rt
+                    .store()
+                    .write(|tx| {
+                        agent_move::lift_with_schedule(
+                            tx,
+                            agent,
+                            cut_id,
+                            now,
+                            &rt.config().schedule,
+                        )
+                    })
                     .map_err(store_error)?;
-                rt.agent_move_changed();
+                self.hold_ended(rt, reserved);
                 return Err(refuse(
                     RefusalCode::NotExportable,
                     format!("agent {agent}: {message}"),
@@ -991,10 +1017,10 @@ impl AgentData {
         let agent = cut.agent.clone().unwrap_or_default();
         let dir = self.staging(cut_id);
         if let Some(source) = source_cut_id
-            && let Some(reply) = self.reopen(rt, cut_id, &cut, source, params)?
+            && let Some((reply, reserved)) = self.reopen(rt, cut_id, &cut, source, params)?
         {
             let _ = std::fs::remove_dir_all(&dir);
-            rt.agent_move_changed();
+            self.hold_ended(rt, reserved);
             return Ok(reply);
         }
         if cut.session_ref.is_none() {
@@ -1114,11 +1140,11 @@ impl AgentData {
     /// A restore on the computer that wrote the archive. When this computer
     /// still holds the agent archived under `source` and the restore staged
     /// that same stream (same `sessionRef`, end and digest), the retained
-    /// flows are reopened exactly as they were before the archive: enable
-    /// state, approvals, schedules, instances and history. Writing the
-    /// incoming copy instead would send every approved flow back through
-    /// this computer's approval. `None` when there is no such retained copy;
-    /// the caller then activates the staged copy as on a move.
+    /// flows reopen with their local approvals and data; catalog changes
+    /// deferred during the hold are applied. Writing the incoming copy
+    /// instead would send approved flows back through approval. `None`
+    /// means there is no retained copy, so the caller activates the staged
+    /// copy as on a move.
     fn reopen(
         &self,
         rt: &Runtime,
@@ -1126,7 +1152,7 @@ impl AgentData {
         cut: &Cut,
         source: &str,
         params: &Value,
-    ) -> Result<Option<Value>, Refusal> {
+    ) -> Result<Option<(Value, bool)>, Refusal> {
         let agent = cut.agent.clone().unwrap_or_default();
         let reply = to_value(EmptyReply::new());
         let now = rt.config().clock.now_ms();
@@ -1155,7 +1181,13 @@ impl AgentData {
                 if agent_move::local(tx, &agent)? == Local::Advanced {
                     return Ok(Err(advanced(&agent)));
                 }
-                agent_move::reopen(tx, &agent, source, now)?;
+                let (_, reserved) = agent_move::reopen_with_schedule(
+                    tx,
+                    &agent,
+                    source,
+                    now,
+                    &rt.config().schedule,
+                )?;
                 let cut = Cut {
                     step: "activated".into(),
                     fingerprint: Some(agent_move::fingerprint(tx, &agent)?),
@@ -1163,7 +1195,7 @@ impl AgentData {
                 };
                 agent_move::save_cut(tx, &cut, now)?;
                 agent_move::record_reply(tx, cut_id, name, params, &reply)?;
-                Ok(Ok(Some(reply.clone())))
+                Ok(Ok(Some((reply.clone(), reserved))))
             })
             .map_err(store_error)?
     }
@@ -1194,16 +1226,19 @@ impl AgentData {
             fingerprint: None,
             dropped: None,
         });
-        rt.store()
+        let reserved = rt
+            .store()
             .write(|tx| {
                 // A prepare whose freeze committed before its checkpoint left
                 // no source row, so lift whatever freeze this cut holds; `lift`
                 // touches only a freeze taken under this cut's id.
-                if cut.side != "receiver"
+                let reserved = if cut.side != "receiver"
                     && let Some(agent) = &cut.agent
                 {
-                    agent_move::lift(tx, agent, cut_id, now)?;
-                }
+                    agent_move::lift_with_schedule(tx, agent, cut_id, now, &rt.config().schedule)?
+                } else {
+                    false
+                };
                 agent_move::save_cut(
                     tx,
                     &Cut {
@@ -1212,11 +1247,12 @@ impl AgentData {
                     },
                     now,
                 )?;
-                agent_move::record_reply(tx, cut_id, name, params, &reply)
+                agent_move::record_reply(tx, cut_id, name, params, &reply)?;
+                Ok(reserved)
             })
             .map_err(store_error)?;
         let _ = std::fs::remove_dir_all(self.staging(cut_id));
-        rt.agent_move_changed();
+        self.hold_ended(rt, reserved);
         Ok(reply)
     }
 
