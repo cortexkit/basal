@@ -126,21 +126,43 @@ fn settings_schema() -> Value {
                     "type":"string", "oneOf":[{"const":"allow","title":"Don't ask"},{"const":"ask","title":"Ask me first"}], "default":"allow",
                     "description":"Whether an Alfonso may start an automation that reports only to itself without asking you first.",
                     "x-ck-bound":"raise_only", "x-ck-ordering":["allow","ask"],
+                    "x-ck-safety":{
+                        "open":{"value":"allow","line":"Automations that report only to their creator can start without asking you."},
+                        "balanced":{"value":"allow","line":"Automations that report only to their creator can start without asking you."},
+                        "careful":{"value":"allow","line":"Automations that report only to their creator can start without asking you."},
+                        "locked":{"value":"ask","line":"Automations that report only to their creator need your approval to start."}
+                    },
                     "x-ck-apply":"live", "x-ck-layers":["user"]},
                 "workspace":{"title":"Workspace automations need no approval",
                     "type":"string", "oneOf":[{"const":"allow","title":"Don't ask"},{"const":"ask","title":"Ask me first"}], "default":"ask",
                     "description":"Whether an Alfonso may start an automation that reports to the Alfonsos of its workspace without asking you first.",
                     "x-ck-bound":"raise_only", "x-ck-ordering":["allow","ask"],
+                    "x-ck-safety":{
+                        "open":{"value":"allow","line":"An Alfonso can start workspace automations without asking you."},
+                        "balanced":{"value":"allow","line":"An Alfonso can start workspace automations without asking you."},
+                        "careful":{"value":"ask","line":"An Alfonso asks before starting a workspace automation."},
+                        "locked":{"value":"ask","line":"An Alfonso asks before starting a workspace automation."}
+                    },
                     "x-ck-apply":"live", "x-ck-layers":["user"]},
                 "persona":{"title":"Personality automations need no approval",
                     "type":"string", "oneOf":[{"const":"allow","title":"Don't ask"},{"const":"ask","title":"Ask me first"}], "default":"allow",
                     "description":"Whether automations that an Alfonso's personality names may start without asking you first, within a fixed limit.",
                     "x-ck-bound":"raise_only", "x-ck-ordering":["allow","ask"],
+                    "x-ck-safety":{
+                        "open":{"value":"allow","line":"Personality automations can start without asking you, up to a limit."},
+                        "balanced":{"value":"allow","line":"Personality automations can start without asking you, up to a limit."},
+                        "careful":{"value":"allow","line":"Personality automations can start without asking you, up to a limit."},
+                        "locked":{"value":"ask","line":"Personality automations need your approval to start."}
+                    },
                     "x-ck-apply":"live", "x-ck-layers":["user"]},
                 "net_hosts":{"title":"Websites reachable without approval",
                     "type":"array", "items":{"type":"string", "description":"A website's exact name, such as api.github.com.", "x-ck-required":true}, "default":[],
                     "description":"Websites an automation may reach without asking you first. Any other website needs your approval.",
                     "x-ck-bound":"subset_only",
+                    "x-ck-safety":{
+                        "careful":{"value":[],"line":"Automations need your approval to reach any website."},
+                        "locked":{"value":[],"line":"Automations need your approval to reach any website."}
+                    },
                     "x-ck-apply":"live", "x-ck-layers":["user"]}
             }
         }}
@@ -361,6 +383,34 @@ mod tests {
         assert_eq!(fields["net_hosts"]["x-ck-bound"], "subset_only");
         assert_eq!(fields["persona"]["default"], "allow");
         Schema::new(schema).expect("the pinned config schema accepts the safety bounds");
+    }
+
+    #[test]
+    fn install_settings_schema_declares_safety_marks() {
+        let schema = settings_schema();
+        let fields = &schema["properties"]["flow_install"]["properties"];
+        let levels = ["open", "balanced", "careful", "locked"];
+        for (field, default, values) in [
+            ("self", "allow", ["allow", "allow", "allow", "ask"]),
+            ("workspace", "ask", ["allow", "allow", "ask", "ask"]),
+            ("persona", "allow", ["allow", "allow", "allow", "ask"]),
+        ] {
+            assert_eq!(fields[field]["default"], default, "{field}");
+            for (level, value) in levels.into_iter().zip(values) {
+                assert_eq!(
+                    fields[field]["x-ck-safety"][level]["value"], value,
+                    "{field}/{level}"
+                );
+            }
+        }
+        let net_hosts = &fields["net_hosts"];
+        assert_eq!(net_hosts["default"], json!([]));
+        let marks = &net_hosts["x-ck-safety"];
+        assert!(marks.get("open").is_none());
+        assert!(marks.get("balanced").is_none());
+        assert_eq!(marks["careful"]["value"], json!([]));
+        assert_eq!(marks["locked"]["value"], json!([]));
+        subc_config::Schema::new(schema).expect("valid Basal settings schema with safety marks");
     }
 
     #[test]
