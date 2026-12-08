@@ -51,7 +51,10 @@ fn install_rechecks_ownership_after_catalog_validation() {
             let pause = self.pause.lock().unwrap().take();
             if let Some((entered, resume)) = pause {
                 entered.send(()).unwrap();
-                resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                // The racing install runs a capture-only dry run, and a
+                // worker's first launch on a cold macOS machine can take
+                // longer than 10 s, so allow it a minute.
+                resume.recv_timeout(Duration::from_secs(60)).unwrap();
             }
             Some(Arc::new(self.catalog.clone()))
         }
