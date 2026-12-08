@@ -519,11 +519,15 @@ pub struct BuiltinConfig {
     pub net: NetConfig,
 }
 
+// The vault owner must advertise this capability before we send `target.query`.
+const SECRET_USE_QUERY_CAPABILITY: &str = "secret-use-query/v1";
+
 /// Carries out built-in calls. Every call arrives as the envelope the
 /// parent journaled; the host checks its scope again, then acts.
 pub struct BuiltinHost {
     net: net::Client,
     secret_host: Option<Arc<dyn Host>>,
+    vault_provides: Box<dyn Fn(&str) -> bool + Send + Sync>,
     /// Where `fs.write` records its temporary files, once a runtime has
     /// bound one ([`Host::bind_fs_temps`]).
     temps: std::sync::RwLock<Option<Arc<dyn fs::TempLedger>>>,
@@ -553,7 +557,7 @@ impl BuiltinHost {
         let (path, query) = url.target.split_once('?').unwrap_or((&url.target, ""));
         let mut params = serde_json::json!({"target":{"scheme":"https","host":url.host,
             "port":url.port,"path":path},"method":request.method});
-        if !query.is_empty() {
+        if !query.is_empty() && (self.vault_provides)(SECRET_USE_QUERY_CAPABILITY) {
             params["target"]["query"] = serde_json::json!(query);
         }
         let declaration = grant
@@ -596,12 +600,21 @@ impl BuiltinHost {
         Self {
             net: net::Client::new(config.net),
             secret_host: None,
+            vault_provides: Box::new(|_| false),
             temps: std::sync::RwLock::new(None),
         }
     }
 
     pub fn with_secret_host(mut self, host: Arc<dyn Host>) -> Self {
         self.secret_host = Some(host);
+        self
+    }
+
+    pub(crate) fn with_vault_capabilities(
+        mut self,
+        provides: impl Fn(&str) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.vault_provides = Box::new(provides);
         self
     }
 

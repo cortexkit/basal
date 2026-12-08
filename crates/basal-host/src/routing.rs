@@ -278,9 +278,22 @@ pub struct RoutingHost {
 }
 impl RoutingHost {
     /// Routes the file, git and network built-ins to basal's own
-    /// [`BuiltinHost`] with production settings.
+    /// [`BuiltinHost`], assuming no optional vault capabilities.
     pub fn new(ops: Arc<dyn Host>, core: Arc<dyn Host>) -> Self {
-        let builtins = Arc::new(BuiltinHost::default().with_secret_host(ops.clone()));
+        Self::new_with_vault_capabilities(ops, core, |_| false)
+    }
+
+    /// Look up the vault's advertised capabilities in the cached daemon catalog.
+    pub fn new_with_vault_capabilities(
+        ops: Arc<dyn Host>,
+        core: Arc<dyn Host>,
+        vault_provides: impl Fn(&str) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        let builtins = Arc::new(
+            BuiltinHost::default()
+                .with_secret_host(ops.clone())
+                .with_vault_capabilities(vault_provides),
+        );
         Self {
             ops,
             core,

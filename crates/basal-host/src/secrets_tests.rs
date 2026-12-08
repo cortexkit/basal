@@ -144,10 +144,59 @@ fn grant() -> Grant {
         ..Grant::default() }
 }
 
+fn recorded_secret_fetch_target(host: BuiltinHost, suffix: &str) -> Value {
+    let carrier = Arc::new(RecordingHost::default());
+    let host = host.with_secret_host(carrier.clone());
+    let grant = Grant {
+        hosts: vec![crate::builtins::net::HostRule {
+            host: "h.example".into(),
+            methods: vec!["GET".into()],
+        }],
+        secrets: vec![
+            serde_json::from_value(json!({
+                "name":"key",
+                "target":{"scheme":"https","host":"h.example","path":"/p"},
+                "methods":["GET"]
+            }))
+            .unwrap(),
+        ],
+        ..Grant::default()
+    };
+    let args = json!({"url":format!("https://h.example/p{suffix}"),"options":{"secret":"key"}});
+    host.dispatch(&request(crate::builtins::envelope(&args, &grant)))
+        .unwrap();
+    let actual = carrier.0.lock().unwrap().pop().expect("vault request");
+    actual["target"].clone()
+}
+
+#[test]
+fn flow_secrets_use_omits_target_query_for_legacy_vault() {
+    let host = BuiltinHost::default().with_vault_capabilities(|_| false);
+    assert_eq!(
+        recorded_secret_fetch_target(host, "?day=1"),
+        json!({"scheme":"https","host":"h.example","port":443,"path":"/p"})
+    );
+}
+
+fn vault_provides_query(capability: &str) -> bool {
+    capability == "secret-use-query/v1"
+}
+
+#[test]
+fn flow_secrets_use_sends_target_query_for_capable_vault() {
+    let host = BuiltinHost::default().with_vault_capabilities(vault_provides_query);
+    assert_eq!(
+        recorded_secret_fetch_target(host, "?day=1"),
+        json!({"scheme":"https","host":"h.example","port":443,"path":"/p","query":"day=1"})
+    );
+}
+
 #[test]
 fn flow_secrets_use_preserves_raw_target_query_and_no_query_bytes() {
     let carrier = Arc::new(RecordingHost::default());
-    let host = BuiltinHost::default().with_secret_host(carrier.clone());
+    let host = BuiltinHost::default()
+        .with_secret_host(carrier.clone())
+        .with_vault_capabilities(vault_provides_query);
     let unchanged = r#"{"method":"GET","name":"key","target":{"host":"x.test","path":"/repos/a","port":443,"scheme":"https"}}"#;
     let with_query = r#"{"method":"GET","name":"key","target":{"host":"x.test","path":"/repos/a","port":443,"query":"a=%2f+a&a=Z?two&b=","scheme":"https"}}"#;
     for (suffix, expected) in [
@@ -490,7 +539,7 @@ fn flow_secrets_http_echo_is_scrubbed_before_script_delivery_and_never_follows_r
                 input.push(byte[0]);
             }
             assert!(String::from_utf8_lossy(&input).contains(&expected));
-            assert!(input.starts_with(b"GET /repos/a HTTP/1.1\r\n"));
+            assert!(input.starts_with(b"GET /repos/a?day=1 HTTP/1.1\r\n"));
             let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(KEY);
             let percent = KEY.bytes().map(|b| format!("%{b:02X}")).collect::<String>();
             let body = format!("raw={KEY};encoded={encoded};percent={percent}");
@@ -500,7 +549,7 @@ fn flow_secrets_http_echo_is_scrubbed_before_script_delivery_and_never_follows_r
         }
     });
     let carrier = Arc::new(ReleaseHost(std::sync::atomic::AtomicUsize::new(0)));
-    let host = BuiltinHost::new(crate::builtins::BuiltinConfig {
+    let config = crate::builtins::BuiltinConfig {
         net: crate::builtins::net::NetConfig {
             resolver: Arc::new(crate::builtins::net::StaticResolver(
                 std::collections::BTreeMap::from([("x.test".into(), vec![address])]),
@@ -509,11 +558,15 @@ fn flow_secrets_http_echo_is_scrubbed_before_script_delivery_and_never_follows_r
             private_hosts: std::collections::BTreeSet::from(["x.test".into()]),
             ..crate::builtins::net::NetConfig::default()
         },
-    })
-    .with_secret_host(carrier.clone());
-    for expected_status in [200, 302] {
+    };
+    for (query_capable, expected_status) in [(false, 200), (true, 302)] {
+        let host = BuiltinHost::new(config.clone())
+            .with_secret_host(carrier.clone())
+            .with_vault_capabilities(move |capability| {
+                query_capable && vault_provides_query(capability)
+            });
         let frozen = crate::builtins::envelope(
-            &json!({"url":"https://x.test/repos/a","options":{"secret":"key"}}),
+            &json!({"url":"https://x.test/repos/a?day=1","options":{"secret":"key"}}),
             &grant(),
         );
         let context = request(frozen.clone());

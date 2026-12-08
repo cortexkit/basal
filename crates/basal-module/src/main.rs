@@ -213,19 +213,21 @@ fn serve() -> ExitCode {
         }),
         Box::new(move || {
             use basal_host::{
-                cingulate_consent::CingulateConsent, core_host::CoreHost, routing::RoutingHost,
-                subc_catalog::SubcCatalog,
+                Catalog, cingulate_consent::CingulateConsent, core_host::CoreHost,
+                routing::RoutingHost, subc_catalog::SubcCatalog,
             };
             let transport = transport.clone();
             let catalog = Arc::new(
                 SubcCatalog::new(transport.clone())
                     .with_daemon_capabilities(catalog_capabilities.clone()),
             );
+            let vault_catalog = catalog.clone();
             Hosts {
                 transport: transport.clone(),
-                host: Arc::new(RoutingHost::new(
+                host: Arc::new(RoutingHost::new_with_vault_capabilities(
                     host_scope_connection.module_ops(transport.clone(), catalog.clone()),
                     Arc::new(CoreHost::new(transport.clone())),
+                    move |capability| vault_catalog.cached_provides("claustrum", capability),
                 )),
                 catalog,
                 consent: Arc::new(CingulateConsent::new(transport).with_polling()),
