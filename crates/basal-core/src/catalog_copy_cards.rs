@@ -6,6 +6,8 @@ use serde_json::Value;
 
 use crate::bus_outbox::{CopyState, enqueue_copy_changed};
 use crate::cards::{self, CardRecord, CardState, Filing, FilingAttempt};
+use crate::catalog_consumer::StoredGrants;
+use crate::grant_growth::Growth;
 use crate::{CoreError, Result, Runtime, agent_retirement as identity, catalog_use};
 
 pub(crate) struct Reservation<'a> {
@@ -61,6 +63,26 @@ pub(crate) fn current(conn: &Connection, card: &str) -> Result<bool> {
 }
 
 impl Runtime {
+    /// The card shows the same stored grants that were used to classify its update.
+    pub fn catalog_copy_update_growth(&self, card_id: &str) -> Result<Option<Vec<Growth>>> {
+        self.store().read(|conn| {
+            let versions = conn
+                .query_row(
+                    &format!("SELECT c.package,c.version,a.version {CURRENT} AND a.card_id=?1 AND a.origin='update'"),
+                    [card_id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            versions
+                .map(|(package, from, to)| {
+                    let previous = StoredGrants::load(conn, &package, from)?;
+                    let next = StoredGrants::load(conn, &package, to)?;
+                    Ok(next.growth_from(&previous))
+                })
+                .transpose()
+        })
+    }
+
     /// Only the module's filing worker consumes these rows. If startup replaces
     /// an interrupted first-use attempt, wait for an ensure to return the
     /// replacement's card id before filing it.
@@ -577,7 +599,6 @@ fn materialize(
     now: i64,
     config: &crate::schedule::SchedulerConfig,
 ) -> Result<()> {
-    use crate::schedule::{self, ScheduledFlow};
     let manifest = crate::manifest::Manifest::parse_stored(&copy.manifest)
         .map_err(|error| CoreError::Corrupt(error.to_string()))?;
     let was_live = tx.query_row(
@@ -614,25 +635,7 @@ fn materialize(
         params![card.card_id, now, answer.elicitation_id],
     )?;
     crate::attribution::flow_approved(tx, &card.flow_id, false, now)?;
-    if let Some(spec) = manifest.trigger.schedule {
-        let time = jiff::Timestamp::from_millisecond(now)
-            .map_err(|error| CoreError::Invalid(error.to_string()))?;
-        schedule::table::approve_instance(
-            tx,
-            &ScheduledFlow {
-                flow_id: card.flow_id.clone(),
-                version: u64::from(card.version),
-                spec,
-            },
-            time,
-            config,
-        )?;
-        if crate::install::is_disabled(tx, &card.flow_id)? {
-            schedule::table::disable(tx, &card.flow_id, time)?;
-        }
-    } else {
-        schedule::table::remove(tx, &card.flow_id)?;
-    }
+    arm_copy_schedule(tx, &card.flow_id, manifest, now, config)?;
     if !was_live {
         catalog_use::append(
             tx,
@@ -641,6 +644,36 @@ fn materialize(
             &copy.package,
             &card.author,
         )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn arm_copy_schedule(
+    tx: &Transaction<'_>,
+    flow: &str,
+    manifest: crate::Manifest,
+    now: i64,
+    config: &crate::schedule::SchedulerConfig,
+) -> Result<()> {
+    use crate::schedule::{self, ScheduledFlow};
+    if let Some(spec) = manifest.trigger.schedule {
+        let time = jiff::Timestamp::from_millisecond(now)
+            .map_err(|error| CoreError::Invalid(error.to_string()))?;
+        schedule::table::approve_instance(
+            tx,
+            &ScheduledFlow {
+                flow_id: flow.into(),
+                version: u64::from(manifest.version),
+                spec,
+            },
+            time,
+            config,
+        )?;
+        if crate::install::is_disabled(tx, flow)? {
+            schedule::table::disable(tx, flow, time)?;
+        }
+    } else {
+        schedule::table::remove(tx, flow)?;
     }
     Ok(())
 }

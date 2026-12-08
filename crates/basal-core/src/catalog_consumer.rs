@@ -177,6 +177,33 @@ impl Observations {
     }
 }
 
+pub(crate) struct StoredGrants {
+    pub(crate) manifest: Manifest,
+    observed: Observations,
+}
+
+impl StoredGrants {
+    pub(crate) fn load(conn: &Connection, package: &str, version: u32) -> crate::Result<Self> {
+        let (manifest, kinds): (String, String) = conn.query_row(
+            "SELECT manifest,op_kinds FROM catalog_installs WHERE package=?1 AND version=?2",
+            params![package, version],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(Self {
+            manifest: Manifest::parse_stored(&manifest)
+                .map_err(|error| CoreError::Corrupt(error.to_string()))?,
+            observed: Observations::load(conn, package, version, &kinds)?,
+        })
+    }
+
+    pub(crate) fn growth_from(&self, previous: &Self) -> Vec<Growth> {
+        grant_growth::compare(
+            previous.observed.grant(&previous.manifest),
+            self.observed.grant(&self.manifest),
+        )
+    }
+}
+
 pub(crate) fn owns(conn: &Connection, package: &str) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM catalog_installs WHERE package=?1)",
@@ -404,6 +431,9 @@ impl Runtime {
                 }
                 if previous.get(&root.package).is_some_and(|version| *version != root.version) {
                     reserved_cards |= packages::catalog_copies::replace_first_use(tx, &root.package, now)?;
+                    reserved_cards |= packages::catalog_copies::replace_approved_copies(
+                        tx, &root.package, now, &self.config().schedule,
+                    )?;
                 }
             }
             for package in previous.keys().filter(|package| !active.contains(package.as_str())) {

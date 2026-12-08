@@ -10,6 +10,9 @@ use subc_protocol::scope::{ScopeEnd, ScopeRecord, ScopeRecordResult};
 #[path = "catalog_detach_tests.rs"]
 mod detach;
 
+#[path = "catalog_update_tests.rs"]
+mod update;
+
 pub(super) fn wait_for(mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !condition() {
@@ -273,13 +276,17 @@ fn install_secret_script(f: &Fixture, script: &str) {
     bind_stored_secret(f, manifest, script);
 }
 
-fn bind_stored_secret(f: &Fixture, mut manifest: Value, script: &str) {
+fn stored_secret_manifest(mut manifest: Value) -> Value {
     // Published manifests cannot name vault entries. Seed an already bound
     // declaration to exercise the real vault path without relaxing intake.
     manifest["id"] = json!(ID);
     manifest["net"] = json!({"fetch":[{"host":"api.example.com"}]});
     manifest["secrets"] = json!([{"name":"example-key","target":{"scheme":"https","host":"api.example.com","path":"/data"},"methods":["GET"]}]);
-    let stored = manifest.to_string();
+    manifest
+}
+
+fn bind_stored_secret(f: &Fixture, manifest: Value, script: &str) {
+    let stored = stored_secret_manifest(manifest).to_string();
     let hash = basal_core::ids::code_hash(script, &stored);
     f.module
         .rt
@@ -1132,16 +1139,45 @@ fn catalog_copy_expired_or_refused_attempt_gets_a_new_card_at_next_generation() 
 #[test]
 fn catalog_copy_interrupted_update_refiles_without_an_ensure() {
     let f = Fixture::new();
-    install_with_stored_secret(&f);
-    let pending = reserve_without_wake(&f.module);
-    let card = pending["card_id"].as_str().unwrap();
-    let old = read_state(&f.module, card).1;
-    // Seed the update attempt that an install generation would reserve.
-    f.module.rt.store().write(|tx| {
-        tx.execute("UPDATE catalog_copy_cards SET origin='update',ensure_generation=NULL,statements_requested=1 WHERE card_id=?1", [card])?;
-        tx.execute("UPDATE catalog_copies SET update_version=1", [])?;
-        Ok(())
-    }).unwrap();
+    let mut v2 = manifest(2);
+    v2["changes"] = json!("The update adds a secret for example.com.");
+    f.generation(1, vec![f.version(NAME, "2.0.0", v2.clone(), "return 2;")]);
+    f.apply().unwrap();
+    bind_stored_secret(&f, v2.clone(), "return 2;");
+    f.generation(2, vec![f.version(NAME, "1.0.0", manifest(1), "return 1;")]);
+    f.apply().unwrap();
+    let pending = ensure(&f.module, ensure_params(1)).unwrap();
+    let first = filed(&f.module, &pending);
+    assert!(f.consent.decide(
+        first,
+        basal_host::consent::CardDecision::Approve,
+        "operator"
+    ));
+
+    let v2 = f.version(NAME, "2.0.0", stored_secret_manifest(v2), "return 2;");
+    f.generation(3, vec![v2]);
+    // Commit the reservation without waking the filer, then simulate a crash
+    // after it marked the request as started but before it saved the reply.
+    refresh(
+        &f.module.rt,
+        f.entorhinal.as_ref(),
+        &f.module.catalog_findings,
+        || {},
+    )
+    .unwrap();
+    let (card, old): (String, String) = f
+        .module
+        .rt
+        .store()
+        .write(|tx| {
+            Ok(tx.query_row(
+                "UPDATE catalog_copy_cards SET statements_requested=1
+            WHERE origin='update' AND state='pending' RETURNING card_id,install_id",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
     let host = Arc::new(RevokeHost::default());
     let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
     let consent = Arc::new(CoreConsent::new(peer.clone()));

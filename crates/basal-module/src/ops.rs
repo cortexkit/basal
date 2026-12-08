@@ -1703,6 +1703,29 @@ impl InstallFiler {
                 return Ok(());
             }
             if attempt.request.is_none() {
+                let blocked = if manifest.has_provider_secrets() {
+                    Some((
+                        "connect_ref_required",
+                        "provider secrets need a vault Connect reference",
+                    ))
+                } else if manifest.params.is_some() {
+                    Some((
+                        "package_has_params",
+                        "catalog copies do not supply template parameters",
+                    ))
+                } else {
+                    None
+                };
+                if let Some((code, message)) = blocked {
+                    self.rt
+                        .fail_catalog_preparation(attempt, code, true, false, false)
+                        .map_err(|e| self.core_error(e))?;
+                    return Err(OpError::new(code, message));
+                }
+                let growth = self
+                    .rt
+                    .catalog_copy_update_growth(card_id)
+                    .map_err(|e| self.core_error(e))?;
                 let mut statements = Vec::new();
                 if manifest
                     .secrets
@@ -1744,7 +1767,7 @@ impl InstallFiler {
                     &statements,
                     Some(&name),
                 );
-                let params = match params {
+                let mut params = match params {
                     Ok(params) => params,
                     Err(error) => {
                         self.rt
@@ -1759,6 +1782,14 @@ impl InstallFiler {
                         return Err(error);
                     }
                 };
+                if let (Some(growth), Some(facts)) = (growth, params["facts"].as_array_mut()) {
+                    facts.extend(growth.into_iter().map(|change| {
+                        json!({
+                            "label": "Permission growth",
+                            "value": format!("{}: {}", change.kind.replace('_', " "), change.item),
+                        })
+                    }));
+                }
                 if !self
                     .rt
                     .store_install_request(attempt, &params, &statements)

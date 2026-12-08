@@ -297,14 +297,23 @@ fn local_gate(conn: &Connection, live: &LiveRun) -> Result<Gate> {
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let stored = if catalog {
+        // A replacement changes the serving version, not the approval that
+        // admitted a live run. Match the run's pinned install id to its history.
         conn.query_row(
-            "SELECT i.code_hash, c.intent='on' AND c.version=i.version AND c.approved_card_id IS NOT NULL
-                    AND c.detach_generation IS NULL, 0, 0
+            "SELECT i.code_hash, c.intent='on' AND c.approved_card_id IS NOT NULL
+                    AND c.detach_generation IS NULL
+                    AND (c.version=i.version OR EXISTS (
+                        SELECT 1 FROM catalog_run_installs pin JOIN catalog_copy_history h
+                          ON h.flow_id=pin.flow_id AND h.install_id=pin.install_id
+                        WHERE pin.run_id=?3 AND pin.flow_id=c.flow_id AND h.version=i.version
+                          AND h.code_hash=i.code_hash AND h.state='approved'
+                    )), 0, 0
              FROM catalog_copies c JOIN catalog_installs i USING(package)
              WHERE c.flow_id=?1 AND i.version=?2",
-            params![flow, version],
+            params![flow, version, live.run_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        ).optional()?
+        )
+        .optional()?
     } else if let Some(package) = package {
         // The current instance may have advanced, but this run still depends
         // on the parent version that supplied its snapshot.

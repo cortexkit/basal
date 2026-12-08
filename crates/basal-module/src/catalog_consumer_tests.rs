@@ -1295,7 +1295,11 @@ fn catalog_ensure_records_real_handler_replies() {
         ensure_sample(&f, "ensure-ensured.json", 4).unwrap(),
         json!({"flow_id":id,"generation":4,"state":"ensured","version":1})
     );
-    f.generation(2, vec![f.version(NAME, "2.0.0", manifest(2), "return 2;")]);
+    // Keep v1 serving so its revocation is distinct from revoking the target.
+    let mut wider = manifest(2);
+    wider["net"] = json!({"fetch":[{"host":"example.com"}]});
+    wider["changes"] = json!("The new version can fetch example.com.");
+    f.generation(2, vec![f.version(NAME, "2.0.0", wider, "return 2;")]);
     f.apply().unwrap();
     assert_eq!(f.installed(), [(ID.into(), 2)]);
     f.module
@@ -1319,7 +1323,7 @@ fn catalog_ensure_records_real_handler_replies() {
     );
     f.module.rt.store().read(|c| {
         let row: (i64, i64) = c.query_row("SELECT generation,(SELECT count(*) FROM catalog_copy_cards) FROM catalog_ensure_generations", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        assert_eq!(row, (4, 2));
+        assert_eq!(row, (4, 3));
         Ok(())
     }).unwrap();
     f.generation(3, vec![]);

@@ -1,5 +1,9 @@
 //! Catalog ensure records intent and reserves cards without authorizing a flow.
 
+#[cfg(test)]
+#[path = "catalog_update_tests.rs"]
+mod update_tests;
+
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 
@@ -10,7 +14,7 @@ use super::{
 use crate::bus_outbox::{CopyState, enqueue_copy_changed};
 use crate::{
     CoreError, Runtime, agent_move, agent_retirement as identity, catalog_consumer,
-    catalog_copy_cards, catalog_use, manifest::Manifest,
+    catalog_copy_cards, catalog_use, manifest::Manifest, schedule::SchedulerConfig,
 };
 
 type EnsureResult<T> = Result<T, PackageError>;
@@ -438,6 +442,123 @@ pub(crate) fn replace_first_use(
         reserved = true;
     }
     Ok(reserved)
+}
+
+pub(crate) fn replace_approved_copies(
+    tx: &Transaction<'_>,
+    package: &str,
+    now: i64,
+    schedule: &SchedulerConfig,
+) -> crate::Result<bool> {
+    let flows = tx
+        .prepare(
+            "SELECT flow_id FROM catalog_copies WHERE package=?1 AND version IS NOT NULL
+             AND intent='on' AND detach_deferred IS NULL AND detach_generation IS NULL ORDER BY flow_id",
+        )?
+        .query_map([package], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut reserved = false;
+    for flow in flows {
+        reserved |= reconcile_copy_version(tx, &flow, now, schedule)?;
+    }
+    Ok(reserved)
+}
+
+/// Apply a replacement to a serving copy. Frozen copies must be reconciled
+/// only after their hold ends and any deferred detach has been applied.
+pub(crate) fn reconcile_copy_version(
+    tx: &Transaction<'_>,
+    flow: &str,
+    now: i64,
+    schedule: &SchedulerConfig,
+) -> crate::Result<bool> {
+    let copy = tx
+        .query_row(
+            "SELECT c.package,c.agent_id,c.version,c.serving_had_statements,c.intent_seq,c.update_version
+             FROM catalog_copies c JOIN flows f ON f.flow_id=c.flow_id AND f.package=c.package
+               AND f.owner=c.agent_id AND f.approved_version=c.version AND f.removed=0
+             WHERE c.flow_id=?1 AND c.intent='on' AND c.removed_by IS NULL
+               AND c.detach_deferred IS NULL AND c.detach_generation IS NULL",
+            [flow],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, u32>(2)?,
+                    r.get::<_, bool>(3)?, r.get::<_, i64>(4)?, r.get::<_, Option<u32>>(5)?)),
+        )
+        .optional()?;
+    let Some((package, agent, version, had_statements, seq, update_version)) = copy else {
+        return Ok(false);
+    };
+    if agent_move::hold(tx, &agent)?.is_some() || identity::for_agent(tx, &agent)?.is_some() {
+        return Ok(false);
+    }
+    let Some(target) = Installed::read(tx, &package)? else {
+        return Ok(false);
+    };
+    if !target.revoked && update_version == Some(target.version) {
+        return Ok(false);
+    }
+    if update_version.is_some() {
+        let open = tx
+            .prepare("SELECT card_id FROM catalog_copy_cards WHERE flow_id=?1 AND origin='update' AND state='pending' ORDER BY version,attempt")?
+            .query_map([flow], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for card in open {
+            catalog_copy_cards::supersede_catalog_attempt(tx, &card, now)?;
+        }
+        tx.execute(
+            "UPDATE catalog_copies SET update_version=NULL,update_code=NULL WHERE flow_id=?1",
+            [flow],
+        )?;
+    }
+    if target.revoked || version == target.version {
+        return Ok(false);
+    }
+
+    use catalog_consumer::StoredGrants;
+    let previous = StoredGrants::load(tx, &package, version)?;
+    let next = StoredGrants::load(tx, &package, target.version)?;
+    // The vault has not confirmed that an existing grant accepts the new
+    // version and hash. A copy with statements needs a fresh card even for a
+    // narrowing update.
+    if had_statements || !next.growth_from(&previous).is_empty() {
+        tx.execute(
+            "UPDATE catalog_copies SET update_version=?2 WHERE flow_id=?1",
+            params![flow, target.version],
+        )?;
+        catalog_copy_cards::reserve(
+            tx,
+            catalog_copy_cards::Reservation {
+                flow_id: flow,
+                agent: &agent,
+                version: target.version,
+                hash: &target.hash,
+                intent_seq: seq,
+                origin: "update",
+                ensure_generation: None,
+                now,
+            },
+        )?;
+        return Ok(true);
+    }
+
+    tx.execute(
+        "UPDATE flows SET approved_version=?2 WHERE flow_id=?1",
+        params![flow, target.version],
+    )?;
+    tx.execute(
+        "UPDATE catalog_copies SET version=?2 WHERE flow_id=?1",
+        params![flow, target.version],
+    )?;
+    tx.execute(
+        "INSERT INTO catalog_copy_history (flow_id,seq,version,code_hash,via,card_id,install_id,from_version,
+         requested_by,requested_at,decided_at,state) SELECT flow_id,
+           (SELECT COALESCE(MAX(seq),0)+1 FROM catalog_copy_history WHERE flow_id=?1),
+           version,?2,'no_growth',approved_card_id,serving_install_id,?3,agent_id,?4,?4,'approved'
+         FROM catalog_copies WHERE flow_id=?1",
+        params![flow, target.hash.as_slice(), version, now],
+    )?;
+    catalog_copy_cards::arm_copy_schedule(tx, flow, next.manifest, now, schedule)?;
+    enqueue_copy_changed(tx, flow, CopyState::Ensured(target.version), now)?;
+    Ok(false)
 }
 
 fn record_intent(

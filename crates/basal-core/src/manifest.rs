@@ -1063,7 +1063,7 @@ impl Manifest {
         Ok(())
     }
 
-    pub(crate) fn has_provider_secrets(&self) -> bool {
+    pub fn has_provider_secrets(&self) -> bool {
         self.secrets
             .iter()
             .flatten()
