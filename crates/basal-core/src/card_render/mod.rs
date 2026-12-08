@@ -188,12 +188,22 @@ struct Presentation {
 
 /// Returns the complete parameters for `consent.request`, not its RPC envelope.
 pub fn flow(input: &CardInput<'_>, details: &FlowDetails<'_>) -> Result<Value, RenderError> {
-    render(input, Some(details))
+    render(input, Some(details), None)
+}
+
+/// A copy has its own consent subject but keeps the catalog manifest and hash.
+pub fn catalog_copy(
+    input: &CardInput<'_>,
+    details: &FlowDetails<'_>,
+    flow_id: &str,
+    agent_name: &str,
+) -> Result<Value, RenderError> {
+    render(input, Some(details), Some((flow_id, agent_name)))
 }
 
 /// Packages and templates use the same package approval card.
 pub fn package(input: &CardInput<'_>) -> Result<Value, RenderError> {
-    render(input, None)
+    render(input, None, None)
 }
 
 /// Text surface for the package presentation embedded in a catalog card.
@@ -414,7 +424,11 @@ fn prepare(
     })
 }
 
-fn render(input: &CardInput<'_>, flow: Option<&FlowDetails<'_>>) -> Result<Value, RenderError> {
+fn render(
+    input: &CardInput<'_>,
+    flow: Option<&FlowDetails<'_>>,
+    copy: Option<(&str, &str)>,
+) -> Result<Value, RenderError> {
     let version = input.version;
     let Prepared {
         manifest,
@@ -422,7 +436,13 @@ fn render(input: &CardInput<'_>, flow: Option<&FlowDetails<'_>>) -> Result<Value
         hash,
         mut presentation,
     } = prepare(version, &input.history, input.catalog, flow, None)?;
-    let id = &manifest.id;
+    let id = copy.map_or(manifest.id.as_str(), |(id, _)| id);
+    if let Some((_, name)) = copy {
+        presentation.facts.push(Fact {
+            label: "Runs as".into(),
+            value: name.into(),
+        });
+    }
     let number = manifest.version;
     let mut card = json!({"version":number,"code_hash":hash,"script":version.script,"manifest_json":version.manifest_json});
     let mut binding = json!({"version":number,"code_hash":hash,"attempt":input.attempt});

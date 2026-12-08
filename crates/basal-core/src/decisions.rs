@@ -867,7 +867,8 @@ impl Runtime {
             let keys = c.prepare("SELECT consent_path FROM decision_cards WHERE consent_path IS NOT NULL
                UNION SELECT consent_path FROM decision_answer_cursors UNION SELECT consent_path FROM decision_withdrawals
                UNION SELECT 'consent:' || provider FROM install_cards WHERE provider IS NOT NULL
-               UNION SELECT 'consent:' || provider FROM package_cards WHERE provider IS NOT NULL")?
+                UNION SELECT 'consent:' || provider FROM package_cards WHERE provider IS NOT NULL
+                UNION SELECT 'consent:' || provider FROM catalog_copy_cards WHERE provider IS NOT NULL")?
                 .query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
             for key in keys {
                 let path = basal_host::DecisionPath::from_key(&key)
@@ -887,8 +888,10 @@ impl Runtime {
               OR EXISTS(SELECT 1 FROM install_cards c JOIN installs v USING(flow_id,version)
                   WHERE c.state='pending' AND c.provider=?2 AND v.revoked_at IS NULL AND v.state='validated'
                     AND (c.sending=1 OR c.send_result IN ('filed','unknown')))
-              OR EXISTS(SELECT 1 FROM package_cards c JOIN package_approvals v USING(package,version)
-                  WHERE c.state='pending' AND c.provider=?2 AND v.state='pending'
+               OR EXISTS(SELECT 1 FROM package_cards c JOIN package_approvals v USING(package,version)
+                   WHERE c.state='pending' AND c.provider=?2 AND v.state='pending'
+                    AND (c.sending=1 OR c.send_result IN ('filed','unknown')))
+               OR EXISTS(SELECT 1 FROM catalog_copy_cards c WHERE c.provider=?2 AND c.state IN ('pending','superseded')
                     AND (c.sending=1 OR c.send_result IN ('filed','unknown')))",
             params![path.key(),provider], |r| r.get(0),
         )?)

@@ -1,0 +1,102 @@
+{
+  "request": {
+    "method": "consent.request",
+    "params": {
+      "args_digest": "7ae53d333344200a65b050eac08a8a9e4f8bfcbc0f5a4839b721a9baf8dd5e6d",
+      "binding": {
+        "attempt": 1,
+        "code_hash": "7ae53d333344200a65b050eac08a8a9e4f8bfcbc0f5a4839b721a9baf8dd5e6d",
+        "flow_id": "example--flow-watch_fa0c99df808d3088",
+        "version": 1
+      },
+      "capabilities": {
+        "rows": [
+          {
+            "label": "Runs",
+            "value": "Every minute"
+          },
+          {
+            "label": "Can read",
+            "value": "Nothing"
+          },
+          {
+            "label": "Can change",
+            "value": "Nothing"
+          },
+          {
+            "label": "Notifies",
+            "value": "Nothing"
+          }
+        ]
+      },
+      "dedup_key": "flow_install:example--flow-watch_fa0c99df808d3088:1:1:7ae53d333344200a65b050eac08a8a9e4f8bfcbc0f5a4839b721a9baf8dd5e6d",
+      "default": "decline",
+      "expires_in_ms": 86400000,
+      "facts": [
+        {
+          "label": "Code hash",
+          "value": "7ae53d333344200a65b050eac08a8a9e4f8bfcbc0f5a4839b721a9baf8dd5e6d"
+        },
+        {
+          "label": "Flow",
+          "value": "example--flow-watch"
+        },
+        {
+          "label": "Version",
+          "value": "1"
+        },
+        {
+          "label": "Author",
+          "value": "You"
+        },
+        {
+          "label": "Runs as",
+          "value": "Catalog Alfonso"
+        }
+      ],
+      "flow_install": {
+        "author": {
+          "operator": true
+        },
+        "code_hash": "7ae53d333344200a65b050eac08a8a9e4f8bfcbc0f5a4839b721a9baf8dd5e6d",
+        "dry_run_summary": null,
+        "flow_id": "example--flow-watch_fa0c99df808d3088",
+        "manifest_json": "{\"explanation\":\"An automation for checking the install target. It does not run when installed.\",\"id\":\"example--flow-watch\",\"purpose\":\"Review or install a catalog flow\",\"title\":\"Catalog fixture\",\"trigger\":{\"schedule\":{\"interval\":\"1m\"}},\"version\":1}",
+        "placement": null,
+        "script": "return 'from the catalog';",
+        "token_usage": {
+          "cache_read": 0,
+          "cache_write": 0,
+          "fresh_input": 0,
+          "output": 0,
+          "window": "1d"
+        },
+        "version": 1,
+        "warnings": []
+      },
+      "kind": "flow_install",
+      "late_execution": "notify_only",
+      "material_damage": false,
+      "on_expiry": "deny",
+      "options": [
+        {
+          "effect": "grant",
+          "id": "approve",
+          "label": "Approve"
+        },
+        {
+          "effect": "decline",
+          "id": "decline",
+          "label": "Decline"
+        }
+      ],
+      "prompt": "Install “Catalog fixture”?",
+      "target": {
+        "kind": "flow",
+        "label": "example--flow-watch_fa0c99df808d3088 v1"
+      },
+      "title": "New flow",
+      "urgency": "normal"
+    }
+  }
+}

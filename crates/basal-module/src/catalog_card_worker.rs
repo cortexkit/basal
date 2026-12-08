@@ -1,0 +1,118 @@
+//! Runs the install filer after catalog intent commits, never under its writer.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crate::ops::InstallFiler;
+
+const RETRY_MIN: Duration = Duration::from_millis(250);
+const RETRY_MAX: Duration = Duration::from_secs(30);
+
+pub(crate) struct Worker {
+    wake: Option<mpsc::SyncSender<()>>,
+    thread: Option<JoinHandle<()>>,
+    stop: Arc<AtomicBool>,
+    #[cfg(test)]
+    passes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Worker {
+    pub(crate) fn start(filer: Arc<InstallFiler>) -> Self {
+        let (wake, receiver) = mpsc::sync_channel(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        #[cfg(test)]
+        let passes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        #[cfg(test)]
+        let pass_count = passes.clone();
+        let thread = thread::spawn(move || {
+            let mut scheduled = BTreeMap::<String, (Instant, Duration)>::new();
+            while !stopped.load(Ordering::Acquire) {
+                let retry = match filer.rt.catalog_cards_to_file() {
+                    Ok(cards) => {
+                        for (id, version, card) in cards {
+                            if stopped.load(Ordering::Acquire) {
+                                return;
+                            }
+                            let delay = match scheduled.get(&card) {
+                                Some((at, _)) if *at > Instant::now() => continue,
+                                Some((_, delay)) => (*delay * 2).min(RETRY_MAX),
+                                None => RETRY_MIN,
+                            };
+                            match filer.file_catalog_copy(&id, version, &card) {
+                                Ok(()) => {
+                                    scheduled.remove(&card);
+                                }
+                                Err(error) => {
+                                    tracing::debug!(flow_id=%id, version, code=%error.code, "catalog card filing did not complete");
+                                    scheduled.insert(card, (Instant::now() + delay, delay));
+                                }
+                            }
+                        }
+                        if !scheduled.is_empty() {
+                            // Refused or settled attempts do not need a timer.
+                            match filer.rt.catalog_cards_to_file() {
+                                Ok(cards) => {
+                                    let pending: BTreeSet<_> =
+                                        cards.into_iter().map(|(_, _, card)| card).collect();
+                                    scheduled.retain(|key, _| pending.contains(key));
+                                }
+                                Err(error) => {
+                                    tracing::warn!(%error, "checking catalog card retry inventory")
+                                }
+                            }
+                        }
+                        scheduled.values().map(|(at, _)| *at).min()
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "reading catalog card filing inventory");
+                        Some(Instant::now() + RETRY_MAX)
+                    }
+                };
+                #[cfg(test)]
+                pass_count.fetch_add(1, Ordering::Release);
+                match retry {
+                    Some(at) => {
+                        match receiver.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                            Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                        }
+                    }
+                    None if receiver.recv().is_err() => return,
+                    None => {}
+                }
+            }
+        });
+        Self {
+            wake: Some(wake),
+            thread: Some(thread),
+            stop,
+            #[cfg(test)]
+            passes,
+        }
+    }
+
+    pub(crate) fn wake(&self) {
+        if let Some(wake) = &self.wake {
+            let _ = wake.try_send(());
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn passes(&self) -> usize {
+        self.passes.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.wake.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}

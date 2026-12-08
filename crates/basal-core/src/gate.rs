@@ -290,11 +290,22 @@ fn local_gate(conn: &Connection, live: &LiveRun) -> Result<Gate> {
             detail,
         });
     }
-    let package: Option<String> =
-        conn.query_row("SELECT package FROM flows WHERE flow_id=?1", [flow], |r| {
-            r.get(0)
-        })?;
-    let stored = if let Some(package) = package {
+    let (package, catalog): (Option<String>, bool) = conn.query_row(
+        "SELECT f.package, EXISTS(SELECT 1 FROM catalog_copies c WHERE c.flow_id=f.flow_id
+             AND c.package=f.package AND c.agent_id=f.owner) FROM flows f WHERE f.flow_id=?1",
+        [flow],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let stored = if catalog {
+        conn.query_row(
+            "SELECT i.code_hash, c.intent='on' AND c.version=i.version AND c.approved_card_id IS NOT NULL
+                    AND c.detach_generation IS NULL, 0, 0
+             FROM catalog_copies c JOIN catalog_installs i USING(package)
+             WHERE c.flow_id=?1 AND i.version=?2",
+            params![flow, version],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        ).optional()?
+    } else if let Some(package) = package {
         // The current instance may have advanced, but this run still depends
         // on the parent version that supplied its snapshot.
         conn.query_row(

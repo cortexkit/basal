@@ -23,6 +23,7 @@
 pub mod agent_data;
 pub mod caller;
 pub mod card;
+mod catalog_card_worker;
 mod catalog_consumer;
 pub mod codemode;
 mod diagnostics_findings;

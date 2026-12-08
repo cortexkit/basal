@@ -1692,7 +1692,12 @@ pub fn approved(conn: &Connection, flow_id: &str) -> Result<Option<Approved>> {
     }
     let row: Option<(i64, Vec<u8>, String, String)> = conn
         .query_row(
-            "SELECT i.version, i.code_hash, i.script, i.manifest FROM flows f \
+            "SELECT i.version,i.code_hash,i.script,i.manifest FROM flows f
+             JOIN catalog_copies c ON c.flow_id=f.flow_id AND c.package=f.package AND c.agent_id=f.owner
+             JOIN catalog_installs i ON i.package=c.package AND i.version=c.version AND i.version=f.approved_version
+             WHERE f.flow_id=?1 AND c.intent='on' AND c.detach_generation IS NULL AND f.removed=0 AND i.revoked_at IS NULL
+             UNION ALL
+             SELECT i.version, i.code_hash, i.script, i.manifest FROM flows f \
              JOIN installs i ON i.flow_id = f.flow_id AND i.version = f.approved_version \
              WHERE f.flow_id = ?1 AND i.state = 'approved'",
             [flow_id],

@@ -70,6 +70,7 @@ pub struct Module {
     pub(crate) flow_transport: Arc<dyn basal_host::transport::Transport>,
     pub(crate) flow_tool_serial: Mutex<()>,
     pub(crate) install_filer: Arc<crate::ops::InstallFiler>,
+    catalog_card_worker: Mutex<Option<crate::catalog_card_worker::Worker>>,
     pub(crate) install_settings: Arc<basal_host::install_settings::DaemonInstallSettings>,
     pub engine: Engine,
     pub dry: Arc<DryRunner>,
@@ -304,6 +305,7 @@ impl Module {
         );
         agent_data.sweep(&rt);
         pool.replenish();
+        let catalog_card_worker = crate::catalog_card_worker::Worker::start(install_filer.clone());
         Ok(Self {
             rt,
             pool,
@@ -312,6 +314,7 @@ impl Module {
             flow_transport: hosts.transport,
             flow_tool_serial: Mutex::new(()),
             install_filer,
+            catalog_card_worker: Mutex::new(Some(catalog_card_worker)),
             install_settings: Arc::default(),
             engine,
             dry,
@@ -565,6 +568,7 @@ impl Module {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take();
+        let catalog_card_worker = basal_proto::util::lock(&self.catalog_card_worker).take();
         let engine = self.engine.clone();
         let pool = self.pool.clone();
         let codemode_pool = self.codemode_pool.clone();
@@ -583,6 +587,7 @@ impl Module {
             pool.stop();
             drop(event_reader);
             drop(catalog_worker);
+            drop(catalog_card_worker);
             if let Err(error) = codemode.stop() {
                 // Cancellation still kills workers and joins their drivers
                 // when a simulated process death or storage failure prevents
@@ -634,6 +639,20 @@ impl Module {
                 panic!("module shutdown panicked");
             }
         }
+    }
+
+    pub(crate) fn wake_catalog_filer(&self) {
+        if let Some(worker) = basal_proto::util::lock(&self.catalog_card_worker).as_ref() {
+            worker.wake();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn catalog_filer_passes(&self) -> usize {
+        basal_proto::util::lock(&self.catalog_card_worker)
+            .as_ref()
+            .unwrap()
+            .passes()
     }
 }
 

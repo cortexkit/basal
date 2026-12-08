@@ -8,8 +8,8 @@ use super::{
     is_registered, refused,
 };
 use crate::{
-    CoreError, Runtime, agent_move, agent_retirement as identity, cards, catalog_consumer,
-    manifest::Manifest,
+    CoreError, Runtime, agent_move, agent_retirement as identity, catalog_consumer,
+    catalog_copy_cards, manifest::Manifest,
 };
 
 type EnsureResult<T> = Result<T, PackageError>;
@@ -242,7 +242,7 @@ fn ensure_copy(
                 return Err(refused("package_has_params"));
             }
             check_instance_id(tx, id, package, agent)?;
-            let card = reserve_card(tx, id, agent, &target, seq, now)?;
+            let card = reserve_card(tx, id, agent, &target, seq, generation, now)?;
             json!({"flow_id":id,"generation":generation,"state":"pending","card_id":card})
         }
     };
@@ -268,35 +268,32 @@ fn reserve_card(
     agent: &str,
     target: &Installed,
     seq: i64,
+    generation: i64,
     now: i64,
 ) -> EnsureResult<String> {
     let last = tx
         .query_row(
-            "SELECT attempt,card_id,state='pending' AND intent_seq=?3 AND origin<>'update'
+            "SELECT card_id,state='pending' AND intent_seq=?3 AND origin<>'update'
          FROM catalog_copy_cards WHERE flow_id=?1 AND version=?2 ORDER BY attempt DESC LIMIT 1",
             params![id, target.version, seq],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, bool>(2)?,
-                ))
-            },
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
         )
         .optional()?;
-    let attempt = match last {
-        Some((_, card, true)) => return Ok(card),
-        Some((attempt, _, false)) => attempt + 1,
-        None => 1,
-    };
-    let card = format!(
-        "{}:a{attempt}",
-        cards::card_id(id, target.version, &target.hash)
-    );
-    tx.execute(
-        "INSERT INTO catalog_copy_cards (flow_id,version,attempt,card_id,origin,code_hash,install_id,intent_seq,state,author,created_at)
-         VALUES (?1,?2,?3,?4,'ensure',?5,?6,?7,'pending',?8,?9)",
-        params![id, target.version, attempt, card, target.hash.as_slice(), cards::mint_install_id()?, seq, agent, now],
-    )?;
-    Ok(card)
+    if let Some((card, true)) = last {
+        tx.execute("UPDATE catalog_copy_cards SET ensure_generation=?2 WHERE card_id=?1 AND origin='ensure' AND ensure_generation IS NULL", params![card, generation])?;
+        return Ok(card);
+    }
+    Ok(catalog_copy_cards::reserve(
+        tx,
+        catalog_copy_cards::Reservation {
+            flow_id: id,
+            agent,
+            version: target.version,
+            hash: &target.hash,
+            intent_seq: seq,
+            origin: "ensure",
+            ensure_generation: Some(generation),
+            now,
+        },
+    )?)
 }

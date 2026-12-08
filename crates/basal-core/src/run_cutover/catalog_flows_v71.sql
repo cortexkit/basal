@@ -115,6 +115,7 @@ CREATE TABLE catalog_copy_cards (
         AND install_id NOT GLOB '*[^A-Za-z0-9_-]*'),
     intent_seq INTEGER NOT NULL CHECK (intent_seq >= 0),
     statements_requested INTEGER NOT NULL DEFAULT 0 CHECK (statements_requested IN (0,1)),
+    ensure_generation INTEGER CHECK (ensure_generation >= 0),
     had_statements INTEGER NOT NULL DEFAULT 0 CHECK (had_statements IN (0,1)),
     state TEXT NOT NULL CHECK (state IN ('pending','approved','rejected','stale','declined','expired',
         'refused','withdrawn','superseded')),

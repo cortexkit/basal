@@ -79,10 +79,37 @@ fn enqueue_install(
     if version_specific {
         request["flow_version"] = json!(version);
     }
-    let body = json!({"request":request,"retirement":retirement,"version":version}).to_string();
+    enqueue_body(
+        tx,
+        flow,
+        &json!({"request":request,"retirement":retirement,"version":version}),
+        now,
+    )
+}
+
+pub(crate) fn enqueue_catalog_attempt(
+    tx: &Transaction<'_>,
+    flow: &str,
+    id: &str,
+    version: u32,
+    now: i64,
+    late_approval: bool,
+) -> Result<()> {
+    let body = json!({"catalog":true,"install_id":id,"request":{"flow_install_id":id},"retirement":false,"version":version});
+    if late_approval {
+        tx.execute(
+            "INSERT INTO outbox(at,kind,flow_id,body,retry_at) VALUES (?1,?2,?3,?4,?1)",
+            params![now, KIND, flow, body.to_string()],
+        )?;
+        return Ok(());
+    }
+    enqueue_body(tx, flow, &body, now)
+}
+
+fn enqueue_body(tx: &Transaction<'_>, flow: &str, body: &Value, now: i64) -> Result<()> {
     // A pending card can be approved after uninstall and mint fresh grants
     // under its retained install id. Deduplicate outstanding work only.
-    tx.execute("INSERT INTO outbox(at,kind,flow_id,body,retry_at) SELECT ?1,?2,?3,?4,?1 WHERE NOT EXISTS (SELECT 1 FROM outbox WHERE kind=?2 AND flow_id=?3 AND body=?4 AND delivered_at IS NULL AND failed_at IS NULL)", params![now, KIND, flow, body])?;
+    tx.execute("INSERT INTO outbox(at,kind,flow_id,body,retry_at) SELECT ?1,?2,?3,?4,?1 WHERE NOT EXISTS (SELECT 1 FROM outbox WHERE kind=?2 AND flow_id=?3 AND body=?4 AND delivered_at IS NULL AND failed_at IS NULL)", params![now, KIND, flow, body.to_string()])?;
     Ok(())
 }
 

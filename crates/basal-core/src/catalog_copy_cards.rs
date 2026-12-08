@@ -1,0 +1,603 @@
+//! Durable attempt transitions for per-agent catalog consent.
+
+use basal_host::consent::{InstallAnswer, InstallChoice, InstallKind};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde_json::Value;
+
+use crate::cards::{self, CardRecord, CardState, Filing, FilingAttempt};
+use crate::{CoreError, Result, Runtime, agent_retirement as identity, catalog_use};
+
+pub(crate) struct Reservation<'a> {
+    pub flow_id: &'a str,
+    pub agent: &'a str,
+    pub version: u32,
+    pub hash: &'a [u8; 32],
+    pub intent_seq: i64,
+    pub origin: &'a str,
+    pub ensure_generation: Option<i64>,
+    pub now: i64,
+}
+
+fn card_id(flow: &str, version: u32, hash: &[u8; 32], attempt: u32) -> String {
+    format!("{}:a{attempt}", cards::card_id(flow, version, hash))
+}
+
+pub(crate) fn reserve(tx: &Transaction<'_>, r: Reservation<'_>) -> Result<String> {
+    let attempt: u32 = tx.query_row(
+        "SELECT COALESCE(MAX(attempt),0)+1 FROM catalog_copy_cards WHERE flow_id=?1 AND version=?2",
+        params![r.flow_id, r.version],
+        |row| row.get(0),
+    )?;
+    let card = card_id(r.flow_id, r.version, r.hash, attempt);
+    tx.execute(
+        "INSERT INTO catalog_copy_cards (flow_id,version,attempt,card_id,origin,code_hash,install_id,intent_seq,state,author,created_at,ensure_generation)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'pending',?9,?10,?11)",
+        params![r.flow_id,r.version,attempt,card,r.origin,r.hash.as_slice(),cards::mint_install_id()?,r.intent_seq,r.agent,r.now,r.ensure_generation],
+    )?;
+    Ok(card)
+}
+
+// Match the exact target and the latest attempt, not the latest ensure. An
+// update stays current when a newer ensure reports the serving version.
+const CURRENT: &str = "FROM catalog_copy_cards a JOIN catalog_copies c USING(flow_id)
+    JOIN catalog_installs i ON i.package=c.package AND i.version=a.version AND i.code_hash=a.code_hash
+    WHERE a.state='pending' AND a.author=c.agent_id AND c.intent='on' AND c.intent_seq=a.intent_seq AND c.detach_generation IS NULL
+      AND c.detach_deferred IS NULL AND c.removed_by IS NULL
+      AND i.revoked_at IS NULL AND i.installed=1
+      AND (a.origin<>'update' OR c.update_version=a.version)
+      AND NOT EXISTS (SELECT 1 FROM catalog_copy_cards n WHERE n.flow_id=a.flow_id AND n.version=a.version AND n.attempt>a.attempt)
+      AND NOT EXISTS (SELECT 1 FROM agent_move_holds h WHERE h.agent_id=c.agent_id AND h.kind IN ('frozen','moved','archived'))";
+
+pub(crate) fn current(conn: &Connection, card: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        &format!("SELECT EXISTS(SELECT 1 {CURRENT} AND a.card_id=?1)"),
+        [card],
+        |r| r.get(0),
+    )?)
+}
+
+impl Runtime {
+    /// Only the module's filing worker consumes these rows. If startup replaces
+    /// an interrupted first-use attempt, wait for an ensure to return the
+    /// replacement's card id before filing it.
+    pub fn catalog_cards_to_file(&self) -> Result<Vec<(String, u32, String)>> {
+        self.store().read(|conn| {
+            Ok(conn.prepare(&format!("SELECT a.flow_id,a.version,a.card_id {CURRENT}
+                AND (a.origin<>'ensure' OR a.ensure_generation IS NOT NULL)
+                AND (a.request IS NOT NULL OR a.statements_requested=0)
+                AND a.sending=0 AND (a.send_result IS NULL OR a.send_result='never_sent')
+                AND NOT EXISTS (SELECT 1 FROM retired_agent_confirmations r WHERE r.agent_id=c.agent_id)
+                ORDER BY a.created_at,a.card_id"))?
+                .query_map([], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// Claim vault preparation in a committed write before the first request.
+    pub fn mark_catalog_statements_requested(&self, attempt: &FilingAttempt) -> Result<bool> {
+        self.store().write(|tx| {
+            if !current(tx, &attempt.card.card_id)? {
+                return Ok(false);
+            }
+            Ok(tx.execute(
+                "UPDATE catalog_copy_cards SET statements_requested=1
+                WHERE card_id=?1 AND request IS NULL AND statements_requested=0",
+                [&attempt.card.card_id],
+            )? == 1)
+        })
+    }
+
+    pub fn fail_catalog_preparation(
+        &self,
+        attempt: &FilingAttempt,
+        code: &str,
+        sticky: bool,
+        retry: bool,
+        had_statements: bool,
+    ) -> Result<()> {
+        let now = self.config().clock.now_ms();
+        self.store().write(|tx| {
+            if had_statements {
+                tx.execute("UPDATE catalog_copy_cards SET had_statements=1 WHERE card_id=?1", [&attempt.card.card_id])?;
+            }
+            if !current(tx, &attempt.card.card_id)? {
+                cleanup(tx, &attempt.card, now, had_statements)?;
+            } else if retry && !had_statements {
+                // An answered refusal with no statements is safe to retry.
+                tx.execute("UPDATE catalog_copy_cards SET statements_requested=0
+                    WHERE card_id=?1 AND request IS NULL", [&attempt.card.card_id])?;
+            } else {
+                if sticky {
+                    tx.execute("UPDATE catalog_copies SET
+                    first_use_code=CASE WHEN (SELECT origin FROM catalog_copy_cards WHERE card_id=?1)<>'update' THEN ?2 ELSE first_use_code END,
+                    update_code=CASE WHEN (SELECT origin FROM catalog_copy_cards WHERE card_id=?1)='update' THEN ?2 ELSE update_code END
+                    WHERE flow_id=?3", params![attempt.card.card_id,code,attempt.card.flow_id])?;
+                }
+                finish(tx, &attempt.card, "refused", Some(code), now)?;
+            }
+            Ok(())
+        })?;
+        self.shared.signal.bump();
+        Ok(())
+    }
+
+    /// Preparation can finish after a concurrent supersession or revocation.
+    pub fn discard_catalog_statements(&self, attempt: &FilingAttempt) -> Result<()> {
+        self.store().write(|tx| {
+            tx.execute(
+                "UPDATE catalog_copy_cards SET had_statements=1 WHERE card_id=?1",
+                [&attempt.card.card_id],
+            )?;
+            cleanup(tx, &attempt.card, self.config().clock.now_ms(), true)
+        })?;
+        self.shared.signal.bump();
+        Ok(())
+    }
+
+    pub fn note_uncertain_catalog_preparation(&self, attempt: &FilingAttempt) -> Result<()> {
+        // A live attempt with an unknown vault outcome is left for startup.
+        // A concurrently ended attempt will not be seen by startup recovery.
+        self.store().write(|tx| {
+            if !current(tx, &attempt.card.card_id)? {
+                tx.execute(
+                    "UPDATE catalog_copy_cards SET had_statements=1 WHERE card_id=?1",
+                    [&attempt.card.card_id],
+                )?;
+                cleanup(tx, &attempt.card, self.config().clock.now_ms(), true)?;
+            }
+            Ok(())
+        })?;
+        self.shared.signal.bump();
+        Ok(())
+    }
+}
+
+pub(crate) fn filing(conn: &Connection, card: CardRecord) -> Result<Filing> {
+    let (provider, request, started, sending, sent, claimed): (Option<String>, Option<String>, bool, bool, Option<String>, bool) = conn.query_row(
+        "SELECT provider,request,statements_requested,sending,send_result,origin<>'ensure' OR ensure_generation IS NOT NULL
+         FROM catalog_copy_cards WHERE card_id=?1", [&card.card_id],
+        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)),
+    )?;
+    if !claimed
+        || (started && request.is_none())
+        || sending
+        || sent.as_deref() == Some("unknown")
+        || !current(conn, &card.card_id)?
+    {
+        return Ok(Filing::Idle);
+    }
+    let attempt = FilingAttempt {
+        kind: InstallKind::CatalogCopy,
+        attempt: card
+            .attempt
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| CoreError::Corrupt("catalog attempt out of range".into()))?,
+        install_id: card
+            .install_id
+            .clone()
+            .ok_or_else(|| CoreError::Corrupt("catalog install id missing".into()))?,
+        provider: provider.unwrap_or_default(),
+        request: request
+            .map(|raw| serde_json::from_str(&raw).map_err(|e| CoreError::Corrupt(e.to_string())))
+            .transpose()?,
+        card,
+    };
+    Ok(if sent.as_deref() == Some("filed") {
+        Filing::Filed(attempt)
+    } else {
+        Filing::Send(attempt)
+    })
+}
+
+fn cleanup(tx: &Transaction<'_>, card: &CardRecord, now: i64, late_approval: bool) -> Result<()> {
+    let (id, had_statements): (String, bool) = tx.query_row(
+        "SELECT install_id,had_statements FROM catalog_copy_cards WHERE card_id=?1",
+        [&card.card_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if had_statements {
+        crate::secret_revocation::enqueue_catalog_attempt(
+            tx,
+            &card.flow_id,
+            &id,
+            card.version,
+            now,
+            late_approval,
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn finish(
+    tx: &Transaction<'_>,
+    card: &CardRecord,
+    state: &str,
+    error: Option<&str>,
+    now: i64,
+) -> Result<()> {
+    // Keep binding, install id and statements on the historical row so a
+    // late approved answer can clean up exactly the grant it could mint.
+    tx.execute(
+        "UPDATE catalog_copy_cards SET state=?2,decided_at=?3,decided_by='basal',
+        send_result=CASE WHEN sending=1 THEN 'unknown' ELSE send_result END,sending=0,
+        answer_error=?4,answer_error_at=CASE WHEN ?4 IS NOT NULL THEN ?3 END WHERE card_id=?1",
+        params![card.card_id, state, now, error],
+    )?;
+    cleanup(tx, card, now, false)
+}
+
+/// End a pending catalog attempt in the same commit that changes its target
+/// or use intent. A late answer can still find the retained attempt by id.
+pub fn supersede_catalog_attempt(tx: &Transaction<'_>, id: &str, now: i64) -> Result<()> {
+    if let Some(card) = cards::catalog_card(tx, id)?
+        && card.state == CardState::Pending
+    {
+        // A vault request in flight can already have issued statements even
+        // when the filer has not had a chance to persist the response.
+        tx.execute(
+            "UPDATE catalog_copy_cards SET had_statements=1 WHERE card_id=?1
+            AND statements_requested=1 AND request IS NULL",
+            [id],
+        )?;
+        finish(tx, &card, "superseded", None, now)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn expire_retained(
+    tx: &Transaction<'_>,
+    provider: &str,
+    elicitation_id: &str,
+    now: i64,
+) -> Result<bool> {
+    let id: Option<String> = tx
+        .query_row(
+            "SELECT card_id FROM catalog_copy_cards WHERE provider=?1
+        AND request_id=?2 AND send_result='filed'",
+            params![provider, elicitation_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(id) = id else {
+        return Ok(false);
+    };
+    let Some(card) = cards::catalog_card(tx, &id)? else {
+        return Ok(false);
+    };
+    match card.state {
+        CardState::Pending => finish(tx, &card, "expired", None, now)?,
+        CardState::Superseded => {
+            tx.execute(
+                "UPDATE catalog_copy_cards SET state='stale' WHERE card_id=?1",
+                [&id],
+            )?;
+        }
+        _ => {}
+    }
+    Ok(true)
+}
+
+pub(crate) fn recover(tx: &Transaction<'_>, now: i64) -> Result<()> {
+    let rows = tx
+        .prepare(
+            "SELECT card_id,intent_seq,origin,ensure_generation FROM catalog_copy_cards
+        WHERE state='pending' AND statements_requested=1 AND request IS NULL",
+        )?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, intent_seq, origin, generation) in rows {
+        let card = cards::catalog_card(tx, &id)?
+            .ok_or_else(|| CoreError::Corrupt("catalog recovery card missing".into()))?;
+        let retry = current(tx, &id)? && identity::for_agent(tx, &card.author)?.is_none();
+        tx.execute(
+            "UPDATE catalog_copy_cards SET had_statements=1 WHERE card_id=?1",
+            [&id],
+        )?;
+        finish(tx, &card, "withdrawn", None, now)?;
+        if retry {
+            debug_assert!(origin != "ensure" || generation.is_some());
+            reserve(
+                tx,
+                Reservation {
+                    flow_id: &card.flow_id,
+                    agent: &card.author,
+                    version: card.version,
+                    hash: &card.code_hash,
+                    intent_seq,
+                    origin: &origin,
+                    ensure_generation: None,
+                    now,
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn matched(
+    conn: &Connection,
+    provider: &str,
+    id: &str,
+    answer: &InstallAnswer,
+) -> Result<Option<CardRecord>> {
+    let binding: Option<String> = conn.query_row("SELECT binding FROM catalog_copy_cards
+        WHERE card_id=?1 AND provider=?2 AND binding IS NOT NULL AND
+            (sending=1 OR send_result IN ('filed','unknown')) AND
+            (request_id=?3 OR dedup_key=?4 OR (?4 IS NULL AND (sending=1 OR send_result='unknown')))",
+        params![id,provider,answer.elicitation_id,answer.dedup_key], |r| r.get(0),
+    ).optional()?;
+    let Some(binding) = binding else {
+        return Ok(None);
+    };
+    let Some(card) = cards::catalog_card(conn, id)? else {
+        return Ok(None);
+    };
+    let decoded: Value =
+        serde_json::from_str(&binding).map_err(|error| CoreError::Corrupt(error.to_string()))?;
+    Ok(
+        (decoded == answer.binding && crate::ids::hex(&card.code_hash) == answer.code_hash)
+            .then_some(card),
+    )
+}
+
+impl Runtime {
+    pub(crate) fn answer_catalog_copy(
+        &self,
+        provider: &str,
+        answer: &InstallAnswer,
+    ) -> Result<bool> {
+        let Some(hash) = answer.code_hash.get(..16) else {
+            return Ok(false);
+        };
+        let id = format!(
+            "card:{}:v{}:{hash}:a{}",
+            answer.subject, answer.version, answer.attempt
+        );
+        let Some(card) = self
+            .store()
+            .read(|conn| matched(conn, provider, &id, answer))?
+        else {
+            return Ok(false);
+        };
+        if card.state == CardState::Approved {
+            return Ok(true);
+        }
+        let now = self.config().clock.now_ms();
+        let apply = |tx: &Transaction<'_>, refusal: Option<&str>| {
+            let Some(card) = matched(tx, provider, &id, answer)? else {
+                return Ok(());
+            };
+            if card.state == CardState::Approved {
+                return Ok(());
+            }
+            if card.state != CardState::Pending {
+                if card.state == CardState::Superseded {
+                    tx.execute(
+                        "UPDATE catalog_copy_cards SET state='stale' WHERE card_id=?1",
+                        [&id],
+                    )?;
+                }
+                if answer.choice == InstallChoice::Approved
+                    && tx.execute(
+                        "UPDATE catalog_copy_cards SET disposition='late_approval'
+                        WHERE card_id=?1 AND disposition IS NOT 'late_approval'",
+                        [&id],
+                    )? == 1
+                {
+                    // The prior revoke may already have reached the vault
+                    // even though its acknowledgement is not stored yet.
+                    cleanup(tx, &card, now, true)?;
+                }
+                return Ok(());
+            }
+            if refusal == Some("agent_retired") {
+                return finish(tx, &card, "refused", refusal, now);
+            }
+            let Some(copy) = target(tx, &card)? else {
+                return finish(tx, &card, "stale", None, now);
+            };
+            if refusal.is_some() {
+                return finish(tx, &card, "refused", refusal, now);
+            }
+            match answer.choice {
+                InstallChoice::Approved => {
+                    materialize(tx, &card, &copy, answer, now, &self.config().schedule)
+                }
+                InstallChoice::Declined => {
+                    if copy.origin == "update" {
+                        tx.execute("UPDATE catalog_copies SET update_version=NULL,update_code=NULL WHERE flow_id=?1", [&card.flow_id])?;
+                    } else {
+                        tx.execute("UPDATE catalog_copies SET declined_card_id=?2,declined_generation=COALESCE(?3,
+                            (SELECT generation FROM catalog_ensure_generations WHERE package=?4 AND agent_id=?5)) WHERE flow_id=?1",
+                            params![card.flow_id,card.card_id,copy.ensure_generation,copy.package,card.author])?;
+                    }
+                    finish(tx, &card, "declined", None, now)
+                }
+                InstallChoice::Expired => finish(tx, &card, "expired", None, now),
+            }
+        };
+        if answer.choice == InstallChoice::Approved && card.state == CardState::Pending {
+            let seen = identity::before_read(self, &card.author)?;
+            if self
+                .store()
+                .read(|conn| identity::for_agent(conn, &card.author))?
+                .is_none()
+            {
+                use basal_host::identity_watch::AgentIdentity;
+                match self.catalog().resolve_agent_identity(&card.author) {
+                    Ok(AgentIdentity::Live) => {}
+                    Ok(AgentIdentity::Merged(target)) if target.is_empty() => {
+                        return Err(CoreError::Unavailable(
+                            "catalog card agent merge has no target".into(),
+                        ));
+                    }
+                    Ok(verdict @ (AgentIdentity::Retired | AgentIdentity::Merged(_))) => {
+                        self.observe_agent_identity(&card.author, verdict)?;
+                    }
+                    Ok(AgentIdentity::Unknown) => {
+                        self.store().write(|tx| apply(tx, Some("agent_unknown")))?;
+                        self.shared.signal.bump();
+                        return Ok(true);
+                    }
+                    Err(error) => {
+                        return Err(CoreError::Unavailable(format!(
+                            "confirming catalog card agent: {error:?}"
+                        )));
+                    }
+                }
+            }
+            match identity::write(self, &card.author, seen, ApplyError::Identity, |tx, _| {
+                apply(tx, None)
+            }) {
+                Ok(()) => {}
+                Err(ApplyError::Store(error)) => return Err(error),
+                Err(ApplyError::Identity(identity::Refusal::Retired(_))) => {
+                    self.store().write(|tx| apply(tx, Some("agent_retired")))?
+                }
+                Err(ApplyError::Identity(error)) => {
+                    return Err(CoreError::Unavailable(error.code().into()));
+                }
+            }
+        } else {
+            self.store().write(|tx| {
+                apply(
+                    tx,
+                    identity::for_agent(tx, &card.author)?.map(|_| "agent_retired"),
+                )
+            })?;
+        }
+        self.shared.signal.bump();
+        Ok(true)
+    }
+}
+
+enum ApplyError {
+    Store(CoreError),
+    Identity(identity::Refusal),
+}
+
+impl From<CoreError> for ApplyError {
+    fn from(error: CoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+struct Target {
+    package: String,
+    origin: String,
+    previous: Option<u32>,
+    manifest: String,
+    requested_at: i64,
+    ensure_generation: Option<i64>,
+    install_id: String,
+    had_statements: bool,
+}
+
+fn target(tx: &Transaction<'_>, card: &CardRecord) -> Result<Option<Target>> {
+    let copy = tx
+        .query_row(
+            &format!(
+                "SELECT c.package,a.origin,c.version,i.manifest,a.created_at,
+            a.ensure_generation,a.install_id,a.had_statements {CURRENT} AND a.card_id=?1"
+            ),
+            [&card.card_id],
+            |r| {
+                Ok(Target {
+                    package: r.get(0)?,
+                    origin: r.get(1)?,
+                    previous: r.get(2)?,
+                    manifest: r.get(3)?,
+                    requested_at: r.get(4)?,
+                    ensure_generation: r.get(5)?,
+                    install_id: r.get(6)?,
+                    had_statements: r.get(7)?,
+                })
+            },
+        )
+        .optional()?;
+    let Some(copy) = copy else {
+        return Ok(None);
+    };
+    match crate::packages::check_instance_id(tx, &card.flow_id, &copy.package, &card.author) {
+        Ok(_) => Ok(Some(copy)),
+        Err(crate::packages::PackageError::Refused { .. }) => Ok(None),
+        Err(crate::packages::PackageError::Store(error)) => Err(error),
+        Err(error) => Err(CoreError::Corrupt(format!("{error:?}"))),
+    }
+}
+
+fn materialize(
+    tx: &Transaction<'_>,
+    card: &CardRecord,
+    copy: &Target,
+    answer: &InstallAnswer,
+    now: i64,
+    config: &crate::schedule::SchedulerConfig,
+) -> Result<()> {
+    use crate::schedule::{self, ScheduledFlow};
+    let manifest = crate::manifest::Manifest::parse_stored(&copy.manifest)
+        .map_err(|error| CoreError::Corrupt(error.to_string()))?;
+    let was_live = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM flows WHERE flow_id=?1 AND removed=0)",
+        [&card.flow_id],
+        |r| r.get::<_, bool>(0),
+    )?;
+    let made_by = crate::packages::InstanceMaker::Module {
+        module: basal_host::core_identity::CORE_MODULE,
+    }
+    .stored();
+    tx.execute("INSERT INTO flows (flow_id,owner,approved_version,created_at,package,first_approved_at,made_by)
+        VALUES (?1,?2,?3,?4,?5,?4,?6) ON CONFLICT(flow_id) DO UPDATE SET
+        approved_version=excluded.approved_version,removed=0,first_approved_at=COALESCE(flows.first_approved_at,excluded.first_approved_at)",
+        params![card.flow_id,card.author,card.version,now,copy.package,made_by])?;
+    tx.execute("UPDATE catalog_copies SET version=?2,approved_card_id=?3,serving_install_id=?4,
+        serving_had_statements=?5,declined_card_id=NULL,declined_generation=NULL,update_version=NULL,
+        update_code=NULL,first_use_code=NULL WHERE flow_id=?1",
+        params![card.flow_id,card.version,card.card_id,copy.install_id,copy.had_statements])?;
+    tx.execute("INSERT INTO catalog_copy_history (flow_id,seq,version,code_hash,via,card_id,install_id,from_version,
+        requested_by,requested_at,decided_at,state) VALUES (?1,(SELECT COALESCE(MAX(seq),0)+1 FROM catalog_copy_history WHERE flow_id=?1),
+        ?2,?3,'card',?4,?5,?6,?7,?8,?9,'approved')", params![card.flow_id,card.version,card.code_hash.as_slice(),card.card_id,
+        copy.install_id,copy.previous,card.author,copy.requested_at,now])?;
+    tx.execute(
+        "UPDATE catalog_copy_cards SET state='approved',decided_by='basal',decided_at=?2,
+        sending=0,send_result='filed',request_id=?3 WHERE card_id=?1",
+        params![card.card_id, now, answer.elicitation_id],
+    )?;
+    crate::attribution::flow_approved(tx, &card.flow_id, false, now)?;
+    if let Some(spec) = manifest.trigger.schedule {
+        let time = jiff::Timestamp::from_millisecond(now)
+            .map_err(|error| CoreError::Invalid(error.to_string()))?;
+        schedule::table::approve_instance(
+            tx,
+            &ScheduledFlow {
+                flow_id: card.flow_id.clone(),
+                version: u64::from(card.version),
+                spec,
+            },
+            time,
+            config,
+        )?;
+        if crate::install::is_disabled(tx, &card.flow_id)? {
+            schedule::table::disable(tx, &card.flow_id, time)?;
+        }
+    } else {
+        schedule::table::remove(tx, &card.flow_id)?;
+    }
+    if !was_live {
+        catalog_use::append(
+            tx,
+            catalog_use::Change::Set,
+            &card.flow_id,
+            &copy.package,
+            &card.author,
+        )?;
+    }
+    Ok(())
+}

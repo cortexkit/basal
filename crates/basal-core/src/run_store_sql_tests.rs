@@ -353,6 +353,15 @@ fn catalog_migration_71_upgrades_populated_store_and_reopens_unchanged() {
         )
         .unwrap();
     assert_eq!(committed_id, ("TEXT".into(), false, None));
+    let ensure_generation: (String, bool, Option<String>) = observer
+        .query_row(
+            "SELECT type, \"notnull\", dflt_value FROM pragma_table_info('catalog_copy_cards')
+             WHERE name='ensure_generation'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(ensure_generation, ("INTEGER".into(), false, None));
     let use_order: (i64, i64) = observer
         .query_row(
             "SELECT use_rev,synced_rev FROM catalog_generation",

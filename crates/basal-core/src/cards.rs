@@ -9,6 +9,7 @@ use basal_host::transport::WireError;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 
+pub use crate::catalog_copy_cards::supersede_catalog_attempt;
 use crate::error::{CoreError, Result};
 use crate::install::{self, InstallError};
 use crate::runtime::Runtime;
@@ -27,6 +28,7 @@ pub enum CardState {
     Expired,
     Refused,
     Withdrawn,
+    Superseded,
     /// An approval that arrived after a newer version of the flow had
     /// already been approved. Approving it would roll the flow back, so it
     /// changed nothing.
@@ -43,6 +45,7 @@ impl CardState {
             Self::Expired => "expired",
             Self::Refused => "refused",
             Self::Withdrawn => "withdrawn",
+            Self::Superseded => "superseded",
             Self::Stale => "stale",
         }
     }
@@ -56,6 +59,7 @@ impl CardState {
             "expired" => Ok(Self::Expired),
             "refused" => Ok(Self::Refused),
             "withdrawn" => Ok(Self::Withdrawn),
+            "superseded" => Ok(Self::Superseded),
             "stale" => Ok(Self::Stale),
             other => Err(CoreError::Corrupt(format!("card state {other:?}"))),
         }
@@ -361,6 +365,7 @@ pub enum Filing {
     Filed(FilingAttempt),
     Send(FilingAttempt),
     New,
+    Idle,
     DeferredPersonaOff {
         attempt: Option<i64>,
     },
@@ -370,7 +375,25 @@ fn table(kind: InstallKind) -> (&'static str, &'static str) {
     match kind {
         InstallKind::Flow => ("install_cards", "flow_id"),
         InstallKind::Package => ("package_cards", "package"),
+        InstallKind::CatalogCopy => ("catalog_copy_cards", "flow_id"),
     }
+}
+
+fn catalog_columns() -> String {
+    COLUMNS.replace("author, card", "COALESCE(author,''), COALESCE(card,'null')")
+}
+
+pub(crate) fn catalog_card(conn: &Connection, card_id: &str) -> Result<Option<CardRecord>> {
+    conn.query_row(
+        &format!(
+            "SELECT {} FROM catalog_copy_cards WHERE card_id=?1",
+            catalog_columns()
+        ),
+        [card_id],
+        from_row,
+    )
+    .optional()?
+    .transpose()
 }
 
 fn card_for(
@@ -381,9 +404,13 @@ fn card_for(
 ) -> Result<Option<CardRecord>> {
     let (table, key) = table(kind);
     // `from_row` reads the subject identically for a flow and for a package.
-    let columns = COLUMNS.replace("flow_id", key);
+    let columns = if kind == InstallKind::CatalogCopy {
+        catalog_columns()
+    } else {
+        COLUMNS.replace("flow_id", key)
+    };
     conn.query_row(
-        &format!("SELECT {columns} FROM {table} WHERE {key}=?1 AND version=?2"),
+        &format!("SELECT {columns} FROM {table} WHERE {key}=?1 AND version=?2 ORDER BY attempt DESC LIMIT 1"),
         params![id, version],
         from_row,
     )
@@ -423,6 +450,9 @@ fn version_filing(
              ) THEN 'persona' ELSE approval_kind END,approval_rule,\
                NULL,state='revoked',state='approved',0,state='declined',attempt \
              FROM package_approvals a WHERE package=?1 AND version=?2"
+        }
+        InstallKind::CatalogCopy => {
+            unreachable!("catalog versions have no package or flow approval")
         }
     };
     let row = conn
@@ -469,6 +499,12 @@ pub(crate) fn filing(
     id: &str,
     version: u32,
 ) -> std::result::Result<Filing, InstallError> {
+    if kind == InstallKind::CatalogCopy {
+        return match card_for(conn, kind, id, version)? {
+            Some(card) => Ok(crate::catalog_copy_cards::filing(conn, card)?),
+            None => Ok(Filing::Idle),
+        };
+    }
     let stored = version_filing(conn, kind, id, version)?;
     if stored.revoked {
         return Err(InstallError::Revoked {
@@ -502,6 +538,7 @@ pub(crate) fn filing(
     let off = match kind {
         InstallKind::Flow => None,
         InstallKind::Package => crate::persona_off::version_is_off(conn, id, version)?,
+        InstallKind::CatalogCopy => unreachable!(),
     };
     let defer = |filing| match filing {
         Filing::New | Filing::Send(_) if off == Some(true) => Filing::DeferredPersonaOff {
@@ -572,6 +609,16 @@ impl Runtime {
                 Err(InstallError::Store(error)) => return Err(error),
                 Err(error) => return Ok(Err(error)),
             };
+            if kind == InstallKind::CatalogCopy {
+                if let Filing::Send(attempt) = &current
+                    && attempt.request.is_none()
+                {
+                    tx.execute("UPDATE catalog_copy_cards SET provider=?2,card=?3 WHERE card_id=?1",
+                        params![attempt.card.card_id,provider,card_text.to_string()])?;
+                    return Ok(filing(tx, kind, id, version));
+                }
+                return Ok(Ok(current));
+            }
             if !matches!(current, Filing::New) {
                 return Ok(Ok(current));
             }
@@ -591,6 +638,7 @@ impl Runtime {
                     let sql = match kind {
                         InstallKind::Flow => "UPDATE installs SET install_id=?3 WHERE flow_id=?1 AND version=?2",
                         InstallKind::Package => "UPDATE package_approvals SET install_id=?3 WHERE package=?1 AND version=?2",
+                        InstallKind::CatalogCopy => unreachable!(),
                     };
                     tx.execute(sql, params![id, version, install_id])?;
                     install_id
@@ -632,11 +680,17 @@ impl Runtime {
             .iter()
             .map(|statement| statement.expires_at_ms)
             .min();
+        let had_statements = !statements.is_empty();
         let statements = serde_json::to_string(statements)
             .map_err(|error| CoreError::Invalid(error.to_string()))?;
         self.store().write(|tx| {
             if !current_attempt(tx, attempt)? {
                 return Ok(false);
+            }
+            if attempt.kind == InstallKind::CatalogCopy {
+                return Ok(tx.execute("UPDATE catalog_copy_cards SET dedup_key=?2,binding=?3,request=?4,statements=?5,
+                    statements_expires_at_ms=?6,had_statements=?7 WHERE card_id=?1 AND request IS NULL",
+                    params![attempt.card.card_id,dedup,request["binding"].to_string(),request.to_string(),statements,expires,had_statements])? == 1);
             }
             Ok(tx.execute(&format!("UPDATE {table} SET dedup_key=?5,binding=?6,request=?7,statements=?8,statements_expires_at_ms=?9 \
                 WHERE {key}=?1 AND version=?2 AND attempt=?3 AND install_id=?4 AND request IS NULL"),
@@ -682,6 +736,10 @@ impl Runtime {
                 params![attempt.card.flow_id,attempt.card.version,attempt.attempt,attempt.install_id,sent,request_id],
                 |row| row.get::<_,String>(0)).optional()?;
             if let Some("never_sent" | "refused") = actual.as_deref() {
+                if attempt.kind == InstallKind::CatalogCopy && actual.as_deref() == Some("never_sent") {
+                    // This precise request can still be sent under its reserved id.
+                    return Ok(false);
+                }
                 let state = if sent == "refused" { "refused" } else { "withdrawn" };
                 finish_attempt(tx, attempt.kind, &attempt.card, state, None, now)?;
                 return Ok(true);
@@ -708,6 +766,9 @@ fn current_card_attempt(conn: &Connection, attempt: &FilingAttempt) -> Result<bo
     let (versions, pending) = match attempt.kind {
         InstallKind::Flow => ("installs", "v.state='validated' AND v.revoked_at IS NULL"),
         InstallKind::Package => ("package_approvals", "v.state='pending'"),
+        InstallKind::CatalogCopy => {
+            return crate::catalog_copy_cards::current(conn, &attempt.card.card_id);
+        }
     };
     Ok(conn.query_row(&format!("SELECT EXISTS(SELECT 1 FROM {cards} c JOIN {versions} v USING({key},version) \
         WHERE c.{key}=?1 AND c.version=?2 AND c.attempt=?3 AND c.install_id=?4 AND c.state='pending' AND {pending} \
@@ -723,6 +784,9 @@ pub(crate) fn finish_attempt(
     answer_error: Option<&str>,
     now: i64,
 ) -> Result<()> {
+    if kind == InstallKind::CatalogCopy {
+        return crate::catalog_copy_cards::finish(tx, card, state, answer_error, now);
+    }
     let (table, key) = table(kind);
     tx.execute(&format!("UPDATE {table} SET state=?3,decided_at=?4,decided_by='basal',sending=0,\
         request=NULL,statements=NULL,statements_expires_at_ms=NULL,answer_error=COALESCE(?5,answer_error),\
@@ -864,7 +928,7 @@ impl Runtime {
                     finish_attempt(tx, kind, &card, "withdrawn", None, now)?;
                 }
             }
-            Ok(())
+            crate::catalog_copy_cards::recover(tx, now)
         })?;
         self.shared.signal.bump();
         Ok(())
@@ -877,15 +941,19 @@ impl Runtime {
     ) -> Result<bool> {
         let basal_host::DecisionPath::Consent(provider) = path;
         let now = self.config().clock.now_ms();
-        self.store().write(|tx| {
+        let matched = self.store().write(|tx| {
             for table in ["install_cards", "package_cards"] {
                 if tx.execute(&format!("UPDATE {table} SET answer_error=COALESCE(answer_error,'retained_answer_has_no_binding'), \
                     answer_error_at=COALESCE(answer_error_at,?3) WHERE provider=?1 AND request_id=?2"), params![provider,elicitation_id,now])? != 0 {
                     return Ok(true);
                 }
             }
-            Ok(false)
-        })
+            crate::catalog_copy_cards::expire_retained(tx, provider, elicitation_id, now)
+        })?;
+        if matched {
+            self.shared.signal.bump();
+        }
+        Ok(matched)
     }
 
     pub fn answer_install_on(
@@ -894,6 +962,14 @@ impl Runtime {
         answer: &InstallAnswer,
     ) -> Result<bool> {
         let basal_host::DecisionPath::Consent(provider) = path;
+        // Standalone flows and catalog copies both use flow_install. Resolve
+        // the retained catalog attempt before trying the standalone table.
+        if matches!(answer.kind, InstallKind::Flow | InstallKind::CatalogCopy) {
+            let matched = self.answer_catalog_copy(provider, answer)?;
+            if matched || answer.kind == InstallKind::CatalogCopy {
+                return Ok(matched);
+            }
+        }
         let (table, key) = table(answer.kind);
         let now = self.config().clock.now_ms();
         let initial = self
@@ -950,6 +1026,7 @@ impl Runtime {
                         return Ok((true, false, false));
                     }
                 }
+                InstallKind::CatalogCopy => unreachable!(),
             }
             tx.execute(&format!("UPDATE {table} SET state='approved',decided_by='basal',decided_at=?3,sending=0,send_result='filed',request_id=?4 WHERE {key}=?1 AND version=?2"),
                 params![card.flow_id,card.version,now,answer.elicitation_id])?;
@@ -967,6 +1044,7 @@ impl Runtime {
                 InstallKind::Package => {
                     self.recheck_moved_flows_after(None, Some(&initial.flow_id))
                 }
+                InstallKind::CatalogCopy => unreachable!(),
             }
         }
         Ok(matched)

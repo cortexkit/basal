@@ -16,6 +16,9 @@ use crate::module::{Hosts, ModuleConfig};
 use crate::pool::{PoolConfig, Spawn};
 use crate::process::{SpawnError, WorkerLaunch, WorkerProcess};
 
+#[path = "catalog_copy_card_tests.rs"]
+mod copy_cards;
+
 const NAME: &str = "@example/flow-watch";
 const ID: &str = "example--flow-watch";
 const SECOND: &str = "@example/flow-note";
@@ -110,6 +113,13 @@ impl Catalog for CheckedCatalog {
     }
     fn agent_known(&self, agent: &str) -> Result<bool, WireError> {
         self.agent_id(agent).map(|id| id.is_some())
+    }
+    fn agent_profile(
+        &self,
+        agent: &str,
+    ) -> Result<Option<basal_host::catalog::AgentProfile>, WireError> {
+        unlocked(&self.db);
+        self.mock.agent_profile(agent)
     }
     fn agent_id(&self, agent: &str) -> Result<Option<String>, WireError> {
         unlocked(&self.db);
@@ -231,8 +241,36 @@ impl Fixture {
         entorhinal: Arc<Entorhinal>,
         consent: MockConsent,
     ) -> Module {
-        let mut pool = PoolConfig::new("missing", WorkerLaunch::Plain);
+        Self::open_with(
+            db,
+            catalog,
+            entorhinal,
+            Arc::new(consent),
+            Arc::new(MockHost::new()),
+            false,
+        )
+    }
+
+    fn open_with(
+        db: &Path,
+        catalog: Arc<dyn Catalog>,
+        entorhinal: Arc<Entorhinal>,
+        consent: Arc<dyn basal_host::Consent>,
+        host: Arc<dyn basal_host::Host>,
+        start_workers: bool,
+    ) -> Module {
+        let binary = if start_workers {
+            basal_testkit::channel::worker_binary()
+        } else {
+            PathBuf::from("missing")
+        };
+        let mut pool = PoolConfig::new(binary, WorkerLaunch::Plain);
         pool.warm_spares = 0;
+        let spawner: Arc<dyn Spawn> = if start_workers {
+            Arc::new(crate::pool::ProcessSpawner::new(&pool))
+        } else {
+            Arc::new(NoWorkers)
+        };
         Module::start(
             ModuleConfig {
                 store_path: db.to_path_buf(),
@@ -246,13 +284,13 @@ impl Fixture {
                 dry_run: DryRunConfig::new(db.with_extension("dry")),
             },
             Hosts {
-                host: Arc::new(MockHost::new()),
+                host,
                 transport: entorhinal,
                 catalog,
-                consent: Arc::new(consent),
+                consent,
                 hooks: Arc::new(NoHooks),
             },
-            Arc::new(NoWorkers),
+            spawner,
         )
         .unwrap()
     }
@@ -568,22 +606,40 @@ fn catalog_ensure_first_reply_records_intent_and_concurrent_retries_share_the_at
         ensure(&module, ensure_params(3)).unwrap()["card_id"],
         pending["card_id"]
     );
-    module.rt.store().read(|c| {
-        let row: (i64, String, String, bool) = c.query_row(
-            "SELECT attempt,card_id,install_id,state='pending' AND request IS NULL AND statements_requested=0
+    module
+        .rt
+        .store()
+        .read(|c| {
+            let row: (i64, String, String, bool) = c.query_row(
+                "SELECT attempt,card_id,install_id,state='pending' AND statements_requested=0
              FROM catalog_copy_cards WHERE flow_id=?1 AND author=?2 AND version=1 AND intent_seq=1",
-            rusqlite::params![id, AGENT], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )?;
-        assert_eq!(row.0, 1);
-        assert_eq!(row.1, pending["card_id"]);
-        assert!(basal_core::packages::valid_catalog_install_id(&row.2));
-        assert!(row.3);
-        for (table, count) in [("catalog_copy_cards", 1), ("flows", 0), ("catalog_use_calls", 0)] {
-            assert_eq!(c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0))?, count);
-        }
-        Ok(())
-    }).unwrap();
-    assert!(f.consent.cards().is_empty());
+                rusqlite::params![id, AGENT],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+            assert_eq!(row.0, 1);
+            assert_eq!(row.1, pending["card_id"]);
+            assert!(basal_core::packages::valid_catalog_install_id(&row.2));
+            assert!(row.3);
+            for (table, count) in [
+                ("catalog_copy_cards", 1),
+                ("flows", 0),
+                ("catalog_use_calls", 0),
+            ] {
+                assert_eq!(
+                    c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                        .get::<_, i64>(0))?,
+                    count
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+    copy_cards::wait_for(|| {
+        f.consent
+            .card(pending["card_id"].as_str().unwrap())
+            .is_some()
+    });
+    assert_eq!(f.consent.cards().len(), 1);
     let stale = ensure(&module, ensure_params(2)).unwrap_err();
     assert_eq!(
         (stale.code.as_str(), stale.detail),
@@ -1171,14 +1227,11 @@ fn catalog_ensure_records_real_handler_replies() {
     f.apply().unwrap();
     let pending = ensure_sample(&f, "ensure-pending.json", 2).unwrap();
     assert_eq!(pending["state"], "pending");
-    let card = pending["card_id"].as_str().unwrap();
-
-    // Seed a recorded decline; ensure reads the decision but does not apply it.
-    f.module.rt.store().write(|tx| {
-        tx.execute("UPDATE catalog_copy_cards SET state='declined',decided_at=20000 WHERE card_id=?1", [card])?;
-        tx.execute("UPDATE catalog_copies SET declined_card_id=?1,declined_generation=2 WHERE flow_id=?2", rusqlite::params![card, id])?;
-        Ok(())
-    }).unwrap();
+    let card = copy_cards::filed(&f.module, &pending);
+    assert!(
+        f.consent
+            .decide(card, basal_host::consent::CardDecision::Reject, "operator")
+    );
     let declined = ensure_sample(&f, "ensure-declined.json", 2).unwrap();
     assert_eq!(
         declined,
@@ -1191,21 +1244,12 @@ fn catalog_ensure_records_real_handler_replies() {
     let next = ensure(&f.module, ensure_params(3)).unwrap();
     assert_eq!(next["state"], "pending");
     assert_ne!(next["card_id"], pending["card_id"]);
-    let next_card = next["card_id"].as_str().unwrap();
-
-    // Seed the decision and the copy it authorized. Replaying the ensure that
-    // reserved the card must still return its original pending reply.
-    f.module.rt.store().write(|tx| {
-        tx.execute("UPDATE catalog_copy_cards SET state='approved',decided_at=20000 WHERE card_id=?1", [next_card])?;
-        tx.execute("UPDATE catalog_copies SET version=1,approved_card_id=?1,
-            serving_install_id=(SELECT install_id FROM catalog_copy_cards WHERE card_id=?1) WHERE flow_id=?2",
-            rusqlite::params![next_card, id])?;
-        tx.execute("INSERT INTO flows(flow_id,package,owner,approved_version,created_at) VALUES (?1,?2,?3,1,20000)",
-            rusqlite::params![id, ID, AGENT])?;
-        let attempts: i64 = tx.query_row("SELECT count(DISTINCT install_id) FROM catalog_copy_cards", [], |r| r.get(0))?;
-        assert_eq!(attempts, 2);
-        Ok(())
-    }).unwrap();
+    let next_card = copy_cards::filed(&f.module, &next);
+    assert!(f.consent.decide(
+        next_card,
+        basal_host::consent::CardDecision::Approve,
+        "operator"
+    ));
     assert_eq!(ensure(&f.module, ensure_params(3)).unwrap(), next);
     assert_eq!(
         ensure_sample(&f, "ensure-ensured.json", 4).unwrap(),

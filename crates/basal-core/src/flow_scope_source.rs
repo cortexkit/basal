@@ -34,6 +34,15 @@ const CANDIDATES: &str = "WITH work AS (
       AND (a.state='approved' OR (a.state='pending' AND w.version IS NOT NULL))
       AND NOT EXISTS(SELECT 1 FROM revoked_install_ids r WHERE r.install_id=a.install_id)
       AND NOT EXISTS(SELECT 1 FROM instance_revocations r WHERE r.flow_id=i.flow_id AND r.version=i.version)
+    UNION ALL
+    SELECT f.flow_id,i.version,i.code_hash,c.serving_install_id,c.agent_id,i.manifest,
+        NULL,0,w.version IS NOT NULL,1,1
+    FROM catalog_copies c JOIN flows f ON f.flow_id=c.flow_id AND f.package=c.package AND f.owner=c.agent_id
+    JOIN catalog_installs i ON i.package=c.package AND i.version=c.version AND i.version=f.approved_version
+    LEFT JOIN work w ON w.flow_id=f.flow_id AND w.version=i.version
+    WHERE f.removed=0 AND c.intent='on' AND c.approved_card_id IS NOT NULL AND c.serving_install_id IS NOT NULL
+      AND i.installed=1 AND i.revoked_at IS NULL AND c.detach_generation IS NULL
+      AND NOT EXISTS(SELECT 1 FROM retired_agent_confirmations r WHERE r.agent_id=c.agent_id)
 ) SELECT * FROM candidates c WHERE NOT EXISTS(
     SELECT 1 FROM revoked_install_ids r WHERE r.install_id=c.install_id
 )";

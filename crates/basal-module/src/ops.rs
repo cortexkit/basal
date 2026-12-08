@@ -1039,7 +1039,8 @@ impl Module {
             .check_package_instance_owner(PackageReconciler::Core, &p.package)
             .map_err(|e| self.package_error(e))?;
         self.refuse_moving(&p.agent_id)?;
-        self.rt
+        let reply = self
+            .rt
             .ensure_catalog_instance(
                 PackageReconciler::Core,
                 &p.package,
@@ -1048,7 +1049,11 @@ impl Module {
                 has_version,
                 has_persona,
             )
-            .map_err(|e| self.package_error(e))
+            .map_err(|e| self.package_error(e))?;
+        if reply["state"] == "pending" {
+            self.wake_catalog_filer();
+        }
+        Ok(reply)
     }
 
     fn op_package_catalog_status(&self, caller: &Caller, params: Value) -> OpResult {
@@ -1440,7 +1445,7 @@ impl Module {
                 Filing::Declined(_) => Some(PersonaCardOutcome::Declined),
                 Filing::DeferredPersonaOff { .. } => Some(PersonaCardOutcome::DeferredPersonaOff),
                 Filing::Approved { .. } => None,
-                Filing::New | Filing::Send(_) => {
+                Filing::New | Filing::Idle | Filing::Send(_) => {
                     return Err(consent_unavailable(
                         "the install attempt changed before filing completed",
                     ));
@@ -1552,34 +1557,58 @@ impl InstallFiler {
         catalog: &[Value],
     ) -> Result<(Value, Vec<PreparedStatement>), OpError> {
         let card = &attempt.card;
-        let stored = self.card_versions(InstallKind::Flow, &card.flow_id, card.version)?;
-        let fields: Value = serde_json::from_str(&card.card)
-            .map_err(|e| self.core_error(CoreError::Corrupt(e.to_string())))?;
-        let flow = json!({"flow_id":card.flow_id,"version":card.version,"code_hash":code_hash_hex(&card.code_hash),"install_id":attempt.install_id});
+        let stored = self.card_versions(attempt.kind, &card.flow_id, card.version)?;
         let mut statements = Vec::new();
-        if manifest.secrets.as_ref().is_some_and(|s| !s.is_empty()) {
-            let raw: Value = serde_json::from_str(&stored.manifest)
-                .map_err(|e| self.core_error(CoreError::Corrupt(e.to_string())))?;
-            let declarations = raw["secrets"].as_array().ok_or_else(|| {
-                self.core_error(CoreError::Corrupt("stored secrets are not an array".into()))
-            })?;
-            for secret in declarations {
-                let statement = self
-                    .consent
-                    .prepare_install_statement(&flow, secret)
-                    .map_err(consent_refusal)?;
-                if statements
-                    .iter()
-                    .any(|s: &PreparedStatement| s.request_id == statement.request_id)
-                {
-                    return Err(OpError::new(
-                        "secret_statement_mismatch",
-                        "vault reused a request_id for this install",
-                    ));
-                }
-                statements.push(statement);
+        self.prepare_statements(attempt, &stored, &mut statements)
+            .map_err(consent_refusal)?;
+        let request = self.render_flow_card(
+            &stored.render(attempt, catalog),
+            author,
+            manifest,
+            attempt,
+            &statements,
+            None,
+        )?;
+        Ok((request, statements))
+    }
+
+    fn prepare_statements(
+        &self,
+        attempt: &FilingAttempt,
+        stored: &CardVersions,
+        statements: &mut Vec<PreparedStatement>,
+    ) -> Result<(), ConsentError> {
+        let card = &attempt.card;
+        let flow = json!({"flow_id":card.flow_id,"version":card.version,"code_hash":code_hash_hex(&card.code_hash),"install_id":attempt.install_id});
+        let raw: Value = serde_json::from_str(&stored.manifest)
+            .map_err(|e| ConsentError::Unavailable(e.to_string()))?;
+        for secret in raw["secrets"].as_array().into_iter().flatten() {
+            let statement = self.consent.prepare_install_statement(&flow, secret)?;
+            if statements
+                .iter()
+                .any(|s| s.request_id == statement.request_id)
+            {
+                return Err(ConsentError::Secret {
+                    code: "secret_statement_mismatch".into(),
+                    retryable: false,
+                });
             }
+            statements.push(statement);
         }
+        Ok(())
+    }
+
+    fn render_flow_card(
+        &self,
+        input: &card_render::CardInput<'_>,
+        author: card_render::Author<'_>,
+        manifest: &Manifest,
+        attempt: &FilingAttempt,
+        statements: &[PreparedStatement],
+        agent_name: Option<&str>,
+    ) -> OpResult {
+        let fields: Value = serde_json::from_str(&attempt.card.card)
+            .map_err(|e| self.core_error(CoreError::Corrupt(e.to_string())))?;
         let secrets: Vec<_> = statements
             .iter()
             .map(|s| card_render::SecretStatement {
@@ -1618,15 +1647,127 @@ impl InstallFiler {
             dry_run_text: Some(&dry_run_text),
             secrets: &secrets,
         };
-        let mut params = card_render::flow(&stored.render(attempt, catalog), &details)
-            .map_err(|e| OpError::new(e.code, e.message))?;
+        let mut params = match agent_name {
+            Some(name) => card_render::catalog_copy(input, &details, &attempt.card.flow_id, name),
+            None => card_render::flow(input, &details),
+        }
+        .map_err(|e| OpError::new(e.code, e.message))?;
         if let (Some(facts), Some(policy_facts)) = (
             params["facts"].as_array_mut(),
             fields["policy_facts"].as_array(),
         ) {
             facts.extend_from_slice(policy_facts);
         }
-        Ok((params, statements))
+        Ok(params)
+    }
+
+    pub(crate) fn file_catalog_copy(
+        &self,
+        id: &str,
+        version: u32,
+        card_id: &str,
+    ) -> Result<(), OpError> {
+        let kind = InstallKind::CatalogCopy;
+        let _serial = basal_proto::util::lock(&self.serial);
+        let mut filing = self
+            .rt
+            .install_filing(kind, id, version)
+            .map_err(|e| self.filing_error(kind, e))?;
+        if !matches!(&filing, Filing::Send(attempt) if attempt.card.card_id == card_id) {
+            return Ok(());
+        }
+        if let Filing::Send(attempt) = &filing
+            && attempt.request.is_none()
+        {
+            let name = self
+                .catalog
+                .agent_profile(&attempt.card.author)
+                .map_err(|error| agent_registry_unavailable(&error))?
+                .and_then(|profile| profile.name)
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| attempt.card.author.clone());
+            let (provider, catalog) = self.consent.install_catalog().map_err(consent_refusal)?;
+            let stored = self.card_versions(kind, id, version)?;
+            let manifest = Manifest::parse_stored(&stored.manifest)
+                .map_err(|e| self.core_error(CoreError::Corrupt(e.to_string())))?;
+            filing = self.begin_filing(kind, id, version, &provider, &Value::Null)?;
+            let Filing::Send(attempt) = &filing else {
+                return Ok(());
+            };
+            if attempt.card.card_id != card_id {
+                return Ok(());
+            }
+            if attempt.request.is_none() {
+                let mut statements = Vec::new();
+                if manifest
+                    .secrets
+                    .as_ref()
+                    .is_some_and(|secrets| !secrets.is_empty())
+                {
+                    if !self
+                        .rt
+                        .mark_catalog_statements_requested(attempt)
+                        .map_err(|e| self.core_error(e))?
+                    {
+                        return Ok(());
+                    }
+                    if let Err(error) = self.prepare_statements(attempt, &stored, &mut statements) {
+                        if let ConsentError::Secret { code, retryable } = &error {
+                            let retry = *retryable && code != "secret_vault_choice_required";
+                            self.rt
+                                .fail_catalog_preparation(
+                                    attempt,
+                                    code,
+                                    !retry,
+                                    retry,
+                                    !statements.is_empty() || code == "secret_statement_mismatch",
+                                )
+                                .map_err(|e| self.core_error(e))?;
+                        } else {
+                            self.rt
+                                .note_uncertain_catalog_preparation(attempt)
+                                .map_err(|e| self.core_error(e))?;
+                        }
+                        return Err(consent_refusal(error));
+                    }
+                }
+                let params = self.render_flow_card(
+                    &stored.render(attempt, &catalog),
+                    card_render::Author::Operator,
+                    &manifest,
+                    attempt,
+                    &statements,
+                    Some(&name),
+                );
+                let params = match params {
+                    Ok(params) => params,
+                    Err(error) => {
+                        self.rt
+                            .fail_catalog_preparation(
+                                attempt,
+                                &error.code,
+                                false,
+                                false,
+                                !statements.is_empty(),
+                            )
+                            .map_err(|e| self.core_error(e))?;
+                        return Err(error);
+                    }
+                };
+                if !self
+                    .rt
+                    .store_install_request(attempt, &params, &statements)
+                    .map_err(|e| self.core_error(e))?
+                    && !statements.is_empty()
+                {
+                    self.rt
+                        .discard_catalog_statements(attempt)
+                        .map_err(|e| self.core_error(e))?;
+                }
+            }
+        }
+        self.send_filing(filing)?;
+        Ok(())
     }
 
     fn prepare_package_filing(
@@ -1705,6 +1846,11 @@ impl InstallFiler {
                     "SELECT manifest,script FROM package_versions JOIN package_approvals USING(package,version) WHERE package=?1 AND version<?2 AND state='approved' ORDER BY version DESC LIMIT 1",
                     card_render::earlier_package_version(conn, id, version)?,
                 ),
+                InstallKind::CatalogCopy => (
+                    "SELECT i.manifest,i.script FROM catalog_installs i JOIN catalog_copies c USING(package) WHERE c.flow_id=?1 AND i.version=?2",
+                    "SELECT i.manifest,i.script FROM catalog_installs i JOIN catalog_copies c USING(package) WHERE c.flow_id=?1 AND i.version=c.version AND i.version<>?2",
+                    false,
+                ),
             };
             let (manifest, script) = match input {
                 Some((manifest, script)) => (manifest.to_owned(), script.to_owned()),
@@ -1741,7 +1887,7 @@ impl InstallFiler {
                     .finish_install_send(attempt, &sent)
                     .map_err(|e| self.core_error(e))?;
                 if let Err(error) = sent {
-                    if ended {
+                    if ended && kind != InstallKind::CatalogCopy {
                         self.rt
                             .drain_secret_revocations()
                             .map_err(|e| self.core_error(e))?;
@@ -1811,7 +1957,7 @@ impl InstallFiler {
                 deferred_attempt = attempt;
                 ("pending", None, "deferred_persona_off", None, None)
             }
-            Filing::Send(_) | Filing::New => {
+            Filing::Send(_) | Filing::New | Filing::Idle => {
                 return Err(consent_unavailable(
                     "the install attempt changed before filing completed",
                 ));

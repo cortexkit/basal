@@ -347,6 +347,8 @@ pub trait DecisionSink: Send + Sync {
 pub enum InstallKind {
     Flow,
     Package,
+    /// A per-agent catalog attempt uses the ordinary flow_install wire kind.
+    CatalogCopy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
