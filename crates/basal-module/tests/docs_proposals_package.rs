@@ -154,11 +154,7 @@ impl Test {
         self.f.module.handle(
             &Caller::Core,
             "package.register",
-            json!({
-                "manifest":MANIFEST, "script":SCRIPT,
-                "catalog":{"install_id":"docs-proposals-v1","name":"@cortexkit/flow-docs-proposals",
-                    "version":"1.0.0","abilities":[]}
-            }),
+            json!({"manifest":MANIFEST, "script":SCRIPT}),
         )
     }
 

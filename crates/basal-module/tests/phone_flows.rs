@@ -1231,7 +1231,7 @@ fn copy_display_uses_latest_approval_and_the_older_copys_params() {
     let details = || op(&f, "flow.details", json!({"flow_id":flow_id}));
     f.module
         .rt
-        .register_package_with_catalog("return 1;", &template_manifest(2), None)
+        .register_package("return 1;", &template_manifest(2))
         .unwrap();
     let pending = details();
     assert!(pending.get("name").is_none());

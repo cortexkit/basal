@@ -12,6 +12,7 @@ use basal_host::transport::{Transport, WireError};
 use basal_host::{ConsentError, InstallCard, MockCatalog};
 use basal_module::{caller::Caller, module::Hosts};
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 const SCRIPT: &str = "/*\n```\n*/\nreturn 1;\n";
@@ -22,6 +23,7 @@ struct EntorhinalStatusStandIn(
     Mutex<Option<Value>>,
     Mutex<Vec<Value>>,
     Mutex<std::collections::VecDeque<Result<Value, WireError>>>,
+    AtomicUsize,
 );
 
 impl Transport for EntorhinalStatusStandIn {
@@ -39,6 +41,7 @@ impl Transport for EntorhinalStatusStandIn {
                 .pop_front()
                 .expect("unexpected vault call");
         }
+        self.3.fetch_add(1, Ordering::Relaxed);
         assert_eq!(
             (module, op, params),
             ("entorhinal", "catalog.card_status", json!({"card_id":CARD}))
@@ -156,35 +159,58 @@ fn register(f: &Fixture, m: &Value, agent: Option<&str>, source: bool) -> Value 
 }
 
 #[test]
-fn catalog_registration_accepts_omitted_abilities_and_refuses_nonempty_ones() {
-    let (f, _, cards) = setup("catalog-registration-abilities");
-    let mut args = request(&manifest(1), None, false);
-    args["catalog"] = json!({
+fn catalog_registration_moved_refuses_legacy_members_without_store_or_peer_calls() {
+    let (f, status, cards) = setup("catalog-registration-moved");
+    let m = manifest(1);
+    let catalog = json!({
         "install_id":"dark-wake-v1", "name":"@example/dark-wake", "version":"1.0.0"
     });
-    let register = |args| f.module.handle(&Caller::Core, "package.register", args);
-
-    for field in ["install_id", "name", "version"] {
-        let mut missing = args.clone();
-        missing["catalog"].as_object_mut().unwrap().remove(field);
-        assert_eq!(
-            register(missing).unwrap_err().code,
-            "invalid_params",
-            "{field}"
-        );
+    let mut bare = request(&m, None, false);
+    bare["catalog"] = catalog.clone();
+    let approved = request(&m, Some(OWNER), true);
+    let mut both = approved.clone();
+    both["catalog"] = catalog;
+    let mut null_catalog = request(&m, None, false);
+    null_catalog["catalog"] = Value::Null;
+    let mut null_card = request(&m, None, false);
+    null_card["catalog_card"] = Value::Null;
+    let capture = |args| vectors::exchange(&f, "package.register", args);
+    let recorded = capture(bare);
+    *status.0.lock().unwrap() = Some(answer("approved", facts(&m, Some(OWNER))));
+    for args in [approved.clone(), both, null_catalog, null_card] {
+        assert_eq!(capture(args)["reply"], recorded["reply"]);
     }
-    let mut nonempty = args.clone();
-    nonempty["catalog"]["abilities"] = json!(["calendar"]);
-    assert_eq!(register(nonempty).unwrap_err().code, "invalid_params");
+    *status.0.lock().unwrap() = None;
+    assert_eq!(capture(approved)["reply"], recorded["reply"]);
+    assert_eq!(
+        recorded["reply"]["error"]["code"],
+        "catalog_registration_moved"
+    );
+    assert_eq!(status.3.load(Ordering::Relaxed), 0);
     assert!(cards.0.lock().unwrap().is_empty());
+    f.module
+        .rt
+        .store()
+        .read(|c| {
+            let writes: i64 = c.query_row(
+            "SELECT (SELECT count(*) FROM package_versions) + (SELECT count(*) FROM package_owners)
+               + (SELECT count(*) FROM package_approvals) + (SELECT count(*) FROM package_cards)
+               + (SELECT count(*) FROM catalog_installs) + (SELECT count(*) FROM flows)",
+            [], |r| r.get(0),
+        )?;
+            assert_eq!(writes, 0);
+            Ok(())
+        })
+        .unwrap();
 
-    let registered = register(args.clone()).unwrap();
-    assert_eq!(registered["outcome"], "card_raised");
-    args["catalog"]["abilities"] = json!([]);
-    let retried = register(args).unwrap();
-    assert_eq!(retried["install_id"], "dark-wake-v1");
-    assert_eq!(retried["card_id"], registered["card_id"]);
-    assert_eq!(cards.0.lock().unwrap().len(), 1);
+    let sample = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/catalog-flows-v1/register-catalog-registration-moved.json");
+    let serialized = serde_json::to_string_pretty(&recorded).unwrap() + "\n";
+    if std::env::var_os("BASAL_WRITE_VECTORS").is_some() {
+        std::fs::create_dir_all(sample.parent().unwrap()).unwrap();
+        std::fs::write(&sample, &serialized).unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(sample).unwrap(), serialized);
 }
 
 #[test]
@@ -193,33 +219,21 @@ fn package_registration_refuses_retired_manifest_fields_as_unknown() {
     for field in ["abilities", "destinations"] {
         let mut manifest = manifest(1);
         manifest[field] = json!([]);
-        let mut args = request(&manifest, None, false);
-        for catalog in [false, true] {
-            if catalog {
-                args["catalog"] = json!({
-                    "install_id":"dark-wake-v1", "name":"@example/dark-wake", "version":"1.0.0"
-                });
-            }
-            let err = f
-                .module
-                .handle(&Caller::Core, "package.register", args.clone())
-                .unwrap_err();
-            assert_eq!(err.code, "install_refused");
-            assert!(
-                err.message.contains(&format!("unknown field `{field}`")),
-                "{err:?}"
-            );
-        }
+        let err = f
+            .module
+            .handle(
+                &Caller::Core,
+                "package.register",
+                request(&manifest, None, false),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "install_refused");
+        assert!(
+            err.message.contains(&format!("unknown field `{field}`")),
+            "{err:?}"
+        );
     }
     assert!(cards.0.lock().unwrap().is_empty());
-}
-
-fn ensure(f: &Fixture, agent: &str) -> Result<Value, basal_module::ops::OpError> {
-    f.module.handle(
-        &Caller::Core,
-        "flow.instance.ensure",
-        json!({"package":"dark-wake","version":1,"agent_id":agent,"generation":1}),
-    )
 }
 
 #[test]
@@ -355,8 +369,8 @@ fn catalog_preview_uses_the_basal_presentation_without_registering() {
 }
 
 #[test]
-fn catalog_preview_and_register_share_one_card_in_request_order() {
-    let (f, status, cards) = setup("catalog-preview-batch");
+fn catalog_preview_combines_flows_in_request_order_without_filing() {
+    let (f, _, cards) = setup("catalog-preview-batch");
     let first = manifest(1);
     let mut template = manifest(1);
     template["id"] = json!("bounded-template");
@@ -392,20 +406,6 @@ fn catalog_preview_and_register_share_one_card_in_request_order() {
         );
     }
     assert!(cards.0.lock().unwrap().is_empty());
-
-    *status.0.lock().unwrap() = Some(answer("approved", batch["card_facts"].clone()));
-    for m in [&last, &first] {
-        assert_eq!(
-            register(&f, m, Some(OWNER), true)["approval"],
-            json!({"kind":"catalog_card","card_id":CARD})
-        );
-    }
-    assert!(cards.0.lock().unwrap().is_empty());
-    assert_eq!(
-        register(&f, &template, Some(OWNER), true)["outcome"],
-        "card_raised"
-    );
-    assert_eq!(cards.0.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -434,7 +434,7 @@ fn catalog_preview_rejects_mixed_agents_duplicates_and_bad_flow_counts() {
 
 #[test]
 fn catalog_preview_enforces_the_serialized_batch_facts_limit() {
-    let (f, status, cards) = setup("catalog-preview-batch-size");
+    let (f, _, cards) = setup("catalog-preview-batch-size");
     let m = manifest(1);
     let base = json!({"flows":[facts(&m, Some(""))]}).to_string().len();
     let at_cap = "a".repeat(16_384 - base);
@@ -450,20 +450,7 @@ fn catalog_preview_enforces_the_serialized_batch_facts_limit() {
     assert_eq!(proof.to_string().len(), 16_384);
     assert_eq!(preview(&over_cap).unwrap_err().code, "card_facts_too_large");
 
-    *status.0.lock().unwrap() = Some(answer(
-        "approved",
-        json!({"flows":[facts(&m, Some(&over_cap))]}),
-    ));
-    assert_eq!(
-        register(&f, &m, Some(&over_cap), true)["outcome"],
-        "card_raised"
-    );
-    *status.0.lock().unwrap() = Some(answer("approved", proof));
-    assert_eq!(
-        register(&f, &m, Some(&at_cap), true)["approval"]["kind"],
-        "catalog_card"
-    );
-    assert_eq!(cards.0.lock().unwrap().len(), 1);
+    assert!(cards.0.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -499,7 +486,7 @@ fn catalog_preview_refuses_bad_manifests_and_registration_refuses_secrets() {
             .handle(&Caller::Core, "package.register", request(&m, None, true))
             .unwrap_err()
             .code,
-        baseline.code
+        "catalog_registration_moved"
     );
     assert!(cards.0.lock().unwrap().is_empty());
     assert!(f.module.rt.get_package("dark-wake", 1).is_err());
@@ -536,168 +523,15 @@ fn catalog_preview_matches_tagged_fact_types() {
     expected["audience"]["id"] = json!("$self");
     assert_eq!(preview["card_facts"], expected);
 }
-
 #[test]
-fn catalog_card_approves_only_the_named_copy_and_remembers_the_card() {
-    let (f, status, cards) = setup("catalog-scoped");
-    let m = manifest(1);
-    *status.0.lock().unwrap() = Some(answer("approved", facts(&m, Some(OWNER))));
-    let approval = json!({"kind":"catalog_card","card_id":CARD});
-    let got = register(&f, &m, Some(OWNER), true);
-    assert_eq!(got["outcome"], "approved");
-    assert_eq!(got["card_id"], Value::Null);
-    assert_eq!(got["approval"], approval);
-    assert_eq!(register(&f, &m, Some(OWNER), true)["new"], false);
-    assert_eq!(
-        f.module.rt.install_status("dark-wake", Some(1)).unwrap()["state"],
-        "pending"
-    );
-    assert_eq!(ensure(&f, OTHER).unwrap_err().code, "version_pending");
-    let owner = ensure(&f, OWNER).unwrap();
-    let id = owner["flow_id"].as_str().unwrap();
-    let details = f
-        .module
-        .handle(&Caller::Operator, "flow.details", json!({"flow_id":id}))
-        .unwrap();
-    assert_eq!(details["approval"], approval);
-    assert_eq!(
-        f.module.rt.install_status(id, Some(1)).unwrap()["approval"],
-        approval
-    );
-    assert!(cards.0.lock().unwrap().is_empty());
-    *status.0.lock().unwrap() = Some(answer("approved", facts(&m, Some(OTHER))));
-    assert_eq!(register(&f, &m, Some(OTHER), true)["approval"], approval);
-    assert!(ensure(&f, OTHER).is_ok());
-    assert!(cards.0.lock().unwrap().is_empty());
-    f.module
-        .handle(
-            &Caller::Core,
-            "package.catalog_status",
-            json!({"package":"dark-wake","version":1,"state":"revoked","observed_at_ms":3}),
-        )
-        .unwrap();
-    assert_eq!(
-        f.module.rt.install_status(id, Some(1)).unwrap()["state"],
-        "revoked"
-    );
-    assert_eq!(ensure(&f, OWNER).unwrap_err().code, "version_revoked");
-}
-
-#[test]
-fn catalog_card_without_an_agent_approves_the_package_version() {
-    let (f, status, cards) = setup("catalog-global");
-    let m = manifest(1);
-    *status.0.lock().unwrap() = Some(answer("approved", facts(&m, None)));
-    let got = register(&f, &m, None, true);
-    assert_eq!(
-        got["approval"],
-        json!({"kind":"catalog_card","card_id":CARD})
-    );
-    assert_eq!(got["card_id"], Value::Null);
-    assert!(ensure(&f, OTHER).is_ok());
-    assert!(cards.0.lock().unwrap().is_empty());
-}
-
-#[test]
-fn catalog_card_unusable_proofs_fall_back_to_basal() {
-    let (f, status, cards) = setup("catalog-mismatch");
-    for (index, case) in [
-        "basal_id",
-        "version",
-        "code_hash",
-        "audience",
-        "agent_id",
-        "agent_missing",
-        "agent_extra",
-        "pending",
-        "declined",
-        "expired",
-        "unknown",
-        "failed_read",
-        "wrong_module",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let mut m = manifest(1);
-        m["id"] = json!(format!("catalog-{index}"));
-        let agent = (case != "agent_extra").then_some(OWNER);
-        let mut proof = facts(&m, Some(OWNER));
-        let mut reply = match case {
-            "pending" | "declined" | "expired" | "unknown" => {
-                pinned_reply(&format!("card_status_{case}"))
-            }
-            "agent_extra" => answer("approved", proof),
-            "agent_missing" => answer("approved", facts(&m, None)),
-            "failed_read" | "wrong_module" => answer("approved", proof),
-            field => {
-                proof[field] = json!("mismatch");
-                answer("approved", proof)
-            }
-        };
-        if case == "wrong_module" {
-            reply["facts"] = json!({"not-prefrontal":facts(&m, agent)});
-        }
-        *status.0.lock().unwrap() = (case != "failed_read").then_some(reply);
-        let got = register(&f, &m, agent, true);
-        assert_eq!(got["outcome"], "card_raised", "{case}");
-        assert_ne!(got["card_id"], CARD, "{case}");
-        assert_eq!(cards.0.lock().unwrap().len(), index + 1, "{case}");
-    }
-}
-
-#[test]
-fn catalog_card_batch_checks_identity_bytes_and_scope_before_approving() {
-    let (f, status, cards) = setup("catalog-batch-mismatch");
-    for (index, case) in [
-        "missing",
-        "version",
-        "code_hash",
-        "audience",
-        "agent_id",
-        "duplicate",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let mut m = manifest(1);
-        m["id"] = json!(format!("batch-{index}"));
-        let proof = facts(&m, Some(OWNER));
-        let mut other = proof.clone();
-        other["basal_id"] = json!("other-flow");
-        let mut entry = proof.clone();
-        let mut flows = vec![other];
-        match case {
-            "missing" => {}
-            "duplicate" => flows.extend([entry, proof]),
-            "version" => {
-                entry["version"] = json!(2);
-                flows.push(entry);
-            }
-            field => {
-                entry[field] = json!("mismatch");
-                flows.push(entry);
-            }
-        }
-        *status.0.lock().unwrap() = Some(answer("approved", json!({"flows":flows})));
-        assert_eq!(
-            register(&f, &m, Some(OWNER), true)["outcome"],
-            "card_raised",
-            "{case}"
-        );
-        assert_eq!(cards.0.lock().unwrap().len(), index + 1, "{case}");
-    }
-}
-
-#[test]
-fn catalog_card_template_needs_an_earlier_approved_template_and_an_unbound_proof() {
-    let (f, status, cards) = setup("catalog-template");
-    let apply = |m: &Value, agent| {
-        *status.0.lock().unwrap() = Some(answer("approved", facts(m, agent)));
-        register(&f, m, agent, true)
-    };
+fn catalog_preview_marks_templates_without_an_approved_template_or_with_an_agent() {
+    let (f, _, _) = setup("catalog-template");
     let ordinary = manifest(1);
-    assert_eq!(apply(&ordinary, None)["outcome"], "approved");
+    assert_eq!(
+        register(&f, &ordinary, None, false)["outcome"],
+        "card_raised"
+    );
+    f.module.rt.approve_package_fixture("dark-wake", 1).unwrap();
     let mut m = manifest(2);
     m["params"] = json!({"count":{"type":"integer","min":1,"max":2}});
     m["template"] = json!({"max_per_agent":1,"max_lifetime":"1h"});
@@ -714,26 +548,19 @@ fn catalog_card_template_needs_an_earlier_approved_template_and_an_unbound_proof
     };
     assert_eq!(preview(&m, None)["requires_basal_approval"], true);
     assert_eq!(
-        apply(&m, None)["outcome"],
+        register(&f, &m, None, false)["outcome"],
         "card_raised",
         "ordinary predecessor"
     );
     m["version"] = json!(3);
     assert_eq!(
-        apply(&m, None)["outcome"],
-        "card_raised",
+        preview(&m, None)["requires_basal_approval"],
+        true,
         "pending template predecessor"
     );
     f.module.rt.approve_package_fixture("dark-wake", 2).unwrap();
     m["version"] = json!(4);
     assert_eq!(preview(&m, Some(OWNER))["requires_basal_approval"], true);
-    assert_eq!(
-        apply(&m, Some(OWNER))["outcome"],
-        "card_raised",
-        "bound template proof"
-    );
     m["version"] = json!(5);
     assert_eq!(preview(&m, None), facts(&m, None));
-    assert_eq!(apply(&m, None)["approval"]["kind"], "catalog_card");
-    assert_eq!(cards.0.lock().unwrap().len(), 3);
 }

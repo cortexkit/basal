@@ -53,7 +53,6 @@ fn persona_off_filing_fences_preparation_and_marking_but_not_completion() {
             REGISTRAR,
             SCRIPT,
             &manifest(version, &ops),
-            None,
             allow(&persona),
         )
         .unwrap();
@@ -121,7 +120,6 @@ fn committed_registration_recovers_after_a_cut_before_filing() {
         REGISTRAR,
         SCRIPT,
         &manifest(1, &["echo"]),
-        None,
         allow(&persona()),
     )
     .unwrap();
@@ -154,7 +152,6 @@ fn growth_is_recomputed_when_the_approved_baseline_changes_before_decide() {
         REGISTRAR,
         SCRIPT,
         &manifest(1, &["echo", "fail"]),
-        None,
         allow(&persona()),
     )
     .unwrap();
@@ -165,7 +162,6 @@ fn growth_is_recomputed_when_the_approved_baseline_changes_before_decide() {
             REGISTRAR,
             SCRIPT,
             &manifest(3, &["echo", "fail"]),
-            (None, None),
             allow(&persona()),
             || {
                 rt.approve_package_fixture(PACKAGE, 2).unwrap();
@@ -193,7 +189,6 @@ fn ensure_recomputes_growth_when_the_approved_baseline_changes_before_commit() {
         REGISTRAR,
         SCRIPT,
         &manifest(1, &["echo", "fail"]),
-        None,
         allow(&persona()),
     )
     .unwrap();
@@ -312,7 +307,7 @@ fn stored_pending_version_with_prepared_unsent_card_approves_and_withdraws() {
             .unwrap()
     );
     let registered = rt
-        .register_package_with_persona(REGISTRAR, SCRIPT, &text, None, allow(&persona()))
+        .register_package_with_persona(REGISTRAR, SCRIPT, &text, allow(&persona()))
         .unwrap();
     assert!(registered.persona.unwrap().approved);
     assert!(rt.mark_install_sending(&attempt).unwrap().is_none());
@@ -348,7 +343,7 @@ fn identical_resend_of_a_version_stored_before_current_intake_rules_binds_a_pers
     .to_string();
     crate::test_support::seed_stored_version(rt, SCRIPT, &old, true).unwrap();
     let registered = rt
-        .register_package_with_persona(REGISTRAR, SCRIPT, &old, None, allow(&persona()))
+        .register_package_with_persona(REGISTRAR, SCRIPT, &old, allow(&persona()))
         .unwrap();
     assert!(!registered.new);
     rt.store()
@@ -368,7 +363,7 @@ fn identical_resend_of_a_version_stored_before_current_intake_rules_binds_a_pers
         "ops":[{"module":"mock","op":"echo"}]})
     .to_string();
     assert!(
-        rt.register_package_with_persona(REGISTRAR, SCRIPT, &new, None, allow(&persona()))
+        rt.register_package_with_persona(REGISTRAR, SCRIPT, &new, allow(&persona()))
             .is_err()
     );
 }

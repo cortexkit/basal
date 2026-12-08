@@ -608,7 +608,7 @@ async fn overview_watch_vectors_match_real_handler_and_sha256sums() {
     // can wake the watch to send the new copy wording.
     f.module
         .rt
-        .register_package_with_catalog("return 1;", &manifest.to_string(), None)
+        .register_package("return 1;", &manifest.to_string())
         .unwrap();
     let copy_row = |body: &Value| {
         body["flows"]

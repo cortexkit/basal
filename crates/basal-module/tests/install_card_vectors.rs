@@ -132,7 +132,12 @@ fn pin_flow_install_ids(store: &Store) -> basal_core::Result<()> {
              CREATE TRIGGER vector_rotated_id AFTER UPDATE OF install_id ON installs
              WHEN OLD.install_id=printf('%032x', OLD.rowid) AND NEW.install_id<>OLD.install_id BEGIN
                 UPDATE installs SET install_id=printf('1%031x', NEW.rowid) WHERE rowid=NEW.rowid;
-             END;",
+              END;
+              CREATE TRIGGER vector_template_install_id AFTER INSERT ON package_approvals
+              WHEN NEW.package='sample-template' BEGIN
+                  UPDATE package_approvals SET install_id='00000000000000000000000000000200'
+                  WHERE package=NEW.package AND version=NEW.version;
+              END;",
         )?;
         Ok(())
     })
@@ -277,10 +282,15 @@ fn filed_install_requests_match_tagged_vectors() {
     template["params"] = json!({"interval":{"type":"duration","min":"30m","max":"1d"}});
     template["template"] = json!({"max_per_agent":5,"max_lifetime":"30d"});
     template["trigger"]["schedule"]["interval"] = json!("$params.interval");
-    let registered = common::call(&f, &Caller::Core, "package.register", json!({
-        "script":SCRIPT,"manifest":template.to_string(),
-        "catalog":{"install_id":"00000000000000000000000000000200","name":"sample-template","version":"1.0","abilities":[]},
-    })).unwrap();
+    let registered = common::call(
+        &f,
+        &Caller::Core,
+        "package.register",
+        json!({
+            "script":SCRIPT,"manifest":template.to_string(),
+        }),
+    )
+    .unwrap();
     assert_eq!(registered["outcome"], "card_raised");
     let package = wire.take_request();
     assert_eq!(package["params"]["kind"], "package");

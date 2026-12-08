@@ -66,37 +66,6 @@ pub(crate) fn enqueue_catalog_instance(
     Ok(())
 }
 
-pub(crate) fn enqueue_catalog_package(
-    tx: &Transaction<'_>,
-    package: &str,
-    version: u32,
-    now: i64,
-) -> Result<()> {
-    let (id, manifest) = tx.query_row(
-        "SELECT a.install_id, p.manifest FROM package_approvals a
-         JOIN package_versions p USING(package,version) WHERE a.package=?1 AND a.version=?2",
-        params![package, version],
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-    )?;
-    if !has_provider_secrets(&manifest) {
-        return Ok(());
-    }
-    // The catalog already obtained statements for these identities even if
-    // no runnable instance was ever materialized for the approved agent.
-    let mut statement = tx.prepare(
-        "SELECT agent_id FROM package_catalog_card_approvals WHERE package=?1 AND version=?2
-         AND agent_id<>'' ORDER BY agent_id",
-    )?;
-    let agents = statement.query_map(params![package, version], |r| r.get::<_, String>(0))?;
-    for agent in agents {
-        let agent = agent?;
-        let flow = crate::packages::instance_id(package, &agent);
-        let instance = crate::packages::provider_instance_install_id(&id, &agent);
-        enqueue_install(tx, &flow, &instance, version, true, false, now)?;
-    }
-    Ok(())
-}
-
 fn enqueue_install(
     tx: &Transaction<'_>,
     flow: &str,

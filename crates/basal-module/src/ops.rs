@@ -52,8 +52,7 @@ use basal_core::cards::{Filing, FilingAttempt};
 use basal_core::install_policy::PersonaIntake;
 use basal_core::manifest::{Audience, Manifest, ManifestError, duration_ms};
 use basal_core::packages::{
-    CatalogCardRegistration, CatalogPinState, InstanceMaker, PackageError, PackageReconciler,
-    PackageRegistrar,
+    CatalogPinState, InstanceMaker, PackageError, PackageReconciler, PackageRegistrar,
 };
 use basal_core::persona::{Persona, PersonaSource, PersonaStatus};
 use basal_core::{Actor, CoreError, InstallError, InstallRequest, Resolution};
@@ -861,9 +860,6 @@ impl Module {
         struct Register {
             script: String,
             manifest: String,
-            catalog: Option<basal_core::packages::CatalogRegistration>,
-            catalog_card: Option<catalog_card::CatalogCardSource>,
-            agent_id: Option<String>,
             #[serde(default, deserialize_with = "decode_persona")]
             persona: Option<Persona>,
         }
@@ -899,85 +895,36 @@ impl Module {
                     } else {
                         PackageRegistrar::Reconciler(reconciler()?)
                     };
-                    if let Some(catalog) = params.get("catalog") {
-                        if *caller != Caller::Core {
-                            return Err(invalid_params("only core may supply catalog"));
-                        }
-                        if catalog.is_null() {
-                            return Err(invalid_params("catalog must be an object"));
-                        }
-                    }
-                    if params.get("catalog_card").is_some() && *caller != Caller::Core {
-                        return Err(invalid_params("only core may supply catalog_card"));
-                    }
-                    let sent_agent = params.get("agent_id").is_some();
-                    let p: Register = serde_json::from_value(params).map_err(invalid_params)?;
-                    if sent_agent
-                        && (p.catalog_card.is_none()
-                            || p.agent_id.as_deref().is_none_or(str::is_empty))
-                    {
-                        return Err(invalid_params(
-                            "agent_id must be a nonempty string and requires catalog_card",
+                    if params.get("catalog").is_some() || params.get("catalog_card").is_some() {
+                        return Err(OpError::new(
+                            "catalog_registration_moved",
+                            "catalog flows now come from the install target",
                         ));
                     }
+                    let p: Register = serde_json::from_value(params).map_err(invalid_params)?;
                     Ok((registrar, p))
                 })()
                 .map_err(|error| add_persona_if_sent(error, sent_persona))?;
-                // Resolve the catalog card before registration takes a store
-                // lock. Provider declarations must have usable card proof.
-                let requested_card = p.catalog_card.is_some();
-                let proof = p
-                    .catalog_card
-                    .and_then(|source| self.read_catalog_card(source, p.agent_id.clone()));
-                let card = requested_card.then_some(CatalogCardRegistration {
-                    agent_id: p.agent_id.as_deref(),
-                    proof: proof.as_ref(),
-                });
                 let registered = self
                     .rt
-                    .register_package_with_catalog_card(
+                    .register_package_with_persona(
                         registrar,
                         &p.script,
                         &p.manifest,
-                        p.catalog.as_ref(),
                         p.persona
                             .as_ref()
                             .map(|persona| PersonaIntake::read(persona, &self.install_settings)),
-                        card,
                     )
                     .map_err(|e| self.package_request_error(e, sent_persona))?;
                 self.rt
                     .recheck_moved_flows_after(None, Some(&registered.package));
-                let filing = if let Some(card_id) = registered.scoped_catalog_card_id {
-                    self.install_filer
-                        .finish_filing(
-                            InstallKind::Package,
-                            &registered.package,
-                            registered.version,
-                            &registered.code_hash,
-                            registered.new,
-                            Filing::Approved {
-                                card: None,
-                                approval: json!({"kind":"catalog_card","card_id":card_id}),
-                            },
-                        )
-                        .map(|mut reply| {
-                            reply
-                                .as_object_mut()
-                                .expect("install reply is an object")
-                                .remove("flow_id");
-                            reply["package"] = json!(registered.package);
-                            reply
-                        })
-                } else {
-                    self.file_package_card_inner(
-                        &registered.package,
-                        registered.version,
-                        &registered.code_hash,
-                        registered.new,
-                        registered.validated_for_card,
-                    )
-                };
+                let filing = self.file_package_card_inner(
+                    &registered.package,
+                    registered.version,
+                    &registered.code_hash,
+                    registered.new,
+                    registered.validated_for_card,
+                );
                 let Some(mut status) = registered.persona else {
                     return filing;
                 };
@@ -2908,13 +2855,18 @@ mod catalog_status_tests {
         assert_eq!(error.code, "invalid_params");
         assert!(error.detail.is_none());
 
-        let catalog = serde_json::from_value(json!({
-            "install_id":"watch-v1","name":"@example/watch","version":"1.0.0","abilities":[]
-        }))
-        .unwrap();
         module
             .rt
-            .register_package_with_catalog("return 1;", &manifest("watch"), Some(&catalog))
+            .register_package("return 1;", &manifest("watch"))
+            .unwrap();
+        module
+            .rt
+            .seed_legacy_package_catalog(
+                "watch",
+                1,
+                "watch-v1",
+                &json!({"name":"@example/watch","version":"1.0.0","abilities":[]}),
+            )
             .unwrap();
         let mut approval = report.clone();
         approval["state"] = json!("approved");
@@ -2952,11 +2904,11 @@ mod catalog_status_tests {
         ));
         let pack = &bound["pack"];
         let package = "example--hello-flow";
-        let catalog = serde_json::from_value(json!({
-            "install_id":pack["install_id"],"name":pack["name"],
-            "version":pack["version"],"abilities":pack["abilities"]
-        }))
-        .unwrap();
+        let catalog_for = |semver: &str| {
+            json!({
+               "name": pack["name"], "version": semver, "abilities": pack["abilities"]
+            })
+        };
         let manifest = json!({
             "id":package,"version":3,"purpose":"Verify status projection",
             "explanation":"Exercise status reads after local package registration.",
@@ -2964,10 +2916,19 @@ mod catalog_status_tests {
         });
         module
             .rt
-            .register_package_with_catalog("return 1;", &manifest.to_string(), Some(&catalog))
+            .register_package("return 1;", &manifest.to_string())
             .unwrap();
-        // Only the hash is supplied by the sample's stored version. The
-        // registration, approval and every report use Basal's writing paths.
+        module
+            .rt
+            .seed_legacy_package_catalog(
+                package,
+                3,
+                pack["install_id"].as_str().unwrap(),
+                &catalog_for(pack["version"].as_str().unwrap()),
+            )
+            .unwrap();
+        // Use the sample's hash and retired catalog metadata. The approval and
+        // every status report still go through Basal's writing paths.
         let hex = bound["code_hash"].as_str().unwrap();
         let hash: Vec<_> = (0..hex.len())
             .step_by(2)
@@ -3079,22 +3040,18 @@ mod catalog_status_tests {
             })
             .to_string()
         };
-        let catalog_for = |install_id: &str, semver: &str| {
-            serde_json::from_value(json!({
-                "install_id": install_id, "name": pack["name"],
-                "version": semver, "abilities": pack["abilities"]
-            }))
-            .unwrap()
-        };
         for (version, install_id, semver) in [
             (4, "install-example--hello-flow-4", "1.0.1"),
             (5, "install-example--hello-flow-5", "1.0.2"),
             (6, "install-example--hello-flow-6", "1.0.3"),
         ] {
-            let catalog = catalog_for(install_id, semver);
             module
                 .rt
-                .register_package_with_catalog("return 1;", &manifest_for(version), Some(&catalog))
+                .register_package("return 1;", &manifest_for(version))
+                .unwrap();
+            module
+                .rt
+                .seed_legacy_package_catalog(package, version, install_id, &catalog_for(semver))
                 .unwrap();
         }
         let file_card = |version: u32, dedup: &str, request_id: &str| {

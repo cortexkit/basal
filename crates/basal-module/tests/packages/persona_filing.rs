@@ -152,7 +152,6 @@ fn persona_off_filing_recovers_two_versions_after_the_on_commit() {
         ),
         SCRIPT,
         &v3.to_string(),
-        None,
         Some(basal_core::install_policy::PersonaIntake::read(
             &p,
             module.install_settings_for_test(),

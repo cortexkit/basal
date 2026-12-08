@@ -412,7 +412,7 @@ fn version_filing(
     let sql = match kind {
         InstallKind::Flow => {
             "SELECT i.code_hash,i.author,i.install_id,i.approval_kind,i.approval_rule,\
-             f.approved_version,i.revoked_at IS NOT NULL,i.state='approved' OR i.approved_at IS NOT NULL, i.state='superseded',0,NULL,NULL \
+             f.approved_version,i.revoked_at IS NOT NULL,i.state='approved' OR i.approved_at IS NOT NULL, i.state='superseded',0,NULL \
             FROM installs i JOIN flows f USING(flow_id) WHERE i.flow_id=?1 AND i.version=?2"
         }
         InstallKind::Package => {
@@ -421,9 +421,7 @@ fn version_filing(
              CASE WHEN approval_kind='policy' AND approval_rule='persona' AND EXISTS (
                  SELECT 1 FROM package_personas p WHERE p.package=a.package AND p.version=a.version
              ) THEN 'persona' ELSE approval_kind END,approval_rule,\
-              NULL,state='revoked',state='approved',0,state='declined',attempt, \
-              (SELECT card_id FROM package_catalog_card_approvals c \
-               WHERE c.package=a.package AND c.version=a.version AND c.agent_id='') \
+               NULL,state='revoked',state='approved',0,state='declined',attempt \
              FROM package_approvals a WHERE package=?1 AND version=?2"
         }
     };
@@ -440,7 +438,6 @@ fn version_filing(
             let revoked = row.get(6)?;
             let declined = row.get(9)?;
             let attempt = row.get(10)?;
-            let catalog_card: Option<String> = row.get(11)?;
             Ok(crate::model::digest(hash).map(|hash| VersionFiling {
                 hash,
                 author,
@@ -448,9 +445,6 @@ fn version_filing(
                 approval: approved.then(|| match approval_kind.as_deref() {
                     Some("persona") => json!({"kind":"persona"}),
                     Some("policy") => json!({"kind":"policy","rule":approval_rule}),
-                    Some("card") if catalog_card.is_some() => {
-                        json!({"kind":"catalog_card","card_id":catalog_card})
-                    }
                     Some("card") => json!({"kind":"card"}),
                     Some("import") => json!({"kind":"import"}),
                     _ => json!({"kind":"unknown"}),

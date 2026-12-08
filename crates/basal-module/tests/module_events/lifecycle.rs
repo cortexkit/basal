@@ -754,11 +754,15 @@ mod version_events {
         manifest["params"] = json!({"note":{"type":"string","max_bytes":4096}});
         manifest["template"] = json!({"max_per_agent":4,"max_lifetime":"1d"});
         manifest["sinks"][0]["agent"] = json!("$self");
-        let registration = serde_json::from_value(json!({
-            "install_id":"watch-install", "name":"@example/watch", "version":"1.0.0", "abilities":[],
-        })).unwrap();
-        rt.register_package_with_catalog("return 1;", &manifest.to_string(), Some(&registration))
+        rt.register_package("return 1;", &manifest.to_string())
             .unwrap();
+        rt.seed_legacy_package_catalog(
+            "watch",
+            1,
+            "watch-install",
+            &json!({"name":"@example/watch","version":"1.0.0","abilities":[]}),
+        )
+        .unwrap();
         rt.approve_package_fixture("watch", 1).unwrap();
         let events = pending(rt);
         assert_eq!(
@@ -826,7 +830,7 @@ mod version_events {
         let rt = &f.module.rt;
         let mut manifest = common::events_manifest("pack");
         manifest["sinks"][0]["agent"] = json!("$self");
-        rt.register_package_with_catalog("return 1;", &manifest.to_string(), None)
+        rt.register_package("return 1;", &manifest.to_string())
             .unwrap();
         // Legacy instances already carried the parent's version before local
         // approvals existed. A pending parent now holds their work.

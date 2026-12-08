@@ -1879,7 +1879,6 @@ fn revoke_package(
     for id in instances {
         revoke_instance(tx, &id, version, reason, now_ms)?;
     }
-    crate::secret_revocation::enqueue_catalog_package(tx, package, version, now_ms)?;
     Ok(true)
 }
 

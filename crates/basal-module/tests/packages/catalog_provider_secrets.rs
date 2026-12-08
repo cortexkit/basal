@@ -1,7 +1,6 @@
 use super::{
-    BasalCards, EntorhinalStatusStandIn, Fixture, MockCatalog, OTHER, OWNER, Options, SCRIPT,
-    WireError, answer, catalog_hosts, ensure, facts, fixture, manifest, preview_input, request,
-    setup,
+    BasalCards, EntorhinalStatusStandIn, Fixture, MockCatalog, OWNER, Options, SCRIPT, WireError,
+    catalog_hosts, fixture, manifest, preview_input, request, setup,
 };
 use basal_host::builtins::BuiltinHost;
 use basal_host::{CallClass, CallRequest, CompletionSink, Dispatched, Host, TransportError};
@@ -71,15 +70,26 @@ fn provider_intake_distinguishes_catalog_and_own_secrets() {
         (&named, "secret_name_not_allowed_in_catalog"),
         (&credential, "secret_credential_not_allowed_in_catalog"),
     ] {
-        for (op, input) in [
-            (
+        assert_eq!(
+            call(
+                &f,
                 "flow.card_preview",
-                connect(preview_input(manifest, Some(OWNER))),
-            ),
-            ("package.register", register_input(manifest, Some(OWNER))),
-        ] {
-            assert_eq!(call(&f, op, input).unwrap_err().code, code);
-        }
+                connect(preview_input(manifest, Some(OWNER)))
+            )
+            .unwrap_err()
+            .code,
+            code
+        );
+        assert_eq!(
+            call(
+                &f,
+                "package.register",
+                register_input(manifest, Some(OWNER))
+            )
+            .unwrap_err()
+            .code,
+            "catalog_registration_moved"
+        );
     }
     let mut catalog_without_card = register_input(&provider, None);
     catalog_without_card
@@ -90,17 +100,18 @@ fn provider_intake_distinguishes_catalog_and_own_secrets() {
         call(&f, "package.register", catalog_without_card)
             .unwrap_err()
             .code,
-        "secrets_require_flow_install"
+        "catalog_registration_moved"
     );
-    for (op, input) in [
-        ("flow.card_preview", connect(preview_input(&provider, None))),
-        ("package.register", register_input(&provider, None)),
-    ] {
-        assert_eq!(
-            call(&f, op, input).unwrap_err().code,
-            "secret_requires_agent"
-        );
-    }
+    assert_eq!(
+        call(
+            &f,
+            "flow.card_preview",
+            connect(preview_input(&provider, None))
+        )
+        .unwrap_err()
+        .code,
+        "secret_requires_agent"
+    );
     for bad in ["UpperCase", "-first", "naïve", "", &"a".repeat(65)] {
         let mut m = provider.clone();
         m["secrets"][0]["provider"] = json!(bad);
@@ -132,7 +143,7 @@ fn provider_intake_distinguishes_catalog_and_own_secrets() {
         )
         .unwrap_err()
         .code,
-        "version_not_approved"
+        "catalog_registration_moved"
     );
     assert!(f.module.rt.get_package("dark-wake", 1).is_err());
 
@@ -305,32 +316,6 @@ fn provider_batch_preview_validates_install_ids_per_flow() {
         call(&f, "flow.card_preview", json!({"flows":[flow]})).unwrap();
     }
 }
-
-fn preview_and_register(
-    f: &Fixture,
-    status: &EntorhinalStatusStandIn,
-    m: &Value,
-    agent: &str,
-    script: &str,
-) -> Value {
-    status
-        .2
-        .lock()
-        .unwrap()
-        .push_back(Ok(json!({"status":"pending"})));
-    let mut preview = connect(preview_input(m, Some(agent)));
-    preview["script"] = json!(script);
-    let preview = call(f, "flow.card_preview", preview).unwrap();
-    *status.0.lock().unwrap() = Some(answer("approved", preview["card_facts"].clone()));
-    let mut register = register_input(m, Some(agent));
-    register["script"] = json!(script);
-    let outcome = call(f, "package.register", register).unwrap();
-    assert_eq!(outcome["approval"]["kind"], "catalog_card");
-    assert!(outcome["card_id"].is_null());
-    assert!(status.2.lock().unwrap().is_empty());
-    status.1.lock().unwrap().pop().unwrap()["flow"].clone()
-}
-
 fn instance_install(f: &Fixture, owner: &str, version: u32) -> (String, String) {
     f.module
         .rt
@@ -345,69 +330,11 @@ fn instance_install(f: &Fixture, owner: &str, version: u32) -> (String, String) 
         })
         .unwrap()
 }
-
 #[test]
-fn provider_statement_identity_matches_run_identity_and_revokes() {
-    let (f, status, cards) = setup("provider-identity");
-    let m = provider_manifest(1);
-    let owner = preview_and_register(&f, &status, &m, OWNER, SCRIPT);
-    assert_eq!(ensure(&f, OTHER).unwrap_err().code, "version_pending");
-    let other = preview_and_register(&f, &status, &m, OTHER, SCRIPT);
-    for (agent, identity) in [(OWNER, &owner), (OTHER, &other)] {
-        let installed = ensure(&f, agent).unwrap();
-        let (flow_id, install_id) = instance_install(&f, agent, 1);
-        assert_eq!(identity["flow_id"], installed["flow_id"]);
-        assert_eq!(identity["flow_id"], flow_id);
-        assert_eq!(identity["install_id"], install_id);
-        assert_eq!(identity["code_hash"], facts(&m, Some(agent))["code_hash"]);
-    }
-    assert_ne!(owner["install_id"], other["install_id"]);
-
-    let second = preview_and_register(&f, &status, &provider_manifest(2), OWNER, SCRIPT);
-    assert_eq!(second["flow_id"], owner["flow_id"]);
-    assert_ne!(second["install_id"], owner["install_id"]);
-    for version in [1, 2] {
-        assert!(
-            f.module
-                .rt
-                .report_package_catalog_status(
-                    "dark-wake",
-                    version,
-                    basal_core::packages::CatalogPinState::Revoked,
-                    3,
-                    None,
-                )
-                .unwrap()
-        );
-    }
-    let mut revoked: Vec<String> = f
-        .module
-        .rt
-        .store()
-        .read(|conn| {
-            Ok(conn
-                .prepare(
-                    "SELECT json_extract(body, '$.request.flow_install_id') FROM outbox
-                         WHERE kind='secret.revoke_flow_grants'",
-                )?
-                .query_map([], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?)
-        })
-        .unwrap();
-    revoked.sort_unstable();
-    let mut expected =
-        [owner, other, second].map(|flow| flow["install_id"].as_str().unwrap().to_owned());
-    expected.sort_unstable();
-    assert_eq!(revoked, expected);
-    assert!(cards.0.lock().unwrap().is_empty());
-}
-
-#[test]
-fn catalog_without_secrets_preserves_existing_install_id_rules() {
-    let (f, status, _) = setup("catalog-no-secret-identity");
+fn ordinary_package_and_its_instance_get_distinct_install_ids() {
+    let (f, _, _) = setup("package-no-secret-identity");
     let m = manifest(1);
-    *status.0.lock().unwrap() = Some(answer("approved", facts(&m, Some(OWNER))));
-    call(&f, "package.register", register_input(&m, Some(OWNER))).unwrap();
+    call(&f, "package.register", request(&m, None, false)).unwrap();
     let package_install: String = f
         .module
         .rt
@@ -420,19 +347,17 @@ fn catalog_without_secrets_preserves_existing_install_id_rules() {
             )?)
         })
         .unwrap();
-    assert_eq!(package_install, INSTALL_ID);
-    ensure(&f, OWNER).unwrap();
+    assert_eq!(package_install.len(), 32);
+    assert!(package_install.bytes().all(|b| b.is_ascii_hexdigit()));
+    f.module.rt.approve_package_fixture("dark-wake", 1).unwrap();
+    f.module
+        .rt
+        .ensure_instance("dark-wake", 1, OWNER, 1)
+        .unwrap();
     let (_, id) = instance_install(&f, OWNER, 1);
     assert_eq!(id.len(), 32);
     assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
-    use basal_core::packages::{provider_instance_install_id, provider_package_install_id};
-    assert_ne!(
-        id,
-        provider_instance_install_id(
-            &provider_package_install_id(INSTALL_ID, "dark-wake", 1),
-            OWNER
-        )
-    );
+    assert_ne!(id, package_install);
 }
 
 struct RefusingVault {
@@ -484,6 +409,8 @@ impl Host for RefusingVault {
 
 #[test]
 fn provider_secret_refusals_reach_script_without_a_card() {
+    use basal_core::test_support::seed_stored_version;
+
     let codes = ["needs_connect", "approval_required"];
     let vault = Arc::new(RefusingVault {
         codes: Mutex::new(codes.into()),
@@ -503,9 +430,16 @@ fn provider_secret_refusals_reach_script_without_a_card() {
         },
     );
     let script = "return await net.fetch('https://api.github.com/repos/example', {secret:'github'}).catch(error => [error.code, error.data.code]);";
-    let identity = preview_and_register(&f, &status, &provider_manifest(1), OWNER, script);
-    let copy = ensure(&f, OWNER).unwrap();
-    let flow_id = copy["flow_id"].as_str().unwrap();
+    let flow_id = "dark-wake";
+    let m = json!({
+        "id":flow_id,"version":1,"purpose":"Test provider vault refusals",
+        "explanation":"Checks the refusal reported to a script after vault dispatch.",
+        "trigger":{"schedule":{"interval":"1h"}},
+        "net":{"fetch":[{"host":"api.github.com","methods":["GET"]}]},
+        "secrets":[provider_secret("github")]
+    });
+    let hash = seed_stored_version(&f.module.rt, script, &m.to_string(), false).unwrap();
+    let hash = basal_core::ids::hex(&hash);
     for code in codes {
         let run = crate::common::admit(&f, flow_id, code);
         f.module.engine.run_until_idle(20).unwrap();
@@ -523,9 +457,9 @@ fn provider_secret_refusals_reach_script_without_a_card() {
     }
     let calls = vault.calls.lock().unwrap();
     assert_eq!(calls.len(), 2);
-    for (flow, hash, params) in calls.iter() {
-        assert_eq!(identity["flow_id"], *flow);
-        assert_eq!(identity["code_hash"], *hash);
+    for (flow, stamped_hash, params) in calls.iter() {
+        assert_eq!(flow, flow_id);
+        assert_eq!(stamped_hash, &hash);
         assert_eq!(
             params,
             &json!({"provider":"github","method":"GET",

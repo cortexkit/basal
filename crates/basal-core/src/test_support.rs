@@ -92,11 +92,35 @@ impl crate::Runtime {
         script: &str,
         text: &str,
     ) -> Result<serde_json::Value, crate::packages::PackageError> {
-        let row = self.register_package_with_catalog(script, text, None)?;
+        use crate::packages::{PackageReconciler, PackageRegistrar};
+        let row = self.register_package_as(
+            PackageRegistrar::Reconciler(PackageReconciler::Core),
+            script,
+            text,
+        )?;
         self.approve_package_fixture(&row.package, row.version)?;
         Ok(
             serde_json::json!({"package": row.package,"version": row.version,"code_hash":crate::ids::hex(&row.code_hash),"new": row.new}),
         )
+    }
+
+    /// Seeds the retired catalog metadata for tests of legacy status projection.
+    pub fn seed_legacy_package_catalog(
+        &self,
+        package: &str,
+        version: u32,
+        install_id: &str,
+        values: &serde_json::Value,
+    ) -> crate::Result<()> {
+        self.store().write(|tx| {
+            let rows = tx.execute(
+                "UPDATE package_approvals SET install_id=?3,catalog_values=?4
+                 WHERE package=?1 AND version=?2",
+                rusqlite::params![package, version, install_id, values.to_string()],
+            )?;
+            assert_eq!(rows, 1, "fixture has no {package} v{version}");
+            Ok(())
+        })
     }
 
     pub fn approve_package_fixture(&self, id: &str, version: u32) -> crate::Result<()> {

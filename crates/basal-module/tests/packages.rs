@@ -577,31 +577,29 @@ fn register_params(manifest: &Value) -> Value {
 }
 
 #[test]
-fn package_gate_registers_catalog_identity_and_approves_versions_independently() {
+fn package_gate_approves_package_versions_independently() {
     let f = setup("package-gate-registration");
     let v2 = manifest(2);
-    let mut params = register_params(&v2);
-    params["catalog"] =
-        json!({"install_id":"pin-one","name":"demo","version":"2.0.0","abilities":[]});
+    let params = register_params(&v2);
+    let legacy = |p: &Value| {
+        let mut p = p.clone();
+        p["catalog"] =
+            json!({"install_id":"pin-one","name":"demo","version":"2.0.0","abilities":[]});
+        p
+    };
     let call = |caller, params| f.module.handle(caller, "package.register", params);
     assert_eq!(
-        call(&Caller::Operator, params.clone()).unwrap_err().code,
-        "invalid_params"
-    );
-    let mut bad_ability = params.clone();
-    bad_ability["catalog"]["abilities"] = json!(["not-declared"]);
-    assert_eq!(
-        call(&Caller::Core, bad_ability).unwrap_err().code,
-        "invalid_params"
+        call(&Caller::Operator, legacy(&params)).unwrap_err().code,
+        "catalog_registration_moved"
     );
     assert_eq!(count(&f, "package_versions"), 0);
     let first = call(&Caller::Core, params.clone()).unwrap();
     assert_eq!(first["outcome"], "card_raised");
-    assert_eq!(first["install_id"], "pin-one");
     assert_eq!(first["new"], true);
     let card = first["card_id"].as_str().unwrap();
     let repeat = call(&Caller::Core, params.clone()).unwrap();
     assert_eq!(repeat["card_id"], card);
+    assert_eq!(repeat["install_id"], first["install_id"]);
     assert_eq!(repeat["new"], false);
     assert_eq!(f.consent.raise_count(card), 1);
     assert!(
@@ -612,30 +610,17 @@ fn package_gate_registers_catalog_identity_and_approves_versions_independently()
         call(&Caller::Core, params.clone()).unwrap()["outcome"],
         "approved"
     );
-    let mut different = params.clone();
-    different["catalog"]["name"] = json!("another");
     assert_eq!(
-        call(&Caller::Core, different).unwrap_err().code,
-        "catalog_conflict"
+        call(&Caller::Core, legacy(&params)).unwrap_err().code,
+        "catalog_registration_moved"
     );
 
     let mut v1 = v2;
     v1["version"] = json!(1);
-    let mut duplicate = register_params(&v1);
-    duplicate["catalog"] = params["catalog"].clone();
-    assert_eq!(
-        call(&Caller::Core, duplicate.clone()).unwrap_err().code,
-        "catalog_conflict"
-    );
     // An older version still gets its own decision after the newer version is approved.
     let older = call(&Caller::Operator, register_params(&v1)).unwrap();
     assert_eq!(older["outcome"], "card_raised");
     assert_ne!(older["install_id"], first["install_id"]);
-    duplicate["catalog"]["install_id"] = older["install_id"].clone();
-    assert_eq!(
-        call(&Caller::Core, duplicate).unwrap_err().code,
-        "catalog_conflict"
-    );
     assert!(f.consent.decide(
         older["card_id"].as_str().unwrap(),
         basal_host::CardDecision::Approve,

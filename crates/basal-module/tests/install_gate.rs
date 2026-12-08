@@ -397,12 +397,18 @@ fn catalog_instance(tag: &str) -> (common::Fixture, String) {
     let manifest = json!({"id":"hold-parent","version":1,"purpose":"Check a local catalog hold",
         "explanation":"A held package delays the run without disabling its instance.",
         "trigger":{"schedule":{"interval":"1h"}}});
-    let catalog = serde_json::from_value(json!({"install_id":"hold-parent-v1",
-        "name":"@example/hold-parent","version":"1.0.0","abilities":[]}))
-    .unwrap();
     f.module
         .rt
-        .register_package_with_catalog(SCRIPT, &manifest.to_string(), Some(&catalog))
+        .register_package(SCRIPT, &manifest.to_string())
+        .unwrap();
+    f.module
+        .rt
+        .seed_legacy_package_catalog(
+            "hold-parent",
+            1,
+            "hold-parent-v1",
+            &json!({"name":"@example/hold-parent","version":"1.0.0","abilities":[]}),
+        )
         .unwrap();
     f.module
         .rt

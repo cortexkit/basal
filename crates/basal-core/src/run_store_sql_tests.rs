@@ -143,9 +143,9 @@ fn retired_pack_table_is_dropped_on_upgrade_and_not_recreated() {
         .unwrap();
     drop(old);
 
-    let check = |store: &Store| {
+    let check = |store: &cortexkit_store::SqliteStore| {
         store
-            .read(|conn| {
+            .with_conn(|conn| {
                 let objects: i64 = conn.query_row(
                     "SELECT COUNT(*) FROM sqlite_schema
                      WHERE tbl_name='package_pack_bindings' OR sql LIKE '%package_pack_bindings%'",
@@ -167,16 +167,197 @@ fn retired_pack_table_is_dropped_on_upgrade_and_not_recreated() {
                     ("return 1".into(), "approved".into(), "approved-card".into())
                 );
                 conn.pragma_query_value(None, "schema_version", |r| r.get::<_, i64>(0))
-                    .map_err(Into::into)
             })
             .unwrap()
     };
+    // The following migration refuses this fixture's scoped approval, so stop
+    // at v70 to verify what the pack-binding migration itself preserves.
+    let upgrade = || {
+        let store = cortexkit_store::open_sqlite(&descriptor).unwrap();
+        let v70 = &MIGRATIONS[..MIGRATIONS.partition_point(|m| m.version <= 70)];
+        assert_eq!(
+            store
+                .migrate(crate::schema::NAMESPACE, v70)
+                .unwrap()
+                .recorded,
+            70
+        );
+        check(&store)
+    };
+    let schema_cookie = upgrade();
+    assert_eq!(upgrade(), schema_cookie);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn populated_v70(path: &std::path::Path) -> Connection {
+    use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
+
+    crate::sqlite::initialize().unwrap();
+    let old = cortexkit_store::open_sqlite(&StorageDescriptor {
+        module_id: "basal".into(),
+        storage_namespace: "core".into(),
+        isolation: Isolation::Module,
+        backend: StorageBackend::Sqlite {
+            path: path.to_string_lossy().into_owned(),
+        },
+    })
+    .unwrap();
+    let chain = &MIGRATIONS[..MIGRATIONS.partition_point(|m| m.version <= 70)];
+    assert_eq!(
+        old.migrate(crate::schema::NAMESPACE, chain)
+            .unwrap()
+            .recorded,
+        70
+    );
+    old.with_conn(|c| {
+        c.execute_batch(
+            "INSERT INTO meta(key,value) VALUES ('store_id','0123456789abcdef');
+             INSERT INTO package_versions(package,version,script,manifest,code_hash,registered_at)
+             VALUES ('watch',1,'return 1','{}',zeroblob(32),9), ('watch',2,'return 2','{}',zeroblob(32),10),
+                    ('other',1,'return 3','{}',zeroblob(32),11);
+             INSERT INTO package_approvals(package,version,code_hash,state,install_id)
+             VALUES ('watch',1,zeroblob(32),'approved','watch-v1'),
+                    ('watch',2,zeroblob(32),'pending','watch-v2'),
+                    ('other',1,zeroblob(32),'approved','other-v1');
+             INSERT INTO flows(flow_id,owner,created_at,approved_version,package)
+             VALUES ('watch_copy','agent',15,1,'watch'), ('other_copy','agent',16,1,'other');",
+        )
+    })
+    .unwrap();
+    drop(old);
+    crate::sqlite::open(path).unwrap()
+}
+
+fn schema_number(conn: &Connection) -> i64 {
+    conn.query_row(
+        "SELECT max(version) FROM cortexkit_schema_version",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+fn store_contents(conn: &Connection) -> BTreeMap<String, Vec<Vec<rusqlite::types::Value>>> {
+    let names = conn
+        .prepare(
+            "SELECT name FROM sqlite_schema WHERE type='table' AND name<>'cortexkit_fence' ORDER BY name",
+        )
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    // The shared store advances its writer lease on reopen. Compare the schema
+    // and migrated data, not the lease counter.
+    names
+        .into_iter()
+        .chain(["sqlite_schema".into()])
+        .map(|name| {
+            let quoted = name.replace('"', "\"\"");
+            let mut query = conn
+                .prepare(&format!("SELECT * FROM \"{quoted}\""))
+                .unwrap();
+            let columns = query.column_count();
+            let rows = query
+                .query_map([], |r| (0..columns).map(|i| r.get(i)).collect())
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            (name, rows)
+        })
+        .collect()
+}
+
+#[test]
+fn catalog_migration_71_refuses_scoped_approval_unchanged() {
+    assert_catalog_migration_refusal(
+        "scoped-approval",
+        "INSERT INTO package_catalog_card_approvals(package,version,agent_id,card_id)
+         VALUES ('watch',1,'agent','approved-card');",
+        "legacy catalog data prevents migration 71: package_catalog_card_approvals=1",
+    );
+}
+
+#[test]
+fn catalog_migration_71_refuses_legacy_version_without_scoped_approval_unchanged() {
+    assert_catalog_migration_refusal(
+        "legacy-version",
+        "UPDATE package_approvals SET catalog_values='{}' WHERE package='watch' AND version=1;",
+        "legacy catalog data prevents migration 71: package_approvals=1, package_versions=2, flows=1",
+    );
+}
+
+fn assert_catalog_migration_refusal(tag: &str, seed: &str, message: &str) {
+    let dir = crate::test_support::timestamp_scratch("catalog-migration", tag);
+    let path = dir.join("core.db");
+    let observer = populated_v70(&path);
+    observer.execute_batch(seed).unwrap();
+    let before = store_contents(&observer);
+    let Err(error) = Store::open(&path, Durability::throwaway()) else {
+        panic!("migration accepted legacy catalog data");
+    };
+    assert!(error.to_string().contains(message), "{error}");
+    assert_eq!(schema_number(&observer), 70);
+    assert_eq!(
+        store_contents(&observer),
+        before,
+        "refusal changed the store"
+    );
+    drop(observer);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn catalog_migration_71_upgrades_populated_store_and_reopens_unchanged() {
+    let dir = crate::test_support::timestamp_scratch("catalog-migration", "ordinary");
+    let path = dir.join("core.db");
+    let observer = populated_v70(&path);
     let store = Store::open(&path, Durability::throwaway()).unwrap();
-    let schema_cookie = check(&store);
+    assert_eq!(schema_number(&observer), 71);
+    let objects = observer
+        .prepare("SELECT name FROM sqlite_schema WHERE type='table' AND (name LIKE 'catalog_%' OR name='package_catalog_card_approvals') ORDER BY name")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        objects,
+        [
+            "catalog_copies",
+            "catalog_copy_cards",
+            "catalog_copy_history",
+            "catalog_ensure_generations",
+            "catalog_generation",
+            "catalog_installs",
+            "catalog_run_installs",
+            "catalog_tool_policies",
+            "catalog_use_calls"
+        ]
+    );
+    let ordinary: (String, String, String, u32) = observer
+        .query_row(
+            "SELECT v.script,a.state,a.install_id,f.approved_version FROM package_versions v
+         JOIN package_approvals a USING(package,version) JOIN flows f ON f.package=v.package
+         WHERE f.flow_id='watch_copy' AND v.version=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        ordinary,
+        ("return 1".into(), "approved".into(), "watch-v1".into(), 1)
+    );
     drop(store);
-    let store = Store::open(&path, Durability::throwaway()).unwrap();
-    assert_eq!(check(&store), schema_cookie);
-    drop(store);
+    let before = store_contents(&observer);
+    let reopened = Store::open(&path, Durability::throwaway()).unwrap();
+    assert_eq!(
+        store_contents(&observer),
+        before,
+        "reopen changed the store"
+    );
+    drop(reopened);
+    drop(observer);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
