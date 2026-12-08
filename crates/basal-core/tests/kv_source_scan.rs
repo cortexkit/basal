@@ -501,9 +501,12 @@ impl Scan {
         }
         // These exact write-only statements are not readers. Do not exempt their
         // files: a SELECT added to an epoch reset or migration still needs review.
-        if (path.ends_with("basal-core/src/state_epoch.rs")
-            && function == "reset"
-            && words == ["delete", "from", "kv", "where", "flow_id", "1"])
+        // Detaching a catalog copy discards its stored values in the same
+        // transaction that captures its runs; their overlays drain before the
+        // removal is acknowledged.
+        if ((path.ends_with("basal-core/src/state_epoch.rs") && function == "reset")
+            || (path.ends_with("basal-core/src/catalog_copies.rs") && function == "detach_copy"))
+            && words == ["delete", "from", "kv", "where", "flow_id", "1"]
             || (path.ends_with("basal-core/src/run_cutover/schema.rs")
                 && token.text.contains("CREATE TABLE kv (")
                 && words.iter().filter(|word| word.as_str() == "kv").count() == 1)

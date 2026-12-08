@@ -841,6 +841,10 @@ async fn basal_tool_provider_conforms_for_declared_capabilities() {
         [
             "catalog_disabled_tool_absent",
             "call_disabled_tool_refused_by_name",
+            // Conformance 0.15.37 cases for catalog text overrides, a capability
+            // Basal doesn't declare.
+            "catalog_text_override_applied",
+            "catalog_text_override_refused",
             "late_results_cursor_round_trip",
             "late_results_ack",
             "crash_after_prepared_not_started",
