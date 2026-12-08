@@ -579,7 +579,7 @@ async fn body_retention_starts_at_ack_and_never_prunes_unpublished_rows() {
 fn manifest_declares_all_lifecycle_events_and_query_operations() {
     let m = serde_json::to_value(basal_module::manifest::manifest()).unwrap();
     let events = m["events"].as_array().unwrap();
-    assert_eq!(events.len(), 6);
+    assert_eq!(events.len(), 7);
     for name in [
         "flow_instance_created",
         "flow_instance_extended",
@@ -597,6 +597,11 @@ fn manifest_declares_all_lifecycle_events_and_query_operations() {
         .unwrap();
     assert_eq!(version_changed["version"], 1);
     assert_eq!(version_changed["headers"], json!(["flow_id", "seq"]));
+    let copy_changed = events
+        .iter()
+        .find(|e| e["name"] == "flow_copy_changed")
+        .unwrap();
+    assert_eq!(copy_changed["version"], 1);
     for name in [
         "events_get",
         "flow.instance.live",
