@@ -445,8 +445,8 @@ provider refusal reason stays `pending`; one without a reason is `declined`.
 Revoked versions return `revoked` without approval provenance.
 
 An instance reflects its parent's version, except that its own revocation
-also makes it `revoked`. Catalog versions include `pack` from registration and
-`catalog` if a report supplied it. A fresh report clears `catalog`. See the
+also makes it `revoked`. Catalog versions include `catalog` if a report
+supplied it. A fresh report clears `catalog`. See the
 [wire samples](../test-vectors/flow-install-status-v1/). Basal advertises the
 `flow-approvals/v1` capability in the daemon catalog.
 

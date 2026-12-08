@@ -78,7 +78,7 @@ fn package_status(
                 CASE WHEN a.approval_kind='policy' AND a.approval_rule='persona' AND EXISTS (
                     SELECT 1 FROM package_personas p WHERE p.package=a.package AND p.version=a.version
                 ) THEN 'persona' ELSE a.approval_kind END,a.approval_rule,c.state,c.rejected_reason,
-                a.version,a.catalog_held,a.catalog_values,a.catalog,a.install_id
+                a.catalog_held,a.catalog
          FROM package_approvals a LEFT JOIN package_cards c USING(package,version)
          WHERE a.package=?1 AND (?2 IS NULL OR a.version=?2)
          ORDER BY (a.state='approved') DESC,a.version DESC LIMIT 1",
@@ -86,26 +86,16 @@ fn package_status(
             |row| {
                 Ok((
                     VersionStatus::read(row)?,
-                    row.get::<_, u32>(6)?,
-                    row.get(7)?,
-                    row.get::<_, Option<String>>(8)?,
-                    row.get::<_, Option<String>>(9)?,
-                    row.get::<_, Option<String>>(10)?,
+                    row.get(6)?,
+                    row.get::<_, Option<String>>(7)?,
                 ))
             },
         )
         .optional()?;
-    let Some((status, version, held, values, catalog, install_id)) = stored else {
+    let Some((status, held, catalog)) = stored else {
         return Ok(None);
     };
     let mut reply = status.reply(instance_revoked, held)?;
-    if let Some(values) = values {
-        // The integer version distinguishes Basal's code from the catalog semver.
-        let mut pack = parse_catalog(&values)?;
-        pack["flow_version"] = json!(version);
-        pack["install_id"] = json!(install_id);
-        reply["pack"] = pack;
-    }
     if let Some(catalog) = catalog {
         reply["catalog"] = parse_catalog(&catalog)?;
     }

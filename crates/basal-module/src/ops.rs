@@ -3080,33 +3080,10 @@ mod catalog_status_tests {
     #[test]
     fn catalog_status_round_trips_through_install_status_with_pinned_samples() {
         let (module, dir) = fixture("install-status-wire");
-        let parse = |sample| serde_json::from_str::<Value>(sample).unwrap();
-        let bound = parse(include_str!(
-            "../../../test-vectors/flow-install-status-v1/bound.json"
-        ));
-        let held = parse(include_str!(
-            "../../../test-vectors/flow-install-status-v1/held.json"
-        ));
-        let revoked = parse(include_str!(
-            "../../../test-vectors/flow-install-status-v1/revoked.json"
-        ));
-        let unknown = parse(include_str!(
-            "../../../test-vectors/flow-install-status-v1/unknown.json"
-        ));
-        let pending_sample = parse(include_str!(
-            "../../../test-vectors/flow-install-status-v1/pending.json"
-        ));
-        let declined_sample = parse(include_str!(
-            "../../../test-vectors/flow-install-status-v1/declined.json"
-        ));
-        let expired_sample = parse(include_str!(
-            "../../../test-vectors/flow-install-status-v1/expired.json"
-        ));
-        let pack = &bound["pack"];
         let package = "example--hello-flow";
         let catalog_for = |semver: &str| {
             json!({
-               "name": pack["name"], "version": semver, "abilities": pack["abilities"]
+               "name": "@example/hello-flow", "version": semver, "abilities": []
             })
         };
         let manifest = json!({
@@ -3123,13 +3100,13 @@ mod catalog_status_tests {
             .seed_legacy_package_catalog(
                 package,
                 3,
-                pack["install_id"].as_str().unwrap(),
-                &catalog_for(pack["version"].as_str().unwrap()),
+                "install-example--hello-flow-3",
+                &catalog_for("1.0.0"),
             )
             .unwrap();
-        // Use the sample's hash and retired catalog metadata. The approval and
-        // every status report still go through Basal's writing paths.
-        let hex = bound["code_hash"].as_str().unwrap();
+        // Keep the original published code identity while driving the approval
+        // and status reports through Basal's writing paths.
+        let hex = "6c998814b5e0e52d6baa0c55261ce4bbd8211a95fea9ed8686d61592989c3cc8";
         let hash: Vec<_> = (0..hex.len())
             .step_by(2)
             .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
@@ -3158,14 +3135,18 @@ mod catalog_status_tests {
         let instance = module.rt.ensure_instance(package, 3, "ALF", 1).unwrap();
         let instance = instance["flow_id"].as_str().unwrap();
 
+        let method = "flow.install_status";
         let read = |caller: &Caller, flow, version| {
             let mut p = json!({"flow_id":flow});
             if let Some(version) = version {
                 p["version"] = json!(version);
             }
-            module.handle(caller, "flow.install_status", p)
+            module.handle(caller, method, p).inspect(|body| {
+                assert!(body.get("pack").is_none(), "pack metadata in {body}");
+            })
         };
-        let assert_sample = |expected: &Value| {
+        let read_current = || {
+            let expected = read(&Caller::Core, package, None).unwrap();
             for caller in [
                 Caller::Core,
                 Caller::Operator,
@@ -3176,13 +3157,14 @@ mod catalog_status_tests {
                 for id in [package, instance] {
                     for version in [None, Some(3)] {
                         assert_eq!(
-                            &read(&caller, id, version).unwrap(),
+                            read(&caller, id, version).unwrap(),
                             expected,
                             "{id} {version:?}"
                         );
                     }
                 }
             }
+            expected
         };
         for caller in [
             Caller::Local,
@@ -3199,7 +3181,7 @@ mod catalog_status_tests {
         ] {
             assert_eq!(
                 read(&caller, package, None).unwrap_err(),
-                OpError::not_permitted("flow.install_status", &caller)
+                OpError::not_permitted(method, &caller)
             );
         }
         let send = |state, observed_at_ms, payload: Option<&Value>| {
@@ -3214,16 +3196,23 @@ mod catalog_status_tests {
                 json!({"applied":true})
             );
         };
-        assert_sample(&bound);
-        send("stale", 100, Some(&held["catalog"]));
-        assert_sample(&held);
+        let bound = read_current();
+        send(
+            "stale",
+            100,
+            Some(&json!({"code":"catalog_status_stale","stale_since_ms":900100,"state":"held"})),
+        );
+        let held = read_current();
         send("fresh", 101, None);
-        assert_sample(&bound);
-        send("revoked", 99, Some(&revoked["catalog"]));
-        assert_sample(&revoked);
-        for version in [None, Some(3)] {
-            assert_eq!(read(&Caller::Core, "missing", version).unwrap(), unknown);
-        }
+        assert_eq!(read_current(), bound);
+        send(
+            "revoked",
+            99,
+            Some(&json!({"reason":"compromised","state":"revoked"})),
+        );
+        let revoked = read_current();
+        let unknown = read(&Caller::Core, "missing", None).unwrap();
+        assert_eq!(read(&Caller::Core, "missing", Some(3)).unwrap(), unknown);
         assert_eq!(read(&Caller::Core, instance, Some(4)).unwrap(), unknown);
         // Newer catalog versions awaiting cards are not pinned; an explicit
         // version names them. Pending keeps waiting, declined and expired
@@ -3339,29 +3328,57 @@ mod catalog_status_tests {
             "mock-install:expired-6:1",
             basal_host::consent::InstallChoice::Expired,
         );
-        for caller in [
-            Caller::Core,
-            Caller::Operator,
-            Caller::Module {
-                module_id: "cerebellum".into(),
-            },
-        ] {
-            assert_eq!(
-                &read(&caller, package, Some(4)).unwrap(),
-                &pending_sample,
-                "pending {caller:?}"
-            );
-            assert_eq!(
-                &read(&caller, package, Some(5)).unwrap(),
-                &declined_sample,
-                "declined {caller:?}"
-            );
-            assert_eq!(
-                &read(&caller, package, Some(6)).unwrap(),
-                &expired_sample,
-                "expired {caller:?}"
-            );
+        let read_explicit = |version| {
+            let expected = read(&Caller::Core, package, Some(version)).unwrap();
+            for caller in [
+                Caller::Operator,
+                Caller::Module {
+                    module_id: "cerebellum".into(),
+                },
+            ] {
+                assert_eq!(
+                    read(&caller, package, Some(version)).unwrap(),
+                    expected,
+                    "version {version} {caller:?}"
+                );
+            }
+            expected
+        };
+        let vectors = [
+            (
+                "request.json",
+                json!({"method":method,"params":{"flow_id":package}}),
+            ),
+            ("bound.json", bound),
+            ("held.json", held),
+            ("revoked.json", revoked),
+            ("unknown.json", unknown),
+            ("pending.json", read_explicit(4)),
+            ("declined.json", read_explicit(5)),
+            ("expired.json", read_explicit(6)),
+        ];
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/flow-install-status-v1");
+        let write = std::env::var_os("BASAL_WRITE_VECTORS").is_some();
+        let check_vector = |name, bytes: &str| {
+            if write {
+                std::fs::write(path.join(name), bytes).unwrap();
+            } else {
+                assert_eq!(
+                    std::fs::read_to_string(path.join(name)).unwrap(),
+                    bytes,
+                    "{name}"
+                );
+            }
+        };
+        let mut checksums = String::new();
+        for (name, value) in vectors {
+            use std::fmt::Write;
+            let bytes = format!("{value}\n");
+            writeln!(checksums, "{:x}  {name}", Sha256::digest(bytes.as_bytes())).unwrap();
+            check_vector(name, &bytes);
         }
+        check_vector("SHA256SUMS", &checksums);
         drop(module);
         std::fs::remove_dir_all(dir).unwrap();
     }

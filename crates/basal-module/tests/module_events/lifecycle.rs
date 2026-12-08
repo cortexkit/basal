@@ -798,6 +798,29 @@ mod version_events {
         instances.sort();
         assert_eq!(all.len(), 6);
         assert_eq!(all[3]["kind"], "package");
+        // Catalog-backed parents and their instances use the same event fields
+        // as ordinary flows, with no catalog or pack metadata.
+        for event in &all {
+            let fields: Vec<_> = event
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(
+                fields,
+                [
+                    "at_ms",
+                    "code_hash",
+                    "flow_id",
+                    "install_id",
+                    "kind",
+                    "seq",
+                    "state",
+                    "version"
+                ]
+            );
+        }
         for (event, id) in all[3..].iter().zip(["watch", instances[0], instances[1]]) {
             let active = events.iter().find(|e| e["flow_id"] == id).unwrap();
             assert_eq!(event["flow_id"], id);
