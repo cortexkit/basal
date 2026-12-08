@@ -351,6 +351,14 @@ Repeating an approved install, including a superseded version that was never
 revoked, returns `new: false`. A revoked version cannot be reinstalled, and a
 never-approved version older than the approved version cannot raise a card.
 
+When the daemon's catalog advertises Cingulate's `card-presence/v1`, new Basal
+flow install, package, template and flow decision cards ask for the person's own
+check on approval (such as Face ID, Touch ID, Windows Hello or a system password).
+Basal does not apply an approval without a verified check when it asked for one.
+A decline never prompts. A card carrying vault statements uses the vault's batch
+approval for that check instead, so one approval never prompts twice. Older
+Cingulate versions keep the previous card behavior.
+
 The `flow` tool's file reads remain bounded to 1 MiB of script and 64 KiB of
 manifest. It verifies each returned digest before installing the exact bytes.
 It does not fall back to reading local files when an exact read fails.

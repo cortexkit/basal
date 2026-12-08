@@ -1652,6 +1652,11 @@ impl InstallFiler {
             None => card_render::flow(input, &details),
         }
         .map_err(|e| OpError::new(e.code, e.message))?;
+        // The vault's batch approval is already the person's check for a card
+        // with statements, so the Cingulate approval must not prompt again.
+        if statements.is_empty() && self.consent.supports_card_presence(&attempt.provider) {
+            params["require_presence"] = json!(true);
+        }
         if let (Some(facts), Some(policy_facts)) = (
             params["facts"].as_array_mut(),
             fields["policy_facts"].as_array(),
@@ -1801,8 +1806,11 @@ impl InstallFiler {
                         "the consent provider changed before filing",
                     ));
                 }
-                let params = card_render::package(&stored.render(attempt, &catalog))
+                let mut params = card_render::package(&stored.render(attempt, &catalog))
                     .map_err(|error| OpError::new(error.code, error.message))?;
+                if self.consent.supports_card_presence(&attempt.provider) {
+                    params["require_presence"] = json!(true);
+                }
                 self.rt
                     .store_install_request(attempt, &params, &[])
                     .map_err(|e| self.core_error(e))?;
@@ -3289,6 +3297,7 @@ mod catalog_status_tests {
                 binding: json!({"package": package}),
                 attempt: attempt.attempt,
                 choice,
+                presence_verified: false,
             };
             assert!(
                 module

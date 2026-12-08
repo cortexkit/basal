@@ -872,7 +872,7 @@ fn matched_open_attempt(
     provider: &str,
     answer: &InstallAnswer,
     card: &CardRecord,
-) -> Result<Option<String>> {
+) -> Result<Option<(String, bool)>> {
     if card.state != CardState::Pending || card.attempt != Some(i64::from(answer.attempt)) {
         return Ok(None);
     }
@@ -892,8 +892,9 @@ fn matched_open_attempt(
         return Ok(None);
     }
     let (table, key) = table(answer.kind);
-    Ok(conn.query_row(&format!("SELECT binding FROM {table} WHERE {key}=?1 AND version=?2 AND provider=?3 AND (sending=1 OR send_result IN ('filed','unknown'))"),
-        params![card.flow_id,card.version,provider], |row| row.get::<_,Option<String>>(0)).optional()?.flatten())
+    Ok(conn.query_row(&format!("SELECT binding, json_type(request, '$.require_presence') IS 'true' FROM {table} WHERE {key}=?1 AND version=?2 AND provider=?3 AND (sending=1 OR send_result IN ('filed','unknown'))"),
+        params![card.flow_id,card.version,provider], |row| Ok((row.get::<_,Option<String>>(0)?, row.get(1)?)))
+        .optional()?.and_then(|(binding, presence)| binding.map(|binding| (binding, presence))))
 }
 
 fn equal_binding(binding: &str, card: &CardRecord, answer: &InstallAnswer) -> Result<bool> {
@@ -981,8 +982,9 @@ impl Runtime {
         let targets =
             if answer.kind == InstallKind::Flow && answer.choice == InstallChoice::Approved {
                 self.store().read(|conn| {
-                    let binding = matched_open_attempt(conn, provider, answer, &initial)?;
-                    if let Some(binding) = binding
+                    let attempt = matched_open_attempt(conn, provider, answer, &initial)?;
+                    if let Some((binding, require_presence)) = attempt
+                        && (!require_presence || answer.presence_verified)
                         && equal_binding(&binding, &initial, answer)?
                     {
                         return crate::grant_loss::retirement_lookups(
@@ -999,7 +1001,7 @@ impl Runtime {
         let resolved = crate::grant_loss::resolve_agents(self.catalog(), &targets);
         let (matched, changed, approved) = self.store().write(|tx| {
             let Some(card) = matched_card(tx, provider, answer)? else { return Ok((false, false, false)); };
-            let Some(binding) = matched_open_attempt(tx, provider, answer, &card)? else { return Ok((true, false, false)); };
+            let Some((binding, require_presence)) = matched_open_attempt(tx, provider, answer, &card)? else { return Ok((true, false, false)); };
             if !equal_binding(&binding, &card, answer)? {
                 finish_attempt(tx, answer.kind, &card, "refused", Some("binding_mismatch"), now)?;
                 return Ok((true, true, false));
@@ -1008,6 +1010,10 @@ impl Runtime {
                 let state = if answer.choice == InstallChoice::Declined { "declined" } else { "expired" };
                 finish_attempt(tx, answer.kind, &card, state, None, now)?;
                 return Ok((true, true, false));
+            }
+            if require_presence && !answer.presence_verified {
+                tracing::warn!(target: "consent", elicitation = %answer.elicitation_id, "install answer refused: approval lacks verified presence");
+                return Ok((false, false, false));
             }
             let provenance = (answer.elicitation_id.as_str(), install::ApprovalProvenance::Card);
             match answer.kind {

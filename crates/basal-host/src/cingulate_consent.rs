@@ -36,6 +36,10 @@ impl CingulateConsent {
 }
 
 impl Consent for CingulateConsent {
+    fn supports_card_presence(&self, provider: &str) -> bool {
+        self.core.supports_card_presence(provider)
+    }
+
     fn install_catalog(&self) -> Result<(String, Vec<serde_json::Value>), ConsentError> {
         self.core.install_catalog()
     }

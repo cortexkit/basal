@@ -37,6 +37,7 @@ struct Plane {
 struct State {
     listed: bool,
     install_listed: bool,
+    card_presence: bool,
     catalog_reads: u64,
     calls: Vec<(String, String, Value)>,
     planes: BTreeMap<String, Plane>,
@@ -77,6 +78,16 @@ impl Wire {
         self.0.lock().unwrap().planes[provider].ack
     }
     fn settle(&self, provider: &str, id: &str, choice: Option<&str>) {
+        self.settle_with(provider, id, choice, |_| {});
+    }
+
+    fn settle_with(
+        &self,
+        provider: &str,
+        id: &str,
+        choice: Option<&str>,
+        alter: impl FnOnce(&mut Value),
+    ) {
         let mut state = self.0.lock().unwrap();
         let plane = state.planes.get_mut(provider).unwrap();
         let card = plane.cards.get_mut(id).unwrap();
@@ -89,7 +100,9 @@ impl Wire {
             card["answered_choice_id"] = json!(choice);
         }
         plane.cursor += 1;
-        plane.answers.push((plane.cursor, card.clone()));
+        let mut answer = card.clone();
+        alter(&mut answer);
+        plane.answers.push((plane.cursor, answer));
     }
 }
 
@@ -107,6 +120,22 @@ impl Transport for Wire {
                 .push(json!({"module_id":"cingulate","capabilities":{"provides":["consent/v1"]}}));
         }
         Ok(json!({"modules":modules}))
+    }
+
+    fn cached_catalog_snapshot(
+        &self,
+    ) -> Option<Arc<basal_host::catalog_snapshot::CatalogSnapshot>> {
+        let capabilities = if self.0.lock().unwrap().card_presence {
+            vec!["consent/v1", "card-presence/v1"]
+        } else {
+            vec!["consent/v1"]
+        };
+        Some(
+            basal_host::catalog_snapshot::CatalogSnapshot::from_value(json!({"modules":[{
+                "module_id":"cingulate", "capabilities":{"provides":capabilities}
+            }]}))
+            .unwrap(),
+        )
     }
     fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
         panic!("no worker or tool execution is needed")
@@ -366,7 +395,10 @@ impl Rig {
     }
     fn select_path(&self, flow: &str, path: DecisionPath) {
         let seq = self.record(flow).seq;
-        assert_eq!(self.m().rt.select_decision_path(seq, &path).unwrap(), path);
+        assert_eq!(
+            self.m().rt.select_decision_path(seq, &path, false).unwrap(),
+            (path, false)
+        );
     }
     fn install(&self, flow: &str) {
         let installed = self.m().rt.install(&basal_core::InstallRequest {
@@ -531,6 +563,7 @@ fn vector_card(kind: DecisionKind) -> DecisionCard {
             })
             .collect(),
         expires_in_ms: 60_000,
+        require_presence: false,
     }
 }
 
@@ -1251,6 +1284,7 @@ fn different_vault_install_identity_refuses_without_filing() {
 fn install_ack_debt_survives_restart_after_last_card_settles() {
     let mut rig = Rig::with_install(true);
     direct_install(&rig, "grant", false).unwrap();
+    rig.wire.0.lock().unwrap().card_presence = true;
     rig.wire.settle("cingulate", "el_1", Some("approve"));
     rig.wire.0.lock().unwrap().fail_ack = true;
     assert!(rig.consent.poll_once().is_err());
@@ -1265,6 +1299,85 @@ fn install_ack_debt_survives_restart_after_last_card_settles() {
     assert_eq!(rig.wire.calls("consent.ack").len(), 2);
     rig.consent.poll_once().unwrap();
     assert_eq!(rig.wire.calls("consent.ack").len(), 2);
+}
+
+#[test]
+fn install_presence_approval_requires_the_verified_mark_after_restart() {
+    let mut rig = Rig::with_install(true);
+    rig.wire.0.lock().unwrap().card_presence = true;
+    direct_install(&rig, "grant", false).unwrap();
+    assert_eq!(
+        rig.wire.calls("consent.request")[0].1["require_presence"],
+        true
+    );
+
+    rig.wire.0.lock().unwrap().card_presence = false;
+    rig.restart();
+    rig.wire
+        .settle_with("cingulate", "el_1", Some("approve"), |answer| {
+            answer.as_object_mut().unwrap().remove("require_presence");
+        });
+    rig.consent.poll_once().unwrap();
+    assert_eq!(
+        rig.m().rt.flow("grant").unwrap().unwrap().approved_version,
+        None
+    );
+    assert_eq!(rig.wire.acked("cingulate"), 1);
+
+    let sample: Value = serde_json::from_str(include_str!(
+        "../../../test-vectors/cingulate-flow-install-presence-v1/flow-install-presence-desktop-approve-reply.json"
+    )).unwrap();
+    let presence = &sample["result"]["elicitation"]["presence"];
+    assert_eq!(presence, "verified");
+    rig.wire
+        .settle_with("cingulate", "el_1", Some("approve"), |answer| {
+            answer["presence"] = presence.clone();
+        });
+    rig.consent.poll_once().unwrap();
+    assert_eq!(
+        rig.m().rt.flow("grant").unwrap().unwrap().approved_version,
+        Some(1)
+    );
+    assert_eq!(rig.wire.acked("cingulate"), 2);
+}
+
+#[test]
+fn decision_presence_approval_requires_the_verified_mark_after_restart() {
+    let mut rig = Rig::with_install(true);
+    {
+        let mut state = rig.wire.0.lock().unwrap();
+        state.card_presence = true;
+        state.fail_request = true;
+    }
+    rig.reenable("paused");
+    rig.pass();
+    let filed = rig.record("paused");
+    assert!(filed.require_presence);
+    assert!(filed.elicitation_id.is_none());
+    assert_eq!(
+        rig.wire.calls("consent.request")[0].1["require_presence"],
+        true
+    );
+
+    rig.wire.0.lock().unwrap().card_presence = false;
+    rig.restart();
+    rig.pass();
+    let requests = rig.wire.calls("consent.request");
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0], requests[1]);
+    let id = rig.record("paused").elicitation_id.unwrap();
+    rig.wire.settle("cingulate", &id, Some(decisions::REENABLE));
+    rig.consent.poll_once().unwrap();
+    assert_eq!(rig.record("paused").state, CardState::Open);
+    assert_eq!(rig.wire.acked("cingulate"), 1);
+
+    rig.wire
+        .settle_with("cingulate", &id, Some(decisions::REENABLE), |answer| {
+            answer["presence"] = json!("verified");
+        });
+    rig.consent.poll_once().unwrap();
+    assert_eq!(rig.record("paused").state, CardState::Applied);
+    assert_eq!(rig.wire.acked("cingulate"), 2);
 }
 
 #[test]
@@ -1450,12 +1563,21 @@ fn install_approval_requires_card_proof_independently_of_import_provenance() {
 #[test]
 fn install_accepts_a_delayed_grant_after_the_vault_statement_expires() {
     let rig = Rig::with_install(true);
+    rig.wire.0.lock().unwrap().card_presence = true;
     rig.wire.0.lock().unwrap().fail_install = Some(WireError::TimedOut("reply lost".into()));
     assert_eq!(
         direct_install(&rig, "vault", true).unwrap_err().code,
         "consent_unavailable"
     );
-    // The provider accepted the grant before expiry, but basal has not read it.
+    let filed = &rig.wire.calls("consent.request")[0].1;
+    assert!(filed.get("require_presence").is_none());
+    assert!(filed["flow_install"]["secrets"].is_array());
+    rig.consent.poll_once().unwrap();
+    assert_eq!(
+        rig.m().rt.flow("vault").unwrap().unwrap().approved_version,
+        None
+    );
+    // Simulate Cingulate delivering an approval after the vault accepted the batch.
     rig.wire.settle("cingulate", "el_1", Some("approve"));
     rig.m().rt.config().clock.advance(120_000);
     rig.wire.0.lock().unwrap().fail_install = Some(WireError::Refused {

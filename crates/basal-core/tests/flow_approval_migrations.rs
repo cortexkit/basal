@@ -33,9 +33,9 @@ impl Drop for TempDir {
     }
 }
 
-fn v55(path: &Path) -> SqliteStore {
+fn open_test_store(path: &Path) -> SqliteStore {
     basal_core::sqlite::initialize().unwrap();
-    let store = open_sqlite(&StorageDescriptor {
+    open_sqlite(&StorageDescriptor {
         module_id: "basal".into(),
         storage_namespace: "core".into(),
         isolation: Isolation::Module,
@@ -43,10 +43,80 @@ fn v55(path: &Path) -> SqliteStore {
             path: path.to_string_lossy().into_owned(),
         },
     })
-    .unwrap();
+    .unwrap()
+}
+
+fn v55(path: &Path) -> SqliteStore {
+    let store = open_test_store(path);
     let chain = &MIGRATIONS[..MIGRATIONS.partition_point(|m| m.version <= 55)];
     assert_eq!(store.migrate(NAMESPACE, chain).unwrap().recorded, 55);
     store
+}
+
+#[test]
+fn decision_presence_schema_version_is_72() {
+    assert_eq!(MIGRATIONS.last().unwrap().version, 72);
+}
+
+#[test]
+fn decision_presence_migrates_a_filed_v71_card_without_requiring_presence() {
+    let dir = TempDir::new();
+    let store = open_test_store(&dir.db());
+    let v71 = &MIGRATIONS[..MIGRATIONS.partition_point(|m| m.version <= 71)];
+    assert_eq!(store.migrate(NAMESPACE, v71).unwrap().recorded, 71);
+    store.with_conn(|conn| {
+        conn.execute_batch("INSERT INTO decision_cards
+            (dedup_key,kind,flow_id,version,instance,card,state,created_at,consent_path,raised_revision,elicitation_id)
+            VALUES ('reenable:legacy:1','reenable','legacy',1,1,'{}','open',10,'consent:cingulate',1,'el_legacy');")?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(store.migrate(NAMESPACE, MIGRATIONS).unwrap().recorded, 72);
+    let snapshot = |store: &SqliteStore| {
+        store.with_conn(|conn| {
+            let cookie = conn.pragma_query_value(None, "schema_version", |r| r.get::<_, i64>(0))?;
+            let row = conn.query_row("SELECT require_presence, state, elicitation_id, consent_path FROM decision_cards", [], |r| {
+                Ok((r.get::<_,bool>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?, r.get::<_,String>(3)?))
+            })?;
+            Ok((cookie, row))
+        }).unwrap()
+    };
+    let migrated = snapshot(&store);
+    assert_eq!(
+        migrated.1,
+        (
+            false,
+            "open".into(),
+            "el_legacy".into(),
+            "consent:cingulate".into()
+        )
+    );
+    drop(store);
+    let reopened = open_test_store(&dir.db());
+    assert_eq!(
+        reopened.migrate(NAMESPACE, MIGRATIONS).unwrap().recorded,
+        72
+    );
+    assert_eq!(snapshot(&reopened), migrated);
+}
+
+#[test]
+fn decision_presence_fresh_store_reaches_v72() {
+    let dir = TempDir::new();
+    let store = Store::open(dir.db(), Durability::throwaway()).unwrap();
+    store
+        .read(|conn| {
+            assert!(rows(conn, "SELECT require_presence FROM decision_cards").is_empty());
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    assert_eq!(
+        open_test_store(&dir.db())
+            .migrate(NAMESPACE, &[])
+            .unwrap()
+            .recorded,
+        72
+    );
 }
 
 #[test]

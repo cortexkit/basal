@@ -433,18 +433,27 @@ impl Engine {
                 }
             }
         }
-        for record in inner.rt.decisions_due()? {
-            let card = record.to_card()?;
+        for mut record in inner.rt.decisions_due()? {
             let path = match &record.consent_path {
                 Some(path) => path.clone(),
                 None => match inner.consent.decision_path() {
-                    Ok(path) => inner.rt.select_decision_path(record.seq, &path)?,
+                    Ok(path) => {
+                        let basal_host::DecisionPath::Consent(provider) = &path;
+                        let require_presence = inner.consent.supports_card_presence(provider);
+                        let (path, saved) =
+                            inner
+                                .rt
+                                .select_decision_path(record.seq, &path, require_presence)?;
+                        record.require_presence = saved;
+                        path
+                    }
                     Err(e) => {
                         tracing::warn!(target: "consent", key = %record.dedup_key, "selecting a decision provider: {e}");
                         continue;
                     }
                 },
             };
+            let card = record.to_card()?;
             match inner.consent.raise_decision_on(&path, &card) {
                 Ok(elicitation_id) => {
                     inner
