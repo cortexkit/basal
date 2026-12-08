@@ -23,7 +23,7 @@ The overview request is `flow.overview` with `{}`; the details request is
 samples, these files contain the bare handler result, not a request or a
 protocol envelope.
 
-Regenerate all vectors and checksums through the real handlers with:
+Regenerate the ordinary vectors and their checksums through the real handlers with:
 
 ```sh
 BASAL_WRITE_VECTORS=1 RUST_TEST_THREADS=1 cargo test --locked -p basal-module --test phone_flows phone_vectors_match_real_dispatch_and_sha256sums -- --exact
@@ -94,9 +94,8 @@ are the actual app-read-watch-v1 StreamData JSON bodies, including the SHA-256
 digest of each encoded answer. `end` records the protocol frame type and its
 empty body bytes; it is not a JSON notice emitted to the app.
 
-The asynchronous SDK generator owns exactly this sample and its checksum;
-the existing generator continues to own every other sample. Regenerate the
-watch sample first, then run the existing command above:
+The asynchronous SDK generator owns this sample and its checksum. Regenerate the
+watch sample before running the ordinary generator above:
 
 ```sh
 BASAL_WRITE_VECTORS=1 RUST_TEST_THREADS=1 cargo test --locked -p basal-module --lib overview_watch_vectors_match_real_handler_and_sha256sums
@@ -105,3 +104,24 @@ BASAL_WRITE_VECTORS=1 RUST_TEST_THREADS=1 cargo test --locked -p basal-module --
 Without `BASAL_WRITE_VECTORS=1`, the same test checks frame and checksum drift.
 Both generators support `BASAL_PRINT_PHONE_VECTORS=1` to print their generated
 files without rewriting the checkout.
+
+## Catalog copies
+
+`overview-catalog-update-open.json` and `details-catalog-update-open.json`
+show a wider update waiting on a card while the copy still serves its approved
+version. The matching `*-catalog-update-vault-failed.json` samples show a vault
+refusal instead of an open card: `update_pending` has a null `card_id` and a
+`code`. Otherwise `update_pending` is omitted.
+
+`details-catalog-approved.json` shows the first card approval.
+`details-catalog-no-growth.json` shows the same copy after two not-wider
+updates, including the serving version's approval provenance and the three
+versions in `installs`.
+
+Regenerate these six samples and their checksums through the real handlers:
+
+```sh
+BASAL_WRITE_VECTORS=1 RUST_TEST_THREADS=1 cargo test --locked -p basal-module --lib catalog_phone_vectors_match_real_handlers
+```
+
+Omit `BASAL_WRITE_VECTORS=1` to compare against the checked-in bytes.

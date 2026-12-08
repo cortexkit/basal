@@ -2007,10 +2007,7 @@ impl InstallFiler {
             .and_then(|c| serde_json::from_str(&c.card).ok())
             .unwrap_or(Value::Null);
         let no_card = approval.as_ref().is_some_and(|approval| {
-            matches!(
-                approval["kind"].as_str(),
-                Some("policy" | "persona" | "catalog_card")
-            )
+            matches!(approval["kind"].as_str(), Some("policy" | "persona"))
         });
         let mut reply = json!({
             "flow_id": id, "version": version, "code_hash": code_hash_hex(hash),

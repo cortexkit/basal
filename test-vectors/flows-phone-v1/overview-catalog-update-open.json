@@ -1,0 +1,28 @@
+{
+  "as_of_ms": 25000,
+  "flows": [
+    {
+      "audience": null,
+      "disabled": null,
+      "flow_id": "example--flow-watch_fa0c99df808d3088",
+      "last_run": null,
+      "made_by": {
+        "kind": "module",
+        "module": "prefrontal"
+      },
+      "owner": "agent_0123456789abcdef",
+      "params": {},
+      "purpose": "Review or install a catalog flow",
+      "state": "enabled",
+      "title": "Catalog v3",
+      "trigger": "every 1 minute",
+      "update_pending": {
+        "card_id": "card:example--flow-watch_fa0c99df808d3088:v4:0259e2b7ff113e20:a1",
+        "version": 4
+      },
+      "version": 3
+    }
+  ],
+  "removed_count": 0,
+  "removed_next_cursor": null
+}

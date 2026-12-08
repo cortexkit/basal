@@ -51,6 +51,7 @@ struct Entry {
     manifest: Option<Manifest>,
     copy_display: Option<Arc<Manifest>>,
     raw_manifest: Value,
+    catalog_approved_card: Option<String>,
     removal: Option<RemovedKey>,
 }
 
@@ -304,7 +305,22 @@ impl Module {
                 };
                 last_runs(c, std::slice::from_mut(&mut entry.value))?;
                 entry.value["manifest"] = entry.raw_manifest.clone();
-                entry.value["installs"] = json!(installs(c, &p.flow_id)?);
+                entry.value["installs"] =
+                    if let Some(card_id) = entry.catalog_approved_card.as_deref() {
+                        let history = catalog_history(c, &p.flow_id)?;
+                        let Some(current) = history.first() else {
+                            return Err(CoreError::Corrupt(format!(
+                                "missing catalog history for {}",
+                                p.flow_id
+                            )));
+                        };
+                        let mut approval = current["approval"].clone();
+                        approval["card_id"] = json!(card_id);
+                        entry.value["approval"] = approval;
+                        json!(history)
+                    } else {
+                        json!(installs(c, &p.flow_id)?)
+                    };
                 entry.value["runs"] = json!(runs(limit, &log_runs)?);
                 Ok(Some(entry))
             })
@@ -639,13 +655,23 @@ fn entries(
     // flow id in the current ensure reply identifies the reconciled copy.
     let mut statement = c.prepare(&format!(
         "SELECT f.flow_id,f.approved_version,f.state,f.removed,f.owner,f.disabled_by,f.disabled_reason,
-            COALESCE(i.manifest,p.manifest),i.author,COALESCE(i.version,f.approved_version),f.package,t.params,t.expires_at,
+            COALESCE(ci.manifest,i.manifest,p.manifest),i.author,COALESCE(cc.version,i.version,f.approved_version),f.package,t.params,t.expires_at,
              {reconcile_sql},
              {PENDING_DISPLAY_MANIFEST},
             pp.persona_id,json_extract(pp.source,'$.kind'),po.persona_id IS NOT NULL,pp.reason,
               json_extract(pp.source,'$.module'),f.made_by,f.removed_at,pp.title,
-              g.package IS NOT NULL,f.persona_id,pkg_owner.owner
+               g.package IS NOT NULL,f.persona_id,pkg_owner.owner,
+               cc.approved_card_id, target.version, cc.update_code, a.card_id
          FROM flows f
+          LEFT JOIN catalog_copies cc ON cc.flow_id=f.flow_id AND cc.package=f.package AND cc.agent_id=f.owner
+          LEFT JOIN catalog_installs ci ON ci.package=cc.package AND ci.version=cc.version
+          LEFT JOIN catalog_installs target ON target.package=cc.package AND target.version=cc.update_version
+             AND target.installed=1 AND target.revoked_at IS NULL
+          LEFT JOIN catalog_copy_cards a ON a.flow_id=cc.flow_id AND a.version=target.version
+             AND a.attempt=(SELECT MAX(attempt) FROM catalog_copy_cards
+                            WHERE flow_id=cc.flow_id AND version=target.version)
+             AND a.origin='update' AND a.state='pending' AND a.intent_seq=cc.intent_seq
+             AND a.code_hash=target.code_hash AND a.author=cc.agent_id
           LEFT JOIN installs i ON i.flow_id=f.flow_id AND i.version={DEFAULT_DISPLAY_VERSION}
          LEFT JOIN package_versions p ON p.package=f.package AND p.version=f.approved_version
          LEFT JOIN template_instances t ON t.flow_id=f.flow_id
@@ -656,7 +682,8 @@ fn entries(
          LEFT JOIN instance_generations g ON g.package=f.package AND g.agent_id=f.owner
             AND g.operation='ensure' AND json_extract(g.reply,'$.flow_id')=f.flow_id
          LEFT JOIN package_owners pkg_owner ON pkg_owner.package=g.package
-          WHERE (?1 IS NULL OR f.flow_id=?1)
+           WHERE (?1 IS NULL OR f.flow_id=?1)
+             AND (cc.flow_id IS NULL OR (cc.intent='on' AND cc.version=f.approved_version AND f.removed=0))
           ORDER BY f.removed, CASE WHEN f.removed=1 THEN f.removed_at END DESC,
                    CASE WHEN f.removed=1 THEN f.flow_id END DESC, f.flow_id"))?;
     let rows = statement.query_map([flow_id], |r| {
@@ -676,6 +703,13 @@ fn entries(
             "disabled":disabled_by.map(|by|json!({"by":disabled_kind(&by),"reason":disabled_reason})),
             "audience":null,"last_run":null,
         });
+        if let Some(version) = r.get::<_, Option<u32>>(27)? {
+            if let Some(code) = r.get::<_, Option<String>>(28)? {
+                value["update_pending"] = json!({"version":version,"card_id":null,"code":code});
+            } else if let Some(card_id) = r.get::<_, Option<String>>(29)? {
+                value["update_pending"] = json!({"version":version,"card_id":card_id});
+            }
+        }
         let persona_title: Option<String> = r.get(22)?;
         if let Some(id) = r.get::<_, Option<String>>(15)? {
             let source_kind: String = r.get(16)?;
@@ -699,7 +733,7 @@ fn entries(
             None
         };
         let removal = if removed { Some(RemovedKey(r.get(21)?, flow_id)) } else { None };
-        Ok((value, r.get::<_,Option<String>>(7)?, package, r.get::<_,Option<String>>(11)?, r.get::<_,Option<i64>>(12)?,r.get::<_,Option<String>>(14)?,approved.is_some(),r.get::<_,Option<String>>(20)?,manager,removal))
+        Ok((value, r.get::<_,Option<String>>(7)?, package, r.get::<_,Option<String>>(11)?, r.get::<_,Option<i64>>(12)?,r.get::<_,Option<String>>(14)?,approved.is_some(),r.get::<_,Option<String>>(20)?,manager,r.get::<_,Option<String>>(26)?,removal))
     })?.collect::<rusqlite::Result<Vec<_>>>()?;
     let mut entries = Vec::new();
     let mut display_cache = copy_display::ApprovedDisplays::default();
@@ -713,6 +747,7 @@ fn entries(
         approved,
         maker,
         manager,
+        catalog_approved_card,
         removal,
     ) in rows
     {
@@ -780,6 +815,7 @@ fn entries(
             manifest,
             copy_display,
             raw_manifest,
+            catalog_approved_card,
             removal,
         });
     }
@@ -859,6 +895,28 @@ fn installs(c: &rusqlite::Connection, flow_id: &str) -> basal_core::Result<Vec<V
         }
         Ok(value)
     })?.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn catalog_history(c: &rusqlite::Connection, flow_id: &str) -> basal_core::Result<Vec<Value>> {
+    let mut statement = c.prepare(
+        "SELECT version,lower(hex(code_hash)),via,card_id,from_version,
+                requested_by,requested_at,decided_at,state
+         FROM catalog_copy_history WHERE flow_id=?1 ORDER BY seq DESC",
+    )?;
+    Ok(statement
+        .query_map([flow_id], |r| {
+            let mut approval = json!({"kind":"flow_install","card_id":r.get::<_,String>(3)?});
+            if r.get::<_, String>(2)? == "no_growth" {
+                approval["via"] = json!("no_growth");
+                approval["from_version"] = json!(r.get::<_, u32>(4)?);
+            }
+            Ok(json!({
+                "version":r.get::<_,u32>(0)?,"code_hash":r.get::<_,String>(1)?,"approval":approval,
+                "requested_by":r.get::<_,String>(5)?,"requested_at_ms":r.get::<_,i64>(6)?,
+                "decided_at_ms":r.get::<_,i64>(7)?,"state":r.get::<_,String>(8)?,
+            }))
+        })?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 fn runs(limit: u32, log_runs: &[basal_core::Run]) -> basal_core::Result<Vec<Value>> {

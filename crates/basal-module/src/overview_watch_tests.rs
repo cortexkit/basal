@@ -575,6 +575,79 @@ async fn overview_watch_self_audience_snapshot_shows_owner_agent() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn overview_watch_emits_when_catalog_update_appears_and_ends() {
+    let f = Fixture::new();
+    let store = f.module.rt.store();
+    store.write(|tx| {
+        tx.execute("UPDATE flows SET owner='agent_watch',package='example--watch' WHERE flow_id=?1", [FLOW])?;
+        tx.execute("INSERT INTO catalog_installs(package,version,item_id,incarnation,code_hash,script,manifest,state_epoch,op_kinds,generation,installed)
+            SELECT 'example--watch',1,'item','fixture',code_hash,script,manifest,0,'[]',1,0 FROM installs WHERE flow_id=?1", [FLOW])?;
+        tx.execute("INSERT INTO catalog_installs(package,version,item_id,incarnation,code_hash,script,manifest,state_epoch,op_kinds,generation,installed)
+            SELECT package,2,item_id,incarnation,code_hash,script,json_set(manifest,'$.version',2),state_epoch,op_kinds,2,1
+            FROM catalog_installs WHERE package='example--watch' AND version=1", [])?;
+        tx.execute("DELETE FROM installs WHERE flow_id=?1", [FLOW])?;
+        tx.execute("INSERT INTO catalog_copies(flow_id,package,agent_id,intent,intent_seq,version,approved_card_id)
+            VALUES (?1,'example--watch','agent_watch','on',1,1,'serving-card')", [FLOW])?;
+        Ok(())
+    }).unwrap();
+    let mut harness = f.harness().await;
+    let route = route(&mut harness, 1, Principal::Direct, "ckdesk", true).await;
+    let corr = request(&mut harness, route, "flow.overview_watch", json!({})).await;
+    let opened = snapshot(&mut harness, corr).await;
+    assert_eq!(opened["body"]["flows"][0]["version"], 1);
+    assert!(opened["body"]["flows"][0].get("update_pending").is_none());
+
+    store.write(|tx| {
+        tx.execute("UPDATE catalog_copies SET update_version=2 WHERE flow_id=?1", [FLOW])?;
+        tx.execute("INSERT INTO catalog_copy_cards(flow_id,version,attempt,card_id,origin,code_hash,install_id,intent_seq,state,author,created_at)
+            VALUES (?1,2,1,'update-card','update',zeroblob(32),'update_install',1,'pending','agent_watch',?2)", rusqlite::params![FLOW,T0])?;
+        Ok(())
+    }).unwrap();
+    tokio::time::advance(WINDOW).await;
+    let pending = snapshot(&mut harness, corr).await;
+    assert_eq!(pending["body"]["flows"][0]["version"], 1);
+    assert_eq!(
+        pending["body"]["flows"][0]["update_pending"],
+        json!({"version":2,"card_id":"update-card"})
+    );
+
+    // A card can finish without touching the serving flow or the target pointer.
+    store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE catalog_copy_cards SET state='expired' WHERE card_id='update-card'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    tokio::time::advance(WINDOW).await;
+    let ended = snapshot(&mut harness, corr).await;
+    assert_eq!(ended["body"]["flows"][0], opened["body"]["flows"][0]);
+
+    store.write(|tx| {
+        tx.execute("UPDATE catalog_copies SET update_code='secret_vault_choice_required' WHERE flow_id=?1", [FLOW])?;
+        Ok(())
+    }).unwrap();
+    tokio::time::advance(WINDOW).await;
+    let failed = snapshot(&mut harness, corr).await;
+    assert_eq!(
+        failed["body"]["flows"][0]["update_pending"],
+        json!({"version":2,"card_id":null,"code":"secret_vault_choice_required"})
+    );
+
+    store.write(|tx| {
+        tx.execute("UPDATE catalog_installs SET revoked_at=?1 WHERE package='example--watch' AND version=2", [T0])?;
+        Ok(())
+    }).unwrap();
+    tokio::time::advance(WINDOW).await;
+    let revoked = snapshot(&mut harness, corr).await;
+    assert_eq!(revoked["body"]["flows"][0], opened["body"]["flows"][0]);
+    cancel(&mut harness, route, corr).await;
+    harness.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn overview_watch_vectors_match_real_handler_and_sha256sums() {
     let f = Fixture::new();
     let template = "watch-synthetic-copy";
