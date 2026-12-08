@@ -23,6 +23,7 @@
 
 pub mod builtins;
 pub mod catalog;
+pub mod catalog_consumer;
 pub mod catalog_snapshot;
 mod catalog_watch;
 pub mod cingulate_consent;

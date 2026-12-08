@@ -1,0 +1,431 @@
+//! Installed catalog bytes are not package approvals. This module prepares a
+//! generation with the writer free, then applies the prepared data atomically.
+
+use basal_host::catalog::OpKind;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+use crate::classify_cost::{self, ToolPolicies, ToolPolicy};
+use crate::grant_growth::{self, GrantVersion, Growth};
+use crate::manifest::IntakeKind;
+use crate::packages::RegistrationIntake;
+use crate::persona::{OpKinds, OpObservation};
+use crate::{CoreError, InstallError, Manifest, Runtime, install, packages};
+
+#[derive(Debug)]
+pub enum Error {
+    Content { field: &'static str, reason: String },
+    Transient(InstallError),
+    Store(CoreError),
+}
+
+impl Error {
+    fn content(field: &'static str, reason: impl Into<String>) -> Self {
+        Self::Content {
+            field,
+            reason: reason.into(),
+        }
+    }
+}
+
+impl From<CoreError> for Error {
+    fn from(error: CoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+impl From<rusqlite::Error> for Error {
+    fn from(error: rusqlite::Error) -> Self {
+        CoreError::from(error).into()
+    }
+}
+
+fn validate_error(error: InstallError) -> Error {
+    if install::catalog_validation_unavailable(&error) {
+        return Error::Transient(error);
+    }
+    let field = match &error {
+        InstallError::UnknownAgent { field, .. } | InstallError::MissingRoot { field, .. } => field,
+        InstallError::ScriptTooLarge { .. } => "script",
+        _ => "manifest",
+    };
+    Error::content(field, error.to_string())
+}
+
+pub struct Root {
+    pub item_id: String,
+    pub incarnation: String,
+    pub package: String,
+    pub version: u32,
+    pub script: String,
+    pub manifest: String,
+}
+
+pub struct PreparedRoot {
+    root: Root,
+    hash: [u8; 32],
+    manifest: Manifest,
+    observed: Option<Observations>,
+}
+
+impl PreparedRoot {
+    pub fn root(&self) -> &Root {
+        &self.root
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Update {
+    pub wider: bool,
+    pub clears_values: bool,
+    pub growth: Vec<Growth>,
+}
+
+pub struct Review {
+    pub code_hash: [u8; 32],
+    pub previous: Option<(String, String)>,
+    pub update: Option<Update>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Progress {
+    pub committed: i64,
+    pub committed_id: Option<String>,
+    pub acked: i64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Commit {
+    Ignored,
+    Applied { observation_changed: bool },
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredKind {
+    module: String,
+    op: String,
+    kind: String,
+}
+
+struct Observations {
+    kinds: OpKinds,
+    policies: ToolPolicies,
+}
+
+impl Observations {
+    fn encode_kinds(&self) -> crate::Result<String> {
+        let rows: Vec<_> = self
+            .kinds
+            .iter()
+            .filter_map(|((module, op), observation)| {
+                let OpObservation::Resolved { kind, .. } = observation else {
+                    return None;
+                };
+                Some(StoredKind {
+                    module: module.clone(),
+                    op: op.clone(),
+                    kind: kind.as_str().into(),
+                })
+            })
+            .collect();
+        serde_json::to_string(&rows).map_err(|e| CoreError::Corrupt(e.to_string()))
+    }
+
+    fn load(conn: &Connection, package: &str, version: u32, text: &str) -> crate::Result<Self> {
+        let rows: Vec<StoredKind> = serde_json::from_str(text)
+            .map_err(|e| CoreError::Corrupt(format!("catalog op kinds: {e}")))?;
+        let policies = classify_cost::load_catalog(conn, package, version)?;
+        let mut kinds = OpKinds::new();
+        for row in rows {
+            let key = (row.module, row.op);
+            let kind = match row.kind.as_str() {
+                "query" => OpKind::Query,
+                "mutate" => OpKind::Mutate,
+                _ => {
+                    return Err(CoreError::Corrupt(format!(
+                        "unknown catalog op kind {}",
+                        row.kind
+                    )));
+                }
+            };
+            let model_tool = policies.get(&key) == Some(&ToolPolicy::Classify);
+            kinds.insert(key, OpObservation::Resolved { kind, model_tool });
+        }
+        Ok(Self { kinds, policies })
+    }
+
+    fn grant<'a>(&'a self, manifest: &'a Manifest) -> GrantVersion<'a> {
+        GrantVersion {
+            manifest,
+            kinds: Some(&self.kinds),
+            policies: &self.policies,
+        }
+    }
+
+    fn disagrees(&self, stored: &Self) -> bool {
+        self.kinds
+            .iter()
+            .any(|(op, kind)| stored.kinds.get(op).is_some_and(|old| old != kind))
+            || self
+                .policies
+                .iter()
+                .any(|(op, policy)| stored.policies.get(op).is_some_and(|old| old != policy))
+    }
+}
+
+pub(crate) fn owns(conn: &Connection, package: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM catalog_installs WHERE package=?1)",
+        [package],
+        |row| row.get(0),
+    )
+}
+
+fn progress(conn: &Connection) -> crate::Result<Progress> {
+    Ok(conn.query_row(
+        "SELECT committed, committed_id, acked FROM catalog_generation",
+        [],
+        |row| {
+            Ok(Progress {
+                committed: row.get(0)?,
+                committed_id: row.get(1)?,
+                acked: row.get(2)?,
+            })
+        },
+    )?)
+}
+
+// Repeated under the write lock: another writer could register the id or
+// store this version while validation was reading the catalogs.
+fn check_identity(conn: &Connection, root: &Root, hash: &[u8; 32]) -> Result<bool, Error> {
+    if packages::is_registered(conn, &root.package)? {
+        return Err(Error::content(
+            "id",
+            format!("{} is already registered", root.package),
+        ));
+    }
+    let stored = conn
+        .query_row(
+            "SELECT code_hash FROM catalog_installs WHERE package=?1 AND version=?2",
+            params![root.package, root.version],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .optional()?;
+    match stored {
+        Some(stored) if stored != hash => Err(Error::content(
+            "version",
+            "this version already has different bytes",
+        )),
+        Some(_) => Ok(true),
+        None => Ok(false),
+    }
+}
+
+impl Runtime {
+    pub fn catalog_progress(&self) -> crate::Result<Progress> {
+        self.store().read(progress)
+    }
+
+    pub fn prepare_catalog_root(&self, root: Root) -> Result<PreparedRoot, Error> {
+        let RegistrationIntake { manifest, hash } =
+            RegistrationIntake::new(&root.script, &root.manifest).map_err(|error| match error {
+                packages::PackageError::Install(error) => validate_error(error),
+                _ => Error::content("id", format!("{error:?}")),
+            })?;
+        if manifest.id != root.package {
+            return Err(Error::content(
+                "id",
+                "the manifest id differs from the catalog mapping",
+            ));
+        }
+        if manifest.version != root.version {
+            return Err(Error::content(
+                "version",
+                "the manifest version differs from the catalog mapping",
+            ));
+        }
+        let stored = self
+            .store()
+            .read(|conn| Ok(check_identity(conn, &root, &hash)))??;
+        let observed = if stored {
+            None
+        } else {
+            Some(self.observe_catalog_root(&manifest)?)
+        };
+        Ok(PreparedRoot {
+            root,
+            manifest,
+            hash,
+            observed,
+        })
+    }
+
+    fn observe_catalog_root(&self, manifest: &Manifest) -> Result<Observations, Error> {
+        manifest
+            .check_for_intake(IntakeKind::CatalogPackage)
+            .map_err(InstallError::Manifest)
+            .map_err(validate_error)?;
+        let mut kinds = OpKinds::new();
+        let validation = install::validate_observed(
+            manifest,
+            crate::decisions::OPERATOR_ACTOR,
+            self.catalog(),
+            &self.config().shell_denylist,
+            false,
+            true,
+            Some(&mut kinds),
+        )
+        .map_err(validate_error)?;
+        // $self is resolved only when a specific agent asks to use the flow.
+        let agents: Vec<_> = manifest
+            .agents()
+            .into_iter()
+            .filter(|(_, agent)| *agent != "$self")
+            .collect();
+        if !agents.is_empty() {
+            let names: Vec<_> = agents.iter().map(|(_, agent)| *agent).collect();
+            let resolved = self.catalog().resolve_agents(&names).map_err(|error| {
+                Error::Transient(InstallError::AgentRegistryUnavailable(format!("{error:?}")))
+            })?;
+            if resolved.len() != names.len() {
+                return Err(Error::Transient(InstallError::AgentRegistryUnavailable(
+                    "incomplete agent registry reply".into(),
+                )));
+            }
+            for ((field, agent), stable) in agents.into_iter().zip(resolved) {
+                let stable = stable
+                    .ok_or_else(|| Error::content(field, format!("unknown agent {agent}")))?;
+                if field == "audience.id" && stable != agent {
+                    return Err(Error::content(
+                        field,
+                        "the audience must name a stable agent id",
+                    ));
+                }
+            }
+        }
+        Ok(Observations {
+            kinds,
+            policies: validation.tool_policies,
+        })
+    }
+
+    pub fn review_catalog_root(&self, prepared: &PreparedRoot) -> Result<Review, Error> {
+        Ok(self.store().read(|conn| {
+            let package = &prepared.root.package;
+            let active = conn.query_row(
+                "SELECT version,manifest,script,op_kinds FROM catalog_installs WHERE package=?1 AND installed=1",
+                [package], |row| Ok((row.get::<_, u32>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?)),
+            ).optional()?;
+            let Some((version, previous, script, kinds)) = active else {
+                return Ok(Review { code_hash: prepared.hash, previous: None, update: None });
+            };
+            let update = if version == prepared.root.version { None } else {
+                let prev = Manifest::parse_stored(&previous).map_err(|e| CoreError::Corrupt(e.to_string()))?;
+                let prev_observed = Observations::load(conn, package, version, &kinds)?;
+                let stored;
+                let next_observed = if let Some(observed) = &prepared.observed { observed } else {
+                    let kinds: String = conn.query_row(
+                        "SELECT op_kinds FROM catalog_installs WHERE package=?1 AND version=?2",
+                        params![package, prepared.root.version], |row| row.get(0),
+                    )?;
+                    stored = Observations::load(conn, package, prepared.root.version, &kinds)?;
+                    &stored
+                };
+                let growth = grant_growth::compare(prev_observed.grant(&prev), next_observed.grant(&prepared.manifest));
+                Some(Update {
+                    wider: !growth.is_empty(),
+                    clears_values: prev.state_epoch != prepared.manifest.state_epoch,
+                    growth,
+                })
+            };
+            Ok(Review { code_hash: prepared.hash, previous: Some((previous, script)), update })
+        })?)
+    }
+
+    pub fn commit_catalog_generation(
+        &self,
+        number: i64,
+        id: &str,
+        roots: &[PreparedRoot],
+    ) -> Result<Commit, Error> {
+        let result = self.store().write(|tx| {
+            if number <= progress(tx)?.committed {
+                return Ok(Ok(Commit::Ignored));
+            }
+            let mut active = BTreeSet::new();
+            let mut existing = Vec::with_capacity(roots.len());
+            for entry in roots {
+                if !active.insert(&entry.root.package) {
+                    return Ok(Err(Error::content("id", format!("generation repeats {}", entry.root.package))));
+                }
+                match check_identity(tx, &entry.root, &entry.hash) {
+                    Ok(stored) => existing.push(stored),
+                    Err(Error::Store(error)) => return Err(error),
+                    Err(error) => return Ok(Err(error)),
+                }
+            }
+
+            let mut observation_changed = false;
+            for entry in roots {
+                if !observation_changed && let Some(observed) = &entry.observed {
+                    observation_changed = observation_disagrees(tx, observed)?;
+                }
+            }
+            // Replacing a version must retire the old active row before the
+            // new one can take its unique active slot.
+            tx.execute("UPDATE catalog_installs SET installed=0 WHERE installed=1", [])?;
+            for (entry, stored) in roots.iter().zip(existing) {
+                let root = &entry.root;
+                if stored {
+                    tx.execute(
+                        "UPDATE catalog_installs SET item_id=?3, incarnation=?4, generation=?5, installed=1 WHERE package=?1 AND version=?2",
+                        params![root.package, root.version, root.item_id, root.incarnation, number],
+                    )?;
+                } else {
+                    let observed = entry.observed.as_ref().ok_or_else(|| CoreError::Corrupt("catalog version disappeared after preparation".into()))?;
+                    tx.execute(
+                        "INSERT INTO catalog_installs(package,version,item_id,incarnation,code_hash,script,manifest,state_epoch,op_kinds,generation,installed)
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,1)",
+                        params![root.package, root.version, root.item_id, root.incarnation, entry.hash.as_slice(), root.script,
+                            root.manifest, entry.manifest.state_epoch, observed.encode_kinds()?, number],
+                    )?;
+                    classify_cost::record_catalog(tx, &root.package, root.version, &observed.policies)?;
+                }
+            }
+            tx.execute("UPDATE catalog_generation SET committed=?1, committed_id=?2", params![number, id])?;
+            Ok(Ok(Commit::Applied { observation_changed }))
+        })??;
+        if matches!(result, Commit::Applied { .. }) {
+            self.shared.signal.bump();
+        }
+        Ok(result)
+    }
+
+    pub fn record_catalog_ack(&self, number: i64, id: &str) -> crate::Result<()> {
+        self.store().write(|tx| {
+            tx.execute(
+                "UPDATE catalog_generation SET acked=?1 WHERE committed=?1 AND committed_id=?2 AND acked<?1",
+                params![number, id],
+            )?;
+            Ok(())
+        })
+    }
+}
+
+fn observation_disagrees(conn: &Connection, observed: &Observations) -> crate::Result<bool> {
+    if observed.kinds.is_empty() {
+        return Ok(false);
+    }
+    let mut statement = conn
+        .prepare("SELECT package,version,op_kinds FROM catalog_installs WHERE op_kinds != '[]'")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let package: String = row.get(0)?;
+        let kinds: String = row.get(2)?;
+        if observed.disagrees(&Observations::load(conn, &package, row.get(1)?, &kinds)?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}

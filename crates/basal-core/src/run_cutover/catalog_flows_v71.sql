@@ -53,6 +53,7 @@ CREATE TABLE catalog_tool_policies (
 
 CREATE TABLE catalog_generation (
     committed INTEGER NOT NULL DEFAULT 0 CHECK (committed >= 0),
+    committed_id TEXT,
     acked INTEGER NOT NULL DEFAULT 0 CHECK (acked >= 0),
     -- Orders this computer's outgoing use-index calls.
     use_rev INTEGER NOT NULL DEFAULT 0 CHECK (use_rev >= 0),

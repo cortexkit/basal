@@ -1,0 +1,550 @@
+//! Basal's part of catalog install reviews and the computer-wide install
+//! target. Reviews and prefetch never authorize a copy or create an ordinary
+//! package.
+
+use basal_core::catalog_consumer::{Commit, Error as CoreError, PreparedRoot, Root};
+use basal_core::{Runtime, card_render};
+use basal_host::catalog_consumer::{self as wire, BlobError};
+use basal_host::transport::{Transport, WireError};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+use crate::caller::Caller;
+use crate::module::Module;
+use crate::ops::{OpError, OpResult};
+
+const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Serialize)]
+struct Refusal {
+    package: String,
+    field: &'static str,
+    reason: String,
+}
+
+#[derive(Debug)]
+enum Failure {
+    Content(Refusal),
+    Read(WireError),
+    Transient(basal_core::InstallError),
+    Store(basal_core::CoreError),
+}
+
+fn content(package: &str, field: &'static str, reason: impl Into<String>) -> Failure {
+    Failure::Content(Refusal {
+        package: package.into(),
+        field,
+        reason: reason.into(),
+    })
+}
+
+impl From<basal_core::CoreError> for Failure {
+    fn from(error: basal_core::CoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+impl From<WireError> for Failure {
+    fn from(error: WireError) -> Self {
+        Self::Read(error)
+    }
+}
+
+fn core_failure(package: &str, error: CoreError) -> Failure {
+    match error {
+        CoreError::Content { field, reason } => content(package, field, reason),
+        CoreError::Transient(error) => Failure::Transient(error),
+        CoreError::Store(error) => Failure::Store(error),
+    }
+}
+
+#[derive(Deserialize)]
+struct Package {
+    name: String,
+    version: String,
+    archive_sha256: String,
+    manifest_sha256: String,
+    incarnation: Option<String>,
+}
+
+fn is_flow_root(entry: &Value) -> Result<bool, Failure> {
+    if entry["kind"] != "flow" {
+        return Ok(false);
+    }
+    entry["root"].as_bool().ok_or_else(|| {
+        content(
+            entry["name"].as_str().unwrap_or(""),
+            "packages",
+            "a flow entry must name whether it is a root",
+        )
+    })
+}
+
+impl Package {
+    fn decode(value: Value) -> Result<Self, Failure> {
+        let package = value["name"].as_str().unwrap_or("").to_owned();
+        serde_json::from_value(value)
+            .map_err(|error| content(&package, "packages", error.to_string()))
+    }
+
+    fn fetch(&self, transport: &dyn Transport, incarnation: String) -> Result<Root, Failure> {
+        #[derive(Deserialize)]
+        struct Manifest {
+            schema: String,
+            kind: String,
+            name: String,
+            version: String,
+            body: Body,
+        }
+        #[derive(Deserialize)]
+        struct Body {
+            manifest: String,
+            script: Option<String>,
+            module: Option<String>,
+        }
+
+        let invalid = |field, reason| content(&self.name, field, reason);
+        let package =
+            wire::map_name(&self.name).ok_or_else(|| invalid("id", "invalid catalog name"))?;
+        let blob = wire::read_blob(transport, &self.archive_sha256, MAX_ARCHIVE_BYTES).map_err(
+            |error| match error {
+                BlobError::Read(error) => Failure::Read(error),
+                BlobError::Invalid(reason) => invalid("archive_sha256", reason),
+            },
+        )?;
+        let members = wire::ustar::members(&blob).map_err(|rule| invalid("archive", rule))?;
+        let ck_json = members["ck.json"];
+        if wire::sha256(ck_json) != self.manifest_sha256 {
+            return Err(invalid(
+                "manifest_sha256",
+                "ck.json does not match the catalog digest",
+            ));
+        }
+        let ck: Manifest =
+            serde_json::from_slice(ck_json).map_err(|_| invalid("manifest", "invalid ck.json"))?;
+        if ck.schema != "ck-package/v1" || ck.kind != "flow" {
+            return Err(invalid("manifest", "expected a ck-package/v1 flow"));
+        }
+        if ck.name != self.name {
+            return Err(invalid("id", "ck.json name differs from the catalog name"));
+        }
+        if ck.version != self.version {
+            return Err(invalid(
+                "version",
+                "ck.json version differs from the catalog version",
+            ));
+        }
+        if ck.body.module.is_some() {
+            return Err(invalid("body.module", "flow_module_unsupported"));
+        }
+        let text = |name, field, limit| {
+            let bytes: &[u8] = members
+                .get(name)
+                .copied()
+                .ok_or_else(|| invalid(field, "declared member is missing"))?;
+            if bytes.len() > limit {
+                return Err(invalid(field, "declared member is too large"));
+            }
+            String::from_utf8(bytes.to_vec())
+                .map_err(|_| invalid(field, "declared member is not UTF-8"))
+        };
+        let script = ck
+            .body
+            .script
+            .as_deref()
+            .ok_or_else(|| invalid("script", "ck.json must name a script"))?;
+        let manifest = text(
+            ck.body.manifest.as_str(),
+            "manifest",
+            basal_proto::MAX_VALUE_BYTES,
+        )?;
+        let flow: Value = serde_json::from_str(&manifest)
+            .map_err(|_| invalid("manifest", "invalid flow JSON"))?;
+        if flow["id"] != package {
+            return Err(invalid(
+                "id",
+                "the manifest id differs from the catalog mapping",
+            ));
+        }
+        // The catalog service already compared this integer to the signed record's
+        // flow_version. The catalog semver is a separate version namespace.
+        let version = flow["version"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .ok_or_else(|| invalid("version", "expected a positive Basal version"))?;
+        Ok(Root {
+            item_id: self.name.clone(),
+            incarnation,
+            package,
+            version,
+            script: text(script, "script", basal_proto::MAX_SCRIPT_BYTES)?,
+            manifest,
+        })
+    }
+}
+
+impl Module {
+    pub(crate) fn op_catalog_consumer(
+        &self,
+        caller: &Caller,
+        params: Value,
+        prefetch: bool,
+    ) -> OpResult {
+        let op = if prefetch {
+            "catalog_consumer.prefetch"
+        } else {
+            "catalog_consumer.check"
+        };
+        if !matches!(caller, Caller::Module { module_id } if module_id == wire::MODULE) {
+            return Err(OpError::not_permitted(op, caller));
+        }
+        #[derive(Deserialize)]
+        struct Params {
+            packages: Vec<Value>,
+        }
+        let p: Params = serde_json::from_value(params)
+            .map_err(|e| OpError::new("invalid_params", e.to_string()))?;
+        match self.check_catalog(p.packages, prefetch) {
+            Ok(reply) => Ok(reply),
+            Err(Failure::Content(refusal)) => {
+                let accepted = if prefetch { "ready" } else { "ok" };
+                Ok(json!({accepted: false, "refusals": [refusal]}))
+            }
+            Err(Failure::Read(error)) => {
+                Err(OpError::new("catalog_unavailable", format!("{error:?}")))
+            }
+            Err(Failure::Transient(error)) => {
+                Err(OpError::new("catalog_unavailable", error.to_string()))
+            }
+            Err(Failure::Store(error)) => {
+                Err(OpError::new("storage_unavailable", error.to_string()))
+            }
+        }
+    }
+
+    fn check_catalog(&self, packages: Vec<Value>, prefetch: bool) -> Result<Value, Failure> {
+        let mut flows = Vec::new();
+        for value in packages.into_iter().filter(|value| value["kind"] == "flow") {
+            let package = Package::decode(value)?;
+            let root = package.fetch(self.flow_transport.as_ref(), String::new())?;
+            if !prefetch {
+                flows.push(
+                    self.rt
+                        .prepare_catalog_root(root)
+                        .map_err(|error| core_failure(&package.name, error))?,
+                );
+            }
+        }
+        if prefetch {
+            return Ok(json!({"ready":true}));
+        }
+        let mut facts = serde_json::Map::new();
+        let mut sections = Vec::with_capacity(flows.len());
+        if !flows.is_empty() {
+            let (_, catalog) = self.consent.install_catalog().map_err(|e| {
+                Failure::Read(WireError::Unreadable(format!(
+                    "install card catalog unavailable: {e:?}"
+                )))
+            })?;
+            for prepared in flows {
+                let root = prepared.root();
+                let review = self
+                    .rt
+                    .review_catalog_root(&prepared)
+                    .map_err(|e| core_failure(&root.item_id, e))?;
+                let section = card_render::catalog_install_section(
+                    card_render::Version {
+                        manifest_json: &root.manifest,
+                        script: &root.script,
+                    },
+                    card_render::History {
+                        has_earlier_version: review.update.is_some(),
+                        approved: review
+                            .previous
+                            .as_ref()
+                            .filter(|_| review.update.is_some())
+                            .map(|(manifest, script)| card_render::Version {
+                                manifest_json: manifest,
+                                script,
+                            }),
+                    },
+                    &catalog,
+                )
+                .map_err(|error| content(&root.item_id, "manifest", error.message))?;
+                let mut flow_facts = json!({"basal_id":root.package, "version":root.version,
+                    "code_hash":basal_core::ids::hex(&review.code_hash)});
+                if let Some(update) = review.update {
+                    flow_facts["update"] = json!(update);
+                }
+                if facts.insert(root.item_id.clone(), flow_facts).is_some() {
+                    return Err(content(
+                        &root.item_id,
+                        "packages",
+                        "check repeats a flow package",
+                    ));
+                }
+                sections.push(section);
+            }
+        }
+        let facts = Value::Object(facts);
+        // Facts contain only strings, booleans and integer versions. Compact
+        // serialization and canonical JSON have the same encoded length here.
+        if facts.to_string().len() > 16_384 {
+            return Err(content(
+                "",
+                "card_facts",
+                "catalog check facts exceed 16384 bytes",
+            ));
+        }
+        Ok(json!({"ok":true, "card_section":sections.join("\n\n"), "card_facts":facts}))
+    }
+}
+
+#[derive(Deserialize)]
+struct GenerationRead {
+    generation: i64,
+    ready: Vec<Target>,
+    locked: Vec<Value>,
+}
+
+#[derive(Deserialize)]
+struct Target {
+    generation_id: String,
+    closure: Vec<Value>,
+}
+
+// Only ready can name an activation Basal still needs to commit. An active
+// target has already received every consumer's acknowledgement.
+fn target(read: &GenerationRead) -> Result<Option<&Target>, Failure> {
+    match read.ready.as_slice() {
+        [ready] => Ok(Some(ready)),
+        [] => Ok(None),
+        _ => Err(content(
+            "",
+            "generation",
+            "install target has multiple ready activations",
+        )),
+    }
+}
+
+fn prepare_generation(
+    rt: &Runtime,
+    transport: &dyn Transport,
+    read: &GenerationRead,
+    target: &Target,
+) -> Result<Vec<PreparedRoot>, Failure> {
+    let mut roots = Vec::new();
+    for value in &target.closure {
+        if !is_flow_root(value)? {
+            continue;
+        }
+        let package = Package::decode(value.clone())?;
+        let incarnation = read
+            .locked
+            .iter()
+            .find(|lock| lock["name"] == package.name)
+            .and_then(|lock| lock["incarnation"].as_str())
+            .filter(|inc| !inc.is_empty() && package.incarnation.as_deref() == Some(*inc))
+            .ok_or_else(|| {
+                content(
+                    &package.name,
+                    "incarnation",
+                    "flow root does not match the install lock",
+                )
+            })?;
+        let root = package.fetch(transport, incarnation.to_owned())?;
+        roots.push(
+            rt.prepare_catalog_root(root)
+                .map_err(|error| core_failure(&package.name, error))?,
+        );
+    }
+    Ok(roots)
+}
+
+#[derive(Clone)]
+pub(crate) struct Finding {
+    pub generation: i64,
+    pub at_ms: i64,
+    pub field: Option<&'static str>,
+}
+
+#[derive(Default)]
+pub(crate) struct Findings {
+    bad_generation: Option<Finding>,
+    observation_changed: Option<Finding>,
+}
+
+impl Findings {
+    pub(crate) fn entries(&self) -> impl Iterator<Item = &Finding> {
+        self.bad_generation
+            .iter()
+            .chain(self.observation_changed.iter())
+    }
+}
+
+fn ack_pending(rt: &Runtime, transport: &dyn Transport) -> Result<(), Failure> {
+    let progress = rt.catalog_progress()?;
+    if progress.committed > progress.acked
+        && let Some(id) = progress.committed_id
+    {
+        wire::ack_install(transport, &id)?;
+        rt.record_catalog_ack(progress.committed, &id)?;
+    }
+    Ok(())
+}
+
+fn refresh(
+    rt: &Runtime,
+    transport: &dyn Transport,
+    findings: &Mutex<Findings>,
+) -> Result<(), Failure> {
+    // On restart (or a lost reply), retry the same id from the committed
+    // row. Do not fetch the old root bytes or reapply the transaction.
+    ack_pending(rt, transport)?;
+    let reply: GenerationRead = serde_json::from_value(wire::install_generation(transport)?)
+        .map_err(|e| WireError::Unreadable(format!("install generation reply: {e}")))?;
+    let already_bad = findings
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .bad_generation
+        .as_ref()
+        .is_some_and(|bad| reply.generation <= bad.generation);
+    if already_bad || reply.generation <= rt.catalog_progress()?.committed {
+        return Ok(());
+    }
+    let apply = || {
+        let Some(target) = target(&reply)? else {
+            return Ok(Commit::Ignored);
+        };
+        let roots = prepare_generation(rt, transport, &reply, target)?;
+        rt.commit_catalog_generation(reply.generation, &target.generation_id, &roots)
+            .map_err(|error| core_failure("", error))
+    };
+    let at_ms = rt.config().clock.now_ms();
+    match apply() {
+        Ok(
+            Commit::Ignored
+            | Commit::Applied {
+                observation_changed: false,
+            },
+        ) => {}
+        Ok(Commit::Applied {
+            observation_changed: true,
+        }) => {
+            let mut health = findings.lock().unwrap_or_else(|p| p.into_inner());
+            health.observation_changed = Some(Finding {
+                generation: reply.generation,
+                at_ms,
+                field: None,
+            });
+        }
+        Err(Failure::Content(refusal)) => {
+            let mut health = findings.lock().unwrap_or_else(|p| p.into_inner());
+            health.bad_generation = Some(Finding {
+                generation: reply.generation,
+                at_ms,
+                field: Some(refusal.field),
+            });
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    }
+    ack_pending(rt, transport)
+}
+
+#[derive(Default)]
+struct Pending {
+    stopped: bool,
+    wake: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Wake {
+    pending: Mutex<Pending>,
+    changed: Condvar,
+}
+
+impl Wake {
+    pub(crate) fn marker(&self) {
+        self.pending.lock().unwrap_or_else(|p| p.into_inner()).wake = true;
+        self.changed.notify_one();
+    }
+
+    fn wait(&self) -> bool {
+        let pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        let mut pending = self
+            .changed
+            .wait_while(pending, |p| !p.stopped && !p.wake)
+            .unwrap_or_else(|p| p.into_inner());
+        pending.wake = false;
+        !pending.stopped
+    }
+
+    fn retry_after(&self, delay: Duration) -> bool {
+        let pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        let (mut pending, _) = self
+            .changed
+            .wait_timeout_while(pending, delay, |p| !p.stopped)
+            .unwrap_or_else(|p| p.into_inner());
+        pending.wake = false;
+        !pending.stopped
+    }
+}
+
+pub(crate) struct Worker {
+    wake: Arc<Wake>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Worker {
+    pub(crate) fn start(
+        rt: Runtime,
+        transport: Arc<dyn Transport>,
+        findings: Arc<Mutex<Findings>>,
+    ) -> Self {
+        let wake = Arc::new(Wake::default());
+        wake.marker(); // Startup also resumes a committed but unacknowledged activation.
+        let thread_wake = wake.clone();
+        let thread = std::thread::spawn(move || {
+            while thread_wake.wait() {
+                let mut delay = Duration::from_millis(250);
+                while let Err(error) = refresh(&rt, transport.as_ref(), &findings) {
+                    tracing::debug!(target: "catalog_consumer", ?error, ?delay, "retrying install target read or acknowledgement");
+                    if !thread_wake.retry_after(delay) {
+                        return;
+                    }
+                    delay = (delay * 2).min(Duration::from_secs(30));
+                }
+            }
+        });
+        Self {
+            wake,
+            thread: Some(thread),
+        }
+    }
+
+    pub(crate) fn wake(&self) -> Arc<Wake> {
+        self.wake.clone()
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.wake
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .stopped = true;
+        self.wake.changed.notify_one();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "catalog_consumer_tests.rs"]
+mod tests;

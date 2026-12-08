@@ -154,6 +154,16 @@ pub trait Catalog: Send + Sync {
     }
     /// The declaration of `module`'s event `name` at `version`, if declared.
     fn event(&self, module: &str, name: &str, version: u32) -> Option<EventDecl>;
+
+    /// Intake must distinguish an absent event from a failed catalog read.
+    fn lookup_event(
+        &self,
+        module: &str,
+        name: &str,
+        version: u32,
+    ) -> Result<Option<EventDecl>, crate::transport::WireError> {
+        Ok(self.event(module, name, version))
+    }
     /// Publisher schema for a dry run's sample body. Live delivery does not use it.
     fn event_body_schema(
         &self,

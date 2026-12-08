@@ -112,7 +112,34 @@ pub fn record_package(
 /// Loads the immutable version used by this run, not the flow's current version.
 pub fn load(conn: &Connection, flow: &str, version: u32) -> crate::Result<ToolPolicies> {
     load_rows(conn, "SELECT module,op,policy FROM install_tool_policies WHERE flow_id=?1 AND version=?2
-        UNION ALL SELECT p.module,p.op,p.policy FROM package_tool_policies p JOIN flows f ON f.package=p.package WHERE f.flow_id=?1 AND p.version=?2", flow, version)
+        UNION ALL SELECT p.module,p.op,p.policy FROM package_tool_policies p JOIN flows f ON f.package=p.package WHERE f.flow_id=?1 AND p.version=?2
+        UNION ALL SELECT p.module,p.op,p.policy FROM catalog_tool_policies p JOIN flows f ON f.package=p.package WHERE f.flow_id=?1 AND p.version=?2", flow, version)
+}
+
+pub(crate) fn record_catalog(
+    tx: &Transaction<'_>,
+    package: &str,
+    version: u32,
+    policies: &ToolPolicies,
+) -> crate::Result<()> {
+    let mut stmt = tx.prepare("INSERT INTO catalog_tool_policies(package,version,module,op,policy) VALUES (?1,?2,?3,?4,?5)")?;
+    for ((module, op), policy) in policies {
+        stmt.execute(params![package, version, module, op, policy.as_str()])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn load_catalog(
+    conn: &Connection,
+    package: &str,
+    version: u32,
+) -> crate::Result<ToolPolicies> {
+    load_rows(
+        conn,
+        "SELECT module,op,policy FROM catalog_tool_policies WHERE package=?1 AND version=?2",
+        package,
+        version,
+    )
 }
 
 pub(crate) fn load_package(

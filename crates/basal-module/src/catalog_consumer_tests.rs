@@ -1,0 +1,838 @@
+use super::*;
+
+use basal_core::{Config, Durability, NoHooks, classify_cost::ToolPolicy};
+use basal_host::catalog::{EventDecl, OpDecl, OpKind};
+use basal_host::{Catalog, MockCatalog, MockConsent, mock::MockHost};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use rusqlite::Connection;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+use crate::dryrun::DryRunConfig;
+use crate::engine::EngineConfig;
+use crate::module::{Hosts, ModuleConfig};
+use crate::pool::{PoolConfig, Spawn};
+use crate::process::{SpawnError, WorkerLaunch, WorkerProcess};
+
+const NAME: &str = "@example/flow-watch";
+const ID: &str = "example--flow-watch";
+const SECOND: &str = "@example/flow-note";
+const AGENT: &str = "agent_0123456789abcdef";
+
+fn unlocked(db: &Path) {
+    let conn = Connection::open(db).unwrap();
+    conn.busy_timeout(Duration::ZERO).unwrap();
+    conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK;")
+        .expect("an external read ran under the SQLite writer");
+}
+
+struct CheckedCatalog {
+    db: PathBuf,
+    mock: MockCatalog,
+    op_failures: AtomicUsize,
+    agent_failures: AtomicUsize,
+    before_agent: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+fn consume(counter: &AtomicUsize) -> bool {
+    let mut left = counter.load(Ordering::Acquire);
+    while let Some(next) = left.checked_sub(1) {
+        match counter.compare_exchange_weak(left, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(current) => left = current,
+        }
+    }
+    false
+}
+
+impl Catalog for CheckedCatalog {
+    fn event(&self, module: &str, name: &str, version: u32) -> Option<EventDecl> {
+        unlocked(&self.db);
+        self.mock.event(module, name, version)
+    }
+    fn supports_flow_calls(&self, module: &str) -> bool {
+        self.mock.supports_flow_calls(module)
+    }
+    fn op(&self, module: &str, op: &str) -> Option<OpDecl> {
+        self.lookup_op(module, op).ok().flatten()
+    }
+    fn lookup_op(&self, module: &str, op: &str) -> Result<Option<OpDecl>, WireError> {
+        unlocked(&self.db);
+        if consume(&self.op_failures) {
+            return Err(WireError::TimedOut("module catalog offline".into()));
+        }
+        self.mock.lookup_op(module, op)
+    }
+    fn tool_contract(&self, module: &str, op: &str) -> Result<Option<Value>, WireError> {
+        unlocked(&self.db);
+        self.mock.tool_contract(module, op)
+    }
+    fn agent_known(&self, agent: &str) -> Result<bool, WireError> {
+        self.agent_id(agent).map(|id| id.is_some())
+    }
+    fn agent_id(&self, agent: &str) -> Result<Option<String>, WireError> {
+        unlocked(&self.db);
+        if let Some(hook) = self.before_agent.lock().unwrap().take() {
+            hook();
+        }
+        if consume(&self.agent_failures) {
+            return Err(WireError::TimedOut("agent registry offline".into()));
+        }
+        self.mock.agent_id(agent)
+    }
+    fn resolve_agents(&self, agents: &[&str]) -> Result<Vec<Option<String>>, WireError> {
+        agents.iter().map(|agent| self.agent_id(agent)).collect()
+    }
+}
+
+type DelayedRead = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+
+struct Entorhinal {
+    db: PathBuf,
+    blobs: Mutex<BTreeMap<String, Vec<u8>>>,
+    generation: Mutex<Value>,
+    requests: Mutex<Vec<Value>>,
+    generation_read: Mutex<Option<Value>>,
+    delayed_read: Mutex<Option<DelayedRead>>,
+    blob_failures: AtomicUsize,
+    ack_failures: AtomicUsize,
+}
+
+impl Transport for Entorhinal {
+    fn catalog(&self) -> Result<Value, WireError> {
+        panic!("the Entorhinal test transport serves only catalog management calls")
+    }
+
+    fn management(&self, module: &str, method: &str, params: Value) -> Result<Value, WireError> {
+        let request = json!({"method":method,"params":params});
+        assert_eq!(module, wire::MODULE, "unexpected request {request}");
+        unlocked(&self.db);
+        self.requests.lock().unwrap().push(request.clone());
+        match method {
+            "catalog.install_generation" => {
+                assert_eq!(params, json!({}));
+                let result = self.generation.lock().unwrap().clone();
+                let delayed = self.delayed_read.lock().unwrap().take();
+                if let Some((entered, release)) = delayed {
+                    entered.send(()).unwrap();
+                    release.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                *self.generation_read.lock().unwrap() =
+                    Some(json!({"request":request,"response":{"result":result}}));
+                Ok(result)
+            }
+            "catalog.read_blob" => {
+                if consume(&self.blob_failures) {
+                    return Err(WireError::TimedOut("one blob read lost".into()));
+                }
+                let blobs = self.blobs.lock().unwrap();
+                let blob = &blobs[params["sha256"].as_str().unwrap()];
+                let offset = params["offset"].as_u64().unwrap() as usize;
+                let length = params["length"].as_u64().unwrap() as usize;
+                Ok(
+                    json!({"bytes":STANDARD.encode(&blob[offset..(offset+length).min(blob.len())]),"offset":offset,"total":blob.len()}),
+                )
+            }
+            "catalog.ack_activation" => {
+                assert_eq!(params["target"], "install");
+                let committed: String = Connection::open(&self.db)
+                    .unwrap()
+                    .query_row("SELECT committed_id FROM catalog_generation", [], |r| {
+                        r.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(
+                    params["generation"], committed,
+                    "ack must follow its commit"
+                );
+                if consume(&self.ack_failures) {
+                    return Err(WireError::TimedOut("ack reply lost".into()));
+                }
+                Ok(json!({"generation":{"generation_id":committed,"state":"active"}}))
+            }
+            _ => panic!("unexpected method {method}"),
+        }
+    }
+
+    fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
+        panic!("generation must not invoke a tool")
+    }
+}
+
+struct NoWorkers;
+
+impl Spawn for NoWorkers {
+    fn spawn(&self) -> Result<WorkerProcess, SpawnError> {
+        panic!("installing catalog bytes must not start a worker")
+    }
+}
+
+struct TestDir(PathBuf);
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Fixture {
+    module: Module,
+    catalog: Arc<CheckedCatalog>,
+    entorhinal: Arc<Entorhinal>,
+    consent: MockConsent,
+    dir: TestDir,
+}
+
+impl Fixture {
+    fn open(
+        db: &Path,
+        catalog: Arc<CheckedCatalog>,
+        entorhinal: Arc<Entorhinal>,
+        consent: MockConsent,
+    ) -> Module {
+        let mut pool = PoolConfig::new("missing", WorkerLaunch::Plain);
+        pool.warm_spares = 0;
+        Module::start(
+            ModuleConfig {
+                store_path: db.to_path_buf(),
+                durability: Durability::throwaway(),
+                runtime: Config {
+                    clock: basal_core::Clock::manual(20_000),
+                    ..Config::default()
+                },
+                pool,
+                engine: EngineConfig::default(),
+                dry_run: DryRunConfig::new(db.with_extension("dry")),
+            },
+            Hosts {
+                host: Arc::new(MockHost::new()),
+                transport: entorhinal,
+                catalog,
+                consent: Arc::new(consent),
+                hooks: Arc::new(NoHooks),
+            },
+            Arc::new(NoWorkers),
+        )
+        .unwrap()
+    }
+
+    fn new() -> Self {
+        let dir = TestDir(basal_core::test_support::timestamp_scratch(
+            "catalog-consumer",
+            "store",
+        ));
+        let db = dir.0.join("store.db");
+        let catalog = Arc::new(CheckedCatalog {
+            db: db.clone(),
+            mock: MockCatalog::standard(),
+            op_failures: 0.into(),
+            agent_failures: 0.into(),
+            before_agent: Mutex::default(),
+        });
+        catalog.mock.add_agent(AGENT);
+        let entorhinal = Arc::new(Entorhinal {
+            db: db.clone(),
+            blobs: Mutex::default(),
+            generation: Mutex::new(json!({"generation":0,"ready":[],"active":null,"locked":[]})),
+            requests: Mutex::default(),
+            generation_read: Mutex::default(),
+            delayed_read: Mutex::default(),
+            blob_failures: 0.into(),
+            ack_failures: 0.into(),
+        });
+        let consent = MockConsent::new();
+        let module = Self::open(&db, catalog.clone(), entorhinal.clone(), consent.clone());
+        Self {
+            module,
+            catalog,
+            entorhinal,
+            consent,
+            dir,
+        }
+    }
+
+    fn apply(&self) -> Result<(), Failure> {
+        refresh(
+            &self.module.rt,
+            self.entorhinal.as_ref(),
+            &self.module.catalog_findings,
+        )
+    }
+
+    fn version(&self, name: &str, semver: &str, mut manifest: Value, script: &str) -> Value {
+        if manifest["id"].is_null() {
+            manifest["id"] = json!(wire::map_name(name).unwrap());
+        }
+        let ck = json!({"schema":"ck-package/v1","kind":"flow","name":name,"version":semver,
+            "files":[],"body":{"manifest":"src/definition.json","script":"src/main.js"}})
+        .to_string();
+        let archive = ustar(&[
+            ("ck.json", &ck),
+            ("src/definition.json", &manifest.to_string()),
+            ("src/main.js", script),
+        ]);
+        let digest = wire::sha256(&archive);
+        self.entorhinal
+            .blobs
+            .lock()
+            .unwrap()
+            .insert(digest.clone(), archive);
+        json!({"kind":"flow","root":true,"name":name,"version":semver,"range":format!("={semver}"),
+            "archive_sha256":digest,"manifest_sha256":wire::sha256(&ck),
+            "publisher_fingerprint":"0303030303030303030303030303030303030303030303030303030303030303",
+            "root_certified":false,"trust":"trusted","capabilities":[],"has_scripts":false})
+    }
+
+    fn generation(&self, generation: i64, mut packages: Vec<Value>) {
+        let locked: Vec<_> = packages.iter_mut().filter(|p| p["root"] == true).map(|p| {
+            p["incarnation"] = json!("41414141414141414141414141414141");
+            p["publisher"] = json!({"first_party":false,"scope":"@example","fingerprint":p["publisher_fingerprint"]});
+            p["installed_by"] = json!("person");
+            p.as_object_mut().unwrap().retain(|key, _| !matches!(key.as_str(), "capabilities" | "has_scripts" | "root_certified" | "trust"));
+            json!({"name":p["name"],"incarnation":p["incarnation"]})
+        }).collect();
+        *self.entorhinal.generation.lock().unwrap() = json!({"generation":generation,"active":null,"locked":locked,"ready":[{
+            "target":"install","state":"ready","created_at_ms":100,"activated_at_ms":null,"error":null,
+            "pin_digest":"5cc531fefc62afd6c83fb183b2880b2654c80ecbde0bb4cbeff98842359ebc71",
+            "generation_id":format!("generation:install:fixture-{generation}"),"closure":packages
+        }]});
+    }
+
+    fn count(&self, method: &str) -> usize {
+        self.entorhinal
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r["method"] == method)
+            .count()
+    }
+
+    fn installed(&self) -> Vec<(String, u32)> {
+        self.module.rt.store().read(|c| {
+            let mut query = c.prepare("SELECT package,version FROM catalog_installs WHERE installed=1 ORDER BY package")?;
+            Ok(query.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+        }).unwrap()
+    }
+
+    fn diagnostics(&self) -> Value {
+        self.module
+            .handle(&Caller::Core, "diagnostics.findings", json!({}))
+            .unwrap()["findings"]
+            .clone()
+    }
+}
+
+fn ustar(members: &[(&str, &str)]) -> Vec<u8> {
+    let mut blob = Vec::new();
+    for (name, text) in members {
+        let mut header = [0; 512];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        header[100..108].copy_from_slice(b"0000644\0");
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        header[124..136].copy_from_slice(format!("{:011o}\0", text.len()).as_bytes());
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[148..156].fill(b' ');
+        header[156] = b'0';
+        header[257..265].copy_from_slice(b"ustar\x0000");
+        let sum: u32 = header.iter().map(|b| u32::from(*b)).sum();
+        header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        blob.extend_from_slice(&header);
+        blob.extend_from_slice(text.as_bytes());
+        blob.resize(blob.len().next_multiple_of(512), 0);
+    }
+    blob.resize(blob.len() + 1024, 0);
+    blob
+}
+
+fn manifest(version: u32) -> Value {
+    json!({"version":version,"title":"Catalog fixture","purpose":"Review or install a catalog flow",
+        "explanation":"An automation for checking the install target. It does not run when installed.","trigger":{"schedule":{"interval":"1m"}}})
+}
+
+fn caller() -> Caller {
+    crate::caller::from_route(
+        Some(&subc_protocol::Principal::Reserved {
+            module_id: wire::MODULE.into(),
+        }),
+        None,
+    )
+}
+
+fn check_params(packages: &[Value]) -> Value {
+    json!({"plan_id":"plan:catalog-consumer-fixture","packages":packages})
+}
+
+fn plugin() -> Value {
+    json!({"kind":"plugin","root":true,"name":"@example/plugin-stand-in","version":"1.0.0","range":"=1.0.0",
+        "archive_sha256":"0202020202020202020202020202020202020202020202020202020202020202",
+        "manifest_sha256":"0101010101010101010101010101010101010101010101010101010101010101",
+        "publisher_fingerprint":"0303030303030303030303030303030303030303030303030303030303030303"})
+}
+
+fn model_manifest(version: u32) -> Value {
+    let mut m = manifest(version);
+    m["audience"] = json!({"kind":"agent","id":AGENT});
+    m["ops"] = json!([{"module":"mock","op":"get"}]);
+    m["model_cost_usd"] = json!({"per_run":0.50,"usd":1.0,"window":"1h"});
+    m
+}
+
+fn model_op(f: &Fixture, kind: OpKind) {
+    f.catalog.mock.set_op(
+        "mock",
+        "get",
+        OpDecl {
+            kind: Some(kind),
+            cause_echo: false,
+            shell_capable: false,
+        },
+    );
+    f.catalog.mock.set_tool_contract(
+        "mock",
+        "get",
+        json!({"modes":["flow"],"capabilities":["llm.classify/v1"]}),
+    );
+}
+
+fn register(handle: &Module, id: &str) -> OpResult {
+    let mut m = manifest(1);
+    m["id"] = json!(id);
+    handle.handle(
+        &Caller::Core,
+        "package.register",
+        json!({"manifest":m.to_string(),"script":"return 0;"}),
+    )
+}
+
+#[test]
+fn catalog_consumer_generation_isolated_from_registered_packages_and_pins_model_policies() {
+    let f = Fixture::new();
+    model_op(&f, OpKind::Query);
+    let v1 = f.version(NAME, "1.0.0", model_manifest(1), "return 1;");
+    f.generation(1, vec![v1.clone()]);
+    f.apply().unwrap();
+    f.generation(2, vec![plugin(), v1.clone()]);
+    f.apply().unwrap();
+    f.generation(3, vec![v1]);
+    f.apply().unwrap();
+    assert_eq!(f.installed(), [(ID.into(), 1)]);
+    assert_eq!(f.count("catalog.ack_activation"), 3);
+    assert_eq!(f.count("catalog.read_blob"), 3, "never fetch the plugin");
+    assert!(f.consent.cards().is_empty());
+    assert_eq!(
+        f.module
+            .handle(
+                &Caller::Core,
+                "package.get",
+                json!({"package":ID,"version":1})
+            )
+            .unwrap_err()
+            .code,
+        "package_unknown"
+    );
+    assert_eq!(
+        register(&f.module, ID).unwrap_err().code,
+        "catalog_conflict"
+    );
+    assert!(f.consent.cards().is_empty());
+    f.module.rt.store().write(|tx| {
+        let empty: bool = tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM package_versions) AND NOT EXISTS(SELECT 1 FROM package_approvals) AND NOT EXISTS(SELECT 1 FROM package_tool_policies) AND NOT EXISTS(SELECT 1 FROM flows)", [], |r| r.get(0))?;
+        assert!(empty);
+        tx.execute("INSERT INTO flows(flow_id,package,created_at) VALUES ('copy',?1,0)", [ID])?;
+        let policy = basal_core::classify_cost::load(tx, "copy", 1)?;
+        assert_eq!(policy.get(&("mock".to_owned(), "get".to_owned())), Some(&ToolPolicy::Classify));
+        Ok(())
+    }).unwrap();
+    assert_eq!(f.diagnostics(), json!([]));
+}
+
+#[test]
+fn catalog_consumer_unchanged_bytes_keep_observations_and_sticky_revocation() {
+    let f = Fixture::new();
+    model_op(&f, OpKind::Query);
+    let v1 = f.version(NAME, "1.0.0", model_manifest(1), "return 1;");
+    f.generation(1, vec![v1.clone()]);
+    f.apply().unwrap();
+    f.catalog.mock.remove_op("mock", "get");
+    let other = f.version(SECOND, "1.0.0", manifest(1), "return 2;");
+    f.generation(2, vec![v1.clone(), other]);
+    f.apply().unwrap();
+    assert_eq!(f.installed().len(), 2);
+    let report =
+        |version, state, observed_at_ms| {
+            f.module.handle(&Caller::Core, "package.catalog_status",
+        json!({"package":ID,"version":version,"state":state,"observed_at_ms":observed_at_ms}))
+        };
+    assert_eq!(
+        report(9, "revoked", 10).unwrap_err().code,
+        "version_unregistered"
+    );
+    assert_eq!(report(1, "fresh", 10).unwrap(), json!({"applied":true}));
+    assert_eq!(report(1, "revoked", 9).unwrap(), json!({"applied":true}));
+    assert_eq!(report(1, "fresh", 11).unwrap(), json!({"applied":false}));
+
+    model_op(&f, OpKind::Mutate);
+    f.catalog
+        .mock
+        .set_tool_contract("mock", "get", json!({"modes":["flow"],"capabilities":[]}));
+    let v2 = f.version(NAME, "2.0.0", model_manifest(2), "return 3;");
+    f.generation(3, vec![v2]);
+    f.apply().unwrap();
+    assert_eq!(f.diagnostics()[0]["key"], "observation_changed");
+    f.generation(4, vec![v1]);
+    f.apply().unwrap();
+    assert_eq!(f.installed(), [(ID.into(), 1)]);
+    let (kind, policy, revoked): (String, String, i64) = f.module.rt.store().read(|c| Ok(c.query_row(
+        "SELECT json_extract(i.op_kinds,'$[0].kind'),p.policy,i.revoked_at FROM catalog_installs i JOIN catalog_tool_policies p USING(package,version) WHERE i.version=1 AND i.package=?1",
+        [ID], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+    )?)).unwrap();
+    assert_eq!(
+        (kind.as_str(), policy.as_str(), revoked),
+        ("query", "classify", 20_000)
+    );
+    assert_eq!(f.count("catalog.ack_activation"), 4);
+}
+
+#[test]
+fn catalog_consumer_bad_generations_have_no_partial_writes_or_ack() {
+    let f = Fixture::new();
+    let valid = f.version(NAME, "1.0.0", manifest(1), "return 1;");
+    let bad_id = f.version(
+        SECOND,
+        "1.0.0",
+        json!({"id":"unrelated","version":1}),
+        "return 2;",
+    );
+    f.generation(1, vec![valid.clone(), bad_id]);
+    f.apply().unwrap();
+    assert!(f.installed().is_empty());
+    assert_eq!(f.module.rt.catalog_progress().unwrap().committed, 0);
+    assert_eq!(
+        f.diagnostics()[0]["samples"][0],
+        json!({"generation":1,"field":"id"})
+    );
+    f.apply().unwrap();
+    assert_eq!(
+        f.count("catalog.read_blob"),
+        2,
+        "bad content is not fetched again"
+    );
+    let bad_version = f.version(SECOND, "1.0.0", manifest(0), "return 2;");
+    f.generation(2, vec![valid.clone(), bad_version]);
+    f.apply().unwrap();
+    assert_eq!(
+        f.diagnostics()[0]["samples"][0],
+        json!({"generation":2,"field":"version"})
+    );
+    let invalid_manifest = f.version(SECOND, "1.0.0", json!({"version":1}), "return 2;");
+    f.generation(3, vec![valid.clone(), invalid_manifest]);
+    f.apply().unwrap();
+    assert_eq!(
+        f.diagnostics()[0]["samples"][0],
+        json!({"generation":3,"field":"manifest"})
+    );
+    assert!(f.installed().is_empty());
+    assert_eq!(f.count("catalog.ack_activation"), 0);
+    f.generation(4, vec![valid]);
+    f.apply().unwrap();
+    let conflict = f.version(NAME, "2.0.0", manifest(1), "return 'different';");
+    f.generation(5, vec![conflict]);
+    f.apply().unwrap();
+    assert_eq!(f.module.rt.catalog_progress().unwrap().committed, 4);
+    assert_eq!(f.installed(), [(ID.into(), 1)]);
+    assert_eq!(
+        f.diagnostics()[0]["samples"][0],
+        json!({"generation":5,"field":"version"})
+    );
+    assert_eq!(f.count("catalog.ack_activation"), 1);
+}
+
+#[test]
+fn catalog_consumer_register_landing_after_check_loses_no_data_and_blocks_generation() {
+    let f = Fixture::new();
+    model_op(&f, OpKind::Query);
+    let v1 = f.version(NAME, "1.0.0", model_manifest(1), "return 1;");
+    assert_eq!(
+        f.module
+            .handle(
+                &caller(),
+                "catalog_consumer.check",
+                check_params(std::slice::from_ref(&v1))
+            )
+            .unwrap()["ok"],
+        true
+    );
+    let rt = f.module.rt.clone();
+    *f.catalog.before_agent.lock().unwrap() = Some(Box::new(move || {
+        let mut m = manifest(1);
+        m["id"] = json!(ID);
+        rt.register_package("return 0;", &m.to_string()).unwrap();
+    }));
+    f.generation(1, vec![v1.clone()]);
+    f.apply().unwrap();
+    assert!(f.installed().is_empty());
+    assert_eq!(f.count("catalog.ack_activation"), 0);
+    assert_eq!(
+        f.diagnostics()[0]["samples"][0],
+        json!({"generation":1,"field":"id"})
+    );
+    let review = f
+        .module
+        .handle(&caller(), "catalog_consumer.check", check_params(&[v1]))
+        .unwrap();
+    assert_eq!(review["ok"], false);
+    assert_eq!(review["refusals"][0]["field"], "id");
+    assert_eq!(
+        f.module.rt.get_package(ID, 1).unwrap()["script"],
+        "return 0;"
+    );
+}
+
+#[test]
+fn catalog_consumer_transients_back_off_then_commit_without_findings() {
+    let f = Fixture::new();
+    model_op(&f, OpKind::Query);
+    let install = f.version(NAME, "1.0.0", model_manifest(1), "return 1;");
+    f.generation(1, vec![install]);
+    f.entorhinal.blob_failures.store(1, Ordering::Release);
+    f.catalog.op_failures.store(1, Ordering::Release);
+    f.catalog.agent_failures.store(1, Ordering::Release);
+    let rt = &f.module.rt;
+    let start = Instant::now();
+    let worker = Worker::start(
+        rt.clone(),
+        f.entorhinal.clone(),
+        f.module.catalog_findings.clone(),
+    );
+    while rt.catalog_progress().unwrap().acked != 1 {
+        assert!(
+            start.elapsed() < Duration::from_secs(8),
+            "generation did not recover"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(worker);
+    assert!(
+        start.elapsed() >= Duration::from_millis(1750),
+        "backoff did not cover three failures"
+    );
+    assert_eq!(f.installed(), [(ID.into(), 1)]);
+    assert_eq!(f.count("catalog.install_generation"), 4);
+    assert_eq!(f.count("catalog.read_blob"), 4);
+    assert_eq!(f.count("catalog.ack_activation"), 1);
+    assert_eq!(f.diagnostics(), json!([]));
+}
+
+#[test]
+fn catalog_consumer_applies_only_an_unambiguous_ready_target() {
+    let f = Fixture::new();
+    let flow = f.version(NAME, "1.0.0", manifest(1), "return 1;");
+    f.generation(1, vec![flow.clone()]);
+    let mut snapshot = f.entorhinal.generation.lock().unwrap().clone();
+    snapshot["active"] = snapshot["ready"][0].clone();
+    snapshot["ready"] = json!([]);
+    *f.entorhinal.generation.lock().unwrap() = snapshot;
+    f.apply().unwrap();
+    assert_eq!(f.module.rt.catalog_progress().unwrap().committed, 0);
+    assert_eq!(f.count("catalog.read_blob"), 0);
+    assert_eq!(f.count("catalog.ack_activation"), 0);
+
+    f.generation(1, vec![flow.clone()]);
+    f.apply().unwrap();
+    f.generation(2, vec![flow]);
+    {
+        let mut snapshot = f.entorhinal.generation.lock().unwrap();
+        snapshot["ready"] = json!([snapshot["ready"][0], snapshot["ready"][0]]);
+    }
+    f.apply().unwrap();
+    assert_eq!(f.module.rt.catalog_progress().unwrap().committed, 1);
+    assert_eq!(f.count("catalog.ack_activation"), 1);
+    assert_eq!(
+        f.diagnostics()[0]["samples"][0],
+        json!({"generation":2,"field":"generation"})
+    );
+}
+
+#[test]
+fn catalog_consumer_delayed_read_cannot_reinstall_a_removed_root() {
+    let f = Fixture::new();
+    let flow = f.version(NAME, "1.0.0", manifest(1), "return 1;");
+    f.generation(1, vec![flow.clone()]);
+    f.apply().unwrap();
+    f.generation(2, vec![flow]);
+    let (enter_tx, enter_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    *f.entorhinal.delayed_read.lock().unwrap() = Some((enter_tx, release_rx));
+    std::thread::scope(|s| {
+        let delayed = s.spawn(|| f.apply().unwrap());
+        enter_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        f.generation(3, vec![]);
+        f.apply().unwrap();
+        release_tx.send(()).unwrap();
+        delayed.join().unwrap();
+    });
+    assert!(f.installed().is_empty());
+    assert_eq!(f.module.rt.catalog_progress().unwrap().committed, 3);
+    assert_eq!(f.count("catalog.read_blob"), 1);
+    assert_eq!(f.count("catalog.ack_activation"), 2);
+}
+
+#[test]
+fn catalog_consumer_restarts_after_commit_and_retries_only_the_ack() {
+    let f = Fixture::new();
+    let flow = f.version(NAME, "1.0.0", manifest(1), "return 1;");
+    f.generation(1, vec![flow]);
+    f.entorhinal.ack_failures.store(1, Ordering::Release);
+    let writes = f.module.rt.store().write_transactions_for_test();
+    assert!(matches!(
+        f.apply(),
+        Err(Failure::Read(WireError::TimedOut(_)))
+    ));
+    assert_eq!(
+        f.module.rt.store().write_transactions_for_test(),
+        writes + 1
+    );
+    let progress = f.module.rt.catalog_progress().unwrap();
+    assert_eq!(progress.committed, 1);
+    assert_eq!(progress.acked, 0);
+    assert_eq!(f.installed(), [(ID.into(), 1)]);
+    let Fixture {
+        module,
+        catalog,
+        entorhinal,
+        consent,
+        dir,
+    } = f;
+    drop(module);
+    let reopened = Fixture::open(
+        &dir.0.join("store.db"),
+        catalog,
+        entorhinal.clone(),
+        consent,
+    );
+    let writes = reopened.rt.store().write_transactions_for_test();
+    refresh(
+        &reopened.rt,
+        entorhinal.as_ref(),
+        &reopened.catalog_findings,
+    )
+    .unwrap();
+    assert_eq!(reopened.rt.catalog_progress().unwrap().acked, 1);
+    assert_eq!(
+        reopened.rt.store().write_transactions_for_test(),
+        writes + 1,
+        "only the ack watermark was written"
+    );
+    let requests = entorhinal.requests.lock().unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r["method"] == "catalog.read_blob")
+            .count(),
+        1
+    );
+    let acknowledgements: Vec<_> = requests
+        .iter()
+        .filter(|r| r["method"] == "catalog.ack_activation")
+        .collect();
+    assert_eq!(acknowledgements.len(), 2);
+    assert_eq!(acknowledgements[0], acknowledgements[1]);
+}
+
+fn vector(name: &str, value: &Value) {
+    let text = format!("{}\n", serde_json::to_string_pretty(value).unwrap());
+    if let Some(dir) = std::env::var_os("BASAL_RECORD_CATALOG_VECTORS") {
+        let dir = PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(name), text).unwrap();
+    } else {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/catalog-flows-v1")
+            .join(name);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), text, "{name}");
+    }
+}
+
+fn handler_sample(f: &Fixture, method: &str, params: Value) -> Value {
+    let result = f.module.handle(&caller(), method, params.clone()).unwrap();
+    json!({"request":{"method":method,"params":params},"response":{"result":result}})
+}
+
+#[test]
+fn catalog_consumer_records_real_handler_replies_and_generation_read() {
+    let f = Fixture::new();
+    let v1 = f.version(NAME, "1.0.0", manifest(1), "return 1;");
+    f.generation(1, vec![plugin(), v1]);
+    f.apply().unwrap();
+    vector(
+        "install-generation-read.json",
+        f.entorhinal
+            .generation_read
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap(),
+    );
+
+    let mut next = manifest(2);
+    next["state_epoch"] = json!(2);
+    next["net"] = json!({"fetch":[{"host":"example.com"}]});
+    let update = f.version(NAME, "1.1.0", next, "return 2;");
+    let mut dependency = f.version(SECOND, "2.0.0", manifest(3), "return 'dependency';");
+    dependency["root"] = json!(false);
+    dependency["range"] = Value::Null;
+    let params = check_params(&[update, dependency]);
+    let check = handler_sample(&f, "catalog_consumer.check", params.clone());
+    let prefetch = handler_sample(&f, "catalog_consumer.prefetch", params.clone());
+    let result = &check["response"]["result"];
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["card_facts"][NAME]["version"], 2);
+    assert_eq!(result["card_facts"][NAME]["basal_id"], ID);
+    assert_eq!(
+        result["card_facts"][NAME]["update"],
+        json!({"wider":true,"clears_values":true,
+        "growth":[{"kind":"web_host_added","item":"example.com"}]})
+    );
+    assert_eq!(result["card_facts"][SECOND]["version"], 3);
+    assert!(result["card_facts"][SECOND].get("update").is_none());
+    let section = result["card_section"].as_str().unwrap();
+    assert_eq!(
+        section
+            .lines()
+            .filter(|line| *line == "Runs as: nothing runs until you turn it on for an Alfonso")
+            .count(),
+        2
+    );
+    assert!(
+        section
+            .lines()
+            .any(|line| line == "Updates version 1, installed on your computers")
+    );
+    assert_eq!(prefetch["response"]["result"], json!({"ready":true}));
+    assert!(
+        f.module
+            .handle(&Caller::Core, "catalog_consumer.check", params)
+            .is_err()
+    );
+    assert_eq!(
+        f.installed(),
+        [(ID.into(), 1)],
+        "check and prefetch are read only"
+    );
+    vector(
+        "check-reply.json",
+        &json!({"check":check,"prefetch":prefetch}),
+    );
+
+    let conflict = f.version(NAME, "1.0.1", manifest(1), "return 'changed';");
+    let refusal = handler_sample(&f, "catalog_consumer.check", check_params(&[conflict]));
+    assert_eq!(
+        refusal["response"]["result"]["refusals"][0]["field"],
+        "version"
+    );
+    vector("check-refused-version.json", &refusal);
+}

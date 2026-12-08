@@ -23,6 +23,16 @@ pub const OPERATIONS: &[(&str, ManagementOperationKind, &str)] = &[
         "Replay permanent ownership facts in sequence order; reserved:astrocyte only.",
     ),
     (
+        "catalog_consumer.check",
+        ManagementOperationKind::Query,
+        "Validate catalog flow packages and summarize their grants for the install review; Entorhinal only.",
+    ),
+    (
+        "catalog_consumer.prefetch",
+        ManagementOperationKind::Query,
+        "Verify that catalog flow package bytes are available; Entorhinal only.",
+    ),
+    (
         "diagnostics.findings",
         ManagementOperationKind::Query,
         "Read bounded, privacy-safe diagnoses of basal's health and standing state.",
@@ -247,6 +257,7 @@ pub fn manifest() -> ModuleManifest {
                 cortexkit_role_tool_provider::SYSTEM_TEXT_DEFAULT.into(),
                 "flow-approvals/v1".into(),
                 cortexkit_role_agent_data::PROVIDES.into(),
+                basal_host::catalog_consumer::FLOW_CAPABILITY.into(),
                 // Ask the daemon to include its operator-app stamp on route binds.
                 subc_protocol::peer::OPERATOR_APP_CAPABILITY.into(),
                 // Lets the daemon admit flow-scoped routes to basal, so flows can

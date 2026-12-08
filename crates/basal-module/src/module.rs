@@ -78,6 +78,8 @@ pub struct Module {
     pub metrics: Arc<Metrics>,
     pub fatal: Fatal,
     pub(crate) event_reader: Mutex<Option<crate::events::Reader>>,
+    pub(crate) catalog_worker: Mutex<Option<crate::catalog_consumer::Worker>>,
+    pub(crate) catalog_findings: Arc<Mutex<crate::catalog_consumer::Findings>>,
     /// The `agent-data/v1` participant Entorhinal moves agents through.
     pub agent_data: crate::agent_data::AgentData,
     decisions: Arc<DecisionApplier>,
@@ -318,6 +320,8 @@ impl Module {
             metrics,
             fatal,
             event_reader: Mutex::new(None),
+            catalog_worker: Mutex::new(None),
+            catalog_findings: Arc::default(),
             agent_data,
             decisions,
             shutdown_grace: SHUTDOWN_GRACE,
@@ -556,6 +560,11 @@ impl Module {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take();
+        let catalog_worker = self
+            .catalog_worker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
         let engine = self.engine.clone();
         let pool = self.pool.clone();
         let codemode_pool = self.codemode_pool.clone();
@@ -573,6 +582,7 @@ impl Module {
             host.shutdown();
             pool.stop();
             drop(event_reader);
+            drop(catalog_worker);
             if let Err(error) = codemode.stop() {
                 // Cancellation still kills workers and joins their drivers
                 // when a simulated process death or storage failure prevents

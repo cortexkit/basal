@@ -482,13 +482,13 @@ pub fn valid_catalog_install_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-struct RegistrationIntake {
-    manifest: Manifest,
-    hash: [u8; 32],
+pub(crate) struct RegistrationIntake {
+    pub(crate) manifest: Manifest,
+    pub(crate) hash: [u8; 32],
 }
 
 impl RegistrationIntake {
-    fn new(script: &str, text: &str) -> Result<Self, PackageError> {
+    pub(crate) fn new(script: &str, text: &str) -> Result<Self, PackageError> {
         if script.len() > basal_proto::MAX_SCRIPT_BYTES {
             return Err(PackageError::Install(InstallError::ScriptTooLarge {
                 bytes: script.len(),
@@ -711,6 +711,9 @@ impl Runtime {
         let hash = intake.hash;
         let intake_error = manifest.check_for_intake(IntakeKind::Package).err();
         let check = |conn: &Connection| -> Result<_, PackageError> {
+            if crate::catalog_consumer::owns(conn, &manifest.id)? {
+                return Err(refused("catalog_conflict"));
+            }
             let unowned = caller.check_owner(conn, &manifest.id)?;
             if let Some(persona) = persona {
                 caller.check_persona_source(persona)?;
@@ -818,6 +821,27 @@ impl Runtime {
         };
         let now_ms = self.config().clock.now_ms();
         decide(self, |tx| {
+            if crate::catalog_consumer::owns(tx, package)? {
+                let row = tx.query_row(
+                    "SELECT revoked_at, catalog_observed_at_ms FROM catalog_installs WHERE package=?1 AND version=?2",
+                    params![package, version],
+                    |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
+                ).optional()?;
+                let Some((revoked, watermark)) = row else {
+                    return Err(refused("version_unregistered"));
+                };
+                if revoked.is_some()
+                    || (state != CatalogPinState::Revoked
+                        && watermark.is_some_and(|at| observed_at_ms <= at))
+                {
+                    return Ok(false);
+                }
+                tx.execute(
+                    "UPDATE catalog_installs SET revoked_at=?3, catalog_observed_at_ms=?4 WHERE package=?1 AND version=?2",
+                    params![package, version, (state == CatalogPinState::Revoked).then_some(now_ms), observed_at_ms.max(watermark.unwrap_or(observed_at_ms))],
+                )?;
+                return Ok(true);
+            }
             let row = tx
                 .query_row(
                     "SELECT catalog_values IS NOT NULL, state='revoked', catalog_observed_at_ms \

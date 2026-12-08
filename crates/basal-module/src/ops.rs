@@ -550,6 +550,8 @@ impl Module {
             | "flow.instance.remove" => self.op_package(caller, method, params),
             "package.catalog_status" => self.op_package_catalog_status(caller, params),
             "flow.card_preview" => self.op_card_preview(caller, params),
+            "catalog_consumer.check" => self.op_catalog_consumer(caller, params, false),
+            "catalog_consumer.prefetch" => self.op_catalog_consumer(caller, params, true),
             "flow.instantiate" => self.op_instantiate(caller, params),
             "flow.instance.end" => self.op_end_instance(caller, params),
             "flow.instance.live" => self.op_live_instances(caller, params),

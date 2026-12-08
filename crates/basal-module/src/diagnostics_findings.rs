@@ -86,6 +86,13 @@ impl crate::module::Module {
                     flows: self.rt.flow_health()?,
                     runs,
                     deferred: self.rt.deferred_calls()?,
+                    catalog: self
+                        .catalog_findings
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .entries()
+                        .cloned()
+                        .collect(),
                 })
             };
             read()
@@ -122,6 +129,7 @@ struct LogFindings {
     flows: Vec<basal_core::ops::FlowHealth>,
     runs: Vec<basal_core::Run>,
     deferred: Vec<(String, String, u64, i64)>,
+    catalog: Vec<crate::catalog_consumer::Finding>,
 }
 
 fn reply_with(
@@ -134,6 +142,32 @@ fn reply_with(
 ) -> OpResult {
     let mut findings = store_findings_with(store, now, window, log)
         .map_err(|_| OpError::new("storage_unavailable", "cannot read basal diagnostics"))?;
+    for entry in log
+        .catalog
+        .iter()
+        .filter(|entry| entry.at_ms >= now.saturating_sub(window))
+    {
+        let (key, severity, summary, sample) = if let Some(field) = entry.field {
+            (
+                "bad_generation",
+                "error",
+                "A catalog install generation failed content validation.",
+                json!({"generation":entry.generation,"field":field}),
+            )
+        } else {
+            (
+                "observation_changed",
+                "warn",
+                "A catalog version observed a different operation kind or tool policy than a stored version.",
+                json!({"generation":entry.generation}),
+            )
+        };
+        findings.push(Finding {
+            check: "catalog_consumer", key: key.into(), severity, count: 1,
+            first_seen_ms: entry.at_ms, last_seen_ms: entry.at_ms, summary, samples: vec![sample],
+            hint: "Inspect the install target and the module catalog before activating another generation.",
+        });
+    }
     // The reader reconnects on purpose shortly before each bus credential
     // expires (about every 14 minutes) and is back within a second. A
     // disconnect counts only once it outlasts this grace, or carries an error.
@@ -517,6 +551,7 @@ mod tests {
                 .map(|id| store.rt.run(id).unwrap())
                 .collect(),
             deferred: store.rt.deferred_calls().unwrap(),
+            catalog: Vec::new(),
         };
         let result = reply_with(store, NOW, DEFAULT_WINDOW_MS, None, &[], &log).unwrap();
         assert_eq!(store.read(|c| Ok(c.total_changes())).unwrap(), changes);

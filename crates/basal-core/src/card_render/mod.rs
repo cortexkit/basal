@@ -203,9 +203,35 @@ pub fn package_section(
     catalog: &[Value],
     self_audience_name: Option<&str>,
 ) -> Result<String, RenderError> {
-    let self_audience = self_audience_name.unwrap_or("the Alfonso it's installed for");
-    let Prepared { presentation, .. } =
-        prepare(version, &history, catalog, None, Some(self_audience))?;
+    package_section_in(
+        version,
+        history,
+        catalog,
+        PackageSection::Preview(self_audience_name),
+    )
+}
+
+/// A catalog install review presents bytes without approving any runnable copy.
+pub fn catalog_install_section(
+    version: Version<'_>,
+    history: History<'_>,
+    catalog: &[Value],
+) -> Result<String, RenderError> {
+    package_section_in(version, history, catalog, PackageSection::CatalogInstall)
+}
+
+enum PackageSection<'a> {
+    Preview(Option<&'a str>),
+    CatalogInstall,
+}
+
+fn package_section_in(
+    version: Version<'_>,
+    history: History<'_>,
+    catalog: &[Value],
+    section: PackageSection<'_>,
+) -> Result<String, RenderError> {
+    let Prepared { presentation, .. } = prepare(version, &history, catalog, None, Some(section))?;
     let mut lines = vec![presentation.title, presentation.prompt];
     let fact_line = |fact: Fact| format!("{}: {}", fact.label, fact.value);
     lines.extend(presentation.facts.into_iter().map(fact_line));
@@ -317,8 +343,14 @@ fn prepare(
     history: &History<'_>,
     catalog: &[Value],
     flow: Option<&FlowDetails<'_>>,
-    catalog_self_audience: Option<&str>,
+    section: Option<PackageSection<'_>>,
 ) -> Result<Prepared, RenderError> {
+    let catalog_install = matches!(section, Some(PackageSection::CatalogInstall));
+    let catalog_self_audience = match section {
+        Some(PackageSection::Preview(Some(name))) => Some(name),
+        Some(_) => Some("the Alfonso it's installed for"),
+        None => None,
+    };
     let (manifest, raw) = stored_manifest(version.manifest_json)?;
     let prior = history
         .approved
@@ -350,6 +382,14 @@ fn prepare(
         history.approved.as_ref().map(|prior| prior.script),
         catalog,
     );
+    if catalog_install
+        && let (Some(comparison), Some((prior, _))) = (&mut presentation.comparison, &prior)
+    {
+        comparison.against = format!(
+            "Updates version {}, installed on your computers",
+            prior.version
+        );
+    }
 
     let reset = prior
         .as_ref()
@@ -364,7 +404,7 @@ fn prepare(
         if reset {
             facts::reset(&mut presentation.facts, true);
         }
-        facts::package_runs_as(&mut presentation.facts);
+        facts::package_runs_as(&mut presentation.facts, catalog_install);
     }
     Ok(Prepared {
         manifest,

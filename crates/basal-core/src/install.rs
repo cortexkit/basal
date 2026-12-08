@@ -861,8 +861,29 @@ pub(crate) fn validate_inner(
     loop_override: bool,
     package: bool,
 ) -> std::result::Result<Validation, InstallError> {
+    validate_observed(
+        manifest,
+        author,
+        catalog,
+        denylist,
+        loop_override,
+        package,
+        None,
+    )
+}
+
+pub(crate) fn validate_observed(
+    manifest: &Manifest,
+    author: &str,
+    catalog: &dyn Catalog,
+    denylist: &ShellDenylist,
+    loop_override: bool,
+    package: bool,
+    mut observations: Option<&mut crate::persona::OpKinds>,
+) -> std::result::Result<Validation, InstallError> {
     let snapshot = catalog.request_snapshot();
     let catalog = snapshot.as_deref().unwrap_or(catalog);
+    let retry_transient = observations.is_some();
     validate_audience(manifest, catalog)?;
     if manifest.notice_sink().is_some()
         && !matches!(&manifest.audience, Some(crate::manifest::Audience::Agent { id }) if id == author)
@@ -884,7 +905,18 @@ pub(crate) fn validate_inner(
                 let mut e = event.clone();
                 e.module = module;
                 let checked = (|| {
-                    let Some(decl) = catalog.event(&e.module, &e.name, e.version) else {
+                    let decl = if retry_transient {
+                        catalog
+                            .lookup_event(&e.module, &e.name, e.version)
+                            .map_err(|error| InstallError::OpCatalogUnavailable {
+                                module: e.module.clone(),
+                                op: e.name.clone(),
+                                reason: format!("event catalog unavailable: {error:?}"),
+                            })?
+                    } else {
+                        catalog.event(&e.module, &e.name, e.version)
+                    };
+                    let Some(decl) = decl else {
                         return Err(InstallError::UnknownEvent {
                             module: e.module.clone(),
                             name: e.name.clone(),
@@ -926,6 +958,9 @@ pub(crate) fn validate_inner(
                     Ok(())
                 })();
                 checked.map_err(|error| {
+                    if retry_transient && catalog_validation_unavailable(&error) {
+                        return error;
+                    }
                     module_choice_error(
                         &event.module,
                         &format!("trigger.events[{index}].module"),
@@ -962,11 +997,16 @@ pub(crate) fn validate_inner(
                         reason: format!("{error:?}"),
                     }
                 })?;
-                crate::flow_ops::validate(catalog, module, op, tool.as_ref())?;
-                tool_policies.insert(
-                    (module.clone(), op.clone()),
-                    crate::classify_cost::policy_for_entry(manifest, module, op, tool.as_ref())?,
-                );
+                crate::flow_ops::validate_with_catalog_errors(
+                    catalog,
+                    module,
+                    op,
+                    tool.as_ref(),
+                    retry_transient,
+                )?;
+                let policy =
+                    crate::classify_cost::policy_for_entry(manifest, module, op, tool.as_ref())?;
+                tool_policies.insert(pair(), policy);
                 if decl.shell_capable {
                     let (module, op) = pair();
                     return Err(InstallError::ShellCapable { module, op });
@@ -978,6 +1018,15 @@ pub(crate) fn validate_inner(
                     let (module, op) = pair();
                     return Err(InstallError::UnmarkedOp { module, op });
                 };
+                if let Some(observations) = observations.as_deref_mut() {
+                    observations.insert(
+                        pair(),
+                        crate::persona::OpObservation::Resolved {
+                            kind,
+                            model_tool: policy == crate::classify_cost::ToolPolicy::Classify,
+                        },
+                    );
+                }
                 if kind == OpKind::Mutate {
                     if trigger_modules.iter().any(|trigger| trigger == module) && !decl.cause_echo {
                         // Only an explicit `false` exempts: the module's promise that
@@ -1016,6 +1065,9 @@ pub(crate) fn validate_inner(
                 Ok(())
             })();
             checked.map_err(|error| {
+                if retry_transient && catalog_validation_unavailable(&error) {
+                    return error;
+                }
                 module_choice_error(
                     &grant.module,
                     &format!("ops[{index}].module"),
@@ -1120,6 +1172,17 @@ pub(crate) fn validate_inner(
         warnings,
         tool_policies,
     })
+}
+
+pub(crate) fn catalog_validation_unavailable(error: &InstallError) -> bool {
+    matches!(
+        error,
+        InstallError::OpCatalogUnavailable { .. }
+            | InstallError::ToolContractUnreadable { .. }
+            | InstallError::LoopRuleDeclarationUnreadable { .. }
+            | InstallError::AgentRegistryUnavailable(_)
+            | InstallError::WorkspaceRegistryUnavailable(_)
+    )
 }
 
 /// Validate audience references; core decides whether the requested reach is approved.
@@ -1660,6 +1723,14 @@ pub fn revocation(conn: &Connection, flow_id: &str, version: u32) -> Result<Opti
         .optional()?;
     if instance.is_some() {
         return Ok(instance);
+    }
+    if conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM flows f JOIN catalog_installs i ON i.package=f.package
+          WHERE f.flow_id=?1 AND i.version=?2 AND i.revoked_at IS NOT NULL)",
+        params![flow_id, version],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(Some("catalog pin revoked".into()));
     }
     let reason: Option<Option<String>> = conn
         .query_row(

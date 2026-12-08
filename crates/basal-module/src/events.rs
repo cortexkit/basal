@@ -236,6 +236,16 @@ impl Reader {
         custody: Option<basal_core::codemode::supervisor::Supervisor>,
         consent: Option<Arc<dyn Consent>>,
     ) -> Self {
+        Self::start_with_catalog(rt, transport, custody, consent, None)
+    }
+
+    pub(crate) fn start_with_catalog(
+        rt: Runtime,
+        transport: Arc<dyn Transport>,
+        custody: Option<basal_core::codemode::supervisor::Supervisor>,
+        consent: Option<Arc<dyn Consent>>,
+        catalog: Option<Arc<crate::catalog_consumer::Wake>>,
+    ) -> Self {
         let health = Arc::new(Mutex::new(Health::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = Arc::new(tokio::sync::Notify::new());
@@ -256,7 +266,10 @@ impl Reader {
                     reader_loop(
                         rt.clone(),
                         custody.clone(),
-                        consent.clone(),
+                        ReaderWakes {
+                            consent: consent.clone(),
+                            catalog: catalog.clone(),
+                        },
                         transport.clone(),
                         thread_health.clone(),
                         thread_stop.clone(),
@@ -1108,10 +1121,27 @@ pub async fn commit_fetched_batch_for_test(
     Ok(health.into_inner().unwrap_or_else(|p| p.into_inner()))
 }
 
+struct ReaderWakes {
+    consent: Option<Arc<dyn Consent>>,
+    catalog: Option<Arc<crate::catalog_consumer::Wake>>,
+}
+
+fn catalog_marker(message: &jetstream::Message) -> bool {
+    parse_subject(&message.subject).is_ok_and(|subject| {
+        subject.module == "entorhinal"
+            && subject.event == "changes"
+            && subject.version == 1
+            && subject
+                .reader
+                .as_deref()
+                .is_none_or(|reader| reader == "basal")
+    })
+}
+
 async fn reader_loop(
     rt: Runtime,
     custody: Option<basal_core::codemode::supervisor::Supervisor>,
-    consent: Option<Arc<dyn Consent>>,
+    wakes: ReaderWakes,
     transport: Arc<dyn Transport>,
     health: Arc<Mutex<Health>>,
     stop: Arc<AtomicBool>,
@@ -1170,7 +1200,12 @@ async fn reader_loop(
                 refresh_at = tokio::time::Instant::now() + BACKLOG_REFRESH;
                 }
                 if messages.is_empty() { continue; }
-                guard.commit_batch(rt.clone(), custody.clone(), consent.clone(), &health, messages, start).await?;
+                // The marker is only a wake; Entorhinal supplies the actual
+                // generation and root bytes over the authenticated route.
+                if let Some(catalog) = &wakes.catalog && messages.iter().any(catalog_marker) {
+                    catalog.marker();
+                }
+                guard.commit_batch(rt.clone(), custody.clone(), wakes.consent.clone(), &health, messages, start).await?;
                 }
             }
             Ok::<_, String>(())

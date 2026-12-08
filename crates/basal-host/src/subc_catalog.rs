@@ -612,11 +612,22 @@ impl Catalog for SubcCatalog {
         Ok(entry.flow_operations.clone())
     }
     fn event(&self, module: &str, name: &str, version: u32) -> Option<EventDecl> {
+        self.lookup_event(module, name, version).ok().flatten()
+    }
+    fn lookup_event(
+        &self,
+        module: &str,
+        name: &str,
+        version: u32,
+    ) -> Result<Option<EventDecl>, WireError> {
         if !self.daemon_capabilities.supports_catalog_events() {
-            return None;
+            return Ok(None);
         }
-        let catalog = self.snapshot_for(module).ok()?;
-        declared_event(catalog.module(module)?.events.as_ref()?, name, version)
+        let catalog = self.snapshot_for(module)?;
+        Ok(catalog
+            .module(module)
+            .and_then(|module| module.events.as_ref())
+            .and_then(|events| declared_event(events, name, version)))
     }
     fn event_body_schema(&self, module: &str, name: &str, version: u32) -> Option<Value> {
         if !self.daemon_capabilities.supports_catalog_events() {

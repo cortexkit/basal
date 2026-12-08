@@ -11,6 +11,16 @@ pub(crate) fn validate(
     op: &str,
     tool: Option<&Value>,
 ) -> Result<(), InstallError> {
+    validate_with_catalog_errors(catalog, module, op, tool, false)
+}
+
+pub(crate) fn validate_with_catalog_errors(
+    catalog: &dyn Catalog,
+    module: &str,
+    op: &str,
+    tool: Option<&Value>,
+    retry_transient: bool,
+) -> Result<(), InstallError> {
     if basal_host::core_host::is_core_carrier_op(module, op) {
         return Ok(());
     }
@@ -34,6 +44,13 @@ pub(crate) fn validate(
             ));
         }
     } else if let Some(allowed) = catalog.flow_operations(module).map_err(|error| {
+        if retry_transient {
+            return InstallError::OpCatalogUnavailable {
+                module: module.into(),
+                op: op.into(),
+                reason: format!("cannot read management flow_operations: {error:?}"),
+            };
+        }
         refused(
             Surface::Management,
             None,

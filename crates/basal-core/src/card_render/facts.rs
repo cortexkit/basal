@@ -182,8 +182,13 @@ pub(super) fn reset(facts: &mut Vec<Fact>, has_instances: bool) {
     push(facts, "Upgrade warning", value.to_owned());
 }
 
-pub(super) fn package_runs_as(facts: &mut Vec<Fact>) {
-    push(facts, "Runs as", "This flow runs as each agent whose persona lists it. Agent-scoped grants apply to this agent's own data only.".to_owned());
+pub(super) fn package_runs_as(facts: &mut Vec<Fact>, catalog_install: bool) {
+    let value = if catalog_install {
+        "nothing runs until you turn it on for an Alfonso"
+    } else {
+        "This flow runs as each agent whose persona lists it. Agent-scoped grants apply to this agent's own data only."
+    };
+    push(facts, "Runs as", value.to_owned());
 }
 
 fn push(facts: &mut Vec<Fact>, label: &str, value: impl Into<Option<String>>) {
