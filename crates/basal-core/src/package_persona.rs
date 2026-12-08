@@ -6,7 +6,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use super::{PackageError, approval_events, refused};
-use crate::classify_cost::{ToolPolicies, ToolPolicy, is_model_tool};
+use crate::classify_cost::{ToolPolicies, ToolPolicy, is_model_tool, load_package};
+use crate::grant_growth::{GrantVersion, compare};
 use crate::install_policy::PersonaIntake;
 use crate::persona::{Growth, OpKinds, OpObservation, Persona, PersonaSource, PersonaStatus};
 use crate::{CoreError, Manifest, Runtime};
@@ -106,12 +107,13 @@ struct Baseline {
     hash: Vec<u8>,
     manifest: String,
     kinds: Option<String>,
+    policies: ToolPolicies,
 }
 
 fn baseline(conn: &Connection, next: &Manifest) -> crate::Result<Option<Baseline>> {
     // Prefer the observation that approved the version. For card approvals use
     // the first recorded observation, not a later binding's view of the catalog.
-    Ok(conn
+    let mut baseline = conn
         .query_row(
             "SELECT a.version,v.code_hash,v.manifest,(SELECT p.op_kinds FROM package_personas p
                 WHERE p.package=a.package AND p.version=a.version AND p.op_kinds IS NOT NULL
@@ -126,10 +128,15 @@ fn baseline(conn: &Connection, next: &Manifest) -> crate::Result<Option<Baseline
                     hash: r.get(1)?,
                     manifest: r.get(2)?,
                     kinds: r.get(3)?,
+                    policies: ToolPolicies::new(),
                 })
             },
         )
-        .optional()?)
+        .optional()?;
+    if let Some(baseline) = &mut baseline {
+        baseline.policies = load_package(conn, &next.id, baseline.version)?;
+    }
+    Ok(baseline)
 }
 
 impl Baseline {
@@ -137,7 +144,7 @@ impl Baseline {
         (self.version, &self.hash)
     }
 
-    fn growth(&self, next: &Manifest, kinds: &OpKinds) -> crate::Result<Vec<Growth>> {
+    fn growth(&self, next: GrantVersion<'_>) -> crate::Result<Vec<Growth>> {
         let prev = Manifest::parse_stored(&self.manifest)
             .map_err(|e| CoreError::Corrupt(e.to_string()))?;
         let prev_kinds = decode_stored::<Vec<StoredOp>>(self.kinds.as_deref())?.map(|ops| {
@@ -157,18 +164,20 @@ impl Baseline {
                 })
                 .collect()
         });
-        Ok(crate::persona::persona_growth(
-            &prev,
-            prev_kinds.as_ref(),
+        Ok(compare(
+            GrantVersion {
+                manifest: &prev,
+                kinds: prev_kinds.as_ref(),
+                policies: &self.policies,
+            },
             next,
-            kinds,
         ))
     }
 }
 
-fn growth(prev: Option<&Baseline>, next: &Manifest, kinds: &OpKinds) -> crate::Result<Vec<Growth>> {
+fn growth(prev: Option<&Baseline>, next: GrantVersion<'_>) -> crate::Result<Vec<Growth>> {
     Ok(prev
-        .map(|prev| prev.growth(next, kinds))
+        .map(|prev| prev.growth(next))
         .transpose()?
         .unwrap_or_default())
 }
@@ -180,6 +189,7 @@ pub(super) struct Prepared {
 
 struct ObservedGrowth {
     kinds: OpKinds,
+    policies: ToolPolicies,
     baseline: Option<Baseline>,
     grew: Vec<Growth>,
 }
@@ -245,31 +255,37 @@ pub(super) fn prepare(
     let bound = crate::persona::persona_bound(manifest, &kinds)
         .err()
         .map(|v| v.code);
-    let prev = rt.store().read(|conn| -> crate::Result<_> {
-        for ((module, op), observation) in &kinds {
-            if !matches!(observation, OpObservation::Resolved { model_tool: true, .. }) {
-                continue;
+    let (prev, policies) = rt.store().read(|conn| -> crate::Result<_> {
+        let policies = match new_policies {
+            Some(policies) => policies.clone(),
+            None => load_package(conn, &manifest.id, manifest.version)?,
+        };
+        Ok((baseline(conn, manifest)?, policies))
+    })?;
+    if kinds.iter().any(|(key, observation)| {
+        matches!(
+            observation,
+            OpObservation::Resolved {
+                model_tool: true,
+                ..
             }
-            let ordinary = if let Some(policies) = new_policies {
-                policies.get(&(module.clone(), op.clone())) == Some(&ToolPolicy::Ordinary)
-            } else {
-                conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM package_tool_policies
-                     WHERE package=?1 AND version=?2 AND module=?3 AND op=?4 AND policy='ordinary')",
-                    params![manifest.id, manifest.version, module, op], |r| r.get(0),
-                )?
-            };
-            if ordinary {
-                return Ok(Err(refused(CATALOG_UNAVAILABLE)));
-            }
-        }
-        Ok(Ok(baseline(conn, manifest)?))
-    })??;
-    let grew = growth(prev.as_ref(), manifest, &kinds)?;
+        ) && policies.get(key) == Some(&ToolPolicy::Ordinary)
+    }) {
+        return Err(refused(CATALOG_UNAVAILABLE));
+    }
+    let grew = growth(
+        prev.as_ref(),
+        GrantVersion {
+            manifest,
+            kinds: Some(&kinds),
+            policies: &policies,
+        },
+    )?;
     Ok(Some(Prepared {
         bound,
         observed: Some(ObservedGrowth {
             kinds,
+            policies,
             baseline: prev,
             grew,
         }),
@@ -323,12 +339,20 @@ pub(super) fn transition(
         None => (None, Vec::new()),
         Some(ObservedGrowth {
             kinds,
+            policies,
             baseline: before,
             mut grew,
         }) => {
             let current = baseline(tx, manifest)?;
             if current.as_ref().map(Baseline::identity) != before.as_ref().map(Baseline::identity) {
-                grew = growth(current.as_ref(), manifest, &kinds)?;
+                grew = growth(
+                    current.as_ref(),
+                    GrantVersion {
+                        manifest,
+                        kinds: Some(&kinds),
+                        policies: &policies,
+                    },
+                )?;
             }
             (Some(kinds), grew)
         }

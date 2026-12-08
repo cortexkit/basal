@@ -333,7 +333,22 @@ fn assert_growth(
     kinds: &OpKinds,
     expected: &[(&str, &str)],
 ) {
-    let grew = persona_growth(prev, prev_kinds, next, kinds);
+    use crate::classify_cost::ToolPolicies;
+    use crate::grant_growth::{GrantVersion, compare};
+
+    let policies = ToolPolicies::new();
+    let grew = compare(
+        GrantVersion {
+            manifest: prev,
+            kinds: prev_kinds,
+            policies: &policies,
+        },
+        GrantVersion {
+            manifest: next,
+            kinds: Some(kinds),
+            policies: &policies,
+        },
+    );
     let items: Vec<_> = grew
         .iter()
         .map(|g| (g.kind.as_str(), g.item.as_str()))
@@ -449,7 +464,7 @@ fn growth_replacing_a_sink_identity_at_the_same_count() {
 }
 
 #[test]
-fn growth_digest_louder_uses_highest_cap_and_full_order() {
+fn growth_digest_louder_compares_each_recipient_and_full_order() {
     let at_cap = |cap| {
         manifest(json!({"sinks": [
             {"agent": "$self", "digest_max": "silent"}, {"agent": "agent_a", "digest_max": cap}
@@ -477,11 +492,17 @@ fn growth_digest_louder_uses_highest_cap_and_full_order() {
     let same_max = manifest(json!({"sinks": [
         {"agent": "agent_a", "digest_max": "wake"}, {"agent": "$self", "digest_max": "piggyback"}
     ]}));
-    assert_growth(&wake, None, &same_max, &kinds, &[]);
+    assert_growth(
+        &wake,
+        None,
+        &same_max,
+        &kinds,
+        &[("digest_louder", "piggyback")],
+    );
 }
 
 #[test]
-fn growth_target_added_compares_list_lengths() {
+fn growth_target_added_compares_target_identities() {
     let prev = manifest(json!({"status": ["agent_a"]}));
     let next = manifest(json!({
         "board": [{"agent": "$self", "title": "My work"}],
@@ -493,9 +514,13 @@ fn growth_target_added_compares_list_lengths() {
         None,
         &next,
         &kinds,
-        &[("target_added", "board"), ("target_added", "board_read")],
+        &[
+            ("target_added", "board"),
+            ("target_added", "board_read"),
+            ("target_added", "status"),
+        ],
     );
-    assert_growth(&next, None, &prev, &kinds, &[]);
+    assert_growth(&next, None, &prev, &kinds, &[("target_added", "status")]);
     assert_growth(
         &manifest(json!({})),
         None,

@@ -145,7 +145,7 @@ pub struct Manifest {
         skip_serializing,
         deserialize_with = "retired_llm"
     )]
-    retired_llm: bool,
+    pub(crate) retired_llm: bool,
     /// Shared dollar caps for ops whose catalog advertises a model tool tag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_cost_usd: Option<ModelCostCap>,

@@ -332,6 +332,12 @@ pub struct Secret {
     pub methods: Option<Vec<String>>,
 }
 
+pub struct SecretGrant<'a> {
+    pub selector: (&'static str, &'a str),
+    pub target: &'a Target,
+    pub methods: Option<&'a [String]>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SecretWire {
@@ -452,6 +458,30 @@ pub fn valid_path(path: &str) -> bool {
 }
 
 impl Secret {
+    /// The fields that identify and scope the approved grant, without exposing
+    /// the secret's private selector fields for construction.
+    pub fn grant(&self) -> SecretGrant<'_> {
+        // Adding a field must force a decision about whether it affects grant comparison.
+        let Self {
+            name,
+            provider,
+            credential,
+            target,
+            methods,
+        } = self;
+        let selector = match (name, provider, credential) {
+            (Some(value), None, None) => ("name", value.as_str()),
+            (None, Some(value), None) => ("provider", value.as_str()),
+            (None, None, Some(value)) => ("credential", value.as_str()),
+            _ => unreachable!("a decoded secret has exactly one selector"),
+        };
+        SecretGrant {
+            selector,
+            target,
+            methods: methods.as_deref(),
+        }
+    }
+
     pub fn provider(&self) -> Option<&str> {
         self.provider.as_deref()
     }
@@ -465,16 +495,7 @@ impl Secret {
     }
 
     pub(crate) fn selector(&self) -> (&'static str, &str) {
-        if let Some(provider) = self.provider() {
-            ("provider", provider)
-        } else if let Some(credential) = self.credential() {
-            ("credential", credential)
-        } else {
-            (
-                "name",
-                self.name.as_deref().expect("a decoded secret has one key"),
-            )
-        }
+        self.grant().selector
     }
 
     pub fn valid(&self) -> bool {

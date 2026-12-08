@@ -1,11 +1,12 @@
 //! Pure checks of package grants for persona approval.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use basal_host::OpKind;
 use serde::{Deserialize, Serialize};
 
-use crate::manifest::{AUDIENCE_TARGET, Audience, DigestAction, Manifest, default_max_targets};
+pub use crate::grant_growth::Growth;
+use crate::manifest::{AUDIENCE_TARGET, Audience, Manifest, default_max_targets};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -175,100 +176,6 @@ pub fn persona_bound(manifest: &Manifest, kinds: &OpKinds) -> Result<(), BoundVi
         return violation("bound_max_targets");
     }
     Ok(())
-}
-
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct Growth {
-    pub kind: String,
-    pub item: String,
-}
-
-fn op_kind(kinds: &OpKinds, key: &(String, String)) -> Option<OpKind> {
-    match kinds.get(key) {
-        Some(OpObservation::Resolved { kind, .. }) => Some(*kind),
-        Some(OpObservation::Unresolved) | None => None,
-    }
-}
-
-/// Compare the two manifest versions and their independently observed op kinds.
-pub fn persona_growth(
-    prev: &Manifest,
-    prev_kinds: Option<&OpKinds>,
-    next: &Manifest,
-    kinds: &OpKinds,
-) -> Vec<Growth> {
-    let mut growth = Vec::new();
-    let mut add = |kind: &str, item: &str| {
-        growth.push(Growth {
-            kind: kind.into(),
-            item: item.into(),
-        });
-    };
-
-    let prev_ops: BTreeSet<_> = prev
-        .ops
-        .iter()
-        .map(|op| (op.module.as_str(), op.op.as_str()))
-        .collect();
-    for op in &next.ops {
-        if !prev_ops.contains(&(op.module.as_str(), op.op.as_str())) {
-            add("op_added", &format!("{}.{}", op.module, op.op));
-            continue;
-        }
-        let key = (op.module.clone(), op.op.clone());
-        // Without baseline observations, a retained mutation may have been a query.
-        if op_kind(kinds, &key) == Some(OpKind::Mutate)
-            && prev_kinds.is_none_or(|prev| op_kind(prev, &key) == Some(OpKind::Query))
-        {
-            add("op_mutate", &format!("{}.{}", op.module, op.op));
-        }
-    }
-
-    let prev_digest_targets: BTreeSet<_> = prev.digest_sinks().map(|sink| &sink.agent).collect();
-    if next
-        .digest_sinks()
-        .any(|sink| !prev_digest_targets.contains(&sink.agent))
-    {
-        add("sink_added", "digest");
-    }
-    if next.wait_sink() && !prev.wait_sink() {
-        add("sink_added", "wait");
-    }
-    let prev_rooms: BTreeSet<_> = prev.room_sinks().map(|sink| &sink.room_id).collect();
-    if next
-        .room_sinks()
-        .any(|sink| !prev_rooms.contains(&sink.room_id))
-    {
-        add("sink_added", "room");
-    }
-
-    let prev_cap = prev.digest_sinks().map(|sink| sink.digest_max).max();
-    let next_cap = next.digest_sinks().map(|sink| sink.digest_max).max();
-    if let (Some(prev_cap), Some(next_cap)) = (prev_cap, next_cap)
-        && next_cap > prev_cap
-    {
-        add(
-            "digest_louder",
-            match next_cap {
-                DigestAction::Silent => "silent",
-                DigestAction::Piggyback => "piggyback",
-                DigestAction::Wake => "wake",
-            },
-        );
-    }
-
-    for (item, prev_len, next_len) in [
-        ("board", prev.board.len(), next.board.len()),
-        ("status", prev.status.len(), next.status.len()),
-        ("board_read", prev.board_read.len(), next.board_read.len()),
-    ] {
-        if next_len > prev_len {
-            add("target_added", item);
-        }
-    }
-
-    growth.sort_unstable();
-    growth
 }
 
 #[cfg(test)]

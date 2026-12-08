@@ -111,9 +111,26 @@ pub fn record_package(
 
 /// Loads the immutable version used by this run, not the flow's current version.
 pub fn load(conn: &Connection, flow: &str, version: u32) -> crate::Result<ToolPolicies> {
-    let mut stmt = conn.prepare("SELECT module,op,policy FROM install_tool_policies WHERE flow_id=?1 AND version=?2
-        UNION ALL SELECT p.module,p.op,p.policy FROM package_tool_policies p JOIN flows f ON f.package=p.package WHERE f.flow_id=?1 AND p.version=?2")?;
-    let rows = stmt.query_map(params![flow, version], |r| {
+    load_rows(conn, "SELECT module,op,policy FROM install_tool_policies WHERE flow_id=?1 AND version=?2
+        UNION ALL SELECT p.module,p.op,p.policy FROM package_tool_policies p JOIN flows f ON f.package=p.package WHERE f.flow_id=?1 AND p.version=?2", flow, version)
+}
+
+pub(crate) fn load_package(
+    conn: &Connection,
+    package: &str,
+    version: u32,
+) -> crate::Result<ToolPolicies> {
+    load_rows(
+        conn,
+        "SELECT module,op,policy FROM package_tool_policies WHERE package=?1 AND version=?2",
+        package,
+        version,
+    )
+}
+
+fn load_rows(conn: &Connection, sql: &str, id: &str, version: u32) -> crate::Result<ToolPolicies> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map(params![id, version], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,

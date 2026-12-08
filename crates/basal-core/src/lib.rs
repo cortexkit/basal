@@ -64,6 +64,7 @@ pub mod flow_scope;
 #[path = "flow_secrets_runtime_tests.rs"]
 mod flow_secrets_runtime_tests;
 pub mod gate;
+mod grant_growth;
 pub mod grant_loss;
 pub mod hooks;
 pub mod ids;
