@@ -38,3 +38,4 @@ c129af51d96918cdd2aaa713ef4a06684427ce71:test-vectors/flow-sink-identity-v1/boar
 c30a796705a39f38a5e72b52a34acb4036db55d0:test-vectors/plexus-ci-times-v1/ci_run_without_times.json:generic-api-key:1
 c30a796705a39f38a5e72b52a34acb4036db55d0:test-vectors/plexus-ci-times-v1/ci_run_with_times.json:generic-api-key:1
 c30a796705a39f38a5e72b52a34acb4036db55d0:test-vectors/plexus-ci-times-v1/ci_job_with_times.json:generic-api-key:1
+5dc4bb9996ab1b0c0d5e2f50264225e87055326b:test-vectors/flow-decision-phone-v1.1/decision-reconcile-request.json:generic-api-key:22
