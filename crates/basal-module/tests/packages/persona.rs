@@ -1398,6 +1398,8 @@ fn register_treats_retained_mutation_as_growth_over_unobserved_baselines() {
     ] {
         let mut m = package(id);
         m["ops"] = json!([{"module":"mock","op":"send"}]);
+        // Make only v1 a template: its persona intake records no op kinds.
+        // Keep v2 concrete so its persona intake reaches grant comparison.
         let mut next = next_version(&m);
         if is_template {
             m["params"] = json!({"count":{"type":"integer","min":1,"max":2}});
@@ -1423,17 +1425,24 @@ fn register_treats_retained_mutation_as_growth_over_unobserved_baselines() {
             next.as_object_mut().unwrap().remove("ops");
         }
         let status = &register_persona(&f, &next)["persona"];
+        let mut grew = Vec::new();
         if retain {
-            assert_eq!(
-                status,
-                &json!({"approved":false,"reason":"persona_grew","grew":[{"kind":"op_mutate","item":"mock.send"}],"card":"filed"})
-            );
-        } else {
-            assert_eq!(
-                status,
-                &json!({"approved":true,"reason":null,"grew":[],"card":"none"})
-            );
+            grew.push(json!({"kind":"op_mutate","item":"mock.send"}));
         }
+        if is_template {
+            grew.push(json!({"kind":"template_changed","item":"params"}));
+            grew.push(json!({"kind":"template_changed","item":"template"}));
+        }
+        assert_eq!(
+            status,
+            &json!({
+                "approved":grew.is_empty(),
+                "reason":(!grew.is_empty()).then_some("persona_grew"),
+                "grew":grew,
+                "card":if grew.is_empty() { "none" } else { "filed" }
+            }),
+            "{id}"
+        );
     }
 }
 
@@ -1479,11 +1488,13 @@ fn ensure_uses_source_bound_growth_then_card_reason_precedence() {
             "package":id,"version":2,"agent_id":OWNER,"generation":1,"persona":persona(source)
         })).unwrap_err();
         assert_eq!(err.code, "version_pending");
-        let grew = if grows {
-            json!([{"kind":"op_added","item":"mock.echo"}])
-        } else {
-            json!([])
-        };
+        let mut grew = Vec::new();
+        if grows {
+            grew.push(json!({"kind":"op_added","item":"mock.echo"}));
+        }
+        if bound_fails {
+            grew.push(json!({"kind":"web_host_added","item":"example.com"}));
+        }
         assert_eq!(
             err.detail.unwrap()["persona"],
             json!({"approved":false,"reason":reason,"grew":grew,"card":"none"})
