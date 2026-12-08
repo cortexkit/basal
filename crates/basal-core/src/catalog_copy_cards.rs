@@ -352,6 +352,16 @@ fn matched(
 }
 
 impl Runtime {
+    pub fn catalog_answer_may_need_cleanup(
+        &self,
+        provider: &str,
+        elicitation_id: &str,
+    ) -> Result<bool> {
+        self.store().read(|c| Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM catalog_copy_cards
+            WHERE provider=?1 AND request_id=?2 AND had_statements=1 AND state NOT IN ('pending','approved')
+            AND disposition IS NOT 'late_approval')", params![provider, elicitation_id], |r| r.get(0))?))
+    }
+
     pub(crate) fn answer_catalog_copy(
         &self,
         provider: &str,
@@ -569,7 +579,8 @@ fn materialize(
     .stored();
     tx.execute("INSERT INTO flows (flow_id,owner,approved_version,created_at,package,first_approved_at,made_by)
         VALUES (?1,?2,?3,?4,?5,?4,?6) ON CONFLICT(flow_id) DO UPDATE SET
-        approved_version=excluded.approved_version,removed=0,first_approved_at=COALESCE(flows.first_approved_at,excluded.first_approved_at)",
+        approved_version=excluded.approved_version,removed=0,removed_by=NULL,removed_at=NULL,
+        first_approved_at=COALESCE(flows.first_approved_at,excluded.first_approved_at)",
         params![card.flow_id,card.author,card.version,now,copy.package,made_by])?;
     tx.execute("UPDATE catalog_copies SET version=?2,approved_card_id=?3,serving_install_id=?4,
         serving_had_statements=?5,declined_card_id=NULL,declined_generation=NULL,update_version=NULL,

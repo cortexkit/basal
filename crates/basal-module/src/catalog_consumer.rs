@@ -398,6 +398,12 @@ fn ack_pending(rt: &Runtime, transport: &dyn Transport) -> Result<(), Failure> {
     if progress.committed > progress.acked
         && let Some(id) = progress.committed_id
     {
+        if !rt.drain_catalog_removals(progress.committed)? {
+            return Err(basal_core::CoreError::Unavailable(
+                "catalog detach runs are still closing".into(),
+            )
+            .into());
+        }
         wire::ack_install(transport, &id)?;
         rt.record_catalog_ack(progress.committed, &id)?;
     }

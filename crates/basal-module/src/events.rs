@@ -569,8 +569,7 @@ use cortexkit_role_tool_provider::LateResultReady;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CardSettled {
-    #[serde(rename = "elicitation_id")]
-    _elicitation_id: String,
+    elicitation_id: String,
     #[serde(rename = "feed")]
     _feed: AnswerFeed,
     #[serde(rename = "seq")]
@@ -581,6 +580,25 @@ struct CardSettled {
 enum AnswerFeed {
     #[serde(rename = "answers")]
     Answers,
+}
+
+pub(crate) fn wake_settled_cards(
+    rt: &Runtime,
+    consent: &dyn Consent,
+    ids: &[String],
+) -> basal_core::Result<()> {
+    for id in ids {
+        if rt.catalog_answer_may_need_cleanup("cingulate", id)? {
+            // A late approval can issue a grant even after the last open
+            // card closed. Read this provider once from Basal's saved cursor.
+            consent.card_settled_on(basal_host::DecisionPath::Consent("cingulate".into()));
+            return Ok(());
+        }
+    }
+    if !ids.is_empty() {
+        consent.card_settled();
+    }
+    Ok(())
 }
 
 fn control_payload<T: serde::de::DeserializeOwned>(
@@ -678,7 +696,7 @@ async fn commit_batch_report(
     let mut commit = tokio::task::spawn_blocking(move || -> Result<(Report, usize), String> {
         let mut notices = Vec::new();
         let mut malformed = 0;
-        let mut card_settled = false;
+        let mut settled_ids = Vec::new();
         for m in &owned_messages {
             if let Ok(subject) = parse_subject(&m.subject) {
                 if let Some(reader) = subject.reader.as_deref() {
@@ -704,7 +722,7 @@ async fn commit_batch_report(
                         && subject.version == 1
                     {
                         match control_payload::<CardSettled>(m, rt.catalog()) {
-                            Ok(_) => card_settled = true,
+                            Ok(pointer) => settled_ids.push(pointer.elicitation_id),
                             Err(reason) => {
                                 malformed += 1;
                                 tracing::warn!(target:"events", subject=%m.subject, %reason, "refusing malformed card-settled wake before acknowledgement");
@@ -745,8 +763,9 @@ async fn commit_batch_report(
         }
         // A batch can cover several settled cards; one reread covers all of
         // them from the reader's own cursor, without trusting the pointer seq.
-        if card_settled && let Some(consent) = &consent {
-            consent.card_settled();
+        if let Some(consent) = &consent {
+            wake_settled_cards(&rt, consent.as_ref(), &settled_ids)
+                .map_err(|error| error.to_string())?;
         }
         if notices.is_empty() {
             return Ok((Report::default(), malformed));

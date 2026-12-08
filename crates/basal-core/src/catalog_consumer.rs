@@ -352,6 +352,8 @@ impl Runtime {
         id: &str,
         roots: &[PreparedRoot],
     ) -> Result<Commit, Error> {
+        let mut detached_runs = Vec::new();
+        let mut detached_flows = Vec::new();
         let result = self.store().write(|tx| {
             if number <= progress(tx)?.committed {
                 return Ok(Ok(Commit::Ignored));
@@ -401,17 +403,21 @@ impl Runtime {
                     classify_cost::record_catalog(tx, &root.package, root.version, &observed.policies)?;
                 }
                 if previous.get(&root.package).is_some_and(|version| *version != root.version) {
-                    reserved_cards |= packages::catalog_copies::retry_refused_first_use(tx, &root.package, now)?;
+                    reserved_cards |= packages::catalog_copies::replace_first_use(tx, &root.package, now)?;
                 }
             }
             for package in previous.keys().filter(|package| !active.contains(package.as_str())) {
-                packages::catalog_copies::announce_package_drop(tx, package, now)?;
+                packages::catalog_copies::detach_package(tx, package, number, now, &mut detached_runs, &mut detached_flows)?;
             }
             tx.execute("UPDATE catalog_generation SET committed=?1, committed_id=?2", params![number, id])?;
             Ok(Ok(Commit::Applied { observation_changed, reserved_cards }))
         })??;
         if matches!(result, Commit::Applied { .. }) {
+            self.removal_captured(&detached_runs)?;
             self.shared.signal.bump();
+            for flow in detached_flows {
+                self.release_unused_flow_routes_for(&flow)?;
+            }
         }
         Ok(result)
     }

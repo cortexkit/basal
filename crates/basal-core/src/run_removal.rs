@@ -4,20 +4,59 @@ use rusqlite::{Connection, Transaction, params};
 
 pub(crate) const KIND: &str = "run.removed";
 
-fn queue(tx: &Transaction<'_>, flow: &str, id: &str, now: i64) -> Result<()> {
+fn queue(
+    tx: &Transaction<'_>,
+    flow: &str,
+    id: &str,
+    now: i64,
+    generation: Option<i64>,
+) -> Result<()> {
     tx.execute("INSERT INTO outbox(at,kind,flow_id,body,retry_at) SELECT ?1,?2,?3,json_object('run_id',?4),?1 WHERE NOT EXISTS(SELECT 1 FROM outbox WHERE kind='run.removed' AND delivered_at IS NULL AND CAST(json_extract(body,'$.run_id') AS TEXT)=?4)",params![now,KIND,flow,id])?;
+    if let Some(generation) = generation {
+        // A turn-off may already have queued this run before the detach.
+        tx.execute(
+            "UPDATE outbox SET body=json_set(body,'$.install_generation',?2)
+            WHERE kind='run.removed' AND delivered_at IS NULL AND json_extract(body,'$.run_id')=?1
+            AND json_extract(body,'$.install_generation') IS NULL",
+            params![id, generation],
+        )?;
+    }
     Ok(())
 }
 
 pub(crate) fn capture(tx: &Transaction<'_>, flow: &str, now: i64) -> Result<Vec<String>> {
+    capture_runs(tx, flow, now, None)
+}
+
+pub(crate) fn capture_catalog(
+    tx: &Transaction<'_>,
+    flow: &str,
+    now: i64,
+    generation: i64,
+) -> Result<Vec<String>> {
+    capture_runs(tx, flow, now, Some(generation))
+}
+
+fn capture_runs(
+    tx: &Transaction<'_>,
+    flow: &str,
+    now: i64,
+    generation: Option<i64>,
+) -> Result<Vec<String>> {
     let ids = tx
         .prepare("SELECT run_id FROM live_runs WHERE flow_id=?1 ORDER BY admit_seq,run_id")?
         .query_map([flow], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for id in &ids {
-        queue(tx, flow, id, now)?;
+        queue(tx, flow, id, now, generation)?;
     }
     Ok(ids)
+}
+
+pub(crate) fn catalog_detached(c: &Connection, run_id: &str) -> Result<bool> {
+    Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM outbox WHERE kind='run.removed' AND delivered_at IS NULL
+         AND json_extract(body,'$.run_id')=?1 AND json_extract(body,'$.install_generation') IS NOT NULL)",
+        [run_id], |r| r.get(0))?)
 }
 
 pub(crate) fn removed(c: &Connection, live: &sql::LiveRun) -> Result<bool> {
@@ -47,7 +86,7 @@ impl Runtime {
         if !rows.is_empty() {
             self.store().write(|tx| {
                 for (id, flow) in &rows {
-                    queue(tx, flow, id, self.config.clock.now_ms())?;
+                    queue(tx, flow, id, self.config.clock.now_ms(), None)?;
                 }
                 Ok(())
             })?;
@@ -70,13 +109,27 @@ impl Runtime {
     /// RunStore closes/drains the old actors; terminal incarnation
     /// fences protect a replacement's values and lifecycle effects.
     pub(crate) fn resume_run_removals(&self) -> Result<()> {
+        self.drain_run_removals(None)
+    }
+
+    /// Drain the removals covered by this acknowledgement. The engine may
+    /// already own the drain, so check the durable rows even if it is busy.
+    pub fn drain_catalog_removals(&self, generation: i64) -> Result<bool> {
+        self.drain_run_removals(Some(generation))?;
+        self.store().read(|c| Ok(!c.query_row("SELECT EXISTS(SELECT 1 FROM outbox
+            WHERE kind='run.removed' AND delivered_at IS NULL AND json_extract(body,'$.install_generation')<=?1)",
+            [generation], |r| r.get::<_, bool>(0))?))
+    }
+
+    fn drain_run_removals(&self, generation: Option<i64>) -> Result<()> {
         let _drain = match self.shared.removal_drain.try_lock() {
             Ok(guard) => guard,
             Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
             Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
         };
         loop {
-            let pending=self.store().read(|c|Ok(c.prepare("SELECT seq,json_extract(body,'$.run_id') FROM outbox WHERE kind='run.removed' AND delivered_at IS NULL ORDER BY seq LIMIT 64")?.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?))?;
+            let pending=self.store().read(|c|Ok(c.prepare("SELECT seq,json_extract(body,'$.run_id') FROM outbox WHERE kind='run.removed' AND delivered_at IS NULL
+                AND (?1 IS NULL OR json_extract(body,'$.install_generation')<=?1) ORDER BY seq LIMIT 64")?.query_map([generation],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?))?;
             if pending.is_empty() {
                 return Ok(());
             }

@@ -180,16 +180,17 @@ impl Transport for Entorhinal {
             }
             "catalog.ack_activation" => {
                 assert_eq!(params["target"], "install");
-                let committed: String = Connection::open(&self.db)
-                    .unwrap()
-                    .query_row("SELECT committed_id FROM catalog_generation", [], |r| {
-                        r.get(0)
-                    })
+                let db = Connection::open(&self.db).unwrap();
+                let (committed, pending): (String, i64) = db
+                    .query_row("SELECT committed_id,(SELECT count(*) FROM outbox WHERE kind='run.removed'
+                        AND delivered_at IS NULL AND json_extract(body,'$.install_generation')<=committed)
+                        FROM catalog_generation", [], |r| Ok((r.get(0)?, r.get(1)?)))
                     .unwrap();
                 assert_eq!(
                     params["generation"], committed,
                     "ack must follow its commit"
                 );
+                assert_eq!(pending, 0, "ack must follow the captured run removals");
                 if consume(&self.ack_failures) {
                     return Err(WireError::TimedOut("ack reply lost".into()));
                 }
@@ -253,6 +254,32 @@ impl Fixture {
         host: Arc<dyn basal_host::Host>,
         start_workers: bool,
     ) -> Module {
+        Self::open_configured(
+            db,
+            catalog,
+            entorhinal,
+            consent,
+            host,
+            start_workers,
+            (
+                Config {
+                    clock: basal_core::Clock::manual(20_000),
+                    ..Config::default()
+                },
+                Arc::new(NoHooks),
+            ),
+        )
+    }
+
+    fn open_configured(
+        db: &Path,
+        catalog: Arc<dyn Catalog>,
+        entorhinal: Arc<Entorhinal>,
+        consent: Arc<dyn basal_host::Consent>,
+        host: Arc<dyn basal_host::Host>,
+        start_workers: bool,
+        (runtime, hooks): (Config, Arc<dyn basal_core::Hooks>),
+    ) -> Module {
         let binary = if start_workers {
             basal_testkit::channel::worker_binary()
         } else {
@@ -269,10 +296,7 @@ impl Fixture {
             ModuleConfig {
                 store_path: db.to_path_buf(),
                 durability: Durability::throwaway(),
-                runtime: Config {
-                    clock: basal_core::Clock::manual(20_000),
-                    ..Config::default()
-                },
+                runtime,
                 pool,
                 engine: EngineConfig::default(),
                 dry_run: DryRunConfig::new(db.with_extension("dry")),
@@ -282,7 +306,7 @@ impl Fixture {
                 transport: entorhinal,
                 catalog,
                 consent,
-                hooks: Arc::new(NoHooks),
+                hooks,
             },
             spawner,
         )
