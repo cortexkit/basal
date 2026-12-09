@@ -11,6 +11,7 @@
     "result": {
       "flow_id": "example--flow-watch_fa0c99df808d3088",
       "generation": 4,
+      "seq": 4,
       "state": "ensured",
       "version": 1
     }

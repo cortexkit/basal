@@ -452,6 +452,9 @@ fn a_copy_is_dropped_when_the_destination_has_no_active_root() {
     approve(&source.rt, 1, false);
     seed_kv(&source.rt, 1);
     let staged = cut(&source.rt, CUT);
+    let inherited_seq = staged.of_kind("catalog_copy").next().unwrap()["event_seq"]
+        .as_i64()
+        .unwrap();
     for had_install in [false, true] {
         let destination = runtime();
         let rt = &destination.rt;
@@ -478,6 +481,27 @@ fn a_copy_is_dropped_when_the_destination_has_no_active_root() {
         assert_eq!(count(rt, "SELECT count(*) FROM kv"), 0);
         assert_eq!(count(rt, "SELECT count(*) FROM catalog_copy_cards"), 0);
         assert_eq!(count(rt, "SELECT count(*) FROM catalog_use_calls"), 0);
+
+        let reply = ensure(rt, 2).unwrap();
+        assert_eq!(reply["state"], "not_installed");
+        assert_eq!(reply["seq"], inherited_seq + 1);
+        let event = rt
+            .pending_bus_events(64)
+            .unwrap()
+            .into_iter()
+            .find(|event| event.name == crate::bus_outbox::FLOW_COPY_CHANGED)
+            .expect("destination announces that the copy is not installed");
+        let body: Value = serde_json::from_str(&event.body).unwrap();
+        assert_eq!(body["state"], reply["state"]);
+        assert_eq!(body["seq"], reply["seq"]);
+        rt.bus_event_published(&event).unwrap();
+        assert_eq!(ensure(rt, 3).unwrap()["seq"], reply["seq"]);
+        assert!(
+            rt.pending_bus_events(64)
+                .unwrap()
+                .into_iter()
+                .all(|event| { event.name != crate::bus_outbox::FLOW_COPY_CHANGED })
+        );
     }
 }
 

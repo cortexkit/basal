@@ -19,6 +19,10 @@ use crate::{
 
 type EnsureResult<T> = Result<T, PackageError>;
 
+// A decline can still be replayed after a later ensure reserves another card.
+// Keep its sequence in the reply cache, but never send this internal field.
+const CACHED_DECLINE: &str = "_decline";
+
 impl Runtime {
     pub fn catalog_owns_package(&self, package: &str) -> crate::Result<bool> {
         self.store()
@@ -150,21 +154,67 @@ fn replay(
     if let Some((card, generation)) = declined
         && incoming <= *generation
     {
-        return Ok(Some(
-            json!({"flow_id":id,"generation":incoming,"state":"declined","card_id":card}),
-        ));
+        let cached = reply.as_deref().map(decode_cached_reply).transpose()?;
+        let mut declined =
+            json!({"flow_id":id,"generation":incoming,"state":"declined","card_id":card});
+        let cached_seq = cached.as_ref().and_then(|reply| {
+            let decline = &reply[CACHED_DECLINE];
+            (decline["card_id"] == card.as_str())
+                .then(|| decline["seq"].as_i64())
+                .flatten()
+        });
+        // A decline from before sequences were cached can only be ordered if
+        // it is still the last announced state.
+        let seq = match cached_seq {
+            Some(seq) => Some(seq),
+            None => conn
+                .query_row(
+                    "SELECT event_seq FROM catalog_copies WHERE flow_id=?1
+                     AND json_extract(event_state,'$.state')='declined'
+                     AND json_extract(event_state,'$.card_id')=?2",
+                    params![id, card],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?,
+        };
+        if let Some(seq) = seq {
+            declined["seq"] = json!(seq);
+        }
+        return Ok(Some(declined));
     }
     if incoming < current {
         return Err(stale());
     }
-    if incoming == current {
-        return reply
-            .map(|text| {
-                serde_json::from_str(&text).map_err(|e| CoreError::Corrupt(e.to_string()).into())
-            })
-            .transpose();
+    if incoming == current
+        && let Some(reply) = reply
+    {
+        let mut reply = decode_cached_reply(&reply)?;
+        if let Some(fields) = reply.as_object_mut() {
+            fields.remove(CACHED_DECLINE);
+        }
+        return Ok(Some(reply));
     }
     Ok(None)
+}
+
+fn decode_cached_reply(text: &str) -> EnsureResult<Value> {
+    serde_json::from_str(text).map_err(|error| CoreError::Corrupt(error.to_string()).into())
+}
+
+pub(crate) fn cache_decline_seq(
+    tx: &Transaction<'_>,
+    package: &str,
+    agent: &str,
+    flow: &str,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE catalog_ensure_generations SET reply=json_set(reply,?3,json((
+             SELECT json_object('card_id',declined_card_id,'seq',event_seq)
+             FROM catalog_copies WHERE flow_id=?4)))
+         WHERE package=?1 AND agent_id=?2 AND operation='ensure' AND reply IS NOT NULL",
+        params![package, agent, format!("$.{CACHED_DECLINE}"), flow],
+    )?;
+    Ok(())
 }
 
 fn record(
@@ -177,8 +227,10 @@ fn record(
 ) -> rusqlite::Result<()> {
     tx.execute(
         "INSERT INTO catalog_ensure_generations (package,agent_id,generation,operation,reply) VALUES (?1,?2,?3,?4,?5)
-         ON CONFLICT(package,agent_id) DO UPDATE SET generation=excluded.generation,operation=excluded.operation,reply=excluded.reply",
-        params![package, agent, generation, operation, reply.to_string()],
+         ON CONFLICT(package,agent_id) DO UPDATE SET generation=excluded.generation,operation=excluded.operation,
+           reply=CASE WHEN excluded.operation='ensure' AND json_extract(reply,?6) IS NOT NULL
+             THEN json_set(excluded.reply,?6,json_extract(reply,?6)) ELSE excluded.reply END",
+        params![package, agent, generation, operation, reply.to_string(), format!("$.{CACHED_DECLINE}")],
     )?;
     Ok(())
 }
@@ -706,9 +758,10 @@ fn ensure_copy(
     } else {
         None
     };
-    let reply = match (installed, active_version) {
+    let mut reply = match (installed, active_version) {
         (None, _) => {
             record_intent(tx, id, package, agent, seq)?;
+            enqueue_copy_changed(tx, id, CopyState::NotInstalled, now)?;
             json!({"flow_id":id,"generation":generation,"state":"not_installed"})
         }
         (Some(_), Some(version)) => {
@@ -734,6 +787,12 @@ fn ensure_copy(
         }
     };
 
+    let event_seq = tx.query_row(
+        "SELECT event_seq FROM catalog_copies WHERE flow_id=?1 AND package=?2 AND agent_id=?3",
+        params![id, package, agent],
+        |row| row.get::<_, i64>(0),
+    )?;
+    reply["seq"] = json!(event_seq);
     record(tx, package, agent, generation, "ensure", &reply)?;
     Ok(reply)
 }

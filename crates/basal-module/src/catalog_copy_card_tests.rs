@@ -4,6 +4,7 @@ use basal_core::packages::PackageReconciler;
 use basal_host::consent::{InstallAnswer, InstallChoice, InstallKind};
 use basal_host::core_consent::CoreConsent;
 use basal_host::flow_scope::ScopeSession;
+use sha2::{Digest, Sha256};
 use std::sync::atomic::AtomicBool;
 use subc_protocol::scope::{ScopeEnd, ScopeRecord, ScopeRecordResult};
 
@@ -870,6 +871,121 @@ fn catalog_copy_changed_events_are_ordered_inline_and_skip_replays() {
     );
 }
 
+#[derive(Default)]
+struct CopyVectors(BTreeMap<String, String>);
+
+fn copy_exchange(f: &Fixture, method: &str, generation: i64) -> Value {
+    let params = ensure_params(generation);
+    let result = f
+        .module
+        .handle(&Caller::Core, method, params.clone())
+        .unwrap();
+    json!({"request":{"method":method,"params":params},"response":{"result":result}})
+}
+
+impl CopyVectors {
+    fn event(&mut self, f: &Fixture, step: &str, state: &str, seq: i64) -> Value {
+        let events = copy_bus_events(&f.module);
+        assert_eq!(events.len(), 1, "{step}: one eligible copy event");
+        let event = &events[0];
+        assert_eq!(event.reader, None);
+        let body = copy_bus_body(event);
+        assert_eq!(body["package"], ID);
+        assert_eq!(body["agent_id"], AGENT);
+        assert_eq!(body["state"], state, "{step}: event state");
+        assert_eq!(body["seq"], seq, "{step}: event sequence");
+        self.0
+            .insert(format!("{step}-event.json"), event.body.clone());
+        f.module.rt.bus_event_published(event).unwrap();
+        body
+    }
+
+    fn exchange(&mut self, name: String, sample: &Value) {
+        self.0.insert(
+            name,
+            format!("{}\n", serde_json::to_string_pretty(sample).unwrap()),
+        );
+    }
+
+    fn ensure(&mut self, f: &Fixture, step: &str, generation: i64, state: &str, seq: i64) -> Value {
+        let exchange = copy_exchange(f, "flow.instance.ensure", generation);
+        let reply = &exchange["response"]["result"];
+        let body = self.event(f, step, state, seq);
+        assert_eq!(reply["generation"], generation);
+        assert_eq!(reply["seq"], body["seq"], "{step}: ensure reply sequence");
+        for field in ["flow_id", "state", "card_id", "version"] {
+            assert_eq!(reply[field], body[field], "{step}: {field}");
+        }
+        self.exchange(format!("{step}-ensure.json"), &exchange);
+        reply.clone()
+    }
+
+    fn check(self) {
+        let recording = std::env::var_os("BASAL_RECORD_FLOW_COPY_VECTORS");
+        let dir = recording.as_ref().map(PathBuf::from).unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/flow-copy-changed-v1")
+        });
+        let mut files = self.0;
+        let sums = files
+            .iter()
+            .map(|(name, text)| format!("{:x}  {name}\n", Sha256::digest(text.as_bytes())))
+            .collect::<String>();
+        files.insert("SHA256SUMS".into(), sums);
+        if recording.is_some() {
+            std::fs::create_dir_all(&dir).unwrap();
+        }
+        for (name, text) in files {
+            let path = dir.join(&name);
+            if recording.is_some() {
+                std::fs::write(&path, &text).unwrap();
+            }
+            assert_eq!(
+                std::fs::read(path).unwrap(),
+                text.as_bytes(),
+                "vector drift: {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn catalog_copy_changed_records_event_and_ensure_vectors() {
+    let f = Fixture::new();
+    install(&f, manifest(1), "return 1;");
+    let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
+    let consent = Arc::new(CoreConsent::new(peer.clone()));
+    let f = reopen(f, consent.clone(), Arc::new(MockHost::new()), false);
+    let mut vectors = CopyVectors::default();
+
+    let pending = vectors.ensure(&f, "01-pending", 2, "pending", 1);
+    filed(&f.module, &pending);
+    peer.answer(1, Some("decline"));
+    consent.poll_once().unwrap();
+    vectors.ensure(&f, "02-declined", 2, "declined", 2);
+
+    let retry = vectors.ensure(&f, "03-retry", 3, "pending", 3);
+    filed(&f.module, &retry);
+    peer.answer(2, Some("approve"));
+    consent.poll_once().unwrap();
+    assert_eq!(ensure(&f.module, ensure_params(3)).unwrap(), retry);
+    vectors.ensure(&f, "04-ensured", 4, "ensured", 4);
+
+    vectors.exchange(
+        "05-turned-off-remove.json".into(),
+        &copy_exchange(&f, "flow.instance.remove", 5),
+    );
+    vectors.event(&f, "05-turned-off", "not_installed", 5);
+
+    let f = reopen(f, consent, Arc::new(MockHost::new()), false);
+    vectors.ensure(&f, "06-after-restart", 6, "pending", 6);
+
+    f.generation(2, vec![]);
+    f.apply().unwrap();
+    vectors.ensure(&f, "07-detached", 7, "not_installed", 7);
+    assert!(copy_bus_events(&f.module).is_empty());
+    vectors.check();
+}
+
 #[test]
 fn catalog_copy_filer_is_asleep_on_an_empty_store() {
     let f = Fixture::new();
@@ -1176,11 +1292,25 @@ fn catalog_copy_decline_survives_restart_and_late_approval_revokes_only_its_atte
     let f = reopen(f, consent.clone(), host.clone(), false);
     for generation in [0, 1] {
         let reply = ensure(&f.module, ensure_params(generation)).unwrap();
-        assert_eq!(reply["state"], "declined");
-        assert_eq!(reply["card_id"], card);
+        assert_eq!(
+            reply,
+            json!({
+                "state":"declined","card_id":card,"flow_id":pending["flow_id"],
+                "generation":generation,"seq":2
+            })
+        );
     }
     assert_eq!(count(&f.module, "flows"), 0);
     let fresh = ensure(&f.module, ensure_params(2)).unwrap();
+    assert_eq!(fresh["seq"], 3);
+    assert_eq!(ensure(&f.module, ensure_params(2)).unwrap(), fresh);
+    assert_eq!(
+        ensure(&f.module, ensure_params(1)).unwrap(),
+        json!({
+            "state":"declined","card_id":card,"flow_id":pending["flow_id"],
+            "generation":1,"seq":2
+        })
+    );
     let new = filed(&f.module, &fresh);
     assert_ne!(card, new);
     assert_ne!(read_state(&f.module, new).1, old);
@@ -1199,6 +1329,45 @@ fn catalog_copy_decline_survives_restart_and_late_approval_revokes_only_its_atte
             .unwrap()
     );
     only_revokes(&f.module, &host, &[&old, &old]);
+}
+
+#[test]
+fn catalog_copy_legacy_replies_do_not_borrow_a_newer_sequence() {
+    let f = Fixture::new();
+    install(&f, manifest(1), "return 1;");
+    let mut pending = ensure(&f.module, ensure_params(1)).unwrap();
+    let card = filed(&f.module, &pending).to_owned();
+    let remove_cached_field = |path| {
+        f.module
+            .rt
+            .store()
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE catalog_ensure_generations SET reply=json_remove(reply,?1)",
+                    [path],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    };
+    remove_cached_field("$.seq");
+    pending.as_object_mut().unwrap().remove("seq");
+    assert_eq!(ensure(&f.module, ensure_params(1)).unwrap(), pending);
+
+    assert!(
+        f.consent
+            .decide(&card, basal_host::consent::CardDecision::Reject, "operator")
+    );
+    remove_cached_field("$._decline");
+    let declined = ensure(&f.module, ensure_params(1)).unwrap();
+    assert_eq!(declined["state"], "declined");
+    assert_eq!(declined["seq"], 2);
+
+    let fresh = ensure(&f.module, ensure_params(2)).unwrap();
+    assert_eq!(fresh["seq"], 3);
+    let old = ensure(&f.module, ensure_params(1)).unwrap();
+    assert_eq!(old["state"], "declined");
+    assert!(old.get("seq").is_none());
 }
 
 #[test]

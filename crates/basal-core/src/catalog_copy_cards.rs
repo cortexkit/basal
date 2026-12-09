@@ -473,6 +473,12 @@ impl Runtime {
                             CopyState::Declined(&card.card_id),
                             now,
                         )?;
+                        crate::packages::catalog_copies::cache_decline_seq(
+                            tx,
+                            &copy.package,
+                            &card.author,
+                            &card.flow_id,
+                        )?;
                     }
                     finish(tx, &card, "declined", None, now)
                 }

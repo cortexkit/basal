@@ -11,6 +11,7 @@
     "result": {
       "flow_id": "example--flow-watch_fa0c99df808d3088",
       "generation": 1,
+      "seq": 0,
       "state": "not_installed"
     }
   }

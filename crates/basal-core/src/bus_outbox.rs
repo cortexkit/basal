@@ -32,11 +32,12 @@ pub(crate) fn enqueue_copy_changed(
         CopyState::NotInstalled => json!({"state":"not_installed"}),
     };
     // Keep the sequence and the last announced state with the copy. Published
-    // outbox rows can be pruned without losing either.
+    // outbox rows can be pruned without losing either. An imported copy may
+    // have an announced sequence from its source but no local event state.
     let changed = tx
         .query_row(
             "UPDATE catalog_copies SET event_seq=event_seq+1,event_state=?2
-         WHERE flow_id=?1 AND event_state IS NOT ?2 AND (NOT ?3 OR event_state IS NOT NULL)
+         WHERE flow_id=?1 AND event_state IS NOT ?2 AND (NOT ?3 OR event_state IS NOT NULL OR event_seq>0)
          RETURNING package,agent_id,event_seq",
             params![flow, body.to_string(), turns_off],
             |r| {

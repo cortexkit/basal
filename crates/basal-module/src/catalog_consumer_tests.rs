@@ -978,7 +978,7 @@ fn catalog_ensure_first_reply_records_intent_and_concurrent_retries_share_the_at
     let before_install = ensure(&f.module, ensure_params(1)).unwrap();
     assert_eq!(
         before_install,
-        json!({"flow_id":id,"generation":1,"state":"not_installed"})
+        json!({"flow_id":id,"generation":1,"state":"not_installed","seq":0})
     );
     f.module.rt.store().read(|c| {
         let row: (String, String, i64, i64, i64) = c.query_row(
@@ -1665,7 +1665,7 @@ fn catalog_ensure_records_real_handler_replies() {
     let declined = ensure_sample(&f, "ensure-declined.json", 2).unwrap();
     assert_eq!(
         declined,
-        json!({"flow_id":id,"generation":2,"state":"declined","card_id":card})
+        json!({"flow_id":id,"generation":2,"state":"declined","card_id":card,"seq":2})
     );
     assert_eq!(
         ensure(&f.module, ensure_params(1)).unwrap()["state"],
@@ -1683,7 +1683,7 @@ fn catalog_ensure_records_real_handler_replies() {
     assert_eq!(ensure(&f.module, ensure_params(3)).unwrap(), next);
     assert_eq!(
         ensure_sample(&f, "ensure-ensured.json", 4).unwrap(),
-        json!({"flow_id":id,"generation":4,"state":"ensured","version":1})
+        json!({"flow_id":id,"generation":4,"state":"ensured","version":1,"seq":4})
     );
     // Keep v1 serving so its revocation is distinct from revoking the target.
     let mut wider = manifest(2);
