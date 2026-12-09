@@ -364,6 +364,65 @@ fn record_as_answer(record: &Value) -> InstallAnswer {
     }
 }
 
+#[test]
+fn catalog_copy_approval_without_verified_presence_leaves_copy_unapproved() {
+    let f = Fixture::new();
+    install(&f, manifest(1), "return 1;");
+    let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
+    let consent = Arc::new(CoreConsent::new(peer.clone()));
+    let f = reopen(f, consent.clone(), Arc::new(MockHost::new()), false);
+    let pending = ensure(&f.module, ensure_params(1)).unwrap();
+    let card = filed(&f.module, &pending).to_owned();
+    let flow = pending["flow_id"].as_str().unwrap().to_owned();
+    // The filer marks the stored request when the provider supports card
+    // presence and the card carries no statements. Set the same mark here so
+    // the test does not depend on the fixture peer advertising it.
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            let raw: String = tx.query_row(
+                "SELECT request FROM catalog_copy_cards WHERE card_id=?1",
+                [&card],
+                |r| r.get(0),
+            )?;
+            let mut request: Value = serde_json::from_str(&raw).unwrap();
+            request["require_presence"] = json!(true);
+            tx.execute(
+                "UPDATE catalog_copy_cards SET request=?2 WHERE card_id=?1",
+                rusqlite::params![card, request.to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let serving = || {
+        f.module
+            .rt
+            .store()
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT serving_install_id FROM catalog_copies WHERE flow_id=?1",
+                    [&flow],
+                    |r| r.get::<_, Option<String>>(0),
+                )?)
+            })
+            .unwrap()
+    };
+    let unserving = serving();
+    // An approval without the person's verified check leaves the copy alone:
+    // the card stays pending and no serving version is recorded.
+    peer.answer(1, Some("approve"));
+    consent.poll_once().unwrap();
+    assert_eq!(read_state(&f.module, &card).0, "pending");
+    assert_eq!(count(&f.module, "flows"), 0);
+    assert_eq!(serving(), unserving);
+    // The same approval carrying the verified check approves the copy.
+    peer.answer(1, Some("approve"));
+    peer.answers.lock().unwrap().last_mut().unwrap()["presence"] = json!("verified");
+    consent.poll_once().unwrap();
+    assert_eq!(read_state(&f.module, &card).0, "approved");
+}
+
 fn reopen(
     f: Fixture,
     consent: Arc<dyn basal_host::Consent>,
