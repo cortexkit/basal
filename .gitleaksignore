@@ -39,3 +39,5 @@ c30a796705a39f38a5e72b52a34acb4036db55d0:test-vectors/plexus-ci-times-v1/ci_run_
 c30a796705a39f38a5e72b52a34acb4036db55d0:test-vectors/plexus-ci-times-v1/ci_run_with_times.json:generic-api-key:1
 c30a796705a39f38a5e72b52a34acb4036db55d0:test-vectors/plexus-ci-times-v1/ci_job_with_times.json:generic-api-key:1
 5dc4bb9996ab1b0c0d5e2f50264225e87055326b:test-vectors/flow-decision-phone-v1.1/decision-reconcile-request.json:generic-api-key:22
+# The v1.2 reconcile vector repeats the synthetic call key from v1.1, not a credential.
+d5c3a9149835807d6f80b8963872c0639f2b68dd:test-vectors/flow-decision-phone-v1.2/decision-reconcile-request.json:generic-api-key:22
