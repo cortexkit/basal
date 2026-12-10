@@ -235,12 +235,14 @@ fn catalog_templates_supersede_keeps_live_legacy_instances_and_withdraws_cards()
 
     let method = "package.supersede";
     let request = json!({"package":LEGACY,"by":TEMPLATE});
-    assert_eq!(
-        f.module
-            .handle(&Caller::Core, method, request.clone())
-            .unwrap_err()
-            .code,
-        "supersede_target_not_installed"
+    let error = f
+        .module
+        .handle(&Caller::Core, method, request.clone())
+        .unwrap_err();
+    assert_eq!(error.code, "supersede_target_not_installed");
+    vector(
+        "supersede-not-installed.json",
+        &json!({"request":{"method":method,"params":request.clone()},"response":{"error":{"code":error.code,"message":error.message,"detail":error.detail}}}),
     );
     install(&f, 1);
     let error = f
@@ -290,8 +292,9 @@ fn catalog_templates_supersede_keeps_live_legacy_instances_and_withdraws_cards()
             json!({"package":LEGACY,"by":"other"}),
         )
         .unwrap_err();
-    assert_eq!(error.code, "template_moved");
-    assert_eq!(error.detail, Some(json!({"use":TEMPLATE})));
+    // The replacement is checked first, so an unknown target reports the
+    // missing install even though the package is already superseded.
+    assert_eq!(error.code, "supersede_target_not_installed");
 
     let request = params(LEGACY, 2);
     let error = f
@@ -347,6 +350,35 @@ fn catalog_templates_supersede_keeps_live_legacy_instances_and_withdraws_cards()
         result
     );
     assert_eq!(start(&f, LEGACY, 2).unwrap_err().code, "template_moved");
+}
+
+#[test]
+fn catalog_templates_supersede_reports_missing_target_before_missing_package() {
+    let f = Fixture::new();
+    let method = "package.supersede";
+    let request = json!({"package":LEGACY,"by":TEMPLATE});
+    // Neither the old package nor the catalog template is present here: the
+    // missing install is reported first so the caller waits for the install
+    // instead of assuming there is nothing to move.
+    assert_eq!(
+        f.module
+            .handle(&Caller::Core, method, request.clone())
+            .unwrap_err()
+            .code,
+        "supersede_target_not_installed"
+    );
+    install(&f, 1);
+    // The template is installed but the old package was never registered on
+    // this computer: there is nothing to move.
+    let error = f
+        .module
+        .handle(&Caller::Core, method, request.clone())
+        .unwrap_err();
+    assert_eq!(error.code, "package_unregistered");
+    vector(
+        "supersede-unregistered.json",
+        &json!({"request":{"method":method,"params":request},"response":{"error":{"code":error.code,"message":error.message,"detail":error.detail}}}),
+    );
 }
 
 fn uses(f: &Fixture) -> Vec<(i64, String, String, String)> {

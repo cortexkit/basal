@@ -678,16 +678,30 @@ impl Runtime {
         by: &str,
     ) -> Result<Value, PackageError> {
         decide(self, |tx| {
+            // A recorded supersede is a fact: an identical retry succeeds even
+            // when the replacement is no longer installed. Otherwise the
+            // caller must tell "the catalog template is not installed here
+            // yet" (wait for the install) apart from "the template is
+            // installed and the old package never existed here" (nothing to
+            // move), so the missing install is reported before the missing
+            // package.
+            if let Some(target) = superseded_by(tx, package)?
+                && target == by
+            {
+                return Ok(json!({"package":package,"by":by}));
+            }
+            if !crate::catalog_templates::installed(tx, by)? {
+                return Err(refused("supersede_target_not_installed"));
+            }
             let Some(owner) = package_owner(tx, package)? else {
                 return Err(refused("package_unregistered"));
             };
             if owner != caller.owner_label() {
                 return Err(PackageError::OwnedByOtherModule { owner });
             }
-            let reply = || json!({"package":package,"by":by});
             if let Some(target) = superseded_by(tx, package)? {
                 return if target == by {
-                    Ok(reply())
+                    Ok(json!({"package":package,"by":by}))
                 } else {
                     Err(PackageError::TemplateMoved { target })
                 };
@@ -701,15 +715,12 @@ impl Runtime {
             if !is_template {
                 return Err(refused("package_not_template"));
             }
-            if !crate::catalog_templates::installed(tx, by)? {
-                return Err(refused("supersede_target_not_installed"));
-            }
             tx.execute(
                 "UPDATE package_owners SET superseded_by=?2 WHERE package=?1",
                 params![package, by],
             )?;
             cards::withdraw_package_cards(tx, package, self.config().clock.now_ms())?;
-            Ok(reply())
+            Ok(json!({"package":package,"by":by}))
         })
     }
 
