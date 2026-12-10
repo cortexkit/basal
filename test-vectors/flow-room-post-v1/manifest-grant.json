@@ -1,1 +1,1 @@
-{"sinks":[{"kind":"room","room_id":"rm_fleet","mentions":["ag_other","ag_test"]}]}
+{"sinks":[{"kind":"room","room_id":"rm_fleet","mentions":["agent_fedcba9876543210","agent_0123456789abcdef"]}]}

@@ -13,7 +13,7 @@
       "method": "sink.room.post",
       "params": {
         "mentions": [
-          "ag_other"
+          "agent_fedcba9876543210"
         ],
         "receipt_key": "vector",
         "room_id": "rm_fleet",
@@ -117,7 +117,7 @@
       "method": "sink.room.post",
       "params": {
         "mentions": [
-          "ag_other"
+          "agent_fedcba9876543210"
         ],
         "receipt_key": "vector",
         "room_id": "rm_fleet",
@@ -144,7 +144,7 @@
       "method": "sink.room.post",
       "params": {
         "mentions": [
-          "ag_other"
+          "agent_fedcba9876543210"
         ],
         "receipt_key": "vector",
         "room_id": "rm_fleet",
@@ -154,33 +154,6 @@
           "flow_version": 1
         },
         "text": "Different payload"
-      },
-      "principal": "reserved:basal"
-    }
-  },
-  {
-    "name": "room_not_granted",
-    "precondition": "The approved manifest contains no room sink.",
-    "reply": {
-      "error": {
-        "code": "room_not_granted",
-        "message": "This flow has no approved sink for that room."
-      }
-    },
-    "request": {
-      "method": "sink.room.post",
-      "params": {
-        "mentions": [
-          "ag_other"
-        ],
-        "receipt_key": "vector",
-        "room_id": "rm_fleet",
-        "stamp": {
-          "code_hash": "0000000000000000000000000000000000000000000000000000000000000000",
-          "flow_id": "flow-x",
-          "flow_version": 1
-        },
-        "text": "Boat spend: $12\nDaily total"
       },
       "principal": "reserved:basal"
     }
@@ -198,7 +171,7 @@
       "method": "sink.room.post",
       "params": {
         "mentions": [
-          "ag_unapproved"
+          "agent_aaaaaaaaaaaaaaaa"
         ],
         "receipt_key": "vector",
         "room_id": "rm_fleet",
@@ -225,7 +198,7 @@
       "method": "sink.room.post",
       "params": {
         "mentions": [
-          "ag_other"
+          "agent_fedcba9876543210"
         ],
         "receipt_key": "vector",
         "room_id": "rm_fleet",
@@ -252,7 +225,7 @@
       "method": "sink.room.post",
       "params": {
         "mentions": [
-          "ag_other"
+          "agent_fedcba9876543210"
         ],
         "receipt_key": "vector",
         "room_id": "rm_fleet",
@@ -279,7 +252,7 @@
       "method": "sink.room.post",
       "params": {
         "mentions": [
-          "ag_other"
+          "agent_fedcba9876543210"
         ],
         "receipt_key": "vector",
         "room_id": "rm_fleet",
@@ -306,7 +279,7 @@
       "method": "sink.room.post",
       "params": {
         "mentions": [
-          "ag_other"
+          "agent_fedcba9876543210"
         ],
         "receipt_key": "vector",
         "room_id": "rm_fleet",
@@ -333,7 +306,7 @@
       "method": "sink.room.post",
       "params": {
         "mentions": [
-          "ag_other"
+          "agent_fedcba9876543210"
         ],
         "receipt_key": "vector",
         "room_id": "rm_fleet",
@@ -360,7 +333,7 @@
       "method": "sink.room.post",
       "params": {
         "mentions": [
-          "ag_other"
+          "agent_fedcba9876543210"
         ],
         "receipt_key": "vector",
         "room_id": "rm_fleet",
@@ -387,7 +360,7 @@
       "method": "sink.room.post",
       "params": {
         "mentions": [
-          "ag_other"
+          "agent_fedcba9876543210"
         ],
         "receipt_key": "vector",
         "room_id": "rm_fleet",
@@ -414,7 +387,7 @@
       "method": "sink.room.post",
       "params": {
         "mentions": [
-          "ag_other"
+          "agent_fedcba9876543210"
         ],
         "receipt_key": "vector",
         "room_id": "rm_fleet",
@@ -441,7 +414,7 @@
       "method": "sink.room.post",
       "params": {
         "mentions": [
-          "ag_other"
+          "agent_fedcba9876543210"
         ],
         "receipt_key": "vector",
         "room_id": "rm_fleet",
@@ -471,7 +444,7 @@
       "method": "sink.room.post",
       "params": {
         "mentions": [
-          "ag_other"
+          "agent_fedcba9876543210"
         ],
         "receipt_key": "vector",
         "room_id": "rm_fleet",
@@ -498,7 +471,7 @@
       "method": "sink.room.post",
       "params": {
         "mentions": [
-          "ag_other"
+          "agent_fedcba9876543210"
         ],
         "receipt_key": "vector",
         "room_id": "rm_fleet",

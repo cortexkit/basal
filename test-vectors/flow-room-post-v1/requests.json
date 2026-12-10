@@ -3,7 +3,7 @@
     "name": "success",
     "params": {
       "mentions": [
-        "ag_other"
+        "agent_fedcba9876543210"
       ],
       "receipt_key": "bk1-vector",
       "room_id": "rm_fleet",
@@ -60,7 +60,7 @@
     "name": "receipt_replay",
     "params": {
       "mentions": [
-        "ag_other"
+        "agent_fedcba9876543210"
       ],
       "receipt_key": "bk1-vector",
       "room_id": "rm_fleet",
@@ -76,7 +76,7 @@
     "name": "receipt_mismatch",
     "params": {
       "mentions": [
-        "ag_other"
+        "agent_fedcba9876543210"
       ],
       "receipt_key": "bk1-vector",
       "room_id": "rm_fleet",
@@ -89,26 +89,10 @@
     }
   },
   {
-    "name": "room_not_granted",
-    "params": {
-      "mentions": [
-        "ag_other"
-      ],
-      "receipt_key": "bk1-vector",
-      "room_id": "rm_fleet",
-      "stamp": {
-        "code_hash": "0000000000000000000000000000000000000000000000000000000000000000",
-        "flow_id": "flow-x",
-        "flow_version": 1
-      },
-      "text": "Boat spend: $12\nDaily total"
-    }
-  },
-  {
     "name": "room_mention_not_granted",
     "params": {
       "mentions": [
-        "ag_unapproved"
+        "agent_aaaaaaaaaaaaaaaa"
       ],
       "receipt_key": "bk1-vector",
       "room_id": "rm_fleet",
@@ -124,7 +108,7 @@
     "name": "room_all_mention_refused",
     "params": {
       "mentions": [
-        "ag_other"
+        "agent_fedcba9876543210"
       ],
       "receipt_key": "bk1-vector",
       "room_id": "rm_fleet",
@@ -140,7 +124,7 @@
     "name": "room_post_requires_agent_flow",
     "params": {
       "mentions": [
-        "ag_other"
+        "agent_fedcba9876543210"
       ],
       "receipt_key": "bk1-vector",
       "room_id": "rm_fleet",
@@ -156,7 +140,7 @@
     "name": "room_author_not_member",
     "params": {
       "mentions": [
-        "ag_other"
+        "agent_fedcba9876543210"
       ],
       "receipt_key": "bk1-vector",
       "room_id": "rm_fleet",
@@ -172,7 +156,7 @@
     "name": "room_not_found",
     "params": {
       "mentions": [
-        "ag_other"
+        "agent_fedcba9876543210"
       ],
       "receipt_key": "bk1-vector",
       "room_id": "rm_fleet",
@@ -188,7 +172,7 @@
     "name": "room_closed",
     "params": {
       "mentions": [
-        "ag_other"
+        "agent_fedcba9876543210"
       ],
       "receipt_key": "bk1-vector",
       "room_id": "rm_fleet",
@@ -204,7 +188,7 @@
     "name": "text_invalid",
     "params": {
       "mentions": [
-        "ag_other"
+        "agent_fedcba9876543210"
       ],
       "receipt_key": "bk1-vector",
       "room_id": "rm_fleet",
@@ -220,7 +204,7 @@
     "name": "sink_principal_refused",
     "params": {
       "mentions": [
-        "ag_other"
+        "agent_fedcba9876543210"
       ],
       "receipt_key": "bk1-vector",
       "room_id": "rm_fleet",
@@ -236,7 +220,7 @@
     "name": "sink_flow_hash_mismatch",
     "params": {
       "mentions": [
-        "ag_other"
+        "agent_fedcba9876543210"
       ],
       "receipt_key": "bk1-vector",
       "room_id": "rm_fleet",
@@ -252,7 +236,7 @@
     "name": "sink_flow_not_installed",
     "params": {
       "mentions": [
-        "ag_other"
+        "agent_fedcba9876543210"
       ],
       "receipt_key": "bk1-vector",
       "room_id": "rm_fleet",
@@ -268,7 +252,7 @@
     "name": "room_post_rate_limited",
     "params": {
       "mentions": [
-        "ag_other"
+        "agent_fedcba9876543210"
       ],
       "receipt_key": "bk1-vector",
       "room_id": "rm_fleet",
@@ -284,7 +268,7 @@
     "name": "storage_failure",
     "params": {
       "mentions": [
-        "ag_other"
+        "agent_fedcba9876543210"
       ],
       "receipt_key": "bk1-vector",
       "room_id": "rm_fleet",

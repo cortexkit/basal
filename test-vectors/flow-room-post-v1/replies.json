@@ -56,14 +56,6 @@
     }
   },
   {
-    "name": "room_not_granted",
-    "reply": {
-      "error": {
-        "code": "room_not_granted"
-      }
-    }
-  },
-  {
     "name": "room_mention_not_granted",
     "reply": {
       "error": {

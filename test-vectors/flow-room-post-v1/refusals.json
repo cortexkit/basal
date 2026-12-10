@@ -8,10 +8,6 @@
     "effect": "final"
   },
   {
-    "code": "room_not_granted",
-    "effect": "final"
-  },
-  {
     "code": "room_mention_not_granted",
     "effect": "final"
   },

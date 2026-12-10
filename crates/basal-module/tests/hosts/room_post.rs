@@ -3,16 +3,14 @@ use super::*;
 const ROOT: &str = "../../test-vectors/flow-room-post-v1";
 const CAPABILITY: &str = include_str!("../../../../test-vectors/flow-room-post-v1/capability.txt");
 const ROOM: &str = "rm_fleet";
-const PINNED_FILES: [&str; 8] = [
-    "README.md",
-    "vectors.json",
-    "CONTRACT.md",
-    "capability.txt",
-    "manifest-grant.json",
-    "refusals.json",
-    "replies.json",
-    "requests.json",
-];
+/// Prefrontal's files: the contract copies this directory pins byte for
+/// byte, covered by prefrontal's `SHA256SUMS`.
+const PINNED_FILES: [&str; 2] = ["README.md", "vectors.json"];
+/// Basal's own files derived from the published vectors, covered by
+/// Basal's `BASAL-DERIVED.SHA256SUMS` so prefrontal's `SHA256SUMS` stays
+/// byte-identical to the published contract.
+const DERIVED_FILES: [&str; 3] = ["requests.json", "replies.json", "refusals.json"];
+const DERIVED_SUMS: &str = "BASAL-DERIVED.SHA256SUMS";
 
 fn path(name: &str) -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -122,7 +120,10 @@ fn room_post_projections_are_generated_from_published_vectors() {
             "{name} differs from the published projection; {regenerate}"
         );
     }
-    let sums: String = PINNED_FILES
+    // Basal's derived projections get their own checksum file; prefrontal's
+    // `SHA256SUMS` must stay byte-identical to the published contract, so
+    // regenerating never rewrites it.
+    let derived: String = DERIVED_FILES
         .iter()
         .map(|name| {
             let hash = Sha256::digest(std::fs::read(path(name)).unwrap());
@@ -130,12 +131,12 @@ fn room_post_projections_are_generated_from_published_vectors() {
         })
         .collect();
     if write_vectors {
-        std::fs::write(path("SHA256SUMS"), &sums).unwrap();
+        std::fs::write(path(DERIVED_SUMS), &derived).unwrap();
     }
     assert_eq!(
-        std::fs::read_to_string(path("SHA256SUMS")).unwrap(),
-        sums,
-        "SHA256SUMS differs from the generated checksums; {regenerate}"
+        std::fs::read_to_string(path(DERIVED_SUMS)).unwrap(),
+        derived,
+        "{DERIVED_SUMS} differs from the generated checksums; {regenerate}"
     );
 }
 
@@ -153,6 +154,16 @@ fn room_post_vectors_are_byte_pinned() {
     // The published contract first, byte for byte, then basal's additions.
     assert_eq!(names, PINNED_FILES);
     assert_eq!(CAPABILITY.trim(), basal_host::core_host::FLOW_ROOM_POST_V1);
+    // Basal's derived projections are pinned by Basal's own checksum file,
+    // never by prefrontal's `SHA256SUMS`.
+    let mut derived = Vec::new();
+    for line in std::fs::read_to_string(path(DERIVED_SUMS)).unwrap().lines() {
+        let (hash, name) = line.split_once("  ").unwrap();
+        let bytes = std::fs::read(path(name)).unwrap();
+        assert_eq!(format!("{:x}", Sha256::digest(bytes)), hash, "{name}");
+        derived.push(name.to_owned());
+    }
+    assert_eq!(derived, DERIVED_FILES);
     // Every published case has a pinned request and reply, in the same order.
     let published: Vec<String> = vector("vectors.json")
         .as_array()
@@ -347,7 +358,12 @@ fn room_grants_decode_and_install_only_for_an_agent_audience_with_stable_ids() {
     assert_eq!(parsed.room_sinks().count(), 1);
     assert_eq!(
         parsed.room_mentions(ROOM),
-        Some(&["ag_other".to_owned(), "ag_test".to_owned()][..])
+        Some(
+            &[
+                "agent_fedcba9876543210".to_owned(),
+                "agent_0123456789abcdef".to_owned()
+            ][..]
+        )
     );
     assert_eq!(parsed.room_mentions("rm_other"), None);
     assert_eq!(parsed.digest_sinks().count(), 0);
@@ -452,7 +468,7 @@ fn room_script_sends_the_pinned_request_and_never_picks_its_own_identity() {
     common::install(
         &f,
         &Caller::Operator,
-        "return await sink.room.post('rm_fleet', 'Boat spend: $12\\nDaily total', {mentions:['ag_other']});",
+        "return await sink.room.post('rm_fleet', 'Boat spend: $12\\nDaily total', {mentions:['agent_fedcba9876543210']});",
         &room_manifest(),
     );
     approve(&fake, &f.module);
@@ -531,7 +547,7 @@ fn room_script_refusals_never_reach_core() {
         ),
         (
             "room_mention_not_granted",
-            "return await sink.room.post('rm_fleet','hi',{mentions:['ag_unapproved']}).catch(e => e.data.code);",
+            "return await sink.room.post('rm_fleet','hi',{mentions:['agent_aaaaaaaaaaaaaaaa']}).catch(e => e.data.code);",
         ),
         (
             "room_mention_not_granted",
@@ -622,7 +638,7 @@ fn room_authorization_accepts_only_the_granted_shape() {
         .map_err(|refusal| refusal.code)
     };
     let allowed = json!({"room_id":"rm_fleet","text":"Boat spend: $12\nDaily total",
-        "mentions":["ag_other"]});
+        "mentions":["agent_fedcba9876543210"]});
     assert_eq!(check(allowed.clone()), Ok(()));
     let mut unmentioned = allowed.clone();
     unmentioned["mentions"] = Value::Null;
@@ -633,12 +649,12 @@ fn room_authorization_accepts_only_the_granted_shape() {
             "sink_item_invalid",
         ),
         (
-            json!({"room_id":"rm_fleet","text":"hi","mentions":["ag_other"],"receipt_key":"mine"}),
+            json!({"room_id":"rm_fleet","text":"hi","mentions":["agent_fedcba9876543210"],"receipt_key":"mine"}),
             "sink_item_invalid",
         ),
         (json!({"room_id":"rm_fleet"}), "sink_item_invalid"),
         (
-            json!({"room_id":"rm_fleet","text":"hi","mentions":"ag_other"}),
+            json!({"room_id":"rm_fleet","text":"hi","mentions":"agent_fedcba9876543210"}),
             "sink_item_invalid",
         ),
         (
@@ -759,7 +775,7 @@ fn room_dry_run_captures_the_post_and_names_the_room() {
     common::install(
         &f,
         &Caller::Operator,
-        "await sink.room.post('rm_fleet','boat',{mentions:['ag_other']}).catch(()=>null);\n\
+        "await sink.room.post('rm_fleet','boat',{mentions:['agent_fedcba9876543210']}).catch(()=>null);\n\
          await sink.room.post('rm_fleet','quiet').catch(()=>null);",
         &m,
     );
@@ -785,7 +801,7 @@ fn room_dry_run_captures_the_post_and_names_the_room() {
         assert_eq!(
             text.would,
             [
-                "Post to the room 'rm_fleet' mentioning 'ag_other'",
+                "Post to the room 'rm_fleet' mentioning 'agent_fedcba9876543210'",
                 "Post to the room 'rm_fleet'"
             ]
         );
@@ -901,7 +917,7 @@ fn room_journals_before_send_and_replays_the_identical_intent_after_a_cut() {
                 &Caller::Operator,
                 "flow.install",
                 json!({
-                    "script":"return await sink.room.post('rm_fleet','Boat spend: $12\\nDaily total',{mentions:['ag_other']});",
+                    "script":"return await sink.room.post('rm_fleet','Boat spend: $12\\nDaily total',{mentions:['agent_fedcba9876543210']});",
                     "manifest": room_manifest().to_string(),
                 }),
             )
@@ -953,7 +969,7 @@ fn room_journals_before_send_and_replays_the_identical_intent_after_a_cut() {
         let value: Value = serde_json::from_str(frozen.as_str()).unwrap();
         assert_eq!(value["room_id"], ROOM);
         assert_eq!(value["text"], "Boat spend: $12\nDaily total");
-        assert_eq!(value["mentions"], json!(["ag_other"]));
+        assert_eq!(value["mentions"], json!(["agent_fedcba9876543210"]));
         assert_eq!(value["stamp"]["flow_id"], "host-flow");
         assert_eq!(value["stamp"]["flow_version"], 1);
         assert_eq!(row.class, basal_core::StoredClass::KeyedMutation);

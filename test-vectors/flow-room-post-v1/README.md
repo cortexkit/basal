@@ -8,10 +8,10 @@ same `flow_id`, `flow_version`, and `code_hash` fields as `sink.board`.
 SQLite store path in `room_post_wire_vectors_are_generated_by_dispatch_and_pinned`.
 Each case starts with a fresh store unless its precondition says otherwise.
 The base fixture has approved flow `flow-x` version 1 (hash: 64 zeroes), agent
-audience `ag_test`, and sink
-`{"kind":"room","room_id":"rm_fleet","mentions":["ag_other","ag_test"]}`.
-Room `rm_fleet` (#fleet-notices) has members TEST (`ag_test`) and OTHER
-(`ag_other`), two initial events, and no live sessions. Core's clock is 100 ms.
+audience `agent_0123456789abcdef`, and sink
+`{"kind":"room","room_id":"rm_fleet","mentions":["agent_fedcba9876543210","agent_0123456789abcdef"]}`.
+Room `rm_fleet` (#fleet-notices) has members TEST (`agent_0123456789abcdef`) and OTHER
+(`agent_fedcba9876543210`), two initial events, and no live sessions. Core's clock is 100 ms.
 The `principal` field documents carrier attestation, not a body field Basal sends.
 Replies wrap the management result or ErrorBody, not a complete transport envelope.
 Rate-limit `error.detail.retry_after_ms` is a relative delay. Storage failures
@@ -23,7 +23,7 @@ Cases:
 - `mentions_omitted`: omitting `mentions` is accepted with no mentions stored on the post.
 - `mentions_null`: `"mentions": null` is refused as `sink_item_invalid`, naming `mentions`.
 - `receipt_replay` and `receipt_mismatch`: an identical receipt replays; a changed payload is refused.
-- `room_not_granted` and `room_mention_not_granted`: the room and mentions require approved grants.
+- `room_mention_not_granted`: the mention requires an approved grant.
 - `room_all_mention_refused`: flow posts cannot mention all members.
 - `room_post_requires_agent_flow` and `room_author_not_member`: the author must be an agent audience and current member.
 - `room_not_found` and `room_closed`: the granted room must exist and be open.
