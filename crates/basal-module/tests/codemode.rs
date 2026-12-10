@@ -896,7 +896,7 @@ fn core_scope_shapes_and_stamp_mismatch_prevent_worker_start() {
     let open = rig.core.opens.lock().unwrap()[0].clone();
     assert_eq!(
         open,
-        json!({"agent_id":"agent","invoking_scope":{"ref":"agent-scope","epoch":7},"run_id":open["run_id"],"expires_at_ms":common::T0+2_460_000})
+        json!({"agent_id":"agent","invoking_scope":{"ref":"agent-scope","epoch":7},"run_id":open["run_id"],"expires_at_ms":common::T0+2_460_000,"outer_call_key":"mismatch"})
     );
     assert_eq!(
         rig.core.closes.lock().unwrap().as_slice(),
@@ -942,11 +942,12 @@ fn a_worker_scope_runs_a_worker_run_that_names_no_agent() {
     assert_eq!(result["structuredContent"]["value"], json!({"n":3}));
     let id = basal_module::codemode::worker_run_id("task-1", "worker");
     assert_eq!(result["structuredContent"]["run_id"], id);
-    // Core gets the worker's own scope and no agent_id member at all.
+    // Prefrontal gets the worker's own scope and no agent_id member at all,
+    // plus the outer codemode call's key for resolving message tags.
     let open = rig.core.opens.lock().unwrap()[0].clone();
     assert_eq!(
         open,
-        json!({"invoking_scope":{"ref":"task-1","epoch":5},"run_id":id,"expires_at_ms":common::T0+2_460_000})
+        json!({"invoking_scope":{"ref":"task-1","epoch":5},"run_id":id,"expires_at_ms":common::T0+2_460_000,"outer_call_key":"worker"})
     );
     // The head is recorded for audit; the run has no agent of its own.
     let recorded: (String, Option<String>, Option<String>) = rig
