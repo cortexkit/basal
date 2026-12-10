@@ -148,29 +148,43 @@ fn reply_with(
         .filter(|entry| entry.at_ms >= now.saturating_sub(window))
     {
         use crate::catalog_consumer::FindingKind;
-        let (key, severity, summary, sample) = match &entry.kind {
+        let (key, severity, summary, samples) = match &entry.kind {
             FindingKind::BadGeneration { field } => (
                 "bad_generation",
                 "error",
                 "A catalog install generation failed content validation.",
-                json!({"generation":entry.generation,"field":field}),
+                vec![json!({"generation":entry.generation,"field":field})],
             ),
             FindingKind::ObservationChanged => (
                 "observation_changed",
                 "warn",
                 "A catalog version observed a different operation kind or tool policy than a stored version.",
-                json!({"generation":entry.generation}),
+                vec![json!({"generation":entry.generation})],
             ),
             FindingKind::ActivationBlocked { generation_id } => (
                 "activation_blocked",
                 "error",
                 "Entorhinal blocked activation of a committed catalog install generation.",
-                json!({"generation":entry.generation,"generation_id":generation_id,"reason":"activation_blocked"}),
+                vec![
+                    json!({"generation":entry.generation,"generation_id":generation_id,"reason":"activation_blocked"}),
+                ],
+            ),
+            FindingKind::PackageKindChanged(changes) => (
+                "package_kind_changed",
+                "warn",
+                "A catalog package changed between a parameterized template and a flow without parameters.",
+                changes
+                    .iter()
+                    .map(|change| {
+                        json!({"generation":entry.generation,"package":change.package,
+                    "from_version":change.from_version,"to_version":change.to_version})
+                    })
+                    .collect(),
             ),
         };
         findings.push(Finding {
-            check: "catalog_consumer", key: key.into(), severity, count: 1,
-            first_seen_ms: entry.at_ms, last_seen_ms: entry.at_ms, summary, samples: vec![sample],
+            check: "catalog_consumer", key: key.into(), severity, count: samples.len() as u64,
+            first_seen_ms: entry.at_ms, last_seen_ms: entry.at_ms, summary, samples,
             hint: "Inspect the install target and the module catalog before activating another generation.",
         });
     }

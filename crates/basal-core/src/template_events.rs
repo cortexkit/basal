@@ -111,7 +111,8 @@ fn snapshot(
         None => {
             // Revocation clears run approval but not the materialized version.
             let text: String = c.query_row(
-                "SELECT manifest FROM package_versions WHERE package=?1 AND version=?2",
+                "SELECT manifest FROM package_versions WHERE package=?1 AND version=?2
+                 UNION ALL SELECT manifest FROM catalog_installs WHERE package=?1 AND version=?2",
                 params![package, version],
                 |r| r.get(0),
             )?;

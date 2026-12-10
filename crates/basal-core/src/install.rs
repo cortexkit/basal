@@ -1785,7 +1785,11 @@ pub(crate) fn record_version_change(
             "flow",
             "SELECT i.install_id,p.code_hash FROM instance_install_ids i JOIN flows f USING(flow_id) \
              JOIN package_versions p ON p.package=f.package AND p.version=i.version \
-             WHERE i.flow_id=?1 AND i.version=?2",
+             WHERE i.flow_id=?1 AND i.version=?2
+             UNION ALL
+             SELECT i.install_id,p.code_hash FROM instance_install_ids i JOIN flows f USING(flow_id)
+             JOIN catalog_installs p ON p.package=f.package AND p.version=i.version
+             WHERE i.flow_id=?1 AND i.version=?2 AND json_type(p.manifest,'$.params')='object'",
             "UPDATE instance_install_ids SET install_id=?3 WHERE flow_id=?1 AND version=?2",
         ),
     };

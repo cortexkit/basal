@@ -54,11 +54,6 @@ fn v55(path: &Path) -> SqliteStore {
 }
 
 #[test]
-fn catalog_pin_schema_version_is_73() {
-    assert_eq!(MIGRATIONS.last().unwrap().version, 73);
-}
-
-#[test]
 fn decision_presence_migrates_a_filed_v71_card_without_requiring_presence() {
     let dir = TempDir::new();
     let store = open_test_store(&dir.db());
@@ -98,7 +93,7 @@ fn decision_presence_migrates_a_filed_v71_card_without_requiring_presence() {
 }
 
 #[test]
-fn catalog_pin_fresh_store_reaches_v73() {
+fn catalog_pin_fresh_store_reaches_latest_schema() {
     let dir = TempDir::new();
     let store = Store::open(dir.db(), Durability::throwaway()).unwrap();
     store
@@ -120,8 +115,47 @@ fn catalog_pin_fresh_store_reaches_v73() {
             .migrate(NAMESPACE, &[])
             .unwrap()
             .recorded,
-        73
+        MIGRATIONS.last().unwrap().version
     );
+}
+
+#[test]
+fn package_supersede_upgrades_populated_v73_store() {
+    let dir = TempDir::new();
+    let raw = open_test_store(&dir.db());
+    let v73 = &MIGRATIONS[..MIGRATIONS.partition_point(|m| m.version <= 73)];
+    assert_eq!(raw.migrate(NAMESPACE, v73).unwrap().recorded, 73);
+    raw.with_conn(|conn| {
+        conn.execute_batch(
+            "INSERT INTO package_owners(package,owner) VALUES ('remind-at','reserved:prefrontal');
+             INSERT INTO package_versions(package,version,script,manifest,code_hash,registered_at)
+               VALUES ('remind-at',1,'return 1','{}',zeroblob(32),1);
+             INSERT INTO package_approvals(package,version,code_hash,state)
+               VALUES ('remind-at',1,zeroblob(32),'approved');",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    drop(raw);
+    let store = Store::open(dir.db(), Durability::throwaway()).unwrap();
+    store
+        .read(|conn| {
+            assert_eq!(
+                conn.query_row(
+                    "SELECT o.owner,o.superseded_by,a.state FROM package_owners o
+                     JOIN package_approvals a USING(package) WHERE o.package='remind-at'",
+                    [],
+                    |row| Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, String>(2)?
+                    )),
+                )?,
+                ("reserved:prefrontal".into(), None, "approved".into()),
+            );
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]

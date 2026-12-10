@@ -42,6 +42,9 @@ pub enum PackageError {
         message: &'static str,
     },
     CatalogFirstUseRefused(String),
+    TemplateMoved {
+        target: String,
+    },
     OwnedByOtherModule {
         owner: String,
     },
@@ -160,6 +163,23 @@ fn package_owner(conn: &Connection, package: &str) -> rusqlite::Result<Option<St
         |row| row.get(0),
     )
     .optional()
+}
+
+pub(crate) fn superseded_by(conn: &Connection, package: &str) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT superseded_by FROM package_owners WHERE package=?1",
+        [package],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .optional()
+    .map(Option::flatten)
+}
+
+fn check_not_superseded(conn: &Connection, package: &str) -> Result<(), PackageError> {
+    if let Some(target) = superseded_by(conn, package)? {
+        return Err(PackageError::TemplateMoved { target });
+    }
+    Ok(())
 }
 
 fn check_instance_owner(
@@ -283,7 +303,10 @@ pub(crate) fn approved(conn: &Connection, flow_id: &str) -> crate::Result<Option
         [flow_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)),
     ).optional()?;
     match pair {
-        Some((p, v)) => get(conn, &p, v),
+        Some((p, v)) => match get(conn, &p, v)? {
+            Some(approved) => Ok(Some(approved)),
+            None => crate::catalog_templates::approved(conn, flow_id, &p, v),
+        },
         None => Ok(None),
     }
 }
@@ -461,7 +484,8 @@ pub(crate) fn update_catalog_install_pin(
     state: CatalogPinState,
     observed_at_ms: i64,
     now_ms: i64,
-) -> crate::Result<Option<bool>> {
+    generation: Option<i64>,
+) -> crate::Result<Option<(bool, Vec<String>)>> {
     let row = tx.query_row(
         "SELECT revoked_at, catalog_observed_at_ms FROM catalog_installs WHERE package=?1 AND version=?2",
         params![package, version],
@@ -473,16 +497,19 @@ pub(crate) fn update_catalog_install_pin(
     if revoked.is_some()
         || (state != CatalogPinState::Revoked && watermark.is_some_and(|at| observed_at_ms <= at))
     {
-        return Ok(Some(false));
+        return Ok(Some((false, Vec::new())));
     }
     tx.execute(
         "UPDATE catalog_installs SET revoked_at=?3, catalog_observed_at_ms=?4 WHERE package=?1 AND version=?2",
         params![package, version, (state == CatalogPinState::Revoked).then_some(now_ms), observed_at_ms.max(watermark.unwrap_or(observed_at_ms))],
     )?;
-    if state == CatalogPinState::Revoked {
+    let runs = if state == CatalogPinState::Revoked {
         catalog_copies::stop_revoked_version(tx, package, version)?;
-    }
-    Ok(Some(true))
+        crate::catalog_templates::end_instances(tx, package, Some(version), generation, now_ms)?
+    } else {
+        Vec::new()
+    };
+    Ok(Some((true, runs)))
 }
 
 fn generation(
@@ -644,6 +671,53 @@ impl Runtime {
         self.store().read(|conn| Ok(is_registered(conn, id)?))
     }
 
+    pub fn supersede_package(
+        &self,
+        caller: PackageRegistrar<'_>,
+        package: &str,
+        by: &str,
+    ) -> Result<Value, PackageError> {
+        decide(self, |tx| {
+            let Some(owner) = package_owner(tx, package)? else {
+                return Err(refused("package_unregistered"));
+            };
+            if owner != caller.owner_label() {
+                return Err(PackageError::OwnedByOtherModule { owner });
+            }
+            let reply = || json!({"package":package,"by":by});
+            if let Some(target) = superseded_by(tx, package)? {
+                return if target == by {
+                    Ok(reply())
+                } else {
+                    Err(PackageError::TemplateMoved { target })
+                };
+            }
+            let is_template: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM package_versions WHERE package=?1
+                 AND json_type(manifest,'$.params')='object')",
+                [package],
+                |row| row.get(0),
+            )?;
+            if !is_template {
+                return Err(refused("package_not_template"));
+            }
+            if !crate::catalog_templates::installed(tx, by)? {
+                return Err(refused("supersede_target_not_installed"));
+            }
+            tx.execute(
+                "UPDATE package_owners SET superseded_by=?2 WHERE package=?1",
+                params![package, by],
+            )?;
+            cards::withdraw_package_cards(tx, package, self.config().clock.now_ms())?;
+            Ok(reply())
+        })
+    }
+
+    pub fn check_package_not_superseded(&self, package: &str) -> Result<(), PackageError> {
+        self.store()
+            .read(|conn| Ok(check_not_superseded(conn, package)))?
+    }
+
     pub fn preview_package_card_facts(
         &self,
         package: &str,
@@ -778,6 +852,7 @@ impl Runtime {
                 return Err(refused("catalog_conflict"));
             }
             let unowned = caller.check_owner(conn, &manifest.id)?;
+            check_not_superseded(conn, &manifest.id)?;
             if let Some(persona) = persona {
                 caller.check_persona_source(persona)?;
             }
@@ -883,17 +958,21 @@ impl Runtime {
             _ => catalog.map(Value::to_string),
         };
         let now_ms = self.config().clock.now_ms();
-        decide(self, |tx| {
+        let mut removed_runs = Vec::new();
+        let result = decide(self, |tx| {
             if crate::catalog_consumer::owns(tx, package)? {
-                return update_catalog_install_pin(
+                let (changed, runs) = update_catalog_install_pin(
                     tx,
                     package,
                     version,
                     state,
                     observed_at_ms,
                     now_ms,
+                    None,
                 )?
-                .ok_or_else(|| refused("version_unregistered"));
+                .ok_or_else(|| refused("version_unregistered"))?;
+                removed_runs = runs;
+                return Ok(changed);
             }
             let row = tx
                 .query_row(
@@ -932,7 +1011,13 @@ impl Runtime {
                 params![package, version, state == CatalogPinState::Stale, catalog, observed_at_ms],
             )?;
             Ok(true)
-        })
+        })?;
+        if !removed_runs.is_empty() {
+            self.removal_captured(&removed_runs)?;
+            self.resume_run_removals()?;
+            self.flush_refusals()?;
+        }
+        Ok(result)
     }
 
     pub fn get_package(&self, package: &str, version: u32) -> Result<Value, PackageError> {

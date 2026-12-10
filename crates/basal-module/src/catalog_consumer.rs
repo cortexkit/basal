@@ -443,6 +443,7 @@ pub(crate) enum FindingKind {
     BadGeneration { field: &'static str },
     ObservationChanged,
     ActivationBlocked { generation_id: String },
+    PackageKindChanged(Vec<basal_core::catalog_consumer::KindChange>),
 }
 
 #[derive(Default)]
@@ -450,6 +451,7 @@ pub(crate) struct Findings {
     bad_generation: Option<Finding>,
     observation_changed: Option<Finding>,
     activation_blocked: Option<(Finding, u64)>,
+    kind_changed: Option<Finding>,
 }
 
 impl Findings {
@@ -458,6 +460,7 @@ impl Findings {
             .iter()
             .chain(self.observation_changed.iter())
             .chain(self.activation_blocked.iter().map(|(finding, _)| finding))
+            .chain(self.kind_changed.iter())
     }
 }
 
@@ -556,6 +559,7 @@ fn refresh(
         Ok(Commit::Applied {
             observation_changed,
             reserved_cards,
+            kind_changes,
         }) => {
             if reserved_cards {
                 wake_filer();
@@ -566,6 +570,14 @@ fn refresh(
                     generation: reply.generation,
                     at_ms,
                     kind: FindingKind::ObservationChanged,
+                });
+            }
+            if !kind_changes.is_empty() {
+                let mut health = findings.lock().unwrap_or_else(|p| p.into_inner());
+                health.kind_changed = Some(Finding {
+                    generation: reply.generation,
+                    at_ms,
+                    kind: FindingKind::PackageKindChanged(kind_changes),
                 });
             }
         }

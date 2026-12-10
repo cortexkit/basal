@@ -1,0 +1,46 @@
+{
+  "audience": null,
+  "disabled": null,
+  "expires_at_ms": 1820000,
+  "flow_id": "cortexkit--flow-remind-at_003c4294cb5730d0",
+  "installs": [],
+  "last_run": null,
+  "made_by": {
+    "kind": "module",
+    "module": "prefrontal"
+  },
+  "manifest": {
+    "explanation": "An automation for checking the install target. It does not run when installed.",
+    "id": "cortexkit--flow-remind-at",
+    "params": {
+      "count": {
+        "max": 5,
+        "min": 1,
+        "type": "integer"
+      }
+    },
+    "purpose": "Review or install a catalog flow",
+    "template": {
+      "max_lifetime": "1h",
+      "max_per_agent": 4
+    },
+    "title": "Catalog fixture",
+    "trigger": {
+      "schedule": {
+        "interval": "1m"
+      }
+    },
+    "version": 1
+  },
+  "owner": "agent_0123456789abcdef",
+  "params": {
+    "count": 3
+  },
+  "purpose": "Review or install a catalog flow",
+  "runs": [],
+  "state": "enabled",
+  "template": "cortexkit--flow-remind-at",
+  "title": "Catalog fixture",
+  "trigger": "every 1 minute",
+  "version": 1
+}

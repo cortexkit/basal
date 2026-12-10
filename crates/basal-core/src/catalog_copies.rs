@@ -542,11 +542,11 @@ pub(crate) fn replace_first_use(
     }
     let manifest = Manifest::parse_stored(&target.manifest)
         .map_err(|error| CoreError::Corrupt(error.to_string()))?;
-    let can_reserve =
-        !target.revoked && !manifest.has_provider_secrets() && manifest.params.is_none();
+    let template = crate::catalog_templates::has_history(tx, package)?;
+    let can_reserve = !target.revoked && !manifest.has_provider_secrets() && !template;
     let mut reserved = false;
     for (flow, agent, seq) in copies {
-        supersede_attempts(tx, &flow, now, Some(target.version))?;
+        supersede_attempts(tx, &flow, now, (!template).then_some(target.version))?;
         if !can_reserve
             || agent_move::hold(tx, &agent)?.is_some()
             || identity::for_agent(tx, &agent)?.is_some()
@@ -628,7 +628,8 @@ pub(crate) fn reconcile_copy_version(
     let Some(target) = Installed::read(tx, &package)? else {
         return Ok(false);
     };
-    if !target.revoked && update_version == Some(target.version) {
+    let template = crate::catalog_templates::has_history(tx, &package)?;
+    if !target.revoked && !template && update_version == Some(target.version) {
         return Ok(false);
     }
     if update_version.is_some() {
@@ -644,7 +645,7 @@ pub(crate) fn reconcile_copy_version(
             [flow],
         )?;
     }
-    if target.revoked || version == target.version {
+    if target.revoked || version == target.version || template {
         return Ok(false);
     }
 
@@ -758,6 +759,9 @@ fn ensure_copy(
     } else {
         None
     };
+    if active_version.is_none() && crate::catalog_templates::has_history(tx, package)? {
+        return Err(refused("package_has_params"));
+    }
     let mut reply = match (installed, active_version) {
         (None, _) => {
             record_intent(tx, id, package, agent, seq)?;
@@ -775,9 +779,6 @@ fn ensure_copy(
                 .map_err(|error| CoreError::Corrupt(error.to_string()))?;
             if manifest.has_provider_secrets() {
                 return Err(refused("connect_ref_required"));
-            }
-            if manifest.params.is_some() {
-                return Err(refused("package_has_params"));
             }
             check_instance_id(tx, id, package, agent)?;
             record_intent(tx, id, package, agent, seq)?;

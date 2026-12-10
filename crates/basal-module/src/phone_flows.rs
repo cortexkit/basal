@@ -370,13 +370,16 @@ impl Module {
         let p: Params = serde_json::from_value(params).map_err(invalid_params)?;
         let row = self.rt.store().read(|c| {
             Ok(c.query_row(
-                &format!("SELECT COALESCE(i.manifest,p.manifest),
+                &format!("SELECT COALESCE(i.manifest,p.manifest,ct.manifest),
                          CASE WHEN ?2 IS NULL THEN {PENDING_DISPLAY_MANIFEST} END,
                          f.approved_version IS NOT NULL
                      FROM flows f
                      LEFT JOIN installs i ON i.flow_id=f.flow_id AND i.version=COALESCE(?2,{DEFAULT_DISPLAY_VERSION})
-                     LEFT JOIN package_versions p ON p.package=f.package AND p.version=f.approved_version
-                         AND (?2 IS NULL OR p.version=?2)
+                      LEFT JOIN package_versions p ON p.package=f.package AND p.version=f.approved_version
+                          AND (?2 IS NULL OR p.version=?2)
+                      LEFT JOIN template_instances t ON t.flow_id=f.flow_id
+                      LEFT JOIN catalog_installs ct ON ct.package=f.package AND ct.version=t.current_version
+                          AND (?2 IS NULL OR ct.version=?2) AND json_type(ct.manifest,'$.params')='object'
                      WHERE f.flow_id=?1"),
                 rusqlite::params![p.flow_id, p.flow_version],
                 |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, bool>(2)?)),
@@ -590,15 +593,22 @@ fn templates(c: &rusqlite::Connection, now: i64) -> basal_core::Result<Vec<Value
         "WITH newest AS (
             SELECT a.package, MAX(a.version) AS version FROM package_approvals a
             JOIN package_versions v USING(package,version)
-            WHERE a.state='approved' AND a.code_hash=v.code_hash GROUP BY a.package
+            WHERE a.state='approved' AND a.code_hash=v.code_hash
+              AND NOT EXISTS(SELECT 1 FROM package_owners o WHERE o.package=a.package AND o.superseded_by IS NOT NULL)
+            GROUP BY a.package
+         ), available AS (
+            SELECT package,version,manifest FROM newest JOIN package_versions USING(package,version)
+            UNION ALL
+            SELECT package,version,manifest FROM catalog_installs
+            WHERE installed=1 AND revoked_at IS NULL AND json_type(manifest,'$.params')='object'
          ), live AS (
             SELECT f.package, COUNT(*) AS copies FROM flows f
             LEFT JOIN template_instances t USING(flow_id)
             WHERE f.package IS NOT NULL AND f.removed=0 AND (t.expires_at IS NULL OR t.expires_at>?1)
             GROUP BY f.package
          )
-         SELECT package,version,manifest,COALESCE(live.copies,0) FROM newest
-         JOIN package_versions USING(package,version) LEFT JOIN live USING(package) ORDER BY package",
+         SELECT package,version,manifest,COALESCE(live.copies,0) FROM available
+         LEFT JOIN live USING(package) ORDER BY package",
     )?;
     let mut personas = c.prepare(
         "SELECT persona_id,title FROM package_personas WHERE package=?1 AND version=?2 ORDER BY persona_id",
@@ -655,7 +665,7 @@ fn entries(
     // flow id in the current ensure reply identifies the reconciled copy.
     let mut statement = c.prepare(&format!(
         "SELECT f.flow_id,f.approved_version,f.state,f.removed,f.owner,f.disabled_by,f.disabled_reason,
-            COALESCE(ci.manifest,i.manifest,p.manifest),i.author,COALESCE(cc.version,i.version,f.approved_version),f.package,t.params,t.expires_at,
+            COALESCE(ci.manifest,i.manifest,p.manifest,ct.manifest),i.author,COALESCE(cc.version,i.version,f.approved_version),f.package,t.params,t.expires_at,
              {reconcile_sql},
              {PENDING_DISPLAY_MANIFEST},
             pp.persona_id,json_extract(pp.source,'$.kind'),po.persona_id IS NOT NULL,pp.reason,
@@ -673,8 +683,10 @@ fn entries(
              AND a.origin='update' AND a.state='pending' AND a.intent_seq=cc.intent_seq
              AND a.code_hash=target.code_hash AND a.author=cc.agent_id
           LEFT JOIN installs i ON i.flow_id=f.flow_id AND i.version={DEFAULT_DISPLAY_VERSION}
-         LEFT JOIN package_versions p ON p.package=f.package AND p.version=f.approved_version
-         LEFT JOIN template_instances t ON t.flow_id=f.flow_id
+          LEFT JOIN package_versions p ON p.package=f.package AND p.version=f.approved_version
+          LEFT JOIN template_instances t ON t.flow_id=f.flow_id
+          LEFT JOIN catalog_installs ct ON ct.package=f.package AND ct.version=t.current_version
+             AND json_type(ct.manifest,'$.params')='object'
           LEFT JOIN package_personas pp ON pp.package=f.package AND pp.version=f.approved_version
            AND pp.persona_id=COALESCE(f.persona_id, (SELECT CASE WHEN COUNT(*)=1 THEN MIN(pins.persona_id) END
                FROM package_personas pins WHERE pins.package=f.package AND pins.version=f.approved_version))

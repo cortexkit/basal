@@ -1,0 +1,562 @@
+use super::*;
+
+const LEGACY: &str = "remind-at";
+const ITEM: &str = "@cortexkit/flow-remind-at";
+const TEMPLATE: &str = "cortexkit--flow-remind-at";
+const SCRIPT: &str = "return 1;";
+
+fn template_manifest(id: &str, version: u32) -> Value {
+    let mut m = manifest(version);
+    m["id"] = json!(id);
+    m["params"] = json!({"count":{"type":"integer","min":1,"max":5}});
+    m["template"] = json!({"max_per_agent":4,"max_lifetime":"1h"});
+    if version > 1 {
+        m["changes"] = json!("Change the result returned by the flow.");
+    }
+    m
+}
+
+fn archive(f: &Fixture, version: u32) -> Value {
+    f.version(
+        ITEM,
+        &format!("{version}.0.0"),
+        template_manifest(TEMPLATE, version),
+        &format!("return {version};"),
+    )
+}
+
+fn install(f: &Fixture, version: u32) {
+    f.generation(i64::from(version), vec![archive(f, version)]);
+    f.apply().unwrap();
+}
+
+fn params(template: &str, count: u32) -> Value {
+    json!({"template":template,"agent_id":AGENT,"params":{"count":count},"expires_in":"30m"})
+}
+
+fn start(f: &Fixture, template: &str, count: u32) -> OpResult {
+    f.module
+        .handle(&Caller::Core, "flow.instantiate", params(template, count))
+}
+
+fn events(f: &Fixture) -> Vec<(String, i64, String, u32)> {
+    f.module
+        .rt
+        .store()
+        .read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT flow_id,seq,event_name,json_extract(body,'$.version')
+             FROM template_event_outbox ORDER BY flow_id,seq",
+            )?;
+            Ok(stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+        .unwrap()
+}
+
+#[test]
+fn catalog_templates_end_on_both_revocation_paths() {
+    for pinned_status in [false, true] {
+        let f = Fixture::new();
+        install(&f, 1);
+        let created = start(&f, TEMPLATE, 1).unwrap();
+        let flow = created["flow_id"].as_str().unwrap();
+        if pinned_status {
+            let active = f.entorhinal.generation.lock().unwrap()["ready"][0].clone();
+            let mut degraded = case_reply(&status_cases()["degraded_and_ready_blocked"]);
+            degraded["active"]["closure"] = active["closure"].clone();
+            degraded["active"]["pinned_status"] = json!([{
+                "name":ITEM,"version":active["closure"][0]["version"],"state":"revoked"
+            }]);
+            degraded["ready"] = json!([]);
+            *f.entorhinal.generation.lock().unwrap() = degraded;
+            f.apply().unwrap();
+        } else {
+            let result = f
+                .module
+                .handle(
+                    &Caller::Core,
+                    "package.catalog_status",
+                    json!({
+                        "package":TEMPLATE,"version":1,"state":"revoked","observed_at_ms":20_001
+                    }),
+                )
+                .unwrap();
+            assert_eq!(result["applied"], true);
+        }
+        assert_eq!(
+            f.module.rt.live_instances().unwrap()["instances"],
+            json!([])
+        );
+        assert_eq!(
+            events(&f).last().unwrap(),
+            &(flow.into(), 2, "flow_instance_ended".into(), 1)
+        );
+        let error = start(&f, TEMPLATE, 2).unwrap_err();
+        assert_eq!(error.code, "version_revoked");
+        assert_eq!(error.detail.unwrap()["reason"], "revoked");
+        assert_eq!(uses(&f)[1].1, "clear");
+    }
+}
+
+#[test]
+fn catalog_templates_review_shows_shared_template_bounds() {
+    let f = Fixture::new();
+    let preview = f.module.handle(&Caller::Core, "flow.card_preview", json!({
+        "package":TEMPLATE,"version":1,"manifest":template_manifest(TEMPLATE,1).to_string(),"script":SCRIPT
+    })).unwrap();
+    let review = f
+        .module
+        .handle(
+            &caller(),
+            "catalog_consumer.check",
+            check_params(&[archive(&f, 1)]),
+        )
+        .unwrap();
+    assert_eq!(review["ok"], true);
+    for section in [&review["card_section"], &preview["card_section"]] {
+        let section = section.as_str().unwrap();
+        for line in [
+            "New template",
+            "Runs as: Agents can start copies of this template for themselves.",
+            "Parameter count: A whole number from 1 to 5",
+            "Instance lifetime: Up to 1 hour",
+        ] {
+            assert!(
+                section.lines().any(|actual| actual == line),
+                "missing {line}: {section}"
+            );
+        }
+    }
+    assert!(f.consent.cards().is_empty());
+}
+
+fn record_vector(directory: &str, variable: &str, name: &str, value: &Value) {
+    use sha2::{Digest, Sha256};
+
+    let text = format!("{}\n", serde_json::to_string_pretty(value).unwrap());
+    let sum = format!("{:x}  {name}", Sha256::digest(text.as_bytes()));
+    if let Some(dir) = std::env::var_os(variable) {
+        let dir = PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(name), &text).unwrap();
+        println!("{sum}");
+    } else {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors")
+            .join(directory);
+        assert_eq!(
+            std::fs::read_to_string(dir.join(name)).unwrap(),
+            text,
+            "{name}"
+        );
+        let sums = std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
+        assert!(sums.lines().any(|line| line == sum), "{name} checksum");
+    }
+}
+
+fn vector(name: &str, value: &Value) {
+    record_vector(
+        "catalog-templates-v1",
+        "BASAL_RECORD_CATALOG_TEMPLATE_VECTORS",
+        name,
+        value,
+    );
+}
+
+#[test]
+fn catalog_templates_phone_vectors_use_installed_and_pinned_versions() {
+    let f = Fixture::new();
+    f.module
+        .rt
+        .register_approved_package_fixture(SCRIPT, &template_manifest(LEGACY, 1).to_string())
+        .unwrap();
+    install(&f, 1);
+    f.module
+        .handle(
+            &Caller::Core,
+            "package.supersede",
+            json!({"package":LEGACY,"by":TEMPLATE}),
+        )
+        .unwrap();
+    let created = start(&f, TEMPLATE, 3).unwrap();
+    let flow = created["flow_id"].as_str().unwrap();
+    install(&f, 2);
+
+    let list = f
+        .module
+        .handle(&Caller::Operator, "flow.templates", json!({}))
+        .unwrap();
+    let templates = list["templates"].as_array().unwrap();
+    assert_eq!(templates.len(), 1);
+    assert_eq!(templates[0]["name"], TEMPLATE);
+    assert_eq!(templates[0]["version"], 2);
+    assert_eq!(templates[0]["copies"], 1);
+    let details = f
+        .module
+        .handle(&Caller::Operator, "flow.details", json!({"flow_id":flow}))
+        .unwrap();
+    assert_eq!(details["manifest"], template_manifest(TEMPLATE, 1));
+    assert_eq!(details["version"], 1);
+    for (name, value) in [
+        ("templates-catalog-template.json", list),
+        ("details-catalog-template.json", details),
+    ] {
+        record_vector(
+            "flows-phone-v1",
+            "BASAL_RECORD_CATALOG_TEMPLATE_PHONE_VECTORS",
+            name,
+            &value,
+        );
+    }
+}
+
+#[test]
+fn catalog_templates_supersede_keeps_live_legacy_instances_and_withdraws_cards() {
+    let f = Fixture::new();
+    f.module
+        .rt
+        .register_approved_package_fixture(SCRIPT, &template_manifest(LEGACY, 1).to_string())
+        .unwrap();
+    let legacy = start(&f, LEGACY, 1).unwrap();
+    let register =
+        json!({"manifest":template_manifest(LEGACY, 2).to_string(),"script":"return 2;"});
+    assert_eq!(
+        f.module
+            .handle(&Caller::Core, "package.register", register.clone())
+            .unwrap()["outcome"],
+        "card_raised"
+    );
+    let elicitation_id: String = f.module.rt.store().read(|c| Ok(c.query_row(
+        "SELECT request_id FROM package_cards WHERE package=?1 AND version=2 AND state='pending'", [LEGACY], |r| r.get(0)
+    )?)).unwrap();
+    f.consent.set_unavailable(true);
+
+    let method = "package.supersede";
+    let request = json!({"package":LEGACY,"by":TEMPLATE});
+    assert_eq!(
+        f.module
+            .handle(&Caller::Core, method, request.clone())
+            .unwrap_err()
+            .code,
+        "supersede_target_not_installed"
+    );
+    install(&f, 1);
+    let error = f
+        .module
+        .handle(&Caller::Operator, method, request.clone())
+        .unwrap_err();
+    assert_eq!(error.code, "package_owned_by_other_module");
+    assert_eq!(error.detail.unwrap()["owner"], "reserved:prefrontal");
+    let mut ordinary = manifest(1);
+    ordinary["id"] = json!("ordinary");
+    f.module
+        .rt
+        .register_approved_package_fixture(SCRIPT, &ordinary.to_string())
+        .unwrap();
+    assert_eq!(
+        f.module
+            .handle(
+                &Caller::Core,
+                method,
+                json!({"package":"ordinary","by":TEMPLATE})
+            )
+            .unwrap_err()
+            .code,
+        "package_not_template"
+    );
+
+    let result = f
+        .module
+        .handle(&Caller::Core, method, request.clone())
+        .unwrap();
+    assert_eq!(result, request);
+    assert_eq!(
+        f.module
+            .handle(&Caller::Core, method, request.clone())
+            .unwrap(),
+        result
+    );
+    vector(
+        "supersede.json",
+        &json!({"request":{"method":method,"params":request},"response":{"result":result}}),
+    );
+    let error = f
+        .module
+        .handle(
+            &Caller::Core,
+            method,
+            json!({"package":LEGACY,"by":"other"}),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, "template_moved");
+    assert_eq!(error.detail, Some(json!({"use":TEMPLATE})));
+
+    let request = params(LEGACY, 2);
+    let error = f
+        .module
+        .handle(&Caller::Core, "flow.instantiate", request.clone())
+        .unwrap_err();
+    assert_eq!(error.code, "template_moved");
+    assert_eq!(error.detail, Some(json!({"use":TEMPLATE})));
+    vector(
+        "template-moved.json",
+        &json!({"request":{"method":"flow.instantiate","params":request},
+        "response":{"error":{"code":error.code,"message":error.message,"detail":error.detail}}}),
+    );
+    assert_eq!(
+        f.module
+            .handle(&Caller::Core, "package.register", register)
+            .unwrap_err()
+            .code,
+        "template_moved"
+    );
+    assert_eq!(
+        f.module.rt.live_instances().unwrap()["instances"][0]["flow_id"],
+        legacy["flow_id"]
+    );
+    assert_eq!(
+        f.module.rt.decision_withdrawals_on().unwrap(),
+        [(MockConsent::path(), elicitation_id)]
+    );
+    let state: String = f
+        .module
+        .rt
+        .store()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT state FROM package_cards WHERE package=?1 AND version=2",
+                [LEGACY],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(state, "withdrawn");
+
+    f.generation(2, vec![]);
+    f.apply().unwrap();
+    assert_eq!(
+        f.module
+            .handle(
+                &Caller::Core,
+                method,
+                json!({"package":LEGACY,"by":TEMPLATE})
+            )
+            .unwrap(),
+        result
+    );
+    assert_eq!(start(&f, LEGACY, 2).unwrap_err().code, "template_moved");
+}
+
+fn uses(f: &Fixture) -> Vec<(i64, String, String, String)> {
+    f.module
+        .rt
+        .store()
+        .read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT use_rev,call,package,agent_id FROM catalog_use_calls ORDER BY use_rev",
+            )?;
+            Ok(stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+        .unwrap()
+}
+
+#[test]
+fn catalog_templates_refuse_removed_without_fallback() {
+    let f = Fixture::new();
+    install(&f, 1);
+    assert_eq!(f.installed(), [(TEMPLATE.into(), 1)]);
+    f.generation(2, vec![]);
+    f.apply().unwrap();
+    let error = start(&f, TEMPLATE, 1).unwrap_err();
+    assert_eq!(error.code, "version_not_approved");
+    assert_eq!(
+        error.detail,
+        Some(json!({"template":TEMPLATE,"reason":"removed","source":"catalog"}))
+    );
+}
+
+#[test]
+fn catalog_templates_last_expiry_clears_use() {
+    let f = Fixture::new();
+    install(&f, 1);
+    let mut due = params(TEMPLATE, 1);
+    due["expires_in"] = json!("1s");
+    let short = f
+        .module
+        .handle(&Caller::Core, "flow.instantiate", due)
+        .unwrap();
+    let long = start(&f, TEMPLATE, 2).unwrap();
+    let clock = &f.module.rt.config().clock;
+    let tick = || f.module.rt.scheduler().unwrap().tick().unwrap();
+    clock.set(short["expires_at"].as_i64().unwrap());
+    tick();
+    assert_eq!(uses(&f).len(), 1);
+    clock.set(long["expires_at"].as_i64().unwrap());
+    tick();
+    assert_eq!(
+        uses(&f),
+        [
+            (1, "set".into(), TEMPLATE.into(), AGENT.into()),
+            (2, "clear".into(), TEMPLATE.into(), AGENT.into())
+        ]
+    );
+    assert_eq!(
+        events(&f)
+            .iter()
+            .filter(|(_, _, event, _)| event == "flow_instance_expired")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn catalog_templates_kind_changes_preserve_live_instances_without_creating_copies() {
+    let f = Fixture::new();
+    let other = "agent_fedcba9876543210";
+    f.catalog.mock.add_agent(other);
+    let parameterless =
+        |version| f.version(ITEM, &format!("{version}.0.0"), manifest(version), SCRIPT);
+    f.generation(1, vec![parameterless(1)]);
+    f.apply().unwrap();
+    let copy = basal_core::packages::instance_id(TEMPLATE, AGENT);
+    f.module.rt.store().write(|tx| {
+        tx.execute("INSERT INTO flows(flow_id,package,owner,approved_version,created_at)
+                    VALUES (?1,?2,?3,1,20000)", rusqlite::params![copy,TEMPLATE,AGENT])?;
+        tx.execute("INSERT INTO catalog_copies (flow_id,package,agent_id,intent,intent_seq,version,approved_card_id,serving_install_id)
+                    VALUES (?1,?2,?3,'on',1,1,'legacy-copy-card','legacy-copy-install')",
+                   rusqlite::params![copy,TEMPLATE,AGENT])?;
+        Ok(())
+    }).unwrap();
+
+    let check_finding = |generation, from_version, to_version| {
+        let findings = f.diagnostics();
+        let finding = findings
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["key"] == "package_kind_changed")
+            .unwrap();
+        assert_eq!(
+            finding["samples"],
+            json!([{"generation":generation,"package":TEMPLATE,
+            "from_version":from_version,"to_version":to_version}])
+        );
+    };
+    let copy_version = |generation| {
+        ensure(
+            &f.module,
+            json!({"package":TEMPLATE,"agent_id":AGENT,"generation":generation}),
+        )
+        .unwrap()["version"]
+            .clone()
+    };
+    install(&f, 2);
+    check_finding(2, 1, 2);
+    assert_eq!(copy_version(1), 1);
+    let instance = start(&f, TEMPLATE, 1).unwrap();
+    for version in [3, 4] {
+        f.generation(i64::from(version), vec![parameterless(version)]);
+        f.apply().unwrap();
+        check_finding(3, 2, 3);
+        let error = ensure(
+            &f.module,
+            json!({"package":TEMPLATE,"agent_id":other,"generation":1}),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "package_has_params");
+    }
+    assert_eq!(copy_version(2), 1);
+    assert_eq!(
+        start(&f, TEMPLATE, 2).unwrap_err().code,
+        "package_not_template"
+    );
+    let live = f.module.rt.live_instances().unwrap();
+    assert_eq!(live["instances"][0]["flow_id"], instance["flow_id"]);
+    assert_eq!(live["instances"][0]["version"], 2);
+    assert!(f.consent.cards().is_empty());
+}
+
+#[test]
+fn catalog_templates_use_canonical_id_and_keep_version_until_renewed() {
+    let f = Fixture::new();
+    install(&f, 1);
+    let mut request = params(TEMPLATE, 1);
+    request.as_object_mut().unwrap().remove("agent_id");
+    let caller = Caller::Agent {
+        agent_id: AGENT.into(),
+        scope_ref: "scope_test".into(),
+        scope_kind: subc_protocol::scope::ScopeKind::Head,
+    };
+    let first = f
+        .module
+        .handle(&caller, "flow.instantiate", request)
+        .unwrap();
+    let first_id = first["flow_id"].as_str().unwrap();
+    assert_eq!(
+        first_id,
+        basal_core::templates::instance_id(TEMPLATE, AGENT, &json!({"count":1}))
+    );
+    assert_eq!(first["version"], 1);
+    install(&f, 2);
+    assert_eq!(
+        f.module.rt.live_instances().unwrap()["instances"][0]["version"],
+        1
+    );
+    assert_eq!(
+        events(&f),
+        [(first_id.into(), 1, "flow_instance_created".into(), 1)]
+    );
+
+    for (version, code) in [(1, "version_not_approved"), (99, "not_found")] {
+        let mut request = params(TEMPLATE, 2);
+        request["version"] = json!(version);
+        let error = f
+            .module
+            .handle(&Caller::Core, "flow.instantiate", request)
+            .unwrap_err();
+        assert_eq!(error.code, code);
+        assert_eq!(error.detail.unwrap()["reason"], "not_installed");
+    }
+    let next = start(&f, TEMPLATE, 2).unwrap();
+    let next_id = next["flow_id"].as_str().unwrap();
+    assert_eq!(next["version"], 2);
+    let renewed = start(&f, TEMPLATE, 1).unwrap();
+    assert_eq!(renewed["flow_id"], first_id);
+    assert_eq!(renewed["version"], 2);
+    assert_eq!(uses(&f), [(1, "set".into(), TEMPLATE.into(), AGENT.into())]);
+
+    f.module
+        .handle(&caller, "flow.instance.end", json!({"flow_id":next_id}))
+        .unwrap();
+    assert_eq!(
+        uses(&f).len(),
+        1,
+        "the renewed instance still uses the template"
+    );
+    f.generation(3, vec![]);
+    f.apply().unwrap();
+    assert_eq!(
+        f.module.rt.live_instances().unwrap()["instances"],
+        json!([])
+    );
+    assert_eq!(
+        uses(&f),
+        [
+            (1, "set".into(), TEMPLATE.into(), AGENT.into()),
+            (2, "clear".into(), TEMPLATE.into(), AGENT.into())
+        ]
+    );
+    let mut expected = [
+        (first_id.into(), 1, "flow_instance_created".into(), 1),
+        (next_id.into(), 1, "flow_instance_created".into(), 2),
+        (first_id.into(), 2, "flow_instance_extended".into(), 2),
+        (next_id.into(), 2, "flow_instance_ended".into(), 2),
+        (first_id.into(), 3, "flow_instance_ended".into(), 2),
+    ];
+    expected.sort();
+    assert_eq!(events(&f), expected);
+}

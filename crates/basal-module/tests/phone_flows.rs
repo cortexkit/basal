@@ -1656,11 +1656,13 @@ fn phone_vectors_match_real_dispatch_and_sha256sums() {
     let other_names = [
         "details-catalog-approved.json",
         "details-catalog-no-growth.json",
+        "details-catalog-template.json",
         "details-catalog-update-open.json",
         "details-catalog-update-vault-failed.json",
         "overview-catalog-update-open.json",
         "overview-catalog-update-vault-failed.json",
         "overview-watch.json",
+        "templates-catalog-template.json",
     ];
     let existing_sums = std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
     let other_sums: Vec<_> = existing_sums

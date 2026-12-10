@@ -16,7 +16,7 @@
 //! | `flow.enable` | yes | no | only to undo a disable it made itself | no | no |
 //! | `flow.instantiate` | yes, with `agent_id` | no | for itself only | for itself only | yes, with `agent_id` |
 //! | `flow.instance.end` | any template instance | no | own template instances | no | any template instance |
-//! | `package.register` | yes | no | no | no | yes |
+//! | `package.register`, `package.supersede` | yes | no | no | no | yes |
 //! | `package.get`, `package.catalog_status`, `flow.card_preview` | no | no | no | no | yes |
 //! | `flow.instance.ensure`, `flow.instance.remove` | no | no | no | no | yes |
 //! | `attribution.read` | no | no | no | no | no (only attested `reserved:astrocyte`) |
@@ -545,6 +545,7 @@ impl Module {
                 }
             }
             "package.register"
+            | "package.supersede"
             | "package.get"
             | "flow.instance.ensure"
             | "flow.instance.remove" => self.op_package(caller, method, params),
@@ -873,6 +874,12 @@ impl Module {
         }
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
+        struct Supersede {
+            package: String,
+            by: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct Ensure {
             package: String,
             version: u32,
@@ -947,6 +954,18 @@ impl Module {
                     Err(error) if error.code == "version_revoked" => Err(error),
                     Err(error) => Err(persona_refusal(error, status)),
                 };
+            }
+            "package.supersede" => {
+                let registrar = if *caller == Caller::Operator {
+                    PackageRegistrar::Operator
+                } else {
+                    PackageRegistrar::Reconciler(reconciler()?)
+                };
+                let p: Supersede = serde_json::from_value(params).map_err(invalid_params)?;
+                // Let any in-flight card filing record its consent id before
+                // supersede closes the card and queues the withdrawal.
+                let _filing = basal_proto::util::lock(&self.install_filer.serial);
+                self.rt.supersede_package(registrar, &p.package, &p.by)
             }
             "package.get" => {
                 if *caller != Caller::Core {
@@ -1093,7 +1112,11 @@ impl Module {
     }
 
     fn package_request_error(&self, error: PackageError, sent_persona: bool) -> OpError {
-        let fallback = sent_persona && !matches!(error, PackageError::PersonaRefused { .. });
+        let fallback = sent_persona
+            && !matches!(
+                error,
+                PackageError::PersonaRefused { .. } | PackageError::TemplateMoved { .. }
+            );
         add_persona_if_sent(self.package_error(error), fallback)
     }
 
@@ -1105,6 +1128,11 @@ impl Module {
                 invalid_params(message).with_detail(Some(json!({"field":field})))
             }
             PackageError::CatalogFirstUseRefused(code) => OpError::new(&code, &code),
+            PackageError::TemplateMoved { target } => OpError::new(
+                "template_moved",
+                format!("the template has moved to {target}"),
+            )
+            .with_detail(Some(json!({"use":target}))),
             PackageError::OwnedByOtherModule { owner } => OpError::new(
                 "package_owned_by_other_module",
                 format!("the package is owned by {owner}"),
@@ -1371,6 +1399,9 @@ impl Module {
     ) -> OpResult {
         let filer = &self.install_filer;
         let _filing = basal_proto::util::lock(&filer.serial);
+        self.rt
+            .check_package_not_superseded(id)
+            .map_err(|e| self.package_error(e))?;
         let filing = filer.prepare_package_filing(id, version, || {
             if !validated_for_card {
                 self.rt

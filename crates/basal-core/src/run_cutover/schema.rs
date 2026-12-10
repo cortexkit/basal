@@ -519,6 +519,10 @@ INSERT OR IGNORE INTO package_tool_policies(package,version,module,op,policy)
         statements: "ALTER TABLE catalog_installs ADD COLUMN catalog_semver TEXT;
                      ALTER TABLE catalog_installs ADD COLUMN archive_sha256 TEXT;",
     },
+    Migration {
+        version: 74,
+        statements: "ALTER TABLE package_owners ADD COLUMN superseded_by TEXT;",
+    },
 ];
 
 // A worker run (a codemode run asked for by a worker session, such as a mason,

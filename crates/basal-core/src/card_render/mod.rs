@@ -414,7 +414,14 @@ fn prepare(
         if reset {
             facts::reset(&mut presentation.facts, true);
         }
-        facts::package_runs_as(&mut presentation.facts, catalog_install);
+        if section.is_some() && raw["params"].is_object() {
+            presentation.facts.push(Fact {
+                label: "Runs as".into(),
+                value: "Agents can start copies of this template for themselves.".into(),
+            });
+        } else {
+            facts::package_runs_as(&mut presentation.facts, catalog_install);
+        }
     }
     Ok(Prepared {
         manifest,

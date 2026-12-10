@@ -725,6 +725,15 @@ fn refused(code: &'static str, detail: Value) -> TemplateError {
     })
 }
 
+fn moved(target: &str) -> TemplateError {
+    Refusal {
+        code: "template_moved",
+        message: Some(format!("the template has moved to {target}")),
+        detail: json!({"use":target}),
+    }
+    .into()
+}
+
 fn version_refused(code: &'static str) -> TemplateError {
     let detail = if matches!(code, "version_pending" | "identity_unavailable") {
         json!({"retryable": true})
@@ -795,11 +804,23 @@ impl crate::Runtime {
         expires_in: &str,
         maker: crate::packages::InstanceMaker<'_>,
     ) -> Result<Value, TemplateError> {
-        use crate::{agent_retirement as identity, packages};
+        use crate::{agent_retirement as identity, catalog_consumer, catalog_templates, packages};
         use rusqlite::{OptionalExtension, params};
         let made_by = maker.stored();
         let explicit = version.is_some();
-        let (version, package) = self.store().read(|conn| {
+        let (version, package, from_catalog) = self.store().read(|conn| {
+            if let Some(target) = packages::superseded_by(conn, template)? {
+                return Ok(Err(moved(&target)));
+            }
+            if catalog_consumer::owns(conn, template)? {
+                let version = match catalog_templates::select(conn, template, version)? {
+                    Ok(version) => version,
+                    Err(refusal) => return Ok(Err(refusal.into())),
+                };
+                return Ok(catalog_templates::get(conn, template, version)?
+                    .map(|package| (version, package, true))
+                    .ok_or_else(|| version_refused("not_found")));
+            }
             let version = match version {
                 Some(version) => version,
                 None => match packages::newest_approved(conn, template)? {
@@ -811,7 +832,7 @@ impl crate::Runtime {
                 return Ok(Err(version_refused(code)));
             }
             Ok(packages::get(conn, template, version)?
-                .map(|package| (version, package))
+                .map(|package| (version, package, false))
                 .ok_or_else(|| version_refused("not_found")))
         })??;
         let manifest = Manifest::parse_stored(&package.manifest)
@@ -866,7 +887,22 @@ impl crate::Runtime {
             seen,
             |r| version_refused(r.code()),
             |tx, reconfirmed| {
-                if let Some(code) = packages::version_refusal(tx, template, version, explicit)? {
+                if let Some(target) = packages::superseded_by(tx, template)? {
+                    refusal = Some(moved(&target));
+                    return Ok(Value::Null);
+                }
+                if catalog_consumer::owns(tx, template)? {
+                    if let Err(error) = catalog_templates::select(tx, template, Some(version))? {
+                        refusal = Some(error.into());
+                        return Ok(Value::Null);
+                    }
+                    if !from_catalog {
+                        refusal = Some(version_refused("version_not_approved"));
+                        return Ok(Value::Null);
+                    }
+                } else if let Some(code) =
+                    packages::version_refusal(tx, template, version, explicit)?
+                {
                     refusal = Some(version_refused(code));
                     return Ok(Value::Null);
                 }
@@ -942,11 +978,22 @@ impl crate::Runtime {
                 // Record a passed deadline before a renewal can replace it, even if
                 // the scheduler has not yet had a chance to observe the expiry.
                 expire_schedules(tx, now)?;
+                let first_catalog_use =
+                    from_catalog && !catalog_templates::live_for(tx, template, agent)?;
                 tx.execute("INSERT INTO flows (flow_id,owner,approved_version,created_at,package,first_approved_at,made_by) VALUES (?1,?2,?3,?4,?5,?4,?6) ON CONFLICT(flow_id) DO UPDATE SET approved_version=excluded.approved_version,removed=0,first_approved_at=COALESCE(flows.first_approved_at,excluded.first_approved_at)", params![id,agent,version,now,template,made_by])?;
                 packages::materialize_version(tx, &id, version, now)?;
                 tx.execute("INSERT INTO template_instances(flow_id,params,expires_at,grant_guards,current_version) VALUES (?1,?2,?3,?5,?6) ON CONFLICT(flow_id) DO UPDATE SET expires_at=excluded.expires_at,grant_guards=excluded.grant_guards,incarnation=template_instances.incarnation+?4,current_version=excluded.current_version", params![id,stored,expiry,i64::from(reopen),grant_guards,version])?;
                 crate::attribution::flow_approved(tx, &id, false, now)?;
                 tx.execute("UPDATE template_instances SET expiry_notified=0 WHERE flow_id=?1 AND expires_at>?2", params![id,now])?;
+                if first_catalog_use {
+                    crate::catalog_use::append(
+                        tx,
+                        crate::catalog_use::Change::Set,
+                        &id,
+                        template,
+                        agent,
+                    )?;
+                }
                 let event = if created {
                     Some("flow_instance_created")
                 } else if existing
@@ -1068,6 +1115,9 @@ pub(crate) fn end(tx: &rusqlite::Transaction<'_>, flow_id: &str, now: i64) -> cr
     if changed > 0 {
         crate::run_removal::capture(tx, flow_id, now)?;
         crate::template_events::enqueue(tx, flow_id, "flow_instance_ended", now)?;
+        if !expired(tx, flow_id, now)? {
+            crate::catalog_templates::clear_last_use(tx, flow_id)?;
+        }
         let now = jiff::Timestamp::from_millisecond(now)
             .map_err(|e| crate::CoreError::Invalid(e.to_string()))?;
         crate::schedule::table::disable(tx, flow_id, now)?;
@@ -1088,6 +1138,7 @@ pub(crate) fn expire_schedules(tx: &rusqlite::Transaction<'_>, now: i64) -> crat
             "UPDATE template_instances SET expiry_notified=1 WHERE flow_id=?1",
             [&id],
         )?;
+        crate::catalog_templates::clear_last_use(tx, &id)?;
     }
     tx.execute("UPDATE schedules SET state='disabled',updated_at=?1 WHERE flow_id IN (SELECT flow_id FROM template_instances WHERE expires_at<=?1)", [now])?;
     Ok(())

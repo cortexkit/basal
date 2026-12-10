@@ -56,6 +56,7 @@ pub use dry_run_runtime::ScratchRuntime;
 pub mod bus_outbox;
 pub mod catalog_consumer;
 mod catalog_copy_cards;
+mod catalog_templates;
 pub mod catalog_use;
 mod driver;
 pub mod dry_run_text;

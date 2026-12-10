@@ -1,0 +1,26 @@
+{
+  "templates": [
+    {
+      "copies": 1,
+      "made_by": {
+        "agents": true
+      },
+      "name": "cortexkit--flow-remind-at",
+      "params": [
+        {
+          "max": 5,
+          "min": 1,
+          "name": "count",
+          "required": true,
+          "type": "integer"
+        }
+      ],
+      "purpose": "Review or install a catalog flow",
+      "requires": {
+        "modules": []
+      },
+      "title": "Catalog fixture",
+      "version": 2
+    }
+  ]
+}

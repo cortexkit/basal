@@ -43,7 +43,18 @@ const CANDIDATES: &str = "WITH work AS (
     WHERE f.removed=0 AND (t.expires_at IS NULL OR t.expires_at>?1)
       AND (f.approved_version=i.version OR w.version IS NOT NULL)
       AND (a.state='approved' OR (a.state='pending' AND w.version IS NOT NULL))
-      AND NOT EXISTS(SELECT 1 FROM revoked_install_ids r WHERE r.install_id=a.install_id)
+       AND NOT EXISTS(SELECT 1 FROM revoked_install_ids r WHERE r.install_id=a.install_id)
+       AND NOT EXISTS(SELECT 1 FROM instance_revocations r WHERE r.flow_id=i.flow_id AND r.version=i.version)
+    UNION ALL
+    SELECT f.flow_id,i.version,v.code_hash,i.install_id,f.owner,v.manifest,t.params,
+        t.incarnation,w.version IS NOT NULL,1,1,0
+    FROM instance_install_ids i JOIN flows f USING(flow_id) JOIN template_instances t USING(flow_id)
+    JOIN catalog_installs v ON v.package=f.package AND v.version=i.version
+    LEFT JOIN work w ON w.flow_id=i.flow_id AND w.version=i.version
+    WHERE f.removed=0 AND t.expires_at>?1 AND v.revoked_at IS NULL
+      AND (t.current_version=i.version OR w.version IS NOT NULL)
+      AND json_type(v.manifest,'$.params')='object'
+      AND EXISTS(SELECT 1 FROM catalog_installs active WHERE active.package=v.package AND active.installed=1)
       AND NOT EXISTS(SELECT 1 FROM instance_revocations r WHERE r.flow_id=i.flow_id AND r.version=i.version)
     UNION ALL
     SELECT r.flow_id,i.version,i.code_hash,r.install_id,c.agent_id,i.manifest,

@@ -1,0 +1,186 @@
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde_json::json;
+
+use crate::{Result, catalog_use, install::Approved, templates::Refusal};
+
+pub(crate) fn has_history(conn: &Connection, package: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM catalog_installs WHERE package=?1
+          AND json_type(manifest,'$.params')='object')",
+        [package],
+        |r| r.get(0),
+    )?)
+}
+
+pub(crate) fn installed(conn: &Connection, package: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM catalog_installs WHERE package=?1 AND installed=1
+          AND revoked_at IS NULL AND json_type(manifest,'$.params')='object')",
+        [package],
+        |r| r.get(0),
+    )?)
+}
+
+pub(crate) fn select(
+    conn: &Connection,
+    package: &str,
+    version: Option<u32>,
+) -> Result<std::result::Result<u32, Refusal>> {
+    let active = conn
+        .query_row(
+            "SELECT version, revoked_at IS NOT NULL, json_type(manifest,'$.params') IS 'object'
+         FROM catalog_installs WHERE package=?1 AND installed=1",
+            [package],
+            |r| {
+                Ok((
+                    r.get::<_, u32>(0)?,
+                    r.get::<_, bool>(1)?,
+                    r.get::<_, bool>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    if let Some((active, revoked, template)) = active
+        && version.is_none_or(|version| version == active)
+    {
+        return Ok(if revoked {
+            Err(unavailable(package, version, "version_revoked", "revoked"))
+        } else if !template {
+            Err(Refusal {
+                code: "package_not_template",
+                detail: serde_json::Value::Null,
+                message: None,
+            })
+        } else {
+            Ok(active)
+        });
+    }
+    let (code, reason) = if let Some(version) = version {
+        let revoked: Option<bool> = conn.query_row(
+            "SELECT revoked_at IS NOT NULL FROM catalog_installs WHERE package=?1 AND version=?2",
+            params![package, version],
+            |r| r.get(0),
+        ).optional()?;
+        match revoked {
+            Some(true) => ("version_revoked", "revoked"),
+            Some(false) if active.is_none() => ("version_not_approved", "removed"),
+            Some(false) => ("version_not_approved", "not_installed"),
+            None => ("not_found", "not_installed"),
+        }
+    } else {
+        ("version_not_approved", "removed")
+    };
+    Ok(Err(unavailable(package, version, code, reason)))
+}
+
+fn unavailable(package: &str, version: Option<u32>, code: &'static str, reason: &str) -> Refusal {
+    let mut detail = json!({"template": package, "reason": reason, "source": "catalog"});
+    if let Some(version) = version {
+        detail["version"] = json!(version);
+    }
+    Refusal {
+        code,
+        detail,
+        message: Some(format!(
+            "catalog template {package}: {}",
+            reason.replace('_', " ")
+        )),
+    }
+}
+
+pub(crate) fn get(conn: &Connection, package: &str, version: u32) -> Result<Option<Approved>> {
+    let row = conn
+        .query_row(
+            "SELECT code_hash,script,manifest FROM catalog_installs
+         WHERE package=?1 AND version=?2 AND json_type(manifest,'$.params')='object'",
+            params![package, version],
+            |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    row.map(|(hash, script, manifest)| {
+        Ok(Approved {
+            version,
+            code_hash: crate::model::digest(hash)?,
+            script,
+            manifest,
+        })
+    })
+    .transpose()
+}
+
+pub(crate) fn approved(
+    conn: &Connection,
+    flow: &str,
+    package: &str,
+    version: u32,
+) -> Result<Option<Approved>> {
+    let serving: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM catalog_installs i JOIN template_instances t ON t.flow_id=?3
+         JOIN instance_install_ids pin ON pin.flow_id=t.flow_id AND pin.version=i.version
+         WHERE i.package=?1 AND i.version=?2 AND t.current_version=i.version AND i.revoked_at IS NULL
+           AND EXISTS(SELECT 1 FROM catalog_installs active WHERE active.package=i.package AND active.installed=1))",
+        params![package, version, flow],
+        |r| r.get(0),
+    )?;
+    if serving {
+        get(conn, package, version)
+    } else {
+        Ok(None)
+    }
+}
+
+pub(crate) fn live_for(conn: &Connection, package: &str, agent: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM template_instances t JOIN flows f USING(flow_id)
+         JOIN catalog_installs i ON i.package=f.package AND i.version=t.current_version
+         WHERE f.package=?1 AND f.owner=?2 AND f.removed=0 AND t.expiry_notified=0
+           AND json_type(i.manifest,'$.params')='object')",
+        params![package, agent],
+        |r| r.get(0),
+    )?)
+}
+
+pub(crate) fn clear_last_use(tx: &Transaction<'_>, flow: &str) -> Result<()> {
+    let user: Option<(String, String)> = tx
+        .query_row(
+            "SELECT f.package,f.owner FROM flows f JOIN template_instances t USING(flow_id)
+         JOIN catalog_installs i ON i.package=f.package AND i.version=t.current_version
+         WHERE f.flow_id=?1 AND json_type(i.manifest,'$.params')='object'",
+            [flow],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((package, agent)) = user
+        && !live_for(tx, &package, &agent)?
+    {
+        catalog_use::append(tx, catalog_use::Change::Clear, flow, &package, &agent)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn end_instances(
+    tx: &Transaction<'_>,
+    package: &str,
+    version: Option<u32>,
+    generation: Option<i64>,
+    now: i64,
+) -> Result<Vec<String>> {
+    let ids = tx
+        .prepare(
+            "SELECT f.flow_id FROM flows f JOIN template_instances t USING(flow_id)
+         JOIN catalog_installs i ON i.package=f.package AND i.version=t.current_version
+         WHERE f.package=?1 AND f.removed=0 AND (?2 IS NULL OR t.current_version=?2)
+           AND t.expires_at>?3 AND json_type(i.manifest,'$.params')='object' ORDER BY f.flow_id",
+        )?
+        .query_map(params![package, version, now], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut runs = Vec::new();
+    for id in ids {
+        crate::templates::end(tx, &id, now)?;
+        runs.extend(match generation {
+            Some(generation) => crate::run_removal::capture_catalog(tx, &id, now, generation)?,
+            None => crate::run_removal::capture(tx, &id, now)?,
+        });
+    }
+    Ok(runs)
+}

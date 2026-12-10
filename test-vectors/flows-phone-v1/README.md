@@ -125,3 +125,16 @@ BASAL_WRITE_VECTORS=1 RUST_TEST_THREADS=1 cargo test --locked -p basal-module --
 ```
 
 Omit `BASAL_WRITE_VECTORS=1` to compare against the checked-in bytes.
+
+## Catalog templates
+
+`templates-catalog-template.json` is `flow.templates {}` with one catalog
+template installed and its old per-computer package superseded.
+`details-catalog-template.json` is `flow.details` for an instance created from
+version 1 of that template. The listing shows version 2 after an update, while
+the instance details retain the version and manifest that started the copy.
+
+To record these samples from the handlers, set
+`BASAL_RECORD_CATALOG_TEMPLATE_PHONE_VECTORS` to the output directory and run
+`cargo test --locked -p basal-module --lib catalog_templates_phone_vectors_use_installed_and_pinned_versions`.
+Update the two corresponding entries in `SHA256SUMS` with the recorded hashes.

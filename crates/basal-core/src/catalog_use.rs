@@ -315,7 +315,11 @@ impl<'a> Sender<'a> {
             "SELECT c.package,c.agent_id FROM catalog_copies c JOIN flows f
              ON f.flow_id=c.flow_id AND f.package=c.package AND f.owner=c.agent_id
              WHERE c.intent='on' AND c.version=f.approved_version AND f.removed=0
-             ORDER BY c.package,c.agent_id",
+             UNION
+             SELECT f.package,f.owner FROM flows f JOIN template_instances t USING(flow_id)
+             JOIN catalog_installs i ON i.package=f.package AND i.version=t.current_version
+             WHERE f.removed=0 AND t.expiry_notified=0 AND json_type(i.manifest,'$.params')='object'
+             ORDER BY 1,2",
         )?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         for row in rows {

@@ -316,7 +316,9 @@ fn local_gate(conn: &Connection, live: &LiveRun) -> Result<Gate> {
         .optional()?
     } else if let Some(package) = package {
         // The current instance may have advanced, but this run still depends
-        // on the parent version that supplied its snapshot.
+        // on the parent version that supplied its snapshot. The instance's
+        // install id keeps that catalog version eligible across an update,
+        // but only while the package is still installed.
         conn.query_row(
             "SELECT v.code_hash,
                     COALESCE(a.catalog_held=0 AND a.code_hash=v.code_hash AND a.state='approved', 0),
@@ -325,8 +327,17 @@ fn local_gate(conn: &Connection, live: &LiveRun) -> Result<Gate> {
                         SELECT 1 FROM package_personas p WHERE p.package=v.package AND p.version=v.version AND p.reason=?3
                       ), 0)
                FROM package_versions v LEFT JOIN package_approvals a USING(package, version)
-              WHERE v.package=?1 AND v.version=?2",
-            params![package, version, BOUND_OP_UNRESOLVED],
+               WHERE v.package=?1 AND v.version=?2
+             UNION ALL
+             SELECT i.code_hash,
+                    i.revoked_at IS NULL AND (i.installed=1 OR EXISTS(
+                       SELECT 1 FROM catalog_installs active WHERE active.package=i.package AND active.installed=1
+                    )), i.revoked_at IS NOT NULL, 0
+               FROM catalog_installs i JOIN instance_install_ids pin ON pin.version=i.version
+               JOIN template_instances t ON t.flow_id=pin.flow_id
+               WHERE i.package=?1 AND i.version=?2 AND pin.flow_id=?4
+                 AND json_type(i.manifest,'$.params')='object'",
+            params![package, version, BOUND_OP_UNRESOLVED, flow],
             |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?, r.get::<_, bool>(3)?)),
         )
         .optional()?

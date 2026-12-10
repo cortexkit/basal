@@ -117,7 +117,15 @@ pub enum Commit {
     Applied {
         observation_changed: bool,
         reserved_cards: bool,
+        kind_changes: Vec<KindChange>,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KindChange {
+    pub package: String,
+    pub from_version: u32,
+    pub to_version: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -423,11 +431,13 @@ impl Runtime {
             }
             // Clear active flags before filling each package's unique active
             // slot from the new closure. Omitted versions keep their history.
-            let previous = tx.prepare("SELECT package,version FROM catalog_installs WHERE installed=1")?
-                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?)))?
+            let previous = tx.prepare("SELECT package,version,json_type(manifest,'$.params') IS 'object'
+                                       FROM catalog_installs WHERE installed=1")?
+                .query_map([], |row| Ok((row.get::<_, String>(0)?, (row.get::<_, u32>(1)?, row.get::<_, bool>(2)?))))?
                 .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
             let now = self.config().clock.now_ms();
             let mut reserved_cards = false;
+            let mut kind_changes = Vec::new();
             tx.execute("UPDATE catalog_installs SET installed=0 WHERE installed=1", [])?;
             for (entry, stored) in roots.iter().zip(existing) {
                 let root = &entry.root;
@@ -452,12 +462,21 @@ impl Runtime {
                 // A degraded active closure can name a pin that the ready
                 // closure installs for the first time. Do not serve it between
                 // committing the ready generation and recording revocation.
-                if revoked_pins.iter().any(|pin| pin.matches_root(root)) {
-                    let _ = packages::update_catalog_install_pin(
-                        tx, &root.package, root.version, packages::CatalogPinState::Revoked, now, now,
-                    )?;
+                if revoked_pins.iter().any(|pin| pin.matches_root(root))
+                    && let Some((_, runs)) = packages::update_catalog_install_pin(
+                        tx, &root.package, root.version, packages::CatalogPinState::Revoked, now, now, Some(number),
+                    )?
+                {
+                    detached_runs.extend(runs);
                 }
-                if previous.get(&root.package).is_some_and(|version| *version != root.version) {
+                if let Some(&(version, was_template)) = previous.get(&root.package)
+                    && version != root.version
+                {
+                    if was_template != entry.manifest.params.is_some() {
+                        kind_changes.push(KindChange {
+                            package: root.package.clone(), from_version: version, to_version: root.version,
+                        });
+                    }
                     reserved_cards |= packages::catalog_copies::replace_first_use(tx, &root.package, now)?;
                     reserved_cards |= packages::catalog_copies::replace_approved_copies(
                         tx, &root.package, now, &self.config().schedule,
@@ -466,9 +485,10 @@ impl Runtime {
             }
             for package in previous.keys().filter(|package| !active.contains(package.as_str())) {
                 packages::catalog_copies::detach_package(tx, package, number, now, &mut detached_runs, &mut detached_flows)?;
+                detached_runs.extend(crate::catalog_templates::end_instances(tx, package, None, Some(number), now)?);
             }
             tx.execute("UPDATE catalog_generation SET committed=?1, committed_id=?2", params![number, id])?;
-            Ok(Ok(Commit::Applied { observation_changed, reserved_cards }))
+            Ok(Ok(Commit::Applied { observation_changed, reserved_cards, kind_changes }))
         })??;
         if matches!(result, Commit::Applied { .. }) {
             self.removal_captured(&detached_runs)?;
@@ -487,6 +507,7 @@ impl Runtime {
         pins: &[RevokedPin<'_>],
     ) -> crate::Result<()> {
         let now = self.config().clock.now_ms();
+        let mut removed_runs = Vec::new();
         let (changed, legacy_matches) = self.store().write(|tx| {
             let progress = progress(tx)?;
             if number < progress.committed {
@@ -512,9 +533,10 @@ impl Runtime {
                     )?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 for (package, version, legacy) in matches {
-                    if packages::update_catalog_install_pin(
-                        tx, &package, version, packages::CatalogPinState::Revoked, now, now,
-                    )? == Some(true) {
+                    if let Some((true, runs)) = packages::update_catalog_install_pin(
+                        tx, &package, version, packages::CatalogPinState::Revoked, now, now, None,
+                    )? {
+                        removed_runs.extend(runs);
                         changed = true;
                         if legacy {
                             legacy_matches.push((pin.item_id, version));
@@ -534,6 +556,11 @@ impl Runtime {
         }
         if changed {
             self.shared.signal.bump();
+        }
+        if !removed_runs.is_empty() {
+            self.removal_captured(&removed_runs)?;
+            self.resume_run_removals()?;
+            self.flush_refusals()?;
         }
         Ok(())
     }

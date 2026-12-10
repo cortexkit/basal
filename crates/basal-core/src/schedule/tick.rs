@@ -290,9 +290,13 @@ pub(crate) const RECURRING_SCHEDULE_AT_CAP: &str = "WITH recurring AS MATERIALIZ
       AND CASE WHEN json_valid(s.spec) THEN json_type(s.spec, '$.at') IS NULL END
       AND (s.version=?2 OR NOT EXISTS(
           SELECT 1 FROM flows f JOIN package_versions p ON p.package=f.package
-          WHERE f.flow_id=?1 AND p.version=?2
-            AND CASE WHEN json_valid(p.manifest)
-                     THEN json_type(p.manifest, '$.trigger.schedule.at')='text' END))
+           WHERE f.flow_id=?1 AND p.version=?2
+             AND CASE WHEN json_valid(p.manifest)
+                      THEN json_type(p.manifest, '$.trigger.schedule.at')='text' END
+           UNION ALL
+           SELECT 1 FROM flows f JOIN catalog_installs i ON i.package=f.package
+           WHERE f.flow_id=?1 AND i.version=?2
+             AND json_type(i.manifest,'$.trigger.schedule.at')='text'))
 )
 SELECT CASE WHEN EXISTS(SELECT 1 FROM recurring) THEN EXISTS(
     SELECT 1 FROM live_runs WHERE flow_id=?1 AND trigger_kind='schedule' AND end_instance=0

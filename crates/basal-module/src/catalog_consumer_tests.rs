@@ -20,6 +20,8 @@ use crate::process::{SpawnError, WorkerLaunch, WorkerProcess};
 
 #[path = "catalog_copy_card_tests.rs"]
 mod copy_cards;
+#[path = "catalog_template_tests.rs"]
+mod templates;
 
 const NAME: &str = "@example/flow-watch";
 const ID: &str = "example--flow-watch";

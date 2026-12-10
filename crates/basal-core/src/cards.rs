@@ -505,6 +505,9 @@ pub(crate) fn filing(
             None => Ok(Filing::Idle),
         };
     }
+    if kind == InstallKind::Package && crate::packages::superseded_by(conn, id)?.is_some() {
+        return Ok(Filing::Idle);
+    }
     let stored = version_filing(conn, kind, id, version)?;
     if stored.revoked {
         return Err(InstallError::Revoked {
@@ -796,6 +799,23 @@ pub(crate) fn finish_attempt(
         && let Some(id) = &card.install_id
     {
         crate::secret_revocation::end_attempt(tx, &card.flow_id, card.version, id, now)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn withdraw_package_cards(tx: &Transaction<'_>, package: &str, now: i64) -> Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO decision_withdrawals(consent_path,elicitation_id)
+         SELECT 'consent:' || provider,request_id FROM package_cards
+         WHERE package=?1 AND state='pending' AND provider IS NOT NULL AND request_id IS NOT NULL",
+        [package],
+    )?;
+    let columns = COLUMNS.replace("flow_id", "package");
+    let pending = tx.prepare(&format!(
+        "SELECT {columns} FROM package_cards WHERE package=?1 AND state='pending' ORDER BY version"
+    ))?.query_map([package], from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for card in pending {
+        finish_attempt(tx, InstallKind::Package, &card?, "withdrawn", None, now)?;
     }
     Ok(())
 }

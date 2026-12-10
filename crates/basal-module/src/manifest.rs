@@ -98,6 +98,11 @@ pub const OPERATIONS: &[(&str, ManagementOperationKind, &str)] = &[
         "Register immutable package bytes and ask for approval: card_raised, approved, or declined. Operator or core only; only core may supply catalog. Refusals include invalid_params, catalog_conflict, flow_id_taken, version_revoked, and retryable consent_unavailable.",
     ),
     (
+        "package.supersede",
+        ManagementOperationKind::Mutate,
+        "Mark a registered package as moved to an installed catalog template and withdraw its pending cards. Only the registering owner can supersede it.",
+    ),
+    (
         "flow.card_preview",
         ManagementOperationKind::Query,
         "Validate immutable package bytes and render their catalog install card section without registering them; prefrontal only.",
