@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use basal_core::decisions::{self, CardState};
 use basal_core::{Clock, Config, Durability, Hooks, NoHooks, RateLimits, RunState};
+use basal_host::catalog_snapshot::CatalogSnapshot;
 use basal_host::cingulate_consent::CingulateConsent;
 use basal_host::core_consent::decision_request;
 use basal_host::core_host::CoreHost;
@@ -1122,6 +1123,7 @@ fn vector_card(context: DecisionContext) -> DecisionCard {
         context,
         title: "Decide about flow-x".into(),
         prompt: prompt.into(),
+        no_answer: None,
         args_digest: None,
         options: options(list),
         expires_in_ms: 60_000,
@@ -1184,15 +1186,23 @@ fn the_request_builder_preserves_core_vector_fields_and_adds_facts() {
 
 #[test]
 fn the_phone_fixture_vectors_are_generated_by_the_engine_card_builders() {
-    check_phone_fixture_vectors("flow-decision-phone-v1", false);
+    check_phone_fixture_vectors("flow-decision-phone-v1", &[]);
 }
 
 #[test]
 fn the_phone_fixture_vectors_with_presence_use_the_same_engine_card_builders() {
-    check_phone_fixture_vectors("flow-decision-phone-v1.1", true);
+    check_phone_fixture_vectors("flow-decision-phone-v1.1", &["card-presence/v1"]);
 }
 
-fn check_phone_fixture_vectors(directory: &str, presence: bool) {
+#[test]
+fn the_phone_fixture_vectors_with_no_answer_use_the_same_engine_card_builders() {
+    check_phone_fixture_vectors(
+        "flow-decision-phone-v1.2",
+        &["card-presence/v1", "card-no-answer/v1"],
+    );
+}
+
+fn check_phone_fixture_vectors(directory: &str, card_capabilities: &[&str]) {
     use basal_host::flow_refusal::{FlowRefusal, RefusalReason};
     use sha2::{Digest, Sha256};
 
@@ -1300,6 +1310,24 @@ fn check_phone_fixture_vectors(directory: &str, presence: bool) {
         std::fs::create_dir_all(&directory).expect("create phone vector directory");
     }
 
+    let fake = Fake::new().with_consent_provider();
+    let mut capabilities = vec!["consent/v1"];
+    capabilities.extend_from_slice(card_capabilities);
+    let mut catalog = fake.catalog.lock().unwrap();
+    let cingulate = catalog["modules"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|module| module["module_id"] == wire::CONSENT)
+        .unwrap();
+    cingulate["capabilities"]["provides"] = json!(capabilities);
+    *fake.cached_catalog.lock().unwrap() =
+        Some(CatalogSnapshot::from_value(catalog.clone()).unwrap());
+    drop(catalog);
+    let consent = CingulateConsent::new(fake.clone());
+    let path = consent.decision_path().expect("Cingulate decision path");
+    let presence = card_capabilities.contains(&"card-presence/v1");
+    let no_answer = card_capabilities.contains(&"card-no-answer/v1");
     let records = [
         ("decision-reconcile-request.json", reconcile_record),
         ("decision-reenable-request.json", reenable_record),
@@ -1317,13 +1345,25 @@ fn check_phone_fixture_vectors(directory: &str, presence: bool) {
             context["call_key"] = json!(key);
             record.card = context.to_string();
         }
-        record.require_presence = presence;
+        record.require_presence = consent.supports_card_presence(wire::CONSENT);
         let card = record.to_card().expect("production decision card");
-        let request = decision_request(&card).expect("production consent request");
+        consent
+            .raise_decision_on(&path, &card)
+            .unwrap_or_else(|error| panic!("the fake provider refused {file}: {error}"));
+        let request = fake.decision_cards(&record.dedup_key)[0].1[0].clone();
         assert_eq!(
             request.get("require_presence").and_then(Value::as_bool),
             presence.then_some(true)
         );
+        let expected_no_answer = (no_answer && record.kind == DecisionKind::GrantLost).then(|| {
+            let text = card
+                .no_answer
+                .as_deref()
+                .expect("grant-loss no-answer text");
+            assert!(card.prompt.ends_with(text));
+            json!(text)
+        });
+        assert_eq!(request.get("no_answer"), expected_no_answer.as_ref());
         assert_eq!(request["title"], card.title);
         let expected_title = match record.kind {
             DecisionKind::Reconcile => "A run of host-flow may not have finished",
@@ -1358,12 +1398,6 @@ fn check_phone_fixture_vectors(directory: &str, presence: bool) {
             assert!(!fact["label"].as_str().unwrap().ends_with(':'));
             assert!(!matches!(value, "null" | "none"));
         }
-        assert!(
-            Fake::new()
-                .management(wire::CONSENT, "consent.request", request.clone())
-                .is_ok(),
-            "the fake provider accepts {file}"
-        );
         assert_eq!(request["scope"], json!({"flow_id":card.flow_id}));
         assert_eq!(
             request["target"],

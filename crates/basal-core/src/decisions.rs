@@ -71,6 +71,9 @@ pub const REENABLE: &str = "reenable";
 pub const CHECK_NOW: &str = "check_now";
 pub const KEEP_DISABLED: &str = "keep_disabled";
 
+const GRANT_LOST_NO_ANSWER: &str =
+    "If you don't answer, basal keeps checking in the background and changes nothing.";
+
 fn option(id: &str, label: &str, decline: bool) -> DecisionOption {
     DecisionOption {
         id: id.to_owned(),
@@ -250,6 +253,7 @@ impl DecisionRecord {
             version: self.version,
             title: title(&self.flow_id, self.kind),
             prompt: prompt(&self.flow_id, &context),
+            no_answer: (self.kind == DecisionKind::GrantLost).then(|| GRANT_LOST_NO_ANSWER.into()),
             context,
             args_digest,
             options: options(self.kind),
@@ -393,7 +397,7 @@ pub fn prompt(flow_id: &str, context: &DecisionContext) -> String {
             refused_at_ms,
             ..
         } => format!(
-            "{flow_id} was disabled after {provider} refused its grant at {}. Check now re-checks the permission. Keep disabled stops checking. If you don't answer, basal keeps checking in the background and changes nothing.",
+            "{flow_id} was disabled after {provider} refused its grant at {}. Check now re-checks the permission. Keep disabled stops checking. {GRANT_LOST_NO_ANSWER}",
             clock(*refused_at_ms, "%Y-%m-%d %H:%M UTC")
         ),
         DecisionContext::Reconcile {
@@ -431,6 +435,18 @@ pub fn prompt(flow_id: &str, context: &DecisionContext) -> String {
 #[cfg(test)]
 mod presentation_tests {
     use super::*;
+
+    #[test]
+    fn grant_lost_no_answer_fits_the_consent_request_contract() {
+        let text = GRANT_LOST_NO_ANSWER;
+        assert!((1..=200).contains(&text.chars().count()));
+        assert_eq!(text, text.trim());
+        assert!(
+            !text
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        );
+    }
 
     #[test]
     fn decision_titles_name_each_situation_and_fit_the_phone_limit() {

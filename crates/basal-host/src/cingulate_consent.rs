@@ -3,7 +3,7 @@
 //! provider in the catalog a new card stays pending and is raised again later.
 #[cfg(any(test, feature = "test-support"))]
 use crate::InstallOutcome;
-use crate::core_consent::{CoreConsent, decision_request, error};
+use crate::core_consent::{CoreConsent, decision_request_for_provider, error};
 use crate::transport::Transport;
 use crate::{Consent, ConsentError, DecisionCard, DecisionPath, DecisionSink, InstallCard};
 use serde_json::json;
@@ -96,9 +96,9 @@ impl Consent for CingulateConsent {
         card: &DecisionCard,
     ) -> Result<String, ConsentError> {
         let DecisionPath::Consent(provider) = path;
-        // consent.request checks only the envelope. Keep decision_request's full
-        // core v2 body validation even though Cingulate stores the body opaquely.
-        let request = decision_request(card)?;
+        // Validate the full decision body even though Cingulate stores it opaquely.
+        let request =
+            decision_request_for_provider(card, self.core.supports_card_no_answer(provider))?;
         // The engine records the decision's endpoint before calling this method.
         // Wake the shared answer poller before sending: a lost reply must not
         // leave those durable pending cards unpolled.

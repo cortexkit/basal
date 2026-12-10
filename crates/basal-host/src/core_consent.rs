@@ -216,8 +216,15 @@ const CONSENT_REQUEST_ENVELOPE_MAX_BYTES: usize = 1_310_720;
 /// core also refuses `session_ref` and `parent_session_ref`, even when null.
 /// `scope` names the flow for core's scope check when no `args_digest` exists.
 /// The builder refuses invalid options, expiry, facts, or typed decision bodies
-/// before sending them.
+/// before sending them. This version does not assume support for `no_answer`.
 pub fn decision_request(card: &DecisionCard) -> Result<Value, ConsentError> {
+    decision_request_for_provider(card, false)
+}
+
+pub(crate) fn decision_request_for_provider(
+    card: &DecisionCard,
+    supports_card_no_answer: bool,
+) -> Result<Value, ConsentError> {
     let refused = |why: &str| {
         Err(ConsentError::Refused(format!(
             "decision card for flow {}: {why}",
@@ -297,6 +304,9 @@ pub fn decision_request(card: &DecisionCard) -> Result<Value, ConsentError> {
     }
     if card.require_presence {
         request["require_presence"] = json!(true);
+    }
+    if supports_card_no_answer && let Some(text) = &card.no_answer {
+        request["no_answer"] = json!(text);
     }
     let envelope = json!({"method":"consent.request","params":request});
     if serde_json::to_vec(&envelope)
@@ -766,6 +776,10 @@ impl CoreConsent {
             polling: false,
         }
     }
+    pub(crate) fn supports_card_no_answer(&self, provider: &str) -> bool {
+        provider == "cingulate" && self.catalog.cached_provides(provider, "card-no-answer/v1")
+    }
+
     /// A decision card is about to be sent: start the poller if it is not
     /// running yet, and wake it.
     pub(crate) fn raised(&self) {

@@ -1,4 +1,6 @@
 use super::*;
+use crate::catalog_snapshot::CatalogSnapshot;
+use crate::core_consent::decision_request;
 use crate::transport::WireError;
 use crate::{DecisionContext, DecisionOption};
 use serde_json::Value;
@@ -46,6 +48,7 @@ fn grant_card() -> DecisionCard {
         },
         title: "Decide".into(),
         prompt: "Check the existing grant".into(),
+        no_answer: None,
         args_digest: None,
         options: vec![
             DecisionOption {
@@ -110,6 +113,10 @@ impl Transport for RecordingTransport {
         Ok(self.catalog.clone())
     }
 
+    fn cached_catalog_snapshot(&self) -> Option<Arc<CatalogSnapshot>> {
+        CatalogSnapshot::from_value(self.catalog.clone()).ok()
+    }
+
     fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
         panic!("no tool call")
     }
@@ -158,4 +165,42 @@ fn advertised_consent_provider_receives_the_request() {
             decision_request(&grant_card()).unwrap()
         )]
     );
+}
+
+#[test]
+fn decision_request_includes_no_answer_only_when_cingulate_advertises_it() {
+    let text = "Checking continues in the background.";
+    let mut card = grant_card();
+    card.no_answer = Some(text.into());
+
+    for (provider, cingulate_advertises, expected) in [
+        ("cingulate", true, Some(text)),
+        ("cingulate", false, None),
+        ("other", true, None),
+    ] {
+        let cingulate_capabilities = if cingulate_advertises {
+            vec!["consent/v1", "card-no-answer/v1"]
+        } else {
+            vec!["consent/v1"]
+        };
+        let transport = RecordingTransport::new(json!({"modules":[
+            {"module_id":"cingulate","capabilities":{"provides":cingulate_capabilities}},
+            {"module_id":"other","capabilities":{"provides":["consent/v1","card-no-answer/v1"]}}
+        ]}));
+        let consent = CingulateConsent::new(Arc::new(transport.clone()));
+        let path = DecisionPath::Consent(provider.into());
+        consent.raise_decision_on(&path, &card).unwrap();
+
+        let mut calls = transport.calls();
+        assert_eq!(calls.len(), 1);
+        let (actual_provider, method, mut request) = calls.pop().unwrap();
+        assert_eq!(actual_provider, provider);
+        assert_eq!(method, "consent.request");
+        assert_eq!(
+            request.as_object_mut().unwrap().remove("no_answer"),
+            expected.map(|text| json!(text)),
+            "{provider}, capability on cingulate: {cingulate_advertises}"
+        );
+        assert_eq!(request, decision_request(&card).unwrap());
+    }
 }

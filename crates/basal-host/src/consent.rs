@@ -149,6 +149,8 @@ pub struct DecisionCard {
     pub context: DecisionContext,
     pub title: String,
     pub prompt: String,
+    /// What happens on expiry when it differs from explicitly choosing the default.
+    pub no_answer: Option<String>,
     /// Lowercase hex digest of what is being decided.
     pub args_digest: Option<String>,
     pub options: Vec<DecisionOption>,

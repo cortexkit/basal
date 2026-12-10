@@ -553,6 +553,7 @@ fn vector_card(kind: DecisionKind) -> DecisionCard {
         context,
         title: "Decide about flow-x".into(),
         prompt: prompt.into(),
+        no_answer: None,
         args_digest: None,
         options: options
             .iter()

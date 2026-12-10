@@ -1,4 +1,5 @@
 #![allow(dead_code)]
+use basal_host::catalog_snapshot::CatalogSnapshot;
 use basal_host::transport::{Transport, WireError, management_body, tool_body};
 use cortexkit_role_tool_provider::catalog::{CatalogAnswer, CatalogTool, schema_digest};
 use cortexkit_role_tool_provider::describe::{Major, RoleDescribe};
@@ -11,6 +12,7 @@ pub struct Fake {
     pub records: Mutex<Vec<(String, Value)>>,
     pub replies: Mutex<BTreeMap<String, VecDeque<Result<Value, WireError>>>>,
     pub catalog: Mutex<Value>,
+    pub cached_catalog: Mutex<Option<Arc<CatalogSnapshot>>>,
     /// The `flow_decision` cards the fake consent/v1 provider holds.
     pub decisions: Mutex<DecisionCards>,
     /// The principal the daemon attests for the caller. The real transport
@@ -225,6 +227,7 @@ const REQUEST_KEYS: &[&str] = &[
     "prompt",
     "options",
     "default",
+    "no_answer",
     "urgency",
     "dedup_key",
     "on_expiry",
@@ -739,6 +742,9 @@ impl Fake {
 impl Transport for Fake {
     fn catalog(&self) -> Result<Value, WireError> {
         Ok(self.catalog.lock().unwrap().clone())
+    }
+    fn cached_catalog_snapshot(&self) -> Option<Arc<CatalogSnapshot>> {
+        self.cached_catalog.lock().unwrap().clone()
     }
     fn management(&self, module: &str, op: &str, params: Value) -> Result<Value, WireError> {
         if op.starts_with("consent.") {
