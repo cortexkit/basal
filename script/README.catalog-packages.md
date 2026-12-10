@@ -1,0 +1,28 @@
+# Built-in catalog flow packages
+
+Run `script/catalog-packages.sh <out-dir>` with Git and the workspace Rust
+toolchain available. Use a new or empty output directory. The script writes
+one `flow-<name>` folder per template; it does not archive, sign, or publish
+anything.
+
+The script reads the templates at Git `HEAD`, so uncommitted edits are not
+packaged and each `ck.json` links to the source files at the named commit.
+`flow.js` is copied byte for byte. `flow.json` changes only the `id` value to
+Basal's catalog id and is serialized with sorted object keys, two-space
+indentation and a final newline. The catalog version is `<flow version>.0.0`;
+when signing later, use the integer flow version as the record's `flow_version`.
+
+To regenerate the code hash rows, run the focused test from the repo root:
+
+```sh
+cargo test -p basal-core --test catalog_packages --locked catalog_packages_match_basal_intake -- --exact --nocapture
+```
+
+| Basal id | Flow version | Basal code hash |
+| --- | ---: | --- |
+| `cortexkit--flow-remind-at` | 6 | `d18c51f5beba0544864dfb7e54e45bb474ea03150c0fe677b250b6cf12a78a6a` |
+| `cortexkit--flow-watch-file` | 5 | `f05122cd1ea9a64f9afa4565bd60411e77d998d754a17d9f24ee7762bfef6db7` |
+| `cortexkit--flow-watch-git` | 5 | `6f2b0bf65bde37ce66fd90046c3c804a7e22e2d0f0eed7b54041d6b5e0263358` |
+| `cortexkit--flow-watch-github` | 7 | `6c12b0e176728ceff72a082ebbf77ecc04be60c64a6c95cca57101da9c6d2a92` |
+| `cortexkit--flow-review-findings` | 2 | `4e20ad24a3ee796046dbb72f45fb7e812a7425b17a2c4be752d476ac4043a986` |
+| `cortexkit--flow-github-repo-events` | 2 | `1ac8712d4c47db128cf2ddfa8640f57fe427bd26cfbae8cd28a71fa71c6e13ac` |

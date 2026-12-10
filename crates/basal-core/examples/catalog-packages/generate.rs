@@ -1,0 +1,139 @@
+use std::{
+    error::Error,
+    fs, io,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use basal_host::catalog_consumer::{map_name, sha256};
+use serde_json::{Value, json};
+
+const TEMPLATES: [&str; 6] = [
+    "remind-at",
+    "watch-file",
+    "watch-git",
+    "watch-github",
+    "review-findings",
+    "github-repo-events",
+];
+pub const REPO_URL: &str = "https://github.com/cortexkit/basal";
+
+pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+pub fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+pub fn revision(root: &Path) -> Result<String> {
+    Ok(
+        String::from_utf8(git(root, &["rev-parse", "--verify", "HEAD"])?)?
+            .trim_end()
+            .to_owned(),
+    )
+}
+
+fn git(root: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
+    let output = Command::new("git").current_dir(root).args(args).output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(output.stdout)
+}
+
+fn pretty_json(mut value: Value) -> Result<String> {
+    value.sort_all_objects();
+    let mut text = serde_json::to_string_pretty(&value)?;
+    text.push('\n');
+    Ok(text)
+}
+
+fn file(path: &str, bytes: &[u8]) -> Value {
+    json!({"path": path, "sha256": sha256(bytes), "bytes": bytes.len()})
+}
+
+struct Package {
+    directory: String,
+    script: Vec<u8>,
+    manifest: String,
+    envelope: String,
+}
+
+impl Package {
+    fn read(root: &Path, revision: &str, template: &str) -> Result<Self> {
+        let directory = format!("flow-{template}");
+        let name = format!("@cortexkit/{directory}");
+        let id = map_name(&name).ok_or_else(|| format!("invalid catalog name {name}"))?;
+        // Read both files from the same commit the source URL names, even in a dirty checkout.
+        let read = |file| {
+            git(
+                root,
+                &["show", &format!("{revision}:templates/{template}/{file}")],
+            )
+        };
+        let script = read("flow.js")?;
+        let mut flow: Value = serde_json::from_slice(&read("manifest.json")?)?;
+        if flow["id"] != template {
+            return Err(format!("expected template id {template}").into());
+        }
+        let version = flow["version"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .ok_or_else(|| format!("{template}: expected a positive Basal version"))?;
+        let summary = flow["explanation"]
+            .as_str()
+            .and_then(|text| text.split_inclusive(". ").next())
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| format!("{template}: expected an explanation for the package summary"))?
+            .to_owned();
+        flow["id"] = json!(id);
+        let manifest = pretty_json(flow)?;
+        let envelope = pretty_json(json!({
+            "schema": "ck-package/v1",
+            "name": name,
+            "version": format!("{version}.0.0"),
+            "kind": "flow",
+            "summary": summary,
+            "license": env!("CARGO_PKG_LICENSE"),
+            "source": format!("{REPO_URL}/tree/{revision}/templates/{template}"),
+            // These templates use Basal grants and Plexus ops, not catalog abilities or packages.
+            "requires": {"capabilities": [], "packages": {}},
+            "files": [file("flow.js", &script), file("flow.json", manifest.as_bytes())],
+            "body": {"manifest": "flow.json", "script": "flow.js"},
+        }))?;
+        Ok(Self {
+            directory,
+            script,
+            manifest,
+            envelope,
+        })
+    }
+
+    fn write(self, out: &Path) -> io::Result<()> {
+        let dir = out.join(self.directory);
+        fs::create_dir(&dir)?;
+        fs::write(dir.join("flow.js"), self.script)?;
+        fs::write(dir.join("flow.json"), self.manifest)?;
+        fs::write(dir.join("ck.json"), self.envelope)
+    }
+}
+
+pub fn generate(root: &Path, revision: &str, out: &Path) -> Result<()> {
+    if out.try_exists()? && fs::read_dir(out)?.next().is_some() {
+        return Err(format!("output directory is not empty: {}", out.display()).into());
+    }
+    let packages = TEMPLATES
+        .into_iter()
+        .map(|template| Package::read(root, revision, template))
+        .collect::<Result<Vec<_>>>()?;
+    fs::create_dir_all(out)?;
+    for package in packages {
+        package.write(out)?;
+    }
+    Ok(())
+}
