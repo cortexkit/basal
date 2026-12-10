@@ -579,14 +579,14 @@ impl Engine {
                 false
             }
             ActivationEnd::Waiting { .. } | ActivationEnd::NotRunnable { .. } => false,
-            // Core gave the install gate no answer: the run is pending as it
-            // was and waits out a backoff, during which `Runtime::startable`
-            // does not offer it, so nothing changed.
+            // The local install gate could not decide yet: the run is pending
+            // as it was and waits out a backoff, during which
+            // `Runtime::startable` does not offer it, so nothing changed.
             ActivationEnd::Deferred { detail, retry_in } => {
                 tracing::warn!(
                     target: "engine",
                     run = %run_id,
-                    "not activated, asking core again in {retry_in:?}: {detail}"
+                    "not activated yet, checking the install gate again in {retry_in:?}: {detail}"
                 );
                 false
             }
