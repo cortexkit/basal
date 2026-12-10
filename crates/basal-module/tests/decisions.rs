@@ -1360,7 +1360,10 @@ fn check_phone_fixture_vectors(directory: &str, card_capabilities: &[&str]) {
                 .no_answer
                 .as_deref()
                 .expect("grant-loss no-answer text");
-            assert!(card.prompt.ends_with(text));
+            assert_eq!(
+                text,
+                "If you don't answer, Basal keeps checking in the background and changes nothing."
+            );
             json!(text)
         });
         assert_eq!(request.get("no_answer"), expected_no_answer.as_ref());

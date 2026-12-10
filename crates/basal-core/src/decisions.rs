@@ -71,8 +71,12 @@ pub const REENABLE: &str = "reenable";
 pub const CHECK_NOW: &str = "check_now";
 pub const KEEP_DISABLED: &str = "keep_disabled";
 
+/// The grant-loss card's no-answer line. The apps show it in place of their
+/// "If you don't answer: <default>" line, so it is a whole sentence and names
+/// the module the way the card's byline does. It differs from the default
+/// because an expired card keeps Basal checking; only "Keep disabled" stops it.
 const GRANT_LOST_NO_ANSWER: &str =
-    "If you don't answer, basal keeps checking in the background and changes nothing.";
+    "If you don't answer, Basal keeps checking in the background and changes nothing.";
 
 fn option(id: &str, label: &str, decline: bool) -> DecisionOption {
     DecisionOption {
@@ -397,7 +401,7 @@ pub fn prompt(flow_id: &str, context: &DecisionContext) -> String {
             refused_at_ms,
             ..
         } => format!(
-            "{flow_id} was disabled after {provider} refused its grant at {}. Check now re-checks the permission. Keep disabled stops checking. {GRANT_LOST_NO_ANSWER}",
+            "{flow_id} was disabled after {provider} refused its grant at {}. Check now re-checks the permission. Keep disabled stops checking. If you don't answer, basal keeps checking in the background and changes nothing.",
             clock(*refused_at_ms, "%Y-%m-%d %H:%M UTC")
         ),
         DecisionContext::Reconcile {

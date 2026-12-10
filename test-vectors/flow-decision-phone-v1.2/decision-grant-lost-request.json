@@ -27,7 +27,7 @@
   "kind": "flow_decision",
   "late_execution": "notify_only",
   "material_damage": false,
-  "no_answer": "If you don't answer, basal keeps checking in the background and changes nothing.",
+  "no_answer": "If you don't answer, Basal keeps checking in the background and changes nothing.",
   "on_expiry": "deny",
   "options": [
     {
