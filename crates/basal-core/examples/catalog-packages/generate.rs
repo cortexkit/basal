@@ -8,13 +8,15 @@ use std::{
 use basal_host::catalog_consumer::{map_name, sha256};
 use serde_json::{Value, json};
 
-const TEMPLATES: [&str; 6] = [
+const BUILT_INS: [&str; 8] = [
     "remind-at",
     "watch-file",
     "watch-git",
     "watch-github",
     "review-findings",
     "github-repo-events",
+    "github-ci-watch",
+    "board-tidy",
 ];
 pub const REPO_URL: &str = "https://github.com/cortexkit/basal";
 
@@ -63,33 +65,33 @@ struct Package {
 }
 
 impl Package {
-    fn read(root: &Path, revision: &str, template: &str) -> Result<Self> {
-        let directory = format!("flow-{template}");
+    fn read(root: &Path, revision: &str, flow_name: &str) -> Result<Self> {
+        let directory = format!("flow-{flow_name}");
         let name = format!("@cortexkit/{directory}");
         let id = map_name(&name).ok_or_else(|| format!("invalid catalog name {name}"))?;
         // Read both files from the same commit the source URL names, even in a dirty checkout.
         let read = |file| {
             git(
                 root,
-                &["show", &format!("{revision}:templates/{template}/{file}")],
+                &["show", &format!("{revision}:templates/{flow_name}/{file}")],
             )
         };
         let script = read("flow.js")?;
         let mut flow: Value = serde_json::from_slice(&read("manifest.json")?)?;
-        if flow["id"] != template {
-            return Err(format!("expected template id {template}").into());
+        if flow["id"] != flow_name {
+            return Err(format!("expected flow id {flow_name}").into());
         }
         let version = flow["version"]
             .as_u64()
             .and_then(|v| u32::try_from(v).ok())
             .filter(|&v| v > 0)
-            .ok_or_else(|| format!("{template}: expected a positive Basal version"))?;
+            .ok_or_else(|| format!("{flow_name}: expected a positive Basal version"))?;
         let summary = flow["explanation"]
             .as_str()
             .and_then(|text| text.split_inclusive(". ").next())
             .map(str::trim)
             .filter(|text| !text.is_empty())
-            .ok_or_else(|| format!("{template}: expected an explanation for the package summary"))?
+            .ok_or_else(|| format!("{flow_name}: expected an explanation for the package summary"))?
             .to_owned();
         flow["id"] = json!(id);
         let manifest = pretty_json(flow)?;
@@ -100,8 +102,8 @@ impl Package {
             "kind": "flow",
             "summary": summary,
             "license": env!("CARGO_PKG_LICENSE"),
-            "source": format!("{REPO_URL}/tree/{revision}/templates/{template}"),
-            // These templates use Basal grants and Plexus ops, not catalog abilities or packages.
+            "source": format!("{REPO_URL}/tree/{revision}/templates/{flow_name}"),
+            // These flows declare their grants in the manifest, not as catalog dependencies.
             "requires": {"capabilities": [], "packages": {}},
             "files": [file("flow.js", &script), file("flow.json", manifest.as_bytes())],
             "body": {"manifest": "flow.json", "script": "flow.js"},
@@ -127,9 +129,9 @@ pub fn generate(root: &Path, revision: &str, out: &Path) -> Result<()> {
     if out.try_exists()? && fs::read_dir(out)?.next().is_some() {
         return Err(format!("output directory is not empty: {}", out.display()).into());
     }
-    let packages = TEMPLATES
+    let packages = BUILT_INS
         .into_iter()
-        .map(|template| Package::read(root, revision, template))
+        .map(|flow_name| Package::read(root, revision, flow_name))
         .collect::<Result<Vec<_>>>()?;
     fs::create_dir_all(out)?;
     for package in packages {

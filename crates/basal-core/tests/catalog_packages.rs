@@ -1,7 +1,7 @@
 use std::{fs, io, path::PathBuf, sync::Arc};
 
 use basal_core::{
-    Config, Durability, NoHooks, Runtime, Store,
+    Config, Durability, NoHooks, Runtime, Store, card_render,
     catalog_consumer::Root,
     ids::{code_hash, hex},
     test_support::timestamp_scratch,
@@ -48,15 +48,19 @@ impl Drop for WorkRoot {
     }
 }
 
-fn plexus_catalog() -> MockCatalog {
+fn mock_catalog() -> MockCatalog {
     let catalog = MockCatalog::new();
-    for (op, kind) in [
-        ("events_get", OpKind::Query),
-        ("github_read", OpKind::Query),
-        ("github_watch", OpKind::Mutate),
+    catalog.set_flow_capable("prefrontal", true);
+    for (module, op, kind) in [
+        ("plexus", "events_get", OpKind::Query),
+        ("plexus", "github_read", OpKind::Query),
+        ("plexus", "github_watch", OpKind::Mutate),
+        ("prefrontal", "board.read", OpKind::Query),
+        ("prefrontal", "board.waits_on_me", OpKind::Query),
+        ("prefrontal", "work.unsettled", OpKind::Query),
     ] {
         catalog.set_op(
-            "plexus",
+            module,
             op,
             OpDecl {
                 kind: Some(kind),
@@ -75,12 +79,16 @@ fn plexus_catalog() -> MockCatalog {
         "github_watch",
         serde_json::from_str(github_watch).unwrap(),
     );
-    for (event, versions) in [
-        ("github_pr_changed", &[1, 2][..]),
-        ("github_issue_changed", &[1, 2]),
-        ("github_release_published", &[1, 2]),
-        ("github_pr_review_comment_created", &[1]),
-        ("github_pr_review_submitted", &[1]),
+    let repo = &["repo"][..];
+    let ci = &["kind", "repo", "project", "pr", "branch", "conclusion"][..];
+    for (event, versions, headers) in [
+        ("github_pr_changed", &[1, 2][..], repo),
+        ("github_issue_changed", &[1, 2], repo),
+        ("github_release_published", &[1, 2], repo),
+        ("github_pr_review_comment_created", &[1], repo),
+        ("github_pr_review_submitted", &[1], repo),
+        ("github_ci_job_failed", &[2], ci),
+        ("github_ci_run_completed", &[2], ci),
     ] {
         for &version in versions {
             catalog.set_event(
@@ -88,7 +96,7 @@ fn plexus_catalog() -> MockCatalog {
                 event,
                 version,
                 EventDecl {
-                    headers: vec!["repo".into()],
+                    headers: headers.iter().map(|&name| name.to_owned()).collect(),
                     origin: EventOrigin::External,
                     body: EventBody::Resolved {
                         resolve_op: "events_get".into(),
@@ -114,33 +122,35 @@ fn catalog_packages_match_basal_intake() {
     let rt = Runtime::new(
         Arc::new(Store::open(scratch.0.join("basal.db"), Durability::throwaway()).unwrap()),
         Arc::new(MockHost::new()),
-        Arc::new(plexus_catalog()),
+        Arc::new(mock_catalog()),
         Arc::new(NoHooks),
         None,
         Config::default(),
     )
     .unwrap();
 
-    let templates = [
-        "remind-at",
-        "watch-file",
-        "watch-git",
-        "watch-github",
-        "review-findings",
-        "github-repo-events",
+    let packages = [
+        ("remind-at", true),
+        ("watch-file", true),
+        ("watch-git", true),
+        ("watch-github", true),
+        ("review-findings", true),
+        ("github-repo-events", true),
+        ("github-ci-watch", true),
+        ("board-tidy", false),
     ];
-    assert_eq!(fs::read_dir(&out).unwrap().count(), templates.len());
-    for template in templates {
-        let dir = format!("flow-{template}");
+    assert_eq!(fs::read_dir(&out).unwrap().count(), packages.len());
+    for (flow_name, is_template) in packages {
+        let dir = format!("flow-{flow_name}");
         let package = out.join(&dir);
-        let source = root.join("templates").join(template);
-        assert_eq!(fs::read_dir(&package).unwrap().count(), 3, "{template}");
+        let source = root.join("templates").join(flow_name);
+        assert_eq!(fs::read_dir(&package).unwrap().count(), 3, "{flow_name}");
         let read = |file| {
             let bytes = fs::read_to_string(package.join(file)).unwrap();
             assert_eq!(
                 bytes,
                 fs::read_to_string(again.join(&dir).join(file)).unwrap(),
-                "{template}/{file} is not reproducible"
+                "{flow_name}/{file} is not reproducible"
             );
             bytes
         };
@@ -151,7 +161,7 @@ fn catalog_packages_match_basal_intake() {
         let mut original: Value =
             serde_json::from_slice(&fs::read(source.join("manifest.json")).unwrap()).unwrap();
 
-        let name = format!("@cortexkit/flow-{template}");
+        let name = format!("@cortexkit/{dir}");
         let id = map_name(&name).unwrap();
         let version = u32::try_from(original["version"].as_u64().unwrap()).unwrap();
         let semver = format!("{version}.0.0");
@@ -159,9 +169,14 @@ fn catalog_packages_match_basal_intake() {
         original["id"] = json!(id);
         assert_eq!(
             flow, original,
-            "only the manifest id may change: {template}"
+            "only the manifest id may change: {flow_name}"
         );
-        assert!(flow["params"].is_object(), "{template} lost its params");
+        if is_template {
+            assert!(flow["params"].is_object(), "{flow_name} lost its params");
+        } else {
+            assert!(flow.get("params").is_none(), "{flow_name} has params");
+            assert!(flow.get("template").is_none(), "{flow_name} is a template");
+        }
 
         assert_eq!(ck.as_object().unwrap().len(), 10);
         assert_eq!(ck["schema"], "ck-package/v1");
@@ -171,7 +186,7 @@ fn catalog_packages_match_basal_intake() {
         assert_eq!(ck["license"], "MIT");
         assert_eq!(
             ck["source"],
-            format!("{REPO_URL}/tree/{rev}/templates/{template}")
+            format!("{REPO_URL}/tree/{rev}/templates/{flow_name}")
         );
         let summary = ck["summary"].as_str().unwrap();
         assert!(!summary.is_empty());
@@ -209,6 +224,26 @@ fn catalog_packages_match_basal_intake() {
             .unwrap_or_else(|err| panic!("{id} v{version} failed catalog intake: {err:?}"));
         let review = rt.review_catalog_root(&prepared).unwrap();
         assert_eq!(review.code_hash, expected_hash);
+        if !is_template {
+            assert!(review.previous.is_none());
+            assert!(review.update.is_none());
+            let root = prepared.root();
+            let section = card_render::catalog_install_section(
+                card_render::Version {
+                    manifest_json: &root.manifest,
+                    script: &root.script,
+                },
+                card_render::History::default(),
+                &[],
+            )
+            .unwrap();
+            assert!(
+                section.lines().any(|line| {
+                    line == "Runs as: nothing runs until you turn it on for an Alfonso"
+                }),
+                "{id} v{version} did not review as a per-Alfonso flow: {section}"
+            );
+        }
         println!("{id} {version} {}", hex(&review.code_hash));
     }
 }
