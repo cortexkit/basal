@@ -231,34 +231,104 @@ fn status_receipts_must_match_the_agent_and_revision() {
     };
     for key in [
         json!(["sink.status", "flow", "Other", 17]),
-        json!(["sink.status", "flow", "Agent", 99]),
+        json!(["sink.status", "flow", "agent-1", 99]),
+        json!(["sink.status", "flow", "Agent", 17]),
     ] {
         let mut case = Case::new("status receipt identity");
         check_receipts(
             &mut case,
             &flow,
+            "agent-1",
             std::slice::from_ref(&call),
             &[Receipt {
                 key,
+                payload_digest: String::new(),
                 reply: json!({"accepted_revision": 17}),
             }],
         );
         assert!(
             !case.passed(),
-            "a different agent or requested revision was accepted"
+            "an incorrect agent key or revision was accepted"
         );
     }
     let mut case = Case::new("matching receipt");
     check_receipts(
         &mut case,
         &flow,
+        "agent-1",
         &[call],
         &[Receipt {
-            key: json!(["sink.status", "flow", "Agent", 17]),
+            key: json!(["sink.status", "flow", "agent-1", 17]),
+            payload_digest: String::new(),
             reply: json!({"accepted_revision":17}),
         }],
     );
     assert!(case.passed());
+}
+
+#[test]
+fn published_status_receipt_binds_the_exact_text_and_reply() {
+    let request = json!({
+        "flow_id":"flow", "flow_version":1, "agent":"RigAgent",
+        "text":"basal rig contract: sinks case", "revision":17, "ttl_ms":1800000,
+    });
+    let status = json!({
+        "disposition":"published", "accepted_revision":17,
+        "segment":"flow:flow", "scope":"session:rig", "replayed":false,
+    });
+    let receipt = Receipt {
+        key: json!(["sink.status", "flow", "agent-1", 17]),
+        payload_digest: blake3::hash(br#"{"agent":"agent-1","flow_id":"flow","flow_version":1,"revision":17,"text":"basal rig contract: sinks case","ttl_ms":1800000}"#)
+            .to_hex().to_string(),
+        reply: status.clone(),
+    };
+    assert!(published_status_receipt_matches(
+        &receipt, &request, &status, "agent-1"
+    ));
+    let mut replayed = status.clone();
+    replayed["replayed"] = json!(true);
+    assert!(published_status_receipt_matches(
+        &receipt, &request, &replayed, "agent-1"
+    ));
+
+    let mut wrong_text = request.clone();
+    wrong_text["text"] = json!("booted");
+    let mut wrong_text_receipt = receipt.clone();
+    wrong_text_receipt.payload_digest = blake3::hash(br#"{"agent":"agent-1","flow_id":"flow","flow_version":1,"revision":17,"text":"booted","ttl_ms":1800000}"#)
+        .to_hex().to_string();
+    assert!(!published_status_receipt_matches(
+        &wrong_text_receipt,
+        &wrong_text,
+        &status,
+        "agent-1"
+    ));
+    let mut wrong_digest = receipt.clone();
+    wrong_digest.payload_digest = "other digest".into();
+    assert!(!published_status_receipt_matches(
+        &wrong_digest,
+        &request,
+        &status,
+        "agent-1"
+    ));
+    let mut wrong_key = receipt.clone();
+    wrong_key.key[2] = json!("agent-2");
+    assert!(!published_status_receipt_matches(
+        &wrong_key, &request, &status, "agent-1"
+    ));
+    for (field, wrong) in [
+        ("accepted_revision", json!(18)),
+        ("scope", json!("session:other")),
+        ("segment", json!("flow:other")),
+    ] {
+        let mut wrong_reply = receipt.clone();
+        wrong_reply.reply[field] = wrong;
+        assert!(!published_status_receipt_matches(
+            &wrong_reply,
+            &request,
+            &status,
+            "agent-1"
+        ));
+    }
 }
 
 #[test]

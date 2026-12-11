@@ -1099,7 +1099,13 @@ fn rows<T>(case: &mut Case, what: &str, result: Result<Vec<T>, String>) -> Vec<T
 
 /// Checks that each fulfilled sink write in basal's journal has exactly one
 /// receipt in core, and that core holds no receipt basal did not journal.
-fn check_receipts(case: &mut Case, flow: &Flow, calls: &[Call], receipts: &[Receipt]) {
+fn check_receipts(
+    case: &mut Case,
+    flow: &Flow,
+    agent_id: &str,
+    calls: &[Call],
+    receipts: &[Receipt],
+) {
     let writes: Vec<&Call> = calls
         .iter()
         .filter(|c| {
@@ -1118,12 +1124,7 @@ fn check_receipts(case: &mut Case, flow: &Flow, calls: &[Call], receipts: &[Rece
                         request["agent"].is_string()
                             && request["revision"].is_i64()
                             && r.key
-                                == json!([
-                                    "sink.status",
-                                    flow.id,
-                                    request["agent"],
-                                    request["revision"]
-                                ])
+                                == json!(["sink.status", flow.id, agent_id, request["revision"]])
                             && call.value.as_ref().is_some_and(|v| {
                                 r.reply["accepted_revision"] == v["accepted_revision"]
                             })
@@ -1156,6 +1157,36 @@ fn check_receipts(case: &mut Case, flow: &Flow, calls: &[Call], receipts: &[Rece
         receipts.len() == writes.len(),
         json!({ "receipts": receipts.len(), "journaled_writes": writes.len() }),
     );
+}
+
+fn published_status_receipt_matches(
+    receipt: &Receipt,
+    request: &Value,
+    status: &Value,
+    agent_id: &str,
+) -> bool {
+    if request["text"] != "basal rig contract: sinks case"
+        || !request["revision"].is_u64()
+        || status["disposition"] != "published"
+        || status["accepted_revision"] != request["revision"]
+        || ["disposition", "accepted_revision", "segment", "scope"]
+            .iter()
+            .any(|&field| receipt.reply[field] != status[field])
+        || receipt.key
+            != json!([
+                "sink.status",
+                request["flow_id"],
+                agent_id,
+                request["revision"]
+            ])
+    {
+        return false;
+    }
+    // Core hashes the request after resolving the target to its stable ID.
+    let mut resolved = request.clone();
+    resolved["agent"] = json!(agent_id);
+    let canonical = basal_core::codemode::canonical::to_canonical_json(&resolved);
+    blake3::hash(canonical.as_bytes()).to_hex().as_str() == receipt.payload_digest
 }
 
 async fn sinks_and_facts(rig: &Rig, flow: &Flow, agent: &Agent, since: i64) -> Vec<Case> {
@@ -1218,37 +1249,38 @@ async fn sinks_and_facts(rig: &Rig, flow: &Flow, agent: &Agent, since: i64) -> V
         json!({ "fires": flow_fires, "digest_writes": digests.len() }),
     );
 
-    // The status write: published to the agent's session scope and shown by
-    // status.line, or the documented no_live_session answer.
+    let receipts = rows(
+        &mut sinks,
+        "read core receipts",
+        rig.core.receipts(&flow.id),
+    );
+    // The receipt proves Core accepted the exact write, not that a reader can
+    // see the segment.
     let status = &result["status"];
     match status["disposition"].as_str() {
         Some("published") => {
-            let scope = status["scope"].as_str().unwrap_or("");
-            let line = rig
-                .client
-                .call(
-                    CORE,
-                    &suite_identity(),
-                    "status.line",
-                    json!({ "scopes": [scope] }),
-                )
-                .await;
-            sinks.record("status_line", evidence(&line));
             sinks.check(
                 "sink.status is published to the agent's session scope",
-                scope == format!("session:{}", agent.session),
+                status["scope"] == format!("session:{}", agent.session),
                 status.clone(),
             );
             sinks.check(
-                "status.line shows the flow's segment in that scope",
-                line.as_ref().is_ok_and(|l| {
-                    l["segments"].as_array().is_some_and(|s| {
-                        s.iter().any(|seg| {
-                            seg["scope"] == scope && seg["text"] == "basal rig contract: sinks case"
-                        })
-                    })
-                }),
-                evidence(&line),
+                "Core accepted this run's exact text and revision for the flow's segment",
+                status["segment"] == format!("flow:{}", flow.id)
+                    && calls.iter().any(|call| {
+                        call.run_id == run.run_id
+                            && call.kind_code == KIND_SINK_STATUS
+                            && call.settlement.as_deref() == Some("fulfilled")
+                            && call.value.as_ref() == Some(status)
+                            && call.request.as_ref().is_some_and(|request| {
+                                receipts.iter().any(|receipt| {
+                                    published_status_receipt_matches(
+                                        receipt, request, status, &agent.id,
+                                    )
+                                })
+                            })
+                    }),
+                status.clone(),
             );
         }
         Some("no_live_session") => {
@@ -1268,21 +1300,18 @@ async fn sinks_and_facts(rig: &Rig, flow: &Flow, agent: &Agent, since: i64) -> V
             );
         }
     }
-    let receipts = rows(
-        &mut sinks,
-        "read core receipts",
-        rig.core.receipts(&flow.id),
-    );
     sinks.record(
         "receipts",
         json!(
             receipts
                 .iter()
-                .map(|r| json!({"key": r.key, "reply": r.reply}))
+                .map(
+                    |r| json!({"key": r.key, "payload_digest": r.payload_digest, "reply": r.reply})
+                )
                 .collect::<Vec<_>>()
         ),
     );
-    check_receipts(&mut sinks, flow, &calls, &receipts);
+    check_receipts(&mut sinks, flow, &agent.id, &calls, &receipts);
 
     // The facts read: identity and clock, every field's envelope, and the
     // refusals for what the manifest does not grant.

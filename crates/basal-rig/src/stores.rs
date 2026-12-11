@@ -49,10 +49,11 @@ pub struct CoreStore {
     pub path: PathBuf,
 }
 
-/// One sink receipt core recorded: its request key and the reply it stored.
+/// One sink receipt core recorded: its request key, payload digest and reply.
 #[derive(Debug, Clone)]
 pub struct Receipt {
     pub key: Value,
+    pub payload_digest: String,
     pub reply: Value,
 }
 
@@ -104,22 +105,29 @@ impl CoreStore {
 
     /// Every sink receipt of one flow. Core keys a digest receipt
     /// `["sink.digest", flow id, run id, call position]` and a status receipt
-    /// `["sink.status", flow id, agent name, status revision]`.
+    /// `["sink.status", flow id, stable agent id, status revision]`.
     pub fn receipts(&self, flow_id: &str) -> Result<Vec<Receipt>, String> {
         let c = open(&self.path)?;
         let mut statement = c
-            .prepare("SELECT request_key, reply_json FROM flow_sink_receipt ORDER BY rowid")
+            .prepare("SELECT request_key, payload_digest, reply_json FROM flow_sink_receipt ORDER BY rowid")
             .map_err(|e| e.to_string())?;
         let rows = statement
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
             .map_err(|e| e.to_string())?;
         let mut receipts = Vec::new();
         for row in rows {
-            let (key, reply) = row.map_err(|e| e.to_string())?;
+            let (key, payload_digest, reply) = row.map_err(|e| e.to_string())?;
             let key: Value = serde_json::from_str(&key).map_err(|e| e.to_string())?;
             if key.get(1).and_then(Value::as_str) == Some(flow_id) {
                 receipts.push(Receipt {
                     key,
+                    payload_digest,
                     reply: serde_json::from_str(&reply).map_err(|e| e.to_string())?,
                 });
             }

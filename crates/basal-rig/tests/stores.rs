@@ -59,6 +59,26 @@ fn broca_run_count_observes_real_insertions_and_store_errors() {
 }
 
 #[test]
+fn core_receipts_read_the_stored_request_digest() {
+    let scratch = Scratch::new();
+    let c = throwaway_connection(&scratch.0);
+    c.execute_batch(
+        r#"CREATE TABLE flow_sink_receipt(request_key TEXT, payload_digest TEXT, reply_json TEXT);
+           INSERT INTO flow_sink_receipt VALUES
+             ('["sink.status","other","agent-1",16]', 'other-digest', '{}'),
+             ('["sink.status","flow","agent-1",17]', 'flow-digest', '{"accepted_revision":17}');"#,
+    )
+    .unwrap();
+    let store = CoreStore {
+        path: scratch.0.clone(),
+    };
+    let receipts = store.receipts("flow").unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].payload_digest, "flow-digest");
+    assert_eq!(receipts[0].reply, json!({"accepted_revision":17}));
+}
+
+#[test]
 fn codemode_evidence_reads_actual_keyed_run_and_owner_scope() {
     let scratch = Scratch::new();
     let c = throwaway_connection(&scratch.0);

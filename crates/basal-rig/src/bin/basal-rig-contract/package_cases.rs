@@ -311,7 +311,7 @@ pub(super) async fn lifecycle(rig: &Rig, agent: &Agent, args: &Args, tag: &str) 
         "read package receipts",
         rig.core.receipts(&id),
     );
-    check_receipts(&mut activation, &flow, &calls, &receipts);
+    check_receipts(&mut activation, &flow, &agent.id, &calls, &receipts);
     activation.check(
         "the package digest landed in its own agent's core store",
         rig.core
