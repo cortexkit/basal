@@ -232,7 +232,11 @@ fn filed_install_requests_match_tagged_vectors() {
 
 #[test]
 fn filed_install_requests_ask_for_presence_except_with_vault_statements() {
-    let wire = Wire {
+    check_install_vectors(wire_with_presence(), "basal-flow-install-cards-v1.1", true);
+}
+
+fn wire_with_presence() -> Wire {
+    Wire {
         snapshot: Some(
             CatalogSnapshot::from_value(
                 json!({"modules":[{"module_id":"cingulate", "capabilities":{
@@ -242,8 +246,40 @@ fn filed_install_requests_ask_for_presence_except_with_vault_statements() {
             .unwrap(),
         ),
         ..Wire::default()
-    };
-    check_install_vectors(wire, "basal-flow-install-cards-v1.1", true);
+    }
+}
+
+#[test]
+fn filed_install_requests_show_declared_model_spend() {
+    let vectors = [
+        ("model-spend.json", Wire::default(), false),
+        ("model-spend-with-presence.json", wire_with_presence(), true),
+    ]
+    .map(|(name, wire, presence)| {
+        let wire = Arc::new(wire);
+        let f = fixture(&wire, None);
+        let mut capped = manifest("sample-spend", "Summarize the queue", "Reviews the queue.");
+        capped["model_cost_usd"] = json!({"per_run":0.05,"usd":1.0,"window":"1d"});
+        install(&f, &Caller::Operator, &capped, SCRIPT);
+
+        let request = wire.take_request();
+        let params = &request["params"];
+        assert_eq!(params["kind"], "flow_install");
+        assert_eq!(
+            params["facts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["label"] == "Model spend"),
+            Some(&json!({"label":"Model spend","value":"up to $0.05 per run"}))
+        );
+        assert_eq!(
+            params.get("require_presence"),
+            presence.then_some(Value::Bool(true)).as_ref()
+        );
+        (name, request)
+    });
+    compare_vectors("basal-flow-install-cards-v1.2", vectors);
 }
 
 fn check_install_vectors(wire: Wire, directory: &str, presence: bool) {
@@ -359,7 +395,7 @@ fn check_install_vectors(wire: Wire, directory: &str, presence: bool) {
     compare_vectors(directory, vectors);
 }
 
-fn compare_vectors(directory: &str, vectors: [(&str, Value); 6]) {
+fn compare_vectors<const N: usize>(directory: &str, vectors: [(&str, Value); N]) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../test-vectors")
         .join(directory);

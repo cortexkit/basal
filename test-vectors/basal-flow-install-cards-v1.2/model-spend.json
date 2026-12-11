@@ -1,0 +1,130 @@
+{
+  "method": "consent.request",
+  "params": {
+    "args_digest": "71045d65a8e5d8221c9eab8f7d7911084d8b1d3537a17e502f0061e39df367ba",
+    "binding": {
+      "attempt": 1,
+      "code_hash": "71045d65a8e5d8221c9eab8f7d7911084d8b1d3537a17e502f0061e39df367ba",
+      "flow_id": "sample-spend",
+      "version": 1
+    },
+    "capabilities": {
+      "rows": [
+        {
+          "label": "Runs",
+          "value": "Every hour"
+        },
+        {
+          "label": "Can read",
+          "value": "Nothing"
+        },
+        {
+          "label": "Can change",
+          "value": "Nothing"
+        },
+        {
+          "label": "Notifies",
+          "value": "Nothing"
+        }
+      ]
+    },
+    "dedup_key": "flow_install:sample-spend:1:1:71045d65a8e5d8221c9eab8f7d7911084d8b1d3537a17e502f0061e39df367ba",
+    "default": "decline",
+    "dry_run_text": {
+      "problems": [],
+      "summary": "In the last 24 hours it would have run 24 times, every hour; the dry run tried the newest 0.",
+      "would": []
+    },
+    "explanation": {
+      "label": "What it does",
+      "text": "Reviews the queue."
+    },
+    "facts": [
+      {
+        "label": "Code hash",
+        "value": "71045d65a8e5d8221c9eab8f7d7911084d8b1d3537a17e502f0061e39df367ba"
+      },
+      {
+        "label": "Flow",
+        "value": "sample-spend"
+      },
+      {
+        "label": "Version",
+        "value": "1"
+      },
+      {
+        "label": "Model spend",
+        "value": "up to $0.05 per run"
+      },
+      {
+        "label": "Author",
+        "value": "You"
+      }
+    ],
+    "flow_install": {
+      "author": {
+        "operator": true
+      },
+      "code_hash": "71045d65a8e5d8221c9eab8f7d7911084d8b1d3537a17e502f0061e39df367ba",
+      "dry_run_summary": {
+        "mode": "capture",
+        "partial": false,
+        "runs": [],
+        "warnings": [],
+        "window": {
+          "capped": true,
+          "covered": null,
+          "due_times_in_window": 24,
+          "due_times_is_lower_bound": false,
+          "kind": "schedule",
+          "replayed": 0,
+          "requested": {
+            "from": "2026-04-30T00:00:00Z",
+            "to": "2026-05-01T00:00:00Z"
+          }
+        }
+      },
+      "flow_id": "sample-spend",
+      "manifest_json": "{\"explanation\":\"Reviews the queue.\",\"id\":\"sample-spend\",\"model_cost_usd\":{\"per_run\":0.05,\"usd\":1.0,\"window\":\"1d\"},\"purpose\":\"Summarize the queue\",\"trigger\":{\"schedule\":{\"interval\":\"1h\"}},\"version\":1}",
+      "placement": null,
+      "script": "return 1;",
+      "token_usage": {
+        "cache_read": 0,
+        "cache_write": 0,
+        "fresh_input": 0,
+        "output": 0,
+        "window": "1d"
+      },
+      "version": 1,
+      "warnings": []
+    },
+    "kind": "flow_install",
+    "late_execution": "notify_only",
+    "material_damage": false,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "approve",
+        "label": "Approve"
+      },
+      {
+        "effect": "decline",
+        "id": "decline",
+        "label": "Decline"
+      }
+    ],
+    "prompt": "Install sample spend?",
+    "source": {
+      "language": "javascript",
+      "text": "return 1;"
+    },
+    "target": {
+      "kind": "flow",
+      "label": "sample-spend v1"
+    },
+    "title": "New flow",
+    "urgency": "normal"
+  },
+  "provider": "cingulate"
+}

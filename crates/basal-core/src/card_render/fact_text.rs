@@ -208,6 +208,40 @@ pub(super) fn output_limit(max: Option<&Value>) -> Option<String> {
     Some(format!("{} tokens per reply", max?.as_u64()?))
 }
 
+/// `model_cost_usd.per_run`: the declared dollar cap, without the rolling cap.
+pub(super) fn model_spend(per_run: Option<&Value>) -> Option<String> {
+    let usd = per_run?
+        .as_f64()
+        .filter(|usd| usd.is_finite() && *usd >= 0.0)?;
+    // Round the decimal digits: scaling a float before taking its ceiling can
+    // turn an exact cent amount like $0.07 into $0.08.
+    let decimal = usd.abs().to_string();
+    let (whole, fraction) = decimal.split_once('.').unwrap_or((&decimal, ""));
+    let places = if usd < 0.01 {
+        fraction.len().clamp(2, 9)
+    } else {
+        2
+    };
+    let kept = fraction.len().min(places);
+    let mut digits = format!("{whole}{:0<places$}", &fraction[..kept]).into_bytes();
+    if fraction[kept..].bytes().any(|digit| digit != b'0') {
+        if let Some(last) = digits.iter().rposition(|&digit| digit != b'9') {
+            digits[last] += 1;
+            digits[last + 1..].fill(b'0');
+        } else {
+            digits.fill(b'0');
+            digits.insert(0, b'1');
+        }
+    }
+    let decimal_at = digits.len() - places;
+    while digits.len() > decimal_at + 2 && digits.last() == Some(&b'0') {
+        digits.pop();
+    }
+    digits.insert(decimal_at, b'.');
+    let amount = String::from_utf8(digits).expect("decimal digits are ASCII");
+    Some(format!("up to ${amount} per run"))
+}
+
 /// Basal's warnings as sentences. Basal sends a warning as `{code, detail}`,
 /// where `detail` is the readable text and `code` only names its kind, so the
 /// detail is read first. A `detail` may hold one line per case, such as one

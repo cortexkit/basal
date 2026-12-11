@@ -95,6 +95,57 @@ fn approval_wording_omits_dry_run_token_fact() {
     assert_eq!(rendered["flow_install"]["token_usage"], token_usage);
 }
 
+fn model_spend_fact(card: &Value) -> Option<&Value> {
+    card["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["label"] == "Model spend")
+}
+
+#[test]
+fn model_spend_fact_formats_caps_without_rounding_down() {
+    for (cap, expected) in [
+        (0.05, "$0.05"),
+        (0.07, "$0.07"),
+        (0.0501, "$0.06"),
+        (0.999, "$1.00"),
+        (12.0, "$12.00"),
+        (0.005, "$0.005"),
+        (0.0001234561, "$0.000123457"),
+        (0.0000000001, "$0.000000001"),
+        (0.0099999999, "$0.01"),
+        (-0.0, "$0.00"),
+    ] {
+        let manifest = json!({
+            "id":"review-flow","version":1,
+            "model_cost_usd":{"per_run":cap,"usd":20,"window":"1d"}
+        })
+        .to_string();
+        let card = flow(&input(&manifest, &[]), &details()).unwrap();
+        assert_eq!(
+            model_spend_fact(&card),
+            Some(&json!({"label":"Model spend","value":format!("up to {expected} per run")})),
+            "per-run cap {cap}"
+        );
+    }
+}
+
+#[test]
+fn model_spend_fact_is_only_for_flow_install_cards_with_a_declared_cap() {
+    let uncapped = r#"{"id":"review-flow","version":1}"#;
+    let capped = r#"{"id":"review-flow","version":1,"model_cost_usd":{"per_run":0.05,"usd":1,"window":"1d"}}"#;
+    let copy =
+        |manifest| catalog_copy(&input(manifest, &[]), &details(), "copy-id", "Agent").unwrap();
+    assert!(model_spend_fact(&flow(&input(uncapped, &[]), &details()).unwrap()).is_none());
+    assert!(model_spend_fact(&copy(uncapped)).is_none());
+    assert_eq!(
+        model_spend_fact(&copy(capped)),
+        Some(&json!({"label":"Model spend","value":"up to $0.05 per run"}))
+    );
+    assert!(model_spend_fact(&package(&input(capped, &[])).unwrap()).is_none());
+}
+
 #[test]
 fn approval_wording_describes_parameterized_schedules() {
     for (schedule, expected) in [

@@ -139,6 +139,13 @@ pub(super) fn manifest_facts(
         "Output limit",
         fact_text::output_limit(raw.pointer("/llm/max_output")),
     );
+    if flow.is_some() {
+        push(
+            &mut facts,
+            "Model spend",
+            fact_text::model_spend(raw.pointer("/model_cost_usd/per_run")),
+        );
+    }
     templates::append_facts(raw, &mut facts)?;
     if let Some(flow) = flow {
         let author = match &flow.author {
