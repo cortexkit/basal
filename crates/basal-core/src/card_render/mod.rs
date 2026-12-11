@@ -458,6 +458,9 @@ fn render(
         card["flow_id"] = json!(id);
         card["author"] = flow.author.wire();
         card["placement"] = raw["placement"].clone();
+        if let Some(nanos) = fact_text::model_cost_nanousd(raw.pointer("/model_cost_usd/per_run")) {
+            card["model_cost_nanousd"] = json!(nanos);
+        }
         card["warnings"] = flow.warnings.clone();
         card["dry_run_summary"] = flow.dry_run_summary.clone();
         card["token_usage"] = flow.token_usage.clone();

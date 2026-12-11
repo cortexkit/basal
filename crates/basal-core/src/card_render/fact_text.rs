@@ -242,6 +242,88 @@ pub(super) fn model_spend(per_run: Option<&Value>) -> Option<String> {
     Some(format!("up to ${amount} per run"))
 }
 
+/// `model_cost_usd.per_run` as integer nanodollars, rounded up.
+///
+/// The phone apps need the cap as a number, so the card carries the per-run
+/// cap times 10^9. The multiplier is applied to the decimal text, never to
+/// the binary float, so an exact decimal like 0.07 becomes exactly 70000000.
+/// Any remainder rounds up: 0.0000000001 becomes 1. Returns `None` when no
+/// cap is declared, or when the cap is negative or not a number, matching
+/// the fact row's absence.
+pub(super) fn model_cost_nanousd(per_run: Option<&Value>) -> Option<u64> {
+    let value = per_run?;
+    if !value.is_number() {
+        return None;
+    }
+    // Mirror the fact row: only finite, non-negative caps appear. JSON
+    // numbers are always finite, but a stored manifest could hold anything.
+    if let Some(as_float) = value.as_f64() {
+        if !as_float.is_finite() || as_float < 0.0 {
+            return None;
+        }
+        if as_float == 0.0 {
+            return Some(0);
+        }
+    }
+    let text = value.to_string();
+    if text.starts_with('-') {
+        return None;
+    }
+    let text = text.strip_prefix('+').unwrap_or(&text);
+    let (mantissa, exp) = match text.find(['e', 'E']) {
+        Some(at) => {
+            let exp: i64 = text[at + 1..].parse().ok()?;
+            (&text[..at], exp)
+        }
+        None => (text, 0),
+    };
+    let (whole, fraction) = match mantissa.split_once('.') {
+        Some((whole, fraction)) => (whole, fraction),
+        None => (mantissa, ""),
+    };
+    if whole.is_empty() && fraction.is_empty() {
+        return None;
+    }
+    if !whole.bytes().all(|byte| byte.is_ascii_digit())
+        || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let digits = format!("{whole}{fraction}");
+    let stripped = digits.trim_start_matches('0');
+    if stripped.is_empty() {
+        return Some(0);
+    }
+    let shift = exp - fraction.len() as i64 + 9;
+    if shift >= 0 {
+        // Appending zeros multiplies by 10^shift without float error.
+        if shift > 30 {
+            return None;
+        }
+        let total = stripped.len() + shift as usize;
+        // u64::MAX has 20 decimal digits; anything longer overflows.
+        if total > 20 {
+            return None;
+        }
+        let mut decimal = String::with_capacity(total);
+        decimal.push_str(stripped);
+        decimal.extend(std::iter::repeat_n('0', shift as usize));
+        decimal.parse::<u64>().ok()
+    } else {
+        let places = (-shift) as usize;
+        if stripped.len() <= places {
+            // A positive value below one nanodollar still rounds up to one.
+            return Some(1);
+        }
+        let (high, low) = stripped.split_at(stripped.len() - places);
+        let mut nanos: u64 = high.parse().ok()?;
+        if low.bytes().any(|byte| byte != b'0') {
+            nanos = nanos.checked_add(1)?;
+        }
+        Some(nanos)
+    }
+}
+
 /// Basal's warnings as sentences. Basal sends a warning as `{code, detail}`,
 /// where `detail` is the readable text and `code` only names its kind, so the
 /// detail is read first. A `detail` may hold one line per case, such as one

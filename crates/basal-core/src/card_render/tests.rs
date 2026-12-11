@@ -147,6 +147,60 @@ fn model_spend_fact_is_only_for_flow_install_cards_with_a_declared_cap() {
 }
 
 #[test]
+fn flow_install_carries_model_cost_nanousd_rounded_up() {
+    for (cap, expected) in [
+        (json!(0.05), 50_000_000),
+        (json!(0.07), 70_000_000),
+        (json!(0.0000011), 1_100),
+        (json!(0), 0),
+        (json!(1.5), 1_500_000_000),
+        (json!(0.0000000001), 1),
+    ] {
+        let manifest = json!({
+            "id":"review-flow","version":1,
+            "model_cost_usd":{"per_run":cap,"usd":20,"window":"1d"}
+        })
+        .to_string();
+        let card = flow(&input(&manifest, &[]), &details()).unwrap();
+        assert_eq!(
+            card["flow_install"]["model_cost_nanousd"],
+            json!(expected),
+            "per-run cap {cap}"
+        );
+        // The human-readable fact row is still present.
+        assert!(model_spend_fact(&card).is_some(), "per-run cap {cap}");
+    }
+}
+
+#[test]
+fn model_cost_nanousd_is_only_for_flow_install_cards_with_a_declared_cap() {
+    let uncapped = r#"{"id":"review-flow","version":1}"#;
+    let capped = r#"{"id":"review-flow","version":1,"model_cost_usd":{"per_run":0.05,"usd":1,"window":"1d"}}"#;
+    let copy =
+        |manifest| catalog_copy(&input(manifest, &[]), &details(), "copy-id", "Agent").unwrap();
+    assert!(
+        flow(&input(uncapped, &[]), &details()).unwrap()["flow_install"]
+            .get("model_cost_nanousd")
+            .is_none()
+    );
+    assert!(
+        copy(uncapped)["flow_install"]
+            .get("model_cost_nanousd")
+            .is_none()
+    );
+    assert_eq!(
+        copy(capped)["flow_install"]["model_cost_nanousd"],
+        json!(50_000_000)
+    );
+    assert!(
+        package(&input(capped, &[])).unwrap()["package"]
+            .get("model_cost_nanousd")
+            .is_none()
+    );
+    assert!(package(&input(capped, &[])).unwrap()["flow_install"].is_null());
+}
+
+#[test]
 fn approval_wording_describes_parameterized_schedules() {
     for (schedule, expected) in [
         (
