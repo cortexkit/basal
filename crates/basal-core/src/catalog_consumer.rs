@@ -299,10 +299,8 @@ impl Runtime {
                 "the manifest version differs from the catalog mapping",
             ));
         }
-        // Catalog activation cannot yet require a provider connection or verify
-        // that vault approval is scoped no wider than the install. Check even
-        // previously stored versions, which skip observation below.
-        if manifest.secrets.is_some() {
+        // Check even previously stored versions, which skip observation below.
+        if !self.config().catalog_secrets && manifest.secrets.is_some() {
             return Err(Error::content(
                 "secrets",
                 "catalog_secrets_unsupported: Flows that declare secrets cannot be installed \

@@ -430,14 +430,19 @@ fn reopen(
     host: Arc<dyn basal_host::Host>,
     workers: bool,
 ) -> Fixture {
+    let runtime = Config {
+        catalog_secrets: f.module.rt.config().catalog_secrets,
+        ..Fixture::config()
+    };
     drop(f.module);
-    let module = Fixture::open_with(
+    let module = Fixture::open_configured(
         &f.entorhinal.db,
         f.catalog.clone(),
         f.entorhinal.clone(),
         consent,
         host,
         workers,
+        (runtime, Arc::new(NoHooks)),
     );
     Fixture { module, ..f }
 }
@@ -1404,7 +1409,7 @@ fn catalog_copy_expired_or_refused_attempt_gets_a_new_card_at_next_generation() 
 
 #[test]
 fn catalog_copy_interrupted_update_refiles_without_an_ensure() {
-    let f = Fixture::new();
+    let f = Fixture::with_catalog_secrets();
     let mut v2 = manifest(2);
     v2["changes"] = json!("The update adds a secret for example.com.");
     f.generation(1, vec![f.version(NAME, "2.0.0", v2.clone(), "return 2;")]);

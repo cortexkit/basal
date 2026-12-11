@@ -284,44 +284,27 @@ struct Fixture {
 }
 
 impl Fixture {
+    fn config() -> Config {
+        Config {
+            clock: basal_core::Clock::manual(20_000),
+            ..Config::default()
+        }
+    }
+
     fn open(
         db: &Path,
         catalog: Arc<dyn Catalog>,
         entorhinal: Arc<Entorhinal>,
         consent: MockConsent,
     ) -> Module {
-        Self::open_with(
+        Self::open_configured(
             db,
             catalog,
             entorhinal,
             Arc::new(consent),
             Arc::new(MockHost::new()),
             false,
-        )
-    }
-
-    fn open_with(
-        db: &Path,
-        catalog: Arc<dyn Catalog>,
-        entorhinal: Arc<Entorhinal>,
-        consent: Arc<dyn basal_host::Consent>,
-        host: Arc<dyn basal_host::Host>,
-        start_workers: bool,
-    ) -> Module {
-        Self::open_configured(
-            db,
-            catalog,
-            entorhinal,
-            consent,
-            host,
-            start_workers,
-            (
-                Config {
-                    clock: basal_core::Clock::manual(20_000),
-                    ..Config::default()
-                },
-                Arc::new(NoHooks),
-            ),
+            (Self::config(), Arc::new(NoHooks)),
         )
     }
 
@@ -368,6 +351,17 @@ impl Fixture {
     }
 
     fn new() -> Self {
+        Self::new_configured(Self::config())
+    }
+
+    fn with_catalog_secrets() -> Self {
+        Self::new_configured(Config {
+            catalog_secrets: true,
+            ..Self::config()
+        })
+    }
+
+    fn new_configured(runtime: Config) -> Self {
         let dir = TestDir(basal_core::test_support::timestamp_scratch(
             "catalog-consumer",
             "store",
@@ -393,7 +387,15 @@ impl Fixture {
             status_watch: Mutex::default(),
         });
         let consent = MockConsent::new();
-        let module = Self::open(&db, catalog.clone(), entorhinal.clone(), consent.clone());
+        let module = Self::open_configured(
+            &db,
+            catalog.clone(),
+            entorhinal.clone(),
+            Arc::new(consent.clone()),
+            Arc::new(MockHost::new()),
+            false,
+            (runtime, Arc::new(NoHooks)),
+        );
         Self {
             module,
             catalog,

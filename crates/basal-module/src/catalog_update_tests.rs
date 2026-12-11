@@ -530,7 +530,7 @@ fn approve_first(f: &Fixture, peer: &CardPeer, consent: &CoreConsent) -> (String
 
 #[test]
 fn catalog_update_vault_refusal_keeps_serving_and_retries_the_next_version() {
-    let f = Fixture::new();
+    let f = Fixture::with_catalog_secrets();
     for version in [2, 3] {
         generation(
             &f,
@@ -685,7 +685,7 @@ impl Host for ScopedVaultHost {
 #[test]
 fn catalog_update_resumes_with_the_old_grant_and_retires_it_after_the_run() {
     use basal_host::subc_catalog::SubcCatalog;
-    let f = Fixture::new();
+    let f = Fixture::with_catalog_secrets();
     let v2_script =
         "return await net.fetch('https://api.example.com/data', {secret:'replacement-key'});";
     let mut v2 = stored_secret_manifest(update_manifest(2));
@@ -769,7 +769,7 @@ fn catalog_update_resumes_with_the_old_grant_and_retires_it_after_the_run() {
 #[test]
 fn catalog_update_vault_gate_uses_a_card_with_or_without_target_secrets() {
     for keeps_secret in [false, true] {
-        let f = Fixture::new();
+        let f = Fixture::with_catalog_secrets();
         let mut v2 = update_manifest(2);
         if keeps_secret {
             // Seed the bound secret before any copy can authorize these bytes.
@@ -813,7 +813,7 @@ fn catalog_update_late_answer_to_superseded_card_cleans_up_only_its_grant() {
         subc_catalog::SubcCatalog,
     };
 
-    let f = Fixture::new();
+    let f = Fixture::with_catalog_secrets();
     let mut v2 = update_manifest(2);
     v2["ops"] = json!([{"module":"mock","op":"echo"}]);
     generation(&f, 1, v2.clone(), "return 2;");
