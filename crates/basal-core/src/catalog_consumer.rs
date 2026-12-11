@@ -299,6 +299,14 @@ impl Runtime {
                 "the manifest version differs from the catalog mapping",
             ));
         }
+        // Check even previously stored versions, which skip observation below.
+        if !self.config().catalog_secrets && manifest.secrets.is_some() {
+            return Err(Error::content(
+                "secrets",
+                "catalog_secrets_unsupported: Flows that declare secrets cannot be installed \
+                 through the catalog yet. Install this flow as your own flow instead.",
+            ));
+        }
         let stored = self
             .store()
             .read(|conn| Ok(check_identity(conn, &root, &hash)))??;

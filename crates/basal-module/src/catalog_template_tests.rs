@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "../../basal-core/examples/catalog-packages/generate.rs"]
+mod catalog_packages;
+
 const LEGACY: &str = "remind-at";
 const ITEM: &str = "@cortexkit/flow-remind-at";
 const TEMPLATE: &str = "cortexkit--flow-remind-at";
@@ -98,6 +101,49 @@ fn catalog_templates_end_on_both_revocation_paths() {
         assert_eq!(error.detail.unwrap()["reason"], "revoked");
         assert_eq!(uses(&f)[1].1, "clear");
     }
+}
+
+#[test]
+fn catalog_consumer_accepts_and_installs_generated_remind_at_template() {
+    let f = Fixture::new();
+    let root = catalog_packages::root();
+    let out = f.dir.0.join("catalog-packages");
+    catalog_packages::generate(&root, &catalog_packages::revision(&root).unwrap(), &out).unwrap();
+    let dir = out.join("flow-remind-at");
+    let read = |file| std::fs::read_to_string(dir.join(file)).unwrap();
+    let (ck, manifest, script) = (read("ck.json"), read("flow.json"), read("flow.js"));
+    let version = serde_json::from_str::<Value>(&manifest).unwrap()["version"].clone();
+    let envelope: Value = serde_json::from_str(&ck).unwrap();
+    let archive = ustar(&[
+        ("ck.json", &ck),
+        ("flow.json", &manifest),
+        ("flow.js", &script),
+    ]);
+    let package = f.add_archive(ITEM, envelope["version"].as_str().unwrap(), &ck, archive);
+
+    let review = f
+        .module
+        .handle(
+            &caller(),
+            "catalog_consumer.check",
+            check_params(std::slice::from_ref(&package)),
+        )
+        .unwrap();
+    assert_eq!(review["ok"], true, "{review}");
+    assert_eq!(review["card_facts"][ITEM]["basal_id"], TEMPLATE);
+    assert_eq!(review["card_facts"][ITEM]["version"], version);
+
+    f.generation(1, vec![package]);
+    f.apply().unwrap();
+    assert_eq!(f.module.rt.catalog_progress().unwrap().acked, 1);
+    let list = f
+        .module
+        .handle(&Caller::Operator, "flow.templates", json!({}))
+        .unwrap();
+    let templates = list["templates"].as_array().unwrap();
+    assert_eq!(templates.len(), 1);
+    assert_eq!(templates[0]["name"], TEMPLATE);
+    assert_eq!(templates[0]["version"], version);
 }
 
 #[test]

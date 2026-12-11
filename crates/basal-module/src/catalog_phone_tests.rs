@@ -34,7 +34,7 @@ fn assert_hidden(module: &Module, flow: &str) {
 
 #[test]
 fn catalog_phone_vectors_match_real_handlers() {
-    let f = Fixture::new();
+    let f = Fixture::with_catalog_secrets();
     // Seed a bound declaration in the future target so the real filer can
     // exercise a vault refusal without allowing published manifests to bind secrets.
     generation(&f, 1, update_manifest(5), "return 5;");

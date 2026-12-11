@@ -121,6 +121,10 @@ pub struct Config {
     /// `install_gate_retry_max`.
     pub install_gate_retry: Duration,
     pub install_gate_retry_max: Duration,
+    /// Allow catalog flow packages to declare secrets. Enable in production
+    /// only once provider secrets require `connect_ref` and vault approval
+    /// is checked to grant no more access than the catalog install.
+    pub catalog_secrets: bool,
     pub retention: crate::retention::RetentionConfig,
 }
 
@@ -146,6 +150,7 @@ impl Default for Config {
             install_gate: crate::gate::InstallGate::Core,
             install_gate_retry: Duration::from_secs(1),
             install_gate_retry_max: Duration::from_secs(60),
+            catalog_secrets: false,
             retention: crate::retention::RetentionConfig::default(),
         }
     }
