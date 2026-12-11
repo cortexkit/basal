@@ -3,7 +3,7 @@
 //! in plain words; `structure.rs` decides which facts appear, this file only
 //! says them.
 
-use super::structure::{Event, Key, Op, Runs, Schedule, Sink};
+use super::structure::{Event, Fetch, Key, Op, Runs, Schedule, Secret, SecretSelector, Sink};
 use crate::templates::is_placeholder;
 
 /// The manifest's placeholder for the module chosen when the flow is set up.
@@ -19,6 +19,8 @@ pub(super) fn label(key: &Key) -> String {
         Key::Runs => "Runs".into(),
         Key::Reads => "Can read".into(),
         Key::ChangesData => "Can change".into(),
+        Key::Web => "Reaches the web".into(),
+        Key::Secrets => "Uses secrets".into(),
         Key::Undeclared => "Can call".into(),
         Key::Sinks => "Notifies".into(),
         Key::Setup(parameter) if parameter == "module" => "Can be set up for".into(),
@@ -147,6 +149,69 @@ pub(super) fn runs(runs: &Runs) -> Vec<String> {
 
 pub(super) fn op(op: &Op) -> String {
     format!("{} on {}", op.name, module(&op.module))
+}
+
+fn configured(value: &str) -> String {
+    value.strip_prefix("$params.").map_or_else(
+        || value.to_owned(),
+        |parameter| format!("the {parameter} it is set up with"),
+    )
+}
+
+pub(super) fn file(root: &str) -> String {
+    format!("Files under {}", configured(root))
+}
+
+pub(super) fn git(root: &str) -> String {
+    format!("Git repository at {}", configured(root))
+}
+
+fn method_list(methods: &std::collections::BTreeSet<String>) -> String {
+    let mut ordered: Vec<&str> = basal_host::builtins::net::METHODS
+        .iter()
+        .copied()
+        .filter(|method| methods.contains(*method))
+        .collect();
+    let mut other: Vec<&str> = methods
+        .iter()
+        .filter(|method| !basal_host::builtins::net::METHODS.contains(&method.as_str()))
+        .map(String::as_str)
+        .collect();
+    other.sort_unstable();
+    ordered.extend(other);
+    ordered.join(", ")
+}
+
+pub(super) fn fetch(fetch: &Fetch) -> String {
+    let host = configured(&fetch.host);
+    if fetch.methods.is_empty() {
+        format!("{host} (no methods)")
+    } else if fetch.methods.len() == basal_host::builtins::net::METHODS.len()
+        && basal_host::builtins::net::METHODS
+            .iter()
+            .all(|method| fetch.methods.contains(*method))
+    {
+        host
+    } else {
+        format!("{host} ({})", method_list(&fetch.methods))
+    }
+}
+
+pub(super) fn web_change(fetch: &Fetch) -> String {
+    format!(
+        "Web requests to {} ({})",
+        configured(&fetch.host),
+        method_list(&fetch.methods)
+    )
+}
+
+pub(super) fn secret(secret: &Secret) -> String {
+    let selector = match &secret.selector {
+        SecretSelector::Name(name) => name.clone(),
+        SecretSelector::Provider(provider) => format!("{provider} provider"),
+        SecretSelector::Credential(credential) => format!("credential {credential}"),
+    };
+    format!("{selector} for {}", secret.host)
 }
 
 pub(super) fn sink(sink: &Sink) -> String {

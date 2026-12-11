@@ -253,7 +253,12 @@ fn catalog_card_vectors_match_real_dispatch_and_sha256sums() {
         );
     }
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/catalog-card-v1");
+    let built_in_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/basal-flow-install-cards-v1.8");
     let write = std::env::var_os("BASAL_WRITE_VECTORS").is_some();
+    if write {
+        fs::create_dir_all(&built_in_dir).unwrap();
+    }
     let exchanges = exchanges();
     let mut digests = BTreeMap::new();
     for (name, exchange) in &exchanges {
@@ -262,16 +267,39 @@ fn catalog_card_vectors_match_real_dispatch_and_sha256sums() {
             assert!(!section.contains("Code hash"), "{name}: {section}");
         }
         let actual = serde_json::to_string_pretty(exchange).unwrap() + "\n";
-        let path = dir.join(name);
-        if write {
-            fs::write(&path, &actual).unwrap();
+        let replacement = match *name {
+            "preview-provider-secret.json" => Some("catalog-preview-provider-secret.json"),
+            "preview-provider-batch.json" => Some("catalog-preview-provider-batch.json"),
+            _ => None,
+        };
+        if let Some(replacement) = replacement {
+            // Keep the v1 bytes in the v1 checksum while pinning the current
+            // response in v1.8.
+            let historical = fs::read(dir.join(name)).unwrap();
+            digests.insert(*name, Sha256::digest(historical));
+            let path = built_in_dir.join(replacement);
+            if write {
+                fs::write(&path, &actual).unwrap();
+            }
+            assert_eq!(
+                fs::read_to_string(&path)
+                    .unwrap_or_else(|error| panic!("cannot read {replacement}: {error}")),
+                actual,
+                "built-in grant vector drift: {replacement}"
+            );
+        } else {
+            let path = dir.join(name);
+            if write {
+                fs::write(&path, &actual).unwrap();
+            }
+            assert_eq!(
+                fs::read_to_string(&path)
+                    .unwrap_or_else(|error| panic!("cannot read {name}: {error}")),
+                actual,
+                "handler vector drift: {name}"
+            );
+            digests.insert(*name, Sha256::digest(actual.as_bytes()));
         }
-        assert_eq!(
-            fs::read_to_string(&path).unwrap_or_else(|error| panic!("cannot read {name}: {error}")),
-            actual,
-            "handler vector drift: {name}"
-        );
-        digests.insert(*name, Sha256::digest(actual.as_bytes()));
     }
     let sums_path = dir.join("SHA256SUMS");
     let previous_sums = fs::read_to_string(&sums_path).unwrap();

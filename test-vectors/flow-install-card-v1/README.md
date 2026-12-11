@@ -12,10 +12,16 @@ The original three captures advertise card text and explanations. The following 
 - `flow-new.without-card-text.json`: new flow, without card text.
 - `flow-update.with-card-text.json`: approved flow update, with card text.
 - `flow-update.without-card-text.json`: approved flow update, without card text.
-- `flow-secrets.with-card-text.json`: flow with synthetic secret statement, with card text.
-- `flow-secrets.without-card-text.json`: flow with synthetic secret statement, without card text.
+- `flow-secrets.with-card-text.json`: checksum-only flow capture with a synthetic secret statement, with card text; its text does not include the structured built-in grant rows.
+- `flow-secrets.without-card-text.json`: the same checksum-only capture, without card text.
 - `package-v1.without-card-text.json`: first package version, without card text.
 
 These are neither requests from Basal to prefrontal nor the projections returned by Cingulate to the apps. The `card_render` tests reconstruct the inputs and compare the entire serialized parameters against these captures, changing only the expected display text: operator authors read `You`, the dry-run token fact is absent, and templates are titled `New template` or `Template update`. The captures have no global audience or parameterized schedule; separate renderer tests cover those lines. Fixed schedules still match the captures byte for byte.
 
-The capture files are unchanged. `shasum -a 256 -c SHA256SUMS` checks the recorded bytes.
+The capture files are unchanged. `shasum -a 256 -c SHA256SUMS` checks the
+recorded bytes. The two `flow-secrets` captures are checked only against those
+checksums, not against the current renderer. Current
+secret and network rows are covered in
+[`basal-flow-install-cards-v1.8`](../basal-flow-install-cards-v1.8/README.md).
+The other captures are still compared with the current renderer as described
+above.

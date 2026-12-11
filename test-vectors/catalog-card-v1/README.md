@@ -21,9 +21,9 @@ not include transport framing. All package, card, and agent IDs are synthetic.
 | `preview-alfonso.json` | Preview for a synthetic Alfonso agent; `agent_id` is in the request and facts. |
 | `register-alfonso-approved.json` | Approve only that agent's copy using the scoped facts and `agent_id`. |
 | `register-catalog.json` | Approve a single-flow package that also carries Prefrontal's `catalog` member. |
-| `preview-provider-secret.json` | Preview a named copy with a provider secret; include `needs` and the stand-in vault reply. |
+| `preview-provider-secret.json` | Checksum-only successful provider-secret preview; its text does not include the structured built-in grant rows. |
 | `preview-provider-secret-missing-connect-ref.json` | Refuse that provider preview without `connect_ref`. |
-| `preview-provider-batch.json` | Preview two flows with different providers and per-flow install IDs under one `connect_ref`. |
+| `preview-provider-batch.json` | Checksum-only successful two-provider preview; its text does not include the structured built-in grant rows. |
 | `preview-provider-batch-missing-install-id.json` | Refuse the batch and name the provider flow missing its `install_id`. |
 | `register-provider-secret.json` | Register the named copy's provider package from its catalog card, with no Basal card. |
 
@@ -37,7 +37,14 @@ Basal passes through without interpreting them. In the successful batch, each
 `statement_b64url` decodes to a synthetic JSON object containing the provider
 and the derived `flow_install_id` sent to the vault for that flow.
 
-`SHA256SUMS` covers the seventeen exchange files. Regenerate them with:
+`SHA256SUMS` covers the seventeen exchange files. The two successful provider
+previews are checked only against these checksums and are not compared with the
+current renderer. Their
+current-renderer replacements are `catalog-preview-provider-secret.json` and
+`catalog-preview-provider-batch.json` in
+[`basal-flow-install-cards-v1.8`](../basal-flow-install-cards-v1.8/README.md).
+
+Regenerate the current-renderer captures with:
 
 ```sh
 BASAL_WRITE_VECTORS=1 RUST_TEST_THREADS=1 cargo test --locked -p basal-module --test packages catalog_card::vectors::catalog_card_vectors_match_real_dispatch_and_sha256sums -- --exact

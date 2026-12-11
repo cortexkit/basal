@@ -10,7 +10,7 @@ newline; `SHA256SUMS` covers those complete files.
 | --- | --- |
 | `agent-new.json` | An agent's first `flow.install`, with an explanation and no changes. The author is a synthetic reference to the agent scope that the daemon stamps on a calling route. |
 | `agent-update-v2.json` | The same agent updates the approved flow to version 2, with a `changes` note and a comparison against version 1. |
-| `flow-secrets.json` | A flow declares two secrets. The stand-in vault returns deterministic approval statements in the `ck-secret-flow-statement/v3` format, bound to the install identity. The card carries their original base64url strings and request IDs. |
+| `flow-secrets.json` | Checksum-only capture of a flow declaring two secrets; its text does not include the structured built-in grant rows. The stand-in vault returns deterministic approval statements in the `ck-secret-flow-statement/v3` format, bound to the install identity. The card carries their original base64url strings and request IDs. |
 | `package-register.json` | Prefrontal registers a reusable template with `package.register`; basal files a `package` card. |
 | `operator-install.json` | An operator calls `flow.install`; the card identifies the operator as its author. |
 | `max-explanation.json` | An agent submits 1,500 four-byte Unicode scalar values, totaling 6,000 UTF-8 bytes. The manifest limit is 1,500 scalar values, so an 8,192-byte explanation cannot be filed. |
@@ -20,11 +20,16 @@ IDs. Its transport stand-in advertises `consent/v1`, `consent-card-explanations/
 `consent-card-text/v1` and `consent-no-expiry/v1` for Cingulate. It does not call
 live modules or execute the scripts' scheduled fires.
 
-Regenerate from the repository root:
+Regenerate the current-renderer captures from the repository root:
 
 ```sh
 BASAL_WRITE_VECTORS=1 cargo test --locked -p basal-module --test install_card_vectors
 ```
 
-Run the same command without `BASAL_WRITE_VECTORS` to check the files byte for
-byte and verify `SHA256SUMS`.
+Regeneration does not rewrite `flow-secrets.json`; the test checks it only
+against `SHA256SUMS`, not against the current renderer. Its replacement is
+`secret.json` in
+[`basal-flow-install-cards-v1.8`](../basal-flow-install-cards-v1.8/README.md).
+
+Run the same command without `BASAL_WRITE_VECTORS` to check the current-renderer
+files byte for byte and verify all recorded checksums.

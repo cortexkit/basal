@@ -1,0 +1,126 @@
+{
+  "method": "consent.request",
+  "params": {
+    "args_digest": "e74326eda2f557e3403c9b8dba29446ef7743c539d968ea3de37c972892968a3",
+    "binding": {
+      "attempt": 1,
+      "code_hash": "e74326eda2f557e3403c9b8dba29446ef7743c539d968ea3de37c972892968a3",
+      "flow_id": "sample-net",
+      "version": 2
+    },
+    "changes": {
+      "label": "What changed",
+      "text": "Uses the API host for release notes."
+    },
+    "comparison": {
+      "against": "version 1, which you approved",
+      "note": "Uses the API host for release notes.",
+      "rows": [
+        {
+          "before": "github.com (GET, HEAD)",
+          "change": "removed",
+          "label": "Reaches the web"
+        },
+        {
+          "after": "api.github.com (GET)",
+          "change": "added",
+          "label": "Reaches the web"
+        }
+      ]
+    },
+    "dedup_key": "flow_install:sample-net:2:1:e74326eda2f557e3403c9b8dba29446ef7743c539d968ea3de37c972892968a3",
+    "default": "decline",
+    "dry_run_text": {
+      "problems": [],
+      "summary": "In the last 24 hours it would have run 24 times, every hour; the dry run tried the newest 0.",
+      "would": []
+    },
+    "explanation": {
+      "label": "What it does",
+      "text": "Fetches release notes from GitHub."
+    },
+    "facts": [
+      {
+        "label": "Code hash",
+        "value": "e74326eda2f557e3403c9b8dba29446ef7743c539d968ea3de37c972892968a3"
+      },
+      {
+        "label": "Flow",
+        "value": "sample-net"
+      },
+      {
+        "label": "Version",
+        "value": "2"
+      },
+      {
+        "label": "Author",
+        "value": "Sample Agent (verified)"
+      }
+    ],
+    "flow_install": {
+      "author": {
+        "scope": "scope-of-ag_vector_sample"
+      },
+      "code_hash": "e74326eda2f557e3403c9b8dba29446ef7743c539d968ea3de37c972892968a3",
+      "dry_run_summary": {
+        "mode": "capture",
+        "partial": false,
+        "runs": [],
+        "warnings": [],
+        "window": {
+          "capped": true,
+          "covered": null,
+          "due_times_in_window": 24,
+          "due_times_is_lower_bound": false,
+          "kind": "schedule",
+          "replayed": 0,
+          "requested": {
+            "from": "2026-04-30T00:00:00Z",
+            "to": "2026-05-01T00:00:00Z"
+          }
+        }
+      },
+      "flow_id": "sample-net",
+      "manifest_json": "{\"changes\":\"Uses the API host for release notes.\",\"explanation\":\"Fetches release notes from GitHub.\",\"id\":\"sample-net\",\"net\":{\"fetch\":[{\"host\":\"api.github.com\",\"methods\":[\"GET\"]}]},\"purpose\":\"Review releases\",\"trigger\":{\"schedule\":{\"interval\":\"1h\"}},\"version\":2}",
+      "placement": null,
+      "script": "return 1;",
+      "token_usage": {
+        "cache_read": 0,
+        "cache_write": 0,
+        "fresh_input": 0,
+        "output": 0,
+        "window": "1d"
+      },
+      "version": 2,
+      "warnings": []
+    },
+    "kind": "flow_install",
+    "late_execution": "notify_only",
+    "material_damage": false,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "approve",
+        "label": "Approve"
+      },
+      {
+        "effect": "decline",
+        "id": "decline",
+        "label": "Decline"
+      }
+    ],
+    "prompt": "Update sample net to version 2?",
+    "source": {
+      "language": "javascript",
+      "text": "return 1;"
+    },
+    "target": {
+      "kind": "flow",
+      "label": "sample-net v2"
+    },
+    "title": "Flow update",
+    "urgency": "normal"
+  },
+  "provider": "cingulate"
+}

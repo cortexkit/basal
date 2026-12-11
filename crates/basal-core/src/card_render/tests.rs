@@ -327,6 +327,18 @@ fn package_requests_match_handler_captures_with_template_titles() {
     }
 }
 
+fn historical_capture_matches_sha256sums(name: &str, capture: &str) {
+    use sha2::{Digest, Sha256};
+
+    let checksum = format!("{:x}  {name}", Sha256::digest(capture.as_bytes()));
+    assert!(
+        include_str!("../../../../test-vectors/flow-install-card-v1/SHA256SUMS")
+            .lines()
+            .any(|line| line == checksum),
+        "historical capture does not match SHA256SUMS: {name}"
+    );
+}
+
 #[test]
 fn flow_requests_match_handler_captures_with_updated_facts() {
     const V1: &str = r#"{"explanation":"Reads the clock once an hour and changes nothing.","id":"review-flow","purpose":"Review the clock.","sinks":[{"agent":"ag_test","digest_max":"piggyback"}],"trigger":{"schedule":{"interval":"1h"}},"version":1}"#;
@@ -469,19 +481,22 @@ fn flow_requests_match_handler_captures_with_updated_facts() {
             secrets: if is_secret { &secret } else { &[] },
             ..details()
         };
+        if is_secret {
+            // The v1 secret captures are checksum-only; current rendering is covered by v1.8.
+            let name = if has_card_text {
+                "flow-secrets.with-card-text.json"
+            } else {
+                "flow-secrets.without-card-text.json"
+            };
+            historical_capture_matches_sha256sums(name, capture);
+            continue;
+        }
         let rendered = flow(&input, &details).unwrap();
-        let mut expected = capture.replacen(
+        let expected = capture.replacen(
             r#"{"label":"Author","value":"operator"}"#,
             r#"{"label":"Author","value":"You"}"#,
             1,
         );
-        if is_secret {
-            expected = expected.replacen(
-                r#",{"label":"Dry run tokens","value":"0 cache_read tokens and 0 cache_write tokens and 0 fresh_input tokens and 0 output tokens"}"#,
-                "",
-                1,
-            );
-        }
         assert_eq!(
             rendered,
             serde_json::from_str::<Value>(&expected).unwrap(),
@@ -695,5 +710,136 @@ fn missing_events_and_op_effects_come_from_the_daemon_catalog() {
         rows.iter().any(
             |row| row["value"].as_str().unwrap().contains("module-2") && row["label"] != "Runs"
         )
+    );
+}
+
+fn capability_row<'a>(card: &'a Value, label: &str) -> &'a str {
+    card["capabilities"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["label"] == label)
+        .unwrap_or_else(|| panic!("missing {label} row in {card}"))["value"]
+        .as_str()
+        .unwrap()
+}
+
+#[test]
+fn built_in_web_grants_show_hosts_methods_and_data_changes() {
+    let mut value = manifest(1);
+    value["net"] = json!({"fetch":[
+        {"host":"github.com"},
+        {"host":"api.example.com","methods":["GET"]},
+        {"host":"all.example.com","methods":basal_host::builtins::net::METHODS}
+    ]});
+    let card = flow(&input(&value.to_string(), &[]), &details()).unwrap();
+
+    let web = capability_row(&card, "Reaches the web");
+    assert_eq!(web.lines().count(), 3);
+    assert!(web.contains("github.com (GET, HEAD)"));
+    assert!(web.contains("api.example.com (GET)"));
+    assert!(web.lines().any(|line| line == "all.example.com"));
+    assert_eq!(capability_row(&card, "Can read"), "Nothing");
+    assert_eq!(
+        capability_row(&card, "Can change"),
+        "Web requests to all.example.com (POST, PUT, PATCH, DELETE)"
+    );
+}
+
+#[test]
+fn built_in_web_host_changes_appear_in_update_comparisons() {
+    let prior = json!({
+        "id":"review-flow","version":1,"trigger":{"schedule":{"interval":"1h"}},
+        "net":{"fetch":[{"host":"github.com"}]}
+    })
+    .to_string();
+    let current = json!({
+        "id":"review-flow","version":2,"trigger":{"schedule":{"interval":"1h"}},
+        "net":{"fetch":[{"host":"api.github.com","methods":["GET"]}]}
+    })
+    .to_string();
+    let mut input = input(&current, &[]);
+    input.history = History {
+        has_earlier_version: true,
+        approved: Some(Version {
+            manifest_json: &prior,
+            script: SCRIPT,
+        }),
+    };
+
+    let card = flow(&input, &details()).unwrap();
+    assert_eq!(
+        card["comparison"]["rows"],
+        json!([
+            {"label":"Reaches the web","change":"removed","before":"github.com (GET, HEAD)"},
+            {"label":"Reaches the web","change":"added","after":"api.github.com (GET)"}
+        ])
+    );
+}
+
+#[test]
+fn built_in_file_grants_separate_read_and_write_roots() {
+    let mut value = manifest(1);
+    value["fs"] = json!({"read":["/srv/input"],"write":["/srv/output"]});
+    let card = flow(&input(&value.to_string(), &[]), &details()).unwrap();
+
+    assert_eq!(capability_row(&card, "Can read"), "Files under /srv/input");
+    assert_eq!(
+        capability_row(&card, "Can change"),
+        "Files under /srv/output"
+    );
+}
+
+#[test]
+fn built_in_git_grants_separate_read_and_write_repositories() {
+    let mut value = manifest(1);
+    value["git"] = json!({"read":["/srv/repo"],"write":["/srv/other-repo"]});
+    let card = flow(&input(&value.to_string(), &[]), &details()).unwrap();
+
+    assert_eq!(
+        capability_row(&card, "Can read"),
+        "Git repository at /srv/repo"
+    );
+    assert_eq!(
+        capability_row(&card, "Can change"),
+        "Git repository at /srv/other-repo"
+    );
+}
+
+#[test]
+fn built_in_secret_grants_name_each_selector_and_target_host() {
+    let mut value = manifest(1);
+    value["secrets"] = json!([
+        {"name":"inventory-token","target":{"scheme":"https","host":"service.test","path":"/inventory"},"methods":["GET"]},
+        {"provider":"github","target":{"scheme":"https","host":"api.github.com","path":"/repos"},"methods":["GET"]},
+        {"credential":"signin:example","target":{"origin":"https://login.example.com"}}
+    ]);
+    let card = flow(&input(&value.to_string(), &[]), &details()).unwrap();
+
+    let secrets = capability_row(&card, "Uses secrets");
+    assert_eq!(secrets.lines().count(), 3);
+    assert!(secrets.contains("inventory-token for service.test"));
+    assert!(secrets.contains("github provider for api.github.com"));
+    assert!(secrets.contains("credential signin:example for login.example.com"));
+}
+
+#[test]
+fn built_in_template_grants_name_the_configured_parameter() {
+    let mut value = manifest(1);
+    value["fs"] = json!({"read":["$params.source"],"write":["$params.destination"]});
+    value["git"] = json!({"read":["$params.repo"]});
+    value["net"] = json!({"fetch":[{"host":"$params.site","methods":["GET"]}]});
+    let card = package(&input(&value.to_string(), &[])).unwrap();
+
+    let reads = capability_row(&card, "Can read");
+    assert!(reads.contains("Files under the source it is set up with"));
+    assert!(reads.contains("Git repository at the repo it is set up with"));
+    assert_eq!(
+        capability_row(&card, "Can change"),
+        "Files under the destination it is set up with"
+    );
+    assert_eq!(
+        capability_row(&card, "Reaches the web"),
+        "the site it is set up with (GET)"
     );
 }

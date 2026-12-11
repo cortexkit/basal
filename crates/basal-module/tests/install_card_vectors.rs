@@ -282,6 +282,83 @@ fn filed_install_requests_show_declared_model_spend() {
     compare_vectors("basal-flow-install-cards-v1.7", vectors);
 }
 
+fn secrets_manifest() -> Value {
+    let mut secrets = manifest(
+        "sample-vault",
+        "Review service status",
+        "Reads inventory and service status using scoped API keys.",
+    );
+    secrets["net"] = json!({"fetch":[{"host":"service.test","methods":["GET"]}]});
+    secrets["secrets"] = json!([
+        {"name":"inventory-token","target":{"scheme":"https","host":"service.test","path":"/inventory"},"methods":["GET"]},
+        {"name":"status-token","target":{"scheme":"https","host":"service.test","path":"/status"},"methods":["GET"]},
+    ]);
+    secrets
+}
+
+#[test]
+fn filed_install_requests_show_built_in_grants() {
+    let wire = Arc::new(Wire::default());
+    let f = fixture(&wire, Some(AGENT_NAME));
+    let agent = common::agent(AGENT_ID);
+
+    let mut net = manifest(
+        "sample-net",
+        "Review releases",
+        "Fetches release notes from GitHub.",
+    );
+    net["net"] = json!({"fetch":[{"host":"github.com"}]});
+    let reply = install(&f, &agent, &net, SCRIPT);
+    let net_new = wire.take_request();
+    let hash = basal_core::ids::code_hash(SCRIPT, &net.to_string());
+    f.module
+        .rt
+        .approve("sample-net", 1, &hash, reply["card_id"].as_str().unwrap())
+        .unwrap();
+    net["version"] = json!(2);
+    net["changes"] = json!("Uses the API host for release notes.");
+    net["net"] = json!({"fetch":[{"host":"api.github.com","methods":["GET"]}]});
+    install(&f, &agent, &net, SCRIPT);
+    let net_update = wire.take_request();
+
+    let mut files = manifest(
+        "sample-files",
+        "Maintain notes",
+        "Reads and writes notes under the selected home directory.",
+    );
+    files["fs"] = json!({"read":["~"],"write":["~"]});
+    install(&f, &agent, &files, SCRIPT);
+    let files = wire.take_request();
+
+    let mut git = manifest(
+        "sample-git",
+        "Review a repository",
+        "Reads repository history under the selected home directory.",
+    );
+    git["git"] = json!({"read":["~"]});
+    install(&f, &agent, &git, SCRIPT);
+    let git = wire.take_request();
+
+    let secrets = secrets_manifest();
+    install(&f, &agent, &secrets, SCRIPT);
+    let secrets = wire.take_request();
+
+    compare_vectors_with_additional(
+        "basal-flow-install-cards-v1.8",
+        [
+            ("net.json", net_new),
+            ("net-update-v2.json", net_update),
+            ("fs-read-write.json", files),
+            ("git-read.json", git),
+            ("secret.json", secrets),
+        ],
+        &[
+            "catalog-preview-provider-secret.json",
+            "catalog-preview-provider-batch.json",
+        ],
+    );
+}
+
 fn check_install_vectors(wire: Wire, directory: &str, presence: bool) {
     let wire = Arc::new(wire);
     let f = fixture(&wire, Some(AGENT_NAME));
@@ -314,16 +391,7 @@ fn check_install_vectors(wire: Wire, directory: &str, presence: bool) {
     assert_eq!(update["params"]["binding"]["version"], 2);
     assert_eq!(update["params"]["changes"]["text"], manifest_v1["changes"]);
 
-    let mut secrets = manifest(
-        "sample-vault",
-        "Review service status",
-        "Reads inventory and service status using scoped API keys.",
-    );
-    secrets["net"] = json!({"fetch":[{"host":"service.test","methods":["GET"]}]});
-    secrets["secrets"] = json!([
-        {"name":"inventory-token","target":{"scheme":"https","host":"service.test","path":"/inventory"},"methods":["GET"]},
-        {"name":"status-token","target":{"scheme":"https","host":"service.test","path":"/status"},"methods":["GET"]},
-    ]);
+    let secrets = secrets_manifest();
     let reply = install(&f, &agent, &secrets, SCRIPT);
     let secret_flow = wire.take_request();
     let payload = &secret_flow["params"]["flow_install"];
@@ -392,24 +460,60 @@ fn check_install_vectors(wire: Wire, directory: &str, presence: bool) {
             "{name}"
         );
     }
-    compare_vectors(directory, vectors);
+    compare_vectors_with_history(directory, vectors, &["flow-secrets.json"]);
 }
 
 fn compare_vectors<const N: usize>(directory: &str, vectors: [(&str, Value); N]) {
+    compare_vectors_inner(directory, vectors, &[], &[]);
+}
+
+fn compare_vectors_with_history<const N: usize>(
+    directory: &str,
+    vectors: [(&str, Value); N],
+    historical: &[&str],
+) {
+    // Checksum-only cards contribute their bytes to SHA256SUMS but are not
+    // compared with the current renderer's output.
+    compare_vectors_inner(directory, vectors, historical, &[]);
+}
+
+fn compare_vectors_with_additional<const N: usize>(
+    directory: &str,
+    vectors: [(&str, Value); N],
+    additional: &[&str],
+) {
+    compare_vectors_inner(directory, vectors, &[], additional);
+}
+
+fn compare_vectors_inner<const N: usize>(
+    directory: &str,
+    vectors: [(&str, Value); N],
+    historical: &[&str],
+    additional: &[&str],
+) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../test-vectors")
         .join(directory);
     let write = std::env::var("BASAL_WRITE_VECTORS").as_deref() == Ok("1");
     let mut checksums = String::new();
     for (name, request) in vectors {
-        let bytes = format!("{}\n", serde_json::to_string_pretty(&request).unwrap());
-        writeln!(
-            &mut checksums,
-            "{:x}  {name}",
-            Sha256::digest(bytes.as_bytes())
-        )
-        .unwrap();
-        write_or_check(&dir.join(name), bytes.as_bytes(), write);
+        let path = dir.join(name);
+        let bytes = if historical.contains(&name) {
+            std::fs::read(&path)
+                .unwrap_or_else(|error| panic!("read historical {}: {error}", path.display()))
+        } else {
+            let bytes =
+                format!("{}\n", serde_json::to_string_pretty(&request).unwrap()).into_bytes();
+            write_or_check(&path, &bytes, write);
+            bytes
+        };
+        writeln!(&mut checksums, "{:x}  {name}", Sha256::digest(bytes)).unwrap();
+    }
+    for &name in additional {
+        let path = dir.join(name);
+        let bytes = std::fs::read(&path)
+            .unwrap_or_else(|error| panic!("read additional {}: {error}", path.display()));
+        writeln!(&mut checksums, "{:x}  {name}", Sha256::digest(bytes)).unwrap();
     }
     write_or_check(&dir.join("SHA256SUMS"), checksums.as_bytes(), write);
 }

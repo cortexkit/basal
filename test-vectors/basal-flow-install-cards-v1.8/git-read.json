@@ -1,0 +1,126 @@
+{
+  "method": "consent.request",
+  "params": {
+    "args_digest": "30b175310abe4ec27ce84c42b80918c6d0bd368e3a247619757b6c48536e406b",
+    "binding": {
+      "attempt": 1,
+      "code_hash": "30b175310abe4ec27ce84c42b80918c6d0bd368e3a247619757b6c48536e406b",
+      "flow_id": "sample-git",
+      "version": 1
+    },
+    "capabilities": {
+      "rows": [
+        {
+          "label": "Runs",
+          "value": "Every hour"
+        },
+        {
+          "label": "Can read",
+          "value": "Git repository at ~"
+        },
+        {
+          "label": "Can change",
+          "value": "Nothing"
+        },
+        {
+          "label": "Notifies",
+          "value": "Nothing"
+        }
+      ]
+    },
+    "dedup_key": "flow_install:sample-git:1:1:30b175310abe4ec27ce84c42b80918c6d0bd368e3a247619757b6c48536e406b",
+    "default": "decline",
+    "dry_run_text": {
+      "problems": [],
+      "summary": "In the last 24 hours it would have run 24 times, every hour; the dry run tried the newest 0.",
+      "would": []
+    },
+    "explanation": {
+      "label": "What it does",
+      "text": "Reads repository history under the selected home directory."
+    },
+    "facts": [
+      {
+        "label": "Code hash",
+        "value": "30b175310abe4ec27ce84c42b80918c6d0bd368e3a247619757b6c48536e406b"
+      },
+      {
+        "label": "Flow",
+        "value": "sample-git"
+      },
+      {
+        "label": "Version",
+        "value": "1"
+      },
+      {
+        "label": "Author",
+        "value": "Sample Agent (verified)"
+      }
+    ],
+    "flow_install": {
+      "author": {
+        "scope": "scope-of-ag_vector_sample"
+      },
+      "code_hash": "30b175310abe4ec27ce84c42b80918c6d0bd368e3a247619757b6c48536e406b",
+      "dry_run_summary": {
+        "mode": "capture",
+        "partial": false,
+        "runs": [],
+        "warnings": [],
+        "window": {
+          "capped": true,
+          "covered": null,
+          "due_times_in_window": 24,
+          "due_times_is_lower_bound": false,
+          "kind": "schedule",
+          "replayed": 0,
+          "requested": {
+            "from": "2026-04-30T00:00:00Z",
+            "to": "2026-05-01T00:00:00Z"
+          }
+        }
+      },
+      "flow_id": "sample-git",
+      "manifest_json": "{\"explanation\":\"Reads repository history under the selected home directory.\",\"git\":{\"read\":[\"~\"]},\"id\":\"sample-git\",\"purpose\":\"Review a repository\",\"trigger\":{\"schedule\":{\"interval\":\"1h\"}},\"version\":1}",
+      "placement": null,
+      "script": "return 1;",
+      "token_usage": {
+        "cache_read": 0,
+        "cache_write": 0,
+        "fresh_input": 0,
+        "output": 0,
+        "window": "1d"
+      },
+      "version": 1,
+      "warnings": []
+    },
+    "kind": "flow_install",
+    "late_execution": "notify_only",
+    "material_damage": false,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "approve",
+        "label": "Approve"
+      },
+      {
+        "effect": "decline",
+        "id": "decline",
+        "label": "Decline"
+      }
+    ],
+    "prompt": "Install sample git?",
+    "source": {
+      "language": "javascript",
+      "text": "return 1;"
+    },
+    "target": {
+      "kind": "flow",
+      "label": "sample-git v1"
+    },
+    "title": "New flow",
+    "urgency": "normal"
+  },
+  "provider": "cingulate"
+}

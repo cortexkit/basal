@@ -1,0 +1,126 @@
+{
+  "method": "consent.request",
+  "params": {
+    "args_digest": "08683989564e4e787a6e6e5263b772ae98af1d74f8a281dc49c9db2f3389fcf5",
+    "binding": {
+      "attempt": 1,
+      "code_hash": "08683989564e4e787a6e6e5263b772ae98af1d74f8a281dc49c9db2f3389fcf5",
+      "flow_id": "sample-files",
+      "version": 1
+    },
+    "capabilities": {
+      "rows": [
+        {
+          "label": "Runs",
+          "value": "Every hour"
+        },
+        {
+          "label": "Can read",
+          "value": "Files under ~"
+        },
+        {
+          "label": "Can change",
+          "value": "Files under ~"
+        },
+        {
+          "label": "Notifies",
+          "value": "Nothing"
+        }
+      ]
+    },
+    "dedup_key": "flow_install:sample-files:1:1:08683989564e4e787a6e6e5263b772ae98af1d74f8a281dc49c9db2f3389fcf5",
+    "default": "decline",
+    "dry_run_text": {
+      "problems": [],
+      "summary": "In the last 24 hours it would have run 24 times, every hour; the dry run tried the newest 0.",
+      "would": []
+    },
+    "explanation": {
+      "label": "What it does",
+      "text": "Reads and writes notes under the selected home directory."
+    },
+    "facts": [
+      {
+        "label": "Code hash",
+        "value": "08683989564e4e787a6e6e5263b772ae98af1d74f8a281dc49c9db2f3389fcf5"
+      },
+      {
+        "label": "Flow",
+        "value": "sample-files"
+      },
+      {
+        "label": "Version",
+        "value": "1"
+      },
+      {
+        "label": "Author",
+        "value": "Sample Agent (verified)"
+      }
+    ],
+    "flow_install": {
+      "author": {
+        "scope": "scope-of-ag_vector_sample"
+      },
+      "code_hash": "08683989564e4e787a6e6e5263b772ae98af1d74f8a281dc49c9db2f3389fcf5",
+      "dry_run_summary": {
+        "mode": "capture",
+        "partial": false,
+        "runs": [],
+        "warnings": [],
+        "window": {
+          "capped": true,
+          "covered": null,
+          "due_times_in_window": 24,
+          "due_times_is_lower_bound": false,
+          "kind": "schedule",
+          "replayed": 0,
+          "requested": {
+            "from": "2026-04-30T00:00:00Z",
+            "to": "2026-05-01T00:00:00Z"
+          }
+        }
+      },
+      "flow_id": "sample-files",
+      "manifest_json": "{\"explanation\":\"Reads and writes notes under the selected home directory.\",\"fs\":{\"read\":[\"~\"],\"write\":[\"~\"]},\"id\":\"sample-files\",\"purpose\":\"Maintain notes\",\"trigger\":{\"schedule\":{\"interval\":\"1h\"}},\"version\":1}",
+      "placement": null,
+      "script": "return 1;",
+      "token_usage": {
+        "cache_read": 0,
+        "cache_write": 0,
+        "fresh_input": 0,
+        "output": 0,
+        "window": "1d"
+      },
+      "version": 1,
+      "warnings": []
+    },
+    "kind": "flow_install",
+    "late_execution": "notify_only",
+    "material_damage": false,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "approve",
+        "label": "Approve"
+      },
+      {
+        "effect": "decline",
+        "id": "decline",
+        "label": "Decline"
+      }
+    ],
+    "prompt": "Install sample files?",
+    "source": {
+      "language": "javascript",
+      "text": "return 1;"
+    },
+    "target": {
+      "kind": "flow",
+      "label": "sample-files v1"
+    },
+    "title": "New flow",
+    "urgency": "normal"
+  },
+  "provider": "cingulate"
+}

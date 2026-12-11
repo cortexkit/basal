@@ -34,6 +34,25 @@ pub(super) struct Op {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Fetch {
+    pub host: String,
+    pub methods: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum SecretSelector {
+    Name(String),
+    Provider(String),
+    Credential(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Secret {
+    pub selector: SecretSelector,
+    pub host: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Sink {
     pub kind: Option<String>,
     pub agent: Option<String>,
@@ -42,14 +61,22 @@ pub(super) struct Sink {
     pub break_through: bool,
 }
 
-/// Approval facts contain no display text. Catalog declarations determine effects,
-/// and missing declarations remain unknown rather than being inferred from names.
+/// Approval facts contain no display text. Catalog declarations determine module-op
+/// effects, while built-in grants come directly from the manifest. Missing catalog
+/// declarations remain unknown rather than being inferred from names.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct FlowCardFacts {
     pub runs: Runs,
     pub reads: BTreeSet<Op>,
     pub changes_data: BTreeSet<Op>,
     pub undeclared: BTreeSet<Op>,
+    pub file_reads: BTreeSet<String>,
+    pub file_writes: BTreeSet<String>,
+    pub git_reads: BTreeSet<String>,
+    pub git_writes: BTreeSet<String>,
+    pub fetches: BTreeSet<Fetch>,
+    pub web_changes: BTreeSet<Fetch>,
+    pub secrets: BTreeSet<Secret>,
     pub setup_modules: BTreeMap<String, BTreeSet<String>>,
     pub sinks: BTreeSet<Sink>,
     pub script_hash: Option<String>,
@@ -65,6 +92,25 @@ const INDIVIDUAL_WARNINGS: usize = 3;
 
 fn string(value: &Value, key: &str) -> Option<String> {
     value[key].as_str().map(str::to_owned)
+}
+
+fn string_set(value: Option<&Value>) -> BTreeSet<String> {
+    value
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn secret_host(secret: &Value) -> Option<String> {
+    if let Some(host) = string(&secret["target"], "host") {
+        return Some(host);
+    }
+    let origin = string(&secret["target"], "origin")?;
+    let host = origin.strip_prefix("https://").unwrap_or(&origin);
+    Some(host.strip_suffix(":443").unwrap_or(host).to_owned())
 }
 
 fn catalog_module<'a>(catalog: &'a [Value], module: &str) -> Option<&'a Value> {
@@ -100,6 +146,10 @@ impl FlowCardFacts {
     pub(super) fn extract(manifest: &Value, script: Option<&str>, catalog: &[Value]) -> Self {
         let mut facts = Self {
             script_hash: script.map(|script| blake3::hash(script.as_bytes()).to_hex().to_string()),
+            file_reads: string_set(manifest.pointer("/fs/read")),
+            file_writes: string_set(manifest.pointer("/fs/write")),
+            git_reads: string_set(manifest.pointer("/git/read")),
+            git_writes: string_set(manifest.pointer("/git/write")),
             ..Self::default()
         };
         // Older templates select a module in the script and list literal modules
@@ -160,6 +210,59 @@ impl FlowCardFacts {
             }
             .insert(op);
         }
+        for fetch in manifest
+            .pointer("/net/fetch")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(host) = string(fetch, "host") else {
+                continue;
+            };
+            let methods = fetch["methods"].as_array().map_or_else(
+                || {
+                    basal_host::builtins::net::DEFAULT_METHODS
+                        .iter()
+                        .map(|method| (*method).to_owned())
+                        .collect()
+                },
+                |methods| {
+                    methods
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                },
+            );
+            let fetch = Fetch { host, methods };
+            let changes: BTreeSet<String> = fetch
+                .methods
+                .iter()
+                .filter(|method| !matches!(method.as_str(), "GET" | "HEAD"))
+                .cloned()
+                .collect();
+            if !changes.is_empty() {
+                facts.web_changes.insert(Fetch {
+                    host: fetch.host.clone(),
+                    methods: changes,
+                });
+            }
+            facts.fetches.insert(fetch);
+        }
+        for secret in manifest["secrets"].as_array().into_iter().flatten() {
+            let selector = if let Some(name) = string(secret, "name") {
+                SecretSelector::Name(name)
+            } else if let Some(provider) = string(secret, "provider") {
+                SecretSelector::Provider(provider)
+            } else if let Some(credential) = string(secret, "credential") {
+                SecretSelector::Credential(credential)
+            } else {
+                continue;
+            };
+            if let Some(host) = secret_host(secret) {
+                facts.secrets.insert(Secret { selector, host });
+            }
+        }
         for sink in manifest["sinks"].as_array().into_iter().flatten() {
             facts.sinks.insert(Sink {
                 kind: string(sink, "kind"),
@@ -197,6 +300,8 @@ pub(super) enum Key {
     Runs,
     Reads,
     ChangesData,
+    Web,
+    Secrets,
     Undeclared,
     Sinks,
     Setup(String),
@@ -221,6 +326,11 @@ impl Scalar {
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Member {
     Op(Op),
+    File(String),
+    Git(String),
+    Fetch(Fetch),
+    WebChange(Fetch),
+    Secret(Secret),
     Sink(Sink),
 }
 
@@ -228,6 +338,11 @@ impl Member {
     fn words(&self) -> String {
         match self {
             Self::Op(op) => words::op(op),
+            Self::File(root) => words::file(root),
+            Self::Git(root) => words::git(root),
+            Self::Fetch(fetch) => words::fetch(fetch),
+            Self::WebChange(fetch) => words::web_change(fetch),
+            Self::Secret(secret) => words::secret(secret),
             Self::Sink(sink) => words::sink(sink),
         }
     }
@@ -245,11 +360,28 @@ impl FlowCardFacts {
             (Key::Runs, Content::Scalar(Scalar::Runs(self.runs.clone()))),
             (
                 Key::Reads,
-                Content::Set(self.reads.iter().cloned().map(Member::Op).collect()),
+                Content::Set(
+                    self.reads
+                        .iter()
+                        .cloned()
+                        .map(Member::Op)
+                        .chain(self.file_reads.iter().cloned().map(Member::File))
+                        .chain(self.git_reads.iter().cloned().map(Member::Git))
+                        .collect(),
+                ),
             ),
             (
                 Key::ChangesData,
-                Content::Set(self.changes_data.iter().cloned().map(Member::Op).collect()),
+                Content::Set(
+                    self.changes_data
+                        .iter()
+                        .cloned()
+                        .map(Member::Op)
+                        .chain(self.file_writes.iter().cloned().map(Member::File))
+                        .chain(self.git_writes.iter().cloned().map(Member::Git))
+                        .chain(self.web_changes.iter().cloned().map(Member::WebChange))
+                        .collect(),
+                ),
             ),
             (
                 Key::Sinks,
@@ -257,6 +389,18 @@ impl FlowCardFacts {
             ),
             (Key::Script, Content::Script(self.script_hash.clone())),
         ]);
+        if !self.fetches.is_empty() {
+            content.insert(
+                Key::Web,
+                Content::Set(self.fetches.iter().cloned().map(Member::Fetch).collect()),
+            );
+        }
+        if !self.secrets.is_empty() {
+            content.insert(
+                Key::Secrets,
+                Content::Set(self.secrets.iter().cloned().map(Member::Secret).collect()),
+            );
+        }
         if !self.undeclared.is_empty() {
             content.insert(
                 Key::Undeclared,
