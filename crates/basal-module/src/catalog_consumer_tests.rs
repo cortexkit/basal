@@ -1698,6 +1698,19 @@ fn catalog_consumer_restarts_after_commit_and_retries_only_the_ack() {
     assert_eq!(acknowledgements[0], acknowledgements[1]);
 }
 
+fn vector_checksum(directory: &str, name: &str) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors")
+        .join(directory);
+    let bytes = std::fs::read(dir.join(name)).unwrap();
+    let checksum = format!("{}  {name}", wire::sha256(&bytes));
+    let sums = std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
+    assert!(
+        sums.lines().any(|line| line == checksum),
+        "{directory}/{name} does not match SHA256SUMS"
+    );
+}
+
 fn vector(name: &str, value: &Value) {
     let text = format!("{}\n", serde_json::to_string_pretty(value).unwrap());
     if let Some(dir) = std::env::var_os("BASAL_RECORD_CATALOG_VECTORS") {
@@ -1705,10 +1718,22 @@ fn vector(name: &str, value: &Value) {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(name), text).unwrap();
     } else {
+        if name == "check-reply.json" {
+            vector_checksum("catalog-flows-v1", name);
+        }
+        let directory = if name == "check-reply.json" {
+            "catalog-flows-v1.1"
+        } else {
+            "catalog-flows-v1"
+        };
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-vectors/catalog-flows-v1")
+            .join("../../test-vectors")
+            .join(directory)
             .join(name);
         assert_eq!(std::fs::read_to_string(path).unwrap(), text, "{name}");
+        if name == "check-reply.json" {
+            vector_checksum("catalog-flows-v1.1", name);
+        }
     }
 }
 

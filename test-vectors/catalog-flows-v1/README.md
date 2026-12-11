@@ -19,3 +19,8 @@ reserves a second card, approves it, then applies an install generation that
 drops the package. The `ensured` sample has sequence 4 because reserving the
 second card produces another `pending` event at sequence 3. Replaying a
 generation or retrying a card send does not create another event.
+
+`check-reply.json` is checksum-only for the current renderer; its card section
+does not include the structured built-in grant rows. The current-renderer
+capture is [`catalog-flows-v1.1/check-reply.json`](../catalog-flows-v1.1/check-reply.json).
+The other samples in this directory retain their existing handler comparisons.
