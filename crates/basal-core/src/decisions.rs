@@ -72,11 +72,11 @@ pub const CHECK_NOW: &str = "check_now";
 pub const KEEP_DISABLED: &str = "keep_disabled";
 
 /// The grant-loss card's no-answer line. The apps show it in place of their
-/// "If you don't answer: <default>" line, so it is a whole sentence and names
-/// the module the way the card's byline does. It differs from the default
-/// because an expired card keeps Basal checking; only "Keep disabled" stops it.
+/// "If you don't answer: <default>" line, so it is a whole sentence and uses
+/// Basal's product name. It differs from the default because an expired card
+/// keeps Automations checking; only "Keep disabled" stops it.
 const GRANT_LOST_NO_ANSWER: &str =
-    "If you don't answer, Basal keeps checking in the background and changes nothing.";
+    "If you don't answer, Automations keeps checking in the background and changes nothing.";
 
 fn option(id: &str, label: &str, decline: bool) -> DecisionOption {
     DecisionOption {
@@ -246,7 +246,7 @@ impl DecisionRecord {
     /// The card to raise on the consent plane: the typed context, and the
     /// title and prompt written from it. Core writes the card's facts from
     /// the context itself.
-    pub fn to_card(&self) -> Result<DecisionCard> {
+    pub fn to_card(&self, module_name: impl Fn(&str) -> Option<String>) -> Result<DecisionCard> {
         let value: Value = serde_json::from_str(&self.card)
             .map_err(|e| CoreError::Corrupt(format!("decision card {}: {e}", self.seq)))?;
         let context = self.context_from_value(&value)?;
@@ -256,7 +256,7 @@ impl DecisionRecord {
             flow_id: self.flow_id.clone(),
             version: self.version,
             title: title(&self.flow_id, self.kind),
-            prompt: prompt(&self.flow_id, &context),
+            prompt: prompt(&self.flow_id, &context, module_name),
             no_answer: (self.kind == DecisionKind::GrantLost).then(|| GRANT_LOST_NO_ANSWER.into()),
             context,
             args_digest,
@@ -345,22 +345,32 @@ fn clock(ms: i64, pattern: &str) -> String {
 }
 
 fn window(ms: u64) -> String {
-    if ms.is_multiple_of(1000) {
-        format!("{}-second", ms / 1000)
-    } else {
-        format!("{ms}-millisecond")
+    for (unit_ms, singular, plural) in [
+        (60_000, "minute", "minutes"),
+        (1_000, "second", "seconds"),
+        (1, "millisecond", "milliseconds"),
+    ] {
+        if ms.is_multiple_of(unit_ms) {
+            let count = ms / unit_ms;
+            return if count == 1 {
+                singular.to_owned()
+            } else {
+                format!("{count} {plural}")
+            };
+        }
     }
+    unreachable!("every duration is a whole number of milliseconds")
 }
 
-/// What follows "its call to <op> was sent and then" in a reconcile prompt.
+/// What follows ", and then" in a reconcile prompt.
 fn what_happened(reason: UnknownReason) -> &'static str {
     match reason {
-        UnknownReason::BasalRestarted => "basal restarted before the reply was saved",
+        UnknownReason::BasalRestarted => "Automations restarted before the reply was saved",
         UnknownReason::ConnectionLost => "the connection closed before a reply came",
         UnknownReason::ReplyTimeout => "no reply came within the call's deadline",
         UnknownReason::ReplyUnreadable => "the reply that came could not be read",
         UnknownReason::RetriesExhausted => "every retry ended without a clear answer",
-        UnknownReason::ProviderLostRun => "Broca lost track of the run it had accepted",
+        UnknownReason::ProviderLostRun => "the provider lost track of the run it had accepted",
     }
 }
 
@@ -393,27 +403,44 @@ fn title(flow_id: &str, kind: DecisionKind) -> String {
     format!("{prefix}{flow_id}{suffix}")
 }
 
-/// The card's prompt: one readable sentence written from its context.
-pub fn prompt(flow_id: &str, context: &DecisionContext) -> String {
+/// The card's prompt as one plain paragraph. `module_name` resolves daemon
+/// catalog display names; a missing name leaves the recorded routing id visible.
+pub fn prompt(
+    flow_id: &str,
+    context: &DecisionContext,
+    module_name: impl Fn(&str) -> Option<String>,
+) -> String {
     match context {
         DecisionContext::GrantLost {
             provider,
             refused_at_ms,
             ..
-        } => format!(
-            "{flow_id} was disabled after {provider} refused its grant at {}. Check now re-checks the permission. Keep disabled stops checking. If you don't answer, basal keeps checking in the background and changes nothing.",
-            clock(*refused_at_ms, "%Y-%m-%d %H:%M UTC")
-        ),
+        } => {
+            let provider = module_name(provider).unwrap_or_else(|| provider.clone());
+            format!(
+                "{flow_id} stopped because {provider} refused one of its permissions at {}. Check now tries the permission again. Keep disabled stops checking.",
+                clock(*refused_at_ms, "%Y-%m-%d %H:%M UTC")
+            )
+        }
         DecisionContext::Reconcile {
             run_admitted_at_ms,
             op,
             unknown_reason,
             ..
-        } => format!(
-            "Run {} of {flow_id} may not have finished: its call to {op} was sent and then {}.",
-            clock(*run_admitted_at_ms, "%Y-%m-%d %H:%M UTC"),
-            what_happened(*unknown_reason)
-        ),
+        } => {
+            let call = match op.split_once('.') {
+                Some((module, operation)) => {
+                    let provider = module_name(module).unwrap_or_else(|| module.to_owned());
+                    format!("{provider} ({operation})")
+                }
+                None => op.clone(),
+            };
+            format!(
+                "{flow_id} sent a call to {call} at {}, and then {}. Automations can't tell whether it took effect.",
+                clock(*run_admitted_at_ms, "%Y-%m-%d %H:%M UTC"),
+                what_happened(*unknown_reason)
+            )
+        }
         DecisionContext::Reenable {
             disabled_at_ms,
             disabled_reason,
@@ -422,13 +449,13 @@ pub fn prompt(flow_id: &str, context: &DecisionContext) -> String {
             saturated_windows,
         } => {
             let limit_unit = unit(*disabled_reason, *limit);
-            let window_unit = if *saturated_windows == 1 {
-                "window"
+            let repetition = if *saturated_windows == 1 {
+                String::new()
             } else {
-                "windows"
+                format!(" {saturated_windows} times in a row")
             };
             format!(
-                "basal disabled {flow_id} at {}: it reached its limit of {limit} {limit_unit} per {} window in {saturated_windows} {window_unit} in a row.",
+                "Automations stopped {flow_id} at {} because it reached its limit of {limit} {limit_unit} per {}{repetition}.",
                 clock(*disabled_at_ms, "%Y-%m-%d %H:%M UTC"),
                 window(*window_ms)
             )
@@ -440,9 +467,19 @@ pub fn prompt(flow_id: &str, context: &DecisionContext) -> String {
 mod presentation_tests {
     use super::*;
 
+    fn assert_phone_prompt(actual: String, expected: String) {
+        assert_eq!(actual, expected);
+        assert!(actual.chars().count() <= 200, "{actual}");
+        assert!(!actual.contains(['\n', '\r']), "{actual}");
+    }
+
     #[test]
     fn grant_lost_no_answer_fits_the_consent_request_contract() {
         let text = GRANT_LOST_NO_ANSWER;
+        assert_eq!(
+            text,
+            "If you don't answer, Automations keeps checking in the background and changes nothing."
+        );
         assert!((1..=200).contains(&text.chars().count()));
         assert_eq!(text, text.trim());
         assert!(
@@ -468,31 +505,86 @@ mod presentation_tests {
     }
 
     #[test]
-    fn reenable_prompts_pluralize_run_call_and_window_counts() {
-        for (reason, limit, saturated_windows, limit_unit, window_unit) in [
-            (DisabledReason::RunLimitSaturated, 1, 1, "run", "window"),
-            (DisabledReason::RunLimitSaturated, 2, 2, "runs", "windows"),
+    fn grant_lost_prompt_uses_the_plain_module_name_or_falls_back_to_its_id() {
+        let context = DecisionContext::GrantLost {
+            provider: "plexus".into(),
+            grant: "grant".into(),
+            grant_label: "Read access".into(),
+            refused_at_ms: 1_777_593_600_000,
+        };
+        for (display_name, provider) in [
+            (Some("Service Connections"), "Service Connections"),
+            (None, "plexus"),
+        ] {
+            assert_phone_prompt(
+                prompt("flow-x", &context, |_| display_name.map(str::to_owned)),
+                format!(
+                    "flow-x stopped because {provider} refused one of its permissions at 2026-05-01 00:00 UTC. Check now tries the permission again. Keep disabled stops checking."
+                ),
+            );
+        }
+    }
+
+    #[test]
+    fn reconcile_prompt_uses_the_plain_module_name_and_keeps_the_tool_name() {
+        let context = DecisionContext::Reconcile {
+            run_id: "run-x".into(),
+            run_admitted_at_ms: 1_777_593_600_000,
+            step: None,
+            call_key: "call-x".into(),
+            op: "mock.post".into(),
+            attempts: 1,
+            unknown_reason: UnknownReason::ConnectionLost,
+        };
+        for (display_name, provider) in [
+            (Some("Service Connections"), "Service Connections"),
+            (None, "mock"),
+        ] {
+            assert_phone_prompt(
+                prompt("flow-x", &context, |_| display_name.map(str::to_owned)),
+                format!(
+                    "flow-x sent a call to {provider} (post) at 2026-05-01 00:00 UTC, and then the connection closed before a reply came. Automations can't tell whether it took effect."
+                ),
+            );
+        }
+    }
+
+    #[test]
+    fn reconcile_reasons_do_not_name_inner_module_ids() {
+        for (reason, expected) in [
             (
-                DisabledReason::DispatchLimitSaturated,
-                1,
-                1,
-                "call",
-                "window",
+                UnknownReason::BasalRestarted,
+                "Automations restarted before the reply was saved",
             ),
+            (
+                UnknownReason::ProviderLostRun,
+                "the provider lost track of the run it had accepted",
+            ),
+        ] {
+            assert_eq!(what_happened(reason), expected);
+        }
+    }
+
+    #[test]
+    fn reenable_prompts_pluralize_limits_and_repetition() {
+        for (reason, limit, saturated_windows, limit_unit, repetition) in [
+            (DisabledReason::RunLimitSaturated, 1, 1, "run", ""),
+            (
+                DisabledReason::RunLimitSaturated,
+                2,
+                2,
+                "runs",
+                " 2 times in a row",
+            ),
+            (DisabledReason::DispatchLimitSaturated, 1, 1, "call", ""),
             (
                 DisabledReason::DispatchLimitSaturated,
                 2,
                 2,
                 "calls",
-                "windows",
+                " 2 times in a row",
             ),
-            (
-                DisabledReason::DispatchLimitSaturated,
-                3,
-                1,
-                "calls",
-                "window",
-            ),
+            (DisabledReason::DispatchLimitSaturated, 3, 1, "calls", ""),
         ] {
             let context = DecisionContext::Reenable {
                 disabled_at_ms: 1_777_593_600_000,
@@ -501,10 +593,12 @@ mod presentation_tests {
                 window_ms: 60_000,
                 saturated_windows,
             };
-            let expected = format!(
-                "basal disabled flow-x at 2026-05-01 00:00 UTC: it reached its limit of {limit} {limit_unit} per 60-second window in {saturated_windows} {window_unit} in a row."
+            assert_phone_prompt(
+                prompt("flow-x", &context, |_| None),
+                format!(
+                    "Automations stopped flow-x at 2026-05-01 00:00 UTC because it reached its limit of {limit} {limit_unit} per minute{repetition}."
+                ),
             );
-            assert_eq!(prompt("flow-x", &context), expected);
         }
     }
 }

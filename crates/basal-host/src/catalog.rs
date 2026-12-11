@@ -136,6 +136,12 @@ pub trait Catalog: Send + Sync {
     fn request_snapshot(&self) -> Option<Arc<dyn Catalog>> {
         None
     }
+    /// The module's operator-facing product name in this catalog's declarations.
+    /// Implementations use only a frozen or cached snapshot, never a new daemon
+    /// request. `None` means no display name is available.
+    fn module_display_name(&self, _module: &str) -> Option<String> {
+        None
+    }
     fn supports_flow_scopes(&self, _module: &str) -> bool {
         false
     }
