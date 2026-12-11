@@ -539,6 +539,18 @@ impl Catalog for SubcCatalog {
             snapshot: Some(self.snapshot()),
         }))
     }
+    fn module_display_name(&self, module: &str) -> Option<String> {
+        let snapshot = match self.snapshot.as_ref() {
+            Some(Ok(snapshot)) => Some(snapshot.clone()),
+            Some(Err(_)) => None,
+            None => self.transport.cached_catalog_snapshot(),
+        }?;
+        snapshot
+            .module(module)?
+            .display_name
+            .clone()
+            .filter(|name| !name.trim().is_empty())
+    }
     fn workspace_name(&self, id: &str) -> Result<Option<String>, WireError> {
         Ok(self
             .workspace_entry(id)?

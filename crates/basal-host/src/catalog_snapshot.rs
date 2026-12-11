@@ -8,6 +8,8 @@ use subc_protocol::manifest::{EventDeclaration, ProviderRole};
 
 #[derive(Debug)]
 pub struct Module {
+    /// The product name operators see, rather than the routing id.
+    pub display_name: Option<String>,
     pub roles: Vec<ProviderRole>,
     pub provides: Vec<String>,
     pub events: Option<Vec<EventDeclaration>>,
@@ -99,6 +101,7 @@ impl CatalogSnapshot {
                     (
                         m.module_id,
                         Module {
+                            display_name: m.display_name,
                             roles: m.roles,
                             provides: m.capabilities.map(|c| c.provides).unwrap_or_default(),
                             events: m.events,

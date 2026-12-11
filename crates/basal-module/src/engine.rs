@@ -433,7 +433,15 @@ impl Engine {
                 }
             }
         }
-        for mut record in inner.rt.decisions_due()? {
+        let records = inner.rt.decisions_due()?;
+        // Catalog acquisition can make a daemon request, so keep it outside the
+        // store transaction that produced the due records and share one snapshot.
+        let catalog = if records.is_empty() {
+            None
+        } else {
+            inner.rt.catalog().request_snapshot()
+        };
+        for mut record in records {
             let path = match &record.consent_path {
                 Some(path) => path.clone(),
                 None => match inner.consent.decision_path() {
@@ -453,7 +461,11 @@ impl Engine {
                     }
                 },
             };
-            let card = record.to_card()?;
+            let card = record.to_card(|module| {
+                catalog
+                    .as_ref()
+                    .and_then(|catalog| catalog.module_display_name(module))
+            })?;
             match inner.consent.raise_decision_on(&path, &card) {
                 Ok(elicitation_id) => {
                     inner

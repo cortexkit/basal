@@ -187,7 +187,7 @@ fn decision_prompts_identify_the_calendar_day() {
         } else {
             "1970-01-02 00:00 UTC"
         };
-        assert!(decisions::prompt("f", &context).contains(expected));
+        assert!(decisions::prompt("f", &context, |_| None).contains(expected));
     }
 }
 

@@ -958,7 +958,7 @@ fn lost_replacement_reply_recovers_only_the_current_cingulate_grant_answer() {
 }
 
 fn grant_answer(record: &decisions::DecisionRecord, id: &str) -> basal_host::DecisionAnswer {
-    let mut body = decision_request(&record.to_card().unwrap()).unwrap();
+    let mut body = decision_request(&record.to_card(|_| None).unwrap()).unwrap();
     body["elicitation_id"] = json!(id);
     body["state"] = json!("answered");
     body["answered_choice_id"] = json!("check_now");

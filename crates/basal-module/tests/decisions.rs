@@ -19,7 +19,7 @@ use basal_host::routing::{ModuleOpsHost, RoutingHost};
 use basal_host::subc_catalog::SubcCatalog;
 use basal_host::transport::{Transport, WireError};
 use basal_host::{
-    Consent, DecisionAnswer, DecisionCard, DecisionContext, DecisionEvent, DecisionKind,
+    Catalog, Consent, DecisionAnswer, DecisionCard, DecisionContext, DecisionEvent, DecisionKind,
     DecisionOption, DecisionPath, DecisionSink, DisabledReason, SinkError, UnknownReason,
 };
 use basal_module::caller::Caller;
@@ -370,8 +370,8 @@ fn a_run_in_needs_reconcile_raises_one_card_per_unknown_call_to_the_operator_onl
     assert_eq!(
         request["prompt"],
         format!(
-            "Run 2026-05-01 00:00 UTC of {FLOW} may not have finished: its call to mock.post was sent \
-             and then the connection closed before a reply came."
+            "{FLOW} sent a call to Mock Service (post) at 2026-05-01 00:00 UTC, and then \
+             the connection closed before a reply came. Automations can't tell whether it took effect."
         )
     );
     assert_eq!(request["args_digest"], hex(&call.args_digest.0));
@@ -558,8 +558,8 @@ fn each_unknown_site_records_its_reason_and_the_card_shows_it() {
     assert_eq!(
         request["prompt"],
         format!(
-            "Run 2026-05-01 00:00 UTC of {FLOW} may not have finished: its call to mock.post was sent \
-             and then basal restarted before the reply was saved."
+            "{FLOW} sent a call to Mock Service (post) at 2026-05-01 00:00 UTC, and then \
+             Automations restarted before the reply was saved. Automations can't tell whether it took effect."
         )
     );
 }
@@ -957,8 +957,7 @@ fn an_auto_disabled_flow_raises_one_reenable_card_and_each_option_applies() {
     assert_eq!(
         request["prompt"],
         format!(
-            "basal disabled {FLOW} at 2026-05-01 00:00 UTC: it reached its limit of 1 run per \
-             60-second window in 1 window in a row."
+            "Automations stopped {FLOW} at 2026-05-01 00:00 UTC because it reached its limit of 1 run per minute."
         )
     );
     // The rule's numbers as they were when it tripped, kept with the
@@ -1202,7 +1201,16 @@ fn the_phone_fixture_vectors_with_no_answer_use_the_same_engine_card_builders() 
     );
 }
 
+#[test]
+fn the_phone_fixture_vectors_with_plain_language_use_the_same_engine_card_builders() {
+    check_phone_fixture_vectors(
+        "flow-decision-phone-v1.3",
+        &["card-presence/v1", "card-no-answer/v1"],
+    );
+}
+
 fn check_phone_fixture_vectors(directory: &str, card_capabilities: &[&str]) {
+    let pin_historical_text = directory != "flow-decision-phone-v1.3";
     use basal_host::flow_refusal::{FlowRefusal, RefusalReason};
     use sha2::{Digest, Sha256};
 
@@ -1263,7 +1271,7 @@ fn check_phone_fixture_vectors(directory: &str, card_capabilities: &[&str]) {
     grant_lost.fake.catalog.lock().unwrap()["modules"]
         .as_array_mut()
         .unwrap()
-        .push(json!({"module_id":"plexus","capabilities":{"provides":["flow-scopes/v1"]},"roles":[{"role":"management_surface","operations":[{"name":"read","kind":"query"}],"config_schema":{},"observability":[],"identity_scope":[],"concurrency":"serial"}],"control_ops":[]}));
+        .push(json!({"module_id":"plexus","display_name":"Service Connections","capabilities":{"provides":["flow-scopes/v1"]},"roles":[{"role":"management_surface","operations":[{"name":"read","kind":"query"}],"config_schema":{},"observability":[],"identity_scope":[],"concurrency":"serial"}],"control_ops":[]}));
     let mut grant_manifest = manifest();
     grant_manifest["ops"]
         .as_array_mut()
@@ -1311,6 +1319,19 @@ fn check_phone_fixture_vectors(directory: &str, card_capabilities: &[&str]) {
     }
 
     let fake = Fake::new().with_consent_provider();
+    // The renderer reads the same daemon display names as production. Copy the
+    // grant provider's declaration into the independent consent fixture too.
+    let plexus = grant_lost.fake.catalog.lock().unwrap()["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|module| module["module_id"] == "plexus")
+        .unwrap()
+        .clone();
+    fake.catalog.lock().unwrap()["modules"]
+        .as_array_mut()
+        .unwrap()
+        .push(plexus);
     let mut capabilities = vec!["consent/v1"];
     capabilities.extend_from_slice(card_capabilities);
     let mut catalog = fake.catalog.lock().unwrap();
@@ -1324,6 +1345,7 @@ fn check_phone_fixture_vectors(directory: &str, card_capabilities: &[&str]) {
     *fake.cached_catalog.lock().unwrap() =
         Some(CatalogSnapshot::from_value(catalog.clone()).unwrap());
     drop(catalog);
+    let naming_catalog = SubcCatalog::new(fake.clone()).request_snapshot();
     let consent = CingulateConsent::new(fake.clone());
     let path = consent.decision_path().expect("Cingulate decision path");
     let presence = card_capabilities.contains(&"card-presence/v1");
@@ -1346,7 +1368,26 @@ fn check_phone_fixture_vectors(directory: &str, card_capabilities: &[&str]) {
             record.card = context.to_string();
         }
         record.require_presence = consent.supports_card_presence(wire::CONSENT);
-        let card = record.to_card().expect("production decision card");
+        let mut card = record
+            .to_card(|module| {
+                naming_catalog
+                    .as_ref()
+                    .and_then(|catalog| catalog.module_display_name(module))
+            })
+            .expect("production decision card");
+        if pin_historical_text {
+            // Display text evolves without rewriting published corpora. Every
+            // other field still comes from the current production builders.
+            let historical: Value = serde_json::from_slice(
+                &std::fs::read(format!("{directory}/{file}")).expect("historical phone request"),
+            )
+            .expect("historical phone JSON");
+            card.prompt = historical["prompt"].as_str().unwrap().to_owned();
+            card.no_answer = historical
+                .get("no_answer")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
         consent
             .raise_decision_on(&path, &card)
             .unwrap_or_else(|error| panic!("the fake provider refused {file}: {error}"));
@@ -1360,10 +1401,12 @@ fn check_phone_fixture_vectors(directory: &str, card_capabilities: &[&str]) {
                 .no_answer
                 .as_deref()
                 .expect("grant-loss no-answer text");
-            assert_eq!(
-                text,
-                "If you don't answer, Basal keeps checking in the background and changes nothing."
-            );
+            if !pin_historical_text {
+                assert_eq!(
+                    text,
+                    "If you don't answer, Automations keeps checking in the background and changes nothing."
+                );
+            }
             json!(text)
         });
         assert_eq!(request.get("no_answer"), expected_no_answer.as_ref());
@@ -1643,8 +1686,8 @@ fn grant_lost_phone_vector_and_production_prompt_are_pinned() {
     assert_eq!(phone["flowDecision"], request["flow_decision"]);
     assert!(request["flow_decision"].get("version").is_none());
     assert_eq!(
-        basal_core::decisions::prompt("flow-x", &grant_lost_context()),
-        "flow-x was disabled after github refused its grant at 2026-06-02 14:05 UTC. Check now re-checks the permission. Keep disabled stops checking. If you don't answer, basal keeps checking in the background and changes nothing."
+        basal_core::decisions::prompt("flow-x", &grant_lost_context(), |_| None),
+        "flow-x stopped because github refused one of its permissions at 2026-06-02 14:05 UTC. Check now tries the permission again. Keep disabled stops checking."
     );
     assert_eq!(phone["facts"][4]["value"], "2026-06-02 14:05 UTC");
 }
