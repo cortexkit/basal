@@ -254,7 +254,7 @@ pub fn manifest() -> ModuleManifest {
             },
         ])
         .capabilities(Some(subc_protocol::manifest::CapabilityDeclarations {
-            provides: [
+            provides: vec![
                 cortexkit_role_tool_provider::PROVIDES.into(),
                 cortexkit_role_tool_provider::STOP_SESSION_V1.into(),
                 cortexkit_role_tool_provider::CALL_MODES_CAPABILITY.into(),
@@ -276,13 +276,8 @@ pub fn manifest() -> ModuleManifest {
                 // includes only for a module declaring this. basal treats
                 // the field as attribution only and never acts as that agent.
                 subc_protocol::scope::SCOPE_ON_BEHALF_OF_CAPABILITY.into(),
-            ]
-            .into_iter()
-            .chain(
-                basal_host::catalog_consumer::FLOW_CONSUMER_ENABLED
-                    .then(|| basal_host::catalog_consumer::FLOW_CAPABILITY.into()),
-            )
-            .collect(),
+                basal_host::catalog_consumer::FLOW_CAPABILITY.into(),
+            ],
             requires: vec![],
             must_never_reach: vec![],
         }))

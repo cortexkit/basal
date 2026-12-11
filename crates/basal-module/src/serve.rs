@@ -627,22 +627,20 @@ fn start(path: PathBuf, handler: &BasalHandler) {
                 }
                 ready();
                 if let Some(transport) = event_transport.as_ref() {
-                    let catalog = basal_host::catalog_consumer::FLOW_CONSUMER_ENABLED.then(|| {
-                        crate::catalog_consumer::Worker::start(
-                            module.rt.clone(),
-                            module.flow_transport.clone(),
-                            module.catalog_findings.clone(),
-                            module.catalog_filer_sender(),
-                        )
-                    });
+                    let catalog = crate::catalog_consumer::Worker::start(
+                        module.rt.clone(),
+                        module.flow_transport.clone(),
+                        module.catalog_findings.clone(),
+                        module.catalog_filer_sender(),
+                    );
                     *lock(&module.event_reader) = Some(crate::events::Reader::start_with_catalog(
                         module.rt.clone(),
                         transport.clone(),
                         Some(module.codemode.supervisor()),
                         Some(module.consent.clone()),
-                        catalog.as_ref().map(|catalog| catalog.wake()),
+                        Some(catalog.wake()),
                     ));
-                    *lock(&module.catalog_worker) = catalog;
+                    *lock(&module.catalog_worker) = Some(catalog);
                 }
                 module.install_settings = install_settings;
                 let module = Arc::new(module);
@@ -989,6 +987,73 @@ pub(crate) fn ready_health(
         detail,
         metrics: Some(metrics),
         summary: health_summary(reason),
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+    use basal_host::transport::{Transport, WireError};
+
+    struct InstallTargetPeer(tokio::sync::mpsc::UnboundedSender<()>);
+
+    impl Transport for InstallTargetPeer {
+        fn catalog(&self) -> Result<Value, WireError> {
+            Ok(json!({"modules":[]}))
+        }
+
+        fn management(&self, module: &str, method: &str, _: Value) -> Result<Value, WireError> {
+            if (module, method) == ("entorhinal", "catalog.install_generation") {
+                let _ = self.0.send(());
+                return Ok(json!({"generation":0,"ready":[],"active":null,"locked":[]}));
+            }
+            Err(WireError::NeverSent(format!(
+                "no stand-in for {module}.{method}"
+            )))
+        }
+
+        fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_starts_catalog_consumer_and_reads_install_target() {
+        let dir = basal_testkit::harness::scratch("serve-catalog-consumer");
+        let (reads, mut read) = tokio::sync::mpsc::unbounded_channel();
+        let transport = Arc::new(InstallTargetPeer(reads));
+        let hosts_transport = transport.clone();
+        let handler = BasalHandler::new(
+            Box::new(|path| {
+                let mut pool =
+                    crate::pool::PoolConfig::new("unused", crate::process::WorkerLaunch::Plain);
+                pool.warm_spares = 0;
+                ModuleConfig {
+                    dry_run: crate::dryrun::DryRunConfig::new(path.with_extension("dry")),
+                    store_path: path,
+                    durability: basal_core::Durability::throwaway(),
+                    runtime: basal_core::Config::default(),
+                    pool,
+                    engine: Default::default(),
+                }
+            }),
+            Box::new(move || Hosts {
+                host: Arc::new(basal_host::mock::MockHost::new()),
+                transport: hosts_transport.clone(),
+                catalog: Arc::new(basal_host::MockCatalog::standard()),
+                consent: Arc::new(basal_host::MockConsent::new()),
+                hooks: Arc::new(basal_core::NoHooks),
+            }),
+        )
+        .with_event_reader(transport);
+        start(dir.join("store.db"), &handler);
+        let first = tokio::time::timeout(Duration::from_secs(5), read.recv()).await;
+        handler.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(
+            first.expect("consumer must request the install target"),
+            Some(())
+        );
     }
 }
 

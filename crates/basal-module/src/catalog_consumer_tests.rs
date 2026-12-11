@@ -429,6 +429,10 @@ impl Fixture {
             ("src/definition.json", &manifest.to_string()),
             ("src/main.js", script),
         ]);
+        self.add_archive(name, semver, &ck, archive)
+    }
+
+    fn add_archive(&self, name: &str, semver: &str, ck: &str, archive: Vec<u8>) -> Value {
         let digest = wire::sha256(&archive);
         self.entorhinal
             .blobs
@@ -436,7 +440,7 @@ impl Fixture {
             .unwrap()
             .insert(digest.clone(), archive);
         json!({"kind":"flow","root":true,"name":name,"version":semver,"range":format!("={semver}"),
-            "archive_sha256":digest,"manifest_sha256":wire::sha256(&ck),
+            "archive_sha256":digest,"manifest_sha256":wire::sha256(ck),
             "publisher_fingerprint":"0303030303030303030303030303030303030303030303030303030303030303",
             "root_certified":false,"trust":"trusted","capabilities":[],"has_scripts":false})
     }
@@ -839,6 +843,16 @@ fn manifest(version: u32) -> Value {
         "explanation":"An automation for checking the install target. It does not run when installed.","trigger":{"schedule":{"interval":"1m"}}})
 }
 
+fn secret_manifest(selector: Value) -> Value {
+    let mut m = manifest(1);
+    m["net"] = json!({"fetch":[{"host":"api.github.com","methods":["GET"]}]});
+    let mut secret = selector;
+    secret["target"] = json!({"scheme":"https","host":"api.github.com","path":"/repos"});
+    secret["methods"] = json!(["GET"]);
+    m["secrets"] = json!([secret]);
+    m
+}
+
 fn caller() -> Caller {
     crate::caller::from_route(
         Some(&subc_protocol::Principal::Reserved {
@@ -1126,13 +1140,25 @@ fn catalog_ensure_refusals_do_not_record_and_agent_resolution_goes_first() {
         "instance_id_conflict"
     );
 
-    let mut provider = manifest(1);
-    provider["net"] = json!({"fetch":[{"host":"api.github.com","methods":["GET"]}]});
-    provider["secrets"] = json!([{"provider":"github","target":{"scheme":"https","host":"api.github.com","path":"/repos"},"methods":["GET"]}]);
-    f.generation(2, vec![f.version(SECOND, "1.0.0", provider, "return 2;")]);
-    f.apply().unwrap();
+    // New catalog installs refuse secrets. Seed an already installed version
+    // to exercise the separate first-use refusal when no connection is known.
+    let package = wire::map_name(SECOND).unwrap();
+    let mut provider = secret_manifest(json!({"provider":"github"}));
+    provider["id"] = json!(package);
+    let provider = provider.to_string();
+    let script = "return 2;";
+    let hash = basal_core::ids::code_hash(script, &provider);
+    f.module.rt.store().write(|tx| {
+        tx.execute(
+            "INSERT INTO catalog_installs(package,version,item_id,incarnation,code_hash,script,manifest,
+                state_epoch,op_kinds,generation,installed)
+             VALUES (?1,1,?2,'41414141414141414141414141414141',?3,?4,?5,0,'[]',1,1)",
+            rusqlite::params![package, SECOND, hash.as_slice(), script, provider],
+        )?;
+        Ok(())
+    }).unwrap();
     let mut params = ensure_params(1);
-    params["package"] = json!(wire::map_name(SECOND).unwrap());
+    params["package"] = json!(package);
     assert_eq!(
         ensure(&f.module, params).unwrap_err().code,
         "connect_ref_required"
@@ -1357,6 +1383,68 @@ fn catalog_consumer_unchanged_bytes_keep_observations_and_sticky_revocation() {
         ("query", "classify", 20_000)
     );
     assert_eq!(f.count("catalog.ack_activation"), 4);
+}
+
+#[test]
+fn catalog_consumer_check_refuses_any_secret_declaration() {
+    let f = Fixture::new();
+    for m in [
+        secret_manifest(json!({"provider":"github"})),
+        secret_manifest(json!({"name":"github-token"})),
+        secret_manifest(json!({"credential":"test-credential"})),
+        {
+            let mut m = manifest(1);
+            m["secrets"] = json!([]);
+            m
+        },
+        {
+            let mut m = manifest(1);
+            m["secrets"] = Value::Null;
+            m
+        },
+    ] {
+        let package = f.version(NAME, "1.0.0", m, "return 1;");
+        let params = check_params(&[package]);
+        let reply = f
+            .module
+            .handle(&caller(), "catalog_consumer.check", params.clone())
+            .unwrap();
+        assert_eq!(
+            reply,
+            json!({"ok":false,"refusals":[{
+                "package":NAME,
+                "field":"secrets",
+                "reason":"catalog_secrets_unsupported: Flows that declare secrets cannot be installed through the catalog yet. Install this flow as your own flow instead."
+            }]})
+        );
+        assert_eq!(
+            f.module
+                .handle(&caller(), "catalog_consumer.prefetch", params)
+                .unwrap(),
+            json!({"ready":true})
+        );
+    }
+}
+
+#[test]
+fn catalog_consumer_commit_refuses_unchecked_secret_declarations() {
+    let f = Fixture::new();
+    let valid = f.version(NAME, "1.0.0", manifest(1), "return 1;");
+    let secret = f.version(
+        SECOND,
+        "1.0.0",
+        secret_manifest(json!({"provider":"github"})),
+        "return 2;",
+    );
+    f.generation(1, vec![valid, secret]);
+    f.apply().unwrap();
+    assert!(f.installed().is_empty());
+    assert_eq!(f.module.rt.catalog_progress().unwrap().committed, 0);
+    assert_eq!(f.count("catalog.ack_activation"), 0);
+    assert_eq!(
+        f.diagnostics()[0]["samples"][0],
+        json!({"generation":1,"field":"secrets"})
+    );
 }
 
 #[test]

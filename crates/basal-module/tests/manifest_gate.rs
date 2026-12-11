@@ -143,6 +143,16 @@ fn the_built_binary_prints_a_manifest_subc_protocol_accepts() {
             .any(|cap| cap == "bind-no-project/v1"),
         "basal must opt in to project-free bind identities"
     );
+    assert!(
+        manifest
+            .capabilities
+            .as_ref()
+            .unwrap()
+            .provides
+            .iter()
+            .any(|cap| cap == "ck-catalog-consumer-flow/v1"),
+        "basal must advertise that it consumes catalog flow installs"
+    );
     assert_eq!(manifest.protocol_ver, PROTOCOL_VERSION);
     assert_eq!(manifest.module_version, env!("CARGO_PKG_VERSION"));
     let [
