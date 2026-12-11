@@ -2,11 +2,12 @@
 """Refuse tracked files under .cortexkit/ outside the allowlist.
 
 Internal documents and maintainer scripts live in ignored .cortexkit/ folders and
-must never be tracked. Only WORKER.md, release notes, skills, rules and top-level
+must never be tracked. Only WORKER.md, release notes, rules and top-level
 project settings files (`.cortexkit/<module>.jsonc`, which the daemon reads) may be.
 The check lists every tracked .cortexkit file rather than only tracked files the
 ignore rules exclude, because a stray `!` line in any .gitignore would un-ignore
-a private file and hide it from an ignore-based check.
+a private file and hide it from an ignore-based check. Skills live in
+.agents/skills/, the Agent Skills standard location, not under .cortexkit/.
 """
 
 import argparse
@@ -15,7 +16,7 @@ import re
 import subprocess
 import sys
 
-ALLOWED = re.compile(r"^\.cortexkit/(release-notes/|skills/|rules/|WORKER\.md$|[a-z0-9-]+\.jsonc$)")
+ALLOWED = re.compile(r"^\.cortexkit/(release-notes/|rules/|WORKER\.md$|[a-z0-9-]+\.jsonc$)")
 
 
 def main():

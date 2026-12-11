@@ -57,6 +57,13 @@ class TrackedIgnoredChecks(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn(".cortexkit/notes.md", result.stderr)
 
+    def test_planted_skill_at_the_old_location_is_refused(self):
+        # Skills moved to .agents/skills/; a skill left under .cortexkit/ fails.
+        gitignore = GITIGNORE + "!.cortexkit/skills/\n"
+        result = self.check(".cortexkit/skills/x/SKILL.md", force=False, gitignore=gitignore)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(".cortexkit/skills/x/SKILL.md", result.stderr)
+
     def test_failed_listing_fails_closed(self):
         with tempfile.TemporaryDirectory() as directory:
             result = subprocess.run(
