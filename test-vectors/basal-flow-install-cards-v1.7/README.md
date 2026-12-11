@@ -1,4 +1,4 @@
-# Basal flow install cards v1.2
+# Basal flow install cards v1.7
 
 These captures use the same outbound `consent.request` format as
 [v1](../basal-flow-install-cards-v1/README.md) and

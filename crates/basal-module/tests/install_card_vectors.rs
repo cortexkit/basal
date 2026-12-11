@@ -279,7 +279,7 @@ fn filed_install_requests_show_declared_model_spend() {
         );
         (name, request)
     });
-    compare_vectors("basal-flow-install-cards-v1.2", vectors);
+    compare_vectors("basal-flow-install-cards-v1.7", vectors);
 }
 
 fn check_install_vectors(wire: Wire, directory: &str, presence: bool) {
