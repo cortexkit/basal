@@ -61,6 +61,48 @@ async fn content_route_on_scope(
         .unwrap()
 }
 
+async fn program_route(subject: &Subject, live: &Live, worker: bool) -> Route {
+    let (run_id, parent, attributes) = if worker {
+        (
+            "run-worker",
+            "worker-scope",
+            json!({"run_id":"run-worker","on_behalf_of_agent":"agent"}),
+        )
+    } else {
+        (
+            "run-head",
+            "agent-scope",
+            json!({"run_id":"run-head","agent_id":"agent"}),
+        )
+    };
+    let scope: ScopeStamp = serde_json::from_value(json!({
+        "owner":{"kind":"reserved","module_id":"prefrontal"},
+        "ref":run_id,"scope_epoch":19,"kind":"ephemeral","owner_authorized":true,
+        "parent":{"owner":{"kind":"reserved","module_id":"prefrontal"},
+                  "ref":parent,"scope_epoch":7},"parent_state":"linked",
+        "attributes":attributes
+    }))
+    .unwrap();
+    let mode = subc_protocol::call_mode::derive_call_mode(Some(&scope));
+    assert_eq!(mode, CallMode::Codemode);
+    subject
+        .bind_surface(
+            live,
+            (
+                &principals().stamp("reserved:basal"),
+                BindIdentity::new("runner", format!("basal:codemode:{run_id}")),
+            ),
+            Some(mode),
+            Some(scope),
+            Some(vec!["tool-result/v1".into()]),
+            RouteTarget::ToolProvider {
+                module_id: "basal".into(),
+            },
+        )
+        .await
+        .unwrap()
+}
+
 fn files(live: &Live) -> (String, String) {
     let script = "return {exact: 'from head'};\n".to_owned();
     let mut manifest = common::events_manifest("head-flow");
@@ -265,6 +307,143 @@ async fn shipped_schema_pins_flow() {
             );
         }
         other => panic!("expected flow pin refusal, got {other:?}"),
+    }
+    drop(live);
+    subject.join_stopped().await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn program_flow_calls_use_the_heads_authority_not_the_operators() {
+    let root = common::scratch("flow-program");
+    let subject = Subject::default();
+    let live = subject.spawn(&root).await.unwrap();
+    let head = content_route(&subject, &live, &principals().stamp("reserved:prefrontal")).await;
+    let program = program_route(&subject, &live, false).await;
+    let worker_program = program_route(&subject, &live, true).await;
+    let nested = program
+        .request(json!({"name":"codemode","arguments":{"code":"return 1;"}}))
+        .await
+        .unwrap();
+    assert_mode_refusal(&nested, "codemode");
+
+    let mut operator_stamp = principals().stamp("reserved:callosum");
+    operator_stamp.scope = None;
+    let operator = management(&subject, &live, &operator_stamp).await;
+    let mut template = common::events_manifest("watch");
+    template["sinks"][0]["agent"] = json!("$self");
+    template["params"] = json!({"note":{"type":"string","max_bytes":100}});
+    template["template"] = json!({"max_per_agent":2,"max_lifetime":"1d"});
+    let registered = response(&operator, json!({"method":"package.register","params":{"script":"return 1;","manifest":template.to_string()}})).await;
+    assert!(live.core.consent.decide(
+        registered["result"]["card_id"].as_str().unwrap(),
+        CardDecision::Approve,
+        "operator"
+    ));
+
+    let instantiate =
+        json!({"action":"instantiate","template":"watch","params":{"note":"a"},"expires_in":"1h"});
+    let list = json!({"action":"list"});
+    let mut created = call(&program, instantiate.clone()).await["structuredContent"].clone();
+    assert_eq!(created["new"], true);
+    assert_eq!(created["agent_id"], "agent");
+    let flow_id = created["flow_id"].as_str().unwrap().to_owned();
+    created["new"] = json!(false);
+    assert_eq!(
+        call(&head, instantiate.clone()).await["structuredContent"],
+        created
+    );
+    let listed = call(&program, list.clone()).await;
+    assert_eq!(listed["structuredContent"]["flows"][0]["flow_id"], flow_id);
+    assert_eq!(listed, call(&head, list.clone()).await);
+
+    let capture = json!({"action":"dry_run","flow_id":flow_id,"trigger":{}});
+    let mut preview = call(&program, capture.clone()).await;
+    assert_eq!(
+        preview["structuredContent"]["summary"]["runs"][0]["result"],
+        1
+    );
+    let mut head_preview = call(&head, capture).await;
+    // Each dry run uses a separate scratch store with its own run ID.
+    for reply in [&mut preview, &mut head_preview] {
+        let run_id = reply
+            .pointer_mut("/structuredContent/summary/runs/0/run_id")
+            .unwrap();
+        assert!(run_id.is_string());
+        *run_id = Value::Null;
+    }
+    assert_eq!(preview, head_preview);
+
+    let disabled = response(
+        &operator,
+        json!({"method":"flow.disable","params":{"flow_id":flow_id,"reason":"operator stop"}}),
+    )
+    .await;
+    assert_eq!(disabled["result"]["changed"], true);
+    for (arguments, code) in [
+        (
+            json!({"action":"enable","flow_id":flow_id}),
+            "not_permitted",
+        ),
+        (
+            json!({"action":"uninstall","flow_id":flow_id}),
+            "invalid_request",
+        ),
+        (
+            json!({"action":"dry_run","flow_id":flow_id,"mode":"live"}),
+            "invalid_request",
+        ),
+    ] {
+        let head_error = refusal(&head, arguments.clone()).await;
+        let program_error = refusal(&program, arguments).await;
+        assert_eq!(head_error.code, code);
+        assert_eq!(program_error, head_error);
+    }
+
+    for arguments in [instantiate, list] {
+        assert_eq!(
+            refusal(&worker_program, arguments).await.code,
+            "scope_mismatch"
+        );
+    }
+    assert!(live.core.reads.lock().unwrap().is_empty());
+    drop(live);
+    subject.join_stopped().await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn program_flow_install_refuses_before_reading_any_audience() {
+    let root = common::scratch("flow-program-install");
+    let subject = Subject::default();
+    let live = subject.spawn(&root).await.unwrap();
+    files(&live);
+    let route = program_route(&subject, &live, false).await;
+    for audience in [
+        Value::Null,
+        json!({"kind":"agent","id":"agent"}),
+        json!({"kind":"workspace","id":"ws_example"}),
+        json!({"kind":"global"}),
+    ] {
+        let mut manifest = common::events_manifest("head-flow");
+        if audience.is_null() {
+            manifest["sinks"][0]["agent"] = json!("agent");
+        } else {
+            manifest["sinks"][0]["agent"] = json!("$audience");
+            manifest["audience"] = audience;
+        }
+        live.core.files.lock().unwrap().insert(
+            "head.json".into(),
+            Ok(read_reply(manifest.to_string().as_bytes())),
+        );
+        let error = refusal(&route, install()).await;
+        assert_eq!(error.code, "flow_install_from_program_unsupported");
+        assert_eq!(
+            error.message,
+            "Install a flow with a direct flow call, not from inside a code program: \
+             Basal reads your files under your own session, which a program doesn't carry."
+        );
+        assert!(live.core.reads.lock().unwrap().is_empty());
     }
     drop(live);
     subject.join_stopped().await;

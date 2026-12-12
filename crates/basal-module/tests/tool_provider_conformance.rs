@@ -719,7 +719,7 @@ impl ToolProviderSubject for Subject {
     }
     fn call_mode_probe(&self) -> Option<CallModeProbe> {
         Some(CallModeProbe {
-            call: self.quick_call(),
+            call: ("codemode".into(), json!({"code":"return 1;"})),
             unlisted_mode: CallMode::Codemode,
         })
     }
@@ -1358,15 +1358,23 @@ fn every_public_tool_declares_its_served_modes() {
             .collect::<Vec<_>>(),
         ["codemode", "flow"]
     );
-    for tool in &tools {
+    for (tool, expected) in tools.iter().zip([
+        [CallMode::Classic].as_slice(),
+        [CallMode::Classic, CallMode::Codemode].as_slice(),
+    ]) {
         assert_eq!(check_modes(tool), Ok(()));
         // The tool-provider crate encodes a Classic-only list with no `modes` field.
         assert_eq!(
             tool.modes.as_deref().unwrap_or(&[CallMode::Classic]),
-            &[CallMode::Classic]
+            expected,
+            "{}",
+            tool.name
         );
         assert!(serves_call_mode(tool, &CallMode::Classic));
-        assert!(!serves_call_mode(tool, &CallMode::Codemode));
+        assert_eq!(
+            serves_call_mode(tool, &CallMode::Codemode),
+            tool.name == "flow"
+        );
         assert!(!serves_call_mode(tool, &CallMode::Flow));
     }
 }
