@@ -189,6 +189,16 @@ fn the_built_binary_prints_a_manifest_subc_protocol_accepts() {
     assert_eq!(tools.len(), 2);
     assert_eq!(tools[1].name, "flow");
     assert_eq!(tools[0].name, "codemode");
+    assert!(
+        manifest
+            .capabilities
+            .as_ref()
+            .unwrap()
+            .provides
+            .iter()
+            .any(|cap| cap == "call-modes/v1"),
+        "the daemon registration must advertise call-modes/v1 so consumers check tool.catalog for per-tool modes"
+    );
     assert_eq!(tools[0].schema, basal_module::tool::schema());
     let declared: BTreeSet<(String, bool)> = operations
         .iter()
