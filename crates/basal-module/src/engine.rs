@@ -128,11 +128,14 @@ pub const FALLBACK_INTERVAL: Duration = Duration::from_secs(30);
 /// page on healthy restarts while saying nothing about how long the wait is.
 const INSTALL_GATE_DEFER_WARN_AFTER: Duration = Duration::from_secs(30);
 
+/// A deferral streak older than this is dropped: no run waits this long.
+const STALE_GATE_DEFER_MS: i64 = 24 * 60 * 60 * 1000;
+
 /// One run's current install-gate deferral streak: when the run was first
 /// deferred (on the runtime clock, which tests control) and whether the long
 /// wait has been warned about. Only runs in a current streak hold an entry:
-/// any other activation ending clears it, so the map cannot outgrow the runs
-/// currently waiting on the gate.
+/// any other activation ending clears it, and streaks older than a day are
+/// dropped, so the map cannot outgrow the runs recently waiting on the gate.
 struct GateDefer {
     first_ms: i64,
     warned: bool,
@@ -628,6 +631,12 @@ impl Engine {
                         .gate_defers
                         .lock()
                         .unwrap_or_else(|p| p.into_inner());
+                    // A run can also leave the gate without another activation
+                    // ending here (cancelled, or failed past its deadline), so
+                    // forget streaks older than any run's time limit.
+                    defers.retain(|_, defer| {
+                        now_ms.saturating_sub(defer.first_ms) < STALE_GATE_DEFER_MS
+                    });
                     let defer = defers.entry(run_id.to_owned()).or_insert(GateDefer {
                         first_ms: now_ms,
                         warned: false,
