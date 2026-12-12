@@ -122,6 +122,22 @@ use crate::pool::{Binding, Pool, PoolError};
 /// net, not the normal scheduler cadence: idle stores need no frequent writes.
 pub const FALLBACK_INTERVAL: Duration = Duration::from_secs(30);
 
+/// A run deferred by the install gate logs at INFO until it has waited this
+/// long, then warns once per run: every restart holds the gate for about a
+/// second while the flow scopes register, so warning on every retry would
+/// page on healthy restarts while saying nothing about how long the wait is.
+const INSTALL_GATE_DEFER_WARN_AFTER: Duration = Duration::from_secs(30);
+
+/// One run's current install-gate deferral streak: when the run was first
+/// deferred (on the runtime clock, which tests control) and whether the long
+/// wait has been warned about. Only runs in a current streak hold an entry:
+/// any other activation ending clears it, so the map cannot outgrow the runs
+/// currently waiting on the gate.
+struct GateDefer {
+    first_ms: i64,
+    warned: bool,
+}
+
 #[derive(Default)]
 struct Wake {
     state: Mutex<(u64, bool)>,
@@ -195,6 +211,8 @@ struct Inner {
     /// not pending or its flow's slot held by an earlier run, the two that
     /// leave everything as it was.
     progress: AtomicU64,
+    /// Runs currently waiting on the install gate. See [`GateDefer`].
+    gate_defers: Mutex<BTreeMap<String, GateDefer>>,
     wake: Arc<Wake>,
     // None prevents new engine threads. Register under this lock so shutdown
     // cannot miss a thread between its spawn and its handle being saved.
@@ -319,6 +337,7 @@ impl Engine {
                 active: Mutex::new(Active::default()),
                 cond: Condvar::new(),
                 progress: AtomicU64::new(0),
+                gate_defers: Mutex::new(BTreeMap::new()),
                 wake,
                 threads: Mutex::new(Some(Vec::new())),
                 identity_watch: Mutex::new(None),
@@ -574,6 +593,13 @@ impl Engine {
 
     /// Handles an activation's end; returns whether anything changed.
     fn after(&self, run_id: &str, end: ActivationEnd) -> bool {
+        if !matches!(end, ActivationEnd::Deferred { .. }) {
+            self.inner
+                .gate_defers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(run_id);
+        }
         match end {
             // The driver turns every error inside an activation, other than
             // a lost ownership, into this ending. Each one left the run
@@ -595,11 +621,38 @@ impl Engine {
             // as it was and waits out a backoff, during which
             // `Runtime::startable` does not offer it, so nothing changed.
             ActivationEnd::Deferred { detail, retry_in } => {
-                tracing::warn!(
-                    target: "engine",
-                    run = %run_id,
-                    "not activated yet, checking the install gate again in {retry_in:?}: {detail}"
-                );
+                let now_ms = self.inner.rt.config().clock.now_ms();
+                let (waited, warn) = {
+                    let mut defers = self
+                        .inner
+                        .gate_defers
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    let defer = defers.entry(run_id.to_owned()).or_insert(GateDefer {
+                        first_ms: now_ms,
+                        warned: false,
+                    });
+                    let waited_ms = now_ms.saturating_sub(defer.first_ms).max(0);
+                    let warn = waited_ms >= INSTALL_GATE_DEFER_WARN_AFTER.as_millis() as i64
+                        && !defer.warned;
+                    if warn {
+                        defer.warned = true;
+                    }
+                    (Duration::from_millis(waited_ms as u64), warn)
+                };
+                if warn {
+                    tracing::warn!(
+                        target: "engine",
+                        run = %run_id,
+                        "not activated yet for {waited:?}, checking the install gate again in {retry_in:?}: {detail}"
+                    );
+                } else {
+                    tracing::info!(
+                        target: "engine",
+                        run = %run_id,
+                        "not activated yet, checking the install gate again in {retry_in:?}: {detail}"
+                    );
+                }
                 false
             }
             ActivationEnd::Revoked {

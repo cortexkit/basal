@@ -1581,3 +1581,66 @@ fn retirement_watch_resolves_startup_once_then_refreshes_each_notice_and_parks()
     assert!(observed.try_recv().is_err());
     cleanup(engine, path);
 }
+
+#[test]
+fn install_gate_deferral_logs_info_until_it_lasts_30s() {
+    use basal_host::test_support::logs::CapturedLogs;
+
+    fn deferred() -> ActivationEnd {
+        ActivationEnd::Deferred {
+            detail: "core unreachable".into(),
+            retry_in: Duration::from_secs(1),
+        }
+    }
+
+    let (engine, path) = engine(false);
+    let clock = engine.inner.rt.config().clock.clone();
+    let logs = CapturedLogs::new();
+    engine.after("run-a", deferred());
+    clock.advance(1_000);
+    engine.after("run-a", deferred());
+    clock.advance(28_999);
+    engine.after("run-a", deferred());
+    clock.advance(1);
+    engine.after("run-a", deferred());
+    clock.advance(5_000);
+    engine.after("run-a", deferred());
+    assert!(!engine.inner.gate_defers.lock().unwrap().is_empty());
+    engine.after("run-a", ActivationEnd::Succeeded { value: "1".into() });
+    assert!(engine.inner.gate_defers.lock().unwrap().is_empty());
+    clock.advance(1_000);
+    engine.after("run-a", deferred());
+
+    let gate_logs: Vec<_> = logs
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, fields)| fields.contains("checking the install gate again"))
+        .cloned()
+        .collect();
+    let levels: Vec<_> = gate_logs.iter().map(|(level, _)| *level).collect();
+    assert_eq!(
+        levels,
+        [
+            tracing::Level::INFO,
+            tracing::Level::INFO,
+            tracing::Level::INFO,
+            tracing::Level::WARN,
+            tracing::Level::INFO,
+            tracing::Level::INFO,
+        ],
+        "short waits log at INFO, the 30 s crossing warns once, later retries go back to INFO: {gate_logs:?}"
+    );
+    let warned = &gate_logs[3].1;
+    assert!(
+        warned.contains("30s"),
+        "the warning names how long the run has waited: {warned}"
+    );
+    assert!(
+        warned.contains("core unreachable"),
+        "the warning keeps the deferral detail: {warned}"
+    );
+    drop(logs);
+    cleanup(engine, path);
+}
