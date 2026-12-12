@@ -252,6 +252,19 @@ pub fn manifest() -> ModuleManifest {
                     .map(|op| (*op).to_owned())
                     .collect(),
             },
+            // Entorhinal checks and prefetches catalog flow packages through
+            // this service; the kind capability alone does not open its route.
+            // Requests are `{method, params}` like the management surface, and
+            // only `reserved:entorhinal` is admitted (`catalog_consumer.rs`).
+            ProviderRole::InternalService {
+                service_id: basal_host::catalog_consumer::SERVICE_ID.into(),
+                transport: subc_protocol::manifest::InternalTransport::Bulk,
+                agent_facing: false,
+                operations: basal_host::catalog_consumer::SERVICE_OPS
+                    .iter()
+                    .map(|op| (*op).to_owned())
+                    .collect(),
+            },
         ])
         .capabilities(Some(subc_protocol::manifest::CapabilityDeclarations {
             provides: vec![

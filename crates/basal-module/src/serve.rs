@@ -64,6 +64,8 @@ struct RouteStamp {
     tool_surface: bool,
     /// The route reaches the `agent-data` internal service.
     agent_data: bool,
+    /// The route reaches the `catalog-consumer` internal service.
+    catalog_consumer: bool,
     bind_identity: subc_protocol::BindIdentity,
     call_mode: subc_client_rs::CallMode,
     consumer_capabilities: Option<Vec<String>>,
@@ -101,6 +103,11 @@ impl Routes {
                     subc_protocol::RouteTarget::InternalService { service_id, .. }
                         if service_id == cortexkit_role_agent_data::SERVICE_ID
                 ),
+                catalog_consumer: matches!(
+                    &request.target,
+                    subc_protocol::RouteTarget::InternalService { service_id, .. }
+                        if service_id == basal_host::catalog_consumer::SERVICE_ID
+                ),
             },
         );
     }
@@ -134,6 +141,14 @@ impl Routes {
             .get(&(handle.channel, handle.epoch))
             .filter(|stamp| stamp.agent_data)
             .map(|stamp| agent_data_admitted(stamp.principal.as_ref(), stamp.scope.as_ref()))
+    }
+
+    /// Whether the route reaches the `catalog-consumer` service, which serves
+    /// only its own two operations.
+    fn catalog_consumer(&self, handle: &RouteHandle) -> bool {
+        lock(&self.stamps)
+            .get(&(handle.channel, handle.epoch))
+            .is_some_and(|stamp| stamp.catalog_consumer)
     }
 
     fn diagnostics_admitted(&self, handle: &RouteHandle) -> bool {
@@ -753,6 +768,14 @@ impl ModuleHandler for BasalHandler {
         let flow_scoped = self.routes.flow_scoped(&ctx.route_handle());
         if let Some(refusal) = flow_scope_gate(flow_scoped, &request.method) {
             return refusal;
+        }
+        if self.routes.catalog_consumer(&ctx.route_handle())
+            && !basal_host::catalog_consumer::SERVICE_OPS.contains(&request.method.as_str())
+        {
+            return HandlerOutcome::Error {
+                code: "unknown_method".into(),
+                message: format!("the catalog-consumer service has no {}", request.method),
+            };
         }
         let caller = self.caller(&ctx.route_handle());
         let diagnostics_admitted = self.routes.diagnostics_admitted(&ctx.route_handle());

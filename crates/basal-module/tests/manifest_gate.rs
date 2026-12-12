@@ -164,10 +164,16 @@ fn the_built_binary_prints_a_manifest_subc_protocol_accepts() {
             agent_facing,
             operations: agent_data_ops,
         },
+        ProviderRole::InternalService {
+            service_id: catalog_service,
+            transport: catalog_transport,
+            agent_facing: catalog_agent_facing,
+            operations: catalog_ops,
+        },
     ] = manifest.provides.as_slice()
     else {
         panic!(
-            "one tool provider, one management surface and the agent-data service, got {:?}",
+            "one tool provider, one management surface, the agent-data and catalog-consumer services, got {:?}",
             manifest.provides
         );
     };
@@ -177,6 +183,18 @@ fn the_built_binary_prints_a_manifest_subc_protocol_accepts() {
     assert_eq!(*transport, subc_protocol::manifest::InternalTransport::Bulk);
     assert!(!agent_facing);
     assert_eq!(agent_data_ops, cortexkit_role_agent_data::REQUIRED_OPS);
+    // The flow-kind capability needs this service too: without it the daemon
+    // refuses Entorhinal's route with role_not_provided and installs time out.
+    assert_eq!(catalog_service, "catalog-consumer");
+    assert_eq!(
+        *catalog_transport,
+        subc_protocol::manifest::InternalTransport::Bulk
+    );
+    assert!(!catalog_agent_facing);
+    assert_eq!(
+        catalog_ops,
+        &["catalog_consumer.check", "catalog_consumer.prefetch"]
+    );
     assert!(
         manifest
             .capabilities

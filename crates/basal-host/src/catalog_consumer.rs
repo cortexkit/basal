@@ -13,6 +13,12 @@ pub mod ustar;
 
 pub const MODULE: &str = "entorhinal";
 pub const FLOW_CAPABILITY: &str = "ck-catalog-consumer-flow/v1";
+/// The internal service Entorhinal opens to a kind's consumer. The daemon
+/// refuses its route unless the consumer declares the service alongside the
+/// kind capability.
+pub const SERVICE_ID: &str = "catalog-consumer";
+/// The operations Entorhinal calls on that service.
+pub const SERVICE_OPS: [&str; 2] = ["catalog_consumer.check", "catalog_consumer.prefetch"];
 pub(crate) const STATUS_WATCH: &str = "catalog.status_watch";
 
 // Stay below the management frame limit after base64 and JSON overhead.
