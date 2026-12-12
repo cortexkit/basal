@@ -78,7 +78,7 @@ pub fn catalog_tool() -> CatalogTool {
         schema,
     )
     .with_capabilities(vec!["basal:flow.manage/v1".into()])
-    .with_modes(vec![CallMode::Classic]);
+    .with_modes(vec![CallMode::Classic, CallMode::Codemode]);
     tool.description = Some(DESCRIPTION.into());
     tool.result_format = Some(cortexkit_role_tool_provider::result::ResultFormat::ToolResultV1);
     tool
@@ -206,10 +206,27 @@ impl Module {
         let action = request.arguments["action"]
             .as_str()
             .ok_or_else(|| crate::tool::invalid("action", "expected an action"))?;
+        let caller = crate::caller::from_route(Some(&context.principal), context.scope.as_ref());
         if action == "install" {
+            if let Caller::Agent {
+                scope_kind: ScopeKind::Ephemeral,
+                scope_ref,
+                ..
+            } = &caller
+                && !scope_ref.starts_with("flow-read/")
+                && context
+                    .scope
+                    .as_ref()
+                    .is_some_and(|scope| scope.attributes.run_id.is_some())
+            {
+                return Err(ErrorBody::new(
+                    "flow_install_from_program_unsupported",
+                    "Install a flow with a direct flow call, not from inside a code program: \
+                     Basal reads your files under your own session, which a program doesn't carry.",
+                ));
+            }
             read_scope(context)?;
         }
-        let caller = crate::caller::from_route(Some(&context.principal), context.scope.as_ref());
         let Caller::Agent { agent_id, .. } = &caller else {
             return Err(ErrorBody::new(
                 "scope_mismatch",
