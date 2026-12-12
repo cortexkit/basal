@@ -719,7 +719,7 @@ impl ToolProviderSubject for Subject {
     }
     fn call_mode_probe(&self) -> Option<CallModeProbe> {
         Some(CallModeProbe {
-            call: self.quick_call(),
+            call: ("codemode".into(), json!({"code":"return 1;"})),
             unlisted_mode: CallMode::Codemode,
         })
     }
