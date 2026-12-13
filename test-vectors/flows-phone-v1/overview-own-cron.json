@@ -1,0 +1,26 @@
+{
+  "as_of_ms": 1777593600000,
+  "flows": [
+    {
+      "audience": null,
+      "disabled": null,
+      "flow_id": "phone-own-cron",
+      "last_run": null,
+      "owner": "agent_phone_owner",
+      "purpose": "A test flow.",
+      "state": "enabled",
+      "title": "Synthetic flow",
+      "trigger": "cron 30 9 * * 1-5, Europe/Madrid",
+      "version": 1,
+      "when": {
+        "repeats": true,
+        "schedule": {
+          "cron": "30 9 * * 1-5",
+          "tz": "Europe/Madrid"
+        }
+      }
+    }
+  ],
+  "removed_count": 0,
+  "removed_next_cursor": null
+}

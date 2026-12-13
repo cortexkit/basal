@@ -61,5 +61,14 @@
   "state": "disabled",
   "title": "phone-persona_a0c3dd5f86ad493f",
   "trigger": "on plexus pull_request_review",
-  "version": 1
+  "version": 1,
+  "when": {
+    "events": [
+      {
+        "module": "plexus",
+        "name": "pull_request_review"
+      }
+    ],
+    "repeats": true
+  }
 }

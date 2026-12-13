@@ -44,5 +44,11 @@
   "state": "enabled",
   "title": "Catalog fixture",
   "trigger": "every 1 minute",
-  "version": 1
+  "version": 1,
+  "when": {
+    "repeats": true,
+    "schedule": {
+      "interval": "1m"
+    }
+  }
 }

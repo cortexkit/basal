@@ -363,6 +363,14 @@ impl InstallFiler {
             InstallError::Manifest(ManifestError::OnCreateRequiresTemplate) => {
                 OpError::new("trigger_on_create_requires_template", e.to_string())
             }
+            InstallError::Manifest(ManifestError::InvalidEnds) => {
+                OpError::new("invalid_ends", e.to_string())
+                    .with_detail(Some(json!({"field":"ends"})))
+            }
+            InstallError::Manifest(ManifestError::EndsRequiresTemplate) => {
+                OpError::new("ends_requires_template", e.to_string())
+                    .with_detail(Some(json!({"field":"ends"})))
+            }
             InstallError::Manifest(ManifestError::TriggerKinds { .. }) => {
                 OpError::new("trigger_kinds", e.to_string())
             }
@@ -1178,6 +1186,8 @@ impl Module {
                     | ManifestError::TriggerKinds { .. }
                     | ManifestError::CombinedTriggerAt
                     | ManifestError::OnCreateRequiresTemplate
+                    | ManifestError::InvalidEnds
+                    | ManifestError::EndsRequiresTemplate
                     | ManifestError::LlmGrantRemoved
                     | ManifestError::ExplanationRequired
                     | ManifestError::ChangesRequired

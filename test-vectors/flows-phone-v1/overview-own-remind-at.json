@@ -10,6 +10,10 @@
       "expires_at_ms": 1777597200000,
       "flow_id": "remind-at_06b2bde9b081749c",
       "last_run": null,
+      "made_by": {
+        "agent_id": "agent_phone_owner",
+        "kind": "agent"
+      },
       "owner": "agent_phone_owner",
       "params": {
         "at": "2026-05-01T00:30:00Z"
@@ -28,7 +32,13 @@
       "template": "remind-at",
       "title": "Send a reminder",
       "trigger": "at 2026-05-01 00:30:00 UTC",
-      "version": 1
+      "version": 1,
+      "when": {
+        "repeats": false,
+        "schedule": {
+          "at": "2026-05-01T00:30:00Z"
+        }
+      }
     }
   ],
   "removed_count": 0,

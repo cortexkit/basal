@@ -99,6 +99,14 @@ pub struct Manifest {
         deserialize_with = "crate::templates::decode_template"
     )]
     pub template: Option<serde_json::Value>,
+    // Keep the declared value, including null, so only intake enforces the
+    // vocabulary. Stored manifests must remain readable regardless of it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "decode_ends"
+    )]
+    pub(crate) ends: Option<serde_json::Value>,
     /// How the apps word a template or package and its copies. It grants
     /// nothing; see [`crate::display`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -181,6 +189,14 @@ fn decode_string<'de, D: serde::Deserializer<'de>>(
 ) -> Result<Option<String>, D::Error> {
     String::deserialize(deserializer).map(Some)
 }
+
+fn decode_ends<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(deserializer).map(Some)
+}
+
+const FIRST_MATCH: &str = "first_match";
 
 /// What starts a run: module events, a schedule, or creating a template instance.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -569,6 +585,8 @@ pub enum ManifestError {
     },
     CombinedTriggerAt,
     OnCreateRequiresTemplate,
+    InvalidEnds,
+    EndsRequiresTemplate,
     Schedule(String),
     ParamsRequirePackage {
         field: String,
@@ -636,6 +654,8 @@ impl std::fmt::Display for ManifestError {
             Self::OnCreateRequiresTemplate => {
                 f.write_str("trigger.on_create is available only on templates")
             }
+            Self::InvalidEnds => f.write_str("ends must be the string \"first_match\""),
+            Self::EndsRequiresTemplate => f.write_str("ends is available only on templates"),
             Self::Schedule(e) => write!(f, "schedule: {e}"),
             Self::ParamsRequirePackage { field } => {
                 write!(f, "{field} is available only in package manifests")
@@ -1011,6 +1031,14 @@ impl Manifest {
         if self.retired_llm {
             return Err(ManifestError::LlmGrantRemoved);
         }
+        if let Some(ends) = &self.ends {
+            if ends.as_str() != Some(FIRST_MATCH) {
+                return Err(ManifestError::InvalidEnds);
+            }
+            if self.params.is_none() {
+                return Err(ManifestError::EndsRequiresTemplate);
+            }
+        }
         // Validate literal provider ids before the template placeholder scan so
         // even template grants get the field-specific invalid-id refusal.
         self.check_private_content_providers()?;
@@ -1026,6 +1054,13 @@ impl Manifest {
         }
         self.check_prefrontal_name()?;
         self.check_intake(kind)
+    }
+
+    /// The template author's declaration, not a runtime guarantee.
+    pub fn ends(&self) -> Option<&'static str> {
+        (self.params.is_some()
+            && self.ends.as_ref().and_then(serde_json::Value::as_str) == Some(FIRST_MATCH))
+        .then_some(FIRST_MATCH)
     }
 
     fn check_private_content_providers(&self) -> Result<(), ManifestError> {
@@ -1821,6 +1856,35 @@ mod tests {
             "id":"health", "version":1, "explanation":"Exercises the declared trigger and grants for a test, without additional effects.","purpose":"Check the build server's health",
             "trigger":{"events":[{"module":"broca","name":"run.started","version":1}]}
         })
+    }
+
+    #[test]
+    fn ends_is_intake_policy() {
+        use serde_json::{Value, json};
+
+        let mut manifest = title_manifest();
+        manifest["ends"] = json!("first_match");
+        let ordinary = manifest.to_string();
+        assert!(Manifest::parse_stored(&ordinary).is_ok());
+        assert!(Manifest::parse_ordinary(&ordinary).is_err());
+
+        manifest["params"] = json!({"limit":{"type":"integer","min":1,"max":5}});
+        manifest["template"] = json!({"max_per_agent":2,"max_lifetime":"1d"});
+        let parsed = Manifest::parse(&manifest.to_string()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap()["ends"], "first_match");
+        for invalid in [
+            Value::Null,
+            json!(true),
+            json!("first_success"),
+            json!({"nested":"$params.limit"}),
+        ] {
+            manifest["ends"] = invalid;
+            let text = manifest.to_string();
+            assert!(Manifest::parse(&text).is_err());
+            assert!(Manifest::parse_stored(&text).is_ok());
+        }
+        let duplicate = format!("{{\"ends\":\"first_match\",{}", &ordinary[1..]);
+        assert!(Manifest::parse_stored(&duplicate).is_err());
     }
 
     #[test]

@@ -55,8 +55,8 @@ Each of these `flow.overview {}` replies contains one copy:
 | --- | --- |
 | `overview-managed-by-persona.json` | An ensured board-tidy copy with `managed_by.kind: "persona"` and the persona's id and title. |
 | `overview-managed-by-module.json` | An ensured copy with `managed_by.kind: "module"` and the reconciling module's id. |
-| `overview-own-remind-at.json` | An agent's own remind-at copy still shows the version's `persona` binding but omits `managed_by`. |
-| `overview-own-docs-proposals.json` | An agent instantiated a docs-proposals copy before any ensure. It omits `managed_by`. |
+| `overview-own-remind-at.json` | An agent's own remind-at copy shows the version's `persona` binding and the owner as `made_by`, but omits `managed_by`. |
+| `overview-own-docs-proposals.json` | An agent instantiated a docs-proposals copy before any ensure. It shows the owner as `made_by` and omits `managed_by`. |
 
 ### Changes to existing vectors
 
@@ -68,6 +68,35 @@ clients pinning these vectors should update the corresponding hashes:
 - `overview-copies-and-removed.json`
 - `overview-persona-off.json`
 - `overview-persona-title.json`
+
+## Trigger and run facts
+
+`flow.overview`, the overview watch bodies, and `flow.details` include `when`
+alongside the existing display text `trigger` when the version's manifest is
+available. `when.schedule` contains only the declared `cron`, `interval`, `at`,
+and `tz` members; a template's `at` is the resolved RFC 3339 instant.
+`when.events` lists only each event's `module` and `name`. Either member is
+omitted if no such trigger is declared. `when.repeats` is false only for an
+`at` schedule without events.
+
+| File | What the entry shows |
+| --- | --- |
+| `overview-own-cron.json` | An agent-owned flow with `when.schedule.cron` and `tz`, and `repeats: true`. |
+| `overview-own-remind-at.json` | A template copy with `when.schedule.at`, `repeats: false`, `expires_at_ms`, and `made_by.agent_id` matching `owner`. |
+| `overview-own-docs-proposals.json` | An event template copy with `when.events` and `repeats: true`. |
+| `overview-first-match.json`, `details-first-match.json` | A synthetic event template version with `ends: "first_match"`, still with `repeats: true`. `ends` is the author's declaration, not a change to the trigger or a runtime guarantee. |
+
+`made_by` is present whenever the maker was recorded, including for self-made
+copies; `managed_by` continues to identify reconciled copies. `ends` is omitted
+when the serving version has no declaration. Older samples gain only these
+additive reply facts (`when` and recorded self-makers); watch digests and file
+checksums are computed from the new bytes.
+
+`last_run` is `null` until a run has completed. Otherwise it gives `at_ms`
+(completion time) and `outcome`. The details `runs` array also shows
+`run_id`, `trigger`, `admitted_at_ms`, `ended_at_ms`, `outcome`, `error_kind`,
+and `error` for each included run. `overview.json` and `details.json` show a
+failed run.
 
 ## Templates and removed flows
 

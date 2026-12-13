@@ -21,7 +21,13 @@
         "code": "secret_vault_choice_required",
         "version": 5
       },
-      "version": 3
+      "version": 3,
+      "when": {
+        "repeats": true,
+        "schedule": {
+          "interval": "1m"
+        }
+      }
     }
   ],
   "removed_count": 0,

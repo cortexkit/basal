@@ -28,7 +28,16 @@
       "state": "enabled",
       "title": "phone-persona_44946cad107a11de",
       "trigger": "on plexus pull_request_review",
-      "version": 1
+      "version": 1,
+      "when": {
+        "events": [
+          {
+            "module": "plexus",
+            "name": "pull_request_review"
+          }
+        ],
+        "repeats": true
+      }
     },
     {
       "audience": null,
@@ -59,7 +68,16 @@
       "template": "phone-template",
       "title": "phone-template_1232fc72ba51bed7",
       "trigger": "on plexus pull_request_review",
-      "version": 1
+      "version": 1,
+      "when": {
+        "events": [
+          {
+            "module": "plexus",
+            "name": "pull_request_review"
+          }
+        ],
+        "repeats": true
+      }
     },
     {
       "audience": null,
@@ -94,7 +112,16 @@
       "template": "phone-template",
       "title": "phone-template_4d07bf027ab437b6",
       "trigger": "on plexus pull_request_review",
-      "version": 2
+      "version": 2,
+      "when": {
+        "events": [
+          {
+            "module": "plexus",
+            "name": "pull_request_review"
+          }
+        ],
+        "repeats": true
+      }
     },
     {
       "audience": null,
@@ -109,7 +136,16 @@
       "state": "removed",
       "title": "Synthetic flow",
       "trigger": "on plexus pull_request_review",
-      "version": 1
+      "version": 1,
+      "when": {
+        "events": [
+          {
+            "module": "plexus",
+            "name": "pull_request_review"
+          }
+        ],
+        "repeats": true
+      }
     }
   ],
   "removed_count": 2,

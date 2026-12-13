@@ -648,6 +648,66 @@ async fn overview_watch_emits_when_catalog_update_appears_and_ends() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn overview_watch_change_reports_template_trigger_and_maker() {
+    let f = Fixture::new();
+    let template = "watch-first-match";
+    let manifest = json!({
+        "id":template,"version":1,"purpose":"A test flow.",
+        "explanation":"Exercises trigger facts when a copy appears in a watch.",
+        "trigger":{"events":[{"module":"$params.source","name":"pull_request_review","version":1}]},
+        "params":{"source":{"type":"enum","values":["plexus"]}},
+        "template":{"max_per_agent":2,"max_lifetime":"1d"},
+        "ends":"first_match"
+    });
+    f.module
+        .rt
+        .register_approved_package_fixture("return 1;", &manifest.to_string())
+        .unwrap();
+
+    let mut harness = f.harness().await;
+    let route = route(&mut harness, 1, Principal::Direct, "ckdesk", true).await;
+    let corr = request(&mut harness, route, "flow.overview_watch", json!({})).await;
+    assert_eq!(
+        snapshot(&mut harness, corr).await["body"]["flows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let created = f
+        .module
+        .handle(
+            &Caller::Agent {
+                agent_id: "agent_watch".into(),
+                scope_ref: "scope-of-agent_watch".into(),
+                scope_kind: subc_protocol::scope::ScopeKind::Head,
+            },
+            "flow.instantiate",
+            json!({"template":template,"params":{"source":"plexus"},"expires_in":"1h"}),
+        )
+        .unwrap();
+    tokio::time::advance(WINDOW).await;
+    let changed = snapshot(&mut harness, corr).await;
+    let row = changed["body"]["flows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["flow_id"] == created["flow_id"])
+        .expect("watch change includes the copy");
+    assert_eq!(
+        row["made_by"],
+        json!({"kind":"agent","agent_id":"agent_watch"})
+    );
+    assert_eq!(row["ends"], "first_match");
+    assert_eq!(
+        row["when"],
+        json!({"events":[{"module":"plexus","name":"pull_request_review"}],"repeats":true})
+    );
+    cancel(&mut harness, route, corr).await;
+    harness.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn overview_watch_vectors_match_real_handler_and_sha256sums() {
     let f = Fixture::new();
     let template = "watch-synthetic-copy";

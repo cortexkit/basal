@@ -649,7 +649,7 @@ fn phone_uninstall_ends_templates_but_refuses_core_packages() {
     assert_eq!(detail["expires_at_ms"], T0 + 3_600_000);
     assert_eq!(detail["owner"], TARGET);
     assert_eq!(detail["params"], json!({"note":"synthetic"}));
-    assert!(detail.get("made_by").is_none());
+    assert_eq!(detail["made_by"], json!({"kind":"agent","agent_id":TARGET}));
     assert_eq!(
         detail["installs"],
         json!([]),
@@ -1055,6 +1055,82 @@ fn docs_proposals_views() -> (Value, Value) {
     managed_copy_views(&f, &reply)
 }
 
+fn own_cron_views() -> (Value, Value) {
+    let f = setup("phone-own-cron");
+    let mut m = manifest("phone-own-cron", None);
+    m["sinks"][0]["agent"] = json!(OWNER);
+    m["trigger"] = json!({"schedule":{"cron":"30 9 * * 1-5","tz":"Europe/Madrid"}});
+    let flow_id = install_approved(&f, &agent(OWNER), "return 1;", &m);
+    managed_copy_views(&f, &json!({"flow_id":flow_id}))
+}
+
+fn first_match_views() -> (Value, Value) {
+    let f = setup("phone-first-match");
+    let mut m = managed_copy_manifest("phone-first-match", "Check for the first review");
+    m["params"] = json!({"source":{"type":"enum","values":["plexus"]}});
+    m["template"] = json!({"max_per_agent":4,"max_lifetime":"1d"});
+    m["trigger"]["events"][0]["module"] = json!("$params.source");
+    m["ends"] = json!("first_match");
+    register_copy_package(&f, &Caller::Core, &m, None);
+    let reply = own_copy(&f, &m, json!({"source":"plexus"}));
+    managed_copy_views(&f, &reply)
+}
+
+#[test]
+fn phone_when_projects_the_declared_cron() {
+    let (overview, detail) = own_cron_views();
+    for row in [&overview["flows"][0], &detail] {
+        assert_eq!(row["owner"], OWNER);
+        assert_eq!(row["trigger"], "cron 30 9 * * 1-5, Europe/Madrid");
+        assert_eq!(
+            row["when"],
+            json!({"schedule":{"cron":"30 9 * * 1-5","tz":"Europe/Madrid"},"repeats":true})
+        );
+        assert!(row.get("ends").is_none());
+        assert!(row.get("made_by").is_none());
+    }
+}
+
+#[test]
+fn phone_ends_and_when_project_the_effective_template() {
+    let (overview, detail) = first_match_views();
+    for row in [&overview["flows"][0], &detail] {
+        assert_eq!(row["trigger"], "on plexus pull_request_review");
+        assert_eq!(
+            row["when"],
+            json!({"events":[{"module":"plexus","name":"pull_request_review"}],"repeats":true})
+        );
+        assert_eq!(row["ends"], "first_match");
+    }
+}
+
+#[test]
+fn phone_ends_refuses_invalid_declarations_at_intake() {
+    let f = setup("phone-ends-intake");
+    let plain = manifest("phone-ends-intake", None);
+    for (ends, code) in [
+        (json!("first_match"), "ends_requires_template"),
+        (json!("first_success"), "invalid_ends"),
+        (json!(true), "invalid_ends"),
+        (Value::Null, "invalid_ends"),
+    ] {
+        let mut m = plain.clone();
+        m["ends"] = ends;
+        for method in ["flow.install", "package.register"] {
+            let err = f
+                .module
+                .handle(
+                    &Caller::Operator,
+                    method,
+                    json!({"script":"return 1;","manifest":m.to_string()}),
+                )
+                .unwrap_err();
+            assert_eq!(err.code, code, "{method}: {err:?}");
+            assert_eq!(err.detail, Some(json!({"field":"ends"})));
+        }
+    }
+}
+
 #[test]
 fn managed_by_persona_names_the_binding_and_omits_a_missing_title() {
     for title in [Some("Alfonso"), None] {
@@ -1117,7 +1193,13 @@ fn managed_by_is_absent_on_an_agents_persona_bound_copy() {
     for row in [&overview["flows"][0], &detail] {
         assert_eq!(row["persona"]["id"], "alfonso");
         assert!(row.get("managed_by").is_none());
-        assert!(row.get("made_by").is_none());
+        assert_eq!(row["made_by"], json!({"kind":"agent","agent_id":OWNER}));
+        assert_eq!(row["expires_at_ms"], T0 + 3_600_000);
+        assert_eq!(
+            row["when"],
+            json!({"schedule":{"at":COPY_AT},"repeats":false})
+        );
+        assert!(row.get("ends").is_none());
     }
 }
 
@@ -1128,6 +1210,11 @@ fn managed_by_is_absent_when_a_package_has_never_been_ensured() {
         assert_eq!(row["template"], "docs-proposals");
         assert!(row.get("managed_by").is_none());
         assert!(row.get("persona").is_none());
+        assert_eq!(
+            row["when"],
+            json!({"events":[{"module":"plexus","name":"pull_request_review"}],"repeats":true})
+        );
+        assert!(row.get("ends").is_none());
     }
 }
 
@@ -1633,7 +1720,11 @@ fn vectors() -> BTreeMap<String, Value> {
             "overview-own-docs-proposals.json".into(),
             docs_proposals_views().0,
         ),
+        ("overview-own-cron.json".into(), own_cron_views().0),
     ]);
+    let (overview, details) = first_match_views();
+    values.insert("overview-first-match.json".into(), overview);
+    values.insert("details-first-match.json".into(), details);
     values
 }
 

@@ -80,6 +80,7 @@ impl<'a> From<&'a Manifest> for Grants<'a> {
             trigger,
             params,
             template,
+            ends: _,
             display: _,
             template_grants: _,
             audience,

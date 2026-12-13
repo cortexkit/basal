@@ -29,7 +29,16 @@
       "state": "enabled",
       "title": "phone-persona_44946cad107a11de",
       "trigger": "on plexus pull_request_review",
-      "version": 1
+      "version": 1,
+      "when": {
+        "events": [
+          {
+            "module": "plexus",
+            "name": "pull_request_review"
+          }
+        ],
+        "repeats": true
+      }
     }
   ],
   "removed_count": 0,

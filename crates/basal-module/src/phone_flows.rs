@@ -775,22 +775,20 @@ fn entries(
             .transpose()
             .map_err(|e| CoreError::Corrupt(e.to_string()))?;
         let params = params.as_deref().map(parse_json).transpose()?;
+        let maker = maker.as_deref().map(parse_json).transpose()?;
         let copy_display = if let Some(package) = &package {
             value["params"] = params.clone().unwrap_or_else(|| json!({}));
-            let maker = maker.as_deref().map(parse_json).transpose()?;
             if let Some((persona_id, title, package_owner)) = manager {
                 value["managed_by"] =
                     copy_manager(persona_id, title, maker.as_ref(), package_owner.as_deref());
-            }
-            if let Some(maker) = maker
-                && (maker["kind"] != "agent" || maker["agent_id"] != value["owner"])
-            {
-                value["made_by"] = maker;
             }
             display_cache.get(c, package)?
         } else {
             None
         };
+        if let Some(maker) = maker {
+            value["made_by"] = maker;
+        }
         if let Some(m) = &mut manifest {
             if let Some(params) = &params {
                 basal_core::templates::effective(m, params);
@@ -800,6 +798,10 @@ fn entries(
             value["title"] = json!(display_title(&flow_id, m, approved, pending.as_deref())?);
             value["purpose"] = json!(m.purpose);
             value["trigger"] = json!(render_trigger(&m.trigger));
+            value["when"] = trigger_when(&m.trigger);
+            if let Some(ends) = m.ends() {
+                value["ends"] = json!(ends);
+            }
             // A template or persona manifest may address its own agent as
             // `$self`. The stored manifest keeps the placeholder; the reader
             // must see the instance's agent instead. That agent is the same
@@ -1005,6 +1007,34 @@ fn one_line(text: &str, max_bytes: usize) -> String {
     line.trim_end().to_owned()
 }
 
+fn trigger_when(trigger: &Trigger) -> Value {
+    let one_shot = trigger.events.as_ref().is_none_or(Vec::is_empty)
+        && trigger.schedule.as_ref().is_some_and(|s| s.at.is_some());
+    let mut when = json!({"repeats": !one_shot});
+    if let Some(schedule) = &trigger.schedule {
+        let mut fields = serde_json::Map::new();
+        for (key, value) in [
+            ("cron", &schedule.cron),
+            ("interval", &schedule.interval),
+            ("at", &schedule.at),
+            ("tz", &schedule.tz),
+        ] {
+            if let Some(value) = value {
+                fields.insert(key.into(), json!(value));
+            }
+        }
+        when["schedule"] = Value::Object(fields);
+    }
+    if let Some(events) = &trigger.events {
+        when["events"] = events
+            .iter()
+            .map(|event| json!({"module":event.module,"name":event.name}))
+            .collect::<Vec<_>>()
+            .into();
+    }
+    when
+}
+
 fn render_trigger(trigger: &Trigger) -> String {
     let mut parts = Vec::new();
     if let Some(schedule) = &trigger.schedule {
@@ -1084,6 +1114,10 @@ mod tests {
         assert_eq!(
             render_trigger(&manifest.trigger),
             "every 6 hours; on synapse findings_changed"
+        );
+        assert_eq!(
+            trigger_when(&manifest.trigger),
+            json!({"schedule":{"interval":"6h"},"events":[{"module":"synapse","name":"findings_changed"}],"repeats":true})
         );
     }
 

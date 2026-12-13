@@ -23,7 +23,16 @@
       "state": "enabled",
       "title": "File module notes",
       "trigger": "on plexus pull_request_review",
-      "version": 1
+      "version": 1,
+      "when": {
+        "events": [
+          {
+            "module": "plexus",
+            "name": "pull_request_review"
+          }
+        ],
+        "repeats": true
+      }
     }
   ],
   "removed_count": 0,

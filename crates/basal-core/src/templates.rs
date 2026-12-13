@@ -246,6 +246,11 @@ pub(crate) fn check(manifest: &Manifest) -> Result<(), ManifestError> {
             }
             Value::Object(object) => {
                 for (name, value) in object {
+                    // The author declaration is checked at intake, not interpreted
+                    // as a placeholder even when reading an older stored value.
+                    if field.is_empty() && name == "ends" {
+                        continue;
+                    }
                     let child = if field.is_empty() {
                         name.clone()
                     } else {

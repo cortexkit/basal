@@ -75,5 +75,11 @@
   "state": "enabled",
   "title": "Catalog v3",
   "trigger": "every 1 minute",
-  "version": 3
+  "version": 3,
+  "when": {
+    "repeats": true,
+    "schedule": {
+      "interval": "1m"
+    }
+  }
 }
