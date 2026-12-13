@@ -637,6 +637,21 @@ cmd_config
             self.assertIn(f'"program": "{home}/Work/Projects/CortexKit-scratch/ckdev-flows/bin/ckdev-cingulate"', result.stdout)
         self.assertIn("cingulate_rev=c650e9db6e87dbb28fe20dd5fc2815db5deb41e9", HELPERS)
 
+    def test_only_entorhinal_exposes_root_records_for_hire(self):
+        with tempfile.TemporaryDirectory() as home:
+            result = self.run_shell("guard_all_paths; DRY=1; cmd_config", home)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            config_lines = [line.removeprefix("|   ") for line in result.stdout.splitlines()
+                            if line.startswith("|   ")]
+            config = json.loads("\n".join(line for line in config_lines
+                                         if not line.lstrip().startswith("//")))
+            modules_with_root_records = {
+                module: settings["env"]["ENTORHINAL_ROOT_RECORDS"]
+                for module, settings in config["modules"].items()
+                if "ENTORHINAL_ROOT_RECORDS" in settings["env"]
+            }
+            self.assertEqual(modules_with_root_records, {"entorhinal": "1"})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

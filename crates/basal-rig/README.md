@@ -4,7 +4,9 @@
 daemon. It never deploys the fixture binaries. The contract driver hires a
 project head with `agent.hire` through the rig's Callosum operator stub. The
 script verifies that Entorhinal reports bound approval for the exact project
-folder before the driver attempts the hire.
+folder before the driver attempts the hire. The rig enables Entorhinal's root
+records so Prefrontal's live `resolve` reply includes that approval; enabling
+the records does not approve any root.
 
 `ckdev-broca-carrier` is supervised as `broca` **only in the rig**. It accepts
 Prefrontal's first plan-bearing note and records a terminal fixture receipt;
@@ -13,6 +15,14 @@ gets the session, scope reference and epoch. The carrier, not the driver,
 opens the real scoped routes to exercise Basal and Prefrontal. Its supervisor
 launch nonce and the head selector stay inside the carrier. Codemode still
 asks real Prefrontal to open and close its own run scope.
+
+The mismatched-residence check calls `agent.create` from the hired head's
+scope. An unscoped call stops at Prefrontal's session-scope check and cannot
+test the separate `identity_conflict` refusal. The case that checks whether a
+flow is refused when it writes another agent's digest or status is reported as
+**not run** if Prefrontal refuses its second recipient's setup with
+`session_scope_required`: the existing head's scope cannot register a different
+session as that recipient. Other recipient setup failures still fail the case.
 
 The carrier's `rig.head_call` operation accepts only the contract driver's
 unscoped Direct bind with a matching test-only fixture token. The macOS launcher

@@ -246,8 +246,7 @@ where
 
 // Core can refuse a bind during startup, or reject an approved start folder
 // until its local placement snapshot catches up. Neither refusal writes a hire.
-async fn retry_setup<T>(
-    method: &str,
+async fn retry_hire<T>(
     wait: Duration,
     mut attempt: impl AsyncFnMut() -> Result<T, Refusal>,
 ) -> Result<T, Refusal> {
@@ -256,8 +255,7 @@ async fn retry_setup<T>(
     loop {
         match tokio::time::timeout_at(deadline, attempt()).await {
             Ok(Err(refusal))
-                if refusal.code == "bind_busy"
-                    || (method == AGENT_HIRE && refusal.code == "invalid_start_folder") =>
+                if matches!(refusal.code.as_str(), "bind_busy" | "invalid_start_folder") =>
             {
                 let retry_at = tokio::time::Instant::now() + Duration::from_millis(500);
                 if retry_at >= deadline {
@@ -272,14 +270,14 @@ async fn retry_setup<T>(
                 } else {
                     "Prefrontal's project placement refresh"
                 };
-                println!("  RETRY {method}: waiting for {waiting_for} ({refusal})");
+                println!("  RETRY {AGENT_HIRE}: waiting for {waiting_for} ({refusal})");
                 last_refusal = Some(refusal);
             }
             Ok(result) => return result,
             Err(_) => {
                 return Err(last_refusal.unwrap_or_else(|| Refusal {
                     code: "transport".into(),
-                    message: format!("{method} timed out before Prefrontal replied"),
+                    message: format!("{AGENT_HIRE} timed out before Prefrontal replied"),
                 }));
             }
         }
@@ -690,38 +688,6 @@ async fn hire_agent(
     args: &Args,
 ) -> Result<Agent, String> {
     let name = format!("RigAgent{tag}");
-    let foreign_session = format!("ses_rig_{tag}");
-    let direct = BindIdentity::new("opencode", &foreign_session);
-    let residence = |session: &str| {
-        json!({
-            "machine_id": machine_id,
-            "harness": "opencode",
-            "address_json": { "version": 1, "server": "local", "session": session },
-        })
-    };
-
-    // The gate is live: a route may not register another session's residence.
-    let other = retry_setup("agent.create", SETUP_WAIT, async || {
-        rig.client
-            .call(
-                CORE,
-                &direct,
-                "agent.create",
-                json!({
-                    "role": "assistant",
-                    "name": format!("RigIntruder{tag}"),
-                    "tag": "basal rig contract",
-                    "residence": residence(&format!("{foreign_session}_other")),
-                }),
-            )
-            .await
-    })
-    .await;
-    case.check(
-        "agent.create refuses a residence naming a session other than the route's",
-        code(&other) == Some("identity_conflict"),
-        evidence(&other),
-    );
 
     // Keep the spelling that the launcher verified against Entorhinal.
     let start_folder = args
@@ -729,7 +695,7 @@ async fn hire_agent(
         .to_str()
         .ok_or("project root is not UTF-8")?;
     let request_key = format!("rig-head-{tag}");
-    let hired = retry_setup(AGENT_HIRE, SETUP_WAIT, async || {
+    let hired = retry_hire(SETUP_WAIT, async || {
         rig.client
             .hire_project_head(&request_key, &name, &args.project_id, start_folder)
             .await
@@ -768,6 +734,32 @@ async fn hire_agent(
         .as_str()
         .expect("validated session")
         .to_owned();
+
+    // Use the hired head's scope so the request reaches the residence check,
+    // rather than being refused for not having a session scope.
+    let other = rig
+        .client
+        .head_management(
+            &id,
+            CORE,
+            "agent.create",
+            json!({
+                "role": "assistant",
+                "name": format!("RigIntruder{tag}"),
+                "tag": "basal rig contract",
+                "residence": {
+                    "machine_id": machine_id,
+                    "harness": RUNNER,
+                    "address_json": { "version": 1, "server": "local", "session": format!("{session}_other") },
+                },
+            }),
+        )
+        .await;
+    case.check(
+        "agent.create on the head's scope refuses a residence naming another session",
+        code(&other) == Some("identity_conflict"),
+        evidence(&other),
+    );
 
     let second = rig
         .client

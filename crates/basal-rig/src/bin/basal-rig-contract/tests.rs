@@ -8,15 +8,17 @@ fn refused(code: &str, message: &str) -> Refusal {
 }
 
 #[tokio::test]
-async fn setup_retries_bind_busy_for_agent_create_but_keeps_identity_conflict() {
-    let conflict = refused("identity_conflict", "the route names a different session");
+async fn hire_retries_bind_busy_but_keeps_placement_taken() {
+    let conflict = refused("placement_taken", "the project already has a head");
     let mut replies = [
         refused("bind_busy", "initialization pending"),
         conflict.clone(),
     ]
     .into_iter();
-    let result: Result<(), Refusal> = retry_setup("agent.create", SETUP_WAIT, async || {
-        Err(replies.next().expect("retried a terminal identity refusal"))
+    let result: Result<(), Refusal> = retry_hire(SETUP_WAIT, async || {
+        Err(replies
+            .next()
+            .expect("retried a terminal placement refusal"))
     })
     .await;
     assert_eq!(result, Err(conflict));
@@ -30,7 +32,7 @@ async fn setup_retries_hire_until_the_project_folder_is_visible() {
         Ok("agent_fixture"),
     ]
     .into_iter();
-    let result = retry_setup(AGENT_HIRE, SETUP_WAIT, async || {
+    let result = retry_hire(SETUP_WAIT, async || {
         replies.next().expect("retried a successful hire")
     })
     .await;
@@ -41,11 +43,10 @@ async fn setup_retries_hire_until_the_project_folder_is_visible() {
 async fn setup_deadline_preserves_the_last_folder_refusal() {
     let refusal = refused("invalid_start_folder", "original folder refusal details");
     let mut reply = Some(refusal.clone());
-    let result: Result<(), Refusal> =
-        retry_setup(AGENT_HIRE, Duration::from_millis(100), async || {
-            Err(reply.take().expect("retried beyond the deadline"))
-        })
-        .await;
+    let result: Result<(), Refusal> = retry_hire(Duration::from_millis(100), async || {
+        Err(reply.take().expect("retried beyond the deadline"))
+    })
+    .await;
     assert_eq!(result, Err(refusal));
 }
 
@@ -53,7 +54,7 @@ async fn setup_deadline_preserves_the_last_folder_refusal() {
 async fn setup_does_not_retry_a_folder_approval_refusal() {
     let refusal = refused("folder_not_approved", "the bound folder is not approved");
     let mut reply = Some(refusal.clone());
-    let result: Result<(), Refusal> = retry_setup(AGENT_HIRE, SETUP_WAIT, async || {
+    let result: Result<(), Refusal> = retry_hire(SETUP_WAIT, async || {
         Err(reply.take().expect("retried a terminal approval refusal"))
     })
     .await;

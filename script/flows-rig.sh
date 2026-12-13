@@ -905,10 +905,12 @@ cmd_config() (
     // The project-identity/v1 provider. prefrontal declares that
     // capability required, and the daemon refuses every route to core until
     // a provider has registered. Its store is data/cortexkit/entorhinal/.
+    // Hire checks live resolve replies for root records. The flag exposes
+    // those records; it never approves a folder.
     "entorhinal": {
       "program": "$BIN/ckdev-entorhinal",
       "args": [],
-      "env": {},
+      "env": { "ENTORHINAL_ROOT_RECORDS": "1" },
       "enabled": true
     },
     // Core discovers this real consent/v1 provider for flow and package cards.
