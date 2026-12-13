@@ -1373,7 +1373,7 @@ fn copy_display_uses_known_agents_id_when_the_profile_has_no_name() {
 }
 
 #[test]
-fn instance_maker_is_recorded_on_creation_and_hidden_for_its_owner() {
+fn instance_maker_is_recorded_on_creation_and_shown_for_its_owner() {
     let f = setup("phone-copy-maker");
     register_template(&f, 1);
     let copy = instantiate(&f, &agent(OWNER), 1, 2);
@@ -1395,10 +1395,11 @@ fn instance_maker_is_recorded_on_creation_and_hidden_for_its_owner() {
         serde_json::from_str::<Value>(&maker).unwrap(),
         json!({"kind":"agent","agent_id":OWNER})
     );
-    assert!(
-        op(&f, "flow.details", json!({"flow_id":flow_id}))
-            .get("made_by")
-            .is_none()
+    // A recorded self-maker is sent too, so an app can tell "made by its
+    // owner" apart from "not recorded".
+    assert_eq!(
+        op(&f, "flow.details", json!({"flow_id":flow_id}))["made_by"],
+        json!({"kind":"agent","agent_id":OWNER})
     );
 }
 
