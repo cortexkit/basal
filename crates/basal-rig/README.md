@@ -27,3 +27,18 @@ The runner discovery fixture is Prefrontal's exact
 responses follow its stand-in in
 `crates/prefrontal-core-module/tests/e2e/common/host_rig.rs` and the recorded
 `test-vectors/broca-head-send-v1/serve-path` receipts.
+
+`ckdev-routing-standin` is the rig daemon's only `routing/v1` capability
+provider. Prefrontal discovers it by capability, not by module ID or vault
+grant. It answers only `route.head_choices` for the Broca hire with the rig's
+fixed `openai/gpt-6-luna` offer, without variants. It does not read a catalog,
+credentials or prices, and it does not select or run models. Ordinary head
+sends in this rig have no scenario routing pool, and the Broca carrier records
+the send without consulting routing.
+
+The request and required reply fields come from Prefrontal's pinned
+`crates/prefrontal-base/src/agent_hire/head_choices.rs` (the
+`head_choices_pins_harness_filter_and_model_variant_wire` test). The same
+revision's `crates/prefrontal-base/src/routing_target.rs` defines provider
+discovery, and `crates/prefrontal-core-module/src/scenario_routing.rs` defines
+when a head send needs `route.select`.

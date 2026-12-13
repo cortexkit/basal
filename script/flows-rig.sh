@@ -4,10 +4,10 @@
 # The rig is a private subc daemon with its own port and XDG homes under the
 # default root ~/Work/Projects/CortexKit-scratch/ckdev-flows (override with
 # BASAL_RIG_ROOT), and its own ckdev-* binaries, each built here from a named
-# revision. It runs the credentials vault, Fusiform, a Broca test carrier, entorhinal,
-# cingulate, prefrontal, prefrontal-routing, ck-basal and a rig-only
-# callosum stub and run-scope probe. It never reads, writes or starts anything
-# belonging to the production daemon or another rig.
+# revision. It runs the credentials vault, Fusiform, entorhinal, cingulate,
+# prefrontal, ck-basal and rig-only Broca, routing, callosum and run-scope fixtures.
+# It never reads, writes or starts anything belonging to the production daemon
+# or another rig.
 #
 # Usage:
 #   script/flows-rig.sh build [--prefrontal-rev <rev>] [--subc-rev <rev>]
@@ -44,13 +44,9 @@
 #             in bin/. The rig's ck-basal is built
 #             with the rig-kill-hook feature, which the contract suite's
 #             crash case needs.
-#   config    write subc.jsonc, bootstrap the key-file vault and grant only
-#             Broca's read of apikey:openai and routing's llm-provider list.
-#             Temporarily start the rig to read its served Fusiform catalog,
-#             then pin prefrontal-routing.jsonc to openai/gpt-6-luna. Refuse a
-#             catalog without that model. No production config is copied.
-#             Luna's only score is a labeled rig fixture (elo 1, eq/speed 0),
-#             not measured quality; the stack manifest records that fact.
+#   config    write subc.jsonc, bootstrap the key-file vault and temporarily
+#             start the rig to grant only Broca's read of apikey:openai.
+#             No production config is copied.
 #   credential ingest the isolated API key with provider_ids: ["openai"],
 #             delete the input file after deposit and confirm exactly one
 #             active credential. The operator saves it at
@@ -153,9 +149,6 @@ RIG_HOME="$RIG/home"
 CONN="$RUNTIME_DIR/subc-connection.json"
 PIDFILE="$RUNTIME_DIR/ckdev-subc.pid"
 SUBC_CONFIG="$CONFIG_HOME/cortexkit/subc.jsonc"
-# prefrontal-routing reads only prefrontal-routing.jsonc, and refuses to start
-# (config_renamed) while an old alfonso-routing.jsonc sits beside it.
-ROUTING_CONFIG="$CONFIG_HOME/cortexkit/prefrontal-routing.jsonc"
 DRIVER_TOKEN="$RUNTIME_DIR/basal-driver-token"
 # The vault's data directory is where the daemon's storage convention puts
 # module `claustrum`. Its master key must live outside that directory (the
@@ -254,7 +247,7 @@ guard_all_paths() {
   done
   for path in "$BIN" "$SRC" "$TARGETS" "$STACK" "$BASAL_SOURCE" "$LOGS" "$RESULTS" "$STAGES" \
       "$CONFIG_HOME" "$DATA_HOME" "$RUNTIME_DIR" "$CONN" "$PIDFILE" \
-      "$SUBC_CONFIG" "$ROUTING_CONFIG" "$DRIVER_TOKEN" "$VAULT_DIR" "$VAULT_KEY" "$RIG_HOME" "$CORE_STORE" \
+      "$SUBC_CONFIG" "$DRIVER_TOKEN" "$VAULT_DIR" "$VAULT_KEY" "$RIG_HOME" "$CORE_STORE" \
       "$BASAL_STORE" "$MACHINE_ID" "$KILL_FILE" "$CONTRACT" "$PROJECTS"; do
     guard_path "$path"
   done
@@ -453,7 +446,7 @@ fusiform	fusiform	ck-fusiform	ckdev-fusiform
 models	fusiform	ck-models	ckdev-models
 cingulate	cingulate	ck-cingulate	ckdev-cingulate
 prefrontal	prefrontal	ck-prefrontal	ckdev-prefrontal
-prefrontal-routing	prefrontal	ck-prefrontal-routing	ckdev-prefrontal-routing
+routing-standin	basal	ckdev-routing-standin	ckdev-routing-standin
 basal	basal	ck-basal	ckdev-basal
 basal-worker	basal	ck-basal-worker	ckdev-basal-worker
 callosum	basal	ck-callosum-stub	ckdev-callosum
@@ -470,7 +463,7 @@ fusiform	ckdev-fusiform
 entorhinal	ckdev-entorhinal
 cingulate	ckdev-cingulate
 prefrontal	ckdev-prefrontal
-prefrontal-routing	ckdev-prefrontal-routing
+ckdev-routing-standin	ckdev-routing-standin
 basal	ckdev-basal
 callosum	ckdev-callosum
 ckdev-runscope-probe	ckdev-runscope-probe
@@ -559,8 +552,6 @@ EOF_REPOS
   # is at that exact commit with no local changes, so it is not dirty.
   cargo_build prefrontal "CK_BUILD_GIT_SHA=$prefrontal_sha CK_BUILD_GIT_DIRTY=false" \
     -p prefrontal-core-module --bin ck-prefrontal
-  cargo_build prefrontal "CK_BUILD_GIT_SHA=$prefrontal_sha CK_BUILD_GIT_DIRTY=false" \
-    -p prefrontal-routing-module --bin ck-prefrontal-routing
   # The rig's ck-basal carries the one-shot kill switch the contract suite's
   # crash case arms; a production build never enables this feature.
   # basal's binaries embed their revision too, as script/stage.sh builds them.
@@ -568,7 +559,8 @@ EOF_REPOS
   basal_env="CK_BUILD_GIT_SHA=$basal_sha CK_BUILD_GIT_DIRTY=false"
   cargo_build basal "$basal_env" -p basal-module --features rig-kill-hook --bin ck-basal
   cargo_build basal "$basal_env" -p basal-worker --bin ck-basal-worker
-  cargo_build basal "" -p basal-rig --bin ck-callosum-stub --bin ckdev-runscope-probe --bin ckdev-broca-carrier --bin basal-rig-contract
+  cargo_build basal "" -p basal-rig --bin ck-callosum-stub --bin ckdev-runscope-probe \
+    --bin ckdev-broca-carrier --bin ckdev-routing-standin --bin basal-rig-contract
 
   # A build that rewrote a tracked file (a Cargo.lock refreshed against a
   # sibling at another revision) did not build exactly the named commit.
@@ -939,13 +931,12 @@ cmd_config() (
       "reserved": true,
       "launch_nonce_env": false
     },
-    "prefrontal-routing": {
-      "program": "$BIN/ckdev-prefrontal-routing",
+    // Rig only: prefrontal finds the head model offer by its routing/v1 capability.
+    "ckdev-routing-standin": {
+      "program": "$BIN/ckdev-routing-standin",
       "args": [],
       "env": {},
-      "enabled": true,
-      "reserved": true,
-      "launch_nonce_env": false
+      "enabled": true
     },
     // Reserved, so its routes carry the principal reserved:basal. The rig's
     // build reads the crash case’s one-shot arming file;
@@ -980,7 +971,7 @@ EOF
   run mkdir -p -m 700 "$RIG_HOME" "$RUNTIME_DIR/tmp" "$(dirname "$VAULT_KEY")"
   rig_auth bootstrap
   if [ "$DRY" = 1 ]; then
-    say "+ start the temporary rig for authenticated vault grants and its served catalog"
+    say "+ start the temporary rig for authenticated vault grants"
   else
     trap 'on_rig_exit cmd_stop' EXIT
     trap 'exit 1' INT TERM
@@ -993,10 +984,10 @@ EOF
   if [ "$DRY" = 1 ]; then
     say "+ stop the temporary rig"
   else
-    # Stop even when an authenticated grant or catalog read was refused.
+    # Stop even when an authenticated grant was refused.
     cmd_stop
   fi
-  [ "$config_status" = 0 ] || die "cannot configure the rig's vault grants and served Luna pin"
+  [ "$config_status" = 0 ] || die "cannot configure the rig's vault grants"
   say "configured; next: $0 start"
   # The EXIT trap runs in this subshell, before the main dispatch returns.
   rig_finished=1
@@ -1010,7 +1001,6 @@ configure_live() {
     rig_auth grants
     say "+ grant each missing authority; refuse any other existing grant"
     rig_auth grant --principal reserved:broca --selector-kind exact --selector apikey:openai --operation read
-    rig_auth grant --principal reserved:prefrontal-routing --selector-kind category --selector llm-provider --operation list
   else
     grant_rows=$(rig_auth grants) || return 1
     missing=$(printf '%s\n' "$grant_rows" | missing_grants) || return 1
@@ -1022,21 +1012,12 @@ configure_live() {
         --selector "$selector" --operation "$operation" || return 1
     done
   fi
-  if [ "$DRY" = 1 ]; then
-    say "+ read the served catalog: ckdev-models get --subc $CONN --json"
-    say "+ write $ROUTING_CONFIG: model_routing.exclude.all = [every served provider, -openai/gpt-6-luna]"
-    say "+ validate with XDG_CONFIG_HOME=$CONFIG_HOME $BIN/ckdev-prefrontal-routing --check-config"
-    say "+ fail if openai/gpt-6-luna is absent"
-  else
-    pin_routing
-  fi
 }
 
 missing_grants() {
   python3 -c 'import sys
 lines = sys.stdin.read().splitlines()
-allowed = {("reserved", "broca", "exact", "apikey:openai", "read"),
-           ("reserved", "prefrontal-routing", "category", "llm-provider", "list")}
+allowed = {("reserved", "broca", "exact", "apikey:openai", "read")}
 if lines == ["no grants"]:
     existing = set()
 elif lines and lines[0].startswith("KIND "):
@@ -1047,33 +1028,6 @@ if not existing <= allowed:
     sys.exit("flows-rig: rig vault has unexpected grants; inspect with explicit rig auth flags")
 for row in sorted(allowed - existing):
     print("|".join(row[1:]))'
-}
-
-pin_routing() {
-  catalog=$(rig_env "$BIN/ckdev-models" get --subc "$CONN" --json) || return 1
-  policy=$(printf '%s\n' "$catalog" | python3 -c 'import json, sys
-catalog = json.load(sys.stdin)
-models = catalog["models"]
-if "openai/gpt-6-luna" not in models:
-    sys.exit("flows-rig: served Fusiform catalog lacks openai/gpt-6-luna")
-providers = sorted({key.split("/", 1)[0] for key in models})
-policy = {"model_routing": {"exclude": {"all": providers + ["-openai/gpt-6-luna"]},
-          "models": {"openai/gpt-6-luna": {"elo": 1, "eq": 0, "speed": 0}}}}
-text = json.dumps(policy, indent=2)
-entry = "      \"openai/gpt-6-luna\": {"
-comment = ("      // Rig fixture values, not measured model quality. An empty routing store\n"
-           "      // discovers Luna as unscored and never selects it. As the only eligible\n"
-           "      // model, elo=1 clears iq=20; no EQ or speed score is demanded.\n")
-print(text.replace(entry, comment + entry))') || return 1
-  printf '%s\n' "$policy" | write_file "$ROUTING_CONFIG" || return 1
-  # A rig built before the rename may still hold the old file name, which makes
-  # routing refuse to start.
-  rm -f "$CONFIG_HOME/cortexkit/alfonso-routing.jsonc"
-  output=$(XDG_CONFIG_HOME="$CONFIG_HOME" "$BIN/ckdev-prefrontal-routing" --check-config 2>&1) || {
-    [ -z "$output" ] || printf '%s\n' "$output" >&2
-    return 1
-  }
-  [ -z "$output" ] || printf '%s\n' "$output"
 }
 
 # ---------------------------------------------------------------- credential
@@ -1415,8 +1369,7 @@ write_manifest() {
     say "+ shasum -a 256 and codesign -dv each binary in $BIN"
     say "+ write $dest (rig, root, port, repositories[name, source, requested, commit],"
     say "  binaries[name, repository, path, sha256, identifier], basal_features,"
-    say "  basal_placement[mode, stage, revision], contract_suite[path, sha256],"
-    say "  routing[config_path, sha256, policy, fixture_scores: not measured model quality])"
+    say "  basal_placement[mode, stage, revision], contract_suite[path, sha256])"
     return
   fi
   [ -f "$STACK" ] || die "nothing built yet; run build first"
@@ -1451,17 +1404,12 @@ EOF_BINARIES
   core_sha=$(rig_env "$BIN/ckdev-prefrontal" --print-manifest | core_revision "$expected_core") \
     || die "the placed core does not report the built revision"
   json=$(REPOS="$repos_tsv" BINS="$bins_tsv" CORE_SHA="$core_sha" python3 - "$stamp" "$RIG" "$PORT" \
-      "$CONTRACT" "$contract_sum" "$source_tsv" "$ROUTING_CONFIG" <<'PY'
-import hashlib, json, os, sys
+      "$CONTRACT" "$contract_sum" "$source_tsv" <<'PY'
+import json, os, sys
 stamp, rig, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
 contract, contract_sum = sys.argv[4], sys.argv[5]
 source = (sys.argv[6].split("\t") + ["", ""])[:3]
 staged = source[0] == "staged"
-with open(sys.argv[7], "rb") as file:
-    routing_bytes = file.read()
-routing_policy = json.loads("\n".join(line for line in routing_bytes.decode().splitlines()
-                                      if not line.lstrip().startswith("//")))
-routing_fixture = routing_policy["model_routing"]["models"]["openai/gpt-6-luna"]
 rows = lambda name: [l.split("\t") for l in os.environ[name].splitlines() if l]
 print(json.dumps({
     "rig": "ckdev-flows",
@@ -1469,14 +1417,6 @@ print(json.dumps({
     "port": port,
     "written_at": stamp,
     "core_build_git_sha": os.environ["CORE_SHA"],
-    "routing": {
-        "config_path": sys.argv[7],
-        "sha256": hashlib.sha256(routing_bytes).hexdigest(),
-        "policy": routing_policy,
-        "fixture_scores": {"model": "openai/gpt-6-luna", "scores": routing_fixture,
-                           "measured_model_quality": False,
-                           "reason": "one eligible model must pass the rig demand iq=20, eq=0"},
-    },
     "repositories": [
         # cargo_lock is "committed", or "sibling-refreshed" when the build
         # ran with path dependencies at the rig's sibling revision instead

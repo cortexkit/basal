@@ -1,4 +1,4 @@
-"""Offline checks of the rig's generated policy and explicit vault boundary."""
+"""Offline checks of the rig's generated config and explicit vault boundary."""
 
 import hashlib
 import json
@@ -172,7 +172,7 @@ cmd_config
             self.assertIn("sign_hardened", result.stdout)
             self.assertIn("ckdev-runscope-probe   (script/signing.sh)", result.stdout)
 
-    def test_build_defaults_to_pinned_run_scope_core_and_builds_probe(self):
+    def test_build_uses_pinned_core_and_builds_routing_standin_from_basal(self):
         with tempfile.TemporaryDirectory() as home:
             result = self.run_shell('''guard_all_paths
 DRY=1
@@ -185,7 +185,12 @@ cmd_build
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("prefrontal: 167cb3be4abd96a3417f6905755dc265e40b0ce5", result.stdout)
             self.assertIn("cingulate: c650e9db6e87dbb28fe20dd5fc2815db5deb41e9", result.stdout)
-            self.assertIn("--bin ck-callosum-stub --bin ckdev-runscope-probe --bin ckdev-broca-carrier --bin basal-rig-contract", result.stdout)
+            prefrontal_builds = [line.split(" -p ")[1] for line in result.stdout.splitlines()
+                                 if line.startswith("build prefrontal ")]
+            self.assertEqual(prefrontal_builds, ["prefrontal-core-module --bin ck-prefrontal"])
+            self.assertIn("-p basal-rig --bin ck-callosum-stub --bin ckdev-runscope-probe "
+                          "--bin ckdev-broca-carrier --bin ckdev-routing-standin --bin basal-rig-contract",
+                          result.stdout)
 
     def test_broca_carrier_runs_only_as_the_isolated_runner(self):
         with tempfile.TemporaryDirectory() as home:
@@ -202,6 +207,27 @@ cmd_config
             self.assertIn('"broca": {', result.stdout)
             self.assertIn('/bin/ckdev-broca-carrier"', result.stdout)
             self.assertIn("ckdev-broca   (script/signing.sh)", result.stdout)
+
+    def test_routing_standin_is_signed_and_supervised_under_its_rig_id(self):
+        with tempfile.TemporaryDirectory() as home:
+            result = self.run_shell('''guard_all_paths
+DRY=1
+binaries
+modules
+place_one routing-standin /built/ckdev-routing-standin "$BIN/ckdev-routing-standin"
+cmd_config
+''', home)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("routing-standin\tbasal\tckdev-routing-standin\tckdev-routing-standin", result.stdout)
+            self.assertIn("ckdev-routing-standin\tckdev-routing-standin", result.stdout)
+            self.assertIn("ckdev-routing-standin   (script/signing.sh)", result.stdout)
+            config_lines = [line.removeprefix("|   ") for line in result.stdout.splitlines()
+                            if line.startswith("|   ")]
+            config = json.loads("\n".join(line for line in config_lines
+                                         if not line.lstrip().startswith("//")))
+            standin = config["modules"]["ckdev-routing-standin"]
+            self.assertTrue(standin["enabled"])
+            self.assertTrue(standin["program"].endswith("/bin/ckdev-routing-standin"))
 
     def test_driver_fixture_token_is_private_exclusive_and_removed(self):
         with tempfile.TemporaryDirectory() as home:
@@ -386,54 +412,6 @@ basal_identifier ck-basal-worker
             self.assertIn("ckdev-basal-worker ck-basal-worker", result.stdout)
             self.assertTrue(result.stdout.endswith("ck-basal\nck-basal-worker\n"))
 
-    def test_pin_uses_served_providers_and_refuses_missing_luna(self):
-        with tempfile.TemporaryDirectory() as home:
-            catalog = Path(home) / "catalog.json"
-            catalog.write_text(json.dumps({"models": {
-                "new-provider/some-model": {}, "openai/gpt-6-luna": {},
-                "openai/other": {}, "another/model/with/slashes": {},
-            }}))
-            routing = Path(home) / "Work/Projects/CortexKit-scratch/ckdev-flows/bin/ckdev-prefrontal-routing"
-            routing.parent.mkdir(parents=True)
-            routing.write_text('#!/bin/sh\nprintf \'%s\\n\' "$XDG_CONFIG_HOME" "$@" > "$HOME/check-call"\n')
-            routing.chmod(0o755)
-            code = 'guard_all_paths; rig_env() { /bin/cat "$HOME/catalog.json"; }; pin_routing'
-            result = self.run_shell(code, home)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            policy = Path(home) / "Work/Projects/CortexKit-scratch/ckdev-flows/config/cortexkit/prefrontal-routing.jsonc"
-            self.assertEqual((Path(home) / "check-call").read_text().splitlines(), [
-                str(Path(home) / "Work/Projects/CortexKit-scratch/ckdev-flows/config"),
-                "--check-config",
-            ])
-            policy_text = policy.read_text()
-            self.assertIn("// Rig fixture values, not measured model quality.", policy_text)
-            value = json.loads("\n".join(line for line in policy_text.splitlines()
-                                         if not line.lstrip().startswith("//")))
-            self.assertEqual(value, {"model_routing": {
-                "exclude": {"all": ["another", "new-provider", "openai", "-openai/gpt-6-luna"]},
-                "models": {"openai/gpt-6-luna": {"elo": 1, "eq": 0, "speed": 0}},
-            }})
-            policy.unlink()
-            catalog.write_text('{"models":{"openai/other":{}}}')
-            result = self.run_shell(code, home)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("lacks openai/gpt-6-luna", result.stderr)
-            self.assertFalse(policy.exists())
-
-    def test_pin_fails_with_routing_config_validation_output(self):
-        with tempfile.TemporaryDirectory() as home:
-            catalog = Path(home) / "catalog.json"
-            catalog.write_text(json.dumps({"models": {"openai/gpt-6-luna": {}}}))
-            routing = Path(home) / "Work/Projects/CortexKit-scratch/ckdev-flows/bin/ckdev-prefrontal-routing"
-            routing.parent.mkdir(parents=True)
-            routing.write_text('#!/bin/sh\nprintf \'unsupported routing configuration\\n\' >&2\nexit 2\n')
-            routing.chmod(0o755)
-            result = self.run_shell(
-                'guard_all_paths; rig_env() { /bin/cat "$HOME/catalog.json"; }; pin_routing', home
-            )
-            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn("unsupported routing configuration", result.stderr)
-
     def test_credential_inventory_requires_one_active_openai_binding(self):
         with tempfile.TemporaryDirectory() as home:
             inventory = Path(home) / "inventory"
@@ -476,7 +454,7 @@ basal_identifier ck-basal-worker
             self.assertIn("auth path resolves outside the rig", result.stderr)
             self.assertNotIn(" auth status ", result.stdout)
 
-    def test_config_grants_only_after_the_temporary_daemon_starts(self):
+    def test_config_grants_after_daemon_starts_without_fetching_catalog(self):
         with tempfile.TemporaryDirectory() as home:
             result = self.run_shell('''
 guard_all_paths
@@ -486,7 +464,7 @@ ready=0
 cmd_start() { ready=1; }
 cmd_stop() { ready=0; }
 rig_auth() { [ "$1" = bootstrap ] || [ "$ready" = 1 ] || return 1; if [ "$1" = grants ]; then printf 'no grants\\n'; else printf '%s\\n' "$*"; fi; }
-pin_routing() { [ "$ready" = 1 ]; }
+rig_env() { printf 'unexpected live command: %s\\n' "$*" >&2; return 1; }
 cmd_config
 [ "$ready" = 0 ]
 ''', home)
@@ -494,7 +472,6 @@ cmd_config
             grants = [line for line in result.stdout.splitlines() if line.startswith("grant ")]
             self.assertEqual(grants, [
                 "grant --principal reserved:broca --selector-kind exact --selector apikey:openai --operation read",
-                "grant --principal reserved:prefrontal-routing --selector-kind category --selector llm-provider --operation list",
             ])
 
     def test_grant_plan_is_exact_and_idempotent(self):
@@ -505,11 +482,10 @@ cmd_config
             result = self.run_shell(code, home)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.splitlines(), [
-                "broca|exact|apikey:openai|read", "prefrontal-routing|category|llm-provider|list",
+                "broca|exact|apikey:openai|read",
             ])
             valid = ("KIND PRINCIPAL SELECTOR KIND SELECTOR OP REACHES GRANTED\n"
-                     "reserved broca exact apikey:openai read 1 timestamp\n"
-                     "reserved prefrontal-routing category llm-provider list 1 timestamp\n")
+                     "reserved broca exact apikey:openai read 1 timestamp\n")
             inventory.write_text(valid)
             result = self.run_shell(code, home)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -615,6 +591,25 @@ cmd_test --packages
             bad = self.run_shell('/bin/cat "$HOME/manifest.json" | core_revision other', home)
             self.assertNotEqual(bad.returncode, 0)
             self.assertIn("does not match", bad.stderr)
+
+    def test_stack_manifest_records_the_standin_without_a_routing_config(self):
+        with tempfile.TemporaryDirectory() as home:
+            result = self.run_shell('''guard_all_paths
+mkdir -p "$BIN" "$(dirname "$STACK")"
+printf 'header\\nprefrontal\\t/fixture\\tHEAD\\tsample-core\\n' > "$STACK"
+for file in $(binaries | cut -f4); do touch "$BIN/$file"; done
+git() { printf 'sample-core\\n'; }
+rig_env() { printf '%s\\n' '{"manifest":{"provenance":{"build_git_sha":"sample-core"}}}'; }
+identifier_of() { basename "$1"; }
+write_manifest sample
+/bin/cat "$RESULTS/sample/stack.json"
+''', home)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            manifest = json.loads(result.stdout.split("\n", 1)[1])
+            self.assertNotIn("routing", manifest)
+            binary = next(b for b in manifest["binaries"] if b["name"] == "routing-standin")
+            self.assertEqual(binary["repository"], "basal")
+            self.assertEqual(binary["identifier"], "ckdev-routing-standin")
 
     def test_real_cingulate_is_pinned_placed_and_configured_in_the_isolated_rig(self):
         with tempfile.TemporaryDirectory() as home:
