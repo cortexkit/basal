@@ -8,6 +8,7 @@ const KEEPER_SCRIPT: &str = include_str!("../../../packages/flow-memory-keeper-l
 const KEEPER_MANIFEST: &str =
     include_str!("../../../packages/flow-memory-keeper-list/manifest.json");
 const FLOW_VIEW_VECTOR_DIRECTORY: &str = "catalog-flow-view-v1";
+const PRESENT_VECTOR_DIRECTORY: &str = "catalog-flow-view-v1.1";
 
 #[derive(Clone)]
 struct InstallCatalogConsent {
@@ -41,6 +42,10 @@ fn check(fixture: &Fixture, packages: &[Value]) -> Value {
 }
 
 fn flow_vector(name: &str, reply: &Value) {
+    flow_vector_for(FLOW_VIEW_VECTOR_DIRECTORY, name, reply);
+}
+
+fn flow_vector_for(vector_directory: &str, name: &str, reply: &Value) {
     let text = format!("{}\n", serde_json::to_string_pretty(reply).unwrap());
     if let Some(directory) = std::env::var_os("BASAL_RECORD_CATALOG_FLOW_VIEW_VECTORS") {
         let directory = PathBuf::from(directory);
@@ -56,13 +61,13 @@ fn flow_vector(name: &str, reply: &Value) {
     } else {
         let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../test-vectors")
-            .join(FLOW_VIEW_VECTOR_DIRECTORY);
+            .join(vector_directory);
         assert_eq!(
             std::fs::read_to_string(directory.join(name)).unwrap(),
             text,
-            "{FLOW_VIEW_VECTOR_DIRECTORY}/{name}"
+            "{vector_directory}/{name}"
         );
-        vector_checksum(FLOW_VIEW_VECTOR_DIRECTORY, name);
+        vector_checksum(vector_directory, name);
     }
 }
 
@@ -310,6 +315,241 @@ fn catalog_flow_view_two_flow_and_oversize_real_handler_samples() {
     assert!(reply["card_facts"][NAME]["code_hash"].is_string());
     assert!(reply["card_section"].as_str().unwrap().contains(&script));
     flow_vector("oversize-omitted.json", &reply);
+}
+
+fn present(mut package: Value) -> Value {
+    package["status"] = json!("present");
+    package
+}
+
+#[test]
+fn catalog_flow_view_present_persona_flows_are_display_only() {
+    let fixture = Fixture::new();
+    let mut main = manifest(1);
+    main["title"] = json!("Parent persona main");
+    let main = fixture.version("@example/persona-main", "1.0.0", main, "return 'main';");
+    let mut say = manifest(4);
+    say["title"] = json!("Parent persona say");
+    let say = fixture.version("@example/persona-say", "2.0.0", say, "return 'say';");
+    let parent_views = check(&fixture, &[main.clone(), say.clone()]);
+    assert_eq!(parent_views["ok"], true, "{parent_views}");
+    fixture.generation(1, vec![main.clone(), say.clone()]);
+    fixture.apply().unwrap();
+    let progress = fixture.module.rt.catalog_progress().unwrap();
+    let installed = fixture.installed();
+
+    let mut added = manifest(1);
+    added["title"] = json!("Child persona notes");
+    let mut added = fixture.version("@example/persona-notes", "1.0.0", added, "return 'notes';");
+    let added_only = check(&fixture, std::slice::from_ref(&added));
+    assert_eq!(added_only["ok"], true, "{added_only}");
+    added["status"] = json!("added");
+    assert_eq!(check(&fixture, std::slice::from_ref(&added)), added_only);
+    let child =
+        json!({"kind":"persona", "name":"@example/child", "version":"1.0.0", "status":"added"});
+    let parent = present(json!({"kind":"persona", "name":"@example/parent", "version":"1.0.0"}));
+    let main = present(main);
+    let say = present(say);
+    let mixed = check(
+        &fixture,
+        &[child, parent.clone(), main.clone(), added, say.clone()],
+    );
+    assert_eq!(mixed["ok"], true, "{mixed}");
+    assert_eq!(mixed["card_section"], added_only["card_section"]);
+    assert_eq!(mixed["card_facts"], added_only["card_facts"]);
+    assert_eq!(
+        mixed["flows"],
+        json!([
+            parent_views["flows"][0],
+            added_only["flows"][0],
+            parent_views["flows"][1]
+        ])
+    );
+    assert_eq!(mixed.as_object().unwrap().len(), 4, "{mixed}");
+    flow_vector_for(PRESENT_VECTOR_DIRECTORY, "persona-mixed.json", &mixed);
+
+    let all_present = check(&fixture, &[parent, main, say]);
+    assert_eq!(
+        all_present,
+        json!({"ok":true, "card_section":"", "card_facts":{}, "flows":parent_views["flows"]})
+    );
+    flow_vector_for(PRESENT_VECTOR_DIRECTORY, "all-present.json", &all_present);
+
+    assert_eq!(fixture.installed(), installed);
+    assert_eq!(fixture.module.rt.catalog_progress().unwrap(), progress);
+    let counts: (u32, u32) = fixture
+        .module
+        .rt
+        .store()
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT (SELECT count(*) FROM catalog_installs),
+                        (SELECT count(*) FROM catalog_copy_cards)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(
+        counts,
+        (2, 0),
+        "check must not record a version or reserve a card"
+    );
+}
+
+fn assert_present_refusal(reply: &Value, package: &str) {
+    assert_eq!(reply["ok"], false, "{reply}");
+    let refusals = reply["refusals"].as_array().unwrap();
+    assert_eq!(refusals.len(), 1, "{reply}");
+    assert_eq!(refusals[0]["package"], package);
+    assert_eq!(refusals[0]["field"], "status");
+    assert!(reply.get("flows").is_none(), "{reply}");
+    assert!(reply.get("card_section").is_none(), "{reply}");
+    assert!(reply.get("card_facts").is_none(), "{reply}");
+}
+
+#[test]
+fn catalog_flow_view_present_requires_exact_installed_version() {
+    let fixture = Fixture::new();
+    let v1 = fixture.version(NAME, "1.0.0", manifest(1), "return 1;");
+    fixture.generation(1, vec![v1.clone()]);
+    fixture.apply().unwrap();
+
+    let changed = fixture.version(NAME, "1.0.0", manifest(1), "return 'changed';");
+    let added = fixture.version(SECOND, "1.0.0", manifest(1), "return 'added';");
+    let reply = check(&fixture, &[added, present(changed)]);
+    assert_present_refusal(&reply, NAME);
+    flow_vector_for(
+        PRESENT_VECTOR_DIRECTORY,
+        "present-bytes-refused.json",
+        &reply,
+    );
+
+    let mut changed_manifest = manifest(1);
+    changed_manifest["purpose"] = json!("Different purpose");
+    for (name, entry) in [
+        (
+            NAME,
+            fixture.version(NAME, "1.0.0", changed_manifest, "return 1;"),
+        ),
+        (
+            NAME,
+            fixture.version(NAME, "1.0.1", manifest(1), "return 1;"),
+        ),
+        (
+            NAME,
+            fixture.version(NAME, "1.0.0", manifest(2), "return 1;"),
+        ),
+        (
+            SECOND,
+            fixture.version(SECOND, "1.0.0", manifest(1), "return 1;"),
+        ),
+    ] {
+        assert_present_refusal(&check(&fixture, &[present(entry)]), name);
+    }
+
+    fixture.generation(2, vec![]);
+    fixture.apply().unwrap();
+    assert!(fixture.installed().is_empty());
+    assert_present_refusal(&check(&fixture, &[present(v1)]), NAME);
+}
+
+#[test]
+fn catalog_flow_view_present_still_validates_archive_manifest_and_intake() {
+    let fixture = Fixture::new();
+    let valid = fixture.version(NAME, "1.0.0", manifest(1), "return 1;");
+    fixture.generation(1, vec![valid.clone()]);
+    fixture.apply().unwrap();
+
+    let bad_archive = fixture.add_archive(NAME, "1.0.0", "{}", vec![b'x'; 1024]);
+    let mut bad_digest = valid;
+    bad_digest["manifest_sha256"] = json!(wire::sha256(b"not ck.json"));
+    let mut bad_manifest = manifest(1);
+    bad_manifest["title"] = json!(false);
+    let bad_intake = fixture.version(NAME, "1.0.0", bad_manifest, "return 1;");
+    for (field, entry) in [
+        ("archive", bad_archive),
+        ("manifest_sha256", bad_digest),
+        ("manifest", bad_intake),
+    ] {
+        let added = check(&fixture, std::slice::from_ref(&entry));
+        let shown = check(&fixture, &[present(entry)]);
+        assert_eq!(shown, added);
+        assert_eq!(shown["ok"], false, "{shown}");
+        assert_eq!(shown["refusals"][0]["package"], NAME);
+        assert_eq!(shown["refusals"][0]["field"], field);
+    }
+}
+
+#[test]
+fn catalog_flow_view_checks_status_values_only_in_check() {
+    let fixture = Fixture::new();
+    let flow = fixture.version(NAME, "1.0.0", manifest(1), "return 1;");
+    for status in [
+        json!("other"),
+        Value::Null,
+        json!(false),
+        json!(1),
+        json!([]),
+        json!({}),
+    ] {
+        for mut entry in [flow.clone(), plugin()] {
+            entry["status"] = status.clone();
+            let error = fixture
+                .module
+                .handle(&caller(), "catalog_consumer.check", check_params(&[entry]))
+                .unwrap_err();
+            assert_eq!(error.code, "invalid_params");
+            assert!(error.message.contains("status"), "{error:?}");
+            assert_eq!(error.detail, None);
+        }
+    }
+
+    let flow = present(flow);
+    let mut other = fixture.version(SECOND, "1.0.0", manifest(1), "return 2;");
+    other["status"] = json!("other");
+    let packages = vec![flow, other];
+    assert_eq!(
+        fixture
+            .module
+            .handle(
+                &caller(),
+                "catalog_consumer.prefetch",
+                check_params(&packages)
+            )
+            .unwrap(),
+        json!({"ready":true})
+    );
+    assert!(fixture.installed().is_empty());
+    fixture.generation(1, packages);
+    fixture.apply().unwrap();
+    assert_eq!(fixture.installed().len(), 2);
+}
+
+#[test]
+fn catalog_flow_view_present_uses_the_same_16_kib_limit() {
+    let fixture = Fixture::new();
+    let script = |len| format!("/*{}*/\nreturn 1;", "x".repeat(len));
+    let entry = |name, len| fixture.version(name, "1.0.0", manifest(1), &script(len));
+    let short = check(&fixture, &[entry(NAME, 0)]);
+    let size = basal_core::codemode::canonical::to_canonical_json(&short["flows"][0]["flow"]).len();
+    let at_limit = entry(NAME, 16 * 1024 - size);
+    let over_limit = entry(SECOND, 16 * 1024 - size + 1);
+    let added = check(&fixture, &[at_limit.clone(), over_limit.clone()]);
+    assert_eq!(added["flows"].as_array().unwrap().len(), 1);
+    assert_eq!(added["flows"][0]["name"], NAME);
+    assert_eq!(
+        basal_core::codemode::canonical::to_canonical_json(&added["flows"][0]["flow"]).len(),
+        16 * 1024
+    );
+    fixture.generation(1, vec![at_limit.clone(), over_limit.clone()]);
+    fixture.apply().unwrap();
+
+    let shown = check(&fixture, &[present(at_limit), present(over_limit)]);
+    assert_eq!(
+        shown,
+        json!({"ok":true, "card_section":"", "card_facts":{}, "flows":added["flows"]})
+    );
 }
 
 /// The pre-flow-view capture's text section. The typed view is additive and

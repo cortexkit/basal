@@ -8,6 +8,7 @@ use basal_host::catalog_consumer::{self as wire, BlobError, StatusNotice};
 use basal_host::transport::{Transport, WireError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -197,6 +198,18 @@ impl Module {
         }
         let p: Params = serde_json::from_value(params)
             .map_err(|e| OpError::new("invalid_params", e.to_string()))?;
+        if !prefetch
+            && p.packages.iter().any(|entry| {
+                entry
+                    .get("status")
+                    .is_some_and(|status| status != "added" && status != "present")
+            })
+        {
+            return Err(OpError::new(
+                "invalid_params",
+                "status must be \"added\" or \"present\"",
+            ));
+        }
         match self.check_catalog(p.packages, prefetch) {
             Ok(reply) => Ok(reply),
             Err(Failure::Content(refusal)) => {
@@ -218,14 +231,17 @@ impl Module {
     fn check_catalog(&self, packages: Vec<Value>, prefetch: bool) -> Result<Value, Failure> {
         let mut flows = Vec::new();
         for value in packages.into_iter().filter(|value| value["kind"] == "flow") {
+            let present = value["status"] == "present";
             let package = Package::decode(value)?;
             let root = package.fetch(self.flow_transport.as_ref(), String::new())?;
             if !prefetch {
-                flows.push(
-                    self.rt
-                        .prepare_catalog_root(root)
-                        .map_err(|error| core_failure(&package.name, error))?,
-                );
+                let prepared = if present {
+                    self.rt.prepare_present_catalog_root(root)
+                } else {
+                    self.rt.prepare_catalog_root(root)
+                }
+                .map_err(|error| core_failure(&package.name, error))?;
+                flows.push((prepared, present));
             }
         }
         if prefetch {
@@ -240,39 +256,41 @@ impl Module {
                     "install card catalog unavailable: {e:?}"
                 )))
             })?;
-            for prepared in flows {
+            let mut seen = HashSet::with_capacity(flows.len());
+            for (prepared, present) in &flows {
                 let root = prepared.root();
-                let review = self
-                    .rt
-                    .review_catalog_root(&prepared)
-                    .map_err(|e| core_failure(&root.item_id, e))?;
-                let section = card_render::catalog_install_section(
-                    card_render::Version {
-                        manifest_json: &root.manifest,
-                        script: &root.script,
-                    },
-                    card_render::History {
-                        has_earlier_version: review.update.is_some(),
-                        approved: review
-                            .previous
-                            .as_ref()
-                            .filter(|_| review.update.is_some())
-                            .map(|(manifest, script)| card_render::Version {
-                                manifest_json: manifest,
-                                script,
-                            }),
-                    },
-                    &catalog,
-                )
-                .map_err(|error| content(&root.item_id, "manifest", error.message))?;
-                let flow = card_render::catalog_install_flow_view(
-                    card_render::Version {
-                        manifest_json: &root.manifest,
-                        script: &root.script,
-                    },
-                    &catalog,
-                )
-                .map_err(|error| content(&root.item_id, "manifest", error.message))?;
+                let version = card_render::Version {
+                    manifest_json: &root.manifest,
+                    script: &root.script,
+                };
+                let review = if *present {
+                    None
+                } else {
+                    let review = self
+                        .rt
+                        .review_catalog_root(prepared)
+                        .map_err(|e| core_failure(&root.item_id, e))?;
+                    let section = card_render::catalog_install_section(
+                        version,
+                        card_render::History {
+                            has_earlier_version: review.update.is_some(),
+                            approved: review
+                                .previous
+                                .as_ref()
+                                .filter(|_| review.update.is_some())
+                                .map(|(manifest, script)| card_render::Version {
+                                    manifest_json: manifest,
+                                    script,
+                                }),
+                        },
+                        &catalog,
+                    )
+                    .map_err(|error| content(&root.item_id, "manifest", error.message))?;
+                    sections.push(section);
+                    Some(review)
+                };
+                let flow = card_render::catalog_install_flow_view(version, &catalog)
+                    .map_err(|error| content(&root.item_id, "manifest", error.message))?;
                 if basal_core::codemode::canonical::to_canonical_json(&flow).len()
                     <= MAX_FLOW_VIEW_BYTES
                 {
@@ -282,19 +300,21 @@ impl Module {
                         "flow":flow,
                     }));
                 }
-                let mut flow_facts = json!({"basal_id":root.package, "version":root.version,
-                    "code_hash":basal_core::ids::hex(&review.code_hash)});
-                if let Some(update) = review.update {
-                    flow_facts["update"] = json!(update);
-                }
-                if facts.insert(root.item_id.clone(), flow_facts).is_some() {
+                if !seen.insert(root.item_id.as_str()) {
                     return Err(content(
                         &root.item_id,
                         "packages",
                         "check repeats a flow package",
                     ));
                 }
-                sections.push(section);
+                if let Some(review) = review {
+                    let mut flow_facts = json!({"basal_id":root.package, "version":root.version,
+                        "code_hash":basal_core::ids::hex(&review.code_hash)});
+                    if let Some(update) = review.update {
+                        flow_facts["update"] = json!(update);
+                    }
+                    facts.insert(root.item_id.clone(), flow_facts);
+                }
             }
         }
         let facts = Value::Object(facts);

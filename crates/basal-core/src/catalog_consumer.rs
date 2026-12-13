@@ -282,6 +282,19 @@ impl Runtime {
     }
 
     pub fn prepare_catalog_root(&self, root: Root) -> Result<PreparedRoot, Error> {
+        self.prepare_catalog_root_inner(root, false)
+    }
+
+    /// Validate a flow for display only if its exact version is already installed.
+    pub fn prepare_present_catalog_root(&self, root: Root) -> Result<PreparedRoot, Error> {
+        self.prepare_catalog_root_inner(root, true)
+    }
+
+    fn prepare_catalog_root_inner(
+        &self,
+        root: Root,
+        require_present: bool,
+    ) -> Result<PreparedRoot, Error> {
         let RegistrationIntake { manifest, hash } =
             RegistrationIntake::new(&root.script, &root.manifest).map_err(|error| match error {
                 packages::PackageError::Install(error) => validate_error(error),
@@ -307,9 +320,30 @@ impl Runtime {
                  through the catalog yet. Install this flow as your own flow instead.",
             ));
         }
-        let stored = self
-            .store()
-            .read(|conn| Ok(check_identity(conn, &root, &hash)))??;
+        let stored = self.store().read(|conn| {
+            if require_present {
+                // Historical rows do not prove this catalog version is installed now.
+                let matches: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM catalog_installs WHERE package=?1 AND version=?2
+                     AND item_id=?3 AND catalog_semver=?4 AND code_hash=?5 AND installed=1)",
+                    params![
+                        root.package,
+                        root.version,
+                        root.item_id,
+                        root.catalog_semver,
+                        hash.as_slice()
+                    ],
+                    |row| row.get(0),
+                )?;
+                if !matches {
+                    return Ok(Err(Error::content(
+                        "status",
+                        "not installed at this version with these bytes",
+                    )));
+                }
+            }
+            Ok(check_identity(conn, &root, &hash))
+        })??;
         let observed = if stored {
             None
         } else {
