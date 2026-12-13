@@ -1,5 +1,65 @@
 use super::*;
 
+fn refused(code: &str, message: &str) -> Refusal {
+    Refusal {
+        code: code.into(),
+        message: message.into(),
+    }
+}
+
+#[tokio::test]
+async fn setup_retries_bind_busy_for_agent_create_but_keeps_identity_conflict() {
+    let conflict = refused("identity_conflict", "the route names a different session");
+    let mut replies = [
+        refused("bind_busy", "initialization pending"),
+        conflict.clone(),
+    ]
+    .into_iter();
+    let result: Result<(), Refusal> = retry_setup("agent.create", SETUP_WAIT, async || {
+        Err(replies.next().expect("retried a terminal identity refusal"))
+    })
+    .await;
+    assert_eq!(result, Err(conflict));
+}
+
+#[tokio::test]
+async fn setup_retries_hire_until_the_project_folder_is_visible() {
+    let mut replies = [
+        Err(refused("bind_busy", "initialization pending")),
+        Err(refused("invalid_start_folder", "placement not yet visible")),
+        Ok("agent_fixture"),
+    ]
+    .into_iter();
+    let result = retry_setup(AGENT_HIRE, SETUP_WAIT, async || {
+        replies.next().expect("retried a successful hire")
+    })
+    .await;
+    assert_eq!(result, Ok("agent_fixture"));
+}
+
+#[tokio::test]
+async fn setup_deadline_preserves_the_last_folder_refusal() {
+    let refusal = refused("invalid_start_folder", "original folder refusal details");
+    let mut reply = Some(refusal.clone());
+    let result: Result<(), Refusal> =
+        retry_setup(AGENT_HIRE, Duration::from_millis(100), async || {
+            Err(reply.take().expect("retried beyond the deadline"))
+        })
+        .await;
+    assert_eq!(result, Err(refusal));
+}
+
+#[tokio::test]
+async fn setup_does_not_retry_a_folder_approval_refusal() {
+    let refusal = refused("folder_not_approved", "the bound folder is not approved");
+    let mut reply = Some(refusal.clone());
+    let result: Result<(), Refusal> = retry_setup(AGENT_HIRE, SETUP_WAIT, async || {
+        Err(reply.take().expect("retried a terminal approval refusal"))
+    })
+    .await;
+    assert_eq!(result, Err(refusal));
+}
+
 #[test]
 fn card_settlement_requires_the_committed_basal_decision() {
     let basal = json!({"state":"approved","decided_at_ms":11,"approved_at_ms":11,

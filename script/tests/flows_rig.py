@@ -502,10 +502,20 @@ guard_all_paths
 date() { printf '%s\n' 20260101T000000Z; }
 daemon_pid() { printf '%s\n' 123; }
 check_daemon_identity() { :; }
-ensure_project() { printf '%s\n' pj_fixture; }
 write_manifest() { mkdir -p "$RESULTS/$1"; }
 basal_mode() { printf '%s\n' rig-build; }
-mkdir -p "$RIG"
+registered="$RIG_HOME/registered folders/basal-rig-20260101t000000z"
+mkdir -p "$registered"
+ln -s "$RIG_HOME/registered folders" "$PROJECTS"
+rig_projects() {
+  case "$1 $2" in
+    'projects resolve') printf '%s\n' '{"projectId":"pj_fixture","projectName":"fixture","workspaceId":"basal-rig"}' ;;
+    'projects trust')
+      [ "$3" = "$(physical "$registered")" ] || return 1
+      printf '{"projectId":"pj_fixture","rootRecords":[{"root":"%s","identity":"bound","approval":{"state":"approved"}}]}\n' "$3" ;;
+    *) return 1 ;;
+  esac
+}
 CONTRACT="$RIG/ckdev-contract"
 printf '#!/bin/sh\nexit 0\n' > "$CONTRACT"
 chmod 755 "$CONTRACT"
@@ -519,8 +529,9 @@ cmd_test
             rig = Path(home) / "Work/Projects/CortexKit-scratch/ckdev-flows"
             args = (rig / "captured-argv").read_text().splitlines()
             self.assertEqual(args[args.index("--rig-root") + 1], str(rig))
+            self.assertEqual(args[args.index("--project-id") + 1], "pj_fixture")
             self.assertEqual(args[args.index("--project-root") + 1],
-                             str(rig / "home/projects/basal-rig-20260101t000000z"))
+                             str((rig / "home/registered folders/basal-rig-20260101t000000z").resolve()))
 
     def test_passing_contract_stops_its_temporary_daemon_and_reports_success(self):
         # The system temp directory, like the other rig tests: target/ may be
@@ -532,7 +543,7 @@ date() { printf '%s\\n' 20260101T000000Z; }
 daemon_pid() { :; }
 cmd_start() { touch "$HOME/running"; }
 cmd_stop() { rm -f "$HOME/running"; }
-ensure_project() { printf '%s\\n' pj_fixture; }
+ensure_project() { printf '%s\\t%s\\n' pj_fixture "$PROJECTS/fixture"; }
 write_manifest() { mkdir -p "$RESULTS/$1"; }
 basal_mode() { printf '%s\\n' rig-build; }
 mkdir -p "$RIG" "$RUNTIME_DIR"
@@ -559,7 +570,7 @@ guard_all_paths
 date() { printf '%s\n' 20260101T000000Z; }
 daemon_pid() { printf '%s\n' 123; }
 check_daemon_identity() { :; }
-ensure_project() { printf '%s\n' pj_fixture; }
+ensure_project() { printf '%s\t%s\n' pj_fixture "$PROJECTS/fixture"; }
 write_manifest() { mkdir -p "$RESULTS/$1"; }
 basal_mode() { printf '%s\n' rig-build; }
 mkdir -p "$RIG"

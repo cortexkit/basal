@@ -1473,7 +1473,7 @@ cmd_test() (
     say "+ create a private one-run driver fixture token in $RUNTIME_DIR"
     say "+ rig_env $CONTRACT --rig-root $RIG --core-store $CORE_STORE --basal-store $BASAL_STORE"
     say "    --machine-id $MACHINE_ID --kill-file $KILL_FILE --project-id <the project>"
-    say "    --project-root $PROJECTS/basal-rig-$(printf '%s' "$stamp" | tr '[:upper:]' '[:lower:]')"
+    say "    --project-root <the approved folder>"
     say "    --results $dir/contract.json"
     if [ "$packages" = 1 ]; then
       say "    --packages (only setup, packages and cleanup; other groups not run)"
@@ -1496,8 +1496,10 @@ cmd_test() (
   fi
   create_driver_token
   token_created=1
-  project_id=$(ensure_project "$stamp")
-  project_root="$PROJECTS/basal-rig-$(printf '%s' "$stamp" | tr '[:upper:]' '[:lower:]')"
+  project=$(ensure_project "$stamp")
+  IFS='	' read -r project_id project_root <<EOF
+$project
+EOF
   write_manifest "$stamp"
   guard_path "$dir/contract.log"
   guard_path "$dir/contract.json"
@@ -1576,7 +1578,8 @@ PY
 # under the rig's home, registered as
 # basal-rig-<stamp> and assigned to the workspace basal-rig, which is what
 # core needs to resolve a head's project to a workspace. Prints the project
-# id. Every call goes through the rig's ck, against the rig's connection
+# id and the exact approved root, separated by a tab. Every call goes through
+# the rig's ck, against the rig's connection
 # file; ck finds its `projects` and `workspaces` domains as ck-projects and
 # ck-workspaces on PATH, which are entorhinal's binary under those names, so
 # they are linked into a directory of the rig's own.
@@ -1605,7 +1608,7 @@ ensure_project() {
     || die "entorhinal could not read folder trust for $canonical_root"
   printf '%s\n' "$trust" | check_bound_approval "$project_id" "$canonical_root" \
     || die "entorhinal did not approve the exact bound folder $canonical_root for $project_id"
-  printf '%s\n' "$project_id"
+  printf '%s\t%s\n' "$project_id" "$canonical_root"
 }
 
 check_bound_approval() {

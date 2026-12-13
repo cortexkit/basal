@@ -32,7 +32,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use basal_rig::carrier::MODULE as RUNNER;
-use basal_rig::client::{Client, Reply, evidence, suite_identity};
+use basal_rig::client::{AGENT_HIRE, Client, Refusal, Reply, evidence, suite_identity};
 use basal_rig::flows::{self, Flow};
 use basal_rig::stores::{
     BasalStore, Call, CoreStore, KIND_SINK_DIGEST, KIND_SINK_STATUS, Receipt, Run,
@@ -58,6 +58,7 @@ mod windows;
 
 const CORE: &str = "prefrontal";
 const BASAL: &str = "basal";
+const SETUP_WAIT: Duration = Duration::from_secs(30);
 /// How long a flow approved now may take to finish its first run: up to a
 /// minute to its cron boundary, plus the run itself.
 const RUN_WAIT: Duration = Duration::from_secs(150);
@@ -240,6 +241,48 @@ where
             return None;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+// Core can refuse a bind during startup, or reject an approved start folder
+// until its local placement snapshot catches up. Neither refusal writes a hire.
+async fn retry_setup<T>(
+    method: &str,
+    wait: Duration,
+    mut attempt: impl AsyncFnMut() -> Result<T, Refusal>,
+) -> Result<T, Refusal> {
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut last_refusal = None;
+    loop {
+        match tokio::time::timeout_at(deadline, attempt()).await {
+            Ok(Err(refusal))
+                if refusal.code == "bind_busy"
+                    || (method == AGENT_HIRE && refusal.code == "invalid_start_folder") =>
+            {
+                let retry_at = tokio::time::Instant::now() + Duration::from_millis(500);
+                if retry_at >= deadline {
+                    return Err(refusal);
+                }
+                tokio::time::sleep_until(retry_at).await;
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(refusal);
+                }
+                let waiting_for = if refusal.code == "bind_busy" {
+                    "Prefrontal bind readiness"
+                } else {
+                    "Prefrontal's project placement refresh"
+                };
+                println!("  RETRY {method}: waiting for {waiting_for} ({refusal})");
+                last_refusal = Some(refusal);
+            }
+            Ok(result) => return result,
+            Err(_) => {
+                return Err(last_refusal.unwrap_or_else(|| Refusal {
+                    code: "transport".into(),
+                    message: format!("{method} timed out before Prefrontal replied"),
+                }));
+            }
+        }
     }
 }
 
@@ -658,44 +701,40 @@ async fn hire_agent(
     };
 
     // The gate is live: a route may not register another session's residence.
-    let other = rig
-        .client
-        .call(
-            CORE,
-            &direct,
-            "agent.create",
-            json!({
-                "role": "assistant",
-                "name": format!("RigIntruder{tag}"),
-                "tag": "basal rig contract",
-                "residence": residence(&format!("{foreign_session}_other")),
-            }),
-        )
-        .await;
+    let other = retry_setup("agent.create", SETUP_WAIT, async || {
+        rig.client
+            .call(
+                CORE,
+                &direct,
+                "agent.create",
+                json!({
+                    "role": "assistant",
+                    "name": format!("RigIntruder{tag}"),
+                    "tag": "basal rig contract",
+                    "residence": residence(&format!("{foreign_session}_other")),
+                }),
+            )
+            .await
+    })
+    .await;
     case.check(
         "agent.create refuses a residence naming a session other than the route's",
         code(&other) == Some("identity_conflict"),
         evidence(&other),
     );
 
-    // The project registry approves the physical checkout, even when the
-    // launcher paths use an alias such as /var on macOS.
-    let project_root = args.project_root.canonicalize().map_err(|error| {
-        format!(
-            "resolve project root {}: {error}",
-            args.project_root.display()
-        )
-    })?;
-    let start_folder = project_root.to_str().ok_or("project root is not UTF-8")?;
-    let hired = rig
-        .client
-        .hire_project_head(
-            &format!("rig-head-{tag}"),
-            &name,
-            &args.project_id,
-            start_folder,
-        )
-        .await;
+    // Keep the spelling that the launcher verified against Entorhinal.
+    let start_folder = args
+        .project_root
+        .to_str()
+        .ok_or("project root is not UTF-8")?;
+    let request_key = format!("rig-head-{tag}");
+    let hired = retry_setup(AGENT_HIRE, SETUP_WAIT, async || {
+        rig.client
+            .hire_project_head(&request_key, &name, &args.project_id, start_folder)
+            .await
+    })
+    .await;
     if !case.check(
         "the operator hires and starts the project's head in the approved folder",
         hired.is_ok(),
