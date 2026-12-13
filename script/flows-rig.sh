@@ -1592,6 +1592,8 @@ cmd_test() (
 # another's token. The exit trap removes it even when a test fails.
 create_driver_token() {
   guard_path "$DRIVER_TOKEN"
+  # A reused daemon does not go through cmd_start's runtime setup.
+  (umask 077; mkdir -p "$RUNTIME_DIR")
   python3 - "$DRIVER_TOKEN" <<'PY'
 import os, secrets, subprocess, sys
 
