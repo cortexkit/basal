@@ -51,7 +51,9 @@ impl Drop for WorkRoot {
 fn mock_catalog() -> MockCatalog {
     let catalog = MockCatalog::new();
     catalog.set_flow_capable("prefrontal", true);
+    catalog.set_flow_capable("magic-context", true);
     for (module, op, kind) in [
+        ("magic-context", "events_get", OpKind::Query),
         ("plexus", "events_get", OpKind::Query),
         ("plexus", "github_read", OpKind::Query),
         ("plexus", "github_watch", OpKind::Mutate),
@@ -105,6 +107,21 @@ fn mock_catalog() -> MockCatalog {
             );
         }
     }
+    catalog.set_event(
+        "magic-context",
+        "memory_keeper_list",
+        1,
+        EventDecl {
+            headers: ["agent", "event_key", "project_id"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            origin: EventOrigin::External,
+            body: EventBody::Resolved {
+                resolve_op: "events_get".into(),
+            },
+        },
+    );
     catalog
 }
 
@@ -246,4 +263,60 @@ fn catalog_packages_match_basal_intake() {
         }
         println!("{id} {version} {}", hex(&review.code_hash));
     }
+}
+
+#[test]
+fn memory_keeper_list_package_matches_basal_catalog_intake() {
+    let scratch = Scratch(timestamp_scratch("catalog-packages", "memory-keeper-list"));
+    let rt = Runtime::new(
+        Arc::new(Store::open(scratch.0.join("basal.db"), Durability::throwaway()).unwrap()),
+        Arc::new(MockHost::new()),
+        Arc::new(mock_catalog()),
+        Arc::new(NoHooks),
+        None,
+        Config::default(),
+    )
+    .unwrap();
+
+    let item_id = "@cortexkit/flow-memory-keeper-list";
+    let package = map_name(item_id).unwrap();
+    let version = 1;
+    let script = include_str!("../../../packages/flow-memory-keeper-list/flow.js").to_owned();
+    let manifest =
+        include_str!("../../../packages/flow-memory-keeper-list/manifest.json").to_owned();
+    let expected_hash = code_hash(&script, &manifest);
+    let prepared = rt
+        .prepare_catalog_root(Root {
+            item_id: item_id.into(),
+            catalog_semver: "1.0.0".into(),
+            package: package.clone(),
+            version,
+            incarnation: String::new(),
+            archive_sha256: String::new(),
+            script,
+            manifest,
+        })
+        .unwrap_or_else(|error| panic!("{package} v{version} failed catalog intake: {error:?}"));
+    let review = rt.review_catalog_root(&prepared).unwrap();
+    assert_eq!(review.code_hash, expected_hash);
+    assert!(review.previous.is_none());
+    assert!(review.update.is_none());
+
+    let root = prepared.root();
+    let section = card_render::catalog_install_section(
+        card_render::Version {
+            manifest_json: &root.manifest,
+            script: &root.script,
+        },
+        card_render::History::default(),
+        &[],
+    )
+    .unwrap();
+    assert!(
+        section
+            .lines()
+            .any(|line| { line == "Runs as: nothing runs until you turn it on for an Alfonso" }),
+        "{package} v{version} did not review as a per-Alfonso flow: {section}"
+    );
+    println!("{package} {version} {}", hex(&review.code_hash));
 }
