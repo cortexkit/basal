@@ -147,73 +147,33 @@ Both explicit-version `flow.instantiate` and `flow.instance.ensure` refuse `not_
 
 If a template's `on_create` run cannot be admitted, `flow.instantiate` refuses with `on_create_not_admitted` and `detail.reason` (for example `persona_off`, `disabled`, `draining`, or `rate_limited`). The instance is not created or reopened. Try again after the condition clears.
 
-## flow.card_preview
+## catalog_consumer.check
 
-Read-only management query for unscoped `reserved:prefrontal`. It runs
-package registration intake without registering a version, making a copy or
-filing a card. `package` and `version` must match the Basal id and integer
-version inside the manifest. The inputs are exact UTF-8 bytes in JSON strings,
-as for `package.register`.
+Entorhinal calls this read-only operation to review the flow packages in a
+catalog install plan. Basal fetches and verifies each flow archive and
+validates its manifest without registering a package, creating a runnable
+copy, or filing a Basal approval card.
 
-```json
-{"package":"string","version":"integer","manifest":"string","script":"string","agent_id?":"string","connect_ref?":"string","install_id?":"string"}
-```
+On success the reply includes `ok: true`, a plain-text `card_section` with the
+install review, and `card_facts` keyed by catalog package name. Each facts
+entry includes the `basal_id`, integer `version`, and `code_hash` of the
+exact script and manifest bytes, plus `update` facts when applicable.
 
-```json
-{"card_section":"string","card_facts":{"basal_id":"string","version":"integer","code_hash":"string","audience":"object|null","agent_id?":"string"}}
-```
-
-The section is plain text from Basal's package approval presentation, followed
-by the full JavaScript source in a fenced block. The
-facts carry the BLAKE3 hash of the exact script and manifest, the manifest's
-stored audience (`null` when absent), and the agent id only for a named copy.
-
-For a shared install card, pass 1 to 64 flow entries. When needed, one
-top-level `connect_ref` identifies the shared review:
-
-```json
-{"flows":[{"package":"string","version":"integer","manifest":"string","script":"string","agent_id?":"string","install_id?":"string"}],"connect_ref?":"string"}
-```
-
-The reply contains one `card_section` with one part per flow, and
-`card_facts: {"flows": [...]}` with one facts entry per flow, both in request
-order. A template that needs its own Basal approval is still previewed: its
-part says so, and its facts entry includes `requires_basal_approval: true`.
-This applies to a named copy of a template or a template with no earlier
-approved template version.
-
-[Provider-form secrets](manifest.md#secrets) require a named `agent_id`
-(`secret_requires_agent`), and both `connect_ref` and `install_id`
-(`connect_ref_required` if either is missing). `connect_ref` is an opaque
-string of 1–128 UTF-8 bytes. Each `install_id` must be 1–64 ASCII letters,
-digits, underscores or hyphens. Use the same value as `catalog.install_id`
-when registering that flow. In a single-flow preview, both members are
-top-level. In a batch, supply each provider flow's `install_id` in its own
-entry; the `connect_ref_required` refusal names the flow if either value is
-missing. A top-level `install_id` in a batch returns `invalid_params`.
-Flows without provider declarations need neither value.
-
-With provider declarations, the reply includes `needs: [{provider}]`, sorted
-by provider and deduplicated across the batch. It also includes `vault`, one
-unchanged approval reply object per declaration, in flow order and then
-declaration order. A vault refusal refuses the preview with the vault's code.
-If no flow needs a provider, both reply members are omitted.
-
-All entries must name the same `agent_id` or all omit it, otherwise the query
-refuses `mixed_agent_ids`. A repeated `(package, version)` refuses
-`duplicate_flow`. In either request form, facts larger than 16,384 bytes of
-serialized JSON refuse `card_facts_too_large`. A refusal returns no section.
+The reply also includes `flows`, an array of compact review views. Each entry
+has the catalog `name` and `version`, and a `flow` object describing its grants
+and behavior. An oversized compact view is omitted from `flows` without
+removing its section or facts. Invalid content returns `ok: false` with
+`refusals` instead of a review.
 
 ## package.register
 
 Registers exact, immutable package or template bytes. The operator, core and
 admitted reserved modules may register, subject to [package ownership](packages.md#packageregister).
-Only core may supply `catalog` or `catalog_card`.
 
 Package registration and ordinary `flow.install` refuse `trigger.on_create` outside a template with `trigger_on_create_requires_template`. A template with `on_create` but neither events nor a schedule gets `trigger_kinds`.
 
 ```json
-{"script":"string","manifest":"string","catalog?":{"install_id":"string","name":"string","version":"string","abilities?":[]},"persona?":"object","catalog_card?":{"card_id":"string"},"agent_id?":"string"}
+{"script":"string","manifest":"string","persona?":"object"}
 ```
 
 The reply includes `package`, `version`, `code_hash`, `new`, and `outcome`:
@@ -225,23 +185,15 @@ asks for consent, even if policy would auto-approve a plain flow. An eligible
 version only and does not create instances or schedules. Several personas
 can bind the same version without changing its approval kind.
 
-`catalog_card` asks Basal to read the install card from Entorhinal. Basal accepts
-only an approved card whose `facts.prefrontal` matches those it computes for
-the exact bytes and optional agent id. On a shared card, Basal checks the entry
-for the registered package and version; a missing entry or an entry marked
-`requires_basal_approval` is not a match. `agent_id` requires `catalog_card`;
-when omitted, the card facts must also omit it. A match can approve a package
-version only for that agent, or package-wide when unbound. The reply then
-reports `approval:{kind:"catalog_card",card_id:"string"}` and a null top-level
-`card_id` (no Basal card). An unreadable, mismatched or unapproved card leaves
-the usual Basal filing path in place, except for provider-form secrets, which
-require a matching approved card and never file a Basal card. The named copy's
-install identity is derived from the same catalog install ID, package, version
-and agent as in preview. See [eligibility and scope](packages.md#catalog-install-card).
+The legacy `catalog` and `catalog_card` fields refuse with
+`catalog_registration_moved`. Entorhinal uses
+[`catalog_consumer.check`](#catalog_consumercheck) for review; catalog flows
+come from the install target, not package registration.
 
-`catalog.abilities` may be omitted or empty; a nonempty list is refused with `invalid_params`. The catalog values and `install_id` are fixed by the first registration; basal mints the id if `catalog` is omitted. Supplying different catalog values on a repeat (including adding them later), or supplying an id already held by another version, refuses `catalog_conflict`. With provider-form secrets, each package/version derives a separate identity from the catalog install ID, allowing several versions to register with that same catalog ID. A package cannot use an installed flow's id, and `flow.install` cannot use a package's id; both refuse `flow_id_taken`.
+A package cannot use an installed flow's id, and `flow.install` cannot use a
+package's id; both refuse `flow_id_taken`.
 
-On a repeat with the same bytes, basal checks the catalog identity first, then refuses `version_revoked` for a revoked version or returns `approved` or `declined` without filing another card. A filed card is returned unchanged; if the send was not confirmed, basal resends the same attempt. An expired, refused, withdrawn or definitively unsent card can be refiled with the same registration id. If consent is unavailable, the version stays pending and the call refuses `consent_unavailable` with `{"retryable":true}`; repeat the registration to retry.
+On a repeat with the same bytes, Basal refuses `version_revoked` for a revoked version or returns `approved` or `declined` without filing another card. A filed card is returned unchanged; if the send was not confirmed, Basal resends the same attempt. An expired, refused, withdrawn or definitively unsent card can be refiled with the same registration id. If consent is unavailable, the version stays pending and the call refuses `consent_unavailable` with `{"retryable":true}`; repeat the registration to retry.
 
 ### Persona codes
 

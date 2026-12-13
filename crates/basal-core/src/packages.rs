@@ -242,35 +242,6 @@ pub fn instance_id(package: &str, agent_id: &str) -> String {
     )
 }
 
-fn derived_install_id(domain: &[u8], parts: &[&[u8]]) -> String {
-    let mut hash = blake3::Hasher::new();
-    hash.update(domain);
-    for part in parts {
-        hash.update(&(part.len() as u64).to_le_bytes());
-        hash.update(part);
-    }
-    hash.finalize().to_hex()[..32].to_owned()
-}
-
-/// A catalog preview derives separate vault identities for each package on a card.
-pub fn provider_package_install_id(catalog_id: &str, package: &str, version: u32) -> String {
-    derived_install_id(
-        b"basal-provider-package-install-id-v1\0",
-        &[
-            catalog_id.as_bytes(),
-            package.as_bytes(),
-            &version.to_le_bytes(),
-        ],
-    )
-}
-
-pub fn provider_instance_install_id(package_install_id: &str, agent_id: &str) -> String {
-    derived_install_id(
-        b"basal-provider-instance-install-id-v1\0",
-        &[package_install_id.as_bytes(), agent_id.as_bytes()],
-    )
-}
-
 pub fn get(conn: &Connection, package: &str, version: u32) -> crate::Result<Option<Approved>> {
     let row = conn.query_row(
         "SELECT code_hash, script, manifest FROM package_versions WHERE package=?1 AND version=?2",
@@ -593,19 +564,6 @@ impl RegistrationIntake {
         let hash = code_hash(script, text);
         Ok(Self { manifest, hash })
     }
-
-    fn card_facts(&self, agent: Option<&str>) -> Value {
-        let mut facts = json!({
-            "basal_id": self.manifest.id,
-            "version": self.manifest.version,
-            "code_hash": hex(&self.hash),
-            "audience": self.manifest.audience,
-        });
-        if let Some(agent) = agent {
-            facts["agent_id"] = json!(agent);
-        }
-        facts
-    }
 }
 
 // A stored version skips intake: its bytes were accepted under the rules of
@@ -646,24 +604,6 @@ fn registration_needs_validation(
         return Err(refused("package_version_conflict"));
     }
     Ok((true, true))
-}
-
-fn template_requires_basal_approval(
-    conn: &Connection,
-    manifest: &Manifest,
-    agent: Option<&str>,
-) -> rusqlite::Result<bool> {
-    if manifest.params.is_none() {
-        return Ok(false);
-    }
-    let earlier_template: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM package_versions v JOIN package_approvals a USING(package,version)
-          WHERE v.package=?1 AND v.version<?2 AND a.state='approved' AND a.code_hash=v.code_hash
-            AND json_type(v.manifest,'$.params')='object')",
-        params![manifest.id, manifest.version],
-        |r| r.get(0),
-    )?;
-    Ok(agent.is_some_and(|agent| !agent.is_empty()) || !earlier_template)
 }
 
 impl Runtime {
@@ -727,55 +667,6 @@ impl Runtime {
     pub fn check_package_not_superseded(&self, package: &str) -> Result<(), PackageError> {
         self.store()
             .read(|conn| Ok(check_not_superseded(conn, package)))?
-    }
-
-    pub fn preview_package_card_facts(
-        &self,
-        package: &str,
-        version: u32,
-        script: &str,
-        text: &str,
-        agent: Option<&str>,
-        include_approval_requirement: bool,
-    ) -> Result<(Value, Vec<basal_host::secrets::Secret>), PackageError> {
-        let intake = RegistrationIntake::new(script, text)?;
-        let manifest = &intake.manifest;
-        if (package, version) != (manifest.id.as_str(), manifest.version) {
-            return Err(refused("invalid_params"));
-        }
-        let intake_error = manifest.check_for_intake(IntakeKind::CatalogPackage).err();
-        // An identical stored version can bypass ordinary revalidation, but
-        // only declarations that pass catalog intake may reach the vault.
-        if let Some(error) = &intake_error
-            && manifest.secrets.as_ref().is_some_and(|s| !s.is_empty())
-        {
-            return Err(PackageError::Install(InstallError::Manifest(error.clone())));
-        }
-        let (needs_validation, requires_basal_approval) = self.store().read(|conn| {
-            Ok((|| {
-                PackageRegistrar::Reconciler(PackageReconciler::Core).check_owner(conn, package)?;
-                let (_, needs_validation) = registration_needs_validation(
-                    conn,
-                    manifest,
-                    &intake.hash,
-                    intake_error.as_ref(),
-                )?;
-                let requires_basal_approval = include_approval_requirement
-                    && template_requires_basal_approval(conn, manifest, agent)?;
-                Ok::<_, PackageError>((needs_validation, requires_basal_approval))
-            })())
-        })??;
-        if needs_validation {
-            self.validate_package_catalog(manifest)?;
-        }
-        if manifest.has_provider_secrets() && agent.is_none() {
-            return Err(refused("secret_requires_agent"));
-        }
-        let mut facts = intake.card_facts(agent);
-        if requires_basal_approval {
-            facts["requires_basal_approval"] = json!(true);
-        }
-        Ok((facts, intake.manifest.secrets.unwrap_or_default()))
     }
 
     pub fn validate_package_for_card(

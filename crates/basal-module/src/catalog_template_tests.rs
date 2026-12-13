@@ -147,11 +147,8 @@ fn catalog_consumer_accepts_and_installs_generated_remind_at_template() {
 }
 
 #[test]
-fn catalog_templates_review_shows_shared_template_bounds() {
+fn catalog_templates_review_shows_template_bounds() {
     let f = Fixture::new();
-    let preview = f.module.handle(&Caller::Core, "flow.card_preview", json!({
-        "package":TEMPLATE,"version":1,"manifest":template_manifest(TEMPLATE,1).to_string(),"script":SCRIPT
-    })).unwrap();
     let review = f
         .module
         .handle(
@@ -161,19 +158,17 @@ fn catalog_templates_review_shows_shared_template_bounds() {
         )
         .unwrap();
     assert_eq!(review["ok"], true);
-    for section in [&review["card_section"], &preview["card_section"]] {
-        let section = section.as_str().unwrap();
-        for line in [
-            "New template",
-            "Runs as: Agents can start copies of this template for themselves.",
-            "Parameter count: A whole number from 1 to 5",
-            "Instance lifetime: Up to 1 hour",
-        ] {
-            assert!(
-                section.lines().any(|actual| actual == line),
-                "missing {line}: {section}"
-            );
-        }
+    let section = review["card_section"].as_str().unwrap();
+    for line in [
+        "New template",
+        "Runs as: Agents can start copies of this template for themselves.",
+        "Parameter count: A whole number from 1 to 5",
+        "Instance lifetime: Up to 1 hour",
+    ] {
+        assert!(
+            section.lines().any(|actual| actual == line),
+            "missing {line}: {section}"
+        );
     }
     assert!(f.consent.cards().is_empty());
 }

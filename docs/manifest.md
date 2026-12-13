@@ -176,12 +176,10 @@ basal files the flow card. The ordinary card does not connect a provider or
 let the approver choose an entry. If the vault cannot return a statement,
 the install is refused without filing a card.
 
-Catalog flows must declare secrets by `provider` and be installed for a named
-agent. The [catalog card preview](ops.md#flowcard_preview) passes an opaque
-`connect_ref` to the vault for provider connection and approval. Catalog intake refuses `name` with
-`secret_name_not_allowed_in_catalog`, `credential` with
-`secret_credential_not_allowed_in_catalog`, and an unscoped provider declaration
-with `secret_requires_agent`. Secret declarations are not supported on templates.
+The [catalog install review](ops.md#catalog_consumercheck) refuses flows that
+declare secrets by default. To install such a flow, use the ordinary flow
+install path and its approval card. Secret declarations are not supported on
+templates.
 
 ### Stored-value compatibility
 

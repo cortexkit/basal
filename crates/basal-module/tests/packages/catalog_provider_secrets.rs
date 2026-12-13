@@ -1,7 +1,8 @@
 use super::{
-    BasalCards, EntorhinalStatusStandIn, Fixture, MockCatalog, OWNER, Options, SCRIPT, WireError,
-    catalog_hosts, fixture, manifest, preview_input, request, setup,
+    BasalCards, EntorhinalStatusStandIn, Fixture, MockCatalog, OWNER, Options, WireError,
+    catalog_hosts, fixture, manifest, request, setup,
 };
+use basal_core::manifest::Manifest;
 use basal_host::builtins::BuiltinHost;
 use basal_host::{CallClass, CallRequest, CompletionSink, Dispatched, Host, TransportError};
 use basal_module::caller::Caller;
@@ -10,7 +11,6 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 const INSTALL_ID: &str = "fixture-catalog-install";
-const CONNECT_REF: &str = "opaque connector / sample";
 
 fn provider_secret(provider: &str) -> Value {
     json!({
@@ -30,12 +30,6 @@ fn provider_manifest(version: u32) -> Value {
     m
 }
 
-fn connect(mut input: Value) -> Value {
-    input["connect_ref"] = json!(CONNECT_REF);
-    input["install_id"] = json!(INSTALL_ID);
-    input
-}
-
 fn register_input(m: &Value, agent: Option<&str>) -> Value {
     let mut input = request(m, agent, true);
     input["catalog"] = json!({"install_id":INSTALL_ID,"name":"@fixture/dark-wake","version":"1.0.0","abilities":[]});
@@ -47,7 +41,7 @@ fn call(f: &Fixture, op: &str, params: Value) -> Result<Value, basal_module::ops
 }
 
 #[test]
-fn provider_intake_distinguishes_catalog_and_own_secrets() {
+fn provider_intake_parses_ordinary_secrets_and_refuses_legacy_registration() {
     let (f, status, cards) = setup("provider-intake");
     let provider = provider_manifest(1);
     let mut named = provider.clone();
@@ -63,23 +57,10 @@ fn provider_intake_distinguishes_catalog_and_own_secrets() {
         .remove("name");
     credential["secrets"][0]["credential"] = json!("Key:GH.entry_1-v2");
     for ordinary in [&named, &provider, &credential] {
-        assert!(basal_core::manifest::Manifest::parse_ordinary(&ordinary.to_string()).is_ok());
+        assert!(Manifest::parse_ordinary(&ordinary.to_string()).is_ok());
     }
-    assert!(basal_core::manifest::Manifest::parse_stored(&provider.to_string()).is_ok());
-    for (manifest, code) in [
-        (&named, "secret_name_not_allowed_in_catalog"),
-        (&credential, "secret_credential_not_allowed_in_catalog"),
-    ] {
-        assert_eq!(
-            call(
-                &f,
-                "flow.card_preview",
-                connect(preview_input(manifest, Some(OWNER)))
-            )
-            .unwrap_err()
-            .code,
-            code
-        );
+    assert!(Manifest::parse_stored(&provider.to_string()).is_ok());
+    for manifest in [&named, &credential, &provider] {
         assert_eq!(
             call(
                 &f,
@@ -102,72 +83,18 @@ fn provider_intake_distinguishes_catalog_and_own_secrets() {
             .code,
         "catalog_registration_moved"
     );
-    assert_eq!(
-        call(
-            &f,
-            "flow.card_preview",
-            connect(preview_input(&provider, None))
-        )
-        .unwrap_err()
-        .code,
-        "secret_requires_agent"
-    );
     for bad in ["UpperCase", "-first", "naïve", "", &"a".repeat(65)] {
         let mut m = provider.clone();
         m["secrets"][0]["provider"] = json!(bad);
-        assert!(
-            call(
-                &f,
-                "flow.card_preview",
-                connect(preview_input(&m, Some(OWNER)))
-            )
-            .is_err(),
-            "{bad}"
-        );
+        assert!(Manifest::parse_ordinary(&m.to_string()).is_err(), "{bad}");
     }
-    let mut both = provider.clone();
-    both["secrets"][0]["name"] = json!("a-name");
-    assert!(
-        call(
-            &f,
-            "flow.card_preview",
-            connect(preview_input(&both, Some(OWNER)))
-        )
-        .is_err()
-    );
-    assert_eq!(
-        call(
-            &f,
-            "package.register",
-            register_input(&provider, Some(OWNER))
-        )
-        .unwrap_err()
-        .code,
-        "catalog_registration_moved"
-    );
     assert!(f.module.rt.get_package("dark-wake", 1).is_err());
-
-    named.as_object_mut().unwrap().remove("explanation");
-    basal_core::test_support::seed_stored_version(&f.module.rt, SCRIPT, &named.to_string(), true)
-        .unwrap();
-    assert_eq!(
-        call(
-            &f,
-            "flow.card_preview",
-            connect(preview_input(&named, Some(OWNER)))
-        )
-        .unwrap_err()
-        .code,
-        "explanation_required"
-    );
-    assert!(status.1.lock().unwrap().is_empty());
+    assert_eq!(status.calls.load(std::sync::atomic::Ordering::Relaxed), 0);
     assert!(cards.0.lock().unwrap().is_empty());
 }
 
 #[test]
 fn provider_intake_checks_credential_ids_and_exactly_one_selector() {
-    use basal_core::manifest::Manifest;
-
     let mut m = provider_manifest(1);
     m["secrets"][0].as_object_mut().unwrap().remove("provider");
     for id in ["".to_owned(), "x".repeat(129), "a/b".into(), "a é".into()] {
@@ -198,124 +125,6 @@ fn provider_intake_checks_credential_ids_and_exactly_one_selector() {
     }
 }
 
-#[test]
-fn provider_preview_sorts_needs_but_keeps_vault_order_and_objects() {
-    let (f, status, _) = setup("provider-preview-order");
-    let mut first = provider_manifest(1);
-    first["secrets"] = json!([provider_secret("zeta"), provider_secret("0.alpha_1-")]);
-    let mut second = provider_manifest(1);
-    second["id"] = json!("other-flow");
-    second["secrets"] = json!([provider_secret("zeta")]);
-    let replies = [
-        json!({"status":"approval_required","request_id":"first"}),
-        json!({"status":"pick_entry","entries":[{"key":"second"}]}),
-        json!({"opaque":{"request_id":"third"}}),
-    ];
-    status
-        .2
-        .lock()
-        .unwrap()
-        .extend(replies.iter().cloned().map(Ok));
-    let mut flows = [&first, &second].map(|m| preview_input(m, Some(OWNER)));
-    flows[0]["install_id"] = json!(INSTALL_ID);
-    flows[1]["install_id"] = json!("other-catalog-install");
-    let input = json!({"flows":flows,"connect_ref":CONNECT_REF});
-    let out = call(&f, "flow.card_preview", input.clone()).unwrap();
-    assert_eq!(
-        out["needs"],
-        json!([{"provider":"0.alpha_1-"},{"provider":"zeta"}])
-    );
-    assert_eq!(out["vault"], json!(replies));
-    let requests = std::mem::take(&mut *status.1.lock().unwrap());
-    assert_eq!(
-        requests
-            .iter()
-            .map(|r| r["provider"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        ["zeta", "0.alpha_1-", "zeta"]
-    );
-    for (i, request) in requests.iter().enumerate() {
-        assert_eq!(request["connect_ref"], CONNECT_REF);
-        assert_eq!(request["target"], first["secrets"][0]["target"]);
-        assert_eq!(request["methods"], json!(["GET"]));
-        assert!(request.get("name").is_none());
-        assert_eq!(
-            request["flow"]["code_hash"],
-            out["card_facts"]["flows"][usize::from(i == 2)]["code_hash"]
-        );
-    }
-    assert_eq!(requests[0]["flow"], requests[1]["flow"]);
-    assert_ne!(
-        requests[0]["flow"]["install_id"],
-        requests[2]["flow"]["install_id"]
-    );
-
-    status.2.lock().unwrap().push_back(Err(WireError::Refused {
-        code: "provider_denied".into(),
-        message: "private provider detail".into(),
-    }));
-    assert_eq!(
-        call(&f, "flow.card_preview", input).unwrap_err().code,
-        "provider_denied"
-    );
-    assert_eq!(
-        status.1.lock().unwrap().len(),
-        1,
-        "stop on first vault refusal"
-    );
-
-    let regular = preview_input(&manifest(1), Some(OWNER));
-    let mut batch_entry = regular.clone();
-    batch_entry["install_id"] = json!(INSTALL_ID);
-    for (input, with_connect) in [
-        (regular.clone(), connect(regular.clone())),
-        (
-            json!({"flows":[regular]}),
-            json!({"flows":[batch_entry],"connect_ref":CONNECT_REF}),
-        ),
-    ] {
-        let plain = call(&f, "flow.card_preview", input).unwrap();
-        let with_connect = call(&f, "flow.card_preview", with_connect).unwrap();
-        assert_eq!(plain.to_string(), with_connect.to_string());
-        assert!(with_connect.get("needs").is_none() && with_connect.get("vault").is_none());
-    }
-}
-
-#[test]
-fn provider_batch_preview_validates_install_ids_per_flow() {
-    let (f, _, _) = setup("provider-batch-install-id-validation");
-    let mut flow = preview_input(&manifest(1), Some(OWNER));
-    for top_level in [json!(INSTALL_ID), Value::Null] {
-        let error = call(
-            &f,
-            "flow.card_preview",
-            json!({"flows":[flow],"install_id":top_level}),
-        )
-        .unwrap_err();
-        assert_eq!(error.code, "invalid_params");
-        assert!(
-            error
-                .message
-                .contains("flows[].install_id replaces top-level install_id")
-        );
-    }
-    for bad in [
-        Value::Null,
-        json!(1),
-        json!(""),
-        json!("a/b"),
-        json!("a".repeat(65)),
-    ] {
-        flow["install_id"] = bad.clone();
-        let error = call(&f, "flow.card_preview", json!({"flows":[flow]})).unwrap_err();
-        assert_eq!(error.code, "invalid_params", "{bad}");
-        assert_eq!(error.message, "invalid install_id", "{bad}");
-    }
-    for valid in ["A".to_owned(), "_aB-1234".repeat(8)] {
-        flow["install_id"] = json!(valid);
-        call(&f, "flow.card_preview", json!({"flows":[flow]})).unwrap();
-    }
-}
 fn instance_install(f: &Fixture, owner: &str, version: u32) -> (String, String) {
     f.module
         .rt

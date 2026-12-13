@@ -17,7 +17,7 @@
 //! | `flow.instantiate` | yes, with `agent_id` | no | for itself only | for itself only | yes, with `agent_id` |
 //! | `flow.instance.end` | any template instance | no | own template instances | no | any template instance |
 //! | `package.register`, `package.supersede` | yes | no | no | no | yes |
-//! | `package.get`, `package.catalog_status`, `flow.card_preview` | no | no | no | no | yes |
+//! | `package.get`, `package.catalog_status` | no | no | no | no | yes |
 //! | `flow.instance.ensure`, `flow.instance.remove` | no | no | no | no | yes |
 //! | `attribution.read` | no | no | no | no | no (only attested `reserved:astrocyte`) |
 //!
@@ -74,9 +74,6 @@ use crate::module::Module;
 mod copy_display;
 #[path = "phone_flows.rs"]
 mod phone_flows;
-
-#[path = "catalog_card.rs"]
-mod catalog_card;
 
 #[derive(Default)]
 pub(crate) struct FlowListText {
@@ -550,7 +547,6 @@ impl Module {
             | "flow.instance.ensure"
             | "flow.instance.remove" => self.op_package(caller, method, params),
             "package.catalog_status" => self.op_package_catalog_status(caller, params),
-            "flow.card_preview" => self.op_card_preview(caller, params),
             "catalog_consumer.check" => self.op_catalog_consumer(caller, params, false),
             "catalog_consumer.prefetch" => self.op_catalog_consumer(caller, params, true),
             "flow.instantiate" => self.op_instantiate(caller, params),
@@ -1894,16 +1890,6 @@ impl InstallFiler {
         id: &str,
         version: u32,
     ) -> Result<CardVersions, OpError> {
-        self.card_versions_with_input(kind, id, version, None)
-    }
-
-    fn card_versions_with_input(
-        &self,
-        kind: InstallKind,
-        id: &str,
-        version: u32,
-        input: Option<(&str, &str)>,
-    ) -> Result<CardVersions, OpError> {
         self.rt.store().read(|conn| {
             let (current, prior, earlier) = match kind {
                 InstallKind::Flow => (
@@ -1922,10 +1908,7 @@ impl InstallFiler {
                     false,
                 ),
             };
-            let (manifest, script) = match input {
-                Some((manifest, script)) => (manifest.to_owned(), script.to_owned()),
-                None => conn.query_row(current, rusqlite::params![id,version], |r| Ok((r.get(0)?,r.get(1)?)))?,
-            };
+            let (manifest, script) = conn.query_row(current, rusqlite::params![id,version], |r| Ok((r.get(0)?,r.get(1)?)))?;
             let approved = conn.query_row(prior, rusqlite::params![id,version], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
             Ok(CardVersions { manifest, script, earlier, approved })
         }).map_err(|e| self.core_error(e))

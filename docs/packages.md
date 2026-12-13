@@ -85,9 +85,6 @@ Params:
 {"script":"string","manifest":"string","persona?":"object"}
 ```
 
-Prefrontal may also pass catalog metadata and proof as described in
-[`package.register` in ops.md](ops.md#packageregister).
-
 Reply:
 ```json
 {"package":"string","version":"integer","code_hash":"string","new":"boolean","persona?":"object"}
@@ -107,28 +104,11 @@ fields in the reply.
 
 ### Catalog install card
 
-For a catalog install, prefrontal requests Basal's [card section](ops.md#flowcard_preview)
-and passes the section and facts to Entorhinal. On activation it supplies
-`catalog_card: {card_id}`. Basal reads Entorhinal itself; the caller's claim is
-not approval. If the read fails or the card is not approved for those exact
-facts, registration follows the ordinary Basal card path.
-
-A proof with `agent_id` approves only that agent's copy, not other copies
-of the same version. `flow.instance.ensure` still waits for approval when
-neither that copy nor the package version has been approved. A proof without
-an agent can approve the version package-wide. The card id is stored with
-the approval and returned as `approval.card_id`; `flow.details` can show
-that the copy was approved on a catalog install card. Catalog revocation of
-the version revokes these approvals too.
-
-At least one lower version of a template must already be approved as a
-template before an unbound catalog proof can approve an update. A first
-template appearance or a card bound to an agent for a template follows the
-ordinary Basal card path. A package may declare secrets only in the provider
-form (`{provider, target, methods}`), and only for a catalog card bound to one
-Alfonso; the card carries the vault's statement for that Alfonso's copy. A
-package-wide card refuses them with `secret_requires_agent`, and the named form
-still needs ordinary flow install and its own vault card.
+Entorhinal obtains Basal's [install review](ops.md#catalog_consumercheck) for
+the catalog's approval card. Reviewing a package does not register it or
+approve any runnable copies. Basal reads the approved catalog install target
+to learn which flows are installed; `package.register` does not accept catalog
+metadata or proof.
 
 ### Persona approval
 

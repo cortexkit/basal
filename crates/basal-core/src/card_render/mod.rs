@@ -207,30 +207,6 @@ pub fn package(input: &CardInput<'_>) -> Result<Value, RenderError> {
     render(input, None, None)
 }
 
-/// Text surface for the package presentation embedded in a catalog card.
-pub fn package_section(
-    version: Version<'_>,
-    history: History<'_>,
-    catalog: &[Value],
-    self_audience_name: Option<&str>,
-) -> Result<String, RenderError> {
-    package_section_in(
-        version,
-        history,
-        catalog,
-        PackageSection::Preview(self_audience_name),
-    )
-}
-
-/// A catalog install review presents bytes without approving any runnable copy.
-pub fn catalog_install_section(
-    version: Version<'_>,
-    history: History<'_>,
-    catalog: &[Value],
-) -> Result<String, RenderError> {
-    package_section_in(version, history, catalog, PackageSection::CatalogInstall)
-}
-
 /// Typed grant facts for the compact catalog install review. This reads the
 /// same validated manifest bytes and daemon catalog as the structured card.
 pub fn catalog_install_flow_view(
@@ -241,18 +217,13 @@ pub fn catalog_install_flow_view(
     Ok(flow_view::render(&manifest, version.script, catalog))
 }
 
-enum PackageSection<'a> {
-    Preview(Option<&'a str>),
-    CatalogInstall,
-}
-
-fn package_section_in(
+/// A catalog install review presents bytes without approving any runnable copy.
+pub fn catalog_install_section(
     version: Version<'_>,
     history: History<'_>,
     catalog: &[Value],
-    section: PackageSection<'_>,
 ) -> Result<String, RenderError> {
-    let Prepared { presentation, .. } = prepare(version, &history, catalog, None, Some(section))?;
+    let Prepared { presentation, .. } = prepare(version, &history, catalog, None, true)?;
     let mut lines = vec![presentation.title, presentation.prompt];
     let fact_line = |fact: Fact| format!("{}: {}", fact.label, fact.value);
     lines.extend(presentation.facts.into_iter().map(fact_line));
@@ -364,14 +335,9 @@ fn prepare(
     history: &History<'_>,
     catalog: &[Value],
     flow: Option<&FlowDetails<'_>>,
-    section: Option<PackageSection<'_>>,
+    catalog_install: bool,
 ) -> Result<Prepared, RenderError> {
-    let catalog_install = matches!(section, Some(PackageSection::CatalogInstall));
-    let catalog_self_audience = match section {
-        Some(PackageSection::Preview(Some(name))) => Some(name),
-        Some(_) => Some("the Alfonso it's installed for"),
-        None => None,
-    };
+    let catalog_self_audience = catalog_install.then_some("the Alfonso it's installed for");
     let (manifest, raw) = stored_manifest(version.manifest_json)?;
     let prior = history
         .approved
@@ -425,7 +391,7 @@ fn prepare(
         if reset {
             facts::reset(&mut presentation.facts, true);
         }
-        if section.is_some() && raw["params"].is_object() {
+        if catalog_install && raw["params"].is_object() {
             presentation.facts.push(Fact {
                 label: "Runs as".into(),
                 value: "Agents can start copies of this template for themselves.".into(),
@@ -453,7 +419,7 @@ fn render(
         raw,
         hash,
         mut presentation,
-    } = prepare(version, &input.history, input.catalog, flow, None)?;
+    } = prepare(version, &input.history, input.catalog, flow, false)?;
     let id = copy.map_or(manifest.id.as_str(), |(id, _)| id);
     if let Some((_, name)) = copy {
         presentation.facts.push(Fact {

@@ -103,11 +103,6 @@ pub const OPERATIONS: &[(&str, ManagementOperationKind, &str)] = &[
         "Mark a registered package as moved to an installed catalog template and withdraw its pending cards. Only the registering owner can supersede it.",
     ),
     (
-        "flow.card_preview",
-        ManagementOperationKind::Query,
-        "Validate immutable package bytes and render their catalog install card section without registering them; prefrontal only.",
-    ),
-    (
         "package.get",
         ManagementOperationKind::Query,
         "Return exact registered package bytes; core only.",
