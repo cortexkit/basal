@@ -4,14 +4,14 @@
 # The rig is a private subc daemon with its own port and XDG homes under the
 # default root ~/Work/Projects/CortexKit-scratch/ckdev-flows (override with
 # BASAL_RIG_ROOT), and its own ckdev-* binaries, each built here from a named
-# revision. It runs the credentials vault, Fusiform, Broca, entorhinal,
+# revision. It runs the credentials vault, Fusiform, a Broca test carrier, entorhinal,
 # cingulate, prefrontal, prefrontal-routing, ck-basal and a rig-only
 # callosum stub and run-scope probe. It never reads, writes or starts anything
 # belonging to the production daemon or another rig.
 #
 # Usage:
 #   script/flows-rig.sh build [--prefrontal-rev <rev>] [--subc-rev <rev>]
-#                             [--broca-rev <rev>] [--credentials-rev <rev>]
+#                             [--credentials-rev <rev>]
 #                             [--commons-rev <rev>] [--entorhinal-rev <rev>]
 #                             [--fusiform-rev <rev>] [--cingulate-rev <rev>]
 #                             [--sibling-lock <repo>]... [--dry-run]
@@ -30,7 +30,7 @@
 #
 # Subcommands:
 #   build     clone each repository at the named revision and build it.
-#             prefrontal defaults to defe4a72a (the codemode run-scope build);
+#             prefrontal defaults to 167cb3be4a (operator hire and runner scopes);
 #             cingulate defaults to c650e9db (the deployed consent/v1 build),
 #             and other repositories default to HEAD. basal is always built from this checkout's
 #             HEAD, without uncommitted changes. The source checkouts are
@@ -119,7 +119,7 @@
 # are matched to core's durable install intent before the operator answers.
 # Cingulate's default matches the deployed consent/v1 provider. Explicit
 # revision overrides let a rehearsal test the same bytes a deployment places.
-#   script/flows-rig.sh build --prefrontal-rev 1e1d6222653be1a1adbd6ef4082829c206356260 --cingulate-rev c650e9db6e87dbb28fe20dd5fc2815db5deb41e9 --sibling-lock claustrum
+#   script/flows-rig.sh build --prefrontal-rev 167cb3be4abd96a3417f6905755dc265e40b0ce5 --cingulate-rev c650e9db6e87dbb28fe20dd5fc2815db5deb41e9 --sibling-lock claustrum
 set -eu
 rig_finished=0
 
@@ -156,7 +156,7 @@ SUBC_CONFIG="$CONFIG_HOME/cortexkit/subc.jsonc"
 # prefrontal-routing reads only prefrontal-routing.jsonc, and refuses to start
 # (config_renamed) while an old alfonso-routing.jsonc sits beside it.
 ROUTING_CONFIG="$CONFIG_HOME/cortexkit/prefrontal-routing.jsonc"
-BROCA_INDEX="$DATA_HOME/cortexkit/broca/run-index.db"
+DRIVER_TOKEN="$RUNTIME_DIR/basal-driver-token"
 # The vault's data directory is where the daemon's storage convention puts
 # module `claustrum`. Its master key must live outside that directory (the
 # vault refuses a key beside its own store), so it sits in the config home.
@@ -200,8 +200,12 @@ on_rig_exit() {
 
 # shellcheck disable=SC2329
 cleanup_rig_test() {
-  rm -f "$KILL_FILE"
-  cmd_stop
+  if [ "${token_created:-0}" = 1 ]; then
+    rm -f "$KILL_FILE" "$DRIVER_TOKEN"
+  fi
+  if [ "${started:-0}" = 1 ]; then
+    cmd_stop
+  fi
 }
 
 usage() {
@@ -250,7 +254,7 @@ guard_all_paths() {
   done
   for path in "$BIN" "$SRC" "$TARGETS" "$STACK" "$BASAL_SOURCE" "$LOGS" "$RESULTS" "$STAGES" \
       "$CONFIG_HOME" "$DATA_HOME" "$RUNTIME_DIR" "$CONN" "$PIDFILE" \
-      "$SUBC_CONFIG" "$ROUTING_CONFIG" "$BROCA_INDEX" "$VAULT_DIR" "$VAULT_KEY" "$RIG_HOME" "$CORE_STORE" \
+      "$SUBC_CONFIG" "$ROUTING_CONFIG" "$DRIVER_TOKEN" "$VAULT_DIR" "$VAULT_KEY" "$RIG_HOME" "$CORE_STORE" \
       "$BASAL_STORE" "$MACHINE_ID" "$KILL_FILE" "$CONTRACT" "$PROJECTS"; do
     guard_path "$path"
   done
@@ -423,7 +427,6 @@ repos() {
   cat <<EOF
 subconscious	$WORKSPACE/subconscious
 commons	$WORKSPACE/commons
-broca	$WORKSPACE/broca
 claustrum	$WORKSPACE/claustrum
 entorhinal	$WORKSPACE/entorhinal
 fusiform	$WORKSPACE/fusiform
@@ -442,7 +445,7 @@ binaries() {
   cat <<'EOF'
 subc	subconscious	ck-subc	ckdev-subc
 ck	subconscious	ck	ckdev-ck
-broca	broca	ck-broca	ckdev-broca
+broca	basal	ckdev-broca-carrier	ckdev-broca-carrier
 claustrum	claustrum	ck-claustrum	ckdev-claustrum
 auth	claustrum	ck-auth	ckdev-auth
 entorhinal	entorhinal	ck-entorhinal	ckdev-entorhinal
@@ -462,7 +465,7 @@ EOF
 modules() {
   cat <<'EOF'
 claustrum	ckdev-claustrum
-broca	ckdev-broca
+broca	ckdev-broca-carrier
 fusiform	ckdev-fusiform
 entorhinal	ckdev-entorhinal
 cingulate	ckdev-cingulate
@@ -491,9 +494,8 @@ daemon_pid() {
 # ---------------------------------------------------------------- build
 
 cmd_build() {
-  prefrontal_rev=1e1d6222653be1a1adbd6ef4082829c206356260
+  prefrontal_rev=167cb3be4abd96a3417f6905755dc265e40b0ce5
   subc_rev=HEAD
-  broca_rev=HEAD
   credentials_rev=HEAD
   commons_rev=HEAD
   entorhinal_rev=HEAD
@@ -505,7 +507,6 @@ cmd_build() {
       --sibling-lock) [ $# -ge 2 ] || usage; sibling_lock="$sibling_lock $2"; shift 2 ;;
       --prefrontal-rev) [ $# -ge 2 ] || usage; prefrontal_rev=$2; shift 2 ;;
       --subc-rev) [ $# -ge 2 ] || usage; subc_rev=$2; shift 2 ;;
-      --broca-rev) [ $# -ge 2 ] || usage; broca_rev=$2; shift 2 ;;
       --credentials-rev) [ $# -ge 2 ] || usage; credentials_rev=$2; shift 2 ;;
       --commons-rev) [ $# -ge 2 ] || usage; commons_rev=$2; shift 2 ;;
       --entorhinal-rev) [ $# -ge 2 ] || usage; entorhinal_rev=$2; shift 2 ;;
@@ -514,7 +515,7 @@ cmd_build() {
       *) usage ;;
     esac
   done
-  # Pin core's codemode run-scope API instead of following a moving HEAD.
+  # Pin operator hire and runner scopes instead of following a moving HEAD.
   # Record overrides in the manifest so results identify the revision tested.
   if [ -n "$(git -C "$ROOT" status --porcelain --untracked-files=no)" ]; then
     say "note: $ROOT has uncommitted changes; the rig builds its HEAD commit only"
@@ -529,7 +530,6 @@ cmd_build() {
     case "$name" in
       subconscious) rev=$subc_rev ;;
       commons) rev=$commons_rev ;;
-      broca) rev=$broca_rev ;;
       claustrum) rev=$credentials_rev ;;
       entorhinal) rev=$entorhinal_rev ;;
       fusiform) rev=$fusiform_rev ;;
@@ -549,7 +549,6 @@ $(repos)
 EOF_REPOS
 
   cargo_build subconscious "" -p subc-core --bin ck-subc --bin ck
-  cargo_build broca "" -p broca-module-serve --bin ck-broca
   cargo_build claustrum "" -p credentials-module --bin ck-claustrum --bin ck-auth
   cargo_build entorhinal "" -p entorhinal-module --bin ck-entorhinal
   cargo_build fusiform "" -p fusiform-module --bin ck-fusiform
@@ -569,7 +568,7 @@ EOF_REPOS
   basal_env="CK_BUILD_GIT_SHA=$basal_sha CK_BUILD_GIT_DIRTY=false"
   cargo_build basal "$basal_env" -p basal-module --features rig-kill-hook --bin ck-basal
   cargo_build basal "$basal_env" -p basal-worker --bin ck-basal-worker
-  cargo_build basal "" -p basal-rig --bin ck-callosum-stub --bin ckdev-runscope-probe --bin basal-rig-contract
+  cargo_build basal "" -p basal-rig --bin ck-callosum-stub --bin ckdev-runscope-probe --bin ckdev-broca-carrier --bin basal-rig-contract
 
   # A build that rewrote a tracked file (a Cargo.lock refreshed against a
   # sibling at another revision) did not build exactly the named commit.
@@ -897,9 +896,9 @@ cmd_config() (
       "launch_nonce_env": false
     },
     "broca": {
-      "program": "$BIN/ckdev-broca",
+      "program": "$BIN/ckdev-broca-carrier",
       "args": [],
-      "env": { "BROCA_STATE_ROOT": "$DATA_HOME/cortexkit/broca" },
+      "env": { "SUBC_CONNECTION_FILE": "$CONN" },
       "enabled": true,
       "reserved": true,
       "launch_nonce_env": false
@@ -1530,12 +1529,12 @@ cmd_test() (
   if [ "$DRY" = 1 ]; then
     say "+ if the rig daemon is not running: $0 start, and $0 stop after the suite"
     say "+ write $dir/stack.json, as manifest does"
-    say "+ register the run's project in the rig's entorhinal (ensure_project)"
+    say "+ register the run's project and check its exact bound approval (ensure_project)"
+    say "+ create a private one-run driver fixture token in $RUNTIME_DIR"
     say "+ rig_env $CONTRACT --rig-root $RIG --core-store $CORE_STORE --basal-store $BASAL_STORE"
     say "    --machine-id $MACHINE_ID --kill-file $KILL_FILE --project-id <the project>"
     say "    --project-root $PROJECTS/basal-rig-$(printf '%s' "$stamp" | tr '[:upper:]' '[:lower:]')"
     say "    --results $dir/contract.json"
-    say "    --broca-index $BROCA_INDEX"
     if [ "$packages" = 1 ]; then
       say "    --packages (only setup, packages and cleanup; other groups not run)"
     fi
@@ -1545,17 +1544,20 @@ cmd_test() (
   fi
   [ -x "$CONTRACT" ] || die "no contract suite at $CONTRACT; run build first"
   started=0
+  token_created=0
+  trap 'on_rig_exit cleanup_rig_test' EXIT
+  trap 'exit 1' INT TERM
   pid=$(daemon_pid)
   if [ -z "$pid" ]; then
-    trap 'on_rig_exit cleanup_rig_test' EXIT
-    trap 'exit 1' INT TERM
-    cmd_start
     started=1
+    cmd_start
   else
     check_daemon_identity "$pid"
   fi
+  create_driver_token
+  token_created=1
   project_id=$(ensure_project "$stamp")
-  project_root="$PROJECTS/basal-rig-$(printf '%s' "$stamp" | tr '[:upper:]' '[:lower:]')"
+  project_root=$(physical "$PROJECTS/basal-rig-$(printf '%s' "$stamp" | tr '[:upper:]' '[:lower:]')")
   write_manifest "$stamp"
   guard_path "$dir/contract.log"
   guard_path "$dir/contract.json"
@@ -1576,19 +1578,38 @@ cmd_test() (
   rig_env "$CONTRACT" --rig-root "$RIG" --core-store "$CORE_STORE" --basal-store "$BASAL_STORE" \
     --machine-id "$MACHINE_ID" --kill-file "$KILL_FILE" --project-id "$project_id" \
     --project-root "$project_root" \
-    --results "$dir/contract.json" --broca-index "$BROCA_INDEX" "$@" > "$dir/contract.log" 2>&1
+    --results "$dir/contract.json" "$@" > "$dir/contract.log" 2>&1
   status=$?
   set -e
   cat "$dir/contract.log"
   check_contract_report "$dir/contract.json" || status=1
-  rm -f "$KILL_FILE"
-  if [ "$started" = 1 ]; then
-    cmd_stop
-  fi
   [ "$status" = 0 ] || die "the contract suite failed (exit $status); results in $dir"
   say "the contract suite passed; results in $dir"
   rig_finished=1
 )
+
+# Exclusive creation keeps overlapping test drivers from replacing one
+# another's token. The exit trap removes it even when a test fails.
+create_driver_token() {
+  guard_path "$DRIVER_TOKEN"
+  python3 - "$DRIVER_TOKEN" <<'PY'
+import os, secrets, subprocess, sys
+
+try:
+    fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+except FileExistsError:
+    sys.exit("a rig driver token already exists; finish the other run or stop the rig first")
+try:
+    with os.fdopen(fd, "w") as token:
+        # Clear any inherited macOS ACL before writing the fixture bytes.
+        if sys.platform == "darwin":
+            subprocess.run(["/bin/chmod", "-N", sys.argv[1]], check=True)
+        token.write(secrets.token_hex(32))
+except BaseException:
+    os.unlink(sys.argv[1])
+    raise
+PY
+}
 
 # Check the report itself, not just the runner's exit status: an empty case
 # cannot establish a pass, and must explain why it was not run.
@@ -1608,8 +1629,8 @@ PY
 
 # ensure_project <stamp>: create the run's project in the rig's entorhinal,
 # so a fresh rig needs no manual step. The suite registers a new head agent
-# on every run, and core refuses a second head for a project
-# (agent_project_taken), so every run gets its own project: a git repository
+# on every run, and prefrontal refuses a second hire into the same head slot,
+# so every run gets its own project: a git repository
 # under the rig's home, registered as
 # basal-rig-<stamp> and assigned to the workspace basal-rig, which is what
 # core needs to resolve a head's project to a workspace. Prints the project
@@ -1637,7 +1658,23 @@ ensure_project() {
   if [ "$workspace" != basal-rig ]; then
     rig_projects workspaces assign "$project_id" basal-rig >&2
   fi
+  canonical_root=$(physical "$project_root")
+  trust=$(rig_projects projects trust "$canonical_root" --json) \
+    || die "entorhinal could not read folder trust for $canonical_root"
+  printf '%s\n' "$trust" | check_bound_approval "$project_id" "$canonical_root" \
+    || die "entorhinal did not approve the exact bound folder $canonical_root for $project_id"
   printf '%s\n' "$project_id"
+}
+
+check_bound_approval() {
+  python3 -c 'import json, sys
+project, root = sys.argv[1:]
+reply = json.load(sys.stdin)
+sys.exit(not (reply.get("projectId") == project and any(
+    row.get("root") == root and row.get("identity") == "bound"
+    and row.get("approval", {}).get("state") == "approved"
+    for row in reply.get("rootRecords", [])
+)))' "$@"
 }
 
 # The rig's ck with entorhinal's operator faces on PATH.

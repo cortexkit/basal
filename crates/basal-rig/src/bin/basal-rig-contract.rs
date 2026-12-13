@@ -8,7 +8,7 @@
 //! ```text
 //! basal-rig-contract --core-store <file> --basal-store <file>
 //!     --machine-id <file> --kill-file <file> --results <file>
-//!     --project-id <pj-…> --broca-index <file> [--no-kill-hook] [--packages]
+//!     --project-id <pj-…> [--no-kill-hook] [--packages]
 //!     --project-root <rig project directory>
 //! ```
 //!
@@ -20,8 +20,8 @@
 //!
 //! The rig runs core's projects registry as production does, against the
 //! rig's entorhinal, so the test agent is a head of the project
-//! `--project-id` names (flows-rig.sh registers it there). Everything the
-//! agent does goes straight to basal on the registered head's scoped route.
+//! `--project-id` names (flows-rig.sh registers it there). The supervised
+//! runner stand-in carries the agent's calls on the hired head's scope.
 //!
 //! The connection file comes from `SUBC_CONNECTION_FILE`, which the rig sets.
 //! Every check is printed as it runs and written, with the replies core and
@@ -31,10 +31,11 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use basal_rig::carrier::MODULE as RUNNER;
 use basal_rig::client::{Client, Reply, evidence, suite_identity};
 use basal_rig::flows::{self, Flow};
 use basal_rig::stores::{
-    BasalStore, BrocaStore, Call, CoreStore, KIND_SINK_DIGEST, KIND_SINK_STATUS, Receipt, Run,
+    BasalStore, Call, CoreStore, KIND_SINK_DIGEST, KIND_SINK_STATUS, Receipt, Run,
 };
 use serde_json::{Map, Value, json};
 use subc_protocol::BindIdentity;
@@ -68,7 +69,6 @@ struct Args {
     connection_file: PathBuf,
     core_store: PathBuf,
     basal_store: PathBuf,
-    broca_index: PathBuf,
     machine_id: PathBuf,
     kill_file: PathBuf,
     results: PathBuf,
@@ -112,7 +112,6 @@ fn parse_args() -> Result<Args, String> {
             .ok_or("SUBC_CONNECTION_FILE is not set; run this through flows-rig.sh test")?,
         core_store: take("--core-store")?,
         basal_store: take("--basal-store")?,
-        broca_index: take("--broca-index")?,
         machine_id: take("--machine-id")?,
         kill_file: take("--kill-file")?,
         results: take("--results")?,
@@ -250,18 +249,14 @@ struct Rig {
     client: Client,
     core: CoreStore,
     basal: BasalStore,
-    broca: BrocaStore,
     kill_file: PathBuf,
 }
 
-/// The suite's agent: its registry name and id, the residence session it
-/// registered, and the bind identity (harness and session) its routes to
-/// core register, which is how the suite obtains the head's scope selector.
+/// The hired head's registry identity and the runner's bound native session.
 struct Agent {
     name: String,
     id: String,
     session: String,
-    identity: BindIdentity,
 }
 
 /// The first string at `key` anywhere in `value`.
@@ -338,9 +333,7 @@ async fn await_card_decision(
 
 impl Rig {
     async fn flow(&self, agent: &Agent, action: &str, arguments: Value) -> Reply {
-        self.client
-            .flow(&agent.identity, &agent.session, action, arguments)
-            .await
+        self.client.flow(&agent.id, action, arguments).await
     }
 
     /// The agent's `flow.list` entry, if basal lists the flow.
@@ -646,16 +639,16 @@ async fn reset(rig: &Rig, case: &mut Case) {
     let _ = std::fs::remove_file(&rig.kill_file);
 }
 
-async fn register_agent(
+async fn hire_agent(
     rig: &Rig,
     case: &mut Case,
     tag: &str,
     machine_id: &str,
-    project_id: &str,
+    args: &Args,
 ) -> Result<Agent, String> {
     let name = format!("RigAgent{tag}");
-    let session = format!("ses_rig_{tag}");
-    let identity = BindIdentity::new("opencode", &session);
+    let foreign_session = format!("ses_rig_{tag}");
+    let direct = BindIdentity::new("opencode", &foreign_session);
     let residence = |session: &str| {
         json!({
             "machine_id": machine_id,
@@ -669,13 +662,13 @@ async fn register_agent(
         .client
         .call(
             CORE,
-            &identity,
+            &direct,
             "agent.create",
             json!({
                 "role": "assistant",
                 "name": format!("RigIntruder{tag}"),
                 "tag": "basal rig contract",
-                "residence": residence(&format!("{session}_other")),
+                "residence": residence(&format!("{foreign_session}_other")),
             }),
         )
         .await;
@@ -685,52 +678,71 @@ async fn register_agent(
         evidence(&other),
     );
 
-    // Register a head, as a real one registers itself. Core accepts a head
-    // only when its projects registry resolves the head's project to a
-    // workspace, which the rig's entorhinal does for `project_id`.
-    let head = json!({
-        "role": "head",
-        "name": name,
-        "tag": "basal rig contract",
-        "project_id": project_id,
-        "residence": residence(&session),
-    });
-    let created = rig.client.call(CORE, &identity, "agent.create", head).await;
-    case.record("agent_create", evidence(&created));
-    let id = created
-        .as_ref()
-        .ok()
-        .and_then(|v| find_str(v, "agent_id"))
-        .unwrap_or_default();
+    let start_folder = args
+        .project_root
+        .to_str()
+        .ok_or("project root is not UTF-8")?;
+    let hired = rig
+        .client
+        .hire_project_head(
+            &format!("rig-head-{tag}"),
+            &name,
+            &args.project_id,
+            start_folder,
+        )
+        .await;
     if !case.check(
-        "agent.create accepts self-registration: the route's harness and session name the residence",
-        !id.is_empty(),
-        evidence(&created),
+        "the operator hires and starts the project's head in the approved folder",
+        hired.is_ok(),
+        match &hired {
+            Ok(id) => json!({"agent_id":id,"start_folder":start_folder}),
+            Err(error) => json!({"code":error.code,"message":error.message}),
+        },
     ) {
-        return Err("no test agent".into());
+        return Err("no hired test head".into());
     }
-    // Core allows one head per project and refuses a second as a permanent
-    // conflict, not a transient storage failure a caller would retry.
-    let second_session = format!("{session}_second");
+    let id = hired.map_err(|error| error.to_string())?;
+    let received = rig.client.observe_head(&id).await;
+    if !case.check(
+        "the runner accepted exactly one first note on the hired head's scope for the exact folder",
+        received.as_ref().is_ok_and(|value| {
+            value["session"]
+                .as_str()
+                .is_some_and(|session| !session.is_empty())
+                && value["start_folder"] == start_folder
+                && value["first_note"]
+                    .as_str()
+                    .is_some_and(|id| !id.is_empty())
+                && value["accepted_notes"] == 1
+        }),
+        evidence(&received),
+    ) {
+        return Err("the hired head has no verified first runner note".into());
+    }
+    let received = received.map_err(|error| error.to_string())?;
+    let session = received["session"]
+        .as_str()
+        .expect("validated session")
+        .to_owned();
+
     let second = rig
         .client
-        .call(
-            CORE,
-            &BindIdentity::new("opencode", &second_session),
-            "agent.create",
-            json!({
-                "role": "head",
-                "name": format!("RigSecondHead{tag}"),
-                "tag": "basal rig contract",
-                "project_id": project_id,
-                "residence": residence(&second_session),
-            }),
+        .hire_project_head(
+            &format!("rig-second-{tag}"),
+            &format!("RigSecondHead{tag}"),
+            &args.project_id,
+            start_folder,
         )
         .await;
     case.check(
-        "agent.create refuses a second head for the project with agent_project_taken",
-        code(&second) == Some("agent_project_taken"),
-        evidence(&second),
+        "agent.hire refuses a second head for the project with placement_taken",
+        second
+            .as_ref()
+            .is_err_and(|error| error.code == "placement_taken"),
+        match &second {
+            Ok(id) => json!({"agent_id":id}),
+            Err(error) => json!({"code":error.code,"message":error.message}),
+        },
     );
 
     // Head registration and scope publication are asynchronous. Retry until
@@ -738,10 +750,7 @@ async fn register_agent(
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut refusals: Vec<Value> = Vec::new();
     let listed = loop {
-        let listed = rig
-            .client
-            .flow(&identity, &session, "list", json!({}))
-            .await;
+        let listed = rig.client.flow(&id, "list", json!({})).await;
         if listed.is_ok() || Instant::now() >= deadline {
             break listed;
         }
@@ -753,7 +762,7 @@ async fn register_agent(
     case.record("scope_refusals_before_admission", Value::Array(refusals));
     case.record("first_list", evidence(&listed));
     case.check(
-        "basal lists no flows for the newly registered head",
+        "basal lists no flows for the newly hired head",
         listed
             .as_ref()
             .is_ok_and(|r| r["flows"] == json!([]) && r["as_of"].is_i64()),
@@ -764,7 +773,12 @@ async fn register_agent(
     // whom flow.health tells it needs the attested operator.
     let plain = rig
         .client
-        .call(BASAL, &identity, "flow.health", Value::Null)
+        .call(
+            BASAL,
+            &BindIdentity::new(RUNNER, &session),
+            "flow.health",
+            Value::Null,
+        )
         .await;
     case.check(
         "basal sees a plain route bound with the head's identity as a local caller, not as the agent",
@@ -789,12 +803,7 @@ async fn register_agent(
             Err(_) => evidence(&listed),
         },
     );
-    Ok(Agent {
-        name,
-        id,
-        session,
-        identity,
-    })
+    Ok(Agent { name, id, session })
 }
 
 /// Installs `flow`, as a local caller or on the agent's scoped route,
@@ -1003,15 +1012,14 @@ async fn local_install(rig: &Rig, flow: &Flow) -> Case {
 /// Basal names an agent author by the scope the daemon stamped on its route.
 async fn check_agent_author(rig: &Rig, case: &mut Case, card: &Value, agent: &Agent) {
     let author = &card["flowInstall"]["author"];
-    let expected = rig.client.head_scope(&agent.identity, &agent.session).await;
+    let expected = rig
+        .client
+        .check_head_author(&agent.id, author.clone())
+        .await;
     case.check(
         "the card's author contains only the head route's scope reference",
-        expected.as_ref().is_ok_and(|scope| {
-            scope["ref"].as_str().is_some_and(|reference| {
-                !reference.is_empty() && *author == json!({"scope":reference})
-            })
-        }),
-        json!({"author":author,"head_scope":evidence(&expected)}),
+        expected.as_ref() == Ok(&Value::Bool(true)),
+        json!({"author":author,"matches_runner_scope":evidence(&expected)}),
     );
     let verified = format!("{} (verified)", agent.name);
     case.check(
@@ -1732,15 +1740,12 @@ async fn suite(
         basal: BasalStore {
             path: args.basal_store.clone(),
         },
-        broca: BrocaStore {
-            path: args.broca_index.clone(),
-        },
         kill_file: args.kill_file.clone(),
     };
 
-    let mut setup = Case::new("setup: reset and register the test agent");
+    let mut setup = Case::new("setup: reset and hire the test head");
     reset(&rig, &mut setup).await;
-    let agent = register_agent(&rig, &mut setup, &tag, &machine_id, &args.project_id).await;
+    let agent = hire_agent(&rig, &mut setup, &tag, &machine_id, args).await;
     cases.push(setup);
     let agent = match agent {
         Ok(agent) => agent,
@@ -1777,7 +1782,7 @@ async fn suite(
         rig.client.close().await;
         return Ok(());
     }
-    cases.extend(codemode_cases::run(&rig, &agent, args, &tag).await);
+    cases.extend(codemode_cases::run(&rig, &agent, &tag).await);
     cases.extend(policy_cases::run(&rig, &agent, &tag).await);
     let board_flow = flows::board_read(&format!("rig-board-read-{tag}"));
     cases.extend(board_cases::run(&rig, &board_flow).await);

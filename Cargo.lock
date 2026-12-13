@@ -244,10 +244,12 @@ dependencies = [
  "blake3",
  "rusqlite",
  "rustls",
+ "serde",
  "serde_json",
  "sha2",
  "subc-client-rs",
  "subc-protocol",
+ "subtle",
  "tokio",
  "windows-sys 0.61.2",
 ]

@@ -1,9 +1,9 @@
-//! Live codemode calls use the same core-owned selector as an OpenCode host.
+//! Live codemode calls run under the head scope carried by the runner.
 //! The provider probe is real daemon traffic, not a fabricated tool context.
 
 use super::*;
 
-const PROBE: &str = "ckdev-runscope-probe";
+use basal_rig::carrier::PROBE;
 
 fn request(code: &str, key: &str) -> Value {
     json!({"name":"codemode","call_key":key,"arguments":{"code":code}})
@@ -14,87 +14,6 @@ fn cpu_exhausted(reply: &Reply) -> bool {
         v["structuredContent"]["status"] == "budget_exhausted:js_cpu"
             && v["structuredContent"]["error"]["code"] == "budget_exhausted:js_cpu"
     })
-}
-
-async fn onboard(rig: &Rig, agent: &Agent, args: &Args, case: &mut Case) -> bool {
-    let project = args.project_root.to_string_lossy();
-    let params = json!({"profileID":"default","projectKey":project});
-    let phase = rig
-        .client
-        .call(CORE, &agent.identity, "init.resolve_phase", params.clone())
-        .await;
-    if !case.check(
-        "core resolves the rig project's onboarding phase",
-        phase
-            .as_ref()
-            .is_ok_and(|v| matches!(v.as_str(), Some("head" | "initiator_p1" | "initiator_p2"))),
-        evidence(&phase),
-    ) {
-        return false;
-    }
-    if phase.as_ref().is_ok_and(|v| v == "initiator_p1") {
-        let global = rig
-            .client
-            .call(
-                CORE,
-                &agent.identity,
-                "init.save_global",
-                json!({"profileID":"default","captured":{}}),
-            )
-            .await;
-        if !case.check(
-            "core completes global onboarding through its real API",
-            global.is_ok(),
-            evidence(&global),
-        ) {
-            return false;
-        }
-    }
-    if !phase.as_ref().is_ok_and(|v| v == "head") {
-        // The hire API stores a selected model in its handoff; it does not
-        // call that model. No host consumes this isolated rig's handoff.
-        let hired = rig.client.call(CORE, &agent.identity, "init.hire_head_with_handoff", json!({
-            "profileID":"default","projectKey":project,"captured":{},
-            "headName":agent.name,"headModel":"openai/gpt-6-luna",
-            "headPersonaRef":"head@generic","headBrief":"Exercise the isolated basal codemode contract.",
-            "sessionID":agent.session,"parkedRequest":""
-        })).await;
-        if !case.check(
-            "core completes project onboarding and creates the real handoff",
-            hired.as_ref().is_ok_and(|v| {
-                v["state"]["state"] == "done" && v["handoff"]["handoffID"].is_string()
-            }),
-            evidence(&hired),
-        ) {
-            return false;
-        }
-        let handoff = &hired.as_ref().unwrap()["handoff"]["handoffID"];
-        let delivered = rig
-            .client
-            .call(
-                CORE,
-                &agent.identity,
-                "init.mark_handoff_delivered",
-                json!({"handoffID":handoff}),
-            )
-            .await;
-        if !case.check(
-            "the rig settles its onboarding handoff without launching a host",
-            delivered.as_ref().is_ok_and(|v| v == true),
-            evidence(&delivered),
-        ) {
-            return false;
-        }
-    }
-    let ready = rig
-        .client
-        .call(CORE, &agent.identity, "init.resolve_phase", params)
-        .await;
-    case.check(
-        "core now reports Head, the prerequisite for codemode",
-        ready.as_ref().is_ok_and(|v| v == "head"),
-        evidence(&ready),
-    )
 }
 
 async fn closed(rig: &Rig, agent: &Agent, key: &str, case: &mut Case) -> Option<Value> {
@@ -130,7 +49,7 @@ async fn closed(rig: &Rig, agent: &Agent, key: &str, case: &mut Case) -> Option<
         scope["agent_id"] == agent.id,
         scope.clone(),
     );
-    let later = rig.client.tool_scoped(PROBE, &agent.identity, scope["selector"].clone(), json!({"name":"probe_echo","arguments":{"text":"must not arrive"},"call_key":format!("{key}-closed")})).await;
+    let later = rig.client.closed_run_probe(&agent.id, scope["selector"].clone(), json!({"name":"probe_echo","arguments":{"text":"must not arrive"},"call_key":format!("{key}-closed")})).await;
     case.check(
         "the daemon refuses a later call on the closed scope before probe dispatch",
         matches!(code(&later), Some("scope_ended" | "scope_not_live")),
@@ -139,41 +58,20 @@ async fn closed(rig: &Rig, agent: &Agent, key: &str, case: &mut Case) -> Option<
     Some(json!({"run_id":run_id,"scope":scope}))
 }
 
-pub(super) async fn run(rig: &Rig, agent: &Agent, args: &Args, tag: &str) -> Vec<Case> {
-    let mut setup = Case::new("codemode: real onboarding with no model runs");
-    let before = rig.broca.run_count();
-    setup.check(
-        "read Broca's real run index before onboarding",
-        before.is_ok(),
-        json!(&before),
-    );
-    if !onboard(rig, agent, args, &mut setup).await {
+pub(super) async fn run(rig: &Rig, agent: &Agent, tag: &str) -> Vec<Case> {
+    let mut setup = Case::new("codemode: programs do not send a runner note");
+    let before = rig.client.observe_head(&agent.id).await;
+    if !setup.check(
+        "read the hired head's first runner receipt before codemode",
+        before
+            .as_ref()
+            .is_ok_and(|value| value["accepted_notes"] == 1),
+        evidence(&before),
+    ) {
         return vec![setup];
     }
     let mut success = Case::new("codemode: live probe, console and return value");
-    let identity = rig
-        .client
-        .call(
-            CORE,
-            &agent.identity,
-            "session.scope_identity",
-            json!({"harness":"opencode","session":agent.session}),
-        )
-        .await;
-    success.record("host_scope_identity", evidence(&identity));
-    let selector = identity.as_ref().ok().and_then(|s| {
-        let scope: subc_protocol::scope::ScopeSelector = serde_json::from_value(s.clone()).ok()?;
-        scope.scope_epoch.map(|_| s.clone())
-    });
-    if !success.check(
-        "core returns a real agent selector for this registered host session",
-        selector.is_some(),
-        evidence(&identity),
-    ) {
-        return vec![setup, success];
-    }
-    let selector = selector.unwrap();
-    let missing = rig.client.tool_scoped(PROBE, &agent.identity, selector.clone(), json!({"name":"probe_echo","arguments":{"text":"no run"},"call_key":format!("rig-no-run-{tag}")})).await;
+    let missing = rig.client.head_tool(&agent.id, PROBE, json!({"name":"probe_echo","arguments":{"text":"no run"},"call_key":format!("rig-no-run-{tag}")})).await;
     success.check(
         "the probe refuses an agent scope without run_id",
         code(&missing) == Some("run_scope_required"),
@@ -183,12 +81,7 @@ pub(super) async fn run(rig: &Rig, agent: &Agent, args: &Args, tag: &str) -> Vec
     let program = "const echoed = await tools.probe_echo({text: 'rig echo'}); console.log('rig console'); return {answer: 42, echoed};";
     let reply = rig
         .client
-        .tool_scoped(
-            "basal",
-            &agent.identity,
-            selector.clone(),
-            request(program, &key),
-        )
+        .head_tool(&agent.id, "basal", request(program, &key))
         .await;
     success.record("tool_reply", evidence(&reply));
     success.check(
@@ -237,12 +130,7 @@ pub(super) async fn run(rig: &Rig, agent: &Agent, args: &Args, tag: &str) -> Vec
     let key = format!("rig-codemode-cpu-{tag}");
     let reply = rig
         .client
-        .tool_scoped(
-            "basal",
-            &agent.identity,
-            selector,
-            request("while (true) {}", &key),
-        )
+        .head_tool(&agent.id, "basal", request("while (true) {}", &key))
         .await;
     cpu.record("tool_reply", evidence(&reply));
     cpu.check(
@@ -251,13 +139,11 @@ pub(super) async fn run(rig: &Rig, agent: &Agent, args: &Args, tag: &str) -> Vec
         evidence(&reply),
     );
     closed(rig, agent, &key, &mut cpu).await;
-    let after = rig.broca.run_count();
+    let after = rig.client.observe_head(&agent.id).await;
     setup.check(
-        "onboarding and both codemode programs started no Broca model run",
-        before
-            .as_ref()
-            .is_ok_and(|count| after.as_ref() == Ok(count)),
-        json!({"before":before,"after":after}),
+        "neither codemode program sent a note beyond the hire's first note",
+        before.is_ok() && before == after,
+        json!({"before":evidence(&before),"after":evidence(&after)}),
     );
 
     let ungranted = Case::skipped(

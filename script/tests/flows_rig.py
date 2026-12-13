@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -182,9 +183,61 @@ cargo_build() { printf 'build %s\n' "$*"; }
 cmd_build
 ''', home)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn("prefrontal: 1e1d6222653be1a1adbd6ef4082829c206356260", result.stdout)
+            self.assertIn("prefrontal: 167cb3be4abd96a3417f6905755dc265e40b0ce5", result.stdout)
             self.assertIn("cingulate: c650e9db6e87dbb28fe20dd5fc2815db5deb41e9", result.stdout)
-            self.assertIn("--bin ck-callosum-stub --bin ckdev-runscope-probe --bin basal-rig-contract", result.stdout)
+            self.assertIn("--bin ck-callosum-stub --bin ckdev-runscope-probe --bin ckdev-broca-carrier --bin basal-rig-contract", result.stdout)
+
+    def test_broca_carrier_runs_only_as_the_isolated_runner(self):
+        with tempfile.TemporaryDirectory() as home:
+            result = self.run_shell('''guard_all_paths
+DRY=1
+binaries
+modules
+place_one broca /built/ckdev-broca-carrier "$BIN/ckdev-broca-carrier"
+cmd_config
+''', home)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("broca\tbasal\tckdev-broca-carrier\tckdev-broca-carrier", result.stdout)
+            self.assertIn("broca\tckdev-broca-carrier", result.stdout)
+            self.assertIn('"broca": {', result.stdout)
+            self.assertIn('/bin/ckdev-broca-carrier"', result.stdout)
+            self.assertIn("ckdev-broca   (script/signing.sh)", result.stdout)
+
+    def test_driver_fixture_token_is_private_exclusive_and_removed(self):
+        with tempfile.TemporaryDirectory() as home:
+            rig = Path(home) / "rig"
+            env = {"BASAL_RIG_ROOT": str(rig)}
+            body = 'guard_all_paths; mkdir -p "$RUNTIME_DIR"; create_driver_token'
+            result = self.run_shell(body, home, env)
+            self.assertEqual(result.returncode, 0)
+            token = rig / "runtime" / "basal-driver-token"
+            first = token.read_text()
+            self.assertTrue(len(first) == 64 and all(c in "0123456789abcdef" for c in first))
+            self.assertFalse(first in (result.stdout + result.stderr), "fixture token appeared in output")
+            self.assertEqual(stat.S_IMODE(token.stat().st_mode), 0o600)
+            result = self.run_shell(body, home, env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertTrue(token.read_text() == first, "a second driver changed the fixture token")
+            result = self.run_shell('token_created=1; started=0; cleanup_rig_test', home, env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(token.exists())
+            result = self.run_shell(body, home, env)
+            self.assertEqual(result.returncode, 0)
+            self.assertTrue(token.read_text() != first, "a new run reused the fixture token")
+
+    def test_exact_project_folder_requires_bound_approval(self):
+        with tempfile.TemporaryDirectory() as home:
+            expected = {"root": "/rig/project", "identity": "bound", "approval": {"state": "approved"}}
+            for record, accepted in [
+                (expected, True),
+                ({**expected, "root": "/rig/other"}, False),
+                ({**expected, "identity": "replaced"}, False),
+                ({**expected, "approval": {"state": "unapproved"}}, False),
+            ]:
+                with self.subTest(record=record):
+                    payload = json.dumps({"projectId": "pj-rig", "rootRecords": [record]})
+                    result = self.run_shell(f"check_bound_approval pj-rig /rig/project <<'JSON'\n{payload}\nJSON", home)
+                    self.assertEqual(result.returncode == 0, accepted, result.stderr)
 
     def test_build_preserves_repository_paths_with_spaces(self):
         with tempfile.TemporaryDirectory() as tmp:

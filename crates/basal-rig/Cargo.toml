@@ -21,6 +21,11 @@ name = "ckdev-runscope-probe"
 path = "src/bin/ckdev-runscope-probe.rs"
 test = true
 
+[[bin]]
+name = "ckdev-broca-carrier"
+path = "src/bin/ckdev-broca-carrier.rs"
+test = true
+
 # Run by `script/flows-rig.sh test` against a started rig. `cargo test` builds
 # it but never runs it.
 [[bin]]
@@ -36,8 +41,10 @@ async-trait.workspace = true
 blake3.workspace = true
 rusqlite.workspace = true
 rustls.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+subtle = "2.6"
 subc-client-rs.workspace = true
 subc-protocol.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }

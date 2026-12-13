@@ -1,0 +1,29 @@
+# Basal contract rig
+
+`script/flows-rig.sh` builds and runs this test-only stack on an isolated macOS
+daemon. It never deploys the fixture binaries. The contract driver hires a
+project head with `agent.hire` through the rig's Callosum operator stub. The
+script verifies that Entorhinal reports bound approval for the exact project
+folder before the driver attempts the hire.
+
+`ckdev-broca-carrier` is supervised as `broca` **only in the rig**. It accepts
+Prefrontal's first plan-bearing note and records a terminal fixture receipt;
+it does not run a model. From the daemon-stamped head bind on that send it
+gets the session, scope reference and epoch. The carrier, not the driver,
+opens the real scoped routes to exercise Basal and Prefrontal. Its supervisor
+launch nonce and the head selector stay inside the carrier. Codemode still
+asks real Prefrontal to open and close its own run scope.
+
+The carrier's `rig.head_call` operation accepts only the contract driver's
+unscoped Direct bind with a matching test-only fixture token. The macOS launcher
+creates a fresh owner-only token file in the isolated runtime for each test
+invocation and removes it on exit or rig teardown. It is not a production
+credential and is never printed. The full rig launcher is macOS-only; Windows
+must not use a mode-bit-only imitation of this launcher.
+
+The runner discovery fixture is Prefrontal's exact
+`test-vectors/broca-one-harness-1203/role-describe-serves.json` from revision
+`167cb3be4abd96a3417f6905755dc265e40b0ce5`. The first-note and baseline
+responses follow its stand-in in
+`crates/prefrontal-core-module/tests/e2e/common/host_rig.rs` and the recorded
+`test-vectors/broca-head-send-v1/serve-path` receipts.

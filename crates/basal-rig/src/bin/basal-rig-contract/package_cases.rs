@@ -67,7 +67,7 @@ fn persona_file(root: &std::path::Path, package: &str, pinned: bool) -> Result<(
     if !root.starts_with(&projects) || root == projects {
         return Err("persona fixture is outside the isolated rig projects".into());
     }
-    let bundle = root.join(".cortexkit/personas/alfonso");
+    let bundle = root.join(".cortexkit/personas/swe-head");
     std::fs::create_dir_all(&bundle).map_err(|e| e.to_string())?;
     let refs = if pinned {
         format!("{{package: {package}, version: 1}}")
@@ -76,16 +76,16 @@ fn persona_file(root: &std::path::Path, package: &str, pinned: bool) -> Result<(
     };
     std::fs::write(
         bundle.join("PERSONA.md"),
-        format!("---\nname: alfonso\nflows: [{refs}]\n---\n## Isolated flow package\n"),
+        format!("---\nname: swe-head\nflows: [{refs}]\n---\n## Isolated flow package\n"),
     )
     .map_err(|e| e.to_string())
 }
 
 pub(super) async fn view(rig: &Rig, agent: &Agent) -> Reply {
     rig.client
-        .call(
+        .head_management(
+            &agent.id,
             CORE,
-            &agent.identity,
             "persona.check",
             json!({"selector":format!("agent:{}",agent.id)}),
         )
@@ -93,7 +93,7 @@ pub(super) async fn view(rig: &Rig, agent: &Agent) -> Reply {
 }
 
 pub(super) async fn flush(rig: &Rig, agent: &Agent) -> Reply {
-    rig.client.call(CORE, &agent.identity, "persona.flush", json!({"selector":format!("agent:{}",agent.id),"reason":"isolated flow package contract"})).await
+    rig.client.head_management(&agent.id, CORE, "persona.flush", json!({"selector":format!("agent:{}",agent.id),"reason":"isolated flow package contract"})).await
 }
 
 pub(super) async fn lifecycle(rig: &Rig, agent: &Agent, args: &Args, tag: &str) -> Vec<Case> {
@@ -131,7 +131,10 @@ pub(super) async fn lifecycle(rig: &Rig, agent: &Agent, args: &Args, tag: &str) 
     ) {
         return vec![setup];
     }
-    let primary=rig.client.call(CORE,&BindIdentity::new("opencode", &agent.session),"board.register_primary",json!({"harness":"opencode","session":agent.session,"callerDirectory":args.project_root,"callerIsPrimary":true})).await;
+    let primary = rig
+        .client
+        .head_management(&agent.id, CORE, "board.register_primary", json!({}))
+        .await;
     setup.check(
         "bind the registered head's persona source to its rig project",
         primary.as_ref().is_ok_and(|r| r["applied"] == true),
@@ -217,9 +220,9 @@ pub(super) async fn lifecycle(rig: &Rig, agent: &Agent, args: &Args, tag: &str) 
     }
     let pinned = rig
         .client
-        .call(
+        .head_management(
+            &agent.id,
             CORE,
-            &agent.identity,
             "persona.flows.override",
             json!({"agent":agent.id,"package":package.id,"pin_version":1}),
         )
@@ -420,9 +423,9 @@ async fn finish_lifecycle(
     );
     let corrected = rig
         .client
-        .call(
+        .head_management(
+            &agent.id,
             CORE,
-            &agent.identity,
             "persona.flows.override",
             json!({"agent":agent.id,"package":package.id,"clear":true}),
         )
@@ -461,9 +464,9 @@ async fn finish_lifecycle(
     // answer consent cards, but does not satisfy this separate authorization rule.
     let revoked = rig
         .client
-        .call(
+        .head_management(
+            &agent.id,
             CORE,
-            &agent.identity,
             "persona.flows.revoke_version",
             json!({"package":package.id,"version":1}),
         )

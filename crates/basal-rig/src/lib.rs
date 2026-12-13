@@ -1,10 +1,12 @@
 //! Test support for basal's isolated rig, ckdev-flows (`script/flows-rig.sh`), and
-//! nothing else. Two binaries use it:
+//! nothing else. The rig's binaries include:
 //!
 //! - `ck-callosum-stub`, placed on the rig as `ckdev-callosum`: a module with
 //!   the reserved id `callosum`, the only principal prefrontal and basal
 //!   treat as the operator. It exists only to answer consent cards (and to
 //!   carry the few operator-only calls the suite needs) on the rig.
+//! - `ckdev-broca-carrier`, supervised as `broca`: accepts the hired head's
+//!   first note and carries head-scoped fixture calls without a model.
 //! - `basal-rig-contract`, run by `script/flows-rig.sh test`: the live
 //!   contract suite against the real prefrontal.
 //!
@@ -12,6 +14,7 @@
 //! - [`stores`]: read-only views of core's and basal's stores.
 //! - [`flows`]: the manifests and scripts the suite installs.
 
+pub mod carrier;
 pub mod client;
 pub mod flows;
 pub mod packages;

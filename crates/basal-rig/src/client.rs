@@ -5,12 +5,13 @@
 //! route: this process is a plain local client, so its routes are `direct`;
 //! calls relayed through the callosum stub arrive as `reserved:callosum`.
 //!
-//! Agent calls use the selector returned by core's `session.scope_identity`
-//! query, as the OpenCode host does. The suite never constructs a scope stamp.
+//! Agent calls are relayed through the supervised runner that received the
+//! head's scope from prefrontal. The driver never opens a head scope itself.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::carrier::{self, HeadCall, RelayRequest};
 use serde_json::{Value, json};
 use subc_client_rs::consumer::{CallError, CallOptions, ConsumerOptions, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
@@ -42,6 +43,7 @@ pub fn evidence(reply: &Reply) -> Value {
 pub struct Client {
     consumer: SubcConsumer,
     timeout: Duration,
+    runtime: PathBuf,
 }
 
 /// Scoped calls can wait for an install dry run or a worker program.
@@ -58,7 +60,14 @@ impl Client {
         )
         .await
         .map_err(|e| format!("cannot connect through {}: {e}", connection_file.display()))?;
-        Ok(Self { consumer, timeout })
+        Ok(Self {
+            consumer,
+            timeout,
+            runtime: connection_file
+                .parent()
+                .ok_or("missing rig runtime")?
+                .into(),
+        })
     }
 
     fn options(&self) -> CallOptions {
@@ -97,83 +106,97 @@ impl Client {
         decode(reply)
     }
 
-    /// Call a tool using the scope selector core returned for a host session.
-    /// The daemon allows a plain local client (`Direct`) to open agent-scoped
-    /// routes. It refuses that client on run-scoped routes, which only basal
-    /// may carry; a closed run must be refused before that carrier check.
-    pub async fn tool_scoped(
+    async fn head_call(
         &self,
-        module: &str,
-        identity: &BindIdentity,
-        selector: Value,
-        request: Value,
+        agent_id: &str,
+        call: HeadCall,
+        decode: fn(Result<Vec<u8>, CallError>) -> Reply,
     ) -> Reply {
-        self.request_scoped(
-            RouteTarget::ToolProvider {
-                module_id: module.into(),
+        let token = carrier::read_token(&self.runtime).map_err(|message| Refusal {
+            code: "rig_driver_token".into(),
+            message,
+        })?;
+        let request = RelayRequest {
+            token,
+            agent_id: agent_id.into(),
+            call,
+        };
+        let reply = self
+            .consumer
+            .call(
+                target(carrier::MODULE),
+                suite_identity(),
+                body(carrier::RELAY, json!(request)),
+                self.scoped_options(),
+            )
+            .await;
+        decode(reply)
+    }
+
+    pub async fn observe_head(&self, agent_id: &str) -> Reply {
+        self.head_call(agent_id, HeadCall::Observe, decode).await
+    }
+
+    pub async fn check_head_author(&self, agent_id: &str, author: Value) -> Reply {
+        self.head_call(agent_id, HeadCall::CheckAuthor { author }, decode)
+            .await
+    }
+
+    pub async fn head_management(
+        &self,
+        agent_id: &str,
+        module: &str,
+        method: &str,
+        params: Value,
+    ) -> Reply {
+        self.head_call(
+            agent_id,
+            HeadCall::Management {
+                module: module.into(),
+                method: method.into(),
+                params,
             },
-            identity,
-            selector,
-            serde_json::to_vec(&request).unwrap(),
+            decode,
+        )
+        .await
+    }
+
+    pub async fn head_tool(&self, agent_id: &str, module: &str, request: Value) -> Reply {
+        self.head_call(
+            agent_id,
+            HeadCall::Tool {
+                module: module.into(),
+                request,
+            },
             decode_tool,
         )
         .await
     }
 
-    async fn request_scoped(
-        &self,
-        target: RouteTarget,
-        identity: &BindIdentity,
-        selector: Value,
-        request: Vec<u8>,
-        decode: fn(Result<Vec<u8>, CallError>) -> Reply,
-    ) -> Reply {
+    pub async fn closed_run_probe(&self, agent_id: &str, selector: Value, request: Value) -> Reply {
         let selector = serde_json::from_value(selector).map_err(|e| Refusal {
             code: "invalid_selector".into(),
             message: e.to_string(),
         })?;
-        let route = self
-            .consumer
-            .open_route_scoped(target, identity.clone(), selector, self.scoped_options())
-            .await
-            .map_err(refusal)?;
-        let reply = self
-            .consumer
-            .request(&route, request, self.scoped_options())
-            .await;
-        let _ = self.consumer.close_handle(&route, Default::default()).await;
-        decode(reply)
+        self.head_call(
+            agent_id,
+            HeadCall::ClosedRunProbe { selector, request },
+            decode_tool,
+        )
+        .await
     }
 
-    /// Exercise basal as a registered head. Installs send the fixture's inline
+    /// Exercise basal as the hired head. Installs send the fixture's inline
     /// bytes to management; other actions use the agent-facing tool.
-    pub async fn flow(
-        &self,
-        head: &BindIdentity,
-        session: &str,
-        action: &str,
-        mut arguments: Value,
-    ) -> Reply {
-        let selector = self.head_scope(head, session).await?;
+    pub async fn flow(&self, head: &str, action: &str, mut arguments: Value) -> Reply {
         if action == "install" {
             return self
-                .request_scoped(
-                    target("basal"),
-                    head,
-                    selector,
-                    body("flow.install", arguments),
-                    decode,
-                )
+                .head_management(head, "basal", "flow.install", arguments)
                 .await;
         }
         arguments["action"] = json!(action);
         let result = self
-            .tool_scoped(
-                "basal",
-                head,
-                selector,
-                json!({"name":"flow", "arguments":arguments}),
-            )
+            .head_tool(head, "basal", json!({"name":"flow", "arguments":arguments}))
             .await?;
         result
             .get("structuredContent")
@@ -183,17 +206,6 @@ impl Client {
                 code: "missing_flow_result".into(),
                 message: result.to_string(),
             })
-    }
-
-    /// Resolve a current selector using the same bind as the registered head.
-    pub async fn head_scope(&self, head: &BindIdentity, session: &str) -> Reply {
-        self.call(
-            basal_host::core_identity::CORE_MODULE,
-            head,
-            "session.scope_identity",
-            json!({"harness":"opencode", "session":session}),
-        )
-        .await
     }
 
     /// A call relayed through the callosum stub: the stub's own route to its
@@ -210,8 +222,7 @@ impl Client {
 
     /// Hire the project's Broca head through the rig's attested Callosum stub.
     /// The project's exact start folder must already have bound approval.
-    /// The live suite needs a separate runner-scoped route before it can use
-    /// this call: the hire reply supplies only the agent ID, not the scope.
+    /// The hire reply supplies only the agent ID, not the scope.
     pub async fn hire_project_head(
         &self,
         request_key: &str,
