@@ -57,7 +57,7 @@
 #             daemon. status fails if any open store lies outside the rig.
 #   manifest  write results/<timestamp>/stack.json: every repository's
 #             commit and each binary's sha256 and signing identifier.
-#   test      start the rig if needed, write a manifest and run the live
+#   test      require a stopped rig, start its scripted test daemon and run the live
 #             contract suite (basal-rig-contract) against the real
 #             prefrontal, with contract.json and contract.log beside
 #             the manifest. It fails if any check failed.
@@ -150,6 +150,7 @@ RIG_HOME="$RIG/home"
 CONN="$RUNTIME_DIR/subc-connection.json"
 PIDFILE="$RUNTIME_DIR/ckdev-subc.pid"
 SUBC_CONFIG="$CONFIG_HOME/cortexkit/subc.jsonc"
+OPERATOR_SCRIPT="$RUNTIME_DIR/operator-script"
 DRIVER_TOKEN="$RUNTIME_DIR/basal-driver-token"
 # The vault's data directory is where the daemon's storage convention puts
 # module `claustrum`. Its master key must live outside that directory (the
@@ -248,7 +249,7 @@ guard_all_paths() {
   done
   for path in "$BIN" "$SRC" "$TARGETS" "$STACK" "$BASAL_SOURCE" "$LOGS" "$RESULTS" "$STAGES" \
       "$CONFIG_HOME" "$DATA_HOME" "$RUNTIME_DIR" "$CONN" "$PIDFILE" \
-      "$SUBC_CONFIG" "$DRIVER_TOKEN" "$VAULT_DIR" "$VAULT_KEY" "$RIG_HOME" "$CORE_STORE" \
+      "$SUBC_CONFIG" "$OPERATOR_SCRIPT" "$DRIVER_TOKEN" "$VAULT_DIR" "$VAULT_KEY" "$RIG_HOME" "$CORE_STORE" \
       "$BASAL_STORE" "$MACHINE_ID" "$KILL_FILE" "$CONTRACT" "$PROJECTS"; do
     guard_path "$path"
   done
@@ -437,7 +438,7 @@ EOF
 # finds ckdev-basal-worker.
 binaries() {
   cat <<'EOF'
-subc	subconscious	ck-subc	ckdev-subc
+subc	subconscious	ck-subc-under-test	ckdev-subc
 ck	subconscious	ck	ckdev-ck
 broca	basal	ckdev-broca-carrier	ckdev-broca-carrier
 claustrum	claustrum	ck-claustrum	ckdev-claustrum
@@ -544,7 +545,8 @@ cmd_build() {
 $(repos)
 EOF_REPOS
 
-  cargo_build subconscious "" -p subc-core --bin ck-subc --bin ck
+  cargo_build subconscious "" -p subc-core --features test-support --bin ck-subc-under-test
+  cargo_build subconscious "" -p subc-core --bin ck
   cargo_build claustrum "" -p credentials-module --bin ck-claustrum --bin ck-auth
   cargo_build entorhinal "" -p entorhinal-module --bin ck-entorhinal
   cargo_build fusiform "" -p fusiform-module --bin ck-fusiform
@@ -1091,6 +1093,50 @@ if len(rows) != 1 or rows[0][0] != "active" or rows[0][2:] != ["apikey:openai", 
 
 cmd_start() {
   [ $# -eq 0 ] || usage
+  [ "$DRY" = 1 ] || [ ! -e "$DRIVER_TOKEN" ] || die "a contract test is already setting up the rig"
+  start_rig "$(date -u +%Y%m%dT%H%M%SZ)" empty
+}
+
+# The test-only upgrade fixture changes --build-info when this switch is set.
+# This probe exits before daemon startup. Reject old binaries without the
+# switch in their image before executing even the offline probe.
+require_test_daemon() {
+  test_daemon="$BIN/ckdev-subc"
+  if [ "$DRY" = 1 ]; then
+    say "+ verify $test_daemon is ck-subc-under-test using the offline --build-info probe"
+    return
+  fi
+  [ -f "$test_daemon" ] && [ -x "$test_daemon" ] && [ ! -L "$test_daemon" ] \
+    || die "refusing: $test_daemon must be a placed ck-subc-under-test file; run build and place"
+  # The test provider checks the running executable's basename, so a link to
+  # the unrenamed build artifact would fall back to the real OS provider.
+  python3 - "$test_daemon" <<'PY' || die "refusing: ckdev-subc is not the test daemon; run build and place"
+import mmap, sys
+with open(sys.argv[1], "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as image:
+    sys.exit(image.find(b"SUBC_TEST_UPGRADE_FORMAT_3") < 0 or
+             image.find(b"SUBC_TEST_OPERATOR_SCRIPT") < 0)
+PY
+  normal=$(rig_env "$test_daemon" --build-info) \
+    || die "refusing: ckdev-subc failed its offline build probe; run build and place"
+  test_info=$(rig_env SUBC_TEST_UPGRADE_FORMAT_3=1 "$test_daemon" --build-info) \
+    || die "refusing: ckdev-subc failed its offline test-build probe; run build and place"
+  printf '%s\n%s\n' "$normal" "$test_info" | python3 -c '
+import json, sys
+try:
+    normal, test = map(json.loads, sys.stdin)
+    versions = normal["handover_versions"]
+    sys.exit(not (isinstance(versions, list) and versions != [2, 3]
+                  and test == dict(normal, handover_versions=[2, 3])))
+except (KeyError, TypeError, ValueError):
+    sys.exit(1)
+' || die "refusing: ckdev-subc did not prove it is ck-subc-under-test; run build and place"
+}
+
+# start_rig <stamp> <empty|project>: `operator.confirm` loads its script only
+# at startup. Only ensure_project can supply a prewritten project script.
+start_rig() (
+  launch_stamp=$1
+  operator_mode=$2
   [ -z "$(daemon_pid)" ] || die "the rig daemon is already running (pid $(daemon_pid))"
   guard_port_free
   if [ "$DRY" = 0 ]; then
@@ -1101,6 +1147,16 @@ cmd_start() {
   fi
   check_rig_tools
   run mkdir -p -m 700 "$RUNTIME_DIR" "$RUNTIME_DIR/tmp" "$LOGS" "$DATA_HOME" "$(dirname "$VAULT_KEY")" "$RIG_HOME"
+  require_test_daemon
+  events="$RESULTS/$launch_stamp/operator-events.jsonl"
+  guard_path "$events"
+  run mkdir -p -m 700 "$RESULTS"
+  run mkdir -m 700 "$RESULTS/$launch_stamp" || die "results already exist for $launch_stamp; retry with a new stamp"
+  case "$operator_mode" in
+    empty) write_file "$OPERATOR_SCRIPT" </dev/null ;;
+    project) [ -f "$OPERATOR_SCRIPT" ] || die "missing scripted project approval" ;;
+    *) die "invalid operator script mode" ;;
+  esac
 
   # An empty vault of the rig's own. Bootstrap mints a fresh master key into
   # the rig's key file and is idempotent; nothing is copied from anywhere.
@@ -1108,13 +1164,14 @@ cmd_start() {
     rig_auth bootstrap
   fi
 
-  log="$LOGS/daemon-$(date -u +%Y%m%dT%H%M%SZ).out"
+  log="$LOGS/daemon-$launch_stamp.out"
   if [ "$DRY" = 1 ]; then
-    say "+ rig_env nohup $BIN/ckdev-subc >> $log 2>&1 &   (pid into $PIDFILE)"
+    say "+ rig_env SUBC_PORT=$PORT SUBC_TEST_OPERATOR_SCRIPT=$OPERATOR_SCRIPT SUBC_TEST_OPERATOR_EVENTS=$events nohup $BIN/ckdev-subc >> $log 2>&1 &   (pid into $PIDFILE)"
     say "+ wait for $CONN to name that pid; ckdev-ck daemon; ckdev-ck module list"
     return
   fi
-  (rig_env_exec nohup "$BIN/ckdev-subc") >> "$log" 2>&1 &
+  (rig_env_exec SUBC_PORT="$PORT" SUBC_TEST_OPERATOR_SCRIPT="$OPERATOR_SCRIPT" \
+    SUBC_TEST_OPERATOR_EVENTS="$events" nohup "$BIN/ckdev-subc") >> "$log" 2>&1 &
   pid=$!
   printf '%s\n' "$pid" > "$PIDFILE"
   waited=0
@@ -1130,7 +1187,7 @@ cmd_start() {
   sleep "$MODULE_REGISTRATION_PAUSE_S"
   rig_ck module list
   say "started (pid $pid, daemon output: $log); check it with: $0 status"
-}
+)
 
 # prefrontal runs git constantly, and the rig's PATH is the caller's with
 # CortexKit directories removed, so refuse to start unless /usr/bin is still
@@ -1462,10 +1519,8 @@ PY
 
 # ---------------------------------------------------------------- test
 
-# Run the live contract suite (crates/basal-rig) against the rig: start it if
-# it is not running, write results/<stamp>/stack.json, run the suite with its
-# output in contract.log and its results in contract.json beside it, and stop
-# the rig again only if this command started it.
+# Run the live contract suite against a fresh daemon with one scripted
+# project approval. Keep the operator events beside the contract report.
 cmd_test() (
   packages=0
   if [ $# -eq 1 ]; then
@@ -1479,7 +1534,8 @@ cmd_test() (
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
   dir="$RESULTS/$stamp"
   if [ "$DRY" = 1 ]; then
-    say "+ if the rig daemon is not running: $0 start, and $0 stop after the suite"
+    say "+ require a stopped rig and start a fresh test daemon after scripting one project approval"
+    say "+ verify $dir/operator-events.jsonl after project setup and after the contract suite"
     say "+ write $dir/stack.json, as manifest does"
     say "+ register the run's project and check its exact bound approval (ensure_project)"
     say "+ create a private one-run driver fixture token in $RUNTIME_DIR"
@@ -1495,23 +1551,20 @@ cmd_test() (
     return
   fi
   [ -x "$CONTRACT" ] || die "no contract suite at $CONTRACT; run build first"
+  [ -z "$(daemon_pid)" ] || die "the contract test needs a fresh test daemon; run stop first"
+  guard_port_free
   started=0
   token_created=0
   trap 'on_rig_exit cleanup_rig_test' EXIT
   trap 'exit 1' INT TERM
-  pid=$(daemon_pid)
-  if [ -z "$pid" ]; then
-    started=1
-    cmd_start
-  else
-    check_daemon_identity "$pid"
-  fi
   create_driver_token
   token_created=1
+  started=1
   project=$(ensure_project "$stamp")
   IFS='	' read -r project_id project_root <<EOF
 $project
 EOF
+  check_project_operator_events "$dir/operator-events.jsonl" "$project_root"
   write_manifest "$stamp"
   guard_path "$dir/contract.log"
   guard_path "$dir/contract.json"
@@ -1537,6 +1590,7 @@ EOF
   set -e
   cat "$dir/contract.log"
   check_contract_report "$dir/contract.json" || status=1
+  check_project_operator_events "$dir/operator-events.jsonl" "$project_root" || status=1
   [ "$status" = 0 ] || die "the contract suite failed (exit $status); results in $dir"
   say "the contract suite passed; results in $dir"
   rig_finished=1
@@ -1546,7 +1600,7 @@ EOF
 # another's token. The exit trap removes it even when a test fails.
 create_driver_token() {
   guard_path "$DRIVER_TOKEN"
-  # A reused daemon does not go through cmd_start's runtime setup.
+  # Reserve the driver token before starting the daemon for this test.
   (umask 077; mkdir -p "$RUNTIME_DIR")
   python3 - "$DRIVER_TOKEN" <<'PY'
 import os, secrets, subprocess, sys
@@ -1583,8 +1637,8 @@ print(f"Contract report: {len(report['cases'])} cases checked for unmarked zero-
 PY
 }
 
-# ensure_project <stamp>: create the run's project in the rig's entorhinal,
-# so a fresh rig needs no manual step. The suite registers a new head agent
+# ensure_project <stamp>: start the daemon with the approval for this run's
+# new project. The suite registers a new head agent
 # on every run, and prefrontal refuses a second hire into the same head slot,
 # so every run gets its own project: a git repository
 # under the rig's home, registered as
@@ -1601,26 +1655,66 @@ ensure_project() {
   faces="$RIG/build/faces"
   guard_path "$faces"
   guard_path "$project_root"
-  mkdir -p "$faces" "$project_root"
+  mkdir -p "$faces" "$PROJECTS"
+  mkdir "$project_root" || die "the run needs a fresh project at $project_root"
   ln -sf "$BIN/ckdev-entorhinal" "$faces/ck-projects"
   ln -sf "$BIN/ckdev-entorhinal" "$faces/ck-workspaces"
-  [ -d "$project_root/.git" ] || git -C "$project_root" init --quiet
-  project_id=$(rig_projects projects resolve "$project_root" --json | project_field registered)
-  if [ -z "$project_id" ]; then
-    rig_projects projects register "$project_name" "$project_root" >&2
-    project_id=$(rig_projects projects resolve "$project_root" --json | project_field registered)
-    [ -n "$project_id" ] || die "entorhinal did not register $project_root"
-  fi
-  workspace=$(rig_projects projects resolve "$project_root" --json | project_field workspace)
-  if [ "$workspace" != basal-rig ]; then
-    rig_projects workspaces assign "$project_id" basal-rig >&2
-  fi
+  git -C "$project_root" init --quiet
   canonical_root=$(physical "$project_root")
+  # Register and approve the fresh folder. Assigning a fresh project with no
+  # live agents to its first workspace does not require confirmation.
+  printf 'approve\n' | write_file "$OPERATOR_SCRIPT"
+  start_rig "$1" project >&2
+  rig_projects projects register "$project_name" "$canonical_root" >&2 \
+    || die "project registration failed; see $RESULTS/$1/operator-events.jsonl"
+  project_id=$(rig_projects projects resolve "$canonical_root" --json | project_field)
+  [ -n "$project_id" ] || die "entorhinal did not register $canonical_root"
+  rig_projects workspaces assign "$project_id" basal-rig >&2 \
+    || die "workspace assignment failed; see $RESULTS/$1/operator-events.jsonl"
   trust=$(rig_projects projects trust "$canonical_root" --json) \
     || die "entorhinal could not read folder trust for $canonical_root"
   printf '%s\n' "$trust" | check_bound_approval "$project_id" "$canonical_root" \
     || die "entorhinal did not approve the exact bound folder $canonical_root for $project_id"
   printf '%s\t%s\n' "$project_id" "$canonical_root"
+}
+
+# SUBC records the rendered prompt and the provider result, not the method
+# name. Entorhinal shows the exact root, shortened to ~/ when needed to fit.
+check_project_operator_events() {
+  guard_path "$1"
+  python3 - "$1" "$2" "$RIG_HOME" <<'PY'
+import json, sys
+from pathlib import Path
+
+log, root, home = map(Path, sys.argv[1:])
+def fail(message):
+    sys.exit(f"flows-rig: {message}; see {log}")
+
+try:
+    events = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+except (OSError, ValueError) as error:
+    fail(f"cannot read operator events: {error}")
+if len(events) != 2 or not all(isinstance(e, dict) for e in events):
+    fail("expected exactly one project prompt and its provider result")
+
+def quote(path):
+    return '"' + str(path).replace('"', r'\"') + '"'
+
+paths = [quote(root)]
+home = home.resolve()
+if root.is_relative_to(home):
+    paths.append(quote("~/" + root.relative_to(home).as_posix()))
+expected = {
+    f'approve a request from {requester}: Register and approve project "{root.name}": {path} (requested by a local program)'
+    for requester in ("Agents and Projects", "entorhinal") for path in paths
+}
+prompt, answer = events
+text = prompt.get("text")
+if prompt.get("event") != "prompt_shown" or not isinstance(text, str) or text not in expected:
+    fail("unexpected operator prompt; expected registration of the exact rig project folder")
+if answer.get("event") != "provider_returned" or answer.get("result") != "approved":
+    fail("the scripted provider did not approve the project prompt")
+PY
 }
 
 check_bound_approval() {
@@ -1639,16 +1733,12 @@ rig_projects() {
   rig_env PATH="$RIG/build/faces:$(rig_path)" "$BIN/ckdev-ck" "$@"
 }
 
-# From `ck projects resolve --json` on stdin: `registered` prints the project
-# id if the root is registered (not an implicit, derived one), `workspace`
-# its workspace id.
+# From `ck projects resolve --json` on stdin, print the project ID only if
+# the root is registered rather than implicit or derived.
 project_field() {
   python3 -c 'import json, sys
 r = json.load(sys.stdin)
-if sys.argv[1] == "registered":
-    print(r["projectId"] if r.get("projectName") and not r.get("gone") else "")
-else:
-    print(r.get("workspaceId") or "")' "$1"
+print(r["projectId"] if r.get("projectName") and not r.get("gone") else "")'
 }
 
 # Core's version flag is silent; its manifest carries the build's revision.

@@ -8,6 +8,23 @@ folder before the driver attempts the hire. The rig enables Entorhinal's root
 records so Prefrontal's live `resolve` reply includes that approval; enabling
 the records does not approve any root.
 
+**The rig must never open a real operator confirmation.** Its `ckdev-subc`
+is built from Subconscious's `ck-subc-under-test` target with `test-support`,
+not copied from production. `start` checks the placed file before starting it:
+the offline `--build-info` probe must respond to the test target's
+`SUBC_TEST_UPGRADE_FORMAT_3` switch. A daemon that fails this check must be
+rebuilt and placed again.
+
+Standalone `start` and the temporary daemon used by `config` load an empty
+`runtime/operator-script`. `test` requires a stopped rig and starts a fresh
+daemon with one `approve` line for the new project's registration. Assigning
+that new, agentless project to its first workspace does not prompt. SUBC reads
+the script at startup and answers `unavailable` once its lines are used; it
+does not fall back to Touch ID. The launcher checks
+`results/<stamp>/operator-events.jsonl` before and after the contract driver:
+only the expected registration of the exact rig folder and its approved result
+may appear.
+
 `ckdev-broca-carrier` is supervised as `broca` **only in the rig**. It accepts
 Prefrontal's first plan-bearing note and records a terminal fixture receipt;
 it does not run a model. From the daemon-stamped head bind on that send it
