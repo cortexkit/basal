@@ -9,6 +9,8 @@
 //!   first note and carries head-scoped fixture calls without a model.
 //! - `ckdev-routing-standin`: advertises the rig's one model to Prefrontal's
 //!   hire check without contacting a model catalog.
+//! - `ckdev-repo-standin`: supplies Prefrontal's head plan with one repository
+//!   read tool backed by an embedded fixture.
 //! - `basal-rig-contract`, run by `script/flows-rig.sh test`: the live
 //!   contract suite against the real prefrontal.
 //!

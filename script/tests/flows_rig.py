@@ -172,7 +172,7 @@ cmd_config
             self.assertIn("sign_hardened", result.stdout)
             self.assertIn("ckdev-runscope-probe   (script/signing.sh)", result.stdout)
 
-    def test_build_uses_pinned_core_and_builds_routing_standin_from_basal(self):
+    def test_build_uses_pinned_core_and_builds_standins_from_basal(self):
         with tempfile.TemporaryDirectory() as home:
             result = self.run_shell('''guard_all_paths
 DRY=1
@@ -189,7 +189,8 @@ cmd_build
                                  if line.startswith("build prefrontal ")]
             self.assertEqual(prefrontal_builds, ["prefrontal-core-module --bin ck-prefrontal"])
             self.assertIn("-p basal-rig --bin ck-callosum-stub --bin ckdev-runscope-probe "
-                          "--bin ckdev-broca-carrier --bin ckdev-routing-standin --bin basal-rig-contract",
+                          "--bin ckdev-broca-carrier --bin ckdev-routing-standin "
+                          "--bin ckdev-repo-standin --bin basal-rig-contract",
                           result.stdout)
 
     def test_broca_carrier_runs_only_as_the_isolated_runner(self):
@@ -208,26 +209,28 @@ cmd_config
             self.assertIn('/bin/ckdev-broca-carrier"', result.stdout)
             self.assertIn("ckdev-broca   (script/signing.sh)", result.stdout)
 
-    def test_routing_standin_is_signed_and_supervised_under_its_rig_id(self):
-        with tempfile.TemporaryDirectory() as home:
-            result = self.run_shell('''guard_all_paths
+    def test_standins_are_signed_and_supervised_under_their_rig_ids(self):
+        for fixture in ("routing-standin", "repo-standin"):
+            with self.subTest(fixture=fixture), tempfile.TemporaryDirectory() as home:
+                binary = f"ckdev-{fixture}"
+                result = self.run_shell(f'''guard_all_paths
 DRY=1
 binaries
 modules
-place_one routing-standin /built/ckdev-routing-standin "$BIN/ckdev-routing-standin"
+place_one {fixture} /built/{binary} "$BIN/{binary}"
 cmd_config
 ''', home)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn("routing-standin\tbasal\tckdev-routing-standin\tckdev-routing-standin", result.stdout)
-            self.assertIn("ckdev-routing-standin\tckdev-routing-standin", result.stdout)
-            self.assertIn("ckdev-routing-standin   (script/signing.sh)", result.stdout)
-            config_lines = [line.removeprefix("|   ") for line in result.stdout.splitlines()
-                            if line.startswith("|   ")]
-            config = json.loads("\n".join(line for line in config_lines
-                                         if not line.lstrip().startswith("//")))
-            standin = config["modules"]["ckdev-routing-standin"]
-            self.assertTrue(standin["enabled"])
-            self.assertTrue(standin["program"].endswith("/bin/ckdev-routing-standin"))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f"{fixture}\tbasal\t{binary}\t{binary}", result.stdout)
+                self.assertIn(f"{binary}\t{binary}", result.stdout)
+                self.assertIn(f"{binary}   (script/signing.sh)", result.stdout)
+                config_lines = [line.removeprefix("|   ") for line in result.stdout.splitlines()
+                                if line.startswith("|   ")]
+                config = json.loads("\n".join(line for line in config_lines
+                                             if not line.lstrip().startswith("//")))
+                standin = config["modules"][binary]
+                self.assertTrue(standin["enabled"])
+                self.assertTrue(standin["program"].endswith(f"/bin/{binary}"))
 
     def test_driver_fixture_token_is_private_exclusive_and_removed(self):
         with tempfile.TemporaryDirectory() as home:

@@ -52,3 +52,17 @@ The request and required reply fields come from Prefrontal's pinned
 revision's `crates/prefrontal-base/src/routing_target.rs` defines provider
 discovery, and `crates/prefrontal-core-module/src/scenario_routing.rs` defines
 when a head send needs `route.select`.
+
+`ckdev-repo-standin` is a separate `tool-provider/v1` fixture. Prefrontal needs
+a catalog with `code.read/v1` to compose the head's plan before sending the
+first note; the optional compaction warning does not prevent composition.
+The provider offers only `read` in its default and `head` catalogs. It returns
+the embedded text of `fixture.txt` and refuses all other paths without opening
+any file. It has no shell, edits, or access to the project checkout.
+
+The fixture follows Prefrontal's pinned
+`crates/prefrontal-core-module/tests/e2e/common/host_rig.rs`: the `role.describe`
+and `tool.catalog` dispatch at lines 2340–2358, the catalog and digest replies
+at lines 2101–2189, and the text response at lines 2395–2401. The pinned
+`tests/e2e/broca_fetch_plan_e2e.rs` uses a separate repository fixture alongside
+its Broca stand-in.

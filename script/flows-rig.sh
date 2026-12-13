@@ -5,7 +5,8 @@
 # default root ~/Work/Projects/CortexKit-scratch/ckdev-flows (override with
 # BASAL_RIG_ROOT), and its own ckdev-* binaries, each built here from a named
 # revision. It runs the credentials vault, Fusiform, entorhinal, cingulate,
-# prefrontal, ck-basal and rig-only Broca, routing, callosum and run-scope fixtures.
+# prefrontal, ck-basal and rig-only Broca, routing, repository, callosum and
+# run-scope fixtures.
 # It never reads, writes or starts anything belonging to the production daemon
 # or another rig.
 #
@@ -447,6 +448,7 @@ models	fusiform	ck-models	ckdev-models
 cingulate	cingulate	ck-cingulate	ckdev-cingulate
 prefrontal	prefrontal	ck-prefrontal	ckdev-prefrontal
 routing-standin	basal	ckdev-routing-standin	ckdev-routing-standin
+repo-standin	basal	ckdev-repo-standin	ckdev-repo-standin
 basal	basal	ck-basal	ckdev-basal
 basal-worker	basal	ck-basal-worker	ckdev-basal-worker
 callosum	basal	ck-callosum-stub	ckdev-callosum
@@ -464,6 +466,7 @@ entorhinal	ckdev-entorhinal
 cingulate	ckdev-cingulate
 prefrontal	ckdev-prefrontal
 ckdev-routing-standin	ckdev-routing-standin
+ckdev-repo-standin	ckdev-repo-standin
 basal	ckdev-basal
 callosum	ckdev-callosum
 ckdev-runscope-probe	ckdev-runscope-probe
@@ -560,7 +563,7 @@ EOF_REPOS
   cargo_build basal "$basal_env" -p basal-module --features rig-kill-hook --bin ck-basal
   cargo_build basal "$basal_env" -p basal-worker --bin ck-basal-worker
   cargo_build basal "" -p basal-rig --bin ck-callosum-stub --bin ckdev-runscope-probe \
-    --bin ckdev-broca-carrier --bin ckdev-routing-standin --bin basal-rig-contract
+    --bin ckdev-broca-carrier --bin ckdev-routing-standin --bin ckdev-repo-standin --bin basal-rig-contract
 
   # A build that rewrote a tracked file (a Cargo.lock refreshed against a
   # sibling at another revision) did not build exactly the named commit.
@@ -936,6 +939,13 @@ cmd_config() (
     // Rig only: prefrontal finds the head model offer by its routing/v1 capability.
     "ckdev-routing-standin": {
       "program": "$BIN/ckdev-routing-standin",
+      "args": [],
+      "env": {},
+      "enabled": true
+    },
+    // Rig only: prefrontal needs a repository read tool to compose a head plan.
+    "ckdev-repo-standin": {
+      "program": "$BIN/ckdev-repo-standin",
       "args": [],
       "env": {},
       "enabled": true

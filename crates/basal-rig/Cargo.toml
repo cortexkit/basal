@@ -31,6 +31,11 @@ name = "ckdev-routing-standin"
 path = "src/bin/ckdev-routing-standin.rs"
 test = true
 
+[[bin]]
+name = "ckdev-repo-standin"
+path = "src/bin/ckdev-repo-standin.rs"
+test = true
+
 # Run by `script/flows-rig.sh test` against a started rig. `cargo test` builds
 # it but never runs it.
 [[bin]]
