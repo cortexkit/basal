@@ -4,10 +4,11 @@
 # The rig is a private subc daemon with its own port and XDG homes under the
 # default root ~/Work/Projects/CortexKit-scratch/ckdev-flows (override with
 # BASAL_RIG_ROOT), and its own ckdev-* binaries, each built here from a named
-# revision. It runs the credentials vault, Fusiform, a Broca test carrier, entorhinal,
-# cingulate, prefrontal, prefrontal-routing, ck-basal and a rig-only
-# callosum stub and run-scope probe. It never reads, writes or starts anything
-# belonging to the production daemon or another rig.
+# revision. It runs the credentials vault, Fusiform, entorhinal, cingulate,
+# prefrontal, ck-basal and rig-only Broca, routing, repository, callosum and
+# run-scope fixtures.
+# It never reads, writes or starts anything belonging to the production daemon
+# or another rig.
 #
 # Usage:
 #   script/flows-rig.sh build [--prefrontal-rev <rev>] [--subc-rev <rev>]
@@ -44,13 +45,9 @@
 #             in bin/. The rig's ck-basal is built
 #             with the rig-kill-hook feature, which the contract suite's
 #             crash case needs.
-#   config    write subc.jsonc, bootstrap the key-file vault and grant only
-#             Broca's read of apikey:openai and routing's llm-provider list.
-#             Temporarily start the rig to read its served Fusiform catalog,
-#             then pin prefrontal-routing.jsonc to openai/gpt-6-luna. Refuse a
-#             catalog without that model. No production config is copied.
-#             Luna's only score is a labeled rig fixture (elo 1, eq/speed 0),
-#             not measured quality; the stack manifest records that fact.
+#   config    write subc.jsonc, bootstrap the key-file vault and temporarily
+#             start the rig to grant only Broca's read of apikey:openai.
+#             No production config is copied.
 #   credential ingest the isolated API key with provider_ids: ["openai"],
 #             delete the input file after deposit and confirm exactly one
 #             active credential. The operator saves it at
@@ -60,7 +57,7 @@
 #             daemon. status fails if any open store lies outside the rig.
 #   manifest  write results/<timestamp>/stack.json: every repository's
 #             commit and each binary's sha256 and signing identifier.
-#   test      start the rig if needed, write a manifest and run the live
+#   test      require a stopped rig, start its scripted test daemon and run the live
 #             contract suite (basal-rig-contract) against the real
 #             prefrontal, with contract.json and contract.log beside
 #             the manifest. It fails if any check failed.
@@ -153,9 +150,7 @@ RIG_HOME="$RIG/home"
 CONN="$RUNTIME_DIR/subc-connection.json"
 PIDFILE="$RUNTIME_DIR/ckdev-subc.pid"
 SUBC_CONFIG="$CONFIG_HOME/cortexkit/subc.jsonc"
-# prefrontal-routing reads only prefrontal-routing.jsonc, and refuses to start
-# (config_renamed) while an old alfonso-routing.jsonc sits beside it.
-ROUTING_CONFIG="$CONFIG_HOME/cortexkit/prefrontal-routing.jsonc"
+OPERATOR_SCRIPT="$RUNTIME_DIR/operator-script"
 DRIVER_TOKEN="$RUNTIME_DIR/basal-driver-token"
 # The vault's data directory is where the daemon's storage convention puts
 # module `claustrum`. Its master key must live outside that directory (the
@@ -254,7 +249,7 @@ guard_all_paths() {
   done
   for path in "$BIN" "$SRC" "$TARGETS" "$STACK" "$BASAL_SOURCE" "$LOGS" "$RESULTS" "$STAGES" \
       "$CONFIG_HOME" "$DATA_HOME" "$RUNTIME_DIR" "$CONN" "$PIDFILE" \
-      "$SUBC_CONFIG" "$ROUTING_CONFIG" "$DRIVER_TOKEN" "$VAULT_DIR" "$VAULT_KEY" "$RIG_HOME" "$CORE_STORE" \
+      "$SUBC_CONFIG" "$OPERATOR_SCRIPT" "$DRIVER_TOKEN" "$VAULT_DIR" "$VAULT_KEY" "$RIG_HOME" "$CORE_STORE" \
       "$BASAL_STORE" "$MACHINE_ID" "$KILL_FILE" "$CONTRACT" "$PROJECTS"; do
     guard_path "$path"
   done
@@ -443,7 +438,7 @@ EOF
 # finds ckdev-basal-worker.
 binaries() {
   cat <<'EOF'
-subc	subconscious	ck-subc	ckdev-subc
+subc	subconscious	ck-subc-under-test	ckdev-subc
 ck	subconscious	ck	ckdev-ck
 broca	basal	ckdev-broca-carrier	ckdev-broca-carrier
 claustrum	claustrum	ck-claustrum	ckdev-claustrum
@@ -453,7 +448,8 @@ fusiform	fusiform	ck-fusiform	ckdev-fusiform
 models	fusiform	ck-models	ckdev-models
 cingulate	cingulate	ck-cingulate	ckdev-cingulate
 prefrontal	prefrontal	ck-prefrontal	ckdev-prefrontal
-prefrontal-routing	prefrontal	ck-prefrontal-routing	ckdev-prefrontal-routing
+routing-standin	basal	ckdev-routing-standin	ckdev-routing-standin
+repo-standin	basal	ckdev-repo-standin	ckdev-repo-standin
 basal	basal	ck-basal	ckdev-basal
 basal-worker	basal	ck-basal-worker	ckdev-basal-worker
 callosum	basal	ck-callosum-stub	ckdev-callosum
@@ -470,7 +466,8 @@ fusiform	ckdev-fusiform
 entorhinal	ckdev-entorhinal
 cingulate	ckdev-cingulate
 prefrontal	ckdev-prefrontal
-prefrontal-routing	ckdev-prefrontal-routing
+ckdev-routing-standin	ckdev-routing-standin
+ckdev-repo-standin	ckdev-repo-standin
 basal	ckdev-basal
 callosum	ckdev-callosum
 ckdev-runscope-probe	ckdev-runscope-probe
@@ -548,7 +545,8 @@ cmd_build() {
 $(repos)
 EOF_REPOS
 
-  cargo_build subconscious "" -p subc-core --bin ck-subc --bin ck
+  cargo_build subconscious "" -p subc-core --features test-support --bin ck-subc-under-test
+  cargo_build subconscious "" -p subc-core --bin ck
   cargo_build claustrum "" -p credentials-module --bin ck-claustrum --bin ck-auth
   cargo_build entorhinal "" -p entorhinal-module --bin ck-entorhinal
   cargo_build fusiform "" -p fusiform-module --bin ck-fusiform
@@ -559,8 +557,6 @@ EOF_REPOS
   # is at that exact commit with no local changes, so it is not dirty.
   cargo_build prefrontal "CK_BUILD_GIT_SHA=$prefrontal_sha CK_BUILD_GIT_DIRTY=false" \
     -p prefrontal-core-module --bin ck-prefrontal
-  cargo_build prefrontal "CK_BUILD_GIT_SHA=$prefrontal_sha CK_BUILD_GIT_DIRTY=false" \
-    -p prefrontal-routing-module --bin ck-prefrontal-routing
   # The rig's ck-basal carries the one-shot kill switch the contract suite's
   # crash case arms; a production build never enables this feature.
   # basal's binaries embed their revision too, as script/stage.sh builds them.
@@ -568,7 +564,8 @@ EOF_REPOS
   basal_env="CK_BUILD_GIT_SHA=$basal_sha CK_BUILD_GIT_DIRTY=false"
   cargo_build basal "$basal_env" -p basal-module --features rig-kill-hook --bin ck-basal
   cargo_build basal "$basal_env" -p basal-worker --bin ck-basal-worker
-  cargo_build basal "" -p basal-rig --bin ck-callosum-stub --bin ckdev-runscope-probe --bin ckdev-broca-carrier --bin basal-rig-contract
+  cargo_build basal "" -p basal-rig --bin ck-callosum-stub --bin ckdev-runscope-probe \
+    --bin ckdev-broca-carrier --bin ckdev-routing-standin --bin ckdev-repo-standin --bin basal-rig-contract
 
   # A build that rewrote a tracked file (a Cargo.lock refreshed against a
   # sibling at another revision) did not build exactly the named commit.
@@ -913,10 +910,12 @@ cmd_config() (
     // The project-identity/v1 provider. prefrontal declares that
     // capability required, and the daemon refuses every route to core until
     // a provider has registered. Its store is data/cortexkit/entorhinal/.
+    // Hire checks live resolve replies for root records. The flag exposes
+    // those records; it never approves a folder.
     "entorhinal": {
       "program": "$BIN/ckdev-entorhinal",
       "args": [],
-      "env": {},
+      "env": { "ENTORHINAL_ROOT_RECORDS": "1" },
       "enabled": true
     },
     // Core discovers this real consent/v1 provider for flow and package cards.
@@ -939,13 +938,19 @@ cmd_config() (
       "reserved": true,
       "launch_nonce_env": false
     },
-    "prefrontal-routing": {
-      "program": "$BIN/ckdev-prefrontal-routing",
+    // Rig only: prefrontal finds the head model offer by its routing/v1 capability.
+    "ckdev-routing-standin": {
+      "program": "$BIN/ckdev-routing-standin",
       "args": [],
       "env": {},
-      "enabled": true,
-      "reserved": true,
-      "launch_nonce_env": false
+      "enabled": true
+    },
+    // Rig only: prefrontal needs a repository read tool to compose a head plan.
+    "ckdev-repo-standin": {
+      "program": "$BIN/ckdev-repo-standin",
+      "args": [],
+      "env": {},
+      "enabled": true
     },
     // Reserved, so its routes carry the principal reserved:basal. The rig's
     // build reads the crash case’s one-shot arming file;
@@ -980,7 +985,7 @@ EOF
   run mkdir -p -m 700 "$RIG_HOME" "$RUNTIME_DIR/tmp" "$(dirname "$VAULT_KEY")"
   rig_auth bootstrap
   if [ "$DRY" = 1 ]; then
-    say "+ start the temporary rig for authenticated vault grants and its served catalog"
+    say "+ start the temporary rig for authenticated vault grants"
   else
     trap 'on_rig_exit cmd_stop' EXIT
     trap 'exit 1' INT TERM
@@ -993,10 +998,10 @@ EOF
   if [ "$DRY" = 1 ]; then
     say "+ stop the temporary rig"
   else
-    # Stop even when an authenticated grant or catalog read was refused.
+    # Stop even when an authenticated grant was refused.
     cmd_stop
   fi
-  [ "$config_status" = 0 ] || die "cannot configure the rig's vault grants and served Luna pin"
+  [ "$config_status" = 0 ] || die "cannot configure the rig's vault grants"
   say "configured; next: $0 start"
   # The EXIT trap runs in this subshell, before the main dispatch returns.
   rig_finished=1
@@ -1010,7 +1015,6 @@ configure_live() {
     rig_auth grants
     say "+ grant each missing authority; refuse any other existing grant"
     rig_auth grant --principal reserved:broca --selector-kind exact --selector apikey:openai --operation read
-    rig_auth grant --principal reserved:prefrontal-routing --selector-kind category --selector llm-provider --operation list
   else
     grant_rows=$(rig_auth grants) || return 1
     missing=$(printf '%s\n' "$grant_rows" | missing_grants) || return 1
@@ -1022,21 +1026,12 @@ configure_live() {
         --selector "$selector" --operation "$operation" || return 1
     done
   fi
-  if [ "$DRY" = 1 ]; then
-    say "+ read the served catalog: ckdev-models get --subc $CONN --json"
-    say "+ write $ROUTING_CONFIG: model_routing.exclude.all = [every served provider, -openai/gpt-6-luna]"
-    say "+ validate with XDG_CONFIG_HOME=$CONFIG_HOME $BIN/ckdev-prefrontal-routing --check-config"
-    say "+ fail if openai/gpt-6-luna is absent"
-  else
-    pin_routing
-  fi
 }
 
 missing_grants() {
   python3 -c 'import sys
 lines = sys.stdin.read().splitlines()
-allowed = {("reserved", "broca", "exact", "apikey:openai", "read"),
-           ("reserved", "prefrontal-routing", "category", "llm-provider", "list")}
+allowed = {("reserved", "broca", "exact", "apikey:openai", "read")}
 if lines == ["no grants"]:
     existing = set()
 elif lines and lines[0].startswith("KIND "):
@@ -1047,33 +1042,6 @@ if not existing <= allowed:
     sys.exit("flows-rig: rig vault has unexpected grants; inspect with explicit rig auth flags")
 for row in sorted(allowed - existing):
     print("|".join(row[1:]))'
-}
-
-pin_routing() {
-  catalog=$(rig_env "$BIN/ckdev-models" get --subc "$CONN" --json) || return 1
-  policy=$(printf '%s\n' "$catalog" | python3 -c 'import json, sys
-catalog = json.load(sys.stdin)
-models = catalog["models"]
-if "openai/gpt-6-luna" not in models:
-    sys.exit("flows-rig: served Fusiform catalog lacks openai/gpt-6-luna")
-providers = sorted({key.split("/", 1)[0] for key in models})
-policy = {"model_routing": {"exclude": {"all": providers + ["-openai/gpt-6-luna"]},
-          "models": {"openai/gpt-6-luna": {"elo": 1, "eq": 0, "speed": 0}}}}
-text = json.dumps(policy, indent=2)
-entry = "      \"openai/gpt-6-luna\": {"
-comment = ("      // Rig fixture values, not measured model quality. An empty routing store\n"
-           "      // discovers Luna as unscored and never selects it. As the only eligible\n"
-           "      // model, elo=1 clears iq=20; no EQ or speed score is demanded.\n")
-print(text.replace(entry, comment + entry))') || return 1
-  printf '%s\n' "$policy" | write_file "$ROUTING_CONFIG" || return 1
-  # A rig built before the rename may still hold the old file name, which makes
-  # routing refuse to start.
-  rm -f "$CONFIG_HOME/cortexkit/alfonso-routing.jsonc"
-  output=$(XDG_CONFIG_HOME="$CONFIG_HOME" "$BIN/ckdev-prefrontal-routing" --check-config 2>&1) || {
-    [ -z "$output" ] || printf '%s\n' "$output" >&2
-    return 1
-  }
-  [ -z "$output" ] || printf '%s\n' "$output"
 }
 
 # ---------------------------------------------------------------- credential
@@ -1125,6 +1093,50 @@ if len(rows) != 1 or rows[0][0] != "active" or rows[0][2:] != ["apikey:openai", 
 
 cmd_start() {
   [ $# -eq 0 ] || usage
+  [ "$DRY" = 1 ] || [ ! -e "$DRIVER_TOKEN" ] || die "a contract test is already setting up the rig"
+  start_rig "$(date -u +%Y%m%dT%H%M%SZ)" empty
+}
+
+# The test-only upgrade fixture changes --build-info when this switch is set.
+# This probe exits before daemon startup. Reject old binaries without the
+# switch in their image before executing even the offline probe.
+require_test_daemon() {
+  test_daemon="$BIN/ckdev-subc"
+  if [ "$DRY" = 1 ]; then
+    say "+ verify $test_daemon is ck-subc-under-test using the offline --build-info probe"
+    return
+  fi
+  [ -f "$test_daemon" ] && [ -x "$test_daemon" ] && [ ! -L "$test_daemon" ] \
+    || die "refusing: $test_daemon must be a placed ck-subc-under-test file; run build and place"
+  # The test provider checks the running executable's basename, so a link to
+  # the unrenamed build artifact would fall back to the real OS provider.
+  python3 - "$test_daemon" <<'PY' || die "refusing: ckdev-subc is not the test daemon; run build and place"
+import mmap, sys
+with open(sys.argv[1], "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as image:
+    sys.exit(image.find(b"SUBC_TEST_UPGRADE_FORMAT_3") < 0 or
+             image.find(b"SUBC_TEST_OPERATOR_SCRIPT") < 0)
+PY
+  normal=$(rig_env "$test_daemon" --build-info) \
+    || die "refusing: ckdev-subc failed its offline build probe; run build and place"
+  test_info=$(rig_env SUBC_TEST_UPGRADE_FORMAT_3=1 "$test_daemon" --build-info) \
+    || die "refusing: ckdev-subc failed its offline test-build probe; run build and place"
+  printf '%s\n%s\n' "$normal" "$test_info" | python3 -c '
+import json, sys
+try:
+    normal, test = map(json.loads, sys.stdin)
+    versions = normal["handover_versions"]
+    sys.exit(not (isinstance(versions, list) and versions != [2, 3]
+                  and test == dict(normal, handover_versions=[2, 3])))
+except (KeyError, TypeError, ValueError):
+    sys.exit(1)
+' || die "refusing: ckdev-subc did not prove it is ck-subc-under-test; run build and place"
+}
+
+# start_rig <stamp> <empty|project>: `operator.confirm` loads its script only
+# at startup. Only ensure_project can supply a prewritten project script.
+start_rig() (
+  launch_stamp=$1
+  operator_mode=$2
   [ -z "$(daemon_pid)" ] || die "the rig daemon is already running (pid $(daemon_pid))"
   guard_port_free
   if [ "$DRY" = 0 ]; then
@@ -1135,6 +1147,16 @@ cmd_start() {
   fi
   check_rig_tools
   run mkdir -p -m 700 "$RUNTIME_DIR" "$RUNTIME_DIR/tmp" "$LOGS" "$DATA_HOME" "$(dirname "$VAULT_KEY")" "$RIG_HOME"
+  require_test_daemon
+  events="$RESULTS/$launch_stamp/operator-events.jsonl"
+  guard_path "$events"
+  run mkdir -p -m 700 "$RESULTS"
+  run mkdir -m 700 "$RESULTS/$launch_stamp" || die "results already exist for $launch_stamp; retry with a new stamp"
+  case "$operator_mode" in
+    empty) write_file "$OPERATOR_SCRIPT" </dev/null ;;
+    project) [ -f "$OPERATOR_SCRIPT" ] || die "missing scripted project approval" ;;
+    *) die "invalid operator script mode" ;;
+  esac
 
   # An empty vault of the rig's own. Bootstrap mints a fresh master key into
   # the rig's key file and is idempotent; nothing is copied from anywhere.
@@ -1142,13 +1164,14 @@ cmd_start() {
     rig_auth bootstrap
   fi
 
-  log="$LOGS/daemon-$(date -u +%Y%m%dT%H%M%SZ).out"
+  log="$LOGS/daemon-$launch_stamp.out"
   if [ "$DRY" = 1 ]; then
-    say "+ rig_env nohup $BIN/ckdev-subc >> $log 2>&1 &   (pid into $PIDFILE)"
+    say "+ rig_env SUBC_PORT=$PORT SUBC_TEST_OPERATOR_SCRIPT=$OPERATOR_SCRIPT SUBC_TEST_OPERATOR_EVENTS=$events nohup $BIN/ckdev-subc >> $log 2>&1 &   (pid into $PIDFILE)"
     say "+ wait for $CONN to name that pid; ckdev-ck daemon; ckdev-ck module list"
     return
   fi
-  (rig_env_exec nohup "$BIN/ckdev-subc") >> "$log" 2>&1 &
+  (rig_env_exec SUBC_PORT="$PORT" SUBC_TEST_OPERATOR_SCRIPT="$OPERATOR_SCRIPT" \
+    SUBC_TEST_OPERATOR_EVENTS="$events" nohup "$BIN/ckdev-subc") >> "$log" 2>&1 &
   pid=$!
   printf '%s\n' "$pid" > "$PIDFILE"
   waited=0
@@ -1164,7 +1187,7 @@ cmd_start() {
   sleep "$MODULE_REGISTRATION_PAUSE_S"
   rig_ck module list
   say "started (pid $pid, daemon output: $log); check it with: $0 status"
-}
+)
 
 # prefrontal runs git constantly, and the rig's PATH is the caller's with
 # CortexKit directories removed, so refuse to start unless /usr/bin is still
@@ -1415,8 +1438,7 @@ write_manifest() {
     say "+ shasum -a 256 and codesign -dv each binary in $BIN"
     say "+ write $dest (rig, root, port, repositories[name, source, requested, commit],"
     say "  binaries[name, repository, path, sha256, identifier], basal_features,"
-    say "  basal_placement[mode, stage, revision], contract_suite[path, sha256],"
-    say "  routing[config_path, sha256, policy, fixture_scores: not measured model quality])"
+    say "  basal_placement[mode, stage, revision], contract_suite[path, sha256])"
     return
   fi
   [ -f "$STACK" ] || die "nothing built yet; run build first"
@@ -1451,17 +1473,12 @@ EOF_BINARIES
   core_sha=$(rig_env "$BIN/ckdev-prefrontal" --print-manifest | core_revision "$expected_core") \
     || die "the placed core does not report the built revision"
   json=$(REPOS="$repos_tsv" BINS="$bins_tsv" CORE_SHA="$core_sha" python3 - "$stamp" "$RIG" "$PORT" \
-      "$CONTRACT" "$contract_sum" "$source_tsv" "$ROUTING_CONFIG" <<'PY'
-import hashlib, json, os, sys
+      "$CONTRACT" "$contract_sum" "$source_tsv" <<'PY'
+import json, os, sys
 stamp, rig, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
 contract, contract_sum = sys.argv[4], sys.argv[5]
 source = (sys.argv[6].split("\t") + ["", ""])[:3]
 staged = source[0] == "staged"
-with open(sys.argv[7], "rb") as file:
-    routing_bytes = file.read()
-routing_policy = json.loads("\n".join(line for line in routing_bytes.decode().splitlines()
-                                      if not line.lstrip().startswith("//")))
-routing_fixture = routing_policy["model_routing"]["models"]["openai/gpt-6-luna"]
 rows = lambda name: [l.split("\t") for l in os.environ[name].splitlines() if l]
 print(json.dumps({
     "rig": "ckdev-flows",
@@ -1469,14 +1486,6 @@ print(json.dumps({
     "port": port,
     "written_at": stamp,
     "core_build_git_sha": os.environ["CORE_SHA"],
-    "routing": {
-        "config_path": sys.argv[7],
-        "sha256": hashlib.sha256(routing_bytes).hexdigest(),
-        "policy": routing_policy,
-        "fixture_scores": {"model": "openai/gpt-6-luna", "scores": routing_fixture,
-                           "measured_model_quality": False,
-                           "reason": "one eligible model must pass the rig demand iq=20, eq=0"},
-    },
     "repositories": [
         # cargo_lock is "committed", or "sibling-refreshed" when the build
         # ran with path dependencies at the rig's sibling revision instead
@@ -1510,10 +1519,8 @@ PY
 
 # ---------------------------------------------------------------- test
 
-# Run the live contract suite (crates/basal-rig) against the rig: start it if
-# it is not running, write results/<stamp>/stack.json, run the suite with its
-# output in contract.log and its results in contract.json beside it, and stop
-# the rig again only if this command started it.
+# Run the live contract suite against a fresh daemon with one scripted
+# project approval. Keep the operator events beside the contract report.
 cmd_test() (
   packages=0
   if [ $# -eq 1 ]; then
@@ -1527,13 +1534,14 @@ cmd_test() (
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
   dir="$RESULTS/$stamp"
   if [ "$DRY" = 1 ]; then
-    say "+ if the rig daemon is not running: $0 start, and $0 stop after the suite"
+    say "+ require a stopped rig and start a fresh test daemon after scripting one project approval"
+    say "+ verify $dir/operator-events.jsonl after project setup and after the contract suite"
     say "+ write $dir/stack.json, as manifest does"
     say "+ register the run's project and check its exact bound approval (ensure_project)"
     say "+ create a private one-run driver fixture token in $RUNTIME_DIR"
     say "+ rig_env $CONTRACT --rig-root $RIG --core-store $CORE_STORE --basal-store $BASAL_STORE"
     say "    --machine-id $MACHINE_ID --kill-file $KILL_FILE --project-id <the project>"
-    say "    --project-root $PROJECTS/basal-rig-$(printf '%s' "$stamp" | tr '[:upper:]' '[:lower:]')"
+    say "    --project-root <the approved folder>"
     say "    --results $dir/contract.json"
     if [ "$packages" = 1 ]; then
       say "    --packages (only setup, packages and cleanup; other groups not run)"
@@ -1543,21 +1551,20 @@ cmd_test() (
     return
   fi
   [ -x "$CONTRACT" ] || die "no contract suite at $CONTRACT; run build first"
+  [ -z "$(daemon_pid)" ] || die "the contract test needs a fresh test daemon; run stop first"
+  guard_port_free
   started=0
   token_created=0
   trap 'on_rig_exit cleanup_rig_test' EXIT
   trap 'exit 1' INT TERM
-  pid=$(daemon_pid)
-  if [ -z "$pid" ]; then
-    started=1
-    cmd_start
-  else
-    check_daemon_identity "$pid"
-  fi
   create_driver_token
   token_created=1
-  project_id=$(ensure_project "$stamp")
-  project_root="$PROJECTS/basal-rig-$(printf '%s' "$stamp" | tr '[:upper:]' '[:lower:]')"
+  started=1
+  project=$(ensure_project "$stamp")
+  IFS='	' read -r project_id project_root <<EOF
+$project
+EOF
+  check_project_operator_events "$dir/operator-events.jsonl" "$project_root"
   write_manifest "$stamp"
   guard_path "$dir/contract.log"
   guard_path "$dir/contract.json"
@@ -1583,6 +1590,7 @@ cmd_test() (
   set -e
   cat "$dir/contract.log"
   check_contract_report "$dir/contract.json" || status=1
+  check_project_operator_events "$dir/operator-events.jsonl" "$project_root" || status=1
   [ "$status" = 0 ] || die "the contract suite failed (exit $status); results in $dir"
   say "the contract suite passed; results in $dir"
   rig_finished=1
@@ -1592,7 +1600,7 @@ cmd_test() (
 # another's token. The exit trap removes it even when a test fails.
 create_driver_token() {
   guard_path "$DRIVER_TOKEN"
-  # A reused daemon does not go through cmd_start's runtime setup.
+  # Reserve the driver token before starting the daemon for this test.
   (umask 077; mkdir -p "$RUNTIME_DIR")
   python3 - "$DRIVER_TOKEN" <<'PY'
 import os, secrets, subprocess, sys
@@ -1629,14 +1637,15 @@ print(f"Contract report: {len(report['cases'])} cases checked for unmarked zero-
 PY
 }
 
-# ensure_project <stamp>: create the run's project in the rig's entorhinal,
-# so a fresh rig needs no manual step. The suite registers a new head agent
+# ensure_project <stamp>: start the daemon with the approval for this run's
+# new project. The suite registers a new head agent
 # on every run, and prefrontal refuses a second hire into the same head slot,
 # so every run gets its own project: a git repository
 # under the rig's home, registered as
 # basal-rig-<stamp> and assigned to the workspace basal-rig, which is what
 # core needs to resolve a head's project to a workspace. Prints the project
-# id. Every call goes through the rig's ck, against the rig's connection
+# id and the exact approved root, separated by a tab. Every call goes through
+# the rig's ck, against the rig's connection
 # file; ck finds its `projects` and `workspaces` domains as ck-projects and
 # ck-workspaces on PATH, which are entorhinal's binary under those names, so
 # they are linked into a directory of the rig's own.
@@ -1646,26 +1655,66 @@ ensure_project() {
   faces="$RIG/build/faces"
   guard_path "$faces"
   guard_path "$project_root"
-  mkdir -p "$faces" "$project_root"
+  mkdir -p "$faces" "$PROJECTS"
+  mkdir "$project_root" || die "the run needs a fresh project at $project_root"
   ln -sf "$BIN/ckdev-entorhinal" "$faces/ck-projects"
   ln -sf "$BIN/ckdev-entorhinal" "$faces/ck-workspaces"
-  [ -d "$project_root/.git" ] || git -C "$project_root" init --quiet
-  project_id=$(rig_projects projects resolve "$project_root" --json | project_field registered)
-  if [ -z "$project_id" ]; then
-    rig_projects projects register "$project_name" "$project_root" >&2
-    project_id=$(rig_projects projects resolve "$project_root" --json | project_field registered)
-    [ -n "$project_id" ] || die "entorhinal did not register $project_root"
-  fi
-  workspace=$(rig_projects projects resolve "$project_root" --json | project_field workspace)
-  if [ "$workspace" != basal-rig ]; then
-    rig_projects workspaces assign "$project_id" basal-rig >&2
-  fi
+  git -C "$project_root" init --quiet
   canonical_root=$(physical "$project_root")
+  # Register and approve the fresh folder. Assigning a fresh project with no
+  # live agents to its first workspace does not require confirmation.
+  printf 'approve\n' | write_file "$OPERATOR_SCRIPT"
+  start_rig "$1" project >&2
+  rig_projects projects register "$project_name" "$canonical_root" >&2 \
+    || die "project registration failed; see $RESULTS/$1/operator-events.jsonl"
+  project_id=$(rig_projects projects resolve "$canonical_root" --json | project_field)
+  [ -n "$project_id" ] || die "entorhinal did not register $canonical_root"
+  rig_projects workspaces assign "$project_id" basal-rig >&2 \
+    || die "workspace assignment failed; see $RESULTS/$1/operator-events.jsonl"
   trust=$(rig_projects projects trust "$canonical_root" --json) \
     || die "entorhinal could not read folder trust for $canonical_root"
   printf '%s\n' "$trust" | check_bound_approval "$project_id" "$canonical_root" \
     || die "entorhinal did not approve the exact bound folder $canonical_root for $project_id"
-  printf '%s\n' "$project_id"
+  printf '%s\t%s\n' "$project_id" "$canonical_root"
+}
+
+# SUBC records the rendered prompt and the provider result, not the method
+# name. Entorhinal shows the exact root, shortened to ~/ when needed to fit.
+check_project_operator_events() {
+  guard_path "$1"
+  python3 - "$1" "$2" "$RIG_HOME" <<'PY'
+import json, sys
+from pathlib import Path
+
+log, root, home = map(Path, sys.argv[1:])
+def fail(message):
+    sys.exit(f"flows-rig: {message}; see {log}")
+
+try:
+    events = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+except (OSError, ValueError) as error:
+    fail(f"cannot read operator events: {error}")
+if len(events) != 2 or not all(isinstance(e, dict) for e in events):
+    fail("expected exactly one project prompt and its provider result")
+
+def quote(path):
+    return '"' + str(path).replace('"', r'\"') + '"'
+
+paths = [quote(root)]
+home = home.resolve()
+if root.is_relative_to(home):
+    paths.append(quote("~/" + root.relative_to(home).as_posix()))
+expected = {
+    f'approve a request from {requester}: Register and approve project "{root.name}": {path} (requested by a local program)'
+    for requester in ("Agents and Projects", "entorhinal") for path in paths
+}
+prompt, answer = events
+text = prompt.get("text")
+if prompt.get("event") != "prompt_shown" or not isinstance(text, str) or text not in expected:
+    fail("unexpected operator prompt; expected registration of the exact rig project folder")
+if answer.get("event") != "provider_returned" or answer.get("result") != "approved":
+    fail("the scripted provider did not approve the project prompt")
+PY
 }
 
 check_bound_approval() {
@@ -1684,16 +1733,12 @@ rig_projects() {
   rig_env PATH="$RIG/build/faces:$(rig_path)" "$BIN/ckdev-ck" "$@"
 }
 
-# From `ck projects resolve --json` on stdin: `registered` prints the project
-# id if the root is registered (not an implicit, derived one), `workspace`
-# its workspace id.
+# From `ck projects resolve --json` on stdin, print the project ID only if
+# the root is registered rather than implicit or derived.
 project_field() {
   python3 -c 'import json, sys
 r = json.load(sys.stdin)
-if sys.argv[1] == "registered":
-    print(r["projectId"] if r.get("projectName") and not r.get("gone") else "")
-else:
-    print(r.get("workspaceId") or "")' "$1"
+print(r["projectId"] if r.get("projectName") and not r.get("gone") else "")'
 }
 
 # Core's version flag is silent; its manifest carries the build's revision.

@@ -1,4 +1,4 @@
-"""Offline checks of the rig's generated policy and explicit vault boundary."""
+"""Offline checks of the rig's generated config and explicit vault boundary."""
 
 import hashlib
 import json
@@ -63,6 +63,76 @@ cmd_start
 ''', home)
             self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("refusing: port 8791 is already taken by pid 25910", result.stderr)
+
+    def test_start_rejects_production_daemon_even_under_the_ckdev_name(self):
+        with tempfile.TemporaryDirectory() as home:
+            result = self.run_shell('''
+guard_all_paths
+guard_port_free() { :; }
+check_rig_tools() { :; }
+binaries() { printf 'subc\tsubconscious\tck-subc-under-test\tckdev-subc\n'; }
+mkdir -p "$BIN" "$(dirname "$SUBC_CONFIG")"
+: > "$SUBC_CONFIG"
+/bin/cat > "$BIN/ckdev-subc" <<'DAEMON'
+#!/bin/sh
+# Even if these strings are present, this production stand-in ignores the switch:
+# SUBC_TEST_UPGRADE_FORMAT_3 SUBC_TEST_OPERATOR_SCRIPT
+if [ "$*" = --build-info ]; then
+  printf '%s\n' '{"core_version":"fixture","handover_versions":[2,3,4]}'
+else
+  touch "$HOME/unsafe-daemon-was-started"
+  exit 1
+fi
+DAEMON
+chmod +x "$BIN/ckdev-subc"
+rig_auth() { touch "$HOME/unsafe-vault-bootstrap"; return 1; }
+cmd_start
+''', home)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("did not prove it is ck-subc-under-test", result.stderr)
+            self.assertFalse((Path(home) / "unsafe-vault-bootstrap").exists())
+            self.assertFalse(any(Path(home).glob("**/unsafe-daemon-was-started")))
+
+    def test_start_passes_an_empty_script_and_isolated_operator_events_to_the_test_daemon(self):
+        with tempfile.TemporaryDirectory() as home:
+            result = self.run_shell('''
+guard_all_paths
+date() { printf '%s\n' 20260101T000000Z; }
+guard_port_free() { :; }; check_rig_tools() { :; }; daemon_pid() { :; }
+conn_pid() { if [ -f "$HOME/daemon-argv-ready" ]; then /bin/cat "$PIDFILE"; fi; }
+check_daemon_identity() { :; }; kill() { :; }
+rig_auth() { :; }; rig_ck() { :; }; sleep() { command sleep 0.02; }
+binaries() { printf 'subc\tsubconscious\tck-subc-under-test\tckdev-subc\n'; }
+mkdir -p "$BIN" "$(dirname "$SUBC_CONFIG")" "$RUNTIME_DIR"
+printf 'approve\n' > "$OPERATOR_SCRIPT"
+: > "$SUBC_CONFIG"
+/bin/cat > "$BIN/ckdev-subc" <<'DAEMON'
+#!/bin/sh
+# SUBC_TEST_OPERATOR_SCRIPT
+[ "$*" = --build-info ] || exit 99
+if [ "${SUBC_TEST_UPGRADE_FORMAT_3:-}" = 1 ]; then
+  printf '%s\n' '{"core_version":"fixture","handover_versions":[2,3]}'
+else
+  printf '%s\n' '{"core_version":"fixture","handover_versions":[2,3,4]}'
+fi
+DAEMON
+chmod +x "$BIN/ckdev-subc"
+# Keep the offline probe real, but replace the daemon launch with an argv spy.
+rig_env_exec() {
+  case "$*" in
+    *--build-info) exec env -i "$@" ;;
+    *) printf '%s\n' "$@" > "$HOME/daemon-argv"; : > "$HOME/daemon-argv-ready" ;;
+  esac
+}
+cmd_start
+''', home)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            rig = Path(home) / "Work/Projects/CortexKit-scratch/ckdev-flows"
+            self.assertEqual((rig / "runtime/operator-script").read_bytes(), b"")
+            args = (Path(home) / "daemon-argv").read_text().splitlines()
+            self.assertIn("SUBC_PORT=8791", args)
+            self.assertIn(f"SUBC_TEST_OPERATOR_SCRIPT={rig}/runtime/operator-script", args)
+            self.assertIn(f"SUBC_TEST_OPERATOR_EVENTS={rig}/results/20260101T000000Z/operator-events.jsonl", args)
 
     def test_status_retries_until_module_exits_the_subc_trampoline(self):
         with tempfile.TemporaryDirectory() as home:
@@ -172,20 +242,35 @@ cmd_config
             self.assertIn("sign_hardened", result.stdout)
             self.assertIn("ckdev-runscope-probe   (script/signing.sh)", result.stdout)
 
-    def test_build_defaults_to_pinned_run_scope_core_and_builds_probe(self):
+    def test_build_uses_pinned_core_and_builds_standins_from_basal(self):
         with tempfile.TemporaryDirectory() as home:
             result = self.run_shell('''guard_all_paths
 DRY=1
-repos() { printf 'basal\t%s\nprefrontal\t%s\ncingulate\t%s\n' "$HOME" "$HOME" "$HOME"; }
+repos() { printf 'basal\t%s\nprefrontal\t%s\ncingulate\t%s\nsubconscious\t%s\n' "$HOME" "$HOME" "$HOME" "$HOME"; }
 git() { printf '%040d\n' 0; }
 clone_at() { printf 'clone %s %s\n' "$1" "$3"; }
 cargo_build() { printf 'build %s\n' "$*"; }
-cmd_build
+cmd_build --subc-rev subc-test-rev
+binaries
 ''', home)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("prefrontal: 167cb3be4abd96a3417f6905755dc265e40b0ce5", result.stdout)
             self.assertIn("cingulate: c650e9db6e87dbb28fe20dd5fc2815db5deb41e9", result.stdout)
-            self.assertIn("--bin ck-callosum-stub --bin ckdev-runscope-probe --bin ckdev-broca-carrier --bin basal-rig-contract", result.stdout)
+            self.assertIn("subconscious: subc-test-rev", result.stdout)
+            self.assertIn("subc\tsubconscious\tck-subc-under-test\tckdev-subc", result.stdout)
+            subc_builds = [line.split(" -p ")[1] for line in result.stdout.splitlines()
+                           if line.startswith("build subconscious ")]
+            self.assertEqual(subc_builds, [
+                "subc-core --features test-support --bin ck-subc-under-test",
+                "subc-core --bin ck",
+            ])
+            prefrontal_builds = [line.split(" -p ")[1] for line in result.stdout.splitlines()
+                                 if line.startswith("build prefrontal ")]
+            self.assertEqual(prefrontal_builds, ["prefrontal-core-module --bin ck-prefrontal"])
+            self.assertIn("-p basal-rig --bin ck-callosum-stub --bin ckdev-runscope-probe "
+                          "--bin ckdev-broca-carrier --bin ckdev-routing-standin "
+                          "--bin ckdev-repo-standin --bin basal-rig-contract",
+                          result.stdout)
 
     def test_broca_carrier_runs_only_as_the_isolated_runner(self):
         with tempfile.TemporaryDirectory() as home:
@@ -202,6 +287,29 @@ cmd_config
             self.assertIn('"broca": {', result.stdout)
             self.assertIn('/bin/ckdev-broca-carrier"', result.stdout)
             self.assertIn("ckdev-broca   (script/signing.sh)", result.stdout)
+
+    def test_standins_are_signed_and_supervised_under_their_rig_ids(self):
+        for fixture in ("routing-standin", "repo-standin"):
+            with self.subTest(fixture=fixture), tempfile.TemporaryDirectory() as home:
+                binary = f"ckdev-{fixture}"
+                result = self.run_shell(f'''guard_all_paths
+DRY=1
+binaries
+modules
+place_one {fixture} /built/{binary} "$BIN/{binary}"
+cmd_config
+''', home)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f"{fixture}\tbasal\t{binary}\t{binary}", result.stdout)
+                self.assertIn(f"{binary}\t{binary}", result.stdout)
+                self.assertIn(f"{binary}   (script/signing.sh)", result.stdout)
+                config_lines = [line.removeprefix("|   ") for line in result.stdout.splitlines()
+                                if line.startswith("|   ")]
+                config = json.loads("\n".join(line for line in config_lines
+                                             if not line.lstrip().startswith("//")))
+                standin = config["modules"][binary]
+                self.assertTrue(standin["enabled"])
+                self.assertTrue(standin["program"].endswith(f"/bin/{binary}"))
 
     def test_driver_fixture_token_is_private_exclusive_and_removed(self):
         with tempfile.TemporaryDirectory() as home:
@@ -386,54 +494,6 @@ basal_identifier ck-basal-worker
             self.assertIn("ckdev-basal-worker ck-basal-worker", result.stdout)
             self.assertTrue(result.stdout.endswith("ck-basal\nck-basal-worker\n"))
 
-    def test_pin_uses_served_providers_and_refuses_missing_luna(self):
-        with tempfile.TemporaryDirectory() as home:
-            catalog = Path(home) / "catalog.json"
-            catalog.write_text(json.dumps({"models": {
-                "new-provider/some-model": {}, "openai/gpt-6-luna": {},
-                "openai/other": {}, "another/model/with/slashes": {},
-            }}))
-            routing = Path(home) / "Work/Projects/CortexKit-scratch/ckdev-flows/bin/ckdev-prefrontal-routing"
-            routing.parent.mkdir(parents=True)
-            routing.write_text('#!/bin/sh\nprintf \'%s\\n\' "$XDG_CONFIG_HOME" "$@" > "$HOME/check-call"\n')
-            routing.chmod(0o755)
-            code = 'guard_all_paths; rig_env() { /bin/cat "$HOME/catalog.json"; }; pin_routing'
-            result = self.run_shell(code, home)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            policy = Path(home) / "Work/Projects/CortexKit-scratch/ckdev-flows/config/cortexkit/prefrontal-routing.jsonc"
-            self.assertEqual((Path(home) / "check-call").read_text().splitlines(), [
-                str(Path(home) / "Work/Projects/CortexKit-scratch/ckdev-flows/config"),
-                "--check-config",
-            ])
-            policy_text = policy.read_text()
-            self.assertIn("// Rig fixture values, not measured model quality.", policy_text)
-            value = json.loads("\n".join(line for line in policy_text.splitlines()
-                                         if not line.lstrip().startswith("//")))
-            self.assertEqual(value, {"model_routing": {
-                "exclude": {"all": ["another", "new-provider", "openai", "-openai/gpt-6-luna"]},
-                "models": {"openai/gpt-6-luna": {"elo": 1, "eq": 0, "speed": 0}},
-            }})
-            policy.unlink()
-            catalog.write_text('{"models":{"openai/other":{}}}')
-            result = self.run_shell(code, home)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("lacks openai/gpt-6-luna", result.stderr)
-            self.assertFalse(policy.exists())
-
-    def test_pin_fails_with_routing_config_validation_output(self):
-        with tempfile.TemporaryDirectory() as home:
-            catalog = Path(home) / "catalog.json"
-            catalog.write_text(json.dumps({"models": {"openai/gpt-6-luna": {}}}))
-            routing = Path(home) / "Work/Projects/CortexKit-scratch/ckdev-flows/bin/ckdev-prefrontal-routing"
-            routing.parent.mkdir(parents=True)
-            routing.write_text('#!/bin/sh\nprintf \'unsupported routing configuration\\n\' >&2\nexit 2\n')
-            routing.chmod(0o755)
-            result = self.run_shell(
-                'guard_all_paths; rig_env() { /bin/cat "$HOME/catalog.json"; }; pin_routing', home
-            )
-            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn("unsupported routing configuration", result.stderr)
-
     def test_credential_inventory_requires_one_active_openai_binding(self):
         with tempfile.TemporaryDirectory() as home:
             inventory = Path(home) / "inventory"
@@ -476,7 +536,7 @@ basal_identifier ck-basal-worker
             self.assertIn("auth path resolves outside the rig", result.stderr)
             self.assertNotIn(" auth status ", result.stdout)
 
-    def test_config_grants_only_after_the_temporary_daemon_starts(self):
+    def test_config_grants_after_daemon_starts_without_fetching_catalog(self):
         with tempfile.TemporaryDirectory() as home:
             result = self.run_shell('''
 guard_all_paths
@@ -486,7 +546,7 @@ ready=0
 cmd_start() { ready=1; }
 cmd_stop() { ready=0; }
 rig_auth() { [ "$1" = bootstrap ] || [ "$ready" = 1 ] || return 1; if [ "$1" = grants ]; then printf 'no grants\\n'; else printf '%s\\n' "$*"; fi; }
-pin_routing() { [ "$ready" = 1 ]; }
+rig_env() { printf 'unexpected live command: %s\\n' "$*" >&2; return 1; }
 cmd_config
 [ "$ready" = 0 ]
 ''', home)
@@ -494,7 +554,6 @@ cmd_config
             grants = [line for line in result.stdout.splitlines() if line.startswith("grant ")]
             self.assertEqual(grants, [
                 "grant --principal reserved:broca --selector-kind exact --selector apikey:openai --operation read",
-                "grant --principal reserved:prefrontal-routing --selector-kind category --selector llm-provider --operation list",
             ])
 
     def test_grant_plan_is_exact_and_idempotent(self):
@@ -505,11 +564,10 @@ cmd_config
             result = self.run_shell(code, home)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.splitlines(), [
-                "broca|exact|apikey:openai|read", "prefrontal-routing|category|llm-provider|list",
+                "broca|exact|apikey:openai|read",
             ])
             valid = ("KIND PRINCIPAL SELECTOR KIND SELECTOR OP REACHES GRANTED\n"
-                     "reserved broca exact apikey:openai read 1 timestamp\n"
-                     "reserved prefrontal-routing category llm-provider list 1 timestamp\n")
+                     "reserved broca exact apikey:openai read 1 timestamp\n")
             inventory.write_text(valid)
             result = self.run_shell(code, home)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -524,12 +582,37 @@ cmd_config
             result = self.run_shell('''
 guard_all_paths
 date() { printf '%s\n' 20260101T000000Z; }
-daemon_pid() { printf '%s\n' 123; }
-check_daemon_identity() { :; }
-ensure_project() { printf '%s\n' pj_fixture; }
+daemon_pid() { :; }; guard_port_free() { :; }; cmd_stop() { :; }
+start_rig() {
+  [ "$2" = project ] || return 1
+  printf 'approve\n' | cmp - "$OPERATOR_SCRIPT" || return 1
+  mkdir -p "$RESULTS/$1"
+  touch "$HOME/started"
+}
 write_manifest() { mkdir -p "$RESULTS/$1"; }
 basal_mode() { printf '%s\n' rig-build; }
-mkdir -p "$RIG"
+registered="$RIG_HOME/registered folders/basal-rig-20260101t000000z"
+mkdir -p "$(dirname "$registered")"
+ln -s "$RIG_HOME/registered folders" "$PROJECTS"
+rig_projects() {
+  case "$1 $2" in
+    'projects register')
+      [ -f "$HOME/started" ] && [ "$4" = "$registered" ] || return 1
+      python3 - "$3" "$4" <<'PY' > "$dir/operator-events.jsonl"
+import json, sys
+name, root = sys.argv[1:]
+print(json.dumps({"event": "prompt_shown", "text": f'approve a request from Agents and Projects: Register and approve project "{name}": "{root}" (requested by a local program)'}))
+print(json.dumps({"event": "provider_returned", "result": "approved"}))
+PY
+      ;;
+    'projects resolve') printf '%s\n' '{"projectId":"pj_fixture","projectName":"fixture"}' ;;
+    'workspaces assign') [ "$3:$4" = pj_fixture:basal-rig ] || return 1 ;;
+    'projects trust')
+      [ "$3" = "$(physical "$registered")" ] || return 1
+      printf '{"projectId":"pj_fixture","rootRecords":[{"root":"%s","identity":"bound","approval":{"state":"approved"}}]}\n' "$3" ;;
+    *) return 1 ;;
+  esac
+}
 CONTRACT="$RIG/ckdev-contract"
 printf '#!/bin/sh\nexit 0\n' > "$CONTRACT"
 chmod 755 "$CONTRACT"
@@ -543,8 +626,55 @@ cmd_test
             rig = Path(home) / "Work/Projects/CortexKit-scratch/ckdev-flows"
             args = (rig / "captured-argv").read_text().splitlines()
             self.assertEqual(args[args.index("--rig-root") + 1], str(rig))
+            self.assertEqual(args[args.index("--project-id") + 1], "pj_fixture")
             self.assertEqual(args[args.index("--project-root") + 1],
-                             str(rig / "home/projects/basal-rig-20260101t000000z"))
+                             str((rig / "home/registered folders/basal-rig-20260101t000000z").resolve()))
+            self.assertEqual((rig / "runtime/operator-script").read_bytes(), b"approve\n")
+
+    def test_operator_events_reject_unexpected_missing_or_unapproved_prompts(self):
+        with tempfile.TemporaryDirectory() as home:
+            rig = Path(home) / "Work/Projects/CortexKit-scratch/ckdev-flows"
+            log = rig / "results/sample/operator-events.jsonl"
+            log.parent.mkdir(parents=True)
+            text = 'approve a request from Agents and Projects: Register and approve project "basal-rig-sample": "~/projects/basal-rig-sample" (requested by a local program)'
+            prompt = {"event": "prompt_shown", "text": text}
+            approved = {"event": "provider_returned", "result": "approved"}
+            shell = 'guard_all_paths; check_project_operator_events "$RESULTS/sample/operator-events.jsonl" "$PROJECTS/basal-rig-sample"'
+            missing = self.run_shell(shell, home)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("cannot read operator events", missing.stderr)
+            for events, error in (
+                ([prompt, approved], None),
+                ([], "expected exactly one project prompt"),
+                ([prompt, approved, prompt, approved], "expected exactly one project prompt"),
+                ([dict(prompt, text=text.replace("~/projects/", "~/somewhere-else/")), approved],
+                 "unexpected operator prompt"),
+                ([prompt, dict(approved, result="unavailable")], "did not approve"),
+                ([prompt, {"event": "withdraw", "reason": "timeout"}], "did not approve"),
+            ):
+                with self.subTest(events=events):
+                    log.write_text("".join(json.dumps(event) + "\n" for event in events))
+                    result = self.run_shell(shell, home)
+                    if error is None:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                    else:
+                        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                        self.assertIn(error, result.stderr)
+
+    def test_contract_refuses_to_use_an_already_running_daemon(self):
+        with tempfile.TemporaryDirectory() as home:
+            result = self.run_shell('''
+guard_all_paths
+daemon_pid() { printf '%s\n' 123; }
+ensure_project() { touch "$HOME/unexpected-project"; }
+mkdir -p "$(dirname "$CONTRACT")"
+printf '#!/bin/sh\nexit 0\n' > "$CONTRACT"
+chmod +x "$CONTRACT"
+cmd_test
+''', home)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("needs a fresh test daemon; run stop first", result.stderr)
+            self.assertFalse((Path(home) / "unexpected-project").exists())
 
     def test_passing_contract_stops_its_temporary_daemon_and_reports_success(self):
         # The system temp directory, like the other rig tests: target/ may be
@@ -554,9 +684,10 @@ cmd_test
 guard_all_paths
 date() { printf '%s\\n' 20260101T000000Z; }
 daemon_pid() { :; }
-cmd_start() { touch "$HOME/running"; }
+guard_port_free() { :; }
 cmd_stop() { rm -f "$HOME/running"; }
-ensure_project() { printf '%s\\n' pj_fixture; }
+ensure_project() { touch "$HOME/running"; printf '%s\\t%s\\n' pj_fixture "$PROJECTS/fixture"; }
+check_project_operator_events() { printf 'check\n' >> "$HOME/test-order"; }
 write_manifest() { mkdir -p "$RESULTS/$1"; }
 basal_mode() { printf '%s\\n' rig-build; }
 mkdir -p "$RIG" "$RUNTIME_DIR"
@@ -566,12 +697,15 @@ printf '#!/bin/sh\\nexit 0\\n' > "$CONTRACT"
 chmod 755 "$CONTRACT"
 rig_env() {
   [ -f "$HOME/running" ] || return 9
+  printf 'driver\n' >> "$HOME/test-order"
   printf '%s\\n' '{"passed":true,"cases":[{"case":"fixture","checks":[{"passed":true}]}]}' > "$dir/contract.json"
 }
 cmd_test
 ''', home)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("the contract suite passed", result.stdout)
+            self.assertEqual((Path(home) / "test-order").read_text().splitlines(),
+                             ["check", "driver", "check"])
             self.assertFalse((Path(home) / "running").exists())
             runtime = Path(home) / "Work/Projects/CortexKit-scratch/ckdev-flows/runtime"
             self.assertFalse((runtime / "basal-kill-at").exists())
@@ -581,9 +715,9 @@ cmd_test
             result = self.run_shell('''
 guard_all_paths
 date() { printf '%s\n' 20260101T000000Z; }
-daemon_pid() { printf '%s\n' 123; }
-check_daemon_identity() { :; }
-ensure_project() { printf '%s\n' pj_fixture; }
+daemon_pid() { :; }; guard_port_free() { :; }; cmd_stop() { :; }
+ensure_project() { printf '%s\t%s\n' pj_fixture "$PROJECTS/fixture"; }
+check_project_operator_events() { :; }
 write_manifest() { mkdir -p "$RESULTS/$1"; }
 basal_mode() { printf '%s\n' rig-build; }
 mkdir -p "$RIG"
@@ -616,6 +750,25 @@ cmd_test --packages
             self.assertNotEqual(bad.returncode, 0)
             self.assertIn("does not match", bad.stderr)
 
+    def test_stack_manifest_records_the_standin_without_a_routing_config(self):
+        with tempfile.TemporaryDirectory() as home:
+            result = self.run_shell('''guard_all_paths
+mkdir -p "$BIN" "$(dirname "$STACK")"
+printf 'header\\nprefrontal\\t/fixture\\tHEAD\\tsample-core\\n' > "$STACK"
+for file in $(binaries | cut -f4); do touch "$BIN/$file"; done
+git() { printf 'sample-core\\n'; }
+rig_env() { printf '%s\\n' '{"manifest":{"provenance":{"build_git_sha":"sample-core"}}}'; }
+identifier_of() { basename "$1"; }
+write_manifest sample
+/bin/cat "$RESULTS/sample/stack.json"
+''', home)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            manifest = json.loads(result.stdout.split("\n", 1)[1])
+            self.assertNotIn("routing", manifest)
+            binary = next(b for b in manifest["binaries"] if b["name"] == "routing-standin")
+            self.assertEqual(binary["repository"], "basal")
+            self.assertEqual(binary["identifier"], "ckdev-routing-standin")
+
     def test_real_cingulate_is_pinned_placed_and_configured_in_the_isolated_rig(self):
         with tempfile.TemporaryDirectory() as home:
             result = self.run_shell('''
@@ -630,6 +783,21 @@ cmd_config
             self.assertIn("cingulate\tckdev-cingulate", result.stdout)
             self.assertIn(f'"program": "{home}/Work/Projects/CortexKit-scratch/ckdev-flows/bin/ckdev-cingulate"', result.stdout)
         self.assertIn("cingulate_rev=c650e9db6e87dbb28fe20dd5fc2815db5deb41e9", HELPERS)
+
+    def test_only_entorhinal_exposes_root_records_for_hire(self):
+        with tempfile.TemporaryDirectory() as home:
+            result = self.run_shell("guard_all_paths; DRY=1; cmd_config", home)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            config_lines = [line.removeprefix("|   ") for line in result.stdout.splitlines()
+                            if line.startswith("|   ")]
+            config = json.loads("\n".join(line for line in config_lines
+                                         if not line.lstrip().startswith("//")))
+            modules_with_root_records = {
+                module: settings["env"]["ENTORHINAL_ROOT_RECORDS"]
+                for module, settings in config["modules"].items()
+                if "ENTORHINAL_ROOT_RECORDS" in settings["env"]
+            }
+            self.assertEqual(modules_with_root_records, {"entorhinal": "1"})
 
 
 if __name__ == "__main__":

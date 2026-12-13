@@ -1,17 +1,34 @@
 use super::*;
 
+const CROSS_AGENT_CASE: &str =
+    "runtime sinks: seeded authorship fixture reaches core's cross-agent refusal";
+
+fn skip_missing_recipient_scope(created: &Reply) -> Option<Case> {
+    if code(created) != Some("session_scope_required") {
+        return None;
+    }
+    let mut case = Case::skipped(
+        CROSS_AGENT_CASE,
+        "creating the second recipient requires its own live session scope; the rig has only the hired head's scope",
+    );
+    case.record("recipient_setup_refusal", evidence(created));
+    Some(case)
+}
+
 /// An agent-owned install naming another agent would be refused by basal before
 /// execution. Approve a global flow with a foreign grant, then change only core's
 /// stored author while core is stopped. The unchanged script/grants now reach
 /// core's own owner-ID comparison, matching the setup of its sink unit tests.
 pub(super) async fn cross_agent(rig: &Rig, agent: &Agent, tag: &str, machine_id: &str) -> Case {
-    let mut case =
-        Case::new("runtime sinks: seeded authorship fixture reaches core's cross-agent refusal");
     let session = format!("ses_rig_foreign_{tag}");
     let created = rig.client.call(CORE,&BindIdentity::new("opencode", &session),"agent.create",json!({
         "role":"assistant","name":format!("RigForeign{tag}"),"tag":"isolated sink recipient",
         "residence":{"machine_id":machine_id,"harness":"opencode","address_json":{"version":1,"server":"local","session":session}}
     })).await;
+    if let Some(case) = skip_missing_recipient_scope(&created) {
+        return case;
+    }
+    let mut case = Case::new(CROSS_AGENT_CASE);
     let foreign = created
         .as_ref()
         .ok()
@@ -247,4 +264,40 @@ fn seed_authorship(rig: &Rig, flow_id: &str, author: &str, core: &str) -> Result
     Ok(
         json!({"flow_id":flow_id,"author_before":before,"author_after":after,"other_table_values_before":before_hash,"other_table_values_after":after_hash,"open_store_handles":0,"core_status":status}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cross_agent_is_not_run_only_for_the_missing_session_scope() {
+        for code in ["session_scope_required", "identity_conflict", "bind_busy"] {
+            let reply = Err(Refusal {
+                code: code.into(),
+                message: "fixture refusal".into(),
+            });
+            let skipped = skip_missing_recipient_scope(&reply).map(|case| case.to_json());
+            if code == "session_scope_required" {
+                let report = skipped.expect("a missing scope cannot exercise the sink");
+                assert!(report["passed"].is_null());
+                assert_eq!(report["checks"], json!([]));
+                assert!(
+                    report["not_run"]
+                        .as_str()
+                        .unwrap()
+                        .contains("second recipient")
+                );
+                assert_eq!(
+                    report["evidence"]["recipient_setup_refusal"],
+                    evidence(&reply)
+                );
+            } else {
+                assert!(
+                    skipped.is_none(),
+                    "unexpected setup refusal {code} must fail"
+                );
+            }
+        }
+    }
 }

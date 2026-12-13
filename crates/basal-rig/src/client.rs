@@ -355,8 +355,12 @@ mod tests {
 
     #[test]
     fn project_head_onboarding_sends_agent_hire() {
-        let (method, params) =
-            project_head_hire_request("hire-rig-head", "RigHead", "pj-rig", "/rig/projects/pj-rig");
+        let (method, params) = project_head_hire_request(
+            "hire-rig-head",
+            "RigHead",
+            "pj-rig",
+            "/rig/home/registered folders/pj-rig",
+        );
         assert_eq!(
             serde_json::from_slice::<Value>(&body(method, params)).unwrap(),
             json!({
@@ -370,7 +374,7 @@ mod tests {
                     "purpose": "Exercise the isolated basal contract.",
                     "harness": "broca",
                     "model": {"provider": "openai", "model": "gpt-6-luna"},
-                    "start_folder": "/rig/projects/pj-rig",
+                    "start_folder": "/rig/home/registered folders/pj-rig",
                 }
             })
         );
