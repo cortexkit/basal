@@ -113,7 +113,7 @@ fn secret_host(secret: &Value) -> Option<String> {
     Some(host.strip_suffix(":443").unwrap_or(host).to_owned())
 }
 
-fn catalog_module<'a>(catalog: &'a [Value], module: &str) -> Option<&'a Value> {
+pub(super) fn catalog_module<'a>(catalog: &'a [Value], module: &str) -> Option<&'a Value> {
     catalog.iter().find(|entry| {
         ["module_id", "id"].iter().any(|key| {
             entry[*key]
@@ -131,15 +131,52 @@ fn canonical_module(id: &str) -> &str {
     }
 }
 
-fn op_kind<'a>(catalog: &'a [Value], module: &str, op: &str) -> Option<&'a str> {
+pub(super) struct CatalogOperation<'a> {
+    pub declaration: &'a Value,
+    pub kind: Option<&'a str>,
+}
+
+fn catalog_operation<'a>(
+    catalog: &'a [Value],
+    module: &str,
+    op: &str,
+) -> Option<CatalogOperation<'a>> {
     catalog_module(catalog, module)?["roles"]
         .as_array()?
         .iter()
-        .filter(|role| role["role"] == "management_surface")
-        .flat_map(|role| role["operations"].as_array().into_iter().flatten())
-        .find(|operation| operation["name"].as_str() == Some(op))?
-        .get("kind")?
+        .find_map(|role| match role["role"].as_str() {
+            Some("management_surface") => role["operations"]
+                .as_array()?
+                .iter()
+                .find(|operation| operation["name"].as_str() == Some(op))
+                .map(|declaration| CatalogOperation {
+                    kind: declaration["kind"].as_str(),
+                    declaration,
+                }),
+            Some("tool_provider") => role["tools"]
+                .as_array()?
+                .iter()
+                .find(|tool| tool["name"].as_str() == Some(op))
+                .map(|declaration| CatalogOperation {
+                    kind: match declaration["execution_mode"].as_str() {
+                        Some("pure") => Some("query"),
+                        Some(_) => Some("mutate"),
+                        None => None,
+                    },
+                    declaration,
+                }),
+            _ => None,
+        })
+}
+
+pub(super) fn operation_description(catalog: &[Value], module: &str, op: &str) -> Option<String> {
+    catalog_operation(catalog, module, op)?.declaration["description"]
         .as_str()
+        .map(str::to_owned)
+}
+
+fn op_kind<'a>(catalog: &'a [Value], module: &str, op: &str) -> Option<&'a str> {
+    catalog_operation(catalog, module, op)?.kind
 }
 
 impl FlowCardFacts {

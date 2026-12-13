@@ -16,6 +16,7 @@ use crate::module::Module;
 use crate::ops::{OpError, OpResult};
 
 const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_FLOW_VIEW_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Serialize)]
 struct Refusal {
@@ -232,6 +233,7 @@ impl Module {
         }
         let mut facts = serde_json::Map::new();
         let mut sections = Vec::with_capacity(flows.len());
+        let mut flow_views = Vec::with_capacity(flows.len());
         if !flows.is_empty() {
             let (_, catalog) = self.consent.install_catalog().map_err(|e| {
                 Failure::Read(WireError::Unreadable(format!(
@@ -263,6 +265,23 @@ impl Module {
                     &catalog,
                 )
                 .map_err(|error| content(&root.item_id, "manifest", error.message))?;
+                let flow = card_render::catalog_install_flow_view(
+                    card_render::Version {
+                        manifest_json: &root.manifest,
+                        script: &root.script,
+                    },
+                    &catalog,
+                )
+                .map_err(|error| content(&root.item_id, "manifest", error.message))?;
+                if basal_core::codemode::canonical::to_canonical_json(&flow).len()
+                    <= MAX_FLOW_VIEW_BYTES
+                {
+                    flow_views.push(json!({
+                        "name":root.item_id,
+                        "version":root.catalog_semver,
+                        "flow":flow,
+                    }));
+                }
                 let mut flow_facts = json!({"basal_id":root.package, "version":root.version,
                     "code_hash":basal_core::ids::hex(&review.code_hash)});
                 if let Some(update) = review.update {
@@ -288,7 +307,9 @@ impl Module {
                 "catalog check facts exceed 16384 bytes",
             ));
         }
-        Ok(json!({"ok":true, "card_section":sections.join("\n\n"), "card_facts":facts}))
+        Ok(
+            json!({"ok":true, "card_section":sections.join("\n\n"), "card_facts":facts, "flows":flow_views}),
+        )
     }
 }
 

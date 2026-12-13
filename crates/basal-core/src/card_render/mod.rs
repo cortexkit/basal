@@ -3,6 +3,7 @@
 
 mod fact_text;
 mod facts;
+mod flow_view;
 mod structure;
 mod templates;
 mod words;
@@ -228,6 +229,16 @@ pub fn catalog_install_section(
     catalog: &[Value],
 ) -> Result<String, RenderError> {
     package_section_in(version, history, catalog, PackageSection::CatalogInstall)
+}
+
+/// Typed grant facts for the compact catalog install review. This reads the
+/// same validated manifest bytes and daemon catalog as the structured card.
+pub fn catalog_install_flow_view(
+    version: Version<'_>,
+    catalog: &[Value],
+) -> Result<Value, RenderError> {
+    let (_, manifest) = stored_manifest(version.manifest_json)?;
+    Ok(flow_view::render(&manifest, version.script, catalog))
 }
 
 enum PackageSection<'a> {

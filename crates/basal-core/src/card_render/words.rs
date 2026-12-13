@@ -73,7 +73,7 @@ fn interval(raw: &str) -> String {
 
 /// Parameter descriptions read as a continuation of the Runs label. Fixed
 /// schedules keep their leading capital when they appear in a row by themselves.
-fn schedule(schedule: &Schedule, standalone: bool) -> String {
+pub(super) fn schedule(schedule: &Schedule, standalone: bool) -> String {
     let zone = if schedule.timezone.is_empty() {
         String::new()
     } else {
@@ -112,7 +112,7 @@ fn event(event: &Event) -> String {
     )
 }
 
-fn capitalized(text: String) -> String {
+pub(super) fn capitalized(text: String) -> String {
     let mut chars = text.chars();
     match chars.next() {
         Some(first) => first.to_uppercase().chain(chars).collect(),
@@ -234,6 +234,33 @@ pub(super) fn sink(sink: &Sink) -> String {
         ""
     };
     format!("{target}{how}{through}")
+}
+
+/// Compact install reviews name the recipient as an Alfonso and lead with
+/// whether a digest may wake it. This deliberately leaves the older card row
+/// wording above unchanged.
+pub(super) fn notification(sink: &Sink) -> String {
+    let recipient = match sink.agent.as_deref() {
+        None | Some(SELF_AGENT) => "this Alfonso".to_owned(),
+        Some(AUDIENCE_AGENT) => "an Alfonso in its audience".to_owned(),
+        Some(agent) => agent.to_owned(),
+    };
+    if sink.delivery.as_deref() == Some("wake") {
+        let through = if sink.break_through {
+            ", even during do-not-disturb"
+        } else {
+            ""
+        };
+        format!("Wakes {recipient}{through}")
+    } else {
+        let recipient =
+            if recipient.starts_with("this Alfonso") || recipient.starts_with("an Alfonso") {
+                capitalized(recipient)
+            } else {
+                recipient
+            };
+        format!("{recipient}, without waking it")
+    }
 }
 
 pub(super) fn script_changed() -> String {

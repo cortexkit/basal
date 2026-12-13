@@ -20,6 +20,8 @@ use crate::process::{SpawnError, WorkerLaunch, WorkerProcess};
 
 #[path = "catalog_copy_card_tests.rs"]
 mod copy_cards;
+#[path = "catalog_flow_view_tests.rs"]
+mod flow_view;
 #[path = "catalog_template_tests.rs"]
 mod templates;
 
@@ -1715,6 +1717,13 @@ fn vector(name: &str, value: &Value) {
     let text = format!("{}\n", serde_json::to_string_pretty(value).unwrap());
     if let Some(dir) = std::env::var_os("BASAL_RECORD_CATALOG_VECTORS") {
         let dir = PathBuf::from(dir);
+        let dir = if dir.is_absolute() {
+            dir
+        } else {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(dir)
+        };
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(name), text).unwrap();
     } else {
@@ -1883,6 +1892,7 @@ fn catalog_consumer_records_real_handler_replies_and_generation_read() {
     assert_eq!(result["card_facts"][SECOND]["version"], 3);
     assert!(result["card_facts"][SECOND].get("update").is_none());
     let section = result["card_section"].as_str().unwrap();
+    assert_eq!(section, flow_view::EXISTING_CARD_SECTION);
     assert_eq!(
         section
             .lines()

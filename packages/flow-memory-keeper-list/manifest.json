@@ -1,11 +1,11 @@
 {
   "format": 1,
   "id": "cortexkit--flow-memory-keeper-list",
-  "version": 1,
+  "version": 2,
   "title": "Magic Context memory keeper list",
-  "purpose": "Wake Alfonso with Magic Context's daily memory keeper decisions for its home project.",
-  "explanation": "Wake Alfonso with Magic Context's daily memory keeper list. Each Alfonso has its own copy of this flow and receives only the list addressed to it for its home project. The digest lists proposed memory decisions with their accept and keep calls, applied changes with their restore calls, and undecided memory ids. A resent list for the same project and date replaces an older digest that has not been delivered yet. The flow writes no files and changes no memories itself.",
-  "changes": "First catalog version: one copy per Alfonso, waking with its home project's daily memory keeper list",
+  "purpose": "Wakes an Alfonso when its project's daily memory review is ready.",
+  "explanation": "Suggested changes, changes the Alfonso can undo, and memories that still need a decision. A new copy replaces any undelivered list for the same project and day.",
+  "changes": "Version 2: clarified the purpose and explanation; the script is unchanged.",
   "display": {
     "icon": "list-checks",
     "name": ["Memory keeper list for {agent}"]
