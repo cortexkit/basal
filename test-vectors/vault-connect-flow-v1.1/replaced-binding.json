@@ -1,0 +1,37 @@
+{
+  "params": {
+    "connect_ref": "install-card:01",
+    "flow": {
+      "code_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "flow_id": "weekly-fetch",
+      "install_id": "install-B",
+      "version": 8
+    },
+    "methods": [
+      "GET"
+    ],
+    "name": "key",
+    "provider": "openai",
+    "target": {
+      "host": "api.openai.com",
+      "path": "/apps",
+      "scheme": "https"
+    }
+  },
+  "result": {
+    "error": {
+      "candidates": [
+        {
+          "id": "apikey:openai",
+          "label": null
+        },
+        {
+          "id": "apikey:openai:work",
+          "label": "work"
+        }
+      ],
+      "class": "permanent",
+      "code": "entry_choice_required"
+    }
+  }
+}

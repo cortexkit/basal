@@ -416,6 +416,28 @@ fn header_name_ok(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
+pub(crate) fn parse_secret_location(location: &str) -> Result<(&str, bool), Denial> {
+    if location == "authorization_bearer" {
+        Ok(("Authorization", true))
+    } else if let Some(header) = location.strip_prefix("header:") {
+        if !header_name_ok(header)
+            || (FORBIDDEN_HEADERS.contains(&header.to_ascii_lowercase().as_str())
+                && !header.eq_ignore_ascii_case("authorization"))
+        {
+            return Err(Denial::new(
+                "secret_location_unsupported",
+                "the vault header location is unsafe",
+            ));
+        }
+        Ok((header, false))
+    } else {
+        Err(Denial::new(
+            "secret_location_unsupported",
+            "body and query secret locations are not supported",
+        ))
+    }
+}
+
 /// Credential-bearing requests cannot let script headers select a byte range
 /// or ask a reverse proxy to reinterpret the approved target.
 pub(crate) fn authorize_secret_request(request: &Request) -> Result<(), Denial> {
@@ -960,27 +982,7 @@ impl Client {
             )
             .into());
         }
-        let (header, bearer) = if location == "authorization_bearer" {
-            ("Authorization", true)
-        } else if let Some(header) = location.strip_prefix("header:") {
-            if !header_name_ok(header)
-                || (FORBIDDEN_HEADERS.contains(&header.to_ascii_lowercase().as_str())
-                    && !header.eq_ignore_ascii_case("authorization"))
-            {
-                return Err(Denial::new(
-                    "secret_location_unsupported",
-                    "the vault header location is unsafe",
-                )
-                .into());
-            }
-            (header, false)
-        } else {
-            return Err(Denial::new(
-                "secret_location_unsupported",
-                "body and query secret locations are not supported",
-            )
-            .into());
-        };
+        let (header, bearer) = parse_secret_location(location)?;
         request
             .headers
             .retain(|(name, _)| !name.eq_ignore_ascii_case(header));

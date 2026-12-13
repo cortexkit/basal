@@ -42,6 +42,29 @@ fn provider_statement_refusal(code: &str, retryable: bool) -> ConsentError {
     }
 }
 
+fn provider_statement_use_matches(scope: &Value, secret: &Value) -> bool {
+    let target = &secret["target"];
+    let Some((expected_methods, methods)) = secret["methods"]
+        .as_array()
+        .zip(scope["methods"].as_array())
+    else {
+        return false;
+    };
+    target["host"]
+        .as_str()
+        .is_some_and(|host| scope["host"] == host)
+        && target["path"]
+            .as_str()
+            .is_some_and(|path| scope["path_prefix"] == path)
+        && scope["location"]
+            .as_str()
+            .is_some_and(|location| crate::builtins::net::parse_secret_location(location).is_ok())
+        && methods.len() == expected_methods.len()
+        && expected_methods
+            .iter()
+            .all(|method| methods.contains(method))
+}
+
 pub(crate) fn error(e: WireError) -> ConsentError {
     match e {
         WireError::Refused { code, .. } | WireError::RefusedDetails { code, .. }
@@ -1155,31 +1178,42 @@ impl Consent for CoreConsent {
             .decode(statement_b64url)
             .map_err(|_| malformed())?;
         let statement: Value = serde_json::from_slice(&bytes).map_err(|_| malformed())?;
-        let version_supported = if connect_ref.is_some() {
-            statement["v"] == "ck-secret-flow-connect-statement/v1"
+        let kind = statement["v"].as_str();
+        let selector_matches = if let Some(reference) = connect_ref {
+            match kind {
+                Some("ck-secret-flow-connect-statement/v1") => {
+                    statement["connect"]["connect_ref"] == reference
+                        && statement["connect"]["provider"] == key
+                        && statement["connect"]["name"] == key
+                        && statement
+                            .get("use")
+                            .is_none_or(|scope| provider_statement_use_matches(scope, secret))
+                }
+                Some("ck-secret-flow-credential-statement/v1") => {
+                    statement["credential"]["id"]
+                        .as_str()
+                        .is_some_and(|id| !id.is_empty())
+                        && statement["credential"]["name"] == key
+                        && provider_statement_use_matches(&statement["use"], secret)
+                }
+                _ => false,
+            }
         } else {
-            matches!(
-                statement["v"].as_str(),
+            if !matches!(
+                kind,
                 Some(
                     "ck-secret-flow-statement/v1"
                         | "ck-secret-flow-statement/v2"
                         | "ck-secret-flow-statement/v3"
                 )
-            )
+            ) || !statement["flow"].is_object()
+                || !statement["request_id"].is_string()
+            {
+                return Err(malformed());
+            }
+            true
         };
-        if !version_supported
-            || !statement["flow"].is_object()
-            || !statement["request_id"].is_string()
-        {
-            return Err(malformed());
-        }
-        if statement["flow"] != *flow
-            || statement["request_id"] != request_id
-            || connect_ref.is_some_and(|reference| {
-                statement["connect"]["connect_ref"] != reference
-                    || statement["connect"]["provider"] != key
-                    || statement["connect"]["name"] != key
-            })
+        if !selector_matches || statement["flow"] != *flow || statement["request_id"] != request_id
         {
             return Err(ConsentError::Secret {
                 code: "secret_statement_mismatch".into(),

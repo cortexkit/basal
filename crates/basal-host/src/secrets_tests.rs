@@ -484,6 +484,164 @@ fn flow_secrets_install_vault_refusals_keep_codes_not_provider_details() {
     }
 }
 
+const BEFORE_DEPOSIT: &str =
+    include_str!("../../../test-vectors/vault-connect-flow-v1.1/before-deposit.json");
+const LIVE_BINDING: &str =
+    include_str!("../../../test-vectors/vault-connect-flow-v1.1/live-binding.json");
+const REPLACED_BINDING: &str =
+    include_str!("../../../test-vectors/vault-connect-flow-v1.1/replaced-binding.json");
+
+struct ProviderApprovalVector {
+    params: Value,
+    result: Value,
+}
+
+impl ProviderApprovalVector {
+    fn new(vector: &str) -> Self {
+        let mut vector: Value = serde_json::from_str(vector).unwrap();
+        let mut params = vector["params"].take();
+        // The vault samples use the slot label "key". Basal derives the slot
+        // label from the provider, so rewrite the request's name for comparison.
+        params["name"] = params["provider"].clone();
+        Self {
+            params,
+            result: vector["result"].take(),
+        }
+    }
+
+    fn edit_statement(&mut self, edit: impl FnOnce(&mut Value)) {
+        let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let bytes = engine
+            .decode(self.result["statement_b64url"].as_str().unwrap())
+            .unwrap();
+        let mut statement: Value = serde_json::from_slice(&bytes).unwrap();
+        edit(&mut statement);
+        self.result["statement_b64url"] = json!(engine.encode(statement.to_string()));
+    }
+
+    fn for_provider(vector: &str, selector: &str) -> Self {
+        let mut vector = Self::new(vector);
+        let name = vector.params["name"].clone();
+        // Rewrite only the matching statement slot label for Basal's request.
+        vector.edit_statement(|statement| statement[selector]["name"] = name);
+        vector
+    }
+
+    fn prepare(self) -> Result<crate::consent::PreparedStatement, crate::ConsentError> {
+        use crate::Consent;
+        let params = self.params.clone();
+        let secret = json!({"provider":params["provider"],"target":params["target"],"methods":params["methods"]});
+        crate::core_consent::CoreConsent::new(Arc::new(self)).prepare_install_statement(
+            &params["flow"],
+            &secret,
+            Some(params["connect_ref"].as_str().unwrap()),
+        )
+    }
+
+    fn assert_prepared(self) {
+        let result = self.result.clone();
+        let prepared = self.prepare().unwrap();
+        assert_eq!(prepared.request_id, result["request_id"]);
+        assert_eq!(prepared.statement_b64url, result["statement_b64url"]);
+        assert_eq!(prepared.expires_at_ms, result["expires_at_ms"]);
+    }
+
+    fn assert_refused(self, expected: &str) {
+        match self.prepare() {
+            Err(crate::ConsentError::Secret { code, retryable }) => {
+                assert_eq!(code, expected);
+                assert!(!retryable);
+            }
+            other => panic!("expected {expected}, got {other:?}"),
+        }
+    }
+}
+
+impl Transport for ProviderApprovalVector {
+    fn catalog(&self) -> Result<Value, WireError> {
+        panic!("approval preparation needs only vault management")
+    }
+
+    fn management(&self, module: &str, op: &str, params: Value) -> Result<Value, WireError> {
+        assert_eq!((module, op), ("claustrum", "secret.request_flow_approval"));
+        assert_eq!(params, self.params);
+        Ok(self.result.clone())
+    }
+
+    fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
+        panic!("approval preparation needs only vault management")
+    }
+}
+
+#[test]
+fn provider_approval_accepts_bound_credential_statement() {
+    ProviderApprovalVector::for_provider(LIVE_BINDING, "credential").assert_prepared();
+}
+
+#[test]
+fn provider_approval_accepts_connect_statement_before_deposit() {
+    ProviderApprovalVector::for_provider(BEFORE_DEPOSIT, "connect").assert_prepared();
+}
+
+#[test]
+fn provider_approval_accepts_connect_statement_without_optional_use() {
+    let mut vector = ProviderApprovalVector::for_provider(BEFORE_DEPOSIT, "connect");
+    vector.edit_statement(|statement| {
+        statement.as_object_mut().unwrap().remove("use").unwrap();
+    });
+    vector.assert_prepared();
+}
+
+#[test]
+fn provider_approval_accepts_a_supported_header_location() {
+    let mut vector = ProviderApprovalVector::for_provider(LIVE_BINDING, "credential");
+    vector.edit_statement(|statement| statement["use"]["location"] = json!("header:X-Api-Key"));
+    vector.assert_prepared();
+}
+
+#[test]
+fn provider_approval_refuses_untouched_credential_statement_slot_name() {
+    ProviderApprovalVector::new(LIVE_BINDING).assert_refused("secret_statement_mismatch");
+}
+
+#[test]
+fn provider_approval_refuses_a_mismatched_flow_or_request_id() {
+    for (field, wrong) in [
+        ("flow_id", json!("other-flow")),
+        ("version", json!(999)),
+        ("code_hash", json!("b".repeat(64))),
+        ("install_id", json!("other-install")),
+    ] {
+        let mut vector = ProviderApprovalVector::for_provider(LIVE_BINDING, "credential");
+        vector.edit_statement(|statement| statement["flow"][field] = wrong);
+        vector.assert_refused("secret_statement_mismatch");
+    }
+    let mut vector = ProviderApprovalVector::for_provider(LIVE_BINDING, "credential");
+    vector.edit_statement(|statement| statement["request_id"] = json!("other-request"));
+    vector.assert_refused("secret_statement_mismatch");
+}
+
+#[test]
+fn provider_approval_refuses_a_mismatched_use_target() {
+    for (vector, selector) in [(LIVE_BINDING, "credential"), (BEFORE_DEPOSIT, "connect")] {
+        for (field, wrong) in [
+            ("host", json!("example.test")),
+            ("path_prefix", json!("/")),
+            ("methods", json!(["GET", "POST"])),
+            ("location", json!("header:Host")),
+        ] {
+            let mut vector = ProviderApprovalVector::for_provider(vector, selector);
+            vector.edit_statement(|statement| statement["use"][field] = wrong);
+            vector.assert_refused("secret_statement_mismatch");
+        }
+    }
+}
+
+#[test]
+fn provider_approval_maps_replaced_binding_to_choice_required() {
+    ProviderApprovalVector::new(REPLACED_BINDING).assert_refused("secret_vault_choice_required");
+}
+
 struct ReleaseHost(std::sync::atomic::AtomicUsize);
 impl Host for ReleaseHost {
     fn secret_use(&self, _: &CallRequest, _: &str, _: Value) -> Result<Value, WireError> {

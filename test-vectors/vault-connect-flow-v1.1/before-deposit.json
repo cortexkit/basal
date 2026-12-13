@@ -1,0 +1,27 @@
+{
+  "params": {
+    "connect_ref": "install-card:01",
+    "flow": {
+      "code_hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "flow_id": "daily-fetch",
+      "install_id": "install-A",
+      "version": 7
+    },
+    "methods": [
+      "GET"
+    ],
+    "name": "key",
+    "provider": "openai",
+    "target": {
+      "host": "api.openai.com",
+      "path": "/apps",
+      "scheme": "https"
+    }
+  },
+  "result": {
+    "expires_at_ms": 1700086400000,
+    "request_id": "<request_id>",
+    "statement_b64url": "eyJjb25uZWN0Ijp7ImNvbm5lY3RfcmVmIjoiaW5zdGFsbC1jYXJkOjAxIiwibmFtZSI6ImtleSIsInByb3ZpZGVyIjoib3BlbmFpIn0sImR1cmF0aW9ucyI6WyJ2ZXJzaW9uIl0sImZsb3ciOnsiY29kZV9oYXNoIjoiMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZiIsImZsb3dfaWQiOiJkYWlseS1mZXRjaCIsImluc3RhbGxfaWQiOiJpbnN0YWxsLUEiLCJ2ZXJzaW9uIjo3fSwibWVtYmVyX2lkIjoiZmVkLWNvbXB1dGVyOjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDExIiwicmVxdWVzdF9leHBpcmVzX2F0X21zIjoxNzAwMDg2NDAwMDAwLCJyZXF1ZXN0X2lkIjoiPHJlcXVlc3RfaWQ-IiwidXNlIjp7Imhvc3QiOiJhcGkub3BlbmFpLmNvbSIsImxvY2F0aW9uIjoiYXV0aG9yaXphdGlvbl9iZWFyZXIiLCJtZXRob2RzIjpbIkdFVCJdLCJwYXRoX3ByZWZpeCI6Ii9hcHBzIn0sInYiOiJjay1zZWNyZXQtZmxvdy1jb25uZWN0LXN0YXRlbWVudC92MSJ9",
+    "status": "approval_required"
+  }
+}
