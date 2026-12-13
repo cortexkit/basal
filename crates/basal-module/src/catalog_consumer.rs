@@ -8,9 +8,9 @@ use basal_host::catalog_consumer::{self as wire, BlobError, StatusNotice};
 use basal_host::transport::{Transport, WireError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::caller::Caller;
 use crate::module::Module;
@@ -516,14 +516,64 @@ impl Findings {
     }
 }
 
+#[derive(Debug)]
+struct Retry {
+    generation_id: Option<String>,
+    failure: Box<Failure>,
+}
+
+impl Retry {
+    fn new(generation_id: Option<&str>, error: impl Into<Failure>) -> Self {
+        Self {
+            generation_id: generation_id.map(str::to_owned),
+            failure: Box::new(error.into()),
+        }
+    }
+
+    fn code(&self) -> &str {
+        match self.failure.as_ref() {
+            Failure::Read(error) => error
+                .refusal_code()
+                .or_else(|| error.unknown_reason().map(|reason| reason.as_str()))
+                .unwrap_or("never_sent"),
+            Failure::Store(basal_core::CoreError::Unavailable(_)) => "unavailable",
+            Failure::Store(_) => "store",
+            Failure::Transient(_) => "install_unavailable",
+            Failure::Content(_) => "invalid_content",
+        }
+    }
+}
+
+#[derive(Default)]
+struct RetryWarnings(HashMap<(Option<String>, String), Instant>);
+
+impl RetryWarnings {
+    fn log_retry(&mut self, retry: &Retry, delay: Duration, now: Instant) {
+        const WARN_INTERVAL: Duration = Duration::from_secs(60 * 60);
+        let code = retry.code();
+        let generation_id = retry.generation_id.as_deref();
+        self.0
+            .retain(|_, warned| now.duration_since(*warned) < WARN_INTERVAL);
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            self.0.entry((retry.generation_id.clone(), code.into()))
+        {
+            entry.insert(now);
+            tracing::warn!(target: "catalog_consumer", generation_id, code, "install set consumer retrying after failure");
+        }
+        let error = &retry.failure;
+        tracing::debug!(target: "catalog_consumer", generation_id, code, ?error, ?delay, "retrying install target read or acknowledgement");
+    }
+}
+
+// Returns true if the peer refused a stale commitment and we need another read.
 fn ack_pending(
     rt: &Runtime,
     transport: &dyn Transport,
     findings: &Mutex<Findings>,
     status_revision: u64,
     check_for_replacement: bool,
-) -> Result<(), Failure> {
-    let progress = rt.catalog_progress()?;
+) -> Result<bool, Retry> {
+    let progress = rt.catalog_progress().map_err(|e| Retry::new(None, e))?;
     if progress.committed > progress.acked
         && let Some(id) = progress.committed_id
     {
@@ -537,22 +587,19 @@ fn ack_pending(
                     && (check_for_replacement || *revision == status_revision)
             })
         {
-            return Ok(());
+            return Ok(false);
         }
-        if !rt.drain_catalog_removals(progress.committed)? {
-            return Err(basal_core::CoreError::Unavailable(
-                "catalog detach runs are still closing".into(),
-            )
-            .into());
+        if !rt
+            .drain_catalog_removals(progress.committed)
+            .map_err(|e| Retry::new(Some(&id), e))?
+        {
+            return Err(Retry::new(
+                Some(&id),
+                basal_core::CoreError::Unavailable("catalog detach runs are still closing".into()),
+            ));
         }
-        match wire::ack_install(transport, &id) {
-            Ok(()) => {
-                rt.record_catalog_ack(progress.committed, &id)?;
-                findings
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .activation_blocked = None;
-            }
+        let reread = match wire::ack_install(transport, &id) {
+            Ok(()) => false,
             Err(error) if error.refusal_code() == Some("activation_blocked") => {
                 let mut health = findings.lock().unwrap_or_else(|p| p.into_inner());
                 health.activation_blocked = Some((
@@ -563,11 +610,34 @@ fn ack_pending(
                     },
                     status_revision,
                 ));
+                return Ok(false);
             }
-            Err(error) => return Err(error.into()),
-        }
+            Err(error) => match error.refusal_code() {
+                Some(code @ ("caller_forbidden" | "invalid_transition" | "plan_stale")) => {
+                    tracing::debug!(target: "catalog_consumer", generation_id = id, code, "dropping refused install acknowledgement");
+                    true
+                }
+                _ => return Err(Retry::new(Some(&id), error)),
+            },
+        };
+        rt.record_catalog_ack(progress.committed, &id)
+            .map_err(|e| Retry::new(Some(&id), e))?;
+        clear_settled_block(findings, progress.committed);
+        return Ok(reread);
     }
-    Ok(())
+    clear_settled_block(findings, progress.acked);
+    Ok(false)
+}
+
+fn clear_settled_block(findings: &Mutex<Findings>, settled: i64) {
+    let mut health = findings.lock().unwrap_or_else(|p| p.into_inner());
+    if health
+        .activation_blocked
+        .as_ref()
+        .is_some_and(|(finding, _)| finding.generation <= settled)
+    {
+        health.activation_blocked = None;
+    }
 }
 
 fn refresh(
@@ -575,15 +645,55 @@ fn refresh(
     transport: &dyn Transport,
     findings: &Mutex<Findings>,
     status_revision: u64,
-    wake_filer: impl FnOnce(),
-) -> Result<(), Failure> {
+    wake_filer: impl Fn(),
+) -> Result<(), Retry> {
     // On restart (or a lost reply), retry the same id from the committed
     // row. Do not fetch the old root bytes or reapply the transaction.
     // If activation was blocked, look for a replacement generation before retrying the ack.
     ack_pending(rt, transport, findings, status_revision, true)?;
-    let reply: GenerationRead = serde_json::from_value(wire::install_generation(transport)?)
-        .map_err(|e| WireError::Unreadable(format!("install generation reply: {e}")))?;
-    let revoked = apply_pinned_status(rt, &reply)?;
+    loop {
+        let raw = wire::install_generation(transport).map_err(|e| Retry::new(None, e))?;
+        let reply: GenerationRead = serde_json::from_value(raw).map_err(|e| {
+            Retry::new(
+                None,
+                WireError::Unreadable(format!("install generation reply: {e}")),
+            )
+        })?;
+        match apply_generation(rt, transport, findings, &reply, &wake_filer) {
+            Ok(()) => {}
+            Err(Failure::Content(refusal)) => {
+                let mut health = findings.lock().unwrap_or_else(|p| p.into_inner());
+                health.bad_generation = Some(Finding {
+                    generation: reply.generation,
+                    at_ms: rt.config().clock.now_ms(),
+                    kind: FindingKind::BadGeneration {
+                        field: refusal.field,
+                    },
+                });
+                return Ok(());
+            }
+            Err(error) => {
+                let generation_id = match reply.ready.as_slice() {
+                    [target] => Some(target.generation_id.as_str()),
+                    _ => None,
+                };
+                return Err(Retry::new(generation_id, error));
+            }
+        }
+        if !ack_pending(rt, transport, findings, status_revision, false)? {
+            return Ok(());
+        }
+    }
+}
+
+fn apply_generation(
+    rt: &Runtime,
+    transport: &dyn Transport,
+    findings: &Mutex<Findings>,
+    reply: &GenerationRead,
+    wake_filer: impl FnOnce(),
+) -> Result<(), Failure> {
+    let revoked = apply_pinned_status(rt, reply)?;
     let already_bad = findings
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -595,24 +705,24 @@ fn refresh(
         if already_bad || reply.generation <= progress.committed {
             return Ok(Commit::Ignored);
         }
-        let Some(target) = target(&reply)? else {
+        let Some(target) = target(reply)? else {
             return Ok(Commit::Ignored);
         };
         if progress.committed_id.as_deref() == Some(&target.generation_id) {
             return Ok(Commit::Ignored);
         }
-        let roots = prepare_generation(rt, transport, &reply, target)?;
+        let roots = prepare_generation(rt, transport, reply, target)?;
         rt.commit_catalog_generation(reply.generation, &target.generation_id, &roots, &revoked)
             .map_err(|error| core_failure("", error))
     };
     let at_ms = rt.config().clock.now_ms();
-    match apply() {
-        Ok(Commit::Ignored) => {}
-        Ok(Commit::Applied {
+    match apply()? {
+        Commit::Ignored => {}
+        Commit::Applied {
             observation_changed,
             reserved_cards,
             kind_changes,
-        }) => {
+        } => {
             if reserved_cards {
                 wake_filer();
             }
@@ -633,20 +743,8 @@ fn refresh(
                 });
             }
         }
-        Err(Failure::Content(refusal)) => {
-            let mut health = findings.lock().unwrap_or_else(|p| p.into_inner());
-            health.bad_generation = Some(Finding {
-                generation: reply.generation,
-                at_ms,
-                kind: FindingKind::BadGeneration {
-                    field: refusal.field,
-                },
-            });
-            return Ok(());
-        }
-        Err(error) => return Err(error),
     }
-    ack_pending(rt, transport, findings, status_revision, false)
+    Ok(())
 }
 
 #[derive(Default)]
@@ -776,9 +874,10 @@ impl Worker {
             follow_status(status_transport.as_ref(), &status_wake, stop);
         });
         let thread = std::thread::spawn(move || {
+            let mut warnings = RetryWarnings::default();
             while thread_wake.wait() {
                 let mut delay = Duration::from_millis(250);
-                while let Err(error) = refresh(
+                while let Err(retry) = refresh(
                     &rt,
                     transport.as_ref(),
                     &findings,
@@ -789,7 +888,7 @@ impl Worker {
                         }
                     },
                 ) {
-                    tracing::debug!(target: "catalog_consumer", ?error, ?delay, "retrying install target read or acknowledgement");
+                    warnings.log_retry(&retry, delay, Instant::now());
                     if !thread_wake.retry_after(delay) {
                         return;
                     }

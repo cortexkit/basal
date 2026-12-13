@@ -10,7 +10,6 @@ use rusqlite::Connection;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
 
 use crate::dryrun::DryRunConfig;
 use crate::engine::EngineConfig;
@@ -419,6 +418,7 @@ impl Fixture {
             status_revision,
             || self.module.wake_catalog_filer(),
         )
+        .map_err(|retry| *retry.failure)
     }
 
     fn version(&self, name: &str, semver: &str, mut manifest: Value, script: &str) -> Value {
@@ -527,10 +527,19 @@ fn replay_ack(f: &Fixture, case: &Value) -> Value {
     request
 }
 
+fn install_flow_before_status_replay(f: &Fixture) {
+    // The captured ready targets have no flows. Start with an installed flow
+    // so applying those targets detaches it and still exercises acknowledgement.
+    f.generation(1, vec![f.version(NAME, "1.0.0", manifest(1), "return 1;")]);
+    f.apply().unwrap();
+    f.entorhinal.requests.lock().unwrap().clear();
+}
+
 #[test]
 fn catalog_consumer_replays_tagged_status_cases_without_retrying_a_blocked_ack() {
     let cases = status_cases();
     let available = Fixture::new();
+    install_flow_before_status_replay(&available);
     let ack = replay_ack(&available, &cases["ack_success"]);
     for name in ["ready", "active_available", "active_withdrawn"] {
         let case = &cases[name];
@@ -549,6 +558,7 @@ fn catalog_consumer_replays_tagged_status_cases_without_retrying_a_blocked_ack()
     assert_eq!(available.diagnostics(), json!([]));
 
     let blocked = Fixture::new();
+    install_flow_before_status_replay(&blocked);
     let case = &cases["degraded_and_ready_blocked"];
     let ack = replay_ack(&blocked, &cases["ack_blocked"]);
     *blocked.entorhinal.generation.lock().unwrap() = case_reply(case);
@@ -559,7 +569,7 @@ fn catalog_consumer_replays_tagged_status_cases_without_retrying_a_blocked_ack()
     );
     let progress = blocked.module.rt.catalog_progress().unwrap();
     assert_eq!(progress.committed, 4);
-    assert_eq!(progress.acked, 0);
+    assert_eq!(progress.acked, 1);
     assert_eq!(blocked.diagnostics()[0]["key"], "activation_blocked");
     assert_eq!(
         blocked.diagnostics()[0]["samples"][0],
@@ -577,7 +587,10 @@ fn catalog_consumer_replays_tagged_status_cases_without_retrying_a_blocked_ack()
     assert_eq!(blocked.module.rt.catalog_progress().unwrap(), progress);
     assert_eq!(blocked.count("catalog.ack_activation"), 2);
 
-    blocked.generation(6, vec![]);
+    blocked.generation(
+        6,
+        vec![blocked.version(NAME, "1.0.0", manifest(1), "return 1;")],
+    );
     blocked.apply_at_status(1).unwrap();
     assert_eq!(blocked.module.rt.catalog_progress().unwrap().acked, 6);
     assert_eq!(blocked.count("catalog.ack_activation"), 3);
@@ -751,6 +764,7 @@ fn catalog_consumer_records_new_revoked_pin_in_the_ready_commit() {
 #[test]
 fn catalog_consumer_status_watch_rereads_and_resumes_without_looping_blocked_ack() {
     let f = Fixture::new();
+    install_flow_before_status_replay(&f);
     let cases = status_cases();
     replay_ack(&f, &cases["ack_blocked"]);
     *f.entorhinal.generation.lock().unwrap() = case_reply(&cases["degraded_and_ready_blocked"]);
@@ -1715,6 +1729,226 @@ fn catalog_consumer_delayed_read_cannot_reinstall_a_removed_root() {
 }
 
 #[test]
+fn catalog_consumer_empty_flow_closure_settles_without_ack() {
+    let f = Fixture::new();
+    f.generation(1, vec![plugin()]);
+    f.apply().unwrap();
+    let progress = f.module.rt.catalog_progress().unwrap();
+    assert_eq!(progress.committed, 1);
+    assert_eq!(progress.acked, 1);
+    assert!(f.installed().is_empty());
+    assert_eq!(f.count("catalog.read_blob"), 0);
+    assert_eq!(f.count("catalog.ack_activation"), 0);
+}
+
+fn seed_stale_ack(f: &Fixture, code: &str) {
+    let id = "generation:install:fixture-1025";
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE catalog_generation SET committed=1025, committed_id=?1, acked=0",
+                [id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    f.entorhinal.ack_replies.lock().unwrap().insert(
+        id.into(),
+        Err(WireError::Refused {
+            code: code.into(),
+            message: "fixture refusal".into(),
+        }),
+    );
+    f.generation(
+        1026,
+        vec![f.version(NAME, "2.0.0", manifest(2), "return 2;")],
+    );
+}
+
+#[test]
+fn catalog_consumer_drops_each_terminal_ack_before_reading_the_replacement() {
+    for code in ["caller_forbidden", "invalid_transition", "plan_stale"] {
+        let f = Fixture::new();
+        seed_stale_ack(&f, code);
+        let (entered, read_started) = std::sync::mpsc::channel();
+        let (release_read, release) = std::sync::mpsc::channel();
+        *f.entorhinal.delayed_read.lock().unwrap() = Some((entered, release));
+        std::thread::scope(|s| {
+            let apply = s.spawn(|| f.apply());
+            read_started.recv_timeout(Duration::from_secs(5)).unwrap();
+            let progress = f.module.rt.catalog_progress().unwrap();
+            release_read.send(()).unwrap();
+            assert_eq!(progress.committed, 1025, "{code}");
+            assert_eq!(progress.acked, 1025, "{code} must settle before the read");
+            apply.join().unwrap().unwrap();
+        });
+        assert_eq!(
+            f.module.rt.catalog_progress().unwrap().acked,
+            1026,
+            "{code}"
+        );
+        assert_eq!(f.installed(), [(ID.into(), 2)], "{code}");
+        assert_eq!(f.count("catalog.install_generation"), 1, "{code}");
+        assert_eq!(f.count("catalog.ack_activation"), 2, "{code}");
+    }
+}
+
+#[test]
+fn catalog_consumer_rereads_when_a_new_detach_ack_is_refused() {
+    let f = Fixture::new();
+    f.generation(1, vec![f.version(NAME, "1.0.0", manifest(1), "return 1;")]);
+    f.apply().unwrap();
+    f.generation(2, vec![]);
+    f.entorhinal.ack_replies.lock().unwrap().insert(
+        "generation:install:fixture-2".into(),
+        Err(WireError::Refused {
+            code: "plan_stale".into(),
+            message: "fixture refusal".into(),
+        }),
+    );
+    let (entered, read_started) = std::sync::mpsc::channel();
+    let (release_read, release) = std::sync::mpsc::channel();
+    *f.entorhinal.delayed_read.lock().unwrap() = Some((entered, release));
+    std::thread::scope(|s| {
+        let apply = s.spawn(|| f.apply());
+        read_started.recv_timeout(Duration::from_secs(5)).unwrap();
+        f.generation(
+            3,
+            vec![f.version(SECOND, "1.0.0", manifest(1), "return 3;")],
+        );
+        release_read.send(()).unwrap();
+        apply.join().unwrap().unwrap();
+    });
+    assert_eq!(f.installed(), [("example--flow-note".into(), 1)]);
+    assert_eq!(f.module.rt.catalog_progress().unwrap().acked, 3);
+    assert_eq!(f.count("catalog.install_generation"), 3);
+    assert_eq!(
+        f.count("catalog.ack_activation"),
+        3,
+        "the empty closure detached a flow and needed an ack attempt"
+    );
+}
+
+#[test]
+fn catalog_consumer_startup_recovers_from_a_pending_ack_for_a_non_consumer() {
+    let f = Fixture::new();
+    seed_stale_ack(&f, "caller_forbidden");
+    let worker = Worker::start(
+        f.module.rt.clone(),
+        f.entorhinal.clone(),
+        f.module.catalog_findings.clone(),
+        None,
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while f.module.rt.catalog_progress().unwrap().acked != 1026 {
+        assert!(
+            Instant::now() < deadline,
+            "startup did not advance past the refused acknowledgement"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(worker);
+    assert_eq!(f.installed(), [(ID.into(), 2)]);
+    let requests = f.entorhinal.requests.lock().unwrap();
+    let sequence: Vec<_> = requests
+        .iter()
+        .map(|request| {
+            (
+                request["method"].as_str().unwrap(),
+                request["params"]["generation"].as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        sequence,
+        [
+            (
+                "catalog.ack_activation",
+                Some("generation:install:fixture-1025")
+            ),
+            ("catalog.install_generation", None),
+            ("catalog.read_blob", None),
+            (
+                "catalog.ack_activation",
+                Some("generation:install:fixture-1026")
+            ),
+        ]
+    );
+    drop(requests);
+    let params = ensure_params(1027);
+    let result = ensure(&f.module, params.clone()).unwrap();
+    assert_eq!(result["state"], "pending");
+    let sample = json!({"request":{"method":"flow.instance.ensure","params":params},"response":{"result":result}});
+    let directory = "catalog-ack-recovery-v1";
+    let name = "ensure-recovered.json";
+    vector_in(directory, name, &sample);
+    if std::env::var_os("BASAL_RECORD_CATALOG_VECTORS").is_none() {
+        vector_checksum(directory, name);
+    }
+}
+
+#[test]
+fn catalog_consumer_retry_warnings_are_rate_limited_by_generation_and_code() {
+    let logs = basal_host::test_support::logs::CapturedLogs::new();
+    let mut warnings = RetryWarnings::default();
+    let generation = "generation:install:fixture-1";
+    let unavailable = |generation, message: &str| {
+        Retry::new(
+            Some(generation),
+            WireError::Refused {
+                code: "unavailable".into(),
+                message: message.into(),
+            },
+        )
+    };
+    let start = Instant::now();
+    let delay = Duration::from_millis(250);
+    warnings.log_retry(&unavailable(generation, "first"), delay, start);
+    warnings.log_retry(
+        &Retry::new(Some(generation), WireError::TimedOut("lost".into())),
+        delay,
+        start,
+    );
+    warnings.log_retry(
+        &unavailable("generation:install:fixture-2", "first"),
+        delay,
+        start,
+    );
+    warnings.log_retry(
+        &unavailable(generation, "different message"),
+        delay,
+        start + Duration::from_secs(3599),
+    );
+    warnings.log_retry(
+        &unavailable(generation, "first"),
+        delay,
+        start + Duration::from_secs(3600),
+    );
+    let logs = logs.0.lock().unwrap();
+    let warned: Vec<_> = logs
+        .iter()
+        .filter(|(level, _)| *level == tracing::Level::WARN)
+        .map(|(_, fields)| fields.as_str())
+        .collect();
+    assert_eq!(warned.len(), 4, "{warned:?}");
+    assert!(warned[0].contains(generation) && warned[0].contains("code=\"unavailable\""));
+    assert!(warned[1].contains(generation) && warned[1].contains("code=\"reply_timeout\""));
+    assert!(
+        warned[2].contains("generation:install:fixture-2")
+            && warned[2].contains("code=\"unavailable\"")
+    );
+    assert_eq!(warned[3], warned[0]);
+    assert_eq!(
+        logs.iter()
+            .filter(|(level, _)| *level == tracing::Level::DEBUG)
+            .count(),
+        5
+    );
+}
+
+#[test]
 fn catalog_consumer_restarts_after_commit_and_retries_only_the_ack() {
     let f = Fixture::new();
     let flow = f.version(NAME, "1.0.0", manifest(1), "return 1;");
@@ -1792,6 +2026,19 @@ fn vector_checksum(directory: &str, name: &str) {
 }
 
 fn vector(name: &str, value: &Value) {
+    let directory = if name == "check-reply.json" {
+        "catalog-flows-v1.1"
+    } else {
+        "catalog-flows-v1"
+    };
+    vector_in(directory, name, value);
+    if name == "check-reply.json" && std::env::var_os("BASAL_RECORD_CATALOG_VECTORS").is_none() {
+        vector_checksum("catalog-flows-v1", name);
+        vector_checksum(directory, name);
+    }
+}
+
+fn vector_in(directory: &str, name: &str, value: &Value) {
     let text = format!("{}\n", serde_json::to_string_pretty(value).unwrap());
     if let Some(dir) = std::env::var_os("BASAL_RECORD_CATALOG_VECTORS") {
         let dir = PathBuf::from(dir);
@@ -1805,22 +2052,11 @@ fn vector(name: &str, value: &Value) {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(name), text).unwrap();
     } else {
-        if name == "check-reply.json" {
-            vector_checksum("catalog-flows-v1", name);
-        }
-        let directory = if name == "check-reply.json" {
-            "catalog-flows-v1.1"
-        } else {
-            "catalog-flows-v1"
-        };
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../test-vectors")
             .join(directory)
             .join(name);
         assert_eq!(std::fs::read_to_string(path).unwrap(), text, "{name}");
-        if name == "check-reply.json" {
-            vector_checksum("catalog-flows-v1.1", name);
-        }
     }
 }
 

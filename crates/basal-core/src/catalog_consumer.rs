@@ -123,6 +123,7 @@ pub struct Review {
 pub struct Progress {
     pub committed: i64,
     pub committed_id: Option<String>,
+    /// The latest settled commitment, including one skipped or refused upstream.
     pub acked: i64,
 }
 
@@ -552,7 +553,12 @@ impl Runtime {
                 packages::catalog_copies::detach_package(tx, package, number, now, &mut detached_runs, &mut detached_flows)?;
                 detached_runs.extend(crate::catalog_templates::end_instances(tx, package, None, Some(number), now)?);
             }
-            tx.execute("UPDATE catalog_generation SET committed=?1, committed_id=?2", params![number, id])?;
+            // With no flows in either the new or previous install set, nothing
+            // needs an acknowledgement. Keep the watermark so older reads cannot
+            // reinstall flows. A detach still drains removals before ack.
+            let no_ack_needed = roots.is_empty() && previous.is_empty();
+            tx.execute("UPDATE catalog_generation SET committed=?1, committed_id=?2,
+                acked=CASE WHEN ?3 THEN ?1 ELSE acked END", params![number, id, no_ack_needed])?;
             Ok(Ok(Commit::Applied { observation_changed, reserved_cards, kind_changes }))
         })??;
         if matches!(result, Commit::Applied { .. }) {
@@ -630,6 +636,7 @@ impl Runtime {
         Ok(())
     }
 
+    /// Settle the pending acknowledgement on success or a terminal refusal.
     pub fn record_catalog_ack(&self, number: i64, id: &str) -> crate::Result<()> {
         self.store().write(|tx| {
             tx.execute(
