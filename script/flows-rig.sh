@@ -1557,7 +1557,7 @@ cmd_test() (
   create_driver_token
   token_created=1
   project_id=$(ensure_project "$stamp")
-  project_root=$(physical "$PROJECTS/basal-rig-$(printf '%s' "$stamp" | tr '[:upper:]' '[:lower:]')")
+  project_root="$PROJECTS/basal-rig-$(printf '%s' "$stamp" | tr '[:upper:]' '[:lower:]')"
   write_manifest "$stamp"
   guard_path "$dir/contract.log"
   guard_path "$dir/contract.json"

@@ -678,10 +678,15 @@ async fn hire_agent(
         evidence(&other),
     );
 
-    let start_folder = args
-        .project_root
-        .to_str()
-        .ok_or("project root is not UTF-8")?;
+    // The project registry approves the physical checkout, even when the
+    // launcher paths use an alias such as /var on macOS.
+    let project_root = args.project_root.canonicalize().map_err(|error| {
+        format!(
+            "resolve project root {}: {error}",
+            args.project_root.display()
+        )
+    })?;
+    let start_folder = project_root.to_str().ok_or("project root is not UTF-8")?;
     let hired = rig
         .client
         .hire_project_head(
