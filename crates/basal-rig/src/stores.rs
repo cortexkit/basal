@@ -256,6 +256,18 @@ impl BasalStore {
         }))).optional().map_err(|e| e.to_string())
     }
 
+    /// The tool list omits the persona manager; verify it in the read-only store.
+    pub fn persona_copy(&self, flow_id: &str, agent_id: &str) -> Result<Option<Value>, String> {
+        let c = open(&self.path)?;
+        c.query_row(
+            "SELECT persona_id,package FROM flows WHERE flow_id=?1 AND owner=?2 AND persona_id IS NOT NULL AND package IS NOT NULL",
+            params![flow_id, agent_id],
+            |r| Ok(json!({"persona":r.get::<_, String>(0)?,"package":r.get::<_, String>(1)?})),
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
     /// Join generations on the flow's stored package and owner: the counter is
     /// per package/agent, not version. Keep removal separate from enabled state
     /// so removing an instance cannot be mistaken for disabling it.

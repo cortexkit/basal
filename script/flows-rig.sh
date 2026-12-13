@@ -32,7 +32,7 @@
 # Subcommands:
 #   build     clone each repository at the named revision and build it.
 #             prefrontal defaults to 167cb3be4a (operator hire and runner scopes);
-#             cingulate defaults to c650e9db (the deployed consent/v1 build),
+#             cingulate defaults to b1a711de (consent/v1 with card presence and no-answer),
 #             and other repositories default to HEAD. basal is always built from this checkout's
 #             HEAD, without uncommitted changes. The source checkouts are
 #             only read. A build that changes a tracked file fails, except
@@ -112,11 +112,11 @@
 # routes. The scope checks require Broca's flow_scope_required enforcement;
 # every refusal is checked, never assumed. Any scope_owner_mismatch must not
 # be bypassed.
-# Flow install and package cards use cingulate's consent/v1 API. Flow cards
-# are matched to core's durable install intent before the operator answers.
-# Cingulate's default matches the deployed consent/v1 provider. Explicit
-# revision overrides let a rehearsal test the same bytes a deployment places.
-#   script/flows-rig.sh build --prefrontal-rev 167cb3be4abd96a3417f6905755dc265e40b0ce5 --cingulate-rev c650e9db6e87dbb28fe20dd5fc2815db5deb41e9 --sibling-lock claustrum
+# Flow install and package cards use Cingulate's consent/v1 API. Flow cards
+# are matched to Basal's durable install intent before the operator answers.
+# The pin serves presence-required install and package cards. Revision
+# overrides used for a rehearsal must serve those cards too.
+#   script/flows-rig.sh build --prefrontal-rev 167cb3be4abd96a3417f6905755dc265e40b0ce5 --cingulate-rev b1a711dedd8f74777aafbf2840bfbd79464aaab5 --sibling-lock claustrum
 set -eu
 rig_finished=0
 
@@ -150,6 +150,7 @@ RIG_HOME="$RIG/home"
 CONN="$RUNTIME_DIR/subc-connection.json"
 PIDFILE="$RUNTIME_DIR/ckdev-subc.pid"
 SUBC_CONFIG="$CONFIG_HOME/cortexkit/subc.jsonc"
+CONFIG_STORE="$CONFIG_HOME/subc-store"
 OPERATOR_SCRIPT="$RUNTIME_DIR/operator-script"
 DRIVER_TOKEN="$RUNTIME_DIR/basal-driver-token"
 # The vault's data directory is where the daemon's storage convention puts
@@ -248,7 +249,7 @@ guard_all_paths() {
     esac
   done
   for path in "$BIN" "$SRC" "$TARGETS" "$STACK" "$BASAL_SOURCE" "$LOGS" "$RESULTS" "$STAGES" \
-      "$CONFIG_HOME" "$DATA_HOME" "$RUNTIME_DIR" "$CONN" "$PIDFILE" \
+      "$CONFIG_HOME" "$CONFIG_STORE" "$DATA_HOME" "$RUNTIME_DIR" "$CONN" "$PIDFILE" \
       "$SUBC_CONFIG" "$OPERATOR_SCRIPT" "$DRIVER_TOKEN" "$VAULT_DIR" "$VAULT_KEY" "$RIG_HOME" "$CORE_STORE" \
       "$BASAL_STORE" "$MACHINE_ID" "$KILL_FILE" "$CONTRACT" "$PROJECTS"; do
     guard_path "$path"
@@ -497,7 +498,7 @@ cmd_build() {
   commons_rev=HEAD
   entorhinal_rev=HEAD
   fusiform_rev=HEAD
-  cingulate_rev=c650e9db6e87dbb28fe20dd5fc2815db5deb41e9
+  cingulate_rev=b1a711dedd8f74777aafbf2840bfbd79464aaab5
   sibling_lock=""
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -918,7 +919,8 @@ cmd_config() (
       "env": { "ENTORHINAL_ROOT_RECORDS": "1" },
       "enabled": true
     },
-    // Core discovers this real consent/v1 provider for flow and package cards.
+    // This consent/v1 provider admits reserved:basal and reserved:prefrontal
+    // as flow and package card requesters without a rig override.
     "cingulate": {
       "program": "$BIN/ckdev-cingulate",
       "args": [],
@@ -953,12 +955,12 @@ cmd_config() (
       "enabled": true
     },
     // Reserved, so its routes carry the principal reserved:basal. The rig's
-    // build reads the crash case’s one-shot arming file;
-    // production ck-basal has neither switch and ignores both variables.
+    // build retains the journal and reads the crash case's one-shot arming
+    // file. Production ck-basal ignores both variables.
     "basal": {
       "program": "$BIN/ckdev-basal",
       "args": [],
-      "env": { "BASAL_RIG_KILL_FILE": "$KILL_FILE" },
+      "env": { "BASAL_RIG_KILL_FILE": "$KILL_FILE", "BASAL_RIG_RETAIN_DETAIL": "1" },
       "enabled": true,
       "reserved": true
     },
@@ -1132,8 +1134,8 @@ except (KeyError, TypeError, ValueError):
 ' || die "refusing: ckdev-subc did not prove it is ck-subc-under-test; run build and place"
 }
 
-# start_rig <stamp> <empty|project>: `operator.confirm` loads its script only
-# at startup. Only ensure_project can supply a prewritten project script.
+# start_rig <stamp> <empty|project>: operator.confirm loads its script at
+# startup. Only ensure_project can supply scripted project and card approvals.
 start_rig() (
   launch_stamp=$1
   operator_mode=$2
@@ -1146,8 +1148,9 @@ start_rig() (
     done
   fi
   check_rig_tools
-  run mkdir -p -m 700 "$RUNTIME_DIR" "$RUNTIME_DIR/tmp" "$LOGS" "$DATA_HOME" "$(dirname "$VAULT_KEY")" "$RIG_HOME"
+  run mkdir -p -m 700 "$RUNTIME_DIR" "$RUNTIME_DIR/tmp" "$LOGS" "$CONFIG_HOME" "$DATA_HOME" "$(dirname "$VAULT_KEY")" "$RIG_HOME"
   require_test_daemon
+  guard_path "$CONFIG_STORE"
   events="$RESULTS/$launch_stamp/operator-events.jsonl"
   guard_path "$events"
   run mkdir -p -m 700 "$RESULTS"
@@ -1166,12 +1169,13 @@ start_rig() (
 
   log="$LOGS/daemon-$launch_stamp.out"
   if [ "$DRY" = 1 ]; then
-    say "+ rig_env SUBC_PORT=$PORT SUBC_TEST_OPERATOR_SCRIPT=$OPERATOR_SCRIPT SUBC_TEST_OPERATOR_EVENTS=$events nohup $BIN/ckdev-subc >> $log 2>&1 &   (pid into $PIDFILE)"
+    say "+ rig_env SUBC_PORT=$PORT SUBC_TEST_OPERATOR_SCRIPT=$OPERATOR_SCRIPT SUBC_TEST_OPERATOR_EVENTS=$events SUBC_TEST_OPERATOR_APP_HARNESS=ckdev-flows-card-answer SUBC_TEST_CONFIG_GATE=1 nohup $BIN/ckdev-subc --config-store-root $CONFIG_STORE >> $log 2>&1 &   (pid into $PIDFILE)"
     say "+ wait for $CONN to name that pid; ckdev-ck daemon; ckdev-ck module list"
     return
   fi
   (rig_env_exec SUBC_PORT="$PORT" SUBC_TEST_OPERATOR_SCRIPT="$OPERATOR_SCRIPT" \
-    SUBC_TEST_OPERATOR_EVENTS="$events" nohup "$BIN/ckdev-subc") >> "$log" 2>&1 &
+    SUBC_TEST_OPERATOR_EVENTS="$events" SUBC_TEST_OPERATOR_APP_HARNESS=ckdev-flows-card-answer \
+    SUBC_TEST_CONFIG_GATE=1 nohup "$BIN/ckdev-subc" --config-store-root "$CONFIG_STORE") >> "$log" 2>&1 &
   pid=$!
   printf '%s\n' "$pid" > "$PIDFILE"
   waited=0
@@ -1520,7 +1524,7 @@ PY
 # ---------------------------------------------------------------- test
 
 # Run the live contract suite against a fresh daemon with one scripted
-# project approval. Keep the operator events beside the contract report.
+# project and card approvals. Keep the operator events beside the contract report.
 cmd_test() (
   packages=0
   if [ $# -eq 1 ]; then
@@ -1534,8 +1538,8 @@ cmd_test() (
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
   dir="$RESULTS/$stamp"
   if [ "$DRY" = 1 ]; then
-    say "+ require a stopped rig and start a fresh test daemon after scripting one project approval"
-    say "+ verify $dir/operator-events.jsonl after project setup and after the contract suite"
+    say "+ require a stopped rig and start a fresh test daemon after scripting project and card approvals"
+    say "+ verify the project and card prompts in $dir/operator-events.jsonl"
     say "+ write $dir/stack.json, as manifest does"
     say "+ register the run's project and check its exact bound approval (ensure_project)"
     say "+ create a private one-run driver fixture token in $RUNTIME_DIR"
@@ -1560,7 +1564,9 @@ cmd_test() (
   create_driver_token
   token_created=1
   started=1
-  project=$(ensure_project "$stamp")
+  staged=$(basal_mode)
+  presence_count=$(card_presence_count "$packages" "$staged")
+  project=$(ensure_project "$stamp" "$presence_count")
   IFS='	' read -r project_id project_root <<EOF
 $project
 EOF
@@ -1568,12 +1574,10 @@ EOF
   write_manifest "$stamp"
   guard_path "$dir/contract.log"
   guard_path "$dir/contract.json"
-  # A staged ck-basal is a production build with no kill switch, so the
-  # crash case cannot run; the suite then reports it as not run. This is the
-  # only way the flag is ever passed: a rig build always runs the case.
-  if [ "$(basal_mode)" = staged ]; then
+  # A staged production build has neither a kill switch nor journal evidence.
+  if [ "$staged" = staged ]; then
     set -- --no-kill-hook
-    say "ck-basal is a staged production build without the rig-only switch; the sink crash case will be reported as not run"
+    say "ck-basal is staged; the sink crash and board.read evidence cases will be reported as not run"
   else
     set --
   fi
@@ -1590,7 +1594,8 @@ EOF
   set -e
   cat "$dir/contract.log"
   check_contract_report "$dir/contract.json" || status=1
-  check_project_operator_events "$dir/operator-events.jsonl" "$project_root" || status=1
+  check_project_operator_events "$dir/operator-events.jsonl" "$project_root" \
+    "$dir/contract.json" "$presence_count" || status=1
   [ "$status" = 0 ] || die "the contract suite failed (exit $status); results in $dir"
   say "the contract suite passed; results in $dir"
   rig_finished=1
@@ -1637,7 +1642,18 @@ print(f"Contract report: {len(report['cases'])} cases checked for unmarked zero-
 PY
 }
 
-# ensure_project <stamp>: start the daemon with the approval for this run's
+# Count the presence calls in suite order: workspace, global, board.read,
+# local install, scoped install, crash, scoped actions, and package lifecycle.
+# The declined card only records its choice; Cingulate sends no presence prompt.
+card_presence_count() {
+  case "$1:$2" in
+    1:*) echo 1 ;;
+    0:staged) echo 6 ;;
+    0:*) echo 8 ;;
+  esac
+}
+
+# ensure_project <stamp> <card approval count>: start the daemon with approvals for this run's
 # new project. The suite registers a new head agent
 # on every run, and prefrontal refuses a second hire into the same head slot,
 # so every run gets its own project: a git repository
@@ -1663,7 +1679,14 @@ ensure_project() {
   canonical_root=$(physical "$project_root")
   # Register and approve the fresh folder. Assigning a fresh project with no
   # live agents to its first workspace does not require confirmation.
-  printf 'approve\n' | write_file "$OPERATOR_SCRIPT"
+  {
+    printf 'approve\n'
+    remaining=$2
+    while [ "$remaining" -gt 0 ]; do
+      printf 'approve\n'
+      remaining=$((remaining - 1))
+    done
+  } | write_file "$OPERATOR_SCRIPT"
   start_rig "$1" project >&2
   rig_projects projects register "$project_name" "$canonical_root" >&2 \
     || die "project registration failed; see $RESULTS/$1/operator-events.jsonl"
@@ -1682,11 +1705,12 @@ ensure_project() {
 # name. Entorhinal shows the exact root, shortened to ~/ when needed to fit.
 check_project_operator_events() {
   guard_path "$1"
-  python3 - "$1" "$2" "$RIG_HOME" <<'PY'
+  [ $# -lt 3 ] || guard_path "$3"
+  python3 - "$1" "$2" "$RIG_HOME" "${3:-}" "${4:-0}" <<'PY'
 import json, sys
 from pathlib import Path
 
-log, root, home = map(Path, sys.argv[1:])
+log, root, home = map(Path, sys.argv[1:4])
 def fail(message):
     sys.exit(f"flows-rig: {message}; see {log}")
 
@@ -1694,8 +1718,15 @@ try:
     events = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
 except (OSError, ValueError) as error:
     fail(f"cannot read operator events: {error}")
-if len(events) != 2 or not all(isinstance(e, dict) for e in events):
-    fail("expected exactly one project prompt and its provider result")
+try:
+    report = json.loads(Path(sys.argv[4]).read_text(encoding="utf-8")) if sys.argv[4] else None
+except (OSError, ValueError) as error:
+    fail(f"cannot read contract report: {error}")
+expected_cards = int(sys.argv[5])
+if len(events) != 2 * (1 + expected_cards) or not all(isinstance(e, dict) for e in events):
+    if not expected_cards:
+        fail("expected exactly one project prompt and its provider result")
+    fail(f"expected one project prompt and exactly {expected_cards} card prompts and results")
 
 def quote(path):
     return '"' + str(path).replace('"', r'\"') + '"'
@@ -1708,12 +1739,35 @@ expected = {
     f'approve a request from {requester}: Register and approve project "{root.name}": {path} (requested by a local program)'
     for requester in ("Agents and Projects", "entorhinal") for path in paths
 }
-prompt, answer = events
+prompt, answer = events[:2]
 text = prompt.get("text")
 if prompt.get("event") != "prompt_shown" or not isinstance(text, str) or text not in expected:
     fail("unexpected operator prompt; expected registration of the exact rig project folder")
 if answer.get("event") != "provider_returned" or answer.get("result") != "approved":
     fail("the scripted provider did not approve the project prompt")
+
+if report is None:
+    sys.exit(0)
+cards = [case["evidence"]["presence_answer"] for case in report["cases"]
+         if "presence_answer" in case["evidence"]]
+if len(cards) != expected_cards:
+    fail(f"contract report must name exactly {expected_cards} presence-checked answers")
+seen = set()
+for i, card in enumerate(cards, start=1):
+    card_id, choice = (card["request"].get(key) for key in ("elicitationId", "choiceId"))
+    reply = card["reply"].get("ok", {})
+    answered = reply.get("elicitation", {})
+    if (not card_id or card_id in seen or choice not in ("approve", "allow")
+            or reply.get("ok") is not True or answered.get("presence") != "verified"
+            or answered.get("elicitationId") != card_id or answered.get("answeredChoiceId") != choice):
+        fail(f"missing verified presence for card {card_id!r}, choice {choice!r}")
+    seen.add(card_id)
+    prompt, answer = events[2*i:2*i+2]
+    expected = "approve a request from Approvals: Approve the request shown in Alfonso (requested by a local program)"
+    if prompt.get("event") != "prompt_shown" or prompt.get("text") != expected:
+        fail(f"unexpected presence prompt for card {card_id!r}")
+    if answer.get("event") != "provider_returned" or answer.get("result") != "approved":
+        fail(f"the scripted provider did not approve card {card_id!r}")
 PY
 }
 

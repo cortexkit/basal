@@ -17,13 +17,31 @@ rebuilt and placed again.
 
 Standalone `start` and the temporary daemon used by `config` load an empty
 `runtime/operator-script`. `test` requires a stopped rig and starts a fresh
-daemon with one `approve` line for the new project's registration. Assigning
-that new, agentless project to its first workspace does not prompt. SUBC reads
-the script at startup and answers `unavailable` once its lines are used; it
-does not fall back to Touch ID. The launcher checks
-`results/<stamp>/operator-events.jsonl` before and after the contract driver:
-only the expected registration of the exact rig folder and its approved result
-may appear.
+daemon with one `approve` line for the new project's registration and one for
+each presence-required approval in the selected suite. Assigning the new,
+agentless project to its first workspace does not prompt. SUBC reads the script
+at startup and answers `unavailable` once its lines are used; it does not fall
+back to Touch ID. The launcher checks the exact folder prompt before the driver
+starts. Afterwards it checks that the only additional entries in
+`results/<stamp>/operator-events.jsonl` are the expected card prompts and
+approved results. Declines do not prompt or consume a script line.
+
+The Cingulate pin serves `consent/v1` with `card-presence/v1` and
+`card-no-answer/v1` and admits the reserved Basal and Prefrontal requesters.
+The Callosum stub still lists and reads cards and forwards declines. An approval
+that requires presence instead uses the direct route stamped by the test daemon's
+`SUBC_TEST_OPERATOR_APP_HARNESS`. Cingulate invokes local confirmation on that
+route; no device is paired, and the driver never reports user presence itself.
+Local confirmation uses Cingulate's fixed prompt rather than per-card titles.
+The checker pairs each prompt in order with the evidence of the exact card ID,
+choice and verified presence in the contract report.
+
+The test daemon takes `--config-store-root` inside the rig's `config/` directory
+and runs with `SUBC_TEST_CONFIG_GATE=1`. This gives its config store a disposable
+key instead of using a native keychain. Basal reads its default install policy
+from this daemon without a settings override. The rig build of ck-basal also
+opts into retained run journal evidence; a staged production ck-basal cannot
+enable it, so the board.read evidence and crash cases are reported as not run.
 
 `ckdev-broca-carrier` is supervised as `broca` **only in the rig**. It accepts
 Prefrontal's first plan-bearing note and records a terminal fixture receipt;
@@ -33,9 +51,11 @@ opens the real scoped routes to exercise Basal and Prefrontal. Its supervisor
 launch nonce and the head selector stay inside the carrier. Codemode still
 asks real Prefrontal to open and close its own run scope.
 
-The mismatched-residence check calls `agent.create` from the hired head's
-scope. An unscoped call stops at Prefrontal's session-scope check and cannot
-test the separate `identity_conflict` refusal. The case that checks whether a
+The first flow list must contain only automatic copies for `swe-head`, the
+built-in software engineering persona used for the rig hire. This includes
+`board-tidy`. The rig does not test mismatched residence via
+`agent.create`: Prefrontal refuses that operation under a Broca-carried head
+scope before it can check the residence. The case that checks whether a
 flow is refused when it writes another agent's digest or status is reported as
 **not run** if Prefrontal refuses its second recipient's setup with
 `session_scope_required`: the existing head's scope cannot register a different

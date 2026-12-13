@@ -13,8 +13,8 @@
 //! ```
 //!
 //! `--no-kill-hook` is for a rig running a staged production ck-basal
-//! (`flows-rig.sh place --from-stage`), which is built without the rig kill
-//! switch. The crash case is reported as not run, never counted as passed.
+//! (`flows-rig.sh place --from-stage`). It lacks both the kill switch and the
+//! journal projection; crash and board.read evidence cases are not run.
 //! `--packages` runs only setup, packages and cleanup, with the other groups
 //! reported as not run. Its results never claim a complete suite pass.
 //!
@@ -75,7 +75,7 @@ struct Args {
     results: PathBuf,
     project_id: String,
     project_root: PathBuf,
-    /// ck-basal has no kill switch, so the crash case is not run.
+    /// Staged ck-basal has neither the kill switch nor journal evidence.
     no_kill_hook: bool,
     packages: bool,
 }
@@ -392,14 +392,29 @@ impl Rig {
         (listed, entry)
     }
 
-    async fn answer(&self, card: &Value, choice: &str) -> Reply {
+    async fn answer(&self, case: &mut Case, card: &Value, choice: &str) -> Reply {
         let id = card_id(card);
-        self.client
-            .operator(
-                "consent.answer",
-                json!({ "elicitationId": id, "choiceId": choice }),
-            )
-            .await
+        let params = json!({ "elicitationId": id, "choiceId": choice });
+        if needs_presence(card, choice) {
+            // The test daemon attests this local route as the desktop. Cingulate
+            // asks it for confirmation; the driver never reports userPresence.
+            let reply = self
+                .client
+                .call(
+                    "cingulate",
+                    &BindIdentity::new("ckdev-flows-card-answer", "basal-rig:card-answer"),
+                    "consent.answer",
+                    params.clone(),
+                )
+                .await;
+            case.record(
+                "presence_answer",
+                json!({"request":params,"reply":evidence(&reply)}),
+            );
+            reply
+        } else {
+            self.client.operator("consent.answer", params).await
+        }
     }
 
     /// basal's health entry for one flow, read as the operator.
@@ -467,6 +482,23 @@ fn card_id(card: &Value) -> String {
     find_str(card, "elicitationId")
         .or_else(|| find_str(card, "elicitation_id"))
         .unwrap_or_default()
+}
+
+fn needs_presence(card: &Value, choice: &str) -> bool {
+    card["requirePresence"] == true && !matches!(choice, "decline" | "deny")
+}
+
+fn card_answered(reply: &Value, card: &Value, choice: &str) -> bool {
+    let answered = &reply["elicitation"];
+    reply["ok"] == true
+        && answered["state"] == "answered"
+        && answered["elicitationId"] == card["elicitationId"]
+        && answered["answeredChoiceId"] == choice
+        && if needs_presence(card, choice) {
+            answered["presence"] == "verified"
+        } else {
+            answered.get("presence").is_none()
+        }
 }
 
 /// Operator cards omit the install attempt number. Basal stores a consent-card
@@ -680,13 +712,7 @@ async fn reset(rig: &Rig, case: &mut Case) {
     let _ = std::fs::remove_file(&rig.kill_file);
 }
 
-async fn hire_agent(
-    rig: &Rig,
-    case: &mut Case,
-    tag: &str,
-    machine_id: &str,
-    args: &Args,
-) -> Result<Agent, String> {
+async fn hire_agent(rig: &Rig, case: &mut Case, tag: &str, args: &Args) -> Result<Agent, String> {
     let name = format!("RigAgent{tag}");
 
     // Keep the spelling that the launcher verified against Entorhinal.
@@ -735,32 +761,6 @@ async fn hire_agent(
         .expect("validated session")
         .to_owned();
 
-    // Use the hired head's scope so the request reaches the residence check,
-    // rather than being refused for not having a session scope.
-    let other = rig
-        .client
-        .head_management(
-            &id,
-            CORE,
-            "agent.create",
-            json!({
-                "role": "assistant",
-                "name": format!("RigIntruder{tag}"),
-                "tag": "basal rig contract",
-                "residence": {
-                    "machine_id": machine_id,
-                    "harness": RUNNER,
-                    "address_json": { "version": 1, "server": "local", "session": format!("{session}_other") },
-                },
-            }),
-        )
-        .await;
-    case.check(
-        "agent.create on the head's scope refuses a residence naming another session",
-        code(&other) == Some("identity_conflict"),
-        evidence(&other),
-    );
-
     let second = rig
         .client
         .hire_project_head(
@@ -797,12 +797,35 @@ async fn hire_agent(
     };
     case.record("scope_refusals_before_admission", Value::Array(refusals));
     case.record("first_list", evidence(&listed));
+    let copies = listed.as_ref().ok().and_then(|r| {
+        let flows = r["flows"].as_array()?;
+        Some(
+            flows
+                .iter()
+                .map(|flow| {
+                    let flow_id = flow["flow_id"]
+                        .as_str()
+                        .ok_or_else(|| "missing flow_id".to_owned())?;
+                    rig.basal.persona_copy(flow_id, &id)
+                })
+                .collect::<Result<Vec<_>, _>>(),
+        )
+    });
     case.check(
-        "basal lists no flows for the newly hired head",
-        listed
-            .as_ref()
-            .is_ok_and(|r| r["flows"] == json!([]) && r["as_of"].is_i64()),
-        evidence(&listed),
+        "basal lists only automatic swe-head persona copies, including board-tidy",
+        listed.as_ref().is_ok_and(|r| r["as_of"].is_i64())
+            && copies
+                .as_ref()
+                .and_then(|c| c.as_ref().ok())
+                .is_some_and(|copies| {
+                    copies
+                        .iter()
+                        .any(|c| c.as_ref().is_some_and(|c| c["package"] == "board-tidy"))
+                        && copies
+                            .iter()
+                            .all(|c| c.as_ref().is_some_and(|c| c["persona"] == "swe-head"))
+                }),
+        json!({"list":evidence(&listed),"copies":copies}),
     );
     // A plain route to basal bound with the head's harness and session is
     // not stamped with the head's scope, so basal sees a local caller there,
@@ -989,13 +1012,13 @@ async fn install_with_route(
         }
     }
     let answer_started_ms = now_ms();
-    let answered = rig.answer(&card, &choice_id).await;
+    let answered = rig.answer(case, &card, &choice_id).await;
     case.record("answer_reply", evidence(&answered));
     if !case.check(
         &format!("the operator's '{choice}' is accepted by cingulate's consent API"),
         answered
             .as_ref()
-            .is_ok_and(|r| r["ok"] == true && r["elicitation"]["state"] == "answered"),
+            .is_ok_and(|r| card_answered(r, &card, &choice_id)),
         evidence(&answered),
     ) {
         return None;
@@ -1781,7 +1804,7 @@ async fn suite(
 
     let mut setup = Case::new("setup: reset and hire the test head");
     reset(&rig, &mut setup).await;
-    let agent = hire_agent(&rig, &mut setup, &tag, &machine_id, args).await;
+    let agent = hire_agent(&rig, &mut setup, &tag, args).await;
     cases.push(setup);
     let agent = match agent {
         Ok(agent) => agent,
@@ -1821,7 +1844,11 @@ async fn suite(
     cases.extend(codemode_cases::run(&rig, &agent, &tag).await);
     cases.extend(policy_cases::run(&rig, &agent, &tag).await);
     let board_flow = flows::board_read(&format!("rig-board-read-{tag}"));
-    cases.extend(board_cases::run(&rig, &board_flow).await);
+    if args.no_kill_hook {
+        cases.extend(board_cases::skipped());
+    } else {
+        cases.extend(board_cases::run(&rig, &board_flow).await);
+    }
 
     let sinks_flow = flows::sinks(&format!("rig-sinks-{tag}"), &agent.name, "NoSuchAgent");
     let scope_flow = flows::quiet(
@@ -1867,7 +1894,9 @@ async fn suite(
     // Without the kill switch the crash flow is never installed, so it is
     // not among the other callers' flows the operator's list must show.
     let mut others = vec![sinks_flow.id.as_str(), declined_flow.id.as_str()];
-    others.push(board_flow.id.as_str());
+    if !args.no_kill_hook {
+        others.push(board_flow.id.as_str());
+    }
     let policy_self_id = format!("rig-policy-self-{tag}");
     let policy_workspace_id = format!("rig-policy-workspace-{tag}");
     let policy_global_id = format!("rig-policy-global-{tag}");

@@ -133,6 +133,9 @@ cmd_start
             self.assertIn("SUBC_PORT=8791", args)
             self.assertIn(f"SUBC_TEST_OPERATOR_SCRIPT={rig}/runtime/operator-script", args)
             self.assertIn(f"SUBC_TEST_OPERATOR_EVENTS={rig}/results/20260101T000000Z/operator-events.jsonl", args)
+            self.assertIn("SUBC_TEST_OPERATOR_APP_HARNESS=ckdev-flows-card-answer", args)
+            self.assertIn("SUBC_TEST_CONFIG_GATE=1", args)
+            self.assertEqual(args[args.index("--config-store-root") + 1], str(rig / "config/subc-store"))
 
     def test_status_retries_until_module_exits_the_subc_trampoline(self):
         with tempfile.TemporaryDirectory() as home:
@@ -255,7 +258,7 @@ binaries
 ''', home)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("prefrontal: 167cb3be4abd96a3417f6905755dc265e40b0ce5", result.stdout)
-            self.assertIn("cingulate: c650e9db6e87dbb28fe20dd5fc2815db5deb41e9", result.stdout)
+            self.assertIn("cingulate: b1a711dedd8f74777aafbf2840bfbd79464aaab5", result.stdout)
             self.assertIn("subconscious: subc-test-rev", result.stdout)
             self.assertIn("subc\tsubconscious\tck-subc-under-test\tckdev-subc", result.stdout)
             subc_builds = [line.split(" -p ")[1] for line in result.stdout.splitlines()
@@ -585,7 +588,7 @@ date() { printf '%s\n' 20260101T000000Z; }
 daemon_pid() { :; }; guard_port_free() { :; }; cmd_stop() { :; }
 start_rig() {
   [ "$2" = project ] || return 1
-  printf 'approve\n' | cmp - "$OPERATOR_SCRIPT" || return 1
+  printf 'approve\napprove\n' | cmp - "$OPERATOR_SCRIPT" || return 1
   mkdir -p "$RESULTS/$1"
   touch "$HOME/started"
 }
@@ -618,9 +621,10 @@ printf '#!/bin/sh\nexit 0\n' > "$CONTRACT"
 chmod 755 "$CONTRACT"
 rig_env() {
   printf '%s\n' "$@" > "$RIG/captured-argv"
-  printf '%s\n' '{"passed":true,"cases":[{"case":"fixture","checks":[{"passed":true}]}]}' > "$dir/contract.json"
+  printf '%s\n' '{"event":"prompt_shown","text":"approve a request from Approvals: Approve the request shown in Alfonso (requested by a local program)"}' '{"event":"provider_returned","result":"approved"}' >> "$dir/operator-events.jsonl"
+  printf '%s\n' '{"passed":true,"cases":[{"case":"fixture","checks":[{"passed":true}],"evidence":{"presence_answer":{"request":{"elicitationId":"el_test","choiceId":"allow"},"reply":{"ok":{"ok":true,"elicitation":{"elicitationId":"el_test","answeredChoiceId":"allow","presence":"verified"}}}}}}]}' > "$dir/contract.json"
 }
-cmd_test
+cmd_test --packages
 ''', home)
             self.assertEqual(result.returncode, 0, result.stderr)
             rig = Path(home) / "Work/Projects/CortexKit-scratch/ckdev-flows"
@@ -629,7 +633,7 @@ cmd_test
             self.assertEqual(args[args.index("--project-id") + 1], "pj_fixture")
             self.assertEqual(args[args.index("--project-root") + 1],
                              str((rig / "home/registered folders/basal-rig-20260101t000000z").resolve()))
-            self.assertEqual((rig / "runtime/operator-script").read_bytes(), b"approve\n")
+            self.assertEqual((rig / "runtime/operator-script").read_bytes(), b"approve\napprove\n")
 
     def test_operator_events_reject_unexpected_missing_or_unapproved_prompts(self):
         with tempfile.TemporaryDirectory() as home:
@@ -654,6 +658,44 @@ cmd_test
             ):
                 with self.subTest(events=events):
                     log.write_text("".join(json.dumps(event) + "\n" for event in events))
+                    result = self.run_shell(shell, home)
+                    if error is None:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                    else:
+                        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                        self.assertIn(error, result.stderr)
+
+    def test_card_operator_events_require_exact_prompts_and_verified_answers(self):
+        with tempfile.TemporaryDirectory() as home:
+            rig = Path(home) / "Work/Projects/CortexKit-scratch/ckdev-flows"
+            result_dir = rig / "results/sample"
+            result_dir.mkdir(parents=True)
+            log = result_dir / "operator-events.jsonl"
+            report = result_dir / "contract.json"
+            project = {"event": "prompt_shown", "text": 'approve a request from Agents and Projects: Register and approve project "basal-rig-sample": "~/projects/basal-rig-sample" (requested by a local program)'}
+            card = {"event": "prompt_shown", "text": "approve a request from Approvals: Approve the request shown in Alfonso (requested by a local program)"}
+            approved = {"event": "provider_returned", "result": "approved"}
+            expected = [project, approved, card, approved]
+            shell = ('guard_all_paths; check_project_operator_events '
+                     '"$RESULTS/sample/operator-events.jsonl" "$PROJECTS/basal-rig-sample" '
+                     '"$RESULTS/sample/contract.json" 1')
+            for events, presence, card_id, error in (
+                (expected, "verified", "el_1", None),
+                (expected + [card, approved], "verified", "el_1", "exactly 1 card prompts"),
+                (expected[:2], "verified", "el_1", "exactly 1 card prompts"),
+                ([project, approved, dict(card, text="unexpected"), approved], "verified", "el_1", "unexpected presence prompt"),
+                ([project, approved, card, dict(approved, result="declined")], "verified", "el_1", "did not approve card"),
+                (expected, None, "el_1", "missing verified presence"),
+                (expected, "verified", "el_other", "missing verified presence"),
+            ):
+                with self.subTest(events=events, presence=presence, card_id=card_id):
+                    log.write_text("".join(json.dumps(event) + "\n" for event in events))
+                    report.write_text(json.dumps({"cases": [{"evidence": {"presence_answer": {
+                        "request": {"elicitationId": "el_1", "choiceId": "allow"},
+                        "reply": {"ok": {"ok": True, "elicitation": {
+                            "elicitationId": card_id, "answeredChoiceId": "allow", "presence": presence,
+                        }}},
+                    }}}]}))
                     result = self.run_shell(shell, home)
                     if error is None:
                         self.assertEqual(result.returncode, 0, result.stderr)
@@ -782,7 +824,8 @@ cmd_config
             self.assertIn("cingulate\tcingulate\tck-cingulate\tckdev-cingulate", result.stdout)
             self.assertIn("cingulate\tckdev-cingulate", result.stdout)
             self.assertIn(f'"program": "{home}/Work/Projects/CortexKit-scratch/ckdev-flows/bin/ckdev-cingulate"', result.stdout)
-        self.assertIn("cingulate_rev=c650e9db6e87dbb28fe20dd5fc2815db5deb41e9", HELPERS)
+            self.assertIn('"BASAL_RIG_RETAIN_DETAIL": "1"', result.stdout)
+        self.assertIn("cingulate_rev=b1a711dedd8f74777aafbf2840bfbd79464aaab5", HELPERS)
 
     def test_only_entorhinal_exposes_root_records_for_hire(self):
         with tempfile.TemporaryDirectory() as home:

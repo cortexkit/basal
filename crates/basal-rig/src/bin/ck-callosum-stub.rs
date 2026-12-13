@@ -130,8 +130,8 @@ fn error(code: &str, message: impl Into<String>) -> HandlerOutcome {
     }
 }
 
-/// Cingulate card answers and prefrontal hires use the phone-class operator
-/// route. Keep basal's existing unscoped Callosum bind.
+/// Cingulate reads and declines, and prefrontal hires, use the rig's phone-class
+/// bind. Its fixture name is not a paired device fingerprint.
 fn operator_bind(module: &str) -> BindIdentity {
     let harness = if matches!(module, CINGULATE | CORE_MODULE) {
         "fed-phone:ckdev-flows"
@@ -261,6 +261,7 @@ mod tests {
         let phone = serde_json::to_value(operator_bind(CINGULATE)).unwrap();
         let basal = serde_json::to_value(operator_bind(BASAL)).unwrap();
         assert_eq!(phone["harness"], "fed-phone:ckdev-flows");
+        assert!(!phone["harness"].as_str().unwrap().starts_with("fed-app:"));
         assert_eq!(basal["harness"], "callosum");
         assert_eq!(phone["session"], basal["session"]);
     }

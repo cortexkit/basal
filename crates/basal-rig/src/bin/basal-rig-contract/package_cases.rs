@@ -8,10 +8,14 @@ pub(super) async fn registration(rig: &Rig, tag: &str) -> Case {
         .basal_as_operator("package.register", install_params(&package))
         .await;
     case.check(
-        "the operator registers an unapproved package version without a card",
-        registered
-            .as_ref()
-            .is_ok_and(|r| r["package"] == package.id && r["version"] == 1 && r["new"] == true),
+        "the operator registers a new unapproved package version and files its card",
+        registered.as_ref().is_ok_and(|r| {
+            r["package"] == package.id
+                && r["version"] == 1
+                && r["new"] == true
+                && r["state"] == "pending"
+                && r["card_id"].is_string()
+        }),
         evidence(&registered),
     );
     let again = rig
@@ -22,9 +26,9 @@ pub(super) async fn registration(rig: &Rig, tag: &str) -> Case {
         "registering the same exact bytes is idempotent",
         again.as_ref().is_ok_and(|r| {
             r["new"] == false
-                && registered
-                    .as_ref()
-                    .is_ok_and(|first| r["code_hash"] == first["code_hash"])
+                && registered.as_ref().is_ok_and(|first| {
+                    r["code_hash"] == first["code_hash"] && r["card_id"] == first["card_id"]
+                })
         }),
         evidence(&again),
     );
@@ -54,6 +58,19 @@ pub(super) async fn registration(rig: &Rig, tag: &str) -> Case {
         code(&refused) == Some("package_names_agent"),
         evidence(&refused),
     );
+    if let Ok(registered) = registered
+        && let Some(id) = registered["card_id"].as_str()
+    {
+        let card = json!({"elicitationId":id});
+        let declined = rig.answer(&mut case, &card, "deny").await;
+        case.check(
+            "decline the registration fixture's card so it does not remain pending",
+            declined
+                .as_ref()
+                .is_ok_and(|r| card_answered(r, &card, "deny")),
+            evidence(&declined),
+        );
+    }
     case
 }
 
@@ -119,6 +136,7 @@ pub(super) async fn lifecycle(rig: &Rig, agent: &Agent, args: &Args, tag: &str) 
         .client
         .basal_as_operator("package.register", install_params(&package))
         .await;
+    let card_id = registered.as_ref().ok().and_then(|r| r["card_id"].as_str());
     if !setup.check(
         "register the exact unapproved package version in basal",
         registered.as_ref().is_ok_and(|r| {
@@ -126,6 +144,7 @@ pub(super) async fn lifecycle(rig: &Rig, agent: &Agent, args: &Args, tag: &str) 
                 && r["version"] == 1
                 && r["new"] == true
                 && r["code_hash"].is_string()
+                && card_id.is_some_and(|id| !id.is_empty())
         }),
         evidence(&registered),
     ) {
@@ -151,7 +170,11 @@ pub(super) async fn lifecycle(rig: &Rig, agent: &Agent, args: &Args, tag: &str) 
         }),
         evidence(&requested),
     );
-    let card = poll(Duration::from_secs(30), || package_card(rig, &package.id)).await;
+    let card_id = card_id.expect("registered card id checked above");
+    let card = poll(Duration::from_secs(30), || {
+        package_card(rig, &package.id, card_id)
+    })
+    .await;
     if !setup.check(
         "the real consent provider lists and serves the package card",
         card.is_some(),
@@ -177,9 +200,10 @@ pub(super) async fn lifecycle(rig: &Rig, agent: &Agent, args: &Args, tag: &str) 
             && card["package"]["version"] == 1
             && card["package"]["script"] == package.script
             && card["package"]["manifest_json"] == package.manifest
-            && registered
-                .as_ref()
-                .is_ok_and(|r| card["package"]["code_hash"] == r["code_hash"]),
+            && registered.as_ref().is_ok_and(|r| {
+                card["package"]["code_hash"] == r["code_hash"]
+                    && card["elicitationId"] == r["card_id"]
+            }),
         json!({"summary":summary,"full_card":card}),
     );
     setup.check(
@@ -187,12 +211,12 @@ pub(super) async fn lifecycle(rig: &Rig, agent: &Agent, args: &Args, tag: &str) 
         rig.basal.instance(&id) == Ok(None),
         json!(rig.basal.instance(&id)),
     );
-    let answer = rig.answer(&card, "allow").await;
+    let answer = rig.answer(&mut setup, &card, "allow").await;
     setup.check(
-        "the attested phone answerer approves the full package card through cingulate",
+        "the rig operator approves the full package card through cingulate",
         answer
             .as_ref()
-            .is_ok_and(|r| r["ok"] == true && r["elicitation"]["state"] == "answered"),
+            .is_ok_and(|r| card_answered(r, &card, "allow")),
         evidence(&answer),
     );
     // Cingulate's answer and core's consent intake are separate transactions.
@@ -354,9 +378,12 @@ async fn wait_instance(rig: &Rig, agent: &Agent, package: &str, removed: bool) -
     .await
 }
 
-async fn package_card(rig: &Rig, package: &str) -> Option<(Value, Value, usize)> {
+async fn package_card(rig: &Rig, package: &str, card_id: &str) -> Option<(Value, Value, usize)> {
     consent_card(rig, |c| {
-        c["kind"] == "package" && c["package"]["package"] == package && c["package"]["version"] == 1
+        c["elicitationId"] == card_id
+            && c["kind"] == "package"
+            && c["package"]["package"] == package
+            && c["package"]["version"] == 1
     })
     .await
 }

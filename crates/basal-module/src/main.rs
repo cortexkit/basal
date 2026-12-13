@@ -237,6 +237,13 @@ fn serve() -> ExitCode {
     )
     .with_daemon_capabilities(daemon_capabilities)
     .with_store_initializer(Box::new(move |_shared, _recovered| {
+        #[cfg(feature = "rig-kill-hook")]
+        if std::env::var("BASAL_RIG_RETAIN_DETAIL").as_deref() == Ok("1") {
+            _recovered
+                .registry()
+                .retain_detail_for_test(_shared)
+                .map_err(|error| error.to_string())?;
+        }
         // Store::open has created the private data directory by this point. Write the
         // catalog before the handler becomes ready.
         if let Some(store_path) = initialized_store_path.get() {

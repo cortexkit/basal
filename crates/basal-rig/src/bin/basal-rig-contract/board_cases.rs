@@ -1,5 +1,18 @@
 use super::*;
 
+const MISSING: &str = "board.read: missing board_read is refused by basal at install";
+const JOURNALED: &str =
+    "board.read: approved global audience reads live boards with a journaled stamp";
+
+pub(super) fn skipped() -> [Case; 2] {
+    [MISSING, JOURNALED].map(|case| {
+        Case::skipped(
+            case,
+            "the staged ck-basal is a production build without run journal evidence",
+        )
+    })
+}
+
 fn boards_present(value: &Value) -> bool {
     value["boards"].as_array().is_some_and(|boards| {
         !boards.is_empty()
@@ -29,7 +42,7 @@ fn read_journaled(flow: &Flow, install_id: &str, run: &Run, calls: &[Call]) -> b
 }
 
 pub(super) async fn run(rig: &Rig, flow: &Flow) -> Vec<Case> {
-    let mut negative = Case::new("board.read: missing board_read is refused by basal at install");
+    let mut negative = Case::new(MISSING);
     let mut manifest = flow.manifest_value();
     manifest.as_object_mut().unwrap().remove("board_read");
     let missing = Flow {
@@ -52,8 +65,7 @@ pub(super) async fn run(rig: &Rig, flow: &Flow) -> Vec<Case> {
             && rig.basal.runs(&flow.id).is_ok_and(|runs| runs.is_empty()),
         json!({"basal_flow":rig.basal.flow_enabled(&flow.id),"basal_runs":rig.basal.runs(&flow.id).map(|r|r.len())}));
 
-    let mut positive =
-        Case::new("board.read: approved global audience reads live boards with a journaled stamp");
+    let mut positive = Case::new(JOURNALED);
     if install_with_route(
         rig,
         &mut positive,

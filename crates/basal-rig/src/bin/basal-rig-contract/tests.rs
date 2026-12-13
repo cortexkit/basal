@@ -7,6 +7,30 @@ fn refused(code: &str, message: &str) -> Refusal {
     }
 }
 
+#[test]
+fn card_answers_bind_verified_presence_to_the_exact_choice() {
+    let card = json!({"elicitationId":"el_1","requirePresence":true});
+    let mut reply = json!({"ok":true,"elicitation":{
+        "elicitationId":"el_1","state":"answered","answeredChoiceId":"allow",
+        "presence":"verified"
+    }});
+    assert!(card_answered(&reply, &card, "allow"));
+    assert!(!card_answered(&reply, &card, "approve"));
+    reply["elicitation"]["elicitationId"] = json!("el_other");
+    assert!(!card_answered(&reply, &card, "allow"));
+    reply["elicitation"]["elicitationId"] = json!("el_1");
+    reply["elicitation"]
+        .as_object_mut()
+        .unwrap()
+        .remove("presence");
+    assert!(!card_answered(&reply, &card, "allow"));
+    for choice in ["decline", "deny"] {
+        assert!(!needs_presence(&card, choice));
+        reply["elicitation"]["answeredChoiceId"] = json!(choice);
+        assert!(card_answered(&reply, &card, choice));
+    }
+}
+
 #[tokio::test]
 async fn hire_retries_bind_busy_but_keeps_placement_taken() {
     let conflict = refused("placement_taken", "the project already has a head");
