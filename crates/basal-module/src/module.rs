@@ -80,6 +80,7 @@ pub struct Module {
     pub fatal: Fatal,
     pub(crate) event_reader: Mutex<Option<crate::events::Reader>>,
     pub(crate) catalog_worker: Mutex<Option<crate::catalog_consumer::Worker>>,
+    pub(crate) catalog_use_worker: Mutex<Option<basal_core::catalog_use::Worker>>,
     pub(crate) catalog_findings: Arc<Mutex<crate::catalog_consumer::Findings>>,
     /// The `agent-data/v1` participant Entorhinal moves agents through.
     pub agent_data: crate::agent_data::AgentData,
@@ -325,6 +326,7 @@ impl Module {
             fatal,
             event_reader: Mutex::new(None),
             catalog_worker: Mutex::new(None),
+            catalog_use_worker: Mutex::new(None),
             catalog_findings: Arc::default(),
             agent_data,
             decisions,
@@ -570,6 +572,7 @@ impl Module {
             .unwrap_or_else(|p| p.into_inner())
             .take();
         let catalog_card_worker = basal_proto::util::lock(&self.catalog_card_worker).take();
+        let catalog_use_worker = basal_proto::util::lock(&self.catalog_use_worker).take();
         let engine = self.engine.clone();
         let pool = self.pool.clone();
         let codemode_pool = self.codemode_pool.clone();
@@ -588,6 +591,7 @@ impl Module {
             pool.stop();
             drop(event_reader);
             drop(catalog_worker);
+            drop(catalog_use_worker);
             drop(catalog_card_worker);
             if let Err(error) = codemode.stop() {
                 // Cancellation still kills workers and joins their drivers
