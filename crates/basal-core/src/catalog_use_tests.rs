@@ -1,6 +1,7 @@
 use super::{test_support::Call, *};
+use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     path::PathBuf,
     sync::{Mutex, mpsc},
 };
@@ -10,37 +11,82 @@ const ITEM: &str = "@example/flow";
 const COMPUTER: &str = "source";
 
 #[derive(Default)]
-struct Computer {
-    floor: i64,
-    entries: BTreeMap<(String, User), (i64, bool)>,
+struct Peer {
+    residence: BTreeMap<String, String>,
+    incarnations: BTreeMap<String, String>,
+    entries: BTreeMap<(String, User), String>,
+    replies: BTreeMap<String, UseReply>,
 }
 
-impl Computer {
-    fn apply(&mut self, call: &Call) {
+impl Peer {
+    fn apply(&mut self, call: &Call) -> Result<UseReply, WireError> {
+        let (key, users, uses) = match call {
+            Call::Set(request) | Call::Clear(request) => (
+                &request.request_key,
+                std::slice::from_ref(&request.report.user),
+                std::slice::from_ref(&request.report),
+            ),
+            Call::Sync(request) => (&request.request_key, &request.users[..], &request.uses[..]),
+        };
+        if let Some(reply) = self.replies.get(key) {
+            return Ok(reply.clone());
+        }
+        if users.iter().any(|User::Agent { id }| {
+            self.residence.get(id).map(String::as_str) != Some(identity(call).0)
+        }) {
+            return Err(refusal("use_user_not_resident"));
+        }
+        if !matches!(call, Call::Clear(_))
+            && uses.iter().any(|entry| {
+                self.incarnations
+                    .get(&entry.package.package)
+                    .is_some_and(|current| current != &entry.package.incarnation)
+            })
+        {
+            return Err(refusal("use_stale"));
+        }
         match call {
             Call::Set(request) | Call::Clear(request) => {
                 let key = (
                     request.report.package.package.clone(),
                     request.report.user.clone(),
                 );
-                let rev = request.use_rev;
-                if rev >= self.floor && self.entries.get(&key).is_none_or(|(last, _)| rev >= *last)
-                {
+                if matches!(call, Call::Set(_)) {
                     self.entries
-                        .insert(key, (rev, matches!(call, Call::Set(_))));
+                        .insert(key, request.report.package.incarnation.clone());
+                } else if self.entries.get(&key) == Some(&request.report.package.incarnation) {
+                    self.entries.remove(&key);
                 }
             }
-            Call::Sync(request) if request.use_rev >= self.floor => {
-                self.floor = request.use_rev;
-                self.entries.retain(|_, (rev, _)| *rev > request.use_rev);
+            Call::Sync(request) => {
+                self.entries.retain(|(package, user), incarnation| {
+                    !request.users.contains(user)
+                        || !request.seen.iter().any(|seen| {
+                            &seen.package == package && &seen.incarnation == incarnation
+                        })
+                });
                 for entry in &request.uses {
-                    self.entries
-                        .entry((entry.package.package.clone(), entry.user.clone()))
-                        .or_insert((request.use_rev, true));
+                    self.entries.insert(
+                        (entry.package.package.clone(), entry.user.clone()),
+                        entry.package.incarnation.clone(),
+                    );
                 }
             }
-            Call::Sync(_) => {}
         }
+        let reply = UseReply {
+            generation: 1,
+            incarnation: "fixture-incarnation".into(),
+            noop: false,
+        };
+        self.replies.insert(key.clone(), reply.clone());
+        Ok(reply)
+    }
+}
+
+fn refusal(code: &str) -> WireError {
+    WireError::Refused {
+        code: code.into(),
+        message: "fixture refusal".into(),
     }
 }
 
@@ -57,7 +103,7 @@ type Hook = Box<dyn FnOnce(&Call) -> Result<(), WireError> + Send>;
 
 #[derive(Default)]
 pub(crate) struct Index {
-    computers: Mutex<BTreeMap<String, Computer>>,
+    peer: Mutex<Peer>,
     calls: Mutex<Vec<Call>>,
     before_delivery: Mutex<Option<Hook>>,
 }
@@ -68,21 +114,19 @@ impl Index {
         if let Some(hook) = hook {
             hook(call)?;
         }
-        self.deliver(call);
-        Ok(UseReply {
-            generation: 1,
-            incarnation: "first".into(),
-            noop: false,
-        })
+        self.deliver(call)
     }
 
-    fn deliver(&self, call: &Call) {
-        self.computers
+    fn deliver(&self, call: &Call) -> Result<UseReply, WireError> {
+        self.peer.lock().unwrap().apply(call)
+    }
+
+    pub(crate) fn reside(&self, computer: &str, agent: &str) {
+        self.peer
             .lock()
             .unwrap()
-            .entry(identity(call).0.into())
-            .or_default()
-            .apply(call);
+            .residence
+            .insert(agent.into(), computer.into());
     }
 
     pub(crate) fn take_calls(&self) -> Vec<Call> {
@@ -91,12 +135,7 @@ impl Index {
 
     pub(crate) fn contains(&self, package: &str, agent: &str) -> bool {
         let key = (package.into(), User::Agent { id: agent.into() });
-        self.computers.lock().unwrap().values().any(|computer| {
-            computer
-                .entries
-                .get(&key)
-                .is_some_and(|(_, present)| *present)
-        })
+        self.peer.lock().unwrap().entries.contains_key(&key)
     }
 
     pub(crate) fn drain(&self, store: &Store, computer_id: &str) {
@@ -125,6 +164,18 @@ impl Index {
 }
 
 impl Client for Index {
+    fn resident_agents(&self, computer: &str) -> Result<BTreeSet<String>, WireError> {
+        Ok(self
+            .peer
+            .lock()
+            .unwrap()
+            .residence
+            .iter()
+            .filter(|&(_, location)| location == computer)
+            .map(|(agent, _)| agent.clone())
+            .collect())
+    }
+
     fn use_set(&self, request: &UseMutation) -> Result<UseReply, WireError> {
         self.request(Call::Set(request.clone()))
     }
@@ -213,12 +264,20 @@ fn alice() -> Use {
     }
 }
 
+fn local_index() -> Index {
+    let index = Index::default();
+    for agent in ["alice", "bob", "off", "intent"] {
+        index.reside(COMPUTER, agent);
+    }
+    index
+}
+
 #[test]
 fn queued_revisions_are_sent_in_order_across_reopen() {
     let f = Fixture::new("order");
     let store = f.open();
     install(&store);
-    let index = Index::default();
+    let index = local_index();
     let mut sender = Sender::new(&store, &index, COMPUTER);
     use_change(&store, "alice", Change::Set);
     use_change(&store, "alice", Change::Clear);
@@ -254,7 +313,7 @@ fn restart_after_claim_recovers_without_resending() {
     let f = Fixture::new("claim-crash");
     let store = f.open();
     install(&store);
-    let index = Index::default();
+    let index = local_index();
     use_change(&store, "alice", Change::Set);
     let (change, request) = Sender::new(&store, &index, COMPUTER)
         .claim()
@@ -274,16 +333,18 @@ fn restart_after_claim_recovers_without_resending() {
 }
 
 #[test]
-fn lost_set_followed_by_remove_is_not_replayed_even_if_delivered_after_sync() {
+fn a_committed_set_with_a_lost_reply_is_not_applied_twice() {
     let f = Fixture::new("lost-set");
     let store = f.open();
     install(&store);
-    let index = Index::default();
-    let mut sender = Sender::new(&store, &index, COMPUTER);
+    let index = Arc::new(local_index());
+    let mut sender = Sender::new(&store, index.as_ref(), COMPUTER);
     use_change(&store, "alice", Change::Set);
     index.before({
         let store = store.clone();
-        move |_| {
+        let index = index.clone();
+        move |call| {
+            index.deliver(call).unwrap();
             use_change(&store, "alice", Change::Clear);
             Err(WireError::TimedOut(LOST.into()))
         }
@@ -293,9 +354,43 @@ fn lost_set_followed_by_remove_is_not_replayed_even_if_delivered_after_sync() {
     while sender.step().unwrap() {}
     let calls = assert_order(&index, &[(COMPUTER, 1, "set"), (COMPUTER, 2, "sync")]);
     assert!(matches!(&calls[1], Call::Sync(sync) if sync.uses.is_empty()));
-    index.deliver(&calls[0]);
+    index.deliver(&calls[0]).unwrap();
     assert!(!index.contains(ITEM, "alice"));
     assert_eq!(state(&store), (2, 2, false, 0));
+}
+
+#[test]
+fn delayed_repair_clears_a_set_that_first_arrives_after_the_empty_sync() {
+    let f = Fixture::new("late-first-delivery");
+    let store = f.open();
+    install(&store);
+    let index = local_index();
+    let mut sender = Sender::new(&store, &index, COMPUTER);
+    use_change(&store, "alice", Change::Set);
+    index.before(|_| Err(WireError::TimedOut(LOST.into())));
+    assert!(sender.step().unwrap());
+    use_change(&store, "alice", Change::Clear);
+    assert!(sender.step().unwrap());
+    let calls = assert_order(&index, &[(COMPUTER, 1, "set"), (COMPUTER, 2, "sync")]);
+    let Call::Sync(empty) = &calls[1] else {
+        panic!("expected sync")
+    };
+    assert!(empty.uses.is_empty());
+    index.deliver(&calls[0]).unwrap();
+    assert!(index.contains(ITEM, "alice"));
+
+    let follow_up = Instant::now() + REPAIR_DELAY;
+    assert!(!sender.step().unwrap());
+    assert!(sender.step_at(follow_up).unwrap());
+    let repair = assert_order(&index, &[(COMPUTER, 2, "sync")]);
+    let Call::Sync(repair) = &repair[0] else {
+        panic!("expected sync")
+    };
+    assert_eq!(repair.seen, [alice().package]);
+    assert!(repair.uses.is_empty());
+    assert_ne!(repair.request_key, empty.request_key);
+    assert!(!index.contains(ITEM, "alice"));
+    assert!(!sender.step_at(follow_up).unwrap());
 }
 
 #[test]
@@ -303,7 +398,7 @@ fn lost_clear_and_failed_sync_are_reconciled_without_replaying_clear() {
     let f = Fixture::new("lost-clear");
     let store = f.open();
     install(&store);
-    let index = Index::default();
+    let index = local_index();
     let mut sender = Sender::new(&store, &index, COMPUTER);
     use_change(&store, "alice", Change::Set);
     while sender.step().unwrap() {}
@@ -319,13 +414,17 @@ fn lost_clear_and_failed_sync_are_reconciled_without_replaying_clear() {
     assert!(index.contains(ITEM, "alice"));
     assert_eq!(state(&store), (2, 1, true, 0));
     while sender.step().unwrap() {}
-    assert_order(
+    let calls = assert_order(
         &index,
         &[
             (COMPUTER, 2, "clear"),
             (COMPUTER, 2, "sync"),
             (COMPUTER, 2, "sync"),
         ],
+    );
+    assert_eq!(
+        calls[1], calls[2],
+        "retry must keep its request key and body"
     );
     assert!(!index.contains(ITEM, "alice"));
 }
@@ -335,7 +434,7 @@ fn old_snapshot_cannot_consume_a_removal_committed_during_sync() {
     let f = Fixture::new("snapshot-race");
     let store = f.open();
     install(&store);
-    let index = Index::default();
+    let index = local_index();
     let mut sender = Sender::new(&store, &index, COMPUTER);
     use_change(&store, "alice", Change::Set);
     use_change(&store, "off", Change::Set);
@@ -371,7 +470,38 @@ fn old_snapshot_cannot_consume_a_removal_committed_during_sync() {
 }
 
 #[test]
-fn delayed_approval_cannot_override_newer_clear_and_revisions_are_per_computer() {
+fn unanswered_sync_retries_the_same_snapshot_before_newer_inventory() {
+    let f = Fixture::new("unanswered-sync");
+    let store = f.open();
+    install(&store);
+    let index = local_index();
+    let mut sender = Sender::new(&store, &index, COMPUTER);
+    use_change(&store, "alice", Change::Set);
+    store.write(request_sync).unwrap();
+    index.before({
+        let store = store.clone();
+        move |_| {
+            use_change(&store, "alice", Change::Clear);
+            Err(WireError::TimedOut(LOST.into()))
+        }
+    });
+    assert!(sender.step().is_err());
+    while sender.step().unwrap() {}
+    let calls = assert_order(
+        &index,
+        &[
+            (COMPUTER, 2, "sync"),
+            (COMPUTER, 2, "sync"),
+            (COMPUTER, 3, "sync"),
+        ],
+    );
+    assert_eq!(calls[0], calls[1]);
+    index.deliver(&calls[0]).unwrap();
+    assert!(!index.contains(ITEM, "alice"));
+}
+
+#[test]
+fn residence_move_keeps_the_destination_set_after_a_higher_revision_source_clear() {
     let f = Fixture::new("computer-floor");
     let store = f.open();
     install(&store);
@@ -381,17 +511,17 @@ fn delayed_approval_cannot_override_newer_clear_and_revisions_are_per_computer()
             Ok(())
         })
         .unwrap();
-    let index = Index::default();
+    let index = local_index();
     let mut source = Sender::new(&store, &index, COMPUTER);
     use_change(&store, "alice", Change::Set);
     use_change(&store, "alice", Change::Clear);
     assert!(source.step().unwrap());
     assert!(source.step().unwrap());
-    let calls = assert_order(&index, &[(COMPUTER, 899, "set"), (COMPUTER, 900, "clear")]);
-    index.deliver(&calls[0]);
+    let old = assert_order(&index, &[(COMPUTER, 899, "set"), (COMPUTER, 900, "clear")]);
     assert!(!index.contains(ITEM, "alice"));
 
     let destination = Fixture::new("destination");
+    index.reside("destination", "alice");
     let store = destination.open();
     install(&store);
     store
@@ -404,12 +534,244 @@ fn delayed_approval_cannot_override_newer_clear_and_revisions_are_per_computer()
     assert!(Sender::new(&store, &index, "destination").step().unwrap());
     assert_order(&index, &[("destination", 40, "set")]);
     assert!(index.contains(ITEM, "alice"));
+    let Call::Clear(late) = &old[1] else {
+        panic!("expected source clear")
+    };
+    let mut late = late.clone();
+    late.request_key = "not-seen-before".into();
+    assert_eq!(
+        index.use_clear(&late).unwrap_err().refusal_code(),
+        Some("use_user_not_resident")
+    );
+    assert_order(&index, &[(COMPUTER, 900, "clear")]);
     while source.step().unwrap() {}
-    assert_order(&index, &[(COMPUTER, 900, "sync")]);
+    let calls = assert_order(&index, &[(COMPUTER, 900, "sync")]);
+    assert!(matches!(&calls[0], Call::Sync(sync) if !sync.users.contains(&alice().user)));
     assert!(
         index.contains(ITEM, "alice"),
         "source sync must leave the destination alone"
     );
+}
+
+#[test]
+fn stale_mutation_and_wrong_residence_sync_are_not_retried() {
+    let f = Fixture::new("final-refusals");
+    let store = f.open();
+    install(&store);
+    let index = local_index();
+    index
+        .peer
+        .lock()
+        .unwrap()
+        .incarnations
+        .insert(ITEM.into(), "new".into());
+    let mut sender = Sender::new(&store, &index, COMPUTER);
+    use_change(&store, "alice", Change::Set);
+    assert!(sender.step().unwrap());
+    assert_eq!(state(&store), (1, 0, false, 0));
+
+    index.before(|_| Err(refusal("use_user_not_resident")));
+    assert!(sender.step().unwrap());
+    assert!(!sender.step_at(Instant::now() + REPAIR_DELAY).unwrap());
+    assert_order(&index, &[(COMPUTER, 1, "set"), (COMPUTER, 1, "sync")]);
+    assert!(!index.contains(ITEM, "alice"));
+}
+
+#[test]
+fn split_syncs_do_not_omit_uses_for_the_package_and_users_they_cover() {
+    let package = |name: &str| PackageIncarnation {
+        package: name.into(),
+        incarnation: "first".into(),
+    };
+    let users: Vec<_> = (0..257)
+        .map(|id| User::Agent {
+            id: format!("agent{id:03}"),
+        })
+        .collect();
+    let seen = vec![package("@example/first"), package("@example/second")];
+    let mut uses: Vec<_> = users
+        .iter()
+        .map(|user| Use {
+            package: seen[0].clone(),
+            user: user.clone(),
+        })
+        .collect();
+    uses.push(Use {
+        package: seen[1].clone(),
+        user: users[256].clone(),
+    });
+    let snapshot = UseSync {
+        owner: Owner::Basal,
+        computer_id: COMPUTER.into(),
+        use_rev: 1,
+        request_key: String::new(),
+        seen,
+        users,
+        uses: uses.clone(),
+    };
+    let batches = snapshot.batches();
+    assert_eq!(batches.len(), 4);
+    assert!(
+        batches
+            .iter()
+            .all(|batch| batch.uses.len() <= UseSync::MAX_USES)
+    );
+    assert_eq!(
+        batches
+            .into_iter()
+            .flat_map(|batch| batch.uses)
+            .collect::<Vec<_>>(),
+        uses
+    );
+}
+
+type ScriptedCall = (&'static str, &'static str, Value, Result<Value, WireError>);
+
+struct Routes(Mutex<VecDeque<ScriptedCall>>);
+
+impl Transport for Routes {
+    fn catalog(&self) -> Result<Value, WireError> {
+        panic!("use-index calls do not read the daemon catalog")
+    }
+
+    fn management(&self, _: &str, _: &str, _: Value) -> Result<Value, WireError> {
+        panic!("use-index calls need a deadline")
+    }
+
+    fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
+        panic!("use-index calls use the management surface")
+    }
+
+    fn management_with_timeout(
+        &self,
+        module: &str,
+        method: &str,
+        params: Value,
+        deadline: Duration,
+    ) -> Result<Value, WireError> {
+        let (expected_module, expected_method, expected_params, reply) =
+            self.0.lock().unwrap().pop_front().unwrap();
+        assert_eq!(
+            (module, method, params),
+            (expected_module, expected_method, expected_params)
+        );
+        assert!(deadline < REPAIR_DELAY);
+        reply
+    }
+}
+
+#[test]
+fn entorhinal_client_matches_the_served_use_vectors() {
+    // Entorhinal catalog-use-v1.1 served cases: write, clear, noop and wrong-residence.
+    let id = "agent_0000000000000042";
+    let user = json!({"kind":"agent","id":id});
+    let single = |key| json!({"incarnation":"initial","owner":"basal","package":"@example/catalog-use","request_key":key,"user":user});
+    let sync = |key| json!({"owner":"basal","request_key":key,"seen":[{"incarnation":"initial","package":"@example/catalog-use"}],"users":[user],"uses":[{"incarnation":"initial","package":"@example/catalog-use","user":user}]});
+    let mut remote = sync("remote");
+    remote["uses"] = json!([]);
+    let refused = WireError::RefusedDetails {
+        code: "use_user_not_resident".into(),
+        message: "some users are not resident on this computer".into(),
+        detail: json!({"users":[user]}),
+    };
+    let reply = |generation, noop| {
+        Ok(json!({"generation":generation,"incarnation":"fixture-incarnation","noop":noop}))
+    };
+    let routes = Arc::new(Routes(Mutex::new(VecDeque::from([
+        (
+            "entorhinal",
+            "catalog.use_set",
+            single("set"),
+            reply(5, false),
+        ),
+        (
+            "entorhinal",
+            "catalog.use_sync",
+            sync("sync-noop"),
+            reply(5, true),
+        ),
+        (
+            "entorhinal",
+            "catalog.use_clear",
+            single("clear"),
+            reply(7, false),
+        ),
+        (
+            "entorhinal",
+            "catalog.use_sync",
+            remote,
+            Err(refused.clone()),
+        ),
+    ]))));
+    let client = EntorhinalClient(routes.clone());
+    let report = Use {
+        package: PackageIncarnation {
+            package: "@example/catalog-use".into(),
+            incarnation: "initial".into(),
+        },
+        user: User::Agent { id: id.into() },
+    };
+    let mut request = UseMutation {
+        owner: Owner::Basal,
+        computer_id: COMPUTER.into(),
+        use_rev: 899,
+        request_key: "set".into(),
+        report: report.clone(),
+    };
+    assert_eq!(
+        client.use_set(&request).unwrap(),
+        UseReply {
+            generation: 5,
+            incarnation: "fixture-incarnation".into(),
+            noop: false
+        }
+    );
+    let mut request_sync = UseSync {
+        owner: Owner::Basal,
+        computer_id: COMPUTER.into(),
+        use_rev: 899,
+        request_key: "sync-noop".into(),
+        seen: vec![report.package.clone()],
+        users: vec![report.user.clone()],
+        uses: vec![report],
+    };
+    assert!(client.use_sync(&request_sync).unwrap().noop);
+    request.use_rev = 900;
+    request.request_key = "clear".into();
+    assert_eq!(client.use_clear(&request).unwrap().generation, 7);
+    request_sync.request_key = "remote".into();
+    request_sync.uses.clear();
+    assert_eq!(client.use_sync(&request_sync), Err(refused));
+    assert!(routes.0.lock().unwrap().is_empty());
+}
+
+#[test]
+fn entorhinal_client_reads_only_live_residents_across_agent_list_pages() {
+    let agent = |id, computer, state| json!({"agent_id":id,"residence":{"machine_id":computer},"residence_state":state});
+    let routes = Arc::new(Routes(Mutex::new(VecDeque::from([
+        (
+            "prefrontal",
+            "agent.list",
+            json!({}),
+            Ok(
+                json!({"agents":[agent("alice", COMPUTER, "live"), agent("away", "destination", "live")],"next_cursor":"second"}),
+            ),
+        ),
+        (
+            "prefrontal",
+            "agent.list",
+            json!({"cursor":"second"}),
+            Ok(
+                json!({"agents":[agent("bob", COMPUTER, "live"), agent("moving", COMPUTER, "moving")]}),
+            ),
+        ),
+    ]))));
+    let client = EntorhinalClient(routes.clone());
+    assert_eq!(
+        client.resident_agents(COMPUTER).unwrap(),
+        BTreeSet::from(["alice".into(), "bob".into()])
+    );
+    assert!(routes.0.lock().unwrap().is_empty());
 }
 
 #[test]

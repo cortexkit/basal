@@ -588,7 +588,7 @@ const OPEN_RETRY: Duration = Duration::from_secs(10);
 
 /// Opens the store and starts the module on its own thread: opening can wait
 /// for an exiting predecessor's lease, and HELLO_ACK must not wait with it.
-fn start(path: PathBuf, handler: &BasalHandler) {
+fn start(path: PathBuf, machine_id: Option<String>, handler: &BasalHandler) {
     let mut startup = lock(&handler.startup);
     let BasalHandler {
         configure,
@@ -656,6 +656,19 @@ fn start(path: PathBuf, handler: &BasalHandler) {
                         Some(catalog.wake()),
                     ));
                     *lock(&module.catalog_worker) = Some(catalog);
+                    if let Some(machine_id) = machine_id.filter(|id| !id.is_empty()) {
+                        match module
+                            .rt
+                            .start_catalog_use(module.flow_transport.clone(), machine_id)
+                        {
+                            Ok(worker) => *lock(&module.catalog_use_worker) = Some(worker),
+                            Err(error) => {
+                                tracing::error!(target: "catalog_use", %error, "starting use-index delivery")
+                            }
+                        }
+                    } else {
+                        tracing::warn!(target: "catalog_use", "use-index delivery needs the daemon's machine ID");
+                    }
                 }
                 module.install_settings = install_settings;
                 let module = Arc::new(module);
@@ -914,7 +927,7 @@ impl ModuleHandler for BasalHandler {
             return;
         }
         match store_path(ack) {
-            Ok(path) => start(path, self),
+            Ok(path) => start(path, ack.machine_id.clone(), self),
             Err(e) => {
                 tracing::error!(target: "store", "{e}");
                 *lock(&self.phase) = Phase::Failed(e);
@@ -1018,7 +1031,10 @@ mod startup_tests {
     use super::*;
     use basal_host::transport::{Transport, WireError};
 
-    struct InstallTargetPeer(tokio::sync::mpsc::UnboundedSender<()>);
+    struct InstallTargetPeer {
+        reads: tokio::sync::mpsc::UnboundedSender<()>,
+        syncs: tokio::sync::mpsc::UnboundedSender<Value>,
+    }
 
     impl Transport for InstallTargetPeer {
         fn catalog(&self) -> Result<Value, WireError> {
@@ -1027,12 +1043,35 @@ mod startup_tests {
 
         fn management(&self, module: &str, method: &str, _: Value) -> Result<Value, WireError> {
             if (module, method) == ("entorhinal", "catalog.install_generation") {
-                let _ = self.0.send(());
+                let _ = self.reads.send(());
                 return Ok(json!({"generation":0,"ready":[],"active":null,"locked":[]}));
             }
             Err(WireError::NeverSent(format!(
                 "no stand-in for {module}.{method}"
             )))
+        }
+
+        fn management_with_timeout(
+            &self,
+            module: &str,
+            method: &str,
+            params: Value,
+            _: Duration,
+        ) -> Result<Value, WireError> {
+            match (module, method) {
+                ("prefrontal", "agent.list") => Ok(json!({"agents":[{
+                    "agent_id":"agent_0000000000000042",
+                    "residence":{"machine_id":"local"},
+                    "residence_state":"live"
+                }]})),
+                ("entorhinal", "catalog.use_sync") => {
+                    let _ = self.syncs.send(params);
+                    Ok(json!({"generation":0,"incarnation":"fixture","noop":true}))
+                }
+                _ => Err(WireError::NeverSent(format!(
+                    "no stand-in for {module}.{method}"
+                ))),
+            }
         }
 
         fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
@@ -1044,7 +1083,8 @@ mod startup_tests {
     async fn serve_starts_catalog_consumer_and_reads_install_target() {
         let dir = basal_testkit::harness::scratch("serve-catalog-consumer");
         let (reads, mut read) = tokio::sync::mpsc::unbounded_channel();
-        let transport = Arc::new(InstallTargetPeer(reads));
+        let (syncs, mut sync) = tokio::sync::mpsc::unbounded_channel();
+        let transport = Arc::new(InstallTargetPeer { reads, syncs });
         let hosts_transport = transport.clone();
         let handler = BasalHandler::new(
             Box::new(|path| {
@@ -1069,13 +1109,20 @@ mod startup_tests {
             }),
         )
         .with_event_reader(transport);
-        start(dir.join("store.db"), &handler);
+        start(dir.join("store.db"), Some("local".into()), &handler);
         let first = tokio::time::timeout(Duration::from_secs(5), read.recv()).await;
+        let first_sync = tokio::time::timeout(Duration::from_secs(5), sync.recv()).await;
         handler.shutdown().await;
         std::fs::remove_dir_all(dir).unwrap();
         assert_eq!(
             first.expect("consumer must request the install target"),
             Some(())
+        );
+        assert_eq!(
+            first_sync
+                .expect("catalog use worker must sync after startup")
+                .unwrap()["users"],
+            json!([{"kind":"agent","id":"agent_0000000000000042"}])
         );
     }
 }

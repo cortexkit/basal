@@ -156,6 +156,7 @@ fn catalog_index_clears_on_turn_off_move_out_and_detach_and_refreshes_after_move
     let source = runtime();
     let rt = &source.rt;
     let index = Index::default();
+    index.reside("source", AGENT);
     let expect = |calls: &[(&str, i64, &str)]| {
         assert_eq!(
             index.take_calls().iter().map(identity).collect::<Vec<_>>(),
@@ -188,6 +189,7 @@ fn catalog_index_clears_on_turn_off_move_out_and_detach_and_refreshes_after_move
     let destination = runtime();
     let rt = &destination.rt;
     roots(rt, 1, Some((1, 1, false)));
+    index.reside("destination", AGENT);
     let arriving = rt.clone();
     index.before(move |call| {
         assert!(matches!(call, Call::Sync(sync) if sync.use_rev == 0 && sync.uses.is_empty()));

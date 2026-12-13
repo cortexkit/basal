@@ -1,16 +1,19 @@
 //! Catalog use-index requests and the durable queue of local use changes.
 
-use basal_host::transport::WireError;
+use basal_host::{
+    catalog_consumer,
+    transport::{Transport, WireError},
+};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::{CoreError, Store};
@@ -44,7 +47,9 @@ pub struct Use {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct UseMutation {
     pub owner: Owner,
+    #[serde(skip)]
     pub computer_id: String,
+    #[serde(skip)]
     pub use_rev: i64,
     pub request_key: String,
     #[serde(flatten)]
@@ -54,7 +59,9 @@ pub struct UseMutation {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct UseSync {
     pub owner: Owner,
+    #[serde(skip)]
     pub computer_id: String,
+    #[serde(skip)]
     pub use_rev: i64,
     pub request_key: String,
     pub seen: Vec<PackageIncarnation>,
@@ -64,6 +71,36 @@ pub struct UseSync {
 
 impl UseSync {
     pub const MAX_USES: usize = 256;
+
+    fn batches(self) -> Vec<Self> {
+        if self.uses.len() <= Self::MAX_USES {
+            return vec![self];
+        }
+        let mut batches = Vec::new();
+        // A batch must include every use for each selected (package, user).
+        // Truncating uses while keeping seen and users would delete live rows.
+        for package in &self.seen {
+            for users in self.users.chunks(Self::MAX_USES) {
+                batches.push(Self {
+                    owner: self.owner,
+                    computer_id: self.computer_id.clone(),
+                    use_rev: self.use_rev,
+                    request_key: String::new(),
+                    seen: vec![package.clone()],
+                    users: users.to_vec(),
+                    uses: self
+                        .uses
+                        .iter()
+                        .filter(|entry| {
+                            &entry.package == package && users.binary_search(&entry.user).is_ok()
+                        })
+                        .cloned()
+                        .collect(),
+                });
+            }
+        }
+        batches
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -74,9 +111,48 @@ pub struct UseReply {
 }
 
 pub trait Client: Send + Sync {
+    fn resident_agents(&self, computer: &str) -> Result<BTreeSet<String>, WireError>;
     fn use_set(&self, request: &UseMutation) -> Result<UseReply, WireError>;
     fn use_clear(&self, request: &UseMutation) -> Result<UseReply, WireError>;
     fn use_sync(&self, request: &UseSync) -> Result<UseReply, WireError>;
+}
+
+const ROUTE_DEADLINE: Duration = Duration::from_secs(5);
+const REPAIR_DELAY: Duration = Duration::from_secs(10);
+
+pub struct EntorhinalClient(pub Arc<dyn Transport>);
+
+impl EntorhinalClient {
+    fn call(&self, method: &str, request: &impl Serialize) -> Result<UseReply, WireError> {
+        let params = serde_json::to_value(request)
+            .map_err(|error| WireError::NeverSent(format!("{method}: {error}")))?;
+        let reply = self.0.management_with_timeout(
+            catalog_consumer::MODULE,
+            method,
+            params,
+            ROUTE_DEADLINE,
+        )?;
+        serde_json::from_value(reply)
+            .map_err(|error| WireError::Unreadable(format!("{method}: {error}")))
+    }
+}
+
+impl Client for EntorhinalClient {
+    fn resident_agents(&self, computer: &str) -> Result<BTreeSet<String>, WireError> {
+        catalog_consumer::resident_agents(self.0.as_ref(), computer, ROUTE_DEADLINE)
+    }
+
+    fn use_set(&self, request: &UseMutation) -> Result<UseReply, WireError> {
+        self.call("catalog.use_set", request)
+    }
+
+    fn use_clear(&self, request: &UseMutation) -> Result<UseReply, WireError> {
+        self.call("catalog.use_clear", request)
+    }
+
+    fn use_sync(&self, request: &UseSync) -> Result<UseReply, WireError> {
+        self.call("catalog.use_sync", request)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +211,8 @@ impl Worker {
         client: Arc<dyn Client>,
         computer_id: String,
     ) -> crate::Result<Self> {
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).map_err(|error| CoreError::Unavailable(error.to_string()))?;
         if store.catalog_use_sender.swap(true, Ordering::AcqRel) {
             return Err(CoreError::Invalid(
                 "catalog use sender is already running".into(),
@@ -145,7 +223,7 @@ impl Worker {
         let stop = stopped.clone();
         let thread = thread::Builder::new()
             .name("catalog-use".into())
-            .spawn(move || run(registration, client.as_ref(), &computer_id, &stop))
+            .spawn(move || run(registration, client.as_ref(), &computer_id, &stop, nonce))
             .map_err(|error| {
                 CoreError::Unavailable(format!("starting catalog use sender: {error}"))
             })?;
@@ -174,8 +252,18 @@ impl Drop for Registration {
     }
 }
 
-fn run(registration: Registration, client: &dyn Client, computer_id: &str, stop: &AtomicBool) {
+fn run(
+    registration: Registration,
+    client: &dyn Client,
+    computer_id: &str,
+    stop: &AtomicBool,
+    nonce: [u8; 16],
+) {
     let mut sender = Sender::new(&registration.0, client, computer_id);
+    sender.nonce = nonce;
+    // The previous process may have exited after its immediate repair but
+    // before its delayed repair. Repeat the inventory once after startup.
+    sender.startup_repair = Some(Instant::now() + REPAIR_DELAY);
     let idle = Duration::from_millis(250);
     let mut delay = idle;
     while !stop.load(Ordering::Acquire) {
@@ -200,6 +288,23 @@ struct Sender<'a> {
     client: &'a dyn Client,
     computer_id: &'a str,
     startup_sync: bool,
+    startup_repair: Option<Instant>,
+    repairs: BTreeMap<String, (Instant, i64)>,
+    sync_in_progress: Option<SyncAttempt>,
+    nonce: [u8; 16],
+}
+
+enum SyncKind {
+    Inventory,
+    StartupRepair,
+    MutationRepair(String, i64),
+}
+
+struct SyncAttempt {
+    kind: SyncKind,
+    rev: i64,
+    batches: VecDeque<UseSync>,
+    answered: bool,
 }
 
 impl<'a> Sender<'a> {
@@ -209,10 +314,21 @@ impl<'a> Sender<'a> {
             client,
             computer_id,
             startup_sync: true,
+            startup_repair: None,
+            repairs: BTreeMap::new(),
+            sync_in_progress: None,
+            nonce: [0; 16],
         }
     }
 
     fn step(&mut self) -> crate::Result<bool> {
+        self.step_at(Instant::now())
+    }
+
+    fn step_at(&mut self, now: Instant) -> crate::Result<bool> {
+        if self.sync_in_progress.is_some() {
+            return self.resume_sync();
+        }
         let (dirty, pending) = self.store.read(|conn| {
             Ok(conn.query_row(
                 "SELECT use_dirty,EXISTS(SELECT 1 FROM catalog_use_calls) FROM catalog_generation",
@@ -230,23 +346,31 @@ impl<'a> Sender<'a> {
             };
             match result {
                 Ok(_) => self.finish_mutation(request.use_rev)?,
-                // Reconcile rather than sending the mutation again, even if
-                // the peer says it refused the request.
+                Err(error) if final_refusal(&error) => self.finish_mutation(request.use_rev)?,
                 Err(error) => {
+                    // A timed-out call may first reach the peer after the
+                    // immediate sync. Residence fences moves, not late arrivals
+                    // on this computer, so check the package again after a delay.
+                    // A call that lands after both repairs needs the next sync.
+                    if error.unknown_reason().is_some() {
+                        self.repairs.insert(
+                            request.report.package.package,
+                            (Instant::now() + REPAIR_DELAY, request.use_rev),
+                        );
+                    }
                     tracing::debug!(target: "catalog_use", ?error, use_rev = request.use_rev, "reconciling unanswered catalog use mutation")
                 }
             }
             return Ok(true);
         }
         if dirty || pending || self.startup_sync {
-            // Read the inventory and the revision in the same SQLite snapshot.
-            let request = self.store.write(|tx| self.snapshot(tx))?;
-            self.client
-                .use_sync(&request)
-                .map_err(|error| CoreError::Unavailable(format!("catalog use sync: {error:?}")))?;
-            self.finish_sync(request.use_rev)?;
-            self.startup_sync = false;
-            return Ok(true);
+            return self.start_sync(SyncKind::Inventory);
+        }
+        if self.startup_repair.is_some_and(|at| at <= now) {
+            return self.start_sync(SyncKind::StartupRepair);
+        }
+        if let Some((package, (_, rev))) = self.repairs.iter().find(|(_, (at, _))| *at <= now) {
+            return self.start_sync(SyncKind::MutationRepair(package.clone(), *rev));
         }
         Ok(false)
     }
@@ -306,11 +430,100 @@ impl<'a> Sender<'a> {
         })
     }
 
-    fn snapshot(&self, tx: &Transaction<'_>) -> crate::Result<UseSync> {
+    fn start_sync(&mut self, kind: SyncKind) -> crate::Result<bool> {
+        let (package, purpose) = match &kind {
+            SyncKind::Inventory => (None, "inventory".into()),
+            SyncKind::StartupRepair => (None, "startup-repair".into()),
+            SyncKind::MutationRepair(package, rev) => {
+                (Some(package.as_str()), format!("repair:{rev}"))
+            }
+        };
+        // The registry and the use-index routes may block; neither call runs
+        // under a store lock. The peer checks residence again when it commits.
+        let residents = self
+            .client
+            .resident_agents(self.computer_id)
+            .map_err(sync_error)?;
+        let snapshot = self
+            .store
+            .write(|tx| self.snapshot(tx, &residents, package))?;
+        let rev = snapshot.use_rev;
+        let mut batches = VecDeque::new();
+        for mut request in snapshot.batches() {
+            // Delayed checks need a fresh key even if the snapshot did not change.
+            let key = serde_json::to_vec(&(self.nonce, self.computer_id, rev, &purpose, &request))
+                .map_err(|error| CoreError::Invalid(error.to_string()))?;
+            request.request_key = catalog_consumer::sha256(key);
+            batches.push_back(request);
+        }
+        self.sync_in_progress = Some(SyncAttempt {
+            kind,
+            rev,
+            batches,
+            answered: true,
+        });
+        self.resume_sync()
+    }
+
+    fn resume_sync(&mut self) -> crate::Result<bool> {
+        let Some(attempt) = &mut self.sync_in_progress else {
+            return Ok(false);
+        };
+        // Resolve an unanswered batch with the same body and key before sending
+        // newer inventory, or the older request could overwrite the newer one.
+        while let Some(request) = attempt.batches.front() {
+            match self.client.use_sync(request) {
+                Ok(_) => {}
+                Err(error) if final_refusal(&error) => {
+                    tracing::debug!(target: "catalog_use", ?error, "catalog use snapshot no longer current");
+                    attempt.answered = false;
+                }
+                Err(error) => {
+                    if error.refusal_code().is_some() {
+                        // The peer answered; a fresh inventory may fix the refusal.
+                        self.sync_in_progress = None;
+                    }
+                    return Err(sync_error(error));
+                }
+            }
+            attempt.batches.pop_front();
+        }
+        let rev = attempt.rev;
+        let answered = attempt.answered;
+        match &attempt.kind {
+            SyncKind::Inventory => {
+                self.finish_sync(rev, answered)?;
+                self.startup_sync = false;
+            }
+            SyncKind::StartupRepair => self.startup_repair = None,
+            SyncKind::MutationRepair(package, _) => {
+                self.repairs.remove(package);
+            }
+        }
+        self.sync_in_progress = None;
+        Ok(true)
+    }
+
+    fn snapshot(
+        &self,
+        tx: &Transaction<'_>,
+        residents: &BTreeSet<String>,
+        package: Option<&str>,
+    ) -> crate::Result<UseSync> {
         let rev: i64 = tx.query_row("SELECT use_rev FROM catalog_generation", [], |r| r.get(0))?;
         let mut uses = Vec::new();
-        let mut seen = BTreeSet::new();
-        let mut users = BTreeSet::new();
+        let mut installed = tx.prepare(
+            "SELECT DISTINCT item_id,incarnation FROM catalog_installs
+             WHERE installed=1 AND (?1 IS NULL OR item_id=?1) ORDER BY 1,2",
+        )?;
+        let seen = installed
+            .query_map([package], |row| {
+                Ok(PackageIncarnation {
+                    package: row.get(0)?,
+                    incarnation: row.get(1)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut stmt = tx.prepare(
             "SELECT c.package,c.agent_id FROM catalog_copies c JOIN flows f
              ON f.flow_id=c.flow_id AND f.package=c.package AND f.owner=c.agent_id
@@ -324,32 +537,50 @@ impl<'a> Sender<'a> {
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         for row in rows {
             let (package, agent) = row?;
-            let entry = report(tx, &package, agent)?;
-            seen.insert(entry.package.clone());
-            users.insert(entry.user.clone());
-            uses.push(entry);
+            if residents.contains(&agent) {
+                let entry = report(tx, &package, agent)?;
+                if seen.binary_search(&entry.package).is_ok() {
+                    uses.push(entry);
+                }
+            }
         }
         Ok(UseSync {
             owner: Owner::Basal,
             computer_id: self.computer_id.into(),
             use_rev: rev,
-            request_key: format!("{}:sync:{rev}", self.computer_id),
-            seen: seen.into_iter().collect(),
-            users: users.into_iter().collect(),
+            request_key: String::new(),
+            seen,
+            users: residents
+                .iter()
+                .cloned()
+                .map(|id| User::Agent { id })
+                .collect(),
             uses,
         })
     }
 
-    fn finish_sync(&self, rev: i64) -> crate::Result<()> {
+    fn finish_sync(&self, rev: i64, answered: bool) -> crate::Result<()> {
         self.store.write(|tx| {
             tx.execute("DELETE FROM catalog_use_calls WHERE use_rev<=?1", [rev])?;
             tx.execute(
-                "UPDATE catalog_generation SET synced_rev=?1,use_dirty=(use_rev<>?1)",
-                [rev],
+                "UPDATE catalog_generation SET synced_rev=CASE WHEN ?2 THEN ?1 ELSE synced_rev END,
+                    use_dirty=(use_rev<>?1)",
+                params![rev, answered],
             )?;
             Ok(())
         })
     }
+}
+
+fn final_refusal(error: &WireError) -> bool {
+    matches!(
+        error.refusal_code(),
+        Some("use_stale" | "use_user_not_resident")
+    )
+}
+
+fn sync_error(error: WireError) -> CoreError {
+    CoreError::Unavailable(format!("catalog use sync: {error:?}"))
 }
 
 fn report(conn: &Connection, package: &str, agent: String) -> crate::Result<Use> {
@@ -408,6 +639,10 @@ pub mod test_support {
     }
 
     impl Client for MockClient {
+        fn resident_agents(&self, _: &str) -> Result<BTreeSet<String>, WireError> {
+            Ok(BTreeSet::new())
+        }
+
         fn use_set(&self, request: &UseMutation) -> Result<UseReply, WireError> {
             self.record(Call::Set(request.clone()))
         }
@@ -499,11 +734,11 @@ mod tests {
             json!({"package":"@example/catalog-use","incarnation":"initial","user":identity});
         assert_eq!(
             to_value(&mutation).unwrap(),
-            json!({"owner":"basal","computer_id":"source","use_rev":1,"request_key":"set","package":"@example/catalog-use","incarnation":"initial","user":identity})
+            json!({"owner":"basal","request_key":"set","package":"@example/catalog-use","incarnation":"initial","user":identity})
         );
         assert_eq!(
             to_value(&sync).unwrap(),
-            json!({"owner":"basal","computer_id":"source","use_rev":2,"request_key":"sync","seen":[{"package":"@example/catalog-use","incarnation":"initial"}],"users":[identity],"uses":[expected]})
+            json!({"owner":"basal","request_key":"sync","seen":[{"package":"@example/catalog-use","incarnation":"initial"}],"users":[identity],"uses":[expected]})
         );
 
         let response = serde_json::from_value(

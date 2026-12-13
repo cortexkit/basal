@@ -1,6 +1,8 @@
 //! Management reads from Entorhinal, the module that serves the catalog and
 //! the computer's install target.
 
+use std::{collections::BTreeSet, time::Duration};
+
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -69,6 +71,44 @@ pub fn ack_install(transport: &dyn Transport, generation: &str) -> Result<(), Wi
         json!({"target":"install","generation":generation}),
     )?;
     Ok(())
+}
+
+/// A fleet agent ID alone does not establish residence on the caller's computer.
+pub fn resident_agents(
+    transport: &dyn Transport,
+    computer: &str,
+    deadline: Duration,
+) -> Result<BTreeSet<String>, WireError> {
+    let mut agents = BTreeSet::new();
+    let mut cursors = BTreeSet::new();
+    let mut params = json!({});
+    let malformed = || WireError::Unreadable("invalid agent.list residence result".into());
+    loop {
+        let reply = transport.management_with_timeout(
+            crate::core_identity::CORE_MODULE,
+            "agent.list",
+            params,
+            deadline,
+        )?;
+        for agent in reply["agents"].as_array().ok_or_else(malformed)? {
+            if agent["residence"]["machine_id"].as_str() == Some(computer)
+                && agent["residence_state"].as_str() == Some("live")
+            {
+                let id = agent["agent_id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(malformed)?;
+                agents.insert(id.to_owned());
+            }
+        }
+        match reply.get("next_cursor") {
+            None | Some(Value::Null) => return Ok(agents),
+            Some(Value::String(cursor)) if cursors.insert(cursor.to_owned()) => {
+                params = json!({"cursor":cursor});
+            }
+            _ => return Err(malformed()),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]

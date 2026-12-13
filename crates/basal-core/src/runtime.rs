@@ -556,6 +556,18 @@ impl Runtime {
         &self.shared.store
     }
 
+    pub fn start_catalog_use(
+        &self,
+        transport: Arc<dyn basal_host::transport::Transport>,
+        computer_id: String,
+    ) -> Result<crate::catalog_use::Worker> {
+        crate::catalog_use::Worker::start(
+            self.shared.store.clone(),
+            Arc::new(crate::catalog_use::EntorhinalClient(transport)),
+            computer_id,
+        )
+    }
+
     /// All runtime construction is log-backed.
     pub fn uses_run_log(&self) -> bool {
         true
