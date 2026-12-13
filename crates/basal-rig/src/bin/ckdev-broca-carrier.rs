@@ -199,23 +199,11 @@ fn land_note(
     };
     let first = !heads.contains_key(&route.agent_id);
     if first {
+        // Prefrontal puts model selection in the plan, not the send envelope.
+        // The carrier only needs the plan's catalog to record the first send.
         let Some(baseline) = baseline(&params["plan"]) else {
             return error("invalid_request", "the first head send must have a plan");
         };
-        let model = &params["model"];
-        let text = |value: &Value| value.as_str().is_some_and(|text| !text.trim().is_empty());
-        if model["provider"] != "openai"
-            || model["model"] != "gpt-6-luna"
-            || !(text(&params["prompt"])
-                || params["prompt_blocks"]
-                    .as_array()
-                    .is_some_and(|blocks| blocks.iter().any(text)))
-        {
-            return error(
-                "invalid_request",
-                "expected the rig head model and a first note",
-            );
-        }
         heads.insert(
             route.agent_id.clone(),
             Head {
@@ -664,6 +652,76 @@ mod tests {
             reply["result"]["baseline"]["tool_names"],
             json!(["codemode"])
         );
+    }
+
+    #[test]
+    fn first_hire_note_carries_model_selection_only_in_the_plan() {
+        // The creating send has the head's model in plan.model, as in Broca's
+        // first-owner wire sample. The session arrives on the bind, not here.
+        let request = json!({
+            "method": "session.send",
+            "params": {
+                "send_id": "hire-note:hire-rig-head",
+                "prompt": "Your operator hired you as an Alfonso.",
+                "session_class": "head",
+                "on_restart": "resume",
+                "plan": {
+                    "model": {"provider": "openai", "model": "gpt-6-luna", "service_tier": "standard"},
+                    "composition_digest": "test-composition",
+                    "composition": {"providers": [
+                        {"provider": "ckdev-repo-standin", "tools": [{"name": "read", "capabilities": ["code.read/v1"]}]}
+                    ], "step_transform_items": []},
+                    "tool_items": [{"provider": "ckdev-repo-standin", "preset": "head", "params": {}}],
+                    "system_text_items": [{"provider": "prefrontal", "preset": "head", "params": {}}],
+                    "step_transform_items": [],
+                },
+            },
+        });
+        let route = HeadRoute::from_bind(
+            &bind(BindIdentity::new("broca", "alfonso:head:agent-test"))
+                .with_principal(core())
+                .with_scope(head_stamp()),
+        )
+        .unwrap();
+        let mut heads = HashMap::new();
+        let receipt = handle_runner(
+            &mut heads,
+            &route,
+            request["method"].as_str().unwrap(),
+            &request["params"],
+        );
+        let HandlerOutcome::Response(body) = &receipt else {
+            panic!("expected a completed hire-note receipt, got {receipt:?}");
+        };
+        let value: Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(value["result"]["state"], "finished");
+        assert_eq!(value["result"]["reason"], "completed");
+        assert!(
+            value["result"]["run_id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty())
+        );
+        assert_eq!(
+            value["result"]["baseline"]["composition_digest"],
+            "test-composition"
+        );
+        assert_eq!(value["result"]["baseline"]["tool_names"], json!(["read"]));
+        let head = &heads["agent-test"];
+        assert_eq!(head.route.session, "alfonso:head:agent-test");
+        assert_eq!(head.route.selector, route.selector);
+
+        let other_session = HeadRoute {
+            session: "another-session".into(),
+            ..route.clone()
+        };
+        assert!(matches!(
+            land_note(&mut heads, &other_session, &request["params"]),
+            HandlerOutcome::Error { code, .. } if code == "scope_changed"
+        ));
+        assert!(matches!(
+            land_note(&mut heads, &route, &json!({"prompt": "No send ID"})),
+            HandlerOutcome::Error { code, .. } if code == "invalid_request"
+        ));
     }
 
     #[test]

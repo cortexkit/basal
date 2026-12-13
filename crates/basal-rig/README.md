@@ -33,10 +33,14 @@ must not use a mode-bit-only imitation of this launcher.
 
 The runner discovery fixture is Prefrontal's exact
 `test-vectors/broca-one-harness-1203/role-describe-serves.json` from revision
-`167cb3be4abd96a3417f6905755dc265e40b0ce5`. The first-note and baseline
-responses follow its stand-in in
-`crates/prefrontal-core-module/tests/e2e/common/host_rig.rs` and the recorded
-`test-vectors/broca-head-send-v1/serve-path` receipts.
+`167cb3be4abd96a3417f6905755dc265e40b0ce5`. With `head_selection` advertised,
+Prefrontal's creating `session.send` carries the model in `plan.model`, not a
+top-level `model`, as in `test-vectors/broca-head-import-v1/session.send.first_owner.request.json`.
+The carrier returns a terminal `result` with `state: finished`, a `run_id`,
+`reason: completed`, and the first send's baseline, following the recorded
+`test-vectors/broca-head-send-v1/serve-path/05-status-a-completed.reply.json`.
+Prefrontal accepts this completed receipt as admission of the note without
+requiring a model turn.
 
 `ckdev-routing-standin` is the rig daemon's only `routing/v1` capability
 provider. Prefrontal discovers it by capability, not by module ID or vault
