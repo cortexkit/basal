@@ -20,6 +20,7 @@
 //! - `consent.get` `{elicitationId}` → cingulate `consent.get`
 //! - `consent.answer` `{elicitationId, choiceId}` → cingulate `consent.answer`
 //! - `basal.call` `{method, params}` → that basal op
+//! - `agent.hire` → prefrontal's hire operation
 //!
 //! A successful reply is the target's result; a refusal keeps the target's
 //! code and message.
@@ -28,6 +29,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use basal_host::core_identity::CORE_MODULE;
+use basal_rig::client::AGENT_HIRE;
 use serde_json::{Value, json};
 use subc_client_rs::consumer::{CallError, CallOptions, ConsumerOptions, SubcConsumer};
 use subc_client_rs::{HandlerOutcome, ModuleHandler, RequestCtx};
@@ -66,6 +69,11 @@ const OPERATIONS: &[(&str, ManagementOperationKind, &str)] = &[
         "basal.call",
         ManagementOperationKind::Mutate,
         "Call one basal op as the operator.",
+    ),
+    (
+        AGENT_HIRE,
+        ManagementOperationKind::Mutate,
+        "Hire a head through prefrontal as the operator.",
     ),
 ];
 
@@ -122,10 +130,10 @@ fn error(code: &str, message: impl Into<String>) -> HandlerOutcome {
     }
 }
 
-/// Cingulate permits card answers only on reserved:callosum routes with a
-/// fed-phone: harness. Use that phone-class bind there, preserving core's bind.
+/// Cingulate card answers and prefrontal hires use the phone-class operator
+/// route. Keep basal's existing unscoped Callosum bind.
 fn operator_bind(module: &str) -> BindIdentity {
-    let harness = if module == CINGULATE {
+    let harness = if matches!(module, CINGULATE | CORE_MODULE) {
         "fed-phone:ckdev-flows"
     } else {
         MODULE_ID
@@ -194,6 +202,7 @@ impl ModuleHandler for Stub {
             "consent.list_pending" | "consent.get" | "consent.answer" => {
                 self.relay(CINGULATE, method, params).await
             }
+            AGENT_HIRE => self.relay(CORE_MODULE, method, params).await,
             "basal.call" => match params["method"].as_str() {
                 Some(op) => {
                     let op_params = params.get("params").cloned().unwrap_or(Value::Null);
@@ -235,6 +244,18 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_hire_uses_the_phone_operator_bind() {
+        let (_, kind, _) = OPERATIONS
+            .iter()
+            .find(|(method, _, _)| *method == "agent.hire")
+            .unwrap();
+        assert_eq!(*kind, ManagementOperationKind::Mutate);
+        let bind = serde_json::to_value(operator_bind(CORE_MODULE)).unwrap();
+        assert_eq!(bind["harness"], "fed-phone:ckdev-flows");
+    }
+
     #[test]
     fn cingulate_operator_bind_uses_phone_harness_without_changing_basal_bind() {
         let phone = serde_json::to_value(operator_bind(CINGULATE)).unwrap();

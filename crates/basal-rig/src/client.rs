@@ -208,6 +208,22 @@ impl Client {
             .await
     }
 
+    /// Hire the project's Broca head through the rig's attested Callosum stub.
+    /// The project's exact start folder must already have bound approval.
+    /// The live suite needs a separate runner-scoped route before it can use
+    /// this call: the hire reply supplies only the agent ID, not the scope.
+    pub async fn hire_project_head(
+        &self,
+        request_key: &str,
+        name: &str,
+        project_id: &str,
+        start_folder: &str,
+    ) -> Result<String, Refusal> {
+        let (method, params) =
+            project_head_hire_request(request_key, name, project_id, start_folder);
+        started_hire_id(self.operator(method, params).await?)
+    }
+
     pub async fn close(&self) {
         self.consumer.close().await;
     }
@@ -215,6 +231,50 @@ impl Client {
 
 /// The callosum stub's module id.
 pub const STUB_MODULE: &str = "callosum";
+
+/// Core's hire operation, forwarded by the stub without changing its envelope.
+pub const AGENT_HIRE: &str = "agent.hire";
+
+fn project_head_hire_request(
+    request_key: &str,
+    name: &str,
+    project_id: &str,
+    start_folder: &str,
+) -> (&'static str, Value) {
+    // Prefrontal's hire-app-v1 samples distinguish a project head from a
+    // supervised hiree by omitting `placement.hire` for the head.
+    (
+        AGENT_HIRE,
+        json!({
+            "request_key": request_key,
+            "name": name,
+            "tag": "basal rig contract",
+            "placement": {"project_id": project_id},
+            "persona": "swe-head",
+            "purpose": "Exercise the isolated basal contract.",
+            "harness": "broca",
+            "model": {"provider": "openai", "model": "gpt-6-luna"},
+            "start_folder": start_folder,
+        }),
+    )
+}
+
+fn started_hire_id(result: Value) -> Result<String, Refusal> {
+    if result["state"] == "started"
+        && let Some(id) = result["agent_id"].as_str().filter(|id| !id.is_empty())
+    {
+        return Ok(id.to_owned());
+    }
+    // A failed hire can already have an agent ID; keep the checkpoint and
+    // refusal in the evidence instead of treating that ID as a started head.
+    Err(Refusal {
+        code: result["code"]
+            .as_str()
+            .unwrap_or("invalid_hire_reply")
+            .to_owned(),
+        message: result.to_string(),
+    })
+}
 
 /// The bind identity the suite uses for its own unscoped routes. It is the
 /// opener's word about itself and grants nothing: basal and core decide the
@@ -281,6 +341,60 @@ fn decode(reply: Result<Vec<u8>, CallError>) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_head_onboarding_sends_agent_hire() {
+        let (method, params) =
+            project_head_hire_request("hire-rig-head", "RigHead", "pj-rig", "/rig/projects/pj-rig");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body(method, params)).unwrap(),
+            json!({
+                "method": "agent.hire",
+                "params": {
+                    "request_key": "hire-rig-head",
+                    "name": "RigHead",
+                    "tag": "basal rig contract",
+                    "placement": {"project_id": "pj-rig"},
+                    "persona": "swe-head",
+                    "purpose": "Exercise the isolated basal contract.",
+                    "harness": "broca",
+                    "model": {"provider": "openai", "model": "gpt-6-luna"},
+                    "start_folder": "/rig/projects/pj-rig",
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn hire_reply_requires_a_started_head_not_just_an_assigned_id() {
+        let hired = decode(Ok(
+            br#"{"result":{"agent_id":"agent_00000002","state":"started"}}"#.to_vec(),
+        ))
+        .and_then(started_hire_id);
+        assert_eq!(hired.unwrap(), "agent_00000002");
+
+        let note_failed = json!({
+            "agent_id": "agent_00000004", "code": "note_failed", "state": "failed", "step": "e"
+        });
+        let refused = started_hire_id(note_failed.clone()).unwrap_err();
+        assert_eq!(refused.code, "note_failed");
+        assert_eq!(
+            serde_json::from_str::<Value>(&refused.message).unwrap(),
+            note_failed
+        );
+
+        let unapproved = json!({"code":"folder_not_approved", "state":"refused"});
+        assert_eq!(
+            started_hire_id(unapproved).unwrap_err().code,
+            "folder_not_approved"
+        );
+        assert_eq!(
+            started_hire_id(json!({"state":"started", "agent_id":""}))
+                .unwrap_err()
+                .code,
+            "invalid_hire_reply"
+        );
+    }
 
     #[test]
     fn tool_replies_are_bare_json_not_management_envelopes() {
