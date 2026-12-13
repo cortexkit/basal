@@ -83,11 +83,26 @@ pub struct PreparedRoot {
     hash: [u8; 32],
     manifest: Manifest,
     observed: Option<Observations>,
+    connect_ref: Option<String>,
 }
 
 impl PreparedRoot {
     pub fn root(&self) -> &Root {
         &self.root
+    }
+
+    pub fn providers(&self) -> impl Iterator<Item = &str> {
+        self.manifest
+            .secrets
+            .iter()
+            .flatten()
+            .filter_map(|secret| secret.provider())
+    }
+
+    /// Only an installed generation entry supplies the vault connection reference.
+    pub fn with_generation_connect_ref(mut self, connect_ref: Option<String>) -> Self {
+        self.connect_ref = connect_ref.filter(|value| !value.is_empty());
+        self
     }
 }
 
@@ -313,7 +328,13 @@ impl Runtime {
             ));
         }
         // Check even previously stored versions, which skip observation below.
-        if !self.config().catalog_secrets && manifest.secrets.is_some() {
+        if !self.config().catalog_secrets
+            && manifest.secrets.as_ref().is_some_and(|secrets| {
+                manifest.params.is_some()
+                    || secrets.is_empty()
+                    || secrets.iter().any(|secret| secret.provider().is_none())
+            })
+        {
             return Err(Error::content(
                 "secrets",
                 "catalog_secrets_unsupported: Flows that declare secrets cannot be installed \
@@ -354,6 +375,7 @@ impl Runtime {
             manifest,
             hash,
             observed,
+            connect_ref: None,
         })
     }
 
@@ -483,21 +505,22 @@ impl Runtime {
             tx.execute("UPDATE catalog_installs SET installed=0 WHERE installed=1", [])?;
             for (entry, stored) in roots.iter().zip(existing) {
                 let root = &entry.root;
+                let connect_refs = entry.connect_ref.as_ref().map(|reference| serde_json::json!(reference).to_string());
                 if stored {
                     tx.execute(
                         "UPDATE catalog_installs SET item_id=?3, incarnation=?4, generation=?5, installed=1,
-                            catalog_semver=?6, archive_sha256=?7 WHERE package=?1 AND version=?2",
+                            catalog_semver=?6, archive_sha256=?7, connect_refs=?8 WHERE package=?1 AND version=?2",
                         params![root.package, root.version, root.item_id, root.incarnation, number,
-                            root.catalog_semver, root.archive_sha256],
+                            root.catalog_semver, root.archive_sha256, connect_refs],
                     )?;
                 } else {
                     let observed = entry.observed.as_ref().ok_or_else(|| CoreError::Corrupt("catalog version disappeared after preparation".into()))?;
                     tx.execute(
-                        "INSERT INTO catalog_installs(package,version,item_id,incarnation,code_hash,script,manifest,state_epoch,op_kinds,generation,installed,catalog_semver,archive_sha256)
-                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,1,?11,?12)",
+                        "INSERT INTO catalog_installs(package,version,item_id,incarnation,code_hash,script,manifest,state_epoch,op_kinds,generation,installed,catalog_semver,archive_sha256,connect_refs)
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,1,?11,?12,?13)",
                         params![root.package, root.version, root.item_id, root.incarnation, entry.hash.as_slice(), root.script,
                             root.manifest, entry.manifest.state_epoch, observed.encode_kinds()?, number,
-                            root.catalog_semver, root.archive_sha256],
+                            root.catalog_semver, root.archive_sha256, connect_refs],
                     )?;
                     classify_cost::record_catalog(tx, &root.package, root.version, &observed.policies)?;
                 }

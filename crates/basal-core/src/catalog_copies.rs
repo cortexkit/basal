@@ -276,12 +276,15 @@ struct Installed {
     hash: [u8; 32],
     manifest: String,
     revoked: bool,
+    has_connect_ref: bool,
 }
 
 impl Installed {
     fn read(conn: &Connection, package: &str) -> rusqlite::Result<Option<Self>> {
         conn.query_row(
-            "SELECT version,code_hash,manifest,revoked_at IS NOT NULL FROM catalog_installs
+            "SELECT version,code_hash,manifest,revoked_at IS NOT NULL,
+                    json_type(connect_refs) IS 'text' AND json_extract(connect_refs,'$') <> ''
+             FROM catalog_installs
              WHERE package=?1 AND installed=1",
             [package],
             |r| {
@@ -290,6 +293,7 @@ impl Installed {
                     hash: r.get(1)?,
                     manifest: r.get(2)?,
                     revoked: r.get(3)?,
+                    has_connect_ref: r.get(4)?,
                 })
             },
         )
@@ -543,7 +547,9 @@ pub(crate) fn replace_first_use(
     let manifest = Manifest::parse_stored(&target.manifest)
         .map_err(|error| CoreError::Corrupt(error.to_string()))?;
     let template = crate::catalog_templates::has_history(tx, package)?;
-    let can_reserve = !target.revoked && !manifest.has_provider_secrets() && !template;
+    let can_reserve = !target.revoked
+        && (!manifest.has_provider_secrets() || target.has_connect_ref)
+        && !template;
     let mut reserved = false;
     for (flow, agent, seq) in copies {
         supersede_attempts(tx, &flow, now, (!template).then_some(target.version))?;
@@ -777,7 +783,7 @@ fn ensure_copy(
             }
             let manifest = Manifest::parse_stored(&target.manifest)
                 .map_err(|error| CoreError::Corrupt(error.to_string()))?;
-            if manifest.has_provider_secrets() {
+            if manifest.has_provider_secrets() && !target.has_connect_ref {
                 return Err(refused("connect_ref_required"));
             }
             check_instance_id(tx, id, package, agent)?;

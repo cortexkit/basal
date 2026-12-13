@@ -425,6 +425,7 @@ pub trait Consent: Send + Sync {
         &self,
         _flow: &serde_json::Value,
         _secret: &serde_json::Value,
+        _connect_ref: Option<&str>,
     ) -> Result<PreparedStatement, ConsentError> {
         Err(ConsentError::Unavailable("no vault configured".into()))
     }

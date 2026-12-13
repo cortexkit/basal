@@ -221,7 +221,7 @@ fn catalog_flow_view_extra_access_and_template_real_handler_samples() {
     extra["board"] = json!([{"agent":"$self","title":"Reviews"}]);
     extra["sinks"] = json!([{"agent":"$self","digest_max":"silent"}]);
     let package = fixture.version(NAME, "1.0.0", extra, "return 'extra';");
-    let reply = check(&fixture, std::slice::from_ref(&package));
+    let mut reply = check(&fixture, std::slice::from_ref(&package));
     assert_eq!(reply["ok"], true, "{reply}");
     let flow = &reply["flows"][0]["flow"];
     assert_eq!(
@@ -246,6 +246,10 @@ fn catalog_flow_view_extra_access_and_template_real_handler_samples() {
             {"label":"Uses secrets","value":"github provider for api.github.com"},
             {"label":"Model spend","value":"up to $0.50 per run"}
         ])
+    );
+    assert_eq!(
+        reply.as_object_mut().unwrap().remove("needs"),
+        Some(json!([{"provider":"github"}]))
     );
     flow_vector("extra-access.json", &reply);
 

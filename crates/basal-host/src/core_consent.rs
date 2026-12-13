@@ -30,6 +30,18 @@ fn vault_statement_error(failure: WireError) -> ConsentError {
     }
 }
 
+fn provider_statement_refusal(code: &str, retryable: bool) -> ConsentError {
+    let (code, retryable) = if code == "entry_choice_required" {
+        ("secret_vault_choice_required", false)
+    } else {
+        (code, retryable)
+    };
+    ConsentError::Secret {
+        code: code.into(),
+        retryable,
+    }
+}
+
 pub(crate) fn error(e: WireError) -> ConsentError {
     match e {
         WireError::Refused { code, .. } | WireError::RefusedDetails { code, .. }
@@ -1078,6 +1090,7 @@ impl Consent for CoreConsent {
         &self,
         flow: &Value,
         secret: &Value,
+        connect_ref: Option<&str>,
     ) -> Result<PreparedStatement, ConsentError> {
         use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
         let (field, key) = ["name", "provider", "credential"]
@@ -1085,6 +1098,12 @@ impl Consent for CoreConsent {
             .find_map(|field| secret[field].as_str().map(|key| (field, key)))
             .ok_or_else(|| ConsentError::Unavailable("missing vault reference".into()))?;
         let mut request = json!({(field):key,"flow":flow,"target":secret["target"]});
+        let connect_ref = connect_ref.filter(|_| field == "provider");
+        if let Some(connect_ref) = connect_ref {
+            request["connect_ref"] = json!(connect_ref);
+            // Catalog provider declarations have no separate slot label.
+            request["name"] = json!(key);
+        }
         if let Some(methods) = secret.get("methods") {
             request["methods"] = methods.clone();
         }
@@ -1092,9 +1111,14 @@ impl Consent for CoreConsent {
             .state
             .transport
             .management("claustrum", "secret.request_flow_approval", request)
-            .map_err(vault_statement_error)?;
+            .map_err(|error| match vault_statement_error(error) {
+                ConsentError::Secret { code, retryable } if connect_ref.is_some() => {
+                    provider_statement_refusal(&code, retryable)
+                }
+                other => other,
+            })?;
         let malformed = || {
-            if field == "provider" {
+            if field == "provider" && connect_ref.is_none() {
                 ConsentError::Secret {
                     code: reply["code"]
                         .as_str()
@@ -1107,6 +1131,20 @@ impl Consent for CoreConsent {
                 ConsentError::Unavailable("vault returned an unreadable flow statement".into())
             }
         };
+        if connect_ref.is_some()
+            && let Some(error) = reply.get("error")
+        {
+            let code = error["code"]
+                .as_str()
+                .filter(|code| !code.is_empty())
+                .ok_or_else(malformed)?;
+            let retryable = match error["class"].as_str() {
+                Some("transient") => true,
+                Some("permanent") => false,
+                _ => return Err(malformed()),
+            };
+            return Err(provider_statement_refusal(code, retryable));
+        }
         if reply["status"] != "approval_required" {
             return Err(malformed());
         }
@@ -1117,19 +1155,32 @@ impl Consent for CoreConsent {
             .decode(statement_b64url)
             .map_err(|_| malformed())?;
         let statement: Value = serde_json::from_slice(&bytes).map_err(|_| malformed())?;
-        if !matches!(
-            statement["v"].as_str(),
-            Some(
-                "ck-secret-flow-statement/v1"
-                    | "ck-secret-flow-statement/v2"
-                    | "ck-secret-flow-statement/v3"
+        let version_supported = if connect_ref.is_some() {
+            statement["v"] == "ck-secret-flow-connect-statement/v1"
+        } else {
+            matches!(
+                statement["v"].as_str(),
+                Some(
+                    "ck-secret-flow-statement/v1"
+                        | "ck-secret-flow-statement/v2"
+                        | "ck-secret-flow-statement/v3"
+                )
             )
-        ) || !statement["flow"].is_object()
+        };
+        if !version_supported
+            || !statement["flow"].is_object()
             || !statement["request_id"].is_string()
         {
             return Err(malformed());
         }
-        if statement["flow"] != *flow || statement["request_id"] != request_id {
+        if statement["flow"] != *flow
+            || statement["request_id"] != request_id
+            || connect_ref.is_some_and(|reference| {
+                statement["connect"]["connect_ref"] != reference
+                    || statement["connect"]["provider"] != key
+                    || statement["connect"]["name"] != key
+            })
+        {
             return Err(ConsentError::Secret {
                 code: "secret_statement_mismatch".into(),
                 retryable: false,

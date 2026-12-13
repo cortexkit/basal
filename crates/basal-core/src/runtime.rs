@@ -121,9 +121,8 @@ pub struct Config {
     /// `install_gate_retry_max`.
     pub install_gate_retry: Duration,
     pub install_gate_retry_max: Duration,
-    /// Allow catalog flow packages to declare secrets. Enable in production
-    /// only once provider secrets require `connect_ref` and vault approval
-    /// is checked to grant no more access than the catalog install.
+    /// Let tests reapply generations containing versions seeded with named secrets.
+    /// New catalog versions still go through provider-only manifest intake.
     pub catalog_secrets: bool,
     pub retention: crate::retention::RetentionConfig,
 }

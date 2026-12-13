@@ -1144,23 +1144,16 @@ fn catalog_ensure_refusals_do_not_record_and_agent_resolution_goes_first() {
         "instance_id_conflict"
     );
 
-    // New catalog installs refuse secrets. Seed an already installed version
-    // to exercise the separate first-use refusal when no connection is known.
+    // Install a provider version with no connection from the generation.
     let package = wire::map_name(SECOND).unwrap();
-    let mut provider = secret_manifest(json!({"provider":"github"}));
-    provider["id"] = json!(package);
-    let provider = provider.to_string();
-    let script = "return 2;";
-    let hash = basal_core::ids::code_hash(script, &provider);
-    f.module.rt.store().write(|tx| {
-        tx.execute(
-            "INSERT INTO catalog_installs(package,version,item_id,incarnation,code_hash,script,manifest,
-                state_epoch,op_kinds,generation,installed)
-             VALUES (?1,1,?2,'41414141414141414141414141414141',?3,?4,?5,0,'[]',1,1)",
-            rusqlite::params![package, SECOND, hash.as_slice(), script, provider],
-        )?;
-        Ok(())
-    }).unwrap();
+    let provider = f.version(
+        SECOND,
+        "1.0.0",
+        secret_manifest(json!({"provider":"github"})),
+        "return 2;",
+    );
+    f.generation(2, vec![provider]);
+    f.apply().unwrap();
     let mut params = ensure_params(1);
     params["package"] = json!(package);
     assert_eq!(
@@ -1390,12 +1383,18 @@ fn catalog_consumer_unchanged_bytes_keep_observations_and_sticky_revocation() {
 }
 
 #[test]
-fn catalog_consumer_check_refuses_any_secret_declaration() {
+fn catalog_consumer_check_refuses_unsupported_secret_declarations() {
     let f = Fixture::new();
     for m in [
-        secret_manifest(json!({"provider":"github"})),
         secret_manifest(json!({"name":"github-token"})),
         secret_manifest(json!({"credential":"test-credential"})),
+        {
+            let mut m = secret_manifest(json!({"provider":"github"}));
+            m["params"] =
+                json!({"endpoint":{"type":"url","hosts":["api.github.com"],"title":"Service URL"}});
+            m["template"] = json!({"max_per_agent":2,"max_lifetime":"7d"});
+            m
+        },
         {
             let mut m = manifest(1);
             m["secrets"] = json!([]);
@@ -1431,13 +1430,92 @@ fn catalog_consumer_check_refuses_any_secret_declaration() {
 }
 
 #[test]
+fn catalog_consumer_check_refuses_colliding_or_invalid_provider_names() {
+    let f = Fixture::new();
+    let mut duplicate = secret_manifest(json!({"provider":"github"}));
+    let mut second = duplicate["secrets"][0].clone();
+    second["target"]["path"] = json!("/orgs");
+    duplicate["secrets"].as_array_mut().unwrap().push(second);
+    for (manifest, expected) in [
+        (duplicate, Some("invalid or duplicate secret declaration")),
+        (
+            secret_manifest(json!({"provider":".github"})),
+            Some("invalid or duplicate secret declaration"),
+        ),
+        (
+            secret_manifest(json!({"provider":"github","name":"slot"})),
+            None,
+        ),
+    ] {
+        let package = f.version(NAME, "1.0.0", manifest, "return 1;");
+        let reply = f
+            .module
+            .handle(
+                &caller(),
+                "catalog_consumer.check",
+                check_params(&[package]),
+            )
+            .unwrap();
+        assert_eq!(reply["ok"], false, "{reply}");
+        if let Some(reason) = expected {
+            assert_eq!(reply["refusals"][0]["field"], "manifest");
+            assert!(
+                reply["refusals"][0]["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains(reason),
+                "{reply}"
+            );
+        }
+    }
+}
+
+#[test]
+fn catalog_consumer_check_deduplicates_added_provider_needs_and_omits_present_needs() {
+    let f = Fixture::new();
+    let mut present = f.version(
+        NAME,
+        "1.0.0",
+        secret_manifest(json!({"provider":"notion"})),
+        "return 1;",
+    );
+    f.generation(1, vec![present.clone()]);
+    f.apply().unwrap();
+    present["status"] = json!("present");
+    let added = f.version(
+        SECOND,
+        "1.0.0",
+        secret_manifest(json!({"provider":"github"})),
+        "return 2;",
+    );
+    let another = f.version(
+        "@example/another",
+        "1.0.0",
+        secret_manifest(json!({"provider":"github"})),
+        "return 3;",
+    );
+    let check = |packages: &[Value]| {
+        f.module
+            .handle(&caller(), "catalog_consumer.check", check_params(packages))
+            .unwrap()
+    };
+    let only_present = check(std::slice::from_ref(&present));
+    assert_eq!(only_present["ok"], true, "{only_present}");
+    assert!(only_present.get("needs").is_none());
+    assert_eq!(only_present["flows"][0]["name"], NAME);
+    let mixed = check(&[present, added, another]);
+    assert_eq!(mixed["ok"], true, "{mixed}");
+    assert_eq!(mixed["needs"], json!([{"provider":"github"}]));
+}
+
+#[test]
 fn catalog_consumer_commit_refuses_unchecked_secret_declarations() {
     let f = Fixture::new();
     let valid = f.version(NAME, "1.0.0", manifest(1), "return 1;");
     let secret = f.version(
         SECOND,
         "1.0.0",
-        secret_manifest(json!({"provider":"github"})),
+        secret_manifest(json!({"name":"github-token"})),
         "return 2;",
     );
     f.generation(1, vec![valid, secret]);

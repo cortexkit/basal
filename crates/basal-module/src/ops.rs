@@ -219,6 +219,7 @@ fn consent_refusal(error: ConsentError) -> OpError {
 struct CardVersions {
     manifest: String,
     script: String,
+    connect_ref: Option<String>,
     earlier: bool,
     approved: Option<(String, String)>,
 }
@@ -1610,7 +1611,13 @@ impl InstallFiler {
         let raw: Value = serde_json::from_str(&stored.manifest)
             .map_err(|e| ConsentError::Unavailable(e.to_string()))?;
         for secret in raw["secrets"].as_array().into_iter().flatten() {
-            let statement = self.consent.prepare_install_statement(&flow, secret)?;
+            let connect_ref = stored
+                .connect_ref
+                .as_deref()
+                .filter(|_| secret["provider"].is_string());
+            let statement = self
+                .consent
+                .prepare_install_statement(&flow, secret, connect_ref)?;
             if statements
                 .iter()
                 .any(|s| s.request_id == statement.request_id)
@@ -1730,7 +1737,7 @@ impl InstallFiler {
                 return Ok(());
             }
             if attempt.request.is_none() {
-                let blocked = if manifest.has_provider_secrets() {
+                let blocked = if manifest.has_provider_secrets() && stored.connect_ref.is_none() {
                     Some((
                         "connect_ref_required",
                         "provider secrets need a vault Connect reference",
@@ -1893,24 +1900,26 @@ impl InstallFiler {
         self.rt.store().read(|conn| {
             let (current, prior, earlier) = match kind {
                 InstallKind::Flow => (
-                    "SELECT manifest,script FROM installs WHERE flow_id=?1 AND version=?2",
+                    "SELECT manifest,script,NULL FROM installs WHERE flow_id=?1 AND version=?2",
                     "SELECT manifest,script FROM installs WHERE flow_id=?1 AND version<?2 AND state='approved' AND revoked_at IS NULL ORDER BY version DESC LIMIT 1",
                     card_render::earlier_flow_version(conn, id, version)?,
                 ),
                 InstallKind::Package => (
-                    "SELECT manifest,script FROM package_versions WHERE package=?1 AND version=?2",
+                    "SELECT manifest,script,NULL FROM package_versions WHERE package=?1 AND version=?2",
                     "SELECT manifest,script FROM package_versions JOIN package_approvals USING(package,version) WHERE package=?1 AND version<?2 AND state='approved' ORDER BY version DESC LIMIT 1",
                     card_render::earlier_package_version(conn, id, version)?,
                 ),
                 InstallKind::CatalogCopy => (
-                    "SELECT i.manifest,i.script FROM catalog_installs i JOIN catalog_copies c USING(package) WHERE c.flow_id=?1 AND i.version=?2",
+                    "SELECT i.manifest,i.script,
+                        CASE WHEN json_type(i.connect_refs) IS 'text' THEN NULLIF(json_extract(i.connect_refs,'$'),'') END
+                     FROM catalog_installs i JOIN catalog_copies c USING(package) WHERE c.flow_id=?1 AND i.version=?2",
                     "SELECT i.manifest,i.script FROM catalog_installs i JOIN catalog_copies c USING(package) WHERE c.flow_id=?1 AND i.version=c.version AND i.version<>?2",
                     false,
                 ),
             };
-            let (manifest, script) = conn.query_row(current, rusqlite::params![id,version], |r| Ok((r.get(0)?,r.get(1)?)))?;
+            let (manifest, script, connect_ref) = conn.query_row(current, rusqlite::params![id,version], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
             let approved = conn.query_row(prior, rusqlite::params![id,version], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
-            Ok(CardVersions { manifest, script, earlier, approved })
+            Ok(CardVersions { manifest, script, connect_ref, earlier, approved })
         }).map_err(|e| self.core_error(e))
     }
 

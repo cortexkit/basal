@@ -41,6 +41,7 @@ struct CardPeer {
     refuse: bool,
     refuse_version: Option<u32>,
     check_secret_grants: bool,
+    provider_refusal: Option<&'static str>,
 }
 
 impl CardPeer {
@@ -61,6 +62,7 @@ impl CardPeer {
             refuse: false,
             refuse_version: None,
             check_secret_grants: false,
+            provider_refusal: None,
         }
     }
 
@@ -190,6 +192,22 @@ impl Transport for CardPeer {
                     "the vault call must follow the committed request mark"
                 );
                 self.vault.lock().unwrap().push(params.clone());
+                if params["provider"] == "openai" {
+                    if let Some(code) = self.provider_refusal {
+                        return Ok(json!({"error":{"code":code,"class":"permanent"}}));
+                    }
+                    let request_id = format!("vault-provider-{id}");
+                    let statement = json!({
+                        "v":"ck-secret-flow-connect-statement/v1",
+                        "connect":{"connect_ref":params["connect_ref"],"provider":"openai","name":"openai"},
+                        "flow":params["flow"],"request_id":request_id,
+                        "member_id":"fed-computer:00000000000000000000000000000011",
+                        "durations":["version"],"request_expires_at_ms":120000,
+                        "use":{"host":"api.openai.com","location":"authorization_bearer","methods":["GET"],"path_prefix":"/apps"},
+                    });
+                    return Ok(json!({"status":"approval_required","request_id":request_id,
+                        "statement_b64url":base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(statement.to_string()),"expires_at_ms":120000}));
+                }
                 if self.refuse
                     || self
                         .refuse_version
@@ -926,9 +944,15 @@ impl CopyVectors {
     }
 
     fn check(self) {
-        let recording = std::env::var_os("BASAL_RECORD_FLOW_COPY_VECTORS");
+        self.check_in("flow-copy-changed-v1", "BASAL_RECORD_FLOW_COPY_VECTORS");
+    }
+
+    fn check_in(self, folder: &str, record_env: &str) {
+        let recording = std::env::var_os(record_env);
         let dir = recording.as_ref().map(PathBuf::from).unwrap_or_else(|| {
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/flow-copy-changed-v1")
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../test-vectors")
+                .join(folder)
         });
         let mut files = self.0;
         let sums = files
@@ -950,6 +974,170 @@ impl CopyVectors {
                 "vector drift: {name}"
             );
         }
+    }
+}
+
+#[test]
+fn catalog_provider_connection_files_version_scoped_statements() {
+    let f = Fixture::new();
+    let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
+    let f = reopen(
+        f,
+        Arc::new(CoreConsent::new(peer.clone())),
+        Arc::new(RevokeHost::default()),
+        false,
+    );
+    let mut vectors = CopyVectors::default();
+    let v1 = provider_package(&f, 1);
+    let mut entry = v1.clone();
+    entry["connect_ref"] = json!(PROVIDER_REF);
+    f.generation(1, vec![entry]);
+    f.apply().unwrap();
+    assert_eq!(f.installed(), [(ID.into(), 1)]);
+    assert_eq!(stored_connect_ref(&f, 1).as_deref(), Some(PROVIDER_REF));
+
+    let check = provider_check(&f, &v1);
+    let result = &check["response"]["result"];
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["needs"], json!([{"provider":"openai"}]));
+    let code_hash = result["card_facts"][NAME]["code_hash"].clone();
+    vectors.exchange("check-needs.json".into(), &check);
+
+    let mut exchange = copy_exchange(&f, "flow.instance.ensure", 1);
+    let pending = &exchange["response"]["result"];
+    let card = filed(&f.module, pending);
+    let install_id = read_state(&f.module, card).1;
+    let flow = json!({"flow_id":pending["flow_id"],"version":1,"code_hash":code_hash,"install_id":install_id});
+    let vault = peer.vault.lock().unwrap()[0].clone();
+    assert_eq!(
+        vault,
+        json!({"flow":flow,"provider":"openai","name":"openai","connect_ref":PROVIDER_REF,
+        "target":{"host":"api.openai.com","scheme":"https","path":"/apps"},"methods":["GET"]})
+    );
+    let mut request = peer.requests.lock().unwrap()[0].clone();
+    assert_eq!(request["flow_install"]["flow_identity"], flow);
+    let carried = &request["flow_install"]["secrets"][0];
+    assert_eq!(
+        carried["request_id"],
+        format!("vault-provider-{install_id}")
+    );
+    let base64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let mut statement: Value = serde_json::from_slice(
+        &base64
+            .decode(carried["statement_b64url"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(statement["flow"], flow);
+    assert_eq!(
+        statement["connect"],
+        json!({"provider":"openai","name":"openai","connect_ref":PROVIDER_REF})
+    );
+
+    let mut vault = vault;
+    vault["flow"]["install_id"] = json!("<install_id>");
+    statement["flow"]["install_id"] = json!("<install_id>");
+    statement["request_id"] = json!("<request_id>");
+    request["flow_install"]["flow_identity"]["install_id"] = json!("<install_id>");
+    request["flow_install"]["secrets"][0] = json!({"request_id":"<request_id>","statement_b64url":base64.encode(statement.to_string())});
+    exchange["vault_request"] = json!({"method":"secret.request_flow_approval","params":vault});
+    exchange["filed_card"] = json!({"method":"consent.request","params":request});
+    vectors.exchange("ensure-provider.json".into(), &exchange);
+
+    let mut v2 = provider_package(&f, 2);
+    let v2_ref = "22222222222222222222222222222222";
+    v2["connect_ref"] = json!(v2_ref);
+    f.generation(2, vec![v2]);
+    f.apply().unwrap();
+    wait_for(|| peer.requests.lock().unwrap().len() == 2);
+    {
+        let requests = peer.vault.lock().unwrap();
+        let replacement = &requests[1];
+        assert_eq!(replacement["name"], requests[0]["name"]);
+        assert_eq!(replacement["connect_ref"], v2_ref);
+        assert_eq!(replacement["flow"]["version"], 2);
+        assert_eq!(replacement["flow"]["flow_id"], flow["flow_id"]);
+        assert_ne!(replacement["flow"]["install_id"], flow["install_id"]);
+        assert_ne!(replacement["flow"]["code_hash"], flow["code_hash"]);
+    }
+    assert_eq!(stored_connect_ref(&f, 1).as_deref(), Some(PROVIDER_REF));
+    assert_eq!(stored_connect_ref(&f, 2).as_deref(), Some(v2_ref));
+
+    let v3 = provider_package(&f, 3);
+    assert_eq!(provider_check(&f, &v3)["response"]["result"]["ok"], true);
+    f.generation(3, vec![v3]);
+    f.apply().unwrap();
+    assert_eq!(stored_connect_ref(&f, 3), None);
+    let params = ensure_params(2);
+    let error = ensure(&f.module, params.clone()).unwrap_err();
+    assert_eq!(error.code, "connect_ref_required");
+    assert_eq!(peer.vault.lock().unwrap().len(), 2);
+    vectors.exchange(
+        "ensure-missing-reference.json".into(),
+        &json!({
+            "request":{"method":"flow.instance.ensure","params":params},
+            "response":{"error":{"code":error.code,"message":error.message}},
+        }),
+    );
+    vectors.check_in("catalog-connect-v1", "BASAL_RECORD_CATALOG_CONNECT_VECTORS");
+}
+
+const PROVIDER_REF: &str = "11111111111111111111111111111111";
+
+fn provider_package(f: &Fixture, version: u32) -> Value {
+    let mut manifest = manifest(version);
+    manifest["changes"] = json!("Connect to the configured provider.");
+    manifest["net"] = json!({"fetch":[{"host":"api.openai.com","methods":["GET"]}]});
+    manifest["secrets"] = json!([{"provider":"openai","target":{"scheme":"https","host":"api.openai.com","path":"/apps"},"methods":["GET"]}]);
+    f.version(NAME, &format!("{version}.0.0"), manifest, "return 1;")
+}
+
+fn provider_check(f: &Fixture, package: &Value) -> Value {
+    let mut params = check_params(std::slice::from_ref(package));
+    params["connect_ref"] = json!("99999999999999999999999999999999");
+    let reply = f
+        .module
+        .handle(&caller(), "catalog_consumer.check", params.clone())
+        .unwrap();
+    json!({"request":{"method":"catalog_consumer.check","params":params},"response":{"result":reply}})
+}
+
+fn stored_connect_ref(f: &Fixture, version: u32) -> Option<String> {
+    f.module.rt.store().read(|c| Ok(c.query_row(
+        "SELECT json_extract(connect_refs,'$') FROM catalog_installs WHERE package=?1 AND version=?2",
+        rusqlite::params![ID, version], |r| r.get(0),
+    )?)).unwrap()
+}
+
+#[test]
+fn catalog_provider_permanent_vault_refusals_do_not_file() {
+    for (vault_code, expected) in [
+        ("entry_choice_required", "secret_vault_choice_required"),
+        ("needs_connect", "needs_connect"),
+    ] {
+        let f = Fixture::new();
+        let mut peer = CardPeer::new(&f.entorhinal.db);
+        peer.provider_refusal = Some(vault_code);
+        let peer = Arc::new(peer);
+        let f = reopen(
+            f,
+            Arc::new(CoreConsent::new(peer.clone())),
+            Arc::new(RevokeHost::default()),
+            false,
+        );
+        let mut entry = provider_package(&f, 1);
+        entry["connect_ref"] = json!(PROVIDER_REF);
+        f.generation(1, vec![entry]);
+        f.apply().unwrap();
+        let pending = ensure(&f.module, ensure_params(1)).unwrap();
+        let card = pending["card_id"].as_str().unwrap();
+        wait_for(|| read_state(&f.module, card).0 == "refused");
+        assert_eq!(
+            ensure(&f.module, ensure_params(2)).unwrap_err().code,
+            expected
+        );
+        assert!(peer.requests.lock().unwrap().is_empty());
+        assert_eq!(peer.vault.lock().unwrap().len(), 1);
     }
 }
 

@@ -424,7 +424,9 @@ fn flow_secrets_install_relays_bound_vault_statements_without_a_core_capability(
         assert_eq!(provider, "cingulate");
         let flow = install_flow();
         let secret = install_secret();
-        let prepared = consent.prepare_install_statement(&flow, &secret).unwrap();
+        let prepared = consent
+            .prepare_install_statement(&flow, &secret, None)
+            .unwrap();
         assert_eq!(prepared.request_id, "request-1");
         assert_eq!(prepared.statement_b64url, statement_bytes());
         assert_eq!(prepared.expires_at_ms, 123456);
@@ -472,7 +474,7 @@ fn flow_secrets_install_vault_refusals_keep_codes_not_provider_details() {
             calls: Mutex::new(Vec::new()),
         });
         let error = crate::core_consent::CoreConsent::new(vault.clone())
-            .prepare_install_statement(&install_flow(), &install_secret())
+            .prepare_install_statement(&install_flow(), &install_secret(), None)
             .unwrap_err();
         assert!(!error.to_string().contains(KEY));
         assert!(

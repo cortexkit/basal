@@ -1,0 +1,160 @@
+{
+  "filed_card": {
+    "method": "consent.request",
+    "params": {
+      "args_digest": "39c3a41b865fb2161af855a85efe2391998784dceb551e238299634181b0ccc9",
+      "binding": {
+        "attempt": 1,
+        "code_hash": "39c3a41b865fb2161af855a85efe2391998784dceb551e238299634181b0ccc9",
+        "flow_id": "example--flow-watch_fa0c99df808d3088",
+        "version": 1
+      },
+      "capabilities": {
+        "rows": [
+          {
+            "label": "Runs",
+            "value": "Every minute"
+          },
+          {
+            "label": "Can read",
+            "value": "Nothing"
+          },
+          {
+            "label": "Can change",
+            "value": "Nothing"
+          },
+          {
+            "label": "Reaches the web",
+            "value": "api.openai.com (GET)"
+          },
+          {
+            "label": "Uses secrets",
+            "value": "openai provider for api.openai.com"
+          },
+          {
+            "label": "Notifies",
+            "value": "Nothing"
+          }
+        ]
+      },
+      "dedup_key": "flow_install:example--flow-watch_fa0c99df808d3088:1:1:39c3a41b865fb2161af855a85efe2391998784dceb551e238299634181b0ccc9",
+      "default": "decline",
+      "facts": [
+        {
+          "label": "Code hash",
+          "value": "39c3a41b865fb2161af855a85efe2391998784dceb551e238299634181b0ccc9"
+        },
+        {
+          "label": "Flow",
+          "value": "example--flow-watch"
+        },
+        {
+          "label": "Version",
+          "value": "1"
+        },
+        {
+          "label": "Author",
+          "value": "You"
+        },
+        {
+          "label": "Runs as",
+          "value": "agent_0123456789abcdef"
+        }
+      ],
+      "flow_install": {
+        "author": {
+          "operator": true
+        },
+        "code_hash": "39c3a41b865fb2161af855a85efe2391998784dceb551e238299634181b0ccc9",
+        "dry_run_summary": null,
+        "flow_id": "example--flow-watch_fa0c99df808d3088",
+        "flow_identity": {
+          "code_hash": "39c3a41b865fb2161af855a85efe2391998784dceb551e238299634181b0ccc9",
+          "flow_id": "example--flow-watch_fa0c99df808d3088",
+          "install_id": "<install_id>",
+          "version": 1
+        },
+        "manifest_json": "{\"changes\":\"Connect to the configured provider.\",\"explanation\":\"An automation for checking the install target. It does not run when installed.\",\"id\":\"example--flow-watch\",\"net\":{\"fetch\":[{\"host\":\"api.openai.com\",\"methods\":[\"GET\"]}]},\"purpose\":\"Review or install a catalog flow\",\"secrets\":[{\"methods\":[\"GET\"],\"provider\":\"openai\",\"target\":{\"host\":\"api.openai.com\",\"path\":\"/apps\",\"scheme\":\"https\"}}],\"title\":\"Catalog fixture\",\"trigger\":{\"schedule\":{\"interval\":\"1m\"}},\"version\":1}",
+        "placement": null,
+        "script": "return 1;",
+        "secrets": [
+          {
+            "request_id": "<request_id>",
+            "statement_b64url": "eyJjb25uZWN0Ijp7ImNvbm5lY3RfcmVmIjoiMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJuYW1lIjoib3BlbmFpIiwicHJvdmlkZXIiOiJvcGVuYWkifSwiZHVyYXRpb25zIjpbInZlcnNpb24iXSwiZmxvdyI6eyJjb2RlX2hhc2giOiIzOWMzYTQxYjg2NWZiMjE2MWFmODU1YTg1ZWZlMjM5MTk5ODc4NGRjZWI1NTFlMjM4Mjk5NjM0MTgxYjBjY2M5IiwiZmxvd19pZCI6ImV4YW1wbGUtLWZsb3ctd2F0Y2hfZmEwYzk5ZGY4MDhkMzA4OCIsImluc3RhbGxfaWQiOiI8aW5zdGFsbF9pZD4iLCJ2ZXJzaW9uIjoxfSwibWVtYmVyX2lkIjoiZmVkLWNvbXB1dGVyOjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDExIiwicmVxdWVzdF9leHBpcmVzX2F0X21zIjoxMjAwMDAsInJlcXVlc3RfaWQiOiI8cmVxdWVzdF9pZD4iLCJ1c2UiOnsiaG9zdCI6ImFwaS5vcGVuYWkuY29tIiwibG9jYXRpb24iOiJhdXRob3JpemF0aW9uX2JlYXJlciIsIm1ldGhvZHMiOlsiR0VUIl0sInBhdGhfcHJlZml4IjoiL2FwcHMifSwidiI6ImNrLXNlY3JldC1mbG93LWNvbm5lY3Qtc3RhdGVtZW50L3YxIn0"
+          }
+        ],
+        "token_usage": {
+          "cache_read": 0,
+          "cache_write": 0,
+          "fresh_input": 0,
+          "output": 0,
+          "window": "1d"
+        },
+        "version": 1,
+        "warnings": []
+      },
+      "kind": "flow_install",
+      "late_execution": "notify_only",
+      "material_damage": false,
+      "on_expiry": "deny",
+      "options": [
+        {
+          "effect": "grant",
+          "id": "approve",
+          "label": "Approve"
+        },
+        {
+          "effect": "decline",
+          "id": "decline",
+          "label": "Decline"
+        }
+      ],
+      "prompt": "Install “Catalog fixture”?",
+      "target": {
+        "kind": "flow",
+        "label": "example--flow-watch_fa0c99df808d3088 v1"
+      },
+      "title": "New flow",
+      "urgency": "normal"
+    }
+  },
+  "request": {
+    "method": "flow.instance.ensure",
+    "params": {
+      "agent_id": "agent_0123456789abcdef",
+      "generation": 1,
+      "package": "example--flow-watch"
+    }
+  },
+  "response": {
+    "result": {
+      "card_id": "card:example--flow-watch_fa0c99df808d3088:v1:39c3a41b865fb216:a1",
+      "flow_id": "example--flow-watch_fa0c99df808d3088",
+      "generation": 1,
+      "seq": 1,
+      "state": "pending"
+    }
+  },
+  "vault_request": {
+    "method": "secret.request_flow_approval",
+    "params": {
+      "connect_ref": "11111111111111111111111111111111",
+      "flow": {
+        "code_hash": "39c3a41b865fb2161af855a85efe2391998784dceb551e238299634181b0ccc9",
+        "flow_id": "example--flow-watch_fa0c99df808d3088",
+        "install_id": "<install_id>",
+        "version": 1
+      },
+      "methods": [
+        "GET"
+      ],
+      "name": "openai",
+      "provider": "openai",
+      "target": {
+        "host": "api.openai.com",
+        "path": "/apps",
+        "scheme": "https"
+      }
+    }
+  }
+}

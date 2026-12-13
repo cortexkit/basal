@@ -8,7 +8,7 @@ use basal_host::catalog_consumer::{self as wire, BlobError, StatusNotice};
 use basal_host::transport::{Transport, WireError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -69,6 +69,7 @@ struct Package {
     archive_sha256: String,
     manifest_sha256: String,
     incarnation: Option<String>,
+    connect_ref: Option<String>,
 }
 
 impl Package {
@@ -248,6 +249,7 @@ impl Module {
             return Ok(json!({"ready":true}));
         }
         let mut facts = serde_json::Map::new();
+        let mut providers = BTreeSet::new();
         let mut sections = Vec::with_capacity(flows.len());
         let mut flow_views = Vec::with_capacity(flows.len());
         if !flows.is_empty() {
@@ -287,6 +289,7 @@ impl Module {
                     )
                     .map_err(|error| content(&root.item_id, "manifest", error.message))?;
                     sections.push(section);
+                    providers.extend(prepared.providers());
                     Some(review)
                 };
                 let flow = card_render::catalog_install_flow_view(version, &catalog)
@@ -327,9 +330,16 @@ impl Module {
                 "catalog check facts exceed 16384 bytes",
             ));
         }
-        Ok(
-            json!({"ok":true, "card_section":sections.join("\n\n"), "card_facts":facts, "flows":flow_views}),
-        )
+        let mut reply = json!({"ok":true, "card_section":sections.join("\n\n"), "card_facts":facts, "flows":flow_views});
+        if !providers.is_empty() {
+            reply["needs"] = json!(
+                providers
+                    .into_iter()
+                    .map(|provider| json!({"provider":provider}))
+                    .collect::<Vec<_>>()
+            );
+        }
+        Ok(reply)
     }
 }
 
@@ -466,7 +476,8 @@ fn prepare_generation(
         let root = package.fetch(transport, incarnation.to_owned())?;
         roots.push(
             rt.prepare_catalog_root(root)
-                .map_err(|error| core_failure(&package.name, error))?,
+                .map_err(|error| core_failure(&package.name, error))?
+                .with_generation_connect_ref(package.connect_ref),
         );
     }
     Ok(roots)

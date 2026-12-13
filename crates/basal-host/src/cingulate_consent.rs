@@ -48,8 +48,10 @@ impl Consent for CingulateConsent {
         &self,
         flow: &serde_json::Value,
         secret: &serde_json::Value,
+        connect_ref: Option<&str>,
     ) -> Result<crate::consent::PreparedStatement, ConsentError> {
-        self.core.prepare_install_statement(flow, secret)
+        self.core
+            .prepare_install_statement(flow, secret, connect_ref)
     }
 
     fn file_install(
