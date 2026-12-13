@@ -3032,7 +3032,10 @@ mod tests {
 
     #[test]
     fn management_route_misses_keep_ordinary_never_sent_mapping() {
-        with_paused_open_timeout(None, Duration::from_millis(50), |transport, opens, _, _| {
+        // The daemon refuses the open at once, so the call never waits on its
+        // deadline. A short deadline here could expire during connection setup
+        // on a loaded runner, before the open is sent, and hide the refusal.
+        with_paused_open_timeout(None, Duration::from_secs(5), |transport, opens, _, _| {
             let error = transport
                 .management("refuse-unknown_module", "echo", json!({}))
                 .unwrap_err();
