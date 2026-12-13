@@ -28,6 +28,7 @@ const DATE: &str = "2026-12-13";
 const EVENT_KEY: &str = "pj-synthetic:2026-12-13";
 const BODY_BYTES: usize = 24_000;
 const DETAIL_MAX: usize = 120;
+const CALL_SHAPE: &str = "Act on an item with ctx_memory: accept or keep a proposal as {\"action\":\"accept\"|\"keep\",\"category\":\"\",\"content\":\"\",\"ids\":[memory, proposal]}; undo an applied change with {\"action\":\"restore\",\"category\":\"\",\"content\":\"\",\"ids\":[memory, revision]}";
 
 fn sha256(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
@@ -484,59 +485,89 @@ fn clipped(text: &str) -> String {
     }
 }
 
-fn expected_block(item: &Value, kind: &str, notes: bool, excerpts: bool) -> String {
-    let mut first = format!(
-        "- {} {}, confidence {}",
+fn detail_keys(body: &Value, excerpts: bool) -> Vec<String> {
+    let mut keys = Vec::new();
+    for (prefix, field) in [("p", "proposals"), ("c", "changes")] {
+        for (index, item) in body[field].as_array().unwrap().iter().enumerate() {
+            if item.get("truncated").is_some() {
+                continue;
+            }
+            let present = if excerpts {
+                item["verdict"] == "rewrite"
+                    && item["new_text"]
+                        .as_str()
+                        .is_some_and(|text| !text.is_empty())
+            } else {
+                item["evidence"]["note"]
+                    .as_str()
+                    .is_some_and(|text| !text.is_empty())
+            };
+            if present {
+                keys.push(format!(
+                    "{prefix}{index}:{}",
+                    if excerpts { "new" } else { "note" }
+                ));
+            }
+        }
+    }
+    keys
+}
+
+fn expected_block(item: &Value, kind: &str, key: &str, cuts: &BTreeSet<String>) -> String {
+    let mut rendered = format!(
+        "- {} {} ({})",
         item["id"],
         item["verdict"].as_str().unwrap(),
         item["confidence"]
     );
-    let mut extra = Vec::new();
+    let mut details = Vec::new();
     if let Some(truncated) = item.get("truncated").and_then(Value::as_str) {
-        extra.push(format!("  {}", clipped(truncated)));
+        details.push(clipped(truncated));
     } else {
-        if notes {
+        if !cuts.contains(&format!("{key}:note")) {
             let note = clipped(item["evidence"]["note"].as_str().unwrap_or_default());
             if !note.is_empty() {
-                first.push_str(&format!(" — {note}"));
+                details.push(note);
             }
         }
-        if excerpts
+        if !cuts.contains(&format!("{key}:new"))
             && item["verdict"] == "rewrite"
-            && let Some(replacement) = item["new_text"].as_str()
+            && let Some(new_text) = item["new_text"].as_str()
         {
-            let replacement = clipped(replacement);
-            if !replacement.is_empty() {
-                extra.push(format!("  new: {replacement}"));
+            let new_text = clipped(new_text);
+            if !new_text.is_empty() {
+                details.push(format!("[new: {new_text}]"));
             }
         }
     }
-    let calls = match kind {
-        "proposal" => vec![
-            format!("  accept ctx_memory {}", item["calls"]["accept"]),
-            format!("  keep ctx_memory {}", item["calls"]["decline"]),
-        ],
-        "change" => vec![format!("  restore ctx_memory {}", item["calls"]["restore"])],
-        _ => unreachable!(),
+    if !details.is_empty() {
+        rendered.push_str(&format!(": {}", details.join(" ")));
+    }
+    let ids = if kind == "proposal" {
+        &item["calls"]["accept"]["ids"]
+    } else {
+        &item["calls"]["restore"]["ids"]
     };
-    std::iter::once(first)
-        .chain(extra)
-        .chain(calls)
-        .collect::<Vec<_>>()
-        .join("\n")
+    rendered.push_str(&format!(" — ids {ids}"));
+    rendered
 }
 
-fn expected_body(body: &Value, notes: bool, excerpts: bool) -> String {
+fn expected_body(body: &Value, cut_excerpts: usize, cut_notes: usize) -> String {
+    let mut cuts = BTreeSet::new();
+    for (excerpts, count) in [(true, cut_excerpts), (false, cut_notes)] {
+        cuts.extend(detail_keys(body, excerpts).into_iter().rev().take(count));
+    }
     let proposals = body["proposals"].as_array().unwrap();
     let changes = body["changes"].as_array().unwrap();
     let undecided = body["could_not_decide"].as_array().unwrap();
-    let mut sections = Vec::new();
+    let mut sections = vec![CALL_SHAPE.to_owned()];
     if !proposals.is_empty() {
         sections.push(format!(
             "Proposals:\n{}",
             proposals
                 .iter()
-                .map(|item| expected_block(item, "proposal", notes, excerpts))
+                .enumerate()
+                .map(|(index, item)| expected_block(item, "proposal", &format!("p{index}"), &cuts))
                 .collect::<Vec<_>>()
                 .join("\n")
         ));
@@ -546,7 +577,8 @@ fn expected_body(body: &Value, notes: bool, excerpts: bool) -> String {
             "Applied changes:\n{}",
             changes
                 .iter()
-                .map(|item| expected_block(item, "change", notes, excerpts))
+                .enumerate()
+                .map(|(index, item)| expected_block(item, "change", &format!("c{index}"), &cuts))
                 .collect::<Vec<_>>()
                 .join("\n")
         ));
@@ -561,6 +593,12 @@ fn expected_body(body: &Value, notes: bool, excerpts: bool) -> String {
                 .join(", ")
         ));
     }
+    if !cuts.is_empty() {
+        sections.push(format!(
+            "{} details cut to fit; ctx_memory get <id> shows them.",
+            cuts.len()
+        ));
+    }
     sections.push(format!(
         "{} proposals, {} changes, {} undecided.",
         proposals.len(),
@@ -568,6 +606,20 @@ fn expected_body(body: &Value, notes: bool, excerpts: bool) -> String {
         undecided.len()
     ));
     sections.join("\n\n")
+}
+
+fn required_cuts(body: &Value) -> (usize, usize) {
+    let excerpt_count = detail_keys(body, true).len();
+    let note_count = detail_keys(body, false).len();
+    let mut excerpts = 0;
+    let mut notes = 0;
+    while expected_body(body, excerpts, notes).len() > 4096 && excerpts < excerpt_count {
+        excerpts += 1;
+    }
+    while expected_body(body, excerpts, notes).len() > 4096 && notes < note_count {
+        notes += 1;
+    }
+    (excerpts, notes)
 }
 
 fn assert_digest_limits(digest: &Value) {
@@ -594,20 +646,11 @@ fn assert_common_digest_fields(digest: &Value) {
 fn memory_keeper_list_package_preserves_all_calls_in_the_large_proposal_digest() {
     let body = proposals_fixture();
     assert_fixture_shape(&body, 17, 4, 3);
-    let detailed = expected_body(&body, true, true);
-    let notes_only = expected_body(&body, true, false);
-    let excerpts_only = expected_body(&body, false, true);
-    let minimal = expected_body(&body, false, false);
-    assert!(
-        detailed.len() > 4096,
-        "fixture must exercise detail trimming"
-    );
-    assert!(notes_only.len() > 4096, "notes alone must not fit");
-    assert!(excerpts_only.len() > 4096, "excerpts alone must not fit");
-    assert!(
-        minimal.len() <= 4096,
-        "all calls must fit without optional detail"
-    );
+    let (cut_excerpts, cut_notes) = (0, 0);
+    assert_eq!(required_cuts(&body), (0, 0));
+    let expected = expected_body(&body, 0, 0);
+    assert!(expected.len() <= 4096, "compact digest must fit");
+    assert_eq!(cut_notes, 0, "every keeper note should fit");
 
     let t = Test::new(&body, Options::with_worker());
     let flow_id = t.ensure_copy();
@@ -627,20 +670,92 @@ fn memory_keeper_list_package_preserves_all_calls_in_the_large_proposal_digest()
         digest["item"]["title"],
         "Memory keeper pj-synthetic 2026-12-13: 17 proposals, 4 changes, 3 undecided"
     );
-    assert_eq!(digest["item"]["body"].as_str().unwrap(), minimal);
+    assert_eq!(digest["item"]["body"].as_str().unwrap(), expected);
     let rendered = digest["item"]["body"].as_str().unwrap();
+    assert!(rendered.starts_with(CALL_SHAPE));
+    assert!(rendered.contains("- 5000 rewrite (50): Synthetic keeper note 0"));
+    assert!(rendered.contains(" — ids [5000,1]"));
     assert!(rendered.contains("See ctx_memory get for memory 5016"));
-    assert!(!rendered.contains("Synthetic keeper note"));
     assert!(!rendered.contains("confidence below 90"));
-    assert!(!rendered.contains("  new: "));
+    assert!(!rendered.contains("accept ctx_memory"));
+    assert!(!rendered.contains("keep ctx_memory"));
+    assert!(!rendered.contains("restore ctx_memory"));
     assert!(rendered.ends_with("17 proposals, 4 changes, 3 undecided."));
+    if cut_excerpts > 0 {
+        assert!(rendered.contains(&format!(
+            "{cut_excerpts} details cut to fit; ctx_memory get <id> shows them."
+        )));
+    }
     println!(
-        "SYNTHETIC 17/4/3 event_body_bytes={} digest_body_bytes={} digest_item_bytes={}\nTITLE: {}\n{}",
+        "SYNTHETIC 17/4/3 event_body_bytes={} digest_body_bytes={} digest_item_bytes={} excerpt_cuts={} note_cuts={}\nTITLE: {}\n{}",
         body.to_string().len(),
         rendered.len(),
         serde_json::to_vec(&digest["item"]).unwrap().len(),
+        cut_excerpts,
+        cut_notes,
         digest["item"]["title"].as_str().unwrap(),
         rendered
+    );
+}
+
+#[test]
+fn memory_keeper_list_package_cuts_excerpts_then_notes_from_the_end() {
+    let proposals = (0..27)
+        .map(|index| {
+            let mut item = proposal(index, false);
+            // Keep the optional digest details large while bounding irrelevant
+            // evidence and old text so this stress event also respects the source cap.
+            item["old_text"] = json!("");
+            item["evidence"]["evidence"] = json!([]);
+            item
+        })
+        .collect::<Vec<_>>();
+    let body = json!({
+        "project_id": PROJECT,
+        "list_date": DATE,
+        "proposals": proposals,
+        "changes": (0..4).map(change).collect::<Vec<_>>(),
+        "could_not_decide": (0..3).map(undecided).collect::<Vec<_>>()
+    });
+    assert!(body.to_string().len() <= 24 * 1024);
+    assert_eq!(required_cuts(&body), (11, 4));
+    let (cut_excerpts, cut_notes) = (11, 4);
+    assert_eq!(cut_excerpts, detail_keys(&body, true).len());
+    assert!(cut_notes > 0, "stress fixture must cut trailing notes too");
+    let expected = expected_body(&body, cut_excerpts, cut_notes);
+    assert!(expected.len() <= 4096);
+
+    let t = Test::new(&body, Options::with_worker());
+    let flow_id = t.ensure_copy();
+    assert_eq!(t.admit(Some(ALFONSO_A)), 1);
+    t.run_one(&flow_id);
+    let digests = t.digests();
+    assert_eq!(digests.len(), 1, "{digests:#?}");
+    assert_digest_limits(&digests[0]);
+    let rendered = digests[0]["item"]["body"].as_str().unwrap();
+    assert_eq!(rendered, expected);
+    assert!(!rendered.contains("[new:"));
+    assert!(rendered.contains("Synthetic keeper note 0:"));
+    assert!(!rendered.contains("Synthetic change note 3:"));
+    assert!(rendered.contains(&format!(
+        "{} details cut to fit; ctx_memory get <id> shows them.",
+        cut_excerpts + cut_notes
+    )));
+    for item in body["proposals"].as_array().unwrap() {
+        assert!(rendered.contains(&format!(
+            "- {} {} ({})",
+            item["id"],
+            item["verdict"].as_str().unwrap(),
+            item["confidence"]
+        )));
+        assert!(rendered.contains(&format!(" — ids {}", item["calls"]["accept"]["ids"])));
+    }
+    assert!(rendered.ends_with("27 proposals, 4 changes, 3 undecided."));
+    println!(
+        "SYNTHETIC STRESS digest_body_bytes={} excerpt_cuts={} note_cuts={}",
+        rendered.len(),
+        cut_excerpts,
+        cut_notes
     );
 }
 
@@ -648,7 +763,9 @@ fn memory_keeper_list_package_preserves_all_calls_in_the_large_proposal_digest()
 fn memory_keeper_list_package_renders_empty_proposals_and_applied_changes() {
     let body = changes_fixture();
     assert_fixture_shape(&body, 0, 17, 0);
-    let expected = expected_body(&body, true, true);
+    let (cut_excerpts, cut_notes) = required_cuts(&body);
+    assert_eq!((cut_excerpts, cut_notes), (0, 0));
+    let expected = expected_body(&body, 0, 0);
     assert!(
         expected.len() <= 4096,
         "applied-change notes and excerpts should fit: {}",
@@ -671,9 +788,11 @@ fn memory_keeper_list_package_renders_empty_proposals_and_applied_changes() {
     assert_eq!(digest["item"]["body"].as_str().unwrap(), expected);
     let rendered = digest["item"]["body"].as_str().unwrap();
     assert!(!rendered.contains("Proposals:"));
+    assert!(rendered.starts_with(CALL_SHAPE));
+    assert!(!rendered.contains("restore ctx_memory"));
     assert!(rendered.contains("Synthetic change note 0"));
     assert!(!rendered.contains("Synthetic routing reason"));
-    assert!(rendered.contains("  new: Invented applied replacement 0:"));
+    assert!(rendered.contains("[new: Invented applied replacement 0:"));
     assert!(!rendered.contains("Undecided memory ids:"));
     assert!(rendered.ends_with("0 proposals, 17 changes, 0 undecided."));
     println!(
@@ -684,6 +803,69 @@ fn memory_keeper_list_package_renders_empty_proposals_and_applied_changes() {
         digest["item"]["title"].as_str().unwrap(),
         rendered
     );
+}
+
+#[test]
+fn memory_keeper_list_package_quotes_nonstandard_calls_in_full() {
+    for mutation in ["proposal-action", "change-ids"] {
+        let mut body = if mutation == "proposal-action" {
+            proposals_fixture()
+        } else {
+            changes_fixture()
+        };
+        let (item, expected_lines) = if mutation == "proposal-action" {
+            body["proposals"][0]["calls"]["accept"]["action"] = json!("archive");
+            let item = body["proposals"][0].clone();
+            (
+                item,
+                vec![
+                    format!(
+                        "archive ctx_memory {}",
+                        body["proposals"][0]["calls"]["accept"]
+                    ),
+                    format!(
+                        "keep ctx_memory {}",
+                        body["proposals"][0]["calls"]["decline"]
+                    ),
+                ],
+            )
+        } else {
+            body["changes"][0]["calls"]["restore"]["ids"][1] = json!(99);
+            let item = body["changes"][0].clone();
+            (
+                item,
+                vec![format!(
+                    "restore ctx_memory {}",
+                    body["changes"][0]["calls"]["restore"]
+                )],
+            )
+        };
+        let t = Test::new(&body, Options::with_worker());
+        let flow_id = t.ensure_copy();
+        assert_eq!(t.admit(Some(ALFONSO_A)), 1);
+        t.run_one(&flow_id);
+        let digests = t.digests();
+        assert_eq!(digests.len(), 1, "{mutation}: {digests:#?}");
+        assert_digest_limits(&digests[0]);
+        let rendered = digests[0]["item"]["body"].as_str().unwrap();
+        for expected in expected_lines {
+            assert!(
+                rendered.contains(&expected),
+                "{mutation}: missing {expected}\n{rendered}"
+            );
+        }
+        assert!(
+            !rendered.contains(&format!(
+                " — ids {}",
+                item["calls"][if mutation == "proposal-action" {
+                    "accept"
+                } else {
+                    "restore"
+                }]["ids"]
+            )),
+            "{mutation}: nonstandard calls were reduced to ids"
+        );
+    }
 }
 
 #[test]
