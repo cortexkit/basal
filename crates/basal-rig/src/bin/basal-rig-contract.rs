@@ -465,17 +465,6 @@ impl Rig {
             )
             .await
     }
-
-    async fn fires(&self, agent: &Agent, since_ms: i64) -> Reply {
-        self.client
-            .call(
-                CORE,
-                &suite_identity(),
-                "wake.fires_list",
-                json!({ "agentId": agent.id, "sinceMs": since_ms }),
-            )
-            .await
-    }
 }
 
 fn card_id(card: &Value) -> String {
@@ -1212,13 +1201,6 @@ fn envelopes<'a>(value: &'a Value, path: String, out: &mut Vec<(String, &'a Valu
     }
 }
 
-fn digest_calls(calls: &[Call]) -> Vec<&Call> {
-    calls
-        .iter()
-        .filter(|c| c.kind_code == KIND_SINK_DIGEST)
-        .collect()
-}
-
 fn rows<T>(case: &mut Case, what: &str, result: Result<Vec<T>, String>) -> Vec<T> {
     match result {
         Ok(rows) => rows,
@@ -1314,14 +1296,22 @@ fn published_status_receipt_matches(
     {
         return false;
     }
-    // Core hashes the request after resolving the target to its stable ID.
-    let mut resolved = request.clone();
-    resolved["agent"] = json!(agent_id);
+    // Core hashes its six-field StatusRequest after resolving the target to its
+    // stable ID. Basal's journal also records code_hash and flow_install_id as
+    // provenance; those journal-only fields are not sent in Core's request.
+    let resolved = json!({
+        "agent": agent_id,
+        "flow_id": request["flow_id"],
+        "flow_version": request["flow_version"],
+        "revision": request["revision"],
+        "text": request["text"],
+        "ttl_ms": request["ttl_ms"],
+    });
     let canonical = basal_core::codemode::canonical::to_canonical_json(&resolved);
     blake3::hash(canonical.as_bytes()).to_hex().as_str() == receipt.payload_digest
 }
 
-async fn sinks_and_facts(rig: &Rig, flow: &Flow, agent: &Agent, since: i64) -> Vec<Case> {
+async fn sinks_and_facts(rig: &Rig, flow: &Flow, agent: &Agent) -> Vec<Case> {
     let mut sinks = Case::new("sinks: digest and status through core");
     let mut facts = Case::new("facts: agent.facts through core");
     let Some(run) = rig.first_run(flow).await else {
@@ -1353,7 +1343,8 @@ async fn sinks_and_facts(rig: &Rig, flow: &Flow, agent: &Agent, since: i64) -> V
         json!({ "state": run.state, "error": run.error }),
     );
 
-    // The digest write: stored with a fire id, and one wake fire per write.
+    // The digest write is stored with its inbox item id and one core receipt.
+    // At the pinned core revision, flow digests do not create wake fires.
     let digest = &result["digest"];
     sinks.check(
         "sink.digest is stored, with a fire id, not replayed",
@@ -1362,24 +1353,7 @@ async fn sinks_and_facts(rig: &Rig, flow: &Flow, agent: &Agent, since: i64) -> V
             && digest["replayed"] == false,
         digest.clone(),
     );
-    let fires = rig.fires(agent, since).await;
-    sinks.record("wake_fires_list", evidence(&fires));
-    let flow_fires: Vec<Value> = fires
-        .as_ref()
-        .ok()
-        .and_then(|f| f["fires"].as_array().cloned())
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|f| f["sourceKey"] == format!("flow:{}", flow.id))
-        .collect();
     let calls = rows(&mut sinks, "read basal journal", rig.basal.calls(&flow.id));
-    let digests = digest_calls(&calls);
-    sinks.check(
-        "wake.fires_list shows one fire per digest write, the first one carrying the run's fire id",
-        flow_fires.len() == digests.len()
-            && flow_fires.iter().any(|f| f["fireId"] == digest["fire_id"]),
-        json!({ "fires": flow_fires, "digest_writes": digests.len() }),
-    );
 
     let receipts = rows(
         &mut sinks,
@@ -1742,7 +1716,7 @@ fn basal_pid() -> Option<String> {
     windows::basal_pid()
 }
 
-async fn crash(rig: &Rig, flow: &Flow, agent: &Agent, since: i64) -> Case {
+async fn crash(rig: &Rig, flow: &Flow) -> Case {
     let mut case = Case::new(CRASH_CASE);
     // Arm the kill switch before approving, so the flow's first run cannot
     // start unarmed. The switch names this flow, so no other flow's run can
@@ -1844,20 +1818,6 @@ async fn crash(rig: &Rig, flow: &Flow, agent: &Agent, since: i64) -> Case {
                 .collect::<Vec<_>>()
         ),
     );
-    let fires = rig.fires(agent, since).await;
-    let flow_fires: Vec<Value> = fires
-        .as_ref()
-        .ok()
-        .and_then(|f| f["fires"].as_array().cloned())
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|f| f["sourceKey"] == format!("flow:{}", flow.id))
-        .collect();
-    case.check(
-        "wake.fires_list shows exactly one fire for the write",
-        flow_fires.len() == 1 && flow_fires[0]["fireId"] == value["fire_id"],
-        json!(flow_fires),
-    );
     case
 }
 
@@ -1932,7 +1892,7 @@ async fn suite(
     if args.no_kill_hook {
         cases.extend(board_cases::skipped());
     } else {
-        cases.extend(board_cases::run(&rig, &board_flow).await);
+        cases.extend(board_cases::run(&rig, &board_flow, &agent).await);
     }
 
     let sinks_flow = flows::sinks(&format!("rig-sinks-{tag}"), &agent.name, "NoSuchAgent");
@@ -1957,7 +1917,7 @@ async fn suite(
     cases.push(scope_install(&rig, &scope_flow, &agent).await);
     cases.push(declined_install(&rig, &declined_flow).await);
 
-    cases.extend(sinks_and_facts(&rig, &sinks_flow, &agent, started).await);
+    cases.extend(sinks_and_facts(&rig, &sinks_flow, &agent).await);
 
     let mut never = Case::new("declined: the flow never runs");
     never.check(
@@ -1989,7 +1949,7 @@ async fn suite(
     if args.no_kill_hook {
         cases.push(Case::skipped(CRASH_CASE, NO_KILL_HOOK_REASON));
     } else {
-        cases.push(crash(&rig, &crash_flow, &agent, started).await);
+        cases.push(crash(&rig, &crash_flow).await);
         others.push(crash_flow.id.as_str());
     }
 

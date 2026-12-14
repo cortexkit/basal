@@ -453,6 +453,43 @@ fn published_status_receipt_binds_the_exact_text_and_reply() {
 }
 
 #[test]
+fn status_receipt_digest_excludes_journal_only_provenance() {
+    let request = json!({
+        "agent":"RigAgent72420f73",
+        "code_hash":"600b3039f4800051a6a2aa69428bb7eed4d03b213acd95b61d1bc16eff15cf0d",
+        "flow_id":"rig-sinks-72420f73",
+        "flow_install_id":"885b30c7b72dea89441451e549df2f7b",
+        "flow_version":1,
+        "revision":1797213360142_i64,
+        "text":"basal rig contract: sinks case",
+        "ttl_ms":1800000,
+    });
+    let status = json!({
+        "accepted_revision":1797213360142_i64,
+        "disposition":"published",
+        "replayed":false,
+        "scope":"session:alfonso:head:agent_a1e6fc5ad884d0c1",
+        "segment":"flow:rig-sinks-72420f73",
+    });
+    let receipt = Receipt {
+        key: json!([
+            "sink.status",
+            "rig-sinks-72420f73",
+            "agent_a1e6fc5ad884d0c1",
+            1797213360142_i64
+        ]),
+        payload_digest: "a4280068dc63946b91405d30bbffee72bbb25d5091d82d9c03ad2e9b16304606".into(),
+        reply: status.clone(),
+    };
+    assert!(published_status_receipt_matches(
+        &receipt,
+        &request,
+        &status,
+        "agent_a1e6fc5ad884d0c1"
+    ));
+}
+
+#[test]
 fn blocked_package_is_never_reported_as_a_pass_or_a_skip() {
     let mut case = Case::new("blocked package");
     case.blocked = Some("missing provider protocol".into());

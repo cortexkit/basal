@@ -78,6 +78,19 @@ routes; there is no module credential file to copy. Startup waits for healthy
 revoked-install snapshot through the event consumer before the contract begins.
 Run `config` again after placing a rig built before the bus was added.
 
+At pinned Prefrontal `167cb3be4a`, `commit_flow_sink_inner` files flow digests as
+inbox items and explicitly mints no wake fire. The legacy `fire_id` reply field
+now names that inbox item. The sinks and crash cases therefore check the exact
+digest receipt and journal entry, not `wake.fires_list`; the old two fire-list
+assertions were removed rather than treating an empty list as a defect.
+
+The board.read case first attempts one `board.post` on the hired head's own
+scope through the carrier. If Prefrontal accepts it, a separate case requires
+the returned page to contain that head's populated board. If Prefrontal refuses
+the write, only that populated-board case is not run, with the refusal as its
+reason. The main case still requires a well-formed page (including an empty
+one), its exact approved stamp and audience, and a fulfilled journal entry.
+
 `ckdev-broca-carrier` is supervised as `broca` **only in the rig**. It accepts
 Prefrontal's first plan-bearing note and records a terminal fixture receipt;
 it does not run a model. From the daemon-stamped head bind on that send it

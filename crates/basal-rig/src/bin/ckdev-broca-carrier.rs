@@ -278,7 +278,8 @@ fn management_allowed(module: &str, method: &str) -> bool {
         ("basal", "flow.install")
             | (
                 CORE_MODULE,
-                "board.register_primary"
+                "board.post"
+                    | "board.register_primary"
                     | "persona.check"
                     | "persona.flush"
                     | "persona.flows.override"
@@ -728,7 +729,9 @@ mod tests {
     #[test]
     fn relay_is_not_a_general_broca_carrier_proxy() {
         assert!(management_allowed("basal", "flow.install"));
+        assert!(management_allowed("prefrontal", "board.post"));
         assert!(management_allowed("prefrontal", "persona.flush"));
+        assert!(!management_allowed("prefrontal", "board.retire"));
         assert!(!management_allowed("prefrontal", "agent.create"));
         assert!(!management_allowed("prefrontal", "agent.hire"));
         assert!(!management_allowed("claustrum", "secret.read"));
