@@ -199,6 +199,7 @@ pub struct BasalHandler {
     install_settings: Arc<basal_host::install_settings::DaemonInstallSettings>,
     install_settings_file: Option<String>,
     tool_foreground: Duration,
+    display: Arc<crate::display::Publisher>,
     on_store_failure: Arc<OnStoreFailure>,
     startup: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
     shutdown: Arc<tokio::sync::Mutex<()>>,
@@ -256,6 +257,7 @@ impl BasalHandler {
             install_settings: Arc::default(),
             install_settings_file: None,
             tool_foreground: Duration::from_secs(25),
+            display: Arc::default(),
             on_store_failure: Arc::new(Box::new(crate::fatal::exit_after_store_failure)),
             startup: Arc::new(Mutex::new(None)),
             shutdown: Arc::new(tokio::sync::Mutex::new(())),
@@ -482,16 +484,60 @@ impl BasalHandler {
             }
         };
         if request.name == "flow" {
-            return tool_result_outcome(
-                tokio::task::spawn_blocking(move || module.flow_tool(&context, &request)).await,
-                accepts_tool_result_v1,
-            );
+            let call = crate::display::Call::new(&context.principal, &request);
+            let fields = call
+                .as_ref()
+                .map(|_| crate::display::FlowFields::from_arguments(&request.arguments));
+            let transport = call.as_ref().map(|_| module.flow_transport.clone());
+            let outcome = tokio::task::spawn_blocking(move || {
+                let start = std::time::Instant::now();
+                let mut queued = Duration::ZERO;
+                let result = module.flow_tool_timed(&context, &request, &mut queued);
+                (result, start.elapsed().saturating_sub(queued))
+            })
+            .await;
+            let (result, elapsed) = outcome.unwrap_or_else(|error| {
+                (
+                    Err(subc_protocol::ErrorBody::new("internal", error.to_string())),
+                    Duration::ZERO,
+                )
+            });
+            let publication = fields.map(|fields| {
+                crate::display::Publication::Record(fields.record(result.as_ref(), elapsed))
+            });
+            let reply = tool_result_outcome(result, accepts_tool_result_v1);
+            if let (Some(call), Some(transport), Some(publication)) = (call, transport, publication)
+            {
+                self.display.publish(transport, call, publication);
+            }
+            return reply;
         }
         if request.name != "codemode" {
             let outcome =
                 tokio::task::spawn_blocking(move || module.codemode.role(&context, &request)).await;
             return tool_outcome(outcome);
         }
+        let call = crate::display::Call::new(&context.principal, &request);
+        let start = std::time::Instant::now();
+        let transport = call.as_ref().map(|_| module.flow_transport.clone());
+        let finish = |result: Result<Value, subc_protocol::ErrorBody>, deferred| {
+            let publication = call.as_ref().map(|_| {
+                let elapsed = start.elapsed();
+                match deferred {
+                    Some(run) => crate::display::Publication::Deferred(run, elapsed),
+                    None => crate::display::Publication::Record(crate::display::codemode_record(
+                        result.as_ref(),
+                        elapsed,
+                    )),
+                }
+            });
+            let reply = tool_result_outcome(result, accepts_tool_result_v1);
+            if let (Some(call), Some(transport), Some(publication)) = (call, transport, publication)
+            {
+                self.display.publish(transport, call, publication);
+            }
+            reply
+        };
         let keyed = request.call_key.is_some();
         let consumer_capabilities = context.consumer_capabilities.clone();
         let cancellation = ctx.cancellation_token();
@@ -513,9 +559,12 @@ impl BasalHandler {
         abort_admission.disarm();
         let id = match start {
             Ok(Ok(id)) => id,
-            Ok(Err(error)) => return tool_error(error),
+            Ok(Err(error)) => return finish(Err(error), None),
             Err(error) => {
-                return tool_error(subc_protocol::ErrorBody::new("internal", error.to_string()));
+                return finish(
+                    Err(subc_protocol::ErrorBody::new("internal", error.to_string())),
+                    None,
+                );
             }
         };
         let codemode = module.codemode.clone();
@@ -528,11 +577,16 @@ impl BasalHandler {
         let waiting = tokio::task::spawn_blocking(move || codemode.wait(&waiting_id, timeout));
         tokio::select! {
             outcome = waiting => match outcome {
-                Ok(Ok(Some(result))) => tool_result_response(result, accepts_tool_result_v1),
-                Ok(Ok(None)) if keyed => tool_result_response(module.codemode.running(&id, consumer_capabilities.as_deref()), accepts_tool_result_v1),
-                Ok(Ok(None)) => tool_error(subc_protocol::ErrorBody::new("outcome_unknown","keyless codemode reply was lost")),
-                Ok(Err(error)) => tool_error(error),
-                Err(error) => tool_error(subc_protocol::ErrorBody::new("internal",error.to_string())),
+                Ok(Ok(Some(result))) => finish(Ok(result), None),
+                Ok(Ok(None)) if keyed => {
+                    let (result, waiting_on_person) = module.codemode.running_with_hold(&id, consumer_capabilities.as_deref());
+                    finish(Ok(result), Some(crate::display::Deferred {
+                        supervisor: module.codemode.supervisor(), id: id.id, waiting_on_person,
+                    }))
+                },
+                Ok(Ok(None)) => finish(Err(subc_protocol::ErrorBody::new("outcome_unknown","keyless codemode reply was lost")), None),
+                Ok(Err(error)) => finish(Err(error), None),
+                Err(error) => finish(Err(subc_protocol::ErrorBody::new("internal",error.to_string())), None),
             },
             _ = ctx.cancelled() => {
                 let codemode = module.codemode.clone();
@@ -541,10 +595,10 @@ impl BasalHandler {
                     codemode.wait(&id, Duration::ZERO)
                 }).await;
                 match outcome {
-                    Ok(Ok(Some(result))) => tool_result_response(result, accepts_tool_result_v1),
-                    Ok(Ok(None)) => tool_error(subc_protocol::ErrorBody::new("cancelled","codemode cancelled")),
-                    Ok(Err(error)) => tool_error(error),
-                    Err(error) => tool_error(subc_protocol::ErrorBody::new("internal",error.to_string())),
+                    Ok(Ok(Some(result))) => finish(Ok(result), None),
+                    Ok(Ok(None)) => finish(Err(subc_protocol::ErrorBody::new("cancelled","codemode cancelled")), None),
+                    Ok(Err(error)) => finish(Err(error), None),
+                    Err(error) => finish(Err(subc_protocol::ErrorBody::new("internal",error.to_string())), None),
                 }
             }
         }
@@ -1265,13 +1319,12 @@ fn legacy_tool_result(value: Value) -> Value {
 }
 
 fn tool_result_outcome(
-    outcome: Result<Result<Value, subc_protocol::ErrorBody>, tokio::task::JoinError>,
+    outcome: Result<Value, subc_protocol::ErrorBody>,
     accepts_tool_result_v1: bool,
 ) -> HandlerOutcome {
     match outcome {
-        Ok(Ok(value)) => tool_result_response(value, accepts_tool_result_v1),
-        Ok(Err(error)) => tool_error(error),
-        Err(error) => tool_error(subc_protocol::ErrorBody::new("internal", error.to_string())),
+        Ok(value) => tool_result_response(value, accepts_tool_result_v1),
+        Err(error) => tool_error(error),
     }
 }
 

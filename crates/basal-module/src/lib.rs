@@ -27,6 +27,7 @@ mod catalog_card_worker;
 mod catalog_consumer;
 pub mod codemode;
 mod diagnostics_findings;
+mod display;
 pub mod dryrun;
 pub mod engine;
 pub mod events;

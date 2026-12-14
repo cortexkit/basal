@@ -2,14 +2,14 @@
 //! on the inbound route supply caller authority; model arguments never do.
 
 use cortexkit_role_tool_provider::{
-    CATALOG_DIRECT, CATALOG_TOOLS, CallMode, STOP_SESSION_V1,
+    CATALOG_DIRECT, CATALOG_TOOLS, CallMode, STOP_SESSION_V1, TOOL_VIEWS_CAPABILITY,
     catalog::{
         CapabilityGuide, CatalogAnswer, CatalogRequest, CatalogTool, SystemTextAnswer, check_modes,
         check_notice_templates_request, composition_digest, schema_digest, select_direct,
         select_tools, serves_call_mode, system_text_digest,
     },
     describe::{Major, RoleDescribe},
-    ops::TOOL_STOP_SESSION,
+    ops::{TOOL_STOP_SESSION, TOOL_VIEWS},
 };
 use serde_json::{Value, json};
 use subc_protocol::{ErrorBody, Principal, scope::ScopeStamp};
@@ -104,6 +104,7 @@ pub fn describe() -> Value {
             ops: vec![
                 "role.describe".into(),
                 "tool.catalog".into(),
+                TOOL_VIEWS.into(),
                 "tool.withdraw".into(),
                 TOOL_STOP_SESSION.into(),
                 "late_results".into(),
@@ -117,6 +118,7 @@ pub fn describe() -> Value {
         STOP_SESSION_V1.into(),
         CATALOG_TOOLS.into(),
         CATALOG_DIRECT.into(),
+        TOOL_VIEWS_CAPABILITY.into(),
     ])
     .with_tool_capabilities(
         tools

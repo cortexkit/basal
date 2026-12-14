@@ -1,0 +1,429 @@
+use super::*;
+use cortexkit_role_tool_display::{
+    DisplayKind, DisplayWrite, canonical_body, idempotency_key,
+    schema::{join_completion, join_record},
+};
+use cortexkit_role_tool_provider::views::{ViewEntry, ViewsReply, ViewsRequest};
+
+pub(super) const PEER_ID: &str = "fixture-chat-views";
+
+#[derive(Default)]
+pub(super) struct Peer {
+    received: Mutex<Vec<Value>>,
+    stored: Mutex<HashMap<Vec<u8>, Vec<u8>>>,
+    changed: tokio::sync::Notify,
+    release_flow_write: (Mutex<bool>, std::sync::Condvar),
+}
+
+impl Peer {
+    fn attach(core: &MockCore) -> Arc<Self> {
+        // Only the watched snapshot advertises this peer. A fresh catalog read
+        // must not be used by the display publisher.
+        let snapshot = CatalogSnapshot::from_value(json!({"modules":[{
+            "module_id": PEER_ID,
+            "capabilities":{"provides":["tool-display/v1"]}
+        }]}))
+        .unwrap();
+        let peer = Arc::new(Self::default());
+        *core.display_peer.lock().unwrap() = Some(peer.clone());
+        *core.cached_catalog.lock().unwrap() = Some(snapshot);
+        peer
+    }
+
+    pub(super) fn write(&self, arguments: Value) -> Result<Value, WireError> {
+        let write: DisplayWrite = serde_json::from_value(arguments.clone()).unwrap();
+        let runner = principal("reserved:broca");
+        assert_eq!(write.runner, runner);
+        self.received.lock().unwrap().push(arguments);
+        self.changed.notify_one();
+
+        if write.call_key == "flow-list" {
+            // Deliberately never answer the display request until the test has
+            // read the independent tool reply. Then refuse this display write.
+            let (released, changed) = &self.release_flow_write;
+            let (_guard, timeout) = changed
+                .wait_timeout_while(released.lock().unwrap(), HARNESS_WAIT, |released| {
+                    !*released
+                })
+                .unwrap();
+            assert!(!timeout.timed_out(), "tool reply waited on display.write");
+            return Err(WireError::Refused {
+                code: "module_warming".into(),
+                message: "fixture could not store display data".into(),
+            });
+        }
+
+        let key = idempotency_key(&principal("reserved:basal"), &write).unwrap();
+        let bytes = canonical_body(&write.body).unwrap();
+        let mut stored = self.stored.lock().unwrap();
+        let outcome = write.write_outcome(stored.get(&key).map(Vec::as_slice), &bytes);
+        if outcome.is_ok() {
+            stored.entry(key).or_insert(bytes);
+        }
+        outcome
+            .map(|reply| serde_json::to_value(reply).unwrap())
+            .map_err(|error| WireError::Refused {
+                code: error.code,
+                message: error.message,
+            })
+    }
+
+    async fn wait_for(&self, call: &str, kind: &str) -> Value {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if let Some(value) = self
+                    .received
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|value| value["call_key"] == call && value["kind"] == kind)
+                    .cloned()
+                {
+                    break value;
+                }
+                self.changed.notified().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            let received = self.received.lock().unwrap().clone();
+            panic!("missing {kind} for {call}; received {received:?}");
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct PersonWait {
+    first_read: tokio::sync::Notify,
+}
+
+impl PersonWait {
+    pub(super) fn begin(&self) -> Value {
+        json!({"content":[{"type":"text","text":"Waiting for a person"}],"held":{"reason":"login_handoff"}})
+    }
+
+    pub(super) fn custody(&self, name: &str) -> Value {
+        match name {
+            "late_results" => {
+                self.first_read.notify_one();
+                json!({"entries":[],"cursor":{"provider_incarnation":"test","seq":0},"more":false})
+            }
+            "tool.withdraw" => json!({"answer":"withdrawn"}),
+            _ => panic!("unexpected custody operation {name}"),
+        }
+    }
+}
+
+const HISTORY: [(&str, &str); 4] = [
+    (
+        "codemode",
+        include_str!("../../src/schema_history/codemode-c917d2eb.json"),
+    ),
+    (
+        "flow",
+        include_str!("../../src/schema_history/flow-f562e8b9.json"),
+    ),
+    (
+        "flow",
+        include_str!("../../src/schema_history/flow-52afe0a4.json"),
+    ),
+    (
+        "flow",
+        include_str!("../../src/schema_history/flow-8a9a9830.json"),
+    ),
+];
+
+fn pin_for(tool: &cortexkit_role_tool_provider::catalog::CatalogTool) -> String {
+    use cortexkit_role_tool_provider::call::SchemaPin;
+    SchemaPin::new(&tool.name, &tool.schema_digest, tool.semantics)
+        .encode()
+        .unwrap()
+}
+
+async fn catalog(route: &Route) -> HashMap<String, String> {
+    let reply: cortexkit_role_tool_provider::catalog::CatalogAnswer = serde_json::from_value(
+        response(route, json!({"name":"tool.catalog","arguments":{}})).await,
+    )
+    .unwrap();
+    reply
+        .tools
+        .iter()
+        .map(|tool| (tool.name.clone(), pin_for(tool)))
+        .collect()
+}
+
+fn save_sample(name: &str, sample: &Value) {
+    if let Some(dir) = std::env::var_os("BASAL_TOOL_DISPLAY_SAMPLES") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut bytes = serde_json::to_vec_pretty(sample).unwrap();
+        bytes.push(b'\n');
+        std::fs::write(dir.join(name), bytes).unwrap();
+    }
+}
+
+fn check_write(views: &ViewsReply, value: &Value) {
+    let write: DisplayWrite = serde_json::from_value(value.clone()).unwrap();
+    let ViewEntry::Manifest(view) = &views.views[&write.schema_pin] else {
+        panic!("no view")
+    };
+    let joined = match write.kind {
+        DisplayKind::Record => join_record(write.body.clone(), &view.record_schema),
+        DisplayKind::Completion => join_completion(write.body.clone(), &view.record_schema),
+        other => panic!("unexpected display kind {other:?}"),
+    }
+    .unwrap();
+    assert_eq!(joined, write.body, "undeclared field in a display body");
+}
+
+fn named_write(arguments: Value) -> Value {
+    json!({"name":"display.write", "arguments":arguments})
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_display_views_and_inline_records() {
+    let root = common::scratch("tool-display-inline");
+    let subject = Subject {
+        foreground: Some(HARNESS_WAIT),
+        ..Default::default()
+    };
+    let live = subject.spawn(&root).await.unwrap();
+    let peer = Peer::attach(&live.core);
+    let route = content_route(&subject, &live, principals().stamp("reserved:broca")).await;
+    let mut display_stamp = principals().stamp("reserved:broca");
+    display_stamp.principal = "reserved:fixture-chat-views".into();
+    display_stamp.scope = None;
+    let display = content_route(&subject, &live, display_stamp).await;
+
+    let capability = json!("tool-views/v1");
+    assert!(
+        basal_module::manifest::manifest()
+            .capabilities
+            .unwrap()
+            .provides
+            .contains(&"tool-views/v1".into())
+    );
+    let describe = response(&display, json!({"name":"role.describe","arguments":{}})).await;
+    assert!(
+        describe["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&capability)
+    );
+    assert!(
+        describe["majors"][0]["ops"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("tool.views"))
+    );
+
+    let pins = catalog(&route).await;
+    let mut wanted = vec![pins["codemode"].clone(), pins["flow"].clone()];
+    for (name, schema) in HISTORY {
+        let input: Value = serde_json::from_str(schema).unwrap();
+        let digest = cortexkit_role_tool_provider::catalog::schema_digest(&input).unwrap();
+        wanted.push(
+            cortexkit_role_tool_provider::call::SchemaPin::new(name, digest, 1)
+                .encode()
+                .unwrap(),
+        );
+    }
+    wanted.push("not-a-served-pin".into());
+    let reply = response(
+        &display,
+        json!({"name":"tool.views","arguments":{"pins":wanted}}),
+    )
+    .await;
+    let views: ViewsReply = serde_json::from_value(reply.clone()).unwrap();
+    views
+        .validate_writer_for(&ViewsRequest::new(wanted.clone()))
+        .unwrap();
+    assert_eq!(views.views.len(), 7);
+    assert_eq!(reply["views"]["not-a-served-pin"], "unknown");
+    for pin in wanted.iter().take(6) {
+        let ViewEntry::Manifest(view) = &views.views[pin] else {
+            panic!("pin has no view: {pin}")
+        };
+        assert!(view.check_pin(pin).unwrap());
+        assert!(view.reads.is_empty());
+        assert_eq!(view.template, json!({}));
+    }
+    save_sample("tool-views.json", &reply);
+
+    let reply = response(&route, json!({"name":"flow","schema_pin":pins["flow"],"call_key":"flow-list","arguments":{"action":"list"}})).await;
+    assert!(reply["content"][0]["text"].is_string());
+    assert!(reply["structuredContent"].is_object());
+    *peer.release_flow_write.0.lock().unwrap() = true;
+    peer.release_flow_write.1.notify_all();
+    let flow = peer.wait_for("flow-list", "record").await;
+    assert_eq!(flow["body"]["action"], "list");
+    assert_eq!(flow["body"]["outcome"], "success");
+    assert_eq!(flow["body"]["basal_outcome"], "ok");
+    assert_eq!(flow["schema_pin"], pins["flow"]);
+
+    let refused = route
+        .request(
+            json!({"name":"flow","schema_pin":pins["flow"],"call_key":"flow-enable",
+        "arguments":{"action":"enable","flow_id":"fixture-flow"}}),
+        )
+        .await
+        .unwrap();
+    let ObservedFrame::Error(error) =
+        cortexkit_role_tool_provider_conformance::single_terminal(&refused).unwrap()
+    else {
+        panic!("expected a refusal to enable the nonexistent fixture flow");
+    };
+    let flow_refusal = peer.wait_for("flow-enable", "record").await;
+    assert_eq!(flow_refusal["body"]["action"], "enable");
+    assert_eq!(flow_refusal["body"]["flow_id"], "fixture-flow");
+    assert_eq!(flow_refusal["body"]["basal_outcome"], "failed");
+    assert_eq!(flow_refusal["body"]["error_code"], error.code);
+
+    let reply = response(&route, json!({"name":"codemode","schema_pin":pins["codemode"],"call_key":"program-failed","arguments":{"code":"throw new Error('synthetic program error');"}})).await;
+    assert_eq!(reply["isError"], true);
+    assert!(
+        reply["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("synthetic program error")
+    );
+    let failed = peer.wait_for("program-failed", "record").await;
+    assert_eq!(failed["body"]["outcome"], "error");
+    assert_eq!(failed["body"]["basal_outcome"], "failed");
+    assert_eq!(failed["body"]["error_code"], reply["errorCode"]);
+    assert_eq!(failed["body"]["tools_called"], 0);
+    assert_eq!(failed["body"]["held"], false);
+    assert_eq!(failed["schema_pin"], pins["codemode"]);
+
+    let marker = root.join("program-ok.marker");
+    let code = format!(
+        "return await tools.write_marker({{path:{}}});",
+        serde_json::to_string(&marker.to_string_lossy()).unwrap()
+    );
+    let reply = response(
+        &route,
+        json!({"name":"codemode","schema_pin":pins["codemode"],"call_key":"program-ok","arguments":{"code":code}}),
+    )
+    .await;
+    assert_eq!(reply["structuredContent"]["status"], "completed");
+    assert_eq!(reply["structuredContent"]["value"], 42);
+    assert_eq!(std::fs::read(marker).unwrap(), b"executed");
+    let succeeded = peer.wait_for("program-ok", "record").await;
+    assert_eq!(succeeded["body"]["outcome"], "success");
+    assert_eq!(succeeded["body"]["basal_outcome"], "ok");
+    assert_eq!(succeeded["body"]["tools_called"], 1);
+    assert_eq!(succeeded["body"]["held"], false);
+    assert!(succeeded["body"].get("error_code").is_none());
+    assert_eq!(succeeded["schema_pin"], pins["codemode"]);
+
+    for write in [&flow, &flow_refusal, &failed, &succeeded] {
+        check_write(&views, write);
+    }
+
+    drop(live);
+    subject.join_stopped().await;
+    assert_eq!(
+        *peer.received.lock().unwrap(),
+        vec![
+            flow.clone(),
+            flow_refusal.clone(),
+            failed.clone(),
+            succeeded.clone()
+        ]
+    );
+    save_sample(
+        "display-writes-inline.json",
+        &json!([
+            named_write(flow),
+            named_write(flow_refusal),
+            named_write(failed),
+            named_write(succeeded)
+        ]),
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_display_held_record_and_one_completion() {
+    let root = common::scratch("tool-display-held");
+    let subject = Subject {
+        foreground: Some(Duration::ZERO),
+        ..Default::default()
+    };
+    let live = subject.spawn(&root).await.unwrap();
+    let peer = Peer::attach(&live.core);
+    let person = Arc::new(PersonWait::default());
+    *live.core.person_wait.lock().unwrap() = Some(person.clone());
+    let route = subject
+        .route_with_consumer_capabilities(
+            &live,
+            &principals().stamp("reserved:broca"),
+            &["tool-result/v1".into(), "held-reply/v1".into()],
+        )
+        .await
+        .unwrap();
+    let pin = catalog(&route).await.remove("codemode").unwrap();
+    let views: ViewsReply = serde_json::from_value(
+        response(
+            &route,
+            json!({"name":"tool.views","arguments":{"pins":[pin]}}),
+        )
+        .await,
+    )
+    .unwrap();
+    let mut request = json!({"name":"codemode","call_key":"program-held","arguments":{
+        "code":"return await tools.write_marker({path:'not-used'});"
+    }});
+    // Start the run without a pin; the same keyed call will return its held
+    // reply with a pin once a person wait is genuinely in progress.
+    response(&route, request.clone()).await;
+    if tokio::time::timeout(Duration::from_secs(15), person.first_read.notified())
+        .await
+        .is_err()
+    {
+        let reply = response(&route, request.clone()).await;
+        panic!("provider did not start late-result intake: {reply}");
+    }
+    request["schema_pin"] = json!(pin);
+    let reply = response(&route, request).await;
+    assert_eq!(reply["held"]["reason"], "login_handoff");
+
+    let record = peer.wait_for("program-held", "record").await;
+    assert_eq!(record["body"]["outcome"], "held");
+    assert_eq!(record["body"]["basal_outcome"], "held");
+    assert_eq!(record["body"]["held"], true);
+    assert_eq!(record["body"]["tools_called"], 1);
+    assert_eq!(record["body"]["durationMs"], 0);
+    assert_eq!(*peer.received.lock().unwrap(), vec![record.clone()]);
+
+    live.core.clock.advance(1000);
+    let withdrawn = response(
+        &route,
+        json!({"name":"tool.withdraw","arguments":{"call_key":"program-held"}}),
+    )
+    .await;
+    assert_eq!(withdrawn["answer"], "already_started");
+    let completion = peer.wait_for("program-held", "completion").await;
+    assert_eq!(completion["body"]["outcome"], "error");
+    assert_eq!(completion["body"]["basal_outcome"], "failed");
+    assert_eq!(completion["body"]["error_code"], "cancelled");
+    assert_eq!(completion["body"]["held"], true);
+    assert_eq!(completion["body"]["tools_called"], 1);
+    assert_eq!(record["schema_pin"], pin);
+    assert_eq!(completion["schema_pin"], pin);
+    for write in [&record, &completion] {
+        check_write(&views, write);
+    }
+
+    drop(live);
+    subject.join_stopped().await;
+    assert_eq!(
+        *peer.received.lock().unwrap(),
+        vec![record.clone(), completion.clone()]
+    );
+    save_sample(
+        "display-writes-held.json",
+        &json!([named_write(record), named_write(completion)]),
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}

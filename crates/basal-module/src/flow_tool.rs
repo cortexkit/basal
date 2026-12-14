@@ -181,6 +181,16 @@ impl Module {
         context: &Context,
         request: &ToolCallRequest,
     ) -> Result<Value, ErrorBody> {
+        let mut queued = std::time::Duration::ZERO;
+        self.flow_tool_timed(context, request, &mut queued)
+    }
+
+    pub(crate) fn flow_tool_timed(
+        &self,
+        context: &Context,
+        request: &ToolCallRequest,
+        queued: &mut std::time::Duration,
+    ) -> Result<Value, ErrorBody> {
         if let Some(pin) = cortexkit_role_tool_provider::call::check_call(request)? {
             let tool = catalog_tool();
             if pin.schema_digest != tool.schema_digest
@@ -242,7 +252,9 @@ impl Module {
         // One carrier's call_key identifies one invocation and its saved reply.
         // Serialize duplicate calls without keeping a SQLite transaction open
         // during file reads, dry runs or consent-plane calls.
+        let queue_start = std::time::Instant::now();
         let _serial = basal_proto::util::lock(&self.flow_tool_serial);
+        *queued = queue_start.elapsed();
         if let Some(key) = &request.call_key {
             let record: Option<(String, Option<String>)> = self
                 .rt
