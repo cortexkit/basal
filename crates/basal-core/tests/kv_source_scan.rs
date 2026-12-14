@@ -14,9 +14,10 @@ struct Token {
     at: usize,
 }
 
-// Keep comments and literal contents out of the Rust token stream. In particular,
-// braces in SQL, documentation and character literals must not end a function.
-fn lex(source: &str, cursor: &mut usize, end: Option<u8>) -> Vec<Token> {
+// Delimiters in comments and literals do not open or close code groups. An
+// included JavaScript file uses single quotes for strings, not Rust lifetimes
+// or character literals.
+fn lex(source: &str, cursor: &mut usize, end: Option<u8>, javascript: bool) -> Vec<Token> {
     let bytes = source.as_bytes();
     let mut tokens = Vec::new();
     while *cursor < bytes.len() {
@@ -59,6 +60,7 @@ fn lex(source: &str, cursor: &mut usize, end: Option<u8>) -> Vec<Token> {
             inner: Vec::new(),
             at,
         };
+        let string = byte == b'"' || (javascript && byte == b'\'');
         if let Some(close) = match byte {
             b'(' => Some(b')'),
             b'[' => Some(b']'),
@@ -67,7 +69,7 @@ fn lex(source: &str, cursor: &mut usize, end: Option<u8>) -> Vec<Token> {
         } {
             *cursor += 1;
             token.group = Some(char::from(byte));
-            token.inner = lex(source, cursor, Some(close));
+            token.inner = lex(source, cursor, Some(close), javascript);
         } else if let Some(prefix) = ["r", "br", "cr"].into_iter().find(|prefix| {
             rest.strip_prefix(prefix)
                 .is_some_and(|tail| tail.trim_start_matches('#').starts_with('"'))
@@ -82,7 +84,7 @@ fn lex(source: &str, cursor: &mut usize, end: Option<u8>) -> Vec<Token> {
             token.text = source[start..start + length].to_owned();
             token.string = true;
             *cursor = start + length + closing.len();
-        } else if byte == b'"' || (byte == b'\'' && char_literal_length(rest).is_some()) {
+        } else if string || (byte == b'\'' && char_literal_length(rest).is_some()) {
             let quote = byte;
             *cursor += 1;
             while bytes.get(*cursor).is_some_and(|b| *b != quote) {
@@ -127,7 +129,7 @@ fn lex(source: &str, cursor: &mut usize, end: Option<u8>) -> Vec<Token> {
             }
             assert_eq!(bytes.get(*cursor), Some(&quote), "literal end");
             *cursor += 1;
-            token.string = quote == b'"';
+            token.string = string;
         } else if byte.is_ascii_alphanumeric() || byte == b'_' {
             *cursor += 1;
             while bytes
@@ -240,10 +242,11 @@ impl Scan {
         } else {
             path.with_extension("")
         };
+        let javascript = path.extension().is_some_and(|ext| ext == "js");
         self.tokens(
             &path,
             &source,
-            &lex(&source, &mut 0, None),
+            &lex(&source, &mut 0, None, javascript),
             &directory,
             test,
             "",
@@ -889,6 +892,34 @@ fn dropped_table_guard_follows_modules_and_only_exempts_test_cfgs() {
     ]);
     let scan = scan_runtime(&fixture.0);
     assert_eq!(scan.violations.len(), 4, "{scan:?}");
+}
+
+#[test]
+fn included_javascript_single_quotes_hide_delimiters_but_not_sql() {
+    let fixture = Fixture::new(&[
+        (
+            "basal-worker/src/lib.rs",
+            r#"const PRELUDE: &str = include_str!("prelude.js");"#,
+        ),
+        (
+            "basal-worker/src/prelude.js",
+            r#"
+            (function (name, actions) {
+                query('SELECT * FROM kv');
+                query('SELECT * FROM runs');
+                return name + ' (' + (actions.length === 0 ? 'no actions' : actions.join(', ')) + ')';
+            })
+            "#,
+        ),
+    ]);
+    let kv = scan(&fixture.0);
+    assert_eq!(kv.violations.len(), 1, "{kv:?}");
+    assert!(kv.violations[0].contains("prelude.js:3: kv SQL outside"));
+    let dropped = scan_runtime(&fixture.0);
+    assert_eq!(dropped.violations.len(), 1, "{dropped:?}");
+    assert!(
+        dropped.violations[0].contains("prelude.js:4: SQL references dropped table or view runs")
+    );
 }
 
 fn source_files(directory: &Path, files: &mut BTreeSet<PathBuf>) {
