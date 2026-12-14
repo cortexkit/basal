@@ -511,6 +511,41 @@ struct Target {
     closure: Vec<Value>,
 }
 
+impl Target {
+    fn flow_ids(&self) -> Result<BTreeSet<String>, WireError> {
+        let unreadable = |reason: &str| {
+            WireError::Unreadable(format!(
+                "install generation {}: {reason}",
+                self.generation_id
+            ))
+        };
+        if self.generation_id.is_empty() {
+            return Err(unreadable("missing generation id"));
+        }
+        let mut ids = BTreeSet::new();
+        for entry in &self.closure {
+            let kind = entry["kind"]
+                .as_str()
+                .filter(|kind| !kind.is_empty())
+                .ok_or_else(|| unreadable("closure entry has no kind"))?;
+            if kind != "flow" {
+                continue;
+            }
+            let package = Package::deserialize(entry)
+                .map_err(|error| unreadable(&format!("invalid flow entry: {error}")))?;
+            if !entry["root"].is_boolean() {
+                return Err(unreadable("flow entry has no root flag"));
+            }
+            let id = wire::map_name(&package.name)
+                .ok_or_else(|| unreadable("flow entry has an invalid catalog name"))?;
+            if !ids.insert(id) {
+                return Err(unreadable("closure repeats a Basal package id"));
+            }
+        }
+        Ok(ids)
+    }
+}
+
 // Only ready can name an activation Basal still needs to commit. An active
 // target has already received every consumer's acknowledgement.
 fn target(read: &GenerationRead) -> Result<Option<&Target>, Failure> {
@@ -808,6 +843,26 @@ fn apply_generation(
     let Some(revoked) = apply_pinned_status(rt, reply, progress.committed)? else {
         return Ok(true);
     };
+    // Entorhinal bumps the catalog.install marker on activation, so the watch
+    // wakes a fresh read even when the install selection itself hasn't changed.
+    if let Some(active) = &reply.active
+        && matches!(active.state.as_str(), "active" | "degraded")
+    {
+        // A degraded generation is still in force. Revocation affects its
+        // pins, not whether all consumers agreed to its closure.
+        let mut retained = active.target.flow_ids()?;
+        // An older active closure must not remove additions Basal has already
+        // committed for a generation still waiting for activation. A superseded
+        // ready generation no longer protects its additions.
+        for ready in &reply.ready {
+            if progress.committed_id.as_deref() == Some(ready.generation_id.as_str()) {
+                retained.extend(ready.flow_ids()?);
+            }
+        }
+        if !rt.reconcile_active_catalog(progress.committed, &retained)? {
+            return Ok(true);
+        }
+    }
     let Some(target) = target(reply)? else {
         return Ok(false);
     };

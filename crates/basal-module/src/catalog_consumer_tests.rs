@@ -169,6 +169,7 @@ struct Entorhinal {
     requests: Mutex<Vec<Value>>,
     generation_read: Mutex<Option<Value>>,
     delayed_read: Mutex<Option<DelayedRead>>,
+    generation_failures: AtomicUsize,
     blob_failures: AtomicUsize,
     ack_failures: AtomicUsize,
     ack_replies: Mutex<BTreeMap<String, Result<Value, WireError>>>,
@@ -209,6 +210,9 @@ impl Transport for Entorhinal {
         match method {
             "catalog.install_generation" => {
                 assert_eq!(params, json!({}));
+                if consume(&self.generation_failures) {
+                    return Err(WireError::TimedOut("install generation read lost".into()));
+                }
                 let result = self.generation.lock().unwrap().clone();
                 let delayed = self.delayed_read.lock().unwrap().take();
                 if let Some((entered, release)) = delayed {
@@ -356,6 +360,17 @@ impl Fixture {
         Self::new_configured(Self::config())
     }
 
+    fn restart(self) -> Self {
+        drop(self.module);
+        let module = Self::open(
+            &self.entorhinal.db,
+            self.catalog.clone(),
+            self.entorhinal.clone(),
+            self.consent.clone(),
+        );
+        Self { module, ..self }
+    }
+
     fn with_catalog_secrets() -> Self {
         Self::new_configured(Config {
             catalog_secrets: true,
@@ -383,6 +398,7 @@ impl Fixture {
             requests: Mutex::default(),
             generation_read: Mutex::default(),
             delayed_read: Mutex::default(),
+            generation_failures: 0.into(),
             blob_failures: 0.into(),
             ack_failures: 0.into(),
             ack_replies: Mutex::default(),
@@ -465,6 +481,16 @@ impl Fixture {
         }]});
     }
 
+    fn activate(&self) {
+        let mut reply = self.entorhinal.generation.lock().unwrap();
+        let mut active = reply["ready"][0].take();
+        assert_eq!(active["state"], "ready");
+        active["state"] = json!("active");
+        active["activated_at_ms"] = json!(110);
+        reply["active"] = active;
+        reply["ready"] = json!([]);
+    }
+
     fn count(&self, method: &str) -> usize {
         self.entorhinal
             .requests
@@ -528,12 +554,24 @@ fn replay_ack(f: &Fixture, case: &Value) -> Value {
     request
 }
 
-fn install_flow_before_status_replay(f: &Fixture) {
+fn install_flow_before_status_replay(f: &Fixture) -> Value {
     // The captured ready targets have no flows. Start with an installed flow
-    // so applying those targets detaches it and still exercises acknowledgement.
+    // so Basal must acknowledge a proposed removal.
     f.generation(1, vec![f.version(NAME, "1.0.0", manifest(1), "return 1;")]);
     f.apply().unwrap();
     f.entorhinal.requests.lock().unwrap().clear();
+    f.entorhinal.generation.lock().unwrap()["ready"][0]["closure"][0].clone()
+}
+
+fn degraded_with_installed_flow(case: &Value, entry: Value) -> Value {
+    // Keep the installed flow in the degraded active closure so the empty
+    // ready target remains the proposal that removes it.
+    let mut reply = case_reply(case);
+    reply["active"]["closure"]
+        .as_array_mut()
+        .unwrap()
+        .push(entry);
+    reply
 }
 
 #[test]
@@ -559,10 +597,10 @@ fn catalog_consumer_replays_tagged_status_cases_without_retrying_a_blocked_ack()
     assert_eq!(available.diagnostics(), json!([]));
 
     let blocked = Fixture::new();
-    install_flow_before_status_replay(&blocked);
+    let installed = install_flow_before_status_replay(&blocked);
     let case = &cases["degraded_and_ready_blocked"];
     let ack = replay_ack(&blocked, &cases["ack_blocked"]);
-    *blocked.entorhinal.generation.lock().unwrap() = case_reply(case);
+    *blocked.entorhinal.generation.lock().unwrap() = degraded_with_installed_flow(case, installed);
     blocked.apply().unwrap();
     assert_eq!(
         *blocked.entorhinal.requests.lock().unwrap(),
@@ -769,10 +807,11 @@ fn catalog_consumer_records_new_revoked_pin_in_the_ready_commit() {
 #[test]
 fn catalog_consumer_status_watch_rereads_and_resumes_without_looping_blocked_ack() {
     let f = Fixture::new();
-    install_flow_before_status_replay(&f);
+    let installed = install_flow_before_status_replay(&f);
     let cases = status_cases();
     replay_ack(&f, &cases["ack_blocked"]);
-    *f.entorhinal.generation.lock().unwrap() = case_reply(&cases["degraded_and_ready_blocked"]);
+    *f.entorhinal.generation.lock().unwrap() =
+        degraded_with_installed_flow(&cases["degraded_and_ready_blocked"], installed);
     let (opens, opened) = std::sync::mpsc::channel();
     let (first, first_stream) = tokio::sync::mpsc::unbounded_channel();
     let (second, second_stream) = tokio::sync::mpsc::unbounded_channel();
@@ -1118,6 +1157,7 @@ fn catalog_consumer_flow_dependency_installs_and_drop_keeps_history() {
     );
 
     f.generation(3, vec![]);
+    f.activate();
     f.apply().unwrap();
     assert!(f.installed().is_empty());
     assert_eq!(
@@ -1140,6 +1180,110 @@ fn catalog_consumer_flow_dependency_installs_and_drop_keeps_history() {
             Ok(())
         })
         .unwrap();
+}
+
+#[test]
+fn catalog_consumer_active_and_committed_ready_closures_both_protect_flows() {
+    let f = Fixture::new();
+    let flow = |name| f.version(name, "1.0.0", manifest(1), "return 1;");
+    let mut dependency = flow(NAME);
+    dependency["root"] = json!(false);
+    dependency["incarnation"] = json!("dependency-incarnation");
+    f.generation(1, vec![dependency.clone(), flow("@example/flow-old")]);
+    f.apply().unwrap();
+
+    // The superseded local target supplied flow-old, but neither the active
+    // target nor the next ready target includes it.
+    f.generation(2, vec![dependency]);
+    f.activate();
+    let active = f.entorhinal.generation.lock().unwrap()["active"].clone();
+    f.generation(3, vec![flow(SECOND)]);
+    f.entorhinal.generation.lock().unwrap()["active"] = active;
+    let both = [("example--flow-note".into(), 1), (ID.into(), 1)];
+    f.apply().unwrap();
+    assert_eq!(f.installed(), both, "flow-old was omitted by both targets");
+    f.apply().unwrap();
+    assert_eq!(
+        f.installed(),
+        both,
+        "the older active target must keep ready additions"
+    );
+
+    f.activate();
+    f.apply().unwrap();
+    assert_eq!(f.installed(), [("example--flow-note".into(), 1)]);
+    assert_eq!(f.count("catalog.read_blob"), 3);
+}
+
+#[test]
+fn catalog_consumer_missing_or_unreadable_active_leaves_installs_intact() {
+    for (case, active, read_fails) in [
+        ("timeout", Some(Value::Null), true),
+        ("missing", None, false),
+        ("null", Some(Value::Null), false),
+        (
+            "no closure",
+            Some(json!({"generation_id":"active","state":"active"})),
+            true,
+        ),
+        (
+            "malformed entry",
+            Some(json!({"generation_id":"active","state":"active",
+            "closure":[{"kind":"flow","name":42}]})),
+            true,
+        ),
+    ] {
+        let f = Fixture::new();
+        f.generation(1, vec![f.version(NAME, "1.0.0", manifest(1), "return 1;")]);
+        f.apply().unwrap();
+        f.generation(2, vec![]);
+        if case == "timeout" {
+            f.entorhinal.generation_failures.store(1, Ordering::Release);
+        }
+        if let Some(active) = active {
+            f.entorhinal.generation.lock().unwrap()["active"] = active;
+        } else {
+            f.entorhinal
+                .generation
+                .lock()
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove("active");
+        }
+        let result = f.apply();
+        assert_eq!(f.installed(), [(ID.into(), 1)], "{case}");
+        assert_eq!(
+            matches!(result, Err(Failure::Read(_))),
+            read_fails,
+            "{case}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn catalog_consumer_degraded_active_revokes_its_pin_and_detaches_omissions() {
+    let f = Fixture::new();
+    let pinned = f.version(NAME, "1.0.0", manifest(1), "return 1;");
+    let omitted = f.version(SECOND, "1.0.0", manifest(1), "return 2;");
+    f.generation(1, vec![pinned.clone(), omitted]);
+    f.apply().unwrap();
+    f.generation(2, vec![pinned]);
+    f.activate();
+    {
+        let mut reply = f.entorhinal.generation.lock().unwrap();
+        reply["active"]["state"] = json!("degraded");
+        reply["active"]["error"] = json!({"code":"pinned_revoked"});
+        reply["active"]["pinned_status"] =
+            json!([{"name":NAME,"version":"1.0.0","state":"revoked"}]);
+    }
+
+    f.apply().unwrap();
+    assert_eq!(f.installed(), [(ID.into(), 1)]);
+    assert_eq!(
+        ensure(&f.module, ensure_params(1)).unwrap_err().code,
+        "version_revoked"
+    );
 }
 
 #[test]
@@ -1871,6 +2015,8 @@ fn catalog_consumer_delayed_read_cannot_reinstall_a_removed_root() {
             enter_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             f.generation(3, vec![]);
             f.apply().unwrap();
+            f.activate();
+            f.apply().unwrap();
             release_tx.send(()).unwrap();
             delayed.join().unwrap();
         });
@@ -1892,7 +2038,7 @@ fn catalog_consumer_delayed_read_cannot_reinstall_a_removed_root() {
         assert_eq!(f.count("catalog.ack_activation"), 2);
         assert_eq!(
             f.count("catalog.install_generation"),
-            4,
+            5,
             "the overtaken read must be retried"
         );
     }
@@ -1966,7 +2112,7 @@ fn catalog_consumer_drops_each_terminal_ack_before_reading_the_replacement() {
 }
 
 #[test]
-fn catalog_consumer_rereads_when_a_new_detach_ack_is_refused() {
+fn catalog_consumer_rereads_when_a_new_ack_is_refused() {
     let f = Fixture::new();
     f.generation(1, vec![f.version(NAME, "1.0.0", manifest(1), "return 1;")]);
     f.apply().unwrap();
@@ -1991,13 +2137,15 @@ fn catalog_consumer_rereads_when_a_new_detach_ack_is_refused() {
         release_read.send(()).unwrap();
         apply.join().unwrap().unwrap();
     });
+    f.activate();
+    f.apply().unwrap();
     assert_eq!(f.installed(), [("example--flow-note".into(), 1)]);
     assert_eq!(f.module.rt.catalog_progress().unwrap().acked, 3);
-    assert_eq!(f.count("catalog.install_generation"), 3);
+    assert_eq!(f.count("catalog.install_generation"), 4);
     assert_eq!(
         f.count("catalog.ack_activation"),
         3,
-        "the empty closure detached a flow and needed an ack attempt"
+        "the empty ready closure needed an ack attempt because a flow was installed"
     );
 }
 
@@ -2377,6 +2525,7 @@ fn catalog_ensure_records_real_handler_replies() {
         Ok(())
     }).unwrap();
     f.generation(3, vec![]);
+    f.activate();
     f.apply().unwrap();
     assert_eq!(
         ensure(&f.module, ensure_params(5)).unwrap()["state"],

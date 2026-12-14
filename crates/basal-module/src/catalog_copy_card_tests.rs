@@ -876,6 +876,7 @@ fn catalog_copy_changed_events_are_ordered_inline_and_skip_replays() {
     assert!(copy_bus_events(&f.module).is_empty());
 
     f.generation(2, vec![]);
+    f.activate();
     f.apply().unwrap();
     next_copy_event(
         &f.module,
@@ -1173,6 +1174,7 @@ fn catalog_copy_changed_records_event_and_ensure_vectors() {
     vectors.ensure(&f, "06-after-restart", 6, "pending", 6);
 
     f.generation(2, vec![]);
+    f.activate();
     f.apply().unwrap();
     vectors.ensure(&f, "07-detached", 7, "not_installed", 7);
     assert!(copy_bus_events(&f.module).is_empty());

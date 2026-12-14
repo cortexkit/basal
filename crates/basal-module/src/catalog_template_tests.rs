@@ -65,8 +65,15 @@ fn catalog_templates_end_on_both_revocation_paths() {
         install(&f, 1);
         let created = start(&f, TEMPLATE, 1).unwrap();
         let flow = created["flow_id"].as_str().unwrap();
+        let active = f.entorhinal.generation.lock().unwrap()["ready"][0].clone();
+        f.generation(2, vec![]);
+        f.apply().unwrap();
+        assert_eq!(
+            f.module.rt.live_instances().unwrap()["instances"][0]["flow_id"],
+            flow,
+            "the ready omission must not end the instance before revocation"
+        );
         if pinned_status {
-            let active = f.entorhinal.generation.lock().unwrap()["ready"][0].clone();
             let mut degraded = case_reply(&status_cases()["degraded_and_ready_blocked"]);
             degraded["active"]["closure"] = active["closure"].clone();
             degraded["active"]["pinned_status"] = json!([{
@@ -379,6 +386,7 @@ fn catalog_templates_supersede_keeps_live_legacy_instances_and_withdraws_cards()
     assert_eq!(state, "withdrawn");
 
     f.generation(2, vec![]);
+    f.activate();
     f.apply().unwrap();
     assert_eq!(
         f.module
@@ -443,6 +451,7 @@ fn catalog_templates_refuse_removed_without_fallback() {
     install(&f, 1);
     assert_eq!(f.installed(), [(TEMPLATE.into(), 1)]);
     f.generation(2, vec![]);
+    f.activate();
     f.apply().unwrap();
     let error = start(&f, TEMPLATE, 1).unwrap_err();
     assert_eq!(error.code, "version_not_approved");
@@ -611,6 +620,7 @@ fn catalog_templates_use_canonical_id_and_keep_version_until_renewed() {
         "the renewed instance still uses the template"
     );
     f.generation(3, vec![]);
+    f.activate();
     f.apply().unwrap();
     assert_eq!(
         f.module.rt.live_instances().unwrap()["instances"],
@@ -632,4 +642,126 @@ fn catalog_templates_use_canonical_id_and_keep_version_until_renewed() {
     ];
     expected.sort();
     assert_eq!(events(&f), expected);
+}
+
+fn two_live_reminders(f: &Fixture) -> Vec<String> {
+    let other = "agent_fedcba9876543210";
+    f.catalog.mock.add_agent(other);
+    let mut ids = Vec::new();
+    for agent in [AGENT, other] {
+        let mut request = params(TEMPLATE, 1);
+        request["agent_id"] = json!(agent);
+        let started = f
+            .module
+            .handle(&Caller::Core, "flow.instantiate", request)
+            .unwrap();
+        ids.push(started["flow_id"].as_str().unwrap().to_owned());
+    }
+    ids.sort();
+    ids
+}
+
+fn assert_reminders_live(f: &Fixture, ids: &[String]) {
+    assert_eq!(f.installed(), [(TEMPLATE.into(), 6)]);
+    let live = f.module.rt.live_instances().unwrap();
+    let mut live: Vec<_> = live["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|instance| instance["flow_id"].as_str().unwrap().to_owned())
+        .collect();
+    live.sort();
+    assert_eq!(live, ids);
+    assert_eq!(
+        events(f),
+        ids.iter()
+            .map(|id| (id.clone(), 1, "flow_instance_created".into(), 6))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        uses(f).iter().map(|row| row.1.as_str()).collect::<Vec<_>>(),
+        ["set", "set"]
+    );
+}
+
+#[test]
+fn catalog_templates_startup_ready_omission_then_restore_keeps_both_reminders() {
+    let f = Fixture::new();
+    install(&f, 6);
+    let ids = two_live_reminders(&f);
+    f.activate();
+    let active = f.entorhinal.generation.lock().unwrap()["active"].clone();
+    f.generation(1042, vec![]);
+    f.entorhinal.generation.lock().unwrap()["active"] = active.clone();
+    let f = f.restart();
+    f.apply().unwrap();
+    assert_reminders_live(&f, &ids);
+    assert_eq!(
+        f.module
+            .rt
+            .catalog_progress()
+            .unwrap()
+            .committed_id
+            .as_deref(),
+        Some("generation:install:fixture-1042")
+    );
+
+    f.generation(1043, vec![archive(&f, 6)]);
+    f.entorhinal.generation.lock().unwrap()["active"] = active;
+    f.apply().unwrap();
+    assert_reminders_live(&f, &ids);
+}
+
+#[test]
+fn catalog_templates_empty_active_ends_both_reminders_on_first_refresh_after_restart() {
+    let f = Fixture::new();
+    install(&f, 6);
+    let ids = two_live_reminders(&f);
+    f.generation(1042, vec![]);
+    f.apply().unwrap();
+    assert_reminders_live(&f, &ids);
+
+    f.activate();
+    let f = f.restart();
+    let now = 21_000;
+    f.module.rt.config().clock.set(now);
+    f.apply().unwrap();
+    assert!(f.installed().is_empty());
+    assert_eq!(
+        f.module.rt.live_instances().unwrap()["instances"],
+        json!([])
+    );
+    f.apply().unwrap();
+    let expected: Vec<_> = ids
+        .iter()
+        .flat_map(|id| {
+            [
+                (id.clone(), 1, "flow_instance_created".into(), 6),
+                (id.clone(), 2, "flow_instance_ended".into(), 6),
+            ]
+        })
+        .collect();
+    assert_eq!(events(&f), expected);
+    assert_eq!(
+        uses(&f)
+            .iter()
+            .map(|row| row.1.as_str())
+            .collect::<Vec<_>>(),
+        ["set", "set", "clear", "clear"]
+    );
+    f.module.rt.store().read(|c| {
+        for id in &ids {
+            let recorded: bool = c.query_row(
+                "SELECT f.removed=1 AND f.removed_by IS NULL AND f.removed_at=?2 AND f.approved_version=6
+                     AND t.current_version=6 AND t.expiry_notified=0
+                     AND s.state='disabled' AND s.updated_at=?2 AND s.next_due_ms>?2
+                     AND e.retry_at=?2 AND json_type(e.body,'$.next_fire_at_ms')='null'
+                 FROM flows f JOIN template_instances t USING(flow_id) JOIN schedules s USING(flow_id)
+                 JOIN template_event_outbox e USING(flow_id) WHERE f.flow_id=?1 AND e.seq=2",
+                rusqlite::params![id, now], |r| r.get(0),
+            )?;
+            assert!(recorded, "both reminders must have the same normal catalog removal record");
+        }
+        Ok(())
+    }).unwrap();
 }

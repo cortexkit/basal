@@ -2,6 +2,8 @@ use super::*;
 
 fn detach(f: &Fixture) -> Result<(), Failure> {
     f.generation(2, vec![]);
+    f.apply()?;
+    f.activate();
     f.apply()
 }
 
@@ -59,6 +61,36 @@ fn assert_detached(module: &Module) {
 }
 
 #[test]
+fn catalog_detach_parameterless_copy_waits_for_active_omission() {
+    let f = Fixture::new();
+    install(&f, manifest(1), "return 1;");
+    let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
+    let consent = Arc::new(CoreConsent::new(peer.clone()));
+    let f = reopen(f, consent.clone(), Arc::new(MockHost::new()), false);
+    let pending = ensure(&f.module, ensure_params(1)).unwrap();
+    let flow = pending["flow_id"].as_str().unwrap();
+    filed(&f.module, &pending);
+    peer.answer(1, Some("approve"));
+    consent.poll_once().unwrap();
+    seed_kv(&f.module, flow);
+    let installed = serving(&f.module).unwrap();
+
+    f.generation(2, vec![]);
+    f.apply().unwrap();
+    assert_eq!(f.installed(), [(ID.into(), 1)]);
+    assert_eq!(serving(&f.module).as_deref(), Some(installed.as_str()));
+    assert_eq!(count(&f.module, "kv"), 1);
+    assert_eq!(count(&f.module, "schedules"), 1);
+    assert_eq!(count(&f.module, "catalog_use_calls"), 1);
+
+    f.activate();
+    f.apply().unwrap();
+    assert!(f.installed().is_empty());
+    assert_detached(&f.module);
+    assert_eq!(count(&f.module, "catalog_use_calls"), 2);
+}
+
+#[test]
 fn catalog_detach_turned_off_copy_does_not_wait_for_vault_and_reinstall_starts_empty() {
     let f = Fixture::new();
     install_with_stored_secret(&f);
@@ -82,7 +114,7 @@ fn catalog_detach_turned_off_copy_does_not_wait_for_vault_and_reinstall_starts_e
     assert_eq!(count(&f.module, "catalog_use_calls"), 3);
     assert!(
         host.calls.lock().unwrap().is_empty(),
-        "ack does not drain vault traffic"
+        "detach does not drain vault traffic"
     );
     assert_eq!(
         ensure(&f.module, ensure_params(3)).unwrap()["state"],
@@ -381,7 +413,7 @@ impl basal_core::Hooks for CrashAfterDetach {
 }
 
 #[test]
-fn catalog_detach_drains_captured_overlay_before_ack_even_after_crash() {
+fn catalog_detach_drains_captured_overlay_even_after_crash() {
     use basal_core::{RunState, run_driver::Issued};
     use basal_proto::{CallKind, HostCall, JsonText, Primitive};
 
@@ -475,7 +507,11 @@ fn catalog_detach_drains_captured_overlay_before_ack_even_after_crash() {
                 applied,
                 Err(Failure::Store(basal_core::CoreError::Cut))
             ));
-            assert_eq!(f.count("catalog.ack_activation"), 1);
+            assert_eq!(
+                f.count("catalog.ack_activation"),
+                2,
+                "the ready target was already acknowledged"
+            );
             let f = reopen(f, consent, host.clone(), false);
             f.apply().unwrap();
             f

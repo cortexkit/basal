@@ -604,6 +604,7 @@ fn catalog_flow_view_present_requires_exact_installed_version() {
     }
 
     fixture.generation(2, vec![]);
+    fixture.activate();
     fixture.apply().unwrap();
     assert!(fixture.installed().is_empty());
     assert_present_refusal(&check(&fixture, &[present(v1)]), NAME);

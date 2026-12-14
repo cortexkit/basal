@@ -471,8 +471,7 @@ impl Runtime {
         roots: &[PreparedRoot],
         revoked_pins: &[RevokedPin<'_>],
     ) -> Result<Commit, Error> {
-        let mut detached_runs = Vec::new();
-        let mut detached_flows = Vec::new();
+        let mut revoked_runs = Vec::new();
         let result = self.store().write(|tx| {
             let progress = progress(tx)?;
             // A read started before another local commit must not replace it,
@@ -485,10 +484,10 @@ impl Runtime {
             }
             let sequence = progress.committed.checked_add(1)
                 .ok_or_else(|| CoreError::Corrupt("catalog commit sequence exhausted".into()))?;
-            let mut active = BTreeSet::new();
+            let mut packages = BTreeSet::new();
             let mut existing = Vec::with_capacity(roots.len());
             for entry in roots {
-                if !active.insert(entry.root.package.as_str()) {
+                if !packages.insert(entry.root.package.as_str()) {
                     return Ok(Err(Error::content("id", format!("generation repeats {}", entry.root.package))));
                 }
                 match check_identity(tx, &entry.root, &entry.hash) {
@@ -504,8 +503,8 @@ impl Runtime {
                     observation_changed = observation_disagrees(tx, observed)?;
                 }
             }
-            // Clear active flags before filling each package's unique active
-            // slot from the new closure. Omitted versions keep their history.
+            // A ready target can change the installed version of a package it
+            // includes, but it cannot uninstall an omitted package.
             let previous = tx.prepare("SELECT package,version,json_type(manifest,'$.params') IS 'object'
                                        FROM catalog_installs WHERE installed=1")?
                 .query_map([], |row| Ok((row.get::<_, String>(0)?, (row.get::<_, u32>(1)?, row.get::<_, bool>(2)?))))?
@@ -513,9 +512,14 @@ impl Runtime {
             let now = self.config().clock.now_ms();
             let mut reserved_cards = false;
             let mut kind_changes = Vec::new();
-            tx.execute("UPDATE catalog_installs SET installed=0 WHERE installed=1", [])?;
             for (entry, stored) in roots.iter().zip(existing) {
                 let root = &entry.root;
+                if let Some(&(version, _)) = previous.get(&root.package)
+                    && version != root.version
+                {
+                    tx.execute("UPDATE catalog_installs SET installed=0 WHERE package=?1 AND version=?2",
+                        params![root.package, version])?;
+                }
                 let connect_refs = entry.connect_ref.as_ref().map(|reference| serde_json::json!(reference).to_string());
                 if stored {
                     tx.execute(
@@ -543,7 +547,7 @@ impl Runtime {
                         tx, &root.package, root.version, packages::CatalogPinState::Revoked, now, now, Some(sequence),
                     )?
                 {
-                    detached_runs.extend(runs);
+                    revoked_runs.extend(runs);
                 }
                 if let Some(&(version, was_template)) = previous.get(&root.package)
                     && version != root.version
@@ -559,27 +563,97 @@ impl Runtime {
                     )?;
                 }
             }
-            for package in previous.keys().filter(|package| !active.contains(package.as_str())) {
-                packages::catalog_copies::detach_package(tx, package, sequence, now, &mut detached_runs, &mut detached_flows)?;
-                detached_runs.extend(crate::catalog_templates::end_instances(tx, package, None, Some(sequence), now)?);
-            }
             // With no flows in either the new or previous install set, nothing
             // needs an acknowledgement. Still advance the local sequence so an
             // older in-flight read can't reinstall flows after this commit.
-            // A detach still drains removals before ack.
             let no_ack_needed = roots.is_empty() && previous.is_empty();
             tx.execute("UPDATE catalog_generation SET committed=?1, committed_id=?2,
                 acked=CASE WHEN ?3 THEN ?1 ELSE acked END", params![sequence, id, no_ack_needed])?;
             Ok(Ok(Commit::Applied { observation_changed, reserved_cards, kind_changes }))
         })??;
         if matches!(result, Commit::Applied { .. }) {
+            self.removal_captured(&revoked_runs)?;
+            self.shared.signal.bump();
+        }
+        Ok(result)
+    }
+
+    /// Returns false if another local commit superseded the active read.
+    pub fn reconcile_active_catalog(
+        &self,
+        expected_committed: i64,
+        retained: &BTreeSet<String>,
+    ) -> crate::Result<bool> {
+        // Most refreshes have nothing to detach. Avoid taking the store's
+        // writer unless the active read would actually remove a package.
+        let omitted = self.store().read(|conn| {
+            let mut packages = conn
+                .prepare("SELECT package FROM catalog_installs WHERE installed=1 ORDER BY package")?
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if progress(conn)?.committed != expected_committed {
+                return Ok(None);
+            }
+            packages.retain(|package| !retained.contains(package));
+            Ok(Some(packages))
+        })?;
+        let Some(omitted) = omitted else {
+            return Ok(false);
+        };
+        if omitted.is_empty() {
+            return Ok(true);
+        }
+        let mut detached_runs = Vec::new();
+        let mut detached_flows = Vec::new();
+        let detached = self.store().write(|tx| {
+            if progress(tx)?.committed != expected_committed {
+                return Ok(None);
+            }
+            let now = self.config().clock.now_ms();
+            let mut detached = false;
+            for package in &omitted {
+                if tx.execute(
+                    "UPDATE catalog_installs SET installed=0 WHERE package=?1 AND installed=1",
+                    [package],
+                )? == 0
+                {
+                    continue;
+                }
+                packages::catalog_copies::detach_package(
+                    tx,
+                    package,
+                    expected_committed,
+                    now,
+                    &mut detached_runs,
+                    &mut detached_flows,
+                )?;
+                detached_runs.extend(crate::catalog_templates::end_instances(
+                    tx,
+                    package,
+                    None,
+                    Some(expected_committed),
+                    now,
+                )?);
+                detached = true;
+            }
+            Ok(Some(detached))
+        })?;
+        let Some(detached) = detached else {
+            return Ok(false);
+        };
+        if detached {
             self.removal_captured(&detached_runs)?;
             self.shared.signal.bump();
             for flow in detached_flows {
                 self.release_unused_flow_routes_for(&flow)?;
             }
+            // The generation is already active. No acknowledgement will drain
+            // these removals, so start the drain here.
+            if !detached_runs.is_empty() {
+                self.drain_catalog_removals(expected_committed)?;
+            }
         }
-        Ok(result)
+        Ok(true)
     }
 
     /// Returns false if the active status was read before another local commit.

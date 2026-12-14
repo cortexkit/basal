@@ -42,13 +42,24 @@ fn roots(rt: &Runtime, generation: i64, root: Option<(u32, u32, bool)>) -> Commi
             manifest: manifest.to_string(),
         }).unwrap()
     });
-    rt.commit_catalog_generation(
-        rt.catalog_progress().unwrap().committed,
-        &format!("generation-{generation}"),
-        prepared.as_slice(),
-        &[],
-    )
-    .unwrap()
+    let commit = rt
+        .commit_catalog_generation(
+            rt.catalog_progress().unwrap().committed,
+            &format!("generation-{generation}"),
+            prepared.as_slice(),
+            &[],
+        )
+        .unwrap();
+    if prepared.is_none() {
+        assert!(
+            rt.reconcile_active_catalog(
+                rt.catalog_progress().unwrap().committed,
+                &Default::default()
+            )
+            .unwrap()
+        );
+    }
+    commit
 }
 
 fn ensure(rt: &Runtime, generation: i64) -> std::result::Result<Value, PackageError> {
