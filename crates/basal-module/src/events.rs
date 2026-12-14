@@ -18,10 +18,12 @@ use basal_host::{Catalog, Consent, transport::Transport};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use cortexkit_bus_naming::AccountNames;
 use cortexkit_bus_nats::{ConnectConfig, NatsConnection, NatsConnectionState};
-use cortexkit_bus_trait::{ContentDigest, Stream};
+use cortexkit_bus_trait::{ContentDigest, Register, Stream};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+use crate::catalog_consumer::{INSTALL_MARKER_KEY, follow_install_markers, recheck_after_startup};
 
 pub const BATCH: usize = 32;
 const PULL_WAIT: Duration = Duration::from_secs(60);
@@ -259,6 +261,9 @@ impl Reader {
                 .enable_all()
                 .build()
                 .expect("event reader runtime");
+            if let Some(wake) = &catalog {
+                runtime.spawn(recheck_after_startup(wake.clone()));
+            }
             let mut warned = BTreeSet::new();
             supervise(thread_health.clone(), thread_stop.clone(), || {
                 runtime.block_on(until_cancelled(
@@ -1179,8 +1184,18 @@ async fn reader_loop(
             let mut connection_state = connection.connection_state();
             health.lock().unwrap_or_else(|p| p.into_inner())
                 .observe_bus_state(&connection_state.borrow());
-            let work = async {
             let names = AccountNames::derive(&credential.acct).map_err(|e| e.to_string())?;
+            let catalog_watch = async {
+                if let Some(wake) = &wakes.catalog {
+                    let bucket = names.module_bucket_name("entorhinal", "changes")
+                        .map_err(|e| e.to_string())?;
+                    follow_install_markers(wake, async || {
+                        connection.register(&bucket).await?.watch(INSTALL_MARKER_KEY).await
+                    }).await;
+                }
+                std::future::pending().await
+            };
+            let work = async {
             let stream = &names.streams().event;
             let mut consumer = bind(&connection, stream).await?;
             let mut guard = DeliveryGuard::bind(&mut consumer, stream, warned).await?;
@@ -1237,8 +1252,8 @@ async fn reader_loop(
                 result = outbox_loop(&rt, &connection, &credential.acct, &health) => result,
             }
             };
-            // A connection event ends both users of this session, even while a
-            // pull is parked. Only the existing outer loop rebuilds it.
+            // A disconnect cancels the KV watch as well as event intake and
+            // publishing. The next session attaches using its fresh credential.
             tokio::select! {
                 biased;
                 _ = until_disconnected(&mut connection_state) => {
@@ -1247,6 +1262,7 @@ async fn reader_loop(
                     Err(SessionError::Bus("event bus disconnected".into()))
                 },
                 result = work => result.map_err(SessionError::Reader),
+                result = catalog_watch => result,
             }
         }.await;
         {

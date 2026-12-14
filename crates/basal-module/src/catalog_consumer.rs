@@ -8,6 +8,9 @@ use basal_core::catalog_consumer::{
 use basal_core::{Runtime, card_render};
 use basal_host::catalog_consumer::{self as wire, BlobError, StatusNotice};
 use basal_host::transport::{Transport, WireError};
+use cortexkit_bus_trait::{
+    BusError, BusResult, RegisterEntry, RegisterUpdate, RegisterWatch, WatchEvent,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -20,6 +23,7 @@ use crate::ops::{OpError, OpResult};
 
 const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_FLOW_VIEW_BYTES: usize = 16 * 1024;
+pub(crate) const INSTALL_MARKER_KEY: &str = "catalog.install";
 
 #[derive(Debug, Serialize)]
 struct Refusal {
@@ -830,6 +834,88 @@ impl Wake {
         let mut pending = self.backoff(delay);
         pending.wake = false;
         !pending.stopped
+    }
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+struct InstallMarker {
+    generation: u64,
+    incarnation: String,
+}
+
+impl InstallMarker {
+    fn decode(entry: &RegisterEntry) -> Option<Self> {
+        if entry.key != INSTALL_MARKER_KEY {
+            return None;
+        }
+        serde_json::from_slice::<Self>(&entry.value)
+            .ok()
+            .filter(|marker| !marker.incarnation.is_empty())
+    }
+}
+
+pub(crate) async fn recheck_after_startup(wake: Arc<Wake>) {
+    // Entorhinal can rebuild the install generation after Basal re-registers.
+    // Check once more in case the marker watch isn't available yet; the watch
+    // is the primary feed for all later changes.
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    wake.marker();
+}
+
+pub(crate) async fn follow_install_markers<W: RegisterWatch>(
+    wake: &Wake,
+    mut open: impl AsyncFnMut() -> BusResult<W>,
+) -> ! {
+    const MIN_DELAY: Duration = Duration::from_millis(250);
+    const MAX_DELAY: Duration = Duration::from_secs(30);
+    let mut delay = MIN_DELAY;
+    let mut last_warning: Option<tokio::time::Instant> = None;
+    let mut warned_denied = false;
+    loop {
+        let error = match open().await {
+            Ok(mut watch) => {
+                // A connection can miss a change. Re-read even if the snapshot
+                // is empty or identical, without advancing pinned status.
+                wake.marker();
+                let attached_at = tokio::time::Instant::now();
+                let mut last = None;
+                loop {
+                    match watch.next().await {
+                        Ok(WatchEvent::Snapshot { entries, .. }) => {
+                            last = entries.iter().find_map(InstallMarker::decode);
+                        }
+                        Ok(WatchEvent::Update(RegisterUpdate::Put(entry))) => {
+                            if let Some(marker) = InstallMarker::decode(&entry)
+                                && last.as_ref() != Some(&marker)
+                            {
+                                last = Some(marker);
+                                wake.marker();
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            if attached_at.elapsed() >= MAX_DELAY {
+                                delay = MIN_DELAY;
+                            }
+                            break error;
+                        }
+                    }
+                }
+            }
+            Err(error) => error,
+        };
+        if matches!(error, BusError::Denied { .. }) {
+            delay = MAX_DELAY;
+            if !warned_denied {
+                tracing::warn!(%error, "permission denied watching entorhinal.changes / catalog.install");
+                warned_denied = true;
+            }
+        } else if last_warning.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
+            tracing::warn!(%error, ?delay, "retrying watch on entorhinal.changes / catalog.install");
+            last_warning = Some(tokio::time::Instant::now());
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(MAX_DELAY);
     }
 }
 

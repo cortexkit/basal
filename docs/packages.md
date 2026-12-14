@@ -110,6 +110,13 @@ approve any runnable copies. Basal reads the approved catalog install target
 to learn which flows are installed; `package.register` does not accept catalog
 metadata or proof.
 
+Basal reads the install target at startup and when the account bus KV marker
+`catalog.install` in `entorhinal.changes` changes or the watch reconnects. The
+marker only prompts a fresh read from Entorhinal. One extra read 30 seconds
+after startup covers rebuilds that follow Basal's registration if the watch
+isn't available yet. The separate `catalog.status_watch` feed reports changes
+to pinned-version status, not new install generations.
+
 ### Persona approval
 
 `package.register` and `flow.instance.ensure` accept an optional `persona`

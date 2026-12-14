@@ -6,6 +6,7 @@ use basal_core::{
 use basal_host::catalog::{EventDecl, OpDecl, OpKind};
 use basal_host::{Catalog, MockCatalog, MockConsent, mock::MockHost};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use cortexkit_bus_trait::Revision;
 use rusqlite::Connection;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -835,6 +836,138 @@ fn catalog_consumer_status_watch_rereads_and_resumes_without_looping_blocked_ack
     drop(worker);
     assert_eq!(f.count("catalog.install_generation"), 6);
     assert_eq!(f.count("catalog.ack_activation"), 3);
+}
+
+struct MarkerWatch {
+    events: tokio::sync::mpsc::UnboundedReceiver<WatchEvent>,
+    snapshot: bool,
+}
+
+#[async_trait::async_trait]
+impl RegisterWatch for MarkerWatch {
+    async fn next(&mut self) -> BusResult<WatchEvent> {
+        let event = self
+            .events
+            .recv()
+            .await
+            .ok_or_else(|| BusError::unavailable("test marker watch disconnected"))?;
+        self.snapshot |= matches!(event, WatchEvent::Snapshot { .. });
+        Ok(event)
+    }
+
+    fn has_snapshot(&self) -> bool {
+        self.snapshot
+    }
+}
+
+#[tokio::test]
+async fn catalog_consumer_install_marker_wakes_ready_generation_and_reattach() {
+    let f = Fixture::new();
+    f.generation(1, vec![]);
+    let worker = Worker::start(
+        f.module.rt.clone(),
+        f.entorhinal.clone(),
+        f.module.catalog_findings.clone(),
+        None,
+    );
+    let timeout = Duration::from_secs(5);
+    let wait = async |reads, acks, phase| {
+        tokio::time::timeout(timeout, async {
+            while f.count("catalog.install_generation") < reads
+                || f.count("catalog.ack_activation") < acks
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{phase}: expected {reads} install reads and {acks} acks"));
+    };
+    wait(1, 0, "startup with an empty install set").await;
+    assert!(f.installed().is_empty());
+
+    let (opens, mut opened) = tokio::sync::mpsc::unbounded_channel();
+    let wake = worker.wake();
+    let watcher = follow_install_markers(&wake, async || {
+        let events = opened.recv().await.expect("test watch source dropped");
+        Ok(MarkerWatch {
+            events,
+            snapshot: false,
+        })
+    });
+    let entry = |revision, generation| RegisterEntry {
+        key: "catalog.install".into(),
+        value: json!({"incarnation":"process-a", "generation": generation})
+            .to_string()
+            .into_bytes(),
+        revision: Revision(revision),
+    };
+    let attach = |marker: RegisterEntry| {
+        let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+        send.send(WatchEvent::Snapshot {
+            revision: marker.revision,
+            entries: vec![marker],
+        })
+        .unwrap();
+        opens.send(receive).unwrap();
+        send
+    };
+    let exercise = async {
+        let first = attach(entry(1, 1));
+        wait(2, 0, "first attach").await;
+        let package = f.version(NAME, "1.0.0", manifest(1), "function main() {}");
+        f.generation(2, vec![package]);
+        first
+            .send(WatchEvent::Update(RegisterUpdate::Put(entry(2, 2))))
+            .unwrap();
+        wait(
+            3,
+            1,
+            "changed marker must commit and ack the new ready generation",
+        )
+        .await;
+        assert_eq!(f.installed(), [(ID.to_string(), 1)]);
+
+        first
+            .send(WatchEvent::Update(RegisterUpdate::Put(entry(3, 2))))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(f.count("catalog.install_generation"), 3, "duplicate value");
+
+        let package = f.version(NAME, "2.0.0", manifest(2), "function main() { return 2; }");
+        f.generation(3, vec![package]);
+        drop(first);
+        // Nothing new arrives on the replacement watch. Its attach alone must
+        // recover the install-set change missed during the disconnect.
+        let _second = attach(entry(3, 2));
+        wait(4, 2, "reattach with the same marker value").await;
+        assert_eq!(f.installed(), [(ID.to_string(), 2)]);
+        assert_eq!(wake.status_revision(), 0);
+    };
+    tokio::select! {
+        _ = watcher => unreachable!("watch should stay attached"),
+        () = exercise => {}
+    }
+
+    drop(worker);
+    assert_eq!(f.count("catalog.install_generation"), 4);
+    assert_eq!(f.count("catalog.ack_activation"), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn catalog_consumer_startup_recheck_fires_once_after_thirty_seconds() {
+    let wake = Arc::new(Wake::default());
+    let mut timer = std::pin::pin!(recheck_after_startup(wake.clone()));
+    assert!(futures_util::poll!(&mut timer).is_pending());
+    tokio::time::advance(Duration::from_secs(29)).await;
+    assert!(futures_util::poll!(&mut timer).is_pending());
+    assert!(!wake.pending.lock().unwrap().wake);
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::timeout(Duration::from_millis(1), &mut timer)
+        .await
+        .expect("the startup check must finish after its first wake");
+    assert!(wake.pending.lock().unwrap().wake);
+    assert_eq!(wake.status_revision(), 0);
 }
 
 fn ustar(members: &[(&str, &str)]) -> Vec<u8> {
