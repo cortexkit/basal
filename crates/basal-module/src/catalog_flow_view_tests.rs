@@ -4,6 +4,8 @@ use basal_host::consent::{Consent, ConsentError, DecisionSink};
 use basal_host::{EventBody, EventOrigin};
 
 const KEEPER: &str = "@cortexkit/flow-memory-keeper-list";
+const BOARD_TIDY: &str = "@cortexkit/flow-board-tidy";
+const REMIND_AT: &str = "@cortexkit/flow-remind-at";
 const KEEPER_SCRIPT: &str = include_str!("../../../packages/flow-memory-keeper-list/flow.js");
 const KEEPER_MANIFEST: &str =
     include_str!("../../../packages/flow-memory-keeper-list/manifest.json");
@@ -115,6 +117,80 @@ fn keeper_v2_package(fixture: &Fixture) -> Value {
         ("src/main.js", KEEPER_SCRIPT),
     ]);
     fixture.add_archive(KEEPER, "2.0.0", &ck, archive)
+}
+
+fn release_json(mut value: Value) -> String {
+    value.sort_all_objects();
+    let mut text = serde_json::to_string_pretty(&value).unwrap();
+    text.push('\n');
+    text
+}
+
+fn published_flow_package(
+    fixture: &Fixture,
+    flow_name: &str,
+    revision: &str,
+    envelope_sha256: &str,
+) -> Value {
+    // Catalog release generation stops at an unpacked package folder. Recreate
+    // that folder at its recorded source commit, then let the test transport's
+    // normal archive helper provide the bytes that its blob read calls serve.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let read = |file| {
+        let output = std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["show", &format!("{revision}:templates/{flow_name}/{file}")])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git show {revision}:templates/{flow_name}/{file}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let script = read("flow.js");
+    let mut flow: Value = serde_json::from_str(&read("manifest.json")).unwrap();
+    let name = format!("@cortexkit/flow-{flow_name}");
+    let version = flow["version"].as_u64().unwrap();
+    flow["id"] = json!(wire::map_name(&name).unwrap());
+    let manifest = release_json(flow.clone());
+    let summary = flow["explanation"]
+        .as_str()
+        .unwrap()
+        .split_inclusive(". ")
+        .next()
+        .unwrap()
+        .trim();
+    let semver = format!("{version}.0.0");
+    let envelope = release_json(json!({
+        "schema":"ck-package/v1",
+        "name":name,
+        "version":semver,
+        "kind":"flow",
+        "summary":summary,
+        "license":"MIT",
+        "source":format!("https://github.com/cortexkit/basal/tree/{revision}/templates/{flow_name}"),
+        "requires":{"capabilities":[],"packages":{}},
+        "files":[
+            {"path":"flow.js","sha256":wire::sha256(&script),"bytes":script.len()},
+            {"path":"flow.json","sha256":wire::sha256(&manifest),"bytes":manifest.len()}
+        ],
+        "body":{"manifest":"flow.json","script":"flow.js"}
+    }));
+    assert_eq!(
+        wire::sha256(&envelope),
+        envelope_sha256,
+        "published {name} envelope"
+    );
+    let archive = ustar(&[
+        ("ck.json", &envelope),
+        ("flow.json", &manifest),
+        ("flow.js", &script),
+    ]);
+    let mut package = fixture.add_archive(&name, &semver, &envelope, archive);
+    package["status"] = json!("added");
+    package
 }
 
 #[test]
@@ -319,6 +395,65 @@ fn catalog_flow_view_two_flow_and_oversize_real_handler_samples() {
     assert!(reply["card_facts"][NAME]["code_hash"].is_string());
     assert!(reply["card_section"].as_str().unwrap().contains(&script));
     flow_vector("oversize-omitted.json", &reply);
+}
+
+#[test]
+fn catalog_flow_view_persona_cto_published_packages() {
+    let fixture = Fixture::new();
+    fixture.catalog.mock.set_flow_capable("prefrontal", true);
+    for op in ["board.read", "board.waits_on_me", "work.unsettled"] {
+        fixture.catalog.mock.set_op(
+            "prefrontal",
+            op,
+            OpDecl {
+                kind: Some(OpKind::Query),
+                cause_echo: false,
+                shell_capable: false,
+            },
+        );
+    }
+    let board_tidy = published_flow_package(
+        &fixture,
+        "board-tidy",
+        "bbb781dfef5cdab68d8b842711d4c03ed1b56c4a",
+        "d55666020c83d615325a4f5a35e6cf65b522c6d76c7500ef9dad78e6e6fe2026",
+    );
+    let remind_at = published_flow_package(
+        &fixture,
+        "remind-at",
+        "597054d26aa5f7878afb887f8e5858ee668c6a41",
+        "2620b0513e2e8c26e11f107b5e1500333586e7a33138f9b858fad98b2037beba",
+    );
+    let request = json!({
+        "method":"catalog_consumer.check",
+        "params":check_params(&[board_tidy, remind_at])
+    });
+    let reply = fixture
+        .module
+        .handle(
+            &caller(),
+            "catalog_consumer.check",
+            request["params"].clone(),
+        )
+        .unwrap();
+    assert_eq!(reply["ok"], true, "{reply}");
+    let flows = reply["flows"].as_array().unwrap();
+    assert_eq!(flows.len(), 1, "{reply}");
+    assert_eq!(flows[0]["name"], REMIND_AT);
+    assert_eq!(flows[0]["version"], "6.0.0");
+    assert_eq!(
+        reply["card_facts"][BOARD_TIDY]["version"], 5,
+        "board-tidy is still reviewed when its flow view is omitted"
+    );
+    assert!(
+        reply["card_section"]
+            .as_str()
+            .unwrap()
+            .contains("Install “Tidy this agent's board”?"),
+        "board-tidy retains its text install review"
+    );
+    flow_vector("persona-cto-check.request.json", &request);
+    flow_vector("persona-cto-check.reply.json", &json!({"result":reply}));
 }
 
 fn present(mut package: Value) -> Value {

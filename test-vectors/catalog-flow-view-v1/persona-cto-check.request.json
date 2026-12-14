@@ -1,0 +1,38 @@
+{
+  "method": "catalog_consumer.check",
+  "params": {
+    "packages": [
+      {
+        "archive_sha256": "d3372671616035430ab2b3a8df6cc29a198c73a9f2973727f95cf45d88f46818",
+        "capabilities": [],
+        "has_scripts": false,
+        "kind": "flow",
+        "manifest_sha256": "d55666020c83d615325a4f5a35e6cf65b522c6d76c7500ef9dad78e6e6fe2026",
+        "name": "@cortexkit/flow-board-tidy",
+        "publisher_fingerprint": "0303030303030303030303030303030303030303030303030303030303030303",
+        "range": "=5.0.0",
+        "root": true,
+        "root_certified": false,
+        "status": "added",
+        "trust": "trusted",
+        "version": "5.0.0"
+      },
+      {
+        "archive_sha256": "37759779d72fc49d44421e0452dfa06f5d410c938aad6fcc0cd4b613173f6558",
+        "capabilities": [],
+        "has_scripts": false,
+        "kind": "flow",
+        "manifest_sha256": "2620b0513e2e8c26e11f107b5e1500333586e7a33138f9b858fad98b2037beba",
+        "name": "@cortexkit/flow-remind-at",
+        "publisher_fingerprint": "0303030303030303030303030303030303030303030303030303030303030303",
+        "range": "=6.0.0",
+        "root": true,
+        "root_certified": false,
+        "status": "added",
+        "trust": "trusted",
+        "version": "6.0.0"
+      }
+    ],
+    "plan_id": "plan:catalog-consumer-fixture"
+  }
+}
