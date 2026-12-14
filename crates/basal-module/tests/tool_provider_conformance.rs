@@ -87,16 +87,11 @@ impl Transport for MockCore {
             .expect("unexpected AFT read")
     }
     fn catalog(&self) -> Result<Value, WireError> {
-        let mut catalog = json!({"modules":[{"module_id":"mock","capabilities":{"provides":["agent-run-scopes/v1"]},"roles":[{
+        Ok(
+            json!({"modules":[{"module_id":"mock","capabilities":{"provides":["agent-run-scopes/v1"]},"roles":[{
             "role":"tool_provider","identity_scope":[],"concurrency":"module_managed","emits_push":false,"sub_supervises":false,
-            "tools":[{"name":"write_marker","execution_mode":"mutating","schema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}]}]}]});
-        if self.display_peer.lock().unwrap().is_some() {
-            catalog["modules"].as_array_mut().unwrap().push(json!({
-                "module_id": display::PEER_ID,
-                "capabilities": {"provides":["tool-display/v1"]}
-            }));
-        }
-        Ok(catalog)
+            "tools":[{"name":"write_marker","execution_mode":"mutating","schema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}]}]}]}),
+        )
     }
     fn cached_catalog_snapshot(&self) -> Option<Arc<CatalogSnapshot>> {
         self.cached_catalog.lock().unwrap().clone()

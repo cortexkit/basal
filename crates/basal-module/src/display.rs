@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use basal_host::{catalog_snapshot::CatalogSnapshot, transport::Transport};
+use basal_host::transport::Transport;
 use cortexkit_role_tool_display::{
     DISPLAY_WRITE_CONFLICT, DisplayKind, DisplayWrite, FieldKind, RecordSchema,
     TOOL_DISPLAY_CAPABILITY, WriteReply,
@@ -372,15 +372,9 @@ impl Publisher {
     }
 
     fn discover(&self, transport: &dyn Transport) -> Option<String> {
-        // A watch-fed snapshot can momentarily omit a second registered display
-        // server. Read the live catalog before deciding where to send any kind.
-        let snapshot = match transport.catalog().and_then(CatalogSnapshot::from_value) {
-            Ok(snapshot) => snapshot,
-            Err(_) => {
-                self.warn("could not read daemon catalog");
-                return None;
-            }
-        };
+        // Skip the write while the catalog watch has no current snapshot.
+        // Display data is best effort; a write must not trigger a catalog read.
+        let snapshot = transport.cached_catalog_snapshot()?;
         let mut providers = snapshot
             .modules()
             .filter(|(_, module)| module.provides(TOOL_DISPLAY_CAPABILITY));

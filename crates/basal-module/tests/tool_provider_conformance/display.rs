@@ -16,6 +16,20 @@ pub(super) struct Peer {
 }
 
 impl Peer {
+    fn attach(core: &MockCore) -> Arc<Self> {
+        // Only the watched snapshot advertises this peer. A fresh catalog read
+        // must not be used by the display publisher.
+        let snapshot = CatalogSnapshot::from_value(json!({"modules":[{
+            "module_id": PEER_ID,
+            "capabilities":{"provides":["tool-display/v1"]}
+        }]}))
+        .unwrap();
+        let peer = Arc::new(Self::default());
+        *core.display_peer.lock().unwrap() = Some(peer.clone());
+        *core.cached_catalog.lock().unwrap() = Some(snapshot);
+        peer
+    }
+
     pub(super) fn write(&self, arguments: Value) -> Result<Value, WireError> {
         let write: DisplayWrite = serde_json::from_value(arguments.clone()).unwrap();
         let runner = principal("reserved:broca");
@@ -174,8 +188,7 @@ async fn tool_display_views_and_inline_records() {
         ..Default::default()
     };
     let live = subject.spawn(&root).await.unwrap();
-    let peer = Arc::new(Peer::default());
-    *live.core.display_peer.lock().unwrap() = Some(peer.clone());
+    let peer = Peer::attach(&live.core);
     let route = content_route(&subject, &live, principals().stamp("reserved:broca")).await;
     let mut display_stamp = principals().stamp("reserved:broca");
     display_stamp.principal = "reserved:fixture-chat-views".into();
@@ -310,9 +323,8 @@ async fn tool_display_held_record_and_one_completion() {
         ..Default::default()
     };
     let live = subject.spawn(&root).await.unwrap();
-    let peer = Arc::new(Peer::default());
+    let peer = Peer::attach(&live.core);
     let person = Arc::new(PersonWait::default());
-    *live.core.display_peer.lock().unwrap() = Some(peer.clone());
     *live.core.person_wait.lock().unwrap() = Some(person.clone());
     let route = subject
         .route_with_consumer_capabilities(
