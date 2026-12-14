@@ -792,6 +792,9 @@ fn connect_flow_v12_confirmed_replacement_releases_key_and_fetches() {
                 Err(error) => panic!("fetch did not reach server: {error}"),
             }
         };
+        // On Windows an accepted socket inherits the listener's non-blocking
+        // mode, so the TLS reads below would fail with WouldBlock.
+        socket.set_nonblocking(false).unwrap();
         socket
             .set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .unwrap();
