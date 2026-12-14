@@ -706,11 +706,7 @@ fn missing_events_and_op_effects_come_from_the_daemon_catalog() {
     };
     assert!(row("Can read").contains("module-1"));
     assert!(!row("Can read").contains("module-2"));
-    assert!(
-        rows.iter().any(
-            |row| row["value"].as_str().unwrap().contains("module-2") && row["label"] != "Runs"
-        )
-    );
+    assert_eq!(row("Can call"), "module 2: list");
 }
 
 fn capability_row<'a>(card: &'a Value, label: &str) -> &'a str {
@@ -722,6 +718,195 @@ fn capability_row<'a>(card: &'a Value, label: &str) -> &'a str {
         .unwrap_or_else(|| panic!("missing {label} row in {card}"))["value"]
         .as_str()
         .unwrap()
+}
+
+#[test]
+fn install_review_board_reads_name_the_full_granted_audience() {
+    for (targets, audience, expected) in [
+        (
+            json!(["Alba", "Basil"]),
+            Value::Null,
+            "Boards of Alba, Basil",
+        ),
+        (json!(["$self"]), Value::Null, "This Alfonso's board"),
+        (
+            json!(["$audience"]),
+            json!({"kind":"agent","id":"$self"}),
+            "This Alfonso's board",
+        ),
+        (
+            json!(["$audience"]),
+            json!({"kind":"agent","id":"Alba"}),
+            "Boards of Alba",
+        ),
+        (
+            json!(["$audience"]),
+            json!({"kind":"workspace","id":"work"}),
+            "Boards of any Alfonso in its audience, chosen on each read",
+        ),
+        (
+            json!(["$audience"]),
+            json!({"kind":"global"}),
+            "Boards of any Alfonso in any workspace, chosen on each read",
+        ),
+    ] {
+        let mut raw = manifest(1);
+        raw["board_read"] = targets;
+        if !audience.is_null() {
+            raw["audience"] = audience;
+        }
+        raw["ops"] = json!([{"module":"prefrontal","op":"board.read"}]);
+        let bytes = raw.to_string();
+        let input = input(&bytes, &[]);
+        let view = catalog_install_flow_view_v2(input.version, "flow.js", &[]).unwrap();
+        assert_eq!(view["can_read"], json!([expected]), "{raw}");
+        let section = catalog_install_section(input.version, History::default(), &[]).unwrap();
+        assert!(
+            section
+                .lines()
+                .any(|line| line == format!("Board reads: {expected}"))
+        );
+        let card = flow(&input, &details()).unwrap();
+        assert!(
+            card["facts"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({"label":"Board reads","value":expected}))
+        );
+    }
+}
+
+#[test]
+fn install_review_does_not_repeat_carrier_ops_covered_by_read_grants() {
+    let mut raw = manifest(1);
+    raw["audience"] = json!({"kind":"agent","id":"$self"});
+    raw["board_read"] = json!(["$audience"]);
+    raw["facts"] = json!({"targets":["$self"]});
+    raw["ops"] = json!([
+        {"module":"prefrontal","op":"board.read"},
+        {"module":"prefrontal","op":"board.waits_on_me"},
+        {"module":"prefrontal","op":"work.unsettled"}
+    ]);
+    let bytes = raw.to_string();
+    let input = input(&bytes, &[]);
+    let view = catalog_install_flow_view(input.version, &[]).unwrap();
+    assert_eq!(view["extra"], json!([]));
+    let section = catalog_install_section(input.version, History::default(), &[]).unwrap();
+    assert!(!section.contains("Can call:"));
+    let card = flow(&input, &details()).unwrap();
+    assert!(
+        !card["capabilities"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["label"] == "Can call")
+    );
+
+    // Neither a grant for another carrier nor an identical name on a different
+    // module should hide a callable operation.
+    raw["facts"] = json!({"targets":[]});
+    raw["ops"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"module":"other","op":"board.read"}));
+    let facts = structure::FlowCardFacts::extract(&raw, None, &[]);
+    assert_eq!(
+        facts
+            .undeclared
+            .into_iter()
+            .map(|op| (op.module, op.name))
+            .collect::<Vec<_>>(),
+        [
+            ("other".into(), "board.read".into()),
+            ("prefrontal".into(), "work.unsettled".into())
+        ]
+    );
+}
+
+#[test]
+fn install_review_keeps_carrier_ops_when_read_grants_have_different_reach() {
+    for (audience, targets, expected) in [
+        (
+            json!({"kind":"agent","id":"Alba"}),
+            json!(["Basil"]),
+            vec!["work.unsettled"],
+        ),
+        (json!({"kind":"agent","id":"Alba"}), json!(["Alba"]), vec![]),
+        (
+            json!({"kind":"workspace","id":"work"}),
+            json!(["Alba"]),
+            vec!["board.waits_on_me", "work.unsettled"],
+        ),
+        (
+            json!({"kind":"global"}),
+            json!(["Alba"]),
+            vec!["board.waits_on_me", "work.unsettled"],
+        ),
+        (
+            json!({"kind":"global"}),
+            json!(["$audience"]),
+            vec!["board.waits_on_me"],
+        ),
+    ] {
+        let mut raw = manifest(1);
+        raw["audience"] = audience;
+        raw["board_read"] = json!(["$audience"]);
+        raw["facts"] = json!({"targets":targets});
+        raw["ops"] = json!([
+            {"module":"prefrontal","op":"board.read"},
+            {"module":"prefrontal","op":"board.waits_on_me"},
+            {"module":"prefrontal","op":"work.unsettled"}
+        ]);
+        let facts = structure::FlowCardFacts::extract(&raw, None, &[]);
+        let unclassified: Vec<_> = facts.undeclared.iter().map(|op| op.name.as_str()).collect();
+        assert_eq!(unclassified, expected, "{raw}");
+    }
+}
+
+#[test]
+fn install_review_unclassified_operations_use_descriptions_or_readable_words() {
+    let mut raw = manifest(1);
+    raw["ops"] = json!([
+        {"module":"reader","op":"list.items"},
+        {"module":"other_reader","op":"board.waits_on_me"}
+    ]);
+    let catalog = [json!({
+        "module_id":"reader", "display_name":"Reader Service",
+        "roles":[{"role":"management_surface","operations":[{
+            "name":"list.items", "description":"List items. Internal details."
+        }]}]
+    })];
+    let bytes = raw.to_string();
+    let card_input = input(&bytes, &catalog);
+    let view = catalog_install_flow_view(card_input.version, &catalog).unwrap();
+    assert_eq!(
+        view["extra"],
+        json!([{
+            "label":"Can call","value":"Reader Service: List items.; other reader: board waits on me"
+        }])
+    );
+    let card = flow(&card_input, &details()).unwrap();
+    let expected = "other reader: board waits on me\nReader Service: List items.";
+    assert_eq!(capability_row(&card, "Can call"), expected);
+    let section =
+        catalog_install_section(card_input.version, History::default(), &catalog).unwrap();
+    assert!(section.contains(&format!("Can call: {expected}\n")));
+
+    raw["version"] = json!(2);
+    let update_bytes = raw.to_string();
+    let prior = manifest(1).to_string();
+    let mut update = input(&update_bytes, &catalog);
+    update.history.approved = Some(Version {
+        manifest_json: &prior,
+        script: SCRIPT,
+    });
+    let card = flow(&update, &details()).unwrap();
+    assert_eq!(
+        card["comparison"]["rows"],
+        json!([
+            {"label":"Can call","change":"added","after":expected}
+        ])
+    );
 }
 
 #[test]

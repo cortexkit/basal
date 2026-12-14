@@ -115,10 +115,7 @@ pub(super) fn manifest_facts(
         ("Can claim", fact_text::claims(raw.get("claims"))),
         ("Can read", fact_text::facts_access(raw.get("facts"))),
         ("Can post to board", fact_text::board(raw.get("board"))),
-        (
-            "Can read board of",
-            fact_text::agents(raw.get("board_read")),
-        ),
+        ("Board reads", fact_text::board_reads(raw)),
     ] {
         push(&mut facts, label, value);
     }

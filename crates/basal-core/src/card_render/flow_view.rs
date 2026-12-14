@@ -1,10 +1,8 @@
 //! Compact, typed flow facts for Entorhinal's catalog install review.
 //!
-//! This is another view of the same extracted grants as the structured card,
-//! not a second grant parser. The card's text stays unchanged while this view
-//! uses daemon catalog names and descriptions for module operations.
+//! This view shares its extracted grants with the structured card.
 
-use super::structure::{Event, Fetch, FlowCardFacts, Op, catalog_module};
+use super::structure::{Event, Fetch, FlowCardFacts, catalog_module};
 use super::{fact_text, words};
 use serde::Serialize;
 use serde_json::Value;
@@ -51,72 +49,6 @@ fn extra_row(label: &str, value: String) -> Extra {
     }
 }
 
-fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// Keep the first sentence, then bound by Unicode scalar values rather than
-/// cutting a UTF-8 sequence. A trailing ellipsis is part of the 200-character
-/// budget.
-fn operation_description(text: &str) -> String {
-    let text = one_line(text);
-    let sentence_end = text.char_indices().find_map(|(at, c)| {
-        let next = text[at + c.len_utf8()..].chars().next();
-        matches!(c, '.' | '!' | '?')
-            .then_some(at + c.len_utf8())
-            .filter(|_| next.is_none_or(char::is_whitespace))
-    });
-    let sentence = sentence_end.map_or(text.as_str(), |end| &text[..end]);
-    let mut chars = sentence.chars();
-    let clipped: String = chars.by_ref().take(200).collect();
-    if chars.next().is_none() {
-        clipped
-    } else {
-        let mut clipped: String = sentence.chars().take(199).collect();
-        clipped.push('…');
-        clipped
-    }
-}
-
-fn module_name(catalog: &[Value], module: &str) -> String {
-    catalog_module(catalog, module)
-        .and_then(|entry| entry["display_name"].as_str())
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or(module)
-        .to_owned()
-}
-
-fn modules_for(facts: &FlowCardFacts, module: &str) -> Vec<String> {
-    if let Some(parameter) = module.strip_prefix("$params.") {
-        return facts
-            .setup_modules
-            .get(parameter)
-            .into_iter()
-            .flatten()
-            .cloned()
-            .collect();
-    }
-    vec![module.into()]
-}
-
-fn operation_lines(
-    facts: &FlowCardFacts,
-    catalog: &[Value],
-    operations: &BTreeSet<Op>,
-) -> Vec<String> {
-    let mut lines = BTreeSet::new();
-    for op in operations {
-        for module in modules_for(facts, &op.module) {
-            let description = super::structure::operation_description(catalog, &module, &op.name)
-                .map(|text| operation_description(&text))
-                .filter(|text| !text.is_empty())
-                .unwrap_or_else(|| op.name.clone());
-            lines.insert(format!("{}: {description}", module_name(catalog, &module)));
-        }
-    }
-    lines.into_iter().collect()
-}
-
 fn parameter_name(manifest: &Value, parameter: &str) -> String {
     manifest["params"][parameter]["title"]
         .as_str()
@@ -135,7 +67,7 @@ fn event_description(catalog: &[Value], module: &str, event: &Event) -> String {
                 && declaration["version"].as_i64() == Some(event.version)
         })
         .and_then(|declaration| declaration["description"].as_str())
-        .map(one_line)
+        .map(words::one_line)
         .filter(|description| !description.is_empty())
         .unwrap_or_else(|| event.name.replace(['_', '.'], " "))
 }
@@ -143,11 +75,11 @@ fn event_description(catalog: &[Value], module: &str, event: &Event) -> String {
 fn runs(manifest: &Value, facts: &FlowCardFacts, catalog: &[Value]) -> String {
     let mut events = BTreeSet::new();
     for event in &facts.runs.events {
-        for module in modules_for(facts, &event.module) {
+        for module in facts.modules_for(&event.module) {
             events.insert(format!(
                 "When {} sends {}",
-                module_name(catalog, &module),
-                event_description(catalog, &module, event)
+                words::module_name(catalog, module),
+                event_description(catalog, module, event)
             ));
         }
     }
@@ -206,7 +138,7 @@ fn read_lines(
     legacy_nothing: bool,
 ) -> Vec<String> {
     let mut lines = BTreeSet::new();
-    lines.extend(operation_lines(facts, catalog, &facts.reads));
+    lines.extend(words::operation_lines(facts, catalog, &facts.reads));
     lines.extend(facts.file_reads.iter().map(|root| words::file(root)));
     lines.extend(facts.git_reads.iter().map(|root| words::git(root)));
     for fetch in &facts.fetches {
@@ -224,8 +156,8 @@ fn read_lines(
             lines.insert(words::fetch(&fetch));
         }
     }
-    if let Some(boards) = fact_text::agents(manifest.get("board_read")) {
-        lines.insert(format!("Boards of {boards}"));
+    if let Some(boards) = fact_text::board_reads(manifest) {
+        lines.insert(boards);
     }
     if let Some(facts) = fact_text::facts_access(manifest.get("facts")) {
         lines.insert(facts);
@@ -240,7 +172,7 @@ fn change_lines(
     legacy_nothing: bool,
 ) -> Vec<String> {
     let mut lines = BTreeSet::new();
-    lines.extend(operation_lines(facts, catalog, &facts.changes_data));
+    lines.extend(words::operation_lines(facts, catalog, &facts.changes_data));
     lines.extend(facts.file_writes.iter().map(|root| words::file(root)));
     lines.extend(facts.git_writes.iter().map(|root| words::git(root)));
     lines.extend(facts.web_changes.iter().map(words::web_change));
@@ -323,7 +255,7 @@ fn extras(facts: &FlowCardFacts, manifest: &Value, catalog: &[Value]) -> Vec<Ext
     if !facts.undeclared.is_empty() {
         extra.push(extra_row(
             "Can call",
-            operation_lines(facts, catalog, &facts.undeclared).join("; "),
+            words::operation_lines(facts, catalog, &facts.undeclared).join("; "),
         ));
     }
     if let Some(claims) = fact_text::claims(manifest.get("claims")) {
@@ -333,7 +265,7 @@ fn extras(facts: &FlowCardFacts, manifest: &Value, catalog: &[Value]) -> Vec<Ext
         let names = providers
             .iter()
             .filter_map(Value::as_str)
-            .map(|provider| module_name(catalog, provider))
+            .map(|provider| words::module_name(catalog, provider))
             .collect::<Vec<_>>()
             .join(", ");
         if !names.is_empty() {
@@ -353,7 +285,7 @@ fn warnings(facts: &FlowCardFacts, manifest: &Value, catalog: &[Value]) -> Vec<S
     let mut warnings = Vec::new();
     for event in &facts.missing_events {
         let event = Event {
-            module: module_name(catalog, &event.module),
+            module: words::module_name(catalog, &event.module),
             ..event.clone()
         };
         warnings.push(words::missing_event(&event, facts.runs.schedule.as_ref()));

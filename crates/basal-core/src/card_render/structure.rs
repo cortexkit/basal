@@ -179,6 +179,38 @@ fn op_kind<'a>(catalog: &'a [Value], module: &str, op: &str) -> Option<&'a str> 
     catalog_operation(catalog, module, op)?.kind
 }
 
+fn represented_by_read_grant(manifest: &Value, op: &Op) -> bool {
+    if !basal_host::core_host::is_core_carrier_op(canonical_module(&op.module), &op.name) {
+        return false;
+    }
+    let boards = manifest["board_read"].as_array();
+    let audience = &manifest["audience"];
+    match op.name.as_str() {
+        "board.read" => boards.is_some_and(|targets| !targets.is_empty()),
+        "board.waits_on_me" => {
+            // This query follows waits on the stamped agent, not a target
+            // from an arbitrary board grant.
+            audience["kind"] == "agent"
+                && audience["id"].is_string()
+                && boards.is_some_and(|targets| targets.iter().any(|target| target == "$audience"))
+        }
+        "work.unsettled" => manifest["facts"]["targets"]
+            .as_array()
+            .is_some_and(|targets| {
+                // Delivered work is filtered by the stamped agent. Without an
+                // agent stamp the query can list deliveries from every head.
+                match audience["kind"].as_str() {
+                    Some("agent") => audience["id"]
+                        .as_str()
+                        .is_some_and(|id| targets.iter().any(|target| target == id)),
+                    Some("global") => targets.iter().any(|target| target == "$audience"),
+                    _ => false,
+                }
+            }),
+        _ => false,
+    }
+}
+
 impl FlowCardFacts {
     pub(super) fn extract(manifest: &Value, script: Option<&str>, catalog: &[Value]) -> Self {
         let mut facts = Self {
@@ -232,6 +264,11 @@ impl FlowCardFacts {
                 module: string(op, "module").unwrap_or_default(),
                 name: string(op, "op").unwrap_or_default(),
             };
+            // These core reads already appear under their target grants even
+            // if the connected catalog does not describe the operations.
+            if represented_by_read_grant(manifest, &op) {
+                continue;
+            }
             let choices = facts.module_choices(manifest, &op.module);
             let mut kinds = choices
                 .iter()
@@ -330,6 +367,19 @@ impl FlowCardFacts {
         }
         BTreeSet::from([module.into()])
     }
+
+    pub(super) fn modules_for<'a>(&'a self, module: &'a str) -> Vec<&'a str> {
+        if let Some(parameter) = module.strip_prefix("$params.") {
+            return self
+                .setup_modules
+                .get(parameter)
+                .into_iter()
+                .flatten()
+                .map(String::as_str)
+                .collect();
+        }
+        vec![module]
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -363,6 +413,7 @@ impl Scalar {
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Member {
     Op(Op),
+    UnclassifiedOp(Op),
     File(String),
     Git(String),
     Fetch(Fetch),
@@ -372,16 +423,19 @@ enum Member {
 }
 
 impl Member {
-    fn words(&self) -> String {
-        match self {
+    fn words(&self, facts: &FlowCardFacts, catalog: &[Value]) -> Vec<String> {
+        vec![match self {
             Self::Op(op) => words::op(op),
+            Self::UnclassifiedOp(op) => {
+                return words::operation_lines(facts, catalog, [op]);
+            }
             Self::File(root) => words::file(root),
             Self::Git(root) => words::git(root),
             Self::Fetch(fetch) => words::fetch(fetch),
             Self::WebChange(fetch) => words::web_change(fetch),
             Self::Secret(secret) => words::secret(secret),
             Self::Sink(sink) => words::sink(sink),
-        }
+        }]
     }
 }
 
@@ -441,7 +495,13 @@ impl FlowCardFacts {
         if !self.undeclared.is_empty() {
             content.insert(
                 Key::Undeclared,
-                Content::Set(self.undeclared.iter().cloned().map(Member::Op).collect()),
+                Content::Set(
+                    self.undeclared
+                        .iter()
+                        .cloned()
+                        .map(Member::UnclassifiedOp)
+                        .collect(),
+                ),
             );
         }
         for (parameter, modules) in &self.setup_modules {
@@ -520,7 +580,13 @@ fn row(
     }
 }
 
-fn compare(prior: &FlowCardFacts, current: &FlowCardFacts) -> Vec<ComparisonRow> {
+fn compare(
+    prior: &FlowCardFacts,
+    current: &FlowCardFacts,
+    catalog: &[Value],
+) -> Vec<ComparisonRow> {
+    let before_words = |member: &Member| member.words(prior, catalog);
+    let after_words = |member: &Member| member.words(current, catalog);
     let prior = prior.content();
     let current = current.content();
     let keys: BTreeSet<_> = prior.keys().chain(current.keys()).collect();
@@ -545,17 +611,17 @@ fn compare(prior: &FlowCardFacts, current: &FlowCardFacts) -> Vec<ComparisonRow>
                 key,
                 "added",
                 None,
-                Some(after.iter().map(Member::words).collect()),
+                Some(after.iter().flat_map(after_words).collect()),
             )),
             (Some(Content::Set(before)), None) => rows.push(row(
                 key,
                 "removed",
-                Some(before.iter().map(Member::words).collect()),
+                Some(before.iter().flat_map(before_words).collect()),
                 None,
             )),
             (Some(Content::Set(before)), Some(Content::Set(after))) => {
-                let removed: Vec<_> = before.difference(after).map(Member::words).collect();
-                let added: Vec<_> = after.difference(before).map(Member::words).collect();
+                let removed: Vec<_> = before.difference(after).flat_map(before_words).collect();
+                let added: Vec<_> = after.difference(before).flat_map(after_words).collect();
                 if !removed.is_empty() {
                     rows.push(row(key, "removed", Some(removed), None));
                 }
@@ -628,6 +694,7 @@ pub(super) fn attach(
         let rows = compare(
             &FlowCardFacts::extract(prior, prior_script, catalog),
             &facts,
+            catalog,
         );
         if !rows.is_empty() {
             card.comparison = Some(Comparison {
@@ -647,7 +714,10 @@ pub(super) fn attach(
             .filter_map(|(key, content)| {
                 let items = match content {
                     Content::Scalar(value) => value.words(),
-                    Content::Set(items) => items.iter().map(Member::words).collect(),
+                    Content::Set(items) => items
+                        .iter()
+                        .flat_map(|member| member.words(&facts, catalog))
+                        .collect(),
                     Content::Script(_) => return None,
                 };
                 Some(Fact {

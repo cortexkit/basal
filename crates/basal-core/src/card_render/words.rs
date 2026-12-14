@@ -3,8 +3,13 @@
 //! in plain words; `structure.rs` decides which facts appear, this file only
 //! says them.
 
-use super::structure::{Event, Fetch, Key, Op, Runs, Schedule, Secret, SecretSelector, Sink};
+use super::structure::{
+    Event, Fetch, FlowCardFacts, Key, Op, Runs, Schedule, Secret, SecretSelector, Sink,
+    catalog_module, operation_description,
+};
 use crate::templates::is_placeholder;
+use serde_json::Value;
+use std::collections::BTreeSet;
 
 /// The manifest's placeholder for the module chosen when the flow is set up.
 const CHOSEN_MODULE: &str = "$params.module";
@@ -149,6 +154,70 @@ pub(super) fn runs(runs: &Runs) -> Vec<String> {
 
 pub(super) fn op(op: &Op) -> String {
     format!("{} on {}", op.name, module(&op.module))
+}
+
+pub(super) fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Keep the first sentence, with an ellipsis if it exceeds 200 characters.
+fn short_description(text: &str) -> String {
+    let text = one_line(text);
+    let sentence_end = text.char_indices().find_map(|(at, c)| {
+        let next = text[at + c.len_utf8()..].chars().next();
+        matches!(c, '.' | '!' | '?')
+            .then_some(at + c.len_utf8())
+            .filter(|_| next.is_none_or(char::is_whitespace))
+    });
+    let sentence = sentence_end.map_or(text.as_str(), |end| &text[..end]);
+    let mut chars = sentence.chars();
+    let clipped: String = chars.by_ref().take(200).collect();
+    if chars.next().is_none() {
+        clipped
+    } else {
+        let mut clipped: String = sentence.chars().take(199).collect();
+        clipped.push('…');
+        clipped
+    }
+}
+
+fn display_name<'a>(catalog: &'a [Value], module: &str) -> Option<&'a str> {
+    catalog_module(catalog, module)?["display_name"]
+        .as_str()
+        .filter(|name| !name.trim().is_empty())
+}
+
+pub(super) fn module_name(catalog: &[Value], module: &str) -> String {
+    display_name(catalog, module).unwrap_or(module).to_owned()
+}
+
+fn readable_name(name: &str) -> String {
+    one_line(&name.replace(['.', '_', '-'], " "))
+}
+
+pub(super) fn operation_lines<'a>(
+    facts: &FlowCardFacts,
+    catalog: &[Value],
+    operations: impl IntoIterator<Item = &'a Op>,
+) -> Vec<String> {
+    let mut lines = BTreeSet::new();
+    for op in operations {
+        let modules = facts.modules_for(&op.module);
+        if modules.is_empty() {
+            lines.insert(format!("the chosen module: {}", readable_name(&op.name)));
+        }
+        for module in modules {
+            let description = operation_description(catalog, module, &op.name)
+                .map(|text| short_description(&text))
+                .filter(|text| !text.is_empty())
+                .unwrap_or_else(|| readable_name(&op.name));
+            let name = display_name(catalog, module)
+                .map(str::to_owned)
+                .unwrap_or_else(|| readable_name(module));
+            lines.insert(format!("{name}: {description}"));
+        }
+    }
+    lines.into_iter().collect()
 }
 
 fn configured(value: &str) -> String {

@@ -98,10 +98,35 @@ pub(super) fn digests(sinks: Option<&Value>) -> Option<String> {
     (!lines.is_empty()).then(|| capitalize_phrase(&lines.join("; ")))
 }
 
-/// A list of agent names, such as `status` or `board_read`.
+/// A list of agent names, such as `status`.
 pub(super) fn agents(list: Option<&Value>) -> Option<String> {
     let names = agents_of(list?);
     (!names.is_empty()).then(|| capitalize_phrase(&names.join(", ")))
+}
+
+/// Board reads describe the whole approved audience, not a write recipient.
+pub(super) fn board_reads(manifest: &Value) -> Option<String> {
+    let audience = &manifest["audience"];
+    let names = manifest["board_read"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|target| match target {
+            "$self" => "this Alfonso",
+            "$audience" => match audience["kind"].as_str() {
+                Some("agent") if audience["id"] == "$self" => "this Alfonso",
+                Some("agent") => audience["id"].as_str().unwrap_or("the Alfonso it runs for"),
+                Some("global") => "any Alfonso in any workspace, chosen on each read",
+                _ => "any Alfonso in its audience, chosen on each read",
+            },
+            named => named,
+        })
+        .collect::<Vec<_>>();
+    match names.as_slice() {
+        [] => None,
+        ["this Alfonso"] => Some("This Alfonso's board".into()),
+        _ => Some(format!("Boards of {}", names.join(", "))),
+    }
 }
 
 /// `claims`: which agent's idle time the flow may claim.
