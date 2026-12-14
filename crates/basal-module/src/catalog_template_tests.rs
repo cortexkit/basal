@@ -713,6 +713,35 @@ fn catalog_templates_startup_ready_omission_then_restore_keeps_both_reminders() 
 }
 
 #[test]
+fn catalog_templates_superseding_ready_generation_preserves_live_reminders() {
+    let f = Fixture::new();
+    f.generation(1, vec![]);
+    f.apply().unwrap();
+    f.activate();
+    let active = f.entorhinal.generation.lock().unwrap()["active"].clone();
+
+    f.generation(2, vec![archive(&f, 6)]);
+    f.entorhinal.generation.lock().unwrap()["active"] = active.clone();
+    f.apply().unwrap();
+    let ids = two_live_reminders(&f);
+    assert_reminders_live(&f, &ids);
+
+    f.generation(3, vec![archive(&f, 6)]);
+    f.entorhinal.generation.lock().unwrap()["active"] = active;
+    f.apply().unwrap();
+    assert_reminders_live(&f, &ids);
+    assert_eq!(
+        f.module
+            .rt
+            .catalog_progress()
+            .unwrap()
+            .committed_id
+            .as_deref(),
+        Some("generation:install:fixture-3")
+    );
+}
+
+#[test]
 fn catalog_templates_empty_active_ends_both_reminders_on_first_refresh_after_restart() {
     let f = Fixture::new();
     install(&f, 6);

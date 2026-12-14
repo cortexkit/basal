@@ -1216,22 +1216,11 @@ fn catalog_consumer_active_and_committed_ready_closures_both_protect_flows() {
 }
 
 #[test]
-fn catalog_consumer_missing_or_unreadable_active_leaves_installs_intact() {
+fn catalog_consumer_missing_active_or_failed_read_leaves_installs_intact() {
     for (case, active, read_fails) in [
         ("timeout", Some(Value::Null), true),
         ("missing", None, false),
         ("null", Some(Value::Null), false),
-        (
-            "no closure",
-            Some(json!({"generation_id":"active","state":"active"})),
-            true,
-        ),
-        (
-            "malformed entry",
-            Some(json!({"generation_id":"active","state":"active",
-            "closure":[{"kind":"flow","name":42}]})),
-            true,
-        ),
     ] {
         let f = Fixture::new();
         f.generation(1, vec![f.version(NAME, "1.0.0", manifest(1), "return 1;")]);
@@ -1259,6 +1248,71 @@ fn catalog_consumer_missing_or_unreadable_active_leaves_installs_intact() {
             "{case}: {result:?}"
         );
     }
+}
+
+#[test]
+fn catalog_consumer_unreadable_active_skips_detach_but_commits_ready() {
+    for (case, active) in [
+        (
+            "no closure",
+            json!({"generation_id":"active","state":"active"}),
+        ),
+        (
+            "wrong closure type",
+            json!({"generation_id":"active","state":"active","closure":{}}),
+        ),
+        (
+            "malformed flow entry",
+            json!({"generation_id":"active","state":"active",
+            "closure":[{"kind":"flow","name":42}]}),
+        ),
+    ] {
+        let f = Fixture::new();
+        f.generation(1, vec![f.version(NAME, "1.0.0", manifest(1), "return 1;")]);
+        f.apply().unwrap();
+        f.generation(
+            2,
+            vec![f.version(SECOND, "1.0.0", manifest(1), "return 2;")],
+        );
+        f.entorhinal.generation.lock().unwrap()["active"] = active;
+        let logs = basal_host::test_support::logs::CapturedLogs::new();
+        f.apply()
+            .unwrap_or_else(|error| panic!("{case}: {error:?}"));
+        f.apply().unwrap();
+        assert_eq!(
+            f.installed(),
+            [("example--flow-note".into(), 1), (ID.into(), 1)],
+            "{case}"
+        );
+        assert_eq!(f.module.rt.catalog_progress().unwrap().acked, 2, "{case}");
+        let logs = logs.0.lock().unwrap();
+        let warnings: Vec<_> = logs
+            .iter()
+            .filter(|(level, fields)| {
+                *level == tracing::Level::WARN && fields.contains("skipping catalog detach")
+            })
+            .collect();
+        assert_eq!(warnings.len(), 1, "{case}: {warnings:?}");
+        assert!(warnings[0].1.contains("generation_id=\"active\""));
+    }
+}
+
+#[test]
+fn catalog_consumer_unreadable_ready_skips_detach() {
+    let f = Fixture::new();
+    f.generation(1, vec![]);
+    f.apply().unwrap();
+    f.activate();
+    let active = f.entorhinal.generation.lock().unwrap()["active"].clone();
+    f.generation(2, vec![f.version(NAME, "1.0.0", manifest(1), "return 1;")]);
+    f.apply().unwrap();
+    {
+        let mut reply = f.entorhinal.generation.lock().unwrap();
+        reply["active"] = active;
+        reply["ready"][0]["closure"][0]["name"] = json!(42);
+    }
+    f.apply().unwrap();
+    assert_eq!(f.installed(), [(ID.into(), 1)]);
 }
 
 #[test]

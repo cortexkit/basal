@@ -480,12 +480,15 @@ fn apply_pinned_status<'a>(
     {
         return Ok(Some(Vec::new()));
     }
+    let Ok(closure) = active.target.entries() else {
+        return Ok(Some(Vec::new()));
+    };
     let pins: Vec<_> = active
         .pinned_status
         .iter()
         .filter(|pin| matches!(pin.state.as_str(), "revoked" | "tombstoned"))
         .filter_map(|pin| {
-            let entry = active.target.closure.iter().find(|entry| {
+            let entry = closure.iter().find(|entry| {
                 entry["kind"] == "flow"
                     && entry["name"] == pin.name
                     && entry["version"] == pin.version
@@ -508,42 +511,68 @@ fn apply_pinned_status<'a>(
 #[derive(Deserialize)]
 struct Target {
     generation_id: String,
-    closure: Vec<Value>,
+    // Keep the package list raw so a malformed active list cannot prevent
+    // decoding a valid ready proposal in the same reply.
+    #[serde(default)]
+    closure: Value,
 }
 
 impl Target {
+    fn unreadable(&self, reason: impl std::fmt::Display) -> WireError {
+        WireError::Unreadable(format!(
+            "install generation {}: {reason}",
+            self.generation_id
+        ))
+    }
+
+    fn entries(&self) -> Result<&[Value], WireError> {
+        self.closure
+            .as_array()
+            .map(Vec::as_slice)
+            .ok_or_else(|| self.unreadable("closure is not an array"))
+    }
+
     fn flow_ids(&self) -> Result<BTreeSet<String>, WireError> {
-        let unreadable = |reason: &str| {
-            WireError::Unreadable(format!(
-                "install generation {}: {reason}",
-                self.generation_id
-            ))
-        };
         if self.generation_id.is_empty() {
-            return Err(unreadable("missing generation id"));
+            return Err(self.unreadable("missing generation id"));
         }
         let mut ids = BTreeSet::new();
-        for entry in &self.closure {
+        for entry in self.entries()? {
             let kind = entry["kind"]
                 .as_str()
                 .filter(|kind| !kind.is_empty())
-                .ok_or_else(|| unreadable("closure entry has no kind"))?;
+                .ok_or_else(|| self.unreadable("closure entry has no kind"))?;
             if kind != "flow" {
                 continue;
             }
             let package = Package::deserialize(entry)
-                .map_err(|error| unreadable(&format!("invalid flow entry: {error}")))?;
+                .map_err(|error| self.unreadable(format_args!("invalid flow entry: {error}")))?;
             if !entry["root"].is_boolean() {
-                return Err(unreadable("flow entry has no root flag"));
+                return Err(self.unreadable("flow entry has no root flag"));
             }
             let id = wire::map_name(&package.name)
-                .ok_or_else(|| unreadable("flow entry has an invalid catalog name"))?;
+                .ok_or_else(|| self.unreadable("flow entry has an invalid catalog name"))?;
             if !ids.insert(id) {
-                return Err(unreadable("closure repeats a Basal package id"));
+                return Err(self.unreadable("closure repeats a Basal package id"));
             }
         }
         Ok(ids)
     }
+}
+
+fn retained_flow_ids<'a>(
+    active: &'a Target,
+    ready: &'a [Target],
+) -> Result<BTreeSet<String>, (&'a str, Box<WireError>)> {
+    let mut retained = BTreeSet::new();
+    for generation in std::iter::once(active).chain(ready) {
+        retained.extend(
+            generation
+                .flow_ids()
+                .map_err(|error| (generation.generation_id.as_str(), Box::new(error)))?,
+        );
+    }
+    Ok(retained)
 }
 
 // Only ready can name an activation Basal still needs to commit. An active
@@ -567,7 +596,7 @@ fn prepare_generation(
     target: &Target,
 ) -> Result<Vec<PreparedRoot>, Failure> {
     let mut roots = Vec::new();
-    for value in &target.closure {
+    for value in target.entries()? {
         if value["kind"] != "flow" {
             continue;
         }
@@ -638,6 +667,7 @@ pub(crate) struct Findings {
     observation_changed: Option<Finding>,
     activation_blocked: Option<(Finding, u64)>,
     kind_changed: Option<Finding>,
+    warned_unreadable_closures: HashSet<String>,
 }
 
 impl Findings {
@@ -850,17 +880,27 @@ fn apply_generation(
     {
         // A degraded generation is still in force. Revocation affects its
         // pins, not whether all consumers agreed to its closure.
-        let mut retained = active.target.flow_ids()?;
-        // An older active closure must not remove additions Basal has already
-        // committed for a generation still waiting for activation. A superseded
-        // ready generation no longer protects its additions.
-        for ready in &reply.ready {
-            if progress.committed_id.as_deref() == Some(ready.generation_id.as_str()) {
-                retained.extend(ready.flow_ids()?);
+        // Every listed ready closure protects its flows, including the locally
+        // committed one if it is still listed. A replacement proposal can
+        // retain a flow from a superseded proposal before Basal commits it.
+        match retained_flow_ids(&active.target, &reply.ready) {
+            Ok(retained) => {
+                if !rt.reconcile_active_catalog(progress.committed, &retained)? {
+                    return Ok(true);
+                }
             }
-        }
-        if !rt.reconcile_active_catalog(progress.committed, &retained)? {
-            return Ok(true);
+            Err((generation_id, error)) => {
+                // Without every package list, Basal cannot establish which
+                // flows to remove. The ready proposal is checked separately.
+                let first = findings
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .warned_unreadable_closures
+                    .insert(generation_id.to_owned());
+                if first {
+                    tracing::warn!(target: "catalog_consumer", generation_id, ?error, "skipping catalog detach because a closure is unreadable");
+                }
+            }
         }
     }
     let Some(target) = target(reply)? else {
