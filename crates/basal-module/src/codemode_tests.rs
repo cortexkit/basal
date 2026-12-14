@@ -8,9 +8,18 @@ use basal_host::{catalog::MockCatalog, consent::MockConsent, mock::MockHost};
 use cortexkit_role_tool_provider::CallMode;
 use subc_protocol::{BindIdentity, Principal};
 
+#[path = "codemode/admission_wait_tests.rs"]
+mod admission_waiting;
+
 const WEEK_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 fn late_fixture() -> (Arc<Store>, Clock, Codemode, Context, std::path::PathBuf) {
+    fixture_with_transport(Arc::new(crate::unconfigured::UnconfiguredTransport))
+}
+
+fn fixture_with_transport(
+    transport: Arc<dyn basal_host::transport::Transport>,
+) -> (Arc<Store>, Clock, Codemode, Context, std::path::PathBuf) {
     let root = std::env::temp_dir().join(format!("basal-late-cursor-{}", random_id().unwrap()));
     let store =
         Arc::new(Store::open(root.join("store.db"), basal_core::Durability::throwaway()).unwrap());
@@ -26,7 +35,7 @@ fn late_fixture() -> (Arc<Store>, Clock, Codemode, Context, std::path::PathBuf) 
         store.clone(),
         &Hosts {
             host: Arc::new(MockHost::new()),
-            transport: Arc::new(crate::unconfigured::UnconfiguredTransport),
+            transport,
             catalog: Arc::new(MockCatalog::new()),
             consent: Arc::new(MockConsent::new()),
             hooks: Arc::new(basal_core::NoHooks),

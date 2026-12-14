@@ -19,6 +19,7 @@ use subc_protocol::ErrorBody;
 
 use crate::pool::{Binding, Pool};
 
+mod admission_wait;
 mod stop_session;
 
 fn storage(error: CoreError) -> ErrorBody {
@@ -124,6 +125,7 @@ pub(crate) struct Codemode {
     clock: Clock,
     transport: Arc<dyn basal_host::transport::Transport>,
     admissions: Arc<Admissions>,
+    admission_changes: Arc<admission_wait::Changes>,
     sessions: Arc<Mutex<stop_session::Sessions>>,
     records: Arc<Mutex<()>>,
     late_lock: Arc<Mutex<LateCalls>>,
@@ -156,8 +158,11 @@ impl Codemode {
         let clock = config.clock.clone();
         let sessions = Arc::new(Mutex::new(stop_session::Sessions::default()));
         let live_sessions = sessions.clone();
+        let admission_changes = Arc::new(admission_wait::Changes::default());
+        let terminal_changes = admission_changes.clone();
         supervisor.on_terminal(Arc::new(move |id, result| {
             live_sessions.lock().unwrap().finished(id);
+            terminal_changes.signal();
             if let Some(store) = weak_store.upgrade() {
                 let mut late = serial.lock().unwrap();
                 // An inline wait either claims this result or records a held
@@ -183,6 +188,7 @@ impl Codemode {
             clock: config.clock.clone(),
             transport: hosts.transport.clone(),
             admissions: Arc::default(),
+            admission_changes,
             sessions,
             records: Arc::new(Mutex::new(())),
             late_lock,
@@ -200,6 +206,10 @@ impl Codemode {
         request: &ToolCallRequest,
     ) -> Result<Invocation, ErrorBody> {
         self.begin_guarded(context, request, || false)
+    }
+
+    pub(crate) fn admission_cancellation(&self) -> admission_wait::Cancellation<'_> {
+        admission_wait::Cancellation::new(&self.admission_changes)
     }
 
     pub(crate) fn begin_guarded(
@@ -251,6 +261,7 @@ impl Codemode {
             (Some(key), None) => worker_run_id(&scope.scope_ref, key),
             (None, _) => random_id()?,
         };
+        let deadline = self.admission_changes.now() + admission_wait::WINDOW;
         let slot = AdmissionSlot::new(&self.admissions, &id);
         let _same_run = slot.lock();
         if cancelled() {
@@ -266,21 +277,9 @@ impl Codemode {
         } else {
             carrier.clone()
         };
-        let invocation = admission::ToolInvocation {
-            run_id: &id,
-            caller: match &caller {
-                Some(agent_id) => admission::RunCaller::Agent(agent_id),
-                None => admission::RunCaller::Worker,
-            },
-            invoking_scope: basal_host::run_scope::Scope {
-                reference: scope.scope_ref.clone(),
-                epoch: scope.scope_epoch,
-            },
-            carrier: &carrier,
-            call_key: request.call_key.as_deref(),
-            record_scope: &record_scope,
-            custodian: &custodian,
-            bind_identity: &context.bind_identity,
+        let invoking_scope = basal_host::run_scope::Scope {
+            reference: scope.scope_ref.clone(),
+            epoch: scope.scope_epoch,
         };
         let completed_invocation = || Invocation {
             id: id.clone(),
@@ -290,48 +289,104 @@ impl Codemode {
             }),
         };
         let session = stop_session::session_key(context, carrier.clone());
+        let register = |description: Option<&str>| {
+            session.clone().map(|session| {
+                stop_session::Registration::new(
+                    &self.sessions,
+                    &id,
+                    session,
+                    invoking_scope.clone(),
+                    description,
+                )
+            })
+        };
         let mut tracked = None;
-        match admission::admit_tool(
-            &self.store,
-            self.host.as_ref(),
-            self.transport.as_ref(),
-            &self.clock,
-            &invocation,
-            &request.arguments,
-            |description| {
-                if let Some(session) = session {
-                    tracked = Some(stop_session::Registration::new(
-                        &self.sessions,
-                        &id,
-                        session,
-                        invocation.invoking_scope.clone(),
-                        description,
-                    ));
-                }
-            },
-        )
-        .map_err(storage)?
-        {
-            Admission::Refused(refusal) => Err(if let Some(field) = refusal.field {
-                crate::tool::invalid(field, refusal.message)
-            } else {
-                ErrorBody::new(refusal.code, refusal.message)
-            }),
-            Admission::Existing(_) => Ok(completed_invocation()),
-            Admission::Admitted { run, start } => {
-                if cancelled() {
-                    self.supervisor.cancel(&id).map_err(storage)?;
-                } else if let Some(start) = start {
-                    // A session stop waiting for admission will settle the run
-                    // without starting a worker if its scope has just opened.
-                    if !tracked.as_ref().is_some_and(|run| run.stop_requested()) {
-                        self.supervisor.start(*run, *start).map_err(storage)?;
+        loop {
+            // Capture the generation before checking SQLite so a racing commit
+            // or cancellation cannot be missed between the check and the wait.
+            let seen = self.admission_changes.snapshot();
+            let expired = self.admission_changes.now() >= deadline;
+            let cancelled_before_insert = || {
+                cancelled()
+                    || tracked
+                        .as_ref()
+                        .is_some_and(stop_session::Registration::stop_requested)
+            };
+            let attempt = admission::ToolInvocation {
+                run_id: &id,
+                caller: match &caller {
+                    Some(agent_id) => admission::RunCaller::Agent(agent_id),
+                    None => admission::RunCaller::Worker,
+                },
+                invoking_scope: invoking_scope.clone(),
+                carrier: &carrier,
+                call_key: request.call_key.as_deref(),
+                record_scope: &record_scope,
+                custodian: &custodian,
+                bind_identity: &context.bind_identity,
+                cancelled: &cancelled_before_insert,
+            };
+            let mut newly_tracked = None;
+            let admission = admission::admit_tool(
+                &self.store,
+                self.host.as_ref(),
+                self.transport.as_ref(),
+                &self.clock,
+                &attempt,
+                &request.arguments,
+                |description| {
+                    if tracked.is_none() {
+                        newly_tracked = register(description);
                     }
-                    if let Some(tracked) = tracked {
-                        tracked.hand_off();
+                },
+            )
+            .map_err(storage)?;
+            match admission {
+                Admission::Refused(refusal) => {
+                    if let Some(capacity) = refusal.capacity {
+                        if expired {
+                            return Err(admission_wait::busy(capacity));
+                        }
+                        if tracked.is_none() {
+                            // A capacity refusal has already validated the description.
+                            tracked = register(request.arguments["description"].as_str());
+                        }
+                        self.admission_changes.wait(seen, deadline);
+                        continue;
                     }
+                    if refusal.code == "cancelled"
+                        && let Some(tracked) = &tracked
+                    {
+                        tracked.cancelled_before_admission();
+                    }
+                    return Err(if let Some(field) = refusal.field {
+                        crate::tool::invalid(field, refusal.message)
+                    } else {
+                        ErrorBody::new(refusal.code, refusal.message)
+                    });
                 }
-                Ok(completed_invocation())
+                Admission::Existing(_) => return Ok(completed_invocation()),
+                Admission::Admitted { run, start } => {
+                    let tracked = tracked.or(newly_tracked);
+                    if start.is_none() {
+                        // Failed scope preparation commits its terminal row without
+                        // going through the supervisor's terminal hook.
+                        self.admission_changes.signal();
+                    }
+                    if cancelled() {
+                        self.supervisor.cancel(&id).map_err(storage)?;
+                    } else if let Some(start) = start {
+                        // A session stop waiting for admission will settle the run
+                        // without starting a worker if its scope has just opened.
+                        if !tracked.as_ref().is_some_and(|run| run.stop_requested()) {
+                            self.supervisor.start(*run, *start).map_err(storage)?;
+                        }
+                        if let Some(tracked) = tracked {
+                            tracked.hand_off();
+                        }
+                    }
+                    return Ok(completed_invocation());
+                }
             }
         }
     }

@@ -495,11 +495,22 @@ impl BasalHandler {
         let keyed = request.call_key.is_some();
         let consumer_capabilities = context.consumer_capabilities.clone();
         let cancellation = ctx.cancellation_token();
+        let mut abort_admission = module.codemode.admission_cancellation();
+        let abandoned = abort_admission.flag();
         let codemode = module.codemode.clone();
-        let start = tokio::task::spawn_blocking(move || {
-            codemode.begin_guarded(&context, &request, || cancellation.is_cancelled())
-        })
-        .await;
+        let mut start = tokio::task::spawn_blocking(move || {
+            codemode.begin_guarded(&context, &request, || {
+                cancellation.is_cancelled() || abandoned.load(std::sync::atomic::Ordering::Acquire)
+            })
+        });
+        let start = tokio::select! {
+            outcome = &mut start => outcome,
+            _ = ctx.cancelled() => {
+                abort_admission.cancel();
+                start.await
+            }
+        };
+        abort_admission.disarm();
         let id = match start {
             Ok(Ok(id)) => id,
             Ok(Err(error)) => return tool_error(error),

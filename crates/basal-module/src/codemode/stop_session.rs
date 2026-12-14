@@ -33,6 +33,7 @@ struct Work {
     scope: Scope,
     label: String,
     stop_requested: AtomicBool,
+    cancelled_before_admission: AtomicBool,
 }
 
 type Snapshot = Vec<(String, Arc<Work>)>;
@@ -97,6 +98,7 @@ impl<'a> Registration<'a> {
             scope,
             label: label(description),
             stop_requested: AtomicBool::new(false),
+            cancelled_before_admission: AtomicBool::new(false),
         });
         sessions
             .lock()
@@ -113,6 +115,12 @@ impl<'a> Registration<'a> {
 
     pub(super) fn stop_requested(&self) -> bool {
         self.work.stop_requested.load(Ordering::Acquire)
+    }
+
+    pub(super) fn cancelled_before_admission(&self) {
+        self.work
+            .cancelled_before_admission
+            .store(true, Ordering::Release);
     }
 
     pub(super) fn hand_off(mut self) {
@@ -168,6 +176,12 @@ impl Codemode {
     fn stop_programs(&self, work: Snapshot, deadline: Instant) -> StopSessionReply {
         // Ask every program to stop before awaiting any of them, including
         // those beyond the reply's display limit.
+        for (_, work) in &work {
+            work.stop_requested.store(true, Ordering::Release);
+        }
+        if !work.is_empty() {
+            self.admission_changes.signal();
+        }
         let pending: Vec<_> = work
             .into_iter()
             .map(|(id, work)| {
@@ -178,7 +192,6 @@ impl Codemode {
                 let launched = std::thread::Builder::new()
                     .name("codemode-session-stop".into())
                     .spawn(move || {
-                        worker_work.stop_requested.store(true, Ordering::Release);
                         let _ = send.send(codemode.stop_program(&worker_id, &worker_work));
                     });
                 (id, work, launched.ok().map(|_| receive))
@@ -227,7 +240,7 @@ impl Codemode {
             .get(id)
             .is_some_and(|current| Arc::ptr_eq(current, work))
         {
-            return Ok(false);
+            return Ok(work.cancelled_before_admission.load(Ordering::Acquire));
         }
         self.supervisor.cancel_run(id).map_err(|error| {
             tracing::warn!(
