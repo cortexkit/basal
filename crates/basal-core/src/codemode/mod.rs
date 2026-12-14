@@ -19,6 +19,7 @@
 //! retry, suspension, replay, reconcile, flow retention or flow op reads or
 //! writes these tables.
 
+mod abilities;
 pub mod admission;
 pub mod canonical;
 pub mod catalog;

@@ -64,11 +64,27 @@ fn run(req: ActivationRequest) -> Report {
                     .iter()
                     .find(|c| c.position == position)
                     .expect("pending call");
+                let (settlement, value) =
+                    match &call.kind {
+                        CallKind::Tool { name } if name == "calendar.events_list" => {
+                            let input: Value = serde_json::from_str(call.args.as_str()).unwrap();
+                            if input["refuse"] == true {
+                                (Settlement::Rejected, JsonText::new(json!({
+                                "code": "not_started", "detail": {"consent": "approved"},
+                            }).to_string()).unwrap())
+                            } else {
+                                (Settlement::Fulfilled, JsonText::new(json!({
+                                "ability": "@cortexkit/ability-calendar", "result": input,
+                            }).to_string()).unwrap())
+                            }
+                        }
+                        _ => (Settlement::Fulfilled, call.args.clone()),
+                    };
                 worker
                     .send(&ParentMessage::Deliver(Outcome {
                         position,
-                        settlement: Settlement::Fulfilled,
-                        value: call.args.clone(),
+                        settlement,
+                        value,
                         delivery_order: position + 1,
                     }))
                     .expect("deliver");
@@ -137,6 +153,74 @@ fn codemode_unknown_tool_access_names_the_tool_and_lists_the_catalog() {
         ])
     );
     assert!(report.calls.is_empty());
+}
+
+#[test]
+fn codemode_ability_namespaces_are_frozen_and_list_their_actions() {
+    let mut req = request(
+        r#"
+        const calendar = tools.calendar;
+        const attempt = f => { try { f(); return ''; } catch (e) { return e.message; } };
+        let refusal;
+        try { await calendar.events_list({refuse: true}); }
+        catch (e) { refusal = [e.code, e.detail]; }
+        return {
+            tools: Object.keys(tools), actions: Object.keys(calendar),
+            frozen: Object.isFrozen(calendar) && Object.isFrozen(calendar.events_list),
+            noPrototype: Object.getPrototypeOf(calendar) === null,
+            noDottedKey: !Object.hasOwn(tools, 'calendar.events_list'),
+            writeRefused: !!attempt(() => { calendar.events_list = 1; }),
+            awaitable: (await calendar) === calendar,
+            json: JSON.stringify(calendar),
+            missingTool: attempt(() => tools.missing),
+            missingAction: attempt(() => calendar.missing),
+            output: await calendar.events_list({from_ms: 10}),
+            refusal,
+        };
+    "#,
+    );
+    req.tools
+        .extend(["calendar.events_list".into(), "calendar.events_get".into()]);
+    let report = run(req);
+    let result = value(&report);
+    assert_eq!(result["tools"], json!(["echo", "calendar"]));
+    assert_eq!(result["actions"], json!(["events_list", "events_get"]));
+    for key in [
+        "frozen",
+        "noPrototype",
+        "noDottedKey",
+        "writeRefused",
+        "awaitable",
+    ] {
+        assert_eq!(result[key], true, "{key}");
+    }
+    assert_eq!(result["json"], "{}");
+    for (field, missing) in [
+        ("missingTool", "missing"),
+        ("missingAction", "calendar.missing"),
+    ] {
+        let error = result[field].as_str().unwrap();
+        assert!(
+            error.starts_with(&format!(
+                "tools.{missing} is not available in this codemode run."
+            )),
+            "{error}"
+        );
+        assert!(
+            error.contains("calendar (events_get, events_list)"),
+            "{error}"
+        );
+    }
+    assert_eq!(result["output"], json!({"from_ms":10}));
+    assert_eq!(
+        result["refusal"],
+        json!(["not_started", {"consent":"approved"}])
+    );
+    assert_eq!(report.calls.len(), 2);
+    assert!(report.calls.iter().all(|call| call.kind
+        == CallKind::Tool {
+            name: "calendar.events_list".into()
+        }));
 }
 
 #[test]

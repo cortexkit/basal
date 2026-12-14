@@ -287,6 +287,21 @@ pub trait Transport: Send + Sync {
             "run-scoped role requests unavailable".into(),
         ))
     }
+
+    /// Reads management data on an already-open run's scope, never on an
+    /// unscoped route or a route belonging to the invoking session.
+    fn management_on_run_scope(
+        &self,
+        _scope: &subc_protocol::scope::ScopeSelector,
+        _identity: &BindIdentity,
+        _module: &str,
+        _op: &str,
+        _params: Value,
+    ) -> Result<Value, WireError> {
+        Err(WireError::NeverSent(
+            "run-scoped management requests unavailable".into(),
+        ))
+    }
 }
 
 pub type RunScopeEnded = dyn Fn(&str) + Send + Sync;
@@ -1753,6 +1768,46 @@ impl Transport for SubcTransport {
             name, arguments,
         ))
         .map_err(|e| WireError::NeverSent(e.to_string()))?;
+        self.read_on_run_scope(
+            scope,
+            identity,
+            RouteTarget::ToolProvider {
+                module_id: module.into(),
+            },
+            body,
+        )
+    }
+
+    fn management_on_run_scope(
+        &self,
+        scope: &subc_protocol::scope::ScopeSelector,
+        identity: &BindIdentity,
+        module: &str,
+        op: &str,
+        params: Value,
+    ) -> Result<Value, WireError> {
+        let body = serde_json::to_vec(&management_body(op, params))
+            .map_err(|e| WireError::NeverSent(e.to_string()))?;
+        self.read_on_run_scope(
+            scope,
+            identity,
+            RouteTarget::ManagementSurface {
+                module_id: module.into(),
+            },
+            body,
+        )
+    }
+}
+
+impl SubcTransport {
+    fn read_on_run_scope(
+        &self,
+        scope: &subc_protocol::scope::ScopeSelector,
+        identity: &BindIdentity,
+        target: RouteTarget,
+        body: Vec<u8>,
+    ) -> Result<Value, WireError> {
+        let management = matches!(target, RouteTarget::ManagementSurface { .. });
         let options = || CallOptions {
             timeout: self.timeout,
             ..Default::default()
@@ -1760,16 +1815,15 @@ impl Transport for SubcTransport {
         let consumer = self.consumer()?;
         self.handle.block_on(async {
             let handle = consumer
-                // The same route shape the run's own tool calls open: the
-                // run's scope and the consumer capabilities a run declares,
-                // so the provider answers for the binds the program will use.
                 .open_route_scoped(
-                    RouteTarget::ToolProvider {
-                        module_id: module.into(),
-                    },
+                    target,
                     identity.clone(),
                     scope.clone(),
-                    run_tool_route_options(options()),
+                    if management {
+                        options()
+                    } else {
+                        run_tool_route_options(options())
+                    },
                 )
                 .await
                 .map_err(|error| {
@@ -1787,7 +1841,7 @@ impl Transport for SubcTransport {
                 .request(&handle, body, options())
                 .await
                 .map_err(run_scope_error)
-                .and_then(|bytes| decode_response(&bytes, false));
+                .and_then(|bytes| decode_response(&bytes, management));
             // Callers pass identities that are not reused (one per codemode
             // run), so the route is closed rather than left in the client's
             // route cache.
@@ -2470,6 +2524,68 @@ mod tests {
                 .unwrap();
             assert_eq!(sent.0, 11, "sent on the route opened under the run scope");
             assert!(sent.1.get("call_key").is_none(), "{}", sent.1);
+        });
+    }
+
+    #[test]
+    fn management_on_run_scope_uses_the_run_selector_and_management_surface() {
+        let observe = |channel, body: &[u8]| {
+            if channel != 0 {
+                let expected = include_bytes!(
+                    "../../../test-vectors/ability-access-v1/list.codemode.request.json"
+                );
+                assert_eq!(body, expected.strip_suffix(b"\n").unwrap());
+            }
+        };
+        let timeout = Duration::from_secs(10);
+        with_request_observer(None, timeout, observe, |transport, opens, calls, _| {
+            let identity = crate::run_scope::catalog_read_identity("run-1");
+            let scope = subc_protocol::scope::ScopeSelector::new(
+                subc_protocol::Principal::Reserved {
+                    module_id: "prefrontal".into(),
+                },
+                "run-1",
+                Some(19),
+            );
+            let params = json!({"agent_id":"agent"});
+            // Repeat the request to check that the first read released its
+            // route rather than leaving a cached handle for the same scope.
+            for _ in 0..2 {
+                assert_eq!(
+                    transport
+                        .management_on_run_scope(
+                            &scope,
+                            &identity,
+                            "cerebellum",
+                            "ability_access.list",
+                            params.clone(),
+                        )
+                        .unwrap(),
+                    params
+                );
+            }
+            let opens = opens.lock().unwrap();
+            assert_eq!(opens.len(), 2);
+            for open in opens.iter() {
+                assert_eq!(open["scope"], serde_json::to_value(&scope).unwrap());
+                assert_eq!(open["identity"], serde_json::to_value(&identity).unwrap());
+                assert_eq!(
+                    open["target"],
+                    serde_json::to_value(RouteTarget::ManagementSurface {
+                        module_id: "cerebellum".into(),
+                    })
+                    .unwrap()
+                );
+            }
+            let calls = calls.lock().unwrap();
+            for channel in [11, 12] {
+                let on_route: Vec<_> = calls.iter().filter(|(ch, _)| *ch == channel).collect();
+                assert_eq!(on_route.len(), 1);
+                assert_eq!(
+                    on_route[0].1,
+                    json!({"method":"ability_access.list", "params":params})
+                );
+            }
         });
     }
 

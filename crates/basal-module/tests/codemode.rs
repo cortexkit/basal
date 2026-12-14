@@ -1,3 +1,5 @@
+#[path = "codemode/abilities.rs"]
+mod abilities;
 mod common;
 #[path = "codemode/tool_routes.rs"]
 mod tool_routes;
@@ -60,6 +62,7 @@ struct Core {
     late_reads: AtomicUsize,
     late_acks: AtomicUsize,
     routing: Mutex<Option<tool_routes::Routing>>,
+    abilities: Mutex<Option<abilities::Provider>>,
 }
 
 impl Core {
@@ -143,6 +146,12 @@ impl Transport for Core {
             .unwrap()
             .push((module.into(), options.preset.clone()));
         assert!(options.reply_timeout > Duration::from_secs(30));
+        if let Some(provider) = self.abilities.lock().unwrap().as_mut() {
+            assert_eq!(module, "cerebellum");
+            assert!(run.starts_with("codemode:"));
+            assert!(key.starts_with("bk1-"));
+            return Ok(provider.call(name, input));
+        }
         if module != "mock" {
             return Ok(input);
         }
@@ -221,6 +230,9 @@ impl Transport for Core {
         }
     }
     fn catalog(&self) -> Result<Value, WireError> {
+        if self.abilities.lock().unwrap().is_some() {
+            return Ok(abilities::catalog());
+        }
         if self.two_providers.load(Ordering::SeqCst) {
             let module = |id: &str, tool: &str| {
                 json!({"module_id":id,"capabilities":{"provides":["agent-run-scopes/v1"]},"roles":[{
@@ -300,7 +312,9 @@ impl Transport for Core {
                 if let Some(error) = self.refusal.lock().unwrap().clone() {
                     return Err(error);
                 }
-                let mut entries = if self.two_providers.load(Ordering::SeqCst) {
+                let mut entries = if self.abilities.lock().unwrap().is_some() {
+                    abilities::entries()
+                } else if self.two_providers.load(Ordering::SeqCst) {
                     [("aft", "read"), ("cerebellum", "recall")]
                         .map(|(module, op)| basal_host::run_scope::CatalogEntry {
                             tool: format!("{module}_{op}"),
@@ -355,6 +369,43 @@ impl Transport for Core {
             code: "principal_denied".into(),
             message: "basal may call only on a codemode run scope".into(),
         })
+    }
+    fn management_on_run_scope(
+        &self,
+        scope: &subc_protocol::scope::ScopeSelector,
+        identity: &subc_protocol::BindIdentity,
+        module: &str,
+        op: &str,
+        params: Value,
+    ) -> Result<Value, WireError> {
+        assert_eq!(module, "cerebellum");
+        assert_eq!(
+            *identity,
+            basal_host::run_scope::catalog_read_identity(&scope.scope_ref)
+        );
+        assert_eq!(
+            &*self.catalog_scopes.lock().unwrap(),
+            &[scope.clone(), scope.clone()]
+        );
+        let stamps = self.run_stamps.lock().unwrap();
+        let (stamp, _) = &stamps[&scope.scope_ref];
+        assert_eq!(scope.owner, stamp.owner);
+        assert_eq!(scope.scope_epoch, Some(stamp.scope_epoch));
+        assert_eq!(
+            stamp.attributes.agent_id.as_deref(),
+            params["agent_id"].as_str()
+        );
+        assert!(stamp.attributes.flow_id.is_none());
+        assert_eq!(
+            subc_protocol::call_mode::derive_call_mode(Some(stamp)),
+            subc_protocol::call_mode::CallMode::Codemode
+        );
+        self.abilities
+            .lock()
+            .unwrap()
+            .as_mut()
+            .expect("ability provider")
+            .list(op, params)
     }
     fn role_on_run_scope(
         &self,
@@ -449,6 +500,9 @@ impl Transport for Core {
                     });
                 }
                 assert_eq!(arguments["params"], json!({}));
+                if self.abilities.lock().unwrap().is_some() {
+                    return Ok(abilities::role_catalog());
+                }
                 let tool = match module {
                     "aft" => "read",
                     "cerebellum" => "recall",

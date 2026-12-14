@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use subc_protocol::Principal;
 
+use super::abilities::{self, AbilityNames};
 use super::catalog::{InputSchema, catalog_digest, compile_input_schema};
 use super::store::{self, Budget, Lookup, NewRun, RunError, RunRecord, Status, Terminal};
 use crate::clock::Clock;
@@ -138,6 +139,7 @@ pub struct Start {
     pub tools: BTreeMap<String, Tool>,
     /// Dropped tools by name, never also in `tools`.
     pub unavailable: BTreeMap<String, Unavailable>,
+    pub(super) abilities: AbilityNames,
     pub limits: Limits,
     pub wall_deadline_ms: i64,
 }
@@ -317,6 +319,7 @@ pub fn admit(
                 presets: BTreeMap::new(),
                 tools: catalog.tools,
                 unavailable: catalog.unavailable,
+                abilities: AbilityNames::default(),
                 limits,
                 wall_deadline_ms,
             })
@@ -745,7 +748,7 @@ fn unavailable_tools(
     }
 }
 
-fn valid_name(name: &str) -> bool {
+pub(super) fn valid_name(name: &str) -> bool {
     let mut bytes = name.bytes();
     name.len() <= MAX_NAME_BYTES
         && bytes
@@ -1076,6 +1079,22 @@ pub fn admit_tool(
             })
             .collect();
         warnings.extend(catalog.warnings);
+        let abilities = match (agent_id, catalog.tools.get(abilities::TOOL)) {
+            (Some(agent_id), Some(tool))
+                if tool.module == abilities::PROVIDER && tool.op == abilities::TOOL =>
+            {
+                abilities::discover(
+                    transport,
+                    &read,
+                    agent_id,
+                    |name| {
+                        catalog.tools.contains_key(name) || catalog.unavailable.contains_key(name)
+                    },
+                    &mut warnings,
+                )
+            }
+            _ => AbilityNames::default(),
+        };
         // The digest covers only the tools the program can call; dropped
         // tools are reported in the warnings instead.
         let digest = catalog_digest(&catalog.callable).unwrap();
@@ -1097,6 +1116,7 @@ pub fn admit_tool(
             presets,
             tools: catalog.tools,
             unavailable: catalog.unavailable,
+            abilities,
             limits,
             wall_deadline_ms: started.saturating_add(limits.wall_ms.unwrap_or(run_scope::WALL_MS)),
         })

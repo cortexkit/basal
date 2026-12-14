@@ -53,9 +53,9 @@
 
   const pending = new MapCtor();
   const hostRejections = new WeakMapCtor();
-  function register(position, tool) {
+  function register(position, tool, resultOnly) {
     let entry;
-    const promise = new PromiseCtor((resolve, reject) => { entry = { resolve, reject, tool }; });
+    const promise = new PromiseCtor((resolve, reject) => { entry = { resolve, reject, tool, resultOnly }; });
     apply(mapSet, pending, [position, entry]);
     return promise;
   }
@@ -78,8 +78,14 @@
     apply(mapDelete, pending, [position]);
     let value;
     try { value = parse(text); } catch (_) { return 1; }
-    if (fulfilled) entry.resolve(value);
-    else entry.reject(hostError(value, position, entry.tool));
+    if (fulfilled) {
+      // Named ability calls return the successful payload, not the enclosing
+      // ability_use metadata. Rejections keep the original HostError path.
+      if (entry.resultOnly) {
+        value = value !== null && typeof value === 'object' ? descriptor(value, 'result')?.value : undefined;
+      }
+      entry.resolve(value);
+    } else entry.reject(hostError(value, position, entry.tool));
     return 0;
   }
 
@@ -150,21 +156,36 @@
   }
 
   const catalog = Object.create(null);
-  for (const name of names) {
-    define(catalog, name, { value: async function (input) {
+  const namespaces = Object.create(null);
+  function exposeTool(target, key, name, resultOnly) {
+    define(target, key, { value: async function (input) {
       const text = stringify(input === undefined ? null : input);
-      return register(issueTool(name, text === undefined ? 'null' : text), name);
+      return register(issueTool(name, text === undefined ? 'null' : text), name, resultOnly);
     }, enumerable: true });
   }
-  Object.freeze(catalog);
+  for (const name of names) {
+    const dot = name.indexOf('.');
+    if (dot === -1) exposeTool(catalog, name, name, false);
+    else {
+      const namespace = name.slice(0, dot);
+      const action = name.slice(dot + 1);
+      const target = namespaces[namespace] ?? (namespaces[namespace] = Object.create(null));
+      if (action !== '') exposeTool(target, action, name, true);
+    }
+  }
   // A program that names a tool outside this run's catalog gets an error
   // naming that tool and listing the ones it can call, instead of the bare
   // "not a function" from calling undefined. The listing is built now, before
   // any program code can replace Array methods.
-  const sortedNames = [...names].sort();
-  const available = sortedNames.length === 0
+  const namespaceNames = Object.keys(namespaces);
+  const labels = [...Object.keys(catalog), ...namespaceNames].sort().map(name => {
+    if (namespaces[name] === undefined) return name;
+    const actions = Object.keys(namespaces[name]).sort();
+    return name + ' (' + (actions.length === 0 ? 'no actions' : actions.join(', ')) + ')';
+  });
+  const available = labels.length === 0
     ? ' No tools are available in this run.'
-    : ' Available tools: ' + sortedNames.join(', ') + ' (' + sortedNames.length + ').';
+    : ' Available tools: ' + labels.join(', ') + ' (' + labels.length + ').';
   const hasOwn = Object.prototype.hasOwnProperty;
   const reflectGet = Reflect.get;
   const ProxyCtor = Proxy;
@@ -173,18 +194,22 @@
   // catalog unchanged, so keys, `in`, descriptors and the refusal of writes
   // and redefinitions behave exactly as on the catalog itself. The catalog
   // and this handler are reachable only from this closure.
-  const handler = Object.create(null);
-  handler.get = function (target, key, receiver) {
-    if (typeof key !== 'string' || apply(hasOwn, target, [key])) return reflectGet(target, key, receiver);
-    // `await tools`, JSON.stringify and value inspection probe these names
-    // (and symbol keys, above); answering undefined keeps them working.
-    if (key === 'then' || key === 'toJSON') return undefined;
-    throw new TypeErrorCtor('tools.' + key + ' is not available in this codemode run.' + available +
-      ' Not every tool is available inside programs; call a missing one directly, outside the program.' +
-      ' To wait inside a program, use waitFor or sleep.');
-  };
-  Object.freeze(handler);
-  const tools = new ProxyCtor(catalog, handler);
+  function catalogProxy(object, prefix, hint) {
+    const handler = Object.create(null);
+    handler.get = function (target, key, receiver) {
+      if (typeof key !== 'string' || apply(hasOwn, target, [key])) return reflectGet(target, key, receiver);
+      // Await, JSON.stringify and inspection probe these names (and symbols).
+      if (key === 'then' || key === 'toJSON') return undefined;
+      throw new TypeErrorCtor(prefix + key + ' is not available in this codemode run.' + available + hint);
+    };
+    return new ProxyCtor(Object.freeze(object), Object.freeze(handler));
+  }
+  for (const namespace of namespaceNames) {
+    define(catalog, namespace, { value: catalogProxy(namespaces[namespace], 'tools.' + namespace + '.', ''), enumerable: true });
+  }
+  const tools = catalogProxy(catalog, 'tools.',
+    ' Not every tool is available inside programs; call a missing one directly, outside the program.' +
+    ' To wait inside a program, use waitFor or sleep.');
   define(G, 'tools', { value: tools, writable: false, configurable: false });
   const console = Object.create(null);
   define(console, 'log', { value: function log(...args) {

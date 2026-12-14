@@ -841,6 +841,7 @@ impl Driver {
                 .keys()
                 .chain(self.start.unavailable.keys())
                 .cloned()
+                .chain(self.start.abilities.worker_names())
                 .collect(),
             prelude_hash: self.shared.prelude_hash,
             script: self.run.program.clone(),
@@ -1755,7 +1756,7 @@ impl Driver {
         })
     }
 
-    fn call(&mut self, call: HostCall) -> Result<()> {
+    fn call(&mut self, mut call: HostCall) -> Result<()> {
         if call.kind.is_sleep() {
             return self.sleep(call);
         }
@@ -1780,6 +1781,37 @@ impl Driver {
         if self.invocations > self.start.limits.tool_calls {
             return self.end(exhausted(Budget::ToolCalls));
         }
+        // Resolve aliases before validation or recording so they follow the
+        // same path as a direct ability_use call, even when waiting on approval.
+        if let Some((ability, action)) = self.start.abilities.operation(name) {
+            call.kind = CallKind::Tool {
+                name: super::abilities::TOOL.into(),
+            };
+            let Ok(input) = serde_json::from_str::<Value>(call.args.as_str()) else {
+                return self.refuse(
+                    call,
+                    Outcome::Refused,
+                    "invalid_input",
+                    "ability input must be JSON",
+                    true,
+                );
+            };
+            let Ok(args) = JsonText::new(
+                json!({"ability": ability, "action": action, "input": input}).to_string(),
+            ) else {
+                return self.refuse(
+                    call,
+                    Outcome::Refused,
+                    "invalid_input",
+                    "ability arguments exceed the 1 MiB value limit",
+                    true,
+                );
+            };
+            call.args = args;
+        }
+        let CallKind::Tool { name } = &call.kind else {
+            unreachable!()
+        };
         if let Some(dropped) = self.start.unavailable.get(name) {
             // The daemon refused the provider for this run when the run
             // started: the program sees that refusal with its own code and
