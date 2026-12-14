@@ -1,0 +1,48 @@
+{
+  "changes": "Adds a title, this description of what the template does, an icon, and wording the apps use to name each copy and its settings. How it runs doesn't change: the script, trigger and permissions are the same.",
+  "display": {
+    "icon": "bell",
+    "name": [
+      "Remind {agent} at {at}: {note}",
+      "Remind {agent} at {at}"
+    ]
+  },
+  "explanation": "Wakes the agent that created the reminder once, at the time it asked for, with the reminder's note. If Automations was stopped at that time, it wakes the agent once when Automations is back. It also marks that agent's board wait on this reminder as met, then ends. It reads nothing and changes nothing on any board or repository.",
+  "format": 1,
+  "id": "cortexkit--flow-remind-at",
+  "params": {
+    "at": {
+      "max_ahead": "365d",
+      "title": "When",
+      "type": "timestamp"
+    },
+    "note": {
+      "max_bytes": 4096,
+      "title": "Note",
+      "type": "string"
+    }
+  },
+  "purpose": "Wake the creating agent once at a requested time, including one catch-up after downtime.",
+  "sinks": [
+    {
+      "agent": "$self",
+      "digest_max": "wake"
+    },
+    {
+      "kind": "wait"
+    }
+  ],
+  "template": {
+    "fire_is_due": true,
+    "max_lifetime": "365d",
+    "max_per_agent": 100
+  },
+  "title": "Reminder at a set time",
+  "trigger": {
+    "schedule": {
+      "at": "$params.at",
+      "missed": "once"
+    }
+  },
+  "version": 6
+}

@@ -27,14 +27,15 @@ CortexKit source.
   only remind-at has a `flows` entry.
 
 The release generator writes unpacked package folders rather than archives. The
-persona check recreates the two published folders at the source commits named by
-their `ck.json` files and authenticates each recreated envelope against the
-published envelope's SHA-256. It then builds deterministic ustar bytes with the
-same helper as the other catalog-consumer harness packages. Consequently, the
-request's `archive_sha256` values identify those harness archives, not an
-unavailable publisher-side tar file.
+check reads the two published folders checked in under `packages/` (the
+exact `flow.json` and `flow.js` bytes the release published) and authenticates
+each rebuilt envelope against the published envelope's SHA-256. It then builds
+deterministic ustar bytes with the same helper as the other catalog-consumer
+harness packages. Consequently, the request's `archive_sha256` values identify
+those harness archives, not an unavailable publisher-side tar file.
 
-`SHA256SUMS` covers this README and all eight JSON vectors. Verify it with:
+`SHA256SUMS` covers this README, all eight JSON vectors, and the four fixture
+files under `packages/`. Verify it with:
 
 ```sh
 (cd test-vectors/catalog-flow-view-v1 && shasum -a 256 -c SHA256SUMS)

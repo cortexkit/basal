@@ -9,6 +9,14 @@ const REMIND_AT: &str = "@cortexkit/flow-remind-at";
 const KEEPER_SCRIPT: &str = include_str!("../../../packages/flow-memory-keeper-list/flow.js");
 const KEEPER_MANIFEST: &str =
     include_str!("../../../packages/flow-memory-keeper-list/manifest.json");
+const BOARD_TIDY_SCRIPT: &str =
+    include_str!("../../../test-vectors/catalog-flow-view-v1/packages/flow-board-tidy/flow.js");
+const BOARD_TIDY_FLOW: &str =
+    include_str!("../../../test-vectors/catalog-flow-view-v1/packages/flow-board-tidy/flow.json");
+const REMIND_AT_SCRIPT: &str =
+    include_str!("../../../test-vectors/catalog-flow-view-v1/packages/flow-remind-at/flow.js");
+const REMIND_AT_FLOW: &str =
+    include_str!("../../../test-vectors/catalog-flow-view-v1/packages/flow-remind-at/flow.json");
 const FLOW_VIEW_VECTOR_DIRECTORY: &str = "catalog-flow-view-v1";
 const PRESENT_VECTOR_DIRECTORY: &str = "catalog-flow-view-v1.1";
 
@@ -132,29 +140,25 @@ fn published_flow_package(
     revision: &str,
     envelope_sha256: &str,
 ) -> Value {
-    // Catalog release generation stops at an unpacked package folder. Recreate
-    // that folder at its recorded source commit, then let the test transport's
-    // normal archive helper provide the bytes that its blob read calls serve.
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let read = |file| {
-        let output = std::process::Command::new("git")
-            .current_dir(&root)
-            .args(["show", &format!("{revision}:templates/{flow_name}/{file}")])
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "git show {revision}:templates/{flow_name}/{file}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8(output.stdout).unwrap()
+    // This check uses the published package folders checked in under
+    // test-vectors/catalog-flow-view-v1/packages, so shallow checkouts and
+    // build servers without git history still see the exact bytes the release
+    // published. The revision only names the source URL in the envelope.
+    let (script, manifest_text) = match flow_name {
+        "board-tidy" => (BOARD_TIDY_SCRIPT, BOARD_TIDY_FLOW),
+        "remind-at" => (REMIND_AT_SCRIPT, REMIND_AT_FLOW),
+        _ => panic!("unknown published flow fixture {flow_name}"),
     };
-    let script = read("flow.js");
-    let mut flow: Value = serde_json::from_str(&read("manifest.json")).unwrap();
+    let script = script.to_owned();
+    let mut flow: Value = serde_json::from_str(manifest_text).unwrap();
     let name = format!("@cortexkit/flow-{flow_name}");
     let version = flow["version"].as_u64().unwrap();
     flow["id"] = json!(wire::map_name(&name).unwrap());
     let manifest = release_json(flow.clone());
+    assert_eq!(
+        manifest, manifest_text,
+        "checked-in {name} flow.json must match its canonical bytes"
+    );
     let summary = flow["explanation"]
         .as_str()
         .unwrap()
