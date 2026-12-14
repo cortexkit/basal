@@ -294,7 +294,29 @@ async fn tool_display_views_and_inline_records() {
     assert_eq!(failed["body"]["tools_called"], 0);
     assert_eq!(failed["body"]["held"], false);
     assert_eq!(failed["schema_pin"], pins["codemode"]);
-    for write in [&flow, &flow_refusal, &failed] {
+
+    let marker = root.join("program-ok.marker");
+    let code = format!(
+        "return await tools.write_marker({{path:{}}});",
+        serde_json::to_string(&marker.to_string_lossy()).unwrap()
+    );
+    let reply = response(
+        &route,
+        json!({"name":"codemode","schema_pin":pins["codemode"],"call_key":"program-ok","arguments":{"code":code}}),
+    )
+    .await;
+    assert_eq!(reply["structuredContent"]["status"], "completed");
+    assert_eq!(reply["structuredContent"]["value"], 42);
+    assert_eq!(std::fs::read(marker).unwrap(), b"executed");
+    let succeeded = peer.wait_for("program-ok", "record").await;
+    assert_eq!(succeeded["body"]["outcome"], "success");
+    assert_eq!(succeeded["body"]["basal_outcome"], "ok");
+    assert_eq!(succeeded["body"]["tools_called"], 1);
+    assert_eq!(succeeded["body"]["held"], false);
+    assert!(succeeded["body"].get("error_code").is_none());
+    assert_eq!(succeeded["schema_pin"], pins["codemode"]);
+
+    for write in [&flow, &flow_refusal, &failed, &succeeded] {
         check_write(&views, write);
     }
 
@@ -302,14 +324,20 @@ async fn tool_display_views_and_inline_records() {
     subject.join_stopped().await;
     assert_eq!(
         *peer.received.lock().unwrap(),
-        vec![flow.clone(), flow_refusal.clone(), failed.clone()]
+        vec![
+            flow.clone(),
+            flow_refusal.clone(),
+            failed.clone(),
+            succeeded.clone()
+        ]
     );
     save_sample(
         "display-writes-inline.json",
         &json!([
             named_write(flow),
             named_write(flow_refusal),
-            named_write(failed)
+            named_write(failed),
+            named_write(succeeded)
         ]),
     );
     std::fs::remove_dir_all(root).unwrap();

@@ -9,9 +9,10 @@ tool-provider route and capture the requests sent to a fake Chat Views peer.
   by its name, input schema digest, and numeric `semantics` version.
   `template: {}` keeps the plain chip; no row or page source is published.
 - `display-writes-inline.json`: named `display.write` requests for a successful
-  `flow list`, a refused `flow enable`, and a failed `codemode` program. The
-  fake peer refuses the `flow list` record after the tool reply, demonstrating
-  that the write does not gate it.
+  `flow list`, a refused `flow enable`, a failed `codemode` program, and a
+  successful `codemode` program that calls one tool and returns its result.
+  The fake peer refuses the `flow list` record after the tool reply,
+  demonstrating that the write does not gate it.
 - `display-writes-held.json`: the record for a person-held program and the
   separate completion when withdrawal stops the program. Basal does not send
   an empty detail or send completions for calls that finish inline.
