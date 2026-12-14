@@ -46,9 +46,10 @@
 #             in bin/. The rig's ck-basal is built
 #             with the rig-kill-hook feature, which the contract suite's
 #             crash case needs.
-#   config    write subc.jsonc, bootstrap the key-file vault, create only the
-#             rig's three bus roots and grants, and temporarily start the rig to
-#             grant Broca's read of apikey:openai. No production config is copied.
+#   config    write subc.jsonc, bootstrap the key-file vault and temporarily
+#             start a bus-free daemon to create the rig's three bus roots and
+#             grants, then write the final bus config and grant Broca's read of
+#             apikey:openai. No production config is copied.
 #   credential ingest the isolated API key with provider_ids: ["openai"],
 #             delete the input file after deposit and confirm exactly one active
 #             provider credential beside the three active rig bus roots.
@@ -894,12 +895,24 @@ cmd_config() (
   [ $# -eq 0 ] || usage
   guard_port_free
   [ -z "$(daemon_pid)" ] || die "refusing: the rig daemon is running; stop it first"
-  # Generate the rig's isolated trust before writing the supervised entries.
-  # All vault operations in this phase are offline: no daemon or production
-  # credential is available, and the operator root never leaves its helper.
+  # Bootstrap without bus entries so the temporary daemon can serve the
+  # vault's live public-key and mint operations. Reused keys are read, never
+  # replaced. The final pass below adds the bus after its trust exists.
   run mkdir -p -m 700 "$RIG_HOME" "$RUNTIME_DIR/tmp" "$(dirname "$VAULT_KEY")"
   rig_auth bootstrap
-  prepare_bus
+  if [ "$DRY" = 1 ]; then
+    say "+ write a bus-free bootstrap config and start the temporary rig for vault operations"
+    prepare_bus
+    configure_bus_grants
+    config_phases=final
+  else
+    config_phases="bootstrap final"
+  fi
+  for config_phase in $config_phases; do
+    case "$config_phase" in
+      bootstrap) bus_entries="" ;;
+      final) bus_entries=$(bus_config_entries) ;;
+    esac
   write_file "$SUBC_CONFIG" <<EOF
 {
   // ckdev-flows: basal's isolated rig, written by script/flows-rig.sh config.
@@ -924,32 +937,7 @@ cmd_config() (
       "reserved": true,
       "launch_nonce_env": false
     },
-    // Production's local message plane, with ckdev binaries, rig-only trust,
-    // loopback ports and JetStream data. ck-bus creates the shipped streams and
-    // the m_basal/m_prefrontal readers; modules obtain per-process credentials
-    // through their daemon-attested ckbus.credential routes.
-    "nats-server": {
-      "program": "$BIN/ckdev-nats-server",
-      "args": ["-c", "$NATS_CONF", "--engine", "$BIN/ckdev-nats-engine", "--subc", "$CONN"],
-      "env": {},
-      "protocol": "subc",
-      "registration_channel": true,
-      "enabled": true,
-      "reserved": true,
-      "health": { "cadence_ms": 30000, "deadline_ms": 5000 }
-    },
-    "ckbus": {
-      "program": "$BIN/ckdev-bus",
-      "args": [],
-      "env": {
-        "CKBUS_NATS_URL": "nats://127.0.0.1:$NATS_PORT",
-        "CKBUS_OPERATOR_JWT": "$NATS_OPERATOR",
-        "CKBUS_SYSTEM_ACCOUNT": "$bus_system_account"
-      },
-      "registration_channel": true,
-      "enabled": true,
-      "reserved": true
-    },
+$bus_entries
     "broca": {
       "program": "$BIN/ckdev-broca-carrier",
       "args": [],
@@ -1041,16 +1029,18 @@ cmd_config() (
   }
 }
 EOF
-  configure_bus_grants
-  if [ "$DRY" = 1 ]; then
-    say "+ start the temporary rig for authenticated vault grants"
-  else
-    trap 'on_rig_exit cmd_stop' EXIT
-    trap 'exit 1' INT TERM
-    cmd_start
-  fi
-  # OpenAI's grant writes go through the running vault's admin route. The
-  # stopped-vault bus bootstrap above is the other intentional offline phase.
+    if [ "$config_phase" = bootstrap ]; then
+      trap 'on_rig_exit cmd_stop' EXIT
+      trap 'exit 1' INT TERM
+      rig_start_mode=bootstrap
+      cmd_start
+      prepare_bus
+      configure_bus_grants
+    fi
+  done
+  # OpenAI's grant writes use the same temporary-daemon window as the bus
+  # keys and grants. The generated trust itself needs no daemon or production
+  # credential, and the operator root never leaves its helper.
   config_status=0
   configure_live || config_status=$?
   if [ "$DRY" = 1 ]; then
@@ -1065,15 +1055,46 @@ EOF
   rig_finished=1
 )
 
-# Mint only the three long-lived signing keys ck-bus needs for its local
-# message bus. The rig's file-keyed vault is stopped, so public-key reads and any missing
-# mints take claustrum's offline path. A failed read never replaces a key.
+bus_config_entries() {
+  cat <<EOF
+    // Production's local message plane, with ckdev binaries, rig-only trust,
+    // loopback ports and JetStream data. ck-bus creates the shipped streams and
+    // the m_basal/m_prefrontal readers; modules obtain per-process credentials
+    // through their daemon-attested ckbus.credential routes.
+    "nats-server": {
+      "program": "$BIN/ckdev-nats-server",
+      "args": ["-c", "$NATS_CONF", "--engine", "$BIN/ckdev-nats-engine", "--subc", "$CONN"],
+      "env": {},
+      "protocol": "subc",
+      "registration_channel": true,
+      "enabled": true,
+      "reserved": true,
+      "health": { "cadence_ms": 30000, "deadline_ms": 5000 }
+    },
+    "ckbus": {
+      "program": "$BIN/ckdev-bus",
+      "args": [],
+      "env": {
+        "CKBUS_NATS_URL": "nats://127.0.0.1:$NATS_PORT",
+        "CKBUS_OPERATOR_JWT": "$NATS_OPERATOR",
+        "CKBUS_SYSTEM_ACCOUNT": "$bus_system_account"
+      },
+      "registration_channel": true,
+      "enabled": true,
+      "reserved": true
+    },
+EOF
+}
+
+# Read or mint only the three long-lived signing keys ck-bus needs for its
+# local message bus, always through the temporary daemon's live vault. A failed
+# read can lead only to a create; it never replaces an existing key.
 prepare_bus() {
   signer_id=signing:ck-bus-operator-signer:1
   sysaccount_id=signing:ck-bus-sysaccount:1
   account_id=signing:ck-bus-account:1
   if [ "$DRY" = 1 ]; then
-    say "+ ensure $signer_id, $sysaccount_id and $account_id in the stopped rig vault"
+    say "+ ensure $signer_id, $sysaccount_id and $account_id through the temporary daemon's vault"
     run rig_env "$BIN/ckdev-bus-trust" --bus "$BIN/ckdev-bus" --nats-dir "$NATS_DIR" \
       --signer-pub '<rig vault signer public half>' --sysaccount-pub '<rig vault system-account public half>' \
       --port "$NATS_PORT" --monitor-port "$NATS_MONITOR_PORT"
@@ -1123,9 +1144,8 @@ if value["CKBUS_OPERATOR_JWT"] != "'"$NATS_OPERATOR"'":
 print(value["CKBUS_SYSTEM_ACCOUNT"])'
 }
 
-# Grant ckbus read/sign on exactly its three rig roots before the first start.
-# This writes directly to the stopped rig vault, so ckbus has its grants on
-# its first start and never waits for a later live grant to become healthy.
+# Grant ckbus read/sign on exactly its three rig roots while the temporary
+# daemon is up, before the final bus config can be started.
 configure_bus_grants() {
   if [ "$DRY" = 1 ]; then
     rig_auth grants
@@ -1145,8 +1165,7 @@ configure_bus_grants() {
 }
 
 configure_live() {
-  # The OpenAI grant follows the existing live-vault path. Bus keys and their
-  # grants were prepared offline before ckbus first started.
+  # OpenAI's grant uses the same live-vault window as the bus keys and grants.
   # Grants are vault records, not subc JSON fields. The CLI refuses duplicate
   # grants, so read their metadata and install only the missing authorities.
   # An unexpected existing grant is a configuration error, never silently kept.
@@ -1252,7 +1271,7 @@ if by_id["apikey:openai"][2:] != ["apikey:openai", "llm-provider", "openai"]:
 cmd_start() {
   [ $# -eq 0 ] || usage
   [ "$DRY" = 1 ] || [ ! -e "$DRIVER_TOKEN" ] || die "a contract test is already setting up the rig"
-  start_rig "$(date -u +%Y%m%dT%H%M%SZ)" empty
+  start_rig "$(date -u +%Y%m%dT%H%M%SZ)" empty "${rig_start_mode:-required}"
 }
 
 # The test-only upgrade fixture changes --build-info when this switch is set.
@@ -1314,11 +1333,18 @@ require_bus_trust() {
     || die "$NATS_CONF does not keep its resolver inside the rig"
 }
 
-# start_rig <stamp> <empty|project>: operator.confirm loads its script at
-# startup. Only ensure_project can supply scripted project and card approvals.
+# start_rig <stamp> <empty|project> [required|bootstrap]: operator.confirm
+# loads its script at startup. Only ensure_project can supply scripted project
+# and card approvals. The bootstrap mode is internal to config: it omits bus
+# trust/readiness while the bus-free config is serving the vault.
 start_rig() (
   launch_stamp=$1
   operator_mode=$2
+  bus_mode=${3:-required}
+  case "$bus_mode" in
+    required|bootstrap) ;;
+    *) die "invalid rig start bus mode $bus_mode" ;;
+  esac
   [ -z "$(daemon_pid)" ] || die "the rig daemon is already running (pid $(daemon_pid))"
   guard_port_free
   if [ "$DRY" = 0 ]; then
@@ -1330,7 +1356,9 @@ start_rig() (
   check_rig_tools
   run mkdir -p -m 700 "$RUNTIME_DIR" "$RUNTIME_DIR/tmp" "$LOGS" "$CONFIG_HOME" "$DATA_HOME" "$(dirname "$VAULT_KEY")" "$RIG_HOME"
   require_test_daemon
-  require_bus_trust
+  if [ "$bus_mode" = required ]; then
+    require_bus_trust
+  fi
   guard_path "$CONFIG_STORE"
   events="$RESULTS/$launch_stamp/operator-events.jsonl"
   guard_path "$events"
@@ -1352,7 +1380,9 @@ start_rig() (
   if [ "$DRY" = 1 ]; then
     say "+ rig_env SUBC_PORT=$PORT SUBC_TEST_OPERATOR_SCRIPT=$OPERATOR_SCRIPT SUBC_TEST_OPERATOR_EVENTS=$events SUBC_TEST_OPERATOR_APP_HARNESS=ckdev-flows-card-answer SUBC_TEST_CONFIG_GATE=1 nohup $BIN/ckdev-subc --config-store-root $CONFIG_STORE >> $log 2>&1 &   (pid into $PIDFILE)"
     say "+ wait for $CONN to name that pid; ckdev-ck daemon; ckdev-ck module list"
-    say "+ wait for healthy nats-server and ckbus before returning"
+    if [ "$bus_mode" = required ]; then
+      say "+ wait for healthy nats-server and ckbus before returning"
+    fi
     return
   fi
   (rig_env_exec SUBC_PORT="$PORT" SUBC_TEST_OPERATOR_SCRIPT="$OPERATOR_SCRIPT" \
@@ -1372,7 +1402,9 @@ start_rig() (
   MODULE_REGISTRATION_PAUSE_S=10
   sleep "$MODULE_REGISTRATION_PAUSE_S"
   rig_ck module list
-  wait_for_bus_ready
+  if [ "$bus_mode" = required ]; then
+    wait_for_bus_ready
+  fi
   say "started (pid $pid, daemon output: $log); check it with: $0 status"
 )
 

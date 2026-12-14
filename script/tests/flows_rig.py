@@ -585,6 +585,63 @@ cmd_config
                 "grant --principal reserved:broca --selector-kind exact --selector apikey:openai --operation read",
             ])
 
+    def test_config_prepares_bus_keys_and_grants_only_while_daemon_is_up(self):
+        with tempfile.TemporaryDirectory() as home:
+            result = self.run_shell('''guard_all_paths
+guard_port_free() { :; }; daemon_pid() { :; }
+write_file() { /bin/cat > /dev/null; }
+ready=0
+cmd_start() {
+  [ "${rig_start_mode:-}" = bootstrap ] || return 1
+  ready=1
+  printf 'start mode=%s\\n' "$rig_start_mode" >> "$HOME/vault-calls"
+}
+cmd_stop() { ready=0; }
+rig_auth() {
+  if [ "$1" = bootstrap ]; then
+    printf 'already provisioned (key_id 1e8e30cf2b9313ad); nothing to do\\n'
+    return 0
+  fi
+  [ "$ready" = 1 ] || {
+    printf 'vault operation without a daemon: %s\\n' "$*" >&2
+    return 1
+  }
+  printf '%s ready=%s\\n' "$*" "$ready" >> "$HOME/vault-calls"
+  case "$1" in
+    public-key)
+      [ "$3" = signing:ck-bus-operator-signer:1 ] || return 1
+      printf 'public_key_hex %064d\\n' 7 ;;
+    mint-signing-key)
+      case "$3" in
+        signing:ck-bus-sysaccount:1) printf 'public_key_hex %064d\\n' 8 ;;
+        signing:ck-bus-account:1) printf 'public_key_hex %064d\\n' 9 ;;
+        *) return 1 ;;
+      esac ;;
+    grants) printf 'no grants\\n' ;;
+    grant) : ;;
+    *) return 1 ;;
+  esac
+}
+rig_env() {
+  [ "$ready" = 1 ] || return 1
+  printf 'trust ready=%s\\n' "$ready" >> "$HOME/vault-calls"
+  printf '%s\\n' "{\\"CKBUS_NATS_URL\\":\\"nats://127.0.0.1:$NATS_PORT\\",\\"CKBUS_OPERATOR_JWT\\":\\"$NATS_OPERATOR\\",\\"CKBUS_SYSTEM_ACCOUNT\\":\\"A-rig\\"}"
+}
+cmd_config
+[ "$ready" = 0 ]
+/bin/cat "$HOME/vault-calls"
+''', home)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("already provisioned (key_id 1e8e30cf2b9313ad); nothing to do", result.stdout)
+            calls = (Path(home) / "vault-calls").read_text().splitlines()
+            self.assertEqual(calls[0], "start mode=bootstrap")
+            key_calls = [line for line in calls if line.startswith(("public-key", "mint-signing-key"))]
+            self.assertEqual(len(key_calls), 5)  # one existing read, two misses and two mints
+            self.assertTrue(all(line.endswith("ready=1") for line in key_calls), key_calls)
+            self.assertFalse(any(line.startswith("mint-signing-key --id signing:ck-bus-operator-signer:1") for line in calls))
+            self.assertEqual(sum(line.startswith("mint-signing-key") for line in calls), 2)
+            self.assertIn("trust ready=1", calls)
+
     def test_grant_plan_is_exact_and_idempotent(self):
         with tempfile.TemporaryDirectory() as home:
             inventory = Path(home) / "grants"
@@ -618,10 +675,11 @@ cmd_config
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("unexpected grants", result.stderr)
 
-    def test_prepare_bus_uses_offline_keys_and_validates_generated_environment(self):
+    def test_prepare_bus_uses_live_keys_and_validates_generated_environment(self):
         with tempfile.TemporaryDirectory() as home:
             result = self.run_shell('''guard_all_paths
 rig_auth() {
+  [ "${ready:-1}" = 1 ] || return 1
   printf '%s\\n' "$*" >> "$HOME/auth-calls"
   case "$1" in
     public-key)
@@ -648,7 +706,7 @@ printf 'account=%s\\nsigner=%s\\nsysaccount=%s\\n' "$bus_system_account" "$signe
             trust = next(line for line in lines if line.startswith(str(Path(home)) + "/"))
             self.assertIn("--port 8792 --monitor-port 8793", trust)
 
-    def test_offline_bus_grant_phase_does_not_grant_the_openai_key(self):
+    def test_bus_grant_phase_does_not_grant_the_openai_key(self):
         with tempfile.TemporaryDirectory() as home:
             result = self.run_shell('''
 rig_auth() {

@@ -58,15 +58,17 @@ operator JWT, resolver and JetStream files live under
 `data/cortexkit/nats-server/`; ck-bus's own store is under
 `data/cortexkit/ckbus/`. Neither production's bus nor its ports are used.
 
-`config` uses the stopped, file-keyed rig vault to ensure exactly three bus
-signing roots: `signing:ck-bus-operator-signer:1`,
-`signing:ck-bus-sysaccount:1` and `signing:ck-bus-account:1`. It grants only
-`reserved:ckbus` read and sign on those exact records. `ckdev-bus-trust` then
-generates the operator root in memory, drives the pinned ck-bus
-`install-plan`/`install-apply` ceremony, and discards the root without writing
-or printing its private half. No real account credential, native keychain,
-paired device or external hub is needed or consulted. The rig has no federation
-configuration.
+`config` first starts a temporary daemon with a bus-free config. Inside that
+same live-vault window it reads or mints exactly three bus signing roots:
+`signing:ck-bus-operator-signer:1`, `signing:ck-bus-sysaccount:1` and
+`signing:ck-bus-account:1`. Existing keys on a reused rig root are read and
+left unchanged. It grants only `reserved:ckbus` read and sign on those exact
+records, then generates trust and writes the final config with both bus
+modules. `ckdev-bus-trust` generates the operator root in memory, drives the
+pinned ck-bus `install-plan`/`install-apply` ceremony, and discards the root
+without writing or printing its private half. No real account credential,
+native keychain, paired device or external hub is needed or consulted. The rig
+has no federation configuration.
 
 ck-bus creates its shipped streams and the `m_basal` and `m_prefrontal`
 consumers automatically. Basal and Prefrontal attach with their existing
