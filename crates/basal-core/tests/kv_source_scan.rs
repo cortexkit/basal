@@ -16,7 +16,8 @@ struct Token {
 
 // Delimiters in comments and literals do not open or close code groups. An
 // included JavaScript file uses single quotes for strings, not Rust lifetimes
-// or character literals.
+// or character literals, and backtick templates whose literal chunks hide
+// delimiters the same way single-quoted strings do.
 fn lex(source: &str, cursor: &mut usize, end: Option<u8>, javascript: bool) -> Vec<Token> {
     let bytes = source.as_bytes();
     let mut tokens = Vec::new();
@@ -84,43 +85,62 @@ fn lex(source: &str, cursor: &mut usize, end: Option<u8>, javascript: bool) -> V
             token.text = source[start..start + length].to_owned();
             token.string = true;
             *cursor = start + length + closing.len();
+        } else if javascript && byte == b'`' {
+            // JavaScript template literals hold text where quotes, comments
+            // and brackets carry no code meaning; only an escape, the closing
+            // backtick, or a `${...}` interpolation is structural. The literal
+            // chunks stay string tokens so embedded SQL keeps its coverage,
+            // while each interpolation lexes as code so its strings nest.
+            *cursor += 1;
+            token.group = Some('`');
+            let mut literal = String::new();
+            let mut literal_at = *cursor;
+            loop {
+                assert!(*cursor < bytes.len(), "unterminated JavaScript template");
+                match bytes[*cursor] {
+                    b'`' => {
+                        if !literal.is_empty() {
+                            token.inner.push(Token {
+                                text: std::mem::take(&mut literal),
+                                string: true,
+                                group: None,
+                                inner: Vec::new(),
+                                at: literal_at,
+                            });
+                        }
+                        *cursor += 1;
+                        break;
+                    }
+                    b'\\' => push_escape(source, bytes, cursor, &mut literal),
+                    b'$' if bytes.get(*cursor + 1) == Some(&b'{') => {
+                        if !literal.is_empty() {
+                            token.inner.push(Token {
+                                text: std::mem::take(&mut literal),
+                                string: true,
+                                group: None,
+                                inner: Vec::new(),
+                                at: literal_at,
+                            });
+                        }
+                        *cursor += 2;
+                        token
+                            .inner
+                            .extend(lex(source, cursor, Some(b'}'), javascript));
+                        literal_at = *cursor;
+                    }
+                    _ => {
+                        let character = source[*cursor..].chars().next().unwrap();
+                        literal.push(character);
+                        *cursor += character.len_utf8();
+                    }
+                }
+            }
         } else if string || (byte == b'\'' && char_literal_length(rest).is_some()) {
             let quote = byte;
             *cursor += 1;
             while bytes.get(*cursor).is_some_and(|b| *b != quote) {
                 if bytes[*cursor] == b'\\' {
-                    *cursor += 1;
-                    let escaped = bytes[*cursor];
-                    *cursor += 1;
-                    match escaped {
-                        b'x' | b'u' => {
-                            let start = *cursor;
-                            let digits = if escaped == b'x' {
-                                *cursor += 2;
-                                &source[start..*cursor]
-                            } else {
-                                assert_eq!(bytes[*cursor], b'{');
-                                *cursor += 1;
-                                let start = *cursor;
-                                *cursor += source[start..].find('}').expect("unicode escape end");
-                                let digits = &source[start..*cursor];
-                                *cursor += 1;
-                                digits
-                            };
-                            let value = u32::from_str_radix(&digits.replace('_', ""), 16).unwrap();
-                            token.text.push(char::from_u32(value).unwrap());
-                        }
-                        b'\n' | b'\r' => {
-                            while bytes.get(*cursor).is_some_and(u8::is_ascii_whitespace) {
-                                *cursor += 1;
-                            }
-                        }
-                        b'n' => token.text.push('\n'),
-                        b'r' => token.text.push('\r'),
-                        b't' => token.text.push('\t'),
-                        b'0' => token.text.push('\0'),
-                        other => token.text.push(char::from(other)),
-                    }
+                    push_escape(source, bytes, cursor, &mut token.text);
                 } else {
                     let character = source[*cursor..].chars().next().unwrap();
                     token.text.push(character);
@@ -150,6 +170,40 @@ fn lex(source: &str, cursor: &mut usize, end: Option<u8>, javascript: bool) -> V
     tokens
 }
 
+fn push_escape(source: &str, bytes: &[u8], cursor: &mut usize, text: &mut String) {
+    *cursor += 1;
+    let escaped = bytes[*cursor];
+    *cursor += 1;
+    match escaped {
+        b'x' | b'u' => {
+            let start = *cursor;
+            let digits = if escaped == b'x' {
+                *cursor += 2;
+                &source[start..*cursor]
+            } else {
+                assert_eq!(bytes[*cursor], b'{');
+                *cursor += 1;
+                let start = *cursor;
+                *cursor += source[start..].find('}').expect("unicode escape end");
+                let digits = &source[start..*cursor];
+                *cursor += 1;
+                digits
+            };
+            let value = u32::from_str_radix(&digits.replace('_', ""), 16).unwrap();
+            text.push(char::from_u32(value).unwrap());
+        }
+        b'\n' | b'\r' => {
+            while bytes.get(*cursor).is_some_and(u8::is_ascii_whitespace) {
+                *cursor += 1;
+            }
+        }
+        b'n' => text.push('\n'),
+        b'r' => text.push('\r'),
+        b't' => text.push('\t'),
+        b'0' => text.push('\0'),
+        other => text.push(char::from(other)),
+    }
+}
 fn char_literal_length(source: &str) -> Option<usize> {
     let mut chars = source[1..].char_indices();
     let (_, first) = chars.next()?;
@@ -908,6 +962,40 @@ fn included_javascript_single_quotes_hide_delimiters_but_not_sql() {
                 query('SELECT * FROM kv');
                 query('SELECT * FROM runs');
                 return name + ' (' + (actions.length === 0 ? 'no actions' : actions.join(', ')) + ')';
+            })
+            "#,
+        ),
+    ]);
+    let kv = scan(&fixture.0);
+    assert_eq!(kv.violations.len(), 1, "{kv:?}");
+    assert!(kv.violations[0].contains("prelude.js:3: kv SQL outside"));
+    let dropped = scan_runtime(&fixture.0);
+    assert_eq!(dropped.violations.len(), 1, "{dropped:?}");
+    assert!(
+        dropped.violations[0].contains("prelude.js:4: SQL references dropped table or view runs")
+    );
+}
+
+/// Template literals hide delimiters like single-quoted strings do, while
+/// SQL inside them keeps both guards' coverage: the literal chunks stay
+/// string tokens and each `${...}` interpolation lexes as nested code.
+#[test]
+fn included_javascript_template_literals_hide_delimiters_but_not_sql() {
+    let fixture = Fixture::new(&[
+        (
+            "basal-worker/src/lib.rs",
+            r#"const PRELUDE: &str = include_str!("prelude.js");"#,
+        ),
+        (
+            "basal-worker/src/prelude.js",
+            r#"
+            (function (name, actions) {
+                query(`SELECT * FROM kv`);
+                query(`SELECT * FROM runs`);
+                const label = `the agent's (${actions.length}) [done] {ok}`;
+                const nested = `outer ${`inner ${actions.length}`} end`;
+                const escaped = `a \` b \${c}`;
+                return name + ' (' + label + nested + escaped + ')';
             })
             "#,
         ),
