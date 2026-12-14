@@ -1032,8 +1032,7 @@ EOF
     if [ "$config_phase" = bootstrap ]; then
       trap 'on_rig_exit cmd_stop' EXIT
       trap 'exit 1' INT TERM
-      rig_start_mode=bootstrap
-      cmd_start
+      start_rig "$(date -u +%Y%m%dT%H%M%SZ)" empty bootstrap
       prepare_bus
       configure_bus_grants
     fi
@@ -1271,7 +1270,7 @@ if by_id["apikey:openai"][2:] != ["apikey:openai", "llm-provider", "openai"]:
 cmd_start() {
   [ $# -eq 0 ] || usage
   [ "$DRY" = 1 ] || [ ! -e "$DRIVER_TOKEN" ] || die "a contract test is already setting up the rig"
-  start_rig "$(date -u +%Y%m%dT%H%M%SZ)" empty "${rig_start_mode:-required}"
+  start_rig "$(date -u +%Y%m%dT%H%M%SZ)" empty required
 }
 
 # The test-only upgrade fixture changes --build-info when this switch is set.
@@ -1403,7 +1402,7 @@ start_rig() (
   sleep "$MODULE_REGISTRATION_PAUSE_S"
   rig_ck module list
   if [ "$bus_mode" = required ]; then
-    wait_for_bus_ready
+    wait_for_bus_ready "$log"
   fi
   say "started (pid $pid, daemon output: $log); check it with: $0 status"
 )
@@ -1412,6 +1411,7 @@ start_rig() (
 # snapshot only after its event consumer binds, and Basal's consumer must be
 # able to obtain its own daemon-attested credential as well.
 wait_for_bus_ready() {
+  bus_log=$1
   for bus_module in nats-server ckbus; do
     waited=0
     while :; do
@@ -1423,7 +1423,7 @@ sys.exit(not (status["module"].get("live") is True
               and status["health"].get("status") in ("ok", "healthy")))'; then
         break
       fi
-      [ "$waited" -lt 45 ] || die "$bus_module did not become healthy within 45s (log: $log)"
+      [ "$waited" -lt 45 ] || die "$bus_module did not become healthy within 45s (log: $bus_log)"
       sleep 1
       waited=$((waited + 1))
     done

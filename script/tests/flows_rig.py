@@ -404,7 +404,7 @@ prepare_bus() { bus_system_account=fixture-account; }
 configure_bus_grants() { :; }
 write_file() { /bin/cat > /dev/null; }
 rig_auth() { :; }
-cmd_start() { touch "$HOME/running"; }
+start_rig() { touch "$HOME/running"; }
 cmd_stop() { rm -f "$HOME/running"; }
 configure_live() { die "deliberate fixture failure"; }
 cmd_config
@@ -559,7 +559,7 @@ prepare_bus() { bus_system_account=fixture-account; }
 configure_bus_grants() { :; }
 write_file() { /bin/cat > /dev/null; }
 ready=0
-cmd_start() { ready=1; }
+start_rig() { ready=1; }
 cmd_stop() { ready=0; }
 rig_auth() {
   [ "$1" = bootstrap ] || [ "$ready" = 1 ] || return 1
@@ -591,10 +591,10 @@ cmd_config
 guard_port_free() { :; }; daemon_pid() { :; }
 write_file() { /bin/cat > /dev/null; }
 ready=0
-cmd_start() {
-  [ "${rig_start_mode:-}" = bootstrap ] || return 1
+start_rig() {
+  [ "$3" = bootstrap ] || return 1
   ready=1
-  printf 'start mode=%s\\n' "$rig_start_mode" >> "$HOME/vault-calls"
+  printf 'start mode=%s\\n' "$3" >> "$HOME/vault-calls"
 }
 cmd_stop() { ready=0; }
 rig_auth() {
@@ -1049,7 +1049,7 @@ rig_ck() {
   printf '%s\n' "$4" >> "$HOME/bus-modules"
   printf '%s\n' '{"module":{"live":true},"health":{"status":"ok"}}'
 }
-wait_for_bus_ready
+wait_for_bus_ready "$HOME/daemon.log"
 /bin/cat "$HOME/bus-modules"
 ''', home)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
