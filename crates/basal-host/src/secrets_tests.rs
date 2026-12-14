@@ -642,6 +642,209 @@ fn provider_approval_maps_replaced_binding_to_choice_required() {
     ProviderApprovalVector::new(REPLACED_BINDING).assert_refused("secret_vault_choice_required");
 }
 
+const CONFIRMED_REPLACEMENT: &str =
+    include_str!("../../../test-vectors/vault-connect-flow-v1.2/confirmed-replacement.json");
+const UNAVAILABLE_REPLACEMENT: &str =
+    include_str!("../../../test-vectors/vault-connect-flow-v1.2/unavailable-replacement.json");
+
+fn replacement_approval_vector(sample: &str) -> ProviderApprovalVector {
+    let sample: Value = serde_json::from_str(sample).unwrap();
+    let mut approval = sample["secret.request_flow_approval"].clone();
+    if approval["statement"].is_object() {
+        approval["result"]["statement_b64url"] = json!(
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(approval["statement"].to_string())
+        );
+        ProviderApprovalVector::for_provider(&approval.to_string(), "credential")
+    } else {
+        ProviderApprovalVector::new(&approval.to_string())
+    }
+}
+
+#[test]
+fn connect_flow_v12_confirmed_replacement_approves_bound_credential() {
+    let vector = replacement_approval_vector(CONFIRMED_REPLACEMENT);
+    let statement = &serde_json::from_str::<Value>(CONFIRMED_REPLACEMENT).unwrap()["secret.request_flow_approval"]
+        ["statement"];
+    assert_eq!(statement["credential"]["id"], "apikey:openai:work");
+    vector.assert_prepared();
+}
+
+#[test]
+fn connect_flow_v12_unavailable_replacement_maps_choice_required() {
+    replacement_approval_vector(UNAVAILABLE_REPLACEMENT)
+        .assert_refused("secret_vault_choice_required");
+}
+
+struct ReplacementRelease {
+    params: Value,
+    result: Value,
+    calls: Mutex<usize>,
+}
+
+impl Transport for ReplacementRelease {
+    fn catalog(&self) -> Result<Value, WireError> {
+        panic!("release needs only vault management")
+    }
+    fn management(&self, module: &str, op: &str, params: Value) -> Result<Value, WireError> {
+        assert_eq!((module, op), ("claustrum", "secret.use"));
+        assert_eq!(params, self.params);
+        *self.calls.lock().unwrap() += 1;
+        Ok(self.result.clone())
+    }
+    fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
+        panic!("release needs only vault management")
+    }
+}
+
+struct AttestedReplacement {
+    host: crate::mock::MockHost,
+    scope: crate::flow_scope::FlowScope,
+    vault: Arc<ReplacementRelease>,
+}
+
+impl Host for AttestedReplacement {
+    fn secret_use(
+        &self,
+        request: &CallRequest,
+        hash: &str,
+        params: Value,
+    ) -> Result<Value, WireError> {
+        use_attested(
+            &self.host,
+            self.vault.as_ref(),
+            &self.scope,
+            request,
+            hash,
+            params,
+        )
+    }
+    fn classify(&self, _: &CallKind) -> CallClass {
+        CallClass::Query
+    }
+    fn dispatch(&self, _: &CallRequest) -> Result<Dispatched, TransportError> {
+        panic!("no forwarding")
+    }
+    crate::live_host_services!();
+}
+
+#[test]
+fn connect_flow_v12_confirmed_replacement_releases_key_and_fetches() {
+    use std::io::{Read, Write};
+    let sample: Value = serde_json::from_str(CONFIRMED_REPLACEMENT).unwrap();
+    let release = &sample["secret.use"];
+    let mut params = release["params"].clone();
+    // Basal explicitly supplies the default HTTPS port in fetch requests.
+    params["target"]["port"] = json!(443);
+    let mut result = release["result"].clone();
+    result["key_b64url"] = json!(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(KEY));
+    let vault = Arc::new(ReplacementRelease {
+        params,
+        result,
+        calls: Mutex::new(0),
+    });
+    let stamp = &release["params"]["stamp"];
+    let description: crate::ScopeDescription = serde_json::from_value(json!({
+        "status":"live", "scope_epoch":7, "daemon_incarnation":"d",
+        "owner_synced":true, "owner_configured":true, "scope":stamp
+    }))
+    .unwrap();
+    let scope = crate::flow_scope::FlowScope {
+        owner: description.scope.as_ref().unwrap().owner.clone(),
+        scope_ref: "H".into(),
+        epoch: 7,
+    };
+    let mock = crate::mock::MockHost::new();
+    mock.set_scope_description(scope.owner.clone(), &scope.scope_ref, Ok(description));
+    let carrier = Arc::new(AttestedReplacement {
+        host: mock,
+        scope,
+        vault: vault.clone(),
+    });
+
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let _ = provider.clone().install_default();
+    let certified = rcgen::generate_simple_self_signed(vec!["api.openai.com".into()]).unwrap();
+    let certificate = certified.cert.der().clone();
+    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certificate.clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()).into(),
+        )
+        .unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10))
+                }
+                Err(error) => panic!("fetch did not reach server: {error}"),
+            }
+        };
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let connection = rustls::ServerConnection::new(Arc::new(tls)).unwrap();
+        let mut stream = rustls::StreamOwned::new(connection, socket);
+        let mut input = Vec::new();
+        while !input.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            stream.read_exact(&mut byte).unwrap();
+            input.push(byte[0]);
+        }
+        assert!(input.starts_with(b"GET /apps HTTP/1.1\r\n"));
+        assert!(String::from_utf8_lossy(&input).contains(&format!("Authorization: Bearer {KEY}")));
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .unwrap();
+        stream.flush().unwrap();
+    });
+    let config = crate::builtins::BuiltinConfig {
+        net: crate::builtins::net::NetConfig {
+            resolver: Arc::new(crate::builtins::net::StaticResolver(
+                std::collections::BTreeMap::from([("api.openai.com".into(), vec![address])]),
+            )),
+            trust_anchors: Some(vec![certificate.to_vec()]),
+            private_hosts: std::collections::BTreeSet::from(["api.openai.com".into()]),
+            ..crate::builtins::net::NetConfig::default()
+        },
+    };
+    let grant = Grant {
+        hosts: vec![crate::builtins::net::HostRule { host: "api.openai.com".into(), methods: vec!["GET".into()] }],
+        secrets: vec![serde_json::from_value(json!({"provider":"openai", "target":release["params"]["target"], "methods":["GET"]})).unwrap()],
+        ..Grant::default()
+    };
+    let mut envelope = crate::builtins::envelope(
+        &json!({"url":"https://api.openai.com/apps", "options":{"secret":"openai"}}),
+        &grant,
+    );
+    let hash = stamp["attributes"]["flow_code_hash"].as_str().unwrap();
+    envelope["flow_code_hash"] = json!(hash);
+    let mut context = request(envelope);
+    context.flow_id = "daily-fetch".into();
+    context.flow_version = Some(7);
+    let host = BuiltinHost::new(config).with_secret_host(carrier);
+    let Dispatched::Completed(outcome) = host.dispatch(&context).unwrap() else {
+        panic!("synchronous HTTP reply")
+    };
+    assert_eq!(outcome.settlement, basal_proto::Settlement::Fulfilled);
+    let value: Value = serde_json::from_str(outcome.value.as_str()).unwrap();
+    assert_eq!(value["status"], 200);
+    assert_eq!(*vault.calls.lock().unwrap(), 1);
+    server.join().unwrap();
+}
+
 struct ReleaseHost(std::sync::atomic::AtomicUsize);
 impl Host for ReleaseHost {
     fn secret_use(&self, _: &CallRequest, _: &str, _: Value) -> Result<Value, WireError> {
