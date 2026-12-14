@@ -4,9 +4,9 @@
 # The rig is a private subc daemon with its own port and XDG homes under the
 # default root ~/Work/Projects/CortexKit-scratch/ckdev-flows (override with
 # BASAL_RIG_ROOT), and its own ckdev-* binaries, each built here from a named
-# revision. It runs the credentials vault, Fusiform, entorhinal, cingulate,
-# prefrontal, ck-basal and rig-only Broca, routing, repository, callosum and
-# run-scope fixtures.
+# revision. It runs the credentials vault, the isolated NATS/ck-bus message plane,
+# Fusiform, entorhinal, cingulate, prefrontal, ck-basal and rig-only Broca, routing,
+# repository, callosum and run-scope fixtures.
 # It never reads, writes or starts anything belonging to the production daemon
 # or another rig.
 #
@@ -32,6 +32,7 @@
 # Subcommands:
 #   build     clone each repository at the named revision and build it.
 #             prefrontal defaults to 167cb3be4a (operator hire and runner scopes);
+#             subconscious defaults to 22ef7ec20 (ck-bus and the supervised NATS engine);
 #             cingulate defaults to b1a711de (consent/v1 with card presence and no-answer),
 #             and other repositories default to HEAD. basal is always built from this checkout's
 #             HEAD, without uncommitted changes. The source checkouts are
@@ -45,13 +46,13 @@
 #             in bin/. The rig's ck-basal is built
 #             with the rig-kill-hook feature, which the contract suite's
 #             crash case needs.
-#   config    write subc.jsonc, bootstrap the key-file vault and temporarily
-#             start the rig to grant only Broca's read of apikey:openai.
-#             No production config is copied.
+#   config    write subc.jsonc, bootstrap the key-file vault, create only the
+#             rig's three bus roots and grants, and temporarily start the rig to
+#             grant Broca's read of apikey:openai. No production config is copied.
 #   credential ingest the isolated API key with provider_ids: ["openai"],
-#             delete the input file after deposit and confirm exactly one
-#             active credential. The operator saves it at
-#             $RIG_HOME/.secrets/openai.key.
+#             delete the input file after deposit and confirm exactly one active
+#             provider credential beside the three active rig bus roots.
+#             The operator saves it at $RIG_HOME/.secrets/openai.key.
 #   start, status, stop
 #             run, inspect (pids, identifiers, open stores) and stop the
 #             daemon. status fails if any open store lies outside the rig.
@@ -91,8 +92,9 @@
 #     placed, signed binaries), config/, data/, runtime/ (the rig's XDG
 #     homes), home/ (HOME and working directory of every rig process), logs/,
 #     results/<timestamp>/ and stages/.
-#   - The daemon listens on port 8791; production's listens on 8757. config
-#     and start refuse if 8791 is taken.
+#   - The daemon listens on port 8791; production's listens on 8757. The NATS
+#     client and monitoring listeners use only 127.0.0.1:8792 and :8793.
+#     config and start refuse if any of the three ports is taken.
 #   - Every rig process starts from an empty environment: the login name,
 #     HOME set to home/, the rig's XDG homes, SUBC_CONNECTION_FILE naming the
 #     rig's connection file, and a PATH with every CortexKit directory
@@ -116,7 +118,7 @@
 # are matched to Basal's durable install intent before the operator answers.
 # The pin serves presence-required install and package cards. Revision
 # overrides used for a rehearsal must serve those cards too.
-#   script/flows-rig.sh build --prefrontal-rev 167cb3be4abd96a3417f6905755dc265e40b0ce5 --cingulate-rev b1a711dedd8f74777aafbf2840bfbd79464aaab5 --sibling-lock claustrum
+#   script/flows-rig.sh build --prefrontal-rev 167cb3be4abd96a3417f6905755dc265e40b0ce5 --subc-rev 22ef7ec20620073b8118971508b42c4d3d07460e --cingulate-rev b1a711dedd8f74777aafbf2840bfbd79464aaab5 --sibling-lock claustrum
 set -eu
 rig_finished=0
 
@@ -165,6 +167,17 @@ CORE_STORE="$DATA_HOME/cortexkit/prefrontal/store.db"
 BASAL_STORE="$DATA_HOME/cortexkit/basal/store.db"
 MACHINE_ID="$DATA_HOME/cortexkit/machine-id"
 KILL_FILE="$RUNTIME_DIR/basal-kill-at"
+# The pinned ck-bus renders this trust and JetStream directory. Its client and
+# monitoring listeners are separate from both production and the rig daemon.
+NATS_DIR="$DATA_HOME/cortexkit/nats-server"
+NATS_CONF="$NATS_DIR/server.conf"
+NATS_OPERATOR="$NATS_DIR/operator.jwt"
+NATS_SYSTEM_ACCOUNT="$NATS_DIR/system_account"
+NATS_CEREMONY="$NATS_DIR/ceremony"
+NATS_RESOLVER="$NATS_DIR/jwt"
+NATS_JETSTREAM="$NATS_DIR/js"
+NATS_PORT=8792
+NATS_MONITOR_PORT=8793
 # The contract suite: a client of the rig, not a module, so it is run from
 # the build output rather than placed in bin/.
 CONTRACT="$TARGETS/basal/release/basal-rig-contract"
@@ -172,8 +185,8 @@ CONTRACT="$TARGETS/basal/release/basal-rig-contract"
 # the rig creates under its own home and registers in its entorhinal (see
 # ensure_project).
 PROJECTS="$RIG_HOME/projects"
-# Clear of production's daemon (8757) and of the older isolation rig under
-# ckdev-rig/ (8799, plus 8377 and 8378 for one of its modules).
+# Clear of production's daemon (8757), its NATS listeners (14222 and 18222),
+# and of the older isolation rig under ckdev-rig/ (8799, plus 8377 and 8378).
 PORT=8791
 
 DRY=0
@@ -251,22 +264,26 @@ guard_all_paths() {
   for path in "$BIN" "$SRC" "$TARGETS" "$STACK" "$BASAL_SOURCE" "$LOGS" "$RESULTS" "$STAGES" \
       "$CONFIG_HOME" "$CONFIG_STORE" "$DATA_HOME" "$RUNTIME_DIR" "$CONN" "$PIDFILE" \
       "$SUBC_CONFIG" "$OPERATOR_SCRIPT" "$DRIVER_TOKEN" "$VAULT_DIR" "$VAULT_KEY" "$RIG_HOME" "$CORE_STORE" \
-      "$BASAL_STORE" "$MACHINE_ID" "$KILL_FILE" "$CONTRACT" "$PROJECTS"; do
+      "$BASAL_STORE" "$MACHINE_ID" "$KILL_FILE" "$CONTRACT" "$PROJECTS" \
+      "$NATS_DIR" "$NATS_CONF" "$NATS_OPERATOR" "$NATS_SYSTEM_ACCOUNT" \
+      "$NATS_CEREMONY" "$NATS_RESOLVER" "$NATS_JETSTREAM"; do
     guard_path "$path"
   done
 }
 
 # The pid listening on the rig port, if any.
 port_listener() {
-  lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null | head -n 1 || true
+  lsof -nP -iTCP:"${1:-$PORT}" -sTCP:LISTEN -t 2>/dev/null | head -n 1 || true
 }
 
 # For subcommands that would start a daemon: the port must be free.
 guard_port_free() {
   # Dry runs start no daemon, so host port occupancy is irrelevant to them.
   [ "$DRY" = 1 ] && return 0
-  listener=$(port_listener)
-  [ -z "$listener" ] || die "refusing: port $PORT is already taken by pid $listener"
+  for checked_port in "$PORT" "$NATS_PORT" "$NATS_MONITOR_PORT"; do
+    listener=$(port_listener "$checked_port")
+    [ -z "$listener" ] || die "refusing: port $checked_port is already taken by pid $listener"
+  done
 }
 
 # For subcommands that talk to a running rig: the port is free or held by the
@@ -441,6 +458,9 @@ binaries() {
   cat <<'EOF'
 subc	subconscious	ck-subc-under-test	ckdev-subc
 ck	subconscious	ck	ckdev-ck
+bus	subconscious	ck-bus	ckdev-bus
+nats-server	subconscious	ck-nats-server	ckdev-nats-server
+nats-engine	subconscious	ck-nats-engine	ckdev-nats-engine
 broca	basal	ckdev-broca-carrier	ckdev-broca-carrier
 claustrum	claustrum	ck-claustrum	ckdev-claustrum
 auth	claustrum	ck-auth	ckdev-auth
@@ -454,6 +474,7 @@ repo-standin	basal	ckdev-repo-standin	ckdev-repo-standin
 basal	basal	ck-basal	ckdev-basal
 basal-worker	basal	ck-basal-worker	ckdev-basal-worker
 callosum	basal	ck-callosum-stub	ckdev-callosum
+bus-trust	basal	ckdev-bus-trust	ckdev-bus-trust
 runscope-probe	basal	ckdev-runscope-probe	ckdev-runscope-probe
 EOF
 }
@@ -462,6 +483,8 @@ EOF
 modules() {
   cat <<'EOF'
 claustrum	ckdev-claustrum
+nats-server	ckdev-nats-server
+ckbus	ckdev-bus
 broca	ckdev-broca-carrier
 fusiform	ckdev-fusiform
 entorhinal	ckdev-entorhinal
@@ -493,7 +516,7 @@ daemon_pid() {
 
 cmd_build() {
   prefrontal_rev=167cb3be4abd96a3417f6905755dc265e40b0ce5
-  subc_rev=HEAD
+  subc_rev=22ef7ec20620073b8118971508b42c4d3d07460e
   credentials_rev=HEAD
   commons_rev=HEAD
   entorhinal_rev=HEAD
@@ -548,6 +571,9 @@ EOF_REPOS
 
   cargo_build subconscious "" -p subc-core --features test-support --bin ck-subc-under-test
   cargo_build subconscious "" -p subc-core --bin ck
+  cargo_build subconscious "" -p ck-bus -p ck-nats-server --bin ck-bus --bin ck-nats-server
+  # The wrapper needs the patched Go engine, built by the same pinned clone.
+  run_in "$SRC/subconscious" bash scripts/build-nats-engine.sh "$TARGETS/subconscious/release/ck-nats-engine"
   cargo_build claustrum "" -p credentials-module --bin ck-claustrum --bin ck-auth
   cargo_build entorhinal "" -p entorhinal-module --bin ck-entorhinal
   cargo_build fusiform "" -p fusiform-module --bin ck-fusiform
@@ -566,7 +592,8 @@ EOF_REPOS
   cargo_build basal "$basal_env" -p basal-module --features rig-kill-hook --bin ck-basal
   cargo_build basal "$basal_env" -p basal-worker --bin ck-basal-worker
   cargo_build basal "" -p basal-rig --bin ck-callosum-stub --bin ckdev-runscope-probe \
-    --bin ckdev-broca-carrier --bin ckdev-routing-standin --bin ckdev-repo-standin --bin basal-rig-contract
+    --bin ckdev-broca-carrier --bin ckdev-routing-standin --bin ckdev-repo-standin \
+    --bin ckdev-bus-trust --bin basal-rig-contract
 
   # A build that rewrote a tracked file (a Cargo.lock refreshed against a
   # sibling at another revision) did not build exactly the named commit.
@@ -867,10 +894,12 @@ cmd_config() (
   [ $# -eq 0 ] || usage
   guard_port_free
   [ -z "$(daemon_pid)" ] || die "refusing: the rig daemon is running; stop it first"
-  # From scratch: the whole file is generated here, never merged with a
-  # previous one. ck-bus and nats-server are left out (the bus needs its own
-  # NATS server, operator JWT and vault signing); prefrontal then
-  # reports "bus: connecting" in its health, which is expected on this rig.
+  # Generate the rig's isolated trust before writing the supervised entries.
+  # All vault operations in this phase are offline: no daemon or production
+  # credential is available, and the operator root never leaves its helper.
+  run mkdir -p -m 700 "$RIG_HOME" "$RUNTIME_DIR/tmp" "$(dirname "$VAULT_KEY")"
+  rig_auth bootstrap
+  prepare_bus
   write_file "$SUBC_CONFIG" <<EOF
 {
   // ckdev-flows: basal's isolated rig, written by script/flows-rig.sh config.
@@ -894,6 +923,32 @@ cmd_config() (
       "enabled": true,
       "reserved": true,
       "launch_nonce_env": false
+    },
+    // Production's local message plane, with ckdev binaries, rig-only trust,
+    // loopback ports and JetStream data. ck-bus creates the shipped streams and
+    // the m_basal/m_prefrontal readers; modules obtain per-process credentials
+    // through their daemon-attested ckbus.credential routes.
+    "nats-server": {
+      "program": "$BIN/ckdev-nats-server",
+      "args": ["-c", "$NATS_CONF", "--engine", "$BIN/ckdev-nats-engine", "--subc", "$CONN"],
+      "env": {},
+      "protocol": "subc",
+      "registration_channel": true,
+      "enabled": true,
+      "reserved": true,
+      "health": { "cadence_ms": 30000, "deadline_ms": 5000 }
+    },
+    "ckbus": {
+      "program": "$BIN/ckdev-bus",
+      "args": [],
+      "env": {
+        "CKBUS_NATS_URL": "nats://127.0.0.1:$NATS_PORT",
+        "CKBUS_OPERATOR_JWT": "$NATS_OPERATOR",
+        "CKBUS_SYSTEM_ACCOUNT": "$bus_system_account"
+      },
+      "registration_channel": true,
+      "enabled": true,
+      "reserved": true
     },
     "broca": {
       "program": "$BIN/ckdev-broca-carrier",
@@ -986,8 +1041,7 @@ cmd_config() (
   }
 }
 EOF
-  run mkdir -p -m 700 "$RIG_HOME" "$RUNTIME_DIR/tmp" "$(dirname "$VAULT_KEY")"
-  rig_auth bootstrap
+  configure_bus_grants
   if [ "$DRY" = 1 ]; then
     say "+ start the temporary rig for authenticated vault grants"
   else
@@ -995,8 +1049,8 @@ EOF
     trap 'exit 1' INT TERM
     cmd_start
   fi
-  # --subc requires a live connection file for grants. Bootstrap is the one
-  # offline command; grant writes go through the running vault's admin route.
+  # OpenAI's grant writes go through the running vault's admin route. The
+  # stopped-vault bus bootstrap above is the other intentional offline phase.
   config_status=0
   configure_live || config_status=$?
   if [ "$DRY" = 1 ]; then
@@ -1011,7 +1065,88 @@ EOF
   rig_finished=1
 )
 
+# Mint only the three long-lived signing keys ck-bus needs for its local
+# message bus. The rig's file-keyed vault is stopped, so public-key reads and any missing
+# mints take claustrum's offline path. A failed read never replaces a key.
+prepare_bus() {
+  signer_id=signing:ck-bus-operator-signer:1
+  sysaccount_id=signing:ck-bus-sysaccount:1
+  account_id=signing:ck-bus-account:1
+  if [ "$DRY" = 1 ]; then
+    say "+ ensure $signer_id, $sysaccount_id and $account_id in the stopped rig vault"
+    run rig_env "$BIN/ckdev-bus-trust" --bus "$BIN/ckdev-bus" --nats-dir "$NATS_DIR" \
+      --signer-pub '<rig vault signer public half>' --sysaccount-pub '<rig vault system-account public half>' \
+      --port "$NATS_PORT" --monitor-port "$NATS_MONITOR_PORT"
+    bus_system_account=DRY_RUN_SYSTEM_ACCOUNT
+    return
+  fi
+  for key_id in "$signer_id" "$sysaccount_id" "$account_id"; do
+    public=$(rig_auth public-key --id "$key_id" 2>/dev/null) \
+      || public=$(rig_auth mint-signing-key --id "$key_id") \
+      || die "cannot ensure the rig bus key $key_id"
+    half=$(printf '%s\n' "$public" | signing_public_half) \
+      || die "invalid public half for the rig bus key $key_id"
+    case "$key_id" in
+      "$signer_id") signer_pub=$half ;;
+      "$sysaccount_id") sysaccount_pub=$half ;;
+    esac
+  done
+  # ckdev-bus-trust generates an ephemeral operator root, drives the pinned
+  # ck-bus install-plan/install-apply pair and prints only public environment
+  # values. The root's private half is neither stored nor printed.
+  bus_env=$(rig_env "$BIN/ckdev-bus-trust" --bus "$BIN/ckdev-bus" --nats-dir "$NATS_DIR" \
+    --signer-pub "$signer_pub" --sysaccount-pub "$sysaccount_pub" \
+    --port "$NATS_PORT" --monitor-port "$NATS_MONITOR_PORT") \
+    || die "cannot generate the rig's isolated NATS trust"
+  bus_system_account=$(printf '%s\n' "$bus_env" | bus_environment_system_account) \
+    || die "ckdev-bus-trust returned an invalid environment"
+}
+
+signing_public_half() {
+  python3 -c 'import sys
+halves = [line.split()[1] for line in sys.stdin.read().splitlines()
+          if line.startswith("public_key_hex ") and len(line.split()) == 2]
+if len(halves) != 1 or len(halves[0]) != 64 or any(c not in "0123456789abcdef" for c in halves[0]):
+    sys.exit(1)
+print(halves[0])'
+}
+
+bus_environment_system_account() {
+  python3 -c 'import json, sys
+value = json.load(sys.stdin)
+if set(value) != {"CKBUS_NATS_URL", "CKBUS_OPERATOR_JWT", "CKBUS_SYSTEM_ACCOUNT"}:
+    sys.exit(1)
+if value["CKBUS_NATS_URL"] != "nats://127.0.0.1:'"$NATS_PORT"'":
+    sys.exit(1)
+if value["CKBUS_OPERATOR_JWT"] != "'"$NATS_OPERATOR"'":
+    sys.exit(1)
+print(value["CKBUS_SYSTEM_ACCOUNT"])'
+}
+
+# Grant ckbus read/sign on exactly its three rig roots before the first start.
+# This writes directly to the stopped rig vault, so ckbus has its grants on
+# its first start and never waits for a later live grant to become healthy.
+configure_bus_grants() {
+  if [ "$DRY" = 1 ]; then
+    rig_auth grants
+    say "+ grant reserved:ckbus read and sign on its three exact rig roots; refuse unexpected grants"
+    return
+  fi
+  grant_rows=$(rig_auth grants) || return 1
+  missing=$(printf '%s\n' "$grant_rows" | missing_grants) || return 1
+  for row in $missing; do
+    principal=${row%%|*}; row=${row#*|}
+    kind=${row%%|*}; row=${row#*|}
+    selector=${row%%|*}; operation=${row#*|}
+    [ "$principal" = ckbus ] || continue
+    rig_auth grant --principal "reserved:$principal" --selector-kind "$kind" \
+      --selector "$selector" --operation "$operation" || return 1
+  done
+}
+
 configure_live() {
+  # The OpenAI grant follows the existing live-vault path. Bus keys and their
+  # grants were prepared offline before ckbus first started.
   # Grants are vault records, not subc JSON fields. The CLI refuses duplicate
   # grants, so read their metadata and install only the missing authorities.
   # An unexpected existing grant is a configuration error, never silently kept.
@@ -1035,7 +1170,18 @@ configure_live() {
 missing_grants() {
   python3 -c 'import sys
 lines = sys.stdin.read().splitlines()
-allowed = {("reserved", "broca", "exact", "apikey:openai", "read")}
+allowed = {
+    ("reserved", "broca", "exact", "apikey:openai", "read"),
+    *(
+        ("reserved", "ckbus", "exact", key, operation)
+        for key in (
+            "signing:ck-bus-account:1",
+            "signing:ck-bus-operator-signer:1",
+            "signing:ck-bus-sysaccount:1",
+        )
+        for operation in ("read", "sign")
+    ),
+}
 if lines == ["no grants"]:
     existing = set()
 elif lines and lines[0].startswith("KIND "):
@@ -1088,8 +1234,16 @@ rows = []
 for line in lines[start+1:]:
     if not line.strip(): break
     rows.append(line.split())
-if len(rows) != 1 or rows[0][0] != "active" or rows[0][2:] != ["apikey:openai", "llm-provider", "openai"]:
-    sys.exit("flows-rig: expected exactly one active apikey:openai credential with provider_ids [openai]")' \
+by_id = {}
+for row in rows:
+    if len(row) < 3 or row[2] in by_id:
+        sys.exit("flows-rig: malformed or duplicate credential inventory row")
+    by_id[row[2]] = row
+bus_keys = {"signing:ck-bus-operator-signer:1", "signing:ck-bus-sysaccount:1", "signing:ck-bus-account:1"}
+if set(by_id) != bus_keys | {"apikey:openai"} or any(row[0] != "active" for row in by_id.values()):
+    sys.exit("flows-rig: expected the active OpenAI key and exactly the three active rig bus roots")
+if by_id["apikey:openai"][2:] != ["apikey:openai", "llm-provider", "openai"]:
+    sys.exit("flows-rig: expected apikey:openai with provider_ids [openai]")' \
     || return 1
 }
 
@@ -1136,6 +1290,30 @@ except (KeyError, TypeError, ValueError):
 ' || die "refusing: ckdev-subc did not prove it is ck-subc-under-test; run build and place"
 }
 
+# A start may use only the trust generated by config inside this rig. In
+# particular, do not let a missing or symlinked server.conf select another NATS
+# installation. The renderer itself writes fixed IPv4-loopback listeners.
+require_bus_trust() {
+  if [ "$DRY" = 1 ]; then
+    say "+ verify $NATS_CONF, $NATS_OPERATOR and $NATS_SYSTEM_ACCOUNT are rig-generated regular files"
+    return
+  fi
+  for trust_file in "$NATS_CONF" "$NATS_OPERATOR" "$NATS_SYSTEM_ACCOUNT"; do
+    [ -f "$trust_file" ] && [ ! -L "$trust_file" ] \
+      || die "no rig-generated NATS trust at $trust_file; run config first"
+  done
+  grep -Fqx "listen: \"127.0.0.1:$NATS_PORT\"" "$NATS_CONF" \
+    || die "$NATS_CONF does not name the rig's loopback client listener"
+  grep -Fqx "http: \"127.0.0.1:$NATS_MONITOR_PORT\"" "$NATS_CONF" \
+    || die "$NATS_CONF does not name the rig's loopback monitoring listener"
+  grep -Fqx "  store_dir: \"$NATS_JETSTREAM\"" "$NATS_CONF" \
+    || die "$NATS_CONF does not keep JetStream inside the rig"
+  grep -Fqx "operator: \"$NATS_OPERATOR\"" "$NATS_CONF" \
+    || die "$NATS_CONF does not name the rig's operator JWT"
+  grep -Fqx "  dir: \"$NATS_RESOLVER\"" "$NATS_CONF" \
+    || die "$NATS_CONF does not keep its resolver inside the rig"
+}
+
 # start_rig <stamp> <empty|project>: operator.confirm loads its script at
 # startup. Only ensure_project can supply scripted project and card approvals.
 start_rig() (
@@ -1152,6 +1330,7 @@ start_rig() (
   check_rig_tools
   run mkdir -p -m 700 "$RUNTIME_DIR" "$RUNTIME_DIR/tmp" "$LOGS" "$CONFIG_HOME" "$DATA_HOME" "$(dirname "$VAULT_KEY")" "$RIG_HOME"
   require_test_daemon
+  require_bus_trust
   guard_path "$CONFIG_STORE"
   events="$RESULTS/$launch_stamp/operator-events.jsonl"
   guard_path "$events"
@@ -1173,6 +1352,7 @@ start_rig() (
   if [ "$DRY" = 1 ]; then
     say "+ rig_env SUBC_PORT=$PORT SUBC_TEST_OPERATOR_SCRIPT=$OPERATOR_SCRIPT SUBC_TEST_OPERATOR_EVENTS=$events SUBC_TEST_OPERATOR_APP_HARNESS=ckdev-flows-card-answer SUBC_TEST_CONFIG_GATE=1 nohup $BIN/ckdev-subc --config-store-root $CONFIG_STORE >> $log 2>&1 &   (pid into $PIDFILE)"
     say "+ wait for $CONN to name that pid; ckdev-ck daemon; ckdev-ck module list"
+    say "+ wait for healthy nats-server and ckbus before returning"
     return
   fi
   (rig_env_exec SUBC_PORT="$PORT" SUBC_TEST_OPERATOR_SCRIPT="$OPERATOR_SCRIPT" \
@@ -1192,8 +1372,31 @@ start_rig() (
   MODULE_REGISTRATION_PAUSE_S=10
   sleep "$MODULE_REGISTRATION_PAUSE_S"
   rig_ck module list
+  wait_for_bus_ready
   say "started (pid $pid, daemon output: $log); check it with: $0 status"
 )
+
+# Do not let the contract race the bus: prefrontal loads its revoked-install
+# snapshot only after its event consumer binds, and Basal's consumer must be
+# able to obtain its own daemon-attested credential as well.
+wait_for_bus_ready() {
+  for bus_module in nats-server ckbus; do
+    waited=0
+    while :; do
+      module_status=$(rig_ck --json module status "$bus_module") \
+        || die "cannot read $bus_module status while waiting for the rig bus"
+      if printf '%s\n' "$module_status" | python3 -c 'import json, sys
+status = json.load(sys.stdin)
+sys.exit(not (status["module"].get("live") is True
+              and status["health"].get("status") in ("ok", "healthy")))'; then
+        break
+      fi
+      [ "$waited" -lt 45 ] || die "$bus_module did not become healthy within 45s (log: $log)"
+      sleep 1
+      waited=$((waited + 1))
+    done
+  done
+}
 
 # prefrontal runs git constantly, and the rig's PATH is the caller's with
 # CortexKit directories removed, so refuse to start unless /usr/bin is still
@@ -1259,6 +1462,19 @@ cmd_status() {
     want="ckdev-${file#ckdev-}"
     [ "$id" != basal ] || want=$(basal_identifier ck-basal)
     (report_process "$id" "$BIN/$file" "$child" "$want") || failed=1
+  done
+  nats_server=$(printf '%s\n' "$processes" | awk -v parent="$pid" -v prog="$BIN/ckdev-nats-server" \
+    '$2 == parent && $3 == prog { print $1; exit }')
+  engines=""
+  if [ -n "$nats_server" ]; then
+    engines=$(printf '%s\n' "$processes" | awk -v parent="$nats_server" -v prog="$BIN/ckdev-nats-engine" \
+      '$2 == parent && $3 == prog { print $1 }')
+  fi
+  if [ -z "$engines" ]; then
+    say "nats-engine: none running"
+  fi
+  for engine in $engines; do
+    (report_process nats-engine "$BIN/ckdev-nats-engine" "$engine" ckdev-nats-engine) || failed=1
   done
   basal=$(printf '%s\n' "$processes" | awk -v parent="$pid" -v prog="$BIN/ckdev-basal" \
     '$2 == parent && $3 == prog { print $1; exit }')
@@ -1370,7 +1586,8 @@ store_verdict() {
 
 # The vault's credential inventory. `list` with an explicit data directory
 # reads only the unencrypted metadata, so it needs neither the master key nor
-# the running vault. Only the isolated OpenAI key may be deposited here.
+# the running vault. Its only provider secret is the isolated OpenAI key; the
+# three signing roots belong exclusively to this rig's ck-bus.
 report_credentials() {
   listing=$(rig_auth list 2>&1) || {
     say "credentials: cannot read the rig vault: $listing"

@@ -46,6 +46,36 @@ The generated rig daemon config matches production by listing Basal in
 `flow_scope_authority_owners`, which permits installed-flow scopes but does not
 grant authority to publish agent run scopes.
 
+## Isolated message bus
+
+The rig builds `ck-bus`, `ck-nats-server` and the patched Go `ck-nats-engine`
+from Subconscious `22ef7ec20620073b8118971508b42c4d3d07460e`, then places all
+three under `ckdev-` names. The supervised module IDs remain `ckbus` and
+`nats-server`, as production requires. The wrapper receives the renamed engine
+explicitly. NATS listens only on `127.0.0.1:8792`; its unauthenticated
+monitoring listener is also loopback-only, on port 8793. Its configuration,
+operator JWT, resolver and JetStream files live under
+`data/cortexkit/nats-server/`; ck-bus's own store is under
+`data/cortexkit/ckbus/`. Neither production's bus nor its ports are used.
+
+`config` uses the stopped, file-keyed rig vault to ensure exactly three bus
+signing roots: `signing:ck-bus-operator-signer:1`,
+`signing:ck-bus-sysaccount:1` and `signing:ck-bus-account:1`. It grants only
+`reserved:ckbus` read and sign on those exact records. `ckdev-bus-trust` then
+generates the operator root in memory, drives the pinned ck-bus
+`install-plan`/`install-apply` ceremony, and discards the root without writing
+or printing its private half. No real account credential, native keychain,
+paired device or external hub is needed or consulted. The rig has no federation
+configuration.
+
+ck-bus creates its shipped streams and the `m_basal` and `m_prefrontal`
+consumers automatically. Basal and Prefrontal attach with their existing
+reserved module identities and call `ckbus.credential` over daemon-attested
+routes; there is no module credential file to copy. Startup waits for healthy
+`nats-server` and `ckbus` before returning so Prefrontal can load its
+revoked-install snapshot through the event consumer before the contract begins.
+Run `config` again after placing a rig built before the bus was added.
+
 `ckdev-broca-carrier` is supervised as `broca` **only in the rig**. It accepts
 Prefrontal's first plan-bearing note and records a terminal fixture receipt;
 it does not run a model. From the daemon-stamped head bind on that send it

@@ -99,6 +99,7 @@ cmd_start
 guard_all_paths
 date() { printf '%s\n' 20260101T000000Z; }
 guard_port_free() { :; }; check_rig_tools() { :; }; daemon_pid() { :; }
+require_bus_trust() { :; }; wait_for_bus_ready() { :; }
 conn_pid() { if [ -f "$HOME/daemon-argv-ready" ]; then /bin/cat "$PIDFILE"; fi; }
 check_daemon_identity() { :; }; kill() { :; }
 rig_auth() { :; }; rig_ck() { :; }; sleep() { command sleep 0.02; }
@@ -266,13 +267,16 @@ binaries
             self.assertEqual(subc_builds, [
                 "subc-core --features test-support --bin ck-subc-under-test",
                 "subc-core --bin ck",
+                "ck-bus",
             ])
+            self.assertIn("-p ck-bus -p ck-nats-server --bin ck-bus --bin ck-nats-server", result.stdout)
+            self.assertIn("bash scripts/build-nats-engine.sh", result.stdout)
             prefrontal_builds = [line.split(" -p ")[1] for line in result.stdout.splitlines()
                                  if line.startswith("build prefrontal ")]
             self.assertEqual(prefrontal_builds, ["prefrontal-core-module --bin ck-prefrontal"])
             self.assertIn("-p basal-rig --bin ck-callosum-stub --bin ckdev-runscope-probe "
                           "--bin ckdev-broca-carrier --bin ckdev-routing-standin "
-                          "--bin ckdev-repo-standin --bin basal-rig-contract",
+                          "--bin ckdev-repo-standin --bin ckdev-bus-trust --bin basal-rig-contract",
                           result.stdout)
 
     def test_broca_carrier_runs_only_as_the_isolated_runner(self):
@@ -396,6 +400,8 @@ place_staged basal "$HOME/staged" "$BIN/ckdev-basal" ck-basal
         with tempfile.TemporaryDirectory() as home:
             result = self.run_shell('''guard_all_paths
 guard_port_free() { :; }; daemon_pid() { :; }
+prepare_bus() { bus_system_account=fixture-account; }
+configure_bus_grants() { :; }
 write_file() { /bin/cat > /dev/null; }
 rig_auth() { :; }
 cmd_start() { touch "$HOME/running"; }
@@ -497,15 +503,20 @@ basal_identifier ck-basal-worker
             self.assertIn("ckdev-basal-worker ck-basal-worker", result.stdout)
             self.assertTrue(result.stdout.endswith("ck-basal\nck-basal-worker\n"))
 
-    def test_credential_inventory_requires_one_active_openai_binding(self):
+    def test_credential_inventory_requires_openai_and_exact_bus_roots(self):
         with tempfile.TemporaryDirectory() as home:
             inventory = Path(home) / "inventory"
             code = 'rig_auth() { /bin/cat "$HOME/inventory"; }; verify_credential_inventory'
             header = "STATE          VER   CREDENTIAL  CATEGORIES  PROVIDERS\n"
             valid = "active v1 apikey:openai llm-provider openai\n"
-            for rows, expected in [(valid, 0), ("", 1), (valid + valid, 1),
-                                   (valid.replace("openai\n", "-\n"), 1),
-                                   (valid.replace("active", "retired"), 1)]:
+            bus = (
+                "active v1 signing:ck-bus-account:1 signing -\n"
+                "active v1 signing:ck-bus-operator-signer:1 signing -\n"
+                "active v1 signing:ck-bus-sysaccount:1 signing -\n"
+            )
+            for rows, expected in [(valid + bus, 0), (bus, 1), (valid + bus + valid, 1),
+                                   (valid.replace("openai\n", "-\n") + bus, 1),
+                                   (valid + bus.replace("active", "retired", 1), 1)]:
                 inventory.write_text(header + rows + "\n")
                 result = self.run_shell(code, home)
                 self.assertEqual(result.returncode, expected, result.stderr)
@@ -544,11 +555,26 @@ basal_identifier ck-basal-worker
             result = self.run_shell('''
 guard_all_paths
 guard_port_free() { :; }; daemon_pid() { :; }
+prepare_bus() { bus_system_account=fixture-account; }
+configure_bus_grants() { :; }
 write_file() { /bin/cat > /dev/null; }
 ready=0
 cmd_start() { ready=1; }
 cmd_stop() { ready=0; }
-rig_auth() { [ "$1" = bootstrap ] || [ "$ready" = 1 ] || return 1; if [ "$1" = grants ]; then printf 'no grants\\n'; else printf '%s\\n' "$*"; fi; }
+rig_auth() {
+  [ "$1" = bootstrap ] || [ "$ready" = 1 ] || return 1
+  if [ "$1" = grants ]; then
+    printf '%s\\n' 'KIND PRINCIPAL SELECTOR KIND SELECTOR OP REACHES GRANTED' \
+      'reserved ckbus exact signing:ck-bus-account:1 read 1 timestamp' \
+      'reserved ckbus exact signing:ck-bus-account:1 sign 1 timestamp' \
+      'reserved ckbus exact signing:ck-bus-operator-signer:1 read 1 timestamp' \
+      'reserved ckbus exact signing:ck-bus-operator-signer:1 sign 1 timestamp' \
+      'reserved ckbus exact signing:ck-bus-sysaccount:1 read 1 timestamp' \
+      'reserved ckbus exact signing:ck-bus-sysaccount:1 sign 1 timestamp'
+  else
+    printf '%s\\n' "$*"
+  fi
+}
 rig_env() { printf 'unexpected live command: %s\\n' "$*" >&2; return 1; }
 cmd_config
 [ "$ready" = 0 ]
@@ -568,9 +594,21 @@ cmd_config
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.splitlines(), [
                 "broca|exact|apikey:openai|read",
+                "ckbus|exact|signing:ck-bus-account:1|read",
+                "ckbus|exact|signing:ck-bus-account:1|sign",
+                "ckbus|exact|signing:ck-bus-operator-signer:1|read",
+                "ckbus|exact|signing:ck-bus-operator-signer:1|sign",
+                "ckbus|exact|signing:ck-bus-sysaccount:1|read",
+                "ckbus|exact|signing:ck-bus-sysaccount:1|sign",
             ])
             valid = ("KIND PRINCIPAL SELECTOR KIND SELECTOR OP REACHES GRANTED\n"
-                     "reserved broca exact apikey:openai read 1 timestamp\n")
+                     "reserved broca exact apikey:openai read 1 timestamp\n"
+                     "reserved ckbus exact signing:ck-bus-account:1 read 1 timestamp\n"
+                     "reserved ckbus exact signing:ck-bus-account:1 sign 1 timestamp\n"
+                     "reserved ckbus exact signing:ck-bus-operator-signer:1 read 1 timestamp\n"
+                     "reserved ckbus exact signing:ck-bus-operator-signer:1 sign 1 timestamp\n"
+                     "reserved ckbus exact signing:ck-bus-sysaccount:1 read 1 timestamp\n"
+                     "reserved ckbus exact signing:ck-bus-sysaccount:1 sign 1 timestamp\n")
             inventory.write_text(valid)
             result = self.run_shell(code, home)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -579,6 +617,55 @@ cmd_config
             result = self.run_shell(code, home)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("unexpected grants", result.stderr)
+
+    def test_prepare_bus_uses_offline_keys_and_validates_generated_environment(self):
+        with tempfile.TemporaryDirectory() as home:
+            result = self.run_shell('''guard_all_paths
+rig_auth() {
+  printf '%s\\n' "$*" >> "$HOME/auth-calls"
+  case "$1" in
+    public-key)
+      [ "$3" != signing:ck-bus-operator-signer:1 ] || return 1
+      printf 'public_key_hex %064d\\n' 0 ;;
+    mint-signing-key) printf 'public_key_hex %064d\\n' 1 ;;
+    *) return 1 ;;
+  esac
+}
+rig_env() {
+  printf '%s\\n' "$*" > "$HOME/trust-argv"
+  printf '%s\\n' "{\\"CKBUS_NATS_URL\\":\\"nats://127.0.0.1:$NATS_PORT\\",\\"CKBUS_OPERATOR_JWT\\":\\"$NATS_OPERATOR\\",\\"CKBUS_SYSTEM_ACCOUNT\\":\\"A-rig\\"}"
+}
+prepare_bus
+printf 'account=%s\\nsigner=%s\\nsysaccount=%s\\n' "$bus_system_account" "$signer_pub" "$sysaccount_pub"
+/bin/cat "$HOME/auth-calls" "$HOME/trust-argv"
+''', home)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            lines = result.stdout.splitlines()
+            self.assertEqual(lines[:3], ["account=A-rig", f"signer={1:064d}", f"sysaccount={0:064d}"])
+            self.assertEqual(sum(line.startswith("mint-signing-key") for line in lines), 1)
+            self.assertIn("mint-signing-key --id signing:ck-bus-operator-signer:1", lines)
+            self.assertFalse(any(line.startswith("mint-signing-key --id signing:ck-bus-sysaccount") for line in lines))
+            trust = next(line for line in lines if line.startswith(str(Path(home)) + "/"))
+            self.assertIn("--port 8792 --monitor-port 8793", trust)
+
+    def test_offline_bus_grant_phase_does_not_grant_the_openai_key(self):
+        with tempfile.TemporaryDirectory() as home:
+            result = self.run_shell('''
+rig_auth() {
+  if [ "$1" = grants ]; then
+    printf 'no grants\\n'
+  else
+    printf '%s\\n' "$*" >> "$HOME/offline-grants"
+  fi
+}
+configure_bus_grants
+/bin/cat "$HOME/offline-grants"
+''', home)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            grants = result.stdout.splitlines()
+            self.assertEqual(len(grants), 6)
+            self.assertTrue(all("--principal reserved:ckbus " in line for line in grants), grants)
+            self.assertFalse(any("apikey:openai" in line for line in grants))
 
     def test_live_contract_receives_the_registered_isolated_project_root(self):
         with tempfile.TemporaryDirectory() as home:
@@ -827,6 +914,88 @@ cmd_config
             self.assertIn('"BASAL_RIG_RETAIN_DETAIL": "1"', result.stdout)
             self.assertIn('"flow_scope_authority_owners": ["basal"]', result.stdout)
         self.assertIn("cingulate_rev=b1a711dedd8f74777aafbf2840bfbd79464aaab5", HELPERS)
+
+    def test_bus_is_built_placed_and_configured_with_isolated_trust(self):
+        with tempfile.TemporaryDirectory() as home:
+            result = self.run_shell('''guard_all_paths
+DRY=1
+binaries
+modules
+place_one bus /built/ck-bus "$BIN/ckdev-bus"
+place_one nats-server /built/ck-nats-server "$BIN/ckdev-nats-server"
+place_one nats-engine /built/ck-nats-engine "$BIN/ckdev-nats-engine"
+place_one bus-trust /built/ckdev-bus-trust "$BIN/ckdev-bus-trust"
+cmd_config
+''', home)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            rig = Path(home) / "Work/Projects/CortexKit-scratch/ckdev-flows"
+            self.assertIn("bus\tsubconscious\tck-bus\tckdev-bus", result.stdout)
+            self.assertIn("nats-server\tsubconscious\tck-nats-server\tckdev-nats-server", result.stdout)
+            self.assertIn("nats-engine\tsubconscious\tck-nats-engine\tckdev-nats-engine", result.stdout)
+            self.assertIn("bus-trust\tbasal\tckdev-bus-trust\tckdev-bus-trust", result.stdout)
+            self.assertIn("nats-server\tckdev-nats-server", result.stdout)
+            self.assertIn("ckbus\tckdev-bus", result.stdout)
+            self.assertIn(f"--nats-dir {rig}/data/cortexkit/nats-server", result.stdout)
+            config_lines = [line.removeprefix("|   ") for line in result.stdout.splitlines()
+                            if line.startswith("|   ")]
+            config = json.loads("\n".join(line for line in config_lines
+                                         if not line.lstrip().startswith("//")))
+            nats = config["modules"]["nats-server"]
+            self.assertTrue(nats["reserved"])
+            self.assertEqual(nats["args"], [
+                "-c", str(rig / "data/cortexkit/nats-server/server.conf"),
+                "--engine", str(rig / "bin/ckdev-nats-engine"),
+                "--subc", str(rig / "runtime/subc-connection.json"),
+            ])
+            bus = config["modules"]["ckbus"]
+            self.assertTrue(bus["reserved"])
+            self.assertEqual(bus["env"]["CKBUS_NATS_URL"], "nats://127.0.0.1:8792")
+            self.assertEqual(bus["env"]["CKBUS_OPERATOR_JWT"],
+                             str(rig / "data/cortexkit/nats-server/operator.jwt"))
+            self.assertEqual(bus["env"]["CKBUS_SYSTEM_ACCOUNT"], "DRY_RUN_SYSTEM_ACCOUNT")
+            self.assertIn("subc_rev=22ef7ec20620073b8118971508b42c4d3d07460e", HELPERS)
+
+    def test_bus_start_requires_generated_trust_and_exact_loopback_listeners(self):
+        with tempfile.TemporaryDirectory() as home:
+            rig = Path(home) / "Work/Projects/CortexKit-scratch/ckdev-flows"
+            nats = rig / "data/cortexkit/nats-server"
+            nats.mkdir(parents=True)
+            (nats / "operator.jwt").write_text("rig operator\n")
+            (nats / "system_account").write_text("A-rig\n")
+            conf = nats / "server.conf"
+            conf.write_text(
+                'listen: "127.0.0.1:8792"\nhttp: "127.0.0.1:8793"\n'
+                f'  store_dir: "{nats}/js"\noperator: "{nats}/operator.jwt"\n'
+                f'  dir: "{nats}/jwt"\n'
+            )
+            result = self.run_shell("guard_all_paths; require_bus_trust", home)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            conf.write_text('listen: "0.0.0.0:8792"\nhttp: "127.0.0.1:8793"\n')
+            result = self.run_shell("guard_all_paths; require_bus_trust", home)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("loopback client listener", result.stderr)
+
+    def test_bus_port_guard_covers_client_and_monitor(self):
+        with tempfile.TemporaryDirectory() as home:
+            result = self.run_shell('''
+port_listener() { if [ "$1" = 8793 ]; then printf '25910\n'; fi; }
+guard_port_free
+''', home)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("refusing: port 8793 is already taken by pid 25910", result.stderr)
+
+    def test_bus_readiness_uses_live_modules_and_health_status(self):
+        with tempfile.TemporaryDirectory() as home:
+            result = self.run_shell('''
+rig_ck() {
+  printf '%s\n' "$4" >> "$HOME/bus-modules"
+  printf '%s\n' '{"module":{"live":true},"health":{"status":"ok"}}'
+}
+wait_for_bus_ready
+/bin/cat "$HOME/bus-modules"
+''', home)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(result.stdout.splitlines()[-2:], ["nats-server", "ckbus"])
 
     def test_only_entorhinal_exposes_root_records_for_hire(self):
         with tempfile.TemporaryDirectory() as home:
