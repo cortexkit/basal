@@ -5,11 +5,11 @@ Entorhinal transport. Successful replies and the `review_too_large` error body
 are pretty-printed JSON with a final newline. Requests select the new mode with
 `"review": "compact/v2"`; the legacy sample omits that member.
 
-The board-tidy and remind-at packages are built from the repository's
-`templates/board-tidy` and `templates/remind-at` files using the catalog release
-generator's layout: exact
-`flow.js` bytes, a sorted `flow.json` whose id is mapped to Basal, and a `ck.json`
-with `files[]` hashes and `body.script: "flow.js"`.
+The board-tidy and remind-at packages use the exact published `flow.js` and
+canonical `flow.json` copies under `test-vectors/catalog-flow-view-v1/packages/`.
+The test reconstructs the release `ck.json` with its recorded source revision,
+member hashes, and envelope SHA-256, so later template edits cannot change these
+samples.
 
 - `cto-added.json`: board-tidy 5 (39,334 script bytes) and remind-at 6, both
   added and both present in request order. Neither the card nor either typed

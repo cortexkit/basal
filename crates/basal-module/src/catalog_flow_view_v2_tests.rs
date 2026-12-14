@@ -3,13 +3,6 @@ use super::*;
 use crate::ops::OpError;
 
 const VECTOR_DIRECTORY: &str = "catalog-flow-view-v2";
-const BOARD_TIDY: &str = "@cortexkit/flow-board-tidy";
-const REMIND_AT: &str = "@cortexkit/flow-remind-at";
-const BOARD_TIDY_SCRIPT: &str = include_str!("../../../templates/board-tidy/flow.js");
-const BOARD_TIDY_MANIFEST: &str = include_str!("../../../templates/board-tidy/manifest.json");
-const REMIND_AT_SCRIPT: &str = include_str!("../../../templates/remind-at/flow.js");
-const REMIND_AT_MANIFEST: &str = include_str!("../../../templates/remind-at/manifest.json");
-const TEMPLATE_REVISION: &str = "470dadfe6620f8e422524372ea657a29a97a6d71";
 
 fn vector(name: &str, reply: &Value) {
     flow_vector_for(VECTOR_DIRECTORY, name, reply);
@@ -21,59 +14,6 @@ fn error_vector(name: &str, error: &OpError) {
         value["detail"] = detail.clone();
     }
     vector(name, &value);
-}
-
-fn release_json(mut value: Value) -> String {
-    value.sort_all_objects();
-    let mut text = serde_json::to_string_pretty(&value).unwrap();
-    text.push('\n');
-    text
-}
-
-fn published_flow_package(fixture: &Fixture, flow_name: &str) -> Value {
-    // Match the catalog package generator: copy the script exactly, change only
-    // the manifest id, and name both members and their hashes in ck.json.
-    let (script, manifest) = match flow_name {
-        "board-tidy" => (BOARD_TIDY_SCRIPT, BOARD_TIDY_MANIFEST),
-        "remind-at" => (REMIND_AT_SCRIPT, REMIND_AT_MANIFEST),
-        _ => panic!("unknown template {flow_name}"),
-    };
-    let mut flow: Value = serde_json::from_str(manifest).unwrap();
-    let name = format!("@cortexkit/flow-{flow_name}");
-    let version = flow["version"].as_u64().unwrap();
-    flow["id"] = json!(wire::map_name(&name).unwrap());
-    let manifest = release_json(flow.clone());
-    let summary = flow["explanation"]
-        .as_str()
-        .unwrap()
-        .split_inclusive(". ")
-        .next()
-        .unwrap()
-        .trim();
-    let semver = format!("{version}.0.0");
-    let envelope = release_json(json!({
-        "schema":"ck-package/v1",
-        "name":name,
-        "version":semver,
-        "kind":"flow",
-        "summary":summary,
-        "license":"MIT",
-        "source":format!("https://github.com/cortexkit/basal/tree/{TEMPLATE_REVISION}/templates/{flow_name}"),
-        "requires":{"capabilities":[],"packages":{}},
-        "files":[
-            {"path":"flow.js","sha256":wire::sha256(script),"bytes":script.len()},
-            {"path":"flow.json","sha256":wire::sha256(&manifest),"bytes":manifest.len()}
-        ],
-        "body":{"manifest":"flow.json","script":"flow.js"}
-    }));
-    let archive = ustar(&[
-        ("ck.json", &envelope),
-        ("flow.json", &manifest),
-        ("flow.js", script),
-    ]);
-    let mut package = fixture.add_archive(&name, &semver, &envelope, archive);
-    package["status"] = json!("added");
-    package
 }
 
 fn prefrontal_fixture() -> Fixture {
@@ -133,8 +73,18 @@ fn assert_no_script(reply: &Value, scripts: &[&str]) {
 #[test]
 fn catalog_flow_view_compact_v2_cto_templates_and_legacy_samples() {
     let fixture = prefrontal_fixture();
-    let board_tidy = published_flow_package(&fixture, "board-tidy");
-    let remind_at = published_flow_package(&fixture, "remind-at");
+    let board_tidy = published_flow_package(
+        &fixture,
+        "board-tidy",
+        "bbb781dfef5cdab68d8b842711d4c03ed1b56c4a",
+        "d55666020c83d615325a4f5a35e6cf65b522c6d76c7500ef9dad78e6e6fe2026",
+    );
+    let remind_at = published_flow_package(
+        &fixture,
+        "remind-at",
+        "597054d26aa5f7878afb887f8e5858ee668c6a41",
+        "2620b0513e2e8c26e11f107b5e1500333586e7a33138f9b858fad98b2037beba",
+    );
     let packages = [board_tidy, remind_at];
     assert!(BOARD_TIDY_SCRIPT.len() > 39_000);
 
