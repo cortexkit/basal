@@ -36,6 +36,13 @@ name = "ckdev-repo-standin"
 path = "src/bin/ckdev-repo-standin.rs"
 test = true
 
+# Runs the rig's offline NATS operator-root ceremony. The root never leaves the
+# process; only ckdev-bus-trust and the pinned ckdev-bus touch the generated trust.
+[[bin]]
+name = "ckdev-bus-trust"
+path = "src/bin/ckdev-bus-trust.rs"
+test = true
+
 # Run by `script/flows-rig.sh test` against a started rig. `cargo test` builds
 # it but never runs it.
 [[bin]]
@@ -49,6 +56,9 @@ basal-host.workspace = true
 basal-proto.workspace = true
 async-trait.workspace = true
 blake3.workspace = true
+base64.workspace = true
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
 rusqlite.workspace = true
 rustls.workspace = true
 serde.workspace = true

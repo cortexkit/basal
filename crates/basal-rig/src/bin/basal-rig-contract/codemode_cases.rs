@@ -12,7 +12,10 @@ fn request(code: &str, key: &str) -> Value {
 fn cpu_exhausted(reply: &Reply) -> bool {
     reply.as_ref().is_ok_and(|v| {
         v["structuredContent"]["status"] == "budget_exhausted:js_cpu"
+            && v["structuredContent"]["budget"] == "js_cpu"
             && v["structuredContent"]["error"]["code"] == "budget_exhausted:js_cpu"
+            && v["isError"] == true
+            && v["errorCode"] == "budget_exhausted"
     })
 }
 
@@ -159,16 +162,25 @@ mod tests {
 
     #[test]
     fn cpu_budget_requires_matching_terminal_status_and_error() {
-        assert!(cpu_exhausted(&Ok(
-            json!({"structuredContent":{"status":"budget_exhausted:js_cpu","error":{"code":"budget_exhausted:js_cpu"}}})
-        )));
-        for wrong in [
-            json!({"structuredContent":{"status":"completed","error":{"code":"budget_exhausted:js_cpu"}}}),
-            json!({"structuredContent":{"status":"budget_exhausted:memory","error":{"code":"budget_exhausted:memory"}}}),
-            json!({"structuredContent":{"status":"budget_exhausted:js_cpu"}}),
-            json!({"structuredContent":{"status":"budget_exhausted:js_cpu","error":{"code":"budget_exhausted:wall"}}}),
+        let reply = json!({
+            "isError":true,"errorCode":"budget_exhausted",
+            "structuredContent":{"status":"budget_exhausted:js_cpu","budget":"js_cpu",
+                "error":{"code":"budget_exhausted:js_cpu"}}
+        });
+        assert!(cpu_exhausted(&Ok(reply.clone())));
+        for (path, value) in [
+            ("/structuredContent/status", json!("completed")),
+            ("/structuredContent/budget", json!("memory")),
+            (
+                "/structuredContent/error/code",
+                json!("budget_exhausted:wall"),
+            ),
+            ("/errorCode", json!("budget_exhausted:js_cpu")),
+            ("/isError", json!(false)),
         ] {
-            assert!(!cpu_exhausted(&Ok(wrong)));
+            let mut wrong = reply.clone();
+            *wrong.pointer_mut(path).unwrap() = value;
+            assert!(!cpu_exhausted(&Ok(wrong)), "{path}");
         }
     }
 

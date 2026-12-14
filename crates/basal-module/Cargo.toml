@@ -22,10 +22,9 @@ required-features = ["test-support"]
 
 [features]
 test-support = ["basal-core/test-support", "basal-host/test-support"]
-# Compiles the one-shot kill switch (`src/rig_kill.rs`) into ck-basal. Only
-# script/flows-rig.sh turns it on, for the ckdev-flows rig's own binary; a
-# production build never does.
-rig-kill-hook = ["basal-host/rig-kill-hook"]
+# Compiles the crash switch and run evidence into the rig's own ck-basal.
+# Production builds never enable it.
+rig-kill-hook = ["basal-host/rig-kill-hook", "basal-core/test-support"]
 
 [dependencies]
 basal-core.workspace = true

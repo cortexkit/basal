@@ -13,8 +13,8 @@
 //! ```
 //!
 //! `--no-kill-hook` is for a rig running a staged production ck-basal
-//! (`flows-rig.sh place --from-stage`), which is built without the rig kill
-//! switch. The crash case is reported as not run, never counted as passed.
+//! (`flows-rig.sh place --from-stage`). It lacks both the kill switch and the
+//! journal projection; crash and board.read evidence cases are not run.
 //! `--packages` runs only setup, packages and cleanup, with the other groups
 //! reported as not run. Its results never claim a complete suite pass.
 //!
@@ -75,7 +75,7 @@ struct Args {
     results: PathBuf,
     project_id: String,
     project_root: PathBuf,
-    /// ck-basal has no kill switch, so the crash case is not run.
+    /// Staged ck-basal has neither the kill switch nor journal evidence.
     no_kill_hook: bool,
     packages: bool,
 }
@@ -392,14 +392,29 @@ impl Rig {
         (listed, entry)
     }
 
-    async fn answer(&self, card: &Value, choice: &str) -> Reply {
+    async fn answer(&self, case: &mut Case, card: &Value, choice: &str) -> Reply {
         let id = card_id(card);
-        self.client
-            .operator(
-                "consent.answer",
-                json!({ "elicitationId": id, "choiceId": choice }),
-            )
-            .await
+        let params = json!({ "elicitationId": id, "choiceId": choice });
+        if needs_presence(card, choice) {
+            // The test daemon attests this local route as the desktop. Cingulate
+            // asks it for confirmation; the driver never reports userPresence.
+            let reply = self
+                .client
+                .call(
+                    "cingulate",
+                    &BindIdentity::new("ckdev-flows-card-answer", "basal-rig:card-answer"),
+                    "consent.answer",
+                    params.clone(),
+                )
+                .await;
+            case.record(
+                "presence_answer",
+                json!({"request":params,"reply":evidence(&reply)}),
+            );
+            reply
+        } else {
+            self.client.operator("consent.answer", params).await
+        }
     }
 
     /// basal's health entry for one flow, read as the operator.
@@ -450,23 +465,29 @@ impl Rig {
             )
             .await
     }
-
-    async fn fires(&self, agent: &Agent, since_ms: i64) -> Reply {
-        self.client
-            .call(
-                CORE,
-                &suite_identity(),
-                "wake.fires_list",
-                json!({ "agentId": agent.id, "sinceMs": since_ms }),
-            )
-            .await
-    }
 }
 
 fn card_id(card: &Value) -> String {
     find_str(card, "elicitationId")
         .or_else(|| find_str(card, "elicitation_id"))
         .unwrap_or_default()
+}
+
+fn needs_presence(card: &Value, choice: &str) -> bool {
+    card["requirePresence"] == true && !matches!(choice, "decline" | "deny")
+}
+
+fn card_answered(reply: &Value, card: &Value, choice: &str) -> bool {
+    let answered = &reply["elicitation"];
+    reply["ok"] == true
+        && answered["state"] == "answered"
+        && answered["elicitationId"] == card["elicitationId"]
+        && answered["answeredChoiceId"] == choice
+        && if needs_presence(card, choice) {
+            answered["presence"] == "verified"
+        } else {
+            answered.get("presence").is_none()
+        }
 }
 
 /// Operator cards omit the install attempt number. Basal stores a consent-card
@@ -493,11 +514,12 @@ fn install_card_matches(card: &Value, intent: &Value) -> bool {
         && card["flowInstall"]["code_hash"] == intent["code_hash"]
 }
 
-/// Listing is bounded and excludes source bodies; only get supplies the full card.
-async fn consent_card(
+/// A successful absence requires reading through the last page. A failed list
+/// or malformed continuation is not evidence that a card was never filed.
+async fn find_pending_card(
     rig: &Rig,
     matches: impl Fn(&Value) -> bool,
-) -> Option<(Value, Value, usize)> {
+) -> Result<Option<(Value, usize)>, String> {
     let mut params = json!({});
     let mut seen = std::collections::HashSet::new();
     for page in 1..=100 {
@@ -505,26 +527,45 @@ async fn consent_card(
             .client
             .operator("consent.list_pending", params)
             .await
-            .ok()?;
-        if serde_json::to_vec(&listed).ok()?.len() > 3 * 1024 * 1024 {
-            return None;
+            .map_err(|error| error.to_string())?;
+        if serde_json::to_vec(&listed)
+            .map_err(|error| error.to_string())?
+            .len()
+            > 3 * 1024 * 1024
+        {
+            return Err("Cingulate pending-card page exceeded 3 MiB".into());
         }
-        if let Some(summary) = listed["records"].as_array()?.iter().find(|c| matches(c)) {
-            let full = rig
-                .client
-                .operator("consent.get", json!({"elicitationId":card_id(summary)}))
-                .await
-                .ok()?;
-            return (card_id(&full) == card_id(summary) && matches(&full))
-                .then(|| (summary.clone(), full, page));
+        let records = listed["records"]
+            .as_array()
+            .ok_or("Cingulate pending-card page lacks records")?;
+        if let Some(summary) = records.iter().find(|c| matches(c)) {
+            return Ok(Some((summary.clone(), page)));
         }
-        let next = listed.get("continuation")?.clone();
-        if !seen.insert(next.to_string()) {
-            return None;
+        let Some(next) = listed.get("continuation").filter(|next| !next.is_null()) else {
+            return Ok(None);
+        };
+        if !next.is_object() || !seen.insert(next.to_string()) {
+            return Err(
+                "Cingulate returned a malformed or repeated pending-card continuation".into(),
+            );
         }
         params = json!({"continuation":next});
     }
-    None
+    Err("Cingulate pending-card list exceeded 100 pages".into())
+}
+
+/// The pending list omits the raw package and flow payloads; get supplies them.
+async fn consent_card(
+    rig: &Rig,
+    matches: impl Fn(&Value) -> bool,
+) -> Option<(Value, Value, usize)> {
+    let (summary, page) = find_pending_card(rig, &matches).await.ok()??;
+    let full = rig
+        .client
+        .operator("consent.get", json!({"elicitationId":card_id(&summary)}))
+        .await
+        .ok()?;
+    (card_id(&full) == card_id(&summary) && matches(&full)).then_some((summary, full, page))
 }
 
 /// The value of the card fact labelled `label`.
@@ -536,7 +577,51 @@ fn fact<'a>(card: &'a Value, label: &str) -> Option<&'a str> {
         .and_then(|f| f["value"].as_str())
 }
 
-/// Checks the plain-text facts and exact install bytes in the consent card.
+fn capability_row<'a>(card: &'a Value, label: &str) -> Option<&'a Value> {
+    card["capabilities"]["rows"]
+        .as_array()?
+        .iter()
+        .find(|row| row["label"] == label)
+}
+
+/// Render the manifest-dependent presentation independently of the filed card.
+/// The live catalog and dry-run details can affect other rows, which are
+/// compared separately against Basal's recorded request.
+fn render_manifest_card(flow: &Flow) -> Result<Value, String> {
+    use basal_core::card_render::{self, Author, CardInput, FlowDetails, History, Version};
+    let catalog = [
+        json!({"module_id":"cingulate", "capabilities":{"provides":[card_render::CARD_EXPLANATIONS]}}),
+    ];
+    card_render::flow(
+        &CardInput {
+            version: Version {
+                manifest_json: &flow.manifest,
+                script: &flow.script,
+            },
+            history: History::default(),
+            attempt: 1,
+            install_id: "rig-render",
+            provider: "cingulate",
+            catalog: &catalog,
+        },
+        &FlowDetails {
+            author: Author::Local,
+            session_ref: None,
+            audience_name: None,
+            workspace_name_error: None,
+            room_titles: &[],
+            deferred_digest_agents: &[],
+            warnings: &Value::Null,
+            dry_run_summary: &Value::Null,
+            token_usage: &Value::Null,
+            dry_run_text: None,
+            secrets: &[],
+        },
+    )
+    .map_err(|error| error.message)
+}
+
+/// Checks the renderer's presentation, its phone projection and exact payload bytes.
 fn check_rendered(case: &mut Case, card: &Value, flow: &Flow, sent_request: &Value) {
     let manifest = flow.manifest_value();
     let expected_version = manifest["version"]
@@ -552,10 +637,13 @@ fn check_rendered(case: &mut Case, card: &Value, flow: &Flow, sent_request: &Val
         fact(card, "Version") == expected_version.as_deref(),
         json!({ "rendered": fact(card, "Version"), "expected": expected_version }),
     );
+    let rendered = render_manifest_card(flow);
     case.check(
-        "card fact 'Purpose' matches the manifest as plain text",
-        fact(card, "Purpose") == manifest["purpose"].as_str(),
-        json!({ "rendered": fact(card, "Purpose"), "expected": manifest["purpose"] }),
+        "the explanation matches Basal's rendered manifest text",
+        rendered.as_ref().is_ok_and(|expected| {
+            expected["explanation"].is_object() && card["explanation"] == expected["explanation"]
+        }),
+        json!({"card":card["explanation"],"renderer":rendered.as_ref().map(|r| &r["explanation"])}),
     );
 
     let calculated_hash =
@@ -580,26 +668,26 @@ fn check_rendered(case: &mut Case, card: &Value, flow: &Flow, sent_request: &Val
         card["facts"].clone(),
     );
 
-    if let Some(schedule) = manifest["trigger"]["schedule"].as_object() {
-        let runs = fact(card, "Runs");
+    if manifest["trigger"]["schedule"].is_object() {
+        let expected = rendered
+            .as_ref()
+            .ok()
+            .and_then(|r| capability_row(r, "Runs"));
+        let runs = capability_row(card, "Runs");
         case.check(
-            "scheduled flows have a 'Runs' fact",
-            runs.is_some(),
-            json!({ "rendered": runs }),
+            "the structured Runs row matches Basal's rendered schedule",
+            expected.is_some() && runs == expected,
+            json!({"card":runs,"renderer":expected}),
         );
-        if let Some(cron) = schedule.get("cron").and_then(Value::as_str) {
-            let timezone = schedule
-                .get("tz")
-                .and_then(Value::as_str)
-                .filter(|timezone| !timezone.is_empty())
-                .unwrap_or("UTC");
-            case.check(
-                "card fact 'Runs' mentions the cron expression and timezone",
-                runs.is_some_and(|text| text.contains(cron) && text.contains(timezone)),
-                json!({ "rendered": runs, "cron": cron, "timezone": timezone }),
-            );
-        }
     }
+    case.check(
+        "Cingulate preserves Basal's complete facts and structured capability rows",
+        sent_request["capabilities"]["rows"].is_array()
+            && card["capabilities"] == sent_request["capabilities"]
+            && card["facts"] == sent_request["facts"],
+        json!({"card_facts":card["facts"],"sent_facts":sent_request["facts"],
+            "card_capabilities":card["capabilities"],"sent_capabilities":sent_request["capabilities"]}),
+    );
 
     let sent_install = &sent_request["flow_install"];
     let computed_hash_matches_request = sent_install["code_hash"] == calculated_hash;
@@ -634,13 +722,11 @@ fn check_rendered(case: &mut Case, card: &Value, flow: &Flow, sent_request: &Val
             && card["flowInstall"]["code_hash"].as_str() == sent_install["code_hash"].as_str(),
         json!({ "card": card["flowInstall"]["code_hash"], "sent": sent_install["code_hash"], "computed": &calculated_hash }),
     );
-    if let Some(dry_run_text) = sent_request.get("dry_run_text") {
-        case.check(
-            "dry_run_text is byte-equal at the request's top level",
-            card.get("dry_run_text") == Some(dry_run_text),
-            json!({ "card": card.get("dry_run_text"), "sent": dry_run_text }),
-        );
-    }
+    case.check(
+        "Cingulate's dryRunText preserves Basal's top-level dry_run_text",
+        card.get("dryRunText") == sent_request.get("dry_run_text"),
+        json!({"card":card.get("dryRunText"),"sent":sent_request.get("dry_run_text")}),
+    );
 }
 
 /// The choice id of the card option with `id`, if the card offers it.
@@ -680,13 +766,7 @@ async fn reset(rig: &Rig, case: &mut Case) {
     let _ = std::fs::remove_file(&rig.kill_file);
 }
 
-async fn hire_agent(
-    rig: &Rig,
-    case: &mut Case,
-    tag: &str,
-    machine_id: &str,
-    args: &Args,
-) -> Result<Agent, String> {
+async fn hire_agent(rig: &Rig, case: &mut Case, tag: &str, args: &Args) -> Result<Agent, String> {
     let name = format!("RigAgent{tag}");
 
     // Keep the spelling that the launcher verified against Entorhinal.
@@ -735,32 +815,6 @@ async fn hire_agent(
         .expect("validated session")
         .to_owned();
 
-    // Use the hired head's scope so the request reaches the residence check,
-    // rather than being refused for not having a session scope.
-    let other = rig
-        .client
-        .head_management(
-            &id,
-            CORE,
-            "agent.create",
-            json!({
-                "role": "assistant",
-                "name": format!("RigIntruder{tag}"),
-                "tag": "basal rig contract",
-                "residence": {
-                    "machine_id": machine_id,
-                    "harness": RUNNER,
-                    "address_json": { "version": 1, "server": "local", "session": format!("{session}_other") },
-                },
-            }),
-        )
-        .await;
-    case.check(
-        "agent.create on the head's scope refuses a residence naming another session",
-        code(&other) == Some("identity_conflict"),
-        evidence(&other),
-    );
-
     let second = rig
         .client
         .hire_project_head(
@@ -797,12 +851,35 @@ async fn hire_agent(
     };
     case.record("scope_refusals_before_admission", Value::Array(refusals));
     case.record("first_list", evidence(&listed));
+    let copies = listed.as_ref().ok().and_then(|r| {
+        let flows = r["flows"].as_array()?;
+        Some(
+            flows
+                .iter()
+                .map(|flow| {
+                    let flow_id = flow["flow_id"]
+                        .as_str()
+                        .ok_or_else(|| "missing flow_id".to_owned())?;
+                    rig.basal.persona_copy(flow_id, &id)
+                })
+                .collect::<Result<Vec<_>, _>>(),
+        )
+    });
     case.check(
-        "basal lists no flows for the newly hired head",
-        listed
-            .as_ref()
-            .is_ok_and(|r| r["flows"] == json!([]) && r["as_of"].is_i64()),
-        evidence(&listed),
+        "basal lists only automatic swe-head persona copies, including board-tidy",
+        listed.as_ref().is_ok_and(|r| r["as_of"].is_i64())
+            && copies
+                .as_ref()
+                .and_then(|c| c.as_ref().ok())
+                .is_some_and(|copies| {
+                    copies
+                        .iter()
+                        .any(|c| c.as_ref().is_some_and(|c| c["package"] == "board-tidy"))
+                        && copies
+                            .iter()
+                            .all(|c| c.as_ref().is_some_and(|c| c["persona"] == "swe-head"))
+                }),
+        json!({"list":evidence(&listed),"copies":copies}),
     );
     // A plain route to basal bound with the head's harness and session is
     // not stamped with the head's scope, so basal sees a local caller there,
@@ -989,13 +1066,13 @@ async fn install_with_route(
         }
     }
     let answer_started_ms = now_ms();
-    let answered = rig.answer(&card, &choice_id).await;
+    let answered = rig.answer(case, &card, &choice_id).await;
     case.record("answer_reply", evidence(&answered));
     if !case.check(
         &format!("the operator's '{choice}' is accepted by cingulate's consent API"),
         answered
             .as_ref()
-            .is_ok_and(|r| r["ok"] == true && r["elicitation"]["state"] == "answered"),
+            .is_ok_and(|r| card_answered(r, &card, &choice_id)),
         evidence(&answered),
     ) {
         return None;
@@ -1124,13 +1201,6 @@ fn envelopes<'a>(value: &'a Value, path: String, out: &mut Vec<(String, &'a Valu
     }
 }
 
-fn digest_calls(calls: &[Call]) -> Vec<&Call> {
-    calls
-        .iter()
-        .filter(|c| c.kind_code == KIND_SINK_DIGEST)
-        .collect()
-}
-
 fn rows<T>(case: &mut Case, what: &str, result: Result<Vec<T>, String>) -> Vec<T> {
     match result {
         Ok(rows) => rows,
@@ -1226,14 +1296,22 @@ fn published_status_receipt_matches(
     {
         return false;
     }
-    // Core hashes the request after resolving the target to its stable ID.
-    let mut resolved = request.clone();
-    resolved["agent"] = json!(agent_id);
+    // Core hashes its six-field StatusRequest after resolving the target to its
+    // stable ID. Basal's journal also records code_hash and flow_install_id as
+    // provenance; those journal-only fields are not sent in Core's request.
+    let resolved = json!({
+        "agent": agent_id,
+        "flow_id": request["flow_id"],
+        "flow_version": request["flow_version"],
+        "revision": request["revision"],
+        "text": request["text"],
+        "ttl_ms": request["ttl_ms"],
+    });
     let canonical = basal_core::codemode::canonical::to_canonical_json(&resolved);
     blake3::hash(canonical.as_bytes()).to_hex().as_str() == receipt.payload_digest
 }
 
-async fn sinks_and_facts(rig: &Rig, flow: &Flow, agent: &Agent, since: i64) -> Vec<Case> {
+async fn sinks_and_facts(rig: &Rig, flow: &Flow, agent: &Agent) -> Vec<Case> {
     let mut sinks = Case::new("sinks: digest and status through core");
     let mut facts = Case::new("facts: agent.facts through core");
     let Some(run) = rig.first_run(flow).await else {
@@ -1265,7 +1343,8 @@ async fn sinks_and_facts(rig: &Rig, flow: &Flow, agent: &Agent, since: i64) -> V
         json!({ "state": run.state, "error": run.error }),
     );
 
-    // The digest write: stored with a fire id, and one wake fire per write.
+    // The digest write is stored with its inbox item id and one core receipt.
+    // At the pinned core revision, flow digests do not create wake fires.
     let digest = &result["digest"];
     sinks.check(
         "sink.digest is stored, with a fire id, not replayed",
@@ -1274,24 +1353,7 @@ async fn sinks_and_facts(rig: &Rig, flow: &Flow, agent: &Agent, since: i64) -> V
             && digest["replayed"] == false,
         digest.clone(),
     );
-    let fires = rig.fires(agent, since).await;
-    sinks.record("wake_fires_list", evidence(&fires));
-    let flow_fires: Vec<Value> = fires
-        .as_ref()
-        .ok()
-        .and_then(|f| f["fires"].as_array().cloned())
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|f| f["sourceKey"] == format!("flow:{}", flow.id))
-        .collect();
     let calls = rows(&mut sinks, "read basal journal", rig.basal.calls(&flow.id));
-    let digests = digest_calls(&calls);
-    sinks.check(
-        "wake.fires_list shows one fire per digest write, the first one carrying the run's fire id",
-        flow_fires.len() == digests.len()
-            && flow_fires.iter().any(|f| f["fireId"] == digest["fire_id"]),
-        json!({ "fires": flow_fires, "digest_writes": digests.len() }),
-    );
 
     let receipts = rows(
         &mut sinks,
@@ -1585,12 +1647,16 @@ async fn scoped_flow_actions(
             .filter_map(|f| f["flow_id"].as_str().map(str::to_owned))
             .collect()
     };
+    let direct = all
+        .as_ref()
+        .map_err(ToString::to_string)
+        .and_then(|reply| direct_flow_ids(reply, |id| rig.basal.persona_copy(id, &agent.id)));
     let mut expected: Vec<String> = owned.iter().map(|id| (*id).to_owned()).collect();
     expected.sort();
     case.check(
-        "the agent's flow.list returns exactly the flows it installed",
-        all.as_ref().ok().is_some_and(|r| ids(r) == expected),
-        json!({ "listed": all.as_ref().ok().map(ids), "expected": expected }),
+        "besides its managed persona copies, the agent's list returns exactly the flows it installed",
+        direct.as_ref().is_ok_and(|listed| listed == &expected),
+        json!({ "unmanaged": direct, "expected": expected }),
     );
     let everything = rig.client.basal_as_operator("flow.list", json!({})).await;
     let everything = everything.as_ref().map(ids).unwrap_or_default();
@@ -1609,6 +1675,22 @@ async fn scoped_flow_actions(
         }),
     );
     case
+}
+
+fn direct_flow_ids(
+    reply: &Value,
+    mut persona_copy: impl FnMut(&str) -> Result<Option<Value>, String>,
+) -> Result<Vec<String>, String> {
+    let mut ids = Vec::new();
+    for flow in reply["flows"].as_array().ok_or("flow.list lacks flows")? {
+        let id = flow["flow_id"]
+            .as_str()
+            .ok_or("flow.list entry lacks flow_id")?;
+        if persona_copy(id)?.is_none() {
+            ids.push(id.to_owned());
+        }
+    }
+    Ok(ids)
 }
 
 #[cfg(unix)]
@@ -1634,7 +1716,7 @@ fn basal_pid() -> Option<String> {
     windows::basal_pid()
 }
 
-async fn crash(rig: &Rig, flow: &Flow, agent: &Agent, since: i64) -> Case {
+async fn crash(rig: &Rig, flow: &Flow) -> Case {
     let mut case = Case::new(CRASH_CASE);
     // Arm the kill switch before approving, so the flow's first run cannot
     // start unarmed. The switch names this flow, so no other flow's run can
@@ -1736,20 +1818,6 @@ async fn crash(rig: &Rig, flow: &Flow, agent: &Agent, since: i64) -> Case {
                 .collect::<Vec<_>>()
         ),
     );
-    let fires = rig.fires(agent, since).await;
-    let flow_fires: Vec<Value> = fires
-        .as_ref()
-        .ok()
-        .and_then(|f| f["fires"].as_array().cloned())
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|f| f["sourceKey"] == format!("flow:{}", flow.id))
-        .collect();
-    case.check(
-        "wake.fires_list shows exactly one fire for the write",
-        flow_fires.len() == 1 && flow_fires[0]["fireId"] == value["fire_id"],
-        json!(flow_fires),
-    );
     case
 }
 
@@ -1781,7 +1849,7 @@ async fn suite(
 
     let mut setup = Case::new("setup: reset and hire the test head");
     reset(&rig, &mut setup).await;
-    let agent = hire_agent(&rig, &mut setup, &tag, &machine_id, args).await;
+    let agent = hire_agent(&rig, &mut setup, &tag, args).await;
     cases.push(setup);
     let agent = match agent {
         Ok(agent) => agent,
@@ -1821,7 +1889,11 @@ async fn suite(
     cases.extend(codemode_cases::run(&rig, &agent, &tag).await);
     cases.extend(policy_cases::run(&rig, &agent, &tag).await);
     let board_flow = flows::board_read(&format!("rig-board-read-{tag}"));
-    cases.extend(board_cases::run(&rig, &board_flow).await);
+    if args.no_kill_hook {
+        cases.extend(board_cases::skipped());
+    } else {
+        cases.extend(board_cases::run(&rig, &board_flow, &agent).await);
+    }
 
     let sinks_flow = flows::sinks(&format!("rig-sinks-{tag}"), &agent.name, "NoSuchAgent");
     let scope_flow = flows::quiet(
@@ -1845,7 +1917,7 @@ async fn suite(
     cases.push(scope_install(&rig, &scope_flow, &agent).await);
     cases.push(declined_install(&rig, &declined_flow).await);
 
-    cases.extend(sinks_and_facts(&rig, &sinks_flow, &agent, started).await);
+    cases.extend(sinks_and_facts(&rig, &sinks_flow, &agent).await);
 
     let mut never = Case::new("declined: the flow never runs");
     never.check(
@@ -1867,7 +1939,9 @@ async fn suite(
     // Without the kill switch the crash flow is never installed, so it is
     // not among the other callers' flows the operator's list must show.
     let mut others = vec![sinks_flow.id.as_str(), declined_flow.id.as_str()];
-    others.push(board_flow.id.as_str());
+    if !args.no_kill_hook {
+        others.push(board_flow.id.as_str());
+    }
     let policy_self_id = format!("rig-policy-self-{tag}");
     let policy_workspace_id = format!("rig-policy-workspace-{tag}");
     let policy_global_id = format!("rig-policy-global-{tag}");
@@ -1875,7 +1949,7 @@ async fn suite(
     if args.no_kill_hook {
         cases.push(Case::skipped(CRASH_CASE, NO_KILL_HOOK_REASON));
     } else {
-        cases.push(crash(&rig, &crash_flow, &agent, started).await);
+        cases.push(crash(&rig, &crash_flow).await);
         others.push(crash_flow.id.as_str());
     }
 

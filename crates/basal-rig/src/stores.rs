@@ -160,6 +160,29 @@ pub struct Call {
 }
 
 impl BasalStore {
+    /// Resolve a package's local card ID to the provider's answerable ID and
+    /// read the decision for that same immutable version.
+    pub fn package_card(
+        &self,
+        package: &str,
+        version: i64,
+        card_id: &str,
+        code_hash: &str,
+    ) -> Result<Option<Value>, String> {
+        let c = open(&self.path)?;
+        c.query_row(
+            "SELECT c.provider,c.request_id,c.state,c.decided_at,a.state,a.approval_kind,a.approval_ref
+             FROM package_cards c JOIN package_approvals a USING(package,version)
+             WHERE c.package=?1 AND c.version=?2 AND c.card_id=?3
+               AND lower(hex(c.code_hash))=?4 AND c.code_hash=a.code_hash",
+            params![package, version, card_id, code_hash],
+            |r| Ok(json!({"provider":r.get::<_,Option<String>>(0)?,
+                "elicitation_id":r.get::<_,Option<String>>(1)?,"card_state":r.get::<_,String>(2)?,
+                "decided_at_ms":r.get::<_,Option<i64>>(3)?,"package_state":r.get::<_,String>(4)?,
+                "approval_kind":r.get::<_,Option<String>>(5)?,"approval_ref":r.get::<_,Option<String>>(6)?})),
+        ).optional().map_err(|e| e.to_string())
+    }
+
     /// The persisted filing request and the provider-issued ID for this attempt.
     pub fn install_card(
         &self,
@@ -254,6 +277,18 @@ impl BasalStore {
         c.query_row("SELECT r.run_id,r.agent_id,r.status FROM codemode_runs r JOIN codemode_tool_calls t ON t.run_id=r.run_id WHERE t.call_key=?1", [call_key], |r| Ok(json!({
             "run_id":r.get::<_, String>(0)?, "agent_id":r.get::<_, String>(1)?, "status":r.get::<_, String>(2)?
         }))).optional().map_err(|e| e.to_string())
+    }
+
+    /// The tool list omits the persona manager; verify it in the read-only store.
+    pub fn persona_copy(&self, flow_id: &str, agent_id: &str) -> Result<Option<Value>, String> {
+        let c = open(&self.path)?;
+        c.query_row(
+            "SELECT persona_id,package FROM flows WHERE flow_id=?1 AND owner=?2 AND persona_id IS NOT NULL AND package IS NOT NULL",
+            params![flow_id, agent_id],
+            |r| Ok(json!({"persona":r.get::<_, String>(0)?,"package":r.get::<_, String>(1)?})),
+        )
+        .optional()
+        .map_err(|e| e.to_string())
     }
 
     /// Join generations on the flow's stored package and owner: the counter is

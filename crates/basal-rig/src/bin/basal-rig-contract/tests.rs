@@ -7,6 +7,30 @@ fn refused(code: &str, message: &str) -> Refusal {
     }
 }
 
+#[test]
+fn card_answers_bind_verified_presence_to_the_exact_choice() {
+    let card = json!({"elicitationId":"el_1","requirePresence":true});
+    let mut reply = json!({"ok":true,"elicitation":{
+        "elicitationId":"el_1","state":"answered","answeredChoiceId":"allow",
+        "presence":"verified"
+    }});
+    assert!(card_answered(&reply, &card, "allow"));
+    assert!(!card_answered(&reply, &card, "approve"));
+    reply["elicitation"]["elicitationId"] = json!("el_other");
+    assert!(!card_answered(&reply, &card, "allow"));
+    reply["elicitation"]["elicitationId"] = json!("el_1");
+    reply["elicitation"]
+        .as_object_mut()
+        .unwrap()
+        .remove("presence");
+    assert!(!card_answered(&reply, &card, "allow"));
+    for choice in ["decline", "deny"] {
+        assert!(!needs_presence(&card, choice));
+        reply["elicitation"]["answeredChoiceId"] = json!(choice);
+        assert!(card_answered(&reply, &card, choice));
+    }
+}
+
 #[tokio::test]
 async fn hire_retries_bind_busy_but_keeps_placement_taken() {
     let conflict = refused("placement_taken", "the project already has a head");
@@ -137,19 +161,22 @@ fn install_card_matching_uses_the_exact_intent_not_the_latest_pending_card() {
 }
 
 #[test]
-fn install_card_checks_match_cingulate_request_fixture() {
-    let request: Value = serde_json::from_str(include_str!(
-        "../../../tests/fixtures/flow-install-card-request.json"
+fn install_card_checks_match_v18_rendered_request_and_phone_projection() {
+    let vector: Value = serde_json::from_str(include_str!(
+        "../../../../../test-vectors/basal-flow-install-cards-v1.8/net.json"
     ))
     .unwrap();
-    // Cingulate records the request in snake_case but serves the live card in camelCase.
+    let request = &vector["params"];
+    // The pinned sample is Basal's outbound request; the two card fields use
+    // camelCase on Cingulate's phone read path.
     let mut card = request.clone();
-    let install_payload = card
-        .as_object_mut()
-        .unwrap()
-        .remove("flow_install")
-        .unwrap();
-    card["flowInstall"] = install_payload;
+    for (outbound, served) in [
+        ("flow_install", "flowInstall"),
+        ("dry_run_text", "dryRunText"),
+    ] {
+        let payload = card.as_object_mut().unwrap().remove(outbound).unwrap();
+        card[served] = payload;
+    }
     let install = &request["flow_install"];
     let flow = Flow {
         id: install["flow_id"].as_str().unwrap().into(),
@@ -171,7 +198,7 @@ fn install_card_checks_match_cingulate_request_fixture() {
     );
 
     let mut case = Case::new("install card request fixture");
-    check_rendered(&mut case, &card, &flow, &request);
+    check_rendered(&mut case, &card, &flow, request);
     assert!(case.passed(), "{:#?}", case.to_json());
 
     let failed_check = |case: &Case, name: &str| {
@@ -187,7 +214,7 @@ fn install_card_checks_match_cingulate_request_fixture() {
         .find(|fact| fact["label"] == "Flow")
         .unwrap()["value"] = json!("different-flow");
     let mut wrong_flow_case = Case::new("wrong flow fact");
-    check_rendered(&mut wrong_flow_case, &wrong_flow, &flow, &request);
+    check_rendered(&mut wrong_flow_case, &wrong_flow, &flow, request);
     assert!(failed_check(
         &wrong_flow_case,
         "card fact 'Flow' matches the manifest as plain text"
@@ -196,7 +223,7 @@ fn install_card_checks_match_cingulate_request_fixture() {
     let mut changed_source = card.clone();
     changed_source["source"]["text"] = json!("return 42; ");
     let mut changed_source_case = Case::new("changed source text");
-    check_rendered(&mut changed_source_case, &changed_source, &flow, &request);
+    check_rendered(&mut changed_source_case, &changed_source, &flow, request);
     assert!(failed_check(
         &changed_source_case,
         "source.text is byte-equal to the script basal sent"
@@ -208,25 +235,58 @@ fn install_card_checks_match_cingulate_request_fixture() {
         "value": "not stated"
     }));
     let mut placeholder_case = Case::new("fact without a value");
-    check_rendered(&mut placeholder_case, &placeholder, &flow, &request);
+    check_rendered(&mut placeholder_case, &placeholder, &flow, request);
     assert!(failed_check(
         &placeholder_case,
         "facts without a value are omitted instead of shown as a placeholder"
     ));
 
     let mut changed_dry_run_text = card.clone();
-    changed_dry_run_text["dry_run_text"]["summary"] = json!("different by one byte ");
+    changed_dry_run_text["dryRunText"]["summary"] = json!("different by one byte ");
     let mut changed_dry_run_case = Case::new("changed dry-run text");
     check_rendered(
         &mut changed_dry_run_case,
         &changed_dry_run_text,
         &flow,
-        &request,
+        request,
     );
     assert!(failed_check(
         &changed_dry_run_case,
-        "dry_run_text is byte-equal at the request's top level"
+        "Cingulate's dryRunText preserves Basal's top-level dry_run_text"
     ));
+
+    let mut changed_schedule = card.clone();
+    changed_schedule["capabilities"]["rows"][0]["value"] = json!("Every day");
+    let mut changed_schedule_case = Case::new("changed schedule row");
+    check_rendered(
+        &mut changed_schedule_case,
+        &changed_schedule,
+        &flow,
+        request,
+    );
+    assert!(failed_check(
+        &changed_schedule_case,
+        "the structured Runs row matches Basal's rendered schedule"
+    ));
+
+    let mut changed_grant = card.clone();
+    changed_grant["capabilities"]["rows"][3]["value"] = json!("elsewhere.example");
+    let mut changed_grant_case = Case::new("changed built-in grant row");
+    check_rendered(&mut changed_grant_case, &changed_grant, &flow, request);
+    assert!(failed_check(
+        &changed_grant_case,
+        "Cingulate preserves Basal's complete facts and structured capability rows"
+    ));
+}
+
+#[test]
+fn direct_flow_list_excludes_only_verified_persona_copies() {
+    let listed = json!({"flows":[{"flow_id":"managed"},{"flow_id":"installed"}]});
+    let ids = direct_flow_ids(&listed, |id| {
+        Ok((id == "managed").then(|| json!({"persona":"swe-head"})))
+    });
+    assert_eq!(ids, Ok(vec!["installed".into()]));
+    assert!(direct_flow_ids(&listed, |_| Err("store unavailable".into())).is_err());
 }
 
 #[test]
@@ -390,6 +450,43 @@ fn published_status_receipt_binds_the_exact_text_and_reply() {
             "agent-1"
         ));
     }
+}
+
+#[test]
+fn status_receipt_digest_excludes_journal_only_provenance() {
+    let request = json!({
+        "agent":"RigAgent72420f73",
+        "code_hash":"600b3039f4800051a6a2aa69428bb7eed4d03b213acd95b61d1bc16eff15cf0d",
+        "flow_id":"rig-sinks-72420f73",
+        "flow_install_id":"885b30c7b72dea89441451e549df2f7b",
+        "flow_version":1,
+        "revision":1797213360142_i64,
+        "text":"basal rig contract: sinks case",
+        "ttl_ms":1800000,
+    });
+    let status = json!({
+        "accepted_revision":1797213360142_i64,
+        "disposition":"published",
+        "replayed":false,
+        "scope":"session:alfonso:head:agent_a1e6fc5ad884d0c1",
+        "segment":"flow:rig-sinks-72420f73",
+    });
+    let receipt = Receipt {
+        key: json!([
+            "sink.status",
+            "rig-sinks-72420f73",
+            "agent_a1e6fc5ad884d0c1",
+            1797213360142_i64
+        ]),
+        payload_digest: "a4280068dc63946b91405d30bbffee72bbb25d5091d82d9c03ad2e9b16304606".into(),
+        reply: status.clone(),
+    };
+    assert!(published_status_receipt_matches(
+        &receipt,
+        &request,
+        &status,
+        "agent_a1e6fc5ad884d0c1"
+    ));
 }
 
 #[test]

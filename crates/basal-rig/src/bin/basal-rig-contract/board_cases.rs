@@ -1,13 +1,37 @@
 use super::*;
 
-fn boards_present(value: &Value) -> bool {
-    value["boards"].as_array().is_some_and(|boards| {
-        !boards.is_empty()
-            && boards.iter().all(|board| {
-                board["agent_id"].as_str().is_some_and(|id| !id.is_empty())
-                    && board["board"].is_object()
-            })
+const MISSING: &str = "board.read: missing board_read is refused by basal at install";
+const JOURNALED: &str =
+    "board.read: approved global audience reads live boards with a journaled stamp";
+const POPULATED: &str = "board.read: at least one populated board";
+
+pub(super) fn skipped() -> [Case; 2] {
+    [MISSING, JOURNALED].map(|case| {
+        Case::skipped(
+            case,
+            "the staged ck-basal is a production build without run journal evidence",
+        )
     })
+}
+
+fn board_page(value: &Value) -> bool {
+    value["boards"].as_array().is_some_and(|boards| {
+        boards.iter().all(|board| {
+            board["agent_id"].as_str().is_some_and(|id| !id.is_empty())
+                && board["board"].is_object()
+        })
+    }) && value["page_cap"] == 16
+        && value["seq"].is_i64()
+        && (value["next_cursor"].is_null() || value["next_cursor"].is_string())
+}
+
+fn board_present(value: &Value, agent_id: &str) -> bool {
+    board_page(value)
+        && value["boards"].as_array().is_some_and(|boards| {
+            boards
+                .iter()
+                .any(|board| board["agent_id"] == agent_id && board["board"].is_object())
+        })
 }
 
 fn read_journaled(flow: &Flow, install_id: &str, run: &Run, calls: &[Call]) -> bool {
@@ -24,12 +48,12 @@ fn read_journaled(flow: &Flow, install_id: &str, run: &Run, calls: &[Call]) -> b
         && calls[0].request.as_ref()
             == Some(&json!({"limit":16,"audience":{"all":true},"stamp":{
             "flow_id":flow.id,"flow_version":flow.version,"flow_install_id":install_id,"code_hash":hash}}))
-        && calls[0].value.as_ref().is_some_and(boards_present)
+        && calls[0].value.as_ref().is_some_and(board_page)
         && calls[0].value == run.result
 }
 
-pub(super) async fn run(rig: &Rig, flow: &Flow) -> Vec<Case> {
-    let mut negative = Case::new("board.read: missing board_read is refused by basal at install");
+pub(super) async fn run(rig: &Rig, flow: &Flow, agent: &Agent) -> Vec<Case> {
+    let mut negative = Case::new(MISSING);
     let mut manifest = flow.manifest_value();
     manifest.as_object_mut().unwrap().remove("board_read");
     let missing = Flow {
@@ -52,8 +76,39 @@ pub(super) async fn run(rig: &Rig, flow: &Flow) -> Vec<Case> {
             && rig.basal.runs(&flow.id).is_ok_and(|runs| runs.is_empty()),
         json!({"basal_flow":rig.basal.flow_enabled(&flow.id),"basal_runs":rig.basal.runs(&flow.id).map(|r|r.len())}));
 
-    let mut positive =
-        Case::new("board.read: approved global audience reads live boards with a journaled stamp");
+    let mut positive = Case::new(JOURNALED);
+    let seeded = rig
+        .client
+        .head_management(
+            &agent.id,
+            CORE,
+            "board.post",
+            json!({
+                "lane":"status",
+                "text":format!("basal rig contract: {}",flow.id),
+                "sendId":format!("basal-rig-board-seed-{}",flow.id),
+            }),
+        )
+        .await;
+    positive.record("board_seed", evidence(&seeded));
+    let mut populated = match &seeded {
+        Ok(_) => Case::new(POPULATED),
+        Err(refusal) => {
+            let reason = format!(
+                "prefrontal refused board.post on the hired head's own scope through the carrier: {refusal}"
+            );
+            let mut case = Case::skipped(POPULATED, &reason);
+            case.record("board_seed", evidence(&seeded));
+            case
+        }
+    };
+    if let Ok(reply) = &seeded {
+        populated.check(
+            "the hired head's scoped board.post is accepted",
+            reply["seq"].as_i64().is_some_and(|seq| seq > 0),
+            evidence(&seeded),
+        );
+    }
     if install_with_route(
         rig,
         &mut positive,
@@ -73,9 +128,9 @@ pub(super) async fn run(rig: &Rig, flow: &Flow) -> Vec<Case> {
         );
         let run = rig.first_run(flow).await;
         positive.check(
-            "the run succeeds and reads at least one populated board reply",
+            "the run succeeds and returns a well-formed board page",
             run.as_ref().is_some_and(|r| {
-                r.state == "succeeded" && r.result.as_ref().is_some_and(boards_present)
+                r.state == "succeeded" && r.result.as_ref().is_some_and(board_page)
             }),
             json!(run.as_ref().map(
                 |r| json!({"run_id":r.run_id,"state":r.state,"result":r.result,"error":r.error})
@@ -88,9 +143,22 @@ pub(super) async fn run(rig: &Rig, flow: &Flow) -> Vec<Case> {
             .zip(calls.as_ref().ok())
             .zip(install_id.as_ref().ok().and_then(|id| id.as_deref()))
             .is_some_and(|((run, calls), id)| read_journaled(flow, id, run, calls));
-        positive.check("the board read, approved stamp, and global audience are journaled as a sent, fulfilled query with the returned boards",
+        positive.check("the board read, approved stamp, and global audience are journaled as a sent, fulfilled query with the returned board page",
             journal_ok,
             json!({"approved_install_id":install_id,"calls":calls.as_ref().ok().map(|calls|calls.iter().map(|c|json!({"run_id":c.run_id,"position":c.position,"dispatch":c.dispatch,"attempts":c.attempts,"settlement":c.settlement,"request":c.request,"value":c.value})).collect::<Vec<_>>())}));
+        if seeded.is_ok() {
+            populated.check(
+                "the returned page contains the seeded head's populated board",
+                run.as_ref().is_some_and(|r| {
+                    r.result
+                        .as_ref()
+                        .is_some_and(|result| board_present(result, &agent.id))
+                }),
+                json!(run.as_ref().map(|r| &r.result)),
+            );
+        } else {
+            populated.record("board_read", json!(run.as_ref().map(|r| &r.result)));
+        }
         let disabled = rig.disable(&flow.id).await;
         positive.check(
             "disable the board reader after observing its first run",
@@ -98,7 +166,7 @@ pub(super) async fn run(rig: &Rig, flow: &Flow) -> Vec<Case> {
             evidence(&disabled),
         );
     }
-    vec![negative, positive]
+    vec![negative, positive, populated]
 }
 
 #[cfg(test)]
@@ -133,7 +201,7 @@ mod tests {
     fn board_read_evidence_requires_the_approved_identity_and_audience() {
         let flow = flows::board_read("rig-boards");
         let install_id = "install-a";
-        let result = json!({"boards":[{"agent_id":"agent_a","board":{"roomId":"board_a"}}],"next_cursor":null,"page_cap":16});
+        let result = json!({"boards":[{"agent_id":"agent_a","board":{"roomId":"board_a"}}],"next_cursor":null,"page_cap":16,"seq":86});
         let mut run = Run {
             run_id: "run-a".into(),
             state: "succeeded".into(),
@@ -147,7 +215,7 @@ mod tests {
             dispatch: "sent".into(),
             attempts: 1,
             settlement: Some("fulfilled".into()),
-            value: Some(result),
+            value: Some(result.clone()),
             request: Some(json!({"limit":16,"audience":{"all":true},"stamp":{
                 "flow_id":flow.id,"flow_version":flow.version,"flow_install_id":install_id,
                 "code_hash":basal_core::ids::hex(&basal_core::ids::code_hash(&flow.script,&flow.manifest))}})),
@@ -191,15 +259,25 @@ mod tests {
                 "{change}"
             );
         }
+        assert!(board_present(&result, "agent_a"));
+        assert!(!board_present(&result, "agent_b"));
         for value in [
             json!({}),
             json!({"boards":[]}),
             json!({"boards":[{}]}),
             json!({"boards":[{"agent_id":"agent_a"}]}),
+            json!({"boards":[],"next_cursor":null,"page_cap":15,"seq":86}),
+            json!({"boards":[],"next_cursor":null,"page_cap":16,"seq":"86"}),
+            json!({"boards":[],"next_cursor":{},"page_cap":16,"seq":86}),
         ] {
-            assert!(!boards_present(&value), "{value}");
+            assert!(!board_page(&value), "{value}");
         }
-        run.result = Some(json!({"boards":[]}));
-        assert!(!read_journaled(&flow, install_id, &run, &[call]));
+        let empty = json!({"boards":[],"next_cursor":null,"page_cap":16,"seq":86});
+        assert!(board_page(&empty));
+        assert!(!board_present(&empty, "agent_a"));
+        let mut empty_call = call.clone();
+        empty_call.value = Some(empty.clone());
+        run.result = Some(empty);
+        assert!(read_journaled(&flow, install_id, &run, &[empty_call]));
     }
 }

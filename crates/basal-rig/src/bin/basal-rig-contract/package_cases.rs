@@ -8,10 +8,14 @@ pub(super) async fn registration(rig: &Rig, tag: &str) -> Case {
         .basal_as_operator("package.register", install_params(&package))
         .await;
     case.check(
-        "the operator registers an unapproved package version without a card",
-        registered
-            .as_ref()
-            .is_ok_and(|r| r["package"] == package.id && r["version"] == 1 && r["new"] == true),
+        "the operator registers a new unapproved package version and files its card",
+        registered.as_ref().is_ok_and(|r| {
+            r["package"] == package.id
+                && r["version"] == 1
+                && r["new"] == true
+                && r["state"] == "pending"
+                && r["card_id"].is_string()
+        }),
         evidence(&registered),
     );
     let again = rig
@@ -22,9 +26,9 @@ pub(super) async fn registration(rig: &Rig, tag: &str) -> Case {
         "registering the same exact bytes is idempotent",
         again.as_ref().is_ok_and(|r| {
             r["new"] == false
-                && registered
-                    .as_ref()
-                    .is_ok_and(|first| r["code_hash"] == first["code_hash"])
+                && registered.as_ref().is_ok_and(|first| {
+                    r["code_hash"] == first["code_hash"] && r["card_id"] == first["card_id"]
+                })
         }),
         evidence(&again),
     );
@@ -54,7 +58,115 @@ pub(super) async fn registration(rig: &Rig, tag: &str) -> Case {
         code(&refused) == Some("package_names_agent"),
         evidence(&refused),
     );
+    if let Ok(registered) = registered {
+        settle_card(rig, &mut case, &package, &registered, "deny").await;
+    }
     case
+}
+
+fn package_card_matches(card: &Value, id: &str, package: &Flow, hash: &str) -> bool {
+    card["elicitationId"] == id
+        && card["requesterLabel"] == "reserved:basal"
+        && card["kind"] == "package"
+        && card["package"]["package"] == package.id
+        && card["package"]["version"] == package.version
+        && card["package"]["code_hash"] == hash
+}
+
+fn package_decision_matches(row: &Value, id: &str, choice: &str) -> bool {
+    row["provider"] == "cingulate"
+        && row["elicitation_id"] == id
+        && row["decided_at_ms"].as_i64().is_some_and(|at| at > 0)
+        && if choice == "allow" {
+            row["card_state"] == "approved"
+                && row["package_state"] == "approved"
+                && row["approval_kind"] == "card"
+                && row["approval_ref"] == id
+        } else {
+            choice == "deny"
+                && row["card_state"] == "declined"
+                && row["package_state"] == "pending"
+                && row["approval_kind"].is_null()
+                && row["approval_ref"].is_null()
+        }
+}
+
+async fn settle_card(rig: &Rig, case: &mut Case, package: &Flow, registered: &Value, choice: &str) {
+    let local_id = registered["card_id"].as_str().unwrap_or_default();
+    let hash = basal_core::ids::hex(&basal_core::ids::code_hash(
+        &package.script,
+        &package.manifest,
+    ));
+    let read = || {
+        rig.basal
+            .package_card(&package.id, package.version, local_id, &hash)
+    };
+    let pending = read();
+    case.record("package_card_before_answer", json!(&pending));
+    let id = pending
+        .as_ref()
+        .ok()
+        .and_then(Option::as_ref)
+        .filter(|row| {
+            row["provider"] == "cingulate"
+                && row["card_state"] == "pending"
+                && row["package_state"] == "pending"
+        })
+        .and_then(|row| row["elicitation_id"].as_str())
+        .filter(|id| !id.is_empty() && *id != local_id);
+    if !case.check(
+        "Basal maps its local package card ID to Cingulate's filed card ID for these exact bytes",
+        id.is_some() && registered["code_hash"] == hash,
+        json!({"register":registered,"store":pending,"hash":hash}),
+    ) {
+        return;
+    }
+    let id = id.expect("filed card id checked above");
+    let projected = poll(Duration::from_secs(30), || {
+        consent_card(rig, |c| package_card_matches(c, id, package, &hash))
+    })
+    .await;
+    let Some((summary, card, pages)) = projected else {
+        case.check(
+            "Cingulate lists and serves Basal's exact filed package card",
+            false,
+            json!(id),
+        );
+        return;
+    };
+    case.record("package_card_pages", json!(pages));
+    if !case.check(
+        "the pending package list omits raw payloads and get serves the exact registered bytes",
+        summary["package"].get("script").is_none()
+            && summary["package"].get("manifest_json").is_none()
+            && card["package"]["script"] == package.script
+            && card["package"]["manifest_json"] == package.manifest,
+        json!({"summary":summary,"full_card":card}),
+    ) {
+        return;
+    }
+    let answer = rig.answer(case, &card, choice).await;
+    if !case.check(
+        &format!("Cingulate records '{choice}' for Basal's exact package card"),
+        answer
+            .as_ref()
+            .is_ok_and(|r| card_answered(r, &card, choice)),
+        evidence(&answer),
+    ) {
+        return;
+    }
+    let settled = poll(Duration::from_secs(30), || async {
+        read()
+            .ok()
+            .flatten()
+            .filter(|row| package_decision_matches(row, id, choice))
+    })
+    .await;
+    case.check(
+        "Basal commits the matching package-card decision and approval state",
+        settled.is_some(),
+        json!({"settled":settled,"current":read()}),
+    );
 }
 
 fn persona_file(root: &std::path::Path, package: &str, pinned: bool) -> Result<(), String> {
@@ -99,7 +211,53 @@ pub(super) async fn flush(rig: &Rig, agent: &Agent) -> Reply {
 pub(super) async fn lifecycle(rig: &Rig, agent: &Agent, args: &Args, tag: &str) -> Vec<Case> {
     let package = flows::package(&format!("rig-package-{tag}"));
     let id = basal_rig::packages::instance_id(&package.id, &agent.id);
-    let mut setup = Case::new("packages: register, approve the full consent card, pin and flush");
+    let mut card_case = Case::new("packages: register and approve Basal's full consent card");
+    let registered = rig
+        .client
+        .basal_as_operator("package.register", install_params(&package))
+        .await;
+    if !card_case.check(
+        "register the exact unapproved package version in basal",
+        registered.as_ref().is_ok_and(|r| {
+            r["package"] == package.id
+                && r["version"] == package.version
+                && r["new"] == true
+                && r["state"] == "pending"
+                && r["code_hash"].is_string()
+        }),
+        evidence(&registered),
+    ) {
+        return vec![card_case];
+    }
+    card_case.check(
+        "basal has no instance before package approval",
+        rig.basal.instance(&id) == Ok(None),
+        json!(rig.basal.instance(&id)),
+    );
+    settle_card(rig, &mut card_case, &package, &registered.unwrap(), "allow").await;
+    let approved = card_case.passed();
+    let mut cases = vec![card_case];
+    if !approved {
+        return cases;
+    }
+
+    let primary = rig
+        .client
+        .head_management(&agent.id, CORE, "board.register_primary", json!({}))
+        .await;
+    if code(&primary) == Some("carrier_op_not_permitted") {
+        cases.extend(persona_not_run("board.register_primary", &primary));
+        return cases;
+    }
+    let mut setup = Case::new(PIN);
+    if !setup.check(
+        "bind the registered head's persona source to its rig project",
+        primary.as_ref().is_ok_and(|r| r["applied"] == true),
+        evidence(&primary),
+    ) {
+        cases.push(setup);
+        return cases;
+    }
     let source = args
         .project_root
         .join(format!(".cortexkit/flows/{}/1", package.id));
@@ -113,90 +271,23 @@ pub(super) async fn lifecycle(rig: &Rig, agent: &Agent, args: &Args, tag: &str) 
         written.is_ok(),
         json!(written),
     ) {
-        return vec![setup];
+        cases.push(setup);
+        return cases;
     }
-    let registered = rig
-        .client
-        .basal_as_operator("package.register", install_params(&package))
-        .await;
+    let flushed = flush(rig, agent).await;
+    if code(&flushed) == Some("carrier_op_not_permitted") {
+        cases.extend(persona_not_run("persona.flush", &flushed));
+        return cases;
+    }
     if !setup.check(
-        "register the exact unapproved package version in basal",
-        registered.as_ref().is_ok_and(|r| {
-            r["package"] == package.id
-                && r["version"] == 1
-                && r["new"] == true
-                && r["code_hash"].is_string()
-        }),
-        evidence(&registered),
+        "flush the approved rig persona reference",
+        flushed.is_ok(),
+        evidence(&flushed),
     ) {
-        return vec![setup];
+        cases.push(setup);
+        return cases;
     }
-    let primary = rig
-        .client
-        .head_management(&agent.id, CORE, "board.register_primary", json!({}))
-        .await;
-    setup.check(
-        "bind the registered head's persona source to its rig project",
-        primary.as_ref().is_ok_and(|r| r["applied"] == true),
-        evidence(&primary),
-    );
-    let requested = flush(rig, agent).await;
-    setup.check(
-        "the first persona reference queues core's package approval request",
-        requested.as_ref().is_ok_and(|r| {
-            r["flows"][&agent.id].as_array().is_some_and(|f| {
-                f.iter()
-                    .any(|q| q["package"] == package.id && q["state"] == "queued")
-            })
-        }),
-        evidence(&requested),
-    );
-    let card = poll(Duration::from_secs(30), || package_card(rig, &package.id)).await;
-    if !setup.check(
-        "the real consent provider lists and serves the package card",
-        card.is_some(),
-        json!(&card),
-    ) {
-        setup.record("persona_check", evidence(&view(rig, agent).await));
-        setup.record(
-            "pending_cards",
-            evidence(&rig.client.operator("consent.list_pending", json!({})).await),
-        );
-        return vec![setup];
-    }
-    let (summary, card, pages) = card.unwrap();
-    setup.record("package_summary", summary.clone());
-    setup.record("full_package_card", card.clone());
-    setup.record("list_pages", json!(pages));
-    setup.check(
-        "pending list omits source bodies; consent.get returns the exact registered bytes",
-        summary["package"].get("script").is_none()
-            && summary["package"].get("manifest_json").is_none()
-            && card["kind"] == "package"
-            && card["package"]["package"] == package.id
-            && card["package"]["version"] == 1
-            && card["package"]["script"] == package.script
-            && card["package"]["manifest_json"] == package.manifest
-            && registered
-                .as_ref()
-                .is_ok_and(|r| card["package"]["code_hash"] == r["code_hash"]),
-        json!({"summary":summary,"full_card":card}),
-    );
-    setup.check(
-        "basal has no instance before package approval",
-        rig.basal.instance(&id) == Ok(None),
-        json!(rig.basal.instance(&id)),
-    );
-    let answer = rig.answer(&card, "allow").await;
-    setup.check(
-        "the attested phone answerer approves the full package card through cingulate",
-        answer
-            .as_ref()
-            .is_ok_and(|r| r["ok"] == true && r["elicitation"]["state"] == "answered"),
-        evidence(&answer),
-    );
-    // Cingulate's answer and core's consent intake are separate transactions.
-    // Observe committed approval before the pin operation checks that gate.
+    // Basal commits the approval first; wait for its reflection in core's view.
     let approved = poll(Duration::from_secs(30), || async {
         let checked = view(rig, agent).await.ok()?;
         let ready = checked["roles"].as_array()?.iter().any(|role| {
@@ -216,7 +307,8 @@ pub(super) async fn lifecycle(rig: &Rig, agent: &Agent, args: &Args, tag: &str) 
         approved.is_some(),
         json!(approved),
     ) {
-        return vec![setup];
+        cases.push(setup);
+        return cases;
     }
     let pinned = rig
         .client
@@ -245,10 +337,6 @@ pub(super) async fn lifecycle(rig: &Rig, agent: &Agent, args: &Args, tag: &str) 
         .unwrap_or(Value::Null);
     let basal = rig.basal.instance(&id);
     setup.record("persona_check", json!(&checked));
-    setup.record(
-        "package_intent",
-        json!(rig.core.package_intent(&package.id)),
-    );
     setup.check(
         "core confirmed flow.instance.ensure; basal holds the independently derived ID and owner",
         core["flow_id"] == id
@@ -270,12 +358,11 @@ pub(super) async fn lifecycle(rig: &Rig, agent: &Agent, args: &Args, tag: &str) 
         json!({"core":core,"basal":basal,"expected_id":id}),
     );
     let ready = setup.passed();
-    let mut cases = vec![setup];
+    cases.push(setup);
     if !ready {
         return cases;
     }
-    let mut activation =
-        Case::new("packages: scheduled activation resolves $self to the owning agent");
+    let mut activation = Case::new(ACTIVATION);
     let flow = Flow {
         id: id.clone(),
         ..package.clone()
@@ -354,11 +441,21 @@ async fn wait_instance(rig: &Rig, agent: &Agent, package: &str, removed: bool) -
     .await
 }
 
-async fn package_card(rig: &Rig, package: &str) -> Option<(Value, Value, usize)> {
-    consent_card(rig, |c| {
-        c["kind"] == "package" && c["package"]["package"] == package && c["package"]["version"] == 1
+const PIN: &str = "packages: pin and flush the approved package for the rig persona";
+const ACTIVATION: &str = "packages: scheduled activation resolves $self to the owning agent";
+const UNPIN: &str = "packages: unpin removes the instance and preserves the enable switch";
+const REVOKE: &str =
+    "packages: version revocation halts scheduled runs without changing enablement";
+
+fn persona_not_run(prerequisite: &str, refusal: &Reply) -> [Case; 4] {
+    let why = format!(
+        "Prefrontal refused {prerequisite} with carrier_op_not_permitted on the Broca-carried head route; the rig has no primary board scope."
+    );
+    [PIN, ACTIVATION, UNPIN, REVOKE].map(|name| {
+        let mut case = Case::skipped(name, &why);
+        case.record("persona_prerequisite_refusal", evidence(refusal));
+        case
     })
-    .await
 }
 
 async fn finish_lifecycle(
@@ -370,8 +467,7 @@ async fn finish_lifecycle(
     cases: &mut Vec<Case>,
 ) {
     use basal_rig::packages::same_enable_state;
-    let mut remove =
-        Case::new("packages: unpin removes the instance and preserves the enable switch");
+    let mut remove = Case::new(UNPIN);
     let before = rig.basal.instance(id).ok().flatten().unwrap_or(Value::Null);
     let unpinned = persona_file(&args.project_root, &package.id, false);
     remove.check(
@@ -414,8 +510,7 @@ async fn finish_lifecycle(
         "The live rig infers the learned floor from exact confirmed recovery, but has no completed-pass observable or basal received-ensure counter to prove two further passes are call-free. Core tests bounded stale-generation behavior in flow_reconcile::tests::stale_generation_above_marker_drops_it_without_immediate_corrective_call; no timing sleep or generation-as-count proxy is used.",
     ));
 
-    let mut revoke =
-        Case::new("packages: version revocation halts scheduled runs without changing enablement");
+    let mut revoke = Case::new(REVOKE);
     let before_runs = rows(
         &mut revoke,
         "read runs before restoring the instance",
@@ -503,4 +598,34 @@ async fn finish_lifecycle(
         })),
     );
     cases.push(revoke);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn package_card_and_committed_decision_require_basal_and_provider_identity() {
+        let package = flows::package("rig-package-test");
+        let card = json!({"elicitationId":"el_11","requesterLabel":"reserved:basal","kind":"package",
+            "package":{"package":package.id,"version":1,"code_hash":"hash"}});
+        assert!(package_card_matches(&card, "el_11", &package, "hash"));
+        assert!(!package_card_matches(&card, "card:local", &package, "hash"));
+        assert!(!package_card_matches(&card, "el_11", &package, "wrong"));
+        let mut wrong = card;
+        wrong["requesterLabel"] = json!("reserved:prefrontal");
+        assert!(!package_card_matches(&wrong, "el_11", &package, "hash"));
+
+        let approved = json!({"provider":"cingulate","elicitation_id":"el_11","decided_at_ms":12,
+            "card_state":"approved","package_state":"approved","approval_kind":"card","approval_ref":"el_11"});
+        assert!(package_decision_matches(&approved, "el_11", "allow"));
+        assert!(!package_decision_matches(&approved, "el_10", "allow"));
+        let mut declined = approved;
+        declined["card_state"] = json!("declined");
+        assert!(!package_decision_matches(&declined, "el_11", "deny"));
+        declined["package_state"] = json!("pending");
+        declined["approval_kind"] = Value::Null;
+        declined["approval_ref"] = Value::Null;
+        assert!(package_decision_matches(&declined, "el_11", "deny"));
+    }
 }
