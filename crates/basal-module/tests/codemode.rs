@@ -24,6 +24,18 @@ struct ParkedOpen {
     resume: mpsc::Receiver<()>,
 }
 
+// The aliases and provider ops in prefrontal's sidekick run-scope reply.
+const SIDEKICK_TOOLS: [(&str, &str); 8] = [
+    ("git_history", "git_history"),
+    ("glob", "sidekick.reader.glob"),
+    ("grep", "sidekick.reader.grep"),
+    ("outline", "sidekick.reader.outline"),
+    ("read", "sidekick.reader.read"),
+    ("read_json", "read_json"),
+    ("search", "sidekick.reader.search"),
+    ("zoom", "sidekick.reader.zoom"),
+];
+
 #[derive(Default)]
 struct Core {
     scopes: basal_testkit::run_scopes::RunScopes,
@@ -51,6 +63,8 @@ struct Core {
     /// `head`, `worker` and `reader` as the presets it serves, and a
     /// cerebellum-like provider that lists none, instead of `mock`.
     two_providers: AtomicBool,
+    /// Serve prefrontal's frozen catalog for a sidekick run.
+    sidekick: AtomicBool,
     store: Mutex<Option<Arc<basal_core::Store>>>,
     held_provider: AtomicBool,
     tool_result: Mutex<Option<Value>>,
@@ -125,8 +139,8 @@ impl Transport for Core {
             .lock()
             .unwrap()
             .push(options.identity.clone());
-        // Only the AFT-like provider serves presets. The others refuse a
-        // tool call naming one, as cerebellum does, rather than ignoring it.
+        // Only the AFT-like provider advertises presets; the other providers
+        // receive calls without one.
         let expected_preset = if module == "aft" {
             self.preset.lock().unwrap().clone()
         } else {
@@ -151,6 +165,17 @@ impl Transport for Core {
             assert!(run.starts_with("codemode:"));
             assert!(key.starts_with("bk1-"));
             return Ok(provider.call(name, input));
+        }
+        if module == "prefrontal" {
+            assert!(SIDEKICK_TOOLS.iter().any(|(_, op)| *op == name));
+            if name == "sidekick.reader.grep"
+                && let Some(reply) = self.tool_result.lock().unwrap().as_ref()
+            {
+                return Ok(reply.clone());
+            }
+            return Ok(
+                json!({"content":[{"type":"text","text":name}],"structuredContent":{"op":name}}),
+            );
         }
         if module != "mock" {
             return Ok(input);
@@ -233,6 +258,15 @@ impl Transport for Core {
         if self.abilities.lock().unwrap().is_some() {
             return Ok(abilities::catalog());
         }
+        if self.sidekick.load(Ordering::SeqCst) {
+            let tools = SIDEKICK_TOOLS.map(
+                |(_, op)| json!({"name":op,"execution_mode":"pure","schema":{"type":"object"}}),
+            );
+            return Ok(json!({"modules":[{"module_id":"prefrontal",
+                "capabilities":{"provides":[cortexkit_role_tool_provider::CALL_MODES_CAPABILITY]},
+                "roles":[{"role":"tool_provider","identity_scope":[],"concurrency":"module_managed",
+                    "emits_push":false,"sub_supervises":false,"tools":tools}]}]}));
+        }
         if self.two_providers.load(Ordering::SeqCst) {
             let module = |id: &str, tool: &str| {
                 json!({"module_id":id,"capabilities":{"provides":["agent-run-scopes/v1"]},"roles":[{
@@ -314,6 +348,14 @@ impl Transport for Core {
                 }
                 let mut entries = if self.abilities.lock().unwrap().is_some() {
                     abilities::entries()
+                } else if self.sidekick.load(Ordering::SeqCst) {
+                    SIDEKICK_TOOLS
+                        .map(|(tool, op)| basal_host::run_scope::CatalogEntry {
+                            tool: tool.into(),
+                            module: "prefrontal".into(),
+                            op: op.into(),
+                        })
+                        .into()
                 } else if self.two_providers.load(Ordering::SeqCst) {
                     [("aft", "read"), ("cerebellum", "recall")]
                         .map(|(module, op)| basal_host::run_scope::CatalogEntry {
@@ -415,7 +457,11 @@ impl Transport for Core {
         name: &str,
         arguments: Value,
     ) -> Result<Value, WireError> {
-        assert!(matches!(module, "mock" | "aft" | "cerebellum"), "{module}");
+        assert!(
+            matches!(module, "mock" | "aft" | "cerebellum")
+                || (module == "prefrontal" && self.sidekick.load(Ordering::SeqCst)),
+            "{module}"
+        );
         self.catalog_scopes.lock().unwrap().push(scope.clone());
         // Like cerebellum, the provider admits basal only on a codemode run's
         // own scope: an ephemeral scope with run_id and no flow_id, owned by
@@ -502,6 +548,17 @@ impl Transport for Core {
                 assert_eq!(arguments["params"], json!({}));
                 if self.abilities.lock().unwrap().is_some() {
                     return Ok(abilities::role_catalog());
+                }
+                if module == "prefrontal" {
+                    let tools = SIDEKICK_TOOLS.map(|(_, op)| {
+                        let mut tool = json!({"name":op,"schema_digest":"0".repeat(64),"semantics":1,
+                            "capabilities":[],"input_schema":{},"modes":["codemode"]});
+                        if op.starts_with("sidekick.reader.") {
+                            tool["result_format"] = json!("tool-result/v1");
+                        }
+                        tool
+                    });
+                    return Ok(json!({"generation":"test","catalog_digest":"test","tools":tools}));
                 }
                 let tool = match module {
                     "aft" => "read",
@@ -1022,6 +1079,62 @@ fn a_worker_scope_runs_a_worker_run_that_names_no_agent() {
     assert_eq!(
         recorded,
         (String::new(), Some("task-1".into()), Some("agent".into()))
+    );
+}
+
+#[test]
+fn sidekick_run_uses_the_frozen_prefrontal_catalog_without_a_preset() {
+    let rig = rig("sidekick-reader", false);
+    rig.core.sidekick.store(true, Ordering::SeqCst);
+    *rig.core.preset.lock().unwrap() = Some("reader".into());
+    // The relay can wrap an onward Error frame in a successful response.
+    // The wrapper lacks the required `content` of a tool-result/v1 reply.
+    *rig.core.tool_result.lock().unwrap() = Some(json!({"outcome":"provider_error","error":{
+        "code":"invalid_request",
+        "message":"a tool call on a route bound under a scope must name its catalog preset (\"head\", \"worker\" or \"reader\")"
+    }}));
+    let mut caller = worker_context("sidekick-scope");
+    caller.bind_identity = subc_protocol::BindIdentity::new("opencode", "sidekick-fixture");
+    let program = r#"
+        const read = await tools.read({});
+        try { await tools.grep({}); }
+        catch (e) { return [read, {code:e.code, message:e.message, outcome:e.outcome}]; }
+    "#;
+    let result = rig
+        .fixture
+        .module
+        .handle_tool(
+            &caller,
+            ToolCallRequest::new("codemode", json!({"code":program})),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+    assert_eq!(
+        result["structuredContent"]["status"], "completed",
+        "{result}"
+    );
+    assert_eq!(
+        result["structuredContent"]["value"],
+        json!([{"op":"sidekick.reader.read"}, {
+            "code":"reply_unreadable", "message":"missing field `content`", "outcome":"outcome_unknown"
+        }]),
+    );
+    let open = &rig.core.opens.lock().unwrap()[0];
+    assert!(open.get("agent_id").is_none());
+    assert_eq!(
+        open["invoking_scope"],
+        json!({"ref":"sidekick-scope","epoch":5})
+    );
+    assert_eq!(
+        rig.core.catalog_arguments.lock().unwrap().as_slice(),
+        [json!({"params":{}})]
+    );
+    assert_eq!(
+        rig.core.tool_presets.lock().unwrap().as_slice(),
+        [
+            ("prefrontal".to_owned(), None),
+            ("prefrontal".to_owned(), None)
+        ]
     );
 }
 

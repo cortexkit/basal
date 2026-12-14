@@ -679,6 +679,71 @@ fn core_selected_preset_reaches_only_providers_that_list_it() {
 }
 
 #[test]
+fn aft_preset_error_frames_keep_the_provider_refusal() {
+    let message = "a tool call on a route bound under a scope must name its catalog preset (\"head\", \"worker\" or \"reader\")";
+    // ErrorWithDetail uses the same Error frame with a `detail` member.
+    for detail in [None, Some(json!({"field":"preset"}))] {
+        with_daemon("linked", |transport, state| {
+            let mut error = error_body("invalid_request", message);
+            if let Some(detail) = &detail {
+                error["detail"] = detail.clone();
+            }
+            state
+                .lock()
+                .unwrap()
+                .tool_refusals
+                .insert("read".into(), error);
+            let flow = format!("codemode:{RUN}");
+            transport.configure_flow(
+                &flow,
+                Some(crate::flow_scope::RegisteredScope {
+                    selector: crate::flow_scope::FlowScope {
+                        owner: core(),
+                        scope_ref: RUN.into(),
+                        epoch: 19,
+                    },
+                    targets: ["aft".into()].into(),
+                }),
+            );
+            let options = RunToolOptions {
+                identity: BindIdentity::new("opencode", "sidekick-fixture"),
+                reply_timeout: Duration::from_secs(10),
+                preset: None,
+                routed: false,
+            };
+            let refusal = transport
+                .tool_for_run(&flow, "aft", "read", json!({}), "bk1", &options)
+                .unwrap_err();
+            match (refusal, detail) {
+                (
+                    WireError::Refused {
+                        code,
+                        message: actual,
+                    },
+                    None,
+                ) => {
+                    assert_eq!(code, "invalid_request");
+                    assert_eq!(actual, message);
+                }
+                (
+                    WireError::RefusedDetails {
+                        code,
+                        message: actual,
+                        detail,
+                    },
+                    Some(expected),
+                ) => {
+                    assert_eq!(code, "invalid_request");
+                    assert_eq!(actual, message);
+                    assert_eq!(detail, expected);
+                }
+                other => panic!("expected a provider refusal, got {other:?}"),
+            }
+        });
+    }
+}
+
+#[test]
 fn the_fake_cerebellum_refuses_reads_off_the_run_scope_or_without_a_live_parent() {
     // Read on the head scope: the bind is classic, so cerebellum refuses it
     // permanently, while AFT and entorhinal still answer.
