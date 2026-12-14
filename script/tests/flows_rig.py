@@ -825,6 +825,7 @@ cmd_config
             self.assertIn("cingulate\tckdev-cingulate", result.stdout)
             self.assertIn(f'"program": "{home}/Work/Projects/CortexKit-scratch/ckdev-flows/bin/ckdev-cingulate"', result.stdout)
             self.assertIn('"BASAL_RIG_RETAIN_DETAIL": "1"', result.stdout)
+            self.assertIn('"flow_scope_authority_owners": ["basal"]', result.stdout)
         self.assertIn("cingulate_rev=b1a711dedd8f74777aafbf2840bfbd79464aaab5", HELPERS)
 
     def test_only_entorhinal_exposes_root_records_for_hire(self):

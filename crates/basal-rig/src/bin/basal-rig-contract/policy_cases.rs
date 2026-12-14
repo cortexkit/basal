@@ -26,9 +26,8 @@ fn policy_approved(reply: &Value, persisted: &Value, agent: &str) -> bool {
         && persisted["cards"] == 0
 }
 
-fn pending_cards_empty(reply: &Value) -> bool {
-    reply["records"].as_array().is_some_and(Vec::is_empty)
-        && reply.get("continuation").is_none_or(Value::is_null)
+fn is_install_card(card: &Value, id: &str) -> bool {
+    card["kind"] == "flow_install" && card["flowInstall"]["flow_id"] == id
 }
 
 pub(super) async fn run(rig: &Rig, agent: &Agent, tag: &str) -> Vec<Case> {
@@ -52,11 +51,11 @@ pub(super) async fn run(rig: &Rig, agent: &Agent, tag: &str) -> Vec<Case> {
             .is_some_and(|(r, p)| policy_approved(r, p, &agent.id)),
         json!({"reply":evidence(&installed),"basal":persisted}),
     );
-    let pending = rig.client.operator("consent.list_pending", json!({})).await;
+    let pending = find_pending_card(rig, |card| is_install_card(card, &flow.id)).await;
     policy.check(
-        "cingulate successfully lists a complete empty pending-card page after the policy install",
-        pending.as_ref().is_ok_and(pending_cards_empty),
-        evidence(&pending),
+        "a complete Cingulate pending-card list contains no card for the self-installed flow",
+        pending.as_ref().is_ok_and(Option::is_none),
+        json!(pending),
     );
     let enabled = rig.wait_enabled(&flow).await;
     policy.check(
@@ -105,19 +104,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn empty_card_evidence_requires_a_complete_successful_list() {
-        assert!(pending_cards_empty(&json!({"records":[]})));
-        assert!(pending_cards_empty(
-            &json!({"records":[],"continuation":null})
+    fn a_package_or_another_flow_is_not_the_self_install_card() {
+        assert!(is_install_card(
+            &json!({"kind":"flow_install","flowInstall":{"flow_id":"self"}}),
+            "self"
         ));
-        for bad in [
-            json!({}),
-            json!({"records":null}),
-            json!({"records":[],"continuation":"next"}),
-            json!({"records":[{"elicitationId":"card"}]}),
-        ] {
-            assert!(!pending_cards_empty(&bad));
-        }
+        assert!(!is_install_card(
+            &json!({"kind":"flow_install","flowInstall":{"flow_id":"other"}}),
+            "self"
+        ));
+        assert!(!is_install_card(
+            &json!({"kind":"package","package":{"package":"self"}}),
+            "self"
+        ));
     }
 
     #[test]

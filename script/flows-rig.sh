@@ -877,6 +877,8 @@ cmd_config() (
   // Regenerate it with that command rather than editing it by hand.
   "version": 1,
   "port": $PORT,
+  // Match production: Basal can publish installed-flow scopes, not agent run scopes.
+  "flow_scope_authority_owners": ["basal"],
   "storage": {
     "backend": "sqlite",
     // Every module's store is <data_home>/cortexkit/<module id>/store.db.

@@ -525,11 +525,12 @@ fn install_card_matches(card: &Value, intent: &Value) -> bool {
         && card["flowInstall"]["code_hash"] == intent["code_hash"]
 }
 
-/// Listing is bounded and excludes source bodies; only get supplies the full card.
-async fn consent_card(
+/// A successful absence requires reading through the last page. A failed list
+/// or malformed continuation is not evidence that a card was never filed.
+async fn find_pending_card(
     rig: &Rig,
     matches: impl Fn(&Value) -> bool,
-) -> Option<(Value, Value, usize)> {
+) -> Result<Option<(Value, usize)>, String> {
     let mut params = json!({});
     let mut seen = std::collections::HashSet::new();
     for page in 1..=100 {
@@ -537,26 +538,45 @@ async fn consent_card(
             .client
             .operator("consent.list_pending", params)
             .await
-            .ok()?;
-        if serde_json::to_vec(&listed).ok()?.len() > 3 * 1024 * 1024 {
-            return None;
+            .map_err(|error| error.to_string())?;
+        if serde_json::to_vec(&listed)
+            .map_err(|error| error.to_string())?
+            .len()
+            > 3 * 1024 * 1024
+        {
+            return Err("Cingulate pending-card page exceeded 3 MiB".into());
         }
-        if let Some(summary) = listed["records"].as_array()?.iter().find(|c| matches(c)) {
-            let full = rig
-                .client
-                .operator("consent.get", json!({"elicitationId":card_id(summary)}))
-                .await
-                .ok()?;
-            return (card_id(&full) == card_id(summary) && matches(&full))
-                .then(|| (summary.clone(), full, page));
+        let records = listed["records"]
+            .as_array()
+            .ok_or("Cingulate pending-card page lacks records")?;
+        if let Some(summary) = records.iter().find(|c| matches(c)) {
+            return Ok(Some((summary.clone(), page)));
         }
-        let next = listed.get("continuation")?.clone();
-        if !seen.insert(next.to_string()) {
-            return None;
+        let Some(next) = listed.get("continuation").filter(|next| !next.is_null()) else {
+            return Ok(None);
+        };
+        if !next.is_object() || !seen.insert(next.to_string()) {
+            return Err(
+                "Cingulate returned a malformed or repeated pending-card continuation".into(),
+            );
         }
         params = json!({"continuation":next});
     }
-    None
+    Err("Cingulate pending-card list exceeded 100 pages".into())
+}
+
+/// The pending list omits the raw package and flow payloads; get supplies them.
+async fn consent_card(
+    rig: &Rig,
+    matches: impl Fn(&Value) -> bool,
+) -> Option<(Value, Value, usize)> {
+    let (summary, page) = find_pending_card(rig, &matches).await.ok()??;
+    let full = rig
+        .client
+        .operator("consent.get", json!({"elicitationId":card_id(&summary)}))
+        .await
+        .ok()?;
+    (card_id(&full) == card_id(&summary) && matches(&full)).then_some((summary, full, page))
 }
 
 /// The value of the card fact labelled `label`.
@@ -568,7 +588,51 @@ fn fact<'a>(card: &'a Value, label: &str) -> Option<&'a str> {
         .and_then(|f| f["value"].as_str())
 }
 
-/// Checks the plain-text facts and exact install bytes in the consent card.
+fn capability_row<'a>(card: &'a Value, label: &str) -> Option<&'a Value> {
+    card["capabilities"]["rows"]
+        .as_array()?
+        .iter()
+        .find(|row| row["label"] == label)
+}
+
+/// Render the manifest-dependent presentation independently of the filed card.
+/// The live catalog and dry-run details can affect other rows, which are
+/// compared separately against Basal's recorded request.
+fn render_manifest_card(flow: &Flow) -> Result<Value, String> {
+    use basal_core::card_render::{self, Author, CardInput, FlowDetails, History, Version};
+    let catalog = [
+        json!({"module_id":"cingulate", "capabilities":{"provides":[card_render::CARD_EXPLANATIONS]}}),
+    ];
+    card_render::flow(
+        &CardInput {
+            version: Version {
+                manifest_json: &flow.manifest,
+                script: &flow.script,
+            },
+            history: History::default(),
+            attempt: 1,
+            install_id: "rig-render",
+            provider: "cingulate",
+            catalog: &catalog,
+        },
+        &FlowDetails {
+            author: Author::Local,
+            session_ref: None,
+            audience_name: None,
+            workspace_name_error: None,
+            room_titles: &[],
+            deferred_digest_agents: &[],
+            warnings: &Value::Null,
+            dry_run_summary: &Value::Null,
+            token_usage: &Value::Null,
+            dry_run_text: None,
+            secrets: &[],
+        },
+    )
+    .map_err(|error| error.message)
+}
+
+/// Checks the renderer's presentation, its phone projection and exact payload bytes.
 fn check_rendered(case: &mut Case, card: &Value, flow: &Flow, sent_request: &Value) {
     let manifest = flow.manifest_value();
     let expected_version = manifest["version"]
@@ -584,10 +648,13 @@ fn check_rendered(case: &mut Case, card: &Value, flow: &Flow, sent_request: &Val
         fact(card, "Version") == expected_version.as_deref(),
         json!({ "rendered": fact(card, "Version"), "expected": expected_version }),
     );
+    let rendered = render_manifest_card(flow);
     case.check(
-        "card fact 'Purpose' matches the manifest as plain text",
-        fact(card, "Purpose") == manifest["purpose"].as_str(),
-        json!({ "rendered": fact(card, "Purpose"), "expected": manifest["purpose"] }),
+        "the explanation matches Basal's rendered manifest text",
+        rendered.as_ref().is_ok_and(|expected| {
+            expected["explanation"].is_object() && card["explanation"] == expected["explanation"]
+        }),
+        json!({"card":card["explanation"],"renderer":rendered.as_ref().map(|r| &r["explanation"])}),
     );
 
     let calculated_hash =
@@ -612,26 +679,26 @@ fn check_rendered(case: &mut Case, card: &Value, flow: &Flow, sent_request: &Val
         card["facts"].clone(),
     );
 
-    if let Some(schedule) = manifest["trigger"]["schedule"].as_object() {
-        let runs = fact(card, "Runs");
+    if manifest["trigger"]["schedule"].is_object() {
+        let expected = rendered
+            .as_ref()
+            .ok()
+            .and_then(|r| capability_row(r, "Runs"));
+        let runs = capability_row(card, "Runs");
         case.check(
-            "scheduled flows have a 'Runs' fact",
-            runs.is_some(),
-            json!({ "rendered": runs }),
+            "the structured Runs row matches Basal's rendered schedule",
+            expected.is_some() && runs == expected,
+            json!({"card":runs,"renderer":expected}),
         );
-        if let Some(cron) = schedule.get("cron").and_then(Value::as_str) {
-            let timezone = schedule
-                .get("tz")
-                .and_then(Value::as_str)
-                .filter(|timezone| !timezone.is_empty())
-                .unwrap_or("UTC");
-            case.check(
-                "card fact 'Runs' mentions the cron expression and timezone",
-                runs.is_some_and(|text| text.contains(cron) && text.contains(timezone)),
-                json!({ "rendered": runs, "cron": cron, "timezone": timezone }),
-            );
-        }
     }
+    case.check(
+        "Cingulate preserves Basal's complete facts and structured capability rows",
+        sent_request["capabilities"]["rows"].is_array()
+            && card["capabilities"] == sent_request["capabilities"]
+            && card["facts"] == sent_request["facts"],
+        json!({"card_facts":card["facts"],"sent_facts":sent_request["facts"],
+            "card_capabilities":card["capabilities"],"sent_capabilities":sent_request["capabilities"]}),
+    );
 
     let sent_install = &sent_request["flow_install"];
     let computed_hash_matches_request = sent_install["code_hash"] == calculated_hash;
@@ -666,13 +733,11 @@ fn check_rendered(case: &mut Case, card: &Value, flow: &Flow, sent_request: &Val
             && card["flowInstall"]["code_hash"].as_str() == sent_install["code_hash"].as_str(),
         json!({ "card": card["flowInstall"]["code_hash"], "sent": sent_install["code_hash"], "computed": &calculated_hash }),
     );
-    if let Some(dry_run_text) = sent_request.get("dry_run_text") {
-        case.check(
-            "dry_run_text is byte-equal at the request's top level",
-            card.get("dry_run_text") == Some(dry_run_text),
-            json!({ "card": card.get("dry_run_text"), "sent": dry_run_text }),
-        );
-    }
+    case.check(
+        "Cingulate's dryRunText preserves Basal's top-level dry_run_text",
+        card.get("dryRunText") == sent_request.get("dry_run_text"),
+        json!({"card":card.get("dryRunText"),"sent":sent_request.get("dry_run_text")}),
+    );
 }
 
 /// The choice id of the card option with `id`, if the card offers it.
@@ -1608,12 +1673,16 @@ async fn scoped_flow_actions(
             .filter_map(|f| f["flow_id"].as_str().map(str::to_owned))
             .collect()
     };
+    let direct = all
+        .as_ref()
+        .map_err(ToString::to_string)
+        .and_then(|reply| direct_flow_ids(reply, |id| rig.basal.persona_copy(id, &agent.id)));
     let mut expected: Vec<String> = owned.iter().map(|id| (*id).to_owned()).collect();
     expected.sort();
     case.check(
-        "the agent's flow.list returns exactly the flows it installed",
-        all.as_ref().ok().is_some_and(|r| ids(r) == expected),
-        json!({ "listed": all.as_ref().ok().map(ids), "expected": expected }),
+        "besides its managed persona copies, the agent's list returns exactly the flows it installed",
+        direct.as_ref().is_ok_and(|listed| listed == &expected),
+        json!({ "unmanaged": direct, "expected": expected }),
     );
     let everything = rig.client.basal_as_operator("flow.list", json!({})).await;
     let everything = everything.as_ref().map(ids).unwrap_or_default();
@@ -1632,6 +1701,22 @@ async fn scoped_flow_actions(
         }),
     );
     case
+}
+
+fn direct_flow_ids(
+    reply: &Value,
+    mut persona_copy: impl FnMut(&str) -> Result<Option<Value>, String>,
+) -> Result<Vec<String>, String> {
+    let mut ids = Vec::new();
+    for flow in reply["flows"].as_array().ok_or("flow.list lacks flows")? {
+        let id = flow["flow_id"]
+            .as_str()
+            .ok_or("flow.list entry lacks flow_id")?;
+        if persona_copy(id)?.is_none() {
+            ids.push(id.to_owned());
+        }
+    }
+    Ok(ids)
 }
 
 #[cfg(unix)]

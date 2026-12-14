@@ -42,6 +42,9 @@ key instead of using a native keychain. Basal reads its default install policy
 from this daemon without a settings override. The rig build of ck-basal also
 opts into retained run journal evidence; a staged production ck-basal cannot
 enable it, so the board.read evidence and crash cases are reported as not run.
+The generated rig daemon config matches production by listing Basal in
+`flow_scope_authority_owners`, which permits installed-flow scopes but does not
+grant authority to publish agent run scopes.
 
 `ckdev-broca-carrier` is supervised as `broca` **only in the rig**. It accepts
 Prefrontal's first plan-bearing note and records a terminal fixture receipt;
@@ -60,6 +63,13 @@ flow is refused when it writes another agent's digest or status is reported as
 **not run** if Prefrontal refuses its second recipient's setup with
 `session_scope_required`: the existing head's scope cannot register a different
 session as that recipient. Other recipient setup failures still fail the case.
+
+Package approval uses the local card ID returned by Basal to find the provider
+ID in Basal's store. The rig reads and answers that exact Cingulate card and
+waits for the committed decision in Basal. Pinning, activation, unpinning, and
+revocation are reported as **not run** if Prefrontal returns
+`carrier_op_not_permitted` on the primary board or persona flush prerequisite.
+The rig does not invent a primary board scope to get past that admission check.
 
 The carrier's `rig.head_call` operation accepts only the contract driver's
 unscoped Direct bind with a matching test-only fixture token. The macOS launcher

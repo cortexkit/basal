@@ -325,6 +325,36 @@ fn package_intent_evidence_keeps_the_provider_rejection_and_rendered_body() {
 }
 
 #[test]
+fn package_card_reads_the_provider_id_and_decision_for_the_exact_basal_card() {
+    let scratch = Scratch::new();
+    let c = throwaway_connection(&scratch.0);
+    c.execute_batch(
+        "CREATE TABLE package_cards(package TEXT,version INTEGER,card_id TEXT,code_hash BLOB,
+         provider TEXT,request_id TEXT,state TEXT,decided_at INTEGER);
+         CREATE TABLE package_approvals(package TEXT,version INTEGER,code_hash BLOB,
+         state TEXT,approval_kind TEXT,approval_ref TEXT);
+         INSERT INTO package_cards VALUES ('pkg',1,'local',X'aa','cingulate','el_11','approved',42),
+            ('pkg',2,'local2',X'bb','cingulate','el_12','pending',NULL);
+         INSERT INTO package_approvals VALUES ('pkg',1,X'aa','approved','card','el_11'),
+            ('pkg',2,X'ff','pending',NULL,NULL);",
+    )
+    .unwrap();
+    let store = BasalStore {
+        path: scratch.0.clone(),
+    };
+    assert_eq!(
+        store.package_card("pkg", 1, "local", "aa").unwrap(),
+        Some(json!({
+            "provider":"cingulate","elicitation_id":"el_11","card_state":"approved","decided_at_ms":42,
+            "package_state":"approved","approval_kind":"card","approval_ref":"el_11"
+        }))
+    );
+    assert_eq!(store.package_card("pkg", 1, "el_11", "aa").unwrap(), None);
+    assert_eq!(store.package_card("pkg", 1, "local", "bb").unwrap(), None);
+    assert_eq!(store.package_card("pkg", 2, "local2", "bb").unwrap(), None);
+}
+
+#[test]
 fn flow_enable_evidence_reads_basals_state_column() {
     let scratch = Scratch::new();
     let c = throwaway_connection(&scratch.0);

@@ -160,6 +160,29 @@ pub struct Call {
 }
 
 impl BasalStore {
+    /// Resolve a package's local card ID to the provider's answerable ID and
+    /// read the decision for that same immutable version.
+    pub fn package_card(
+        &self,
+        package: &str,
+        version: i64,
+        card_id: &str,
+        code_hash: &str,
+    ) -> Result<Option<Value>, String> {
+        let c = open(&self.path)?;
+        c.query_row(
+            "SELECT c.provider,c.request_id,c.state,c.decided_at,a.state,a.approval_kind,a.approval_ref
+             FROM package_cards c JOIN package_approvals a USING(package,version)
+             WHERE c.package=?1 AND c.version=?2 AND c.card_id=?3
+               AND lower(hex(c.code_hash))=?4 AND c.code_hash=a.code_hash",
+            params![package, version, card_id, code_hash],
+            |r| Ok(json!({"provider":r.get::<_,Option<String>>(0)?,
+                "elicitation_id":r.get::<_,Option<String>>(1)?,"card_state":r.get::<_,String>(2)?,
+                "decided_at_ms":r.get::<_,Option<i64>>(3)?,"package_state":r.get::<_,String>(4)?,
+                "approval_kind":r.get::<_,Option<String>>(5)?,"approval_ref":r.get::<_,Option<String>>(6)?})),
+        ).optional().map_err(|e| e.to_string())
+    }
+
     /// The persisted filing request and the provider-issued ID for this attempt.
     pub fn install_card(
         &self,
