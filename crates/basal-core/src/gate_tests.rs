@@ -25,7 +25,7 @@ fn catalog_templates_admitted_run_keeps_its_gate_after_renewal() {
                 "template":{"max_per_agent":4,"max_lifetime":"1h"}}).to_string(),
         }).unwrap();
         rt.commit_catalog_generation(
-            i64::from(version),
+            rt.catalog_progress().unwrap().committed,
             &format!("timer-{version}"),
             &[root],
             &[],

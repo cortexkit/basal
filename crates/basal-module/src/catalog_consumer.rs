@@ -2,7 +2,9 @@
 //! target. Reviews and prefetch never authorize a copy or create an ordinary
 //! package.
 
-use basal_core::catalog_consumer::{Commit, Error as CoreError, PreparedRoot, RevokedPin, Root};
+use basal_core::catalog_consumer::{
+    Commit, Error as CoreError, PreparedRoot, Progress, RevokedPin, Root,
+};
 use basal_core::{Runtime, card_render};
 use basal_host::catalog_consumer::{self as wire, BlobError, StatusNotice};
 use basal_host::transport::{Transport, WireError};
@@ -345,10 +347,20 @@ impl Module {
 
 #[derive(Deserialize)]
 struct GenerationRead {
+    // The registry journal position can stay unchanged across ready targets.
     generation: i64,
     active: Option<Active>,
     ready: Vec<Target>,
     locked: Vec<Value>,
+}
+
+impl GenerationRead {
+    fn ready_id(&self) -> Option<&str> {
+        match self.ready.as_slice() {
+            [target] => Some(&target.generation_id),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -371,9 +383,10 @@ struct PinnedStatus {
 fn apply_pinned_status<'a>(
     rt: &Runtime,
     reply: &'a GenerationRead,
-) -> Result<Vec<RevokedPin<'a>>, Failure> {
+    expected_committed: i64,
+) -> Result<Option<Vec<RevokedPin<'a>>>, Failure> {
     let Some(active) = &reply.active else {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     };
     if active.state != "degraded"
         || active
@@ -382,7 +395,7 @@ fn apply_pinned_status<'a>(
             .and_then(|error| error["code"].as_str())
             != Some("pinned_revoked")
     {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     }
     let pins: Vec<_> = active
         .pinned_status
@@ -401,10 +414,12 @@ fn apply_pinned_status<'a>(
             })
         })
         .collect();
-    if !pins.is_empty() {
-        rt.revoke_catalog_pins(reply.generation, &active.target.generation_id, &pins)?;
+    if !pins.is_empty()
+        && !rt.revoke_catalog_pins(expected_committed, &active.target.generation_id, &pins)?
+    {
+        return Ok(None);
     }
-    Ok(pins)
+    Ok(Some(pins))
 }
 
 #[derive(Deserialize)]
@@ -485,6 +500,7 @@ fn prepare_generation(
 
 #[derive(Clone)]
 pub(crate) struct Finding {
+    // A blocked ack reports the local sequence; read findings report the journal position.
     pub generation: i64,
     pub at_ms: i64,
     pub kind: FindingKind,
@@ -500,7 +516,7 @@ pub(crate) enum FindingKind {
 
 #[derive(Default)]
 pub(crate) struct Findings {
-    bad_generation: Option<Finding>,
+    bad_generation: Option<(Finding, Option<String>)>,
     observation_changed: Option<Finding>,
     activation_blocked: Option<(Finding, u64)>,
     kind_changed: Option<Finding>,
@@ -510,6 +526,7 @@ impl Findings {
     pub(crate) fn entries(&self) -> impl Iterator<Item = &Finding> {
         self.bad_generation
             .iter()
+            .map(|(finding, _)| finding)
             .chain(self.observation_changed.iter())
             .chain(self.activation_blocked.iter().map(|(finding, _)| finding))
             .chain(self.kind_changed.iter())
@@ -652,33 +669,42 @@ fn refresh(
     // If activation was blocked, look for a replacement generation before retrying the ack.
     ack_pending(rt, transport, findings, status_revision, true)?;
     loop {
+        let progress = rt.catalog_progress().map_err(|e| Retry::new(None, e))?;
         let raw = wire::install_generation(transport).map_err(|e| Retry::new(None, e))?;
+        // Avoid fetching obsolete archives if a commit landed during the read.
+        // The store checks again under its write lock after preparation.
+        if rt
+            .catalog_progress()
+            .map_err(|e| Retry::new(None, e))?
+            .committed
+            != progress.committed
+        {
+            continue;
+        }
         let reply: GenerationRead = serde_json::from_value(raw).map_err(|e| {
             Retry::new(
                 None,
                 WireError::Unreadable(format!("install generation reply: {e}")),
             )
         })?;
-        match apply_generation(rt, transport, findings, &reply, &wake_filer) {
-            Ok(()) => {}
+        match apply_generation(rt, transport, findings, &reply, &progress, &wake_filer) {
+            Ok(true) => continue,
+            Ok(false) => {}
             Err(Failure::Content(refusal)) => {
                 let mut health = findings.lock().unwrap_or_else(|p| p.into_inner());
-                health.bad_generation = Some(Finding {
-                    generation: reply.generation,
-                    at_ms: rt.config().clock.now_ms(),
-                    kind: FindingKind::BadGeneration {
-                        field: refusal.field,
+                health.bad_generation = Some((
+                    Finding {
+                        generation: reply.generation,
+                        at_ms: rt.config().clock.now_ms(),
+                        kind: FindingKind::BadGeneration {
+                            field: refusal.field,
+                        },
                     },
-                });
+                    reply.ready_id().map(str::to_owned),
+                ));
                 return Ok(());
             }
-            Err(error) => {
-                let generation_id = match reply.ready.as_slice() {
-                    [target] => Some(target.generation_id.as_str()),
-                    _ => None,
-                };
-                return Err(Retry::new(generation_id, error));
-            }
+            Err(error) => return Err(Retry::new(reply.ready_id(), error)),
         }
         if !ack_pending(rt, transport, findings, status_revision, false)? {
             return Ok(());
@@ -686,38 +712,39 @@ fn refresh(
     }
 }
 
+// Returns true if another local commit superseded the read and we need another.
 fn apply_generation(
     rt: &Runtime,
     transport: &dyn Transport,
     findings: &Mutex<Findings>,
     reply: &GenerationRead,
+    progress: &Progress,
     wake_filer: impl FnOnce(),
-) -> Result<(), Failure> {
-    let revoked = apply_pinned_status(rt, reply)?;
+) -> Result<bool, Failure> {
+    let Some(revoked) = apply_pinned_status(rt, reply, progress.committed)? else {
+        return Ok(true);
+    };
+    let Some(target) = target(reply)? else {
+        return Ok(false);
+    };
+    let id = target.generation_id.as_str();
     let already_bad = findings
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .bad_generation
         .as_ref()
-        .is_some_and(|bad| reply.generation <= bad.generation);
-    let progress = rt.catalog_progress()?;
-    let apply = || {
-        if already_bad || reply.generation <= progress.committed {
-            return Ok(Commit::Ignored);
-        }
-        let Some(target) = target(reply)? else {
-            return Ok(Commit::Ignored);
-        };
-        if progress.committed_id.as_deref() == Some(&target.generation_id) {
-            return Ok(Commit::Ignored);
-        }
-        let roots = prepare_generation(rt, transport, reply, target)?;
-        rt.commit_catalog_generation(reply.generation, &target.generation_id, &roots, &revoked)
-            .map_err(|error| core_failure("", error))
-    };
+        .is_some_and(|(_, bad_id)| bad_id.as_deref() == Some(id));
+    if already_bad || progress.committed_id.as_deref() == Some(id) {
+        return Ok(false);
+    }
+    let roots = prepare_generation(rt, transport, reply, target)?;
     let at_ms = rt.config().clock.now_ms();
-    match apply()? {
+    match rt
+        .commit_catalog_generation(progress.committed, id, &roots, &revoked)
+        .map_err(|error| core_failure("", error))?
+    {
         Commit::Ignored => {}
+        Commit::SupersededRead => return Ok(true),
         Commit::Applied {
             observation_changed,
             reserved_cards,
@@ -744,7 +771,7 @@ fn apply_generation(
             }
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 #[derive(Default)]

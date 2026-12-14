@@ -10,7 +10,11 @@ consumers' acknowledgements. `locked` lists packages selected for installation,
 even while the active generation still uses the old selection. Each
 `incarnation` identifies one uninterrupted stay in that selection. The fixture
 normalizes the entry ids used as incarnations, not package names or digests.
-Apply `catalog.install_generation` replies in top-level `generation` order: after applying generation N, ignore replies with a lower registry journal generation.
+The top-level `generation` is the registry journal position. Rebuilding the
+install target without a registry change leaves it unchanged. Basal applies a
+ready target by its `generation_id`, skipping a target it has already committed.
+Basal counts local commits separately to track pending acknowledgements and
+discards an in-flight reply if a different local commit overtook its read.
 
 Run the `catalog_install_target_served_vectors` test to compare the capture with
 the handler. Set `ENTO_WRITE_SERVED_VECTORS=1` for the same test to regenerate

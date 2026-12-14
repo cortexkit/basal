@@ -554,7 +554,7 @@ fn catalog_consumer_replays_tagged_status_cases_without_retrying_a_blocked_ack()
             assert_eq!(requests.len(), before + 1);
         }
     }
-    assert_eq!(available.module.rt.catalog_progress().unwrap().acked, 4);
+    assert_eq!(available.module.rt.catalog_progress().unwrap().acked, 2);
     assert_eq!(available.diagnostics(), json!([]));
 
     let blocked = Fixture::new();
@@ -568,12 +568,12 @@ fn catalog_consumer_replays_tagged_status_cases_without_retrying_a_blocked_ack()
         [case_request(case), ack]
     );
     let progress = blocked.module.rt.catalog_progress().unwrap();
-    assert_eq!(progress.committed, 4);
+    assert_eq!(progress.committed, 2);
     assert_eq!(progress.acked, 1);
     assert_eq!(blocked.diagnostics()[0]["key"], "activation_blocked");
     assert_eq!(
         blocked.diagnostics()[0]["samples"][0],
-        json!({"generation":4,"generation_id":"generation:blocked","reason":"activation_blocked"}),
+        json!({"generation":2,"generation_id":"generation:blocked","reason":"activation_blocked"}),
     );
 
     // The catalog journal can advance without a different ready generation.
@@ -592,7 +592,7 @@ fn catalog_consumer_replays_tagged_status_cases_without_retrying_a_blocked_ack()
         vec![blocked.version(NAME, "1.0.0", manifest(1), "return 1;")],
     );
     blocked.apply_at_status(1).unwrap();
-    assert_eq!(blocked.module.rt.catalog_progress().unwrap().acked, 6);
+    assert_eq!(blocked.module.rt.catalog_progress().unwrap().acked, 3);
     assert_eq!(blocked.count("catalog.ack_activation"), 3);
     assert_eq!(blocked.diagnostics(), json!([]));
 }
@@ -613,7 +613,9 @@ fn catalog_consumer_revokes_only_the_matching_pinned_flow_version() {
         let pinned = f.version(name, semver, manifest(7), "return 7;");
         let unrelated = f.version(SECOND, "2.3.4", manifest(9), "return 9;");
         f.generation(4, vec![pinned, unrelated]);
+        f.entorhinal.generation.lock().unwrap()["generation"] = json!(1);
         f.apply().unwrap();
+        assert_eq!(f.module.rt.catalog_progress().unwrap().committed, 2);
         let active = f.entorhinal.generation.lock().unwrap()["ready"][0].clone();
         let revoked = || {
             f.module
@@ -630,12 +632,14 @@ fn catalog_consumer_revokes_only_the_matching_pinned_flow_version() {
         };
 
         let mut withdrawn = case_reply(&cases["active_withdrawn"]);
+        withdrawn["generation"] = json!(1);
         withdrawn["active"]["closure"] = active["closure"].clone();
         *f.entorhinal.generation.lock().unwrap() = withdrawn;
         f.apply().unwrap();
         assert_eq!(revoked(), [None, None, None]);
 
         let mut degraded = case_reply(&cases["degraded_and_ready_blocked"]);
+        degraded["generation"] = json!(1);
         degraded["active"]["closure"] = active["closure"].clone();
         degraded["active"]["pinned_status"][0]["state"] = json!(state);
         degraded["ready"] = json!([]);
@@ -1584,11 +1588,14 @@ fn catalog_consumer_bad_generations_have_no_partial_writes_or_ack() {
     assert!(f.installed().is_empty());
     assert_eq!(f.count("catalog.ack_activation"), 0);
     f.generation(4, vec![valid]);
+    // A replacement may fix the invalid closure without a registry write.
+    f.entorhinal.generation.lock().unwrap()["generation"] = json!(3);
     f.apply().unwrap();
+    assert_eq!(f.installed(), [(ID.into(), 1)]);
     let conflict = f.version(NAME, "2.0.0", manifest(1), "return 'different';");
     f.generation(5, vec![conflict]);
     f.apply().unwrap();
-    assert_eq!(f.module.rt.catalog_progress().unwrap().committed, 4);
+    assert_eq!(f.module.rt.catalog_progress().unwrap().committed, 1);
     assert_eq!(f.installed(), [(ID.into(), 1)]);
     assert_eq!(
         f.diagnostics()[0]["samples"][0],
@@ -1706,26 +1713,56 @@ fn catalog_consumer_applies_only_an_unambiguous_ready_target() {
 
 #[test]
 fn catalog_consumer_delayed_read_cannot_reinstall_a_removed_root() {
-    let f = Fixture::new();
-    let flow = f.version(NAME, "1.0.0", manifest(1), "return 1;");
-    f.generation(1, vec![flow.clone()]);
-    f.apply().unwrap();
-    f.generation(2, vec![flow]);
-    let (enter_tx, enter_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
-    *f.entorhinal.delayed_read.lock().unwrap() = Some((enter_tx, release_rx));
-    std::thread::scope(|s| {
-        let delayed = s.spawn(|| f.apply().unwrap());
-        enter_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        f.generation(3, vec![]);
+    for delay_wire_read in [true, false] {
+        let f = Fixture::new();
+        model_op(&f, OpKind::Query);
+        f.generation(1, vec![f.version(NAME, "1.0.0", manifest(1), "return 1;")]);
         f.apply().unwrap();
-        release_tx.send(()).unwrap();
-        delayed.join().unwrap();
-    });
-    assert!(f.installed().is_empty());
-    assert_eq!(f.module.rt.catalog_progress().unwrap().committed, 3);
-    assert_eq!(f.count("catalog.read_blob"), 1);
-    assert_eq!(f.count("catalog.ack_activation"), 2);
+        f.generation(
+            2,
+            vec![f.version(NAME, "2.0.0", model_manifest(2), "return 2;")],
+        );
+        let (enter_tx, enter_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        if delay_wire_read {
+            *f.entorhinal.delayed_read.lock().unwrap() = Some((enter_tx, release_rx));
+        } else {
+            // Pause preparation after the wire reply has passed the early check.
+            *f.catalog.before_agent.lock().unwrap() = Some(Box::new(move || {
+                enter_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            }));
+        }
+        std::thread::scope(|s| {
+            let delayed = s.spawn(|| f.apply().unwrap());
+            enter_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            f.generation(3, vec![]);
+            f.apply().unwrap();
+            release_tx.send(()).unwrap();
+            delayed.join().unwrap();
+        });
+        assert!(
+            f.installed().is_empty(),
+            "delay_wire_read={delay_wire_read}"
+        );
+        let progress = f.module.rt.catalog_progress().unwrap();
+        assert_eq!(progress.committed, 2);
+        assert_eq!(progress.acked, 2);
+        assert_eq!(
+            progress.committed_id.as_deref(),
+            Some("generation:install:fixture-3")
+        );
+        assert_eq!(
+            f.count("catalog.read_blob"),
+            if delay_wire_read { 1 } else { 2 }
+        );
+        assert_eq!(f.count("catalog.ack_activation"), 2);
+        assert_eq!(
+            f.count("catalog.install_generation"),
+            4,
+            "the overtaken read must be retried"
+        );
+    }
 }
 
 #[test]
@@ -1829,6 +1866,56 @@ fn catalog_consumer_rereads_when_a_new_detach_ack_is_refused() {
         3,
         "the empty closure detached a flow and needed an ack attempt"
     );
+}
+
+#[test]
+fn catalog_consumer_startup_installs_a_new_ready_id_at_the_stored_journal_generation() {
+    let f = Fixture::new();
+    let rt = &f.module.rt;
+    let previous_id = "generation:install:1cec6092";
+    let ready_id = "generation:install:992b465c";
+    let keeper = "@cortexkit/flow-memory-keeper-list";
+    rt.store()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE catalog_generation SET committed=1033, committed_id=?1, acked=1033",
+                [previous_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(f.installed().is_empty());
+
+    f.generation(
+        1033,
+        vec![f.version(keeper, "2.0.0", manifest(2), "return 2;")],
+    );
+    f.entorhinal.generation.lock().unwrap()["ready"][0]["generation_id"] = json!(ready_id);
+    let worker = Worker::start(
+        rt.clone(),
+        f.entorhinal.clone(),
+        f.module.catalog_findings.clone(),
+        None,
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rt.catalog_progress().unwrap().acked != 1034 {
+        assert!(
+            Instant::now() < deadline,
+            "startup did not acknowledge the new ready id at the unchanged registry generation"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(worker);
+    let progress = rt.catalog_progress().unwrap();
+    assert_eq!(progress.committed, 1034);
+    assert_eq!(progress.committed_id.as_deref(), Some(ready_id));
+    assert_eq!(f.installed(), [(wire::map_name(keeper).unwrap(), 2)]);
+    let requests = f.entorhinal.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0]["method"], "catalog.install_generation");
+    assert_eq!(requests[1]["method"], "catalog.read_blob");
+    assert_eq!(requests[2]["method"], "catalog.ack_activation");
+    assert_eq!(requests[2]["params"]["generation"], ready_id);
 }
 
 #[test]

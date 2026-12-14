@@ -43,7 +43,7 @@ fn roots(rt: &Runtime, generation: i64, root: Option<(u32, u32, bool)>) -> Commi
         }).unwrap()
     });
     rt.commit_catalog_generation(
-        generation,
+        rt.catalog_progress().unwrap().committed,
         &format!("generation-{generation}"),
         prepared.as_slice(),
         &[],

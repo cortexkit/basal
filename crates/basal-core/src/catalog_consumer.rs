@@ -121,15 +121,17 @@ pub struct Review {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Progress {
+    /// Basal's local commit sequence, seeded from the stored value on upgrade.
     pub committed: i64,
     pub committed_id: Option<String>,
-    /// The latest settled commitment, including one skipped or refused upstream.
+    /// The latest settled local sequence, including one skipped or refused upstream.
     pub acked: i64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Commit {
     Ignored,
+    SupersededRead,
     Applied {
         observation_changed: bool,
         reserved_cards: bool,
@@ -464,7 +466,7 @@ impl Runtime {
 
     pub fn commit_catalog_generation(
         &self,
-        number: i64,
+        expected_committed: i64,
         id: &str,
         roots: &[PreparedRoot],
         revoked_pins: &[RevokedPin<'_>],
@@ -472,9 +474,17 @@ impl Runtime {
         let mut detached_runs = Vec::new();
         let mut detached_flows = Vec::new();
         let result = self.store().write(|tx| {
-            if number <= progress(tx)?.committed {
+            let progress = progress(tx)?;
+            // A read started before another local commit must not replace it,
+            // even if the stale ready id has never been committed before.
+            if progress.committed != expected_committed {
+                return Ok(Ok(Commit::SupersededRead));
+            }
+            if progress.committed_id.as_deref() == Some(id) {
                 return Ok(Ok(Commit::Ignored));
             }
+            let sequence = progress.committed.checked_add(1)
+                .ok_or_else(|| CoreError::Corrupt("catalog commit sequence exhausted".into()))?;
             let mut active = BTreeSet::new();
             let mut existing = Vec::with_capacity(roots.len());
             for entry in roots {
@@ -511,7 +521,7 @@ impl Runtime {
                     tx.execute(
                         "UPDATE catalog_installs SET item_id=?3, incarnation=?4, generation=?5, installed=1,
                             catalog_semver=?6, archive_sha256=?7, connect_refs=?8 WHERE package=?1 AND version=?2",
-                        params![root.package, root.version, root.item_id, root.incarnation, number,
+                        params![root.package, root.version, root.item_id, root.incarnation, sequence,
                             root.catalog_semver, root.archive_sha256, connect_refs],
                     )?;
                 } else {
@@ -520,7 +530,7 @@ impl Runtime {
                         "INSERT INTO catalog_installs(package,version,item_id,incarnation,code_hash,script,manifest,state_epoch,op_kinds,generation,installed,catalog_semver,archive_sha256,connect_refs)
                          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,1,?11,?12,?13)",
                         params![root.package, root.version, root.item_id, root.incarnation, entry.hash.as_slice(), root.script,
-                            root.manifest, entry.manifest.state_epoch, observed.encode_kinds()?, number,
+                            root.manifest, entry.manifest.state_epoch, observed.encode_kinds()?, sequence,
                             root.catalog_semver, root.archive_sha256, connect_refs],
                     )?;
                     classify_cost::record_catalog(tx, &root.package, root.version, &observed.policies)?;
@@ -530,7 +540,7 @@ impl Runtime {
                 // committing the ready generation and recording revocation.
                 if revoked_pins.iter().any(|pin| pin.matches_root(root))
                     && let Some((_, runs)) = packages::update_catalog_install_pin(
-                        tx, &root.package, root.version, packages::CatalogPinState::Revoked, now, now, Some(number),
+                        tx, &root.package, root.version, packages::CatalogPinState::Revoked, now, now, Some(sequence),
                     )?
                 {
                     detached_runs.extend(runs);
@@ -550,15 +560,16 @@ impl Runtime {
                 }
             }
             for package in previous.keys().filter(|package| !active.contains(package.as_str())) {
-                packages::catalog_copies::detach_package(tx, package, number, now, &mut detached_runs, &mut detached_flows)?;
-                detached_runs.extend(crate::catalog_templates::end_instances(tx, package, None, Some(number), now)?);
+                packages::catalog_copies::detach_package(tx, package, sequence, now, &mut detached_runs, &mut detached_flows)?;
+                detached_runs.extend(crate::catalog_templates::end_instances(tx, package, None, Some(sequence), now)?);
             }
             // With no flows in either the new or previous install set, nothing
-            // needs an acknowledgement. Keep the watermark so older reads cannot
-            // reinstall flows. A detach still drains removals before ack.
+            // needs an acknowledgement. Still advance the local sequence so an
+            // older in-flight read can't reinstall flows after this commit.
+            // A detach still drains removals before ack.
             let no_ack_needed = roots.is_empty() && previous.is_empty();
             tx.execute("UPDATE catalog_generation SET committed=?1, committed_id=?2,
-                acked=CASE WHEN ?3 THEN ?1 ELSE acked END", params![number, id, no_ack_needed])?;
+                acked=CASE WHEN ?3 THEN ?1 ELSE acked END", params![sequence, id, no_ack_needed])?;
             Ok(Ok(Commit::Applied { observation_changed, reserved_cards, kind_changes }))
         })??;
         if matches!(result, Commit::Applied { .. }) {
@@ -571,18 +582,19 @@ impl Runtime {
         Ok(result)
     }
 
+    /// Returns false if the active status was read before another local commit.
     pub fn revoke_catalog_pins(
         &self,
-        number: i64,
+        expected_committed: i64,
         active_id: &str,
         pins: &[RevokedPin<'_>],
-    ) -> crate::Result<()> {
+    ) -> crate::Result<bool> {
         let now = self.config().clock.now_ms();
         let mut removed_runs = Vec::new();
-        let (changed, legacy_matches) = self.store().write(|tx| {
+        let revocations = self.store().write(|tx| {
             let progress = progress(tx)?;
-            if number < progress.committed {
-                return Ok((false, Vec::new()));
+            if progress.committed != expected_committed {
+                return Ok(None);
             }
             // A pre-upgrade row has no catalog identity beyond its name. Only
             // the same activation can confirm the version for such a row.
@@ -615,8 +627,11 @@ impl Runtime {
                     }
                 }
             }
-            Ok((changed, legacy_matches))
+            Ok(Some((changed, legacy_matches)))
         })?;
+        let Some((changed, legacy_matches)) = revocations else {
+            return Ok(false);
+        };
         for (item_id, version) in legacy_matches {
             tracing::warn!(
                 item_id,
@@ -633,15 +648,15 @@ impl Runtime {
             self.resume_run_removals()?;
             self.flush_refusals()?;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Settle the pending acknowledgement on success or a terminal refusal.
-    pub fn record_catalog_ack(&self, number: i64, id: &str) -> crate::Result<()> {
+    pub fn record_catalog_ack(&self, sequence: i64, id: &str) -> crate::Result<()> {
         self.store().write(|tx| {
             tx.execute(
                 "UPDATE catalog_generation SET acked=?1 WHERE committed=?1 AND committed_id=?2 AND acked<?1",
-                params![number, id],
+                params![sequence, id],
             )?;
             Ok(())
         })
