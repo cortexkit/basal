@@ -1717,6 +1717,8 @@ fn catalog_consumer_unchanged_bytes_keep_observations_and_sticky_revocation() {
     f.generation(3, vec![v2]);
     f.apply().unwrap();
     assert_eq!(f.diagnostics()[0]["key"], "observation_changed");
+    f.activate();
+    f.apply().unwrap();
     f.generation(4, vec![v1]);
     f.apply().unwrap();
     assert_eq!(f.installed(), [(ID.into(), 1)]);
