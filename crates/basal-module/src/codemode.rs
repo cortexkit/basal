@@ -45,7 +45,7 @@ struct CallRecord {
 
 #[derive(Clone)]
 pub(crate) struct Invocation {
-    id: String,
+    pub(crate) id: String,
     record: Option<CallRecord>,
 }
 
@@ -434,10 +434,18 @@ impl Codemode {
         invocation: &Invocation,
         consumer_capabilities: Option<&[String]>,
     ) -> Value {
-        running(
-            &invocation.id,
-            &self.supervisor.holds(&invocation.id),
-            consumer_capabilities,
+        self.running_with_hold(invocation, consumer_capabilities).0
+    }
+
+    pub(crate) fn running_with_hold(
+        &self,
+        invocation: &Invocation,
+        consumer_capabilities: Option<&[String]>,
+    ) -> (Value, bool) {
+        let holds = self.supervisor.holds(&invocation.id);
+        (
+            running(&invocation.id, &holds, consumer_capabilities),
+            !holds.is_empty(),
         )
     }
 
@@ -457,6 +465,9 @@ impl Codemode {
         match request.name.as_str() {
             "role.describe" => Ok(crate::tool::describe()),
             "tool.catalog" => crate::tool::catalog(request.arguments.clone()),
+            cortexkit_role_tool_provider::ops::TOOL_VIEWS => {
+                crate::display::views(request.arguments.clone())
+            }
             "tool.withdraw" => self.withdraw(context, request),
             TOOL_STOP_SESSION => self.stop_session(context, request),
             "late_results" => self.late(context, request.arguments.clone()),

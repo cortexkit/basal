@@ -1,4 +1,6 @@
 mod common;
+#[path = "tool_provider_conformance/display.rs"]
+mod display;
 #[path = "tool_provider_conformance/flow.rs"]
 mod flow;
 #[path = "tool_provider_conformance/stop_session.rs"]
@@ -51,6 +53,8 @@ struct MockCore {
     action_gate: Mutex<Option<bool>>,
     action_entered: tokio::sync::Notify,
     action_changed: std::sync::Condvar,
+    display_peer: Mutex<Option<Arc<display::Peer>>>,
+    person_wait: Mutex<Option<Arc<display::PersonWait>>>,
 }
 impl Transport for MockCore {
     fn flow_read_exact(
@@ -83,11 +87,16 @@ impl Transport for MockCore {
             .expect("unexpected AFT read")
     }
     fn catalog(&self) -> Result<Value, WireError> {
-        Ok(
-            json!({"modules":[{"module_id":"mock","capabilities":{"provides":["agent-run-scopes/v1"]},"roles":[{
+        let mut catalog = json!({"modules":[{"module_id":"mock","capabilities":{"provides":["agent-run-scopes/v1"]},"roles":[{
             "role":"tool_provider","identity_scope":[],"concurrency":"module_managed","emits_push":false,"sub_supervises":false,
-            "tools":[{"name":"write_marker","execution_mode":"mutating","schema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}]}]}]}),
-        )
+            "tools":[{"name":"write_marker","execution_mode":"mutating","schema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}]}]}]});
+        if self.display_peer.lock().unwrap().is_some() {
+            catalog["modules"].as_array_mut().unwrap().push(json!({
+                "module_id": display::PEER_ID,
+                "capabilities": {"provides":["tool-display/v1"]}
+            }));
+        }
+        Ok(catalog)
     }
     fn cached_catalog_snapshot(&self) -> Option<Arc<CatalogSnapshot>> {
         self.cached_catalog.lock().unwrap().clone()
@@ -137,11 +146,25 @@ impl Transport for MockCore {
             "role.describe" => Ok(
                 json!({"majors":[{"version":"tool-provider/v1","ops":["role.describe","tool.catalog"],"stability":"alpha"}],"implementation_version":"fixture"}),
             ),
-            "tool.catalog" => Ok(
-                json!({"generation":"fixture","catalog_digest":"fixture","tools":[{"name":"write_marker","schema_digest":"0".repeat(64),"semantics":1,"capabilities":[],"input_schema":{}}]}),
-            ),
+            "tool.catalog" => {
+                let mut reply = json!({"generation":"fixture","catalog_digest":"fixture","tools":[{"name":"write_marker","schema_digest":"0".repeat(64),"semantics":1,"capabilities":[],"input_schema":{}}]});
+                if self.person_wait.lock().unwrap().is_some() {
+                    reply["tools"][0]["result_format"] = json!("tool-result/v1");
+                }
+                Ok(reply)
+            }
             _ => panic!("unscoped action"),
         }
+    }
+    fn display_write(&self, module: &str, arguments: Value) -> Result<Value, WireError> {
+        assert_eq!(module, display::PEER_ID);
+        let peer = self
+            .display_peer
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("no display peer");
+        peer.write(arguments)
     }
     fn role_on_run_scope(
         &self,
@@ -164,6 +187,9 @@ impl Transport for MockCore {
     ) -> Result<Value, WireError> {
         assert!(run.starts_with("codemode:"));
         assert_eq!((module, name), ("mock", "write_marker"));
+        if let Some(person) = self.person_wait.lock().unwrap().as_ref() {
+            return Ok(person.begin());
+        }
         let path = std::path::PathBuf::from(input["path"].as_str().unwrap());
         assert!(path.starts_with(&self.marker_root));
         std::fs::write(path, b"executed").unwrap();
@@ -177,6 +203,23 @@ impl Transport for MockCore {
             assert!(!timeout.timed_out(), "tool action was never released");
         }
         Ok(json!(42))
+    }
+    fn role_for_run(
+        &self,
+        _run: &str,
+        module: &str,
+        name: &str,
+        _arguments: Value,
+        _options: &basal_host::transport::RunToolOptions,
+    ) -> Result<Value, WireError> {
+        assert_eq!(module, "mock");
+        let person = self
+            .person_wait
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| WireError::NeverSent("no held provider".into()))?;
+        Ok(person.custody(name))
     }
 }
 

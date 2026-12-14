@@ -245,6 +245,10 @@ pub trait Transport: Send + Sync {
         arguments: Value,
         call_key: &str,
     ) -> Result<Value, WireError>;
+    /// Send display metadata on Basal's own unscoped tool-provider route.
+    fn display_write(&self, _module: &str, _arguments: Value) -> Result<Value, WireError> {
+        Err(WireError::NeverSent("tool display unavailable".into()))
+    }
     /// Sends one request to `module`'s internal service `service`, as basal
     /// on its own unscoped route. Agent moves use it to reach Engram's
     /// session door. The default refuses without sending.
@@ -1740,6 +1744,15 @@ impl Transport for SubcTransport {
             false,
         )
     }
+    fn display_write(&self, module: &str, arguments: Value) -> Result<Value, WireError> {
+        self.call(
+            RouteTarget::ToolProvider {
+                module_id: module.into(),
+            },
+            json!({"name": "display.write", "arguments": arguments}),
+            false,
+        )
+    }
     fn role_on_run_scope(
         &self,
         scope: &subc_protocol::scope::ScopeSelector,
@@ -2282,6 +2295,8 @@ mod tests {
                 } else if body["op"] == "file.read_exact" {
                     // AFT answers the flat read with a bare object, unwrapped.
                     json!({"path":body["path"]})
+                } else if body["name"] == "display.write" {
+                    json!({"result":"stored"})
                 } else if body["name"] == "echo" || body["name"] == "slow_echo" {
                     if body["name"] == "slow_echo" { tokio::time::sleep(SLOW_ECHO_DELAY).await; }
                     body["arguments"].clone()
@@ -2330,6 +2345,37 @@ mod tests {
         drop(transport);
         drop(runtime);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn display_write_uses_basal_unscoped_tool_provider_route() {
+        with_scoped_transport(|transport, opens, calls, _| {
+            let args = json!({"call_key":"synthetic-call"});
+            assert_eq!(
+                transport.display_write("chat-views", args.clone()).unwrap(),
+                json!({"result":"stored"})
+            );
+            let opens = opens.lock().unwrap();
+            assert_eq!(opens.len(), 1);
+            assert_eq!(
+                opens[0]["target"],
+                json!({"kind":"tool_provider","module_id":"chat-views"})
+            );
+            assert!(opens[0]["scope"].is_null());
+            assert_eq!(
+                opens[0]["identity"],
+                serde_json::to_value(&transport.identity).unwrap()
+            );
+            let calls = calls.lock().unwrap();
+            let writes: Vec<_> = calls
+                .iter()
+                .filter(|(_, body)| body["name"] == "display.write")
+                .collect();
+            assert_eq!(
+                writes,
+                vec![&(11, json!({"name":"display.write","arguments":args}))]
+            );
+        });
     }
 
     #[test]

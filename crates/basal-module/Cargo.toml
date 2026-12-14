@@ -39,6 +39,7 @@ cortexkit-bus-trait.workspace = true
 cortexkit-bus-nats.workspace = true
 cortexkit-log.workspace = true
 cortexkit-role-tool-provider.workspace = true
+cortexkit-role-tool-display.workspace = true
 cortexkit-role-agent-data.workspace = true
 blake3.workspace = true
 getrandom.workspace = true

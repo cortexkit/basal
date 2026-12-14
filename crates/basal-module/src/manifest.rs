@@ -264,6 +264,7 @@ pub fn manifest() -> ModuleManifest {
         .capabilities(Some(subc_protocol::manifest::CapabilityDeclarations {
             provides: vec![
                 cortexkit_role_tool_provider::PROVIDES.into(),
+                cortexkit_role_tool_provider::TOOL_VIEWS_CAPABILITY.into(),
                 cortexkit_role_tool_provider::STOP_SESSION_V1.into(),
                 cortexkit_role_tool_provider::CALL_MODES_CAPABILITY.into(),
                 subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.into(),

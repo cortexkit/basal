@@ -1,0 +1,42 @@
+[
+  {
+    "arguments": {
+      "body": {
+        "basal_outcome": "held",
+        "durationMs": 0,
+        "held": true,
+        "outcome": "held",
+        "tools_called": 1
+      },
+      "call_key": "program-held",
+      "kind": "record",
+      "runner": {
+        "kind": "reserved",
+        "module_id": "broca"
+      },
+      "schema_pin": "tp1:codemode:30a862f90a3a50d71e4d33f7c96a5b171bce128bc6a864f0ca68b117e220119e:1"
+    },
+    "name": "display.write"
+  },
+  {
+    "arguments": {
+      "body": {
+        "basal_outcome": "failed",
+        "durationMs": 0,
+        "error_code": "cancelled",
+        "held": true,
+        "heldMs": 1000,
+        "outcome": "error",
+        "tools_called": 1
+      },
+      "call_key": "program-held",
+      "kind": "completion",
+      "runner": {
+        "kind": "reserved",
+        "module_id": "broca"
+      },
+      "schema_pin": "tp1:codemode:30a862f90a3a50d71e4d33f7c96a5b171bce128bc6a864f0ca68b117e220119e:1"
+    },
+    "name": "display.write"
+  }
+]
