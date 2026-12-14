@@ -147,6 +147,7 @@ pub struct Refusal {
     pub code: &'static str,
     pub message: String,
     pub field: Option<&'static str>,
+    pub capacity: Option<Capacity>,
 }
 
 impl Refusal {
@@ -155,8 +156,41 @@ impl Refusal {
             code,
             message: message.into(),
             field: None,
+            capacity: None,
         }
     }
+
+    fn busy(owner: store::RunOwner<'_>, own: u64, total: u64) -> Option<Self> {
+        let capacity = if own >= MAX_AGENT_RUNS {
+            Capacity {
+                scope: match owner {
+                    store::RunOwner::Agent(_) => "agent",
+                    store::RunOwner::Worker(_) => "worker",
+                },
+                limit: MAX_AGENT_RUNS,
+                running: own,
+            }
+        } else if total >= MAX_BASAL_RUNS {
+            Capacity {
+                scope: "basal",
+                limit: MAX_BASAL_RUNS,
+                running: total,
+            }
+        } else {
+            return None;
+        };
+        Some(Self {
+            capacity: Some(capacity),
+            ..Self::new("busy", "codemode concurrency limit reached")
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Capacity {
+    pub scope: &'static str,
+    pub limit: u64,
+    pub running: u64,
 }
 
 #[derive(Debug)]
@@ -221,13 +255,10 @@ pub fn admit(
         if let Some(known) = known(tx, fields.run_id)? {
             return Ok(known);
         }
-        let (agent_runs, basal_runs) =
-            store::running_counts(tx, store::RunOwner::Agent(&agent_id))?;
-        if agent_runs >= MAX_AGENT_RUNS || basal_runs >= MAX_BASAL_RUNS {
-            return Ok(Admission::Refused(Refusal::new(
-                "busy",
-                "codemode concurrency limit reached",
-            )));
+        let owner = store::RunOwner::Agent(&agent_id);
+        let (own, total) = store::running_counts(tx, owner)?;
+        if let Some(busy) = Refusal::busy(owner, own, total) {
+            return Ok(Admission::Refused(busy));
         }
         let admitted_at = clock.now_ms();
         let wall_deadline_ms = limits.wall_ms.map_or(fields.deadline_ms, |wall| {
@@ -741,6 +772,9 @@ pub struct ToolInvocation<'a> {
     pub record_scope: &'a str,
     pub custodian: &'a str,
     pub bind_identity: &'a subc_protocol::BindIdentity,
+    /// Checked in the insertion transaction so a cancellation while waiting
+    /// for the store does not leave a run or carrier record behind.
+    pub cancelled: &'a dyn Fn() -> bool,
 }
 
 /// Who asked for a codemode run, from the daemon's stamp on the invoking route.
@@ -775,6 +809,7 @@ fn key_collision() -> Admission {
         code: "invalid_request",
         message: "this carrier already used the key for another agent".into(),
         field: Some("call_key"),
+        capacity: None,
     })
 }
 
@@ -890,6 +925,9 @@ pub fn admit_tool(
     let limits_text = serde_json::to_string(&limits).unwrap();
     let empty_digest = catalog_digest(&json!([])).unwrap();
     let won = store.write(|tx| {
+        if (invocation.cancelled)() {
+            return Ok(Err(Admission::Refused(Refusal::new("cancelled", "codemode cancelled before admission"))));
+        }
         if carrier_run(tx, invocation)?.is_some_and(|id| id != invocation.run_id) {
             return Ok(Err(key_collision()));
         }
@@ -899,9 +937,9 @@ pub fn admit_tool(
             }
             return Ok(Err(known));
         }
-        let (own,total) = store::running_counts(tx,owner)?;
-        if own >= MAX_AGENT_RUNS || total >= MAX_BASAL_RUNS {
-            return Ok(Err(Admission::Refused(Refusal::new("busy","codemode concurrency limit reached"))));
+        let (own, total) = store::running_counts(tx, owner)?;
+        if let Some(busy) = Refusal::busy(owner, own, total) {
+            return Ok(Err(Admission::Refused(busy)));
         }
         store::insert_run(tx,&NewRun {
             run_id:invocation.run_id,agent_id:agent_id.unwrap_or_default(),program:fields.program,
