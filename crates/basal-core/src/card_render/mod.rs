@@ -217,6 +217,22 @@ pub fn catalog_install_flow_view(
     Ok(flow_view::render(&manifest, version.script, catalog))
 }
 
+/// Typed flow facts whose source member names the exact bytes already read
+/// from the package, without copying those bytes into the review.
+pub fn catalog_install_flow_view_v2(
+    version: Version<'_>,
+    member: &str,
+    catalog: &[Value],
+) -> Result<Value, RenderError> {
+    let (_, manifest) = stored_manifest(version.manifest_json)?;
+    Ok(flow_view::render_v2(
+        &manifest,
+        version.script,
+        member,
+        catalog,
+    ))
+}
+
 /// A catalog install review presents bytes without approving any runnable copy.
 pub fn catalog_install_section(
     version: Version<'_>,
@@ -224,6 +240,56 @@ pub fn catalog_install_section(
     catalog: &[Value],
 ) -> Result<String, RenderError> {
     let Prepared { presentation, .. } = prepare(version, &history, catalog, None, true)?;
+    Ok(render_catalog_install_section(
+        presentation,
+        Some(version.script),
+    ))
+}
+
+/// The compact review keeps the established card copy but carries source and
+/// update comparisons as typed values instead of duplicating script text.
+pub fn catalog_install_compact_review(
+    version: Version<'_>,
+    history: History<'_>,
+    catalog: &[Value],
+) -> Result<(String, Option<Value>), RenderError> {
+    let from_version = history
+        .approved
+        .as_ref()
+        .map(|previous| stored_manifest(previous.manifest_json))
+        .transpose()?
+        .map(|(previous, _)| previous.version);
+    let Prepared {
+        raw, presentation, ..
+    } = prepare(version, &history, catalog, None, true)?;
+    let update = from_version.map(|from_version| {
+        let rows = presentation
+            .comparison
+            .as_ref()
+            .map_or_else(Vec::new, |comparison| {
+                comparison
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        json!({
+                            "change":row.change,
+                            "label":row.label,
+                            "before":row.before.as_deref(),
+                            "after":row.after.as_deref(),
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            });
+        json!({
+            "from_version":from_version,
+            "changes":raw["changes"].as_str(),
+            "rows":rows,
+        })
+    });
+    Ok((render_catalog_install_section(presentation, None), update))
+}
+
+fn render_catalog_install_section(presentation: Presentation, script: Option<&str>) -> String {
     let mut lines = vec![presentation.title, presentation.prompt];
     let fact_line = |fact: Fact| format!("{}: {}", fact.label, fact.value);
     lines.extend(presentation.facts.into_iter().map(fact_line));
@@ -249,26 +315,22 @@ pub fn catalog_install_section(
             lines.push(format!("{}: {change}", row.label));
         }
     }
-    // A backtick run in the source must not close the card's Markdown fence.
-    let fence = "`".repeat(
-        version
-            .script
-            .as_bytes()
-            .split(|&byte| byte != b'`')
-            .map(<[u8]>::len)
-            .max()
-            .map_or(3, |len| (len + 1).max(3)),
-    );
-    let newline = if version.script.ends_with('\n') {
-        ""
-    } else {
-        "\n"
-    };
-    lines.push(format!(
-        "Source (JavaScript)\n{fence}javascript\n{}{newline}{fence}",
-        version.script,
-    ));
-    Ok(lines.join("\n"))
+    if let Some(script) = script {
+        // A backtick run in the source must not close the card's Markdown fence.
+        let fence = "`".repeat(
+            script
+                .as_bytes()
+                .split(|&byte| byte != b'`')
+                .map(<[u8]>::len)
+                .max()
+                .map_or(3, |len| (len + 1).max(3)),
+        );
+        let newline = if script.ends_with('\n') { "" } else { "\n" };
+        lines.push(format!(
+            "Source (JavaScript)\n{fence}javascript\n{script}{newline}{fence}"
+        ));
+    }
+    lines.join("\n")
 }
 
 /// Match a capability only on the selected provider's daemon catalog entry.

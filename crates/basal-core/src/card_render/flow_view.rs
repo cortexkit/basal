@@ -30,9 +30,18 @@ struct Extra {
 }
 
 #[derive(Serialize)]
-struct Source {
-    language: &'static str,
-    text: String,
+#[serde(untagged)]
+enum Source {
+    Text {
+        language: &'static str,
+        text: String,
+    },
+    Reference {
+        language: &'static str,
+        member: String,
+        sha256: String,
+        bytes: usize,
+    },
 }
 
 fn extra_row(label: &str, value: String) -> Extra {
@@ -183,14 +192,19 @@ fn runs(manifest: &Value, facts: &FlowCardFacts, catalog: &[Value]) -> String {
     }
 }
 
-fn or_nothing(mut lines: Vec<String>) -> Vec<String> {
-    if lines.is_empty() {
+fn or_nothing(mut lines: Vec<String>, legacy_nothing: bool) -> Vec<String> {
+    if legacy_nothing && lines.is_empty() {
         lines.push(words::none());
     }
     lines
 }
 
-fn read_lines(facts: &FlowCardFacts, manifest: &Value, catalog: &[Value]) -> Vec<String> {
+fn read_lines(
+    facts: &FlowCardFacts,
+    manifest: &Value,
+    catalog: &[Value],
+    legacy_nothing: bool,
+) -> Vec<String> {
     let mut lines = BTreeSet::new();
     lines.extend(operation_lines(facts, catalog, &facts.reads));
     lines.extend(facts.file_reads.iter().map(|root| words::file(root)));
@@ -216,10 +230,15 @@ fn read_lines(facts: &FlowCardFacts, manifest: &Value, catalog: &[Value]) -> Vec
     if let Some(facts) = fact_text::facts_access(manifest.get("facts")) {
         lines.insert(facts);
     }
-    or_nothing(lines.into_iter().collect())
+    or_nothing(lines.into_iter().collect(), legacy_nothing)
 }
 
-fn change_lines(facts: &FlowCardFacts, manifest: &Value, catalog: &[Value]) -> Vec<String> {
+fn change_lines(
+    facts: &FlowCardFacts,
+    manifest: &Value,
+    catalog: &[Value],
+    legacy_nothing: bool,
+) -> Vec<String> {
     let mut lines = BTreeSet::new();
     lines.extend(operation_lines(facts, catalog, &facts.changes_data));
     lines.extend(facts.file_writes.iter().map(|root| words::file(root)));
@@ -248,7 +267,7 @@ fn change_lines(facts: &FlowCardFacts, manifest: &Value, catalog: &[Value]) -> V
             _ => {}
         }
     }
-    or_nothing(lines.into_iter().collect())
+    or_nothing(lines.into_iter().collect(), legacy_nothing)
 }
 
 fn runs_as(manifest: &Value) -> Option<String> {
@@ -354,20 +373,51 @@ fn warnings(facts: &FlowCardFacts, manifest: &Value, catalog: &[Value]) -> Vec<S
 }
 
 pub(super) fn render(manifest: &Value, script: &str, catalog: &[Value]) -> Value {
+    render_view(
+        manifest,
+        script,
+        catalog,
+        Source::Text {
+            language: "javascript",
+            text: script.into(),
+        },
+        true,
+    )
+}
+
+pub(super) fn render_v2(manifest: &Value, script: &str, member: &str, catalog: &[Value]) -> Value {
+    render_view(
+        manifest,
+        script,
+        catalog,
+        Source::Reference {
+            language: "javascript",
+            member: member.into(),
+            sha256: basal_host::catalog_consumer::sha256(script.as_bytes()),
+            bytes: script.len(),
+        },
+        false,
+    )
+}
+
+fn render_view(
+    manifest: &Value,
+    script: &str,
+    catalog: &[Value],
+    source: Source,
+    legacy_nothing: bool,
+) -> Value {
     let facts = FlowCardFacts::extract(manifest, Some(script), catalog);
     let view = FlowView {
         title: manifest["title"].as_str().unwrap_or_default().into(),
         purpose: manifest["purpose"].as_str().unwrap_or_default().into(),
         explanation: manifest["explanation"].as_str().unwrap_or_default().into(),
         runs: runs(manifest, &facts, catalog),
-        can_read: read_lines(&facts, manifest, catalog),
-        can_change: change_lines(&facts, manifest, catalog),
+        can_read: read_lines(&facts, manifest, catalog, legacy_nothing),
+        can_change: change_lines(&facts, manifest, catalog, legacy_nothing),
         extra: extras(&facts, manifest, catalog),
         warnings: warnings(&facts, manifest, catalog),
-        source: Source {
-            language: "javascript",
-            text: script.into(),
-        },
+        source,
     };
     serde_json::to_value(view).expect("compact flow view contains only JSON values")
 }
@@ -439,6 +489,21 @@ mod tests {
         let empty = render(&empty_manifest, "", &[]);
         assert_eq!(empty["can_read"], json!(["Nothing"]));
         assert_eq!(empty["can_change"], json!(["Nothing"]));
+
+        let v2 = render_v2(&empty_manifest, "\u{fffd}", "src/empty.js", &[]);
+        assert_eq!(v2["can_read"], json!([]));
+        assert_eq!(v2["can_change"], json!([]));
+        assert_eq!(v2["extra"], json!([]));
+        assert_eq!(v2["warnings"], json!([]));
+        assert_eq!(
+            v2["source"],
+            json!({
+                "language":"javascript",
+                "member":"src/empty.js",
+                "sha256":"83d544ccc223c057d2bf80d3f2a32982c32c3c0db8e2674820da5064783fb097",
+                "bytes":3
+            })
+        );
     }
 
     #[test]

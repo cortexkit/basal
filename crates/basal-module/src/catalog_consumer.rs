@@ -38,6 +38,7 @@ enum Failure {
     Read(WireError),
     Transient(basal_core::InstallError),
     Store(basal_core::CoreError),
+    ReviewTooLarge(Vec<String>),
 }
 
 fn content(package: &str, field: &'static str, reason: impl Into<String>) -> Failure {
@@ -85,7 +86,11 @@ impl Package {
             .map_err(|error| content(&package, "packages", error.to_string()))
     }
 
-    fn fetch(&self, transport: &dyn Transport, incarnation: String) -> Result<Root, Failure> {
+    fn fetch(
+        &self,
+        transport: &dyn Transport,
+        incarnation: String,
+    ) -> Result<(Root, String), Failure> {
         #[derive(Deserialize)]
         struct Manifest {
             schema: String,
@@ -150,7 +155,8 @@ impl Package {
             .body
             .script
             .as_deref()
-            .ok_or_else(|| invalid("script", "ck.json must name a script"))?;
+            .ok_or_else(|| invalid("script", "ck.json must name a script"))?
+            .to_owned();
         let manifest = text(
             ck.body.manifest.as_str(),
             "manifest",
@@ -171,16 +177,19 @@ impl Package {
             .and_then(|v| u32::try_from(v).ok())
             .filter(|&v| v > 0)
             .ok_or_else(|| invalid("version", "expected a positive Basal version"))?;
-        Ok(Root {
-            item_id: self.name.clone(),
-            incarnation,
-            catalog_semver: self.version.clone(),
-            archive_sha256: self.archive_sha256.clone(),
-            package,
-            version,
-            script: text(script, "script", basal_proto::MAX_SCRIPT_BYTES)?,
-            manifest,
-        })
+        Ok((
+            Root {
+                item_id: self.name.clone(),
+                incarnation,
+                catalog_semver: self.version.clone(),
+                archive_sha256: self.archive_sha256.clone(),
+                package,
+                version,
+                script: text(&script, "script", basal_proto::MAX_SCRIPT_BYTES)?,
+                manifest,
+            },
+            script,
+        ))
     }
 }
 
@@ -199,12 +208,23 @@ impl Module {
         if !matches!(caller, Caller::Module { module_id } if module_id == wire::MODULE) {
             return Err(OpError::not_permitted(op, caller));
         }
+        let review = params.get("review").cloned();
         #[derive(Deserialize)]
         struct Params {
             packages: Vec<Value>,
         }
         let p: Params = serde_json::from_value(params)
             .map_err(|e| OpError::new("invalid_params", e.to_string()))?;
+        let compact_v2 = match (prefetch, review.as_ref()) {
+            (true, _) | (false, None) => false,
+            (false, Some(Value::String(review))) if review == "compact/v2" => true,
+            (false, Some(_)) => {
+                return Err(OpError::new(
+                    "invalid_params",
+                    "review must be \"compact/v2\"",
+                ));
+            }
+        };
         if !prefetch
             && p.packages.iter().any(|entry| {
                 entry
@@ -217,12 +237,20 @@ impl Module {
                 "status must be \"added\" or \"present\"",
             ));
         }
-        match self.check_catalog(p.packages, prefetch) {
+        match self.check_catalog(p.packages, prefetch, compact_v2) {
             Ok(reply) => Ok(reply),
             Err(Failure::Content(refusal)) => {
                 let accepted = if prefetch { "ready" } else { "ok" };
                 Ok(json!({accepted: false, "refusals": [refusal]}))
             }
+            Err(Failure::ReviewTooLarge(packages)) => Err(OpError {
+                code: "review_too_large".into(),
+                message: format!(
+                    "catalog check reply exceeds {} bytes",
+                    basal_proto::MAX_VALUE_BYTES
+                ),
+                detail: Some(json!({"packages":packages})),
+            }),
             Err(Failure::Read(error)) => {
                 Err(OpError::new("catalog_unavailable", format!("{error:?}")))
             }
@@ -235,12 +263,18 @@ impl Module {
         }
     }
 
-    fn check_catalog(&self, packages: Vec<Value>, prefetch: bool) -> Result<Value, Failure> {
+    fn check_catalog(
+        &self,
+        packages: Vec<Value>,
+        prefetch: bool,
+        compact_v2: bool,
+    ) -> Result<Value, Failure> {
         let mut flows = Vec::new();
         for value in packages.into_iter().filter(|value| value["kind"] == "flow") {
             let present = value["status"] == "present";
             let package = Package::decode(value)?;
-            let root = package.fetch(self.flow_transport.as_ref(), String::new())?;
+            let (root, script_member) =
+                package.fetch(self.flow_transport.as_ref(), String::new())?;
             if !prefetch {
                 let prepared = if present {
                     self.rt.prepare_present_catalog_root(root)
@@ -248,7 +282,7 @@ impl Module {
                     self.rt.prepare_catalog_root(root)
                 }
                 .map_err(|error| core_failure(&package.name, error))?;
-                flows.push((prepared, present));
+                flows.push((prepared, present, script_member));
             }
         }
         if prefetch {
@@ -265,12 +299,13 @@ impl Module {
                 )))
             })?;
             let mut seen = HashSet::with_capacity(flows.len());
-            for (prepared, present) in &flows {
+            for (prepared, present, script_member) in &flows {
                 let root = prepared.root();
                 let version = card_render::Version {
                     manifest_json: &root.manifest,
                     script: &root.script,
                 };
+                let mut flow_update = None;
                 let review = if *present {
                     None
                 } else {
@@ -278,36 +313,58 @@ impl Module {
                         .rt
                         .review_catalog_root(prepared)
                         .map_err(|e| core_failure(&root.item_id, e))?;
-                    let section = card_render::catalog_install_section(
-                        version,
-                        card_render::History {
-                            has_earlier_version: review.update.is_some(),
-                            approved: review
-                                .previous
-                                .as_ref()
-                                .filter(|_| review.update.is_some())
-                                .map(|(manifest, script)| card_render::Version {
-                                    manifest_json: manifest,
-                                    script,
-                                }),
-                        },
-                        &catalog,
-                    )
-                    .map_err(|error| content(&root.item_id, "manifest", error.message))?;
-                    sections.push(section);
+                    let history = card_render::History {
+                        has_earlier_version: review.update.is_some(),
+                        approved: review
+                            .previous
+                            .as_ref()
+                            .filter(|_| review.update.is_some())
+                            .map(|(manifest, script)| card_render::Version {
+                                manifest_json: manifest,
+                                script,
+                            }),
+                    };
+                    if compact_v2 {
+                        let (section, update) =
+                            card_render::catalog_install_compact_review(version, history, &catalog)
+                                .map_err(|error| {
+                                    content(&root.item_id, "manifest", error.message)
+                                })?;
+                        sections.push(section);
+                        flow_update = update;
+                    } else {
+                        let section =
+                            card_render::catalog_install_section(version, history, &catalog)
+                                .map_err(|error| {
+                                    content(&root.item_id, "manifest", error.message)
+                                })?;
+                        sections.push(section);
+                    }
                     providers.extend(prepared.providers());
                     Some(review)
                 };
-                let flow = card_render::catalog_install_flow_view(version, &catalog)
-                    .map_err(|error| content(&root.item_id, "manifest", error.message))?;
-                if basal_core::codemode::canonical::to_canonical_json(&flow).len()
-                    <= MAX_FLOW_VIEW_BYTES
+                let mut flow = if compact_v2 {
+                    card_render::catalog_install_flow_view_v2(version, script_member, &catalog)
+                } else {
+                    card_render::catalog_install_flow_view(version, &catalog)
+                }
+                .map_err(|error| content(&root.item_id, "manifest", error.message))?;
+                if let Some(update) = flow_update {
+                    flow["update"] = update;
+                }
+                if compact_v2
+                    || basal_core::codemode::canonical::to_canonical_json(&flow).len()
+                        <= MAX_FLOW_VIEW_BYTES
                 {
-                    flow_views.push(json!({
+                    let mut entry = json!({
                         "name":root.item_id,
                         "version":root.catalog_semver,
                         "flow":flow,
-                    }));
+                    });
+                    if compact_v2 {
+                        entry["status"] = json!(if *present { "present" } else { "added" });
+                    }
+                    flow_views.push(entry);
                 }
                 if !seen.insert(root.item_id.as_str()) {
                     return Err(content(
@@ -329,7 +386,8 @@ impl Module {
         let facts = Value::Object(facts);
         // Facts contain only strings, booleans and integer versions. Compact
         // serialization and canonical JSON have the same encoded length here.
-        if facts.to_string().len() > 16_384 {
+        // V2 instead applies only the whole-reply limit below.
+        if !compact_v2 && facts.to_string().len() > 16_384 {
             return Err(content(
                 "",
                 "card_facts",
@@ -344,6 +402,27 @@ impl Module {
                     .map(|provider| json!({"provider":provider}))
                     .collect::<Vec<_>>()
             );
+        }
+        if compact_v2
+            && basal_core::codemode::canonical::to_canonical_json(&reply).len()
+                > basal_proto::MAX_VALUE_BYTES
+        {
+            let mut packages: Vec<_> = reply["flows"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|entry| {
+                    (
+                        entry["name"].as_str().unwrap_or_default().to_owned(),
+                        basal_core::codemode::canonical::to_canonical_json(entry).len(),
+                    )
+                })
+                .collect();
+            // Keep every offender, ordered by its contribution to the reply.
+            packages.sort_by_key(|entry| std::cmp::Reverse(entry.1));
+            return Err(Failure::ReviewTooLarge(
+                packages.into_iter().map(|(name, _)| name).collect(),
+            ));
         }
         Ok(reply)
     }
@@ -492,7 +571,7 @@ fn prepare_generation(
                 )
             })?
         };
-        let root = package.fetch(transport, incarnation.to_owned())?;
+        let (root, _) = package.fetch(transport, incarnation.to_owned())?;
         roots.push(
             rt.prepare_catalog_root(root)
                 .map_err(|error| core_failure(&package.name, error))?
@@ -561,6 +640,7 @@ impl Retry {
             Failure::Store(_) => "store",
             Failure::Transient(_) => "install_unavailable",
             Failure::Content(_) => "invalid_content",
+            Failure::ReviewTooLarge(_) => "review_too_large",
         }
     }
 }

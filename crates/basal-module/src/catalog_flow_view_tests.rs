@@ -3,6 +3,9 @@ use super::*;
 use basal_host::consent::{Consent, ConsentError, DecisionSink};
 use basal_host::{EventBody, EventOrigin};
 
+#[path = "catalog_flow_view_v2_tests.rs"]
+mod compact_v2;
+
 const KEEPER: &str = "@cortexkit/flow-memory-keeper-list";
 const BOARD_TIDY: &str = "@cortexkit/flow-board-tidy";
 const REMIND_AT: &str = "@cortexkit/flow-remind-at";
@@ -48,6 +51,15 @@ fn check(fixture: &Fixture, packages: &[Value]) -> Value {
     fixture
         .module
         .handle(&caller(), "catalog_consumer.check", check_params(packages))
+        .unwrap()
+}
+
+fn check_compact_v2(fixture: &Fixture, packages: &[Value]) -> Value {
+    let mut params = check_params(packages);
+    params["review"] = json!("compact/v2");
+    fixture
+        .module
+        .handle(&caller(), "catalog_consumer.check", params)
         .unwrap()
 }
 
@@ -667,6 +679,34 @@ fn catalog_flow_view_checks_status_values_only_in_check() {
     fixture.generation(1, packages);
     fixture.apply().unwrap();
     assert_eq!(fixture.installed().len(), 2);
+}
+
+#[test]
+fn catalog_flow_view_compact_v2_binds_sources_without_script_text() {
+    let fixture = Fixture::new();
+    let script = "return 'compact-v2-source-marker';";
+    let package = fixture.version(NAME, "1.0.0", manifest(1), script);
+    let reply = check_compact_v2(&fixture, std::slice::from_ref(&package));
+    assert!(!reply.to_string().contains(script), "{reply}");
+    assert!(
+        !reply["card_section"]
+            .as_str()
+            .unwrap()
+            .contains("Source (JavaScript)")
+    );
+    assert_eq!(reply["flows"][0]["status"], "added");
+    for field in ["can_read", "can_change", "extra", "warnings"] {
+        assert_eq!(reply["flows"][0]["flow"][field], json!([]), "{field}");
+    }
+    assert_eq!(
+        reply["flows"][0]["flow"]["source"],
+        json!({
+            "language":"javascript",
+            "member":"src/main.js",
+            "sha256":wire::sha256(script),
+            "bytes":script.len()
+        })
+    );
 }
 
 #[test]
