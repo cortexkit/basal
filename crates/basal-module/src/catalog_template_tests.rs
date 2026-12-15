@@ -1034,6 +1034,85 @@ fn catalog_templates_first_omission_after_startup_hold_detaches_immediately() {
 }
 
 #[test]
+fn catalog_templates_active_omission_without_basal_keeps_reminders_after_hold() {
+    let (f, ids, wake) = startup_omission(Some(json!(["prefrontal"])));
+    let logs = basal_host::test_support::logs::CapturedLogs::new();
+    f.apply_with_wake(&wake).unwrap();
+    assert_reminders_live(&f, &ids);
+    let recheck = wake.pending.lock().unwrap().reconcile_at_ms;
+
+    wake.clock.advance(STARTUP_OMISSION_HOLD_MS + 1);
+    f.apply_with_wake(&wake).unwrap();
+    assert_reminders_live(&f, &ids);
+    assert_eq!(
+        recheck, None,
+        "no startup recheck is needed for an omission Basal must ignore"
+    );
+    let logs = logs.0.lock().unwrap();
+    let skips: Vec<_> = logs
+        .iter()
+        .filter(|(level, fields)| {
+            *level == tracing::Level::INFO && fields.contains("skipping catalog detach")
+        })
+        .collect();
+    assert_eq!(skips.len(), 1, "{skips:?}");
+    assert!(
+        skips[0]
+            .1
+            .contains("generation_id=\"generation:install:fixture-1042\"")
+    );
+}
+
+#[test]
+fn catalog_templates_active_omission_with_empty_consumers_keeps_reminders_after_hold() {
+    let (f, ids, wake) = startup_omission(Some(json!([])));
+    wake.clock.advance(STARTUP_OMISSION_HOLD_MS + 1);
+    f.apply_with_wake(&wake).unwrap();
+    assert_reminders_live(&f, &ids);
+}
+
+#[test]
+fn catalog_templates_active_omission_with_basal_or_unknown_consumers_obeys_hold() {
+    for consumers in [
+        Some(json!(["basal", "prefrontal"])),
+        None,
+        Some(json!(null)),
+        Some(json!("prefrontal")),
+        Some(json!(["prefrontal", 42])),
+    ] {
+        let (f, ids, wake) = startup_omission(consumers.clone());
+        f.apply_with_wake(&wake).unwrap();
+        assert_reminders_live(&f, &ids);
+
+        wake.clock.advance(STARTUP_OMISSION_HOLD_MS + 1);
+        f.apply_with_wake(&wake).unwrap();
+        assert!(f.installed().is_empty(), "consumers: {consumers:?}");
+        assert_eq!(
+            f.module.rt.live_instances().unwrap()["instances"],
+            json!([])
+        );
+    }
+}
+
+fn startup_omission(consumers: Option<Value>) -> (Fixture, Vec<String>, Wake) {
+    let f = Fixture::new();
+    let ids = install_startup_reminders(&f);
+    f.generation(1042, vec![]);
+    f.activate();
+    if let Some(consumers) = consumers {
+        f.entorhinal.generation.lock().unwrap()["active"]["consumers"] = consumers;
+    }
+    let f = f.restart();
+    let clock = f.module.rt.config().clock.clone();
+    let wake = Wake {
+        hold_until_ms: Some(clock.now_ms() + STARTUP_OMISSION_HOLD_MS),
+        clock,
+        ..Wake::default()
+    };
+    (f, ids, wake)
+}
+
+#[test]
 fn catalog_templates_revocation_inside_startup_hold_is_immediate() {
     let f = Fixture::new();
     install(&f, 6);
@@ -1049,6 +1128,7 @@ fn catalog_templates_revocation_inside_startup_hold_is_immediate() {
         let mut reply = f.entorhinal.generation.lock().unwrap();
         reply["active"]["state"] = json!("degraded");
         reply["active"]["error"] = json!({"code":"pinned_revoked"});
+        reply["active"]["consumers"] = json!(["prefrontal"]);
         reply["active"]["pinned_status"] =
             json!([{"name":ITEM,"version":"6.0.0","state":"revoked"}]);
     }

@@ -122,20 +122,28 @@ it includes, including dependencies, before acknowledging it. A ready omission
 by itself does not uninstall a package or detach its running copies and template
 instances.
 
-On each refresh, including startup, Basal checks the active generation's flow
-packages against the packages it has installed locally. It detaches a package
-only if neither the active generation nor any listed ready generation includes
-it. An omission in the first 120 seconds after the catalog consumer starts is
-held until a fresh read at the end of that window. While Basal was down, the
-catalog may have activated a generation without its flow packages. If a newer
-generation restores the package before the recheck, Basal leaves it installed.
+An active generation can omit Basal's flow packages if it was built while
+Basal was down. If the generation's recorded `consumers` list does not include
+`basal`, Basal ignores omissions from that generation, even after the startup
+hold. An empty list means no consumer was required and also prevents detach.
+This does not block a valid ready proposal or delay revocation of a pinned
+version.
+
+If the active generation required `basal`, or its consumer list is unknown
+(missing or malformed), Basal checks the active and ready flow packages
+against its local installs on each refresh. It detaches a package only if
+neither the active generation nor any listed ready generation includes it.
+An omission in the first 120 seconds after the catalog consumer starts is held
+until a fresh read at the end of that window. If a newer generation restores
+the package before the recheck, Basal leaves it installed.
+
 Detach ends live template instances and detaches parameterless copies,
-deferring copy detach for frozen or archived agents. An
-explicitly empty active generation can remove all installed flow packages not
+deferring copy detach for frozen or archived agents. An eligible active
+generation with an empty closure can remove all installed flow packages not
 protected by a ready generation. A missing active generation or an unreadable
-active or ready closure prevents detaching on that refresh, but Basal can still
-commit a valid ready proposal. A degraded active generation still determines
-which packages are present, and revoked pins take effect immediately.
+active or ready closure prevents detaching on that refresh. The same omission
+rules apply to degraded active generations; revoked pins take effect
+immediately.
 
 ### Persona approval
 

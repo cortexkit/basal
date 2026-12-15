@@ -585,7 +585,9 @@ impl Runtime {
     }
 
     /// Reconcile an active read, unless another local commit superseded it or
-    /// the consumer is still holding startup omissions.
+    /// the consumer is still holding startup omissions. The caller must skip
+    /// reconciliation if the active generation is known not to require this
+    /// module's acknowledgement.
     pub fn reconcile_active_catalog(
         &self,
         expected_committed: i64,

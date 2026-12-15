@@ -69,6 +69,50 @@ fn tagged_install_generation_reads_decode() {
     }
 }
 
+#[test]
+fn catalog_consumer_tagged_generation_consumers_decode() {
+    let bytes = include_str!("../../../test-vectors/catalog-install-consumers-v1/consumers.json");
+    let sums = include_str!("../../../test-vectors/catalog-install-consumers-v1/SHA256SUMS");
+    assert_eq!(
+        sums.trim(),
+        format!("{}  consumers.json", wire::sha256(bytes))
+    );
+
+    let entries: Vec<Value> = serde_json::from_str(bytes).unwrap();
+    let cases = [
+        ("legacy", 7, "generation:install:legacy", None),
+        (
+            "ready",
+            8,
+            "generation:install:legacy",
+            Some("generation:install:replacement"),
+        ),
+        ("active", 8, "generation:install:replacement", None),
+    ];
+    assert_eq!(entries.len(), cases.len());
+    for (entry, (case, generation, active_id, ready_id)) in entries.iter().zip(cases) {
+        assert_eq!(entry["case"], case);
+        let reply: Value = serde_json::from_str(entry["reply_bytes"].as_str().unwrap()).unwrap();
+        let read: GenerationRead = serde_json::from_value(reply["result"].clone())
+            .unwrap_or_else(|error| panic!("{case}: {error}"));
+        assert_eq!(read.generation, generation);
+        assert_eq!(read.ready_id(), ready_id);
+        assert_eq!(
+            read.active.as_ref().unwrap().target.generation_id,
+            active_id
+        );
+
+        if case == "active" {
+            let f = Fixture::new();
+            f.generation(1, vec![f.version(NAME, "1.0.0", manifest(1), "return 1;")]);
+            f.apply().unwrap();
+            *f.entorhinal.generation.lock().unwrap() = reply["result"].clone();
+            f.apply().unwrap();
+            assert_eq!(f.installed(), [(ID.into(), 1)]);
+        }
+    }
+}
+
 struct CheckedCatalog {
     mock: MockCatalog,
     op_failures: AtomicUsize,
@@ -435,11 +479,15 @@ impl Fixture {
             }),
             ..Wake::default()
         };
+        self.apply_with_wake(&wake)
+    }
+
+    fn apply_with_wake(&self, wake: &Wake) -> Result<(), Failure> {
         refresh(
             &self.module.rt,
             self.entorhinal.as_ref(),
             &self.module.catalog_findings,
-            &wake,
+            wake,
             || self.module.wake_catalog_filer(),
         )
         .map_err(|retry| *retry.failure)

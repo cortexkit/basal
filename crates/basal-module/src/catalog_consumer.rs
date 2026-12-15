@@ -18,6 +18,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::caller::Caller;
+use crate::manifest::MODULE_ID;
 use crate::module::Module;
 use crate::ops::{OpError, OpResult};
 
@@ -512,10 +513,21 @@ fn apply_pinned_status<'a>(
 #[derive(Deserialize)]
 struct Target {
     generation_id: String,
+    #[serde(default, deserialize_with = "decode_consumers")]
+    consumers: Option<Vec<String>>,
     // Keep the package list raw so a malformed active list cannot prevent
     // decoding a valid ready proposal in the same reply.
     #[serde(default)]
     closure: Value,
+}
+
+fn decode_consumers<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // Older catalog replies omit the field. Treat a malformed list the same
+    // way so it cannot block a ready install; an empty list is still known.
+    Ok(serde_json::from_value(Value::deserialize(deserializer)?).ok())
 }
 
 impl Target {
@@ -669,6 +681,7 @@ pub(crate) struct Findings {
     activation_blocked: Option<(Finding, u64)>,
     kind_changed: Option<Finding>,
     warned_unreadable_closures: HashSet<String>,
+    logged_omission_skips: HashSet<String>,
 }
 
 impl Findings {
@@ -889,31 +902,50 @@ fn apply_generation(
     if let Some(active) = &reply.active
         && matches!(active.state.as_str(), "active" | "degraded")
     {
-        // A degraded generation is still in force. Revocation affects its
-        // pins, not whether all consumers agreed to its closure.
-        // Every listed ready closure protects its flows, including the locally
-        // committed one if it is still listed. A replacement proposal can
-        // retain a flow from a superseded proposal before Basal commits it.
-        match retained_flow_ids(&active.target, &reply.ready) {
-            Ok(retained) => match rt.reconcile_active_catalog(
-                progress.committed,
-                &retained,
-                wake.hold_until_ms,
-            )? {
-                ActiveReconcile::Complete => {}
-                ActiveReconcile::SupersededRead => return Ok(true),
-                ActiveReconcile::Held(packages) => wake.hold_omissions(&packages),
-            },
-            Err((generation_id, error)) => {
-                // Without every package list, Basal cannot establish which
-                // flows to remove. The ready proposal is checked separately.
-                let first = findings
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .warned_unreadable_closures
-                    .insert(generation_id.to_owned());
-                if first {
-                    tracing::warn!(target: "catalog_consumer", generation_id, ?error, "skipping catalog detach because a closure is unreadable");
+        // A generation built without Basal's acknowledgement can be missing
+        // its packages. Only use its pinned status, not its omissions.
+        if active
+            .target
+            .consumers
+            .as_ref()
+            .is_some_and(|ids| !ids.iter().any(|id| id == MODULE_ID))
+        {
+            let generation_id = active.target.generation_id.as_str();
+            let first = findings
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .logged_omission_skips
+                .insert(generation_id.to_owned());
+            if first {
+                tracing::info!(target: "catalog_consumer", generation_id, "skipping catalog detach because the generation did not require Basal's acknowledgement");
+            }
+        } else {
+            // A degraded generation is still in force. Revocation affects its
+            // pins, not whether all consumers agreed to its closure.
+            // Every listed ready closure protects its flows, including the locally
+            // committed one if it is still listed. A replacement proposal can
+            // retain a flow from a superseded proposal before Basal commits it.
+            match retained_flow_ids(&active.target, &reply.ready) {
+                Ok(retained) => match rt.reconcile_active_catalog(
+                    progress.committed,
+                    &retained,
+                    wake.hold_until_ms,
+                )? {
+                    ActiveReconcile::Complete => {}
+                    ActiveReconcile::SupersededRead => return Ok(true),
+                    ActiveReconcile::Held(packages) => wake.hold_omissions(&packages),
+                },
+                Err((generation_id, error)) => {
+                    // Without every package list, Basal cannot establish which
+                    // flows to remove. The ready proposal is checked separately.
+                    let first = findings
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .warned_unreadable_closures
+                        .insert(generation_id.to_owned());
+                    if first {
+                        tracing::warn!(target: "catalog_consumer", generation_id, ?error, "skipping catalog detach because a closure is unreadable");
+                    }
                 }
             }
         }
