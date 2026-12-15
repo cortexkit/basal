@@ -997,15 +997,17 @@ fn built_in_secret_grants_name_each_selector_and_target_host() {
     value["secrets"] = json!([
         {"name":"inventory-token","target":{"scheme":"https","host":"service.test","path":"/inventory"},"methods":["GET"]},
         {"provider":"github","target":{"scheme":"https","host":"api.github.com","path":"/repos"},"methods":["GET"]},
-        {"credential":"signin:example","target":{"origin":"https://login.example.com"}}
+        {"credential":"signin:example","target":{"origin":"https://login.example.com"}},
+        {"name":"inventory-backup","credential":"key:inventory","target":{"scheme":"https","host":"service.test","path":"/backup"},"methods":["GET"]}
     ]);
     let card = flow(&input(&value.to_string(), &[]), &details()).unwrap();
 
     let secrets = capability_row(&card, "Uses secrets");
-    assert_eq!(secrets.lines().count(), 3);
+    assert_eq!(secrets.lines().count(), 4);
     assert!(secrets.contains("inventory-token for service.test"));
     assert!(secrets.contains("github provider for api.github.com"));
     assert!(secrets.contains("credential signin:example for login.example.com"));
+    assert!(secrets.contains("inventory-backup (credential key:inventory) for service.test"));
 }
 
 #[test]

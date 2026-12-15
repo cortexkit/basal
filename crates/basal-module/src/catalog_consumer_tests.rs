@@ -1794,6 +1794,7 @@ fn catalog_consumer_check_refuses_unsupported_secret_declarations() {
     for m in [
         secret_manifest(json!({"name":"github-token"})),
         secret_manifest(json!({"credential":"test-credential"})),
+        secret_manifest(json!({"name":"github-token","credential":"test-credential"})),
         {
             let mut m = secret_manifest(json!({"provider":"github"}));
             m["params"] =

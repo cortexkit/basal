@@ -43,7 +43,7 @@ pub(super) struct Fetch {
 pub(super) enum SecretSelector {
     Name(String),
     Provider(String),
-    Credential(String),
+    Credential { id: String, name: Option<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -324,12 +324,15 @@ impl FlowCardFacts {
             facts.fetches.insert(fetch);
         }
         for secret in manifest["secrets"].as_array().into_iter().flatten() {
-            let selector = if let Some(name) = string(secret, "name") {
+            let selector = if let Some(id) = string(secret, "credential") {
+                SecretSelector::Credential {
+                    id,
+                    name: string(secret, "name"),
+                }
+            } else if let Some(name) = string(secret, "name") {
                 SecretSelector::Name(name)
             } else if let Some(provider) = string(secret, "provider") {
                 SecretSelector::Provider(provider)
-            } else if let Some(credential) = string(secret, "credential") {
-                SecretSelector::Credential(credential)
             } else {
                 continue;
             };

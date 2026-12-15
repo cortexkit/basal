@@ -278,7 +278,10 @@ pub(super) fn secret(secret: &Secret) -> String {
     let selector = match &secret.selector {
         SecretSelector::Name(name) => name.clone(),
         SecretSelector::Provider(provider) => format!("{provider} provider"),
-        SecretSelector::Credential(credential) => format!("credential {credential}"),
+        SecretSelector::Credential { id, name } => match name {
+            Some(name) => format!("{name} (credential {id})"),
+            None => format!("credential {id}"),
+        },
     };
     format!("{selector} for {}", secret.host)
 }

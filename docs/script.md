@@ -9,10 +9,10 @@ const response = await net.fetch('https://api.github.com/repos/example/project/i
 });
 ```
 
-`secret` is the value of the entry's `name`, `provider`, or `credential` in the
-approved manifest's `secrets`. For example, use `secret: 'github'` for
-`"provider": "github"`, or pass the exact Sign-ins & keys id for a `credential`
-entry. Catalog flows use `provider`; ordinary flows can use any of the three.
+`secret` is the entry's `name` in the approved manifest's `secrets`, or its
+`provider` if the entry declares one. For example, use `secret: 'github'` for
+`"provider": "github"`. A `credential` entry uses its `name` in the script and
+keeps its Sign-ins & keys id in the manifest. Catalog flows use `provider` only.
 The script never receives the key. Basal checks the declaration, URL (scheme,
 host, port and whole-segment path prefix) and method before contacting claustrum.
 An undeclared reference gives `secret_not_declared`; a target or method outside
