@@ -114,6 +114,7 @@ fn the_built_binary_prints_a_manifest_subc_protocol_accepts() {
     assert_eq!(manifest.module_id, MODULE_ID);
     assert_eq!(manifest.display_name.as_deref(), Some("Automations"));
     assert_eq!(manifest.module_name.as_deref(), Some("Basal"));
+    assert_eq!(manifest.icon.as_deref(), Some("workflow"));
     // ck-basal runs no third-party code itself; scripts run only in the
     // separate ck-basal-worker process.
     assert_eq!(manifest.hosts_third_party_code, Some(false));

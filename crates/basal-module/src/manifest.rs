@@ -190,6 +190,9 @@ pub fn manifest() -> ModuleManifest {
         .expect("static module display name")
         .module_name(Some("Basal".into()))
         .expect("static module name")
+        // A Lucide icon name; the apps draw it beside the module in Settings.
+        .icon("workflow")
+        .expect("static module icon")
         // ck-basal itself hosts no third-party code: it loads no plugin,
         // script engine or outside library at run time. Flow and program
         // scripts run only in the separate sandboxed ck-basal-worker
