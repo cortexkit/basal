@@ -1878,7 +1878,7 @@ fn catalog_consumer_check_refuses_colliding_or_invalid_provider_names() {
 }
 
 #[test]
-fn catalog_consumer_check_deduplicates_added_provider_needs_and_omits_present_needs() {
+fn catalog_consumer_check_binds_added_provider_needs_to_packages_and_omits_present_needs() {
     let f = Fixture::new();
     let mut present = f.version(
         NAME,
@@ -1912,7 +1912,10 @@ fn catalog_consumer_check_deduplicates_added_provider_needs_and_omits_present_ne
     assert_eq!(only_present["flows"][0]["name"], NAME);
     let mixed = check(&[present, added, another]);
     assert_eq!(mixed["ok"], true, "{mixed}");
-    assert_eq!(mixed["needs"], json!([{"provider":"github"}]));
+    assert_eq!(
+        mixed["needs"],
+        json!([{"provider":"github","package":"@example/another","version":"1.0.0"},{"provider":"github","package":"@example/flow-note","version":"1.0.0"}])
+    );
 }
 
 #[test]

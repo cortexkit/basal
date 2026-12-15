@@ -288,7 +288,11 @@ fn catalog_flow_view_compact_v2_added_provider_need() {
     let package = fixture.version(NAME, "1.0.0", manifest, script);
     let reply = check_compact_v2(&fixture, std::slice::from_ref(&package));
     assert_eq!(reply["ok"], true, "{reply}");
-    assert_eq!(reply["needs"], json!([{"provider":"openai"}]), "{reply}");
+    assert_eq!(
+        reply["needs"],
+        json!([{"provider":"openai","package":"@example/flow-watch","version":"1.0.0"}]),
+        "{reply}"
+    );
     let extra = reply["flows"][0]["flow"]["extra"]
         .as_array()
         .unwrap()
@@ -303,4 +307,54 @@ fn catalog_flow_view_compact_v2_added_provider_need() {
     assert_source(&reply["flows"][0], "src/main.js", script);
     assert_no_script(&reply, &[script]);
     vector("added-provider-need.json", &reply);
+}
+
+#[test]
+fn catalog_flow_view_compact_v2_added_two_keyed_flows_bind_needs_to_packages() {
+    let fixture = Fixture::new();
+    let mut first_manifest = manifest(1);
+    first_manifest["net"] = json!({"fetch":[{"host":"api.openai.com","methods":["GET"]}]});
+    first_manifest["secrets"] = json!([{"provider":"openai","target":{"scheme":"https","host":"api.openai.com","path":"/apps"},"methods":["GET"]}]);
+    let first_script = "return 1;";
+    let first = fixture.version(NAME, "1.0.0", first_manifest, first_script);
+    let mut second_manifest = manifest(1);
+    second_manifest["net"] = json!({"fetch":[{"host":"api.openai.com","methods":["GET"]},{"host":"api.github.com","methods":["GET"]}]});
+    second_manifest["secrets"] = json!([
+        {"provider":"openai","target":{"scheme":"https","host":"api.openai.com","path":"/apps"},"methods":["GET"]},
+        {"provider":"github","target":{"scheme":"https","host":"api.github.com","path":"/repos"},"methods":["GET"]}
+    ]);
+    let second_script = "return 2;";
+    let second = fixture.version(SECOND, "1.0.0", second_manifest, second_script);
+    let reply = check_compact_v2(&fixture, &[first, second]);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(
+        reply["needs"],
+        json!([
+            {"provider":"github","package":"@example/flow-note","version":"1.0.0"},
+            {"provider":"openai","package":"@example/flow-note","version":"1.0.0"},
+            {"provider":"openai","package":"@example/flow-watch","version":"1.0.0"}
+        ]),
+        "{reply}"
+    );
+    let flows = reply["flows"].as_array().unwrap();
+    assert_eq!(flows.len(), 2, "{reply}");
+    assert_eq!(flows[0]["name"], NAME, "{reply}");
+    assert_eq!(flows[0]["status"], "added", "{reply}");
+    assert_eq!(flows[1]["name"], SECOND, "{reply}");
+    assert_eq!(flows[1]["status"], "added", "{reply}");
+    assert_source(&flows[0], "src/main.js", first_script);
+    assert_source(&flows[1], "src/main.js", second_script);
+    assert_no_script(&reply, &[first_script, second_script]);
+    let second_extra = flows[1]["flow"]["extra"].as_array().unwrap().clone();
+    assert!(
+        second_extra.iter().any(|row| row["label"] == "Uses secrets"
+            && row["value"] == "openai provider for api.openai.com"),
+        "{reply}"
+    );
+    assert!(
+        second_extra.iter().any(|row| row["label"] == "Uses secrets"
+            && row["value"] == "github provider for api.github.com"),
+        "{reply}"
+    );
+    vector("added-two-keyed-flows.json", &reply);
 }
