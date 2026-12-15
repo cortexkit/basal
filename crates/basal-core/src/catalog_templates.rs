@@ -25,6 +25,7 @@ pub(crate) fn select(
     conn: &Connection,
     package: &str,
     version: Option<u32>,
+    catalog_name: Option<&str>,
 ) -> Result<std::result::Result<u32, Refusal>> {
     let active = conn
         .query_row(
@@ -40,6 +41,17 @@ pub(crate) fn select(
             },
         )
         .optional()?;
+    if let Some(name) = catalog_name
+        && !matches!(active, Some((_, _, true)))
+    {
+        return Ok(Err(Refusal {
+            code: "not_found",
+            detail: serde_json::Value::Null,
+            message: Some(format!(
+                "no installed catalog template for {name:?} (tried Basal id {package:?})"
+            )),
+        }));
+    }
     if let Some((active, revoked, template)) = active
         && version.is_none_or(|version| version == active)
     {

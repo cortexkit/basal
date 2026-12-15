@@ -42,6 +42,94 @@ fn start(f: &Fixture, template: &str, count: u32) -> OpResult {
         .handle(&Caller::Core, "flow.instantiate", params(template, count))
 }
 
+fn flow_tool(f: &Fixture, arguments: Value) -> Result<Value, subc_protocol::ErrorBody> {
+    use cortexkit_role_tool_provider::CallMode;
+    use subc_protocol::{
+        BindIdentity, Principal,
+        scope::{ScopeAttributes, ScopeKind, ScopeStamp},
+    };
+
+    let context = crate::tool::Context {
+        principal: Principal::Direct,
+        scope: Some(
+            ScopeStamp::new(
+                Principal::Reserved {
+                    module_id: "prefrontal".into(),
+                },
+                "head/fixture",
+                1,
+                ScopeKind::Head,
+            )
+            .with_attributes(ScopeAttributes::new().with_agent_id(Some(AGENT.into())))
+            .with_owner_authorized(true),
+        ),
+        bind_identity: BindIdentity::new("fixture-harness", "fixture-session"),
+        call_mode: CallMode::Classic,
+        consumer_capabilities: None,
+    };
+    let request = serde_json::from_value(json!({"name":"flow","arguments":arguments})).unwrap();
+    f.module.flow_tool(&context, &request)
+}
+
+#[test]
+fn catalog_template_name_creates_the_same_instance_as_the_basal_id() {
+    let f = Fixture::new();
+    install(&f, 1);
+
+    let created = flow_tool(
+        &f,
+        json!({"action":"instantiate","template":ITEM,"params":{"count":1},"expires_in":"30m"}),
+    )
+    .unwrap();
+    let instance = &created["structuredContent"];
+    assert_eq!(instance["new"], true);
+    assert_eq!(instance["template"], TEMPLATE);
+    assert!(
+        created["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("from {TEMPLATE} v1"))
+    );
+
+    let repeated = start(&f, TEMPLATE, 1).unwrap();
+    assert_eq!(repeated["flow_id"], instance["flow_id"]);
+    assert_eq!(repeated["new"], false);
+
+    let listed = flow_tool(&f, json!({"action":"list"})).unwrap();
+    assert_eq!(
+        listed["structuredContent"]["flows"][0]["template"],
+        TEMPLATE
+    );
+    assert!(
+        listed["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("template {TEMPLATE}"))
+    );
+}
+
+#[test]
+fn catalog_template_name_refuses_when_not_installed() {
+    let f = Fixture::new();
+    let error = start(&f, ITEM, 1).unwrap_err();
+    assert_eq!(error.code, "not_found");
+    assert!(error.message.contains(ITEM), "{}", error.message);
+    assert!(error.message.contains(TEMPLATE), "{}", error.message);
+
+    f.module
+        .rt
+        .register_approved_package_fixture(SCRIPT, &template_manifest(TEMPLATE, 1).to_string())
+        .unwrap();
+    let error = flow_tool(
+        &f,
+        json!({"action":"instantiate","template":ITEM,"params":{"count":1},"expires_in":"30m"}),
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "not_found");
+    assert!(error.message.contains(TEMPLATE), "{}", error.message);
+    assert_eq!(start(&f, TEMPLATE, 1).unwrap()["new"], true);
+}
+
 fn events(f: &Fixture) -> Vec<(String, i64, String, u32)> {
     f.module
         .rt
@@ -458,6 +546,13 @@ fn catalog_templates_refuse_removed_without_fallback() {
     assert_eq!(
         error.detail,
         Some(json!({"template":TEMPLATE,"reason":"removed","source":"catalog"}))
+    );
+    let alias_error = start(&f, ITEM, 1).unwrap_err();
+    assert_eq!(alias_error.code, "not_found");
+    assert!(
+        alias_error.message.contains(TEMPLATE),
+        "{}",
+        alias_error.message
     );
 }
 
