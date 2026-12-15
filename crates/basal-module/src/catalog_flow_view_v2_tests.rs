@@ -277,3 +277,30 @@ fn catalog_flow_view_compact_v2_refuses_a_reply_over_one_mib() {
     assert_eq!(names[0], largest_name, "largest entry is named first");
     error_vector("review-too-large.json", &error);
 }
+
+#[test]
+fn catalog_flow_view_compact_v2_added_provider_need() {
+    let fixture = Fixture::new();
+    let mut manifest = manifest(1);
+    manifest["net"] = json!({"fetch":[{"host":"api.openai.com","methods":["GET"]}]});
+    manifest["secrets"] = json!([{"provider":"openai","target":{"scheme":"https","host":"api.openai.com","path":"/apps"},"methods":["GET"]}]);
+    let script = "return 1;";
+    let package = fixture.version(NAME, "1.0.0", manifest, script);
+    let reply = check_compact_v2(&fixture, std::slice::from_ref(&package));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["needs"], json!([{"provider":"openai"}]), "{reply}");
+    let extra = reply["flows"][0]["flow"]["extra"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(
+        extra.iter().any(|row| row["label"] == "Uses secrets"
+            && row["value"] == "openai provider for api.openai.com"),
+        "{reply}"
+    );
+    assert_eq!(reply["flows"][0]["status"], "added", "{reply}");
+    assert_eq!(reply["flows"].as_array().unwrap().len(), 1, "{reply}");
+    assert_source(&reply["flows"][0], "src/main.js", script);
+    assert_no_script(&reply, &[script]);
+    vector("added-provider-need.json", &reply);
+}
