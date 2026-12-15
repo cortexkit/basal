@@ -1,7 +1,7 @@
 use basal_host::consent::{InstallAnswer, InstallChoice, InstallKind};
 
 use super::{tests::AGENT, *};
-use crate::catalog_consumer::{Commit, Root};
+use crate::catalog_consumer::{ActiveReconcile, Commit, Root};
 use crate::catalog_use::{
     delivery_tests::{Index, identity},
     test_support::Call,
@@ -51,13 +51,15 @@ fn roots(rt: &Runtime, generation: i64, root: Option<(u32, u32, bool)>) -> Commi
         )
         .unwrap();
     if prepared.is_none() {
-        assert!(
+        assert!(matches!(
             rt.reconcile_active_catalog(
                 rt.catalog_progress().unwrap().committed,
-                &Default::default()
+                &Default::default(),
+                None,
             )
-            .unwrap()
-        );
+            .unwrap(),
+            ActiveReconcile::Complete,
+        ));
     }
     commit
 }

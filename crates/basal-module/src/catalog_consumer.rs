@@ -3,9 +3,9 @@
 //! package.
 
 use basal_core::catalog_consumer::{
-    Commit, Error as CoreError, PreparedRoot, Progress, RevokedPin, Root,
+    ActiveReconcile, Commit, Error as CoreError, PreparedRoot, Progress, RevokedPin, Root,
 };
-use basal_core::{Runtime, card_render};
+use basal_core::{Clock, Runtime, card_render, clock::Watcher};
 use basal_host::catalog_consumer::{self as wire, BlobError, StatusNotice};
 use basal_host::transport::{Transport, WireError};
 use cortexkit_bus_trait::{
@@ -23,6 +23,7 @@ use crate::ops::{OpError, OpResult};
 
 const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_FLOW_VIEW_BYTES: usize = 16 * 1024;
+const STARTUP_OMISSION_HOLD_MS: i64 = 120_000;
 pub(crate) const INSTALL_MARKER_KEY: &str = "catalog.install";
 
 #[derive(Debug, Serialize)]
@@ -810,9 +811,10 @@ fn refresh(
     rt: &Runtime,
     transport: &dyn Transport,
     findings: &Mutex<Findings>,
-    status_revision: u64,
+    wake: &Wake,
     wake_filer: impl Fn(),
 ) -> Result<(), Retry> {
+    let status_revision = wake.begin_refresh();
     // On restart (or a lost reply), retry the same id from the committed
     // row. Do not fetch the old root bytes or reapply the transaction.
     // If activation was blocked, look for a replacement generation before retrying the ack.
@@ -836,7 +838,15 @@ fn refresh(
                 WireError::Unreadable(format!("install generation reply: {e}")),
             )
         })?;
-        match apply_generation(rt, transport, findings, &reply, &progress, &wake_filer) {
+        match apply_generation(
+            rt,
+            transport,
+            findings,
+            &reply,
+            &progress,
+            wake,
+            &wake_filer,
+        ) {
             Ok(true) => continue,
             Ok(false) => {}
             Err(Failure::Content(refusal)) => {
@@ -868,6 +878,7 @@ fn apply_generation(
     findings: &Mutex<Findings>,
     reply: &GenerationRead,
     progress: &Progress,
+    wake: &Wake,
     wake_filer: impl FnOnce(),
 ) -> Result<bool, Failure> {
     let Some(revoked) = apply_pinned_status(rt, reply, progress.committed)? else {
@@ -884,11 +895,15 @@ fn apply_generation(
         // committed one if it is still listed. A replacement proposal can
         // retain a flow from a superseded proposal before Basal commits it.
         match retained_flow_ids(&active.target, &reply.ready) {
-            Ok(retained) => {
-                if !rt.reconcile_active_catalog(progress.committed, &retained)? {
-                    return Ok(true);
-                }
-            }
+            Ok(retained) => match rt.reconcile_active_catalog(
+                progress.committed,
+                &retained,
+                wake.hold_until_ms,
+            )? {
+                ActiveReconcile::Complete => {}
+                ActiveReconcile::SupersededRead => return Ok(true),
+                ActiveReconcile::Held(packages) => wake.hold_omissions(&packages),
+            },
             Err((generation_id, error)) => {
                 // Without every package list, Basal cannot establish which
                 // flows to remove. The ready proposal is checked separately.
@@ -958,12 +973,15 @@ struct Pending {
     stopped: bool,
     wake: bool,
     status_revision: u64,
+    reconcile_at_ms: Option<i64>,
 }
 
 #[derive(Default)]
 pub(crate) struct Wake {
     pending: Mutex<Pending>,
     changed: Condvar,
+    clock: Clock,
+    hold_until_ms: Option<i64>,
 }
 
 impl Wake {
@@ -980,19 +998,55 @@ impl Wake {
         self.changed.notify_all();
     }
 
-    fn status_revision(&self) -> u64 {
-        self.pending
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .status_revision
+    fn hold_omissions(&self, packages: &[String]) {
+        let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        if pending.reconcile_at_ms.is_none()
+            && let Some(until_ms) = self.hold_until_ms
+        {
+            pending.reconcile_at_ms = Some(until_ms);
+            tracing::info!(target: "catalog_consumer", ?packages, until_ms, "holding startup catalog omissions");
+        }
+    }
+
+    fn reconcile_delay(&self, pending: &Pending) -> Option<Duration> {
+        pending
+            .reconcile_at_ms
+            .map(|at| Duration::from_millis(at.saturating_sub(self.clock.now_ms()).max(0) as u64))
+    }
+
+    fn begin_refresh(&self) -> u64 {
+        let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        if self.reconcile_delay(&pending) == Some(Duration::ZERO) {
+            pending.reconcile_at_ms = None;
+            tracing::info!(target: "catalog_consumer", "rereading catalog after startup omission hold");
+        }
+        pending.status_revision
+    }
+
+    fn clock_moved(&self) {
+        // Pair the notification with the mutex so the waiter cannot miss it
+        // between checking the clock and entering the condition variable.
+        let _pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        self.changed.notify_all();
     }
 
     fn wait(&self) -> bool {
-        let pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
-        let mut pending = self
-            .changed
-            .wait_while(pending, |p| !p.stopped && !p.wake)
-            .unwrap_or_else(|p| p.into_inner());
+        let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        while !pending.stopped && !pending.wake {
+            pending = match self.reconcile_delay(&pending) {
+                Some(Duration::ZERO) => break,
+                Some(delay) => {
+                    self.changed
+                        .wait_timeout(pending, delay)
+                        .unwrap_or_else(|p| p.into_inner())
+                        .0
+                }
+                None => self
+                    .changed
+                    .wait(pending)
+                    .unwrap_or_else(|p| p.into_inner()),
+            };
+        }
         pending.wake = false;
         !pending.stopped
     }
@@ -1006,7 +1060,17 @@ impl Wake {
     }
 
     fn retry_after(&self, delay: Duration) -> bool {
-        let mut pending = self.backoff(delay);
+        let pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        let delay = self
+            .reconcile_delay(&pending)
+            .map_or(delay, |left| left.min(delay));
+        let mut pending = self
+            .changed
+            .wait_timeout_while(pending, delay, |p| {
+                !p.stopped && self.reconcile_delay(p) != Some(Duration::ZERO)
+            })
+            .unwrap_or_else(|p| p.into_inner())
+            .0;
         pending.wake = false;
         !pending.stopped
     }
@@ -1152,7 +1216,13 @@ impl Worker {
         findings: Arc<Mutex<Findings>>,
         filer: Option<std::sync::mpsc::SyncSender<()>>,
     ) -> Self {
-        let wake = Arc::new(Wake::default());
+        let clock = rt.config().clock.clone();
+        let hold_until_ms = Some(clock.now_ms().saturating_add(STARTUP_OMISSION_HOLD_MS));
+        let wake = Arc::new(Wake {
+            clock,
+            hold_until_ms,
+            ..Wake::default()
+        });
         wake.marker(); // Startup also resumes a committed but unacknowledged activation.
         let thread_wake = wake.clone();
         let status_wake = wake.clone();
@@ -1162,20 +1232,19 @@ impl Worker {
             follow_status(status_transport.as_ref(), &status_wake, stop);
         });
         let thread = std::thread::spawn(move || {
+            let clock_wake = thread_wake.clone();
+            let clock_watcher: Watcher = Arc::new(move || clock_wake.clock_moved());
+            thread_wake.clock.watch(&clock_watcher);
             let mut warnings = RetryWarnings::default();
             while thread_wake.wait() {
                 let mut delay = Duration::from_millis(250);
-                while let Err(retry) = refresh(
-                    &rt,
-                    transport.as_ref(),
-                    &findings,
-                    thread_wake.status_revision(),
-                    || {
+                while let Err(retry) =
+                    refresh(&rt, transport.as_ref(), &findings, &thread_wake, || {
                         if let Some(filer) = &filer {
                             let _ = filer.try_send(());
                         }
-                    },
-                ) {
+                    })
+                {
                     warnings.log_retry(&retry, delay, Instant::now());
                     if !thread_wake.retry_after(delay) {
                         return;

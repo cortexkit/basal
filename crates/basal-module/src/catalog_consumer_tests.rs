@@ -428,11 +428,18 @@ impl Fixture {
     }
 
     fn apply_at_status(&self, status_revision: u64) -> Result<(), Failure> {
+        let wake = Wake {
+            pending: Mutex::new(Pending {
+                status_revision,
+                ..Pending::default()
+            }),
+            ..Wake::default()
+        };
         refresh(
             &self.module.rt,
             self.entorhinal.as_ref(),
             &self.module.catalog_findings,
-            status_revision,
+            &wake,
             || self.module.wake_catalog_filer(),
         )
         .map_err(|retry| *retry.failure)
@@ -980,7 +987,7 @@ async fn catalog_consumer_install_marker_wakes_ready_generation_and_reattach() {
         let _second = attach(entry(3, 2));
         wait(4, 2, "reattach with the same marker value").await;
         assert_eq!(f.installed(), [(ID.to_string(), 2)]);
-        assert_eq!(wake.status_revision(), 0);
+        assert_eq!(wake.begin_refresh(), 0);
     };
     tokio::select! {
         _ = watcher => unreachable!("watch should stay attached"),
@@ -1006,7 +1013,7 @@ async fn catalog_consumer_startup_recheck_fires_once_after_thirty_seconds() {
         .await
         .expect("the startup check must finish after its first wake");
     assert!(wake.pending.lock().unwrap().wake);
-    assert_eq!(wake.status_revision(), 0);
+    assert_eq!(wake.begin_refresh(), 0);
 }
 
 fn ustar(members: &[(&str, &str)]) -> Vec<u8> {
@@ -2410,7 +2417,7 @@ fn catalog_consumer_restarts_after_commit_and_retries_only_the_ack() {
         &reopened.rt,
         entorhinal.as_ref(),
         &reopened.catalog_findings,
-        0,
+        &Wake::default(),
         || reopened.wake_catalog_filer(),
     )
     .unwrap();

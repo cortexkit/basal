@@ -125,7 +125,11 @@ instances.
 On each refresh, including startup, Basal checks the active generation's flow
 packages against the packages it has installed locally. It detaches a package
 only if neither the active generation nor any listed ready generation includes
-it. Detach ends live template instances and detaches parameterless copies,
+it. An omission in the first 120 seconds after the catalog consumer starts is
+held until a fresh read at the end of that window. While Basal was down, the
+catalog may have activated a generation without its flow packages. If a newer
+generation restores the package before the recheck, Basal leaves it installed.
+Detach ends live template instances and detaches parameterless copies,
 deferring copy detach for frozen or archived agents. An
 explicitly empty active generation can remove all installed flow packages not
 protected by a ready generation. A missing active generation or an unreadable

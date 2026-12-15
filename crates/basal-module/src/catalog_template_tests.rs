@@ -684,6 +684,47 @@ fn assert_reminders_live(f: &Fixture, ids: &[String]) {
     );
 }
 
+fn start_catalog_worker(f: &Fixture) -> Worker {
+    Worker::start(
+        f.module.rt.clone(),
+        f.entorhinal.clone(),
+        f.module.catalog_findings.clone(),
+        None,
+    )
+}
+
+fn pause_catalog_read(f: &Fixture) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (entered, observed) = std::sync::mpsc::channel();
+    let (resume, paused) = std::sync::mpsc::channel();
+    assert!(
+        f.entorhinal
+            .delayed_read
+            .lock()
+            .unwrap()
+            .replace((entered, paused))
+            .is_none()
+    );
+    (observed, resume)
+}
+
+fn read_entered(entered: std::sync::mpsc::Receiver<()>) {
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+}
+
+fn startup_reminder_archive(f: &Fixture) -> Value {
+    let mut manifest = template_manifest(TEMPLATE, 6);
+    // Keep the first reminder fire beyond the startup window so advancing
+    // the clock tests catalog removal without also starting a scheduled run.
+    manifest["trigger"]["schedule"]["interval"] = json!("10m");
+    f.version(ITEM, "6.0.0", manifest, "return 6;")
+}
+
+fn install_startup_reminders(f: &Fixture) -> Vec<String> {
+    f.generation(6, vec![startup_reminder_archive(f)]);
+    f.apply().unwrap();
+    two_live_reminders(f)
+}
+
 #[test]
 fn catalog_templates_startup_ready_omission_then_restore_keeps_both_reminders() {
     let f = Fixture::new();
@@ -742,19 +783,86 @@ fn catalog_templates_superseding_ready_generation_preserves_live_reminders() {
 }
 
 #[test]
-fn catalog_templates_empty_active_ends_both_reminders_on_first_refresh_after_restart() {
+fn catalog_templates_startup_hold_lets_active_omission_recover() {
     let f = Fixture::new();
-    install(&f, 6);
-    let ids = two_live_reminders(&f);
+    let ids = install_startup_reminders(&f);
+    f.activate();
+    let f = f.restart();
+
+    let (startup, release_startup) = pause_catalog_read(&f);
+    let worker = start_catalog_worker(&f);
+    read_entered(startup);
+    let clock = &f.module.rt.config().clock;
+    clock.advance(5_000);
+    f.generation(1043, vec![]);
+    f.activate();
+    let omitted = f.entorhinal.generation.lock().unwrap()["active"].clone();
+    let (omission, release_omission) = pause_catalog_read(&f);
+    worker.wake().marker();
+    release_startup.send(()).unwrap();
+    read_entered(omission);
+
+    f.generation(1044, vec![startup_reminder_archive(&f)]);
+    f.entorhinal.generation.lock().unwrap()["active"] = omitted;
+    let (restoring, release_restoring) = pause_catalog_read(&f);
+    worker.wake().marker();
+    release_omission.send(()).unwrap();
+    read_entered(restoring);
+    assert_reminders_live(&f, &ids);
+
+    f.activate();
+    let (recheck, release_recheck) = pause_catalog_read(&f);
+    clock.advance(115_000);
+    release_restoring.send(()).unwrap();
+    read_entered(recheck);
+    release_recheck.send(()).unwrap();
+    drop(worker);
+    assert_eq!(
+        f.module
+            .rt
+            .catalog_progress()
+            .unwrap()
+            .committed_id
+            .as_deref(),
+        Some("generation:install:fixture-1044")
+    );
+    assert_reminders_live(&f, &ids);
+}
+
+#[test]
+fn catalog_templates_startup_hold_rechecks_and_detaches_a_real_uninstall() {
+    let f = Fixture::new();
+    let ids = install_startup_reminders(&f);
     f.generation(1042, vec![]);
     f.apply().unwrap();
     assert_reminders_live(&f, &ids);
 
     f.activate();
     let f = f.restart();
-    let now = 21_000;
-    f.module.rt.config().clock.set(now);
-    f.apply().unwrap();
+    let (startup, release_startup) = pause_catalog_read(&f);
+    let worker = start_catalog_worker(&f);
+    read_entered(startup);
+    // Let the first refresh finish before advancing the clock. The checkpoint
+    // read has no active snapshot, so only the timed read can detach.
+    let active_omission = std::mem::replace(
+        &mut *f.entorhinal.generation.lock().unwrap(),
+        json!({"generation":1042,"ready":[],"active":null,"locked":[]}),
+    );
+    let (checkpoint, release_checkpoint) = pause_catalog_read(&f);
+    worker.wake().marker();
+    release_startup.send(()).unwrap();
+    read_entered(checkpoint);
+    assert_reminders_live(&f, &ids);
+
+    *f.entorhinal.generation.lock().unwrap() = active_omission;
+    let (recheck, release_recheck) = pause_catalog_read(&f);
+    let clock = &f.module.rt.config().clock;
+    clock.advance(120_000);
+    let now = clock.now_ms();
+    release_checkpoint.send(()).unwrap();
+    read_entered(recheck);
+    release_recheck.send(()).unwrap();
+    drop(worker);
     assert!(f.installed().is_empty());
     assert_eq!(
         f.module.rt.live_instances().unwrap()["instances"],
@@ -793,4 +901,81 @@ fn catalog_templates_empty_active_ends_both_reminders_on_first_refresh_after_res
         }
         Ok(())
     }).unwrap();
+}
+
+#[test]
+fn catalog_templates_first_omission_after_startup_hold_detaches_immediately() {
+    let f = Fixture::new();
+    let ids = install_startup_reminders(&f);
+    f.activate();
+    let f = f.restart();
+
+    let (startup, release_startup) = pause_catalog_read(&f);
+    let worker = start_catalog_worker(&f);
+    read_entered(startup);
+    f.module.rt.config().clock.advance(120_001);
+    f.generation(1042, vec![]);
+    f.activate();
+    let (omission, release_omission) = pause_catalog_read(&f);
+    worker.wake().marker();
+    release_startup.send(()).unwrap();
+    read_entered(omission);
+    assert_reminders_live(&f, &ids);
+    release_omission.send(()).unwrap();
+    drop(worker);
+
+    assert!(f.installed().is_empty());
+    assert_eq!(
+        f.module.rt.live_instances().unwrap()["instances"],
+        json!([])
+    );
+    assert_eq!(
+        events(&f)
+            .iter()
+            .filter(|row| row.2 == "flow_instance_ended")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn catalog_templates_revocation_inside_startup_hold_is_immediate() {
+    let f = Fixture::new();
+    install(&f, 6);
+    let ids = two_live_reminders(&f);
+    f.activate();
+    let f = f.restart();
+
+    let (startup, release_startup) = pause_catalog_read(&f);
+    let worker = start_catalog_worker(&f);
+    read_entered(startup);
+    f.module.rt.config().clock.advance(1_000);
+    {
+        let mut reply = f.entorhinal.generation.lock().unwrap();
+        reply["active"]["state"] = json!("degraded");
+        reply["active"]["error"] = json!({"code":"pinned_revoked"});
+        reply["active"]["pinned_status"] =
+            json!([{"name":ITEM,"version":"6.0.0","state":"revoked"}]);
+    }
+    let (revocation, release_revocation) = pause_catalog_read(&f);
+    worker.wake().marker();
+    release_startup.send(()).unwrap();
+    read_entered(revocation);
+    assert_reminders_live(&f, &ids);
+    release_revocation.send(()).unwrap();
+    drop(worker);
+
+    assert_eq!(f.installed(), [(TEMPLATE.into(), 6)]);
+    assert_eq!(
+        f.module.rt.live_instances().unwrap()["instances"],
+        json!([])
+    );
+    assert_eq!(
+        events(&f)
+            .iter()
+            .filter(|row| row.2 == "flow_instance_ended")
+            .count(),
+        2
+    );
+    assert_eq!(start(&f, TEMPLATE, 2).unwrap_err().code, "version_revoked");
 }

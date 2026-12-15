@@ -128,6 +128,12 @@ pub struct Progress {
     pub acked: i64,
 }
 
+pub enum ActiveReconcile {
+    Complete,
+    SupersededRead,
+    Held(Vec<String>),
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Commit {
     Ignored,
@@ -578,12 +584,14 @@ impl Runtime {
         Ok(result)
     }
 
-    /// Returns false if another local commit superseded the active read.
+    /// Reconcile an active read, unless another local commit superseded it or
+    /// the consumer is still holding startup omissions.
     pub fn reconcile_active_catalog(
         &self,
         expected_committed: i64,
         retained: &BTreeSet<String>,
-    ) -> crate::Result<bool> {
+        hold_until_ms: Option<i64>,
+    ) -> crate::Result<ActiveReconcile> {
         // Most refreshes have nothing to detach. Avoid taking the store's
         // writer unless the active read would actually remove a package.
         let omitted = self.store().read(|conn| {
@@ -598,10 +606,15 @@ impl Runtime {
             Ok(Some(packages))
         })?;
         let Some(omitted) = omitted else {
-            return Ok(false);
+            return Ok(ActiveReconcile::SupersededRead);
         };
         if omitted.is_empty() {
-            return Ok(true);
+            return Ok(ActiveReconcile::Complete);
+        }
+        // Our own downtime can let the catalog activate a generation without
+        // our packages. Give it time to rebuild before detaching anything.
+        if hold_until_ms.is_some_and(|until| self.config().clock.now_ms() < until) {
+            return Ok(ActiveReconcile::Held(omitted));
         }
         let mut detached_runs = Vec::new();
         let mut detached_flows = Vec::new();
@@ -639,7 +652,7 @@ impl Runtime {
             Ok(Some(detached))
         })?;
         let Some(detached) = detached else {
-            return Ok(false);
+            return Ok(ActiveReconcile::SupersededRead);
         };
         if detached {
             self.removal_captured(&detached_runs)?;
@@ -653,7 +666,7 @@ impl Runtime {
                 self.drain_catalog_removals(expected_committed)?;
             }
         }
-        Ok(true)
+        Ok(ActiveReconcile::Complete)
     }
 
     /// Returns false if the active status was read before another local commit.

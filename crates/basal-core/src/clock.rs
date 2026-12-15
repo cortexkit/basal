@@ -38,7 +38,7 @@ impl Drop for WriteTime {
 }
 
 /// Called after a manual clock moves.
-pub(crate) type Watcher = Arc<dyn Fn() + Send + Sync>;
+pub type Watcher = Arc<dyn Fn() + Send + Sync>;
 
 /// Wall time in milliseconds since the Unix epoch, or a manual time a test
 /// sets. Cloning shares the same manual time.
@@ -121,7 +121,7 @@ impl Clock {
     /// until a deadline measured on this clock uses it to wake when a test
     /// moves the time, since a manual clock does not move with real time.
     /// A system clock is never moved this way, so it records nothing.
-    pub(crate) fn watch(&self, watcher: &Watcher) {
+    pub fn watch(&self, watcher: &Watcher) {
         if let Some(t) = &self.manual {
             let mut watchers = t.watchers.lock().unwrap_or_else(|p| p.into_inner());
             watchers.retain(|w| w.strong_count() > 0);
