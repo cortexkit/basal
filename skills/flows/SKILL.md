@@ -189,7 +189,7 @@ returns the same id; it can extend the expiry or select a newer approved version
 
 | Template | Params | Use |
 |---|---|---|
-| `remind-at` | `note`, `at` (RFC 3339 UTC, up to 365 d ahead) | One-shot reminder. Set the expiry to cover the reminder time. |
+| `cortexkit--flow-remind-at` | `note`, `at` (RFC 3339 UTC, up to 365 d ahead) | One-shot reminder. Set the expiry to cover the reminder time. |
 | `watch-file` | `note`, `path` under `~/Work`, `condition` (`exists`, `contains`, `lacks`), `text`, `every` (`5m` to `1d`) | Wake once when a file matches. |
 | `watch-git` | `note`, `repo` under `~/Work`, `condition` (`ref_exists`, `commit_matching`), `ref`, `pattern`, `every` (`5m` to `1d`) | Wake once when a ref exists or a new commit subject contains the pattern. |
 | `watch-github` | `note`, `repo`, `kind` (`pr`, `issue`, `release`), `number`, `state` (`merged`, `closed`, `any_change`) | Wake once for a matching PR, issue or release. Outside watches may start with at most 30 d to expiry. |
@@ -197,6 +197,8 @@ returns the same id; it can extend the expiry or select a newer approved version
 | `github-repo-events` | `repo` | Standing digest of GitHub issues, pull requests and releases for a connected repository. |
 | `review-findings` | `repo` | Standing watch for review feedback on pull requests in one repository. |
 | `docs-proposals` | `project_id` | Wake when edits are proposed to the project's architecture or structure docs. |
+
+A template installed from the catalog has the id `cortexkit--flow-<name>` (for example `cortexkit--flow-remind-at`). `flow(action="list")` shows the current ids. If you use an older built-in name that has moved, the reply names the new id; use that one next time.
 
 These checked-in templates allow up to 100 live instances per agent per
 template, for up to 365 days each. `board-tidy`, also checked in under
@@ -206,7 +208,7 @@ template.
 Example (choose a future UTC time within the next two days):
 
 ```
-flow(action="instantiate", template="remind-at",
+flow(action="instantiate", template="cortexkit--flow-remind-at",
      params={"note": "Check the deploy rehearsal results.", "at": "<future UTC timestamp>"},
      expires_in="2d")
 ```

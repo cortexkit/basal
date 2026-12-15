@@ -815,23 +815,37 @@ impl crate::Runtime {
         let explicit = version.is_some();
         let mapped = basal_host::catalog_consumer::map_name(requested_template);
         let catalog_name = mapped.as_ref().map(|_| requested_template);
-        let template = mapped.as_deref().unwrap_or(requested_template);
-        let (version, package, from_catalog) = self.store().read(|conn| {
+        let mapped_template = mapped.as_deref().unwrap_or(requested_template);
+        let (version, package, from_catalog, moved_to) = self.store().read(|conn| {
             // A catalog name has no local-package fallback, even if its mapped
             // id names a registered package or a supersession record.
-            if catalog_name.is_none()
-                && let Some(target) = packages::superseded_by(conn, template)?
-            {
-                return Ok(Err(moved(&target)));
+            let moved_to = if catalog_name.is_none() {
+                packages::superseded_by(conn, mapped_template)?
+            } else {
+                None
+            };
+            if let Some(target) = &moved_to {
+                tracing::info!(
+                    moved_from = requested_template,
+                    template = %target,
+                    "following a template move"
+                );
+                if let Some(next) = packages::superseded_by(conn, target)? {
+                    return Ok(Err(moved(&next)));
+                }
             }
-            if catalog_name.is_some() || catalog_consumer::owns(conn, template)? {
+            let template = moved_to.as_deref().unwrap_or(mapped_template);
+            if catalog_name.is_some()
+                || moved_to.is_some()
+                || catalog_consumer::owns(conn, template)?
+            {
                 let version =
                     match catalog_templates::select(conn, template, version, catalog_name)? {
                         Ok(version) => version,
                         Err(refusal) => return Ok(Err(refusal.into())),
                     };
                 return Ok(catalog_templates::get(conn, template, version)?
-                    .map(|package| (version, package, true))
+                    .map(|package| (version, package, true, moved_to))
                     .ok_or_else(|| version_refused("not_found")));
             }
             let version = match version {
@@ -845,9 +859,10 @@ impl crate::Runtime {
                 return Ok(Err(version_refused(code)));
             }
             Ok(packages::get(conn, template, version)?
-                .map(|package| (version, package, false))
+                .map(|package| (version, package, false, None))
                 .ok_or_else(|| version_refused("not_found")))
         })??;
+        let template = moved_to.as_deref().unwrap_or(mapped_template);
         let manifest = Manifest::parse_stored(&package.manifest)
             .map_err(|e| crate::CoreError::Corrupt(e.to_string()))?;
         if manifest.params.is_none() {
@@ -894,7 +909,7 @@ impl crate::Runtime {
         })();
         let mut refusal = None;
         let mut creation = None;
-        let reply = identity::write(
+        let mut reply = identity::write(
             self,
             agent,
             seen,
@@ -906,7 +921,10 @@ impl crate::Runtime {
                     refusal = Some(moved(&target));
                     return Ok(Value::Null);
                 }
-                if catalog_name.is_some() || catalog_consumer::owns(tx, template)? {
+                if catalog_name.is_some()
+                    || moved_to.is_some()
+                    || catalog_consumer::owns(tx, template)?
+                {
                     if let Err(error) =
                         catalog_templates::select(tx, template, Some(version), catalog_name)?
                     {
@@ -1086,6 +1104,9 @@ impl crate::Runtime {
             self.register_admission(admission)?;
         }
         self.shared.signal.bump();
+        if moved_to.is_some() {
+            reply["moved_from"] = json!(requested_template);
+        }
         Ok(reply)
     }
 

@@ -16,8 +16,8 @@ retry returns the same result.
   when the replacement template is installed but the old package was never
   registered on this computer. The reply is `package_unregistered`.
 - `template-moved.json`: `flow.instantiate` on the previous package after
-  supersede. `error.detail.use` names the replacement; existing instances
-  are not ended by this operation.
+  supersede. `template` names the replacement and `moved_from` names the
+  previous package; existing instances are not ended by this operation.
 
 The `catalog_templates_supersede_keeps_live_legacy_instances_and_withdraws_cards`
 and `catalog_templates_supersede_reports_missing_target_before_missing_package`

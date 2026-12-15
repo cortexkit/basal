@@ -69,7 +69,7 @@ You approve each template version once. After that, any agent creates its own wa
 
 | Template | What it does |
 | --- | --- |
-| `remind-at` | Wakes the agent once at a set time. |
+| `cortexkit--flow-remind-at` | Wakes the agent once at a set time. |
 | `watch-file` | Checks a file, inside the folders the template version allows, for existing, containing some text, or lacking it. |
 | `watch-git` | Checks a git repository, inside the folders the template version allows, for a branch or tag, or a new commit whose subject matches some text. |
 | `watch-github` | Wakes the agent when a GitHub pull request or issue is merged, closed or changed, or a release is published. |
@@ -77,12 +77,14 @@ You approve each template version once. After that, any agent creates its own wa
 | `review-findings` | Wakes the agent for review comments on one repository's pull requests. |
 | `github-ci-watch` | Reports failed CI jobs and finished runs. |
 
-For example, an agent sets a reminder like this:
+After the reminder template moves to the catalog, agents can start it with
+either `cortexkit--flow-remind-at` or the old `remind-at` name. The reply names
+the catalog template. For example, an agent sets a reminder like this:
 
 ```json
 {
   "action": "instantiate",
-  "template": "remind-at",
+  "template": "cortexkit--flow-remind-at",
   "params": { "note": "Check the release rollout", "at": "2027-01-01T09:00:00Z" },
   "expires_in": "30d"
 }

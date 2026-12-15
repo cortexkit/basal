@@ -11,12 +11,19 @@
     }
   },
   "response": {
-    "error": {
-      "code": "template_moved",
-      "detail": {
-        "use": "cortexkit--flow-remind-at"
+    "result": {
+      "agent_id": "agent_0123456789abcdef",
+      "expires_at": 1820000,
+      "fire_is_due": false,
+      "flow_id": "cortexkit--flow-remind-at_d40ea446a932396c",
+      "moved_from": "remind-at",
+      "new": true,
+      "next_fire_at_ms": 80000,
+      "params": {
+        "count": 2
       },
-      "message": "the template has moved to cortexkit--flow-remind-at"
+      "template": "cortexkit--flow-remind-at",
+      "version": 1
     }
   }
 }
