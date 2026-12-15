@@ -48,6 +48,7 @@ struct CardPeer {
     provider_refusal: Option<&'static str>,
     entry_statement_cards: bool,
     entry_filing: Option<FilingSample>,
+    split_vaults: bool,
 }
 
 impl CardPeer {
@@ -71,6 +72,7 @@ impl CardPeer {
             provider_refusal: None,
             entry_statement_cards: false,
             entry_filing: None,
+            split_vaults: false,
         }
     }
 
@@ -242,10 +244,16 @@ impl Transport for CardPeer {
                         message: "choose a credential".into(),
                     });
                 }
-                let bytes = json!({"v":"ck-secret-flow-statement/v1","flow":params["flow"],"request_id":"vault-1"}).to_string();
+                let request_id = format!("vault-{}", params["name"].as_str().unwrap());
+                let member = if self.split_vaults && params["name"] == "second-key" {
+                    "vault-b"
+                } else {
+                    "vault-a"
+                };
+                let bytes = json!({"v":"ck-secret-flow-statement/v1","flow":params["flow"],"request_id":request_id,"member_id":member}).to_string();
                 let statement = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
                 Ok(
-                    json!({"status":"approval_required","request_id":"vault-1","statement_b64url":statement,"expires_at_ms":120000}),
+                    json!({"status":"approval_required","request_id":request_id,"statement_b64url":statement,"expires_at_ms":120000}),
                 )
             }
             ("cingulate", "consent.request") => {
@@ -760,6 +768,41 @@ fn catalog_copy_old_run_uses_its_attested_grant_after_same_version_reapproval() 
     assert_eq!(
         peer.secret_uses.lock().unwrap()[1]["stamp"]["attributes"]["flow_install_id"],
         new
+    );
+}
+
+#[test]
+fn catalog_copy_spanning_vaults_refused_and_revoked() {
+    let f = Fixture::new();
+    install(&f, manifest(1), "return 1;");
+    let mut stored = stored_secret_manifest(manifest(1));
+    let mut second = stored["secrets"][0].clone();
+    second["name"] = json!("second-key");
+    stored["secrets"].as_array_mut().unwrap().push(second);
+    bind_manifest(&f, stored, "return 1;");
+    let peer = Arc::new(CardPeer {
+        split_vaults: true,
+        ..CardPeer::new(&f.entorhinal.db)
+    });
+    let consent = Arc::new(CoreConsent::new(peer.clone()));
+    let revoker = Arc::new(RevokeHost::default());
+    let f = reopen(f, consent, revoker.clone(), false);
+    let pending = ensure(&f.module, ensure_params(1)).unwrap();
+    let card = pending["card_id"].as_str().unwrap();
+    wait_for(|| read_state(&f.module, card).0 == "refused");
+    assert_eq!(
+        ensure(&f.module, ensure_params(2)).unwrap_err().code,
+        "secret_card_spans_vaults"
+    );
+    let calls = peer.vault.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(peer.requests.lock().unwrap().is_empty());
+    let install_id = calls[0]["flow"]["install_id"].clone();
+    drop(calls);
+    f.module.rt.drain_secret_revocations().unwrap();
+    assert_eq!(
+        revoker.calls.lock().unwrap()[0]["flow_install_id"],
+        install_id
     );
 }
 

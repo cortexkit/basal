@@ -42,7 +42,7 @@
 //! request field.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -60,6 +60,7 @@ use basal_host::consent::{InstallKind, PreparedStatement};
 use basal_host::core_consent::{SECRET_CARD_UNSUPPORTED, SECRET_CARD_UNSUPPORTED_MESSAGE};
 use basal_host::{ConsentError, HostOutcome, InstallCard};
 use basal_proto::{JsonText, Settlement};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -220,6 +221,21 @@ fn consent_refusal(error: ConsentError) -> OpError {
             vault_message,
             vault_detail,
         } => {
+            if code == "secret_card_needs_home" {
+                let mut detail = json!({"retryable":false});
+                let mut vault = vault_detail.unwrap_or_else(|| json!({}));
+                if let Some(message) = vault_message {
+                    if !vault.is_object() {
+                        vault = json!({"detail":vault});
+                    }
+                    vault["message"] = json!(message);
+                }
+                if vault != json!({}) {
+                    detail["vault"] = vault;
+                }
+                return OpError::new(&code, "this flow uses saved keys, which only the computer holding your secrets can approve in this release")
+                    .with_detail(Some(detail));
+            }
             let message = match vault_message {
                 Some(message) => format!("the vault refused this flow's key approval: {message}"),
                 None => "vault approval is required before installation".into(),
@@ -1674,6 +1690,31 @@ impl InstallFiler {
         statements: &[PreparedStatement],
         agent_name: Option<&str>,
     ) -> OpResult {
+        use base64::Engine as _;
+        let members = statements
+            .iter()
+            .map(|statement| {
+                URL_SAFE_NO_PAD
+                    .decode(&statement.statement_b64url)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                    .and_then(|value| {
+                        value["member_id"]
+                            .as_str()
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .ok_or_else(|| {
+                        consent_unavailable("vault returned an unreadable flow statement")
+                    })
+            })
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        if members.len() > 1 {
+            return Err(OpError::new(
+                "secret_card_spans_vaults",
+                format!("this flow's keys live in two vaults ({}); keep its keys on one computer's vault, or split it into two flows", members.into_iter().collect::<Vec<_>>().join(", ")),
+            ).with_detail(Some(json!({"retryable":false}))));
+        }
         if statements
             .iter()
             .any(|statement| statement.requires_entry_card)
@@ -1853,7 +1894,12 @@ impl InstallFiler {
                             .fail_catalog_preparation(
                                 attempt,
                                 &error.code,
-                                error.code == SECRET_CARD_UNSUPPORTED,
+                                matches!(
+                                    error.code.as_str(),
+                                    SECRET_CARD_UNSUPPORTED
+                                        | "secret_card_spans_vaults"
+                                        | "secret_card_needs_home"
+                                ),
                                 false,
                                 !statements.is_empty(),
                             )

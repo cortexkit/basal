@@ -101,15 +101,18 @@ impl<T: Transport> Transport for BoundVault<T> {
             .find_map(|field| params[field].as_str())
             .expect("vault selector");
         let request_id = format!("request-{key}");
-        let statement = if params["credential"] == "apikey:openai:work" {
+        let mut statement = if params["credential"] == "apikey:openai:work" {
             json!({"v":"ck-secret-flow-credential-statement/v1",
                 "credential":{"id":params["credential"],"name":params["name"],"incarnation":"fixture"},
                 "use":{"host":params["target"]["host"],"path_prefix":params["target"]["path"],
                     "location":"authorization_bearer","methods":params["methods"]},
-                "flow":params["flow"],"request_id":request_id})
+                "flow":params["flow"],"request_id":request_id,"member_id":"vault-b"})
         } else {
-            json!({"v":"ck-secret-flow-statement/v3","flow":params["flow"],"request_id":request_id})
+            json!({"v":"ck-secret-flow-statement/v3","flow":params["flow"],"request_id":request_id,"member_id":if key == "other" {"vault-a"} else {"vault-b"}})
         };
+        if key == "malformed" {
+            statement.as_object_mut().unwrap().remove("member_id");
+        }
         let encoded =
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(statement.to_string());
         Ok(
@@ -171,6 +174,113 @@ fn install(f: &common::Fixture, version: u32) -> Result<Value, basal_module::ops
     )
 }
 
+fn install_two_keys(f: &SecretFixture, second: &str) -> Result<Value, basal_module::ops::OpError> {
+    let mut m = manifest(1);
+    let mut secret = m["secrets"][0].clone();
+    secret["name"] = json!(second);
+    m["secrets"].as_array_mut().unwrap().push(secret);
+    f.module.handle(
+        &Caller::Operator,
+        "flow.install",
+        json!({"script":SCRIPT,"manifest":m.to_string()}),
+    )
+}
+
+#[test]
+fn flow_secrets_spanning_vaults_refused_and_revoked() {
+    let fake = Fake::new().with_consent_provider();
+    let f = fixture(fake.clone());
+    let error = install_two_keys(&f, "other").unwrap_err();
+    assert_eq!(error.code, "secret_card_spans_vaults");
+    assert_eq!(
+        error.message,
+        "this flow's keys live in two vaults (vault-a, vault-b); keep its keys on one computer's vault, or split it into two flows"
+    );
+    assert_eq!(error.detail, Some(json!({"retryable":false})));
+    let calls = fake.calls_to("claustrum", "secret.request_flow_approval");
+    assert_eq!(calls.len(), 2);
+    assert!(fake.install_requests().is_empty());
+    let revokes = fake.calls("secret.revoke_flow_grants");
+    assert_eq!(revokes.len(), 1);
+    assert_eq!(
+        revokes[0]["params"]["flow_install_id"],
+        calls[0]["params"]["flow"]["install_id"]
+    );
+}
+
+#[test]
+fn flow_secrets_same_vault_files() {
+    let fake = Fake::new().with_consent_provider();
+    let f = fixture(fake.clone());
+    assert_eq!(install_two_keys(&f, "second").unwrap()["state"], "pending");
+    assert_eq!(
+        fake.calls_to("claustrum", "secret.request_flow_approval")
+            .len(),
+        2
+    );
+    assert_eq!(
+        fake.install_requests()[0]["flow_install"]["secrets"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn flow_secrets_missing_member_is_unreadable_and_revoked() {
+    let fake = Fake::new().with_consent_provider();
+    let f = fixture(fake.clone());
+    let error = install_two_keys(&f, "malformed").unwrap_err();
+    assert_eq!(error.code, "consent_unavailable");
+    assert_eq!(error.detail, Some(json!({"retryable":true})));
+    assert!(fake.install_requests().is_empty());
+    assert_eq!(fake.calls("secret.revoke_flow_grants").len(), 1);
+}
+
+#[test]
+fn flow_secrets_needs_home_refusal_preserves_vault_details() {
+    let vectors: Value = serde_json::from_str(include_str!(
+        "../../../test-vectors/vault-secret-home-v1/secret-home-v1.json"
+    ))
+    .unwrap();
+    for (case, field) in [
+        ("list.refused.remote", "credential"),
+        ("home.refused.unplaceable", "provider"),
+    ] {
+        let body = &vectors["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["case"] == case)
+            .unwrap()["reply"]["result"]["error"];
+        let fake = Fake::new().with_consent_provider();
+        fake.enqueue(
+            "secret.request_flow_approval",
+            vec![Err(WireError::RefusedDetails {
+                code: body["code"].as_str().unwrap().into(),
+                message: "vault message".into(),
+                detail: body.clone(),
+            })],
+        );
+        let f = fixture(fake.clone());
+        let (_, result) = install_with_reference(&f, field, "openai");
+        let error = result.unwrap_err();
+        assert_eq!(error.code, "secret_card_needs_home");
+        assert_eq!(
+            error.message,
+            "this flow uses saved keys, which only the computer holding your secrets can approve in this release"
+        );
+        let mut detail = body.clone();
+        detail["message"] = json!("vault message");
+        assert_eq!(
+            error.detail,
+            Some(json!({"retryable":false,"vault":detail}))
+        );
+        assert!(fake.install_requests().is_empty());
+    }
+}
+
 fn approve(f: &SecretFixture, fake: &Fake, version: u32) {
     fake.settle_install(FLOW, version, Some("approve"));
     f.reader.poll_once().unwrap();
@@ -226,8 +336,7 @@ fn flow_secrets_own_provider_and_credential_file_the_standard_card() {
         let card = &cards[0]["flow_install"];
         let name = if field == "provider" { key } else { "key" };
         let request_id = format!("request-{name}");
-        let statement =
-            json!({"v":"ck-secret-flow-statement/v3","flow":flow,"request_id":request_id});
+        let statement = json!({"v":"ck-secret-flow-statement/v3","flow":flow,"request_id":request_id,"member_id":"vault-b"});
         let encoded =
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(statement.to_string());
         assert_eq!(card["flow_identity"], flow);

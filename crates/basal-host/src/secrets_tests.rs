@@ -139,6 +139,149 @@ impl Host for RecordingHost {
     crate::live_host_services!();
 }
 
+struct SampleVault {
+    calls: Mutex<Vec<Value>>,
+    reply: Value,
+}
+
+impl Transport for SampleVault {
+    fn catalog(&self) -> Result<Value, WireError> {
+        Ok(json!({}))
+    }
+    fn management(&self, module: &str, op: &str, params: Value) -> Result<Value, WireError> {
+        assert_eq!((module, op), ("claustrum", "secret.use"));
+        self.calls.lock().unwrap().push(params);
+        if let Some(error) = self.reply.get("error") {
+            Err(WireError::Refused {
+                code: error["code"].as_str().unwrap().into(),
+                message: String::new(),
+            })
+        } else {
+            Ok(self.reply.clone())
+        }
+    }
+    fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
+        panic!("no tool route")
+    }
+}
+
+struct AttestedSampleHost {
+    vault: Arc<SampleVault>,
+    host: crate::mock::MockHost,
+    scope: crate::flow_scope::FlowScope,
+}
+
+impl Host for AttestedSampleHost {
+    fn secret_use(
+        &self,
+        request: &CallRequest,
+        hash: &str,
+        params: Value,
+    ) -> Result<Value, WireError> {
+        use_attested(
+            &self.host,
+            self.vault.as_ref(),
+            &self.scope,
+            request,
+            hash,
+            params,
+        )
+    }
+    fn classify(&self, _: &CallKind) -> CallClass {
+        CallClass::Query
+    }
+    fn dispatch(&self, _: &CallRequest) -> Result<Dispatched, TransportError> {
+        panic!("no forwarding")
+    }
+    crate::live_host_services!();
+}
+
+#[test]
+fn flow_secrets_use_credential_vault_samples_match_provider_outcomes() {
+    let vectors: Value = serde_json::from_str(include_str!(
+        "../../../test-vectors/vault-secret-use-credential-v1/api-key.json"
+    ))
+    .unwrap();
+    for case in ["released", "not_found", "credential_replaced"] {
+        let sample = &vectors["cases"][case];
+        let expected = sample["params"].clone();
+        let hash = expected["stamp"]["attributes"]["flow_code_hash"]
+            .as_str()
+            .unwrap();
+        let description: crate::ScopeDescription = serde_json::from_value(json!({"status":"live","scope_epoch":7,"daemon_incarnation":"d","owner_synced":true,"owner_configured":true,"scope":expected["stamp"]})).unwrap();
+        let scope = crate::flow_scope::FlowScope {
+            owner: description.scope.as_ref().unwrap().owner.clone(),
+            scope_ref: "H".into(),
+            epoch: 7,
+        };
+        let mock = crate::mock::MockHost::new();
+        mock.set_scope_description(scope.owner.clone(), "H", Ok(description));
+        let vault = Arc::new(SampleVault {
+            calls: Mutex::new(Vec::new()),
+            reply: sample["body"]["result"].clone(),
+        });
+        let carrier = Arc::new(AttestedSampleHost {
+            vault: vault.clone(),
+            host: mock,
+            scope,
+        });
+        let builtin = BuiltinHost::default()
+            .with_secret_host(carrier)
+            .with_vault_capabilities(|cap| {
+                matches!(cap, "secret-use-query/v1" | "secret-use-credential/v1")
+            });
+        let mut outcomes = Vec::new();
+        for field in ["credential", "provider"] {
+            let selector = if field == "credential" {
+                expected["credential"].as_str().unwrap()
+            } else {
+                "openai"
+            };
+            let mut secret = json!({"target":{"scheme":"https","host":"api.openai.com","path":"/apps"},"methods":["GET"]});
+            secret[field] = json!(selector);
+            let grant = Grant {
+                hosts: vec![crate::builtins::net::HostRule {
+                    host: "api.openai.com".into(),
+                    methods: vec!["GET".into()],
+                }],
+                secrets: vec![serde_json::from_value(secret).unwrap()],
+                ..Grant::default()
+            };
+            let query = expected["target"]["query"]
+                .as_str()
+                .map(|q| format!("?{q}"))
+                .unwrap_or_default();
+            let args = json!({"url":format!("https://api.openai.com/apps{query}"),"options":{"secret":selector}});
+            let mut envelope = crate::builtins::envelope(&args, &grant);
+            envelope["flow_code_hash"] = json!(hash);
+            let mut call = request(envelope);
+            call.flow_id = "daily-fetch".into();
+            call.flow_version = Some(7);
+            let Dispatched::Completed(outcome) = builtin.dispatch(&call).unwrap() else {
+                panic!("expected a definite outcome")
+            };
+            outcomes.push((outcome.settlement, outcome.value.as_str().to_owned()));
+        }
+        let calls = vault.calls.lock().unwrap();
+        let mut recorded = expected.clone();
+        // The vault accepts an explicit default HTTPS port as well as an omitted port.
+        recorded["target"]["port"] = json!(443);
+        assert_eq!(calls[0], recorded);
+        assert!(calls[0].get("name").is_none() && calls[0].get("provider").is_none());
+        assert_eq!(outcomes[0], outcomes[1]);
+        let result: Value = serde_json::from_str(&outcomes[0].1).unwrap();
+        // The recorded release replaces the key with a non-base64 placeholder.
+        assert_eq!(
+            result["code"],
+            if case == "released" {
+                "secret_key_invalid"
+            } else {
+                case
+            }
+        );
+    }
+}
+
 fn grant() -> Grant {
     Grant { hosts: vec![crate::builtins::net::HostRule { host: "x.test".into(), methods: vec!["GET".into(), "POST".into()] }],
         secrets: vec![serde_json::from_value(json!({"name":"key","target":{"scheme":"https","host":"x.test","path":"/repos/a"},"methods":["GET"]})).unwrap()],
