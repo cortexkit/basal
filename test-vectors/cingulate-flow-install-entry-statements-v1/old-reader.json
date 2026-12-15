@@ -1,0 +1,195 @@
+{
+  "answer": {
+    "method": "consent.answer",
+    "params": {
+      "choiceId": "decline",
+      "clientFeatures": [
+        "secret-use-approval"
+      ],
+      "elicitationId": "el_1"
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_secret_use_approval_required",
+        "message": "saved-key and connection flow approvals require clientFeatures flow-install-entry-statements"
+      }
+    }
+  },
+  "get": {
+    "method": "consent.get",
+    "params": {
+      "clientFeatures": [
+        "secret-use-approval"
+      ],
+      "elicitationId": "el_1"
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_not_found",
+        "message": "elicitation not found"
+      }
+    }
+  },
+  "list_pending": {
+    "method": "consent.list_pending",
+    "params": {
+      "clientFeatures": [
+        "secret-use-approval"
+      ]
+    },
+    "reply": {
+      "result": {
+        "records": [
+          {
+            "createdAtMs": 1700000000000,
+            "default": "decline",
+            "elicitationId": "el_2",
+            "expiresAtMs": 1700000600000,
+            "facts": [],
+            "flowInstall": {
+              "flow": "crash watcher",
+              "flow_identity": {
+                "code_hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "flow_id": "crash \"watcher\"",
+                "install_id": "install\\A",
+                "version": 7
+              },
+              "secrets": [
+                {
+                  "request_id": "01HF7YAT000000000000000003",
+                  "statement_b64url": "eyJkdXJhdGlvbnMiOlsidmVyc2lvbiJdLCJmbG93Ijp7ImNvZGVfaGFzaCI6IjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYiLCJmbG93X2lkIjoiY3Jhc2ggXCJ3YXRjaGVyXCIiLCJpbnN0YWxsX2lkIjoiaW5zdGFsbFxcQSIsInZlcnNpb24iOjd9LCJtZW1iZXJfaWQiOiJmZWQtY29tcHV0ZXI6MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIiLCJyZXF1ZXN0X2V4cGlyZXNfYXRfbXMiOjE3MDAwMDA2MDAwMDAsInJlcXVlc3RfaWQiOiIwMUhGN1lBVDAwMDAwMDAwMDAwMDAwMDAwMyIsInNlY3JldCI6eyJpbmNhcm5hdGlvbiI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMTQ5Iiwia2luZCI6ImFnZW50X2FwaV9rZXkiLCJuYW1lIjoia2V5In0sInVzZSI6eyJob3N0IjoieC50ZXN0IiwibG9jYXRpb24iOiJoZWFkZXI6WC1BcGktS2V5IiwibWV0aG9kcyI6WyJHRVQiXSwicGF0aF9wcmVmaXgiOiIvcmVwb3MvYSJ9LCJ2IjoiY2stc2VjcmV0LWZsb3ctc3RhdGVtZW50L3YxIn0"
+                }
+              ]
+            },
+            "kind": "flow_install",
+            "lateExecution": "notify_only",
+            "materialDamage": false,
+            "onExpiry": "deny",
+            "options": [
+              {
+                "effect": "grant",
+                "id": "install",
+                "label": "Install"
+              },
+              {
+                "effect": "decline",
+                "id": "decline",
+                "label": "Decline"
+              }
+            ],
+            "prompt": "Review the flow and its vault access.",
+            "requesterLabel": "reserved:basal",
+            "requesterName": "Automations",
+            "scope": {},
+            "state": "pending",
+            "subject": {
+              "label": "reserved:basal"
+            },
+            "target": {
+              "kind": "flow",
+              "label": "crash watcher"
+            },
+            "title": "Install crash watcher",
+            "urgency": "normal"
+          }
+        ],
+        "revision": "pending-v1:2:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a:secret-use"
+      }
+    }
+  },
+  "watch_after_pruning": {
+    "items": [
+      {
+        "cursor": {
+          "instance": "0123456789abcdef0123456789abcdef",
+          "version": 6
+        },
+        "elicitation_id": "el_2",
+        "type": "removed"
+      }
+    ],
+    "method": "consent.watch_pending",
+    "params": {
+      "clientFeatures": [
+        "secret-use-approval"
+      ],
+      "cursor": {
+        "instance": "0123456789abcdef0123456789abcdef",
+        "version": 4
+      }
+    }
+  },
+  "watch_pending": {
+    "items": [
+      {
+        "card": {
+          "createdAtMs": 1700000000000,
+          "default": "decline",
+          "elicitationId": "el_2",
+          "expiresAtMs": 1700000600000,
+          "facts": [],
+          "flowInstall": {
+            "flow": "crash watcher",
+            "flow_identity": {
+              "code_hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+              "flow_id": "crash \"watcher\"",
+              "install_id": "install\\A",
+              "version": 7
+            },
+            "secrets": [
+              {
+                "request_id": "01HF7YAT000000000000000003",
+                "statement_b64url": "eyJkdXJhdGlvbnMiOlsidmVyc2lvbiJdLCJmbG93Ijp7ImNvZGVfaGFzaCI6IjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYiLCJmbG93X2lkIjoiY3Jhc2ggXCJ3YXRjaGVyXCIiLCJpbnN0YWxsX2lkIjoiaW5zdGFsbFxcQSIsInZlcnNpb24iOjd9LCJtZW1iZXJfaWQiOiJmZWQtY29tcHV0ZXI6MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIiLCJyZXF1ZXN0X2V4cGlyZXNfYXRfbXMiOjE3MDAwMDA2MDAwMDAsInJlcXVlc3RfaWQiOiIwMUhGN1lBVDAwMDAwMDAwMDAwMDAwMDAwMyIsInNlY3JldCI6eyJpbmNhcm5hdGlvbiI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMTQ5Iiwia2luZCI6ImFnZW50X2FwaV9rZXkiLCJuYW1lIjoia2V5In0sInVzZSI6eyJob3N0IjoieC50ZXN0IiwibG9jYXRpb24iOiJoZWFkZXI6WC1BcGktS2V5IiwibWV0aG9kcyI6WyJHRVQiXSwicGF0aF9wcmVmaXgiOiIvcmVwb3MvYSJ9LCJ2IjoiY2stc2VjcmV0LWZsb3ctc3RhdGVtZW50L3YxIn0"
+              }
+            ]
+          },
+          "kind": "flow_install",
+          "lateExecution": "notify_only",
+          "materialDamage": false,
+          "onExpiry": "deny",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "install",
+              "label": "Install"
+            },
+            {
+              "effect": "decline",
+              "id": "decline",
+              "label": "Decline"
+            }
+          ],
+          "prompt": "Review the flow and its vault access.",
+          "requesterLabel": "reserved:basal",
+          "requesterName": "Automations",
+          "scope": {},
+          "state": "pending",
+          "subject": {
+            "label": "reserved:basal"
+          },
+          "target": {
+            "kind": "flow",
+            "label": "crash watcher"
+          },
+          "title": "Install crash watcher",
+          "urgency": "normal"
+        },
+        "cursor": {
+          "instance": "0123456789abcdef0123456789abcdef",
+          "version": 2
+        },
+        "type": "changed"
+      }
+    ],
+    "method": "consent.watch_pending",
+    "params": {
+      "clientFeatures": [
+        "secret-use-approval"
+      ],
+      "cursor": {
+        "instance": "0123456789abcdef0123456789abcdef",
+        "version": 0
+      }
+    }
+  }
+}

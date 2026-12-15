@@ -14,6 +14,10 @@ mod detach;
 #[path = "catalog_update_tests.rs"]
 mod update;
 
+#[path = "../tests/support/entry_statement_filing.rs"]
+mod entry_statement_filing;
+use entry_statement_filing::FilingSample;
+
 pub(super) fn wait_for(mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !condition() {
@@ -43,6 +47,7 @@ struct CardPeer {
     check_secret_grants: bool,
     provider_refusal: Option<&'static str>,
     entry_statement_cards: bool,
+    entry_filing: Option<FilingSample>,
 }
 
 impl CardPeer {
@@ -65,6 +70,7 @@ impl CardPeer {
             check_secret_grants: false,
             provider_refusal: None,
             entry_statement_cards: false,
+            entry_filing: None,
         }
     }
 
@@ -207,6 +213,9 @@ impl Transport for CardPeer {
                     "the vault call must follow the committed request mark"
                 );
                 self.vault.lock().unwrap().push(params.clone());
+                if let Some(sample) = &self.entry_filing {
+                    return Ok(sample.vault_reply(&params["flow"]));
+                }
                 if params["provider"] == "openai" {
                     if let Some(code) = self.provider_refusal {
                         return Ok(json!({"error":{"code":code,"class":"permanent"}}));
@@ -991,6 +1000,53 @@ impl CopyVectors {
             );
         }
     }
+}
+
+#[test]
+fn catalog_provider_connection_filing_matches_cingulate_sample() {
+    let sample = FilingSample::new(include_str!(
+        "../../../test-vectors/cingulate-flow-install-entry-statements-v1/connect-phone.json"
+    ));
+    let f = Fixture::new();
+    let mut peer = CardPeer::new(&f.entorhinal.db);
+    peer.entry_statement_cards = true;
+    peer.entry_filing = Some(sample.clone());
+    let peer = Arc::new(peer);
+    let f = reopen(
+        f,
+        Arc::new(CoreConsent::new(peer.clone())),
+        Arc::new(RevokeHost::default()),
+        false,
+    );
+
+    let target = json!({"scheme":"https","host":"api.appstoreconnect.apple.com","path":"/v1/apps"});
+    let methods = json!(["DELETE", "GET", "POST"]);
+    let mut manifest = manifest(1);
+    manifest["net"] = json!({"fetch":[{"host":target["host"],"methods":methods}]});
+    manifest["secrets"] = json!([{"provider":"appstoreconnect","target":target,"methods":methods}]);
+    let mut entry = f.version(NAME, "1.0.0", manifest, "return 1;");
+    let check = provider_check(&f, &entry);
+    let result = &check["response"]["result"];
+    assert_eq!(result["ok"], true, "{result}");
+    let code_hash = &result["card_facts"][NAME]["code_hash"];
+    assert!(code_hash.is_string());
+    entry["connect_ref"] = json!("card:crash.1");
+    f.generation(1, vec![entry]);
+    f.apply().unwrap();
+
+    let pending = ensure(&f.module, ensure_params(1)).unwrap();
+    let card = filed(&f.module, &pending);
+    let install_id = read_state(&f.module, card).1;
+    let flow = json!({"flow_id":pending["flow_id"],"version":1,"code_hash":code_hash,"install_id":install_id});
+    let vault = peer.vault.lock().unwrap();
+    assert_eq!(
+        vault.as_slice(),
+        [json!({"flow":flow,"provider":"appstoreconnect",
+        "name":"appstoreconnect","connect_ref":"card:crash.1","target":target,"methods":methods})]
+    );
+    let requests = peer.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    sample.assert_filed(&requests[0], &flow);
 }
 
 #[test]
