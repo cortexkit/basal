@@ -101,16 +101,26 @@ impl<T: Transport> Transport for BoundVault<T> {
             .find_map(|field| params[field].as_str())
             .expect("vault selector");
         let request_id = format!("request-{key}");
-        let mut statement = if params["credential"] == "apikey:openai:work" {
+        let mut statement = if matches!(
+            params["credential"].as_str(),
+            Some("apikey:openai:work" | "apikey:openai:missing")
+        ) {
             json!({"v":"ck-secret-flow-credential-statement/v1",
                 "credential":{"id":params["credential"],"name":params["name"],"incarnation":"fixture"},
                 "use":{"host":params["target"]["host"],"path_prefix":params["target"]["path"],
                     "location":"authorization_bearer","methods":params["methods"]},
                 "flow":params["flow"],"request_id":request_id,"member_id":"vault-b"})
         } else {
-            json!({"v":"ck-secret-flow-statement/v3","flow":params["flow"],"request_id":request_id,"member_id":if key == "other" {"vault-a"} else {"vault-b"}})
+            json!({"v":"ck-secret-flow-statement/v3","flow":params["flow"],"request_id":request_id})
         };
-        if key == "malformed" {
+        if matches!(key, "vault-a" | "vault-b" | "vault-b2") {
+            statement["member_id"] = json!(if key == "vault-a" {
+                "vault-a"
+            } else {
+                "vault-b"
+            });
+        }
+        if params["credential"] == "apikey:openai:missing" {
             statement.as_object_mut().unwrap().remove("member_id");
         }
         let encoded =
@@ -176,6 +186,7 @@ fn install(f: &common::Fixture, version: u32) -> Result<Value, basal_module::ops
 
 fn install_two_keys(f: &SecretFixture, second: &str) -> Result<Value, basal_module::ops::OpError> {
     let mut m = manifest(1);
+    m["secrets"][0]["name"] = json!("vault-b");
     let mut secret = m["secrets"][0].clone();
     secret["name"] = json!(second);
     m["secrets"].as_array_mut().unwrap().push(secret);
@@ -190,7 +201,7 @@ fn install_two_keys(f: &SecretFixture, second: &str) -> Result<Value, basal_modu
 fn flow_secrets_spanning_vaults_refused_and_revoked() {
     let fake = Fake::new().with_consent_provider();
     let f = fixture(fake.clone());
-    let error = install_two_keys(&f, "other").unwrap_err();
+    let error = install_two_keys(&f, "vault-a").unwrap_err();
     assert_eq!(error.code, "secret_card_spans_vaults");
     assert_eq!(
         error.message,
@@ -212,7 +223,10 @@ fn flow_secrets_spanning_vaults_refused_and_revoked() {
 fn flow_secrets_same_vault_files() {
     let fake = Fake::new().with_consent_provider();
     let f = fixture(fake.clone());
-    assert_eq!(install_two_keys(&f, "second").unwrap()["state"], "pending");
+    assert_eq!(
+        install_two_keys(&f, "vault-b2").unwrap()["state"],
+        "pending"
+    );
     assert_eq!(
         fake.calls_to("claustrum", "secret.request_flow_approval")
             .len(),
@@ -228,14 +242,46 @@ fn flow_secrets_same_vault_files() {
 }
 
 #[test]
-fn flow_secrets_missing_member_is_unreadable_and_revoked() {
+fn flow_secrets_entry_missing_member_is_unreadable_and_revoked() {
     let fake = Fake::new().with_consent_provider();
     let f = fixture(fake.clone());
-    let error = install_two_keys(&f, "malformed").unwrap_err();
+    let (_, result) = install_with_reference(&f, "credential", "apikey:openai:missing");
+    let error = result.unwrap_err();
     assert_eq!(error.code, "consent_unavailable");
     assert_eq!(error.detail, Some(json!({"retryable":true})));
     assert!(fake.install_requests().is_empty());
     assert_eq!(fake.calls("secret.revoke_flow_grants").len(), 1);
+}
+
+#[test]
+fn flow_secrets_legacy_without_member_files() {
+    let fake = Fake::new().with_consent_provider();
+    let f = fixture(fake.clone());
+    assert_eq!(install(&f, 1).unwrap()["state"], "pending");
+    let cards = fake.install_requests();
+    let encoded = cards[0]["flow_install"]["secrets"][0]["statement_b64url"]
+        .as_str()
+        .unwrap();
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(encoded)
+        .unwrap();
+    let statement: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(statement["v"], "ck-secret-flow-statement/v3");
+    assert!(statement.get("member_id").is_none());
+}
+
+#[test]
+fn flow_secrets_legacy_with_and_without_member_files() {
+    let fake = Fake::new().with_consent_provider();
+    let f = fixture(fake.clone());
+    assert_eq!(install_two_keys(&f, "unknown").unwrap()["state"], "pending");
+    assert_eq!(
+        fake.install_requests()[0]["flow_install"]["secrets"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
 }
 
 #[test]
@@ -336,7 +382,8 @@ fn flow_secrets_own_provider_and_credential_file_the_standard_card() {
         let card = &cards[0]["flow_install"];
         let name = if field == "provider" { key } else { "key" };
         let request_id = format!("request-{name}");
-        let statement = json!({"v":"ck-secret-flow-statement/v3","flow":flow,"request_id":request_id,"member_id":"vault-b"});
+        let statement =
+            json!({"v":"ck-secret-flow-statement/v3","flow":flow,"request_id":request_id});
         let encoded =
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(statement.to_string());
         assert_eq!(card["flow_identity"], flow);

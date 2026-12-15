@@ -1694,7 +1694,7 @@ impl InstallFiler {
         let members = statements
             .iter()
             .map(|statement| {
-                URL_SAFE_NO_PAD
+                let member = URL_SAFE_NO_PAD
                     .decode(&statement.statement_b64url)
                     .ok()
                     .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
@@ -1703,12 +1703,18 @@ impl InstallFiler {
                             .as_str()
                             .filter(|id| !id.is_empty())
                             .map(str::to_owned)
-                    })
-                    .ok_or_else(|| {
-                        consent_unavailable("vault returned an unreadable flow statement")
-                    })
+                    });
+                if member.is_none() && statement.requires_entry_card {
+                    return Err(consent_unavailable(
+                        "vault returned an unreadable flow statement",
+                    ));
+                }
+                Ok(member)
             })
-            .collect::<Result<BTreeSet<_>, _>>()?;
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .flatten()
+            .collect::<BTreeSet<_>>();
         if members.len() > 1 {
             return Err(OpError::new(
                 "secret_card_spans_vaults",

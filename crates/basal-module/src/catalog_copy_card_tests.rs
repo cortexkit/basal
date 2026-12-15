@@ -244,14 +244,21 @@ impl Transport for CardPeer {
                         message: "choose a credential".into(),
                     });
                 }
-                let request_id = format!("vault-{}", params["name"].as_str().unwrap());
-                let member = if self.split_vaults && params["name"] == "second-key" {
-                    "vault-b"
+                let request_id = if self.split_vaults {
+                    format!("vault-{}", params["name"].as_str().unwrap())
                 } else {
-                    "vault-a"
+                    "vault-1".into()
                 };
-                let bytes = json!({"v":"ck-secret-flow-statement/v1","flow":params["flow"],"request_id":request_id,"member_id":member}).to_string();
-                let statement = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+                let mut statement = json!({"v":"ck-secret-flow-statement/v1","flow":params["flow"],"request_id":request_id});
+                if self.split_vaults {
+                    statement["member_id"] = json!(if params["name"] == "second-key" {
+                        "vault-b"
+                    } else {
+                        "vault-a"
+                    });
+                }
+                let statement =
+                    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(statement.to_string());
                 Ok(
                     json!({"status":"approval_required","request_id":request_id,"statement_b64url":statement,"expires_at_ms":120000}),
                 )
