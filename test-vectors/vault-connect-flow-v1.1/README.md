@@ -20,10 +20,9 @@ compact JSON of the corresponding exported `statement`. The `<request_id>` and
 source slot label `key`; tests change only the slot label when replaying the
 statement for a request that uses Basal's provider-derived name.
 
-The older `connect-flow-v1` `by_entry` sample also uses
-`ck-secret-flow-credential-statement/v1`, with `credential.id`,
-`credential.incarnation`, and `credential.name`, and no `connect` object. It
-contains the decoded statement but no result envelope, so it is not replayed.
+The older [`connect-flow-v1`](../vault-connect-flow-v1/) `by_entry` sample also
+uses `ck-secret-flow-credential-statement/v1`, with `credential.id`,
+`credential.incarnation`, and `credential.name`, and no `connect` object.
 
 SHA-256 of the supplied source files before trimming:
 
