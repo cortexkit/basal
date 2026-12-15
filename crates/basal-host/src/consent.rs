@@ -388,6 +388,8 @@ pub struct PreparedStatement {
     pub request_id: String,
     pub statement_b64url: String,
     pub expires_at_ms: i64,
+    #[serde(skip)]
+    pub requires_entry_card: bool,
 }
 
 /// Core's synchronous disposition of an install request. A policy reply is
@@ -425,6 +427,11 @@ pub trait Consent: Send + Sync {
 
     /// Whether a new card can ask this provider for the person's check.
     fn supports_card_presence(&self, _provider: &str) -> bool {
+        false
+    }
+
+    /// Whether this provider can display entry and Connect statements on install cards.
+    fn supports_entry_statement_cards(&self, _provider: &str) -> bool {
         false
     }
 

@@ -42,6 +42,7 @@ struct CardPeer {
     refuse_version: Option<u32>,
     check_secret_grants: bool,
     provider_refusal: Option<&'static str>,
+    entry_statement_cards: bool,
 }
 
 impl CardPeer {
@@ -63,6 +64,7 @@ impl CardPeer {
             refuse_version: None,
             check_secret_grants: false,
             provider_refusal: None,
+            entry_statement_cards: false,
         }
     }
 
@@ -105,9 +107,22 @@ impl CardPeer {
 
 impl Transport for CardPeer {
     fn catalog(&self) -> Result<Value, WireError> {
+        let mut provides = vec!["consent/v1"];
+        if self.entry_statement_cards {
+            provides.push("flow-install-entry-statements/v1");
+        }
         Ok(
-            json!({"modules":[{"module_id":"cingulate","capabilities":{"provides":["consent/v1"]}},
+            json!({"modules":[{"module_id":"cingulate","capabilities":{"provides":provides}},
             {"module_id":"prefrontal","capabilities":{"provides":["flow-scopes/v1"]}}]}),
+        )
+    }
+
+    fn cached_catalog_snapshot(
+        &self,
+    ) -> Option<Arc<basal_host::catalog_snapshot::CatalogSnapshot>> {
+        Some(
+            basal_host::catalog_snapshot::CatalogSnapshot::from_value(self.catalog().unwrap())
+                .unwrap(),
         )
     }
 
@@ -981,7 +996,9 @@ impl CopyVectors {
 #[test]
 fn catalog_provider_connection_files_version_scoped_statements() {
     let f = Fixture::new();
-    let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
+    let mut peer = CardPeer::new(&f.entorhinal.db);
+    peer.entry_statement_cards = true;
+    let peer = Arc::new(peer);
     let f = reopen(
         f,
         Arc::new(CoreConsent::new(peer.clone())),
@@ -1081,6 +1098,39 @@ fn catalog_provider_connection_files_version_scoped_statements() {
         }),
     );
     vectors.check_in("catalog-connect-v1", "BASAL_RECORD_CATALOG_CONNECT_VECTORS");
+}
+
+#[test]
+fn catalog_provider_connection_refuses_card_without_approvals_capability() {
+    let f = Fixture::new();
+    let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
+    let f = reopen(
+        f,
+        Arc::new(CoreConsent::new(peer.clone())),
+        Arc::new(RevokeHost::default()),
+        false,
+    );
+    let mut entry = provider_package(&f, 1);
+    entry["connect_ref"] = json!(PROVIDER_REF);
+    f.generation(1, vec![entry]);
+    f.apply().unwrap();
+    let pending = ensure(&f.module, ensure_params(1)).unwrap();
+    let card = pending["card_id"].as_str().unwrap();
+    wait_for(|| {
+        read_state(&f.module, card).0 == "refused" || !peer.requests.lock().unwrap().is_empty()
+    });
+    assert!(
+        peer.requests.lock().unwrap().is_empty(),
+        "the card reached Approvals"
+    );
+    assert_eq!(peer.vault.lock().unwrap().len(), 1);
+    let error = ensure(&f.module, ensure_params(2)).unwrap_err();
+    assert_eq!(error.code, "secret_card_unsupported");
+    assert_eq!(
+        error.message,
+        "Approvals can't show this kind of key approval yet"
+    );
+    assert_eq!(error.detail, Some(json!({"retryable":false})));
 }
 
 const PROVIDER_REF: &str = "11111111111111111111111111111111";

@@ -216,17 +216,26 @@ fn flow_secrets_use_preserves_raw_target_query_and_no_query_bytes() {
 
 #[test]
 fn flow_secrets_use_sends_credential_instead_of_name() {
-    assert_credential_use(None, "Key:GH.entry_1-v2");
+    assert_credential_use(None, "Key:GH.entry_1-v2", true);
 }
 
 #[test]
 fn flow_secrets_use_resolves_credential_by_slot_name() {
-    assert_credential_use(Some("github-key"), "github-key");
+    assert_credential_use(Some("github-key"), "github-key", true);
 }
 
-fn assert_credential_use(slot: Option<&str>, reference: &str) {
+#[test]
+fn flow_secrets_use_refuses_credential_without_vault_capability() {
+    assert_credential_use(Some("github-key"), "github-key", false);
+}
+
+fn assert_credential_use(slot: Option<&str>, reference: &str, credential_capable: bool) {
     let carrier = Arc::new(RecordingHost::default());
-    let host = BuiltinHost::default().with_secret_host(carrier.clone());
+    let host = BuiltinHost::default()
+        .with_secret_host(carrier.clone())
+        .with_vault_capabilities(move |cap| {
+            credential_capable && cap == "secret-use-credential/v1"
+        });
     let mut granted = grant();
     let mut declaration = json!({
         "credential":"Key:GH.entry_1-v2",
@@ -239,7 +248,20 @@ fn assert_credential_use(slot: Option<&str>, reference: &str) {
     granted.secrets[0] = serde_json::from_value(declaration).unwrap();
     let args = json!({"url":"https://x.test/repos/a","options":{"secret":reference}});
     let envelope = crate::builtins::envelope(&args, &granted);
-    host.dispatch(&request(envelope)).unwrap();
+    let Dispatched::Completed(outcome) = host.dispatch(&request(envelope)).unwrap() else {
+        panic!("expected a definite refusal");
+    };
+    if !credential_capable {
+        assert_eq!(outcome.settlement, basal_proto::Settlement::Rejected);
+        let refusal: Value = serde_json::from_str(outcome.value.as_str()).unwrap();
+        assert_eq!(refusal["code"], "secret_use_unsupported");
+        assert_eq!(
+            refusal["message"],
+            "the vault can't serve this saved key yet"
+        );
+        assert!(carrier.0.lock().unwrap().is_empty());
+        return;
+    }
     let actual = carrier.0.lock().unwrap().pop().expect("vault request");
     assert_eq!(
         actual.to_string(),
@@ -541,6 +563,8 @@ fn flow_secrets_install_vault_refusals_keep_retryability_and_display_summary() {
 
 const BEFORE_DEPOSIT: &str =
     include_str!("../../../test-vectors/vault-connect-flow-v1.1/before-deposit.json");
+const PROVIDER_FLOW: &str =
+    include_str!("../../../test-vectors/vault-connect-flow-v1/provider-flow.json");
 const LIVE_BINDING: &str =
     include_str!("../../../test-vectors/vault-connect-flow-v1.1/live-binding.json");
 const REPLACED_BINDING: &str =
@@ -552,6 +576,19 @@ struct ProviderApprovalVector {
 }
 
 impl ProviderApprovalVector {
+    fn by_entry() -> Self {
+        let mut sample: Value = serde_json::from_str(PROVIDER_FLOW).unwrap();
+        let vector = &mut sample["secret.request_flow_approval"]["by_entry"];
+        let statement = &vector["statement"];
+        let result = json!({"status":"approval_required","request_id":statement["request_id"],
+            "statement_b64url":base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(statement.to_string()),
+            "expires_at_ms":statement["request_expires_at_ms"]});
+        Self {
+            params: vector["params"].take(),
+            result,
+        }
+    }
+
     fn new(vector: &str) -> Self {
         let mut vector: Value = serde_json::from_str(vector).unwrap();
         let mut params = vector["params"].take();
@@ -584,12 +621,16 @@ impl ProviderApprovalVector {
 
     fn prepare(self) -> Result<crate::consent::PreparedStatement, crate::ConsentError> {
         use crate::Consent;
-        let params = self.params.clone();
-        let secret = json!({"provider":params["provider"],"target":params["target"],"methods":params["methods"]});
+        let mut secret = self.params.clone();
+        let flow = secret.as_object_mut().unwrap().remove("flow").unwrap();
+        let connect_ref = secret.as_object_mut().unwrap().remove("connect_ref");
+        if secret["provider"].is_string() {
+            secret.as_object_mut().unwrap().remove("name");
+        }
         crate::core_consent::CoreConsent::new(Arc::new(self)).prepare_install_statement(
-            &params["flow"],
+            &flow,
             &secret,
-            Some(params["connect_ref"].as_str().unwrap()),
+            connect_ref.as_ref().and_then(Value::as_str),
         )
     }
 
@@ -628,6 +669,99 @@ impl Transport for ProviderApprovalVector {
     fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
         panic!("approval preparation needs only vault management")
     }
+}
+
+#[test]
+fn entry_approval_accepts_pinned_by_entry_statement() {
+    ProviderApprovalVector::by_entry().assert_prepared();
+}
+
+#[test]
+fn entry_approval_accepts_credential_statement_by_ordinary_provider() {
+    let mut vector = ProviderApprovalVector::by_entry();
+    vector.params.as_object_mut().unwrap().remove("credential");
+    vector.params["provider"] = json!("openai");
+    vector.params["name"] = json!("openai");
+    vector.edit_statement(|statement| statement["credential"]["name"] = json!("openai"));
+    let mut missing_id = ProviderApprovalVector {
+        params: vector.params.clone(),
+        result: vector.result.clone(),
+    };
+    missing_id.edit_statement(|statement| statement["credential"]["id"] = json!(""));
+    missing_id.assert_refused("secret_statement_mismatch");
+    vector.assert_prepared();
+}
+
+#[test]
+fn entry_approval_refuses_mismatched_selector_or_scope() {
+    for (object, field, wrong) in [
+        ("credential", "id", "apikey:openai:other"),
+        ("credential", "name", "other-slot"),
+        ("use", "path_prefix", "/"),
+        ("flow", "install_id", "wrong-install"),
+    ] {
+        let mut vector = ProviderApprovalVector::by_entry();
+        vector.edit_statement(|statement| statement[object][field] = json!(wrong));
+        vector.assert_refused("secret_statement_mismatch");
+    }
+    let mut vector = ProviderApprovalVector::by_entry();
+    vector.edit_statement(|statement| statement["request_id"] = json!("wrong-request"));
+    vector.assert_refused("secret_statement_mismatch");
+}
+
+#[test]
+fn entry_approval_refuses_credential_statement_for_named_entry() {
+    let mut vector = ProviderApprovalVector::by_entry();
+    vector.params.as_object_mut().unwrap().remove("credential");
+    assert!(matches!(
+        vector.prepare(),
+        Err(crate::ConsentError::Unavailable(_))
+    ));
+}
+
+#[test]
+fn entry_approval_warns_with_kind_and_status_but_not_statement_bytes() {
+    let mut vector = ProviderApprovalVector::by_entry();
+    vector.result["status"] = json!("unexpected_status");
+    let encoded = vector.result["statement_b64url"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let logs = CapturedLogs::new();
+    assert!(vector.prepare().is_err());
+    let events = logs.0.lock().unwrap();
+    assert!(events.iter().any(|(level, fields)| {
+        *level == tracing::Level::WARN
+            && fields.contains("ck-secret-flow-credential-statement/v1")
+            && fields.contains("unexpected_status")
+    }));
+    assert!(events.iter().all(|(_, fields)| !fields.contains(&encoded) && !fields.contains("apikey:openai:work")));
+}
+
+#[test]
+fn entry_approval_does_not_send_stored_card_without_capability() {
+    use crate::Consent;
+    let prepared = ProviderApprovalVector::by_entry().prepare().unwrap();
+    let vault = Arc::new(InstallVault {
+        capability: false,
+        refusal: None,
+        calls: Mutex::new(Vec::new()),
+    });
+    let consent = crate::core_consent::CoreConsent::new(vault.clone());
+    let request = json!({"kind":"flow_install","flow_install":{"secrets":[{
+        "request_id":prepared.request_id,"statement_b64url":prepared.statement_b64url,
+    }]}});
+    let card = crate::InstallCard {
+        card_id: "card".into(),
+        flow_id: "daily-fetch".into(),
+        version: 7,
+        fields: json!({}),
+    };
+    assert!(matches!(
+        consent.file_install("cingulate", &request, &card),
+        Err(WireError::Refused { code, .. }) if code == "secret_card_unsupported"
+    ));
+    assert!(vault.calls.lock().unwrap().is_empty());
 }
 
 #[test]

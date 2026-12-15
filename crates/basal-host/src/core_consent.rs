@@ -86,6 +86,23 @@ fn provider_statement_use_matches(scope: &Value, secret: &Value) -> bool {
             .all(|method| methods.contains(method))
 }
 
+fn decode_flow_statement(encoded: &str) -> Option<Value> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let bytes = URL_SAFE_NO_PAD.decode(encoded).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn legacy_flow_statement(kind: Option<&str>) -> bool {
+    matches!(
+        kind,
+        Some(
+            "ck-secret-flow-statement/v1"
+                | "ck-secret-flow-statement/v2"
+                | "ck-secret-flow-statement/v3"
+        )
+    )
+}
+
 pub(crate) fn error(e: WireError) -> ConsentError {
     match e {
         WireError::Refused { code, .. } | WireError::RefusedDetails { code, .. }
@@ -168,6 +185,10 @@ pub const FLOW_INSTALL_DRY_RUN_TEXT_V1: &str = "flow-install-dry-run-text/v1";
 /// Core accepts a stable, basal-minted identity for each install request.
 pub const FLOW_INSTALL_ID_V1: &str = "flow-install-id/v1";
 pub const FLOW_INSTALL_SECRETS_V1: &str = "flow-install-secrets/v1";
+pub const ENTRY_STATEMENT_CARDS: &str = "flow-install-entry-statements/v1";
+pub const SECRET_CARD_UNSUPPORTED: &str = "secret_card_unsupported";
+pub const SECRET_CARD_UNSUPPORTED_MESSAGE: &str =
+    "Approvals can't show this kind of key approval yet";
 
 /// The `flow.install_request` for an install card. With `dry_run_text`, and
 /// when the card holds one, the body also carries the dry run in plain words
@@ -1113,6 +1134,13 @@ impl Consent for CoreConsent {
         provider == "cingulate" && self.catalog.cached_provides(provider, "card-presence/v1")
     }
 
+    fn supports_entry_statement_cards(&self, provider: &str) -> bool {
+        provider == "cingulate"
+            && self
+                .catalog
+                .cached_provides(provider, ENTRY_STATEMENT_CARDS)
+    }
+
     fn install_catalog(&self) -> Result<(String, Vec<Value>), ConsentError> {
         let catalog = self.state.transport.catalog().map_err(error)?;
         let modules = catalog["modules"]
@@ -1138,7 +1166,6 @@ impl Consent for CoreConsent {
         secret: &Value,
         connect_ref: Option<&str>,
     ) -> Result<PreparedStatement, ConsentError> {
-        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
         let (field, key) = ["provider", "credential", "name"]
             .into_iter()
             .find_map(|field| secret[field].as_str().map(|key| (field, key)))
@@ -1148,15 +1175,15 @@ impl Consent for CoreConsent {
         if let Some(connect_ref) = connect_ref {
             request["connect_ref"] = json!(connect_ref);
         }
-        match field {
-            "provider" => request["name"] = json!(key),
-            "credential" => {
-                let name = secret["name"].as_str().ok_or_else(|| {
-                    ConsentError::Unavailable("vault approval requires a secret name".into())
-                })?;
-                request["name"] = json!(name);
-            }
-            _ => {}
+        let name = if field == "credential" {
+            secret["name"].as_str().ok_or_else(|| {
+                ConsentError::Unavailable("vault approval requires a secret name".into())
+            })?
+        } else {
+            key
+        };
+        if field != "name" {
+            request["name"] = json!(name);
         }
         if let Some(methods) = secret.get("methods") {
             request["methods"] = methods.clone();
@@ -1166,7 +1193,20 @@ impl Consent for CoreConsent {
             .transport
             .management("claustrum", "secret.request_flow_approval", request)
             .map_err(|error| vault_statement_error(error, connect_ref.is_some()))?;
+        let statement_b64url = reply["statement_b64url"].as_str();
+        let statement = statement_b64url.and_then(decode_flow_statement);
+        let kind = statement
+            .as_ref()
+            .and_then(|statement| statement["v"].as_str());
+        let warn_unreadable = || {
+            tracing::warn!(
+                v = kind.unwrap_or_default(),
+                status = reply["status"].as_str().unwrap_or_default(),
+                "unreadable vault flow statement reply"
+            );
+        };
         let malformed = || {
+            warn_unreadable();
             if field == "provider" && connect_ref.is_none() {
                 ConsentError::Secret {
                     code: reply["code"]
@@ -1206,13 +1246,20 @@ impl Consent for CoreConsent {
             return Err(malformed());
         }
         let request_id = reply["request_id"].as_str().ok_or_else(malformed)?;
-        let statement_b64url = reply["statement_b64url"].as_str().ok_or_else(malformed)?;
+        let statement_b64url = statement_b64url.ok_or_else(malformed)?;
         let expires_at_ms = reply["expires_at_ms"].as_i64().ok_or_else(malformed)?;
-        let bytes = URL_SAFE_NO_PAD
-            .decode(statement_b64url)
-            .map_err(|_| malformed())?;
-        let statement: Value = serde_json::from_slice(&bytes).map_err(|_| malformed())?;
-        let kind = statement["v"].as_str();
+        let statement = statement.as_ref().ok_or_else(malformed)?;
+        let credential_matches = || {
+            let credential = &statement["credential"];
+            credential["id"].as_str().is_some_and(|id| {
+                if field == "credential" {
+                    id == key
+                } else {
+                    !id.is_empty()
+                }
+            }) && credential["name"] == name
+                && provider_statement_use_matches(&statement["use"], secret)
+        };
         let selector_matches = if let Some(reference) = connect_ref {
             match kind {
                 Some("ck-secret-flow-connect-statement/v1") => {
@@ -1223,24 +1270,14 @@ impl Consent for CoreConsent {
                             .get("use")
                             .is_none_or(|scope| provider_statement_use_matches(scope, secret))
                 }
-                Some("ck-secret-flow-credential-statement/v1") => {
-                    statement["credential"]["id"]
-                        .as_str()
-                        .is_some_and(|id| !id.is_empty())
-                        && statement["credential"]["name"] == key
-                        && provider_statement_use_matches(&statement["use"], secret)
-                }
+                Some("ck-secret-flow-credential-statement/v1") => credential_matches(),
                 _ => false,
             }
+        } else if field != "name" && kind == Some("ck-secret-flow-credential-statement/v1") {
+            credential_matches()
         } else {
-            if !matches!(
-                kind,
-                Some(
-                    "ck-secret-flow-statement/v1"
-                        | "ck-secret-flow-statement/v2"
-                        | "ck-secret-flow-statement/v3"
-                )
-            ) || !statement["flow"].is_object()
+            if !legacy_flow_statement(kind)
+                || !statement["flow"].is_object()
                 || !statement["request_id"].is_string()
             {
                 return Err(malformed());
@@ -1249,6 +1286,7 @@ impl Consent for CoreConsent {
         };
         if !selector_matches || statement["flow"] != *flow || statement["request_id"] != request_id
         {
+            warn_unreadable();
             return Err(ConsentError::Secret {
                 code: "secret_statement_mismatch".into(),
                 retryable: false,
@@ -1260,6 +1298,7 @@ impl Consent for CoreConsent {
             request_id: request_id.into(),
             statement_b64url: statement_b64url.into(),
             expires_at_ms,
+            requires_entry_card: !legacy_flow_statement(kind),
         })
     }
 
@@ -1269,6 +1308,25 @@ impl Consent for CoreConsent {
         request: &Value,
         _local_card: &InstallCard,
     ) -> Result<String, WireError> {
+        // A stored request may be resent after the provider's capabilities
+        // change. Check the original bytes without re-encoding them.
+        if !self.supports_entry_statement_cards(provider)
+            && request["flow_install"]["secrets"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|secret| {
+                    let statement = secret["statement_b64url"]
+                        .as_str()
+                        .and_then(decode_flow_statement);
+                    !legacy_flow_statement(statement.as_ref().and_then(|s| s["v"].as_str()))
+                })
+        {
+            return Err(WireError::Refused {
+                code: SECRET_CARD_UNSUPPORTED.into(),
+                message: SECRET_CARD_UNSUPPORTED_MESSAGE.into(),
+            });
+        }
         // The caller has persisted the sending mark, so even a lost reply
         // can wake the reader and be reconciled against that exact attempt.
         self.raised();

@@ -144,7 +144,9 @@ Each entry must use one of these forms:
 - `name` and `credential` together (ordinary flows only) select an exact
   Sign-ins & keys entry id. The `credential` id is 1–128 bytes of
   `[A-Za-z0-9:._-]`. Use the entry's `name`, not its `credential` id, in
-  `net.fetch`'s `secret` option.
+  `net.fetch`'s `secret` option. At run time, basal asks the vault to release
+  the exact approved credential by id. If the vault doesn't advertise
+  `secret-use-credential/v1`, the fetch is refused before contacting it.
 
 `name` is 1–64 ASCII bytes matching `[A-Za-z0-9][A-Za-z0-9._-]*`.
 If present, `secrets` contains 1–16 entries. The keys passed to `net.fetch`

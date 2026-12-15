@@ -57,6 +57,7 @@ use basal_core::packages::{
 use basal_core::persona::{Persona, PersonaSource, PersonaStatus};
 use basal_core::{Actor, CoreError, InstallError, InstallRequest, Resolution};
 use basal_host::consent::{InstallKind, PreparedStatement};
+use basal_host::core_consent::{SECRET_CARD_UNSUPPORTED, SECRET_CARD_UNSUPPORTED_MESSAGE};
 use basal_host::{ConsentError, HostOutcome, InstallCard};
 use basal_proto::{JsonText, Settlement};
 use rusqlite::OptionalExtension;
@@ -204,6 +205,11 @@ fn consent_unavailable(message: &str) -> OpError {
         format!("{message}; install again to retry"),
     )
     .with_detail(Some(json!({"retryable":true})))
+}
+
+fn secret_card_unsupported() -> OpError {
+    OpError::new(SECRET_CARD_UNSUPPORTED, SECRET_CARD_UNSUPPORTED_MESSAGE)
+        .with_detail(Some(json!({"retryable":false})))
 }
 
 fn consent_refusal(error: ConsentError) -> OpError {
@@ -1144,6 +1150,9 @@ impl Module {
             PackageError::InvalidField { field, message } => {
                 invalid_params(message).with_detail(Some(json!({"field":field})))
             }
+            PackageError::CatalogFirstUseRefused(code) if code == SECRET_CARD_UNSUPPORTED => {
+                secret_card_unsupported()
+            }
             PackageError::CatalogFirstUseRefused(code) => OpError::new(&code, &code),
             PackageError::TemplateMoved { target } => OpError::new(
                 "template_moved",
@@ -1665,6 +1674,15 @@ impl InstallFiler {
         statements: &[PreparedStatement],
         agent_name: Option<&str>,
     ) -> OpResult {
+        if statements
+            .iter()
+            .any(|statement| statement.requires_entry_card)
+            && !self
+                .consent
+                .supports_entry_statement_cards(&attempt.provider)
+        {
+            return Err(secret_card_unsupported());
+        }
         let fields: Value = serde_json::from_str(&attempt.card.card)
             .map_err(|e| self.core_error(CoreError::Corrupt(e.to_string())))?;
         let secrets: Vec<_> = statements
@@ -1835,7 +1853,7 @@ impl InstallFiler {
                             .fail_catalog_preparation(
                                 attempt,
                                 &error.code,
-                                false,
+                                error.code == SECRET_CARD_UNSUPPORTED,
                                 false,
                                 !statements.is_empty(),
                             )
@@ -1980,6 +1998,9 @@ impl InstallFiler {
                         self.rt
                             .drain_secret_revocations()
                             .map_err(|e| self.core_error(e))?;
+                    }
+                    if error.refusal_code() == Some(SECRET_CARD_UNSUPPORTED) {
+                        return Err(secret_card_unsupported());
                     }
                     return Err(
                         if let Some(code) = error

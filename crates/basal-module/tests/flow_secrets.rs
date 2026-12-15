@@ -2,6 +2,7 @@ mod common;
 mod wire;
 
 use basal_core::NoHooks;
+use basal_host::catalog_snapshot::CatalogSnapshot;
 use basal_host::core_consent::{CoreConsent, request};
 use basal_host::core_host::CoreHost;
 use basal_host::routing::{ModuleOpsHost, RoutingHost};
@@ -79,6 +80,10 @@ impl<T: Transport> Transport for BoundVault<T> {
         self.0.catalog()
     }
 
+    fn cached_catalog_snapshot(&self) -> Option<Arc<CatalogSnapshot>> {
+        self.0.cached_catalog_snapshot()
+    }
+
     fn management(&self, module: &str, op: &str, params: Value) -> Result<Value, WireError> {
         let reply = self.0.management(module, op, params.clone())?;
         if op != "secret.request_flow_approval" || reply != params {
@@ -90,7 +95,15 @@ impl<T: Transport> Transport for BoundVault<T> {
             .find_map(|field| params[field].as_str())
             .expect("vault selector");
         let request_id = format!("request-{key}");
-        let statement = json!({"v":"ck-secret-flow-statement/v3","flow":params["flow"],"request_id":request_id});
+        let statement = if params["credential"] == "apikey:openai:work" {
+            json!({"v":"ck-secret-flow-credential-statement/v1",
+                "credential":{"id":params["credential"],"name":params["name"],"incarnation":"fixture"},
+                "use":{"host":params["target"]["host"],"path_prefix":params["target"]["path"],
+                    "location":"authorization_bearer","methods":params["methods"]},
+                "flow":params["flow"],"request_id":request_id})
+        } else {
+            json!({"v":"ck-secret-flow-statement/v3","flow":params["flow"],"request_id":request_id})
+        };
         let encoded =
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(statement.to_string());
         Ok(
@@ -209,6 +222,49 @@ fn flow_secrets_own_provider_and_credential_file_the_standard_card() {
             card["secrets"],
             json!([{"request_id":request_id,"statement_b64url":encoded}])
         );
+    }
+}
+
+#[test]
+fn flow_secrets_ordinary_credential_card_requires_approvals_capability() {
+    for (provider, supported) in [("prefrontal", false), ("cingulate", true)] {
+        let fake = Fake::new().with_consent_provider();
+        let mut catalog = fake.catalog().unwrap();
+        let capability = json!("flow-install-entry-statements/v1");
+        let modules = catalog["modules"].as_array_mut().unwrap();
+        if supported {
+            let cingulate = modules
+                .iter_mut()
+                .find(|module| module["module_id"] == provider)
+                .unwrap();
+            cingulate["capabilities"]["provides"]
+                .as_array_mut()
+                .unwrap()
+                .push(capability);
+        } else {
+            modules.push(json!({"module_id":provider,"capabilities":{"provides":[capability]}}));
+        }
+        *fake.cached_catalog.lock().unwrap() = Some(CatalogSnapshot::from_value(catalog).unwrap());
+        let f = fixture(fake.clone());
+        let (_, result) = install_with_reference(&f, "credential", "apikey:openai:work");
+        assert_eq!(
+            fake.calls_to("claustrum", "secret.request_flow_approval")
+                .len(),
+            1
+        );
+        if supported {
+            assert_eq!(result.unwrap()["state"], "pending");
+            assert_eq!(fake.install_requests().len(), 1);
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.code, "secret_card_unsupported");
+            assert_eq!(
+                error.message,
+                "Approvals can't show this kind of key approval yet"
+            );
+            assert_eq!(error.detail, Some(json!({"retryable":false})));
+            assert!(fake.install_requests().is_empty());
+        }
     }
 }
 

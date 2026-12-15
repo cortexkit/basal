@@ -521,6 +521,7 @@ pub struct BuiltinConfig {
 
 // The vault owner must advertise this capability before we send `target.query`.
 const SECRET_USE_QUERY_CAPABILITY: &str = "secret-use-query/v1";
+const SECRET_USE_CREDENTIAL_CAPABILITY: &str = "secret-use-credential/v1";
 
 /// Carries out built-in calls. Every call arrives as the envelope the
 /// parent journaled; the host checks its scope again, then acts.
@@ -571,6 +572,13 @@ impl BuiltinHost {
             .find(|s| s.key() == name)
             .expect("authorization checked the secret declaration");
         let (field, key) = declaration.selector();
+        if field == "credential" && !(self.vault_provides)(SECRET_USE_CREDENTIAL_CAPABILITY) {
+            return Err(Denial::new(
+                "secret_use_unsupported",
+                "the vault can't serve this saved key yet",
+            )
+            .into());
+        }
         params[field] = serde_json::json!(key);
         let host = self
             .secret_host
