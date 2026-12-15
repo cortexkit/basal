@@ -208,9 +208,21 @@ fn consent_unavailable(message: &str) -> OpError {
 
 fn consent_refusal(error: ConsentError) -> OpError {
     match error {
-        ConsentError::Secret { code, retryable } => {
-            OpError::new(&code, "vault approval is required before installation")
-                .with_detail(Some(json!({"retryable":retryable})))
+        ConsentError::Secret {
+            code,
+            retryable,
+            vault_message,
+            vault_detail,
+        } => {
+            let message = match vault_message {
+                Some(message) => format!("the vault refused this flow's key approval: {message}"),
+                None => "vault approval is required before installation".into(),
+            };
+            let mut detail = json!({"retryable":retryable});
+            if let Some(vault_detail) = vault_detail {
+                detail["vault"] = vault_detail;
+            }
+            OpError::new(&code, message).with_detail(Some(detail))
         }
         other => consent_unavailable(&other.to_string()),
     }
@@ -1635,6 +1647,8 @@ impl InstallFiler {
                 return Err(ConsentError::Secret {
                     code: "secret_statement_mismatch".into(),
                     retryable: false,
+                    vault_message: None,
+                    vault_detail: None,
                 });
             }
             statements.push(statement);
@@ -1784,7 +1798,10 @@ impl InstallFiler {
                         return Ok(());
                     }
                     if let Err(error) = self.prepare_statements(attempt, &stored, &mut statements) {
-                        if let ConsentError::Secret { code, retryable } = &error {
+                        if let ConsentError::Secret {
+                            code, retryable, ..
+                        } = &error
+                        {
                             let retry = *retryable && code != "secret_vault_choice_required";
                             self.rt
                                 .fail_catalog_preparation(

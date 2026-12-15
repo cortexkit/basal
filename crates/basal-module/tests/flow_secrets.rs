@@ -10,11 +10,15 @@ use basal_host::test_support::logs::CapturedLogs;
 use basal_host::transport::{Transport, WireError};
 use basal_module::caller::Caller;
 use basal_module::module::Hosts;
+use basal_module::tool::Context;
 use basal_module::unconfigured::UnconfiguredTransport;
 use base64::Engine;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
+use std::time::Duration;
+use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeSelector, ScopeStamp};
+use subc_protocol::{BindIdentity, Principal};
 use wire::Fake;
 
 const FLOW: &str = "secret-sample";
@@ -53,6 +57,24 @@ impl std::ops::Deref for SecretFixture {
 struct BoundVault<T>(Arc<T>);
 
 impl<T: Transport> Transport for BoundVault<T> {
+    fn flow_read_exact(
+        &self,
+        _: &ScopeSelector,
+        _: &BindIdentity,
+        path: &str,
+    ) -> Result<Value, WireError> {
+        let text = match path {
+            "flow.js" => SCRIPT.to_owned(),
+            "flow.json" => manifest(1).to_string(),
+            _ => panic!("unexpected file read: {path}"),
+        };
+        Ok(json!({
+            "bytes_base64":base64::engine::general_purpose::STANDARD.encode(&text),
+            "size":text.len(),
+            "sha256":format!("{:x}", Sha256::digest(&text)),
+        }))
+    }
+
     fn catalog(&self) -> Result<Value, WireError> {
         self.0.catalog()
     }
@@ -82,11 +104,19 @@ impl<T: Transport> Transport for BoundVault<T> {
 }
 
 fn fixture<T: Transport + 'static>(fake: Arc<T>) -> SecretFixture {
+    fixture_with_files(fake, false)
+}
+
+fn fixture_with_files<T: Transport + 'static>(fake: Arc<T>, read_files: bool) -> SecretFixture {
     let fake = Arc::new(BoundVault(fake));
     let catalog = Arc::new(SubcCatalog::new(fake.clone()));
     let reader = Arc::new(CoreConsent::new(fake.clone()));
     let hosts = Hosts {
-        transport: Arc::new(UnconfiguredTransport),
+        transport: if read_files {
+            fake.clone()
+        } else {
+            Arc::new(UnconfiguredTransport)
+        },
         host: Arc::new(RoutingHost::new(
             Arc::new(ModuleOpsHost::new(fake.clone(), catalog.clone())),
             Arc::new(CoreHost::new(fake.clone())),
@@ -127,7 +157,9 @@ fn install_with_reference(
 ) -> (String, Result<Value, basal_module::ops::OpError>) {
     let mut m = manifest(1);
     let declaration = m["secrets"][0].as_object_mut().unwrap();
-    declaration.remove("name");
+    if field == "provider" {
+        declaration.remove("name");
+    }
     declaration.insert(field.into(), json!(key));
     let text = m.to_string();
     let result = f.module.handle(
@@ -153,10 +185,12 @@ fn flow_secrets_own_provider_and_credential_file_the_standard_card() {
         assert_eq!(vault_calls.len(), 1);
         let target = r#"{"host":"x.test","path":"/repos/a","scheme":"https"}"#;
         let expected = if field == "provider" {
-            format!(r#"{{"flow":{flow},"methods":["GET"],"provider":"github","target":{target}}}"#)
+            format!(
+                r#"{{"flow":{flow},"methods":["GET"],"name":"github","provider":"github","target":{target}}}"#
+            )
         } else {
             format!(
-                r#"{{"credential":"Key:GH.entry_1-v2","flow":{flow},"methods":["GET"],"target":{target}}}"#
+                r#"{{"credential":"Key:GH.entry_1-v2","flow":{flow},"methods":["GET"],"name":"key","target":{target}}}"#
             )
         };
         assert_eq!(vault_calls[0]["params"].to_string(), expected);
@@ -164,7 +198,8 @@ fn flow_secrets_own_provider_and_credential_file_the_standard_card() {
         let cards = fake.install_requests();
         assert_eq!(cards.len(), 1);
         let card = &cards[0]["flow_install"];
-        let request_id = format!("request-{key}");
+        let name = if field == "provider" { key } else { "key" };
+        let request_id = format!("request-{name}");
         let statement =
             json!({"v":"ck-secret-flow-statement/v3","flow":flow,"request_id":request_id});
         let encoded =
@@ -175,6 +210,126 @@ fn flow_secrets_own_provider_and_credential_file_the_standard_card() {
             json!([{"request_id":request_id,"statement_b64url":encoded}])
         );
     }
+}
+
+#[test]
+fn flow_secrets_install_forwards_vault_refusal_diagnostics() {
+    let fake = Fake::new().with_consent_provider();
+    let message = "the target path is not a valid repository path";
+    let vault_detail = json!({"field":"target.path","retryable":true});
+    fake.enqueue(
+        "secret.request_flow_approval",
+        vec![Err(WireError::RefusedDetails {
+            code: "invalid_params".into(),
+            message: message.into(),
+            detail: vault_detail.clone(),
+        })],
+    );
+    let f = fixture(fake.clone());
+    let logs = CapturedLogs::new();
+    let error = install(&f, 1).unwrap_err();
+    assert_eq!(error.code, "invalid_params");
+    assert_eq!(
+        error.message,
+        format!("the vault refused this flow's key approval: {message}")
+    );
+    assert_eq!(
+        error.detail,
+        Some(json!({"retryable":false,"vault":vault_detail}))
+    );
+    assert!(logs.0.lock().unwrap().iter().any(|(level, fields)| {
+        *level == tracing::Level::INFO
+            && fields.contains("invalid_params")
+            && fields.contains(message)
+    }));
+    assert!(fake.install_requests().is_empty());
+}
+
+#[test]
+fn flow_secrets_install_keeps_default_message_for_empty_vault_refusal() {
+    let fake = Fake::new().with_consent_provider();
+    fake.enqueue(
+        "secret.request_flow_approval",
+        vec![Err(WireError::Refused {
+            code: "pending_limit".into(),
+            message: String::new(),
+        })],
+    );
+    let f = fixture(fake);
+    let error = install(&f, 1).unwrap_err();
+    assert_eq!(error.code, "pending_limit");
+    assert_eq!(
+        error.message,
+        "vault approval is required before installation"
+    );
+    assert_eq!(error.detail, Some(json!({"retryable":true})));
+}
+
+#[test]
+fn flow_secrets_install_agent_tool_shows_vault_refusal_message() {
+    let fake = Fake::new().with_consent_provider();
+    fake.enqueue(
+        "secret.request_flow_approval",
+        vec![Err(WireError::Refused {
+            code: "invalid_params".into(),
+            message: "select a configured credential".into(),
+        })],
+    );
+    let f = fixture_with_files(fake, true);
+    let context = Context {
+        principal: Principal::Direct,
+        scope: Some(
+            ScopeStamp::new(
+                Principal::Reserved {
+                    module_id: "prefrontal".into(),
+                },
+                "scope-of-ag_synapse",
+                1,
+                ScopeKind::Head,
+            )
+            .with_attributes(ScopeAttributes::new().with_agent_id(Some("ag_synapse".into())))
+            .with_owner_authorized(true),
+        ),
+        bind_identity: BindIdentity::new("test", "session"),
+        call_mode: cortexkit_role_tool_provider::CallMode::Classic,
+        consumer_capabilities: Some(vec!["tool-result/v1".into()]),
+    };
+    let request = serde_json::from_value(json!({"name":"flow","arguments":{
+        "action":"install","script_path":"flow.js","manifest_path":"flow.json"
+    }}))
+    .unwrap();
+    let error = f
+        .module
+        .handle_tool(&context, request, Duration::ZERO)
+        .unwrap_err();
+    assert_eq!(error.code, "invalid_params");
+    assert_eq!(
+        error.message,
+        "the vault refused this flow's key approval: select a configured credential"
+    );
+}
+
+#[test]
+fn flow_secrets_install_rejects_unnamed_credential_at_intake() {
+    let fake = Fake::new().with_consent_provider();
+    let f = fixture(fake.clone());
+    let mut m = manifest(1);
+    m["secrets"][0].as_object_mut().unwrap().remove("name");
+    m["secrets"][0]["credential"] = json!("Key:GH.entry_1-v2");
+    let error = f
+        .module
+        .handle(
+            &common::agent("ag_synapse"),
+            "flow.install",
+            json!({"script":SCRIPT,"manifest":m.to_string()}),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, "secret_credential_name_required");
+    assert_eq!(
+        error.message,
+        "a credential entry needs a `name`: the name your script passes as `secret`"
+    );
+    assert!(fake.calls("secret.request_flow_approval").is_empty());
 }
 
 #[test]

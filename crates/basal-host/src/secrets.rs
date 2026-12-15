@@ -358,9 +358,11 @@ impl TryFrom<SecretWire> for Secret {
     fn try_from(wire: SecretWire) -> Result<Self, Self::Error> {
         if !matches!(
             (&wire.name, &wire.provider, &wire.credential),
-            (Some(_), None, None) | (None, Some(_), None) | (None, None, Some(_))
+            (Some(_), None, _) | (None, Some(_), None) | (None, None, Some(_))
         ) {
-            return Err("a secret declares exactly one of name, provider, or credential");
+            return Err(
+                "a secret declares a name, a provider, or a credential with an optional name",
+            );
         }
         Ok(Self {
             name: wire.name,
@@ -472,7 +474,7 @@ impl Secret {
         let selector = match (name, provider, credential) {
             (Some(value), None, None) => ("name", value.as_str()),
             (None, Some(value), None) => ("provider", value.as_str()),
-            (None, None, Some(value)) => ("credential", value.as_str()),
+            (_, None, Some(value)) => ("credential", value.as_str()),
             _ => unreachable!("a decoded secret has exactly one selector"),
         };
         SecretGrant {
@@ -490,8 +492,14 @@ impl Secret {
         self.credential.as_deref()
     }
 
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    /// The script's lookup key, which need not be the vault selector.
     pub fn key(&self) -> &str {
-        self.selector().1
+        // Older stored credentials used the credential id as the lookup key.
+        self.name().unwrap_or_else(|| self.selector().1)
     }
 
     pub(crate) fn selector(&self) -> (&'static str, &str) {
@@ -500,7 +508,7 @@ impl Secret {
 
     pub fn valid(&self) -> bool {
         let valid_key = if let Some(credential) = self.credential() {
-            valid_credential(credential)
+            valid_credential(credential) && self.name().is_none_or(valid_name)
         } else if let Some(provider) = self.provider() {
             valid_name(provider) && !provider.bytes().any(|b| b.is_ascii_uppercase())
         } else {

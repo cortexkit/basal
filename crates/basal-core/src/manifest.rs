@@ -1156,6 +1156,18 @@ impl Manifest {
                 });
             }
         }
+        if matches!(kind, IntakeKind::OrdinaryFlow)
+            && self
+                .secrets
+                .iter()
+                .flatten()
+                .any(|secret| secret.credential().is_some() && secret.name().is_none())
+        {
+            return Err(ManifestError::SecretIntake {
+                code: "secret_credential_name_required",
+                reason: "a credential entry needs a `name`: the name your script passes as `secret`",
+            });
+        }
         if matches!(kind, IntakeKind::Package)
             || (matches!(kind, IntakeKind::CatalogPackage)
                 && (!self.has_provider_secrets() || self.params.is_some()))

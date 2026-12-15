@@ -51,10 +51,6 @@ fn provider_intake_parses_ordinary_secrets_and_refuses_legacy_registration() {
         .remove("provider");
     named["secrets"][0]["name"] = json!("my-github-key");
     let mut credential = named.clone();
-    credential["secrets"][0]
-        .as_object_mut()
-        .unwrap()
-        .remove("name");
     credential["secrets"][0]["credential"] = json!("Key:GH.entry_1-v2");
     for ordinary in [&named, &provider, &credential] {
         assert!(Manifest::parse_ordinary(&ordinary.to_string()).is_ok());
@@ -94,9 +90,10 @@ fn provider_intake_parses_ordinary_secrets_and_refuses_legacy_registration() {
 }
 
 #[test]
-fn provider_intake_checks_credential_ids_and_exactly_one_selector() {
+fn provider_intake_checks_credential_ids_and_allowed_selector_combinations() {
     let mut m = provider_manifest(1);
     m["secrets"][0].as_object_mut().unwrap().remove("provider");
+    m["secrets"][0]["name"] = json!("github-key");
     for id in ["".to_owned(), "x".repeat(129), "a/b".into(), "a é".into()] {
         m["secrets"][0]["credential"] = json!(id);
         assert!(Manifest::parse_ordinary(&m.to_string()).is_err(), "{id:?}");
@@ -105,16 +102,37 @@ fn provider_intake_checks_credential_ids_and_exactly_one_selector() {
         m["secrets"][0]["credential"] = json!(id);
         assert!(Manifest::parse_ordinary(&m.to_string()).is_ok(), "{id:?}");
     }
+    for bad in ["", "-first", "naïve", "Key:GH", &"a".repeat(65)] {
+        let mut m = m.clone();
+        m["secrets"][0]["name"] = json!(bad);
+        assert!(Manifest::parse_ordinary(&m.to_string()).is_err(), "{bad:?}");
+    }
+    let mut legacy = m.clone();
+    legacy["secrets"][0].as_object_mut().unwrap().remove("name");
+    assert!(Manifest::parse_stored(&legacy.to_string()).is_ok());
+
+    let mut duplicate = m.clone();
+    duplicate["secrets"].as_array_mut().unwrap().push(json!({
+        "name":"github-key",
+        "target":m["secrets"][0]["target"],
+        "methods":["GET"]
+    }));
+    assert!(
+        Manifest::parse_ordinary(&duplicate.to_string())
+            .unwrap_err()
+            .to_string()
+            .contains("invalid or duplicate secret declaration")
+    );
     for fields in [
         vec![],
         vec!["name", "provider"],
-        vec!["name", "credential"],
         vec!["provider", "credential"],
         vec!["name", "provider", "credential"],
     ] {
         let mut m = m.clone();
         let declaration = m["secrets"][0].as_object_mut().unwrap();
         declaration.remove("credential");
+        declaration.remove("name");
         for &field in &fields {
             declaration.insert(field.into(), json!("key"));
         }

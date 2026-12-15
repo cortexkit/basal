@@ -17,28 +17,49 @@ pub const SCOPE_UNKNOWN: &str = "flow_install_scope_unknown";
 /// Core's refusal of a scope author whose scope is no longer live.
 pub const SCOPE_ENDED: &str = "flow_install_scope_ended";
 
-fn vault_statement_error(failure: WireError) -> ConsentError {
-    match failure.refusal_code() {
-        Some(code) => ConsentError::Secret {
-            code: code.into(),
-            retryable: !matches!(
-                code,
-                "invalid_params" | "limit_exceeded" | "not_found" | "secret_setup_incomplete"
-            ),
-        },
-        None => ConsentError::Unavailable("vault did not return a flow statement".into()),
-    }
-}
-
-fn provider_statement_refusal(code: &str, retryable: bool) -> ConsentError {
-    let (code, retryable) = if code == "entry_choice_required" {
-        ("secret_vault_choice_required", false)
+fn vault_statement_error(failure: WireError, connected_provider: bool) -> ConsentError {
+    let (code, message, detail) = match failure {
+        WireError::Refused { code, message } => (code, Some(message), None),
+        WireError::RefusedDetails {
+            code,
+            message,
+            detail,
+        } => (code, Some(message), Some(detail)),
+        WireError::Typed(refusal) => (
+            refusal.reason.as_str().into(),
+            refusal.message.map(String::from),
+            refusal.detail,
+        ),
+        _ => return ConsentError::Unavailable("vault did not return a flow statement".into()),
+    };
+    let vault_message = message.filter(|message| !message.is_empty());
+    tracing::info!(
+        vault_code = %code,
+        vault_message = vault_message.as_deref().unwrap_or_default(),
+        "vault refused flow key approval"
+    );
+    let retryable = !matches!(
+        code.as_str(),
+        "invalid_params" | "limit_exceeded" | "not_found" | "secret_setup_incomplete"
+    );
+    let (code, retryable) = if connected_provider {
+        provider_statement_code(code, retryable)
     } else {
         (code, retryable)
     };
     ConsentError::Secret {
-        code: code.into(),
+        code,
         retryable,
+        vault_message,
+        vault_detail: detail,
+    }
+}
+
+fn provider_statement_code(code: String, retryable: bool) -> (String, bool) {
+    if code == "entry_choice_required" {
+        ("secret_vault_choice_required".into(), false)
+    } else {
+        (code, retryable)
     }
 }
 
@@ -73,6 +94,8 @@ pub(crate) fn error(e: WireError) -> ConsentError {
             ConsentError::Secret {
                 code,
                 retryable: false,
+                vault_message: None,
+                vault_detail: None,
             }
         }
         WireError::Refused { code, message } | WireError::RefusedDetails { code, message, .. }
@@ -1116,7 +1139,7 @@ impl Consent for CoreConsent {
         connect_ref: Option<&str>,
     ) -> Result<PreparedStatement, ConsentError> {
         use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-        let (field, key) = ["name", "provider", "credential"]
+        let (field, key) = ["provider", "credential", "name"]
             .into_iter()
             .find_map(|field| secret[field].as_str().map(|key| (field, key)))
             .ok_or_else(|| ConsentError::Unavailable("missing vault reference".into()))?;
@@ -1124,8 +1147,16 @@ impl Consent for CoreConsent {
         let connect_ref = connect_ref.filter(|_| field == "provider");
         if let Some(connect_ref) = connect_ref {
             request["connect_ref"] = json!(connect_ref);
-            // Catalog provider declarations have no separate slot label.
-            request["name"] = json!(key);
+        }
+        match field {
+            "provider" => request["name"] = json!(key),
+            "credential" => {
+                let name = secret["name"].as_str().ok_or_else(|| {
+                    ConsentError::Unavailable("vault approval requires a secret name".into())
+                })?;
+                request["name"] = json!(name);
+            }
+            _ => {}
         }
         if let Some(methods) = secret.get("methods") {
             request["methods"] = methods.clone();
@@ -1134,12 +1165,7 @@ impl Consent for CoreConsent {
             .state
             .transport
             .management("claustrum", "secret.request_flow_approval", request)
-            .map_err(|error| match vault_statement_error(error) {
-                ConsentError::Secret { code, retryable } if connect_ref.is_some() => {
-                    provider_statement_refusal(&code, retryable)
-                }
-                other => other,
-            })?;
+            .map_err(|error| vault_statement_error(error, connect_ref.is_some()))?;
         let malformed = || {
             if field == "provider" && connect_ref.is_none() {
                 ConsentError::Secret {
@@ -1149,6 +1175,8 @@ impl Consent for CoreConsent {
                         .unwrap_or("secret_vault_choice_required")
                         .into(),
                     retryable: false,
+                    vault_message: None,
+                    vault_detail: None,
                 }
             } else {
                 ConsentError::Unavailable("vault returned an unreadable flow statement".into())
@@ -1166,7 +1194,13 @@ impl Consent for CoreConsent {
                 Some("permanent") => false,
                 _ => return Err(malformed()),
             };
-            return Err(provider_statement_refusal(code, retryable));
+            let (code, retryable) = provider_statement_code(code.into(), retryable);
+            return Err(ConsentError::Secret {
+                code,
+                retryable,
+                vault_message: None,
+                vault_detail: None,
+            });
         }
         if reply["status"] != "approval_required" {
             return Err(malformed());
@@ -1218,6 +1252,8 @@ impl Consent for CoreConsent {
             return Err(ConsentError::Secret {
                 code: "secret_statement_mismatch".into(),
                 retryable: false,
+                vault_message: None,
+                vault_detail: None,
             });
         }
         Ok(PreparedStatement {

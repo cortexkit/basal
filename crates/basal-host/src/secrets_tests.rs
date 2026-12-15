@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 
 const HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const KEY: &str = "opaque-api-key+/with%bytes";
+const APPROVAL_DIAGNOSTIC: &str = "the target path is invalid";
 
 #[derive(Default)]
 struct Vault(Mutex<Vec<Value>>);
@@ -215,16 +216,28 @@ fn flow_secrets_use_preserves_raw_target_query_and_no_query_bytes() {
 
 #[test]
 fn flow_secrets_use_sends_credential_instead_of_name() {
+    assert_credential_use(None, "Key:GH.entry_1-v2");
+}
+
+#[test]
+fn flow_secrets_use_resolves_credential_by_slot_name() {
+    assert_credential_use(Some("github-key"), "github-key");
+}
+
+fn assert_credential_use(slot: Option<&str>, reference: &str) {
     let carrier = Arc::new(RecordingHost::default());
     let host = BuiltinHost::default().with_secret_host(carrier.clone());
     let mut granted = grant();
-    granted.secrets[0] = serde_json::from_value(json!({
+    let mut declaration = json!({
         "credential":"Key:GH.entry_1-v2",
         "target":{"scheme":"https","host":"x.test","path":"/repos/a"},
         "methods":["GET"]
-    }))
-    .unwrap();
-    let args = json!({"url":"https://x.test/repos/a","options":{"secret":"Key:GH.entry_1-v2"}});
+    });
+    if let Some(slot) = slot {
+        declaration["name"] = json!(slot);
+    }
+    granted.secrets[0] = serde_json::from_value(declaration).unwrap();
+    let args = json!({"url":"https://x.test/repos/a","options":{"secret":reference}});
     let envelope = crate::builtins::envelope(&args, &granted);
     host.dispatch(&request(envelope)).unwrap();
     let actual = carrier.0.lock().unwrap().pop().expect("vault request");
@@ -378,7 +391,7 @@ impl Transport for InstallVault {
             if let Some(code) = self.refusal {
                 return Err(WireError::Refused {
                     code: code.into(),
-                    message: KEY.into(),
+                    message: APPROVAL_DIAGNOSTIC.into(),
                 });
             }
             Ok(
@@ -458,7 +471,39 @@ fn flow_secrets_install_relays_bound_vault_statements_without_a_core_capability(
 }
 
 #[test]
-fn flow_secrets_install_vault_refusals_keep_codes_not_provider_details() {
+fn flow_secrets_install_approval_request_names_credential_and_provider_slots() {
+    use crate::Consent;
+    let vault = Arc::new(InstallVault {
+        capability: true,
+        refusal: None,
+        calls: Mutex::new(Vec::new()),
+    });
+    let consent = crate::core_consent::CoreConsent::new(vault.clone());
+    let target = install_secret()["target"].clone();
+    let flow = install_flow();
+    for mut declaration in [
+        json!({"name":"github-key","credential":"Key:GH.entry_1-v2"}),
+        json!({"provider":"github"}),
+    ] {
+        declaration["target"] = target.clone();
+        declaration["methods"] = json!(["GET"]);
+        consent
+            .prepare_install_statement(&flow, &declaration, None)
+            .unwrap();
+    }
+    let calls = vault.calls.lock().unwrap();
+    let params: Vec<_> = calls.iter().map(|(_, _, params)| params).collect();
+    assert_eq!(
+        params,
+        [
+            &json!({"name":"github-key","credential":"Key:GH.entry_1-v2","flow":flow,"target":target,"methods":["GET"]}),
+            &json!({"name":"github","provider":"github","flow":flow,"target":target,"methods":["GET"]}),
+        ]
+    );
+}
+
+#[test]
+fn flow_secrets_install_vault_refusals_keep_retryability_and_display_summary() {
     use crate::Consent;
     for (code, retryable) in [
         ("invalid_params", false),
@@ -473,14 +518,24 @@ fn flow_secrets_install_vault_refusals_keep_codes_not_provider_details() {
             refusal: Some(code),
             calls: Mutex::new(Vec::new()),
         });
+        let flow = install_flow();
+        let mut secret = install_secret();
+        secret["credential_value"] = json!(KEY);
+        secret["headers"] = json!({"X-Api-Key":KEY});
         let error = crate::core_consent::CoreConsent::new(vault.clone())
-            .prepare_install_statement(&install_flow(), &install_secret(), None)
+            .prepare_install_statement(&flow, &secret, None)
             .unwrap_err();
         assert!(!error.to_string().contains(KEY));
+        assert!(!error.to_string().contains(APPROVAL_DIAGNOSTIC));
         assert!(
-            matches!(error, crate::ConsentError::Secret { code: actual, retryable: actual_retryable } if actual == code && actual_retryable == retryable)
+            matches!(error, crate::ConsentError::Secret { code: actual, retryable: actual_retryable, vault_message: Some(message), vault_detail: None } if actual == code && actual_retryable == retryable && message == APPROVAL_DIAGNOSTIC)
         );
-        assert_eq!(vault.calls.lock().unwrap().len(), 1);
+        let calls = vault.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].2,
+            json!({"name":"key","flow":flow,"target":secret["target"],"methods":["GET"]})
+        );
     }
 }
 
@@ -548,7 +603,9 @@ impl ProviderApprovalVector {
 
     fn assert_refused(self, expected: &str) {
         match self.prepare() {
-            Err(crate::ConsentError::Secret { code, retryable }) => {
+            Err(crate::ConsentError::Secret {
+                code, retryable, ..
+            }) => {
                 assert_eq!(code, expected);
                 assert!(!retryable);
             }

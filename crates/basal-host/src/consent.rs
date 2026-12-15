@@ -236,7 +236,12 @@ pub enum ConsentError {
     /// It refused the card.
     Refused(String),
     /// A secret-declaring install cannot proceed without vault approval.
-    Secret { code: String, retryable: bool },
+    Secret {
+        code: String,
+        retryable: bool,
+        vault_message: Option<String>,
+        vault_detail: Option<serde_json::Value>,
+    },
     /// It refused the card's author: the agent scope the card names is not a
     /// live agent session core knows. `code` is core's refusal code
     /// (`flow_install_scope_unknown` or `flow_install_scope_ended`). The
@@ -252,7 +257,9 @@ impl fmt::Display for ConsentError {
             Self::InstallRefusedWithSecrets(error) => write!(f, "{error}"),
             Self::Unavailable(e) => write!(f, "consent plane unavailable: {e}"),
             Self::Refused(e) => write!(f, "consent plane refused the card: {e}"),
-            Self::Secret { code, retryable } => {
+            Self::Secret {
+                code, retryable, ..
+            } => {
                 write!(f, "secret approval refused ({code}, retryable={retryable})")
             }
             Self::AuthorScope { code, message } => write!(

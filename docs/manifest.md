@@ -36,7 +36,7 @@ A flow is a script plus a manifest. The manifest says everything the flow may do
 | `fs` | `{read?, write?}` lists of roots | no | none | Directories the file built-ins may read under (`fs.read`, `fs.list`, `fs.stat`) or write under (`fs.write`). Each root is absolute after `~` expansion and must exist at install. See `docs/builtins.md`. |
 | `git` | `{read}` list of repositories | no | none | Repositories the git built-ins may read. Each is absolute after `~` expansion and must exist at install. |
 | `net` | `{fetch}` list of `{host, methods?}` | no | none | Hosts `net.fetch` may reach over HTTPS on port 443 only, including redirect hops. `methods` defaults to `GET` and `HEAD`; others must be listed. Wildcard and IP-literal hosts are refused. |
-| `secrets` | list of `{name\|provider\|credential, target, methods?}` | no | absent | 1–16 distinct vault references, approved with this exact flow version and install. No secret values belong in the manifest. See below. |
+| `secrets` | list of [secret declarations](#secrets) | no | absent | 1–16 distinct secret keys, approved with this exact flow version and install. No secret values belong in the manifest. |
 | `params` | object of bounded parameter declarations | packages only | absent | Declares a [template](templates.md): at most 16 typed parameters with required bounds. Whole-string placeholders may only narrow the documented grants and timing slots. |
 | `template` | `{max_per_agent, max_live?, max_lifetime, fire_is_due?}` | with `params` | absent | Instance quotas and mandatory expiry ceiling; part of the approved exact bytes. Ordinary install and dry run refuse either field with `params_require_package`. |
 | `ends` | `"first_match"` | no, templates only | absent | The author declares that the flow ends its own copy on the first matching run. This does not end a copy automatically or grant any authority. Intake refuses any other value with `invalid_ends` and refuses the declaration on non-templates with `ends_requires_template`. |
@@ -134,17 +134,21 @@ example, an ordinary flow can declare a vault `name`:
 }]
 ```
 
-Each entry must have exactly one of `name`, `provider`, or `credential`:
+Each entry must use one of these forms:
 
-- `name` (ordinary flows only) is a vault name: 1–64 ASCII bytes matching
-  `[A-Za-z0-9][A-Za-z0-9._-]*`.
-- `provider` (ordinary and catalog flows) is a provider id, such as `github`,
-  matching `[a-z0-9][a-z0-9_.-]{0,63}`.
-- `credential` (ordinary flows only) is an exact Sign-ins & keys entry id:
-  1–128 bytes of `[A-Za-z0-9:._-]`.
+- `name` alone (ordinary flows only) selects a vault entry by its name. Use
+  that name in `net.fetch`'s `secret` option.
+- `provider` alone (ordinary and catalog flows) selects a provider id, such
+  as `github`, matching `[a-z0-9][a-z0-9_.-]{0,63}`. Use the provider id in
+  `net.fetch`'s `secret` option.
+- `name` and `credential` together (ordinary flows only) select an exact
+  Sign-ins & keys entry id. The `credential` id is 1–128 bytes of
+  `[A-Za-z0-9:._-]`. Use the entry's `name`, not its `credential` id, in
+  `net.fetch`'s `secret` option.
 
-If present, `secrets` contains 1–16 entries with distinct keys. Use the value
-of the selected field in `net.fetch`'s `secret` option.
+`name` is 1–64 ASCII bytes matching `[A-Za-z0-9][A-Za-z0-9._-]*`.
+If present, `secrets` contains 1–16 entries. The keys passed to `net.fetch`
+must be distinct across entries.
 
 An API-key target has exactly `scheme`, `host`, optional `port`, and `path`.
 HTTPS and port 443 (the default) are required, with a lowercase DNS host, not
