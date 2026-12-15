@@ -1,4 +1,6 @@
 mod common;
+#[path = "support/entry_statement_filing.rs"]
+mod entry_statement_filing;
 mod wire;
 
 use basal_core::NoHooks;
@@ -14,6 +16,7 @@ use basal_module::module::Hosts;
 use basal_module::tool::Context;
 use basal_module::unconfigured::UnconfiguredTransport;
 use base64::Engine;
+use entry_statement_filing::FilingSample;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -55,7 +58,7 @@ impl std::ops::Deref for SecretFixture {
     }
 }
 
-struct BoundVault<T>(Arc<T>);
+struct BoundVault<T>(Arc<T>, Option<FilingSample>);
 
 impl<T: Transport> Transport for BoundVault<T> {
     fn flow_read_exact(
@@ -90,6 +93,9 @@ impl<T: Transport> Transport for BoundVault<T> {
             return Ok(reply);
         }
         assert_eq!(module, "claustrum");
+        if let Some(sample) = &self.1 {
+            return Ok(sample.vault_reply(&params["flow"]));
+        }
         let key = ["name", "provider", "credential"]
             .into_iter()
             .find_map(|field| params[field].as_str())
@@ -121,7 +127,14 @@ fn fixture<T: Transport + 'static>(fake: Arc<T>) -> SecretFixture {
 }
 
 fn fixture_with_files<T: Transport + 'static>(fake: Arc<T>, read_files: bool) -> SecretFixture {
-    let fake = Arc::new(BoundVault(fake));
+    fixture_with_vault(BoundVault(fake, None), read_files)
+}
+
+fn fixture_with_vault<T: Transport + 'static>(
+    vault: BoundVault<T>,
+    read_files: bool,
+) -> SecretFixture {
+    let fake = Arc::new(vault);
     let catalog = Arc::new(SubcCatalog::new(fake.clone()));
     let reader = Arc::new(CoreConsent::new(fake.clone()));
     let hosts = Hosts {
@@ -223,6 +236,56 @@ fn flow_secrets_own_provider_and_credential_file_the_standard_card() {
             json!([{"request_id":request_id,"statement_b64url":encoded}])
         );
     }
+}
+
+#[test]
+fn flow_secrets_saved_key_filing_matches_cingulate_sample() {
+    let sample = FilingSample::new(include_str!(
+        "../../../test-vectors/cingulate-flow-install-entry-statements-v1/credential-phone.json"
+    ));
+    let fake = Fake::new().with_consent_provider();
+    let mut catalog = fake.catalog().unwrap();
+    let cingulate = catalog["modules"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|module| module["module_id"] == "cingulate")
+        .unwrap();
+    cingulate["capabilities"]["provides"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("flow-install-entry-statements/v1"));
+    *fake.cached_catalog.lock().unwrap() = Some(CatalogSnapshot::from_value(catalog).unwrap());
+
+    let f = fixture_with_vault(BoundVault(fake.clone(), Some(sample.clone())), false);
+    let target = json!({"scheme":"https","host":"api.appstoreconnect.apple.com","path":"/v1/apps"});
+    let methods = json!(["GET", "POST"]);
+    let mut manifest = manifest(1);
+    manifest["net"]["fetch"] = json!([{"host":target["host"],"methods":methods}]);
+    manifest["secrets"] = json!([{"credential":"tokenkey:appstoreconnect:release",
+        "name":"crash-key","target":target,"methods":methods}]);
+    let manifest = manifest.to_string();
+    let installed = f
+        .module
+        .handle(
+            &common::agent("ag_synapse"),
+            "flow.install",
+            json!({"script":SCRIPT,"manifest":manifest}),
+        )
+        .unwrap();
+    assert_eq!(installed["state"], "pending");
+    let flow = json!({"flow_id":FLOW,"version":1,"install_id":installed["install_id"],
+        "code_hash":basal_core::ids::hex(&basal_core::ids::code_hash(SCRIPT, &manifest))});
+    let vault = fake.calls_to("claustrum", "secret.request_flow_approval");
+    assert_eq!(vault.len(), 1);
+    assert_eq!(
+        vault[0]["params"],
+        json!({"credential":"tokenkey:appstoreconnect:release",
+        "name":"crash-key","target":target,"methods":methods,"flow":flow})
+    );
+    let requests = fake.install_requests();
+    assert_eq!(requests.len(), 1);
+    sample.assert_filed(&requests[0], &flow);
 }
 
 #[test]
