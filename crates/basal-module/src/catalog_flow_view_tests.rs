@@ -341,7 +341,7 @@ fn catalog_flow_view_extra_access_and_template_real_handler_samples() {
     );
     assert_eq!(
         reply.as_object_mut().unwrap().remove("needs"),
-        Some(json!([{"provider":"github"}]))
+        Some(json!([{"provider":"github","package":"@example/flow-watch","version":"1.0.0"}]))
     );
     flow_vector("extra-access.json", &reply);
 

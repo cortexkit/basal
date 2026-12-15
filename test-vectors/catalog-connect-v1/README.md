@@ -1,6 +1,8 @@
 # Catalog flow Connect
 
 - `check-needs.json` records an install review check for a provider-form flow.
+  The top-level `needs` binds the `openai` provider to its flow package and
+  version.
 - `ensure-provider.json` records the resulting copy reservation, the vault
   request for that attempt, and the card that carries the vault's statement.
   The vault double returns the `connect-flow-v1` provider statement shape.

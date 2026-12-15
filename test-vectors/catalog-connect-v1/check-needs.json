@@ -63,7 +63,9 @@
       ],
       "needs": [
         {
-          "provider": "openai"
+          "package": "@example/flow-watch",
+          "provider": "openai",
+          "version": "1.0.0"
         }
       ],
       "ok": true

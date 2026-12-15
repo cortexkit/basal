@@ -1017,7 +1017,10 @@ fn catalog_provider_connection_files_version_scoped_statements() {
     let check = provider_check(&f, &v1);
     let result = &check["response"]["result"];
     assert_eq!(result["ok"], true, "{result}");
-    assert_eq!(result["needs"], json!([{"provider":"openai"}]));
+    assert_eq!(
+        result["needs"],
+        json!([{"provider":"openai","package":"@example/flow-watch","version":"1.0.0"}])
+    );
     let code_hash = result["card_facts"][NAME]["code_hash"].clone();
     vectors.exchange("check-needs.json".into(), &check);
 

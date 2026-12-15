@@ -291,7 +291,11 @@ impl Module {
             return Ok(json!({"ready":true}));
         }
         let mut facts = serde_json::Map::new();
-        let mut providers = BTreeSet::new();
+        // Each added flow contributes one need per provider secret so a
+        // multi-flow check stays attributable to its package.
+        // Already-installed ("present") flows add no needs. Sorted by
+        // package, version, then provider.
+        let mut needs: BTreeSet<(String, String, String)> = BTreeSet::new();
         let mut sections = Vec::with_capacity(flows.len());
         let mut flow_views = Vec::with_capacity(flows.len());
         if !flows.is_empty() {
@@ -342,7 +346,13 @@ impl Module {
                                 })?;
                         sections.push(section);
                     }
-                    providers.extend(prepared.providers());
+                    needs.extend(prepared.providers().map(|provider| {
+                        (
+                            root.item_id.clone(),
+                            root.catalog_semver.clone(),
+                            provider.to_owned(),
+                        )
+                    }));
                     Some(review)
                 };
                 let mut flow = if compact_v2 {
@@ -397,11 +407,11 @@ impl Module {
             ));
         }
         let mut reply = json!({"ok":true, "card_section":sections.join("\n\n"), "card_facts":facts, "flows":flow_views});
-        if !providers.is_empty() {
+        if !needs.is_empty() {
             reply["needs"] = json!(
-                providers
+                needs
                     .into_iter()
-                    .map(|provider| json!({"provider":provider}))
+                    .map(|(package, version, provider)| json!({"provider":provider,"package":package,"version":version}))
                     .collect::<Vec<_>>()
             );
         }
