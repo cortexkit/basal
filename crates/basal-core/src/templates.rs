@@ -802,7 +802,7 @@ impl crate::Runtime {
 
     pub fn instantiate_selected(
         &self,
-        template: &str,
+        requested_template: &str,
         version: Option<u32>,
         agent: &str,
         values: &Value,
@@ -813,15 +813,23 @@ impl crate::Runtime {
         use rusqlite::{OptionalExtension, params};
         let made_by = maker.stored();
         let explicit = version.is_some();
+        let mapped = basal_host::catalog_consumer::map_name(requested_template);
+        let catalog_name = mapped.as_ref().map(|_| requested_template);
+        let template = mapped.as_deref().unwrap_or(requested_template);
         let (version, package, from_catalog) = self.store().read(|conn| {
-            if let Some(target) = packages::superseded_by(conn, template)? {
+            // A catalog name has no local-package fallback, even if its mapped
+            // id names a registered package or a supersession record.
+            if catalog_name.is_none()
+                && let Some(target) = packages::superseded_by(conn, template)?
+            {
                 return Ok(Err(moved(&target)));
             }
-            if catalog_consumer::owns(conn, template)? {
-                let version = match catalog_templates::select(conn, template, version)? {
-                    Ok(version) => version,
-                    Err(refusal) => return Ok(Err(refusal.into())),
-                };
+            if catalog_name.is_some() || catalog_consumer::owns(conn, template)? {
+                let version =
+                    match catalog_templates::select(conn, template, version, catalog_name)? {
+                        Ok(version) => version,
+                        Err(refusal) => return Ok(Err(refusal.into())),
+                    };
                 return Ok(catalog_templates::get(conn, template, version)?
                     .map(|package| (version, package, true))
                     .ok_or_else(|| version_refused("not_found")));
@@ -892,12 +900,16 @@ impl crate::Runtime {
             seen,
             |r| version_refused(r.code()),
             |tx, reconfirmed| {
-                if let Some(target) = packages::superseded_by(tx, template)? {
+                if catalog_name.is_none()
+                    && let Some(target) = packages::superseded_by(tx, template)?
+                {
                     refusal = Some(moved(&target));
                     return Ok(Value::Null);
                 }
-                if catalog_consumer::owns(tx, template)? {
-                    if let Err(error) = catalog_templates::select(tx, template, Some(version))? {
+                if catalog_name.is_some() || catalog_consumer::owns(tx, template)? {
+                    if let Err(error) =
+                        catalog_templates::select(tx, template, Some(version), catalog_name)?
+                    {
                         refusal = Some(error.into());
                         return Ok(Value::Null);
                     }
