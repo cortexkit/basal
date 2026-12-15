@@ -13,6 +13,10 @@ described below. There are no model calls or script-side
 network fetches. Template versions have their own approval card; instances do
 not go through ordinary flow-install approval.
 
+Once `remind-at` has moved to the catalog, `flow.instantiate` accepts both
+`remind-at` and `cortexkit--flow-remind-at`. An instance started with the old
+name reports the catalog id and the original name in `moved_from`.
+
 ## `board-tidy`
 
 A persona pins this package for one instance per agent, not an agent-created

@@ -42,6 +42,20 @@ fn start(f: &Fixture, template: &str, count: u32) -> OpResult {
         .handle(&Caller::Core, "flow.instantiate", params(template, count))
 }
 
+fn move_legacy_template(f: &Fixture) {
+    f.module
+        .rt
+        .register_approved_package_fixture(SCRIPT, &template_manifest(LEGACY, 1).to_string())
+        .unwrap();
+    f.module
+        .handle(
+            &Caller::Core,
+            "package.supersede",
+            json!({"package":LEGACY,"by":TEMPLATE}),
+        )
+        .unwrap();
+}
+
 fn flow_tool(f: &Fixture, arguments: Value) -> Result<Value, subc_protocol::ErrorBody> {
     use cortexkit_role_tool_provider::CallMode;
     use subc_protocol::{
@@ -128,6 +142,106 @@ fn catalog_template_name_refuses_when_not_installed() {
     assert_eq!(error.code, "not_found");
     assert!(error.message.contains(TEMPLATE), "{}", error.message);
     assert_eq!(start(&f, TEMPLATE, 1).unwrap()["new"], true);
+}
+
+#[test]
+fn catalog_templates_instantiate_moved_name_uses_current_version() {
+    let f = Fixture::new();
+    install(&f, 1);
+    move_legacy_template(&f);
+    let mut latest = template_manifest(TEMPLATE, 2);
+    latest["params"]["count"]["max"] = json!(3);
+    f.generation(2, vec![f.version(ITEM, "2.0.0", latest, "return 2;")]);
+    f.apply().unwrap();
+
+    let created = start(&f, LEGACY, 1).unwrap();
+    assert_eq!(created["new"], true);
+    assert_eq!(created["template"], TEMPLATE);
+    assert_eq!(created["moved_from"], LEGACY);
+    assert_eq!(created["version"], 2);
+    assert_eq!(
+        start(&f, LEGACY, 5).unwrap_err().code,
+        "param_out_of_bounds"
+    );
+
+    let tool = flow_tool(
+        &f,
+        json!({"action":"instantiate","template":LEGACY,"params":{"count":2},"expires_in":"30m"}),
+    )
+    .unwrap();
+    let instance = &tool["structuredContent"];
+    assert_eq!(instance["new"], true);
+    assert_eq!(instance["template"], TEMPLATE);
+    assert_eq!(instance["moved_from"], LEGACY);
+    let direct = start(&f, TEMPLATE, 2).unwrap();
+    assert_eq!(direct["flow_id"], instance["flow_id"]);
+    assert_eq!(direct["new"], false);
+    assert!(direct.get("moved_from").is_none());
+}
+
+#[test]
+fn catalog_templates_instantiate_moved_name_refuses_second_move() {
+    const NEXT: &str = "cortexkit--flow-new-reminder";
+    let f = Fixture::new();
+    f.generation(
+        1,
+        vec![
+            archive(&f, 1),
+            f.version(
+                "@cortexkit/flow-new-reminder",
+                "1.0.0",
+                template_manifest(NEXT, 1),
+                SCRIPT,
+            ),
+        ],
+    );
+    f.apply().unwrap();
+    move_legacy_template(&f);
+    // Catalog-owned packages cannot also be registered locally. Seed the
+    // second move directly to exercise the one-hop limit.
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO package_owners(package,owner,superseded_by) VALUES (?1,'reserved:prefrontal',?2)",
+                [TEMPLATE, NEXT],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let error = start(&f, LEGACY, 1).unwrap_err();
+    assert_eq!(error.code, "template_moved");
+    assert_eq!(error.detail, Some(json!({"use":NEXT})));
+    assert_eq!(
+        f.module.rt.live_instances().unwrap()["instances"],
+        json!([])
+    );
+}
+
+#[test]
+fn catalog_templates_instantiate_moved_name_refuses_revoked_target() {
+    let f = Fixture::new();
+    install(&f, 1);
+    move_legacy_template(&f);
+    let revoked = f
+        .module
+        .handle(
+            &Caller::Core,
+            "package.catalog_status",
+            json!({"package":TEMPLATE,"version":1,"state":"revoked","observed_at_ms":20_001}),
+        )
+        .unwrap();
+    assert_eq!(revoked["applied"], true);
+
+    let error = start(&f, LEGACY, 1).unwrap_err();
+    assert_eq!(error.code, "version_revoked");
+    assert_eq!(error.detail, start(&f, TEMPLATE, 1).unwrap_err().detail);
+    assert_eq!(
+        f.module.rt.live_instances().unwrap()["instances"],
+        json!([])
+    );
 }
 
 fn events(f: &Fixture) -> Vec<(String, i64, String, u32)> {
@@ -432,18 +546,6 @@ fn catalog_templates_supersede_keeps_live_legacy_instances_and_withdraws_cards()
     // missing install even though the package is already superseded.
     assert_eq!(error.code, "supersede_target_not_installed");
 
-    let request = params(LEGACY, 2);
-    let error = f
-        .module
-        .handle(&Caller::Core, "flow.instantiate", request.clone())
-        .unwrap_err();
-    assert_eq!(error.code, "template_moved");
-    assert_eq!(error.detail, Some(json!({"use":TEMPLATE})));
-    vector(
-        "template-moved.json",
-        &json!({"request":{"method":"flow.instantiate","params":request},
-        "response":{"error":{"code":error.code,"message":error.message,"detail":error.detail}}}),
-    );
     assert_eq!(
         f.module
             .handle(&Caller::Core, "package.register", register)
@@ -473,6 +575,18 @@ fn catalog_templates_supersede_keeps_live_legacy_instances_and_withdraws_cards()
         .unwrap();
     assert_eq!(state, "withdrawn");
 
+    let request = params(LEGACY, 2);
+    let instance = f
+        .module
+        .handle(&Caller::Core, "flow.instantiate", request.clone())
+        .unwrap();
+    assert_eq!(instance["template"], TEMPLATE);
+    assert_eq!(instance["moved_from"], LEGACY);
+    vector(
+        "template-moved.json",
+        &json!({"request":{"method":"flow.instantiate","params":request},"response":{"result":instance}}),
+    );
+
     f.generation(2, vec![]);
     f.activate();
     f.apply().unwrap();
@@ -486,7 +600,9 @@ fn catalog_templates_supersede_keeps_live_legacy_instances_and_withdraws_cards()
             .unwrap(),
         result
     );
-    assert_eq!(start(&f, LEGACY, 2).unwrap_err().code, "template_moved");
+    let error = start(&f, LEGACY, 2).unwrap_err();
+    assert_eq!(error.code, "version_not_approved");
+    assert_eq!(error.detail, start(&f, TEMPLATE, 2).unwrap_err().detail);
 }
 
 #[test]

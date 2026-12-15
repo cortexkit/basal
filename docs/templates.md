@@ -205,7 +205,14 @@ Request:
 {"template": "string", "version": 1, "params": {}, "expires_in": "7d"}
 ```
 
-`version` is required. An agent doesn't know template versions, so the component that relays its call fills in the newest version the operator has approved; basal refuses a call without one. `expires_in` is a duration, at most the template's `max_lifetime`.
+Omit `version` to use the current approved version. `expires_in` is a duration, at most the template's `max_lifetime`.
+
+When a built-in template has moved to the catalog, either its old name or the
+catalog id works for instantiation. For example, `remind-at` and
+`cortexkit--flow-remind-at` both start the catalog reminder after the move.
+Basal validates the parameters against the replacement version and follows
+only one move. If the replacement has also moved or has no approved version,
+the call is refused.
 
 Reply:
 
@@ -215,6 +222,9 @@ Reply:
 ```
 
 `params` is echoed in canonical form, and `expires_at` is in Unix milliseconds. Calling again with the same template, agent and values is idempotent: it moves the instance to the given version, extends `expires_at` to the new `expires_in` without ever shortening it, and answers `new: false`.
+
+When an old name is resolved, `template` is the replacement package id and
+`moved_from` is the name supplied in the request.
 
 ### `flow.instance.end`
 
