@@ -591,8 +591,7 @@ fn catalog_install_approval_records_real_handler_replies() {
     for event in copy_bus_events(&f.module) {
         f.module.rt.bus_event_published(&event).unwrap();
     }
-    let replaced =
-        ensure_sample(&f, "ensure-catalog-install-replaced-pending.json", 2).unwrap();
+    let replaced = ensure_sample(&f, "ensure-catalog-install-replaced-pending.json", 2).unwrap();
     assert_eq!(replaced["state"], "ensured");
     assert_eq!(replaced["approval"], json!({"kind":"catalog_install"}));
     assert_eq!(replaced["version"], 2);
