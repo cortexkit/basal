@@ -20,6 +20,23 @@ drops the package. The `ensured` sample has sequence 4 because reserving the
 second card produces another `pending` event at sequence 3. Replaying a
 generation or retrying a card send does not create another event.
 
+`ensure-catalog-install.json` records a board-tidy package ensured for the
+fixture Alfonso: its manifest keeps its own board and a digest grant addressed
+to `$self` (the Alfonso the copy runs as), so the copy stays within the
+install-approval bound and the reply carries
+`approval.kind == "catalog_install"` with no card.
+`flow-copy-changed-catalog-install.json` carries the `ensured` event it
+publishes. `ensure-catalog-install-replaced-pending.json` records the same
+shape after a pending card: the copy is re-ensured at a newer generation, the
+old card is superseded, and
+`flow-copy-changed-catalog-install-replaced-pending.json` carries the `ensured`
+event. `ensure-out-of-bound-pending.json` records the same package with one
+network fetch host added to the manifest, which pushes the copy outside the
+install-approval bound: it stays on the card path and replies `pending` with a
+`card_id`. The `catalog_install_approval_records_real_handler_replies` test
+regenerates these exchanges, event payloads, and checksums and compares them
+with these files.
+
 `check-reply.json` is checksum-only for the current renderer; its card section
 does not include the structured built-in grant rows. The current-renderer
 capture is [`catalog-flows-v1.1/check-reply.json`](../catalog-flows-v1.1/check-reply.json).
