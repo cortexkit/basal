@@ -44,6 +44,78 @@ fn model_dollar_spend_and_negative_remainder_render_in_both_formats() {
 }
 
 const TABLE: &str = "\nTool | Outcome | Waited on person | Duration (ms)\n--- | --- | --- | ---\n";
+const SUMMARY: &str = "\nSuccessful calls (summarised):\nTool | Calls | Total (ms) | Longest (ms)\n--- | --- | --- | ---\n";
+
+fn call_row(tool: &str, outcome: &str, waited_on_person: bool, duration_ms: u64) -> Value {
+    json!({"tool":tool,"outcome":outcome,"waited_on_person":waited_on_person,"duration_ms":duration_ms})
+}
+
+fn run_with_calls(calls: Vec<Value>) -> Value {
+    json!({"status":"completed","duration_ms":100,"person_wait_ms":0,
+        "call_count":calls.len(),"calls":calls})
+}
+
+#[test]
+fn call_tables_keep_all_ten_rows_byte_for_byte() {
+    let run = run_with_calls(vec![call_row("read", "ok", false, 8); 10]);
+    let result = render("codemode:example", run);
+    assert_eq!(
+        text(&result),
+        format!(
+            "completed · 100 ms · 10 calls · person wait 0 ms\n{TABLE}{}",
+            "read | ok | false | 8\n".repeat(10)
+        )
+    );
+}
+
+#[test]
+fn call_tables_summarise_170_successful_reads() {
+    let mut calls = vec![call_row("read", "ok", false, 20); 169];
+    calls.push(call_row("read", "ok", false, 42));
+    let run = run_with_calls(calls);
+    let result = render("codemode:example", run.clone());
+    assert_eq!(
+        text(&result),
+        format!(
+            "completed · 100 ms · 170 calls · person wait 0 ms\n{SUMMARY}read | 170 | 3422 | 42\n"
+        )
+    );
+    assert_eq!(result["structuredContent"]["calls"], run["calls"]);
+}
+
+#[test]
+fn call_tables_list_exceptions_in_call_order_before_the_summary() {
+    let mut calls = vec![
+        call_row("read", "ok", true, 29),
+        call_row("glob", "ok", false, 3),
+        call_row("write", "error", false, 15),
+    ];
+    calls.extend(vec![call_row("read", "ok", false, 6); 30]);
+    calls.push(call_row("glob", "refused", false, 4));
+    calls.extend(vec![call_row("glob", "ok", false, 4); 16]);
+    let mut run = run_with_calls(calls);
+    run["person_wait_ms"] = 25.into();
+    let result = render("codemode:example", run);
+    assert_eq!(
+        text(&result),
+        format!(
+            "completed · 100 ms · 50 calls · person wait 25 ms\n{TABLE}read | ok | true | 29\nwrite | error | false | 15\nglob | refused | false | 4\n{SUMMARY}read | 30 | 180 | 6\nglob | 17 | 67 | 4\n"
+        )
+    );
+}
+
+#[test]
+fn call_tables_list_unknown_outcomes_without_an_empty_summary() {
+    let unknown = json!({"tool":"read","outcome":"outcome_unknown","waited_on_person":false});
+    let result = render("codemode:example", run_with_calls(vec![unknown; 11]));
+    assert_eq!(
+        text(&result),
+        format!(
+            "completed · 100 ms · 11 calls · person wait 0 ms\n{TABLE}{}\nWarning: Some calls have unknown outcomes and may still be running; they were never retried.\n",
+            "read | outcome_unknown | false | —\n".repeat(11)
+        )
+    );
+}
 
 // The exact model-visible text, written out by hand. A change to these bytes
 // changes what every agent reads, so it must be a deliberate edit here.

@@ -812,24 +812,7 @@ fn render_text(result: &mut Value) -> String {
             text.push('\n');
         }
     }
-    if !calls.is_empty() {
-        text.push_str(
-            "\nTool | Outcome | Waited on person | Duration (ms)\n--- | --- | --- | ---\n",
-        );
-    }
-    for call in calls {
-        if text.full {
-            break;
-        }
-        text.push_fmt(format_args!(
-            "{} | {} | {} | {}\n",
-            call["tool"].as_str().unwrap_or(""),
-            call["outcome"].as_str().unwrap_or(""),
-            call["waited_on_person"],
-            call.get("duration_ms")
-                .map_or_else(|| "—".into(), Value::to_string)
-        ));
-    }
+    call_tables(&mut text, calls);
     if !warnings.is_empty() {
         text.push('\n');
     }
@@ -847,6 +830,64 @@ fn render_text(result: &mut Value) -> String {
     }
     result["warnings"] = warnings.into();
     text.finish()
+}
+
+fn call_tables(text: &mut BoundedText, calls: &[Value]) {
+    let summarise = calls.len() > 10;
+    let mut wrote_details = false;
+    let mut summaries = BTreeMap::new();
+    for (position, call) in calls.iter().enumerate() {
+        if text.full {
+            return;
+        }
+        let tool = call["tool"].as_str().unwrap_or("");
+        let outcome = call["outcome"].as_str().unwrap_or("");
+        if summarise {
+            // Order summary rows by each tool's first appearance in the run,
+            // including calls shown in the detail table.
+            let (_, count, total_ms, longest_ms) = summaries
+                .entry(tool)
+                .or_insert((position, 0_usize, 0_u128, 0_u64));
+            if outcome == "ok" && call["waited_on_person"] == false {
+                let duration_ms = call["duration_ms"].as_u64().unwrap_or(0);
+                *count += 1;
+                *total_ms += u128::from(duration_ms);
+                *longest_ms = (*longest_ms).max(duration_ms);
+                continue;
+            }
+        }
+        if !wrote_details {
+            text.push_str(
+                "\nTool | Outcome | Waited on person | Duration (ms)\n--- | --- | --- | ---\n",
+            );
+            wrote_details = true;
+        }
+        text.push_fmt(format_args!(
+            "{tool} | {outcome} | {} | {}\n",
+            call["waited_on_person"],
+            call.get("duration_ms")
+                .map_or_else(|| "—".into(), Value::to_string)
+        ));
+    }
+    let mut summaries: Vec<_> = summaries
+        .into_iter()
+        .filter(|&(_, (_, count, _, _))| count > 0)
+        .collect();
+    if summaries.is_empty() {
+        return;
+    }
+    summaries.sort_unstable_by_key(|&(_, (position, _, _, _))| position);
+    text.push_str(
+        "\nSuccessful calls (summarised):\nTool | Calls | Total (ms) | Longest (ms)\n--- | --- | --- | ---\n",
+    );
+    for (tool, (_, count, total_ms, longest_ms)) in summaries {
+        if text.full {
+            break;
+        }
+        text.push_fmt(format_args!(
+            "{tool} | {count} | {total_ms} | {longest_ms}\n"
+        ));
+    }
 }
 
 /// The return value as a model reads it. A string is shown verbatim, so its
