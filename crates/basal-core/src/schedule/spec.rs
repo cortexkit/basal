@@ -229,7 +229,7 @@ pub(crate) fn zones() -> &'static TimeZoneDatabase {
 /// Looks a zone up by its exact canonical name. The database itself matches
 /// names case-insensitively; requiring the exact spelling keeps the name a
 /// card shows identical to the one the scheduler uses.
-fn zone(name: &str) -> Result<TimeZone, SpecError> {
+pub(crate) fn zone(name: &str) -> Result<TimeZone, SpecError> {
     let tz = zones()
         .get(name)
         .map_err(|_| SpecError::UnknownZone(name.to_owned()))?;
@@ -241,7 +241,7 @@ fn zone(name: &str) -> Result<TimeZone, SpecError> {
 
 /// Parses a five-field cron pattern. Seconds and years are refused: a
 /// minute is the finest granularity a flow schedule has.
-fn cron(pattern: &str) -> Result<Cron, SpecError> {
+pub(crate) fn cron(pattern: &str) -> Result<Cron, SpecError> {
     let parsed = CronParser::builder()
         .seconds(Seconds::Disallowed)
         .year(Year::Disallowed)

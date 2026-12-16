@@ -221,6 +221,10 @@ fn approval_wording_describes_parameterized_schedules() {
             "On the schedule `0 12 * * *` (UTC)",
         ),
         (
+            json!({"cron":"0 12 * * *","tz":"$params.zone"}),
+            "On the schedule `0 12 * * *` in a time zone each agent sets",
+        ),
+        (
             json!({"at":"2027-01-01T12:00:00Z"}),
             "Once, at 2027-01-01T12:00:00Z (UTC)",
         ),
@@ -237,6 +241,55 @@ fn approval_wording_describes_parameterized_schedules() {
             .find(|row| row["label"] == "Runs")
             .unwrap();
         assert_eq!(row["value"], expected, "{schedule}");
+    }
+}
+
+#[test]
+fn cron_template_bounds_are_plain_words_on_the_card_and_both_catalog_views() {
+    let mut manifest = json!({
+        "id":"daily-check-in", "version":1,
+        "trigger":{"schedule":{"cron":"$params.at","tz":"$params.zone"}},
+        "params":{
+            "at":{"type":"cron","title":"Daily time and days"},
+            "zone":{"type":"tz","title":"Time zone"}
+        },
+        "template":{"max_per_agent":2,"max_lifetime":"7d"}
+    });
+    for (max, bound, zone_bound) in [
+        (1, "Up to 1 run a day", "Any time zone"),
+        (
+            2,
+            "Up to 2 runs a day",
+            "One of: America/New_York, Europe/Madrid",
+        ),
+    ] {
+        manifest["params"]["at"]["max_per_day"] = json!(max);
+        if max == 2 {
+            manifest["params"]["zone"]["values"] = json!(["America/New_York", "Europe/Madrid"]);
+        }
+        let text = manifest.to_string();
+        let card = package(&input(&text, &[])).unwrap();
+        let facts = card["facts"].as_array().unwrap();
+        for expected in [
+            json!({"label":"Parameter at","value":bound}),
+            json!({"label":"Parameter zone","value":zone_bound}),
+            json!({"label":"Set per instance","value":"at sets the time and days it runs, at most once an hour"}),
+            json!({"label":"Set per instance","value":"zone sets the time zone"}),
+        ] {
+            assert!(facts.contains(&expected), "missing {expected} in {facts:?}");
+        }
+        for view in [
+            catalog_install_flow_view(input(&text, &[]).version, &[]).unwrap(),
+            catalog_install_flow_view_v2(input(&text, &[]).version, "flow.js", &[]).unwrap(),
+        ] {
+            assert_eq!(
+                view["extra"],
+                json!([
+                    {"label":"Settings","value":format!("Daily time and days: {bound}")},
+                    {"label":"Settings","value":format!("Time zone: {zone_bound}")},
+                ])
+            );
+        }
     }
 }
 

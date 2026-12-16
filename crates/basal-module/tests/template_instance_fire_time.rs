@@ -396,6 +396,46 @@ fn next_fire_at_waitable_cron_reschedules_after_catch_up() {
 }
 
 #[test]
+fn next_fire_at_waitable_cron_template_fires_in_zone_and_reschedules() {
+    let f = setup("next-fire-cron-template");
+    let mut m = waitable("1m", 1);
+    m["template"]["max_lifetime"] = json!("7d");
+    m["params"] = json!({"at":{"type":"cron","max_per_day":1},"zone":{"type":"tz"}});
+    m["trigger"] = json!({"schedule":{"cron":"$params.at","tz":"$params.zone"}});
+    register(&f, &m, "return params;");
+    let first = create(
+        &f,
+        "watch",
+        1,
+        json!({"at":"0 9 * * 1-5","zone":"America/New_York"}),
+        "4d",
+    );
+    let friday: jiff::Timestamp = "2026-05-01T13:00:00Z".parse().unwrap();
+    let monday: jiff::Timestamp = "2026-05-04T13:00:00Z".parse().unwrap();
+    assert_eq!(first["next_fire_at_ms"], friday.as_millisecond());
+    assert_eq!(
+        body(&f, id(&first), 1, "flow_instance_created")["next_fire_at_ms"],
+        friday.as_millisecond()
+    );
+
+    let scheduler = f.module.rt.scheduler().unwrap();
+    f.clock.set(friday.as_millisecond() - 1);
+    assert!(scheduler.tick().unwrap().planned.is_empty());
+    f.clock.set(friday.as_millisecond());
+    let fired = scheduler.tick().unwrap();
+    assert_eq!(fired.new_runs().len(), 1);
+    assert_eq!(fired.admitted[0].flow_id, id(&first));
+    assert_eq!(fired.admitted[0].due, friday);
+    assert!(scheduler.tick().unwrap().planned.is_empty());
+    assert_eq!(
+        body(&f, id(&first), 2, "flow_instance_rescheduled")["next_fire_at_ms"],
+        monday.as_millisecond()
+    );
+    assert_eq!(live(&f)["next_fire_at_ms"], monday.as_millisecond());
+    assert_eq!(f.module.rt.pending_template_events(32).unwrap().len(), 2);
+}
+
+#[test]
 fn next_fire_at_unchanged_outbox_snapshot_is_not_rescheduled_again() {
     let f = setup("next-fire-rescheduled-unchanged");
     register(&f, &waitable("1m", 1), "return 1;");

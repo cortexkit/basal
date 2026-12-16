@@ -66,6 +66,11 @@ pub(super) fn append_facts(manifest: &Value, facts: &mut Vec<Fact>) -> Result<()
     for (key, meaning) in [
         ("interval", "sets how often it runs"),
         ("at", "sets the one-shot fire time"),
+        (
+            "cron",
+            "sets the time and days it runs, at most once an hour",
+        ),
+        ("tz", "sets the time zone"),
     ] {
         if let Some(name) = manifest
             .pointer(&format!("/trigger/schedule/{key}"))

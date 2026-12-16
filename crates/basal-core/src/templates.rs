@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::manifest::{Manifest, ManifestError, duration_ms};
-use crate::schedule::ScheduleSpec;
+use crate::schedule::{ScheduleSpec, spec as schedule_spec};
 
 // Activation input is parsed by JavaScript, so every accepted integer must
 // remain exact when represented as a script number.
@@ -14,14 +14,49 @@ const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Parameter {
-    Path { under: Vec<String> },
-    Repo { under: Vec<String> },
-    Url { hosts: Vec<String> },
-    Duration { min: String, max: String },
-    Integer { min: i64, max: i64 },
-    String { max_bytes: usize },
-    Enum { values: Vec<String> },
-    Timestamp { max_ahead: String },
+    Path {
+        under: Vec<String>,
+    },
+    Repo {
+        under: Vec<String>,
+    },
+    Url {
+        hosts: Vec<String>,
+    },
+    Duration {
+        min: String,
+        max: String,
+    },
+    Integer {
+        min: i64,
+        max: i64,
+    },
+    String {
+        max_bytes: usize,
+    },
+    Enum {
+        values: Vec<String>,
+    },
+    Timestamp {
+        max_ahead: String,
+    },
+    Cron {
+        max_per_day: u32,
+    },
+    Tz {
+        #[serde(
+            default,
+            deserialize_with = "zone_values",
+            skip_serializing_if = "Option::is_none"
+        )]
+        values: Option<Vec<String>>,
+    },
+}
+
+fn zone_values<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    Vec::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -176,6 +211,10 @@ pub(crate) fn check(manifest: &Manifest) -> Result<(), ManifestError> {
                         && values.iter().collect::<BTreeSet<_>>().len() == values.len()
                 }
                 Parameter::Timestamp { max_ahead } => duration_ms(max_ahead).is_some(),
+                Parameter::Cron { max_per_day } => (1..=24).contains(max_per_day),
+                Parameter::Tz { values } => values
+                    .as_ref()
+                    .is_none_or(|zones| zones.iter().all(|zone| schedule_spec::zone(zone).is_ok())),
             };
             if !valid {
                 return Err(bound(field, "invalid bounds"));
@@ -228,6 +267,8 @@ pub(crate) fn check(manifest: &Manifest) -> Result<(), ManifestError> {
                         field == "trigger.schedule.interval"
                     }
                     Parameter::Timestamp { .. } => field == "trigger.schedule.at",
+                    Parameter::Cron { .. } => field == "trigger.schedule.cron",
+                    Parameter::Tz { .. } => field == "trigger.schedule.tz",
                     Parameter::Enum { values } if module_field(field) => {
                         for value in values {
                             crate::manifest::check_module_name(field, value)
@@ -273,6 +314,12 @@ pub(crate) fn check(manifest: &Manifest) -> Result<(), ManifestError> {
         "",
         &decls,
     )?;
+    if let Some(spec) = &manifest.trigger.schedule
+        && spec.cron.is_none()
+        && spec.tz.as_deref().is_some_and(is_placeholder)
+    {
+        return Err(placeholder("trigger.schedule.tz"));
+    }
     if let Some(spec) = &manifest.trigger.schedule
         && let Some(at) = &spec.at
     {
@@ -330,9 +377,26 @@ fn canonical_timestamp(at: jiff::Timestamp) -> String {
     }
 }
 
-/// Compile the timing shape with a duration parameter's declared minimum or a
-/// fixed UTC timestamp sample. Only the copy changes; approval still hashes the
-/// original manifest text with its placeholders.
+fn canonical_cron(text: &str, max_per_day: u32) -> Option<String> {
+    let fields = text.split_whitespace().collect::<Vec<_>>();
+    if fields.len() != 5 || !fields[0].bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let text = fields.join(" ");
+    let parsed = schedule_spec::cron(&text).ok()?;
+    // Count the permitted hours and minutes independently of the date; a
+    // weekly or monthly restriction cannot make a busy day less busy.
+    let hours = (0..24)
+        .filter(|&hour| matches!(parsed.pattern.hour_match(hour), Ok(true)))
+        .count();
+    let minutes = (0..60)
+        .filter(|&minute| matches!(parsed.pattern.minute_match(minute), Ok(true)))
+        .count();
+    (hours * minutes <= max_per_day as usize).then_some(text)
+}
+
+/// Compile the timing shape using bounds or fixed samples in place of settings.
+/// Only the copy changes; approval hashes the original manifest with its placeholders.
 pub(crate) fn validation_schedule(
     manifest: &Manifest,
     spec: &ScheduleSpec,
@@ -347,6 +411,12 @@ pub(crate) fn validation_schedule(
     }
     if spec.at.as_ref().is_some_and(|at| is_placeholder(at)) {
         spec.at = Some("2026-11-01T09:00:00Z".into());
+    }
+    if spec.cron.as_deref().is_some_and(is_placeholder) {
+        spec.cron = Some("0 9 * * *".into());
+    }
+    if spec.tz.as_deref().is_some_and(is_placeholder) {
+        spec.tz = Some("UTC".into());
     }
     Ok(spec)
 }
@@ -412,6 +482,14 @@ fn describe_parameter(decl: &Parameter) -> String {
             "UTC time like 2026-11-26T16:33:30Z, up to {} ahead",
             duration_words(max_ahead)
         ),
+        Parameter::Cron { max_per_day } => {
+            let runs = if *max_per_day == 1 { "run" } else { "runs" };
+            format!("five-field cron with one minute and up to {max_per_day} {runs} a day")
+        }
+        Parameter::Tz { values } => match values {
+            Some(values) => format!("IANA time zone, one of {values:?}"),
+            None => "any canonical IANA time zone".into(),
+        },
     }
 }
 
@@ -509,7 +587,7 @@ fn repository_pointer(path: &std::path::Path) -> Option<String> {
 }
 
 /// Checks the union of supplied and declared names in byte order, reporting only
-/// its first failure. Returned paths, and therefore effective grants, are resolved.
+/// its first failure. Returned values are canonical; paths resolve to their effective grants.
 pub fn validate_values(manifest: &Manifest, values: &Value, now: i64) -> Result<Value, Refusal> {
     let decls = declarations(manifest).expect("registered bounds were validated");
     let Some(object) = values.as_object() else {
@@ -586,6 +664,19 @@ pub fn validate_values(manifest: &Manifest, values: &Value, now: i64) -> Result<
                             .is_some_and(|ahead| ahead <= duration_ms(max_ahead).unwrap())
                 })
             }
+            Parameter::Cron { max_per_day } => value
+                .as_str()
+                .and_then(|text| canonical_cron(text, *max_per_day))
+                .is_some_and(|text| {
+                    canonical = Value::String(text);
+                    true
+                }),
+            Parameter::Tz { values } => value.as_str().is_some_and(|zone| {
+                schedule_spec::zone(zone).is_ok()
+                    && values
+                        .as_ref()
+                        .is_none_or(|zones| zones.iter().any(|z| z == zone))
+            }),
         };
         let used_as_pattern = manifest.trigger.events.iter().flatten().any(|event| {
             event
@@ -686,6 +777,12 @@ pub fn effective(manifest: &mut Manifest, values: &Value) {
         }
         if let Some(at) = &mut schedule.at {
             replace(at, false);
+        }
+        if let Some(cron) = &mut schedule.cron {
+            replace(cron, false);
+        }
+        if let Some(tz) = &mut schedule.tz {
+            replace(tz, false);
         }
     }
     if let Some(events) = &mut manifest.trigger.events {
