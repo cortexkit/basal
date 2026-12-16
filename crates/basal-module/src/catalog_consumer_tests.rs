@@ -1200,9 +1200,11 @@ fn catalog_consumer_flow_dependency_installs_and_drop_keeps_history() {
     f.generation(1, vec![plugin(), dependency.clone()]);
     f.apply().unwrap();
     assert_eq!(f.installed(), [(ID.into(), 1)]);
+    // The dependency stays within the persona bound, so its install approval
+    // covers the copy.
     assert_eq!(
         ensure(&f.module, ensure_params(1)).unwrap()["state"],
-        "pending"
+        "ensured"
     );
 
     // A lock entry takes precedence over the dependency's own incarnation.
