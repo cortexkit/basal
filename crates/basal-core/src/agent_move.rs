@@ -973,6 +973,12 @@ fn clear_old_copy(tx: &Transaction, flow_id: &str) -> Result<()> {
         "DELETE FROM instance_revocations WHERE flow_id=?1",
         [flow_id],
     )?;
+    crate::cards::enqueue_filed_withdrawals(
+        tx,
+        basal_host::consent::InstallKind::Flow,
+        "flow_id=?1 AND state='pending'",
+        [flow_id],
+    )?;
     tx.execute("DELETE FROM install_cards WHERE flow_id=?1", [flow_id])?;
     tx.execute("DELETE FROM installs WHERE flow_id=?1", [flow_id])?;
     tx.execute("DELETE FROM agent_move_pending WHERE flow_id=?1", [flow_id])?;

@@ -559,7 +559,7 @@ fn catalog_templates_supersede_keeps_live_legacy_instances_and_withdraws_cards()
     );
     assert_eq!(
         f.module.rt.decision_withdrawals_on().unwrap(),
-        [(MockConsent::path(), elicitation_id)]
+        [(MockConsent::path(), elicitation_id.clone())]
     );
     let state: String = f
         .module
@@ -574,6 +574,10 @@ fn catalog_templates_supersede_keeps_live_legacy_instances_and_withdraws_cards()
         })
         .unwrap();
     assert_eq!(state, "withdrawn");
+    f.consent.set_unavailable(false);
+    f.module.engine.pass().unwrap();
+    f.module.engine.pass().unwrap();
+    assert_eq!(f.consent.withdrawn_decisions(), [elicitation_id]);
 
     let request = params(LEGACY, 2);
     let instance = f

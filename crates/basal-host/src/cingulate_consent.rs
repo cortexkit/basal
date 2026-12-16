@@ -123,14 +123,21 @@ impl Consent for CingulateConsent {
 
     fn withdraw_decision_on(&self, path: &DecisionPath, id: &str) -> Result<(), ConsentError> {
         let DecisionPath::Consent(provider) = path;
-        let reply = self
-            .transport
-            .management(provider, "consent.withdraw", json!({"elicitation_id":id}))
-            .map_err(error)?;
-        if !matches!(
-            reply["state"].as_str(),
-            Some("withdrawn" | "answered" | "expired")
+        let reply = match self.transport.management(
+            provider,
+            "consent.withdraw",
+            json!({"elicitation_id":id}),
         ) {
+            Ok(reply) => reply,
+            Err(e) if e.refusal_code() == Some("elicitation_not_found") => return Ok(()),
+            Err(e) => return Err(error(e)),
+        };
+        if reply["withdrawn"].as_bool() != Some(true)
+            && !matches!(
+                reply["state"].as_str(),
+                Some("withdrawn" | "answered" | "expired")
+            )
+        {
             return Err(ConsentError::Unavailable(
                 "withdrawal returned no settled card".into(),
             ));
