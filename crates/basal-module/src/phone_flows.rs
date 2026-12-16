@@ -253,9 +253,7 @@ impl Module {
     }
 
     pub(super) fn op_templates(&self, caller: &Caller, params: Value) -> OpResult {
-        // Prefrontal builds each Alfonso's configuration page from this read-only
-        // listing, so Core sees the same reply as the operator. Every other
-        // caller keeps today's refusal.
+        // Prefrontal needs this read-only listing to build configuration pages.
         if *caller != Caller::Core {
             operator(caller, "flow.templates")?;
         }

@@ -763,9 +763,6 @@ fn phone_ops_refuse_every_non_operator_and_invalid_params() {
 
 #[test]
 fn phone_templates_admits_core_with_operator_reply() {
-    // Prefrontal builds each Alfonso's configuration page from this listing,
-    // so Core sees exactly what the operator sees. Every other caller keeps
-    // today's refusal, checked here with the valid empty params.
     let f = setup("phone-templates-core");
     let mut package = manifest("synthetic-package", None);
     package["sinks"][0]["agent"] = json!("$self");
