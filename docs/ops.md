@@ -655,7 +655,7 @@ Template instance entries additionally contain `template`, `version`, canonical 
 
 ## flow.overview
 
-The route must be unscoped and either attested as `reserved:callosum` or `direct` with the daemon's `operator_app` stamp (`operator-app/v1`). That stamp admits recognized release desktop apps and trusted development builds, not federated harnesses (with a `fed-` prefix) or the OpenCode plugin's shared channel (`alfonso` with session `prefrontal` or `prefrontal-core`). An unstamped or excluded local route still lists locally authored flows and can request an install with an unverified-local card, but receives `operator_carrier_required` here. Prefrontal, Occipital and Magic Context use the same code for an unstamped local app, so the desktop can show one "trust this build" notice. Core, agents and other modules receive `not_permitted`. The same admissions and refusals apply to `flow.overview_watch`, `flow.details`, `flow.templates` and `flow.uninstall`, before parameter decoding.
+The route must be unscoped and either attested as `reserved:callosum` or `direct` with the daemon's `operator_app` stamp (`operator-app/v1`). That stamp admits recognized release desktop apps and trusted development builds, not federated harnesses (with a `fed-` prefix) or the OpenCode plugin's shared channel (`alfonso` with session `prefrontal` or `prefrontal-core`). An unstamped or excluded local route still lists locally authored flows and can request an install with an unverified-local card, but receives `operator_carrier_required` here. Prefrontal, Occipital and Magic Context use the same code for an unstamped local app, so the desktop can show one "trust this build" notice. Core, agents and other modules receive `not_permitted`. The same admissions and refusals apply to `flow.overview_watch`, `flow.details` and `flow.uninstall`, before parameter decoding.
 
 Params (an object with no other keys, or null for defaults):
 ```json
@@ -809,7 +809,7 @@ close releases capacity immediately.
 
 ## flow.templates
 
-Uses the same admission and refusals as `flow.overview`. Pass `{}` or `null`.
+Uses the same admission and refusals as `flow.overview`, and also admits Core (`reserved:prefrontal`) with the same reply as the operator. Pass `{}` or `null`.
 The reply is `{templates: [...]}`, ordered by `name`, one row per template
 or package that has an approved version. There is no paging. Each row gives
 the newest approved `version`, `name`, `title` (null if not declared), `purpose`,

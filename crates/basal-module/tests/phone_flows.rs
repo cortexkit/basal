@@ -689,6 +689,11 @@ fn phone_ops_refuse_every_non_operator_and_invalid_params() {
             },
             Caller::Other("synthetic".into()),
         ] {
+            // Core reads `flow.templates` with the operator's reply; the
+            // dedicated templates test below covers it.
+            if method == "flow.templates" && caller == Caller::Core {
+                continue;
+            }
             let code = if caller == Caller::Local {
                 "operator_carrier_required"
             } else {
@@ -752,6 +757,53 @@ fn phone_ops_refuse_every_non_operator_and_invalid_params() {
             basal_module::manifest::OPERATIONS
                 .iter()
                 .any(|(name, _, _)| *name == method)
+        );
+    }
+}
+
+#[test]
+fn phone_templates_admits_core_with_operator_reply() {
+    let f = setup("phone-templates-core");
+    let mut package = manifest("synthetic-package", None);
+    package["sinks"][0]["agent"] = json!("$self");
+    common::register_approved_package(&f, "return 1;", &package);
+    let operator = f
+        .module
+        .handle(&Caller::Operator, "flow.templates", json!({}))
+        .unwrap();
+    let core = f
+        .module
+        .handle(&Caller::Core, "flow.templates", json!({}))
+        .unwrap();
+    assert_eq!(core, operator);
+    assert_eq!(
+        operator["templates"].as_array().unwrap().len(),
+        1,
+        "the reply lists the approved package"
+    );
+    assert_eq!(
+        f.module
+            .handle(&Caller::Core, "flow.templates", Value::Null)
+            .unwrap(),
+        operator
+    );
+    for (caller, code) in [
+        (agent(OWNER), "not_permitted"),
+        (Caller::Local, "operator_carrier_required"),
+        (
+            Caller::Module {
+                module_id: "broca".into(),
+            },
+            "not_permitted",
+        ),
+    ] {
+        assert_eq!(
+            f.module
+                .handle(&caller, "flow.templates", json!({}))
+                .unwrap_err()
+                .code,
+            code,
+            "flow.templates {caller:?}"
         );
     }
 }

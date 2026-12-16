@@ -253,7 +253,10 @@ impl Module {
     }
 
     pub(super) fn op_templates(&self, caller: &Caller, params: Value) -> OpResult {
-        operator(caller, "flow.templates")?;
+        // Prefrontal needs this read-only listing to build configuration pages.
+        if *caller != Caller::Core {
+            operator(caller, "flow.templates")?;
+        }
         #[derive(Default, Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Params {}

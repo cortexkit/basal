@@ -7,7 +7,7 @@
 //! | `flow.dry_run` live | yes | no | no | no | no |
 //! | `flow.health` | yes | no | no | no | yes |
 //! | `flow.list` | all flows | locally authored flows | own flows | own flows only | no |
-//! | `flow.templates` | yes (including a stamped operator app) | no | no | no | no |
+//! | `flow.templates` | yes (including a stamped operator app) | no | no | no | yes |
 //! | `flow.display` | yes (attested `reserved:callosum` only) | no | no | no | no |
 //! | `flow.audience` | no | no | no | no | no (only attested `reserved:plexus`) |
 //! | `flow.reconcile` | yes | no | no | no | no |
