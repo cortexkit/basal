@@ -243,6 +243,15 @@ pub(crate) fn finish(
     error: Option<&str>,
     now: i64,
 ) -> Result<()> {
+    // A stale catalog attempt is discovered while applying a provider answer.
+    if matches!(state, "superseded" | "withdrawn") {
+        cards::enqueue_filed_withdrawals(
+            tx,
+            InstallKind::CatalogCopy,
+            "card_id=?1 AND state='pending'",
+            [&card.card_id],
+        )?;
+    }
     // Keep binding, install id and statements on the historical row so a
     // late approved answer can clean up exactly the grant it could mint.
     tx.execute(

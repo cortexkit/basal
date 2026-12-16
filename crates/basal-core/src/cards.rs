@@ -266,6 +266,14 @@ pub fn decide(
             Err(e) => return Err(e),
         },
     };
+    if state == CardState::Stale {
+        enqueue_filed_withdrawals(
+            tx,
+            InstallKind::Flow,
+            "card_id=?1 AND state='pending'",
+            [card_id],
+        )?;
+    }
     tx.execute(
         "UPDATE install_cards SET state = ?2, decided_by = ?3, decided_at = ?4 \
          WHERE card_id = ?1 AND state = 'pending'",
@@ -377,6 +385,26 @@ fn table(kind: InstallKind) -> (&'static str, &'static str) {
         InstallKind::Package => ("package_cards", "package"),
         InstallKind::CatalogCopy => ("catalog_copy_cards", "flow_id"),
     }
+}
+
+/// Keep the provider's id in the withdrawal queue even if the attempt row is replaced.
+pub(crate) fn enqueue_filed_withdrawals(
+    tx: &Transaction<'_>,
+    kind: InstallKind,
+    condition: &str,
+    bindings: impl rusqlite::Params,
+) -> Result<()> {
+    let (table, _) = table(kind);
+    tx.execute(
+        &format!(
+            "INSERT OR IGNORE INTO decision_withdrawals(consent_path,elicitation_id)
+            SELECT 'consent:' || provider,request_id FROM {table}
+            WHERE send_result='filed' AND provider IS NOT NULL AND request_id IS NOT NULL
+                AND ({condition})"
+        ),
+        bindings,
+    )?;
+    Ok(())
 }
 
 fn catalog_columns() -> String {
@@ -652,6 +680,9 @@ impl Runtime {
                 .and_then(|attempt| u32::try_from(attempt).ok())
                 .ok_or_else(|| CoreError::Corrupt("install attempt overflow".into()))?;
             let card_id = card_id(id, version, &stored.hash);
+            if old.as_ref().is_some_and(|card| card.state == CardState::Pending) {
+                enqueue_filed_withdrawals(tx, kind, "card_id=?1", [&card_id])?;
+            }
             tx.execute(&format!("INSERT INTO {table}({key},version,card_id,code_hash,author,card,state,created_at,attempt,install_id,provider) \
                  VALUES(?1,?2,?3,?4,?5,?6,'pending',?7,?8,?9,?10) \
                  ON CONFLICT({key},version) DO UPDATE SET card=excluded.card,state='pending',created_at=excluded.created_at,\
@@ -790,6 +821,9 @@ pub(crate) fn finish_attempt(
     if kind == InstallKind::CatalogCopy {
         return crate::catalog_copy_cards::finish(tx, card, state, answer_error, now);
     }
+    if state == "withdrawn" {
+        enqueue_filed_withdrawals(tx, kind, "card_id=?1 AND state='pending'", [&card.card_id])?;
+    }
     let (table, key) = table(kind);
     tx.execute(&format!("UPDATE {table} SET state=?3,decided_at=?4,decided_by='basal',sending=0,\
         request=NULL,statements=NULL,statements_expires_at_ms=NULL,answer_error=COALESCE(?5,answer_error),\
@@ -804,12 +838,6 @@ pub(crate) fn finish_attempt(
 }
 
 pub(crate) fn withdraw_package_cards(tx: &Transaction<'_>, package: &str, now: i64) -> Result<()> {
-    tx.execute(
-        "INSERT OR IGNORE INTO decision_withdrawals(consent_path,elicitation_id)
-         SELECT 'consent:' || provider,request_id FROM package_cards
-         WHERE package=?1 AND state='pending' AND provider IS NOT NULL AND request_id IS NOT NULL",
-        [package],
-    )?;
     let columns = COLUMNS.replace("flow_id", "package");
     let pending = tx.prepare(&format!(
         "SELECT {columns} FROM package_cards WHERE package=?1 AND state='pending' ORDER BY version"
@@ -949,7 +977,17 @@ impl Runtime {
                     finish_attempt(tx, kind, &card, "withdrawn", None, now)?;
                 }
             }
-            crate::catalog_copy_cards::recover(tx, now)
+            crate::catalog_copy_cards::recover(tx, now)?;
+            // Pick up cards ended before withdrawals were queued. Restarts within the
+            // window can enqueue the same id again; a settled card is a no-op on the provider.
+            const BACKFILL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+            for kind in [InstallKind::Flow, InstallKind::Package, InstallKind::CatalogCopy] {
+                enqueue_filed_withdrawals(
+                    tx, kind, "state IN ('superseded','stale','withdrawn') AND decided_at >= ?1",
+                    [now.saturating_sub(BACKFILL_MS)],
+                )?;
+            }
+            Ok(())
         })?;
         self.shared.signal.bump();
         Ok(())

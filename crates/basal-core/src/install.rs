@@ -1392,6 +1392,12 @@ pub(crate) fn supersede_older_pending_cards(
                          AND c.state='pending')",
         params![flow_id, approved_version],
     )?;
+    crate::cards::enqueue_filed_withdrawals(
+        tx,
+        basal_host::consent::InstallKind::Flow,
+        "flow_id=?1 AND version < ?2 AND state='pending'",
+        params![flow_id, approved_version],
+    )?;
     tx.execute(
         "UPDATE install_cards SET state='stale', decided_by='basal', decided_at=?3 \
          WHERE flow_id=?1 AND version < ?2 AND state='pending'",
@@ -1415,6 +1421,12 @@ pub(crate) fn supersede_pending_card(
         "UPDATE installs SET state='superseded', approval_ref='basal:superseded', \
              approval_kind='unknown', install_check_error=NULL \
          WHERE flow_id=?1 AND version=?2 AND state='validated'",
+        params![flow_id, version_i64(version)],
+    )?;
+    crate::cards::enqueue_filed_withdrawals(
+        tx,
+        basal_host::consent::InstallKind::Flow,
+        "flow_id=?1 AND version=?2 AND state='pending'",
         params![flow_id, version_i64(version)],
     )?;
     tx.execute(

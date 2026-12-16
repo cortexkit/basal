@@ -43,6 +43,7 @@ struct State {
     planes: BTreeMap<String, Plane>,
     fail_request: bool,
     fail_install: Option<WireError>,
+    fail_withdraw: Option<WireError>,
     vault_not_found: bool,
     wrong_statement_install: bool,
     prepared: BTreeMap<String, String>,
@@ -203,6 +204,11 @@ impl Transport for Wire {
         ) {
             return Err(install_error.unwrap());
         }
+        if method == "consent.withdraw"
+            && let Some(error) = state.fail_withdraw.take()
+        {
+            return Err(error);
+        }
         let fail_request = std::mem::take(&mut state.fail_request);
         let fail_ack = if method.ends_with(".ack") {
             std::mem::take(&mut state.fail_ack)
@@ -291,6 +297,7 @@ impl Transport for Wire {
                 if card["state"] == "pending" {
                     card["state"] = json!("withdrawn");
                     plane.cursor += 1;
+                    return Ok(json!({"withdrawn":true}));
                 }
                 Ok(card.clone())
             }
@@ -1458,6 +1465,126 @@ fn package_gate_timeout_resends_the_exact_registration_attempt() {
     assert_eq!(file[0].1, file[1].1);
     assert_eq!(registered["install_id"], install_id);
     assert_eq!(file[0].1["binding"]["attempt"], 1);
+}
+
+fn seed_catalog_install_card(rig: &Rig, id: &str, state: &str, age_days: i64) {
+    let decided_at = common::T0 - age_days * 24 * 60 * 60 * 1000;
+    rig.m()
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO catalog_copy_cards
+            (flow_id,version,attempt,card_id,origin,code_hash,install_id,intent_seq,state,
+             created_at,decided_at,provider,request_id,send_result)
+            VALUES (?1,1,1,?1,'ensure',zeroblob(32),?1,0,?2,?3,?3,?4,?1,'filed')",
+                rusqlite::params![id, state, decided_at, OTHER],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    rig.wire
+        .0
+        .lock()
+        .unwrap()
+        .planes
+        .entry(OTHER.into())
+        .or_default()
+        .cards
+        .insert(id.into(), json!({"elicitation_id":id,"state":"pending"}));
+}
+
+#[test]
+fn catalog_install_withdrawal_survives_startup() {
+    let mut rig = Rig::new();
+    seed_catalog_install_card(&rig, "recent", "superseded", 1);
+    seed_catalog_install_card(&rig, "old", "superseded", 8);
+    for state in ["pending", "approved", "declined", "expired"] {
+        seed_catalog_install_card(&rig, state, state, 1);
+    }
+    rig.restart();
+    rig.pass();
+    rig.pass();
+    assert_eq!(
+        rig.wire.calls("consent.withdraw"),
+        [(OTHER.into(), json!({"elicitation_id":"recent"}))]
+    );
+}
+
+#[test]
+fn catalog_install_withdrawal_retries_until_the_provider_is_settled() {
+    let rig = Rig::new();
+    seed_catalog_install_card(&rig, "copy", "pending", 0);
+    rig.m()
+        .rt
+        .store()
+        .write(|tx| basal_core::cards::supersede_catalog_attempt(tx, "copy", common::T0))
+        .unwrap();
+    rig.wire.0.lock().unwrap().fail_withdraw = Some(WireError::TimedOut("reply lost".into()));
+    rig.pass();
+    assert_eq!(rig.wire.calls_to(OTHER, "consent.withdraw").len(), 1);
+    // The provider had already settled the card by the time the retry arrived.
+    rig.wire.settle(OTHER, "copy", Some("approve"));
+    rig.pass();
+    rig.pass();
+    assert_eq!(
+        rig.wire.calls_to(OTHER, "consent.withdraw"),
+        vec![json!({"elicitation_id":"copy"}); 2]
+    );
+    assert!(rig.m().rt.decision_withdrawals_on().unwrap().is_empty());
+}
+
+#[test]
+fn install_withdrawal_finishes_when_the_provider_no_longer_knows_the_id() {
+    let rig = Rig::new();
+    seed_catalog_install_card(&rig, "forgotten", "pending", 0);
+    rig.m()
+        .rt
+        .store()
+        .write(|tx| basal_core::cards::supersede_catalog_attempt(tx, "forgotten", common::T0))
+        .unwrap();
+    rig.wire.0.lock().unwrap().fail_withdraw = Some(WireError::Refused {
+        code: "elicitation_not_found".into(),
+        message: "unknown id".into(),
+    });
+    rig.pass();
+    rig.pass();
+    assert_eq!(
+        rig.wire.calls_to(OTHER, "consent.withdraw"),
+        [json!({"elicitation_id":"forgotten"})]
+    );
+    assert!(rig.m().rt.decision_withdrawals_on().unwrap().is_empty());
+}
+
+#[test]
+fn flow_install_withdrawal_of_a_superseded_version() {
+    let rig = Rig::with_install(true);
+    assert_eq!(
+        direct_install(&rig, "flow", false).unwrap()["outcome"],
+        "card_raised"
+    );
+    let runtime = &rig.m().rt;
+    let newer = runtime
+        .install(&basal_core::InstallRequest {
+            manifest: json!({"id":"flow","version":2,"explanation":"Supersedes a pending install.",
+            "purpose":"Install consent test","changes":"Update the flow.",
+            "trigger":{"schedule":{"interval":"1h"}}})
+            .to_string(),
+            script: "return 2;".into(),
+            author: "operator".into(),
+            loop_override: false,
+        })
+        .unwrap();
+    runtime
+        .approve("flow", 2, &newer.code_hash, "operator")
+        .unwrap();
+    assert_eq!(runtime.cards("flow").unwrap()[0].state.as_str(), "stale");
+    rig.pass();
+    rig.pass();
+    assert_eq!(
+        rig.wire.calls("consent.withdraw"),
+        [("cingulate".into(), json!({"elicitation_id":"el_1"}))]
+    );
 }
 
 #[test]

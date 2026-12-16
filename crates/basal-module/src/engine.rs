@@ -7,8 +7,7 @@
 //! 1. ticks the scheduler, which plans due fires and admits them as runs;
 //! 2. fails runs past their wall-clock deadline;
 //! 3. lets the pool retire idle workers and top up its spares;
-//! 4. raises the operator decision cards not yet accepted by the consent
-//!    plane;
+//! 4. withdraws queued approval cards and raises unfiled operator decisions;
 //! 5. starts an activation, each on its own thread, for every run that can
 //!    start now (at most one per flow, since a flow's runs hold its slot one
 //!    at a time), up to the configured number of activations at once.
@@ -24,9 +23,9 @@ use std::time::{Duration, Instant};
 
 use basal_core::schedule::Scheduler;
 use basal_core::{ActivationEnd, CoreError, RevokeCause, Runtime};
-use basal_host::Consent;
 use basal_host::identity_watch::{self, Next as IdentityNext};
 use basal_host::transport::Transport;
+use basal_host::{Consent, DecisionPath};
 
 struct RetryBackoff(Duration);
 
@@ -216,6 +215,7 @@ struct Inner {
     progress: AtomicU64,
     /// Runs currently waiting on the install gate. See [`GateDefer`].
     gate_defers: Mutex<BTreeMap<String, GateDefer>>,
+    warned_withdrawals: Mutex<BTreeSet<(DecisionPath, String)>>,
     wake: Arc<Wake>,
     // None prevents new engine threads. Register under this lock so shutdown
     // cannot miss a thread between its spawn and its handle being saved.
@@ -341,6 +341,7 @@ impl Engine {
                 cond: Condvar::new(),
                 progress: AtomicU64::new(0),
                 gate_defers: Mutex::new(BTreeMap::new()),
+                warned_withdrawals: Mutex::default(),
                 wake,
                 threads: Mutex::new(Some(Vec::new())),
                 identity_watch: Mutex::new(None),
@@ -440,18 +441,30 @@ impl Engine {
         })
     }
 
-    /// Raises every decision card whose latest revision the consent plane
-    /// has not accepted. The card's row was committed before this, so a
-    /// crash or an unreachable consent plane only delays it: the next pass
-    /// raises it again under the same deduplication key on the recorded path.
-    /// A store error is returned; a consent error is logged and retried next pass.
+    /// Withdraws queued cards and raises decision revisions not yet accepted.
+    /// Both are recorded before the call, so a crash or an unreachable consent
+    /// provider only delays the work until the next pass on the recorded path.
     fn raise_decisions(&self) -> Result<(), CoreError> {
         let inner = &self.inner;
         for (path, id) in inner.rt.decision_withdrawals_on()? {
             match inner.consent.withdraw_decision_on(&path, &id) {
-                Ok(()) => inner.rt.decision_withdrawn_on(&path, &id)?,
+                Ok(()) => {
+                    inner.rt.decision_withdrawn_on(&path, &id)?;
+                    inner
+                        .warned_withdrawals
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&(path, id));
+                }
                 Err(e) => {
-                    tracing::warn!(target:"consent", elicitation_id=%id, "withdrawing a decision card: {e}")
+                    let first_failure = inner
+                        .warned_withdrawals
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert((path, id.clone()));
+                    if first_failure {
+                        tracing::warn!(target:"consent", elicitation_id=%id, "withdrawing an approval card: {e}");
+                    }
                 }
             }
         }
