@@ -156,6 +156,86 @@ fn codemode_unknown_tool_access_names_the_tool_and_lists_the_catalog() {
 }
 
 #[test]
+fn codemode_missing_tool_suggests_catalog_name_for_host_prefix() {
+    let mut req = request(
+        r#"
+        try { await tools.aft_inspect({}); return 'reached'; }
+        catch (e) { return [e instanceof TypeError, e.message]; }
+    "#,
+    );
+    req.tools = vec!["inspect".into(), "echo".into()];
+    let report = run(req);
+    assert_eq!(
+        value(&report),
+        json!([
+            true,
+            "tools.aft_inspect is not available in this codemode run. Did you mean tools.inspect? In programs a tool is called by its catalog name, not the name your host shows. Available tools: echo, inspect (2). Not every tool is available inside programs; call a missing one directly, outside the program. To wait inside a program, use waitFor or sleep."
+        ])
+    );
+    assert!(report.calls.is_empty());
+}
+
+#[test]
+fn codemode_missing_tool_suggestion_matches_case_insensitively() {
+    let mut req = request(
+        r#"
+        try { await tools.mcp_Flow({}); return 'reached'; }
+        catch (e) { return [e instanceof TypeError, e.message]; }
+    "#,
+    );
+    req.tools = vec!["flow".into(), "echo".into()];
+    let report = run(req);
+    assert_eq!(
+        value(&report),
+        json!([
+            true,
+            "tools.mcp_Flow is not available in this codemode run. Did you mean tools.flow? In programs a tool is called by its catalog name, not the name your host shows. Available tools: echo, flow (2). Not every tool is available inside programs; call a missing one directly, outside the program. To wait inside a program, use waitFor or sleep."
+        ])
+    );
+    assert!(report.calls.is_empty());
+}
+
+#[test]
+fn codemode_missing_tool_without_match_has_no_suggestion() {
+    let mut req = request(
+        r#"
+        try { await tools.zzz_nope({}); return 'reached'; }
+        catch (e) { return [e instanceof TypeError, e.message]; }
+    "#,
+    );
+    req.tools = vec!["echo".into(), "bash".into()];
+    let report = run(req);
+    assert_eq!(
+        value(&report),
+        json!([
+            true,
+            "tools.zzz_nope is not available in this codemode run. Available tools: bash, echo (2). Not every tool is available inside programs; call a missing one directly, outside the program. To wait inside a program, use waitFor or sleep."
+        ])
+    );
+    assert!(report.calls.is_empty());
+}
+
+#[test]
+fn codemode_missing_tool_with_two_matches_has_no_suggestion() {
+    let mut req = request(
+        r#"
+        try { await tools.x_foo_bar({}); return 'reached'; }
+        catch (e) { return [e instanceof TypeError, e.message]; }
+    "#,
+    );
+    req.tools = vec!["bar".into(), "foo_bar".into()];
+    let report = run(req);
+    assert_eq!(
+        value(&report),
+        json!([
+            true,
+            "tools.x_foo_bar is not available in this codemode run. Available tools: bar, foo_bar (2). Not every tool is available inside programs; call a missing one directly, outside the program. To wait inside a program, use waitFor or sleep."
+        ])
+    );
+    assert!(report.calls.is_empty());
+}
+
+#[test]
 fn codemode_ability_namespaces_are_frozen_and_list_their_actions() {
     let mut req = request(
         r#"

@@ -42,6 +42,8 @@
   const dateGetTime = Date.prototype.getTime;
   const dateToISOString = Date.prototype.toISOString;
   const regexpTest = RegExp.prototype.test;
+  const stringToLowerCase = String.prototype.toLowerCase;
+  const stringEndsWith = String.prototype.endsWith;
 
   // QuickJS stores Error.prepareStackTrace and Error.stackTraceLimit in context
   // state. Rust installed a stack-budget observer before evaluating this file.
@@ -186,6 +188,14 @@
   const available = labels.length === 0
     ? ' No tools are available in this run.'
     : ' Available tools: ' + labels.join(', ') + ' (' + labels.length + ').';
+  // Hosts show renamed tools (for example aft_inspect or mcp_Flow) while a
+  // program must call the catalog name. The lowercase forms are precomputed
+  // here, before program code can replace String methods; the trap below uses
+  // only the captured methods through Reflect.apply. Only top-level tools are
+  // suggested, never namespace names.
+  const topToolNames = Object.keys(catalog);
+  const lowerToolNames = [];
+  for (const name of topToolNames) apply(arrayPush, lowerToolNames, [apply(stringToLowerCase, name, [])]);
   const hasOwn = Object.prototype.hasOwnProperty;
   const reflectGet = Reflect.get;
   const ProxyCtor = Proxy;
@@ -200,7 +210,21 @@
       if (typeof key !== 'string' || apply(hasOwn, target, [key])) return reflectGet(target, key, receiver);
       // Await, JSON.stringify and inspection probe these names (and symbols).
       if (key === 'then' || key === 'toJSON') return undefined;
-      throw new TypeErrorCtor(prefix + key + ' is not available in this codemode run.' + available + hint);
+      const lowerKey = apply(stringToLowerCase, key, []);
+      let match = null;
+      let matches = 0;
+      for (let i = 0; i < lowerToolNames.length; i++) {
+        const lowerName = lowerToolNames[i];
+        if (lowerKey === lowerName || apply(stringEndsWith, lowerKey, ['_' + lowerName])) {
+          matches++;
+          if (matches > 1) break;
+          match = topToolNames[i];
+        }
+      }
+      const suggestion = matches === 1
+        ? ' Did you mean tools.' + match + '? In programs a tool is called by its catalog name, not the name your host shows.'
+        : '';
+      throw new TypeErrorCtor(prefix + key + ' is not available in this codemode run.' + suggestion + available + hint);
     };
     return new ProxyCtor(Object.freeze(object), Object.freeze(handler));
   }
