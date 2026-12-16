@@ -61,6 +61,145 @@ fn catalog_templates_admitted_run_keeps_its_gate_after_renewal() {
     assert!(matches!(check_gate(), Gate::Open));
 }
 
+fn with_retained_catalog_install_run(check: impl FnOnce(&crate::Runtime, &str)) {
+    use basal_host::{OpDecl, OpKind};
+    use basal_proto::JsonText;
+    use serde_json::json;
+
+    use crate::{Admission, catalog_consumer::Root, packages::PackageReconciler};
+
+    let fixture = crate::runtime_authorization_regressions::TestRuntime::new();
+    let rt = &fixture.rt;
+    let agent = "agent_0123456789abcdef";
+    let package = "example--flow-timer";
+    let module = basal_host::core_identity::CORE_MODULE;
+    fixture.catalog.add_agent(agent);
+    fixture.catalog.set_op(
+        module,
+        "board.read",
+        OpDecl {
+            kind: Some(OpKind::Query),
+            cause_echo: false,
+            shell_capable: false,
+        },
+    );
+    let install = |version| {
+        let root = rt
+            .prepare_catalog_root(Root {
+                item_id: "@example/flow-timer".into(),
+                incarnation: "timer".into(),
+                catalog_semver: format!("{version}.0.0"),
+                archive_sha256: format!("{version:064x}"),
+                package: package.into(),
+                version,
+                script: format!("return {version};"),
+                manifest: json!({"id":package,"version":version,"purpose":"Test a catalog copy.",
+                "explanation":"Reads the agent's own board on a schedule.",
+                "changes":"The latest version reads the same board.",
+                "trigger":{"schedule":{"interval":"1m"}},
+                "audience":{"kind":"agent","id":"$self"},"board_read":["$audience"],
+                "ops":[{"module":module,"op":"board.read"}]})
+                .to_string(),
+            })
+            .unwrap();
+        rt.commit_catalog_generation(
+            rt.catalog_progress().unwrap().committed,
+            &format!("timer-{version}"),
+            &[root],
+            &[],
+        )
+        .unwrap();
+    };
+    install(1);
+    let first = rt
+        .ensure_catalog_instance(PackageReconciler::Core, package, agent, 1, false, false)
+        .unwrap();
+    assert_eq!(first["state"], "ensured");
+    let flow = first["flow_id"].as_str().unwrap();
+    let serving = rt
+        .store()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT serving_install_id FROM catalog_copies WHERE flow_id=?1",
+                [flow],
+                |r| r.get::<_, String>(0),
+            )?)
+        })
+        .unwrap();
+    let Admission::Admitted { run_id } = rt.admit_trigger(flow, "first", JsonText::null()).unwrap()
+    else {
+        panic!("the catalog copy did not admit its trigger");
+    };
+    install(2);
+    rt.store()
+        .read(|c| {
+            let (version, install): (u32, String) = c.query_row(
+                "SELECT version,serving_install_id FROM catalog_copies WHERE flow_id=?1",
+                [flow],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!((version, install), (2, serving));
+            assert_eq!(
+                crate::run_store_sql::live(c, &run_id)?
+                    .unwrap()
+                    .flow_version,
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
+    check(rt, &run_id);
+}
+
+fn retained_catalog_install_gate(rt: &crate::Runtime, run: &str) -> crate::run_driver::Gate {
+    rt.store()
+        .read(|c| super::local_gate(c, &crate::run_store_sql::live(c, run)?.unwrap()))
+        .unwrap()
+}
+
+#[test]
+fn catalog_install_approval_gate_allows_retained_bound_run() {
+    use crate::run_driver::Gate;
+    with_retained_catalog_install_run(|rt, run| {
+        assert!(matches!(retained_catalog_install_gate(rt, run), Gate::Open));
+        rt.store()
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE catalog_installs SET op_kinds='[]' WHERE version=1",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(matches!(
+            retained_catalog_install_gate(rt, run),
+            Gate::Deferred
+        ));
+    });
+}
+
+#[test]
+fn catalog_install_approval_gate_refuses_revoked_retained_run() {
+    use crate::run_driver::Gate;
+    with_retained_catalog_install_run(|rt, run| {
+        assert!(matches!(retained_catalog_install_gate(rt, run), Gate::Open));
+        // Mark only the version so the gate sees the revocation before run removal.
+        rt.store()
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE catalog_installs SET revoked_at=0 WHERE version=1",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(matches!(
+            retained_catalog_install_gate(rt, run),
+            Gate::Revoked { .. }
+        ));
+    });
+}
+
 #[test]
 fn next_wake_includes_the_install_gate_retry() {
     let fixture = crate::runtime_authorization_regressions::TestRuntime::new();

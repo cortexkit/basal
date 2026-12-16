@@ -26,7 +26,7 @@ fn roots(rt: &Runtime, generation: i64, root: Option<(u32, u32, bool)>) -> Commi
         let mut manifest = json!({
             "id":PACKAGE,"version":version,"state_epoch":epoch,
             "purpose":"Test agent moves.","explanation":"A scheduled flow used by an individual agent.",
-            "trigger":{"schedule":{"interval":"1h"}}
+            "trigger":{"schedule":{"interval":"1h"}},"status":[AGENT]
         });
         if wider {
             manifest["facts"] = json!({"targets":[AGENT],"text":false});

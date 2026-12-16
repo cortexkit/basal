@@ -523,6 +523,11 @@ INSERT OR IGNORE INTO package_tool_policies(package,version,module,op,policy)
         version: 74,
         statements: "ALTER TABLE package_owners ADD COLUMN superseded_by TEXT;",
     },
+    Migration {
+        version: 75,
+        statements: "ALTER TABLE catalog_copies ADD COLUMN approved_via TEXT
+                     CHECK (approved_via IS NULL OR approved_via = 'catalog_install');",
+    },
 ];
 
 // A worker run (a codemode run asked for by a worker session, such as a mason,

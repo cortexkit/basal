@@ -1092,6 +1092,12 @@ fn manifest(version: u32) -> Value {
         "explanation":"An automation for checking the install target. It does not run when installed.","trigger":{"schedule":{"interval":"1m"}}})
 }
 
+fn card_manifest(version: u32) -> Value {
+    let mut m = manifest(version);
+    m["audience"] = json!({"kind":"agent","id":AGENT});
+    m
+}
+
 fn secret_manifest(selector: Value) -> Value {
     let mut m = manifest(1);
     m["net"] = json!({"fetch":[{"host":"api.github.com","methods":["GET"]}]});
@@ -1413,7 +1419,10 @@ fn catalog_ensure_first_reply_records_intent_and_concurrent_retries_share_the_at
         assert_eq!(row, (id.clone(), "on".into(), 1, 1, 0));
         Ok(())
     }).unwrap();
-    f.generation(1, vec![f.version(NAME, "1.0.0", manifest(1), "return 1;")]);
+    f.generation(
+        1,
+        vec![f.version(NAME, "1.0.0", card_manifest(1), "return 1;")],
+    );
     f.apply().unwrap();
     assert_eq!(ensure(&f.module, ensure_params(1)).unwrap(), before_install);
 
@@ -1590,7 +1599,10 @@ fn catalog_ensure_refusals_do_not_record_and_agent_resolution_goes_first() {
 fn catalog_ensure_generation_conflicts_only_with_another_operation() {
     let f = Fixture::new();
     let before = ensure(&f.module, ensure_params(1)).unwrap();
-    f.generation(1, vec![f.version(NAME, "1.0.0", manifest(1), "return 1;")]);
+    f.generation(
+        1,
+        vec![f.version(NAME, "1.0.0", card_manifest(1), "return 1;")],
+    );
     f.apply().unwrap();
     assert_eq!(ensure(&f.module, ensure_params(1)).unwrap(), before);
 
@@ -1670,7 +1682,10 @@ fn catalog_ensure_revoked_install_records_nothing_even_without_a_copy() {
 #[test]
 fn catalog_ensure_waits_for_a_new_card_on_a_turned_off_copy() {
     let f = Fixture::new();
-    f.generation(1, vec![f.version(NAME, "1.0.0", manifest(1), "return 1;")]);
+    f.generation(
+        1,
+        vec![f.version(NAME, "1.0.0", card_manifest(1), "return 1;")],
+    );
     f.apply().unwrap();
     let id = basal_core::packages::instance_id(ID, AGENT);
     f.module
@@ -2194,7 +2209,7 @@ fn seed_stale_ack(f: &Fixture, code: &str) {
     );
     f.generation(
         1026,
-        vec![f.version(NAME, "2.0.0", manifest(2), "return 2;")],
+        vec![f.version(NAME, "2.0.0", card_manifest(2), "return 2;")],
     );
 }
 
@@ -2576,7 +2591,10 @@ fn catalog_ensure_records_real_handler_replies() {
         ensure_sample(&f, "ensure-not-installed.json", 1).unwrap()["state"],
         "not_installed"
     );
-    f.generation(1, vec![f.version(NAME, "1.0.0", manifest(1), "return 1;")]);
+    f.generation(
+        1,
+        vec![f.version(NAME, "1.0.0", card_manifest(1), "return 1;")],
+    );
     f.apply().unwrap();
     let pending = ensure_sample(&f, "ensure-pending.json", 2).unwrap();
     assert_eq!(pending["state"], "pending");
@@ -2609,7 +2627,7 @@ fn catalog_ensure_records_real_handler_replies() {
         json!({"flow_id":id,"generation":4,"state":"ensured","version":1,"seq":4})
     );
     // Keep v1 serving so its revocation is distinct from revoking the target.
-    let mut wider = manifest(2);
+    let mut wider = card_manifest(2);
     wider["net"] = json!({"fetch":[{"host":"example.com"}]});
     wider["changes"] = json!("The new version can fetch example.com.");
     f.generation(2, vec![f.version(NAME, "2.0.0", wider, "return 2;")]);

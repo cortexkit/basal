@@ -20,7 +20,8 @@ const CANDIDATES: &str = "WITH work AS (
     SELECT f.flow_id,i.version,c.serving_install_id AS install_id
     FROM catalog_copies c JOIN flows f ON f.flow_id=c.flow_id AND f.package=c.package AND f.owner=c.agent_id
     JOIN catalog_installs i ON i.package=c.package AND i.version=c.version AND i.version=f.approved_version
-    WHERE f.removed=0 AND c.intent='on' AND c.approved_card_id IS NOT NULL AND c.serving_install_id IS NOT NULL
+    WHERE f.removed=0 AND c.intent='on' AND c.serving_install_id IS NOT NULL
+      AND (c.approved_card_id IS NOT NULL OR c.approved_via='catalog_install')
       AND EXISTS(SELECT 1 FROM catalog_installs active WHERE active.package=c.package AND active.installed=1)
       AND c.detach_generation IS NULL
     UNION SELECT flow_id,version,install_id FROM catalog_work

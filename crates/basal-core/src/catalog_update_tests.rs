@@ -9,7 +9,7 @@ fn catalog_update_reconciles_after_a_local_hold_ends() {
     store.write(|tx| {
         for version in [1, 2] {
             let manifest = json!({"id":"updates","version":version,"purpose":"Test version updates",
-                "trigger":{"schedule":{"interval":"1h"}}}).to_string();
+                "trigger":{"schedule":{"interval":"1h"}},"status":["agent"]}).to_string();
             tx.execute("INSERT INTO catalog_installs (package,version,item_id,incarnation,code_hash,script,manifest,state_epoch,op_kinds,generation,installed)
                 VALUES ('updates',?1,'item','fixture',zeroblob(32),'return 1;',?2,0,'[]',?1,?1=2)", params![version, manifest])?;
         }

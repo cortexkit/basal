@@ -237,6 +237,38 @@ fn schema_number(conn: &Connection) -> i64 {
     .unwrap()
 }
 
+#[test]
+fn catalog_migration_75_preserves_populated_v74_card_approval() {
+    let conn = crate::sqlite::open_in_memory().unwrap();
+    let (earlier, from_v75) = MIGRATIONS.split_at(MIGRATIONS.partition_point(|m| m.version < 75));
+    assert_eq!(earlier.last().unwrap().version, 74);
+    for migration in earlier {
+        conn.execute_batch(migration.statements).unwrap();
+    }
+    conn.execute_batch(
+        "INSERT INTO catalog_installs(package,version,item_id,incarnation,code_hash,script,manifest,state_epoch,op_kinds,generation,installed)
+         VALUES ('watch',1,'item','fixture',zeroblob(32),'return 1;','{}',0,'[]',1,1);
+         INSERT INTO flows(flow_id,owner,created_at,approved_version,package)
+         VALUES ('watch_copy','agent',15,1,'watch');
+         INSERT INTO catalog_copies(flow_id,agent_id,package,intent,intent_seq,version,approved_card_id,serving_install_id)
+         VALUES ('watch_copy','agent','watch','on',1,1,'original-card','original-install');
+         INSERT INTO catalog_copy_history(flow_id,seq,version,code_hash,via,card_id,install_id,requested_by,requested_at,decided_at,state)
+         VALUES ('watch_copy',1,1,zeroblob(32),'card','original-card','original-install','agent',15,16,'approved');",
+    ).unwrap();
+    let mut before = store_contents(&conn);
+    before.remove("sqlite_schema");
+    before.get_mut("catalog_copies").unwrap()[0].push(rusqlite::types::Value::Null);
+    assert_eq!(from_v75[0].version, 75);
+    conn.execute_batch(from_v75[0].statements).unwrap();
+    let mut after = store_contents(&conn);
+    after.remove("sqlite_schema");
+    assert_eq!(after, before);
+    let approval: Option<String> = conn
+        .query_row("SELECT approved_via FROM catalog_copies", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(approval, None);
+}
+
 fn store_contents(conn: &Connection) -> BTreeMap<String, Vec<Vec<rusqlite::types::Value>>> {
     let names = conn
         .prepare(

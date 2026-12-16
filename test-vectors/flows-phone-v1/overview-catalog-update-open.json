@@ -2,7 +2,10 @@
   "as_of_ms": 25000,
   "flows": [
     {
-      "audience": null,
+      "audience": {
+        "id": "agent_0123456789abcdef",
+        "kind": "agent"
+      },
       "disabled": null,
       "flow_id": "example--flow-watch_fa0c99df808d3088",
       "last_run": null,
@@ -17,7 +20,7 @@
       "title": "Catalog v3",
       "trigger": "every 1 minute",
       "update_pending": {
-        "card_id": "card:example--flow-watch_fa0c99df808d3088:v4:0259e2b7ff113e20:a1",
+        "card_id": "card:example--flow-watch_fa0c99df808d3088:v4:fce67934bdcbfa45:a1",
         "version": 4
       },
       "version": 3,
