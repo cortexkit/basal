@@ -65,6 +65,70 @@ fn with_parameter(decl: Value) -> Value {
 }
 
 #[test]
+fn cron_template_registration_combines_literal_and_parameter_schedule_fields() {
+    let mut m = base();
+    m["params"] = json!({"at":{"type":"cron","max_per_day":24},"zone":{"type":"tz"}});
+    for (cron, zone) in [
+        ("$params.at", "$params.zone"),
+        ("$params.at", "America/New_York"),
+        ("0 9 * * 1-5", "$params.zone"),
+    ] {
+        m["trigger"]["schedule"] = json!({"cron":cron,"tz":zone});
+        let schedule = parse(&m).unwrap().trigger.schedule.unwrap();
+        assert_eq!(schedule.cron.as_deref(), Some(cron));
+        assert_eq!(schedule.tz.as_deref(), Some(zone));
+    }
+}
+
+#[test]
+fn cron_template_registration_refuses_bad_bounds_and_placeholder_positions() {
+    let mut m = base();
+    m["params"] = json!({"at":{"type":"cron","max_per_day":1},"zone":{"type":"tz"}});
+    for (schedule, expected) in [
+        (json!({"cron":"$params.zone"}), "trigger.schedule.cron"),
+        (
+            json!({"cron":"$params.at","tz":"$params.at"}),
+            "trigger.schedule.tz",
+        ),
+        (
+            json!({"tz":"$params.zone","interval":"1h"}),
+            "trigger.schedule.tz",
+        ),
+        (json!({"tz":"$params.zone"}), "trigger.schedule.tz"),
+    ] {
+        m["trigger"]["schedule"] = schedule;
+        assert!(matches!(
+            parse(&m), Err(ManifestError::TemplatePlaceholderInvalid { field }) if field == expected
+        ));
+    }
+
+    m["trigger"]["schedule"] = json!({"cron":"$params.at","tz":"$params.zone"});
+    for bound in [json!(0), json!(25), json!(1.5)] {
+        m["params"]["at"]["max_per_day"] = bound;
+        assert!(matches!(
+            parse(&m), Err(ManifestError::TemplateBoundInvalid { field, .. }) if field == "params.at"
+        ));
+    }
+    m["params"]["at"]["max_per_day"] = json!(1);
+    for zones in [
+        json!(["america/new_york"]),
+        json!(["Europe/Atlantis"]),
+        Value::Null,
+    ] {
+        m["params"]["zone"]["values"] = zones;
+        assert!(matches!(
+            parse(&m), Err(ManifestError::TemplateBoundInvalid { field, .. }) if field == "params.zone"
+        ));
+    }
+
+    m["params"]["zone"]["values"] = json!(["Europe/Madrid"]);
+    m["trigger"]["schedule"]["cron"] = json!("0 9 31 2 *");
+    assert!(matches!(parse(&m), Err(ManifestError::Schedule(_))));
+    m["trigger"]["schedule"] = json!({"cron":"$params.at","tz":"europe/madrid"});
+    assert!(matches!(parse(&m), Err(ManifestError::Schedule(_))));
+}
+
+#[test]
 fn template_titles_are_literal_and_survive_parameter_substitution() {
     let mut m = with_parameter(json!({"type":"duration","min":"1m","max":"1h"}));
     m["title"] = json!("Build server health check");

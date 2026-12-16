@@ -92,6 +92,8 @@ A template manifest adds a `params` object, mapping a parameter name to its decl
 | `string` | a string | `max_bytes`, from 1 to 4096. No control characters. |
 | `enum` | one of the listed strings | `values`: 1 to 32 strings. |
 | `timestamp` | RFC 3339 in UTC, with at most three fractional digits, such as `"2026-11-01T09:00:00Z"` | `max_ahead`: how far in the future it may be. Non-UTC offsets and finer precision are refused. Valid values normalize to UTC `Z`, with exactly `.mmm` when milliseconds are nonzero and no fraction otherwise. |
+| `cron` | a [five-field cron pattern](manifest.md#trigger) that can fire on at least one date, such as `"0 9 * * 1-5"` | `max_per_day`: an integer from 1 to 24. Basal multiplies the number of matching hours by the number of matching minutes, ignoring date fields. The minute field must be a single number, so the pattern cannot fire more than once an hour. |
+| `tz` | an exactly spelled canonical IANA zone name, such as `"America/New_York"` | `values` (optional): a list of allowed zones. If omitted, any canonical zone is allowed. |
 
 The manifest also gains a `template` object, required whenever `params` is present:
 - `max_per_agent`: 1 to 100. The most live instances of this template one agent may have.
@@ -111,6 +113,8 @@ A parameter may appear in a grant only where it narrows what the template's own 
 | `net.fetch[].host` | `url` | The instance may fetch from that URL's host. |
 | `trigger.schedule.interval` | `duration` | The instance's cadence. |
 | `trigger.schedule.at` | `timestamp` | A one-shot fire (see below). |
+| `trigger.schedule.cron` | `cron` | The times and days the instance runs. |
+| `trigger.schedule.tz` | `tz` | The zone in which its cron times are interpreted. Requires `trigger.schedule.cron`. |
 | `trigger.events[].match.<header>` | `string`, `enum` | A cost-only notice-header pattern bound before admission. |
 | `trigger.events[].module` | `enum` | Listen to the selected module's declared event. |
 | `ops[].module` | `enum` | Grant the operation on exactly the selected module. |
@@ -163,6 +167,32 @@ card describes each parameter by its type and bounds alone.
 ### One-shot schedules
 
 `trigger.schedule.at` takes one timestamp and fires once, at that time (or once after downtime). A template may use it only through a `timestamp` parameter. Its schedule permits only default or explicit `missed: "once"`: `tz`, `each_cap`, `missed: "skip"` and `missed: "each"` are refused at registration with `template_placeholder_invalid`, naming the field. After the run for that fire ends, whatever its outcome, the instance ends: no more fires, as if its owner had ended it. A timestamp already in the past is refused with `param_out_of_bounds` on every `flow.instantiate`, including a same-value repeat or reopen. Watching again after that time needs a new future timestamp, and therefore a new id. Sub-millisecond timestamps are refused rather than rounded.
+
+### Daily time and days
+
+This template lets each instance choose when to run, up to once a day:
+
+```json
+{
+  "id": "daily-check-in",
+  "version": 1,
+  "explanation": "Runs a check-in at the chosen local time and days.",
+  "trigger": { "schedule": { "cron": "$params.at", "tz": "$params.zone" } },
+  "params": {
+    "at": { "type": "cron", "max_per_day": 1, "title": "Daily time and days" },
+    "zone": { "type": "tz", "title": "Time zone" }
+  },
+  "template": { "max_per_agent": 2, "max_lifetime": "30d" }
+}
+```
+
+For example, `{"at":"0 9 * * 1-5","zone":"America/New_York"}` runs at
+9 a.m. on weekdays in New York. Either field can instead be a literal: the
+template can fix the time and days while letting each instance choose the zone,
+or fix the zone while letting each instance choose when to run. A `tz`
+placeholder without either a literal `cron` or a `cron` placeholder is refused
+with `template_placeholder_invalid`. Cron whitespace is collapsed to single
+spaces before values are stored and used to identify the instance.
 
 ### Creation runs
 

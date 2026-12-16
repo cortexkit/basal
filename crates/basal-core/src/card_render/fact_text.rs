@@ -428,6 +428,24 @@ pub(super) fn parameter(declaration: &Value) -> String {
             Some(ahead) => format!("A time at most {} ahead", duration_words(ahead)),
             None => "A time".into(),
         }),
+        Some("cron") if known(&["max_per_day"]) => field("max_per_day").map(|max| {
+            let runs = if max.as_u64() == Some(1) {
+                "run"
+            } else {
+                "runs"
+            };
+            format!("Up to {} {runs} a day", words(max))
+        }),
+        Some("tz") if known(&["values"]) => match field("values") {
+            None => Some("Any time zone".into()),
+            Some(_) => list("values", ", ").map(|zones| {
+                if zones.is_empty() {
+                    "No time zones allowed".into()
+                } else {
+                    format!("One of: {zones}")
+                }
+            }),
+        },
         _ => None,
     };
     rendered.unwrap_or_else(|| {

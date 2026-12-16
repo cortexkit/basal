@@ -123,6 +123,41 @@ fn catalog_template_name_creates_the_same_instance_as_the_basal_id() {
 }
 
 #[test]
+fn cron_template_catalog_instantiate_uses_canonical_values() {
+    let f = Fixture::new();
+    let mut m = template_manifest(TEMPLATE, 1);
+    m["params"] = json!({"at":{"type":"cron","max_per_day":1},"zone":{"type":"tz"}});
+    m["trigger"] = json!({"schedule":{"cron":"$params.at","tz":"$params.zone"}});
+    let archive = f.version(ITEM, "1.0.0", m, SCRIPT);
+    f.generation(1, vec![archive]);
+    f.apply().unwrap();
+
+    let instantiate = |template, at| {
+        f.module.handle(
+            &Caller::Core,
+            "flow.instantiate",
+            json!({
+                "template":template,"agent_id":AGENT,"expires_in":"30m",
+                "params":{"at":at,"zone":"Europe/Madrid"}
+            }),
+        )
+    };
+    let first = instantiate(ITEM, "0  9 * * 1-5").unwrap();
+    assert_eq!(first["new"], true);
+    assert_eq!(
+        first["params"],
+        json!({"at":"0 9 * * 1-5","zone":"Europe/Madrid"})
+    );
+    let second = instantiate(TEMPLATE, "0 9 * * 1-5").unwrap();
+    assert_eq!(second["new"], false);
+    assert_eq!(second["flow_id"], first["flow_id"]);
+    assert_eq!(
+        instantiate(ITEM, "0 9,17 * * 1-5").unwrap_err().code,
+        "param_out_of_bounds"
+    );
+}
+
+#[test]
 fn catalog_template_name_refuses_when_not_installed() {
     let f = Fixture::new();
     let error = start(&f, ITEM, 1).unwrap_err();

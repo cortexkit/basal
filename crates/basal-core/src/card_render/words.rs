@@ -81,6 +81,8 @@ fn interval(raw: &str) -> String {
 pub(super) fn schedule(schedule: &Schedule, standalone: bool) -> String {
     let zone = if schedule.timezone.is_empty() {
         String::new()
+    } else if is_placeholder(&schedule.timezone) {
+        " in a time zone each agent sets".into()
     } else {
         format!(" ({})", schedule.timezone)
     };

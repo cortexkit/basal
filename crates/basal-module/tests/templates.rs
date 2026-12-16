@@ -28,6 +28,12 @@ fn manifest() -> Value {
     m["template"] = json!({"max_per_agent":2,"max_live":3,"max_lifetime":"1d"});
     m
 }
+fn cron_template() -> Value {
+    let mut m = manifest();
+    m["params"] = json!({"at":{"type":"cron","max_per_day":2},"zone":{"type":"tz"}});
+    m["trigger"] = json!({"schedule":{"cron":"$params.at","tz":"$params.zone"}});
+    m
+}
 fn register(f: &Fixture, m: &Value, script: &str) -> Value {
     common::register_approved_package(f, script, m)
 }
@@ -64,6 +70,42 @@ fn no_admission(f: &Fixture, id: &str, key: &str) {
             .unwrap(),
         Admission::NotApproved
     );
+}
+
+#[test]
+fn cron_template_instantiate_checks_daily_bound_minute_and_zone() {
+    let f = setup("template-cron-bounds", false);
+    let mut m = cron_template();
+    m["params"]["zone"]["values"] = json!(["America/New_York"]);
+    register(&f, &m, "return params;");
+    for (cron, zone, param) in [
+        ("0 9,11,13 * * 1", "America/New_York", "at"),
+        // Even a range or list whose only distinct value is 0 isn't a number.
+        ("0-0 9 * * *", "America/New_York", "at"),
+        ("0,0 9 * * *", "America/New_York", "at"),
+        ("0 9 31 2 *", "America/New_York", "at"),
+        ("60 9 * * *", "America/New_York", "at"),
+        ("@daily", "America/New_York", "at"),
+        ("0 9 * * 1-5", "Europe/Madrid", "zone"),
+    ] {
+        let error = create(&f, OWNER, json!({"at":cron,"zone":zone}), 1, "1d").unwrap_err();
+        assert_eq!(error.code, "param_out_of_bounds", "{cron:?}, {zone:?}");
+        assert_eq!(error.detail.unwrap()["param"], param);
+    }
+    let canonical = json!({"at":"0 9-12/2 * * 1-5","zone":"America/New_York"});
+    let first = create(&f, OWNER, canonical.clone(), 1, "1d").unwrap();
+    let second = create(
+        &f,
+        OWNER,
+        json!({"at":" 0  9-12/2\t* * 1-5 ","zone":"America/New_York"}),
+        1,
+        "1d",
+    )
+    .unwrap();
+    assert_eq!(first["new"], true);
+    assert_eq!(second["new"], false);
+    assert_eq!(id(&first), id(&second));
+    assert_eq!(second["params"], canonical);
 }
 
 #[test]
@@ -1524,6 +1566,39 @@ fn overdue_expiry_is_recorded_before_renewal_or_end_without_scheduler_tick() {
 
 fn dry(f: &Fixture, caller: &Caller, request: Value) -> Result<Value, basal_module::ops::OpError> {
     f.module.handle(caller, "flow.dry_run", request)
+}
+
+#[test]
+fn cron_template_dry_run_replays_weekdays_in_the_chosen_zone() {
+    let f = setup("template-dry-cron", true);
+    let end: jiff::Timestamp = "2026-05-04T14:00:00Z".parse().unwrap();
+    f.clock.set(end.as_millisecond());
+    register(&f, &cron_template(), "return params;");
+    let request =
+        |zone| json!({"flow_id":"watch","params":{"at":"0  9 * * 1-5","zone":zone},"window":"4d"});
+    for zone in ["Europe/Atlantis", "america/new_york"] {
+        let error = dry(&f, &agent(OWNER), request(zone)).unwrap_err();
+        let instantiated = create(&f, OWNER, request(zone)["params"].clone(), 1, "1d").unwrap_err();
+        assert_eq!(error.code, "param_out_of_bounds");
+        assert_eq!(instantiated.code, error.code);
+        assert_eq!(instantiated.detail, error.detail);
+        assert_eq!(error.detail.unwrap()["param"], "zone");
+    }
+    let reply = dry(&f, &agent(OWNER), request("America/New_York")).unwrap();
+    assert_eq!(reply["summary"]["mode"], "capture");
+    let runs = reply["summary"]["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 2, "{reply:#}");
+    for (run, due) in runs
+        .iter()
+        .zip(["2026-05-01T13:00:00Z", "2026-05-04T13:00:00Z"])
+    {
+        assert_eq!(run["state"], "succeeded", "{run:#}");
+        assert_eq!(run["trigger"]["due"], due);
+        assert_eq!(
+            run["result"],
+            json!({"at":"0 9 * * 1-5","zone":"America/New_York"})
+        );
+    }
 }
 
 #[test]
