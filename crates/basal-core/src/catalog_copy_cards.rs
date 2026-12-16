@@ -555,7 +555,6 @@ struct Target {
     package: String,
     origin: String,
     previous: Option<u32>,
-    previous_grant: Option<String>,
     manifest: String,
     requested_at: i64,
     ensure_generation: Option<i64>,
@@ -568,8 +567,7 @@ fn target(tx: &Transaction<'_>, card: &CardRecord) -> Result<Option<Target>> {
         .query_row(
             &format!(
                 "SELECT c.package,a.origin,c.version,i.manifest,a.created_at,
-            a.ensure_generation,a.install_id,a.had_statements,
-            CASE WHEN c.serving_had_statements=1 THEN c.serving_install_id END
+             a.ensure_generation,a.install_id,a.had_statements
             {CURRENT} AND a.card_id=?1"
             ),
             [&card.card_id],
@@ -583,7 +581,6 @@ fn target(tx: &Transaction<'_>, card: &CardRecord) -> Result<Option<Target>> {
                     ensure_generation: r.get(5)?,
                     install_id: r.get(6)?,
                     had_statements: r.get(7)?,
-                    previous_grant: r.get(8)?,
                 })
             },
         )
@@ -609,9 +606,60 @@ fn materialize(
 ) -> Result<()> {
     let manifest = crate::manifest::Manifest::parse_stored(&copy.manifest)
         .map_err(|error| CoreError::Corrupt(error.to_string()))?;
+    serve(
+        tx,
+        ServingCopy {
+            flow: &card.flow_id,
+            agent: &card.author,
+            package: &copy.package,
+            install_id: &copy.install_id,
+            approval: CopyApproval::Card(&card.card_id, copy.had_statements),
+        },
+        manifest,
+        now,
+        config,
+    )?;
+    tx.execute("INSERT INTO catalog_copy_history (flow_id,seq,version,code_hash,via,card_id,install_id,from_version,
+         requested_by,requested_at,decided_at,state) VALUES (?1,(SELECT COALESCE(MAX(seq),0)+1 FROM catalog_copy_history WHERE flow_id=?1),
+         ?2,?3,'card',?4,?5,?6,?7,?8,?9,'approved')", params![card.flow_id,card.version,card.code_hash.as_slice(),card.card_id,
+         copy.install_id,copy.previous,card.author,copy.requested_at,now])?;
+    tx.execute(
+        "UPDATE catalog_copy_cards SET state='approved',decided_by='basal',decided_at=?2,
+        sending=0,send_result='filed',request_id=?3 WHERE card_id=?1",
+        params![card.card_id, now, answer.elicitation_id],
+    )?;
+    Ok(())
+}
+
+pub(crate) enum CopyApproval<'a> {
+    Card(&'a str, bool),
+    CatalogInstall,
+}
+
+pub(crate) struct ServingCopy<'a> {
+    pub flow: &'a str,
+    pub agent: &'a str,
+    pub package: &'a str,
+    pub install_id: &'a str,
+    pub approval: CopyApproval<'a>,
+}
+
+pub(crate) fn serve(
+    tx: &Transaction<'_>,
+    copy: ServingCopy<'_>,
+    manifest: crate::Manifest,
+    now: i64,
+    config: &crate::schedule::SchedulerConfig,
+) -> Result<()> {
+    let version = manifest.version;
+    let prior_grant = tx.query_row(
+        "SELECT version,serving_install_id FROM catalog_copies WHERE flow_id=?1 AND serving_had_statements=1",
+        [copy.flow],
+        |r| Ok((r.get(0)?, r.get::<_, String>(1)?)),
+    ).optional()?;
     let was_live = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM flows WHERE flow_id=?1 AND removed=0)",
-        [&card.flow_id],
+        [copy.flow],
         |r| r.get::<_, bool>(0),
     )?;
     let made_by = crate::packages::InstanceMaker::Module {
@@ -622,35 +670,30 @@ fn materialize(
         VALUES (?1,?2,?3,?4,?5,?4,?6) ON CONFLICT(flow_id) DO UPDATE SET
         approved_version=excluded.approved_version,removed=0,removed_by=NULL,removed_at=NULL,
         first_approved_at=COALESCE(flows.first_approved_at,excluded.first_approved_at)",
-        params![card.flow_id,card.author,card.version,now,copy.package,made_by])?;
+         params![copy.flow,copy.agent,version,now,copy.package,made_by])?;
+    let (card, approved_via, had_statements) = match copy.approval {
+        CopyApproval::Card(id, had_statements) => (Some(id), None, had_statements),
+        CopyApproval::CatalogInstall => (None, Some("catalog_install"), false),
+    };
     tx.execute("UPDATE catalog_copies SET version=?2,approved_card_id=?3,serving_install_id=?4,
-        serving_had_statements=?5,declined_card_id=NULL,declined_generation=NULL,update_version=NULL,
-        update_code=NULL,first_use_code=NULL WHERE flow_id=?1",
-         params![card.flow_id,card.version,card.card_id,copy.install_id,copy.had_statements])?;
-    enqueue_copy_changed(tx, &card.flow_id, CopyState::Ensured(card.version), now)?;
-    if let (Some(version), Some(id)) = (copy.previous, &copy.previous_grant)
-        && id != &copy.install_id
+         serving_had_statements=?5,declined_card_id=NULL,declined_generation=NULL,update_version=NULL,
+         update_code=NULL,first_use_code=NULL,approved_via=?6 WHERE flow_id=?1",
+          params![copy.flow,version,card,copy.install_id,had_statements,approved_via])?;
+    enqueue_copy_changed(tx, copy.flow, CopyState::Ensured(version), now)?;
+    if let Some((version, id)) = prior_grant
+        && id != copy.install_id
     {
-        crate::secret_revocation::retire_catalog_install(tx, &card.flow_id, id, version, now)?;
+        crate::secret_revocation::retire_catalog_install(tx, copy.flow, &id, version, now)?;
     }
-    tx.execute("INSERT INTO catalog_copy_history (flow_id,seq,version,code_hash,via,card_id,install_id,from_version,
-        requested_by,requested_at,decided_at,state) VALUES (?1,(SELECT COALESCE(MAX(seq),0)+1 FROM catalog_copy_history WHERE flow_id=?1),
-        ?2,?3,'card',?4,?5,?6,?7,?8,?9,'approved')", params![card.flow_id,card.version,card.code_hash.as_slice(),card.card_id,
-        copy.install_id,copy.previous,card.author,copy.requested_at,now])?;
-    tx.execute(
-        "UPDATE catalog_copy_cards SET state='approved',decided_by='basal',decided_at=?2,
-        sending=0,send_result='filed',request_id=?3 WHERE card_id=?1",
-        params![card.card_id, now, answer.elicitation_id],
-    )?;
-    crate::attribution::flow_approved(tx, &card.flow_id, false, now)?;
-    arm_copy_schedule(tx, &card.flow_id, manifest, now, config)?;
+    crate::attribution::flow_approved(tx, copy.flow, false, now)?;
+    arm_copy_schedule(tx, copy.flow, manifest, now, config)?;
     if !was_live {
         catalog_use::append(
             tx,
             catalog_use::Change::Set,
-            &card.flow_id,
-            &copy.package,
-            &card.author,
+            copy.flow,
+            copy.package,
+            copy.agent,
         )?;
     }
     Ok(())

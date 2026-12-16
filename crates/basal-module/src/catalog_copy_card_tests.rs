@@ -1,4 +1,4 @@
-use super::*;
+use super::{card_manifest as manifest, *};
 
 use basal_core::packages::PackageReconciler;
 use basal_host::consent::{InstallAnswer, InstallChoice, InstallKind};
@@ -401,6 +401,149 @@ fn install(f: &Fixture, manifest: Value, script: &str) {
     f.generation(1, vec![f.version(NAME, "1.0.0", manifest, script)]);
     f.apply().unwrap();
     assert_eq!(f.installed(), [(ID.into(), 1)]);
+}
+
+fn bound_manifest(version: u32) -> Value {
+    let mut m = super::manifest(version);
+    m["audience"] = json!({"kind":"agent","id":"$self"});
+    m["board"] = json!([{"agent":"$audience","title":"My work"}]);
+    m["sinks"] = json!([{"agent":"$audience","digest_max":"wake"}]);
+    if version > 1 {
+        m["changes"] = json!("Change how the agent's digest is written.");
+    }
+    m
+}
+
+#[test]
+fn catalog_install_approval_ensures_own_board_and_digest_without_card() {
+    let f = Fixture::new();
+    install(&f, bound_manifest(1), "return 1;");
+    let ensured = ensure(&f.module, ensure_params(1)).unwrap();
+    assert_eq!(ensured["state"], "ensured");
+    assert_eq!(ensured["approval"], json!({"kind":"catalog_install"}));
+    assert_eq!(ensure(&f.module, ensure_params(1)).unwrap(), ensured);
+    assert_eq!(
+        ensure(&f.module, ensure_params(2)).unwrap()["approval"],
+        ensured["approval"]
+    );
+    let flow = ensured["flow_id"].as_str().unwrap();
+    assert_eq!(count(&f.module, "catalog_copy_cards"), 0);
+    let install_id = catalog_install_serving(&f.module, flow, 1);
+    assert!(basal_core::packages::valid_catalog_install_id(&install_id));
+    let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
+    let authority: Arc<dyn Transport> = peer.clone();
+    f.module.rt.start_flow_scope_authority(&authority);
+    let mut publisher = basal_core::flow_scope::ScopePublisher::default();
+    assert!(!publisher.reconcile(&f.module.rt, peer.as_ref()));
+    let scope = peer.scopes.lock().unwrap()[0].clone();
+    assert_eq!(scope.attributes.flow_id.as_deref(), Some(flow));
+    assert_eq!(scope.attributes.agent_id.as_deref(), Some(AGENT));
+    next_copy_event(
+        &f.module,
+        json!({"flow_id":flow,"package":ID,"agent_id":AGENT,
+        "state":"ensured","version":1,"seq":ensured["seq"]}),
+        None,
+    );
+    assert_eq!(count(&f.module, "catalog_use_calls"), 1);
+    assert!(
+        turn_off(&f.module, 3).unwrap()["removed"]
+            .as_bool()
+            .unwrap()
+    );
+    f.module
+        .rt
+        .store()
+        .read(|c| {
+            assert!(c.query_row(
+                "SELECT approved_via IS NULL FROM catalog_copies WHERE flow_id=?1",
+                [flow],
+                |r| r.get::<_, bool>(0)
+            )?);
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn catalog_install_serving(module: &Module, flow: &str, version: u32) -> String {
+    module.rt.store().read(|c| {
+        let (serving, version_matches, approved_without_card): (String, bool, bool) = c.query_row(
+            "SELECT c.serving_install_id, c.version=?2 AND f.approved_version=?2 AND s.version=?2,
+             c.approved_via='catalog_install' AND c.approved_card_id IS NULL AND NOT c.serving_had_statements
+             FROM catalog_copies c JOIN flows f USING(flow_id) JOIN schedules s USING(flow_id)
+             WHERE c.flow_id=?1 AND c.intent='on' AND NOT f.removed AND s.state='active'",
+            rusqlite::params![flow, version], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        assert!(version_matches);
+        assert!(approved_without_card);
+        Ok(serving)
+    }).unwrap()
+}
+
+#[test]
+fn catalog_install_approval_keeps_cards_for_net_secrets_and_other_audiences() {
+    for (field, value) in [
+        ("net", json!({"fetch":[{"host":"api.example.com"}]})),
+        (
+            "secrets",
+            json!([{"name":"example-key","target":{"scheme":"https","host":"api.example.com","path":"/data"},"methods":["GET"]}]),
+        ),
+        ("audience", json!({"kind":"agent","id":AGENT})),
+    ] {
+        let f = Fixture::new();
+        let mut m = bound_manifest(1);
+        if field == "secrets" {
+            // A stored vault grant isolates the secrets check from the net bound.
+            install(&f, m.clone(), "return 1;");
+            m["id"] = json!(ID);
+            m[field] = value;
+            bind_manifest(&f, m, "return 1;");
+        } else {
+            m[field] = value;
+            install(&f, m, "return 1;");
+        }
+        let pending = ensure(&f.module, ensure_params(1)).unwrap();
+        assert_eq!(pending["state"], "pending", "{field}");
+        assert!(pending["approval"].is_null(), "{field}");
+        assert_eq!(count(&f.module, "catalog_copy_cards"), 1, "{field}");
+    }
+    let f = Fixture::new();
+    install(&f, bound_manifest(1), "return 1;");
+    assert_eq!(
+        ensure(&f.module, ensure_params(1)).unwrap()["state"],
+        "ensured"
+    );
+}
+
+#[test]
+fn catalog_install_approval_supersedes_a_pending_card_on_new_ensure() {
+    let f = Fixture::new();
+    let mut m = bound_manifest(1);
+    m["audience"] = json!({"kind":"agent","id":AGENT});
+    install(&f, m, "return 1;");
+    let pending = ensure(&f.module, ensure_params(1)).unwrap();
+    assert_eq!(pending["state"], "pending");
+    let flow = pending["flow_id"].as_str().unwrap();
+    f.generation(
+        2,
+        vec![f.version(NAME, "2.0.0", bound_manifest(2), "return 2;")],
+    );
+    f.apply().unwrap();
+    let next = ensure(&f.module, ensure_params(2)).unwrap();
+    assert_eq!(next["approval"]["kind"], "catalog_install");
+    catalog_install_serving(&f.module, flow, 2);
+    f.module
+        .rt
+        .store()
+        .read(|c| {
+            let (attempts, superseded): (u32, u32) = c.query_row(
+                "SELECT count(*),sum(state='superseded')
+            FROM catalog_copy_cards WHERE flow_id=?1",
+                [flow],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!((attempts, superseded), (2, 2));
+            Ok(())
+        })
+        .unwrap();
 }
 
 fn record_as_answer(record: &Value) -> InstallAnswer {
@@ -1071,7 +1214,7 @@ fn catalog_provider_connection_filing_matches_cingulate_sample() {
 
     let target = json!({"scheme":"https","host":"api.appstoreconnect.apple.com","path":"/v1/apps"});
     let methods = json!(["DELETE", "GET", "POST"]);
-    let mut manifest = manifest(1);
+    let mut manifest = super::manifest(1);
     manifest["net"] = json!({"fetch":[{"host":target["host"],"methods":methods}]});
     manifest["secrets"] = json!([{"provider":"appstoreconnect","target":target,"methods":methods}]);
     let mut entry = f.version(NAME, "1.0.0", manifest, "return 1;");
@@ -1245,7 +1388,7 @@ fn catalog_provider_connection_refuses_card_without_approvals_capability() {
 const PROVIDER_REF: &str = "11111111111111111111111111111111";
 
 fn provider_package(f: &Fixture, version: u32) -> Value {
-    let mut manifest = manifest(version);
+    let mut manifest = super::manifest(version);
     manifest["changes"] = json!("Connect to the configured provider.");
     manifest["net"] = json!({"fetch":[{"host":"api.openai.com","methods":["GET"]}]});
     manifest["secrets"] = json!([{"provider":"openai","target":{"scheme":"https","host":"api.openai.com","path":"/apps"},"methods":["GET"]}]);

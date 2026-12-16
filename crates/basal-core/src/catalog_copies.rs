@@ -1,4 +1,4 @@
-//! Catalog ensure records intent and reserves cards without authorizing a flow.
+//! Catalog copy intent, install approval and per-copy consent.
 
 #[cfg(test)]
 #[path = "catalog_update_tests.rs"]
@@ -12,6 +12,7 @@ use super::{
     is_registered, refused,
 };
 use crate::bus_outbox::{CopyState, enqueue_copy_changed};
+use crate::catalog_copy_cards::{CopyApproval, ServingCopy};
 use crate::{
     CoreError, Runtime, agent_move, agent_retirement as identity, catalog_consumer,
     catalog_copy_cards, catalog_use, manifest::Manifest, schedule::SchedulerConfig,
@@ -79,9 +80,10 @@ impl Runtime {
                 agent,
                 generation,
                 self.config().clock.now_ms(),
+                &self.config().schedule,
             )
         };
-        identity::write(
+        let reply = identity::write(
             self,
             agent,
             seen,
@@ -90,7 +92,11 @@ impl Runtime {
                 Err(PackageError::Store(error)) => Err(error),
                 outcome => Ok(outcome),
             },
-        )?
+        )??;
+        if reply["approval"]["kind"] == "catalog_install" {
+            self.shared.signal.bump();
+        }
+        Ok(reply)
     }
 }
 
@@ -252,7 +258,7 @@ pub(super) fn turn_off(
     let has_intent = tx.execute(
         "UPDATE catalog_copies SET intent='off',intent_seq=intent_seq+1,
          first_use_code=NULL,update_version=NULL,update_code=NULL,
-         declined_card_id=NULL,declined_generation=NULL WHERE flow_id=?1 AND package=?2 AND agent_id=?3",
+         declined_card_id=NULL,declined_generation=NULL,approved_via=NULL WHERE flow_id=?1 AND package=?2 AND agent_id=?3",
         params![id, package, agent],
     )? != 0;
     if has_intent {
@@ -459,7 +465,7 @@ pub(crate) fn release_agent_copies(
         tx.execute(
             "UPDATE catalog_copies SET intent='off',version=NULL,approved_card_id=NULL,serving_install_id=NULL,
              serving_had_statements=0,update_version=NULL,update_code=NULL,first_use_code=NULL,
-             declined_card_id=NULL,declined_generation=NULL WHERE flow_id=?1",
+             declined_card_id=NULL,declined_generation=NULL,approved_via=NULL WHERE flow_id=?1",
             [&flow],
         )?;
         catalog_use::append(tx, catalog_use::Change::Clear, &flow, &package, agent)?;
@@ -503,7 +509,7 @@ fn detach_copy(
         Vec::new()
     };
     tx.execute("UPDATE catalog_copies SET intent='off',intent_seq=intent_seq+1,version=NULL,
-        approved_card_id=NULL,serving_install_id=NULL,serving_had_statements=0,kv_epoch=NULL,
+         approved_card_id=NULL,approved_via=NULL,serving_install_id=NULL,serving_had_statements=0,kv_epoch=NULL,
         update_version=NULL,update_code=NULL,first_use_code=NULL,declined_card_id=NULL,declined_generation=NULL,
         removed_by='catalog',detach_deferred=NULL,detach_generation=NULL WHERE flow_id=?1", [flow])?;
     supersede_open(tx, flow, now)?;
@@ -615,17 +621,20 @@ pub(crate) fn reconcile_copy_version(
 ) -> crate::Result<bool> {
     let copy = tx
         .query_row(
-            "SELECT c.package,c.agent_id,c.version,c.serving_had_statements,c.intent_seq,c.update_version
+            "SELECT c.package,c.agent_id,c.version,c.serving_had_statements,c.intent_seq,c.update_version,
+                    c.approved_via IS 'catalog_install'
              FROM catalog_copies c JOIN flows f ON f.flow_id=c.flow_id AND f.package=c.package
                AND f.owner=c.agent_id AND f.approved_version=c.version AND f.removed=0
              WHERE c.flow_id=?1 AND c.intent='on' AND c.removed_by IS NULL
                AND c.detach_deferred IS NULL AND c.detach_generation IS NULL",
             [flow],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, u32>(2)?,
-                    r.get::<_, bool>(3)?, r.get::<_, i64>(4)?, r.get::<_, Option<u32>>(5)?)),
+                    r.get::<_, bool>(3)?, r.get::<_, i64>(4)?, r.get::<_, Option<u32>>(5)?, r.get::<_, bool>(6)?)),
         )
         .optional()?;
-    let Some((package, agent, version, had_statements, seq, update_version)) = copy else {
+    let Some((package, agent, version, had_statements, seq, update_version, approved_via_install)) =
+        copy
+    else {
         return Ok(false);
     };
     if agent_move::hold(tx, &agent)?.is_some() || identity::for_agent(tx, &agent)?.is_some() {
@@ -635,6 +644,15 @@ pub(crate) fn reconcile_copy_version(
         return Ok(false);
     };
     let template = crate::catalog_templates::has_history(tx, &package)?;
+    if !target.revoked
+        && !template
+        && version != target.version
+        && let Some(manifest) =
+            catalog_consumer::catalog_install_approval(tx, &package, target.version, &target.hash)?
+    {
+        serve_catalog_install(tx, flow, &package, &agent, manifest, now, schedule)?;
+        return Ok(false);
+    }
     if !target.revoked && !template && update_version == Some(target.version) {
         return Ok(false);
     }
@@ -658,10 +676,10 @@ pub(crate) fn reconcile_copy_version(
     use catalog_consumer::StoredGrants;
     let previous = StoredGrants::load(tx, &package, version)?;
     let next = StoredGrants::load(tx, &package, target.version)?;
-    // The vault has not confirmed that an existing grant accepts the new
-    // version and hash. A copy with statements needs a fresh card even for a
-    // narrowing update.
-    if had_statements || !next.growth_from(&previous).is_empty() {
+    // A copy approved by the catalog install needs a card if that approval
+    // cannot cover the target version, even if the grants did not grow. A copy
+    // with statements also needs a card: the vault has not confirmed the grant.
+    if approved_via_install || had_statements || !next.growth_from(&previous).is_empty() {
         tx.execute(
             "UPDATE catalog_copies SET update_version=?2 WHERE flow_id=?1",
             params![flow, target.version],
@@ -703,6 +721,39 @@ pub(crate) fn reconcile_copy_version(
     Ok(false)
 }
 
+fn serve_catalog_install(
+    tx: &Transaction<'_>,
+    flow: &str,
+    package: &str,
+    agent: &str,
+    manifest: Manifest,
+    now: i64,
+    schedule: &SchedulerConfig,
+) -> crate::Result<()> {
+    let serving = tx.query_row(
+        "SELECT serving_install_id FROM catalog_copies WHERE flow_id=?1 AND approved_via='catalog_install'",
+        [flow], |r| r.get::<_, String>(0),
+    ).optional()?;
+    let install_id = match serving {
+        Some(id) => id,
+        None => crate::cards::mint_install_id()?,
+    };
+    supersede_open(tx, flow, now)?;
+    catalog_copy_cards::serve(
+        tx,
+        ServingCopy {
+            flow,
+            package,
+            agent,
+            install_id: &install_id,
+            approval: CopyApproval::CatalogInstall,
+        },
+        manifest,
+        now,
+        schedule,
+    )
+}
+
 fn record_intent(
     tx: &Transaction<'_>,
     id: &str,
@@ -727,6 +778,7 @@ fn ensure_copy(
     agent: &str,
     generation: i64,
     now: i64,
+    schedule: &SchedulerConfig,
 ) -> EnsureResult<Value> {
     let intent = CopyIntent::read(tx, package, agent)?;
     if let Some(reply) = replay(
@@ -774,23 +826,59 @@ fn ensure_copy(
             enqueue_copy_changed(tx, id, CopyState::NotInstalled, now)?;
             json!({"flow_id":id,"generation":generation,"state":"not_installed"})
         }
-        (Some(_), Some(version)) => {
-            json!({"flow_id":id,"generation":generation,"state":"ensured","version":version})
+        (Some(target), Some(version)) => {
+            // An update card can have been reserved before install approval
+            // covered copies. Recheck the target before reporting the serving version.
+            if target.version != version
+                && catalog_consumer::catalog_install_approval(
+                    tx,
+                    package,
+                    target.version,
+                    &target.hash,
+                )?
+                .is_some()
+            {
+                reconcile_copy_version(tx, id, now, schedule)?;
+            }
+            let (version, approved_via_install): (u32, bool) = tx.query_row(
+                "SELECT version,approved_via IS 'catalog_install' FROM catalog_copies WHERE flow_id=?1",
+                [id], |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let mut reply =
+                json!({"flow_id":id,"generation":generation,"state":"ensured","version":version});
+            if approved_via_install {
+                reply["approval"] = json!({"kind":"catalog_install"});
+            }
+            reply
         }
         (Some(target), None) => {
-            if let Some(code) = intent.first_use_code.filter(|_| intent.on) {
-                return Err(PackageError::CatalogFirstUseRefused(code));
-            }
-            let manifest = Manifest::parse_stored(&target.manifest)
-                .map_err(|error| CoreError::Corrupt(error.to_string()))?;
-            if manifest.has_provider_secrets() && !target.has_connect_ref {
-                return Err(refused("connect_ref_required"));
+            let covered = catalog_consumer::catalog_install_approval(
+                tx,
+                package,
+                target.version,
+                &target.hash,
+            )?;
+            if covered.is_none() {
+                if let Some(code) = intent.first_use_code.filter(|_| intent.on) {
+                    return Err(PackageError::CatalogFirstUseRefused(code));
+                }
+                let manifest = Manifest::parse_stored(&target.manifest)
+                    .map_err(|error| CoreError::Corrupt(error.to_string()))?;
+                if manifest.has_provider_secrets() && !target.has_connect_ref {
+                    return Err(refused("connect_ref_required"));
+                }
             }
             check_instance_id(tx, id, package, agent)?;
             record_intent(tx, id, package, agent, seq)?;
             tx.execute("UPDATE catalog_copies SET removed_by=NULL WHERE flow_id=?1 AND removed_by='catalog'", [id])?;
-            let card = reserve_card(tx, id, agent, &target, seq, generation, now)?;
-            json!({"flow_id":id,"generation":generation,"state":"pending","card_id":card})
+            if let Some(manifest) = covered {
+                serve_catalog_install(tx, id, package, agent, manifest, now, schedule)?;
+                json!({"flow_id":id,"generation":generation,"state":"ensured","version":target.version,
+                    "approval":{"kind":"catalog_install"}})
+            } else {
+                let card = reserve_card(tx, id, agent, &target, seq, generation, now)?;
+                json!({"flow_id":id,"generation":generation,"state":"pending","card_id":card})
+            }
         }
     };
 

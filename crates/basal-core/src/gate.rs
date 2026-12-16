@@ -49,7 +49,7 @@ pub enum RevokeCause {
     Removed,
     /// Core answered `revoked`.
     Revoked,
-    /// Core holds no install of a version basal approved.
+    /// The run's pinned install has no surviving approval.
     Unknown,
     /// The run's pinned hash differs from the version's stored hash.
     /// `core` is the diagnostic field for the expected hash.
@@ -296,24 +296,52 @@ fn local_gate(conn: &Connection, live: &LiveRun) -> Result<Gate> {
         [flow],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let stored = if catalog {
-        // A replacement changes the serving version, not the approval that
-        // admitted a live run. Match the run's pinned install id to its history.
-        conn.query_row(
-            "SELECT i.code_hash, c.intent='on' AND c.approved_card_id IS NOT NULL
-                    AND c.detach_generation IS NULL
-                    AND (c.version=i.version OR EXISTS (
+    let mut catalog_approval_lost = false;
+    let stored = if let (true, Some(package)) = (catalog, package.as_deref()) {
+        // Card approvals attest older versions in history. A run pinned to
+        // the serving catalog install id still needs its older version's own
+        // manifest and op kinds to qualify for install approval.
+        let row = conn.query_row(
+            "SELECT i.code_hash, c.intent='on' AND c.detach_generation IS NULL
+                    AND (c.approved_card_id IS NOT NULL OR c.approved_via IS 'catalog_install')
+                    AND ((c.approved_card_id IS NOT NULL AND c.version IS i.version) OR EXISTS (
                         SELECT 1 FROM catalog_run_installs pin JOIN catalog_copy_history h
                           ON h.flow_id=pin.flow_id AND h.install_id=pin.install_id
                         WHERE pin.run_id=?3 AND pin.flow_id=c.flow_id AND h.version=i.version
                           AND h.code_hash=i.code_hash AND h.state='approved'
-                    )), 0, 0
-             FROM catalog_copies c JOIN catalog_installs i USING(package)
-             WHERE c.flow_id=?1 AND i.version=?2",
-            params![flow, version, live.run_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()?
+                     )),
+                     c.intent='on' AND c.detach_generation IS NULL AND c.approved_via IS 'catalog_install'
+                     AND EXISTS (SELECT 1 FROM catalog_run_installs pin WHERE pin.run_id=?3
+                        AND pin.flow_id=c.flow_id AND pin.install_id=c.serving_install_id),
+                     c.version IS i.version, i.revoked_at IS NOT NULL,
+                     EXISTS (SELECT 1 FROM catalog_installs active WHERE active.package=c.package AND active.installed=1),
+                     c.intent='on' AND c.detach_generation IS NULL AND c.detach_deferred IS NULL
+                     AND c.approved_card_id IS NOT NULL AND c.version IS NOT i.version
+                     AND EXISTS (SELECT 1 FROM catalog_run_installs pin JOIN flows f USING(flow_id)
+                        WHERE pin.run_id=?3 AND pin.flow_id=c.flow_id AND pin.install_id<>c.serving_install_id
+                          AND f.approved_version=c.version AND f.removed=0)
+              FROM catalog_copies c JOIN catalog_installs i USING(package)
+              WHERE c.flow_id=?1 AND i.version=?2",
+             params![flow, version, live.run_id],
+             |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?,
+                     r.get::<_, bool>(3)?, r.get::<_, bool>(4)?, r.get::<_, bool>(5)?, r.get::<_, bool>(6)?)),
+         )
+        .optional()?;
+        if let Some((hash, by_card, install_pin, serving, revoked, installed, replaced)) = row {
+            let by_install = install_pin
+                && installed
+                && !revoked
+                && (serving
+                    || crate::catalog_consumer::catalog_install_approval(
+                        conn, package, version, &hash,
+                    )?
+                    .is_some());
+            let approved = by_card || by_install;
+            catalog_approval_lost = replaced && !approved;
+            Some((hash, approved, install_pin && revoked, false))
+        } else {
+            None
+        }
     } else if let Some(package) = package {
         // The current instance may have advanced, but this run still depends
         // on the parent version that supplied its snapshot. The instance's
@@ -379,8 +407,16 @@ fn local_gate(conn: &Connection, live: &LiveRun) -> Result<Gate> {
             detail: format!("persona-approved package version {version} grants an unresolved op"),
         });
     }
-    if !approved || crate::agent_move::flow_held(conn, flow)? {
+    if (!approved && !catalog_approval_lost) || crate::agent_move::flow_held(conn, flow)? {
         return Ok(Gate::Deferred);
+    }
+    if catalog_approval_lost {
+        // An unstarted run has no deadline. Cancel when its approval is gone
+        // rather than waiting for an install id that will not serve it again.
+        return Ok(Gate::Revoked {
+            cause: RevokeCause::Unknown,
+            detail: "the catalog copy no longer approves the run's pinned install".into(),
+        });
     }
     Ok(Gate::Open)
 }

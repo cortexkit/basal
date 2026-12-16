@@ -252,6 +252,36 @@ impl StoredGrants {
     }
 }
 
+/// A retained version can cover a pinned run while its package is installed.
+/// New approvals must select the active version before calling this check.
+pub(crate) fn catalog_install_approval(
+    conn: &Connection,
+    package: &str,
+    version: u32,
+    hash: &[u8],
+) -> crate::Result<Option<Manifest>> {
+    let stored: Option<(String, String)> = conn.query_row(
+        "SELECT manifest,op_kinds FROM catalog_installs i
+         WHERE package=?1 AND version=?2 AND code_hash=?3 AND revoked_at IS NULL
+         AND connect_refs IS NULL
+         AND EXISTS (SELECT 1 FROM catalog_installs active WHERE active.package=i.package AND active.installed=1)",
+        params![package, version, hash],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional()?;
+    let Some((manifest, kinds)) = stored else {
+        return Ok(None);
+    };
+    let manifest =
+        Manifest::parse_stored(&manifest).map_err(|error| CoreError::Corrupt(error.to_string()))?;
+    if manifest.secrets.is_some() {
+        return Ok(None);
+    }
+    let observed = Observations::load(conn, package, version, &kinds)?;
+    Ok(crate::persona::persona_bound(&manifest, &observed.kinds)
+        .is_ok()
+        .then_some(manifest))
+}
+
 pub(crate) fn owns(conn: &Connection, package: &str) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM catalog_installs WHERE package=?1)",

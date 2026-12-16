@@ -53,6 +53,55 @@ fn decision(peer: &CardPeer, consent: &CoreConsent, n: usize, choice: &str) {
 }
 
 #[test]
+fn catalog_install_approval_updates_without_card_until_grants_leave_bound() {
+    let f = Fixture::new();
+    install(&f, bound_manifest(1), "return 1;");
+    let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
+    let consent = Arc::new(CoreConsent::new(peer.clone()));
+    let f = reopen(f, consent.clone(), Arc::new(MockHost::new()), false);
+    let first = ensure(&f.module, ensure_params(1)).unwrap();
+    let flow = first["flow_id"].as_str().unwrap();
+    let mut v2 = bound_manifest(2);
+    v2["status"] = json!(["$audience"]);
+    generation(&f, 2, v2, "return 2;");
+    assert_eq!(pointers(&f.module, flow), (2, 2, None, None));
+    assert_eq!(count(&f.module, "catalog_copy_cards"), 0);
+    let install = catalog_install_serving(&f.module, flow, 2);
+    assert_eq!(
+        ensure(&f.module, ensure_params(2)).unwrap()["approval"]["kind"],
+        "catalog_install"
+    );
+    let pinned = admit(&f.module, flow, "before-update-card");
+    assert_eq!(pinned_install(&f.module, &pinned), install);
+    assert!(f.module.rt.run(&pinned).unwrap().deadline_at.is_none());
+
+    let mut wider = bound_manifest(3);
+    wider["net"] = json!({"fetch":[{"host":"api.example.com"}]});
+    generation(&f, 3, wider, "return 3;");
+    assert_eq!(pointers(&f.module, flow), (2, 2, Some(3), None));
+    let card = update_card(&f.module, flow, 3);
+    decision(&peer, &consent, 1, "approve");
+    assert_eq!(read_state(&f.module, &card).0, "approved");
+    assert_eq!(pointers(&f.module, flow), (3, 3, None, None));
+    assert!(ensure(&f.module, ensure_params(3)).unwrap()["approval"].is_null());
+    assert_ne!(read_state(&f.module, &card).1, install);
+    let mut worker = basal_core::test_support::ScriptedWorker::new(vec![]);
+    assert!(matches!(
+        f.module.rt.activate(&pinned, &mut worker).unwrap(),
+        basal_core::ActivationEnd::Revoked {
+            version: 2,
+            cause: basal_core::RevokeCause::Unknown,
+            ..
+        }
+    ));
+    assert_eq!(
+        f.module.rt.run(&pinned).unwrap().state,
+        basal_core::RunState::Cancelled
+    );
+    assert!(worker.sent.is_empty());
+}
+
+#[test]
 fn catalog_update_compares_each_copy_after_decline_and_approval() {
     const BOB: &str = "fixture-bob";
     let f = Fixture::new();

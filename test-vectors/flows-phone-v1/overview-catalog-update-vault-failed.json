@@ -2,7 +2,10 @@
   "as_of_ms": 26000,
   "flows": [
     {
-      "audience": null,
+      "audience": {
+        "id": "agent_0123456789abcdef",
+        "kind": "agent"
+      },
       "disabled": null,
       "flow_id": "example--flow-watch_fa0c99df808d3088",
       "last_run": null,
