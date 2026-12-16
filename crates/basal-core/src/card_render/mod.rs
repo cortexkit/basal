@@ -399,7 +399,7 @@ fn prepare(
     flow: Option<&FlowDetails<'_>>,
     catalog_install: bool,
 ) -> Result<Prepared, RenderError> {
-    let catalog_self_audience = catalog_install.then_some("the Alfonso it's installed for");
+    let catalog_self_audience = catalog_install.then_some("the Fonso it's installed for");
     let (manifest, raw) = stored_manifest(version.manifest_json)?;
     let prior = history
         .approved

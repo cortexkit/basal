@@ -2714,7 +2714,7 @@ fn catalog_consumer_records_real_handler_replies_and_generation_read() {
     assert_eq!(
         section
             .lines()
-            .filter(|line| *line == "Runs as: nothing runs until you turn it on for an Alfonso")
+            .filter(|line| *line == "Runs as: nothing runs until you turn it on for a Fonso")
             .count(),
         2
     );

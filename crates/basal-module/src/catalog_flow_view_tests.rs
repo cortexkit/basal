@@ -269,7 +269,7 @@ fn catalog_flow_view_keeper_v2_full_object_and_real_handler_samples() {
         "runs":"When Magic Context sends a daily memory review",
         "can_read":["Magic Context: Read an event body."],
         "can_change":["Nothing"],
-        "extra":[{"label":"Notifies","value":"Wakes this Alfonso"}],
+        "extra":[{"label":"Notifies","value":"Wakes this Fonso"}],
         "warnings":[],
         "source":{"language":"javascript","text":KEEPER_SCRIPT}
     });
@@ -334,7 +334,7 @@ fn catalog_flow_view_extra_access_and_template_real_handler_samples() {
     assert_eq!(
         flow["extra"],
         json!([
-            {"label":"Notifies","value":"This Alfonso, without waking it"},
+            {"label":"Notifies","value":"This Fonso, without waking it"},
             {"label":"Uses secrets","value":"github provider for api.github.com"},
             {"label":"Model spend","value":"up to $0.50 per run"}
         ])
@@ -744,7 +744,7 @@ pub(super) const EXISTING_CARD_SECTION: &str = concat!(
     "Package: example--flow-watch\n",
     "Version: 2\n",
     "Upgrade warning: Upgrading clears stored values for every instance whose epoch differs.\n",
-    "Runs as: nothing runs until you turn it on for an Alfonso\n",
+    "Runs as: nothing runs until you turn it on for a Fonso\n",
     "What it does: An automation for checking the install target. It does not run when installed.\n",
     "Updates version 1, installed on your computers\n",
     "Reaches the web: + example.com (GET, HEAD)\n",
@@ -757,7 +757,7 @@ pub(super) const EXISTING_CARD_SECTION: &str = concat!(
     "Install “Catalog fixture”?\n",
     "Package: example--flow-note\n",
     "Version: 3\n",
-    "Runs as: nothing runs until you turn it on for an Alfonso\n",
+    "Runs as: nothing runs until you turn it on for a Fonso\n",
     "What it does: An automation for checking the install target. It does not run when installed.\n",
     "Runs: Every minute\n",
     "Can read: Nothing\n",

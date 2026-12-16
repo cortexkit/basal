@@ -1593,11 +1593,12 @@ author of its versions. Once the agent has moved away the same ops are refused
 `agent_moved` (detail `{agent_id, holder_box}`, where `holder_box` is the
 receiving computer's box id, present only when the release named one) until a
 move back replaces the tombstone. While the agent is archived the same ops are
-refused `agent_archived` (detail `{agent_id, archive_id}`, message "agent
-<agent_id> is archived (<archive_id>); bring the Alfonso back to change its
-flows") until a restore reopens or replaces its flows. Bringing the Alfonso
-(the agent) back means restoring it from the archive file. A freeze held for 6
-hours shows in `diagnostics.findings` as `agent_move_frozen`; an archived
+refused `agent_archived`, with detail `{agent_id, archive_id}`. Its message calls
+the agent a Fonso (a long-lived AI partner): "agent <agent_id> is archived
+(<archive_id>); bring the Fonso back to change its flows". The refusal lasts
+until a restore reopens or replaces its flows. Bringing the Fonso back means
+restoring it from the archive file. A freeze
+held for 6 hours shows in `diagnostics.findings` as `agent_move_frozen`; an archived
 agent does not.
 
 ## Run-log recovery and cutover

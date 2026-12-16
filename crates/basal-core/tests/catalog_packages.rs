@@ -256,9 +256,9 @@ fn catalog_packages_match_basal_intake() {
             .unwrap();
             assert!(
                 section.lines().any(|line| {
-                    line == "Runs as: nothing runs until you turn it on for an Alfonso"
+                    line == "Runs as: nothing runs until you turn it on for a Fonso"
                 }),
-                "{id} v{version} did not review as a per-Alfonso flow: {section}"
+                "{id} v{version} did not review as a per-Fonso flow: {section}"
             );
         }
         println!("{id} {version} {}", hex(&review.code_hash));
@@ -319,8 +319,8 @@ fn memory_keeper_list_package_matches_basal_catalog_intake() {
     assert!(
         section
             .lines()
-            .any(|line| { line == "Runs as: nothing runs until you turn it on for an Alfonso" }),
-        "{package} v{version} did not review as a per-Alfonso flow: {section}"
+            .any(|line| { line == "Runs as: nothing runs until you turn it on for a Fonso" }),
+        "{package} v{version} did not review as a per-Fonso flow: {section}"
     );
     println!("{package} {version} {}", hex(&review.code_hash));
 }

@@ -683,7 +683,7 @@ impl Module {
             Some(Hold::Archived { archive, .. }) => Err(OpError::new(
                 "agent_archived",
                 format!(
-                    "agent {agent} is archived ({archive}); bring the Alfonso back to change its flows"
+                    "agent {agent} is archived ({archive}); bring the Fonso back to change its flows"
                 ),
             )
             .with_detail(Some(json!({"agent_id": agent, "archive_id": archive})))),

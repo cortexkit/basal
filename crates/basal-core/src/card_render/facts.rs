@@ -188,7 +188,7 @@ pub(super) fn reset(facts: &mut Vec<Fact>, has_instances: bool) {
 
 pub(super) fn package_runs_as(facts: &mut Vec<Fact>, catalog_install: bool) {
     let value = if catalog_install {
-        "nothing runs until you turn it on for an Alfonso"
+        "nothing runs until you turn it on for a Fonso"
     } else {
         "This flow runs as each agent whose persona lists it. Agent-scoped grants apply to this agent's own data only."
     };

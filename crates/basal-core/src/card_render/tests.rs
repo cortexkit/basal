@@ -728,11 +728,11 @@ fn install_review_board_reads_name_the_full_granted_audience() {
             Value::Null,
             "Boards of Alba, Basil",
         ),
-        (json!(["$self"]), Value::Null, "This Alfonso's board"),
+        (json!(["$self"]), Value::Null, "This Fonso's board"),
         (
             json!(["$audience"]),
             json!({"kind":"agent","id":"$self"}),
-            "This Alfonso's board",
+            "This Fonso's board",
         ),
         (
             json!(["$audience"]),
@@ -742,12 +742,12 @@ fn install_review_board_reads_name_the_full_granted_audience() {
         (
             json!(["$audience"]),
             json!({"kind":"workspace","id":"work"}),
-            "Boards of any Alfonso in its audience, chosen on each read",
+            "Boards of any Fonso in its audience, chosen on each read",
         ),
         (
             json!(["$audience"]),
             json!({"kind":"global"}),
-            "Boards of any Alfonso in any workspace, chosen on each read",
+            "Boards of any Fonso in any workspace, chosen on each read",
         ),
     ] {
         let mut raw = manifest(1);

@@ -76,7 +76,7 @@ fn assert_archived_refusal(error: crate::ops::OpError, what: &str) {
     assert_eq!(
         error.message,
         format!(
-            "agent {AGENT} is archived ({ARCHIVE_ID}); bring the Alfonso back to change its flows"
+            "agent {AGENT} is archived ({ARCHIVE_ID}); bring the Fonso back to change its flows"
         ),
         "{what}"
     );
