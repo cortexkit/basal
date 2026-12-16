@@ -213,7 +213,8 @@
       const lowerKey = apply(stringToLowerCase, key, []);
       let match = null;
       let matches = 0;
-      for (let i = 0; i < lowerToolNames.length; i++) {
+      // A namespace miss gets no suggestion: the top-level names don't apply there.
+      for (let i = 0; prefix === 'tools.' && i < lowerToolNames.length; i++) {
         const lowerName = lowerToolNames[i];
         if (lowerKey === lowerName || apply(stringEndsWith, lowerKey, ['_' + lowerName])) {
           matches++;
