@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 const MANIFEST: &str = include_str!("../../../templates/board-tidy/manifest.json");
 const SCRIPT: &str = include_str!("../../../templates/board-tidy/flow.js");
-const VERSION: u32 = 5;
+const VERSION: u32 = 7;
 const V1_MANIFEST: &str = include_str!("fixtures/board-tidy-v1/manifest.json");
 const V1_SCRIPT: &str = include_str!("fixtures/board-tidy-v1/flow.js");
 const LEGACY_MANIFEST: &str = include_str!("../../../flows/board-hygiene/manifest.json");
@@ -575,6 +575,20 @@ fn owner_rules_match_v22_wording_and_age_thresholds() {
                 .collect::<Vec<_>>();
             assert_eq!(legacy.len(), 3);
             assert_eq!(current, [legacy[0], legacy[2], legacy[1]]);
+        } else if rule == "wait_ended" {
+            let (instruction, entries) = write["item"]["body"]
+                .as_str()
+                .unwrap()
+                .split_once('\n')
+                .unwrap();
+            assert_eq!(
+                instruction,
+                "Mark each item done, make it active, or point it at what you wait for now."
+            );
+            assert_eq!(
+                prior["body"].as_str().unwrap(),
+                format!("Update each item to done.\n{entries}")
+            );
         } else if matches!(rule, "eta_passed" | "stale_pending") {
             // Planned items have new instructions, but their entry lines stay the same.
             let entries = |body: &Value| {
@@ -635,7 +649,7 @@ fn item_wait_removed_target_updates_the_ended_wait_digest() {
     );
     assert!(body.contains("Re-point the wait at what you now wait for, or mark the item done if it no longer needs it."), "{body}");
     assert!(
-        body.starts_with("For other ended waits, update each item to done."),
+        body.starts_with("For ended waits: Mark each item done, make it active, or point it at what you wait for now. For waits on removed items: "),
         "{body}"
     );
 
@@ -649,12 +663,39 @@ fn item_wait_removed_target_updates_the_ended_wait_digest() {
     assert_eq!(writes[0]["action"], "silent");
     assert_eq!(writes[0]["replace_key"], "board_nudge:ag_test:wait_ended");
     assert_eq!(item_ids(ended), ["removed-wait", "finished-wait"]);
-    assert!(
-        ended["body"]
-            .as_str()
-            .unwrap()
-            .starts_with("Update each item to done.\n")
+    assert!(ended["body"].as_str().unwrap().starts_with(
+        "Mark each item done, make it active, or point it at what you wait for now.\n"
+    ));
+}
+
+#[test]
+fn ended_wait_wakes_every_two_hours_until_the_item_moves() {
+    let blocked = waiting(
+        "ended-wait",
+        NOW - HOUR,
+        json!({"ref":"item:ag_other/finished","ref_state":"terminal",
+            "ref_terminal_at_ms":NOW-30*MIN,"ref_end":"finished"}),
+        None,
     );
+    let mut t = Test::new(vec![board(OWNER, vec![lane("Work", vec![blocked])])]);
+
+    for now in [NOW, NOW + 2 * HOUR, NOW + 4 * HOUR] {
+        assert!(t.run(now - 1).is_empty(), "woke before {now}");
+        let writes = t.run(now);
+        assert_eq!(writes.len(), 1, "expected an ended-wait wake at {now}");
+        assert_eq!(writes[0]["action"], "wake");
+        assert_eq!(writes[0]["replace_key"], "board_nudge:ag_test:wait_ended");
+        assert_eq!(item_ids(digest(&writes, "wait_ended")), ["ended-wait"]);
+    }
+
+    let moved = NOW + 5 * HOUR;
+    t.host.boards.lock().unwrap()[0]["board"]["laneBlocks"][0]["items"][0] =
+        item("ended-wait", "active", moved);
+    let writes = t.run(moved);
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["replace_key"], "board_nudge:ag_test:wait_ended");
+    assert_eq!(writes[0]["withdraw"], true);
+    assert!(t.run(NOW + 6 * HOUR).is_empty());
 }
 
 #[test]
@@ -812,6 +853,50 @@ fn pending_uses_content_age_after_a_date_change() {
             "Start each, or block it on what it waits for (a peer, or an ask for the user). Moving the date doesn't count. If an item is no longer wanted, remove it.\n"
         ));
     }
+}
+
+#[test]
+fn stale_planned_item_without_eta_wakes_daily_after_six_hours() {
+    let day = 24 * HOUR;
+    let mut planned = item("planned", "pending", NOW - MIN);
+    planned["content_changed_at_ms"] = json!(NOW - 6 * HOUR);
+    let mut t = Test::new(vec![board(OWNER, vec![lane("Work", vec![planned])])]);
+
+    for now in [NOW, NOW + day, NOW + 2 * day] {
+        assert!(t.run(now - 1).is_empty(), "woke before {now}");
+        let writes = t.run(now);
+        assert_eq!(writes.len(), 1, "expected a stale-planned wake at {now}");
+        assert_eq!(writes[0]["action"], "wake");
+        assert_eq!(
+            writes[0]["replace_key"],
+            "board_nudge:ag_test:stale_pending"
+        );
+        let stale = digest(&writes, "stale_pending");
+        assert_eq!(item_ids(stale), ["planned"]);
+        assert_eq!(stale["data"]["entries"][0]["since_ms"], NOW - 6 * HOUR);
+    }
+
+    let edited = NOW + 2 * day + HOUR;
+    {
+        let mut boards = t.host.boards.lock().unwrap();
+        let planned = &mut boards[0]["board"]["laneBlocks"][0]["items"][0];
+        planned["text"] = json!("Edited plan");
+        planned["content_changed_at_ms"] = json!(edited);
+    }
+    let writes = t.run(edited);
+    assert_eq!(writes.len(), 1);
+    assert_eq!(
+        writes[0]["replace_key"],
+        "board_nudge:ag_test:stale_pending"
+    );
+    assert_eq!(writes[0]["withdraw"], true);
+    assert!(t.run(edited + 6 * HOUR - 1).is_empty());
+    let writes = t.run(edited + 6 * HOUR);
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["action"], "wake");
+    let stale = digest(&writes, "stale_pending");
+    assert_eq!(item_ids(stale), ["planned"]);
+    assert_eq!(stale["data"]["entries"][0]["since_ms"], edited);
 }
 
 #[test]
