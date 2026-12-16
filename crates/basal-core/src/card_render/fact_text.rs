@@ -112,19 +112,19 @@ pub(super) fn board_reads(manifest: &Value) -> Option<String> {
         .iter()
         .filter_map(Value::as_str)
         .map(|target| match target {
-            "$self" => "this Alfonso",
+            "$self" => "this Fonso",
             "$audience" => match audience["kind"].as_str() {
-                Some("agent") if audience["id"] == "$self" => "this Alfonso",
-                Some("agent") => audience["id"].as_str().unwrap_or("the Alfonso it runs for"),
-                Some("global") => "any Alfonso in any workspace, chosen on each read",
-                _ => "any Alfonso in its audience, chosen on each read",
+                Some("agent") if audience["id"] == "$self" => "this Fonso",
+                Some("agent") => audience["id"].as_str().unwrap_or("the Fonso it runs for"),
+                Some("global") => "any Fonso in any workspace, chosen on each read",
+                _ => "any Fonso in its audience, chosen on each read",
             },
             named => named,
         })
         .collect::<Vec<_>>();
     match names.as_slice() {
         [] => None,
-        ["this Alfonso"] => Some("This Alfonso's board".into()),
+        ["this Fonso"] => Some("This Fonso's board".into()),
         _ => Some(format!("Boards of {}", names.join(", "))),
     }
 }

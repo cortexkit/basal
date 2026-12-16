@@ -92,13 +92,13 @@ fn runs(manifest: &Value, facts: &FlowCardFacts, catalog: &[Value]) -> String {
             words::schedule(schedule, false)
         ))),
         (Some(schedule), true) => {
-            parts.push(words::schedule(schedule, true).replace("each agent", "each Alfonso"));
+            parts.push(words::schedule(schedule, true).replace("each agent", "each Fonso"));
         }
         (None, false) => parts.push(words::capitalized(events)),
         (None, true) => {}
     }
     if manifest["trigger"]["on_create"].as_bool() == Some(true) {
-        let mut created = "When an Alfonso creates an instance".to_owned();
+        let mut created = "When a Fonso creates an instance".to_owned();
         let parameters = manifest["params"]
             .as_object()
             .into_iter()
@@ -205,9 +205,9 @@ fn change_lines(
 fn runs_as(manifest: &Value) -> Option<String> {
     let audience = manifest["audience"].as_object()?;
     let mut value = match audience.get("kind")?.as_str()? {
-        "global" => "Every Alfonso in every workspace (global)".to_owned(),
+        "global" => "Every Fonso in every workspace (global)".to_owned(),
         "workspace" => format!(
-            "Every Alfonso in workspace {}",
+            "Every Fonso in workspace {}",
             audience["id"].as_str().unwrap_or("chosen at setup")
         ),
         "agent" => {
@@ -215,12 +215,12 @@ fn runs_as(manifest: &Value) -> Option<String> {
             if id == "$self" {
                 return None;
             }
-            format!("Alfonso {id}")
+            format!("Fonso {id}")
         }
         _ => return None,
     };
     value.push_str(&format!(
-        "; at most {} Alfonsos per run",
+        "; at most {} Fonsos per run",
         manifest["max_targets"].as_u64().unwrap_or(64)
     ));
     Some(value)
@@ -462,7 +462,7 @@ mod tests {
         let view = render(&manifest, "return 1;", &catalog());
         assert_eq!(
             view["runs"],
-            "When Reader Service sends an item is ready; When an Alfonso creates an instance with settings: Service host, Input folder"
+            "When Reader Service sends an item is ready; When a Fonso creates an instance with settings: Service host, Input folder"
         );
         assert_eq!(
             view["can_read"],
@@ -483,7 +483,7 @@ mod tests {
         );
         assert_eq!(
             view["extra"][0],
-            json!({"label":"Notifies","value":"Wakes this Alfonso"})
+            json!({"label":"Notifies","value":"Wakes this Fonso"})
         );
         assert_eq!(
             view["extra"][1],
@@ -538,7 +538,7 @@ mod tests {
             json!([
                 {"label":"Uses secrets","value":"github provider for api.github.com"},
                 {"label":"Model spend","value":"up to $0.05 per run"},
-                {"label":"Runs as","value":"Every Alfonso in every workspace (global); at most 3 Alfonsos per run"}
+                {"label":"Runs as","value":"Every Fonso in every workspace (global); at most 3 Fonsos per run"}
             ])
         );
         assert_eq!(

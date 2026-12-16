@@ -144,7 +144,7 @@ These settings decide when a new automation can skip the approval card. Changes 
 
 ### `/flow_install/persona`
 
-**Personality automations need no approval.** Whether automations that an Alfonso's personality names may start without asking you first. Values: `allow` or `ask`. Default: `allow`, which skips the card only for versions within the [persona approval limit](../packages.md#persona-approval). Set it to `ask` to review new versions instead. Previously approved versions stay approved.
+**Personality automations need no approval.** Whether automations named by the personality of a Fonso (a long-lived AI partner) may start without asking you first. Values: `allow` or `ask`. Default: `allow`, which skips the card only for versions within the [persona approval limit](../packages.md#persona-approval). Set it to `ask` to review new versions instead. Previously approved versions stay approved.
 
 ### `/flow_install/net_hosts`
 

@@ -308,13 +308,13 @@ pub(super) fn sink(sink: &Sink) -> String {
     format!("{target}{how}{through}")
 }
 
-/// Compact install reviews name the recipient as an Alfonso and lead with
+/// Compact install reviews name the recipient as a Fonso and lead with
 /// whether a digest may wake it. This deliberately leaves the older card row
 /// wording above unchanged.
 pub(super) fn notification(sink: &Sink) -> String {
     let recipient = match sink.agent.as_deref() {
-        None | Some(SELF_AGENT) => "this Alfonso".to_owned(),
-        Some(AUDIENCE_AGENT) => "an Alfonso in its audience".to_owned(),
+        None | Some(SELF_AGENT) => "this Fonso".to_owned(),
+        Some(AUDIENCE_AGENT) => "a Fonso in its audience".to_owned(),
         Some(agent) => agent.to_owned(),
     };
     if sink.delivery.as_deref() == Some("wake") {
@@ -325,12 +325,11 @@ pub(super) fn notification(sink: &Sink) -> String {
         };
         format!("Wakes {recipient}{through}")
     } else {
-        let recipient =
-            if recipient.starts_with("this Alfonso") || recipient.starts_with("an Alfonso") {
-                capitalized(recipient)
-            } else {
-                recipient
-            };
+        let recipient = if recipient.starts_with("this Fonso") || recipient.starts_with("a Fonso") {
+            capitalized(recipient)
+        } else {
+            recipient
+        };
         format!("{recipient}, without waking it")
     }
 }
