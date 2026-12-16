@@ -42,11 +42,7 @@ fn vault_statement_error(failure: WireError, connected_provider: bool) -> Consen
         code.as_str(),
         "invalid_params" | "limit_exceeded" | "not_found" | "secret_setup_incomplete"
     );
-    let (code, retryable) = if matches!(
-        code.as_str(),
-        "secret_home_elsewhere" | "remote_setup_incomplete"
-    ) || connected_provider
-    {
+    let (code, retryable) = if connected_provider {
         provider_statement_code(code, retryable)
     } else {
         (code, retryable)
@@ -62,9 +58,6 @@ fn vault_statement_error(failure: WireError, connected_provider: bool) -> Consen
 fn provider_statement_code(code: String, retryable: bool) -> (String, bool) {
     match code.as_str() {
         "entry_choice_required" => ("secret_vault_choice_required".into(), false),
-        "secret_home_elsewhere" | "remote_setup_incomplete" => {
-            ("secret_card_needs_home".into(), false)
-        }
         _ => (code, retryable),
     }
 }
@@ -1241,12 +1234,11 @@ impl Consent for CoreConsent {
                 _ => return Err(malformed()),
             };
             let (code, retryable) = provider_statement_code(code.into(), retryable);
-            let vault_detail = (code == "secret_card_needs_home").then(|| error.clone());
             return Err(ConsentError::Secret {
                 code,
                 retryable,
                 vault_message: None,
-                vault_detail,
+                vault_detail: None,
             });
         }
         if reply["status"] != "approval_required" {

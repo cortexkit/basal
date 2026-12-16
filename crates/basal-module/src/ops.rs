@@ -221,21 +221,6 @@ fn consent_refusal(error: ConsentError) -> OpError {
             vault_message,
             vault_detail,
         } => {
-            if code == "secret_card_needs_home" {
-                let mut detail = json!({"retryable":false});
-                let mut vault = vault_detail.unwrap_or_else(|| json!({}));
-                if let Some(message) = vault_message {
-                    if !vault.is_object() {
-                        vault = json!({"detail":vault});
-                    }
-                    vault["message"] = json!(message);
-                }
-                if vault != json!({}) {
-                    detail["vault"] = vault;
-                }
-                return OpError::new(&code, "this flow uses saved keys, which only the computer holding your secrets can approve in this release")
-                    .with_detail(Some(detail));
-            }
             let message = match vault_message {
                 Some(message) => format!("the vault refused this flow's key approval: {message}"),
                 None => "vault approval is required before installation".into(),
@@ -1902,9 +1887,7 @@ impl InstallFiler {
                                 &error.code,
                                 matches!(
                                     error.code.as_str(),
-                                    SECRET_CARD_UNSUPPORTED
-                                        | "secret_card_spans_vaults"
-                                        | "secret_card_needs_home"
+                                    SECRET_CARD_UNSUPPORTED | "secret_card_spans_vaults"
                                 ),
                                 false,
                                 !statements.is_empty(),

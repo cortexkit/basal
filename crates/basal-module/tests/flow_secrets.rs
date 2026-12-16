@@ -285,46 +285,38 @@ fn flow_secrets_legacy_with_and_without_member_files() {
 }
 
 #[test]
-fn flow_secrets_needs_home_refusal_preserves_vault_details() {
+fn flow_secrets_home_elsewhere_uses_vault_code_and_message() {
     let vectors: Value = serde_json::from_str(include_str!(
         "../../../test-vectors/vault-secret-home-v1/secret-home-v1.json"
     ))
     .unwrap();
-    for (case, field) in [
-        ("list.refused.remote", "credential"),
-        ("home.refused.unplaceable", "provider"),
-    ] {
-        let body = &vectors["cases"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|v| v["case"] == case)
-            .unwrap()["reply"]["result"]["error"];
-        let fake = Fake::new().with_consent_provider();
-        fake.enqueue(
-            "secret.request_flow_approval",
-            vec![Err(WireError::RefusedDetails {
-                code: body["code"].as_str().unwrap().into(),
-                message: "vault message".into(),
-                detail: body.clone(),
-            })],
-        );
-        let f = fixture(fake.clone());
-        let (_, result) = install_with_reference(&f, field, "openai");
-        let error = result.unwrap_err();
-        assert_eq!(error.code, "secret_card_needs_home");
-        assert_eq!(
-            error.message,
-            "this flow uses saved keys, which only the computer holding your secrets can approve in this release"
-        );
-        let mut detail = body.clone();
-        detail["message"] = json!("vault message");
-        assert_eq!(
-            error.detail,
-            Some(json!({"retryable":false,"vault":detail}))
-        );
-        assert!(fake.install_requests().is_empty());
-    }
+    let body = vectors["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["case"] == "list.refused.remote")
+        .unwrap()["reply"]["result"]["error"]
+        .clone();
+    assert_eq!(body["code"], "secret_home_elsewhere");
+    let fake = Fake::new().with_consent_provider();
+    fake.enqueue(
+        "secret.request_flow_approval",
+        vec![Err(WireError::RefusedDetails {
+            code: "secret_home_elsewhere".into(),
+            message: "vault message".into(),
+            detail: body.clone(),
+        })],
+    );
+    let f = fixture(fake.clone());
+    let (_, result) = install_with_reference(&f, "credential", "openai");
+    let error = result.unwrap_err();
+    assert_eq!(error.code, "secret_home_elsewhere");
+    assert_eq!(
+        error.message,
+        "the vault refused this flow's key approval: vault message"
+    );
+    assert_eq!(error.detail, Some(json!({"retryable":true,"vault":body})));
+    assert!(fake.install_requests().is_empty());
 }
 
 fn approve(f: &SecretFixture, fake: &Fake, version: u32) {
