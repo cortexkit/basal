@@ -546,6 +546,78 @@ fn catalog_install_approval_supersedes_a_pending_card_on_new_ensure() {
         .unwrap();
 }
 
+#[test]
+fn catalog_install_approval_records_real_handler_replies() {
+    // A board-tidy package (own board, `$self` digest) ensures without a card.
+    let f = Fixture::new();
+    install(&f, bound_manifest(1), "return 1;");
+    let ensured = ensure_sample(&f, "ensure-catalog-install.json", 1).unwrap();
+    assert_eq!(ensured["state"], "ensured");
+    assert_eq!(ensured["approval"], json!({"kind":"catalog_install"}));
+    assert_eq!(ensured["version"], 1);
+    let flow = ensured["flow_id"].as_str().unwrap().to_owned();
+    assert_eq!(count(&f.module, "catalog_copy_cards"), 0);
+    catalog_install_serving(&f.module, &flow, 1);
+    next_copy_event(
+        &f.module,
+        json!({"flow_id":flow,"package":ID,"agent_id":AGENT,
+        "state":"ensured","version":1,"seq":ensured["seq"]}),
+        Some("flow-copy-changed-catalog-install.json"),
+    );
+
+    // A pending card is superseded once a newer bounded generation ensures.
+    let f = Fixture::new();
+    let mut m = bound_manifest(1);
+    m["audience"] = json!({"kind":"agent","id":AGENT});
+    install(&f, m, "return 1;");
+    let pending = ensure(&f.module, ensure_params(1)).unwrap();
+    assert_eq!(pending["state"], "pending");
+    let flow = pending["flow_id"].as_str().unwrap().to_owned();
+    let old = pending["card_id"].as_str().unwrap().to_owned();
+    next_copy_event(
+        &f.module,
+        json!({"flow_id":flow,"package":ID,"agent_id":AGENT,
+        "state":"pending","card_id":old,"seq":pending["seq"]}),
+        None,
+    );
+    f.generation(
+        2,
+        vec![f.version(NAME, "2.0.0", bound_manifest(2), "return 2;")],
+    );
+    f.apply().unwrap();
+    // Generation processing may already have reserved the replacement card and
+    // emitted its pending event; publish any such events so only the ensured
+    // event below remains.
+    for event in copy_bus_events(&f.module) {
+        f.module.rt.bus_event_published(&event).unwrap();
+    }
+    let replaced =
+        ensure_sample(&f, "ensure-catalog-install-replaced-pending.json", 2).unwrap();
+    assert_eq!(replaced["state"], "ensured");
+    assert_eq!(replaced["approval"], json!({"kind":"catalog_install"}));
+    assert_eq!(replaced["version"], 2);
+    assert_eq!(read_state(&f.module, &old).0, "superseded");
+    catalog_install_serving(&f.module, &flow, 2);
+    next_copy_event(
+        &f.module,
+        json!({"flow_id":flow,"package":ID,"agent_id":AGENT,
+        "state":"ensured","version":2,"seq":replaced["seq"]}),
+        Some("flow-copy-changed-catalog-install-replaced-pending.json"),
+    );
+
+    // The same package with one net host stays on the card path.
+    let f = Fixture::new();
+    let mut m = bound_manifest(1);
+    m["net"] = json!({"fetch":[{"host":"api.example.com"}]});
+    install(&f, m, "return 1;");
+    let pending = ensure_sample(&f, "ensure-out-of-bound-pending.json", 1).unwrap();
+    assert_eq!(pending["state"], "pending");
+    assert!(pending["approval"].is_null());
+    let card = pending["card_id"].as_str().unwrap().to_owned();
+    assert_eq!(read_state(&f.module, &card).0, "pending");
+    assert_eq!(count(&f.module, "catalog_copy_cards"), 1);
+}
+
 fn record_as_answer(record: &Value) -> InstallAnswer {
     InstallAnswer {
         kind: InstallKind::Flow,
