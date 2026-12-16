@@ -8,7 +8,7 @@ use std::{
 use basal_host::catalog_consumer::{map_name, sha256};
 use serde_json::{Value, json};
 
-const BUILT_INS: [&str; 8] = [
+const BUILT_INS: [&str; 9] = [
     "remind-at",
     "watch-file",
     "watch-git",
@@ -17,6 +17,7 @@ const BUILT_INS: [&str; 8] = [
     "github-repo-events",
     "github-ci-watch",
     "board-tidy",
+    "daily-check-in",
 ];
 pub const REPO_URL: &str = "https://github.com/cortexkit/basal";
 

@@ -58,6 +58,7 @@ fn mock_catalog() -> MockCatalog {
         ("plexus", "github_read", OpKind::Query),
         ("plexus", "github_watch", OpKind::Mutate),
         ("prefrontal", "board.read", OpKind::Query),
+        ("prefrontal", "board.reports_check_in", OpKind::Query),
         ("prefrontal", "board.waits_on_me", OpKind::Query),
         ("prefrontal", "work.unsettled", OpKind::Query),
     ] {
@@ -155,6 +156,7 @@ fn catalog_packages_match_basal_intake() {
         ("github-repo-events", true),
         ("github-ci-watch", true),
         ("board-tidy", false),
+        ("daily-check-in", true),
     ];
     assert_eq!(fs::read_dir(&out).unwrap().count(), packages.len());
     for (flow_name, is_template) in packages {
