@@ -48,9 +48,18 @@ struct StopRequest {
 pub(super) struct Sessions {
     live: BTreeMap<String, Arc<Work>>,
     requests: BTreeMap<(SessionKey, String), Arc<StopRequest>>,
+    #[cfg(test)]
+    stop_reported: Option<mpsc::Sender<mpsc::Sender<()>>>,
 }
 
 impl Sessions {
+    #[cfg(test)]
+    pub(super) fn pause_after_next_stop_report(&mut self) -> mpsc::Receiver<mpsc::Sender<()>> {
+        let (reported, observed) = mpsc::channel();
+        self.stop_reported = Some(reported);
+        observed
+    }
+
     fn request(&mut self, session: SessionKey, id: String) -> Arc<StopRequest> {
         let started = Instant::now();
         self.requests
@@ -189,10 +198,23 @@ impl Codemode {
                 let (send, receive) = mpsc::sync_channel(1);
                 let worker_id = id.clone();
                 let worker_work = work.clone();
+                #[cfg(test)]
+                let reported = self.sessions.lock().unwrap().stop_reported.take();
                 let launched = std::thread::Builder::new()
                     .name("codemode-session-stop".into())
                     .spawn(move || {
-                        let _ = send.send(codemode.stop_program(&worker_id, &worker_work));
+                        let result = codemode.stop_program(&worker_id, &worker_work);
+                        // The caller can close the SQLite store as soon as it receives
+                        // the result, before this detached thread exits.
+                        drop(codemode);
+                        let _ = send.send(result);
+                        #[cfg(test)]
+                        if let Some(reported) = reported {
+                            let (resume, paused) = mpsc::channel();
+                            if reported.send(resume).is_ok() {
+                                let _ = paused.recv();
+                            }
+                        }
                     });
                 (id, work, launched.ok().map(|_| receive))
             })
