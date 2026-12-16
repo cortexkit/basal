@@ -322,6 +322,11 @@ fn stop_session_stops_an_admission_wait_without_recording_it() {
     let (store, clock, codemode, mut context, root) = late_fixture();
     stamp(&mut context, false);
     seed_running(&store, &clock, "agent", 2);
+    let stop_reported = codemode
+        .sessions
+        .lock()
+        .unwrap()
+        .pause_after_next_stop_report();
     let waiting = codemode.admission_changes.observe_wait();
     std::thread::scope(|threads| {
         let (send, reply) = mpsc::channel();
@@ -349,6 +354,14 @@ fn stop_session_stops_an_admission_wait_without_recording_it() {
         );
     });
     assert_no_admission(&store, &run_id("agent", "stopped"), "stopped");
-    drop((codemode, store));
+    let resume_stop_worker = stop_reported.recv_timeout(GUARD).unwrap();
+    drop(codemode);
+    assert_eq!(
+        Arc::strong_count(&store),
+        1,
+        "stop worker retained the store after confirming cancellation"
+    );
+    drop(store);
     std::fs::remove_dir_all(root).unwrap();
+    drop(resume_stop_worker);
 }
