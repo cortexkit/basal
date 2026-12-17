@@ -801,6 +801,7 @@ fn unavailable_names_are_checked_and_collisions_drop_every_claim() {
         tools: names.iter().map(|name| (*name).into()).collect(),
         reason: RefusalReason::CatalogUnreadable,
         problem: "provider catalog refused".into(),
+        detail: None,
         refusal: None,
     };
     let gaps = [

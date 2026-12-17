@@ -1074,8 +1074,12 @@ pub fn admit_tool(
         let mut warnings: Vec<Value> = gaps
             .iter()
             .map(|gap| {
-                json!({"code":"tools_unavailable","module":gap.module,"reason":gap.reason.code(),
-                    "tools":gap.tools,"message":gap.message()})
+                let mut warning = json!({"code":"tools_unavailable","module":gap.module,"reason":gap.reason.code(),
+                    "tools":gap.tools,"message":gap.message()});
+                if let Some(detail) = &gap.detail {
+                    warning["detail"] = detail.clone();
+                }
+                warning
             })
             .collect();
         warnings.extend(catalog.warnings);

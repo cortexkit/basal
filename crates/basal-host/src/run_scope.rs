@@ -269,6 +269,8 @@ pub struct CatalogGap {
     pub tools: Vec<String>,
     /// Plain-language detail, such as the read error or the failing check.
     pub problem: String,
+    /// Bounded provider detail for an unreadable catalog, when supplied.
+    pub detail: Option<Value>,
     /// For `RunUnsupported`, the refusal as the daemon sent it, which a call
     /// to any of `tools` rejects with. `None` for every other reason.
     pub refusal: Option<ProviderRefusal>,
@@ -411,10 +413,19 @@ fn codemode_served<'a>(
         } else {
             ""
         };
+        let reason = match error {
+            WireError::RefusedDetails { detail, .. } => detail
+                .get("reason")
+                .and_then(Value::as_str)
+                .filter(|reason| reason.len() <= 128 && !reason.chars().any(char::is_control))
+                .map(|reason| format!(" (reason: {reason})"))
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
         (
             RefusalReason::CatalogUnreadable,
             format!(
-                "its tool.catalog could not be read for this run: {}{hint}",
+                "its tool.catalog could not be read for this run: {}{hint}{reason}",
                 catalog_read_error(error)
             ),
         )
@@ -472,6 +483,7 @@ fn add_gap(
             module: entry.module.clone(),
             tools: vec![entry.tool.clone()],
             problem,
+            detail: None,
             refusal: None,
         }),
     }
@@ -621,6 +633,19 @@ pub fn catalog_from_snapshot(
         .map(|(module, _)| module.clone())
         .collect();
     for (module, reason, problem) in &failed {
+        let detail = answers
+            .get(*module)
+            .and_then(|answer| answer.as_ref().err())
+            .and_then(|error| match error {
+                WireError::RefusedDetails { detail, .. }
+                    if *reason == RefusalReason::CatalogUnreadable
+                        && detail.is_object()
+                        && detail.to_string().len() <= 1024 =>
+                {
+                    Some(detail.clone())
+                }
+                _ => None,
+            });
         let refusal = answers
             .get(*module)
             .and_then(|answer| answer.as_ref().err())
@@ -635,6 +660,7 @@ pub fn catalog_from_snapshot(
                 .map(|entry| entry.tool.clone())
                 .collect(),
             problem: problem.clone(),
+            detail,
             refusal,
         });
     }
@@ -1465,6 +1491,48 @@ mod call_mode_tests {
                 gap(&resolved).message(),
                 "codemode can't use mock_read from provider mock: its tool.catalog could not be read for this run: refused (invalid_request): broca does not serve this route target"
             );
+        }
+    }
+
+    #[test]
+    fn catalog_refusal_details_are_bounded_without_changing_the_object() {
+        for (detail, kept, suffix) in [
+            (
+                json!({"reason":"parent_pending","extra":[1,2]}),
+                true,
+                " (reason: parent_pending)",
+            ),
+            (json!({"padding":"x".repeat(1010)}), true, ""),
+            (json!({"padding":"x".repeat(1011)}), false, ""),
+            (json!({"reason":"x".repeat(128)}), true, "reason"),
+            (json!({"reason":"x".repeat(129)}), true, ""),
+            (json!({"reason":"bad\nreason"}), true, ""),
+            (json!({"reason":42}), true, ""),
+            (json!(["not an object"]), false, ""),
+        ] {
+            let provider = Provider::answering(Err(WireError::RefusedDetails {
+                code: "codemode_chat_unavailable".into(),
+                message: "unavailable".into(),
+                detail: detail.clone(),
+            }));
+            let resolved = resolve(
+                &provider,
+                &daemon(&[CALL_MODES_CAPABILITY]),
+                &[entry("read")],
+            );
+            let dropped = gap(&resolved);
+            assert_eq!(dropped.detail, kept.then_some(detail));
+            let message = dropped.message();
+            if suffix == "reason" {
+                assert!(message.ends_with(&format!(" (reason: {})", "x".repeat(128))));
+            } else {
+                assert_eq!(
+                    message,
+                    format!(
+                        "codemode can't use mock_read from provider mock: its tool.catalog could not be read for this run: refused (codemode_chat_unavailable): unavailable{suffix}"
+                    )
+                );
+            }
         }
     }
 

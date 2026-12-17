@@ -69,6 +69,7 @@ struct Core {
     held_provider: AtomicBool,
     tool_result: Mutex<Option<Value>>,
     unreadable_catalog: Mutex<Option<String>>,
+    catalog_refusal: Mutex<Option<WireError>>,
     extra_entries: Mutex<Vec<basal_host::run_scope::CatalogEntry>>,
     consent_provider: AtomicBool,
     onward_keys: Mutex<Vec<String>>,
@@ -507,6 +508,11 @@ impl Transport for Core {
             .lock()
             .unwrap()
             .push(identity.clone());
+        if name == "tool.catalog"
+            && let Some(error) = self.catalog_refusal.lock().unwrap().clone()
+        {
+            return Err(error);
+        }
         if self.unreadable_catalog.lock().unwrap().as_deref() == Some(module) {
             // A permanent refusal, which retrying the run does not change.
             return Err(WireError::Refused {
@@ -2083,6 +2089,34 @@ fn catalog_warnings_for_an_untouched_provider_stay_in_run_diagnostics() {
 }
 
 #[test]
+fn catalog_refusal_detail_reaches_warning_and_program() {
+    let rig = rig("catalog-refusal-detail", false);
+    *rig.core.catalog_refusal.lock().unwrap() = Some(WireError::RefusedDetails {
+        code: "codemode_chat_unavailable".into(),
+        message: "provider catalog refused".into(),
+        detail: json!({"reason":"parent_pending"}),
+    });
+    let result = call(
+        &rig,
+        "catalog-refusal-detail",
+        "try { await tools.echo({}); } catch (error) { return error.message; }",
+        Duration::from_secs(10),
+    );
+    let message = "codemode can't use echo from provider mock: its tool.catalog could not be read for this run: refused (codemode_chat_unavailable): provider catalog refused (reason: parent_pending)";
+    assert_eq!(result["structuredContent"]["value"], message);
+    let expected = json!({"code":"tools_unavailable","module":"mock","reason":"catalog_unreadable",
+        "tools":["echo"],"message":message,"detail":{"reason":"parent_pending"}});
+    assert_eq!(result["structuredContent"]["warnings"], json!([expected]));
+    assert_eq!(recorded_warnings(&rig, &result), vec![expected]);
+    assert!(
+        result["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(message)
+    );
+}
+
+#[test]
 fn an_unreadable_provider_catalog_drops_its_tools_and_the_run_still_starts() {
     let rig = rig("legacy-format-unreadable", false);
     *rig.core.unreadable_catalog.lock().unwrap() = Some("mock".into());
@@ -2118,6 +2152,7 @@ fn an_unreadable_provider_catalog_drops_its_tools_and_the_run_still_starts() {
     );
     assert_eq!(warnings[0]["module"], "mock");
     assert_eq!(warnings[0]["tools"], json!(["echo"]));
+    assert!(warnings[0].get("detail").is_none());
     // The provider refused the read permanently, so the warning does not
     // suggest retrying the run.
     let message = warnings[0]["message"].as_str().unwrap();
