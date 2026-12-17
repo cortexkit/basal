@@ -26,6 +26,7 @@ mod persona_admission;
 
 #[path = "catalog_copies.rs"]
 pub(crate) mod catalog_copies;
+pub use catalog_copies::CatalogEnsureOptions;
 
 #[cfg(test)]
 #[path = "package_persona_tests.rs"]
@@ -40,6 +41,12 @@ pub enum PackageError {
     InvalidField {
         field: &'static str,
         message: &'static str,
+    },
+    CatalogCopyRequired,
+    CatalogCopyNotCovered {
+        reason: &'static str,
+        package: String,
+        version: Option<u32>,
     },
     CatalogFirstUseRefused(String),
     TemplateMoved {

@@ -70,8 +70,7 @@ fn ensure(rt: &Runtime, generation: i64) -> std::result::Result<Value, PackageEr
         PACKAGE,
         AGENT,
         generation,
-        false,
-        false,
+        Default::default(),
     )
 }
 

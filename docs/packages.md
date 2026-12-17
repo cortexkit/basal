@@ -335,10 +335,11 @@ A refused call records no generation.
 
 Only prefrontal, the agent-management module, may ensure catalog copies. The
 daemon must attest that caller. Use the Basal package id and omit both `version`
-and `persona`:
+and `persona`. `require_covered` is an optional boolean for catalog copies
+only; sending it on a non-catalog ensure returns `invalid_request`.
 
 ```json
-{"package":"string","agent_id":"string","generation":"integer"}
+{"package":"string","agent_id":"string","generation":"integer","require_covered?":"boolean"}
 ```
 
 The reply always has the copy's derived `flow_id`, the request's `generation`,
@@ -347,7 +348,7 @@ and a `state`. The other fields are flat and omitted when absent:
 | State | Other field | Meaning |
 | --- | --- | --- |
 | `pending` | `card_id` | A first-use card is reserved for the agent named by `agent_id`. No copy can run yet. |
-| `ensured` | `version` | The copy is authorized at this version. |
+| `ensured` | `version`, `approval` when covered, `params` when applicable | The copy is authorized at this version. |
 | `declined` | `card_id` | The first-use card was declined. No copy can run. |
 | `not_installed` | — | The flow is not in the local catalog install closure. |
 
@@ -356,13 +357,37 @@ Every state records the generation of a new ensure. If an ensure answered
 does not change a cached `pending` reply: use a higher generation to see
 `ensured`. A first-use decline is returned for the generation that reserved
 the card and for lower ensure generations. A higher generation after the
-decline requests a fresh card. Catalog copies always require their own card,
-regardless of persona or automatic install settings.
+decline requests a fresh card. When the catalog install approval covers the
+copy, it serves without a separate card and the reply includes
+`"approval":{"kind":"catalog_install"}`. Otherwise, omitting `require_covered`
+or sending `false` keeps the normal first-use card behavior.
+
+With `require_covered: true`, a covered or already serving copy returns the
+same `ensured` reply it normally would, including its `seq` and any resolved
+settings in `params`. A previously consumed generation replays an `ensured`
+reply unchanged; a generation that would replay another state instead returns
+`generation_conflict`. With a new generation, if the copy needs to be served
+but is not covered, Basal refuses with `catalog_copy_not_covered`. Its `detail`
+includes `package` (the Basal package id), `version` (when installed), and the
+first applicable `reason` in this order:
+
+| Reason | Meaning |
+| --- | --- |
+| `not_installed` | No catalog version is installed. |
+| `revoked` | The installed or previously approved version has been revoked. |
+| `secrets` | The installed manifest declares secrets. |
+| `connect_ref` | The install carries a connection reference selected at install time. |
+| `bound` | The flow is not limited to the agent's own scope. |
+| `template` | The template settings cannot be resolved by ensure (`package_has_params` without the flag). |
+
+This refusal creates no intent, card, event, or catalog-use report. It leaves
+any already pending card and intent in place. The same generation can be
+retried, with or without the flag.
 
 Catalog ensure refuses `invalid_params` naming `version` or `persona` when
 either is sent. A registered non-catalog package still requires `version`.
-While the package is installed, revocation of the installed or approved
-version is refused with `version_revoked` on a new ensure. A first-use copy
+Without the flag, while the package is installed, revocation of the installed
+or approved version is refused with `version_revoked` on a new ensure. A first-use copy
 that needs a provider secret is refused with `connect_ref_required` until the
 install target can supply the connection reference. `instance_id_conflict`
 means the derived id is occupied by an unrelated flow or package. Basal checks

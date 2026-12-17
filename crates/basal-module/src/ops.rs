@@ -52,7 +52,8 @@ use basal_core::cards::{Filing, FilingAttempt};
 use basal_core::install_policy::PersonaIntake;
 use basal_core::manifest::{Audience, Manifest, ManifestError, duration_ms};
 use basal_core::packages::{
-    CatalogPinState, InstanceMaker, PackageError, PackageReconciler, PackageRegistrar,
+    CatalogEnsureOptions, CatalogPinState, InstanceMaker, PackageError, PackageReconciler,
+    PackageRegistrar,
 };
 use basal_core::persona::{Persona, PersonaSource, PersonaStatus};
 use basal_core::{Actor, CoreError, InstallError, InstallRequest, Resolution};
@@ -1021,6 +1022,9 @@ impl Module {
                 let sent_persona = params.get("persona").is_some();
                 let (reconciler, p) = (|| {
                     let reconciler = reconciler()?;
+                    if params.get("require_covered").is_some() {
+                        return Err(self.package_error(PackageError::CatalogCopyRequired));
+                    }
                     let p: Ensure = serde_json::from_value(params).map_err(invalid_params)?;
                     self.rt
                         .check_package_instance_owner(reconciler, &p.package)
@@ -1072,6 +1076,8 @@ impl Module {
             package: String,
             agent_id: String,
             generation: i64,
+            #[serde(default)]
+            require_covered: bool,
         }
         // Check presence without decoding either field: catalog ensure does
         // not take them, and agent resolution precedes those refusals.
@@ -1081,6 +1087,7 @@ impl Module {
                 fields.remove("persona").is_some(),
             )
         });
+        let has_require_covered = params.get("require_covered").is_some();
         let p: Params = serde_json::from_value(params).map_err(invalid_params)?;
         self.rt
             .check_package_instance_owner(PackageReconciler::Core, &p.package)
@@ -1093,8 +1100,11 @@ impl Module {
                 &p.package,
                 &p.agent_id,
                 p.generation,
-                has_version,
-                has_persona,
+                CatalogEnsureOptions {
+                    has_version,
+                    has_persona,
+                    require_covered: has_require_covered.then_some(p.require_covered),
+                },
             )
             .map_err(|e| self.package_error(e))?;
         if reply["state"] == "pending" {
@@ -1154,6 +1164,26 @@ impl Module {
             PackageError::Store(e) => self.core_error(e),
             PackageError::InvalidField { field, message } => {
                 invalid_params(message).with_detail(Some(json!({"field":field})))
+            }
+            PackageError::CatalogCopyRequired => OpError::new(
+                "invalid_request",
+                "require_covered is only accepted for catalog copies",
+            )
+            .with_detail(Some(json!({"field":"require_covered"}))),
+            PackageError::CatalogCopyNotCovered {
+                reason,
+                package,
+                version,
+            } => {
+                let mut detail = json!({"reason":reason,"package":package});
+                if let Some(version) = version {
+                    detail["version"] = json!(version);
+                }
+                OpError::new(
+                    "catalog_copy_not_covered",
+                    "the catalog install approval does not cover this copy",
+                )
+                .with_detail(Some(detail))
             }
             PackageError::CatalogFirstUseRefused(code) if code == SECRET_CARD_UNSUPPORTED => {
                 secret_card_unsupported()

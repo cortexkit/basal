@@ -10,7 +10,7 @@ use crate::classify_cost::{self, ToolPolicies, ToolPolicy};
 use crate::grant_growth::{self, GrantVersion, Growth};
 use crate::manifest::{IntakeKind, ManifestError};
 use crate::packages::RegistrationIntake;
-use crate::persona::{OpKinds, OpObservation};
+use crate::persona::{BoundViolation, OpKinds, OpObservation};
 use crate::{CoreError, InstallError, Manifest, Runtime, install, packages};
 
 #[derive(Debug)]
@@ -276,13 +276,38 @@ pub(crate) fn catalog_install_approval(
     };
     let manifest =
         Manifest::parse_stored(&manifest).map_err(|error| CoreError::Corrupt(error.to_string()))?;
+    let reason = catalog_install_uncovered_reason(
+        conn,
+        package,
+        version,
+        &manifest,
+        &kinds,
+        false,
+        crate::persona::persona_bound,
+    )?;
+    Ok(reason.is_none().then_some(manifest))
+}
+
+/// Check the grants of a version already selected from the catalog store.
+pub(crate) fn catalog_install_uncovered_reason(
+    conn: &Connection,
+    package: &str,
+    version: u32,
+    manifest: &Manifest,
+    kinds: &str,
+    has_connect_refs: bool,
+    check_bound: impl FnOnce(&Manifest, &OpKinds) -> Result<(), BoundViolation>,
+) -> crate::Result<Option<&'static str>> {
     if manifest.secrets.is_some() {
-        return Ok(None);
+        return Ok(Some("secrets"));
     }
-    let observed = Observations::load(conn, package, version, &kinds)?;
-    Ok(crate::persona::persona_bound(&manifest, &observed.kinds)
-        .is_ok()
-        .then_some(manifest))
+    if has_connect_refs {
+        return Ok(Some("connect_ref"));
+    }
+    let observed = Observations::load(conn, package, version, kinds)?;
+    Ok(check_bound(manifest, &observed.kinds)
+        .is_err()
+        .then_some("bound"))
 }
 
 pub(crate) fn owns(conn: &Connection, package: &str) -> rusqlite::Result<bool> {

@@ -24,6 +24,13 @@ type EnsureResult<T> = Result<T, PackageError>;
 // Keep its sequence in the reply cache, but never send this internal field.
 const CACHED_DECLINE: &str = "_decline";
 
+#[derive(Default)]
+pub struct CatalogEnsureOptions {
+    pub has_version: bool,
+    pub has_persona: bool,
+    pub require_covered: Option<bool>,
+}
+
 impl Runtime {
     pub fn catalog_owns_package(&self, package: &str) -> crate::Result<bool> {
         self.store()
@@ -36,8 +43,7 @@ impl Runtime {
         package: &str,
         agent: &str,
         generation: i64,
-        has_version: bool,
-        has_persona: bool,
+        options: CatalogEnsureOptions,
     ) -> EnsureResult<Value> {
         self.check_package_instance_owner(caller, package)?;
         if !matches!(caller, PackageReconciler::Core) {
@@ -60,25 +66,27 @@ impl Runtime {
                     Err(_) => return Err(refused(basal_host::catalog::AGENT_REGISTRY_UNAVAILABLE)),
                 }
             }
-            if has_version {
+            if options.has_version {
                 return Err(invalid("version", "catalog ensure must omit version"));
             }
             if is_registered(tx, package)? {
+                if options.require_covered.is_some() {
+                    return Err(PackageError::CatalogCopyRequired);
+                }
                 return Err(invalid("version", "non-catalog ensure requires version"));
             }
-            if has_persona {
+            if options.has_persona {
                 return Err(invalid("persona", "catalog ensure must omit persona"));
             }
             if generation < 0 {
                 return Err(invalid("generation", "generation must be nonnegative"));
             }
-            let id = instance_id(package, agent);
             ensure_copy(
                 tx,
-                &id,
                 package,
                 agent,
                 generation,
+                options.require_covered.unwrap_or_default(),
                 self.config().clock.now_ms(),
                 &self.config().schedule,
             )
@@ -283,13 +291,16 @@ struct Installed {
     manifest: String,
     revoked: bool,
     has_connect_ref: bool,
+    has_connect_refs: bool,
+    op_kinds: String,
 }
 
 impl Installed {
     fn read(conn: &Connection, package: &str) -> rusqlite::Result<Option<Self>> {
         conn.query_row(
             "SELECT version,code_hash,manifest,revoked_at IS NOT NULL,
-                    json_type(connect_refs) IS 'text' AND json_extract(connect_refs,'$') <> ''
+                    json_type(connect_refs) IS 'text' AND json_extract(connect_refs,'$') <> '',
+                    connect_refs IS NOT NULL,op_kinds
              FROM catalog_installs
              WHERE package=?1 AND installed=1",
             [package],
@@ -300,6 +311,8 @@ impl Installed {
                     manifest: r.get(2)?,
                     revoked: r.get(3)?,
                     has_connect_ref: r.get(4)?,
+                    has_connect_refs: r.get(5)?,
+                    op_kinds: r.get(6)?,
                 })
             },
         )
@@ -819,13 +832,15 @@ fn record_intent(
 
 fn ensure_copy(
     tx: &Transaction<'_>,
-    id: &str,
     package: &str,
     agent: &str,
     generation: i64,
+    require_covered: bool,
     now: i64,
     schedule: &SchedulerConfig,
 ) -> EnsureResult<Value> {
+    let id = instance_id(package, agent);
+    let id = id.as_str();
     let intent = CopyIntent::read(tx, package, agent)?;
     if let Some(reply) = replay(
         tx,
@@ -836,16 +851,32 @@ fn ensure_copy(
         "ensure",
         intent.declined.as_ref(),
     )? {
+        // A flagless ensure may have consumed this generation without serving.
+        if require_covered && reply["state"] != "ensured" {
+            return Err(refused("generation_conflict"));
+        }
         return Ok(reply);
     }
     let installed = Installed::read(tx, package)?;
+    let not_covered = |reason| PackageError::CatalogCopyNotCovered {
+        reason,
+        package: package.to_owned(),
+        version: installed.as_ref().map(|target| target.version),
+    };
+    if require_covered && installed.is_none() {
+        return Err(not_covered("not_installed"));
+    }
     if let Some(target) = &installed {
         let approved_revoked: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM catalog_installs WHERE package=?1 AND version=?2 AND revoked_at IS NOT NULL)",
             params![package, intent.version], |r| r.get(0),
         )?;
         if target.revoked || approved_revoked {
-            return Err(refused("version_revoked"));
+            return Err(if require_covered {
+                not_covered("revoked")
+            } else {
+                refused("version_revoked")
+            });
         }
     }
 
@@ -870,13 +901,34 @@ fn ensure_copy(
                 .map_err(|error| CoreError::Corrupt(error.to_string()))
         })
         .transpose()?;
+    // Check install coverage before any copy writes and before template
+    // eligibility, which is the last reason a covered install can be refused.
+    if require_covered
+        && active_version.is_none()
+        && let (Some(target), Some(manifest)) = (&installed, &target_manifest)
+        && let Some(reason) = catalog_consumer::catalog_install_uncovered_reason(
+            tx,
+            package,
+            target.version,
+            manifest,
+            &target.op_kinds,
+            target.has_connect_refs,
+            crate::persona::persona_grants_bound,
+        )?
+    {
+        return Err(not_covered(reason));
+    }
     if active_version.is_none()
         && crate::catalog_templates::has_history(tx, package)?
         && !target_manifest
             .as_ref()
             .is_some_and(crate::templates::ensure_template_eligible)
     {
-        return Err(refused("package_has_params"));
+        return Err(if require_covered {
+            not_covered("template")
+        } else {
+            refused("package_has_params")
+        });
     }
     let mut reply = match (installed, active_version) {
         (None, _) => {
@@ -910,21 +962,26 @@ fn ensure_copy(
             reply
         }
         (Some(target), None) => {
-            let covered = catalog_consumer::catalog_install_approval(
-                tx,
-                package,
-                target.version,
-                &target.hash,
-            )?;
-            if covered.is_none() {
-                if let Some(code) = intent.first_use_code.filter(|_| intent.on) {
-                    return Err(PackageError::CatalogFirstUseRefused(code));
+            let covered = if require_covered {
+                Some(target_manifest.expect("an installed target has a manifest"))
+            } else {
+                let covered = catalog_consumer::catalog_install_approval(
+                    tx,
+                    package,
+                    target.version,
+                    &target.hash,
+                )?;
+                if covered.is_none() {
+                    if let Some(code) = intent.first_use_code.filter(|_| intent.on) {
+                        return Err(PackageError::CatalogFirstUseRefused(code));
+                    }
+                    let manifest = target_manifest.expect("an installed target has a manifest");
+                    if manifest.has_provider_secrets() && !target.has_connect_ref {
+                        return Err(refused("connect_ref_required"));
+                    }
                 }
-                let manifest = target_manifest.expect("an installed target has a manifest");
-                if manifest.has_provider_secrets() && !target.has_connect_ref {
-                    return Err(refused("connect_ref_required"));
-                }
-            }
+                covered
+            };
             check_instance_id(tx, id, package, agent)?;
             let prepared = covered
                 .map(|manifest| catalog_copy_cards::prepare_params(tx, id, manifest, now))

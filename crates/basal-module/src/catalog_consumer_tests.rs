@@ -2566,7 +2566,10 @@ fn handler_sample(f: &Fixture, method: &str, params: Value) -> Value {
 }
 
 fn ensure_sample(f: &Fixture, name: &str, generation: i64) -> OpResult {
-    let params = ensure_params(generation);
+    ensure_sample_with_params(f, name, ensure_params(generation))
+}
+
+fn ensure_sample_with_params(f: &Fixture, name: &str, params: Value) -> OpResult {
     let result = ensure(&f.module, params.clone());
     let response = match &result {
         Ok(value) => json!({"result":value}),

@@ -816,6 +816,225 @@ fn catalog_install_approval_records_real_handler_replies() {
     assert_eq!(count(&f.module, "catalog_copy_cards"), 1);
 }
 
+fn require_covered_params(generation: i64) -> Value {
+    let mut params = ensure_params(generation);
+    params["require_covered"] = json!(true);
+    params
+}
+
+fn require_covered_sample(f: &Fixture, name: &str) -> OpResult {
+    let result = ensure_sample_with_params(f, name, require_covered_params(1));
+    if std::env::var_os("BASAL_RECORD_CATALOG_VECTORS").is_none() {
+        vector_checksum("catalog-flows-v1", name);
+    }
+    result
+}
+
+fn copy_row_counts(module: &Module) -> [i64; 5] {
+    module
+        .rt
+        .store()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT (SELECT count(*) FROM catalog_copies),
+                    (SELECT count(*) FROM catalog_copy_cards),
+                    (SELECT count(*) FROM catalog_ensure_generations),
+                    (SELECT count(*) FROM outbox WHERE kind='flow_copy_changed.v1'),
+                    (SELECT count(*) FROM catalog_use_calls)",
+                [],
+                |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?]),
+            )?)
+        })
+        .unwrap()
+}
+
+#[test]
+fn catalog_require_covered_serves_and_replays_without_a_card() {
+    let f = Fixture::new();
+    install(&f, bound_manifest(1), "return 1;");
+    let ensured = require_covered_sample(&f, "ensure-require-covered.json").unwrap();
+    let flow = basal_core::packages::instance_id(ID, AGENT);
+    assert_eq!(
+        ensured,
+        json!({"state":"ensured","approval":{"kind":"catalog_install"},
+               "flow_id":flow,"version":1,"generation":1,"seq":1})
+    );
+    catalog_install_serving(&f.module, &flow, 1);
+    assert_eq!(copy_row_counts(&f.module), [1, 0, 1, 1, 1]);
+    let repeat = require_covered_sample(&f, "ensure-require-covered-repeat.json").unwrap();
+    assert_eq!(repeat.to_string(), ensured.to_string());
+    assert_eq!(copy_row_counts(&f.module), [1, 0, 1, 1, 1]);
+}
+
+fn missing_template_defaults() -> Value {
+    let mut m = defaulted_cron_manifest(1);
+    m["params"]["zone"]
+        .as_object_mut()
+        .unwrap()
+        .remove("default");
+    m
+}
+
+fn seed_connect_ref(f: &Fixture) {
+    // Isolate the connection check from secret declarations in the manifest.
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            let rows = tx.execute(
+                "UPDATE catalog_installs SET connect_refs=json_quote('fixture-ref') WHERE package=?1",
+                [ID],
+            )?;
+            assert_eq!(rows, 1);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn catalog_require_covered_refuses_with_reasons_and_no_writes() {
+    for reason in [
+        "not_installed",
+        "revoked",
+        "secrets",
+        "connect_ref",
+        "bound",
+        "template",
+    ] {
+        let f = Fixture::new();
+        match reason {
+            "not_installed" => {}
+            "revoked" => {
+                install(&f, missing_template_defaults(), "return 1;");
+                f.module
+                    .handle(
+                        &Caller::Core,
+                        "package.catalog_status",
+                        json!({
+                            "package":ID,"version":1,"state":"revoked","observed_at_ms":20001
+                        }),
+                    )
+                    .unwrap();
+                seed_connect_ref(&f);
+            }
+            "secrets" => {
+                install_with_stored_secret(&f);
+                seed_connect_ref(&f);
+            }
+            "connect_ref" | "bound" | "template" => {
+                let mut m = missing_template_defaults();
+                if reason != "template" {
+                    m["net"] = json!({"fetch":[{"host":"api.example.com"}]});
+                }
+                install(&f, m, "return 1;");
+                if reason == "connect_ref" {
+                    seed_connect_ref(&f);
+                }
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(copy_row_counts(&f.module), [0; 5], "{reason} setup");
+        let sample = format!("ensure-require-covered-refused-{reason}.json");
+        let refusal = ensure(&f.module, require_covered_params(1)).unwrap_err();
+        assert_eq!(refusal.code, "catalog_copy_not_covered", "{reason}");
+        let mut detail = json!({"reason":reason,"package":ID});
+        if reason != "not_installed" {
+            detail["version"] = json!(1);
+        }
+        assert_eq!(refusal.detail.as_ref(), Some(&detail));
+        assert_eq!(require_covered_sample(&f, &sample).unwrap_err(), refusal);
+        assert_eq!(copy_row_counts(&f.module), [0; 5], "{reason} refusal");
+    }
+}
+
+#[test]
+fn catalog_require_covered_leaves_pending_card_and_generation_intact() {
+    let f = Fixture::new();
+    let mut m = bound_manifest(1);
+    m["net"] = json!({"fetch":[{"host":"api.example.com"}]});
+    install(&f, m, "return 1;");
+    assert_eq!(
+        ensure(&f.module, require_covered_params(1))
+            .unwrap_err()
+            .code,
+        "catalog_copy_not_covered"
+    );
+    assert_eq!(copy_row_counts(&f.module), [0; 5]);
+
+    let pending = ensure(&f.module, ensure_params(1)).unwrap();
+    assert_eq!(pending["state"], "pending");
+    let card = filed(&f.module, &pending);
+    let before = copy_row_counts(&f.module);
+    let card_state = read_state(&f.module, card);
+    assert_eq!(card_state.0, "pending");
+    assert_eq!(
+        ensure(&f.module, require_covered_params(1))
+            .unwrap_err()
+            .code,
+        "generation_conflict"
+    );
+    let refusal = ensure(&f.module, require_covered_params(2)).unwrap_err();
+    assert_eq!(refusal.code, "catalog_copy_not_covered");
+    assert_eq!(
+        refusal.detail,
+        Some(json!({"reason":"bound","package":ID,"version":1}))
+    );
+    assert_eq!(read_state(&f.module, card), card_state);
+    assert_eq!(copy_row_counts(&f.module), before);
+    assert_eq!(ensure(&f.module, ensure_params(1)).unwrap(), pending);
+
+    let mut flag_off = require_covered_params(1);
+    flag_off["require_covered"] = json!(false);
+    assert_eq!(ensure(&f.module, flag_off).unwrap(), pending);
+    assert!(
+        f.consent
+            .decide(card, basal_host::consent::CardDecision::Approve, "operator")
+    );
+    let ensured = ensure(&f.module, require_covered_params(2)).unwrap();
+    assert_eq!(
+        ensured,
+        json!({"state":"ensured","flow_id":pending["flow_id"],"version":1,"generation":2,"seq":2})
+    );
+    assert_eq!(count(&f.module, "catalog_copy_cards"), 1);
+}
+
+#[test]
+fn catalog_require_covered_preserves_resolved_params() {
+    use basal_core::schedule::spec::with_system_zone_for_test;
+
+    let f = Fixture::new();
+    install(&f, defaulted_cron_manifest(1), "return 1;");
+    let strict = with_system_zone_for_test(Some("Europe/Madrid"), || {
+        ensure(&f.module, require_covered_params(1)).unwrap()
+    });
+    assert_eq!(
+        strict["params"],
+        json!({"at":"0 9 * * 1-5","zone":"Europe/Madrid"})
+    );
+    assert_eq!(strict["approval"], json!({"kind":"catalog_install"}));
+    assert_eq!(ensure(&f.module, ensure_params(1)).unwrap(), strict);
+    assert_eq!(count(&f.module, "catalog_copy_cards"), 0);
+}
+
+#[test]
+fn catalog_require_covered_is_not_a_builtin_ensure_member() {
+    let f = Fixture::new();
+    let builtin = "ordinary-package";
+    register(&f.module, builtin).unwrap();
+    for mut params in [
+        json!({"version":1,"require_covered":true}),
+        json!({"require_covered":false}),
+    ] {
+        params["package"] = json!(builtin);
+        params["agent_id"] = json!(AGENT);
+        params["generation"] = json!(1);
+        let refusal = ensure(&f.module, params).unwrap_err();
+        assert_eq!(refusal.code, "invalid_request");
+        assert!(refusal.message.contains("require_covered"));
+    }
+    assert_eq!(copy_row_counts(&f.module), [0; 5]);
+}
+
 fn record_as_answer(record: &Value) -> InstallAnswer {
     InstallAnswer {
         kind: InstallKind::Flow,
@@ -921,7 +1140,7 @@ fn reserve_without_wake(module: &Module) -> Value {
     wait_for(|| module.catalog_filer_passes() == 1);
     module
         .rt
-        .ensure_catalog_instance(PackageReconciler::Core, ID, AGENT, 1, false, false)
+        .ensure_catalog_instance(PackageReconciler::Core, ID, AGENT, 1, Default::default())
         .unwrap()
 }
 

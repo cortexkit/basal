@@ -112,7 +112,13 @@ fn with_retained_catalog_install_run(check: impl FnOnce(&crate::Runtime, &str)) 
     };
     install(1);
     let first = rt
-        .ensure_catalog_instance(PackageReconciler::Core, package, agent, 1, false, false)
+        .ensure_catalog_instance(
+            PackageReconciler::Core,
+            package,
+            agent,
+            1,
+            Default::default(),
+        )
         .unwrap();
     assert_eq!(first["state"], "ensured");
     let flow = first["flow_id"].as_str().unwrap();

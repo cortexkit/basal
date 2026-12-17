@@ -37,6 +37,13 @@ install-approval bound: it stays on the card path and replies `pending` with a
 regenerates these exchanges, event payloads, and checksums and compares them
 with these files.
 
+`ensure-require-covered.json` records a covered copy ensured with
+`require_covered: true`. `ensure-require-covered-repeat.json` replays the
+identical request and response. The `ensure-require-covered-refused-*.json`
+samples show the six refusal reasons. None records intent or reserves a card.
+The `catalog_require_covered` tests record these exchanges through the real
+handler and check the sample files and their checksums.
+
 `ensure-template-defaults.json` records a cron template ensured without
 supplying settings. The catalog install approval covers the copy without a
 separate card. Its reply carries the resolved cron and IANA time zone.
