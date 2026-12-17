@@ -299,7 +299,7 @@ impl Transport for Wire {
                     plane.cursor += 1;
                     return Ok(json!({"withdrawn":true}));
                 }
-                Ok(card.clone())
+                Ok(json!({"withdrawn":false}))
             }
             _ => panic!("unexpected management call {provider}:{method}"),
         }
@@ -1525,12 +1525,118 @@ fn catalog_install_withdrawal_retries_until_the_provider_is_settled() {
     assert_eq!(rig.wire.calls_to(OTHER, "consent.withdraw").len(), 1);
     // The provider had already settled the card by the time the retry arrived.
     rig.wire.settle(OTHER, "copy", Some("approve"));
+    rig.m().rt.config().clock.advance(60_000);
     rig.pass();
     rig.pass();
     assert_eq!(
         rig.wire.calls_to(OTHER, "consent.withdraw"),
         vec![json!({"elicitation_id":"copy"}); 2]
     );
+    assert!(rig.m().rt.decision_withdrawals_on().unwrap().is_empty());
+}
+
+#[test]
+fn withdrawal_final_refusals_are_removed_and_logged_once() {
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<Vec<(tracing::Level, String)>>>);
+    impl tracing::Subscriber for Logs {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Fields(String);
+            impl tracing::field::Visit for Fields {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0.push_str(&format!("{}={value:?};", field.name()));
+                }
+            }
+            let mut fields = Fields(String::new());
+            event.record(&mut fields);
+            self.0
+                .lock()
+                .unwrap()
+                .push((*event.metadata().level(), fields.0));
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+    let logs = Logs::default();
+    tracing::subscriber::with_default(logs.clone(), || {
+        for code in [
+            "elicitation_not_owner",
+            "elicitation_not_found",
+            "not_found",
+            "elicitation_expired",
+            "already_withdrawn",
+            "already_settled",
+            "already_expired",
+            "already_answered",
+        ] {
+            let rig = Rig::new();
+            seed_catalog_install_card(&rig, code, "pending", 0);
+            rig.m()
+                .rt
+                .store()
+                .write(|tx| basal_core::cards::supersede_catalog_attempt(tx, code, common::T0))
+                .unwrap();
+            rig.wire.0.lock().unwrap().fail_withdraw = Some(WireError::Refused {
+                code: code.into(),
+                message: "gone".into(),
+            });
+            rig.pass();
+            rig.pass();
+            assert!(
+                rig.m().rt.decision_withdrawals_on().unwrap().is_empty(),
+                "{code}"
+            );
+            assert_eq!(rig.wire.calls_to(OTHER, "consent.withdraw").len(), 1);
+            assert_eq!(
+                logs.0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(level, fields)| *level == tracing::Level::INFO
+                        && fields.contains(&format!("elicitation_id={code}"))
+                        && fields.contains(&format!("code={code}")))
+                    .count(),
+                1,
+                "{code}"
+            );
+        }
+    });
+}
+
+#[test]
+fn withdrawal_unavailable_waits_sixty_seconds_before_retrying() {
+    let rig = Rig::new();
+    seed_catalog_install_card(&rig, "retry", "pending", 0);
+    rig.m()
+        .rt
+        .store()
+        .write(|tx| basal_core::cards::supersede_catalog_attempt(tx, "retry", common::T0))
+        .unwrap();
+    rig.wire.0.lock().unwrap().fail_withdraw = Some(WireError::Refused {
+        code: "unavailable".into(),
+        message: "warming".into(),
+    });
+    rig.pass();
+    assert_eq!(rig.m().rt.decision_withdrawals_on().unwrap().len(), 1);
+    rig.m().rt.config().clock.advance(59_999);
+    rig.pass();
+    assert_eq!(rig.wire.calls_to(OTHER, "consent.withdraw").len(), 1);
+    assert_eq!(rig.m().rt.decision_withdrawals_on().unwrap().len(), 1);
+    rig.m().rt.config().clock.advance(1);
+    rig.pass();
+    assert_eq!(rig.wire.calls_to(OTHER, "consent.withdraw").len(), 2);
     assert!(rig.m().rt.decision_withdrawals_on().unwrap().is_empty());
 }
 

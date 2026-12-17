@@ -235,6 +235,8 @@ pub enum ConsentError {
     Unavailable(String),
     /// It refused the card.
     Refused(String),
+    /// The consent provider refused a withdrawal with a code.
+    WithdrawalRefused { code: String, message: String },
     /// A secret-declaring install cannot proceed without vault approval.
     Secret {
         code: String,
@@ -257,6 +259,9 @@ impl fmt::Display for ConsentError {
             Self::InstallRefusedWithSecrets(error) => write!(f, "{error}"),
             Self::Unavailable(e) => write!(f, "consent plane unavailable: {e}"),
             Self::Refused(e) => write!(f, "consent plane refused the card: {e}"),
+            Self::WithdrawalRefused { code, message } => {
+                write!(f, "consent plane refused the withdrawal: {code}: {message}")
+            }
             Self::Secret {
                 code, retryable, ..
             } => {

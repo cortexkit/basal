@@ -25,7 +25,31 @@ use basal_core::schedule::Scheduler;
 use basal_core::{ActivationEnd, CoreError, RevokeCause, Runtime};
 use basal_host::identity_watch::{self, Next as IdentityNext};
 use basal_host::transport::Transport;
-use basal_host::{Consent, DecisionPath};
+use basal_host::{Consent, ConsentError, DecisionPath};
+
+fn final_withdrawal_refusal(code: &str) -> bool {
+    // Approvals returns not_owner when no record exists under this owner, including
+    // after retention deletes a settled card. Startup backfills recent ended cards,
+    // so retrying that refusal cannot restore the record. An existing settled card
+    // instead returns a successful withdrawal with withdrawn=false.
+    matches!(
+        code,
+        "elicitation_not_owner"
+            | "elicitation_not_found"
+            | "not_found"
+            | "elicitation_expired"
+            | "elicitation_withdrawn"
+            | "elicitation_settled"
+            | "elicitation_already_expired"
+            | "elicitation_already_withdrawn"
+            | "elicitation_already_settled"
+            | "elicitation_already_answered"
+            | "already_expired"
+            | "already_withdrawn"
+            | "already_settled"
+            | "already_answered"
+    )
+}
 
 struct RetryBackoff(Duration);
 
@@ -216,6 +240,7 @@ struct Inner {
     /// Runs currently waiting on the install gate. See [`GateDefer`].
     gate_defers: Mutex<BTreeMap<String, GateDefer>>,
     warned_withdrawals: Mutex<BTreeSet<(DecisionPath, String)>>,
+    withdrawal_attempts: Mutex<BTreeMap<(DecisionPath, String), i64>>,
     wake: Arc<Wake>,
     // None prevents new engine threads. Register under this lock so shutdown
     // cannot miss a thread between its spawn and its handle being saved.
@@ -342,6 +367,7 @@ impl Engine {
                 progress: AtomicU64::new(0),
                 gate_defers: Mutex::new(BTreeMap::new()),
                 warned_withdrawals: Mutex::default(),
+                withdrawal_attempts: Mutex::default(),
                 wake,
                 threads: Mutex::new(Some(Vec::new())),
                 identity_watch: Mutex::new(None),
@@ -447,14 +473,50 @@ impl Engine {
     fn raise_decisions(&self) -> Result<(), CoreError> {
         let inner = &self.inner;
         for (path, id) in inner.rt.decision_withdrawals_on()? {
+            let key = (path.clone(), id.clone());
+            let now = inner.rt.config().clock.now_ms();
+            {
+                let mut attempts = inner
+                    .withdrawal_attempts
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if attempts
+                    .get(&key)
+                    .is_some_and(|last| now.saturating_sub(*last) < 60_000)
+                {
+                    continue;
+                }
+                attempts.insert(key.clone(), now);
+            }
             match inner.consent.withdraw_decision_on(&path, &id) {
                 Ok(()) => {
                     inner.rt.decision_withdrawn_on(&path, &id)?;
+                    inner
+                        .withdrawal_attempts
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&key);
                     inner
                         .warned_withdrawals
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .remove(&(path, id));
+                }
+                Err(ConsentError::WithdrawalRefused { code, .. })
+                    if final_withdrawal_refusal(&code) =>
+                {
+                    inner.rt.decision_withdrawn_on(&path, &id)?;
+                    inner
+                        .withdrawal_attempts
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&key);
+                    inner
+                        .warned_withdrawals
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&key);
+                    tracing::info!(target: "consent", elicitation_id=%id, code=%code, "dropping withdrawal for a final refusal");
                 }
                 Err(e) => {
                     let first_failure = inner

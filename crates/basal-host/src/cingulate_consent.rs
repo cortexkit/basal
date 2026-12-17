@@ -4,7 +4,7 @@
 #[cfg(any(test, feature = "test-support"))]
 use crate::InstallOutcome;
 use crate::core_consent::{CoreConsent, decision_request_for_provider, error};
-use crate::transport::Transport;
+use crate::transport::{Transport, WireError};
 use crate::{Consent, ConsentError, DecisionCard, DecisionPath, DecisionSink, InstallCard};
 use serde_json::json;
 use std::sync::Arc;
@@ -129,10 +129,15 @@ impl Consent for CingulateConsent {
             json!({"elicitation_id":id}),
         ) {
             Ok(reply) => reply,
-            Err(e) if e.refusal_code() == Some("elicitation_not_found") => return Ok(()),
+            Err(
+                WireError::Refused { code, message }
+                | WireError::RefusedDetails { code, message, .. },
+            ) => {
+                return Err(ConsentError::WithdrawalRefused { code, message });
+            }
             Err(e) => return Err(error(e)),
         };
-        if reply["withdrawn"].as_bool() != Some(true)
+        if reply["withdrawn"].as_bool().is_none()
             && !matches!(
                 reply["state"].as_str(),
                 Some("withdrawn" | "answered" | "expired")
