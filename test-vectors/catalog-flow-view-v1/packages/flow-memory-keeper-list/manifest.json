@@ -1,0 +1,22 @@
+{
+  "format": 1,
+  "id": "cortexkit--flow-memory-keeper-list",
+  "version": 2,
+  "title": "Magic Context memory keeper list",
+  "purpose": "Wakes an Alfonso when its project's daily memory review is ready.",
+  "explanation": "Suggested changes, changes the Alfonso can undo, and memories that still need a decision. A new copy replaces any undelivered list for the same project and day.",
+  "changes": "Version 2: clarified the purpose and explanation; the script is unchanged.",
+  "display": {
+    "icon": "list-checks",
+    "name": ["Memory keeper list for {agent}"]
+  },
+  "trigger": {
+    "events": [
+      { "module": "magic-context", "name": "memory_keeper_list", "version": 1, "match": { "agent": "$self" }, "max_age": "24h" }
+    ]
+  },
+  "ops": [
+    { "module": "magic-context", "op": "events_get" }
+  ],
+  "sinks": [{ "agent": "$self", "digest_max": "wake" }]
+}
