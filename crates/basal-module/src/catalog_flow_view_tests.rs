@@ -12,6 +12,9 @@ const REMIND_AT: &str = "@cortexkit/flow-remind-at";
 const KEEPER_SCRIPT: &str = include_str!("../../../packages/flow-memory-keeper-list/flow.js");
 const KEEPER_MANIFEST: &str =
     include_str!("../../../packages/flow-memory-keeper-list/manifest.json");
+const KEEPER_V2_MANIFEST: &str = include_str!(
+    "../../../test-vectors/catalog-flow-view-v1/packages/flow-memory-keeper-list/manifest.json"
+);
 const BOARD_TIDY_SCRIPT: &str =
     include_str!("../../../test-vectors/catalog-flow-view-v1/packages/flow-board-tidy/flow.js");
 const BOARD_TIDY_FLOW: &str =
@@ -127,16 +130,16 @@ fn keeper_v1() -> Value {
     })
 }
 
-fn keeper_v2_package(fixture: &Fixture) -> Value {
-    let ck = json!({"schema":"ck-package/v1","kind":"flow","name":KEEPER,"version":"2.0.0",
+fn keeper_package(fixture: &Fixture, version: &str, manifest: &str) -> Value {
+    let ck = json!({"schema":"ck-package/v1","kind":"flow","name":KEEPER,"version":version,
         "files":[],"body":{"manifest":"src/definition.json","script":"src/main.js"}})
     .to_string();
     let archive = ustar(&[
         ("ck.json", &ck),
-        ("src/definition.json", KEEPER_MANIFEST),
+        ("src/definition.json", manifest),
         ("src/main.js", KEEPER_SCRIPT),
     ]);
-    fixture.add_archive(KEEPER, "2.0.0", &ck, archive)
+    fixture.add_archive(KEEPER, version, &ck, archive)
 }
 
 fn release_json(mut value: Value) -> String {
@@ -209,8 +212,7 @@ fn published_flow_package(
     package
 }
 
-#[test]
-fn catalog_flow_view_keeper_v2_full_object_and_real_handler_samples() {
+fn keeper_fixture() -> Fixture {
     let fixture = with_install_catalog(Fixture::new(), magic_context_catalog());
     fixture.catalog.mock.set_flow_capable("magic-context", true);
     fixture.catalog.mock.set_op(
@@ -237,7 +239,12 @@ fn catalog_flow_view_keeper_v2_full_object_and_real_handler_samples() {
             },
         },
     );
+    fixture
+}
 
+#[test]
+fn catalog_flow_view_keeper_v2_full_object_and_real_handler_samples() {
+    let fixture = keeper_fixture();
     let v1 = fixture.version(KEEPER, "1.0.0", keeper_v1(), KEEPER_SCRIPT);
     let initial = check(&fixture, std::slice::from_ref(&v1));
     assert_eq!(initial["ok"], true, "{initial}");
@@ -259,7 +266,7 @@ fn catalog_flow_view_keeper_v2_full_object_and_real_handler_samples() {
 
     fixture.generation(1, vec![v1]);
     fixture.apply().unwrap();
-    let v2 = keeper_v2_package(&fixture);
+    let v2 = keeper_package(&fixture, "2.0.0", KEEPER_V2_MANIFEST);
     let changed = check(&fixture, std::slice::from_ref(&v2));
     assert_eq!(changed["ok"], true, "{changed}");
     let expected = json!({
@@ -283,6 +290,36 @@ fn catalog_flow_view_keeper_v2_full_object_and_real_handler_samples() {
         changed["card_facts"][KEEPER]["code_hash"].as_str().unwrap()
     );
     flow_vector("keeper-v2-changed.json", &changed);
+}
+
+#[test]
+fn catalog_flow_view_keeper_v3_live_package() {
+    let fixture = keeper_fixture();
+    let v2 = keeper_package(&fixture, "2.0.0", KEEPER_V2_MANIFEST);
+    fixture.generation(1, vec![v2]);
+    fixture.apply().unwrap();
+    let v3 = keeper_package(&fixture, "3.0.0", KEEPER_MANIFEST);
+    let reply = check(&fixture, std::slice::from_ref(&v3));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["flows"][0]["name"], KEEPER);
+    assert_eq!(reply["flows"][0]["version"], "3.0.0");
+    assert_eq!(
+        reply["flows"][0]["flow"],
+        json!({
+            "title":"Magic Context memory keeper list",
+            "purpose":"Wakes a Fonso when its project's daily memory review is ready.",
+            "explanation":"Suggested changes, changes the Fonso can undo, and memories that still need a decision. A new copy replaces any undelivered list for the same project and day.",
+            "runs":"When Magic Context sends a daily memory review",
+            "can_read":["Magic Context: Read an event body."],
+            "can_change":["Nothing"],
+            "extra":[{"label":"Notifies","value":"Wakes this Fonso"}],
+            "warnings":[],
+            "source":{"language":"javascript","text":KEEPER_SCRIPT}
+        })
+    );
+    assert!(reply["card_section"].as_str().unwrap().contains(
+        "Version 3: catalog title and wording only; the script, trigger and permissions are unchanged."
+    ));
 }
 
 #[test]

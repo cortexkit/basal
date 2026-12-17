@@ -1,11 +1,11 @@
 {
   "format": 1,
   "id": "cortexkit--flow-memory-keeper-list",
-  "version": 2,
+  "version": 3,
   "title": "Magic Context memory keeper list",
-  "purpose": "Wakes an Alfonso when its project's daily memory review is ready.",
-  "explanation": "Suggested changes, changes the Alfonso can undo, and memories that still need a decision. A new copy replaces any undelivered list for the same project and day.",
-  "changes": "Version 2: clarified the purpose and explanation; the script is unchanged.",
+  "purpose": "Wakes a Fonso when its project's daily memory review is ready.",
+  "explanation": "Suggested changes, changes the Fonso can undo, and memories that still need a decision. A new copy replaces any undelivered list for the same project and day.",
+  "changes": "Version 3: catalog title and wording only; the script, trigger and permissions are unchanged.",
   "display": {
     "icon": "list-checks",
     "name": ["Memory keeper list for {agent}"]
