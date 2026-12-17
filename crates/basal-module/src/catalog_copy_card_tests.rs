@@ -496,6 +496,31 @@ fn catalog_ensure_template_defaults_refuses_missing_defaults() {
     assert_eq!(count(&f.module, "catalog_copy_cards"), 0);
 }
 
+#[test]
+fn catalog_ensure_template_defaults_keep_first_use_cards_for_uncovered_grants() {
+    use basal_core::schedule::spec::with_system_zone_for_test;
+
+    let f = Fixture::new();
+    let mut m = defaulted_cron_manifest(1);
+    m["net"] = json!({"fetch":[{"host":"api.example.com"}]});
+    install(&f, m, "return 1;");
+    let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
+    let consent = Arc::new(CoreConsent::new(peer.clone()));
+    let f = reopen(f, consent.clone(), Arc::new(MockHost::new()), false);
+
+    let pending = ensure(&f.module, ensure_params(1)).unwrap();
+    assert_eq!(pending["state"], "pending");
+    filed(&f.module, &pending);
+    peer.answer(1, Some("approve"));
+    with_system_zone_for_test(Some("Europe/Madrid"), || consent.poll_once().unwrap());
+
+    let ensured = ensure(&f.module, ensure_params(2)).unwrap();
+    assert_eq!(ensured["flow_id"], pending["flow_id"]);
+    assert_eq!(ensured["state"], "ensured");
+    assert_eq!(ensured["params"]["zone"], "Europe/Madrid");
+    assert!(ensured.get("approval").is_none());
+}
+
 fn instantiate_defaulted_catalog_template(f: &Fixture) -> OpResult {
     f.module.handle(
         &Caller::Core,

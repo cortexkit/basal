@@ -402,4 +402,9 @@ idle revocation polling.
 
 ## flow.instantiate
 
-The agent-facing [`flow.instantiate`](templates.md#flowinstantiate) creates instances of packages with bounded parameters. One agent may run several instances with different values, so template instance ids additionally cover the canonical values, using a distinct domain tag. The persona instance formula above applies only to packages without `params`; `flow.instance.ensure` refuses templates with `package_has_params`.
+The agent-facing [`flow.instantiate`](templates.md#flowinstantiate) creates
+instances of packages with bounded parameters. One agent may run several
+instances with different values, so those instance ids include the canonical
+values and use a different prefix in the hash input. A persona copy keeps the
+persona instance id above even when `flow.instance.ensure` uses
+[default template settings](templates.md#instances) to set its schedule.

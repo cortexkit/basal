@@ -243,6 +243,13 @@ fn catalog_packages_match_basal_intake() {
             .unwrap_or_else(|err| panic!("{id} v{version} failed catalog intake: {err:?}"));
         let review = rt.review_catalog_root(&prepared).unwrap();
         assert_eq!(review.code_hash, expected_hash);
+        if flow_name == "daily-check-in" {
+            assert_eq!(ck["version"], "2.0.0");
+            assert_eq!(
+                hex(&review.code_hash),
+                "efe000545d2ab250df1bfd795e088b5a219b8f4c7709c247ea3e14cf22d800ac"
+            );
+        }
         if !is_template {
             assert!(review.previous.is_none());
             assert!(review.update.is_none());

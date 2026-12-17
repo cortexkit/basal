@@ -77,6 +77,10 @@ fn template_defaults_must_fit_their_own_bounds_at_registration() {
             false,
         ),
         (
+            json!({"type":"string","max_bytes":100,"default":["$params.literal"]}),
+            false,
+        ),
+        (
             json!({"type":"string","max_bytes":100,"default":"$params.literal"}),
             true,
         ),

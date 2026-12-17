@@ -2196,7 +2196,8 @@ impl Module {
                 "SELECT f.package,f.owner,f.approved_version,COALESCE(t.params,c.params,f.params),
                         COALESCE(t.grant_guards,'[]'),t.flow_id IS NULL,c.params IS NOT NULL
                  FROM flows f LEFT JOIN template_instances t USING(flow_id)
-                 LEFT JOIN catalog_copies c ON c.flow_id=f.flow_id AND c.version=f.approved_version
+                 LEFT JOIN catalog_copies c ON c.flow_id=f.flow_id AND c.package=f.package
+                   AND c.agent_id=f.owner AND c.version=f.approved_version
                  WHERE f.flow_id=?1 AND f.approved_version IS NOT NULL
                    AND COALESCE(t.params,c.params,f.params) IS NOT NULL",
                 [&p.flow_id],

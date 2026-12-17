@@ -240,11 +240,13 @@ pub(crate) fn check(manifest: &Manifest) -> Result<(), ManifestError> {
         field: &str,
         decls: &BTreeMap<String, Parameter>,
     ) -> Result<(), ManifestError> {
+        // Literal author fields can contain parameter names as text. Default
+        // values, including malformed ones, are checked by their declaration.
+        if literal_text(field) {
+            return Ok(());
+        }
         match value {
-            // Approval explanations and display wording are literal author
-            // text, not substitution slots, even when they mention a
-            // parameter by its written name.
-            Value::String(text) if text.contains("$params.") && !literal_text(field) => {
+            Value::String(text) if text.contains("$params.") => {
                 let name = text
                     .strip_prefix("$params.")
                     .ok_or_else(|| placeholder(field))?;
@@ -422,7 +424,8 @@ pub(crate) fn ensured_live_for(
 ) -> crate::Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM flows f
-         LEFT JOIN catalog_copies c ON c.flow_id=f.flow_id AND c.version=f.approved_version AND c.intent='on'
+         LEFT JOIN catalog_copies c ON c.flow_id=f.flow_id AND c.package=f.package
+           AND c.agent_id=f.owner AND c.version=f.approved_version AND c.intent='on'
          WHERE f.package=?1 AND f.owner=?2 AND f.approved_version IS NOT NULL AND f.removed=0
            AND COALESCE(f.params,c.params) IS NOT NULL)",
         rusqlite::params![package, agent],
