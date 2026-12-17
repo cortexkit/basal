@@ -1377,7 +1377,7 @@ fn invalid_input_rejection_renders_the_schema_diagnostic_as_plain_text() {
         "{message}"
     );
     assert!(
-        message.contains("\"n\" is a required property"),
+        message.contains("missing required field \"n\""),
         "{message}"
     );
     assert!(message.ends_with("echo takes: n (required)."), "{message}");
