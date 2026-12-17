@@ -147,6 +147,50 @@ fn count(rt: &Runtime, sql: &str) -> i64 {
         .unwrap()
 }
 
+#[test]
+fn ensured_catalog_settings_move_without_looking_up_the_destination_zone() {
+    use crate::schedule::spec::with_system_zone_for_test;
+
+    let source = runtime();
+    let receiver = runtime();
+    let manifest = json!({
+        "id":PACKAGE,"version":1,"purpose":"Test agent moves.","explanation":"Checks in on weekdays.",
+        "trigger":{"schedule":{"cron":"0 9 * * 1-5","tz":"$params.zone"}},
+        "params":{"zone":{"type":"tz","default":"local"}},
+        "template":{"max_per_agent":1,"max_lifetime":"1d"}
+    });
+    for f in [&source, &receiver] {
+        let prepared =
+            f.rt.prepare_catalog_root(Root {
+                item_id: "item-1".into(),
+                incarnation: "fixture".into(),
+                catalog_semver: "1.0.0".into(),
+                archive_sha256: "00".repeat(32),
+                package: PACKAGE.into(),
+                version: 1,
+                script: "return 1;".into(),
+                manifest: manifest.to_string(),
+            })
+            .unwrap();
+        let committed = f.rt.catalog_progress().unwrap().committed;
+        f.rt.commit_catalog_generation(committed, "generation-1", &[prepared], &[])
+            .unwrap();
+    }
+    let reply = with_system_zone_for_test(Some("Europe/Madrid"), || ensure(&source.rt, 1)).unwrap();
+    assert_eq!(reply["params"], json!({"zone":"Europe/Madrid"}));
+    let moved = cut(&source.rt, CUT);
+    with_system_zone_for_test(Some("Asia/Tokyo"), || {
+        receive(&receiver.rt, &moved);
+        assert_eq!(
+            text(&receiver.rt, "SELECT params FROM catalog_copies"),
+            [r#"{"zone":"Europe/Madrid"}"#]
+        );
+        let ensured = ensure(&receiver.rt, 2).unwrap();
+        assert_eq!(ensured["flow_id"], reply["flow_id"]);
+        assert_eq!(ensured["params"], reply["params"]);
+    });
+}
+
 fn seed_kv(rt: &Runtime, epoch: u32) {
     rt.store()
         .write(|tx| {

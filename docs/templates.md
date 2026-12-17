@@ -95,6 +95,18 @@ A template manifest adds a `params` object, mapping a parameter name to its decl
 | `cron` | a [five-field cron pattern](manifest.md#trigger) that can fire on at least one date, such as `"0 9 * * 1-5"` | `max_per_day`: an integer from 1 to 24. Basal multiplies the number of matching hours by the number of matching minutes, ignoring date fields. The minute field must be a single number, so the pattern cannot fire more than once an hour. |
 | `tz` | an exactly spelled canonical IANA zone name, such as `"America/New_York"` | `values` (optional): a list of allowed zones. If omitted, any canonical zone is allowed. |
 
+Any parameter can declare an optional `default`. Registration and catalog
+intake check it against the same bounds as a supplied value and refuse an
+invalid default with `template_bound_invalid`, naming `params.<name>`. When a
+caller leaves out the parameter, Basal uses its default, validates it again and
+stores it in the same canonical form as an explicit value.
+
+A `tz` parameter can use `"default": "local"` to choose this computer's time
+zone when creating the copy. Basal looks up its canonical IANA name in the
+scheduler's time zone database. If the name can't be resolved or is outside
+`values`, Basal uses `UTC` if allowed; otherwise it returns `param_missing`.
+`"local"` is only a default marker for `tz`, not an explicit time zone value.
+
 The manifest also gains a `template` object, required whenever `params` is present:
 - `max_per_agent`: 1 to 100. The most live instances of this template one agent may have.
 - `max_live` (optional): 1 to 10,000. The most live instances of this template across all agents.
@@ -141,7 +153,7 @@ the verified body, since publisher headers can be wrong.
 
 ### What the approval card shows
 
-Core renders the card from the manifest bytes the code hash covers, as for every install card. For a template it shows, besides the usual grants: each parameter with its type and bounds; for each placeholder, which grant or event-header filter it narrows (for example "fs.read: one path under ~/Work"); that a `url` parameter narrows to a host, not to that one URL; and `max_per_agent`, `max_live` and `max_lifetime`. One card covers one template version.
+Core renders the card from the manifest bytes the code hash covers, as for every install card. For a template it shows, besides the usual grants: each parameter with its type, bounds and default, if any; for each placeholder, which grant or event-header filter it narrows (for example "fs.read: one path under ~/Work"); that a `url` parameter narrows to a host, not to that one URL; and `max_per_agent`, `max_live` and `max_lifetime`. One card covers one template version. Catalog reviews also show defaults next to the bounds.
 
 ### Wording for the apps
 
@@ -161,8 +173,8 @@ Titles and labels are 1 to 64 Unicode scalar values, with no control
 characters and no leading or trailing whitespace. Together with the manifest's
 [`display`](manifest.md#display) block, which names an icon and the patterns
 that word each instance, they grant nothing and narrow nothing: they change
-only the words the apps show. Instances keep their raw values, and the approval
-card describes each parameter by its type and bounds alone.
+only the words the apps show. Titles and labels do not change the stored values
+or the bounds and defaults described on the approval card.
 
 ### One-shot schedules
 
@@ -175,12 +187,13 @@ This template lets each instance choose when to run, up to once a day:
 ```json
 {
   "id": "daily-check-in",
-  "version": 1,
+  "version": 2,
   "explanation": "Runs a check-in at the chosen local time and days.",
+  "changes": "Runs at 09:00 on weekdays in this computer's time zone unless set otherwise.",
   "trigger": { "schedule": { "cron": "$params.at", "tz": "$params.zone" } },
   "params": {
-    "at": { "type": "cron", "max_per_day": 1, "title": "Daily time and days" },
-    "zone": { "type": "tz", "title": "Time zone" }
+    "at": { "type": "cron", "max_per_day": 1, "title": "Daily time and days", "default": "0 9 * * 1-5" },
+    "zone": { "type": "tz", "title": "Time zone", "default": "local" }
   },
   "template": { "max_per_agent": 2, "max_lifetime": "30d" }
 }
@@ -221,7 +234,18 @@ An instance:
 - **expires** at `expires_at`: after that, no run is admitted and its schedule stops; core refuses its writes after `expires_at` too; an expired instance is kept, not deleted;
 - **stays on the version it was created from.** If core revokes that version, the instance stops. Creating it again with the same values on a newer approved version moves it there and keeps its state, as long as the values fit the newer version's bounds. If they don't, the call is refused with `param_out_of_bounds` and the instance stays as it was.
 
-Templates and persona packages don't mix. A persona supplies no values, so `flow.instance.ensure` refuses a package with `params` (`package_has_params`), and `flow.instantiate` refuses a package without them (`package_not_template`).
+A persona supplies no values. `flow.instance.ensure` can turn on a template
+only when every setting has a default and placeholders are used only in the
+schedule; otherwise it returns `package_has_params`. The persona copy keeps
+one id per package and agent. It stores the resolved settings and returns them
+as `params`; re-ensuring the same version keeps them, even if the computer's
+time zone changes. On a version change the copy keeps settings that still meet
+the new bounds and takes the new defaults otherwise. These copies follow the
+persona lifecycle, not template instance expiry or lifecycle events.
+An ensured copy occupies one of the agent's `max_per_agent` slots when they
+later call `flow.instantiate`. Existing template instances do not stop the
+persona from ensuring its own copy.
+`flow.instantiate` still refuses a package without `params` (`package_not_template`).
 
 ## Operations
 
@@ -235,7 +259,7 @@ Request:
 {"template": "string", "version": 1, "params": {}, "expires_in": "7d"}
 ```
 
-Omit `version` to use the current approved version. `expires_in` is a duration, at most the template's `max_lifetime`.
+Omit `version` to use the current approved version. `expires_in` is a duration, at most the template's `max_lifetime`. An omitted `params` is the same as `{}`. Missing values use their defaults, if declared, or return `param_missing`.
 
 When a built-in template has moved to the catalog, either its old name or the
 catalog id works for instantiation. For example, `remind-at` and
@@ -252,6 +276,11 @@ Reply:
 ```
 
 `params` is echoed in canonical form, and `expires_at` is in Unix milliseconds. Calling again with the same template, agent and values is idempotent: it moves the instance to the given version, extends `expires_at` to the new `expires_in` without ever shortening it, and answers `new: false`.
+
+A default and the same explicitly supplied canonical value identify the same
+instance. When a local zone default falls back to `UTC`, the reply includes
+`"warnings": [{"code": "local_zone_unresolved", "param": "zone", "used": "UTC"}]`
+(with the name of the affected parameter).
 
 When an old name is resolved, `template` is the replacement package id and
 `moved_from` is the name supplied in the request.
@@ -272,7 +301,7 @@ An agent can test a registered template before creating an instance:
 {"flow_id": "watch", "version": 1, "params": {"path": "/workspace/project"}, "trigger": {}}
 ```
 
-`version` is optional: a template name selects the newest registered version by default; an instance selects its approved version. Supply a synthetic `trigger`, or a schedule replay `window` such as `"6h"`. Basal validates supplied `params` through the same path as `flow.instantiate`, including canonical paths and repositories, timestamp rules and integer bounds. The script receives the canonical values as activation input `params`, and `self` is the calling agent. Grant and timing placeholders are replaced by those values.
+`version` is optional: a template name selects the newest registered version by default; an instance selects its approved version. Supply a synthetic `trigger`, or a schedule replay `window` such as `"6h"`. Basal validates supplied `params` through the same path as `flow.instantiate`, including defaults for missing members, canonical paths and repositories, timestamp rules and integer bounds. Supply `"params": {}` to use only defaults. The script receives the canonical values as activation input `params`, and `self` is the calling agent. Grant and timing placeholders are replaced by those values.
 
 Template dry runs are capture-only: authorized host calls, including reads, receive `captured` without execution; calls outside the effective grants are refused. `instance.end()` is also recorded as captured, both for a template with supplied values and for an existing template instance. It does not end an instance or request a local lifecycle change. An ordinary-flow dry run still refuses it with `not_a_template_instance`. No instance is created, no lifetime is needed, and neither `max_per_agent` nor `max_live` is consumed or checked. All run state is disposable, and the only result is the dry-run trace. A one-shot `at` template replays once immediately, not at its future timestamp; its schedule trigger carries `dry_run: true` and `due` is the request time.
 
@@ -341,7 +370,7 @@ no instances. This is a preview only and never resets real state.
 | `instance_limit_reached` | the agent already has `max_per_agent` live instances of this template, or the template has `max_live` across all agents | `{"limit": n, "scope": "agent" \| "template"}`; expired and ended instances don't count |
 | `template_placeholder_invalid` | at registration: a placeholder is in a position or of a type this document doesn't allow | names the field |
 | `template_bound_invalid` | at registration: a bound breaks its rules | names the field |
-| `package_has_params` | `flow.instance.ensure` names a template | |
+| `package_has_params` | `flow.instance.ensure` names a template that needs values or uses a placeholder outside the schedule | |
 | `params_require_package` | ordinary install or ordinary-flow dry run carries `params` or `template` | `{"field": "params" \| "template"}` |
 | `template_values_required` | dry run names a registered template without `params` | |
 | `params_not_allowed` | dry run of a template instance supplies `params` | |

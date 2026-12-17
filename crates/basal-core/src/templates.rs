@@ -117,8 +117,11 @@ pub fn declarations(manifest: &Manifest) -> Result<BTreeMap<String, Parameter>, 
         .map(|(name, value)| {
             let field = format!("params.{name}");
             // A declaration's title and labels are wording, not bounds.
-            let (bounds, _) =
+            let (mut bounds, _) =
                 crate::display::split_declaration(value).map_err(|reason| bound(&field, reason))?;
+            if let Some(bounds) = bounds.as_object_mut() {
+                bounds.remove("default");
+            }
             serde_json::from_value(bounds)
                 .map(|p| (name.clone(), p))
                 .map_err(|e| bound(field, e.to_string()))
@@ -225,11 +228,11 @@ pub(crate) fn check(manifest: &Manifest) -> Result<(), ManifestError> {
         if matches!(field, "explanation" | "changes") || field.starts_with("display.") {
             return true;
         }
-        // `params.<name>.title` and `params.<name>.labels.<value>`; parameter
-        // names have no dots.
+        // A default is a literal value, not another substitution site.
         field.strip_prefix("params.").is_some_and(|rest| {
-            rest.split_once('.')
-                .is_some_and(|(_, member)| member == "title" || member.starts_with("labels."))
+            rest.split_once('.').is_some_and(|(_, member)| {
+                matches!(member, "title" | "default") || member.starts_with("labels.")
+            })
         })
     }
     fn visit(
@@ -337,6 +340,121 @@ pub(crate) fn check(manifest: &Manifest) -> Result<(), ManifestError> {
         }
     }
     Ok(())
+}
+
+fn declared_default<'a>(manifest: &'a Manifest, name: &str) -> Option<&'a Value> {
+    manifest.params.as_ref()?.get(name)?.get("default")
+}
+
+fn is_local_default(decl: &Parameter, value: &Value) -> bool {
+    matches!(decl, Parameter::Tz { .. }) && value.as_str() == Some("local")
+}
+
+/// An ensured copy cannot use parameters to change grants or event filters.
+/// Its settings can only affect timing or be unused by the manifest.
+pub fn ensure_template_eligible(manifest: &Manifest) -> bool {
+    let Some(params) = &manifest.params else {
+        return false;
+    };
+    params.values().all(|decl| decl.get("default").is_some())
+        && !manifest
+            .fs
+            .iter()
+            .any(|fs| fs.read.iter().chain(&fs.write).any(|p| is_placeholder(p)))
+        && !manifest
+            .git
+            .iter()
+            .any(|git| git.read.iter().any(|p| is_placeholder(p)))
+        && !manifest
+            .net
+            .iter()
+            .any(|net| net.fetch.iter().any(|g| is_placeholder(&g.host)))
+        && !manifest.ops.iter().any(|op| is_placeholder(&op.module))
+        && !manifest.trigger.events.iter().flatten().any(|event| {
+            is_placeholder(&event.module)
+                || event
+                    .header_match
+                    .values()
+                    .any(|pattern| is_placeholder(pattern))
+        })
+}
+
+pub(crate) fn ensured_values(
+    manifest: &Manifest,
+    stored: Option<&str>,
+    same_version: bool,
+    now: i64,
+) -> Result<Option<Value>, crate::packages::PackageError> {
+    use crate::packages::refused;
+
+    if manifest.params.is_none() {
+        return Ok(None);
+    }
+    if !ensure_template_eligible(manifest) {
+        return Err(refused("package_has_params"));
+    }
+    if let Some(stored) = stored {
+        let values: Value = serde_json::from_str(stored)
+            .map_err(|error| crate::CoreError::Corrupt(format!("ensure copy params: {error}")))?;
+        let complete = manifest
+            .params
+            .iter()
+            .flatten()
+            .all(|(name, _)| values.get(name).is_some());
+        if same_version
+            || (complete
+                && validate_values(manifest, &values, now).is_ok_and(|valid| valid == values))
+        {
+            return Ok(Some(values));
+        }
+    }
+    // Keep a copy's settings across version changes that still accept them.
+    // Only re-read local defaults when advancing would invalidate the binding.
+    validate_values(manifest, &json!({}), now)
+        .map(Some)
+        .map_err(|error| refused(error.code))
+}
+
+pub(crate) fn ensured_live_for(
+    conn: &rusqlite::Connection,
+    package: &str,
+    agent: &str,
+) -> crate::Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM flows f
+         LEFT JOIN catalog_copies c ON c.flow_id=f.flow_id AND c.version=f.approved_version AND c.intent='on'
+         WHERE f.package=?1 AND f.owner=?2 AND f.approved_version IS NOT NULL AND f.removed=0
+           AND COALESCE(f.params,c.params) IS NOT NULL)",
+        rusqlite::params![package, agent],
+        |r| r.get(0),
+    )?)
+}
+
+/// Check defaults only on intake: today's time and filesystem must not make
+/// a previously approved manifest unreadable. Copies recheck their values.
+pub(crate) fn check_defaults(manifest: &Manifest, now: i64) -> Result<(), ManifestError> {
+    for (name, decl) in declarations(manifest)? {
+        if let Some(value) = declared_default(manifest, &name)
+            && !is_local_default(&decl, value)
+            && (value.as_str() == Some("local")
+                || canonical_value(manifest, &name, &decl, value, now).is_none())
+        {
+            return Err(bound(
+                format!("params.{name}"),
+                "default is outside its bounds",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn default_words(kind: Option<&str>, value: &Value) -> String {
+    match (kind, value.as_str()) {
+        (Some("tz"), Some("local")) => "this computer's time zone".into(),
+        (_, Some("")) => "empty text".into(),
+        (_, Some(text)) => text.into(),
+        _ => value.to_string(),
+    }
 }
 
 pub(crate) fn timestamp(text: &str) -> Option<jiff::Timestamp> {
@@ -494,11 +612,12 @@ fn describe_parameter(decl: &Parameter) -> String {
 }
 
 fn parameter_refusal(
-    template: &str,
+    manifest: &Manifest,
     decls: &BTreeMap<String, Parameter>,
     name: &str,
     problem: ParameterProblem<'_>,
 ) -> Refusal {
+    let template = &manifest.id;
     #[derive(Serialize)]
     struct Declaration<'a> {
         name: &'a str,
@@ -532,10 +651,25 @@ fn parameter_refusal(
     } else {
         let list = params
             .iter()
-            .map(|param| format!("{} ({})", param.name, describe_parameter(param.bound)))
+            .map(|param| {
+                let mut description = describe_parameter(param.bound);
+                if let Some(value) = declared_default(manifest, param.name) {
+                    let kind = matches!(param.bound, Parameter::Tz { .. }).then_some("tz");
+                    description.push_str(&format!(", default {}", default_words(kind, value)));
+                }
+                format!("{} ({description})", param.name)
+            })
             .collect::<Vec<_>>()
             .join(", ");
-        format!("{problem} {template} takes: {list}. All parameters are required.")
+        let requirement = if params
+            .iter()
+            .any(|p| declared_default(manifest, p.name).is_some())
+        {
+            "Parameters without a default are required."
+        } else {
+            "All parameters are required."
+        };
+        format!("{problem} {template} takes: {list}. {requirement}")
     };
     Refusal {
         code,
@@ -589,6 +723,15 @@ fn repository_pointer(path: &std::path::Path) -> Option<String> {
 /// Checks the union of supplied and declared names in byte order, reporting only
 /// its first failure. Returned values are canonical; paths resolve to their effective grants.
 pub fn validate_values(manifest: &Manifest, values: &Value, now: i64) -> Result<Value, Refusal> {
+    resolve_values(manifest, values, now, schedule_spec::system_zone_name).map(|(values, _)| values)
+}
+
+fn resolve_values(
+    manifest: &Manifest,
+    values: &Value,
+    now: i64,
+    system_zone: impl FnOnce() -> Option<String>,
+) -> Result<(Value, Vec<Value>), Refusal> {
     let decls = declarations(manifest).expect("registered bounds were validated");
     let Some(object) = values.as_object() else {
         return Err(Refusal {
@@ -598,110 +741,124 @@ pub fn validate_values(manifest: &Manifest, values: &Value, now: i64) -> Result<
         });
     };
     let names: BTreeSet<_> = decls.keys().chain(object.keys()).collect();
+    let local = std::cell::LazyCell::new(system_zone);
+    let mut warnings = Vec::new();
     let mut validated = serde_json::Map::new();
     for name in names {
-        let Some(decl) = decls.get(name) else {
-            return Err(parameter_refusal(
-                &manifest.id,
-                &decls,
-                name,
-                ParameterProblem::Unknown,
-            ));
-        };
-        let Some(value) = object.get(name) else {
-            return Err(parameter_refusal(
-                &manifest.id,
-                &decls,
-                name,
-                ParameterProblem::Missing(decl),
-            ));
-        };
-        let mut canonical = value.clone();
-        let fits = match decl {
-            Parameter::Path { under } | Parameter::Repo { under } => {
-                value.as_str().and_then(resolved_path).is_some_and(|real| {
-                    let inside = under
-                        .iter()
-                        .filter_map(|root| basal_host::builtins::canonical_root(root))
-                        .any(|root| real.starts_with(root));
-                    if let Some(text) = real.to_str() {
-                        canonical = Value::String(text.into());
-                    } else {
-                        return false;
+        let refuse = |problem| parameter_refusal(manifest, &decls, name, problem);
+        let decl = decls
+            .get(name)
+            .ok_or_else(|| refuse(ParameterProblem::Unknown))?;
+        let canonical = if let Some(value) = object.get(name) {
+            canonical_value(manifest, name, decl, value, now)
+        } else if let Some(value) = declared_default(manifest, name) {
+            if is_local_default(decl, value) {
+                let resolved = local
+                    .as_ref()
+                    .and_then(|zone| canonical_value(manifest, name, decl, &json!(zone), now));
+                Some(match resolved {
+                    Some(zone) => zone,
+                    None => {
+                        let utc = canonical_value(manifest, name, decl, &json!("UTC"), now)
+                            .ok_or_else(|| refuse(ParameterProblem::Missing(decl)))?;
+                        warnings.push(
+                            json!({"code":"local_zone_unresolved","param":name,"used":"UTC"}),
+                        );
+                        utc
                     }
-                    inside && (!matches!(decl, Parameter::Repo { .. }) || is_repository(&real))
                 })
+            } else {
+                canonical_value(manifest, name, decl, value, now)
             }
-            Parameter::Url { hosts } => value
-                .as_str()
-                .and_then(|s| basal_host::builtins::net::parse_url(s).ok())
-                .is_some_and(|url| {
-                    hosts
-                        .iter()
-                        .any(|host| host.eq_ignore_ascii_case(&url.host))
-                }),
-            Parameter::Duration { min, max } => {
-                value.as_str().and_then(duration_ms).is_some_and(|ms| {
-                    ms >= duration_ms(min).unwrap() && ms <= duration_ms(max).unwrap()
-                })
-            }
-            Parameter::Integer { min, max } => {
-                value.as_i64().is_some_and(|n| n >= *min && n <= *max)
-            }
-            Parameter::String { max_bytes } => value
-                .as_str()
-                .is_some_and(|s| s.len() <= *max_bytes && !s.chars().any(char::is_control)),
-            Parameter::Enum { values } => value
-                .as_str()
-                .is_some_and(|s| values.iter().any(|v| v == s)),
-            Parameter::Timestamp { max_ahead } => {
-                value.as_str().and_then(timestamp).is_some_and(|at| {
-                    canonical = Value::String(canonical_timestamp(at));
-                    at.as_millisecond() >= now
-                        && at
-                            .as_millisecond()
-                            .checked_sub(now)
-                            .is_some_and(|ahead| ahead <= duration_ms(max_ahead).unwrap())
-                })
-            }
-            Parameter::Cron { max_per_day } => value
-                .as_str()
-                .and_then(|text| canonical_cron(text, *max_per_day))
-                .is_some_and(|text| {
-                    canonical = Value::String(text);
-                    true
-                }),
-            Parameter::Tz { values } => value.as_str().is_some_and(|zone| {
-                schedule_spec::zone(zone).is_ok()
-                    && values
-                        .as_ref()
-                        .is_none_or(|zones| zones.iter().any(|z| z == zone))
-            }),
-        };
-        let used_as_pattern = manifest.trigger.events.iter().flatten().any(|event| {
-            event
-                .header_match
-                .values()
-                .any(|pattern| pattern.strip_prefix("$params.") == Some(name.as_str()))
-        });
-        let fits = if used_as_pattern {
-            fits && value
-                .as_str()
-                .is_some_and(crate::manifest::valid_header_pattern)
         } else {
-            fits
+            return Err(refuse(ParameterProblem::Missing(decl)));
         };
-        if !fits {
-            return Err(parameter_refusal(
-                &manifest.id,
-                &decls,
-                name,
-                ParameterProblem::OutOfBounds(decl),
-            ));
-        }
+        let canonical = canonical.ok_or_else(|| refuse(ParameterProblem::OutOfBounds(decl)))?;
         validated.insert(name.clone(), canonical);
     }
-    Ok(Value::Object(validated))
+    Ok((Value::Object(validated), warnings))
+}
+
+fn canonical_value(
+    manifest: &Manifest,
+    name: &str,
+    decl: &Parameter,
+    value: &Value,
+    now: i64,
+) -> Option<Value> {
+    let mut canonical = value.clone();
+    let fits = match decl {
+        Parameter::Path { under } | Parameter::Repo { under } => {
+            value.as_str().and_then(resolved_path).is_some_and(|real| {
+                let inside = under
+                    .iter()
+                    .filter_map(|root| basal_host::builtins::canonical_root(root))
+                    .any(|root| real.starts_with(root));
+                if let Some(text) = real.to_str() {
+                    canonical = Value::String(text.into());
+                } else {
+                    return false;
+                }
+                inside && (!matches!(decl, Parameter::Repo { .. }) || is_repository(&real))
+            })
+        }
+        Parameter::Url { hosts } => value
+            .as_str()
+            .and_then(|s| basal_host::builtins::net::parse_url(s).ok())
+            .is_some_and(|url| {
+                hosts
+                    .iter()
+                    .any(|host| host.eq_ignore_ascii_case(&url.host))
+            }),
+        Parameter::Duration { min, max } => value
+            .as_str()
+            .and_then(duration_ms)
+            .is_some_and(|ms| ms >= duration_ms(min).unwrap() && ms <= duration_ms(max).unwrap()),
+        Parameter::Integer { min, max } => value.as_i64().is_some_and(|n| n >= *min && n <= *max),
+        Parameter::String { max_bytes } => value
+            .as_str()
+            .is_some_and(|s| s.len() <= *max_bytes && !s.chars().any(char::is_control)),
+        Parameter::Enum { values } => value
+            .as_str()
+            .is_some_and(|s| values.iter().any(|v| v == s)),
+        Parameter::Timestamp { max_ahead } => {
+            value.as_str().and_then(timestamp).is_some_and(|at| {
+                canonical = Value::String(canonical_timestamp(at));
+                at.as_millisecond() >= now
+                    && at
+                        .as_millisecond()
+                        .checked_sub(now)
+                        .is_some_and(|ahead| ahead <= duration_ms(max_ahead).unwrap())
+            })
+        }
+        Parameter::Cron { max_per_day } => value
+            .as_str()
+            .and_then(|text| canonical_cron(text, *max_per_day))
+            .is_some_and(|text| {
+                canonical = Value::String(text);
+                true
+            }),
+        Parameter::Tz { values } => value.as_str().is_some_and(|zone| {
+            schedule_spec::zone(zone).is_ok()
+                && values
+                    .as_ref()
+                    .is_none_or(|zones| zones.iter().any(|z| z == zone))
+        }),
+    };
+    let used_as_pattern = manifest.trigger.events.iter().flatten().any(|event| {
+        event
+            .header_match
+            .values()
+            .any(|pattern| pattern.strip_prefix("$params.") == Some(name))
+    });
+    let fits = if used_as_pattern {
+        fits && value
+            .as_str()
+            .is_some_and(crate::manifest::valid_header_pattern)
+    } else {
+        fits
+    };
+    fits.then_some(canonical)
 }
 
 /// Records path boundaries for validated values, shared by instances and previews.
@@ -980,7 +1137,8 @@ impl crate::Runtime {
         let known_agent = self.catalog().agent_id(agent);
         let now = self.config().clock.now_ms();
         let prepared = (|| -> Result<_, TemplateError> {
-            let values = validate_values(&manifest, values, now)?;
+            let (values, warnings) =
+                resolve_values(&manifest, values, now, schedule_spec::system_zone_name)?;
             let lifetime = duration_ms(expires_in)
                 .ok_or_else(|| refused("invalid_params", json!({"field":"expires_in"})))?;
             if lifetime > duration_ms(&limits.max_lifetime).unwrap() {
@@ -997,6 +1155,7 @@ impl crate::Runtime {
             let stored = canonical_params(&values);
             Ok((
                 values,
+                warnings,
                 expires_at,
                 id,
                 grant_guards,
@@ -1049,7 +1208,7 @@ impl crate::Runtime {
                     });
                     return Ok(Value::Null);
                 }
-                let (values, expires_at, id, grant_guards, effective_manifest, stored) =
+                let (values, warnings, expires_at, id, grant_guards, effective_manifest, stored) =
                     match prepared {
                         Ok(prepared) => prepared,
                         Err(error) => {
@@ -1079,6 +1238,9 @@ impl crate::Runtime {
                     });
                 if existing.is_none() || reopen {
                     let agent_live: u32 = tx.query_row("SELECT count(*) FROM template_instances t JOIN flows f USING(flow_id) WHERE f.package=?1 AND f.owner=?2 AND f.removed=0 AND t.expires_at>?3", params![template,agent,now], |r|r.get(0))?;
+                    // The persona owns its copy and can always ensure it. A
+                    // later agent-created instance counts that copy in its limit.
+                    let agent_live = agent_live + u32::from(ensured_live_for(tx, template, agent)?);
                     let total_live: u32 = tx.query_row("SELECT count(*) FROM template_instances t JOIN flows f USING(flow_id) WHERE f.package=?1 AND f.removed=0 AND t.expires_at>?2", params![template,now], |r|r.get(0))?;
                     let limit = if agent_live >= limits.max_per_agent {
                         Some((limits.max_per_agent, "agent"))
@@ -1188,9 +1350,11 @@ impl crate::Runtime {
                     creation = Some(admission);
                 }
                 let next_fire = crate::template_events::next_fire_at_ms(tx, &id, now)?;
-                Ok(
-                    json!({"flow_id":id,"template":template,"version":version,"agent_id":agent,"params":values,"expires_at":expiry,"new":existing.is_none(),"next_fire_at_ms":next_fire,"fire_is_due":effective_manifest.fire_is_due()}),
-                )
+                let mut reply = json!({"flow_id":id,"template":template,"version":version,"agent_id":agent,"params":values,"expires_at":expiry,"new":existing.is_none(),"next_fire_at_ms":next_fire,"fire_is_due":effective_manifest.fire_is_due()});
+                if !warnings.is_empty() {
+                    reply["warnings"] = json!(warnings);
+                }
+                Ok(reply)
             },
         )?;
         if let Some(error) = refusal {

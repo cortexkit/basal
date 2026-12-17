@@ -56,7 +56,7 @@ pub enum PackageError {
     Store(CoreError),
 }
 
-fn refused(code: &'static str) -> PackageError {
+pub(crate) fn refused(code: &'static str) -> PackageError {
     PackageError::Refused {
         code,
         current: None,
@@ -1087,11 +1087,11 @@ impl Runtime {
             if let Some(reply) = cached {
                 return Ok(reply);
             }
-            let manifest = match manifest {
+            let mut manifest = match manifest {
                 Some(manifest) => manifest,
                 None => stored_manifest(tx, package, version)?,
             };
-            if manifest.params.is_some() {
+            if manifest.params.is_some() && !crate::templates::ensure_template_eligible(&manifest) {
                 return Err(refused("package_has_params"));
             }
             manifest
@@ -1107,18 +1107,28 @@ impl Runtime {
                 // core can resend the same generation once the registry answers.
                 Err(_) => return Err(refused(basal_host::catalog::AGENT_REGISTRY_UNAVAILABLE)),
             }
-            let previous: Option<u32> = tx
+            let (previous, stored_values): (Option<u32>, Option<String>) = tx
                 .query_row(
-                    "SELECT approved_version FROM flows WHERE flow_id=?1",
+                    "SELECT approved_version,params FROM flows WHERE flow_id=?1",
                     [&id],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?
-                .flatten();
+                .unwrap_or_default();
             let new = !exists;
             let was_removed = removed(tx, &id)?;
             liveness_changed = previous != Some(version) || was_removed;
             let now = self.config().clock.now_ms();
+            let values = crate::templates::ensured_values(
+                &manifest,
+                stored_values.as_deref(),
+                previous == Some(version),
+                now,
+            )?;
+            let stored_values = values.as_ref().map(crate::templates::canonical_params);
+            if let Some(values) = &values {
+                crate::templates::effective(&mut manifest, values);
+            }
             let made_by = InstanceMaker::Module {
                 module: match caller {
                     PackageReconciler::Core => CORE_MODULE,
@@ -1127,14 +1137,14 @@ impl Runtime {
             }
             .stored();
             tx.execute(
-                "INSERT INTO flows (flow_id,owner,approved_version,created_at,package,first_approved_at,persona_id,made_by)
-                 VALUES (?1,?2,?3,?4,?5,?4,?6,?7) ON CONFLICT(flow_id) DO UPDATE SET
-                    approved_version=excluded.approved_version,
+                "INSERT INTO flows (flow_id,owner,approved_version,created_at,package,first_approved_at,persona_id,made_by,params)
+                 VALUES (?1,?2,?3,?4,?5,?4,?6,?7,?8) ON CONFLICT(flow_id) DO UPDATE SET
+                    approved_version=excluded.approved_version,params=excluded.params,
                     first_approved_at=COALESCE(flows.first_approved_at,excluded.first_approved_at),removed=0,
                     persona_id=COALESCE(excluded.persona_id, (SELECT p.persona_id FROM package_personas p
                         WHERE p.package=excluded.package AND p.version=excluded.approved_version
                           AND p.persona_id=flows.persona_id))",
-                params![id, agent, version, now, package, persona.map(|persona| persona.id.as_str()), made_by],
+                params![id, agent, version, now, package, persona.map(|persona| persona.id.as_str()), made_by, stored_values],
             )?;
             materialize_version(tx, &id, version, now)?;
             crate::attribution::flow_approved(tx, &id, false, now)?;
@@ -1171,6 +1181,9 @@ impl Runtime {
             crate::persona_off::reconcile_instance(tx, &id, now)?;
             let mut reply =
                 json!({"flow_id":id,"generation":incoming,"new":new,"previous_version":previous});
+            if let Some(values) = values {
+                reply["params"] = values;
+            }
             if persona_admission::approved(tx, package, version)? {
                 reply["approval"] = json!({"kind":"persona"});
             }

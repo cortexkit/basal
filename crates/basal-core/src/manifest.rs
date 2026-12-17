@@ -1043,6 +1043,7 @@ impl Manifest {
         // even template grants get the field-specific invalid-id refusal.
         self.check_private_content_providers()?;
         self.check_stored()?;
+        crate::templates::check_defaults(self, jiff::Timestamp::now().as_millisecond())?;
         if self
             .event_match_patterns()
             .any(|pattern| pattern != "$self" && pattern.contains("$self"))

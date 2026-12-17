@@ -801,11 +801,15 @@ impl Module {
         ) {
             return Err(OpError::not_permitted("flow.instantiate", caller));
         }
+        fn empty_object() -> Value {
+            json!({})
+        }
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Params {
             template: String,
             version: Option<u32>,
+            #[serde(default = "empty_object")]
             params: Value,
             expires_in: String,
             #[serde(default)]
@@ -1816,7 +1820,9 @@ impl InstallFiler {
                         "connect_ref_required",
                         "provider secrets need a vault Connect reference",
                     ))
-                } else if manifest.params.is_some() {
+                } else if manifest.params.is_some()
+                    && !basal_core::templates::ensure_template_eligible(&manifest)
+                {
                     Some((
                         "package_has_params",
                         "catalog copies do not supply template parameters",
@@ -2187,9 +2193,14 @@ impl Module {
         };
         let instance = self.rt.store().read(|conn| {
             Ok(conn.query_row(
-                "SELECT f.package,f.owner,f.approved_version,t.params,t.grant_guards FROM template_instances t JOIN flows f USING(flow_id) WHERE flow_id=?1",
+                "SELECT f.package,f.owner,f.approved_version,COALESCE(t.params,c.params,f.params),
+                        COALESCE(t.grant_guards,'[]'),t.flow_id IS NULL,c.params IS NOT NULL
+                 FROM flows f LEFT JOIN template_instances t USING(flow_id)
+                 LEFT JOIN catalog_copies c ON c.flow_id=f.flow_id AND c.version=f.approved_version
+                 WHERE f.flow_id=?1 AND f.approved_version IS NOT NULL
+                   AND COALESCE(t.params,c.params,f.params) IS NOT NULL",
                 [&p.flow_id],
-                |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,u32>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?)),
+                |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,u32>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,bool>(5)?,r.get::<_,bool>(6)?)),
             ).optional()?)
         }).map_err(|e|self.core_error(e))?;
         if instance.is_some() && params_present {
@@ -2198,13 +2209,26 @@ impl Module {
                 "an instance's parameters are fixed",
             ));
         }
+        if let Some((_, _, bound_version, _, _, true, _)) = &instance
+            && p.version.is_some_and(|version| version != *bound_version)
+        {
+            return Err(OpError::new(
+                "not_found",
+                "the copy has no bound settings for that version",
+            ));
+        }
         let package = instance
             .as_ref()
             .map_or(p.flow_id.as_str(), |i| i.0.as_str());
         let package_version = self.rt.store().read(|conn| {
             let version = p.version.or_else(||instance.as_ref().map(|i|i.2));
+            let sql = if instance.as_ref().is_some_and(|i| i.6) {
+                "SELECT version,script,manifest FROM catalog_installs WHERE package=?1 AND version=?2"
+            } else {
+                "SELECT version,script,manifest FROM package_versions WHERE package=?1 AND (?2 IS NULL OR version=?2) ORDER BY version DESC LIMIT 1"
+            };
             Ok(conn.query_row(
-                "SELECT version,script,manifest FROM package_versions WHERE package=?1 AND (?2 IS NULL OR version=?2) ORDER BY version DESC LIMIT 1",
+                sql,
                 rusqlite::params![package,version],
                 |r| Ok((r.get::<_,u32>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)),
             ).optional()?)
@@ -2231,7 +2255,7 @@ impl Module {
                 ));
             }
             let (agent_id, values, guards) = match &instance {
-                Some((_, owner, _, values, guards)) => {
+                Some((_, owner, _, values, guards, _, _)) => {
                     if !matches!(caller, Caller::Operator)
                         && !matches!(caller,Caller::Agent {agent_id,..} if agent_id==owner)
                     {

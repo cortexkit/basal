@@ -30,7 +30,7 @@ pub(crate) const INSTALL_MARKER_KEY: &str = "catalog.install";
 #[derive(Debug, Serialize)]
 struct Refusal {
     package: String,
-    field: &'static str,
+    field: String,
     reason: String,
 }
 
@@ -43,10 +43,10 @@ enum Failure {
     ReviewTooLarge(Vec<String>),
 }
 
-fn content(package: &str, field: &'static str, reason: impl Into<String>) -> Failure {
+fn content(package: &str, field: impl Into<String>, reason: impl Into<String>) -> Failure {
     Failure::Content(Refusal {
         package: package.into(),
-        field,
+        field: field.into(),
         reason: reason.into(),
     })
 }
@@ -678,7 +678,7 @@ pub(crate) struct Finding {
 
 #[derive(Clone)]
 pub(crate) enum FindingKind {
-    BadGeneration { field: &'static str },
+    BadGeneration { field: String },
     ObservationChanged,
     ActivationBlocked { generation_id: String },
     PackageKindChanged(Vec<basal_core::catalog_consumer::KindChange>),

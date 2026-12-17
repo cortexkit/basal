@@ -37,6 +37,14 @@ install-approval bound: it stays on the card path and replies `pending` with a
 regenerates these exchanges, event payloads, and checksums and compares them
 with these files.
 
+`ensure-template-defaults.json` records a cron template ensured without
+supplying settings. The catalog install approval covers the copy without a
+separate card. Its reply carries the resolved cron and IANA time zone.
+The `ensured` event in `flow-copy-changed-template-defaults.json`
+retains the ordinary event shape; it carries no settings. The
+`catalog_ensure_template_defaults_records_copy_and_runs_at_bound_cron` test
+records both samples from the real handler and checks them against this directory.
+
 `check-reply.json` is checksum-only for the current renderer; its card section
 does not include the structured built-in grant rows. The current-renderer
 capture is [`catalog-flows-v1.1/check-reply.json`](../catalog-flows-v1.1/check-reply.json).

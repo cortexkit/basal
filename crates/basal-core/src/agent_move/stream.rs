@@ -33,13 +33,15 @@ pub const STREAM_CAP: u64 = 64 * 1024 * 1024;
 pub(crate) enum Col {
     Int,
     Text,
+    /// Settings are absent from older flow streams and from ordinary copies.
+    CopyParams,
     /// Carried as lowercase hex.
     Blob,
 }
 
 pub(crate) type Columns = &'static [(&'static str, Col)];
 
-use Col::{Blob, Int, Text};
+use Col::{Blob, CopyParams, Int, Text};
 
 pub(crate) const FLOW: Columns = &[
     ("flow_id", Text),
@@ -58,6 +60,7 @@ pub(crate) const FLOW: Columns = &[
     ("agent_retirement", Text),
     ("package", Text),
     ("removed", Int),
+    ("params", CopyParams),
 ];
 
 pub(crate) const VERSION: Columns = &[
@@ -120,6 +123,7 @@ pub(crate) const CATALOG_COPY: Columns = &[
     ("kv_epoch", Int),
     ("generation", Int),
     ("operation", Text),
+    ("params", CopyParams),
 ];
 
 const CATALOG_FLOW: Columns = &[
@@ -251,7 +255,7 @@ pub(crate) fn rows(
                 (col, &value),
                 (_, Value::Null)
                     | (Int, Value::Number(_))
-                    | (Text, Value::String(_))
+                    | (Text | CopyParams, Value::String(_))
                     | (Blob, Value::String(_))
             );
             if !fits {
@@ -283,6 +287,9 @@ pub(crate) fn values(
     columns
         .iter()
         .map(|(name, col)| {
+            if *col == CopyParams && !record.contains_key(*name) {
+                return Ok(SqlValue::Null);
+            }
             let value = record
                 .get(*name)
                 .ok_or_else(|| format!("{what} record has no {name:?}"))?;
@@ -293,6 +300,7 @@ pub(crate) fn values(
                         .ok_or_else(|| format!("{what}.{name} is not an integer"))?,
                 ),
                 (Text, Value::String(s)) => SqlValue::Text(s.clone()),
+                (CopyParams, Value::String(s)) if valid_copy_params(s) => SqlValue::Text(s.clone()),
                 (Blob, Value::String(s)) => SqlValue::Blob(
                     unhex(s).ok_or_else(|| format!("{what}.{name} is not lowercase hex"))?,
                 ),
@@ -300,6 +308,17 @@ pub(crate) fn values(
             })
         })
         .collect()
+}
+
+fn valid_copy_params(text: &str) -> bool {
+    serde_json::from_str::<Value>(text).is_ok_and(|value| {
+        value.as_object().is_some_and(|object| {
+            object
+                .values()
+                .all(|value| value.is_i64() || value.is_string())
+                && crate::templates::canonical_params(&value) == text
+        })
+    })
 }
 
 /// Inserts one record into `table` (`verb` is `INSERT` or `INSERT OR
@@ -652,6 +671,10 @@ fn check(record: &Map<String, Value>) -> std::result::Result<(), String> {
                 if !record.contains_key(key) {
                     return Err(format!("flow record has no {key:?}"));
                 }
+            }
+            if record.get("params").is_some_and(Value::is_string) && !record["package"].is_string()
+            {
+                return Err("a flow without a package cannot carry copy params".into());
             }
             for version in record["versions"]
                 .as_array()

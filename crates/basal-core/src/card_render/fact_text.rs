@@ -384,7 +384,7 @@ pub(super) fn warnings(warnings: &Value) -> Option<String> {
     (!sentences.is_empty()).then(|| sentences.join(" "))
 }
 
-/// One template parameter's type and bounds, such as `Text up to 4096 bytes`.
+/// One template parameter's type, bounds and optional default.
 pub(super) fn parameter(declaration: &Value) -> String {
     let fields = declaration.as_object();
     let field = |key: &str| declaration.get(key);
@@ -398,7 +398,8 @@ pub(super) fn parameter(declaration: &Value) -> String {
     let known = |keys: &[&str]| {
         fields.is_some_and(|fields| {
             fields.keys().all(|key| {
-                matches!(key.as_str(), "type" | "title" | "labels") || keys.contains(&key.as_str())
+                matches!(key.as_str(), "type" | "title" | "labels" | "default")
+                    || keys.contains(&key.as_str())
             })
         })
     };
@@ -409,7 +410,8 @@ pub(super) fn parameter(declaration: &Value) -> String {
         (None, None) => capitalize(noun),
     };
     let duration_words = |value: &Value| value.as_str().map(span).unwrap_or_else(|| words(value));
-    let rendered = match field("type").and_then(Value::as_str) {
+    let kind = field("type").and_then(Value::as_str);
+    let rendered = match kind {
         Some("string") if known(&["max_bytes"]) => Some(match field("max_bytes") {
             Some(max) => format!("Text up to {} bytes", words(max)),
             None => "Text".into(),
@@ -448,13 +450,13 @@ pub(super) fn parameter(declaration: &Value) -> String {
         },
         _ => None,
     };
-    rendered.unwrap_or_else(|| {
+    let mut rendered = rendered.unwrap_or_else(|| {
         // A type or bound this card has no phrase for is still shown in full.
         let kind = field("type").map(words).unwrap_or_else(|| "unknown".into());
         let bounds = fields
             .into_iter()
             .flatten()
-            .filter(|(key, _)| key.as_str() != "type")
+            .filter(|(key, _)| !matches!(key.as_str(), "type" | "default"))
             .map(|(key, value)| format!("{key} {}", words(value)))
             .collect::<Vec<_>>();
         if bounds.is_empty() {
@@ -462,7 +464,14 @@ pub(super) fn parameter(declaration: &Value) -> String {
         } else {
             format!("Type {kind}; {}", bounds.join("; "))
         }
-    })
+    });
+    if let Some(value) = field("default") {
+        rendered.push_str(&format!(
+            ", default {}",
+            crate::templates::default_words(kind, value)
+        ));
+    }
+    rendered
 }
 
 /// A template limit such as `max_lifetime`, as `At most 3` or `Up to 7 days`.

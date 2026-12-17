@@ -8,22 +8,22 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::classify_cost::{self, ToolPolicies, ToolPolicy};
 use crate::grant_growth::{self, GrantVersion, Growth};
-use crate::manifest::IntakeKind;
+use crate::manifest::{IntakeKind, ManifestError};
 use crate::packages::RegistrationIntake;
 use crate::persona::{OpKinds, OpObservation};
 use crate::{CoreError, InstallError, Manifest, Runtime, install, packages};
 
 #[derive(Debug)]
 pub enum Error {
-    Content { field: &'static str, reason: String },
+    Content { field: String, reason: String },
     Transient(InstallError),
     Store(CoreError),
 }
 
 impl Error {
-    fn content(field: &'static str, reason: impl Into<String>) -> Self {
+    fn content(field: impl Into<String>, reason: impl Into<String>) -> Self {
         Self::Content {
-            field,
+            field: field.into(),
             reason: reason.into(),
         }
     }
@@ -45,7 +45,10 @@ fn validate_error(error: InstallError) -> Error {
     if install::catalog_validation_unavailable(&error) {
         return Error::Transient(error);
     }
-    let field = match &error {
+    let field: &str = match &error {
+        InstallError::Manifest(ManifestError::TemplateBoundInvalid { field, reason }) => {
+            return Error::content(field.as_str(), format!("template_bound_invalid: {reason}"));
+        }
         InstallError::UnknownAgent { field, .. } | InstallError::MissingRoot { field, .. } => field,
         InstallError::ScriptTooLarge { .. } => "script",
         _ => "manifest",

@@ -615,6 +615,18 @@ fn materialize(
 ) -> Result<()> {
     let manifest = crate::manifest::Manifest::parse_stored(&copy.manifest)
         .map_err(|error| CoreError::Corrupt(error.to_string()))?;
+    let prepared = match prepare_params(tx, &card.flow_id, manifest, now) {
+        Ok(prepared) => prepared,
+        Err(crate::packages::PackageError::Refused { code, .. }) => {
+            return finish(tx, card, "refused", Some(code), now);
+        }
+        Err(crate::packages::PackageError::Store(error)) => return Err(error),
+        Err(error) => {
+            return Err(CoreError::Invalid(format!(
+                "cannot bind catalog copy settings: {error:?}"
+            )));
+        }
+    };
     serve(
         tx,
         ServingCopy {
@@ -624,7 +636,7 @@ fn materialize(
             install_id: &copy.install_id,
             approval: CopyApproval::Card(&card.card_id, copy.had_statements),
         },
-        manifest,
+        prepared,
         now,
         config,
     )?;
@@ -653,13 +665,51 @@ pub(crate) struct ServingCopy<'a> {
     pub approval: CopyApproval<'a>,
 }
 
+pub(crate) struct PreparedCopy {
+    pub(crate) manifest: crate::Manifest,
+    pub(crate) params: Option<String>,
+}
+
+pub(crate) fn prepare_params(
+    conn: &Connection,
+    flow: &str,
+    mut manifest: crate::Manifest,
+    now: i64,
+) -> std::result::Result<PreparedCopy, crate::packages::PackageError> {
+    let (version, stored): (Option<u32>, Option<String>) = conn
+        .query_row(
+            "SELECT version,params FROM catalog_copies WHERE flow_id=?1",
+            [flow],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .unwrap_or_default();
+    let values = crate::templates::ensured_values(
+        &manifest,
+        stored.as_deref(),
+        version == Some(manifest.version),
+        now,
+    )?;
+    if let Some(values) = &values {
+        crate::templates::effective(&mut manifest, values);
+    }
+    Ok(PreparedCopy {
+        manifest,
+        params: values.as_ref().map(crate::templates::canonical_params),
+    })
+}
+
 pub(crate) fn serve(
     tx: &Transaction<'_>,
     copy: ServingCopy<'_>,
-    manifest: crate::Manifest,
+    prepared: PreparedCopy,
     now: i64,
     config: &crate::schedule::SchedulerConfig,
 ) -> Result<()> {
+    let PreparedCopy {
+        manifest,
+        params: values,
+    } = prepared;
     let version = manifest.version;
     let prior_grant = tx.query_row(
         "SELECT version,serving_install_id FROM catalog_copies WHERE flow_id=?1 AND serving_had_statements=1",
@@ -686,8 +736,8 @@ pub(crate) fn serve(
     };
     tx.execute("UPDATE catalog_copies SET version=?2,approved_card_id=?3,serving_install_id=?4,
          serving_had_statements=?5,declined_card_id=NULL,declined_generation=NULL,update_version=NULL,
-         update_code=NULL,first_use_code=NULL,approved_via=?6 WHERE flow_id=?1",
-          params![copy.flow,version,card,copy.install_id,had_statements,approved_via])?;
+          update_code=NULL,first_use_code=NULL,approved_via=?6,params=?7 WHERE flow_id=?1",
+           params![copy.flow,version,card,copy.install_id,had_statements,approved_via,values])?;
     enqueue_copy_changed(tx, copy.flow, CopyState::Ensured(version), now)?;
     if let Some((version, id)) = prior_grant
         && id != copy.install_id

@@ -270,7 +270,7 @@ pub(super) fn turn_off(
         params![id, package, agent, now],
     )? != 0;
     if removed {
-        catalog_use::append(tx, catalog_use::Change::Clear, &id, package, agent)?;
+        clear_copy_use(tx, &id, package, agent)?;
     }
     let reply = json!({"flow_id":id,"generation":generation,"removed":removed});
     record(tx, package, agent, generation, "remove", &reply)?;
@@ -468,7 +468,7 @@ pub(crate) fn release_agent_copies(
              declined_card_id=NULL,declined_generation=NULL,approved_via=NULL WHERE flow_id=?1",
             [&flow],
         )?;
-        catalog_use::append(tx, catalog_use::Change::Clear, &flow, &package, agent)?;
+        clear_copy_use(tx, &flow, &package, agent)?;
     }
     Ok(())
 }
@@ -516,9 +516,28 @@ fn detach_copy(
     if let Some((version, id)) = grant {
         crate::secret_revocation::retire_catalog_install(tx, flow, &id, version, now)?;
     }
-    catalog_use::append(tx, catalog_use::Change::Clear, flow, package, agent)?;
+    clear_copy_use(tx, flow, package, agent)?;
     enqueue_copy_changed(tx, flow, CopyState::NotInstalled, now)?;
     Ok((runs, had_flow))
+}
+
+fn clear_copy_use(
+    tx: &Transaction<'_>,
+    flow: &str,
+    package: &str,
+    agent: &str,
+) -> crate::Result<()> {
+    let has_params: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM catalog_copies WHERE flow_id=?1 AND params IS NOT NULL)",
+        [flow],
+        |r| r.get(0),
+    )?;
+    // The catalog index counts a package once per agent, even when both a
+    // persona copy and a separately instantiated template are still in use.
+    if !has_params || !crate::catalog_templates::live_for(tx, package, agent)? {
+        catalog_use::append(tx, catalog_use::Change::Clear, flow, package, agent)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn replace_first_use(
@@ -552,7 +571,8 @@ pub(crate) fn replace_first_use(
     }
     let manifest = Manifest::parse_stored(&target.manifest)
         .map_err(|error| CoreError::Corrupt(error.to_string()))?;
-    let template = crate::catalog_templates::has_history(tx, package)?;
+    let template = crate::catalog_templates::has_history(tx, package)?
+        && !crate::templates::ensure_template_eligible(&manifest);
     let can_reserve = !target.revoked
         && (!manifest.has_provider_secrets() || target.has_connect_ref)
         && !template;
@@ -643,14 +663,19 @@ pub(crate) fn reconcile_copy_version(
     let Some(target) = Installed::read(tx, &package)? else {
         return Ok(false);
     };
-    let template = crate::catalog_templates::has_history(tx, &package)?;
+    let target_manifest = Manifest::parse_stored(&target.manifest)
+        .map_err(|error| CoreError::Corrupt(error.to_string()))?;
+    let template = crate::catalog_templates::has_history(tx, &package)?
+        && !crate::templates::ensure_template_eligible(&target_manifest);
     if !target.revoked
         && !template
         && version != target.version
         && let Some(manifest) =
             catalog_consumer::catalog_install_approval(tx, &package, target.version, &target.hash)?
     {
-        serve_catalog_install(tx, flow, &package, &agent, manifest, now, schedule)?;
+        if let Some(prepared) = prepare_update(tx, flow, manifest, now)? {
+            serve_catalog_install(tx, flow, &package, &agent, prepared, now, schedule)?;
+        }
         return Ok(false);
     }
     if !target.revoked && !template && update_version == Some(target.version) {
@@ -700,13 +725,16 @@ pub(crate) fn reconcile_copy_version(
         return Ok(true);
     }
 
+    let Some(prepared) = prepare_update(tx, flow, next.manifest, now)? else {
+        return Ok(false);
+    };
     tx.execute(
         "UPDATE flows SET approved_version=?2 WHERE flow_id=?1",
         params![flow, target.version],
     )?;
     tx.execute(
-        "UPDATE catalog_copies SET version=?2 WHERE flow_id=?1",
-        params![flow, target.version],
+        "UPDATE catalog_copies SET version=?2,params=?3 WHERE flow_id=?1",
+        params![flow, target.version, prepared.params],
     )?;
     tx.execute(
         "INSERT INTO catalog_copy_history (flow_id,seq,version,code_hash,via,card_id,install_id,from_version,
@@ -716,9 +744,27 @@ pub(crate) fn reconcile_copy_version(
          FROM catalog_copies WHERE flow_id=?1",
         params![flow, target.hash.as_slice(), version, now],
     )?;
-    catalog_copy_cards::arm_copy_schedule(tx, flow, next.manifest, now, schedule)?;
+    catalog_copy_cards::arm_copy_schedule(tx, flow, prepared.manifest, now, schedule)?;
     enqueue_copy_changed(tx, flow, CopyState::Ensured(target.version), now)?;
     Ok(false)
+}
+
+fn prepare_update(
+    tx: &Transaction<'_>,
+    flow: &str,
+    manifest: Manifest,
+    now: i64,
+) -> crate::Result<Option<catalog_copy_cards::PreparedCopy>> {
+    match catalog_copy_cards::prepare_params(tx, flow, manifest, now) {
+        Ok(prepared) => Ok(Some(prepared)),
+        Err(PackageError::Store(error)) => Err(error),
+        // The current approved copy can keep running if a replacement's
+        // defaults cannot be resolved on this computer.
+        Err(PackageError::Refused { .. }) => Ok(None),
+        Err(error) => Err(CoreError::Invalid(format!(
+            "cannot bind catalog copy settings: {error:?}"
+        ))),
+    }
 }
 
 fn serve_catalog_install(
@@ -726,7 +772,7 @@ fn serve_catalog_install(
     flow: &str,
     package: &str,
     agent: &str,
-    manifest: Manifest,
+    prepared: catalog_copy_cards::PreparedCopy,
     now: i64,
     schedule: &SchedulerConfig,
 ) -> crate::Result<()> {
@@ -748,7 +794,7 @@ fn serve_catalog_install(
             install_id: &install_id,
             approval: CopyApproval::CatalogInstall,
         },
-        manifest,
+        prepared,
         now,
         schedule,
     )
@@ -817,7 +863,19 @@ fn ensure_copy(
     } else {
         None
     };
-    if active_version.is_none() && crate::catalog_templates::has_history(tx, package)? {
+    let target_manifest = installed
+        .as_ref()
+        .map(|target| {
+            Manifest::parse_stored(&target.manifest)
+                .map_err(|error| CoreError::Corrupt(error.to_string()))
+        })
+        .transpose()?;
+    if active_version.is_none()
+        && crate::catalog_templates::has_history(tx, package)?
+        && !target_manifest
+            .as_ref()
+            .is_some_and(crate::templates::ensure_template_eligible)
+    {
         return Err(refused("package_has_params"));
     }
     let mut reply = match (installed, active_version) {
@@ -862,17 +920,19 @@ fn ensure_copy(
                 if let Some(code) = intent.first_use_code.filter(|_| intent.on) {
                     return Err(PackageError::CatalogFirstUseRefused(code));
                 }
-                let manifest = Manifest::parse_stored(&target.manifest)
-                    .map_err(|error| CoreError::Corrupt(error.to_string()))?;
+                let manifest = target_manifest.expect("an installed target has a manifest");
                 if manifest.has_provider_secrets() && !target.has_connect_ref {
                     return Err(refused("connect_ref_required"));
                 }
             }
             check_instance_id(tx, id, package, agent)?;
+            let prepared = covered
+                .map(|manifest| catalog_copy_cards::prepare_params(tx, id, manifest, now))
+                .transpose()?;
             record_intent(tx, id, package, agent, seq)?;
             tx.execute("UPDATE catalog_copies SET removed_by=NULL WHERE flow_id=?1 AND removed_by='catalog'", [id])?;
-            if let Some(manifest) = covered {
-                serve_catalog_install(tx, id, package, agent, manifest, now, schedule)?;
+            if let Some(prepared) = prepared {
+                serve_catalog_install(tx, id, package, agent, prepared, now, schedule)?;
                 json!({"flow_id":id,"generation":generation,"state":"ensured","version":target.version,
                     "approval":{"kind":"catalog_install"}})
             } else {
@@ -882,6 +942,17 @@ fn ensure_copy(
         }
     };
 
+    if reply["state"] == "ensured" {
+        let values: Option<String> = tx.query_row(
+            "SELECT params FROM catalog_copies WHERE flow_id=?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        if let Some(values) = values {
+            reply["params"] = serde_json::from_str(&values)
+                .map_err(|error| CoreError::Corrupt(format!("ensure copy params: {error}")))?;
+        }
+    }
     let event_seq = tx.query_row(
         "SELECT event_seq FROM catalog_copies WHERE flow_id=?1 AND package=?2 AND agent_id=?3",
         params![id, package, agent],

@@ -218,21 +218,26 @@ impl Test {
             )
             .unwrap();
         assert_eq!(package["package"], "daily-check-in");
-        assert_eq!(package["version"], 1);
+        assert_eq!(package["version"], 2);
         assert_eq!(package["new"], true);
         f.module
             .rt
-            .approve_package_fixture("daily-check-in", 1)
+            .approve_package_fixture("daily-check-in", 2)
             .unwrap();
-        let instance = f
-            .module
-            .handle(
-                &common::agent(OWNER),
-                "flow.instantiate",
-                json!({"template":"daily-check-in","version":1,"expires_in":"365d",
-                    "params":{"at":"0 9 * * 1-5","zone":"Europe/Berlin"}}),
-            )
-            .unwrap();
+        let instance =
+            basal_core::schedule::spec::with_system_zone_for_test(Some("Europe/Berlin"), || {
+                f.module
+                    .handle(
+                        &common::agent(OWNER),
+                        "flow.instantiate",
+                        json!({"template":"daily-check-in","version":2,"expires_in":"365d"}),
+                    )
+                    .unwrap()
+            });
+        assert_eq!(
+            instance["params"],
+            json!({"at":"0 9 * * 1-5","zone":"Europe/Berlin"})
+        );
         Self {
             f,
             host,

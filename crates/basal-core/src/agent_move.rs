@@ -333,6 +333,15 @@ pub fn fingerprint(conn: &Connection, agent: &str) -> Result<String> {
     if !copies.is_empty() {
         content["catalog_copies"] = json!(copies);
     }
+    let settings = list(&format!(
+        "SELECT f.flow_id||':'||f.params FROM flows f WHERE f.flow_id IN ({LIVE_FLOWS}) AND f.params IS NOT NULL
+         UNION ALL SELECT c.flow_id||':'||c.params FROM catalog_copies c WHERE {} AND c.params IS NOT NULL
+         ORDER BY 1",
+        live_catalog_copies(),
+    ))?;
+    if !settings.is_empty() {
+        content["copy_params"] = json!(settings);
+    }
     Ok(stream::hex(&Sha256::digest(stream::canonical(&content))))
 }
 
@@ -646,6 +655,9 @@ fn write_catalog_frame(
     mut copy: Map<String, Value>,
     flow: Value,
 ) -> std::result::Result<(), String> {
+    if copy.get("params").is_some_and(Value::is_null) {
+        copy.remove("params");
+    }
     copy.insert("kind".into(), json!("catalog_copy"));
     copy.insert("flow".into(), flow);
     writer.frame(&Value::Object(copy))
@@ -687,6 +699,9 @@ fn write_flow_frames(
             )
             .optional()?;
     flow.insert("kind".into(), json!("flow"));
+    if flow.get("params").is_some_and(Value::is_null) {
+        flow.remove("params");
+    }
     let mut versions = versions;
     let mut schedule = schedule;
     // A flow that moved in and still waits for approval here leaves in
@@ -1003,11 +1018,11 @@ fn write_catalog_copy(
     let removed_by = (!active).then_some("catalog");
     let kv_epoch = copy["kv_epoch"].as_i64().filter(|_| active);
     tx.execute(
-        "INSERT INTO catalog_copies (flow_id,package,agent_id,intent,intent_seq,event_seq,kv_epoch,removed_by)
-         VALUES (?1,?2,?3,'off',0,?4,?5,?6)
+        "INSERT INTO catalog_copies (flow_id,package,agent_id,intent,intent_seq,event_seq,kv_epoch,removed_by,params)
+         VALUES (?1,?2,?3,'off',0,?4,?5,?6,?7)
          ON CONFLICT(package,agent_id) DO UPDATE SET intent='off',event_seq=MAX(event_seq,excluded.event_seq),
-           event_state=NULL,kv_epoch=excluded.kv_epoch,removed_by=excluded.removed_by",
-        params![id, package, agent, copy["event_seq"].as_i64(), kv_epoch, removed_by],
+            event_state=NULL,kv_epoch=excluded.kv_epoch,removed_by=excluded.removed_by,params=excluded.params",
+         params![id, package, agent, copy["event_seq"].as_i64(), kv_epoch, removed_by, copy.get("params").and_then(Value::as_str)],
     )?;
     if let Some(generation) = copy["generation"].as_i64() {
         tx.execute(
@@ -1048,7 +1063,7 @@ fn write_catalog_copy(
          ON CONFLICT(flow_id) DO UPDATE SET state=excluded.state,disabled_by=excluded.disabled_by,
            disabled_reason=excluded.disabled_reason,disabled_at=excluded.disabled_at,made_by=excluded.made_by,
            approved_version=NULL,first_approved_at=NULL,last_state_reset_at=NULL,
-           state_epoch=excluded.state_epoch,scope_health=NULL,
+            state_epoch=excluded.state_epoch,scope_health=NULL,params=NULL,
            removed=1,removed_by=excluded.removed_by,removed_at=excluded.removed_at",
         params![id, agent, package, flow["created_at"].as_i64(), state, disabled_by, disabled_reason,
             disabled_at, made_by, now, removed_by],

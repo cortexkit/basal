@@ -19,6 +19,50 @@ fn template_manifest(id: &str, version: u32) -> Value {
     m
 }
 
+#[test]
+fn catalog_template_defaults_refuse_invalid_defaults_at_intake() {
+    let f = Fixture::new();
+    let mut manifest = template_manifest(TEMPLATE, 1);
+    manifest["params"]["count"]["default"] = json!(6);
+    let package = f.version(ITEM, "1.0.0", manifest, SCRIPT);
+    let reply = f
+        .module
+        .handle(
+            &caller(),
+            "catalog_consumer.check",
+            check_params(&[package]),
+        )
+        .unwrap();
+    assert_eq!(reply["ok"], false);
+    assert_eq!(reply["refusals"][0]["field"], "params.count");
+    assert!(
+        reply["refusals"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("template_bound_invalid: ")
+    );
+}
+
+#[test]
+fn catalog_template_defaults_instantiate_without_params() {
+    let f = Fixture::new();
+    let mut manifest = template_manifest(TEMPLATE, 1);
+    manifest["params"]["count"]["default"] = json!(2);
+    let package = f.version(ITEM, "1.0.0", manifest, SCRIPT);
+    f.generation(1, vec![package]);
+    f.apply().unwrap();
+    let reply = f
+        .module
+        .handle(
+            &Caller::Core,
+            "flow.instantiate",
+            json!({"template":ITEM,"agent_id":AGENT,"expires_in":"30m"}),
+        )
+        .unwrap();
+    assert_eq!(reply["params"], json!({"count":2}));
+    assert_eq!(reply["flow_id"], start(&f, ITEM, 2).unwrap()["flow_id"]);
+}
+
 fn archive(f: &Fixture, version: u32) -> Value {
     f.version(
         ITEM,

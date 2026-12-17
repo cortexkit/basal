@@ -239,6 +239,36 @@ pub(crate) fn zone(name: &str) -> Result<TimeZone, SpecError> {
     Ok(tz)
 }
 
+/// Discover the system setting (including Windows' zone mapping), but only
+/// return a name from the same database used to compile a schedule.
+pub(crate) fn system_zone_name() -> Option<String> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(zone) = TEST_SYSTEM_ZONE.get() {
+        return zone.map(str::to_owned);
+    }
+    let system = TimeZone::try_system().ok()?;
+    let bundled = zones().get(system.iana_name()?).ok()?;
+    bundled.iana_name().map(str::to_owned)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static TEST_SYSTEM_ZONE: std::cell::Cell<Option<Option<&'static str>>> = const { std::cell::Cell::new(None) };
+}
+
+/// Stub discovery for a synchronous test without changing the process's time zone.
+#[cfg(any(test, feature = "test-support"))]
+pub fn with_system_zone_for_test<T>(zone: Option<&'static str>, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<Option<&'static str>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_SYSTEM_ZONE.set(self.0);
+        }
+    }
+    let _reset = Reset(TEST_SYSTEM_ZONE.replace(Some(zone)));
+    f()
+}
+
 /// Parses a five-field cron pattern. Seconds and years are refused: a
 /// minute is the finest granularity a flow schedule has.
 pub(crate) fn cron(pattern: &str) -> Result<Cron, SpecError> {

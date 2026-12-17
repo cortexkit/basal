@@ -85,8 +85,11 @@ pub struct BoundViolation {
 pub fn persona_bound(manifest: &Manifest, kinds: &OpKinds) -> Result<(), BoundViolation> {
     let violation = |code| Err(BoundViolation { code });
 
-    // Templates take precedence because their op names may not be concrete.
-    if manifest.params.is_some() || manifest.template.is_some() {
+    // Defaulted schedule settings change when a copy runs, not what it may
+    // do. Every other template may need a value or bind its grants per copy.
+    if (manifest.params.is_some() || manifest.template.is_some())
+        && !crate::templates::ensure_template_eligible(manifest)
+    {
         return violation("bound_template");
     }
 

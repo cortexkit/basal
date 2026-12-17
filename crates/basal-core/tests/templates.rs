@@ -65,6 +65,42 @@ fn with_parameter(decl: Value) -> Value {
 }
 
 #[test]
+fn template_defaults_must_fit_their_own_bounds_at_registration() {
+    for (declaration, valid) in [
+        (json!({"type":"integer","min":1,"max":2,"default":3}), false),
+        (
+            json!({"type":"string","max_bytes":100,"default":"local"}),
+            false,
+        ),
+        (
+            json!({"type":"string","max_bytes":100,"default":null}),
+            false,
+        ),
+        (
+            json!({"type":"string","max_bytes":100,"default":"$params.literal"}),
+            true,
+        ),
+        (
+            json!({"type":"tz","values":["Europe/Madrid"],"default":"UTC"}),
+            false,
+        ),
+        (
+            json!({"type":"tz","values":["Europe/Madrid"],"default":"local"}),
+            true,
+        ),
+    ] {
+        let result = parse(&with_parameter(declaration));
+        if valid {
+            result.unwrap();
+        } else {
+            assert!(
+                matches!(result, Err(ManifestError::TemplateBoundInvalid { field, .. }) if field == "params.value")
+            );
+        }
+    }
+}
+
+#[test]
 fn cron_template_registration_combines_literal_and_parameter_schedule_fields() {
     let mut m = base();
     m["params"] = json!({"at":{"type":"cron","max_per_day":24},"zone":{"type":"tz"}});

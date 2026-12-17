@@ -414,6 +414,180 @@ fn bound_manifest(version: u32) -> Value {
     m
 }
 
+fn defaulted_cron_manifest(version: u32) -> Value {
+    let mut m = bound_manifest(version);
+    m["trigger"]["schedule"] = json!({"cron":"$params.at","tz":"$params.zone"});
+    m["params"] = json!({"at":{"type":"cron","max_per_day":1,"default":"0 9 * * 1-5"},
+        "zone":{"type":"tz","default":"local"}});
+    m["template"] = json!({"max_per_agent":1,"max_lifetime":"1d"});
+    m
+}
+
+#[test]
+fn catalog_ensure_template_defaults_records_copy_and_runs_at_bound_cron() {
+    use basal_core::schedule::spec::with_system_zone_for_test;
+
+    let f = Fixture::new();
+    install(&f, defaulted_cron_manifest(1), "return 1;");
+    let reply_vector = "ensure-template-defaults.json";
+    let event_vector = "flow-copy-changed-template-defaults.json";
+    let ensured = with_system_zone_for_test(Some("America/New_York"), || {
+        ensure_sample(&f, reply_vector, 1)
+    })
+    .unwrap();
+    let flow = ensured["flow_id"].as_str().unwrap();
+    let expected = json!({"at":"0 9 * * 1-5","zone":"America/New_York"});
+    assert_eq!(ensured["params"], expected);
+    assert_eq!(ensured["approval"], json!({"kind":"catalog_install"}));
+    assert_eq!(flow, basal_core::packages::instance_id(ID, AGENT));
+    assert_eq!(count(&f.module, "catalog_copy_cards"), 0);
+    assert_eq!(count(&f.module, "template_instances"), 0);
+    catalog_install_serving(&f.module, flow, 1);
+    next_copy_event(
+        &f.module,
+        json!({"flow_id":flow,"package":ID,"agent_id":AGENT,"state":"ensured","version":1,"seq":ensured["seq"]}),
+        Some(event_vector),
+    );
+    if std::env::var_os("BASAL_RECORD_CATALOG_VECTORS").is_none() {
+        vector_checksum("catalog-flows-v1", reply_vector);
+        vector_checksum("catalog-flows-v1", event_vector);
+    }
+    with_system_zone_for_test(Some("Asia/Tokyo"), || {
+        assert_eq!(ensure(&f.module, ensure_params(1)).unwrap(), ensured);
+        assert_eq!(
+            ensure(&f.module, ensure_params(2)).unwrap()["params"],
+            expected
+        );
+    });
+    assert!(copy_bus_events(&f.module).is_empty());
+
+    let scheduler = f.module.rt.scheduler().unwrap();
+    let at = |text: &str| text.parse::<jiff::Timestamp>().unwrap();
+    assert!(
+        scheduler
+            .tick_at(at("1970-01-01T13:59:59Z"))
+            .unwrap()
+            .new_runs()
+            .is_empty()
+    );
+    assert_eq!(
+        scheduler
+            .tick_at(at("1970-01-01T14:00:00Z"))
+            .unwrap()
+            .new_runs()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn catalog_ensure_template_defaults_refuses_missing_defaults() {
+    let f = Fixture::new();
+    let mut m = defaulted_cron_manifest(1);
+    m["params"]["zone"]
+        .as_object_mut()
+        .unwrap()
+        .remove("default");
+    install(&f, m, "return 1;");
+    assert_eq!(
+        ensure(&f.module, ensure_params(1)).unwrap_err().code,
+        "package_has_params"
+    );
+    assert_eq!(count(&f.module, "catalog_copy_cards"), 0);
+}
+
+fn instantiate_defaulted_catalog_template(f: &Fixture) -> OpResult {
+    f.module.handle(
+        &Caller::Core,
+        "flow.instantiate",
+        json!({"template":NAME,"agent_id":AGENT,"expires_in":"1h"}),
+    )
+}
+
+#[test]
+fn catalog_ensure_template_defaults_count_toward_later_instance_limits() {
+    use basal_core::schedule::spec::with_system_zone_for_test;
+
+    let f = Fixture::new();
+    install(&f, defaulted_cron_manifest(1), "return 1;");
+    with_system_zone_for_test(Some("Europe/Madrid"), || {
+        ensure(&f.module, ensure_params(1)).unwrap();
+        let error = instantiate_defaulted_catalog_template(&f).unwrap_err();
+        assert_eq!(error.code, "instance_limit_reached");
+        assert_eq!(error.detail.unwrap(), json!({"limit":1,"scope":"agent"}));
+    });
+}
+
+#[test]
+fn catalog_ensure_template_defaults_share_package_use_with_direct_instances() {
+    use basal_core::schedule::spec::with_system_zone_for_test;
+
+    let f = Fixture::new();
+    let mut m = defaulted_cron_manifest(1);
+    m["template"]["max_per_agent"] = json!(2);
+    install(&f, m, "return 1;");
+    with_system_zone_for_test(Some("Europe/Madrid"), || {
+        let direct = instantiate_defaulted_catalog_template(&f).unwrap();
+        let id = direct["flow_id"].as_str().unwrap();
+        let ensured = ensure(&f.module, ensure_params(1)).unwrap();
+        assert_ne!(ensured["flow_id"], direct["flow_id"]);
+        let clears = || {
+            f.module
+                .rt
+                .store()
+                .read(|c| {
+                    Ok(c.query_row(
+                        "SELECT count(*) FROM catalog_use_calls WHERE call='clear'",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    )?)
+                })
+                .unwrap()
+        };
+        f.module.rt.end_instance(id).unwrap();
+        assert_eq!(clears(), 0, "the persona still uses the package");
+
+        assert_eq!(
+            instantiate_defaulted_catalog_template(&f).unwrap()["flow_id"],
+            id
+        );
+        turn_off(&f.module, 2).unwrap();
+        assert_eq!(clears(), 0, "the direct instance still uses the package");
+
+        f.module.rt.end_instance(id).unwrap();
+        assert_eq!(clears(), 1, "the last copy cleared its use");
+    });
+}
+
+#[test]
+fn catalog_ensure_template_defaults_rebinds_only_after_incompatible_update() {
+    use basal_core::schedule::spec::with_system_zone_for_test;
+
+    let f = Fixture::new();
+    install(&f, defaulted_cron_manifest(1), "return 1;");
+    let first = with_system_zone_for_test(Some("America/New_York"), || {
+        ensure(&f.module, ensure_params(1))
+    })
+    .unwrap();
+    with_system_zone_for_test(Some("Asia/Tokyo"), || {
+        for (version, zone) in [(2, "America/New_York"), (3, "Asia/Tokyo")] {
+            let mut m = defaulted_cron_manifest(version);
+            if version == 3 {
+                m["params"]["zone"]["values"] = json!(["Asia/Tokyo"]);
+            }
+            f.generation(
+                i64::from(version),
+                vec![f.version(NAME, &format!("{version}.0.0"), m, "return 1;")],
+            );
+            f.apply().unwrap();
+            let next = ensure(&f.module, ensure_params(i64::from(version))).unwrap();
+            assert_eq!(next["version"], version);
+            assert_eq!(next["flow_id"], first["flow_id"]);
+            assert_eq!(next["params"]["zone"], zone);
+        }
+    });
+}
+
 #[test]
 fn catalog_install_approval_ensures_own_board_and_digest_without_card() {
     let f = Fixture::new();

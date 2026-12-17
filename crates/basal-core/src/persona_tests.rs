@@ -213,6 +213,16 @@ fn bound_template_precedes_unresolved_op() {
 }
 
 #[test]
+fn bound_template_rejects_grant_placeholders_even_with_defaults() {
+    let m = manifest(json!({
+        "params": {"m": {"type": "enum", "values": ["plexus"], "default": "plexus"}},
+        "template": {"max_per_agent": 1, "max_lifetime": "1h"},
+        "ops": [{"module": "$params.m", "op": "read"}]
+    }));
+    assert_bound(&m, &OpKinds::new(), "bound_template");
+}
+
+#[test]
 fn bound_unresolved_precedes_model_tool_even_if_listed_second() {
     let m = manifest(json!({"ops": [
         {"module": "demo", "op": "model"}, {"module": "demo", "op": "unknown"}

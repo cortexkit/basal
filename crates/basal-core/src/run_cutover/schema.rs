@@ -528,6 +528,11 @@ INSERT OR IGNORE INTO package_tool_policies(package,version,module,op,policy)
         statements: "ALTER TABLE catalog_copies ADD COLUMN approved_via TEXT
                      CHECK (approved_via IS NULL OR approved_via = 'catalog_install');",
     },
+    Migration {
+        version: 76,
+        statements: "ALTER TABLE catalog_copies ADD COLUMN params TEXT;
+                     ALTER TABLE flows ADD COLUMN params TEXT;",
+    },
 ];
 
 // A worker run (a codemode run asked for by a worker session, such as a mason,

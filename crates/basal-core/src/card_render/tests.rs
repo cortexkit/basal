@@ -250,17 +250,21 @@ fn cron_template_bounds_are_plain_words_on_the_card_and_both_catalog_views() {
         "id":"daily-check-in", "version":1,
         "trigger":{"schedule":{"cron":"$params.at","tz":"$params.zone"}},
         "params":{
-            "at":{"type":"cron","title":"Daily time and days"},
-            "zone":{"type":"tz","title":"Time zone"}
+            "at":{"type":"cron","title":"Daily time and days","default":"0 9 * * 1-5"},
+            "zone":{"type":"tz","title":"Time zone","default":"local"}
         },
         "template":{"max_per_agent":2,"max_lifetime":"7d"}
     });
     for (max, bound, zone_bound) in [
-        (1, "Up to 1 run a day", "Any time zone"),
+        (
+            1,
+            "Up to 1 run a day, default 0 9 * * 1-5",
+            "Any time zone, default this computer's time zone",
+        ),
         (
             2,
-            "Up to 2 runs a day",
-            "One of: America/New_York, Europe/Madrid",
+            "Up to 2 runs a day, default 0 9 * * 1-5",
+            "One of: America/New_York, Europe/Madrid, default this computer's time zone",
         ),
     ] {
         manifest["params"]["at"]["max_per_day"] = json!(max);

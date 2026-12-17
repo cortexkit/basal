@@ -25,7 +25,7 @@ cortexkit-store.workspace = true
 cortexkit-store-types.workspace = true
 croner.workspace = true
 getrandom.workspace = true
-jiff.workspace = true
+jiff = { workspace = true, features = ["tz-system"] }
 jsonschema.workspace = true
 postcard = { version = "=1.1.3", features = ["alloc"], default-features = false }
 rusqlite = { workspace = true, features = ["hooks"] }

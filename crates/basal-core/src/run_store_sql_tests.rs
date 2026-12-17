@@ -269,6 +269,35 @@ fn catalog_migration_75_preserves_populated_v74_card_approval() {
     assert_eq!(approval, None);
 }
 
+#[test]
+fn ensure_params_migration_76_preserves_populated_v75_copies() {
+    let conn = crate::sqlite::open_in_memory().unwrap();
+    let (earlier, from_v76) = MIGRATIONS.split_at(MIGRATIONS.partition_point(|m| m.version < 76));
+    assert_eq!(earlier.last().unwrap().version, 75);
+    assert_eq!(from_v76[0].version, 76);
+    for migration in earlier {
+        conn.execute_batch(migration.statements).unwrap();
+    }
+    conn.execute_batch(
+        "INSERT INTO flows(flow_id,owner,created_at,approved_version,package)
+         VALUES ('built_in_copy','agent',15,1,'built-in'), ('catalog_copy','agent',15,2,'catalog');
+         INSERT INTO catalog_copies(flow_id,agent_id,package,intent,intent_seq,version,approved_via)
+         VALUES ('catalog_copy','agent','catalog','on',1,2,'catalog_install');",
+    )
+    .unwrap();
+    let mut before = store_contents(&conn);
+    before.remove("sqlite_schema");
+    for table in ["flows", "catalog_copies"] {
+        for row in before.get_mut(table).unwrap() {
+            row.push(rusqlite::types::Value::Null);
+        }
+    }
+    conn.execute_batch(from_v76[0].statements).unwrap();
+    let mut after = store_contents(&conn);
+    after.remove("sqlite_schema");
+    assert_eq!(after, before);
+}
+
 fn store_contents(conn: &Connection) -> BTreeMap<String, Vec<Vec<rusqlite::types::Value>>> {
     let names = conn
         .prepare(

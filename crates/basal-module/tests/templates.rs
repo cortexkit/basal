@@ -53,6 +53,143 @@ fn create(
 fn id(reply: &Value) -> &str {
     reply["flow_id"].as_str().unwrap()
 }
+
+fn cron_template_with_defaults() -> Value {
+    let mut m = cron_template();
+    m["params"]["at"]["default"] = json!("0  9 * * 1-5");
+    m["params"]["zone"]["default"] = json!("local");
+    m
+}
+
+#[test]
+fn template_defaults_use_resolved_values_for_storage_and_identity() {
+    use basal_core::schedule::spec::with_system_zone_for_test;
+
+    let f = setup("template-defaults", false);
+    register(&f, &cron_template_with_defaults(), "return params;");
+    let first = with_system_zone_for_test(Some("Europe/Madrid"), || {
+        f.module
+            .handle(
+                &agent(OWNER),
+                "flow.instantiate",
+                json!({"template":"watch","expires_in":"1h"}),
+            )
+            .unwrap()
+    });
+    let expected = json!({"at":"0 9 * * 1-5","zone":"Europe/Madrid"});
+    assert_eq!(first["params"], expected);
+    assert!(first.get("warnings").is_none());
+    let second =
+        with_system_zone_for_test(None, || create(&f, OWNER, expected.clone(), 1, "1h")).unwrap();
+    assert_eq!(second["new"], false);
+    assert_eq!(id(&first), id(&second));
+    let live = f
+        .module
+        .handle(&Caller::Core, "flow.instance.live", json!({}))
+        .unwrap();
+    assert_eq!(live["instances"][0]["params"], expected);
+}
+
+#[test]
+fn template_defaults_fall_back_to_utc_only_when_allowed() {
+    use basal_core::schedule::spec::with_system_zone_for_test;
+
+    for allowed in [true, false] {
+        let f = setup("template-local-fallback", false);
+        let mut m = cron_template_with_defaults();
+        m["params"]["zone"]["values"] = if allowed {
+            json!(["UTC"])
+        } else {
+            json!(["Europe/Madrid"])
+        };
+        register(&f, &m, "return params;");
+        for system in [None, Some("Asia/Tokyo")] {
+            let result =
+                with_system_zone_for_test(system, || create(&f, OWNER, json!({}), 1, "1h"));
+            if allowed {
+                let reply = result.unwrap();
+                assert_eq!(reply["params"]["zone"], "UTC");
+                assert_eq!(
+                    reply["warnings"],
+                    json!([{"code":"local_zone_unresolved","param":"zone","used":"UTC"}])
+                );
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(error.code, "param_missing");
+                assert_eq!(error.detail.unwrap()["param"], "zone");
+            }
+        }
+    }
+}
+
+#[test]
+fn template_defaults_apply_in_a_dry_run_with_empty_params() {
+    use basal_core::schedule::spec::with_system_zone_for_test;
+
+    let f = setup("template-defaults-dry-run", true);
+    register(
+        &f,
+        &cron_template_with_defaults(),
+        "if (params.at !== '0 9 * * 1-5' || params.zone !== 'America/New_York') throw Error(JSON.stringify(params));",
+    );
+    let reply = with_system_zone_for_test(Some("America/New_York"), || {
+        f.module
+            .handle(
+                &agent(OWNER),
+                "flow.dry_run",
+                json!({"flow_id":"watch","params":{},"trigger":{}}),
+            )
+            .unwrap()
+    });
+    assert_eq!(
+        reply["summary"]["runs"][0]["state"], "succeeded",
+        "{reply:#}"
+    );
+}
+
+#[test]
+fn template_defaults_on_builtin_ensure_are_fixed_and_previewable() {
+    use basal_core::schedule::spec::with_system_zone_for_test;
+
+    let f = setup("template-defaults-persona", true);
+    let m = cron_template_with_defaults();
+    register(
+        &f,
+        &m,
+        "if (params.zone !== 'America/New_York') throw Error(JSON.stringify(params));",
+    );
+    let ensure = |generation| {
+        f.module
+            .handle(
+                &Caller::Core,
+                "flow.instance.ensure",
+                json!({"package":"watch","version":1,"agent_id":OWNER,"generation":generation}),
+            )
+            .unwrap()
+    };
+    let made = with_system_zone_for_test(Some("America/New_York"), || ensure(1));
+    assert_eq!(id(&made), basal_core::packages::instance_id("watch", OWNER));
+    let repeated = with_system_zone_for_test(Some("Asia/Tokyo"), || {
+        assert_eq!(ensure(1), made);
+        ensure(2)
+    });
+    assert_eq!(
+        repeated["params"],
+        json!({"at":"0 9 * * 1-5","zone":"America/New_York"})
+    );
+    let reply = f
+        .module
+        .handle(
+            &agent(OWNER),
+            "flow.dry_run",
+            json!({"flow_id":id(&made),"trigger":{}}),
+        )
+        .unwrap();
+    assert_eq!(
+        reply["summary"]["runs"][0]["state"], "succeeded",
+        "{reply:#}"
+    );
+}
 fn admitted(f: &Fixture, id: &str, key: &str) -> String {
     f.module
         .rt

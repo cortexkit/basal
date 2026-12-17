@@ -164,6 +164,7 @@ pub(crate) fn clear_last_use(tx: &Transaction<'_>, flow: &str) -> Result<()> {
         .optional()?;
     if let Some((package, agent)) = user
         && !live_for(tx, &package, &agent)?
+        && !crate::templates::ensured_live_for(tx, &package, &agent)?
     {
         catalog_use::append(tx, catalog_use::Change::Clear, flow, &package, &agent)?;
     }
