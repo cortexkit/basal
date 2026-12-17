@@ -2501,10 +2501,10 @@ fn write_worker(
     }
 }
 
-// The five errors, two 96-byte name lists, and admission-capped 128-byte tool
-// name fit within one KiB, including JSON escaping and structural overhead.
-const INPUT_DIAGNOSTIC_BYTES: usize = 1024;
+// Five enum lists may each use 600 bytes, in addition to paths and tool names.
+const INPUT_DIAGNOSTIC_BYTES: usize = 4096;
 const INPUT_ERRORS: usize = 5;
+const INPUT_ENUM_BYTES: usize = 600;
 
 fn diagnostic_text(text: &str, bytes: usize) -> String {
     let mut result = String::new();
@@ -2537,18 +2537,83 @@ fn diagnostic_names(names: &[String]) -> Vec<String> {
     selected
 }
 
+fn input_error(error: &jsonschema::ValidationError<'_>, schema: &InputSchema) -> Value {
+    use jsonschema::error::ValidationErrorKind;
+
+    let path = diagnostic_text(&error.instance_path().to_string(), 32);
+    match error.kind() {
+        ValidationErrorKind::Enum { options } => {
+            let options = options.as_array().expect("enum options are an array");
+            let mut allowed = Vec::new();
+            let mut rendered = Vec::new();
+            for value in options {
+                let text = value.to_string();
+                let mut candidate = rendered.clone();
+                candidate.push(text.clone());
+                let mut candidate_values = allowed.clone();
+                candidate_values.push(value.clone());
+                if serde_json::to_string(&candidate.join(", ")).unwrap().len() > INPUT_ENUM_BYTES
+                    || serde_json::to_string(&candidate_values).unwrap().len() > INPUT_ENUM_BYTES
+                {
+                    break;
+                }
+                rendered.push(text);
+                allowed.push(value.clone());
+            }
+            let list = loop {
+                let mut list = rendered.join(", ");
+                if allowed.len() < options.len() {
+                    if !list.is_empty() {
+                        list.push_str(", ");
+                    }
+                    list.push_str(&format!(
+                        "… ({} more; see the tool's description)",
+                        options.len() - allowed.len()
+                    ));
+                }
+                if serde_json::to_string(&list).unwrap().len() <= INPUT_ENUM_BYTES {
+                    break list;
+                }
+                rendered.pop();
+                allowed.pop();
+            };
+            json!({"path":path, "message":format!("must be one of: {list}"), "allowed":allowed})
+        }
+        ValidationErrorKind::Required { property } => {
+            let name = property.as_str().unwrap_or("");
+            let location = error.schema_path().to_string();
+            let description = location
+                .strip_suffix("/required")
+                .and_then(|pointer| schema.source.pointer(pointer))
+                .and_then(|object| object.get("properties"))
+                .and_then(|properties| properties.get(name))
+                .and_then(|property| property.get("description"))
+                .and_then(Value::as_str)
+                .map(|description| diagnostic_text(description, 120));
+            let mut message = format!(
+                "missing required field {}",
+                diagnostic_text(&property.to_string(), 72)
+            );
+            if let Some(description) = &description {
+                message.push_str(&format!(" ({description})"));
+            }
+            let mut result = json!({"path":path, "message":message});
+            if let Some(description) = description {
+                result["description"] = json!(description);
+            }
+            result
+        }
+        _ => json!({"path":path, "message":diagnostic_text(&error.to_string(), 72)}),
+    }
+}
+
 fn invalid_input(name: &str, schema: &InputSchema, input: Option<&Value>) -> Mapped {
     let tool = name;
     let errors: Vec<Value> = match input {
         Some(input) => schema
             .iter_errors(input)
             .take(INPUT_ERRORS)
-            .map(|error| {
-                json!({
-                    "path": diagnostic_text(&error.instance_path().to_string(), 32),
-                    "message": diagnostic_text(&error.to_string(), 72),
-                })
-            })
+            .map(|error| input_error(&error, schema))
             .collect(),
         None => vec![json!({"path":"", "message":"arguments are not valid JSON"})],
     };
