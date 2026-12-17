@@ -562,6 +562,52 @@ fn door_stop_codes_end_the_step_as_participant_failed() {
 }
 
 #[test]
+fn a_refused_step_warns_once_naming_the_door_code_and_repeats_log_at_debug() {
+    use basal_host::test_support::logs::CapturedLogs;
+
+    let door = FakeDoor::new();
+    let a = Computer::new("refusal-log", &door);
+    a.flow("f-alpha");
+    let logs = CapturedLogs::new();
+    for _ in 0..2 {
+        door.refuse_next("session.admit", "lease_acquiring");
+        allowed_refusal(
+            a.sample("source", "agent_data.prepare", CUT),
+            Op::Prepare,
+            RefusalCode::Unavailable,
+        );
+    }
+    let refusals: Vec<_> = logs
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, fields)| fields.contains("agent-data step refused"))
+        .cloned()
+        .collect();
+    drop(logs);
+    let levels: Vec<_> = refusals.iter().map(|(level, _)| *level).collect();
+    assert_eq!(
+        levels,
+        [tracing::Level::WARN, tracing::Level::DEBUG],
+        "the first refusal warns and the identical retry logs at DEBUG: {refusals:?}"
+    );
+    let warned = &refusals[0].1;
+    for expected in [
+        "op=\"prepare\"".to_owned(),
+        format!("agent={AGENT:?}"),
+        format!("cut_id={CUT:?}"),
+        "code=\"unavailable\"".to_owned(),
+        "cause=\"lease_acquiring\"".to_owned(),
+    ] {
+        assert!(warned.contains(&expected), "{expected} in {warned}");
+    }
+    // The refusal's message and the door's own text stay out of the log.
+    assert!(!warned.contains("admitting the cut"), "{warned}");
+    assert!(!warned.contains(&session_ref(AGENT, CUT)), "{warned}");
+}
+
+#[test]
 fn describe_names_one_agent_ref_and_one_agent_store() {
     let door = FakeDoor::new();
     let a = Computer::new("describe", &door);

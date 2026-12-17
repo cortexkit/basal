@@ -147,7 +147,56 @@ fn unavailable(message: impl std::fmt::Display) -> Refusal {
     refuse(RefusalCode::Unavailable, message.to_string())
 }
 
+thread_local! {
+    /// The door or store code behind the refusal the current op is building,
+    /// kept beside it because the contract's `ErrorBody` has no place for it.
+    /// `AgentData::handle` clears it before an op and takes it after, only
+    /// to name it in the refusal's log line. Ops run on the caller's thread.
+    static CAUSE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+fn note_cause(cause: impl Into<String>) {
+    CAUSE.with(|c| *c.borrow_mut() = Some(cause.into()));
+}
+
+fn take_cause() -> Option<String> {
+    CAUSE.with(|c| c.borrow_mut().take())
+}
+
+/// Notes a door failure's code: the refusal code it answered with, or why
+/// its outcome is unknown. Never its message, which is another module's text.
+fn note_door_cause(error: &WireError) {
+    match error.refusal_code() {
+        Some(code) => note_cause(code),
+        None => note_cause(
+            error
+                .unknown_reason()
+                .map_or("never_sent", |reason| reason.as_str()),
+        ),
+    }
+}
+
+/// The kind of a store error, for the refusal's log line.
+fn store_cause(error: &CoreError) -> &'static str {
+    match error {
+        CoreError::Store(_) => "store",
+        CoreError::TerminalConstraint(_) => "terminal_constraint",
+        CoreError::Cut => "store_cut",
+        CoreError::RunRecordTooLarge { .. } => "run_record_too_large",
+        CoreError::OwnerLost { .. } => "owner_lost",
+        CoreError::NoSuchRun(_) => "no_such_run",
+        CoreError::WrongState { .. } => "wrong_state",
+        CoreError::Corrupt(_) => "corrupt",
+        CoreError::Worker(_) => "worker",
+        CoreError::Invalid(_) => "invalid",
+        CoreError::Unavailable(_) => "unavailable",
+        CoreError::SlotBusy { .. } => "slot_busy",
+        CoreError::Timeout { .. } => "timeout",
+    }
+}
+
 fn import_read_refusal(error: WireError) -> Refusal {
+    note_door_cause(&error);
     let message = format!("reading the cut: {error:?}");
     match door_read_failure(&error) {
         DoorReadFailure::Pending => refuse(RefusalCode::CutNotReady, message),
@@ -160,6 +209,7 @@ fn import_read_refusal(error: WireError) -> Refusal {
 }
 
 fn source_door_refusal(action: &str, error: WireError) -> Refusal {
+    note_door_cause(&error);
     let message = format!("{action}: {error:?}");
     // Prepare and export cannot refuse with cut_not_ready or digest_mismatch.
     match door_read_failure(&error) {
@@ -171,6 +221,7 @@ fn source_door_refusal(action: &str, error: WireError) -> Refusal {
 }
 
 fn store_error(error: CoreError) -> Refusal {
+    note_cause(store_cause(&error));
     unavailable(format!("basal's store: {error}"))
 }
 
@@ -196,7 +247,17 @@ pub struct AgentData {
     /// State-changing ops run one at a time, so two repeats of one request
     /// can't both start its work.
     serial: Mutex<()>,
+    /// The refusals already logged at WARN, oldest first, so a step Entorhinal
+    /// retries every few seconds warns once and repeats log at DEBUG.
+    warned: Mutex<std::collections::VecDeque<RefusalKey>>,
 }
+
+/// What makes two refusals the same for the log: the op, the cut, the
+/// refusal code and the door or store code behind it.
+type RefusalKey = (&'static str, Option<String>, String, Option<String>);
+
+/// How many distinct refusals [`AgentData`] remembers having warned about.
+const WARNED_KEYS: usize = 64;
 
 impl AgentData {
     pub fn new(door: Arc<dyn Door>, dir: PathBuf) -> Self {
@@ -205,6 +266,7 @@ impl AgentData {
             dir,
             catalog_filer: None,
             serial: Mutex::new(()),
+            warned: Mutex::new(std::collections::VecDeque::new()),
         }
     }
 
@@ -295,13 +357,65 @@ impl AgentData {
                 format!("{method:?} is not an agent-data/v1 op"),
             ));
         };
-        self.dispatch(rt, op, method, params).map_err(|mut error| {
+        // Clear any cause an earlier op on this thread left behind, so the
+        // log names only what this op's refusal came from.
+        take_cause();
+        let result = self.dispatch(rt, op, method, params).map_err(|mut error| {
             if !allowed_refusals(op).contains(&error.code) {
                 tracing::warn!(target: "agent_data", method, code = error.code.as_str(), "refusal outside the op's contract row sent as unavailable");
                 error = refuse(RefusalCode::Unavailable, error.message);
             }
             error
-        })
+        });
+        let cause = take_cause();
+        if let Err(error) = &result {
+            self.log_refusal(op, method, params, error, cause);
+        }
+        result
+    }
+
+    /// Logs a refused step with what it names and the code behind the
+    /// refusal, never the refusal's message, paths or stream bytes. The
+    /// first refusal of a kind warns; the same one again logs at DEBUG.
+    fn log_refusal(
+        &self,
+        op: Op,
+        method: &str,
+        params: &Value,
+        error: &ErrorBody,
+        cause: Option<String>,
+    ) {
+        let request = Request::decode(method, params).ok();
+        let cut_id = request
+            .as_ref()
+            .and_then(|r| r.cut_id())
+            .map(|c| c.as_str().to_owned());
+        let agent = request
+            .as_ref()
+            .and_then(|r| r.refs())
+            .and_then(|refs| refs.iter().find(|r| r.ref_kind == REF_KIND))
+            .map(|r| r.r#ref.clone());
+        let name = op_name(op);
+        let code = error.code.as_str();
+        let first = {
+            let mut warned = self.warned.lock().unwrap_or_else(|p| p.into_inner());
+            let key = (name, cut_id.clone(), code.to_owned(), cause.clone());
+            if warned.contains(&key) {
+                false
+            } else {
+                if warned.len() == WARNED_KEYS {
+                    warned.pop_front();
+                }
+                warned.push_back(key);
+                true
+            }
+        };
+        let (agent, cut_id, cause) = (agent.as_deref(), cut_id.as_deref(), cause.as_deref());
+        if first {
+            tracing::warn!(target: "agent_data", op = name, agent, cut_id, code, cause, "agent-data step refused");
+        } else {
+            tracing::debug!(target: "agent_data", op = name, agent, cut_id, code, cause, "agent-data step refused again");
+        }
     }
 
     fn dispatch(
@@ -420,15 +534,21 @@ impl AgentData {
             .then(|| DivergedEntry::new(DivergedState::AtCut))),
             Err(error) => match door_read_failure(&error) {
                 DoorReadFailure::MissingItem => Ok(None),
-                DoorReadFailure::Pending => Err(refuse(
-                    RefusalCode::CutNotReady,
-                    format!("reading the cut: {error:?}"),
-                )),
+                DoorReadFailure::Pending => {
+                    note_door_cause(&error);
+                    Err(refuse(
+                        RefusalCode::CutNotReady,
+                        format!("reading the cut: {error:?}"),
+                    ))
+                }
                 DoorReadFailure::Final(code) => Ok(Some(
                     DivergedEntry::with_reason(DivergedState::Unknown, code)
                         .expect("a known door code is a valid reason"),
                 )),
-                DoorReadFailure::Other => Err(unavailable(format!("reading the cut: {error:?}"))),
+                DoorReadFailure::Other => {
+                    note_door_cause(&error);
+                    Err(unavailable(format!("reading the cut: {error:?}")))
+                }
             },
         }
     }
@@ -440,15 +560,21 @@ impl AgentData {
             Ok(_) => Ok(DivergedEntry::new(DivergedState::AtCut)),
             Err(error) => match door_read_failure(&error) {
                 DoorReadFailure::MissingItem => Ok(DivergedEntry::new(DivergedState::Advanced)),
-                DoorReadFailure::Pending => Err(refuse(
-                    RefusalCode::CutNotReady,
-                    format!("reading the cut: {error:?}"),
-                )),
+                DoorReadFailure::Pending => {
+                    note_door_cause(&error);
+                    Err(refuse(
+                        RefusalCode::CutNotReady,
+                        format!("reading the cut: {error:?}"),
+                    ))
+                }
                 DoorReadFailure::Final(code) => {
                     Ok(DivergedEntry::with_reason(DivergedState::Unknown, code)
                         .expect("a known door code is a valid reason"))
                 }
-                DoorReadFailure::Other => Err(unavailable(format!("reading the cut: {error:?}"))),
+                DoorReadFailure::Other => {
+                    note_door_cause(&error);
+                    Err(unavailable(format!("reading the cut: {error:?}")))
+                }
             },
         }
     }
