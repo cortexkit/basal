@@ -34,20 +34,7 @@ fn final_withdrawal_refusal(code: &str) -> bool {
     // instead returns a successful withdrawal with withdrawn=false.
     matches!(
         code,
-        "elicitation_not_owner"
-            | "elicitation_not_found"
-            | "not_found"
-            | "elicitation_expired"
-            | "elicitation_withdrawn"
-            | "elicitation_settled"
-            | "elicitation_already_expired"
-            | "elicitation_already_withdrawn"
-            | "elicitation_already_settled"
-            | "elicitation_already_answered"
-            | "already_expired"
-            | "already_withdrawn"
-            | "already_settled"
-            | "already_answered"
+        "elicitation_not_owner" | "elicitation_not_found" | "not_found"
     )
 }
 

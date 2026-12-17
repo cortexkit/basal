@@ -1571,16 +1571,7 @@ fn withdrawal_final_refusals_are_removed_and_logged_once() {
     }
     let logs = Logs::default();
     tracing::subscriber::with_default(logs.clone(), || {
-        for code in [
-            "elicitation_not_owner",
-            "elicitation_not_found",
-            "not_found",
-            "elicitation_expired",
-            "already_withdrawn",
-            "already_settled",
-            "already_expired",
-            "already_answered",
-        ] {
+        for code in ["elicitation_not_owner", "elicitation_not_found", "not_found"] {
             let rig = Rig::new();
             seed_catalog_install_card(&rig, code, "pending", 0);
             rig.m()
