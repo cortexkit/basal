@@ -1394,7 +1394,7 @@ fn invalid_input_names_schema_errors_and_fields_without_sending_or_storing_detai
     let message = value["message"].as_str().unwrap();
     assert!(message.starts_with("read: invalid input: "), "{message}");
     assert!(
-        message.contains("\"path\" is a required property"),
+        message.contains("missing required field \"path\""),
         "{message}"
     );
     assert!(message.contains("'filePath' was unexpected"), "{message}");
@@ -1445,6 +1445,91 @@ fn invalid_input_names_schema_errors_and_fields_without_sending_or_storing_detai
     );
     assert!(result["calls"][0].get("message").is_none());
     assert!(result["calls"][0].get("detail").is_none());
+}
+
+#[test]
+fn invalid_input_enum_lists_all_action_values_with_discriminated_branches() {
+    let actions: Vec<String> = (0..22).map(|i| format!("action_{i:02}")).collect();
+    let branches: Vec<Value> = actions
+        .iter()
+        .map(|action| {
+            json!({
+                "properties":{"action":{"const":action}}, "required":["action"]
+            })
+        })
+        .collect();
+    let schema = compile_input_schema(&json!({"type":"object", "properties":{
+        "action":{"enum":actions}}, "required":["action"], "oneOf":branches}))
+    .unwrap();
+    let input = json!({"action":"tabs"});
+    let kinds: Vec<_> = schema
+        .iter_errors(&input)
+        .map(|e| e.kind().keyword().to_owned())
+        .collect();
+    assert!(kinds.contains(&"enum".to_owned()), "{kinds:?}");
+    assert!(kinds.contains(&"oneOf".to_owned()), "{kinds:?}");
+    let mapped = invalid_input("browser_use", &schema, Some(&input));
+    let detail = mapped.detail.unwrap();
+    let error = detail["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|error| error.get("allowed").is_some())
+        .unwrap();
+    assert_eq!(error["allowed"], json!(actions));
+    for action in &actions {
+        assert!(mapped.message.contains(action), "{}", mapped.message);
+    }
+    assert!(mapped.message.contains("/action: must be one of:"));
+}
+
+#[test]
+fn invalid_input_enum_limits_values_and_reports_remaining_count() {
+    let actions: Vec<String> = (0..100)
+        .map(|i| format!("action_{i:03}_{}", "x".repeat(15)))
+        .collect();
+    let schema = compile_input_schema(&json!({"properties":{"action":{"enum":actions}}})).unwrap();
+    let mapped = invalid_input("tool", &schema, Some(&json!({"action":"wrong"})));
+    let detail = mapped.detail.unwrap();
+    let error = &detail["errors"][0];
+    let allowed = error["allowed"].as_array().unwrap();
+    assert!(allowed.len() < actions.len());
+    assert_eq!(
+        allowed,
+        &actions[..allowed.len()]
+            .iter()
+            .map(|s| json!(s))
+            .collect::<Vec<_>>()
+    );
+    assert!(error["allowed"].to_string().len() <= 600);
+    let list = error["message"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("must be one of: ")
+        .unwrap();
+    assert!(json!(list).to_string().len() <= 600);
+    assert!(error["message"].as_str().unwrap().ends_with(&format!(
+        "… ({} more; see the tool's description)",
+        actions.len() - allowed.len()
+    )));
+    assert!(mapped.message.ends_with(". tool takes: action."));
+}
+
+#[test]
+fn invalid_input_missing_description_and_other_errors() {
+    let schema = compile_input_schema(&json!({"properties":{"outer":{"type":"object",
+        "properties":{"path":{"description":"File to read"}, "count":{"type":"integer"}},
+        "required":["path"]}}}))
+    .unwrap();
+    let mapped = invalid_input("read", &schema, Some(&json!({"outer":{"count":"bad"}})));
+    let detail = mapped.detail.unwrap();
+    let errors = detail["errors"].as_array().unwrap();
+    assert!(errors.iter().any(|e| e["message"]
+        == "missing required field \"path\" (File to read)"
+        && e["description"] == "File to read"));
+    assert!(errors.iter().any(
+        |e| e["path"] == "/outer/count" && e["message"] == "\"bad\" is not of type \"integer\""
+    ));
 }
 
 #[test]

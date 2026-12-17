@@ -90,6 +90,7 @@ impl std::error::Error for SchemaError {}
 #[derive(Debug)]
 pub struct InputSchema {
     validator: Arc<Validator>,
+    pub(super) source: Value,
     pub properties: Vec<String>,
     pub required: Vec<String>,
 }
@@ -172,6 +173,7 @@ fn compile_cached(schema: &Value, cache: &Mutex<SchemaCache>) -> Result<InputSch
     drop(cache);
     Ok(InputSchema {
         validator,
+        source: schema.clone(),
         properties: schema
             .get("properties")
             .and_then(Value::as_object)
