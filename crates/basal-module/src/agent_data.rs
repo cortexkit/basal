@@ -31,18 +31,19 @@
 //! a door call after its commit: a repeat finds the cut prepared without a
 //! reply and resumes the upload.
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use basal_core::agent_move::{self, ActivateRefusal, Cut, DecodeError, FORMAT, Local, STREAM_CAP};
 use basal_core::{CoreError, Runtime};
 use basal_host::door::{CHUNK, Door};
-use basal_host::transport::WireError;
+use basal_host::transport::{Transport, WireError};
 use cortexkit_role_agent_data::{
     EmptyReply, Op,
     busy::{BusyEntry, BusyReply, BusyState},
-    describe::{DescribeReply, Formats, Store, sync_class},
+    describe::{CARRIED_IMPORT, DescribeReply, Formats, Store, sync_class},
     diverged::{DivergedEntry, DivergedReply, DivergedState},
     errors::{
         BusyDetail, BusyRef, Detail, DigestMismatchDetail, ErrorBody, IncompatibleVersionDetail,
@@ -54,12 +55,15 @@ use cortexkit_role_agent_data::{
     prepare::{PrepareReply, PreparedItem},
     refs::{Ref, Refs},
     release::{ReleaseReply, ReleaseTarget},
-    request::Request,
+    request::{Carried, CarriedKind, CutRequest, Request},
     status::StatusReply,
     step::{self, Step, StepRefusal},
+    waiting_for::{METHOD as WAITING_FOR, WaitingForReply, WaitingForRequest},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+
+mod carried;
 
 /// The only ref kind basal holds: one ref per agent.
 pub const REF_KIND: &str = "agent";
@@ -83,6 +87,8 @@ pub fn describe() -> DescribeReply {
         [(REF_KIND.to_owned(), FORMAT.to_owned())].into(),
         vec![FORMAT.to_owned()],
     ))
+    .with_features(vec![CARRIED_IMPORT.to_owned()])
+    .expect("carried_import is a valid feature name")
 }
 
 type Refusal = ErrorBody;
@@ -163,17 +169,33 @@ fn take_cause() -> Option<String> {
     CAUSE.with(|c| c.borrow_mut().take())
 }
 
-/// Notes a door failure's code: the refusal code it answered with, or why
+/// Notes a peer failure's code: the refusal code it answered with, or why
 /// its outcome is unknown. Never its message, which is another module's text.
-fn note_door_cause(error: &WireError) {
-    match error.refusal_code() {
-        Some(code) => note_cause(code),
-        None => note_cause(
-            error
-                .unknown_reason()
-                .map_or("never_sent", |reason| reason.as_str()),
-        ),
+fn note_wire_cause(error: &WireError) {
+    note_cause(wire_cause(error));
+}
+
+fn wire_cause(error: &WireError) -> &str {
+    error.refusal_code().unwrap_or_else(|| {
+        error
+            .unknown_reason()
+            .map_or("never_sent", |reason| reason.as_str())
+    })
+}
+
+fn waiting_read_failed(agent: &str, cause: &str, message: &str) -> Refusal {
+    // Keep the first failure visible without warning on every reconcile or
+    // reminder retry for the same agent, even if the peer's refusal changes.
+    static WARNED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+    let first = WARNED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(agent.to_owned());
+    if first {
+        tracing::warn!(target: "agent_move", agent, cause, "could not read waiting flow data status from Agents and Projects");
     }
+    note_cause(cause);
+    unavailable(message)
 }
 
 /// The kind of a store error, for the refusal's log line.
@@ -196,7 +218,7 @@ fn store_cause(error: &CoreError) -> &'static str {
 }
 
 fn import_read_refusal(error: WireError) -> Refusal {
-    note_door_cause(&error);
+    note_wire_cause(&error);
     let message = format!("reading the cut: {error:?}");
     match door_read_failure(&error) {
         DoorReadFailure::Pending => refuse(RefusalCode::CutNotReady, message),
@@ -209,7 +231,7 @@ fn import_read_refusal(error: WireError) -> Refusal {
 }
 
 fn source_door_refusal(action: &str, error: WireError) -> Refusal {
-    note_door_cause(&error);
+    note_wire_cause(&error);
     let message = format!("{action}: {error:?}");
     // Prepare and export cannot refuse with cut_not_ready or digest_mismatch.
     match door_read_failure(&error) {
@@ -242,6 +264,7 @@ pub fn session_ref(agent: &str, cut_id: &str) -> String {
 /// it stages them. Its durable state is in the store.
 pub struct AgentData {
     door: Mutex<Arc<dyn Door>>,
+    transport: Arc<dyn Transport>,
     dir: PathBuf,
     catalog_filer: Option<std::sync::mpsc::SyncSender<()>>,
     /// State-changing ops run one at a time, so two repeats of one request
@@ -260,9 +283,10 @@ type RefusalKey = (&'static str, Option<String>, String, Option<String>);
 const WARNED_KEYS: usize = 64;
 
 impl AgentData {
-    pub fn new(door: Arc<dyn Door>, dir: PathBuf) -> Self {
+    pub fn new(door: Arc<dyn Door>, transport: Arc<dyn Transport>, dir: PathBuf) -> Self {
         Self {
             door: Mutex::new(door),
+            transport,
             dir,
             catalog_filer: None,
             serial: Mutex::new(()),
@@ -293,6 +317,58 @@ impl AgentData {
 
     fn door(&self) -> Arc<dyn Door> {
         self.door.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub(crate) fn waiting_for(&self, agent: &str) -> Result<WaitingForReply, Refusal> {
+        let reply = self
+            .transport
+            .management(
+                "entorhinal",
+                WAITING_FOR,
+                to_value(WaitingForRequest::new(agent)),
+            )
+            .map_err(|error| {
+                waiting_read_failed(
+                    agent,
+                    wire_cause(&error),
+                    "could not read waiting flow data status from Agents and Projects",
+                )
+            })?;
+        let status: WaitingForReply = serde_json::from_value(reply).map_err(|_| {
+            waiting_read_failed(
+                agent,
+                "invalid_waiting_status",
+                "Agents and Projects returned an invalid waiting status",
+            )
+        })?;
+        if status.agent_id != agent {
+            return Err(waiting_read_failed(
+                agent,
+                "wrong_waiting_agent",
+                "the waiting status names a different agent",
+            ));
+        }
+        Ok(status)
+    }
+
+    /// With no answer, block export so it cannot replace the agent's
+    /// waiting data with an empty copy.
+    fn is_waiting(&self, agent: &str) -> bool {
+        self.waiting_for(agent)
+            .map_or(true, |status| status.waiting)
+    }
+
+    fn check_late(&self, carried: Option<&Carried>, cut_id: &str) -> Result<(), Refusal> {
+        if let Some(carried) = carried.filter(|carried| carried.kind == CarriedKind::Late) {
+            let status = self.waiting_for(&carried.agent_id)?;
+            if !status.waiting || status.cut_id.as_ref().map(|cut| cut.as_str()) != Some(cut_id) {
+                return Err(refuse(
+                    RefusalCode::NotWaiting,
+                    "this cut is no longer waiting for Basal",
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Removes staging left behind for cuts that no longer need it: one
@@ -438,7 +514,7 @@ impl AgentData {
                     cut.map_or(Step::None, |c| parse_step(&c.step)),
                 )))
             }
-            Request::Diverged(r) => self.diverged(rt, r.cut_id.as_str(), &r.refs),
+            Request::Diverged(r) => self.diverged(rt, r),
             _ => {
                 let _serial = self.serial.lock().unwrap_or_else(|p| p.into_inner());
                 self.change(rt, op, &request)
@@ -470,7 +546,18 @@ impl AgentData {
         Ok(to_value(BusyReply::new(entries)))
     }
 
-    fn diverged(&self, rt: &Runtime, cut_id: &str, refs: &Refs) -> Result<Value, Refusal> {
+    fn diverged(&self, rt: &Runtime, request: &CutRequest) -> Result<Value, Refusal> {
+        let cut_id = request.cut_id.as_str();
+        let refs = &request.refs;
+        let has_carried_item = if let Some(carried) = &request.carried {
+            let agent = receiver_agent(refs)?;
+            carried::stream(carried, &agent)?
+                .map(|stream| carried::read(self.door().as_ref(), stream, &agent))
+                .transpose()?
+                .is_some()
+        } else {
+            false
+        };
         let locals = rt
             .store()
             .read(|c| {
@@ -504,6 +591,15 @@ impl AgentData {
                 None => DivergedEntry::new(DivergedState::Unknown),
                 Some((Local::Advanced, _, _)) => DivergedEntry::new(DivergedState::Advanced),
                 Some((Local::AtCut, false, _)) => DivergedEntry::new(DivergedState::AtCut),
+                // A carried item takes the place of the sealed item probe.
+                // Its exact bytes were verified above, even if no local copy exists.
+                Some((Local::AtCut, true, _)) if request.carried.is_some() => {
+                    DivergedEntry::new(if has_carried_item {
+                        DivergedState::AtCut
+                    } else {
+                        DivergedState::Advanced
+                    })
+                }
                 Some((Local::AtCut, true, Some(retained))) => {
                     match self.probe_retained(cut_id, &retained)? {
                         Some(entry) => entry,
@@ -535,7 +631,7 @@ impl AgentData {
             Err(error) => match door_read_failure(&error) {
                 DoorReadFailure::MissingItem => Ok(None),
                 DoorReadFailure::Pending => {
-                    note_door_cause(&error);
+                    note_wire_cause(&error);
                     Err(refuse(
                         RefusalCode::CutNotReady,
                         format!("reading the cut: {error:?}"),
@@ -546,7 +642,7 @@ impl AgentData {
                         .expect("a known door code is a valid reason"),
                 )),
                 DoorReadFailure::Other => {
-                    note_door_cause(&error);
+                    note_wire_cause(&error);
                     Err(unavailable(format!("reading the cut: {error:?}")))
                 }
             },
@@ -561,7 +657,7 @@ impl AgentData {
             Err(error) => match door_read_failure(&error) {
                 DoorReadFailure::MissingItem => Ok(DivergedEntry::new(DivergedState::Advanced)),
                 DoorReadFailure::Pending => {
-                    note_door_cause(&error);
+                    note_wire_cause(&error);
                     Err(refuse(
                         RefusalCode::CutNotReady,
                         format!("reading the cut: {error:?}"),
@@ -572,7 +668,7 @@ impl AgentData {
                         .expect("a known door code is a valid reason"))
                 }
                 DoorReadFailure::Other => {
-                    note_door_cause(&error);
+                    note_wire_cause(&error);
                     Err(unavailable(format!("reading the cut: {error:?}")))
                 }
             },
@@ -592,15 +688,26 @@ impl AgentData {
             .expect("state-changing ops carry refs")
             .clone();
         let name = op_name(op);
-        let (recorded, cut) = rt
+        let (recorded, cut, imported) = rt
             .store()
             .read(|c| {
                 Ok((
                     agent_move::recorded_reply(c, &cut_id, name)?,
                     agent_move::cut(c, &cut_id)?,
+                    if op == Op::Activate {
+                        agent_move::recorded_reply(c, &cut_id, op_name(Op::Import))?
+                    } else {
+                        None
+                    },
                 ))
             })
             .map_err(store_error)?;
+        let params = request.params();
+        if let Some((import_params, _)) = &imported
+            && import_params.get("carried") != params.get("carried")
+        {
+            return Err(carried::changed());
+        }
         if let Some((first, reply)) = recorded {
             let first = Request::decode(op.method(), &first)
                 .map_err(|_| unavailable("a recorded request no longer decodes"))?;
@@ -610,6 +717,17 @@ impl AgentData {
             return Err(refuse(
                 RefusalCode::IdReused,
                 format!("cut {cut_id} already has another {name} request"),
+            ));
+        }
+        // A driver may wrongly ask to export a waiting agent without first
+        // preparing it. Name the reason even when there is no source cut.
+        if matches!(op, Op::Prepare | Op::Export)
+            && let Ok(agent) = receiver_agent(&refs)
+            && self.is_waiting(&agent)
+        {
+            return Err(refuse(
+                RefusalCode::AgentDataWaiting,
+                format!("agent {agent}'s flows are not available here yet"),
             ));
         }
         let current = cut.as_ref().map_or(Step::None, |c| parse_step(&c.step));
@@ -646,7 +764,6 @@ impl AgentData {
                 )
             })?;
         }
-        let params = request.params();
         match request {
             Request::Prepare(_) => self.prepare(rt, &cut_id, &refs, cut, &params),
             Request::Export(_) => self.export(
@@ -655,20 +772,20 @@ impl AgentData {
                 cut.expect("the step machine required a cut"),
                 &params,
             ),
-            Request::Import(r) => self.import(
-                rt,
-                &cut_id,
-                &refs,
-                r.source_cut_id.as_ref().map(|c| c.as_str()),
-                &params,
-            ),
-            Request::Activate(r) => self.activate(
-                rt,
-                &cut_id,
-                cut.expect("the step machine required a cut"),
-                r.source_cut_id.as_ref().map(|c| c.as_str()),
-                &params,
-            ),
+            Request::Import(r) => self.import(rt, r, &params),
+            Request::Activate(r) => {
+                if r.carried.is_some() && imported.is_none() {
+                    return Err(unavailable("the imported cut has no saved import request"));
+                }
+                self.check_late(r.carried.as_ref(), &cut_id)?;
+                self.activate(
+                    rt,
+                    &cut_id,
+                    cut.expect("the step machine required a cut"),
+                    r.source_cut_id.as_ref().map(|c| c.as_str()),
+                    &params,
+                )
+            }
             Request::Abort(_) => self.abort(rt, &cut_id, &refs, cut, &params),
             Request::Release(r) => {
                 let cut = cut.expect("the step machine required a cut");
@@ -949,43 +1066,42 @@ impl AgentData {
     /// stream is the one the archive was sealed with: `source_cut_id` names
     /// that cut, which keys its `sessionRef` and is the cut the stream
     /// itself names. The step is still recorded under the restore's `cut_id`.
-    fn import(
-        &self,
-        rt: &Runtime,
-        cut_id: &str,
-        refs: &Refs,
-        source_cut_id: Option<&str>,
-        params: &Value,
-    ) -> Result<Value, Refusal> {
+    fn import(&self, rt: &Runtime, request: &CutRequest, params: &Value) -> Result<Value, Refusal> {
+        let cut_id = request.cut_id.as_str();
+        let refs = &request.refs;
         let agent = receiver_agent(refs)?;
-        let sealed_under = source_cut_id.unwrap_or(cut_id);
-        let session = session_ref(&agent, sealed_under);
-        let Some(Downloaded { bytes, end, digest }) = self.download(cut_id, &session)? else {
-            return self.import_nothing(rt, cut_id, refs, &agent, params);
-        };
         let dir = self.staging(cut_id);
-        let staged = match agent_move::stream::decode(&bytes) {
-            Ok(staged) => staged,
-            Err(DecodeError::Incompatible { found }) => {
-                let _ = std::fs::remove_dir_all(&dir);
-                return Err(typed(
-                    Detail::IncompatibleVersion(IncompatibleVersionDetail::new(found, FORMAT)),
-                    "this computer's basal can't read the cut's format",
+        let (session, download, staged) = if let Some(carried) = &request.carried {
+            let stream = carried::stream(carried, &agent)?;
+            self.check_late(Some(carried), cut_id)?;
+            let Some(stream) = stream else {
+                return self.import_nothing(rt, cut_id, refs, &agent, params);
+            };
+            let (download, staged) = carried::read(self.door().as_ref(), stream, &agent)?;
+            (stream.session_ref.clone(), download, staged)
+        } else {
+            let sealed_under = request
+                .source_cut_id
+                .as_ref()
+                .map_or(cut_id, |c| c.as_str());
+            let session = session_ref(&agent, sealed_under);
+            let Some(download) = self.download(cut_id, &session)? else {
+                return self.import_nothing(rt, cut_id, refs, &agent, params);
+            };
+            let staged = decode_stream(&download.bytes).inspect_err(|error| {
+                if error.code == RefusalCode::IncompatibleVersion {
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+            })?;
+            if staged.agent != agent || staged.cut_id != sealed_under {
+                return Err(refuse(
+                    RefusalCode::DigestMismatch,
+                    "the cut's stream names another agent or cut",
                 ));
             }
-            Err(DecodeError::Damaged(message)) => {
-                return Err(ErrorBody::with_digest_mismatch_detail(
-                    DigestMismatchDetail::new("staging_digest_mismatch"),
-                    message,
-                ));
-            }
+            (session, download, staged)
         };
-        if staged.agent != agent || staged.cut_id != sealed_under {
-            return Err(refuse(
-                RefusalCode::DigestMismatch,
-                "the cut's stream names another agent or cut",
-            ));
-        }
+        let Downloaded { bytes, end, digest } = download;
         let (busy, local, collision) = rt
             .store()
             .read(|c| {
@@ -1516,6 +1632,19 @@ fn parse_step(text: &str) -> Step {
 
 fn to_value<T: serde::Serialize>(value: T) -> Value {
     serde_json::to_value(value).expect("contract types serialize")
+}
+
+fn decode_stream(bytes: &[u8]) -> Result<agent_move::stream::Staged, Refusal> {
+    agent_move::stream::decode(bytes).map_err(|error| match error {
+        DecodeError::Incompatible { found } => typed(
+            Detail::IncompatibleVersion(IncompatibleVersionDetail::new(found, FORMAT)),
+            "this computer's basal can't read the cut's format",
+        ),
+        DecodeError::Damaged(message) => ErrorBody::with_digest_mismatch_detail(
+            DigestMismatchDetail::new("staging_digest_mismatch"),
+            message,
+        ),
+    })
 }
 
 fn unknown_ref(r: &Ref) -> Refusal {

@@ -28,9 +28,33 @@ mod vectors;
 #[path = "agent_data_archive_tests.rs"]
 mod archive;
 
+#[path = "agent_data_carried_tests.rs"]
+mod carried_tests;
+
 const AGENT: &str = "agent_0123456789abcdef";
 const SAMPLES: &str =
     include_str!("../../../test-vectors/entorhinal-agent-data-requests-v1/new-format.json");
+
+#[test]
+fn carried_trimmed_stream_refuses_before_reading() {
+    let door = FakeDoor::new();
+    let receiver = Computer::new("carried-floor", &door);
+    let params = json!({
+        "refs":[{"ref_kind":"agent", "ref":AGENT}],
+        "cutId":"00000000000000000000000000000002",
+        "carried":{
+            "kind":"move", "agent_id":AGENT, "streams":[{
+                "sessionRef":"00000000000000000000000000000001",
+                "floor":1, "end":42, "digest":"a".repeat(64)
+            }]
+        }
+    });
+    for op in [Op::Import, Op::Diverged] {
+        let error = receiver.call(op.method(), params.clone()).unwrap_err();
+        assert_eq!(error.code.as_str(), "floor_unsupported");
+    }
+    assert!(door.calls().is_empty());
+}
 
 struct NoWorkers;
 impl Spawn for NoWorkers {
@@ -53,6 +77,10 @@ impl Drop for Computer {
 
 impl Computer {
     fn new(tag: &str, door: &Arc<FakeDoor>) -> Self {
+        Self::with_transport(tag, door, Arc::new(crate::unconfigured::NoWaitingTransport))
+    }
+
+    fn with_transport(tag: &str, door: &Arc<FakeDoor>, transport: Arc<dyn Transport>) -> Self {
         let dir = basal_core::test_support::timestamp_scratch("agent-data", tag);
         std::fs::create_dir_all(&dir).unwrap();
         let catalog = MockCatalog::standard();
@@ -74,7 +102,7 @@ impl Computer {
                 dry_run: DryRunConfig::new(dir.join("dry")),
             },
             Hosts {
-                transport: Arc::new(crate::unconfigured::UnconfiguredTransport),
+                transport,
                 host: Arc::new(MockHost::new()),
                 catalog: Arc::new(catalog),
                 consent: Arc::new(consent.clone()),
@@ -614,7 +642,8 @@ fn describe_names_one_agent_ref_and_one_agent_store() {
     assert_eq!(
         a.sample("source", "agent_data.describe", CUT).unwrap(),
         json!({"ref_kinds":["agent"],"stores":[{"name":"basal-flows","sync_class":"agent"}],"external":false,
-            "archive":true,"formats":{"writes":{"agent":"basal-flows/1"},"reads":["basal-flows/1"]}})
+            "archive":true,"formats":{"writes":{"agent":"basal-flows/1"},"reads":["basal-flows/1"]},
+            "features":["carried_import"]})
     );
 }
 

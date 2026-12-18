@@ -231,7 +231,7 @@ impl Consent for CaptureCard {
 
 fn hosts(catalog: Arc<dyn Catalog>, consent: Arc<dyn Consent>) -> Hosts {
     Hosts {
-        transport: Arc::new(basal_module::unconfigured::UnconfiguredTransport),
+        transport: Arc::new(basal_module::unconfigured::NoWaitingTransport),
         host: Arc::new(MockHost::new()),
         catalog,
         consent,

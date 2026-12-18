@@ -53,7 +53,7 @@ impl Fixture {
                 },
                 Hosts {
                     host: Arc::new(MockHost::new()),
-                    transport: Arc::new(crate::unconfigured::UnconfiguredTransport),
+                    transport: Arc::new(crate::unconfigured::NoWaitingTransport),
                     catalog: Arc::new(catalog),
                     consent: Arc::new(MockConsent::new()),
                     hooks: Arc::new(NoHooks),

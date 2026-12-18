@@ -163,6 +163,9 @@ impl Transport for CardPeer {
     }
 
     fn management(&self, module: &str, method: &str, params: Value) -> Result<Value, WireError> {
+        if let Some(reply) = crate::unconfigured::no_waiting_reply(module, method, &params) {
+            return Ok(reply);
+        }
         match (module, method) {
             ("claustrum", "secret.use") => {
                 if self.check_secret_grants {

@@ -249,9 +249,12 @@ impl Transport for Entorhinal {
     }
 
     fn management(&self, module: &str, method: &str, params: Value) -> Result<Value, WireError> {
+        assert_not_in_store_write();
+        if let Some(reply) = crate::unconfigured::no_waiting_reply(module, method, &params) {
+            return Ok(reply);
+        }
         let request = json!({"method":method,"params":params});
         assert_eq!(module, wire::MODULE, "unexpected request {request}");
-        assert_not_in_store_write();
         self.requests.lock().unwrap().push(request.clone());
         match method {
             "catalog.install_generation" => {

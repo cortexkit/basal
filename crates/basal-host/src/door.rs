@@ -42,14 +42,9 @@ mod fake {
     use std::sync::Mutex;
 
     use serde_json::{Value, json};
-    use sha2::{Digest, Sha256};
 
     use super::Door;
     use crate::transport::WireError;
-
-    fn hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
-    }
 
     fn unhex(text: &str) -> Option<Vec<u8>> {
         (0..text.len())
@@ -174,7 +169,8 @@ mod fake {
                     Ok(json!({"durableOffset": end, "cloudOffset": end}))
                 }
                 "session.read" => {
-                    let bytes = state.streams.get(&session).map_or(&[][..], Vec::as_slice);
+                    let stored = state.streams.get(&session);
+                    let bytes = stored.map_or(&[][..], Vec::as_slice);
                     let (stream_end, digest) = if let Some(cut) = params["cutId"].as_str() {
                         let items = state
                             .cuts
@@ -191,23 +187,36 @@ mod fake {
                             .as_u64()
                             .and_then(|n| usize::try_from(n).ok())
                             .ok_or_else(|| refused("verify_failed", None))?;
-                        (end, item["digest"].clone())
+                        (end, Some(item["digest"].clone()))
                     } else {
-                        (bytes.len(), json!(hex(&Sha256::digest(bytes))))
+                        if stored.is_none() {
+                            return Err(refused("offset_out_of_range", None));
+                        }
+                        (bytes.len(), None)
                     };
                     let from = params["fromOffset"].as_u64().unwrap_or(0) as usize;
                     let limit = params["limit"].as_u64().unwrap_or(0) as usize;
                     let end = from.saturating_add(limit).min(stream_end);
-                    let page = bytes
-                        .get(from..end)
-                        .ok_or_else(|| refused("cut_range_not_local", None))?;
-                    Ok(json!({
+                    let page = bytes.get(from..end).ok_or_else(|| {
+                        refused(
+                            if digest.is_some() {
+                                "cut_range_not_local"
+                            } else {
+                                "offset_out_of_range"
+                            },
+                            None,
+                        )
+                    })?;
+                    let mut reply = json!({
                         "fromOffset": from,
                         "endOffset": end,
                         "streamEnd": stream_end,
-                        "digest": digest,
-                        "bytes": hex(page),
-                    }))
+                        "bytes": page.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                    });
+                    if let Some(digest) = digest {
+                        reply["digest"] = digest;
+                    }
+                    Ok(reply)
                 }
                 other => Err(refused("unknown_op", Some(json!({"op": other})))),
             }

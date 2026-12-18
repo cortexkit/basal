@@ -80,7 +80,10 @@ impl Transport for Wire {
         }]}))
     }
 
-    fn management(&self, module: &str, name: &str, _: Value) -> Result<Value, WireError> {
+    fn management(&self, module: &str, name: &str, params: Value) -> Result<Value, WireError> {
+        if let Some(reply) = basal_module::unconfigured::no_waiting_reply(module, name, &params) {
+            return Ok(reply);
+        }
         assert_eq!(module, basal_host::core_identity::CORE_MODULE);
         assert_eq!(name, "agent.list");
         Ok(

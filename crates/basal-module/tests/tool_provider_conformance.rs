@@ -97,6 +97,9 @@ impl Transport for MockCore {
         self.cached_catalog.lock().unwrap().clone()
     }
     fn management(&self, module: &str, op: &str, params: Value) -> Result<Value, WireError> {
+        if let Some(reply) = basal_module::unconfigured::no_waiting_reply(module, op, &params) {
+            return Ok(reply);
+        }
         assert_eq!(module, "prefrontal");
         match op {
             "codemode.run_scope.open" => {
