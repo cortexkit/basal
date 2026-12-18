@@ -591,6 +591,9 @@ fn agent_move_site(path: &Path, function: &str, literal: &str) -> Option<&'stati
             // Activate checks busy in the same transaction as the replacement.
             "clear_old_copy" => Some("clear_old_copy"),
             "write_staged" => Some("write_staged"),
+            // Asks only whether a leftover flow stored any row, to decide
+            // whether an incoming move may replace it; it reads no value.
+            "first_use" => Some("first_use"),
             _ => None,
         };
     }
@@ -1112,6 +1115,9 @@ fn production_kv_reads_are_run_local() {
             ("write_staged", 3),
             ("belongs_to_agent", 1),
             ("check", 1),
+            // Whether a Fonso's leftover flows stored anything before a move
+            // replaces them; it reads only whether a row exists.
+            ("first_use", 1),
         ]),
         "the audited agent-move kv sites changed"
     );
