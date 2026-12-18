@@ -1082,6 +1082,16 @@ pub fn admit_tool(
                 warning
             })
             .collect();
+        warnings.extend(opened.omitted_providers.iter().map(|provider| {
+            let reason = match provider.code.as_str() {
+                "module_warming" | "module_reloading" | "module_restarting" => "it was restarting",
+                _ => "it could not be reached",
+            };
+            json!({"code":"tools_unavailable", "module":provider.module,
+                "reason":"provider_unavailable", "tools":[],
+                "message":format!("{} was left out of this program: {reason}; retry the program if you need its tools", provider.module),
+                "detail":{"code":provider.code}})
+        }));
         warnings.extend(catalog.warnings);
         let abilities = match (agent_id, catalog.tools.get(abilities::TOOL)) {
             (Some(agent_id), Some(tool))

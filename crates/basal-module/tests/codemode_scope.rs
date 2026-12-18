@@ -44,6 +44,7 @@ impl Transport for CoreScopes {
                     },
                     expires_at_ms: request.expires_at_ms,
                     catalog: vec![],
+                    omitted_providers: vec![],
                     preset: None,
                 })
                 .unwrap())

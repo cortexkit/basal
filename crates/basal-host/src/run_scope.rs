@@ -61,10 +61,19 @@ pub struct CatalogEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OmittedProvider {
+    pub module: String,
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Opened {
     pub scope: Scope,
     pub expires_at_ms: i64,
     pub catalog: Vec<CatalogEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omitted_providers: Vec<OmittedProvider>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
     #[serde(
@@ -761,6 +770,56 @@ mod tests {
                 ..remote
             },
             local
+        );
+    }
+
+    #[test]
+    fn omitted_providers_open_reply_vectors_match_prefrontal_bytes() {
+        use sha2::{Digest, Sha256};
+        const SUMS: &[u8] =
+            include_bytes!("../../../test-vectors/codemode-run-scope-omitted-v1/SHA256SUMS");
+        const FIXTURES: [(&str, &[u8]); 2] = [
+            (
+                "open-reply-broca-unavailable.json",
+                include_bytes!(
+                    "../../../test-vectors/codemode-run-scope-omitted-v1/open-reply-broca-unavailable.json"
+                ),
+            ),
+            (
+                "open-reply-worker-basal-restarting.json",
+                include_bytes!(
+                    "../../../test-vectors/codemode-run-scope-omitted-v1/open-reply-worker-basal-restarting.json"
+                ),
+            ),
+        ];
+        assert_eq!(
+            format!("{:x}", Sha256::digest(SUMS)),
+            "47c1a4ad658d3971a01b4f4d816d1596ca183b875bb04caf537eb92cde8411d1"
+        );
+        let sums: String = FIXTURES
+            .iter()
+            .map(|(name, bytes)| format!("{:x}  {name}\n", Sha256::digest(bytes)))
+            .collect();
+        assert_eq!(sums.as_bytes(), SUMS);
+        let broca: Opened = serde_json::from_slice(FIXTURES[0].1).unwrap();
+        assert_eq!(broca.omitted_providers, vec![OmittedProvider { module: "broca".into(), code: "preflight_admission_retry_exhausted".into(), message: "broca preflight failed at core call admission: preflight_admission_retry_exhausted: request not sent: route.open admission retry budget exhausted after 2 attempts (10003 ms)".into() }]);
+        let worker: Opened = serde_json::from_slice(FIXTURES[1].1).unwrap();
+        assert_eq!(
+            worker.omitted_providers,
+            vec![OmittedProvider {
+                module: "basal".into(),
+                code: "module_warming".into(),
+                message: "restarting".into()
+            }]
+        );
+        let mut unknown: Value = serde_json::from_slice(FIXTURES[0].1).unwrap();
+        unknown["omitted_providers"][0]["code"] = json!("future_code");
+        assert_eq!(
+            serde_json::from_value::<Opened>(unknown)
+                .unwrap()
+                .omitted_providers[0]
+                .code,
+            "future_code"
         );
     }
 

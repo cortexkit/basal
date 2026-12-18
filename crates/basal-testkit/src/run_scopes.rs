@@ -45,6 +45,7 @@ impl RunScopes {
             },
             expires_at_ms: request.expires_at_ms,
             catalog,
+            omitted_providers: Vec::new(),
             preset: None,
         };
         state
