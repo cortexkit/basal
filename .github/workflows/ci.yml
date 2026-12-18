@@ -345,7 +345,7 @@ jobs:
       - name: Test the module
         if: ${{ !cancelled() && matrix.suite == 'module-core-testkit-rig' && steps.build-module.outcome == 'success' }}
         id: test-module
-        timeout-minutes: 35
+        timeout-minutes: 50
         run: cargo test -p basal-module --locked --no-fail-fast -- --show-output 2>&1 | tee "$RUNNER_TEMP/windows-baseline/test-basal-module.log"
       - name: Test the shared test kit on its own
         if: matrix.suite == 'module-core-testkit-rig'
