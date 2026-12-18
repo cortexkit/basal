@@ -33,6 +33,19 @@ pub(super) struct MalformedNotices {
 }
 
 impl MalformedNotices {
+    pub(super) fn record_or_skip_inline(
+        &mut self,
+        identity: Option<(&str, &str, u32)>,
+        class: &'static str,
+        unsubscribed: bool,
+    ) -> Option<bool> {
+        if class == "inline_body" && unsubscribed {
+            None
+        } else {
+            Some(self.record(identity, class))
+        }
+    }
+
     pub(super) fn record(
         &mut self,
         identity: Option<(&str, &str, u32)>,
@@ -75,12 +88,15 @@ pub(super) fn log_first(
     identity: Option<(&str, &str, u32)>,
     subject: &str,
     error: DecodeError,
+    inline_relevant: Option<bool>,
 ) {
     // The failed decode leaves only the subject identity usable. Ignore
     // version and treat a failed store lookup as potentially relevant.
-    let could_matter = identity.is_some_and(|(module, name, _)| {
-        rt.has_enabled_event_subscription(module, name)
-            .unwrap_or(true)
+    let could_matter = inline_relevant.unwrap_or_else(|| {
+        identity.is_some_and(|(module, name, _)| {
+            rt.has_enabled_event_subscription(module, name)
+                .unwrap_or(true)
+        })
     });
     if could_matter {
         tracing::warn!(target: "events", subject, reason_class = error.class, reason = %error.detail, "refusing malformed event notice before acknowledgement");
@@ -93,6 +109,28 @@ pub(super) fn log_first(
 mod tests {
     use super::*;
     use basal_host::test_support::logs::CapturedLogs;
+
+    #[test]
+    fn skipped_inline_does_not_enter_summary() {
+        let mut malformed = MalformedNotices::default();
+        let identity = Some(("subc", "activity", 1));
+        assert_eq!(
+            malformed.record_or_skip_inline(identity, "inline_body", true),
+            None
+        );
+        assert!(malformed.counts.is_empty());
+        assert!(malformed.seen.is_empty());
+        assert_eq!(
+            malformed.record_or_skip_inline(identity, "inline_body", false),
+            Some(true)
+        );
+        assert_eq!(malformed.counts.len(), 1);
+        assert_eq!(
+            malformed.record_or_skip_inline(identity, "missing_digest", true),
+            Some(true)
+        );
+        assert_eq!(malformed.counts.len(), 2);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn malformed_summary_logs_top_ten_on_ten_minute_ticks() {
