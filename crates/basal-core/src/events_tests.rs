@@ -1460,7 +1460,7 @@ fn repeated_event_body_readiness_refusal_survives_run_deadline_and_warns_once() 
 }
 
 #[test]
-fn no_flow_scope_warning_is_logged_once_across_retries() {
+fn no_flow_scope_warning_is_logged_once_across_retries_and_runs() {
     let f = Fixture::new(60);
     let mut run = f.run();
     run.deadline_at = Some(10_000);
@@ -1474,27 +1474,37 @@ fn no_flow_scope_warning_is_logged_once_across_retries() {
     });
     let manifest = Manifest::parse(&run.manifest).unwrap();
     let logs = CapturedLogs::default();
-    {
-        for _ in 0..3 {
-            assert!(matches!(
-                f.rt.event_preamble(&run, &manifest).unwrap(),
-                Preamble::Retry
-            ));
-            let retry_at: i64 =
-                f.rt.saved_event_body(&run.run_id)
-                    .unwrap()
-                    .unwrap()
-                    .2
-                    .unwrap();
-            f.rt.config.clock.set(retry_at);
-        }
+    for _ in 0..3 {
+        assert!(matches!(
+            f.rt.event_preamble(&run, &manifest).unwrap(),
+            Preamble::Retry
+        ));
+        let retry_at =
+            f.rt.saved_event_body(&run.run_id)
+                .unwrap()
+                .unwrap()
+                .2
+                .unwrap();
+        f.rt.config.clock.set(retry_at);
     }
+    f.rt.cancel(&run.run_id, "test").unwrap();
+    assert_eq!(f.rt.admit_events(&[notice(1)]).unwrap().admitted, 1);
+    let (second_id, _) = f.rt.startable().unwrap().pop().unwrap();
+    let second = f.rt.run(&second_id).unwrap();
+    assert_ne!(run.run_id, second.run_id);
+    assert_eq!(run.flow_id, second.flow_id);
+    assert!(matches!(
+        f.rt.event_preamble(&second, &manifest).unwrap(),
+        Preamble::Retry
+    ));
+
     let events = logs.0.lock().unwrap();
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0].0, tracing::Level::WARN);
     for field in [
         "flow_id=flow",
         "provider=plexus",
+        "event_name=\"github_pr_changed\"",
         "reason=\"no_flow_scope\"",
     ] {
         assert!(
@@ -1507,7 +1517,7 @@ fn no_flow_scope_warning_is_logged_once_across_retries() {
 }
 
 #[test]
-fn no_flow_scope_warning_marker_is_cleared_when_run_is_cancelled() {
+fn event_scope_warning_marker_is_cleared_when_run_is_cancelled() {
     let f = Fixture::new(60);
     let run = f.run();
     assert!(f.rt.mark_event_scope_warning(&run.run_id));

@@ -335,6 +335,16 @@ impl CallPreparation<'_> {
                 .host
                 .provider_ready(&route, &call.kind)
                 .map_err(|refusal| {
+                    if refusal.reason == basal_host::flow_refusal::RefusalReason::NoFlowScope {
+                        self.rt.warn_missing_flow_scope(
+                            &self.run.flow_id,
+                            &self.run.run_id,
+                            &route,
+                            &refusal.provider,
+                            &refusal.action,
+                            None,
+                        );
+                    }
                     let mut rejected = Refusal::new(refusal.reason.as_str(), refusal.message());
                     rejected.module = Some(refusal.provider);
                     rejected

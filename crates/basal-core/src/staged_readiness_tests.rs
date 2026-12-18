@@ -58,9 +58,12 @@ fn resume(f: &Fixture, id: &str) {
 
 #[test]
 fn scope_readiness_preparation_retries_then_succeeds_once() {
+    use crate::test_support::logs::CapturedLogs;
+
     let f = Fixture::new(true);
     let id = begin(&f, json!({}));
     *f.host.readiness.lock().unwrap() = Some(refusal(RefusalReason::NoFlowScope));
+    let logs = CapturedLogs::default();
     assert!(matches!(
         f.rt.fixture_prepare(&id, &query()).unwrap(),
         Prepared::Deferred { .. }
@@ -75,6 +78,17 @@ fn scope_readiness_preparation_retries_then_succeeds_once() {
     let call = f.rt.fixture_call_state(&id, 0).unwrap();
     assert_eq!(call.arrival.unwrap().outcome, "fulfilled");
     assert_eq!(f.rt.flow_health().unwrap()[0].consecutive_failures, 0);
+    let events = logs.0.lock().unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|(level, fields)| *level == tracing::Level::WARN
+                && fields.contains("flow_id=scope-readiness;")
+                && fields.contains("reason=\"no_flow_scope\";"))
+            .count(),
+        1,
+        "{events:?}"
+    );
 }
 
 #[test]
