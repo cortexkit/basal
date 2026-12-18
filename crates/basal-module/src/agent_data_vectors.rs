@@ -13,6 +13,7 @@ use subc_client_rs::test_support::{BindIdentity, FrameType, ModuleHarness, Route
 use subc_client_rs::{RouteBindRequest, RouteHandle};
 use subc_protocol::Principal;
 
+use super::carried_tests::{WaitingPeer, params as carried_params};
 use super::{AGENT, BACK, CUT, Computer, FakeDoor, REF_KIND, seal};
 use crate::serve::BasalHandler;
 
@@ -338,16 +339,15 @@ async fn collect_vectors() -> [(&'static str, Vec<Value>); 7] {
     ]
 }
 
-/// v1 is pinned by its consumers and was recorded before `describe`
-/// declared archive support and formats: the live reply must be v1's plus
-/// exactly those two members, and the rest of the file still compares byte
-/// for byte.
+/// v1 is pinned by its consumers and predates archive support, formats and
+/// carried import. All the other members still compare byte for byte.
 fn as_v1_describe(exchanges: &mut [Value]) {
     let describe = exchanges
         .iter_mut()
         .find(|exchange| exchange["name"] == "describe")
         .expect("v1 records describe");
     let result = describe["reply"]["result"].as_object_mut().unwrap();
+    assert_eq!(result.remove("features"), Some(json!(["carried_import"])));
     assert_eq!(result.remove("archive"), Some(json!(true)));
     assert_eq!(
         result.remove("formats"),
@@ -444,6 +444,15 @@ async fn collect_archive_vectors() -> Vec<(&'static str, Vec<Value>)> {
     let mut there = Service::start(&elsewhere).await;
 
     here.ok("describe", Op::Describe, ARCHIVE_CUT).await;
+    // Keep the published archive capture unchanged; the carried capture
+    // below records the extra feature in the live describe reply.
+    assert_eq!(
+        here.exchanges[0]["reply"]["result"]
+            .as_object_mut()
+            .unwrap()
+            .remove("features"),
+        Some(json!(["carried_import"]))
+    );
     let prepared = here.ok("prepare", Op::Prepare, ARCHIVE_CUT).await;
     here.ok("export", Op::Export, ARCHIVE_CUT).await;
     seal(&door, ARCHIVE_CUT, &prepared);
@@ -549,4 +558,71 @@ async fn basal_agent_data_archive_vectors_match_service() {
         .await
         .expect("agent-data service did not finish capturing archive vectors");
     match_folder("basal-agent-data-archive-v1", vectors);
+}
+
+async fn collect_carried_vectors() -> Vec<(&'static str, Vec<Value>)> {
+    let door = FakeDoor::new();
+    let source = Computer::new("vectors-carried-source", &door);
+    source.flow(FLOW);
+    let mut sender = Service::start(&source).await;
+    let prepare = sender.ok("prepare", Op::Prepare, CUT).await;
+    sender.ok("export", Op::Export, CUT).await;
+    sender.finish().await;
+    let item = &prepare["items"][0];
+
+    // Both receivers can read the original stream, but neither cut is
+    // sealed in the stand-in: a cut read cannot satisfy either import.
+    let late = Computer::with_transport("vectors-late", &door, WaitingPeer::at(CUT));
+    let moved = Computer::new("vectors-carried-move", &door);
+    let mut late_route = Service::start(&late).await;
+    let mut move_route = Service::start(&moved).await;
+    late_route.ok("describe", Op::Describe, CUT).await;
+    for (receiver, route, kind, cut) in [
+        (&late, &mut late_route, "late", CUT),
+        (&moved, &mut move_route, "move", BACK),
+    ] {
+        let params = carried_params(kind, cut, item);
+        if kind == "move" {
+            assert_eq!(
+                route
+                    .ok_with("diverged", Op::Diverged, params.clone())
+                    .await,
+                json!({"refs":[{"state":"at_cut"}]})
+            );
+        }
+        let imported = route.ok_with("import", Op::Import, params.clone()).await;
+        assert_eq!(imported["items"][0]["sessionRef"], item["sessionRef"]);
+        assert!(receiver.sql("SELECT flow_id FROM flows").is_empty());
+        assert_eq!(
+            route.ok_with("activate", Op::Activate, params).await,
+            json!({})
+        );
+        assert_eq!(
+            receiver.sql("SELECT flow_id||':'||state||':'||disabled_by FROM flows"),
+            ["f-vector:disabled:move"]
+        );
+    }
+    let (late, moved) = (late_route.finish().await, move_route.finish().await);
+
+    let mut trimmed = Service::start(&source).await;
+    let mut params = carried_params("move", REFUSAL_CUT, item);
+    params["carried"]["streams"][0]["floor"] = json!(1);
+    let error = trimmed
+        .send(trimmed.route, "trimmed-stream", Op::Import, params)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, RefusalCode::FloorUnsupported);
+    vec![
+        ("late.json", late),
+        ("move.json", moved),
+        ("refusals.json", trimmed.finish().await),
+    ]
+}
+
+#[tokio::test]
+async fn basal_agent_data_carried_vectors_match_service() {
+    let vectors = tokio::time::timeout(Duration::from_secs(120), collect_carried_vectors())
+        .await
+        .expect("agent-data service did not finish capturing carried vectors");
+    match_folder("basal-agent-data-carried-v1", vectors);
 }

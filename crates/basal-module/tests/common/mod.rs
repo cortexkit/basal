@@ -231,7 +231,7 @@ pub fn fixture_with_recovered(
     let module = Module::start_with_store(
         config,
         o.hosts.unwrap_or_else(|| Hosts {
-            transport: Arc::new(basal_module::unconfigured::UnconfiguredTransport),
+            transport: Arc::new(basal_module::unconfigured::NoWaitingTransport),
             host: Arc::new(mock.clone()),
             catalog: Arc::new(catalog.clone()),
             consent: Arc::new(consent.clone()),

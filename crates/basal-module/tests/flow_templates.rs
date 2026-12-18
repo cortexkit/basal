@@ -305,7 +305,7 @@ impl Test {
                     host: host.clone(),
                     catalog: Arc::new(catalog),
                     consent: Arc::new(MockConsent::new()),
-                    transport: Arc::new(basal_module::unconfigured::UnconfiguredTransport),
+                    transport: Arc::new(basal_module::unconfigured::NoWaitingTransport),
                     hooks: Arc::new(NoHooks),
                 }),
                 ..Options::with_worker()

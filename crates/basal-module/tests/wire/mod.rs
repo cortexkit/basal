@@ -747,6 +747,9 @@ impl Transport for Fake {
         self.cached_catalog.lock().unwrap().clone()
     }
     fn management(&self, module: &str, op: &str, params: Value) -> Result<Value, WireError> {
+        if let Some(reply) = basal_module::unconfigured::no_waiting_reply(module, op, &params) {
+            return Ok(reply);
+        }
         if op.starts_with("consent.") {
             assert_eq!(module, CONSENT, "{op} goes to the consent provider");
         }

@@ -634,6 +634,17 @@ impl Module {
             .map_err(|e| self.core_error(e))
     }
 
+    fn refuse_waiting(&self, agent: &str) -> Result<(), OpError> {
+        if self.agent_data.is_waiting(agent) {
+            return Err(OpError::new(
+                "agent_data_waiting",
+                format!("agent {agent}'s flows are not available here yet; retry later"),
+            )
+            .with_detail(Some(json!({"agent_id": agent, "retryable": true}))));
+        }
+        Ok(())
+    }
+
     /// Refuses a change to `agent`'s flows while the agent is moving to
     /// another computer (`agent_moving`, retryable), after it moved
     /// (`agent_moved`), or while it is archived (`agent_archived`): a flow
@@ -835,6 +846,7 @@ impl Module {
             }
             _ => return Err(OpError::not_permitted("flow.instantiate", caller)),
         };
+        self.refuse_waiting(agent)?;
         self.refuse_moving(agent)?;
         self.rt
             .instantiate_selected(
@@ -1034,6 +1046,7 @@ impl Module {
                             .check_persona_source(persona)
                             .map_err(|e| self.package_error(e))?;
                     }
+                    self.refuse_waiting(&p.agent_id)?;
                     self.refuse_moving(&p.agent_id)?;
                     Ok((reconciler, p))
                 })()
@@ -1092,6 +1105,7 @@ impl Module {
         self.rt
             .check_package_instance_owner(PackageReconciler::Core, &p.package)
             .map_err(|e| self.package_error(e))?;
+        self.refuse_waiting(&p.agent_id)?;
         self.refuse_moving(&p.agent_id)?;
         let reply = self
             .rt

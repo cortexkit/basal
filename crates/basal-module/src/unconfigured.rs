@@ -59,6 +59,46 @@ impl basal_host::transport::Transport for UnconfiguredTransport {
     }
 }
 
+/// A test registry that has no waiting rows. Other peers stay offline.
+#[cfg(any(test, feature = "test-support"))]
+pub struct NoWaitingTransport;
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn no_waiting_reply(
+    module: &str,
+    op: &str,
+    params: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    (module == "entorhinal" && op == cortexkit_role_agent_data::waiting_for::METHOD)
+        .then(|| serde_json::json!({"agent_id": params["agent_id"], "waiting": false}))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl basal_host::transport::Transport for NoWaitingTransport {
+    fn catalog(&self) -> Result<serde_json::Value, basal_host::transport::WireError> {
+        UnconfiguredTransport.catalog()
+    }
+
+    fn management(
+        &self,
+        module: &str,
+        op: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, basal_host::transport::WireError> {
+        no_waiting_reply(module, op, &params).map_or_else(|| self.catalog(), Ok)
+    }
+
+    fn tool(
+        &self,
+        _: &str,
+        _: &str,
+        _: serde_json::Value,
+        _: &str,
+    ) -> Result<serde_json::Value, basal_host::transport::WireError> {
+        self.catalog()
+    }
+}
+
 /// A host that sends nothing.
 #[derive(Default)]
 pub struct UnconfiguredHost {

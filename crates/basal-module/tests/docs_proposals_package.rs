@@ -119,7 +119,7 @@ impl Test {
                     host: host.clone(),
                     catalog: catalog.clone(),
                     consent: consent.clone(),
-                    transport: Arc::new(basal_module::unconfigured::UnconfiguredTransport),
+                    transport: Arc::new(basal_module::unconfigured::NoWaitingTransport),
                     hooks: Arc::new(NoHooks),
                 }),
                 ..options

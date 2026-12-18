@@ -202,7 +202,7 @@ impl Test {
                     host: host.clone(),
                     catalog: Arc::new(catalog),
                     consent: Arc::new(MockConsent::new()),
-                    transport: Arc::new(basal_module::unconfigured::UnconfiguredTransport),
+                    transport: Arc::new(basal_module::unconfigured::NoWaitingTransport),
                     hooks: Arc::new(basal_core::NoHooks),
                 }),
                 dry_run_max_fires: Some(0),

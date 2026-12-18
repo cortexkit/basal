@@ -300,6 +300,7 @@ impl Module {
         let catalog_card_worker = crate::catalog_card_worker::Worker::start(install_filer.clone());
         let agent_data = crate::agent_data::AgentData::new(
             Arc::new(basal_host::door::TransportDoor(hosts.transport.clone())),
+            hosts.transport.clone(),
             config
                 .store_path
                 .parent()
