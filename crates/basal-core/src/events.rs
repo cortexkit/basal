@@ -198,7 +198,32 @@ pub(crate) fn effective_manifest(
     approved: &install::Approved,
     flow: &str,
 ) -> Result<Arc<Manifest>> {
-    let mut manifest = cache.parse(flow, approved)?;
+    let manifest = cache.parse(flow, approved)?;
+    complete_manifest(conn, manifest, flow)
+}
+
+/// The effective manifest of a flow whose approved manifest declares an event
+/// trigger, or `None` without one. Template values only fill slots inside
+/// declared events and never add one, so a flow without them cannot match any
+/// event and is skipped before its owner and parameter values are read.
+pub(crate) fn event_manifest(
+    conn: &rusqlite::Connection,
+    cache: &ParsedManifests,
+    approved: &install::Approved,
+    flow: &str,
+) -> Result<Option<Arc<Manifest>>> {
+    let manifest = cache.parse(flow, approved)?;
+    if manifest.trigger.events.as_ref().is_none_or(Vec::is_empty) {
+        return Ok(None);
+    }
+    complete_manifest(conn, manifest, flow).map(Some)
+}
+
+fn complete_manifest(
+    conn: &rusqlite::Connection,
+    mut manifest: Arc<Manifest>,
+    flow: &str,
+) -> Result<Arc<Manifest>> {
     if manifest
         .event_match_patterns()
         .any(|pattern| pattern == "$self")
@@ -212,9 +237,21 @@ pub(crate) fn effective_manifest(
         }
     }
     if manifest.params.is_some() {
-        let text: String = conn
-            .prepare_cached("SELECT params FROM template_instances WHERE flow_id=?1")?
+        // A parameterised flow keeps its values in one of three places: a
+        // template instance, a catalog copy ensured with declared defaults,
+        // or a package copy ensured the same way. Reading only template
+        // instances made every copy's event admission fail.
+        let text: Option<String> = conn
+            .prepare_cached(
+                "SELECT COALESCE(
+                    (SELECT params FROM template_instances WHERE flow_id=?1),
+                    (SELECT params FROM catalog_copies WHERE flow_id=?1),
+                    (SELECT params FROM flows WHERE flow_id=?1))",
+            )?
             .query_row([flow], |r| r.get(0))?;
+        let text = text.ok_or_else(|| {
+            CoreError::Invalid(format!("flow {flow} has parameters but no stored values"))
+        })?;
         let values = serde_json::from_str(&text).map_err(|e| CoreError::Corrupt(e.to_string()))?;
         crate::templates::effective(Arc::make_mut(&mut manifest), &values);
     }
@@ -386,11 +423,29 @@ impl Runtime {
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         for flow in flows {
-            let Some(approved) = install::approved(conn, &flow)? else {
+            // Like admission, one flow whose approval or manifest cannot be
+            // read is skipped instead of failing the lookup. Otherwise every
+            // unsubscribed inline event would look relevant and warn.
+            let manifest = install::approved(conn, &flow).and_then(|approved| {
+                approved
+                    .map(|approved| {
+                        event_manifest(conn, &self.store().event_manifests, &approved, &flow)
+                    })
+                    .transpose()
+            });
+            let manifest = match manifest {
+                Ok(manifest) => manifest.flatten(),
+                Err(error @ (CoreError::Corrupt(_) | CoreError::Invalid(_))) => {
+                    if self.store().event_subscriptions.first_skip(&flow) {
+                        tracing::warn!(target: "events", flow_id = %flow, %error, "skipping flow whose event subscriptions cannot be read");
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let Some(manifest) = manifest else {
                 continue;
             };
-            let manifest =
-                effective_manifest(conn, &self.store().event_manifests, &approved, &flow)?;
             if manifest
                 .trigger
                 .events
