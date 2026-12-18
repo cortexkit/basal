@@ -417,12 +417,15 @@ print(max(versions), live, legacy)
 # supported version, without activating a flow. This handshake also works with
 # older workers that do not expose their protocol in --version. Never infer it
 # from a checkout: the staged and placed files are the peers being compared.
+# The first launch of a newly written executable can stall for tens of seconds
+# on macOS while it is assessed, so the bound is generous; a real refusal exits
+# at once.
 worker_protocol() {
   python3 - "$1" <<'PY'
 import struct, subprocess, sys
 try:
     result = subprocess.run([sys.argv[1]], input=struct.pack(">IBI", 5, 1, 0),
-                            capture_output=True, timeout=10, check=False)
+                            capture_output=True, timeout=90, check=False)
     if result.returncode != 0:
         raise ValueError("worker exited %s: %s" %
                          (result.returncode, result.stderr.decode(errors="replace")))
