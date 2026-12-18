@@ -44,7 +44,7 @@ use cortexkit_role_agent_data::{
     EmptyReply, Op,
     busy::{BusyEntry, BusyReply, BusyState},
     describe::{CARRIED_IMPORT, DescribeReply, Formats, Store, sync_class},
-    diverged::{DivergedEntry, DivergedReply, DivergedState},
+    diverged::{DivergedEntry, DivergedReply, DivergedState, REASON_MAX_BYTES},
     errors::{
         BusyDetail, BusyRef, Detail, DigestMismatchDetail, ErrorBody, IncompatibleVersionDetail,
         InvalidStateDetail, ParticipantFailedDetail, RefusalCode, UnknownRefDetail,
@@ -566,10 +566,17 @@ impl AgentData {
                         if r.ref_kind != REF_KIND {
                             return Ok(None);
                         }
+                        let local = agent_move::local(c, &r.r#ref)?;
+                        let why = if local == Local::Advanced {
+                            Some(agent_move::advance(c, &r.r#ref)?)
+                        } else {
+                            None
+                        };
                         Ok(Some((
-                            agent_move::local(c, &r.r#ref)?,
+                            local,
                             agent_move::has_live_flows(c, &r.r#ref)?,
                             retained_archive(c, &r.r#ref)?,
+                            why,
                         )))
                     })
                     .collect::<basal_core::Result<Vec<_>>>()
@@ -585,28 +592,35 @@ impl AgentData {
         // this computer the incoming cut is first read for the archived
         // stream: when it carries that stream at the end and digest kept
         // here, the retained flows are exactly what the restore brings.
+        //
+        // Live flows that were never used are left over from a move this
+        // module took no part in; the incoming cut replaces them whether or
+        // not it carries a basal item.
         let mut entries = Vec::with_capacity(refs.len());
         for (r, local) in refs.iter().zip(locals) {
             let entry = match local {
                 None => DivergedEntry::new(DivergedState::Unknown),
-                Some((Local::Advanced, _, _)) => DivergedEntry::new(DivergedState::Advanced),
-                Some((Local::AtCut, false, _)) => DivergedEntry::new(DivergedState::AtCut),
+                Some((Local::Advanced, _, _, why)) => {
+                    advanced_entry(why.map(|why| why.sentence(REASON_MAX_BYTES)).as_deref())
+                }
+                Some((Local::Unused, _, _, _)) => DivergedEntry::new(DivergedState::AtCut),
+                Some((Local::AtCut, false, _, _)) => DivergedEntry::new(DivergedState::AtCut),
                 // A carried item takes the place of the sealed item probe.
                 // Its exact bytes were verified above, even if no local copy exists.
-                Some((Local::AtCut, true, _)) if request.carried.is_some() => {
-                    DivergedEntry::new(if has_carried_item {
-                        DivergedState::AtCut
+                Some((Local::AtCut, true, _, _)) if request.carried.is_some() => {
+                    if has_carried_item {
+                        DivergedEntry::new(DivergedState::AtCut)
                     } else {
-                        DivergedState::Advanced
-                    })
+                        advanced_entry(Some(NO_ITEM_REASON))
+                    }
                 }
-                Some((Local::AtCut, true, Some(retained))) => {
+                Some((Local::AtCut, true, Some(retained), _)) => {
                     match self.probe_retained(cut_id, &retained)? {
                         Some(entry) => entry,
                         None => self.probe_cut_item(cut_id, &r.r#ref)?,
                     }
                 }
-                Some((Local::AtCut, true, None)) => self.probe_cut_item(cut_id, &r.r#ref)?,
+                Some((Local::AtCut, true, None, _)) => self.probe_cut_item(cut_id, &r.r#ref)?,
             };
             entries.push(entry);
         }
@@ -655,7 +669,7 @@ impl AgentData {
         match read_cut_page(self.door().as_ref(), cut_id, &session, 0, 1) {
             Ok(_) => Ok(DivergedEntry::new(DivergedState::AtCut)),
             Err(error) => match door_read_failure(&error) {
-                DoorReadFailure::MissingItem => Ok(DivergedEntry::new(DivergedState::Advanced)),
+                DoorReadFailure::MissingItem => Ok(advanced_entry(Some(NO_ITEM_REASON))),
                 DoorReadFailure::Pending => {
                     note_wire_cause(&error);
                     Err(refuse(
@@ -1105,9 +1119,15 @@ impl AgentData {
         let (busy, local, collision) = rt
             .store()
             .read(|c| {
+                let local = agent_move::local(c, &agent)?;
+                let why = if local == Local::Advanced {
+                    Some(why_advanced(c, &agent)?)
+                } else {
+                    None
+                };
                 Ok((
                     agent_move::busy(c, &agent)?,
-                    agent_move::local(c, &agent)?,
+                    why,
                     agent_move::collision(c, &agent, &staged)?,
                 ))
             })
@@ -1115,8 +1135,8 @@ impl AgentData {
         if let Some(busy) = busy {
             return Err(busy_refusal(&agent, busy));
         }
-        if local == Local::Advanced {
-            return Err(advanced(&agent));
+        if let Some(why) = local {
+            return Err(advanced(&agent, &why));
         }
         if let Some(collision) = collision {
             return Err(collided(&collision));
@@ -1149,8 +1169,9 @@ impl AgentData {
 
     /// Imports a cut that carries no basal item: the source had nothing for
     /// the agent. Nothing is staged; `activate` only replaces a tombstone of
-    /// the agent here. Live flows of the agent here would stay beside its
-    /// copy elsewhere, so they are refused as a fork.
+    /// the agent here, or live flows that were never used. Any other live
+    /// flows of the agent here would stay beside its copy elsewhere, so they
+    /// are refused as a fork.
     fn import_nothing(
         &self,
         rt: &Runtime,
@@ -1159,12 +1180,12 @@ impl AgentData {
         agent: &str,
         params: &Value,
     ) -> Result<Value, Refusal> {
-        let live = rt
+        let fork = rt
             .store()
-            .read(|c| agent_move::has_live_flows(c, agent))
+            .read(|c| fork_without_item(c, agent))
             .map_err(store_error)?;
-        if live {
-            return Err(advanced(agent));
+        if let Some(why) = fork {
+            return Err(advanced(agent, &why));
         }
         let reply = to_value(ImportReply::new(vec![]));
         let cut = Cut {
@@ -1295,7 +1316,9 @@ impl AgentData {
                 let fingerprint = match agent_move::activate(tx, &agent, cut_id, &staged, now)? {
                     Ok(fingerprint) => fingerprint,
                     Err(ActivateRefusal::Busy(busy)) => return Ok(Err(busy_refusal(&agent, busy))),
-                    Err(ActivateRefusal::Advanced) => return Ok(Err(advanced(&agent))),
+                    Err(ActivateRefusal::Advanced) => {
+                        return Ok(Err(advanced(&agent, &why_advanced(tx, &agent)?)));
+                    }
                     Err(ActivateRefusal::Collision(collision)) => {
                         return Ok(Err(collided(&collision)));
                     }
@@ -1325,8 +1348,9 @@ impl AgentData {
     }
 
     /// Activates a cut that carried no basal item. No flow arrives; a
-    /// tombstone of the agent here is replaced as on any move back, since
-    /// the agent now lives on this computer and may install flows here.
+    /// tombstone of the agent here, or live flows that were never used, are
+    /// replaced as on any move back, since the agent now lives on this
+    /// computer and may install flows here.
     fn activate_nothing(
         &self,
         rt: &Runtime,
@@ -1346,15 +1370,17 @@ impl AgentData {
         let name = op_name(Op::Activate);
         rt.store()
             .write(|tx| {
-                // A live flow that appeared since `import` would be lost
-                // beside the agent's copy elsewhere.
-                if agent_move::has_live_flows(tx, &agent)? {
-                    return Ok(Err(advanced(&agent)));
+                // A live flow used since `import` would be lost beside the
+                // agent's copy elsewhere.
+                if let Some(why) = fork_without_item(tx, &agent)? {
+                    return Ok(Err(advanced(&agent, &why)));
                 }
                 let fingerprint = match agent_move::activate(tx, &agent, cut_id, &empty, now)? {
                     Ok(fingerprint) => fingerprint,
                     Err(ActivateRefusal::Busy(busy)) => return Ok(Err(busy_refusal(&agent, busy))),
-                    Err(ActivateRefusal::Advanced) => return Ok(Err(advanced(&agent))),
+                    Err(ActivateRefusal::Advanced) => {
+                        return Ok(Err(advanced(&agent, &why_advanced(tx, &agent)?)));
+                    }
                     Err(ActivateRefusal::Collision(collision)) => {
                         return Ok(Err(collided(&collision)));
                     }
@@ -1421,7 +1447,7 @@ impl AgentData {
                 // they should still match the archive's cut; if anything
                 // changed them, reopening would lose that data silently.
                 if agent_move::local(tx, &agent)? == Local::Advanced {
-                    return Ok(Err(advanced(&agent)));
+                    return Ok(Err(advanced(&agent, &why_advanced(tx, &agent)?)));
                 }
                 let (_, reserved) = agent_move::reopen_with_schedule(
                     tx,
@@ -1683,11 +1709,44 @@ fn busy_refusal(agent: &str, busy: agent_move::Busy) -> Refusal {
     )
 }
 
-fn advanced(agent: &str) -> Refusal {
+/// Why live flows that match the last cut can't stay when the incoming cut
+/// carries no basal item: they would keep running here beside the agent's
+/// copy elsewhere.
+const NO_ITEM_REASON: &str = "this computer still has the agent's automations, and the incoming move carries none to replace them";
+
+/// An `advanced` answer with `reason` as its operator text, or without one
+/// if the role contract refuses the text.
+fn advanced_entry(reason: Option<&str>) -> DivergedEntry {
+    reason
+        .and_then(|reason| DivergedEntry::with_reason(DivergedState::Advanced, reason).ok())
+        .unwrap_or_else(|| DivergedEntry::new(DivergedState::Advanced))
+}
+
+/// `local_advanced`, naming what this computer holds that the cut lacks.
+fn advanced(agent: &str, why: &str) -> Refusal {
     refuse(
         RefusalCode::LocalAdvanced,
-        format!("this computer's flows for agent {agent} have data the cut doesn't hold"),
+        format!("this computer's flows for agent {agent} have data the cut doesn't hold: {why}"),
     )
+}
+
+/// Why a cut without a basal item can't replace the agent's live flows
+/// here, or `None` when it can: there are none, or they were never used.
+fn fork_without_item(
+    conn: &rusqlite::Connection,
+    agent: &str,
+) -> basal_core::Result<Option<String>> {
+    Ok(match agent_move::local(conn, agent)? {
+        Local::Unused => None,
+        Local::Advanced => Some(why_advanced(conn, agent)?),
+        Local::AtCut if agent_move::has_live_flows(conn, agent)? => Some(NO_ITEM_REASON.into()),
+        Local::AtCut => None,
+    })
+}
+
+/// The operator sentence for a [`Local::Advanced`] answer.
+fn why_advanced(conn: &rusqlite::Connection, agent: &str) -> basal_core::Result<String> {
+    Ok(agent_move::advance(conn, agent)?.sentence(REASON_MAX_BYTES))
 }
 
 fn collided(collision: &agent_move::Collision) -> Refusal {

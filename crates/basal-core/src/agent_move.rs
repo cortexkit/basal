@@ -367,11 +367,78 @@ pub enum Local {
     AtCut,
     /// Live flows with data no recorded cut holds.
     Advanced,
+    /// Live flows that hold nothing anyone could lose, left behind when the
+    /// agent moved away without this module taking part in the move: no
+    /// cut of the agent was ever recorded here, and none of the flows ran,
+    /// stored `kv`, or waits on a card or call outcome. An incoming cut,
+    /// with or without an item for this module, replaces them.
+    Unused,
+}
+
+/// The flow ids a cut of the agent (`?1`) would carry: live flows and live
+/// catalog copies, including copies not yet materialized as a flow.
+fn live_flow_ids() -> String {
+    format!(
+        "{LIVE_FLOWS} UNION SELECT c.flow_id FROM catalog_copies c WHERE {}",
+        live_catalog_copies()
+    )
+}
+
+/// Whether this computer ever recorded the agent's flows leaving or arriving
+/// in a cut: any cut of the agent except one still only imported (nothing
+/// written yet) or aborted (nothing moved). A move refused here and aborted
+/// must not make its own retry look like the agent once left from here.
+fn has_cut_history(conn: &Connection, agent: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_move_cuts WHERE agent_id=?1 AND step NOT IN ('imported','aborted'))",
+        [agent],
+        |r| r.get(0),
+    )?)
+}
+
+/// What a live flow of the agent holds that a move could lose, checked in
+/// this order: `local_runs` (a finished or live run), `local_data` (`kv`)
+/// or `open_card` (an unsettled call outcome, an open decision card or a
+/// pending install card). `None` when no flow holds any of them.
+fn first_use(conn: &Connection, agent: &str) -> Result<Option<(&'static str, String)>> {
+    let ids = live_flow_ids();
+    for (code, sql) in [
+        (
+            "local_runs",
+            format!(
+                "SELECT flow_id FROM (SELECT flow_id FROM run_history UNION SELECT flow_id FROM live_runs)
+                 WHERE flow_id IN ({ids}) ORDER BY flow_id LIMIT 1"
+            ),
+        ),
+        (
+            "local_data",
+            format!("SELECT flow_id FROM kv WHERE flow_id IN ({ids}) ORDER BY flow_id LIMIT 1"),
+        ),
+        (
+            "open_card",
+            format!(
+                "SELECT flow_id FROM (
+                    SELECT r.flow_id FROM obligations o JOIN run_history r USING(run_id) WHERE o.state<>'settled'
+                    UNION SELECT flow_id FROM decision_cards WHERE state='open'
+                    UNION SELECT flow_id FROM install_cards WHERE state='pending')
+                 WHERE flow_id IN ({ids}) ORDER BY flow_id LIMIT 1"
+            ),
+        ),
+    ] {
+        let flow: Option<String> = conn.query_row(&sql, [agent], |r| r.get(0)).optional()?;
+        if let Some(flow) = flow {
+            return Ok(Some((code, flow)));
+        }
+    }
+    Ok(None)
 }
 
 pub fn local(conn: &Connection, agent: &str) -> Result<Local> {
     if !has_live_flows(conn, agent)? {
         return Ok(Local::AtCut);
+    }
+    if !has_cut_history(conn, agent)? && first_use(conn, agent)?.is_none() {
+        return Ok(Local::Unused);
     }
     let last: Option<String> = conn
         .query_row(
@@ -389,6 +456,109 @@ pub fn local(conn: &Connection, agent: &str) -> Result<Local> {
     })
 }
 
+/// Why [`local`] answered [`Local::Advanced`], in words the operator can
+/// act on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Advance {
+    /// `local_runs`, `local_data` or `open_card` (see [`first_use`]) when no
+    /// earlier cut of the agent was recorded here; `local_changes_since_cut`
+    /// when one was and the flows changed since.
+    pub code: &'static str,
+    /// The flow it names: its display name, when one can be worded, and its
+    /// id. `None` for `local_changes_since_cut`, which no single flow explains.
+    pub flow: Option<(Option<String>, String)>,
+}
+
+impl Advance {
+    /// One plain sentence, at most `max` bytes: the display name is left out
+    /// when the whole sentence would be longer.
+    pub fn sentence(&self, max: usize) -> String {
+        let Some((name, flow)) = &self.flow else {
+            return "this agent's automations changed on this computer since its last move".into();
+        };
+        let what = match self.code {
+            "local_runs" => "ran on this computer after the agent left",
+            "local_data" => "stored data on this computer after the agent left",
+            _ => "has a card or call outcome waiting on this computer",
+        };
+        if let Some(name) = name {
+            let named = format!("{name} ({flow}) {what}");
+            if named.len() <= max {
+                return named;
+            }
+        }
+        let mut plain = format!("{flow} {what}");
+        if plain.len() > max {
+            let mut end = max;
+            while !plain.is_char_boundary(end) {
+                end -= 1;
+            }
+            plain.truncate(end);
+        }
+        plain
+    }
+}
+
+/// Explains a [`Local::Advanced`] answer of [`local`].
+pub fn advance(conn: &Connection, agent: &str) -> Result<Advance> {
+    if !has_cut_history(conn, agent)?
+        && let Some((code, flow)) = first_use(conn, agent)?
+    {
+        return Ok(Advance {
+            code,
+            flow: Some((display_name(conn, &flow)?, flow)),
+        });
+    }
+    Ok(Advance {
+        code: "local_changes_since_cut",
+        flow: None,
+    })
+}
+
+/// The name the apps show for a flow: a template instance or catalog copy
+/// worded from its package's display patterns and its own values, otherwise
+/// the manifest's title. `None` when neither can be read.
+fn display_name(conn: &Connection, flow_id: &str) -> Result<Option<String>> {
+    let row: Option<(Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT f.package,COALESCE(t.params,f.params) FROM flows f \
+             LEFT JOIN template_instances t USING(flow_id) WHERE f.flow_id=?1 \
+             UNION ALL SELECT package,params FROM catalog_copies WHERE flow_id=?1 \
+             LIMIT 1",
+            [flow_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((package, params)) = row else {
+        return Ok(None);
+    };
+    let text: Option<String> = match &package {
+        Some(package) => conn
+            .query_row(
+                "SELECT manifest FROM package_versions WHERE package=?1 ORDER BY version DESC LIMIT 1",
+                [package],
+                |r| r.get(0),
+            )
+            .optional()?,
+        None => conn
+            .query_row(
+                "SELECT manifest FROM installs WHERE flow_id=?1 ORDER BY version DESC LIMIT 1",
+                [flow_id],
+                |r| r.get(0),
+            )
+            .optional()?,
+    };
+    let Some(manifest) = text.and_then(|t| crate::manifest::Manifest::parse_stored(&t).ok()) else {
+        return Ok(None);
+    };
+    let params = params
+        .and_then(|p| serde_json::from_str(&p).ok())
+        .unwrap_or(Value::Null);
+    Ok(crate::display::render_name(&manifest, &params, None)
+        .map(|name| name.text)
+        .or(manifest.title)
+        .filter(|name| !name.is_empty()))
+}
 /// A flow the stream carries that belongs to someone else here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Collision {
@@ -1073,8 +1243,9 @@ fn write_catalog_copy(
 
 /// Writes a decoded stream as the agent's flows on this computer, in the
 /// caller's transaction. The agent's tombstoned copy (a move back), its
-/// archived copy (a restore from another archive than the one it holds), or
-/// a live copy that matches the last cut, is replaced. A flow that was
+/// archived copy (a restore from another archive than the one it holds),
+/// a live copy that matches the last cut, or a live copy that was never used
+/// ([`Local::Unused`]) is replaced. A flow that was
 /// approved on the source arrives disabled by `move`, with its approved
 /// version back to `validated`, and waits in `agent_move_pending`; any
 /// other flow arrives in the source's own enable state.

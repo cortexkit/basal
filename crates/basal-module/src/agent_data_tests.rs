@@ -485,7 +485,7 @@ fn diverged_probes_the_sealed_session_when_live_flows_match_the_last_cut() {
     door.seal(BACK, vec![]);
     assert_eq!(
         diverged(BACK).unwrap(),
-        json!({"refs": [{"state": "advanced"}]})
+        json!({"refs": [{"state": "advanced", "reason": NO_ITEM_REASON}]})
     );
     let calls = door.calls();
     assert_eq!(calls[before..], ["session.read"; 9]);
@@ -1074,7 +1074,8 @@ fn a_live_local_copy_with_newer_data_is_a_fork() {
     seal(&door, BACK, &other);
     assert_eq!(
         b.sample("receiver", "agent_data.diverged", BACK).unwrap(),
-        json!({"refs":[{"state":"advanced"}]})
+        json!({"refs":[{"state":"advanced",
+            "reason":"this agent's automations changed on this computer since its last move"}]})
     );
     assert_eq!(
         code(b.sample("receiver", "agent_data.import", BACK)),
@@ -1563,7 +1564,7 @@ fn a_cut_without_a_basal_item_is_a_fork_against_live_local_flows() {
     seal(&door, BACK, &other);
     assert_eq!(
         b.sample("receiver", "agent_data.diverged", BACK).unwrap(),
-        json!({"refs":[{"state":"advanced"}]})
+        json!({"refs":[{"state":"advanced", "reason": NO_ITEM_REASON}]})
     );
     assert_eq!(
         code(b.sample("receiver", "agent_data.import", BACK)),
@@ -1619,4 +1620,185 @@ fn assert_not_moved(result: Result<Value, crate::ops::OpError>) {
 
 fn code_of(result: Result<Value, crate::ops::OpError>) -> String {
     result.unwrap_err().code
+}
+
+/// The template the agent created an instance of on this computer before
+/// it moved away.
+const LEFTOVER_TEMPLATE: &str = "docs-proposals";
+
+/// Leaves an instance of a template the agent created here before it moved
+/// to another computer in a move this module took no part in: no cut of
+/// the agent is recorded here, and the instance never ran or stored
+/// anything. Returns the instance's flow id.
+fn leftover_instance(a: &Computer) -> String {
+    let manifest = json!({"id":LEFTOVER_TEMPLATE,"version":1,
+        "purpose":"Wake the agent for a project's docs proposals",
+        "explanation":"Exercises a template instance left behind by a move, without other effects.",
+        "trigger":{"schedule":{"interval":"1m"}},
+        "params":{"project_id":{"type":"string","max_bytes":200,"title":"Project"}},
+        "template":{"max_per_agent":100,"max_lifetime":"365d"},
+        "display":{"name":["Docs proposals for {project_id}"]}})
+    .to_string();
+    a.module
+        .rt
+        .register_approved_package_fixture("return 1;", &manifest)
+        .unwrap();
+    let made = a
+        .module
+        .rt
+        .instantiate(
+            LEFTOVER_TEMPLATE,
+            1,
+            AGENT,
+            &json!({"project_id":"pj-1"}),
+            "30d",
+        )
+        .unwrap();
+    let id = made["flow_id"].as_str().unwrap().to_owned();
+    assert!(a.sql("SELECT cut_id FROM agent_move_cuts").is_empty());
+    assert_eq!(
+        a.sql("SELECT flow_id FROM schedules"),
+        [id.as_str()],
+        "the leftover is live and scheduled"
+    );
+    id
+}
+
+/// Prepares and seals a move of the agent away from `c` under `cut`.
+fn seal_move_from(door: &FakeDoor, c: &Computer, cut: &str) -> Value {
+    let prepared = c.sample("source", "agent_data.prepare", cut).unwrap();
+    c.sample("source", "agent_data.export", cut).unwrap();
+    seal(door, cut, &prepared);
+    prepared
+}
+
+/// Asserts the leftover instance was retired as a flow the incoming copy
+/// replaced: removed, unscheduled, its instance ended.
+fn assert_leftover_retired(a: &Computer, leftover: &str) {
+    assert_eq!(
+        a.sql(&format!(
+            "SELECT COALESCE(removed_by,'-')||':'||removed FROM flows WHERE flow_id='{leftover}'"
+        )),
+        [format!("{}:1", agent_move::REPLACED)]
+    );
+    assert!(
+        a.sql(&format!(
+            "SELECT flow_id FROM schedules WHERE flow_id='{leftover}'"
+        ))
+        .is_empty()
+    );
+    assert!(a.sql("SELECT flow_id FROM template_instances").is_empty());
+    assert!(a.sql("SELECT kind FROM agent_move_holds").is_empty());
+}
+
+#[test]
+fn a_never_used_leftover_instance_is_replaced_by_the_incoming_cut() {
+    let door = FakeDoor::new();
+    let a = Computer::new("leftover-a", &door);
+    let c = Computer::new("leftover-c", &door);
+    let leftover = leftover_instance(&a);
+    c.seed();
+    seal_move_from(&door, &c, BACK);
+    assert_eq!(
+        a.sample("receiver", "agent_data.diverged", BACK).unwrap(),
+        json!({"refs":[{"state":"at_cut"}]})
+    );
+    a.sample("receiver", "agent_data.import", BACK).unwrap();
+    assert_eq!(
+        a.sample("receiver", "agent_data.activate", BACK).unwrap(),
+        json!({})
+    );
+    assert_leftover_retired(&a, &leftover);
+    assert_eq!(
+        a.sql("SELECT flow_id FROM flows WHERE removed=0 ORDER BY flow_id"),
+        ["f-alpha", "f-beta"],
+        "only the incoming flows are live"
+    );
+    assert_eq!(a.sql("SELECT value FROM kv"), ["4"]);
+}
+
+#[test]
+fn a_leftover_instance_that_ran_is_a_fork_naming_it() {
+    let door = FakeDoor::new();
+    let a = Computer::new("leftover-ran-a", &door);
+    let c = Computer::new("leftover-ran-c", &door);
+    let leftover = leftover_instance(&a);
+    a.exec(&format!(
+        "INSERT INTO run_snapshots(flow_id,flow_version,code_hash,script,manifest)
+           SELECT '{leftover}',version,code_hash,script,manifest FROM package_versions WHERE package='{LEFTOVER_TEMPLATE}';
+         INSERT INTO run_history(run_id,flow_id,flow_version,snapshot_id,trigger_id,trigger_kind,trigger,admitted_at,admit_seq,ended_at,state,result_size,call_counts,writes_sent,tokens_charged,cost_microusd,broken,activation_count,script_started,phase,deadline_exempt,history_lost,commit_seq)
+           SELECT 'run-left-1','{leftover}',1,snapshot_id,'t1','schedule','{{}}',10,1,11,'succeeded',0,'{{}}',0,0,0,0,1,1,'done',0,0,1 FROM run_snapshots;"
+    ));
+    c.seed();
+    seal_move_from(&door, &c, BACK);
+    let why =
+        format!("Docs proposals for pj-1 ({leftover}) ran on this computer after the agent left");
+    assert_eq!(
+        a.sample("receiver", "agent_data.diverged", BACK).unwrap(),
+        json!({"refs":[{"state":"advanced", "reason": why}]})
+    );
+    let refused = a.sample("receiver", "agent_data.import", BACK).unwrap_err();
+    assert_eq!(refused.code, RefusalCode::LocalAdvanced);
+    assert!(refused.message.ends_with(&why), "{}", refused.message);
+    assert_eq!(
+        a.sql("SELECT COALESCE(removed_by,'-') FROM flows"),
+        ["-"],
+        "nothing replaced"
+    );
+}
+
+#[test]
+fn a_leftover_instance_with_kv_is_a_fork_naming_it() {
+    let door = FakeDoor::new();
+    let a = Computer::new("leftover-kv-a", &door);
+    let c = Computer::new("leftover-kv-c", &door);
+    let leftover = leftover_instance(&a);
+    a.exec(&format!(
+        "INSERT INTO kv(flow_id,key,value,bytes,revision) VALUES ('{leftover}','seen','1',1,1)"
+    ));
+    c.seed();
+    seal_move_from(&door, &c, BACK);
+    let why = format!(
+        "Docs proposals for pj-1 ({leftover}) stored data on this computer after the agent left"
+    );
+    assert_eq!(
+        a.sample("receiver", "agent_data.diverged", BACK).unwrap(),
+        json!({"refs":[{"state":"advanced", "reason": why}]})
+    );
+    let refused = a.sample("receiver", "agent_data.import", BACK).unwrap_err();
+    assert_eq!(refused.code, RefusalCode::LocalAdvanced);
+    assert!(refused.message.ends_with(&why), "{}", refused.message);
+    assert_eq!(a.sql("SELECT key FROM kv"), ["seen"]);
+}
+
+#[test]
+fn a_never_used_leftover_instance_is_retired_by_a_cut_without_an_item() {
+    let door = FakeDoor::new();
+    let a = Computer::new("leftover-empty-a", &door);
+    let c = Computer::new("leftover-empty-c", &door);
+    let leftover = leftover_instance(&a);
+    let prepared = seal_move_from(&door, &c, BACK);
+    assert_eq!(prepared["items"], json!([]));
+    assert_eq!(
+        a.sample("receiver", "agent_data.diverged", BACK).unwrap(),
+        json!({"refs":[{"state":"at_cut"}]})
+    );
+    assert_eq!(
+        a.sample("receiver", "agent_data.import", BACK).unwrap(),
+        json!({"items": []})
+    );
+    assert_eq!(
+        a.sql("SELECT COALESCE(removed_by,'-') FROM flows"),
+        ["-"],
+        "import writes nothing"
+    );
+    assert_eq!(
+        a.sample("receiver", "agent_data.activate", BACK).unwrap(),
+        json!({})
+    );
+    assert_leftover_retired(&a, &leftover);
+    assert!(
+        a.sql("SELECT flow_id FROM flows WHERE removed=0")
+            .is_empty()
+    );
 }

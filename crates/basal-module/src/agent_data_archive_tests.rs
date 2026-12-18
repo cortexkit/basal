@@ -256,7 +256,7 @@ fn diverged_on_the_archiving_computer_follows_the_usual_rule_for_another_stream(
     assert_eq!(
         a.sample("receiver", "agent_data.diverged", RESTORE)
             .unwrap(),
-        json!({"refs": [{"state": "advanced"}]})
+        json!({"refs": [{"state": "advanced", "reason": NO_ITEM_REASON}]})
     );
     // A cut without the archived stream: the usual rule, a fork against
     // the flows still here.
@@ -264,7 +264,7 @@ fn diverged_on_the_archiving_computer_follows_the_usual_rule_for_another_stream(
     assert_eq!(
         a.sample("receiver", "agent_data.diverged", RESTORE)
             .unwrap(),
-        json!({"refs": [{"state": "advanced"}]})
+        json!({"refs": [{"state": "advanced", "reason": NO_ITEM_REASON}]})
     );
     // A cut the door can't read yet is retried within the step.
     let unsealed = "dddddddddddddddddddddddddddddddd";

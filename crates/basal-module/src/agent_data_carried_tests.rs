@@ -238,7 +238,11 @@ fn carried_late_uses_the_normal_clash_checks() {
     let waiting = WaitingPeer::at(BACK);
     let receiver = Computer::with_transport("late-clash", &door, waiting);
     let params = params("late", BACK, &item);
+    // Local flows that stored data: never-used ones would be replaced, not
+    // refused, because nothing in them could be lost.
+    let used = "INSERT INTO kv(flow_id,key,value,bytes,revision) VALUES ('f-local','k','1',1,1)";
     receiver.flow("f-local");
+    receiver.exec(used);
     assert_eq!(
         code(receiver.call(Op::Import.method(), params.clone())),
         RefusalCode::LocalAdvanced
@@ -252,6 +256,7 @@ fn carried_late_uses_the_normal_clash_checks() {
         Computer::with_transport("late-clash-after-staging", &door, WaitingPeer::at(BACK));
     receiver.call(Op::Import.method(), params.clone()).unwrap();
     receiver.flow("f-local");
+    receiver.exec(used);
     assert_eq!(
         code(receiver.call(Op::Activate.method(), params.clone())),
         RefusalCode::LocalAdvanced
