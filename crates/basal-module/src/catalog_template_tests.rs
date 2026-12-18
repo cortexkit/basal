@@ -396,7 +396,8 @@ fn catalog_consumer_accepts_and_installs_generated_remind_at_template() {
     let f = Fixture::new();
     let root = catalog_packages::root();
     let out = f.dir.0.join("catalog-packages");
-    catalog_packages::generate(&root, &catalog_packages::revision(&root).unwrap(), &out).unwrap();
+    let revision = "0123456789abcdef0123456789abcdef01234567";
+    catalog_packages::generate_from_worktree(&root, revision, &out).unwrap();
     let dir = out.join("flow-remind-at");
     let read = |file| std::fs::read_to_string(dir.join(file)).unwrap();
     let (ck, manifest, script) = (read("ck.json"), read("flow.json"), read("flow.js"));

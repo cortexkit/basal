@@ -27,6 +27,7 @@ pub fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+#[cfg_attr(test, allow(dead_code))]
 pub fn revision(root: &Path) -> Result<String> {
     Ok(
         String::from_utf8(git(root, &["rev-parse", "--verify", "HEAD"])?)?
@@ -66,19 +67,16 @@ struct Package {
 }
 
 impl Package {
-    fn read(root: &Path, revision: &str, flow_name: &str) -> Result<Self> {
+    fn read(
+        revision: &str,
+        flow_name: &str,
+        read: &impl Fn(&str, &str) -> io::Result<Vec<u8>>,
+    ) -> Result<Self> {
         let directory = format!("flow-{flow_name}");
         let name = format!("@cortexkit/{directory}");
         let id = map_name(&name).ok_or_else(|| format!("invalid catalog name {name}"))?;
-        // Read both files from the same commit the source URL names, even in a dirty checkout.
-        let read = |file| {
-            git(
-                root,
-                &["show", &format!("{revision}:templates/{flow_name}/{file}")],
-            )
-        };
-        let script = read("flow.js")?;
-        let mut flow: Value = serde_json::from_slice(&read("manifest.json")?)?;
+        let script = read(flow_name, "flow.js")?;
+        let mut flow: Value = serde_json::from_slice(&read(flow_name, "manifest.json")?)?;
         if flow["id"] != flow_name {
             return Err(format!("expected flow id {flow_name}").into());
         }
@@ -126,13 +124,36 @@ impl Package {
     }
 }
 
+#[cfg_attr(test, allow(dead_code))]
 pub fn generate(root: &Path, revision: &str, out: &Path) -> Result<()> {
+    // Read both files from the same commit the source URL names, even in a dirty checkout.
+    generate_with_reader(revision, out, |flow_name, file| {
+        git(
+            root,
+            &["show", &format!("{revision}:templates/{flow_name}/{file}")],
+        )
+    })
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub fn generate_from_worktree(root: &Path, revision: &str, out: &Path) -> Result<()> {
+    generate_with_reader(revision, out, |flow_name, file| {
+        fs::read(root.join("templates").join(flow_name).join(file))
+    })
+}
+
+fn generate_with_reader(
+    revision: &str,
+    out: &Path,
+    read: impl Fn(&str, &str) -> io::Result<Vec<u8>>,
+) -> Result<()> {
     if out.try_exists()? && fs::read_dir(out)?.next().is_some() {
         return Err(format!("output directory is not empty: {}", out.display()).into());
     }
     let packages = BUILT_INS
         .into_iter()
-        .map(|flow_name| Package::read(root, revision, flow_name))
+        .map(|flow_name| Package::read(revision, flow_name, &read))
         .collect::<Result<Vec<_>>>()?;
     fs::create_dir_all(out)?;
     for package in packages {
