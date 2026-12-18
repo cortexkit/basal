@@ -474,11 +474,11 @@ impl Advance {
     /// when the whole sentence would be longer.
     pub fn sentence(&self, max: usize) -> String {
         let Some((name, flow)) = &self.flow else {
-            return "this agent's automations changed on this computer since its last move".into();
+            return "this Fonso's automations changed on this computer since its last move".into();
         };
         let what = match self.code {
-            "local_runs" => "ran on this computer after the agent left",
-            "local_data" => "stored data on this computer after the agent left",
+            "local_runs" => "ran on this computer after the Fonso left",
+            "local_data" => "stored data on this computer after the Fonso left",
             _ => "has a card or call outcome waiting on this computer",
         };
         if let Some(name) = name {

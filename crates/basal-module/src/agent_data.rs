@@ -1712,7 +1712,7 @@ fn busy_refusal(agent: &str, busy: agent_move::Busy) -> Refusal {
 /// Why live flows that match the last cut can't stay when the incoming cut
 /// carries no basal item: they would keep running here beside the agent's
 /// copy elsewhere.
-const NO_ITEM_REASON: &str = "this computer still has the agent's automations, and the incoming move carries none to replace them";
+const NO_ITEM_REASON: &str = "this computer still has the Fonso's automations, and the incoming move carries none to replace them";
 
 /// An `advanced` answer with `reason` as its operator text, or without one
 /// if the role contract refuses the text.

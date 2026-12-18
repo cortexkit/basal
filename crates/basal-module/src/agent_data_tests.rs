@@ -1075,7 +1075,7 @@ fn a_live_local_copy_with_newer_data_is_a_fork() {
     assert_eq!(
         b.sample("receiver", "agent_data.diverged", BACK).unwrap(),
         json!({"refs":[{"state":"advanced",
-            "reason":"this agent's automations changed on this computer since its last move"}]})
+            "reason":"this Fonso's automations changed on this computer since its last move"}]})
     );
     assert_eq!(
         code(b.sample("receiver", "agent_data.import", BACK)),
@@ -1732,7 +1732,7 @@ fn a_leftover_instance_that_ran_is_a_fork_naming_it() {
     c.seed();
     seal_move_from(&door, &c, BACK);
     let why =
-        format!("Docs proposals for pj-1 ({leftover}) ran on this computer after the agent left");
+        format!("Docs proposals for pj-1 ({leftover}) ran on this computer after the Fonso left");
     assert_eq!(
         a.sample("receiver", "agent_data.diverged", BACK).unwrap(),
         json!({"refs":[{"state":"advanced", "reason": why}]})
@@ -1759,7 +1759,7 @@ fn a_leftover_instance_with_kv_is_a_fork_naming_it() {
     c.seed();
     seal_move_from(&door, &c, BACK);
     let why = format!(
-        "Docs proposals for pj-1 ({leftover}) stored data on this computer after the agent left"
+        "Docs proposals for pj-1 ({leftover}) stored data on this computer after the Fonso left"
     );
     assert_eq!(
         a.sample("receiver", "agent_data.diverged", BACK).unwrap(),
