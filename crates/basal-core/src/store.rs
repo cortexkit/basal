@@ -261,10 +261,11 @@ impl Store {
             .inner
             .migrate(NAMESPACE, MIGRATIONS)
             .map_err(backend)?;
-        if outcome.store_ahead() {
+        let program_version = crate::schema::program_version();
+        if outcome.recorded > program_version {
             return Err(CoreError::Store(format!(
                 "the store's schema is at version {} but this build knows only up to {}",
-                outcome.recorded, outcome.chain_max
+                outcome.recorded, program_version
             )));
         }
         store.store_id = store.write(|tx| {

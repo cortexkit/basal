@@ -273,6 +273,7 @@ pub fn manifest() -> ModuleManifest {
                 subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.into(),
                 cortexkit_role_tool_provider::SYSTEM_TEXT_DEFAULT.into(),
                 "flow-approvals/v1".into(),
+                "doctor/v1".into(),
                 cortexkit_role_agent_data::PROVIDES.into(),
                 // Ask the daemon to include its operator-app stamp on route binds.
                 subc_protocol::peer::OPERATOR_APP_CAPABILITY.into(),

@@ -1,0 +1,236 @@
+//! Offline checks. This entry point must not start a store, logger, or daemon connection.
+
+use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::fs::{self, File, Metadata};
+use std::io::{self, Read as _};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use basal_core::schema::{NAMESPACE, program_version};
+use basal_module::pool::PoolConfig;
+use cortexkit_doctor::module::{self, CheckError, FixOutcome, FixRefusal, PreflightError};
+use cortexkit_doctor::{
+    Evidence, EvidenceValue, Finding, FindingId, Fix, Mode, PathCategory, Severity,
+};
+use rusqlite::{Connection, ErrorCode, OpenFlags};
+
+const STORE_IN_USE: &str = "Automations' store is in use, so this check skipped it.";
+const STORE_NEWER: &str = "Automations' store was upgraded by a newer build, so this build can't start on it. Run `ck upgrade` to install the newest release.";
+const WORKER_MISSING: &str =
+    "Automations' worker program is missing. Run `ck setup basal` to put back its current release.";
+const STORE_CORRUPT: &str = "Automations' store failed its integrity check. Restore Automations from Backup & Restore in Alfonso Desktop.";
+
+pub(crate) fn run(args: &[OsString]) -> ExitCode {
+    module::run(
+        args,
+        check,
+        // All findings have class none. The helper refuses before either callback.
+        |_| Err(PreflightError::Failed),
+        |_| FixOutcome::refused(FixRefusal::PlanChanged),
+        include_str!("../doctor-manifest.json"),
+    )
+}
+
+fn check(mode: Mode) -> Result<Vec<Finding>, CheckError> {
+    let mut findings = Vec::new();
+    if let Some(path) = store_path()? {
+        check_store(&path, mode, &mut findings)?;
+    }
+    let worker = PoolConfig::beside_current_exe()
+        .map_err(|_| CheckError)?
+        .worker_binary;
+    if !present(fs::metadata(&worker))?.is_some_and(|meta| meta.is_file()) {
+        findings.push(finding(
+            "worker.missing",
+            Severity::Error,
+            WORKER_MISSING,
+            [(
+                "path",
+                EvidenceValue::Path {
+                    category: PathCategory::Other,
+                    path: worker.to_string_lossy().into_owned(),
+                },
+            )],
+        )?);
+    }
+    Ok(findings)
+}
+
+fn finding(
+    id: &str,
+    severity: Severity,
+    summary: &str,
+    evidence: impl IntoIterator<Item = (&'static str, EvidenceValue)>,
+) -> Result<Finding, CheckError> {
+    let evidence = evidence
+        .into_iter()
+        .map(|(name, value)| Evidence::new(name, value))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| CheckError)?;
+    Finding::new(
+        FindingId::new(id).map_err(|_| CheckError)?,
+        severity,
+        summary,
+        evidence,
+        Fix::none(false),
+    )
+    .map_err(|_| CheckError)
+}
+
+fn present(result: io::Result<Metadata>) -> Result<Option<Metadata>, CheckError> {
+    match result {
+        Ok(meta) => Ok(Some(meta)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(CheckError),
+    }
+}
+
+fn store_path() -> Result<Option<PathBuf>, CheckError> {
+    let Some(home) = std::env::var_os("XDG_DATA_HOME") else {
+        return Ok(None);
+    };
+    let home = Path::new(&home);
+    if !home.is_absolute() {
+        return Err(CheckError);
+    }
+    // The daemon derives the deployed path from the registered module id.
+    let path = cortexkit_store_types::sqlite_store_path(
+        home.to_str().ok_or(CheckError)?,
+        basal_module::manifest::MODULE_ID,
+    );
+    let path = match fs::canonicalize(path) {
+        Ok(path) => path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(CheckError),
+    };
+    let root = fs::canonicalize(home).map_err(|_| CheckError)?;
+    if !path.starts_with(root) || !fs::metadata(&path).map_err(|_| CheckError)?.is_file() {
+        return Err(CheckError);
+    }
+    Ok(Some(path))
+}
+
+fn check_store(path: &Path, mode: Mode, findings: &mut Vec<Finding>) -> Result<(), CheckError> {
+    let header = header_version(path);
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        if present(fs::symlink_metadata(sidecar))?.is_some() {
+            // Even a read-only WAL connection can write read marks to the shm file.
+            findings.push(finding("store.in_use", Severity::Info, STORE_IN_USE, [])?);
+            return Ok(());
+        }
+    }
+    // SQLite reserves user_version for clients, but Basal's startup reads the
+    // migration ledger instead. A header value cannot tell which schema Basal uses.
+    let _user_version = header.map_err(|_| CheckError)?;
+
+    let conn = open_immutable(path).map_err(|_| CheckError)?;
+    let recorded = match recorded_version(&conn) {
+        Ok(recorded) => recorded,
+        Err(rusqlite::Error::SqliteFailure(error, _))
+            if matches!(
+                error.code,
+                ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase
+            ) =>
+        {
+            None
+        }
+        Err(_) => return Err(CheckError),
+    };
+    let program = program_version();
+    if let Some(recorded) = recorded.filter(|v| *v > program) {
+        findings.push(finding(
+            "store.newer_than_program",
+            Severity::Error,
+            STORE_NEWER,
+            [
+                ("store_version", EvidenceValue::Count(recorded.into())),
+                ("program_version", EvidenceValue::Count(program.into())),
+            ],
+        )?);
+    }
+    if mode == Mode::Full {
+        let problems = integrity_problems(&conn);
+        if problems != 0 {
+            findings.push(finding(
+                "store.corrupt",
+                Severity::Error,
+                STORE_CORRUPT,
+                [("problems", EvidenceValue::Count(problems))],
+            )?);
+        }
+    }
+    Ok(())
+}
+
+fn header_version(path: &Path) -> io::Result<Option<u32>> {
+    let mut prefix = [0; 64];
+    match File::open(path)?.read_exact(&mut prefix) {
+        Ok(()) => Ok(Some(u32::from_be_bytes([
+            prefix[60], prefix[61], prefix[62], prefix[63],
+        ]))),
+        // A truncated store has no version header. Let the full check assess it.
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn open_immutable(path: &Path) -> rusqlite::Result<Connection> {
+    let mut uri = String::from("file:");
+    let path = path
+        .to_str()
+        .ok_or(rusqlite::Error::InvalidPath(path.to_owned()))?;
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || b"/:-_.".contains(&byte) {
+            uri.push(char::from(byte));
+        } else {
+            // Paths can contain SQLite URI delimiters, including '%' itself.
+            write!(uri, "%{byte:02X}").expect("writing to a String");
+        }
+    }
+    uri.push_str("?mode=ro&immutable=1");
+    let conn = Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    Ok(conn)
+}
+
+fn recorded_version(conn: &Connection) -> rusqlite::Result<Option<u32>> {
+    let has_ledger = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema \
+          WHERE type = 'table' AND name = 'cortexkit_schema_version')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !has_ledger {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT MAX(version) FROM cortexkit_schema_version WHERE namespace = ?1",
+        [NAMESPACE],
+        |row| row.get(0),
+    )
+}
+
+fn integrity_problems(conn: &Connection) -> u64 {
+    let count = || -> rusqlite::Result<u64> {
+        let mut stmt = conn.prepare("PRAGMA quick_check")?;
+        let mut rows = stmt.query([])?;
+        let mut problems = 0;
+        let mut saw_ok = false;
+        while let Some(row) = rows.next()? {
+            if row.get::<_, String>(0)? == "ok" {
+                saw_ok = true;
+            } else {
+                problems += 1;
+            }
+        }
+        Ok(if saw_ok { problems } else { problems.max(1) })
+    };
+    // SQLite can fail the pragma instead of returning a row (e.g. not a database).
+    count().unwrap_or(1)
+}

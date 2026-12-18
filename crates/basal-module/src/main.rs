@@ -4,11 +4,13 @@
 //! ck-basal --manifest        print the subc manifest as JSON and exit
 //! ck-basal --version         print the version and build revision and exit
 //! ck-basal --subc <file>     serve (how the supervisor starts it)
+//! ck-basal doctor            diagnose the installation and store without a daemon
 //! ```
 //!
 //! Anything else is refused with status 64, so a mistyped command never
 //! falls through to serving.
 
+mod doctor;
 mod engram_catalog;
 
 use std::process::ExitCode;
@@ -35,16 +37,21 @@ fn print_help() {
     println!("  --subc <connection file>  started by the daemon; serve over the connection file");
     println!("  --manifest                print the module manifest as JSON and exit");
     println!("  --version                 print the version and build revision and exit");
+    println!("  doctor --help             show offline diagnostics commands");
     println!("  --help, -h                print this help and exit");
 }
 
 fn main() -> ExitCode {
+    let mut doctor_args = std::env::args_os().skip(1);
+    if doctor_args.next().as_deref() == Some(std::ffi::OsStr::new("doctor")) {
+        return doctor::run(&doctor_args.collect::<Vec<_>>());
+    }
     // Both AWS-LC and ring are linked, so rustls cannot infer a process default.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     basal_host::retain_test_support_marker();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // Help wins over every other mode and returns before any store, daemon
-    // or worker work, so a hand-typed `--help` never starts serving.
+    // Outside doctor, help wins over every other mode and returns before any
+    // store, daemon or worker work, so a hand-typed `--help` never starts serving.
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print_help();
         return ExitCode::SUCCESS;

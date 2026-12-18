@@ -14,6 +14,15 @@ use cortexkit_store::Migration;
 /// The namespace basal's chain is recorded under in the shared version table.
 pub const NAMESPACE: &str = "basal_core";
 
+/// Highest migration version this build can open.
+pub fn program_version() -> u32 {
+    MIGRATIONS
+        .iter()
+        .map(|migration| migration.version)
+        .max()
+        .unwrap_or(0)
+}
+
 /// The logical replay layout, part of a run's runtime fingerprint: a run
 /// recorded under one format is never replayed under another. Physical store
 /// normalization does not change this format when replay bytes are preserved.

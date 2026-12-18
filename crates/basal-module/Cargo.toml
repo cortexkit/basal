@@ -37,6 +37,7 @@ futures-util.workspace = true
 cortexkit-bus-naming.workspace = true
 cortexkit-bus-trait.workspace = true
 cortexkit-bus-nats.workspace = true
+cortexkit-doctor = "=0.4.2"
 cortexkit-log.workspace = true
 cortexkit-role-tool-provider.workspace = true
 cortexkit-role-tool-display.workspace = true
@@ -82,12 +83,15 @@ basal-testkit = { workspace = true, features = ["test-support"] }
 cortexkit-role-tool-provider = { workspace = true, features = ["test-vectors"] }
 cortexkit-role-agent-data = { workspace = true, features = ["test-vectors"] }
 cortexkit-role-tool-provider-conformance.workspace = true
+cortexkit-doctor-conformance = "=0.4.2"
+cortexkit-log-manifest = "=0.3.1"
 cortexkit-role-harness = "=0.1.0"
 subc-client-rs = { workspace = true, features = ["test-support"] }
 sha2.workspace = true
 subc-transport.workspace = true
 proc-macro2 = "1"
 syn = { version = "2", features = ["full", "visit"] }
+tempfile = "3"
 
 # tests/store_dacl.rs reads the store directory's and database's security
 # descriptors back to check they are owner-only.
