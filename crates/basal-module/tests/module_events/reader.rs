@@ -71,6 +71,96 @@ fn logged_at(logs: &CapturedLogs, level: tracing::Level, subject: &str, reason: 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reader_unsubscribed_inline_is_skipped_silently() {
+    let logs = captured_logs();
+    let server = Server::start().await;
+    let (rt, _) = fixture(&server).await;
+    let subject = "ck.account.event.subc.activity.v3";
+    let js = async_nats::jetstream::new(server.bus.client());
+    js.publish(subject, "inline payload".into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    let mut consumer = bind(&server.bus, STREAM).await.unwrap();
+    let messages = pull(&consumer).await.unwrap();
+    assert_eq!(messages.len(), 1);
+    let health = commit_fetched_batch_for_test(rt.clone(), &mut consumer, STREAM, messages)
+        .await
+        .unwrap();
+    assert_eq!(health.malformed, 0);
+    assert_eq!(serde_json::to_value(&health).unwrap()["inline_skipped"], 1);
+    assert_eq!(health.admitted, 0);
+    assert_eq!(run_count(&rt), 0);
+    assert_eq!(consumer.info().await.unwrap().num_ack_pending, 0);
+    assert!(!logs.0.lock().unwrap().iter().any(|(level, fields)| {
+        (*level == tracing::Level::WARN || *level == tracing::Level::DEBUG)
+            && fields.starts_with("events;")
+            && fields.contains(subject)
+    }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reader_subscribed_inline_is_malformed_and_warns() {
+    let logs = captured_logs();
+    let server = Server::start().await;
+    let (rt, _) = fixture(&server).await;
+    let js = async_nats::jetstream::new(server.bus.client());
+    js.publish(SUBJECT_V2, "inline payload".into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    let mut consumer = bind(&server.bus, STREAM).await.unwrap();
+    let messages = pull(&consumer).await.unwrap();
+    assert_eq!(messages.len(), 1);
+    let health = commit_fetched_batch_for_test(rt.clone(), &mut consumer, STREAM, messages)
+        .await
+        .unwrap();
+    assert_eq!(health.malformed, 1);
+    assert_eq!(health.inline_skipped, 0);
+    assert_eq!(health.admitted, 0);
+    assert_eq!(run_count(&rt), 0);
+    assert_eq!(consumer.info().await.unwrap().num_ack_pending, 0);
+    assert!(logged_at(
+        logs,
+        tracing::Level::WARN,
+        SUBJECT_V2,
+        "event notice carries a body"
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reader_missing_digest_is_malformed_and_warns() {
+    let logs = captured_logs();
+    let server = Server::start().await;
+    let (rt, _) = fixture(&server).await;
+    let js = async_nats::jetstream::new(server.bus.client());
+    let mut headers = async_nats::HeaderMap::new();
+    headers.insert("event_key", "key");
+    js.publish_with_headers(SUBJECT_V2, headers, "".into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    let mut consumer = bind(&server.bus, STREAM).await.unwrap();
+    let messages = pull(&consumer).await.unwrap();
+    assert_eq!(messages.len(), 1);
+    let health = commit_fetched_batch_for_test(rt, &mut consumer, STREAM, messages)
+        .await
+        .unwrap();
+    assert_eq!(health.malformed, 1);
+    assert_eq!(health.inline_skipped, 0);
+    assert_eq!(consumer.info().await.unwrap().num_ack_pending, 0);
+    assert!(logged_at(
+        logs,
+        tracing::Level::WARN,
+        SUBJECT_V2,
+        "notice Ck-Content-Digest absent"
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reader_other_token_is_acked_silently_even_with_a_payload() {
     let logs = captured_logs();
     let server = Server::start().await;

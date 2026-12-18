@@ -65,12 +65,14 @@ pub struct Health {
     pub admitted: u64,
     pub queued: u64,
     pub overflow: u64,
-    /// In-subscription notices basal could not decode: for example, ordinary
-    /// notices with inline bodies, invalid subjects or headers, or undeclared
+    /// In-subscription notices basal could not decode: for example, inline
+    /// notices relevant to a flow, invalid subjects or headers, or undeclared
     /// versions. Also counts invalid control notices: a result from an earlier
     /// call is ready, a consent card has settled, or a flow install has changed.
     /// Reader-scoped wakes addressed to other readers are ignored.
     pub malformed: u64,
+    /// Inline events with no cached enabled flow subscription, ignored by the reader.
+    pub inline_skipped: u64,
     /// Pull deliveries rejected before decoding because their ACK metadata or
     /// subject did not match the bound consumer. They are never acknowledged.
     pub off_subscription: u64,
@@ -725,7 +727,15 @@ pub async fn commit_batch_with_consent(
         Default::default(),
     )
     .await
+    .map(|(report, counts)| (report, counts.malformed))
 }
+
+#[derive(Default)]
+struct DecodeCounts {
+    malformed: usize,
+    inline_skipped: usize,
+}
+type CommitResult = Result<(Report, DecodeCounts), String>;
 
 async fn commit_batch_report(
     rt: Runtime,
@@ -734,13 +744,13 @@ async fn commit_batch_report(
     messages: &[jetstream::Message],
     acknowledge: bool,
     malformed_notices: Arc<Mutex<MalformedNotices>>,
-) -> Result<(Report, usize), String> {
+) -> Result<(Report, DecodeCounts), String> {
     let owned_messages = messages.to_vec();
     // Decoding consults the synchronous daemon catalog. Keep it with SQLite
     // admission on the blocking pool, while the async task sends progress acks.
-    let mut commit = tokio::task::spawn_blocking(move || -> Result<(Report, usize), String> {
+    let mut commit = tokio::task::spawn_blocking(move || -> CommitResult {
         let mut notices = Vec::new();
-        let mut malformed = 0;
+        let mut counts = DecodeCounts::default();
         let mut settled_ids = Vec::new();
         for m in &owned_messages {
             if let Ok(subject) = parse_subject(&m.subject) {
@@ -756,7 +766,7 @@ async fn commit_batch_report(
                                 }
                             }
                             Err(reason) => {
-                                malformed += 1;
+                                counts.malformed += 1;
                                 tracing::warn!(target:"events", subject=%m.subject, %reason, "refusing malformed late-result wake before acknowledgement");
                             }
                         }
@@ -769,7 +779,7 @@ async fn commit_batch_report(
                         match control_payload::<CardSettled>(m, rt.catalog()) {
                             Ok(pointer) => settled_ids.push(pointer.elicitation_id),
                             Err(reason) => {
-                                malformed += 1;
+                                counts.malformed += 1;
                                 tracing::warn!(target:"events", subject=%m.subject, %reason, "refusing malformed card-settled wake before acknowledgement");
                             }
                         }
@@ -797,11 +807,35 @@ async fn commit_batch_report(
             match decode_flow_notice(m, rt.catalog()) {
                 Ok(notice) => notices.push(notice),
                 Err(error) => {
-                    malformed += 1;
-                    let first =
-                        basal_proto::util::lock(&malformed_notices).record(identity, error.class);
-                    if first {
-                        malformed::log_first(&rt, identity, &m.subject, error);
+                    // An inline payload cannot trigger a flow: subscribers must fetch
+                    // the body under their own scope. Only suppress it when the cached
+                    // subscription lookup confirms no enabled flow needs the event.
+                    let inline_relevant = (error.class == "inline_body").then(|| {
+                        identity.is_none_or(|(module, name, _)| {
+                            rt.has_enabled_event_subscription(module, name)
+                                .unwrap_or(true)
+                        })
+                    });
+                    let recorded = basal_proto::util::lock(&malformed_notices)
+                        .record_or_skip_inline(
+                            identity,
+                            error.class,
+                            inline_relevant == Some(false),
+                        );
+                    match recorded {
+                        None => counts.inline_skipped += 1,
+                        Some(first) => {
+                            counts.malformed += 1;
+                            if first {
+                                malformed::log_first(
+                                    &rt,
+                                    identity,
+                                    &m.subject,
+                                    error,
+                                    inline_relevant,
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -813,10 +847,10 @@ async fn commit_batch_report(
                 .map_err(|error| error.to_string())?;
         }
         if notices.is_empty() {
-            return Ok((Report::default(), malformed));
+            return Ok((Report::default(), counts));
         }
         let report = rt.admit_events(&notices).map_err(|e| e.to_string())?;
-        Ok((report, malformed))
+        Ok((report, counts))
     });
     let mut progress = tokio::time::interval_at(
         tokio::time::Instant::now() + Duration::from_secs(5),
@@ -1137,7 +1171,7 @@ impl<'a> DeliveryGuard<'a> {
                     .saturating_sub(i.published.unix_timestamp_nanos().div_euclid(1_000_000) as i64)
             })
             .max();
-        let (report, malformed) = commit_batch_report(
+        let (report, counts) = commit_batch_report(
             rt,
             custody,
             consent,
@@ -1160,7 +1194,8 @@ impl<'a> DeliveryGuard<'a> {
         h.admitted += report.admitted as u64;
         h.queued += report.queued as u64;
         h.overflow += report.overflow as u64;
-        h.malformed += malformed as u64;
+        h.malformed += counts.malformed as u64;
+        h.inline_skipped += counts.inline_skipped as u64;
         h.skipped_before_install += report.skipped_before_install as u64;
         h.filtered_out += report.filtered_out as u64;
         h.stale_dropped += report.stale_dropped as u64;
