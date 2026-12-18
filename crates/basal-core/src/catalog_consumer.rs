@@ -120,6 +120,8 @@ pub struct Review {
     pub code_hash: [u8; 32],
     pub previous: Option<(String, String)>,
     pub update: Option<Update>,
+    /// Whether this is an update that needs no new grant, secret or trigger.
+    pub asks_nothing_new: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -503,9 +505,9 @@ impl Runtime {
                 [package], |row| Ok((row.get::<_, u32>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?)),
             ).optional()?;
             let Some((version, previous, script, kinds)) = active else {
-                return Ok(Review { code_hash: prepared.hash, previous: None, update: None });
+                return Ok(Review { code_hash: prepared.hash, previous: None, update: None, asks_nothing_new: false });
             };
-            let update = if version == prepared.root.version { None } else {
+            let (update, asks_nothing_new) = if version == prepared.root.version { (None, false) } else {
                 let prev = Manifest::parse_stored(&previous).map_err(|e| CoreError::Corrupt(e.to_string()))?;
                 let prev_observed = Observations::load(conn, package, version, &kinds)?;
                 let stored;
@@ -518,13 +520,23 @@ impl Runtime {
                     &stored
                 };
                 let growth = grant_growth::compare(prev_observed.grant(&prev), next_observed.grant(&prepared.manifest));
-                Some(Update {
+                // An absent `asks` member is the safe default: Entorhinal leaves the
+                // decision to a person. Emit false only for an actual update with no
+                // grant growth and no secret/key needs in either manifest. Grant growth
+                // compares trigger publisher modules, not whole triggers, so exact
+                // trigger equality also guards schedules, creation runs and event
+                // filters without changing the update-card comparison.
+                let asks_nothing_new = growth.is_empty()
+                    && prev.trigger == prepared.manifest.trigger
+                    && prev.secrets.is_none()
+                    && prepared.manifest.secrets.is_none();
+                (Some(Update {
                     wider: !growth.is_empty(),
                     clears_values: prev.state_epoch != prepared.manifest.state_epoch,
                     growth,
-                })
+                }), asks_nothing_new)
             };
-            Ok(Review { code_hash: prepared.hash, previous: Some((previous, script)), update })
+            Ok(Review { code_hash: prepared.hash, previous: Some((previous, script)), update, asks_nothing_new })
         })?)
     }
 

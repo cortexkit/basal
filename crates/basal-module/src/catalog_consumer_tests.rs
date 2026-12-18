@@ -18,6 +18,8 @@ use crate::module::{Hosts, ModuleConfig};
 use crate::pool::{PoolConfig, Spawn};
 use crate::process::{SpawnError, WorkerLaunch, WorkerProcess};
 
+#[path = "catalog_asks_tests.rs"]
+mod asks;
 #[path = "catalog_copy_card_tests.rs"]
 mod copy_cards;
 #[path = "catalog_flow_view_tests.rs"]
@@ -2705,6 +2707,7 @@ fn catalog_consumer_records_real_handler_replies_and_generation_read() {
     assert_eq!(result["ok"], true);
     assert_eq!(result["card_facts"][NAME]["version"], 2);
     assert_eq!(result["card_facts"][NAME]["basal_id"], ID);
+    assert!(result["card_facts"][NAME].get("asks").is_none());
     assert_eq!(
         result["card_facts"][NAME]["update"],
         json!({"wider":true,"clears_values":true,

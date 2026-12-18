@@ -153,6 +153,7 @@ fn catalog_flow_view_compact_v2_update_rows_cover_empty_and_real_differences() {
         empty["flows"][0]["flow"]["update"],
         json!({"from_version":1, "changes":null, "rows":[]})
     );
+    assert_eq!(empty["flows"][0]["asks"], false);
     assert_no_script(&empty, &[script]);
     vector("update-empty.json", &empty);
 
@@ -202,6 +203,7 @@ fn catalog_flow_view_compact_v2_update_rows_cover_empty_and_real_differences() {
         assert!(row.get("before").is_some());
         assert!(row.get("after").is_some());
     }
+    assert!(changed["flows"][0].get("asks").is_none());
     assert_no_script(&changed, &[before_script, after_script]);
     vector("update-changed.json", &changed);
 }

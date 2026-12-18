@@ -1,6 +1,7 @@
 {
   "card_facts": {
     "@cortexkit/flow-memory-keeper-list": {
+      "asks": false,
       "basal_id": "cortexkit--flow-memory-keeper-list",
       "code_hash": "7842f9e27b2e4c3bf75a458b8287da74fc67ba86c80a8c42dc263a52f33caf11",
       "update": {

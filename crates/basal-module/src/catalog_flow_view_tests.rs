@@ -285,6 +285,7 @@ fn catalog_flow_view_keeper_v2_full_object_and_real_handler_samples() {
     assert_eq!(changed["flows"][0]["version"], "2.0.0");
     assert_eq!(changed["flows"].as_array().unwrap().len(), 1);
     assert!(changed["card_facts"][KEEPER]["update"].is_object());
+    assert_eq!(changed["card_facts"][KEEPER]["asks"], false);
     println!(
         "keeper v2 code hash: {}",
         changed["card_facts"][KEEPER]["code_hash"].as_str().unwrap()

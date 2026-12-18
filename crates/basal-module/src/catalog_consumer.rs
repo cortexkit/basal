@@ -312,6 +312,7 @@ impl Module {
                     script: &root.script,
                 };
                 let mut flow_update = None;
+                let mut asks_nothing_new = false;
                 let review = if *present {
                     None
                 } else {
@@ -319,6 +320,7 @@ impl Module {
                         .rt
                         .review_catalog_root(prepared)
                         .map_err(|e| core_failure(&root.item_id, e))?;
+                    asks_nothing_new = review.asks_nothing_new;
                     let history = card_render::History {
                         has_earlier_version: review.update.is_some(),
                         approved: review
@@ -375,6 +377,10 @@ impl Module {
                     });
                     if compact_v2 {
                         entry["status"] = json!(if *present { "present" } else { "added" });
+                        // Never send `asks: true`: absence leaves the update to a person.
+                        if asks_nothing_new {
+                            entry["asks"] = json!(false);
+                        }
                     }
                     flow_views.push(entry);
                 }
@@ -388,6 +394,9 @@ impl Module {
                 if let Some(review) = review {
                     let mut flow_facts = json!({"basal_id":root.package, "version":root.version,
                         "code_hash":basal_core::ids::hex(&review.code_hash)});
+                    if !compact_v2 && review.asks_nothing_new {
+                        flow_facts["asks"] = json!(false);
+                    }
                     if let Some(update) = review.update {
                         flow_facts["update"] = json!(update);
                     }
