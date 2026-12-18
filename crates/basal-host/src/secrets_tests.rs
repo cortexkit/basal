@@ -606,10 +606,10 @@ fn flow_secrets_install_relays_bound_vault_statements_without_a_core_capability(
             .prepare_install_statement(&flow, &secret, None)
             .unwrap();
         assert_eq!(prepared.request_id, "request-1");
-        assert_eq!(prepared.statement_b64url, statement_bytes());
+        assert_eq!(prepared.statement_b64url().unwrap(), statement_bytes());
         assert_eq!(prepared.expires_at_ms, 123456);
         let request = json!({"kind":"flow_install","flow_install":{"flow_identity":flow,
-            "secrets":[{"request_id":prepared.request_id,"statement_b64url":prepared.statement_b64url}]}});
+            "secrets":[{"request_id":prepared.request_id,"statement_b64url":prepared.statement_b64url()}]}});
         let card = crate::InstallCard {
             card_id: "card".into(),
             flow_id: "test-flow".into(),
@@ -781,7 +781,10 @@ impl ProviderApprovalVector {
         let result = self.result.clone();
         let prepared = self.prepare().unwrap();
         assert_eq!(prepared.request_id, result["request_id"]);
-        assert_eq!(prepared.statement_b64url, result["statement_b64url"]);
+        assert_eq!(
+            prepared.statement_b64url().unwrap(),
+            result["statement_b64url"]
+        );
         assert_eq!(prepared.expires_at_ms, result["expires_at_ms"]);
     }
 
@@ -892,7 +895,7 @@ fn entry_approval_does_not_send_stored_card_without_capability() {
     });
     let consent = crate::core_consent::CoreConsent::new(vault.clone());
     let request = json!({"kind":"flow_install","flow_install":{"secrets":[{
-        "request_id":prepared.request_id,"statement_b64url":prepared.statement_b64url,
+        "request_id":prepared.request_id,"statement_b64url":prepared.statement_b64url(),
     }]}});
     let card = crate::InstallCard {
         card_id: "card".into(),

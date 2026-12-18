@@ -2,6 +2,7 @@ use super::*;
 use crate::manifest::Manifest;
 use crate::runtime_authorization_regressions::TestRuntime;
 use crate::{InstallError, InstallRequest, cards};
+use basal_host::consent::CarriedApproval;
 
 const SCRIPT: &str = "return 1;";
 const INSTALL_ID: &str = "0123456789abcdef0123456789abcdef";
@@ -415,9 +416,12 @@ fn flow_requests_match_handler_captures_with_updated_facts() {
         hex(&code_hash("return 1;\n", &secret_manifest)),
         "52e94b77b3b5820fe3d9c1dbaeba5a84297283730e81532a14ca0db3021d7dcc"
     );
+    let carried = CarriedApproval::Statement {
+        statement_b64url: STATEMENT.into(),
+    };
     let secret = [SecretStatement {
         request_id: "01JBZ7X3QK5N8R2T4V6W9Y0M1A",
-        statement_b64url: STATEMENT,
+        carried: &carried,
     }];
     let dry = DryRunText {
         summary: "Reads nothing.".into(),
@@ -679,9 +683,12 @@ fn card_text_is_selected_by_provider_and_secrets_only_live_under_flow_identity()
         would: vec![],
         problems: vec![],
     };
+    let carried = CarriedApproval::Statement {
+        statement_b64url: "dGVzdA".into(),
+    };
     let secrets = [SecretStatement {
         request_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
-        statement_b64url: "dGVzdA",
+        carried: &carried,
     }];
     let details = FlowDetails {
         dry_run_text: Some(&dry),
@@ -723,6 +730,40 @@ fn card_text_is_selected_by_provider_and_secrets_only_live_under_flow_identity()
             assert!(params.get("source").is_none());
             assert!(params.get("dry_run_text").is_none());
         }
+    }
+}
+
+/// The vault owner's fleet-mode recordings, read by the filer's vault reader,
+/// put each grant on the card as `{request_id, grant: {record_b64url,
+/// payload_b64url}}` and each statement as `{request_id, statement_b64url}`,
+/// in the manifest's order.
+#[test]
+fn recorded_vault_grants_ride_on_the_flow_install_card() {
+    use basal_host::test_support::flow_grant_vectors::{Vault, calls, card_entry, case};
+    let text = manifest(1).to_string();
+    let catalog = [provider(false)];
+    for name in ["one-key", "two-keys", "saved-key-plus-connection"] {
+        let vault = Vault::fleet();
+        let consent = vault.consent();
+        let calls = calls(&case(name));
+        let prepared: Vec<_> = calls
+            .iter()
+            .map(|call| vault.prepare(&consent, call).unwrap())
+            .collect();
+        let secrets: Vec<_> = prepared
+            .iter()
+            .map(|prepared| SecretStatement {
+                request_id: &prepared.request_id,
+                carried: &prepared.carried,
+            })
+            .collect();
+        let details = FlowDetails {
+            secrets: &secrets,
+            ..details()
+        };
+        let params = flow(&input(&text, &catalog), &details).unwrap();
+        let expected: Vec<_> = calls.iter().map(|call| card_entry(&call.reply)).collect();
+        assert_eq!(params["flow_install"]["secrets"], json!(expected), "{name}");
     }
 }
 
