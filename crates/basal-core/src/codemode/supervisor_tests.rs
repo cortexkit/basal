@@ -4141,3 +4141,38 @@ fn failed_held_cleanup_releases_the_worker_and_unblocks_its_reader() {
         "driver still owns the worker channel"
     );
 }
+
+/// A plugin tool admitted from a dynamic provider's own catalog is not named
+/// in its manifest; the call-time check must not read that as a removed tool.
+#[test]
+fn a_dynamic_providers_undeclared_tool_stays_callable() {
+    let snapshot = |provides: Value| {
+        basal_host::catalog_snapshot::CatalogSnapshot::from_value(json!({"modules":[{
+            "module_id":"plexus","capabilities":{"provides":provides},
+            "roles":[{"role":"tool_provider","tools":[{"name":"web_search","execution_mode":"pure",
+                "schema":{"type":"object"}}],"identity_scope":[],"concurrency":"serial",
+                "emits_push":false,"sub_supervises":false}]}]}))
+        .unwrap()
+    };
+    let dynamic = snapshot(json!([
+        "call-modes/v1",
+        basal_host::run_scope::TOOL_CATALOG_DYNAMIC_CAPABILITY
+    ]));
+    assert_eq!(
+        super::live_declaration(&dynamic, "plexus", "linear_whoami"),
+        Some(true)
+    );
+    assert_eq!(
+        super::live_declaration(&dynamic, "plexus", "web_search"),
+        Some(true)
+    );
+    let fixed = snapshot(json!(["call-modes/v1"]));
+    assert_eq!(
+        super::live_declaration(&fixed, "plexus", "linear_whoami"),
+        Some(false)
+    );
+    assert_eq!(
+        super::live_declaration(&dynamic, "absent", "linear_whoami"),
+        None
+    );
+}

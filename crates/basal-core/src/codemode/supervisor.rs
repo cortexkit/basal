@@ -2407,8 +2407,8 @@ fn live_declaration(
     op: &str,
 ) -> Option<bool> {
     use subc_protocol::manifest::ProviderRole;
-    let count = catalog
-        .module(module)?
+    let provider = catalog.module(module)?;
+    let count = provider
         .roles
         .iter()
         .map(|role| match role {
@@ -2422,6 +2422,12 @@ fn live_declaration(
             _ => 0,
         })
         .sum::<usize>();
+    // A provider declaring dynamic catalogs serves plugin tools its manifest
+    // never names; admission took them from its own tool.catalog for this run,
+    // and the provider checks each call's grant itself.
+    if count == 0 && provider.provides(basal_host::run_scope::TOOL_CATALOG_DYNAMIC_CAPABILITY) {
+        return Some(true);
+    }
     (count <= 1).then_some(count == 1)
 }
 
