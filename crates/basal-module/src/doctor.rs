@@ -94,11 +94,12 @@ fn store_path() -> Result<Option<PathBuf>, CheckError> {
     if !home.is_absolute() {
         return Err(CheckError);
     }
-    // The daemon derives the deployed path from the registered module id.
-    let path = cortexkit_store_types::sqlite_store_path(
-        home.to_str().ok_or(CheckError)?,
-        basal_module::manifest::MODULE_ID,
-    );
+    // Keep the daemon's layout, but join native components: a Windows
+    // verbatim home (\\?\...) does not accept forward-slash separators.
+    let path = home
+        .join("cortexkit")
+        .join(basal_module::manifest::MODULE_ID)
+        .join("store.db");
     let path = match fs::canonicalize(path) {
         Ok(path) => path,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
