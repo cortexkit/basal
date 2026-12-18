@@ -265,6 +265,8 @@ pub(crate) struct Shared {
     /// checks every run at once.
     pub(crate) gate_backoff: Mutex<HashMap<String, crate::gate::Backoff>>,
     event_scope_warnings: Mutex<EventScopeWarnings>,
+    // Missing-scope warnings survive retries and run closure until restart.
+    warned_missing_flow_scopes: Mutex<HashSet<String>>,
 
     pub(crate) signal: Signal,
     threads: Mutex<Vec<JoinHandle<()>>>,
@@ -507,6 +509,7 @@ impl Runtime {
             flow_scope_progress: Default::default(),
             gate_backoff: Mutex::new(HashMap::new()),
             event_scope_warnings: Mutex::new(EventScopeWarnings::default()),
+            warned_missing_flow_scopes: Mutex::new(HashSet::new()),
 
             signal: Signal {
                 epoch: Mutex::new(0),
@@ -917,6 +920,29 @@ impl Runtime {
 
     pub(crate) fn clear_event_scope_warning(&self, run_id: &str) {
         lock(&self.shared.event_scope_warnings).remove(run_id);
+    }
+
+    pub(crate) fn warn_missing_flow_scope(
+        &self,
+        flow: &str,
+        run: &str,
+        route: &str,
+        provider: &str,
+        action: &str,
+        event_name: Option<&str>,
+    ) {
+        if lock(&self.shared.warned_missing_flow_scopes).insert(flow.to_owned()) {
+            tracing::warn!(
+                flow_id = %flow,
+                run_id = %run,
+                route = %route,
+                provider = %provider,
+                action,
+                event_name,
+                reason = basal_host::flow_refusal::RefusalReason::NoFlowScope.as_str(),
+                "flow call was refused because its scope is not registered"
+            );
+        }
     }
 
     /// The request for a journaled call.

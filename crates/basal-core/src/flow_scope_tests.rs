@@ -26,9 +26,10 @@ fn retirement_live_run_query_searches_only_the_requested_flow() {
 }
 
 use super::{ScopePublisher, source};
-use crate::{Runtime, run_driver::Gate, runtime_authorization_regressions::TestRuntime};
+use crate::{Runtime, Store, run_driver::Gate, runtime_authorization_regressions::TestRuntime};
 use basal_host::{
-    flow_scope::ScopeSession,
+    flow_refusal::FlowRefusal,
+    flow_scope::{RegisteredScope, ScopeSession, ScopedRoutes},
     transport::{Transport, WireError},
 };
 use serde_json::{Value, json};
@@ -56,12 +57,17 @@ struct ScopeDaemon {
     connection: AtomicU64,
     refused_flow: Mutex<Option<String>>,
     sent: Mutex<Vec<Published>>,
+    routes: Mutex<ScopedRoutes<u64>>,
+    event_fetches: Mutex<Vec<(String, Value)>>,
 }
 
 impl ScopeDaemon {
     fn new(rt: &Runtime) -> Arc<Self> {
-        let database = rt
-            .store()
+        Self::for_store(rt.store())
+    }
+
+    fn for_store(store: &Store) -> Arc<Self> {
+        let database = store
             .read(|c| Ok(c.query_row("PRAGMA database_list", [], |r| r.get(2))?))
             .unwrap();
         Arc::new(Self {
@@ -74,6 +80,8 @@ impl ScopeDaemon {
             connection: 1.into(),
             refused_flow: Default::default(),
             sent: Default::default(),
+            routes: Default::default(),
+            event_fetches: Default::default(),
         })
     }
 
@@ -113,6 +121,9 @@ impl Transport for ScopeDaemon {
             {"module_id":"striatum","capabilities":{"provides":["call-modes/v1"]}},
             {"module_id":"plexus","capabilities":{"provides":plexus}},
             {"module_id":"synapse","capabilities":{"provides":["call-modes/v1"]}},
+            {"module_id":"magic-context","capabilities":{"provides":["flow-scopes/v1"]},
+             "roles":[{"role":"management_surface","operations":[{"name":"events_get","kind":"query"}],
+                       "config_schema":{},"observability":[],"identity_scope":[],"concurrency":"serial"}]},
             {"module_id":"without-flow-support"}
         ]}))
     }
@@ -153,6 +164,34 @@ impl Transport for ScopeDaemon {
             ends,
         });
         Ok(replies)
+    }
+    fn configure_flow(&self, key: &str, scope: Option<RegisteredScope>) {
+        self.routes.lock().unwrap().configure(key, scope);
+    }
+    fn provider_ready(&self, key: &str, module: &str, action: &str) -> Result<(), FlowRefusal> {
+        self.routes.lock().unwrap().ready(key, module, action)
+    }
+    fn flow_head_configured(&self, key: &str) -> bool {
+        self.routes.lock().unwrap().targets(key).is_some()
+    }
+    fn management_for_flow(
+        &self,
+        key: &str,
+        module: &str,
+        op: &str,
+        params: Value,
+    ) -> Result<Value, WireError> {
+        assert_eq!((module, op), ("magic-context", "events_get"));
+        let target = subc_protocol::RouteTarget::ManagementSurface {
+            module_id: module.into(),
+        };
+        self.routes.lock().unwrap().route(key, &target, |_| Ok(1))?;
+        self.event_fetches
+            .lock()
+            .unwrap()
+            .push((key.into(), params.clone()));
+        Ok(json!({"body": EVENT_BODY, "digest": event_body_digest(),
+            "event_key": params["event_key"], "event_name": params["event_name"]}))
     }
     fn management(&self, _: &str, _: &str, _: Value) -> Result<Value, WireError> {
         panic!("scope publisher made an unexpected management call")
@@ -197,6 +236,182 @@ fn set_bound_module(conn: &rusqlite::Connection, module: &str) {
         [module],
     )
     .unwrap();
+}
+
+const EVENT_BODY: &str = r#"{"changed":true}"#;
+const EVENT_AGENT: &str = "agent_0123456789abcdef";
+
+fn event_body_digest() -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(EVENT_BODY))
+}
+
+fn scoped_event_fixture() -> (TestRuntime, Arc<ScopeDaemon>) {
+    let mut daemon = None;
+    let fixture = TestRuntime::with_host_factory(|store| {
+        let wire = ScopeDaemon::for_store(&store);
+        daemon = Some(wire.clone());
+        let catalog = Arc::new(basal_host::subc_catalog::SubcCatalog::new(wire.clone()));
+        Arc::new(basal_host::routing::ModuleOpsHost::new(wire, catalog))
+    });
+    fixture.catalog.add_agent(EVENT_AGENT);
+    fixture.catalog.set_op(
+        "magic-context",
+        "events_get",
+        basal_host::OpDecl {
+            kind: Some(basal_host::OpKind::Query),
+            cause_echo: false,
+            shell_capable: false,
+        },
+    );
+    fixture.catalog.set_event(
+        "magic-context",
+        "memory_keeper_list",
+        1,
+        basal_host::EventDecl {
+            headers: vec!["agent".into()],
+            origin: basal_host::EventOrigin::External,
+            body: basal_host::EventBody::Resolved {
+                resolve_op: "events_get".into(),
+            },
+        },
+    );
+    (fixture, daemon.unwrap())
+}
+
+fn event_manifest(id: &str, version: u32) -> Value {
+    json!({
+        "id": id, "version": version,
+        "purpose": "Receive an event for an agent.",
+        "explanation": "Fetches the body of a matching event before the script runs.",
+        "trigger": {"events":[{"module":"magic-context","name":"memory_keeper_list",
+            "version":1,"match":{"agent":EVENT_AGENT}}]},
+        "ops": [{"module":"magic-context","op":"events_get"}]
+    })
+}
+
+fn assert_scoped_event_fetch(rt: &Runtime, daemon: &Arc<ScopeDaemon>, flow: &str, route: &str) {
+    use crate::test_support::{ScriptedWorker, logs::CapturedLogs};
+    use basal_proto::{ActivationResult, JsonText, ParentMessage, WorkerMessage};
+
+    let wire: Arc<dyn Transport> = daemon.clone();
+    rt.start_flow_scope_authority(&wire);
+    assert!(!ScopePublisher::default().reconcile(rt, wire.as_ref()));
+    let notice = crate::events::Notice {
+        published_at_ms: rt.config().clock.now_ms(),
+        subject: "ck.account.event.magic-context.memory_keeper_list.v1".into(),
+        event_key: "matching-event".into(),
+        digest: event_body_digest(),
+        headers: [("agent".into(), EVENT_AGENT.into())].into(),
+    };
+    assert_eq!(rt.admit_events(&[notice]).unwrap().admitted, 1);
+    let (run_id, _) = rt.startable().unwrap().pop().expect("admitted run");
+    assert_eq!(rt.run(&run_id).unwrap().flow_id, flow);
+    let mut worker = ScriptedWorker::new(vec![WorkerMessage::Finished {
+        activation_id: 0,
+        result: ActivationResult::Completed {
+            value: JsonText::null(),
+        },
+    }]);
+    let logs = CapturedLogs::default();
+    let end = rt.activate(&run_id, &mut worker).unwrap();
+    assert_eq!(
+        *daemon.event_fetches.lock().unwrap(),
+        [(
+            route.into(),
+            json!({"event_key":"matching-event","event_name":"memory_keeper_list","version":1})
+        )],
+        "event body was not fetched on the registered route: {end:?}, {:?}",
+        logs.0.lock().unwrap()
+    );
+    assert!(matches!(
+        worker.sent.first(),
+        Some(ParentMessage::Activate(request))
+            if serde_json::from_str::<Value>(request.trigger.as_str()).unwrap()["event"]["body"]
+                == json!({"changed":true})
+    ));
+    assert_eq!(rt.run(&run_id).unwrap().state, crate::RunState::Succeeded);
+}
+
+#[test]
+fn install_approved_catalog_event_body_uses_pinned_scope_route() {
+    use crate::{catalog_consumer::Root, packages::PackageReconciler};
+    use basal_host::flow_scope::catalog_flow_route_key;
+
+    let (fixture, daemon) = scoped_event_fixture();
+    let rt = &fixture.rt;
+    let package = "example--flow-event";
+    let mut manifest = event_manifest(package, 2);
+    manifest["trigger"]["events"][0]["match"]["agent"] = json!("$self");
+    let root = rt
+        .prepare_catalog_root(Root {
+            item_id: "@example/flow-event".into(),
+            incarnation: "fixture".into(),
+            catalog_semver: "2.0.0".into(),
+            archive_sha256: "00".repeat(32),
+            package: package.into(),
+            version: 2,
+            script: "return trigger.event.body;".into(),
+            manifest: manifest.to_string(),
+        })
+        .unwrap();
+    rt.commit_catalog_generation(
+        rt.catalog_progress().unwrap().committed,
+        "event-package",
+        &[root],
+        &[],
+    )
+    .unwrap();
+    let copy = rt
+        .ensure_catalog_instance(
+            PackageReconciler::Core,
+            package,
+            EVENT_AGENT,
+            1,
+            Default::default(),
+        )
+        .unwrap();
+    assert_eq!(copy["approval"]["kind"], "catalog_install");
+    let flow = copy["flow_id"].as_str().unwrap();
+    let install: String = rt
+        .store()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT serving_install_id FROM catalog_copies WHERE flow_id=?1",
+                [flow],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_scoped_event_fetch(
+        rt,
+        &daemon,
+        flow,
+        &catalog_flow_route_key(flow, 2, &install),
+    );
+}
+
+#[test]
+fn ordinary_event_body_uses_version_scope_route() {
+    let (fixture, daemon) = scoped_event_fixture();
+    let rt = &fixture.rt;
+    let flow = "own-event";
+    let installed = rt
+        .install(&crate::InstallRequest {
+            script: "return trigger.event.body;".into(),
+            author: crate::decisions::LOCAL_AUTHOR.into(),
+            loop_override: false,
+            manifest: event_manifest(flow, 1).to_string(),
+        })
+        .unwrap();
+    rt.approve(flow, 1, &installed.code_hash, "test-approved")
+        .unwrap();
+    assert_scoped_event_fetch(
+        rt,
+        &daemon,
+        flow,
+        &basal_host::flow_scope::flow_route_key(flow, 1),
+    );
 }
 
 #[test]

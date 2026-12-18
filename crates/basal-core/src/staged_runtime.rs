@@ -746,7 +746,19 @@ impl run_driver::Services for Services {
         }
         let answer = match response {
             Ok(reply) => Ok(reply),
-            Err(TransportError::Refused(refusal)) => Err(refusal),
+            Err(TransportError::Refused(refusal)) => {
+                if refusal.reason == basal_host::flow_refusal::RefusalReason::NoFlowScope {
+                    rt.warn_missing_flow_scope(
+                        &live.flow_id,
+                        &live.run_id,
+                        &route,
+                        &refusal.provider,
+                        &refusal.action,
+                        None,
+                    );
+                }
+                Err(refusal)
+            }
             Err(TransportError::ScopeCut { .. }) if intent.call.class != StoredClass::Query => {
                 return Ok(Reply::ScopeCut);
             }

@@ -667,6 +667,7 @@ impl Runtime {
     }
 
     pub(crate) fn event_preamble(&self, run: &crate::Run, manifest: &Manifest) -> Result<Preamble> {
+        use basal_host::flow_refusal::RefusalReason;
         use basal_host::{CallClass, CallRequest, Dispatched, TransportError};
         use basal_proto::{CallKind, Settlement};
         let payload: serde_json::Value = serde_json::from_str(run.trigger.as_str())
@@ -741,11 +742,15 @@ impl Runtime {
             idempotency_key: format!("event-body:{}", run.run_id),
             attempt: u32::try_from(attempt).unwrap_or(u32::MAX),
         };
-        let dispatched = match self.shared.host.provider_ready(&request.route_key(), &kind) {
-            Ok(()) => self
-                .shared
-                .host
-                .dispatch_classified(&request, CallClass::Query),
+        // A catalog copy can change grants without changing versions. Use the
+        // install pinned at admission for the body fetch as well as script calls.
+        let route = self.run_route(&run.flow_id, run.flow_version, &run.run_id)?;
+        let dispatched = match self.shared.host.provider_ready(&route, &kind) {
+            Ok(()) => {
+                self.shared
+                    .host
+                    .dispatch_classified_on_route(&request, CallClass::Query, &route)
+            }
             Err(refusal) => Err(TransportError::Refused(refusal)),
         };
         let past_deadline = run
@@ -806,7 +811,16 @@ impl Runtime {
         };
         let (last_refusal, retry_after_ms) = match refusal {
             Some((code, detail, retryable, retry_after_ms)) => {
-                if last_refusal.is_none() && self.mark_event_scope_warning(&run.run_id) {
+                if code == RefusalReason::NoFlowScope.as_str() {
+                    self.warn_missing_flow_scope(
+                        &run.flow_id,
+                        &run.run_id,
+                        &route,
+                        module,
+                        op,
+                        Some(name),
+                    );
+                } else if last_refusal.is_none() && self.mark_event_scope_warning(&run.run_id) {
                     tracing::warn!(
                         flow_id = %run.flow_id,
                         run_id = %run.run_id,
