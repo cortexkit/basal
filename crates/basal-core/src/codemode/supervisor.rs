@@ -195,6 +195,11 @@ struct Shared {
     /// test can send frames that must follow that handling.
     #[cfg(test)]
     after_block: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Called by a driver while it judges its budgets, after it has brought
+    /// its time accounting up to date and before it compares that time with
+    /// the deadline, so a test can move the clock at that instant.
+    #[cfg(test)]
+    after_account: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Called by a driver just before it blocks waiting for its next event.
     #[cfg(test)]
     before_wait: Mutex<Option<ParkedHook>>,
@@ -293,6 +298,8 @@ impl Supervisor {
             before_reader_exit: Mutex::new(None),
             #[cfg(test)]
             after_block: Mutex::new(None),
+            #[cfg(test)]
+            after_account: Mutex::new(None),
             #[cfg(test)]
             before_wait: Mutex::new(None),
             #[cfg(test)]
@@ -1604,7 +1611,19 @@ impl Driver {
 
     fn wall(&mut self) -> Result<bool> {
         self.account_time();
-        let now = self.shared.clock.now_ms();
+        #[cfg(test)]
+        if let Some(hook) = self.shared.after_account.lock().unwrap().clone() {
+            hook();
+        }
+        // Judge the deadline at the instant the person-wait allowance was
+        // just counted up to, not at a fresh clock reading. Time that passes
+        // between the two readings is not yet classified: while every call
+        // waits on a person it is person time and extends the deadline, so
+        // comparing a later reading with the earlier allowance could end a
+        // run that is not over. Time after this instant is judged on the
+        // driver's next pass: its event wait never outlasts the deadline, and
+        // a manual clock's move wakes it.
+        let now = self.last_tick_ms;
         if !self.stopping {
             if self.person_wait_ms >= basal_host::run_scope::PERSON_WAIT_MS {
                 self.end(exhausted(Budget::PersonWait))?;

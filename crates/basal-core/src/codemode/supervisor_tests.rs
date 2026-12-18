@@ -2733,6 +2733,23 @@ impl Fixture {
         reports
     }
 
+    /// Pauses the driver once, the next time it judges its deadline, right
+    /// after it has brought its time accounting up to date. The receiver
+    /// reports the pause; a send on the sender lets the driver go on.
+    fn pause_deadline_check(&self) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
+        let (paused, reports) = mpsc::channel();
+        let (release, released) = mpsc::sync_channel(1);
+        let once = Mutex::new(Some((paused, released)));
+        *self.supervisor.0.after_account.lock().unwrap() = Some(Arc::new(move || {
+            let first = once.lock().unwrap().take();
+            if let Some((paused, released)) = first {
+                let _ = paused.send(());
+                let _ = released.recv_timeout(TIMEOUT);
+            }
+        }));
+        (reports, release)
+    }
+
     /// Reports every time the driver is about to block for its next event.
     fn parked(&self) -> mpsc::Receiver<Parked> {
         let (parked, reports) = mpsc::channel();
@@ -3333,6 +3350,45 @@ fn consent_hold_pauses_the_wall_clock_and_spends_the_person_allowance() {
     // The person's wait carries the clock past the run's wall deadline while
     // the call is held.
     f.clock.set(20_100);
+    let mut entry = late_entry(
+        &call.key,
+        "e1",
+        json!({"content":[{"type":"text","text":"approved"}],"structuredContent":{"answer":42}}),
+    );
+    entry["settled_at"] = json!(20_100);
+    pull.reply
+        .send(Ok(late_page("i1", 1, vec![entry])))
+        .unwrap();
+    assert_eq!(f.delivery().settlement, Settlement::Fulfilled);
+    f.custody_attempt("late_results.ack")
+        .reply
+        .send(Ok(json!({})))
+        .unwrap();
+    f.finish("42");
+    let result = f.terminal();
+    assert_eq!(result["status"], "completed");
+    assert_eq!(result["person_wait_ms"], 20_000);
+    assert_eq!(result["calls"][0]["waited_on_person"], true);
+}
+
+/// The clock can move while the driver judges its deadline, between counting
+/// the person-wait allowance and comparing the time with the deadline. A run
+/// waiting only on a person must not end at that instant: the time the clock
+/// moved by is person time too, so the approval that arrives afterwards still
+/// reaches the program.
+#[test]
+fn consent_hold_survives_a_clock_move_while_the_deadline_is_judged() {
+    let f = Fixture::new();
+    let (call, pull) = f.provider_held_with(held_reply(), 10_100);
+    let (paused, release) = f.pause_deadline_check();
+    // A clock move wakes the driver to judge its deadline. This one leaves the
+    // time unchanged, so the driver pauses having counted time up to 100.
+    f.clock.advance(0);
+    paused.recv_timeout(TIMEOUT).unwrap();
+    // The person's wait carries the clock past the wall deadline at that
+    // instant.
+    f.clock.set(20_100);
+    release.send(()).unwrap();
     let mut entry = late_entry(
         &call.key,
         "e1",
