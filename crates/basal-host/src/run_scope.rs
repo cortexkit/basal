@@ -19,7 +19,7 @@ use cortexkit_role_llm_runner::tool_routes::ToolRoutes;
 use cortexkit_role_tool_provider::catalog::{
     CatalogAnswer, CatalogTool, check_modes, serves_call_mode,
 };
-use cortexkit_role_tool_provider::{CALL_MODES_CAPABILITY, CallMode};
+use cortexkit_role_tool_provider::{CALL_MODES_CAPABILITY, CallMode, PLUGIN_NAMESPACE};
 
 #[cfg(test)]
 use crate::subc_catalog::CORE;
@@ -154,6 +154,24 @@ fn call<T: Serialize, R: for<'de> Deserialize<'de>>(
 /// `call-modes/v1`.
 pub const LEGACY_RUN_SCOPES_CAPABILITY: &str = "agent-run-scopes/v1";
 
+/// The module capability of a provider whose tool list changes at run time,
+/// such as one serving the tools of an MCP server it connects to. Codemode
+/// programs may call a tool such a provider lists in its own `tool.catalog`
+/// answer with a `plugin:` capability tag, even though its daemon manifest
+/// doesn't name the tool; the tool's input schema then comes from that
+/// answer. Classic (non-program) calls still need a manifest declaration.
+pub const TOOL_CATALOG_DYNAMIC_CAPABILITY: &str = "tool-catalog-dynamic/v1";
+
+/// Whether `tool`, from a provider's `tool.catalog` answer, carries a
+/// `plugin:` capability tag: it comes from a plugin the provider loaded, not
+/// from the provider's own fixed tool set.
+fn is_plugin_tool(tool: &CatalogTool) -> bool {
+    tool.capabilities.iter().any(|tag| {
+        tag.strip_prefix(PLUGIN_NAMESPACE)
+            .is_some_and(|rest| rest.starts_with(':'))
+    })
+}
+
 /// The harness label on the routes basal binds to read a provider's
 /// `role.describe` and `tool.catalog` at codemode admission. AFT accepts only
 /// host harness names in a bind (`opencode`, `pi`, `runner`, `mcp:<client>`,
@@ -220,7 +238,9 @@ pub enum RefusalReason {
     InvalidAnswer,
     /// The daemon catalog has no such provider, or the provider's daemon
     /// manifest declares no tool with this name, so basal has no schema it
-    /// trusts for the entry.
+    /// trusts for the entry. For a provider declaring
+    /// `tool-catalog-dynamic/v1`, also an undeclared name its own
+    /// `tool.catalog` answer doesn't list as a plugin tool.
     NotDeclared,
     /// The daemon refused to bind the provider on the run's scope with
     /// `target_agent_run_unsupported`: for a worker run, the provider does not
@@ -388,11 +408,18 @@ impl IndexedAnswer {
 /// declaring `call-modes/v1` serves the tools whose `modes`, in its own
 /// `tool.catalog` answer, include `codemode`. `answers` holds each module's
 /// indexed answer, so catalog lookup and validation happen once per provider.
+///
+/// `dynamic` marks an entry its provider's daemon manifest doesn't declare,
+/// from a provider declaring `tool-catalog-dynamic/v1`. Such an entry is
+/// served only if the answer lists it with a `plugin:` capability tag and
+/// with `codemode` in its `modes`, even from a provider declaring the legacy
+/// capability.
 fn codemode_served<'a>(
     transport: &dyn Transport,
     read: &CatalogRead<'_>,
     module: &crate::catalog_snapshot::Module,
     entry: &CatalogEntry,
+    dynamic: bool,
     preset: Option<&str>,
     answers: &'a mut BTreeMap<String, Result<IndexedAnswer, WireError>>,
 ) -> Result<&'a CatalogTool, (RefusalReason, String)> {
@@ -442,14 +469,23 @@ fn codemode_served<'a>(
     if let Some(problem) = &answer.invalid {
         return Err((RefusalReason::InvalidAnswer, problem.clone()));
     }
-    let Some(index) = answer.tools.get(&entry.op) else {
+    let listed = answer
+        .tools
+        .get(&entry.op)
+        .map(|index| &answer.answer.tools[*index]);
+    if dynamic && !listed.is_some_and(is_plugin_tool) {
+        return Err((
+            RefusalReason::NotDeclared,
+            format!("its tool.catalog lists no plugin tool named {}", entry.op),
+        ));
+    }
+    let Some(tool) = listed else {
         return Err((
             RefusalReason::ModeNotServed,
             format!("its tool.catalog does not list {}", entry.op),
         ));
     };
-    let tool = &answer.answer.tools[*index];
-    if !legacy && !serves_call_mode(tool, &CallMode::Codemode) {
+    if (dynamic || !legacy) && !serves_call_mode(tool, &CallMode::Codemode) {
         return Err((
             RefusalReason::ModeNotServed,
             format!("the modes of {} do not include codemode", entry.op),
@@ -503,7 +539,11 @@ fn add_gap(
 ///
 /// An entry naming codemode itself, or a tool the daemon declares twice, fails
 /// the whole catalog. An entry whose provider or tool the daemon catalog
-/// doesn't declare is dropped and named in a gap.
+/// doesn't declare is dropped and named in a gap. The one exception is a
+/// plugin tool of a provider declaring `tool-catalog-dynamic/v1`: an
+/// undeclared name that provider's own `tool.catalog` answer for this run
+/// lists with a `plugin:` tag and the `codemode` mode is kept, with the input
+/// schema from that answer.
 ///
 /// An entry its provider does not serve in codemode (see `codemode_served`)
 /// is dropped and named in a gap; the run still gets the other entries. When
@@ -574,7 +614,13 @@ pub fn catalog_from_snapshot(
             );
             continue;
         };
-        let Some(schema) = module.tool_schema(&entry.op)? else {
+        let static_schema = module.tool_schema(&entry.op)?;
+        // A provider declaring tool-catalog-dynamic/v1 may serve tools its
+        // manifest doesn't name; whether it does is settled by its own
+        // tool.catalog answer below. A name the manifest declares always
+        // takes the static path.
+        let dynamic = static_schema.is_none() && module.provides(TOOL_CATALOG_DYNAMIC_CAPABILITY);
+        if static_schema.is_none() && !dynamic {
             add_gap(
                 &mut gaps,
                 entry,
@@ -584,12 +630,23 @@ pub fn catalog_from_snapshot(
                 "its daemon manifest doesn't declare them".into(),
             );
             continue;
-        };
+        }
         if failed.iter().any(|(module, ..)| *module == entry.module) {
             continue;
         }
-        match codemode_served(transport, read, module, entry, preset, &mut answers) {
+        match codemode_served(
+            transport,
+            read,
+            module,
+            entry,
+            dynamic,
+            preset,
+            &mut answers,
+        ) {
             Ok(tool) => {
+                // A plugin tool has no manifest schema; the provider's own
+                // answer, read for this run, is the only declaration of it.
+                let schema = static_schema.unwrap_or(&tool.input_schema);
                 let mut resolved = serde_json::json!({"name":entry.tool,"module":entry.module,"op":entry.op,"input_schema":schema});
                 if let Some(format) = &tool.result_format {
                     resolved["result_format"] = serde_json::to_value(format).unwrap();
@@ -601,8 +658,9 @@ pub fn catalog_from_snapshot(
                     .get(&entry.module)
                     .filter(|routes| routes.offered(tool))
                 {
-                    // Codemode validates against the daemon's schema. Neither
-                    // it nor the provider's schema may use the routing argument.
+                    // Codemode validates against the schema resolved above.
+                    // Neither it nor the provider's schema may use the
+                    // routing argument.
                     if routes.check_schema(&tool.input_schema, index).is_err()
                         || routes.check_schema(schema, index).is_err()
                     {
@@ -1815,5 +1873,146 @@ mod call_mode_tests {
                 assert!(result.is_err(), "{bad:?}: {result:?}");
             }
         }
+    }
+
+    /// A `tool.catalog` entry for a plugin tool, as a provider serving an
+    /// MCP server's tools lists it: a `plugin:` capability tag, both call
+    /// modes, and the input schema the server gave.
+    fn plugin_tool(name: &str) -> Value {
+        let mut tool = tool(name, Some(json!(["classic", "codemode"])));
+        tool["capabilities"] = json!(["plugin:cortexkit.linear/v1"]);
+        tool["input_schema"] = json!({"type":"object",
+            "properties":{"title":{"type":"string"}},"required":["title"]});
+        tool
+    }
+
+    /// A provider declaring call modes and dynamic catalogs, whose manifest
+    /// names only `read` and `write`.
+    fn dynamic_daemon() -> Value {
+        daemon(&[CALL_MODES_CAPABILITY, TOOL_CATALOG_DYNAMIC_CAPABILITY])
+    }
+
+    #[test]
+    fn a_dynamic_providers_plugin_tool_is_admitted_with_the_answers_schema() {
+        let provider = Provider::answering(Ok(answer(vec![
+            tool("read", Some(json!(["codemode"]))),
+            plugin_tool("linear_create_issue"),
+        ])));
+        let resolved = resolve(
+            &provider,
+            &dynamic_daemon(),
+            &[entry("read"), entry("linear_create_issue")],
+        );
+        assert!(resolved.gaps.is_empty(), "{:?}", resolved.gaps);
+        assert_eq!(names(&resolved), ["mock_read", "mock_linear_create_issue"]);
+        assert_eq!(
+            resolved.catalog[1],
+            json!({"name":"mock_linear_create_issue","module":"mock","op":"linear_create_issue",
+                "input_schema":plugin_tool("linear_create_issue")["input_schema"],
+                "capabilities":["plugin:cortexkit.linear/v1"]})
+        );
+        // One catalog read serves both entries.
+        assert_eq!(provider.calls(), ["role.describe", "tool.catalog"]);
+    }
+
+    #[test]
+    fn a_name_missing_from_a_dynamic_providers_answer_is_a_gap() {
+        let provider = Provider::answering(Ok(answer(vec![
+            tool("read", Some(json!(["codemode"]))),
+            plugin_tool("linear_create_issue"),
+        ])));
+        let resolved = resolve(
+            &provider,
+            &dynamic_daemon(),
+            &[entry("read"), entry("linear_delete_issue")],
+        );
+        assert_eq!(names(&resolved), ["mock_read"]);
+        let gap = gap(&resolved);
+        assert_eq!(gap.reason, RefusalReason::NotDeclared);
+        assert_eq!(gap.tools, ["mock_linear_delete_issue"]);
+        assert_eq!(
+            gap.problem,
+            "its tool.catalog lists no plugin tool named linear_delete_issue"
+        );
+    }
+
+    #[test]
+    fn a_listed_tool_without_a_plugin_tag_is_a_gap() {
+        // No tag at all, an unrelated tag, and a namespace that only starts
+        // with the word plugin.
+        for tags in [
+            json!([]),
+            json!(["code.read/v1"]),
+            json!(["pluginx:cortexkit.linear/v1"]),
+        ] {
+            let mut untagged = plugin_tool("linear_create_issue");
+            untagged["capabilities"] = tags.clone();
+            let provider = Provider::answering(Ok(answer(vec![untagged])));
+            let resolved = resolve(
+                &provider,
+                &dynamic_daemon(),
+                &[entry("linear_create_issue")],
+            );
+            assert!(names(&resolved).is_empty(), "{tags}");
+            assert_eq!(gap(&resolved).reason, RefusalReason::NotDeclared, "{tags}");
+            assert_eq!(
+                gap(&resolved).problem,
+                "its tool.catalog lists no plugin tool named linear_create_issue"
+            );
+        }
+    }
+
+    /// The legacy capability serves every tool without reading `modes`; a
+    /// plugin tool still needs `codemode` in its own `modes`.
+    #[test]
+    fn a_plugin_tool_must_list_codemode_even_from_a_legacy_provider() {
+        for capability in [CALL_MODES_CAPABILITY, LEGACY_RUN_SCOPES_CAPABILITY] {
+            let mut classic = plugin_tool("linear_create_issue");
+            classic.as_object_mut().unwrap().remove("modes");
+            let provider = Provider::answering(Ok(answer(vec![classic])));
+            let resolved = resolve(
+                &provider,
+                &daemon(&[capability, TOOL_CATALOG_DYNAMIC_CAPABILITY]),
+                &[entry("linear_create_issue")],
+            );
+            assert!(names(&resolved).is_empty(), "{capability}");
+            assert_eq!(
+                gap(&resolved).reason,
+                RefusalReason::ModeNotServed,
+                "{capability}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_provider_without_the_dynamic_capability_keeps_the_manifest_gap() {
+        let provider = Provider::answering(Ok(answer(vec![plugin_tool("linear_create_issue")])));
+        let resolved = resolve(
+            &provider,
+            &daemon(&[CALL_MODES_CAPABILITY]),
+            &[entry("linear_create_issue")],
+        );
+        assert!(names(&resolved).is_empty());
+        assert_eq!(gap(&resolved).reason, RefusalReason::NotDeclared);
+        assert_eq!(
+            gap(&resolved).problem,
+            "its daemon manifest doesn't declare them"
+        );
+        // The manifest check comes first, so the provider is never read.
+        assert!(provider.calls().is_empty());
+    }
+
+    #[test]
+    fn a_static_tool_of_a_dynamic_provider_keeps_the_manifest_schema() {
+        let manifest_schema = json!({"type":"object","properties":{"path":{"type":"string"}}});
+        let mut daemon = dynamic_daemon();
+        daemon["modules"][0]["roles"][0]["tools"][0]["schema"] = manifest_schema.clone();
+        // The answer tags the static tool as a plugin tool too and gives it
+        // another schema; the manifest's still wins.
+        let provider = Provider::answering(Ok(answer(vec![plugin_tool("read")])));
+        let resolved = resolve(&provider, &daemon, &[entry("read")]);
+        assert!(resolved.gaps.is_empty(), "{:?}", resolved.gaps);
+        assert_eq!(names(&resolved), ["mock_read"]);
+        assert_eq!(resolved.catalog[0]["input_schema"], manifest_schema);
     }
 }

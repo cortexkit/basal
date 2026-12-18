@@ -104,6 +104,9 @@ struct Daemon {
     tool_refusals: BTreeMap<String, Value>,
     /// The error body the daemon refuses a route.open with, by provider.
     bind_refusals: BTreeMap<String, Value>,
+    /// The `tools` a provider's `tool.catalog` answer lists instead of its
+    /// default one tool, by provider.
+    catalog_tools: BTreeMap<String, Value>,
     received: Vec<Received>,
 }
 
@@ -329,6 +332,9 @@ impl Daemon {
                     "schema_digest":"0".repeat(64),"semantics":1,"capabilities":[],
                     "input_schema":{"type":"object"},"modes":["classic","codemode"],
                     "result_format":"tool-result/v1"}]});
+                if let Some(tools) = self.catalog_tools.get(&module) {
+                    answer["tools"] = tools.clone();
+                }
                 if let Some(listed) = listed {
                     answer["presets"] = json!(listed);
                 }
@@ -572,6 +578,82 @@ fn admission_reads_and_run_calls_reach_each_provider_as_codemode() {
             assert_eq!(request.preset, None, "{request:?}");
             assert_eq!(request.catalog_preset, None, "{request:?}");
         }
+    });
+}
+
+/// A provider declaring `tool-catalog-dynamic/v1` lists a plugin tool its
+/// manifest doesn't name. Admission keeps it, and a program's call to it
+/// reaches that provider on the run scope under the catalog's op name.
+#[test]
+fn a_dynamic_providers_plugin_tool_is_admitted_and_reached_on_the_run_scope() {
+    with_daemon("linked", |transport, state| {
+        let plugin_schema = json!({"type":"object","properties":{"title":{"type":"string"}}});
+        state.lock().unwrap().catalog_tools.insert(
+            "connections".into(),
+            json!([{"name":"linear_create_issue","schema_digest":"0".repeat(64),"semantics":1,
+                "capabilities":["plugin:cortexkit.linear/v1"],"input_schema":plugin_schema,
+                "modes":["classic","codemode"]}]),
+        );
+        let daemon = json!({"modules":[{"module_id":"connections","capabilities":{"provides":[
+                cortexkit_role_tool_provider::CALL_MODES_CAPABILITY,
+                crate::run_scope::TOOL_CATALOG_DYNAMIC_CAPABILITY]},
+            "roles":[{"role":"tool_provider","tools":[{"name":"status","execution_mode":"pure",
+                "schema":{"type":"object"}}],"identity_scope":[],"concurrency":"serial",
+                "emits_push":false,"sub_supervises":false}]}]});
+        let entries = [crate::run_scope::CatalogEntry {
+            tool: "linear_create_issue".into(),
+            module: "connections".into(),
+            op: "linear_create_issue".into(),
+        }];
+        let identity = crate::run_scope::catalog_read_identity(RUN);
+        let read = crate::run_scope::CatalogRead {
+            scope: &run_selector(),
+            identity: &identity,
+        };
+        let resolved =
+            crate::run_scope::catalog(transport.as_ref(), &read, &daemon, &entries, None)
+                .expect("the catalog resolves");
+        assert!(resolved.gaps.is_empty(), "{:?}", resolved.gaps);
+        let tool = &resolved.catalog[0];
+        assert_eq!(tool["input_schema"], plugin_schema);
+
+        // The program's call goes out exactly as a static tool's does.
+        let flow = format!("codemode:{RUN}");
+        transport.configure_flow(
+            &flow,
+            Some(crate::flow_scope::RegisteredScope {
+                selector: crate::flow_scope::FlowScope {
+                    owner: core(),
+                    scope_ref: RUN.into(),
+                    epoch: 19,
+                },
+                targets: ["connections"].map(String::from).into(),
+            }),
+        );
+        let options = RunToolOptions {
+            identity: BindIdentity::new("opencode", "head-session"),
+            reply_timeout: Duration::from_secs(10),
+            preset: None,
+            routed: false,
+        };
+        let reply = transport
+            .tool_for_run(
+                &flow,
+                tool["module"].as_str().unwrap(),
+                tool["op"].as_str().unwrap(),
+                json!({"title":"t"}),
+                "bk1-plugin",
+                &options,
+            )
+            .expect("the plugin tool answers");
+        assert_eq!(reply["structuredContent"], json!({"title":"t"}));
+        let call = received(&state)
+            .into_iter()
+            .find(|request| request.name == "linear_create_issue")
+            .expect("the provider received the call");
+        assert_eq!(call.module, "connections");
+        assert_eq!(call.call_mode, CallMode::Codemode);
+        assert!(call.call_key);
     });
 }
 
