@@ -1195,3 +1195,7 @@ mod deadline_tests;
 #[cfg(test)]
 #[path = "worker_run_tests.rs"]
 mod worker_run_tests;
+
+#[cfg(test)]
+#[path = "tool_catalog_dynamic_vectors.rs"]
+mod tool_catalog_dynamic_vectors;
