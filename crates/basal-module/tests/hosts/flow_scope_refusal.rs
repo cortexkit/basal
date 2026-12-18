@@ -90,7 +90,7 @@ fn run_refused(tag: &str, script: &str, reply: WireError) -> Rig {
     });
     let catalog = Arc::new(SubcCatalog::new(transport.clone()));
     let hosts = Hosts {
-        transport: Arc::new(basal_module::unconfigured::UnconfiguredTransport),
+        transport: Arc::new(basal_module::unconfigured::NoWaitingTransport),
         host: Arc::new(RoutingHost::new(
             Arc::new(ModuleOpsHost::new(transport.clone(), catalog.clone())),
             Arc::new(CoreHost::new(transport.clone())),

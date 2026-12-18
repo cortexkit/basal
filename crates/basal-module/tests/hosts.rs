@@ -281,7 +281,7 @@ fn hosts(f: Arc<Fake>, consent: Arc<CoreConsent>) -> Hosts {
     f.list_consent_provider();
     let cat = Arc::new(SubcCatalog::new(f.clone()));
     Hosts {
-        transport: Arc::new(basal_module::unconfigured::UnconfiguredTransport),
+        transport: Arc::new(basal_module::unconfigured::NoWaitingTransport),
         host: Arc::new(RoutingHost::new(
             Arc::new(ModuleOpsHost::new(f.clone(), cat.clone())),
             Arc::new(CoreHost::new(f)),
@@ -1692,7 +1692,7 @@ fn operator_keyed_tools_retry_but_unfenceable_tools_do_not() {
         "keyed-tool",
         common::Options {
             hosts: Some(Hosts {
-                transport: Arc::new(basal_module::unconfigured::UnconfiguredTransport),
+                transport: Arc::new(basal_module::unconfigured::NoWaitingTransport),
                 host: Arc::new(RoutingHost::new(ops, Arc::new(CoreHost::new(fake.clone())))),
                 catalog,
                 consent: consent.clone(),

@@ -369,7 +369,7 @@ impl Rig {
             basal_module::module::Module::start(
                 self.config.clone(),
                 Hosts {
-                    transport: Arc::new(basal_module::unconfigured::UnconfiguredTransport),
+                    transport: Arc::new(basal_module::unconfigured::NoWaitingTransport),
                     host,
                     catalog: self.catalog.clone(),
                     consent: self.consent.clone(),

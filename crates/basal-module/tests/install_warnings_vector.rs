@@ -50,7 +50,7 @@ fn protected_root_manifest() -> Value {
 fn hosts(fake: Arc<Fake>) -> Hosts {
     let catalog = Arc::new(SubcCatalog::new(fake.clone()));
     Hosts {
-        transport: Arc::new(basal_module::unconfigured::UnconfiguredTransport),
+        transport: Arc::new(basal_module::unconfigured::NoWaitingTransport),
         host: Arc::new(RoutingHost::new(
             Arc::new(ModuleOpsHost::new(fake.clone(), catalog.clone())),
             Arc::new(CoreHost::new(fake.clone())),

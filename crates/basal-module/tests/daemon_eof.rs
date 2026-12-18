@@ -300,7 +300,7 @@ fn startup_transaction_child() {
                 }
             }),
             Box::new(|| basal_module::module::Hosts {
-                transport:std::sync::Arc::new(basal_module::unconfigured::UnconfiguredTransport),
+                transport:std::sync::Arc::new(basal_module::unconfigured::NoWaitingTransport),
                 host:std::sync::Arc::new(basal_host::mock::MockHost::new()),
                 catalog:std::sync::Arc::new(basal_host::MockCatalog::standard()),
                 consent:std::sync::Arc::new(basal_host::MockConsent::new()),

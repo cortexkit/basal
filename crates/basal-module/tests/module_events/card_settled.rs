@@ -328,7 +328,7 @@ async fn card_settled_control_digest_and_flow_body_boundaries_stay_strict() {
         "notice Ck-Content-Digest absent"
     );
     let consent = Arc::new(CountingConsent {
-        inner: CingulateConsent::new(Arc::new(basal_module::unconfigured::UnconfiguredTransport)),
+        inner: CingulateConsent::new(Arc::new(basal_module::unconfigured::NoWaitingTransport)),
         wakes: AtomicUsize::new(0),
     });
     for message in &messages[..2] {

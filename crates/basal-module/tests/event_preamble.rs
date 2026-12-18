@@ -72,7 +72,7 @@ fn worker_preamble_supplies_verified_json_and_synthetic_capture_calls_nothing_li
         Options {
             hosts: Some(Hosts {
                 host: source.clone(),
-                transport: Arc::new(basal_module::unconfigured::UnconfiguredTransport),
+                transport: Arc::new(basal_module::unconfigured::NoWaitingTransport),
                 catalog: Arc::new(catalog),
                 consent: Arc::new(MockConsent::new()),
                 hooks: Arc::new(basal_core::NoHooks),
@@ -194,7 +194,7 @@ fn delivered_body_flow_mismatch_fails_run_before_script() {
             Options {
                 hosts: Some(Hosts {
                     host: source.clone(),
-                    transport: Arc::new(basal_module::unconfigured::UnconfiguredTransport),
+                    transport: Arc::new(basal_module::unconfigured::NoWaitingTransport),
                     catalog: Arc::new(catalog),
                     consent: Arc::new(MockConsent::new()),
                     hooks: Arc::new(basal_core::NoHooks),

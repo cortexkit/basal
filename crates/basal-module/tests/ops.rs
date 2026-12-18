@@ -88,7 +88,7 @@ fn install_rechecks_ownership_after_catalog_validation() {
         "ops-install-ownership-race",
         Options {
             hosts: Some(Hosts {
-                transport: Arc::new(basal_module::unconfigured::UnconfiguredTransport),
+                transport: Arc::new(basal_module::unconfigured::NoWaitingTransport),
                 host: Arc::new(basal_host::mock::MockHost::new()),
                 catalog: catalog.clone(),
                 consent: Arc::new(basal_host::MockConsent::new()),

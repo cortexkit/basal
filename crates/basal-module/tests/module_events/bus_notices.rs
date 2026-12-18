@@ -607,7 +607,7 @@ async fn every_late_result_ready_sample_wakes_only_its_addressed_provider() {
                 )
                 .unwrap(),
             ),
-            Arc::new(basal_module::unconfigured::UnconfiguredTransport),
+            Arc::new(basal_module::unconfigured::NoWaitingTransport),
             Arc::new(NoWorkers),
             rt.config().clock.clone(),
             basal_proto::PreludeHash::of("test"),
@@ -669,7 +669,7 @@ async fn addressed_aft_wake_is_delivered_and_only_its_backoff_cap_rises() {
             )
             .unwrap(),
         ),
-        Arc::new(basal_module::unconfigured::UnconfiguredTransport),
+        Arc::new(basal_module::unconfigured::NoWaitingTransport),
         Arc::new(NoWorkers),
         rt.config().clock.clone(),
         basal_proto::PreludeHash::of("test"),
@@ -716,7 +716,7 @@ async fn a_wake_with_extra_fields_still_reaches_custody() {
             )
             .unwrap(),
         ),
-        Arc::new(basal_module::unconfigured::UnconfiguredTransport),
+        Arc::new(basal_module::unconfigured::NoWaitingTransport),
         Arc::new(NoWorkers),
         rt.config().clock.clone(),
         basal_proto::PreludeHash::of("test"),
