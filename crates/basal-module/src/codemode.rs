@@ -742,10 +742,11 @@ fn render_text(result: &mut Value) -> String {
     };
     let calls = result["calls"].as_array().map_or(&[][..], Vec::as_slice);
     let mut warnings = result["warnings"].as_array().cloned().unwrap_or_default();
-    // Catalog diagnostics stay in the run record, but only belong in the
-    // reply when the program called one of the affected tools.
+    // Omitted providers have no known tool names, so their warnings must reach
+    // the reply even when no affected tool could be called.
     let called = |tool: &Value| calls.iter().any(|call| call.get("tool") == Some(tool));
     warnings.retain(|warning| match warning["code"].as_str() {
+        Some("tools_unavailable") if warning["reason"] == "provider_unavailable" => true,
         Some("tools_unavailable") => warning["tools"]
             .as_array()
             .is_some_and(|tools| tools.iter().any(called)),

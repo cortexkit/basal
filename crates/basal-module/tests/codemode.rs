@@ -71,6 +71,7 @@ struct Core {
     unreadable_catalog: Mutex<Option<String>>,
     catalog_refusal: Mutex<Option<WireError>>,
     extra_entries: Mutex<Vec<basal_host::run_scope::CatalogEntry>>,
+    omitted_providers: Mutex<Vec<Value>>,
     consent_provider: AtomicBool,
     onward_keys: Mutex<Vec<String>>,
     onward: Mutex<Option<(String, String, Value)>>,
@@ -378,6 +379,10 @@ impl Transport for Core {
                     .open(serde_json::from_value(params.clone()).unwrap(), entries)?;
                 opened.preset = self.preset.lock().unwrap().clone();
                 let mut reply = serde_json::to_value(opened).unwrap();
+                let omitted = self.omitted_providers.lock().unwrap();
+                if !omitted.is_empty() {
+                    reply["omitted_providers"] = json!(*omitted);
+                }
                 if let Some(routes) = self
                     .routing
                     .lock()
@@ -2043,6 +2048,40 @@ fn consent_approval_rejects_not_started_and_the_program_chooses_a_new_call() {
     let keys = rig.core.onward_keys.lock().unwrap();
     assert_eq!(keys.len(), 2);
     assert_ne!(keys[0], keys[1], "only a fresh program call gets a new key");
+}
+
+#[test]
+fn omitted_providers_reach_the_result_and_run_diagnostics() {
+    let rig = rig("omitted-provider", false);
+    rig.core.two_providers.store(true, Ordering::SeqCst);
+    *rig.core.omitted_providers.lock().unwrap() = vec![
+        json!({"module":"broca","code":"preflight_admission_retry_exhausted","message":"unavailable"}),
+        json!({"module":"basal","code":"module_warming","message":"restarting"}),
+        json!({"module":"other","code":"future_code","message":"unknown"}),
+    ];
+    let result = call(
+        &rig,
+        "omitted-provider",
+        "return await tools.cerebellum_recall({n:42});",
+        Duration::from_secs(10),
+    );
+    assert_eq!(
+        result["structuredContent"]["status"], "completed",
+        "{result}"
+    );
+    assert_eq!(result["structuredContent"]["value"], json!({"n":42}));
+    let expected = json!([
+        {"code":"tools_unavailable","module":"broca","reason":"provider_unavailable","tools":[],"message":"broca was left out of this program: it could not be reached; retry the program if you need its tools","detail":{"code":"preflight_admission_retry_exhausted"}},
+        {"code":"tools_unavailable","module":"basal","reason":"provider_unavailable","tools":[],"message":"basal was left out of this program: it was restarting; retry the program if you need its tools","detail":{"code":"module_warming"}},
+        {"code":"tools_unavailable","module":"other","reason":"provider_unavailable","tools":[],"message":"other was left out of this program: it could not be reached; retry the program if you need its tools","detail":{"code":"future_code"}}
+    ]);
+    assert_eq!(result["structuredContent"]["warnings"], expected);
+    assert_eq!(json!(recorded_warnings(&rig, &result)), expected);
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("broca was left out of this program"),
+        "{text}"
+    );
 }
 
 #[test]
