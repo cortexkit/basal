@@ -14,7 +14,7 @@ use basal_host::transport::{Transport, WireError};
 use basal_module::caller::Caller;
 use basal_module::module::Hosts;
 use basal_module::tool::Context;
-use basal_module::unconfigured::UnconfiguredTransport;
+use basal_module::unconfigured::NoWaitingTransport;
 use base64::Engine;
 use entry_statement_filing::FilingSample;
 use serde_json::{Value, json};
@@ -154,7 +154,7 @@ fn fixture_with_vault<T: Transport + 'static>(
         transport: if read_files {
             fake.clone()
         } else {
-            Arc::new(UnconfiguredTransport)
+            Arc::new(NoWaitingTransport)
         },
         host: Arc::new(RoutingHost::new(
             Arc::new(ModuleOpsHost::new(fake.clone(), catalog.clone())),
