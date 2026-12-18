@@ -1,11 +1,16 @@
 //! Durable module-event fan-out and a bounded, oldest-first queue per flow.
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Instant;
 
 use basal_proto::JsonText;
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use crate::{Admission, CoreError, Manifest, Result, Runtime, admission, install};
+
+mod cache;
+pub(crate) use cache::{ParsedManifests, SubscriptionDiagnostics};
 
 #[cfg(test)]
 #[path = "events_tests.rs"]
@@ -189,34 +194,29 @@ fn header_matches(key: &str, pattern: &str, value: &str) -> bool {
 
 pub(crate) fn effective_manifest(
     conn: &rusqlite::Connection,
-    text: &str,
+    cache: &ParsedManifests,
+    approved: &install::Approved,
     flow: &str,
-) -> Result<Manifest> {
-    let mut manifest =
-        Manifest::parse_stored(text).map_err(|e| CoreError::Corrupt(e.to_string()))?;
+) -> Result<Arc<Manifest>> {
+    let mut manifest = cache.parse(flow, approved)?;
     if manifest
         .event_match_patterns()
         .any(|pattern| pattern == "$self")
     {
         let owner: Option<String> = conn
-            .query_row(
-                "SELECT owner FROM flows WHERE flow_id=?1 AND package IS NOT NULL",
-                [flow],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT owner FROM flows WHERE flow_id=?1 AND package IS NOT NULL")?
+            .query_row([flow], |row| row.get(0))
             .optional()?;
         if let Some(owner) = owner {
-            crate::authorize::resolve_self(&mut manifest, &owner);
+            crate::authorize::resolve_self(Arc::make_mut(&mut manifest), &owner);
         }
     }
     if manifest.params.is_some() {
-        let text: String = conn.query_row(
-            "SELECT params FROM template_instances WHERE flow_id=?1",
-            [flow],
-            |r| r.get(0),
-        )?;
+        let text: String = conn
+            .prepare_cached("SELECT params FROM template_instances WHERE flow_id=?1")?
+            .query_row([flow], |r| r.get(0))?;
         let values = serde_json::from_str(&text).map_err(|e| CoreError::Corrupt(e.to_string()))?;
-        crate::templates::effective(&mut manifest, &values);
+        crate::templates::effective(Arc::make_mut(&mut manifest), &values);
     }
     Ok(manifest)
 }
@@ -310,18 +310,16 @@ pub(crate) fn offer_with(
         return Ok(());
     }
     report.matched += 1;
-    let known: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM event_receipts WHERE flow_id=?1 AND subject=?2 AND event_key=?3)",
+    let known: bool = tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM event_receipts WHERE flow_id=?1 AND subject=?2 AND event_key=?3)")?.query_row(
         params![flow, notice.subject, notice.event_key], |r| r.get(0))?;
     if known {
         report.duplicate += 1;
         return Ok(());
     }
     // Existing waiting notices must not be overtaken by a newer arrival.
-    let queued: usize = tx.query_row(
-        "SELECT COUNT(*) FROM event_receipts WHERE flow_id=?1 AND state='backlog'",
-        [flow],
-        |r| crate::store::read_unsigned(r, 0),
-    )?;
+    let queued: usize = tx
+        .prepare_cached("SELECT COUNT(*) FROM event_receipts WHERE flow_id=?1 AND state='backlog'")?
+        .query_row([flow], |r| crate::store::read_unsigned(r, 0))?;
     let outcome = if queued == 0 {
         admit(notice.trigger()?)?
     } else {
@@ -352,31 +350,58 @@ pub(crate) fn offer_with(
 }
 
 impl Runtime {
-    /// Whether an enabled, approved flow subscribes to this event identity.
-    /// Event reader diagnostics use the same effective manifests as admission.
+    /// Whether an enabled, approved flow recently subscribed to this event identity.
+    /// This short-lived advisory answer controls diagnostic log severity only;
+    /// admission always reads the current approval and flow state.
     pub fn has_enabled_event_subscription(&self, module: &str, name: &str) -> Result<bool> {
-        self.store().read(|conn| {
-            let flows: Vec<String> = conn
-                .prepare("SELECT flow_id FROM flows WHERE state='enabled' ORDER BY flow_id")?
-                .query_map([], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            for flow in flows {
-                let Some(approved) = install::approved(conn, &flow)? else {
-                    continue;
-                };
-                let manifest = effective_manifest(conn, &approved.manifest, &flow)?;
-                if manifest
-                    .trigger
-                    .events
-                    .iter()
-                    .flatten()
-                    .any(|event| event.module == module && event.name == name)
-                {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
+        self.has_enabled_event_subscription_at(module, name, Instant::now())
+    }
+
+    fn has_enabled_event_subscription_at(
+        &self,
+        module: &str,
+        name: &str,
+        now: Instant,
+    ) -> Result<bool> {
+        let store = self.store();
+        let key = (module.to_owned(), name.to_owned());
+        if let Some(subscribed) = store.event_subscriptions.get(&key, now) {
+            return Ok(subscribed);
+        }
+        store.read(|conn| {
+            let subscribed = self.query_event_subscription(conn, module, name)?;
+            store.event_subscriptions.remember(key, now, subscribed);
+            Ok(subscribed)
         })
+    }
+
+    fn query_event_subscription(
+        &self,
+        conn: &rusqlite::Connection,
+        module: &str,
+        name: &str,
+    ) -> Result<bool> {
+        let flows: Vec<String> = conn
+            .prepare_cached("SELECT flow_id FROM flows WHERE state='enabled' ORDER BY flow_id")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for flow in flows {
+            let Some(approved) = install::approved(conn, &flow)? else {
+                continue;
+            };
+            let manifest =
+                effective_manifest(conn, &self.store().event_manifests, &approved, &flow)?;
+            if manifest
+                .trigger
+                .events
+                .iter()
+                .flatten()
+                .any(|event| event.module == module && event.name == name)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Fan-out admission commits before broker acknowledgement.

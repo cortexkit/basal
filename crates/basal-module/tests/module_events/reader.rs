@@ -749,6 +749,26 @@ async fn reader_subscribed_malformed_notice_still_warns() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reader_warns_once_for_repeated_malformed_notices() {
+    let logs = captured_logs();
+    let server = Server::start().await;
+    let (rt, transport) = fixture(&server).await;
+    let reader = Reader::start(rt, transport);
+    let subject = "ck.account.event.plexus.pull_request_review.v23";
+    for key in ["invalid key one", "invalid key two"] {
+        super::v2::publish(&server, subject, &format!("{key}.v23"), Some(key)).await;
+    }
+    wait_health(&reader, |h| h.malformed == 2).await;
+    assert!(logged_at(
+        logs,
+        tracing::Level::WARN,
+        subject,
+        "invalid event key"
+    ));
+    assert_eq!(warning_count_for(subject), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reader_refuses_undeclared_or_unreadable_versions() {
     let server = Server::start().await;
     let (rt, transport) = fixture(&server).await;

@@ -1703,7 +1703,7 @@ pub fn approved(conn: &Connection, flow_id: &str) -> Result<Option<Approved>> {
         return Ok(Some(approved));
     }
     let row: Option<(i64, Vec<u8>, String, String)> = conn
-        .query_row(
+        .prepare_cached(
             "SELECT i.version,i.code_hash,i.script,i.manifest FROM flows f
              JOIN catalog_copies c ON c.flow_id=f.flow_id AND c.package=f.package AND c.agent_id=f.owner
              JOIN catalog_installs i ON i.package=c.package AND i.version=c.version AND i.version=f.approved_version
@@ -1712,6 +1712,8 @@ pub fn approved(conn: &Connection, flow_id: &str) -> Result<Option<Approved>> {
              SELECT i.version, i.code_hash, i.script, i.manifest FROM flows f \
              JOIN installs i ON i.flow_id = f.flow_id AND i.version = f.approved_version \
              WHERE f.flow_id = ?1 AND i.state = 'approved'",
+        )?
+        .query_row(
             [flow_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
@@ -2058,11 +2060,8 @@ pub fn flow(conn: &Connection, flow_id: &str) -> Result<Option<FlowRecord>> {
 /// disabled: nothing about it was ever approved.
 pub fn is_disabled(conn: &Connection, flow_id: &str) -> Result<bool> {
     let state: Option<String> = conn
-        .query_row(
-            "SELECT state FROM flows WHERE flow_id = ?1",
-            [flow_id],
-            |r| r.get(0),
-        )
+        .prepare_cached("SELECT state FROM flows WHERE flow_id = ?1")?
+        .query_row([flow_id], |r| r.get(0))
         .optional()?;
     Ok(state.as_deref() != Some("enabled"))
 }

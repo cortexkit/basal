@@ -219,6 +219,41 @@ fn notice(n: u64) -> Notice {
         headers: BTreeMap::from([("repo".into(), "owner/repo".into())]),
     }
 }
+
+#[test]
+fn event_subscription_diagnostics_refresh_after_sixty_seconds() {
+    let f = Fixture::new(60);
+    let now = Instant::now();
+    let lookup = |now| {
+        f.rt.has_enabled_event_subscription_at("plexus", "github_pr_changed", now)
+            .unwrap()
+    };
+    let reads = || f.rt.store().burst_reads_for_test().0;
+    let before = reads();
+    assert!(!lookup(now));
+    assert_eq!(reads(), before + 1);
+
+    f.approve("flow");
+    let approved = reads();
+    assert!(!lookup(now + std::time::Duration::from_secs(59)));
+    assert_eq!(reads(), approved);
+    assert!(lookup(now + std::time::Duration::from_secs(60)));
+    assert_eq!(reads(), approved + 1);
+    assert!(lookup(now + std::time::Duration::from_secs(61)));
+    assert_eq!(reads(), approved + 1);
+}
+
+#[test]
+fn event_admission_reuses_parsed_approved_manifest() {
+    let f = Fixture::new(60);
+    f.approve("flow");
+    let parses = || f.rt.store().event_manifests.parses.load(Ordering::Relaxed);
+    assert_eq!(parses(), 0);
+    assert_eq!(f.rt.admit_events(&[notice(1)]).unwrap().admitted, 1);
+    assert_eq!(parses(), 1);
+    assert_eq!(f.rt.admit_events(&[notice(1)]).unwrap().duplicate, 1);
+    assert_eq!(parses(), 1);
+}
 fn reply() -> serde_json::Value {
     json!({"result":{"body":BODY,"digest":notice(0).digest,"event_key":notice(0).event_key,"event_name":"github_pr_changed"}})
 }
@@ -370,12 +405,15 @@ fn template_header_filter_binds_before_admission_and_keeps_redelivery_idempotent
             .unwrap();
     assert_ne!(first["flow_id"], second["flow_id"]);
     let id = first["flow_id"].as_str().unwrap();
-    let effective =
-        f.rt.store()
-            .read(|c| effective_manifest(c, &request.manifest, id))
-            .unwrap();
+    let store = f.rt.store();
+    let effective = store
+        .read(|c| {
+            let approved = install::approved(c, id)?.unwrap();
+            effective_manifest(c, &store.event_manifests, &approved, id)
+        })
+        .unwrap();
     assert_eq!(
-        effective.trigger.events.unwrap()[0].header_match["repo"],
+        effective.trigger.events.as_ref().unwrap()[0].header_match["repo"],
         "owner/repo"
     );
     let report = f.rt.admit_events(&[notice(1)]).unwrap();

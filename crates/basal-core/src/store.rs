@@ -116,6 +116,8 @@ pub struct Pragmas {
 pub struct Store {
     inner: SqliteStore,
     overview_changes: std::sync::Arc<crate::overview_changes::OverviewChanges>,
+    pub(crate) event_subscriptions: crate::events::SubscriptionDiagnostics,
+    pub(crate) event_manifests: crate::events::ParsedManifests,
     cut: AtomicBool,
     pub(crate) catalog_use_sender: AtomicBool,
     store_id: String,
@@ -193,6 +195,8 @@ impl Store {
         let mut store = Self {
             inner,
             overview_changes,
+            event_subscriptions: Default::default(),
+            event_manifests: Default::default(),
             cut: AtomicBool::new(false),
             catalog_use_sender: AtomicBool::new(false),
             store_id: String::new(),

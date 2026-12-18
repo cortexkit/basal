@@ -172,10 +172,13 @@ fn enum_module_instance_binds_event_and_authorizes_only_chosen_module() {
         f.rt.instantiate("diagnosis", 1, owner, &json!({"source":"synapse"}), "1d")
             .unwrap();
     let id = instance["flow_id"].as_str().unwrap();
-    let manifest =
-        f.rt.store()
-            .read(|c| effective_manifest(c, &request.manifest, id))
-            .unwrap();
+    let store = f.rt.store();
+    let manifest = store
+        .read(|c| {
+            let approved = install::approved(c, id)?.unwrap();
+            effective_manifest(c, &store.event_manifests, &approved, id)
+        })
+        .unwrap();
     assert_eq!(
         manifest.trigger.events.as_ref().unwrap()[0].module,
         "synapse"

@@ -250,8 +250,9 @@ pub fn instance_id(package: &str, agent_id: &str) -> String {
 }
 
 pub fn get(conn: &Connection, package: &str, version: u32) -> crate::Result<Option<Approved>> {
-    let row = conn.query_row(
+    let row = conn.prepare_cached(
         "SELECT code_hash, script, manifest FROM package_versions WHERE package=?1 AND version=?2",
+    )?.query_row(
         params![package, version],
         |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
     ).optional()?;
@@ -276,8 +277,9 @@ fn stored_manifest(
 }
 
 pub(crate) fn approved(conn: &Connection, flow_id: &str) -> crate::Result<Option<Approved>> {
-    let pair = conn.query_row(
+    let pair = conn.prepare_cached(
         "SELECT package, approved_version FROM flows WHERE flow_id=?1 AND package IS NOT NULL AND approved_version IS NOT NULL AND removed=0 AND NOT EXISTS (SELECT 1 FROM instance_revocations r WHERE r.flow_id=flows.flow_id AND r.version=flows.approved_version)",
+    )?.query_row(
         [flow_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)),
     ).optional()?;
     match pair {

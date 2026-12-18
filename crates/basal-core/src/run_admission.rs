@@ -160,17 +160,15 @@ impl RunAdmission {
     ) -> Result<Admission> {
         if retry.is_none() {
             let tomb: Option<String> = tx
-                .query_row(
-                    "SELECT run_id FROM tombstones WHERE kind='trigger' AND key=?1",
-                    [admission::trigger_key(flow, trigger_id)],
-                    |r| r.get(0),
-                )
+                .prepare_cached("SELECT run_id FROM tombstones WHERE kind='trigger' AND key=?1")?
+                .query_row([admission::trigger_key(flow, trigger_id)], |r| r.get(0))
                 .optional()?;
             if let Some(run_id) = tomb {
                 return Ok(Admission::Tombstoned { run_id });
             }
-            let existing: Option<String> = tx.query_row(
-            "SELECT run_id FROM trigger_inbox WHERE flow_id=?1 AND trigger_id=?2 ORDER BY attempt LIMIT 1",
+            let existing: Option<String> = tx.prepare_cached(
+             "SELECT run_id FROM trigger_inbox WHERE flow_id=?1 AND trigger_id=?2 ORDER BY attempt LIMIT 1",
+         )?.query_row(
             params![flow, trigger_id], |r| r.get(0),
         ).optional()?;
             if let Some(run_id) = existing {
@@ -198,11 +196,9 @@ impl RunAdmission {
             ctx,
             approved.as_ref(),
             || {
-                Ok(tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM live_runs WHERE flow_id=?1)",
-                    [flow],
-                    |r| r.get(0),
-                )?)
+                Ok(tx
+                    .prepare_cached("SELECT EXISTS(SELECT 1 FROM live_runs WHERE flow_id=?1)")?
+                    .query_row([flow], |r| r.get(0))?)
             },
             || crate::rate::take_staged(tx, flow, crate::rate::Kind::Run, ctx.now_ms, &ctx.rate),
         )? {
@@ -227,11 +223,12 @@ impl RunAdmission {
             snapshot_id: snapshot,
         };
         let (self_input, params_input, grant_guards, incarnation, end_instance):
-            (Option<String>, Option<String>, Option<String>, Option<i64>, bool) = tx.query_row(
+            (Option<String>, Option<String>, Option<String>, Option<i64>, bool) = tx.prepare_cached(
             "SELECT CASE WHEN f.package IS NOT NULL THEN json_object('agent_id',f.owner) END,
              i.params,i.grant_guards,i.incarnation,
                  CASE WHEN i.flow_id IS NOT NULL AND ?3!='created' AND json_type(?2,'$.trigger.schedule.at')='text' THEN 1 ELSE 0 END
-                 FROM flows f LEFT JOIN template_instances i ON i.flow_id=f.flow_id WHERE f.flow_id=?1",
+                  FROM flows f LEFT JOIN template_instances i ON i.flow_id=f.flow_id WHERE f.flow_id=?1",
+              )?.query_row(
                  params![flow, spec.manifest, kind], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?;
         sql::insert_live(
@@ -334,7 +331,7 @@ impl RunAdmission {
             if notices.is_empty() {
                 return Ok(events::Report::default());
             }
-            let flows: Vec<(String, Option<i64>)> = tx.prepare(
+            let flows: Vec<(String, Option<i64>)> = tx.prepare_cached(
                 "SELECT flow_id,first_approved_at FROM flows WHERE state='enabled' ORDER BY flow_id"
             )?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
             let mut report = events::Report::default();
@@ -378,7 +375,8 @@ impl RunAdmission {
         let Some(approved) = install::approved(tx, flow)? else {
             return Ok(());
         };
-        let manifest = events::effective_manifest(tx, &approved.manifest, flow)?;
+        let manifest =
+            events::effective_manifest(tx, &self.store.event_manifests, &approved, flow)?;
         match events::matches(&manifest, notice, flow)? {
             HeaderMatch::Unrelated => return Ok(()),
             HeaderMatch::Filtered => {
@@ -521,8 +519,9 @@ impl RunAdmission {
     /// flow's arrival order, using the same new-path admission transaction.
     pub fn drain_event_backlog(&self, ctx: &AdmitContext) -> Result<usize> {
         let pending = self.store.read(|c| {
-            Ok(c.query_row(
+            Ok(c.prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM event_receipts e JOIN flows f USING(flow_id) WHERE e.state='backlog' AND f.state='enabled' AND f.flow_id NOT IN (SELECT flow_id FROM agent_move_held_flows))",
+            )?.query_row(
                 [],
                 |r| r.get::<_, bool>(0),
             )?)
@@ -531,7 +530,7 @@ impl RunAdmission {
             return Ok(0);
         }
         self.batch(|tx| {
-            let pending: Vec<(i64, String, String, Option<i64>)> = tx.prepare(
+            let pending: Vec<(i64, String, String, Option<i64>)> = tx.prepare_cached(
                 "SELECT e.rowid,e.flow_id,e.notice,f.first_approved_at FROM event_receipts e JOIN flows f USING(flow_id) WHERE e.state='backlog' AND f.state='enabled' AND f.flow_id NOT IN (SELECT flow_id FROM agent_move_held_flows) ORDER BY e.received_at,e.rowid LIMIT 128"
             )?.query_map([], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
             let mut blocked = BTreeSet::new();
@@ -542,7 +541,7 @@ impl RunAdmission {
                     let notice: Notice = serde_json::from_str(&encoded).map_err(|e| CoreError::Corrupt(e.to_string()))?;
                     if !events::after_first_approval(tx, &flow, &notice, first)? { return Ok(None); }
                     let approved = install::approved(tx, &flow)?;
-                    let manifest = approved.as_ref().map(|a| events::effective_manifest(tx, &a.manifest, &flow)).transpose()?;
+                    let manifest = approved.as_ref().map(|a| events::effective_manifest(tx, &self.store.event_manifests, a, &flow)).transpose()?;
                     if manifest.as_ref().map(|m| events::matches(m, &notice, &flow)).transpose()? != Some(HeaderMatch::Accepted) {
                         return Ok(None);
                     }

@@ -25,6 +25,9 @@ use serde_json::{Value, json};
 
 use crate::catalog_consumer::{INSTALL_MARKER_KEY, follow_install_markers, recheck_after_startup};
 
+mod malformed;
+use malformed::{DecodeError, MalformedNotices};
+
 pub const BATCH: usize = 32;
 const PULL_WAIT: Duration = Duration::from_secs(60);
 const BACKLOG_REFRESH: Duration = Duration::from_secs(60);
@@ -264,7 +267,10 @@ impl Reader {
             if let Some(wake) = &catalog {
                 runtime.spawn(recheck_after_startup(wake.clone()));
             }
-            let mut warned = BTreeSet::new();
+            let mut diagnostics = ReaderDiagnostics::default();
+            runtime.spawn(malformed::summarize_periodically(
+                diagnostics.malformed.clone(),
+            ));
             supervise(thread_health.clone(), thread_stop.clone(), || {
                 runtime.block_on(until_cancelled(
                     &thread_cancel,
@@ -278,7 +284,7 @@ impl Reader {
                         transport.clone(),
                         thread_health.clone(),
                         thread_stop.clone(),
-                        &mut warned,
+                        &mut diagnostics,
                     ),
                 ));
             });
@@ -487,10 +493,20 @@ pub async fn bind(connection: &NatsConnection, stream: &str) -> Result<PullConsu
 }
 
 pub fn decode(message: &jetstream::Message, catalog: &dyn Catalog) -> Result<Notice, String> {
+    decode_flow_notice(message, catalog).map_err(|error| error.detail.into_owned())
+}
+
+fn decode_flow_notice(
+    message: &jetstream::Message,
+    catalog: &dyn Catalog,
+) -> Result<Notice, DecodeError> {
     // Flow bodies must be fetched under the flow's own scope so the publisher
     // can check access; an inline body would bypass that check for subscribers.
     if !message.payload.is_empty() {
-        return Err("event notice carries a body".into());
+        return Err(DecodeError::new(
+            "inline_body",
+            "event notice carries a body",
+        ));
     }
     decode_metadata(message, catalog, false)
 }
@@ -499,28 +515,33 @@ fn decode_metadata(
     message: &jetstream::Message,
     catalog: &dyn Catalog,
     inline_control: bool,
-) -> Result<Notice, String> {
-    let headers = message.headers.as_ref().ok_or("notice headers absent")?;
-    let get = |name: &str| {
+) -> Result<Notice, DecodeError> {
+    let headers = message
+        .headers
+        .as_ref()
+        .ok_or_else(|| DecodeError::new("missing_headers", "notice headers absent"))?;
+    let get = |name: &'static str, class| {
         headers
             .get_last(name)
             .map(|v| v.as_str().to_owned())
-            .ok_or_else(|| format!("notice {name} absent"))
+            .ok_or_else(|| DecodeError::new(class, format!("notice {name} absent")))
     };
     // Control bodies are for basal itself, not subscribing flows. Inline bodies
     // need no digest, but a supplied digest must match; empty claim-check notices
     // still require their digest to identify the publisher's stored body.
     let digest = if inline_control && !message.payload.is_empty() {
-        get(CONTENT_DIGEST)
+        get(CONTENT_DIGEST, "missing_digest")
             .unwrap_or_else(|_| ContentDigest::of_bytes(&message.payload).to_string())
     } else {
-        get(CONTENT_DIGEST)?
+        get(CONTENT_DIGEST, "missing_digest")?
     };
     // Notices accept bare lowercase hex or `sha256:<lowercase hex>`, as
     // described in docs/script.md. Retain the exact notice spelling here;
     // body verification strips only that prefix and requires bare reply hex.
-    let hex = basal_core::events::digest_hex(&digest).ok_or("invalid notice digest")?;
-    hex.parse::<ContentDigest>().map_err(str::to_owned)?;
+    let hex = basal_core::events::digest_hex(&digest)
+        .ok_or_else(|| DecodeError::new("invalid_digest", "invalid notice digest"))?;
+    hex.parse::<ContentDigest>()
+        .map_err(|e| DecodeError::new("invalid_digest", e.to_owned()))?;
     let mut labels = BTreeMap::new();
     for (name, values) in headers.iter() {
         let name: &str = name.as_ref();
@@ -534,34 +555,46 @@ fn decode_metadata(
     let published_at_ms = i64::try_from(
         message
             .info()
-            .map_err(|e| e.to_string())?
+            .map_err(|e| DecodeError::new("invalid_delivery_metadata", e.to_string()))?
             .published
             .unix_timestamp_nanos()
             .div_euclid(1_000_000),
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| DecodeError::new("invalid_publish_time", e.to_string()))?;
     let mut notice = Notice {
         subject: message.subject.to_string(),
-        event_key: get(MESSAGE_ID)?,
+        event_key: get(MESSAGE_ID, "missing_message_id")?,
         digest,
         headers: labels,
         published_at_ms,
     };
-    let (_, _, version) = notice.subject_identity().map_err(|e| e.to_string())?;
+    let (_, _, version) = notice
+        .subject_identity()
+        .map_err(|e| DecodeError::new("invalid_subject", e.to_string()))?;
     // Versions beyond v1 use distinct transport ids so stream-wide
     // deduplication does not suppress another version of the same event.
     // Only the bare key in the header can resolve the stored body.
     if version != 1 {
-        notice.event_key = get(EVENT_KEY)?;
-        if get(MESSAGE_ID)? != format!("{}.v{version}", notice.event_key) {
-            return Err("versioned notice transport id does not match event_key".into());
+        notice.event_key = get(EVENT_KEY, "missing_event_key")?;
+        if get(MESSAGE_ID, "missing_message_id")? != format!("{}.v{version}", notice.event_key) {
+            return Err(DecodeError::new(
+                "message_id_mismatch",
+                "versioned notice transport id does not match event_key",
+            ));
         }
     }
-    let (module, name, version) = notice.identity().map_err(|e| e.to_string())?;
+    let (module, name, version) = notice
+        .identity()
+        .map_err(|e| DecodeError::new("invalid_event_key", e.to_string()))?;
     if version != 1 && catalog.event(module, name, version).is_none() {
-        return Err("undeclared event version".into());
+        return Err(DecodeError::new(
+            "undeclared_version",
+            "undeclared event version",
+        ));
     }
-    notice.target_flow().map_err(|e| e.to_string())?;
+    notice
+        .target_flow()
+        .map_err(|e| DecodeError::new("missing_flow_id", e.to_string()))?;
     Ok(notice)
 }
 
@@ -610,7 +643,8 @@ fn control_payload<T: serde::de::DeserializeOwned>(
     message: &jetstream::Message,
     catalog: &dyn Catalog,
 ) -> Result<T, String> {
-    let notice = decode_metadata(message, catalog, true)?;
+    let notice =
+        decode_metadata(message, catalog, true).map_err(|error| error.detail.into_owned())?;
     let digest = basal_core::events::digest_hex(&notice.digest).ok_or("invalid notice digest")?;
     if ContentDigest::of_bytes(&message.payload).to_string() != digest {
         return Err("control notice digest mismatch".into());
@@ -624,16 +658,6 @@ pub fn test_control_payload(
     catalog: &dyn Catalog,
 ) -> Result<Value, String> {
     control_payload(message, catalog)
-}
-
-fn malformed_notice_could_matter(rt: &Runtime, identity: Option<(&str, &str, u32)>) -> bool {
-    let Some((module, name, _version)) = identity else {
-        return false;
-    };
-    // A failed lookup is treated as potentially relevant so a store problem
-    // cannot hide a malformed notice from an installed event consumer.
-    rt.has_enabled_event_subscription(module, name)
-        .unwrap_or(true)
 }
 
 pub async fn pull(consumer: &PullConsumer) -> Result<Vec<jetstream::Message>, String> {
@@ -661,7 +685,7 @@ pub async fn commit_batch(
     messages: &[jetstream::Message],
     acknowledge: bool,
 ) -> Result<Report, String> {
-    commit_batch_report(rt, None, None, messages, acknowledge)
+    commit_batch_report(rt, None, None, messages, acknowledge, Default::default())
         .await
         .map(|(report, _)| report)
 }
@@ -673,9 +697,16 @@ pub async fn commit_batch_with_custody(
     messages: &[jetstream::Message],
     acknowledge: bool,
 ) -> Result<Report, String> {
-    commit_batch_report(rt, Some(custody), None, messages, acknowledge)
-        .await
-        .map(|(report, _)| report)
+    commit_batch_report(
+        rt,
+        Some(custody),
+        None,
+        messages,
+        acknowledge,
+        Default::default(),
+    )
+    .await
+    .map(|(report, _)| report)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -685,7 +716,15 @@ pub async fn commit_batch_with_consent(
     messages: &[jetstream::Message],
     acknowledge: bool,
 ) -> Result<(Report, usize), String> {
-    commit_batch_report(rt, None, Some(consent), messages, acknowledge).await
+    commit_batch_report(
+        rt,
+        None,
+        Some(consent),
+        messages,
+        acknowledge,
+        Default::default(),
+    )
+    .await
 }
 
 async fn commit_batch_report(
@@ -694,6 +733,7 @@ async fn commit_batch_report(
     consent: Option<Arc<dyn Consent>>,
     messages: &[jetstream::Message],
     acknowledge: bool,
+    malformed_notices: Arc<Mutex<MalformedNotices>>,
 ) -> Result<(Report, usize), String> {
     let owned_messages = messages.to_vec();
     // Decoding consults the synchronous daemon catalog. Keep it with SQLite
@@ -754,14 +794,14 @@ async fn commit_batch_report(
             // Parse the subject before decoding so a body error still leaves the event identity
             // available to check whether the malformed notice could matter to a consumer.
             let identity = parse_subject_identity(&m.subject).ok();
-            match decode(m, rt.catalog()) {
+            match decode_flow_notice(m, rt.catalog()) {
                 Ok(notice) => notices.push(notice),
-                Err(reason) => {
+                Err(error) => {
                     malformed += 1;
-                    if malformed_notice_could_matter(&rt, identity) {
-                        tracing::warn!(target: "events", subject=%m.subject, %reason, "refusing malformed event notice before acknowledgement");
-                    } else {
-                        tracing::debug!(target: "events", subject=%m.subject, %reason, "refusing malformed event notice before acknowledgement");
+                    let first =
+                        basal_proto::util::lock(&malformed_notices).record(identity, error.class);
+                    if first {
+                        malformed::log_first(&rt, identity, &m.subject, error);
                     }
                 }
             }
@@ -1007,14 +1047,20 @@ impl DeliveryRejection {
 struct DeliveryGuard<'a> {
     stream: &'a str,
     filters: Vec<String>,
-    warned: &'a mut BTreeSet<DeliveryRejection>,
+    diagnostics: &'a mut ReaderDiagnostics,
+}
+
+#[derive(Default)]
+struct ReaderDiagnostics {
+    warned: BTreeSet<DeliveryRejection>,
+    malformed: Arc<Mutex<MalformedNotices>>,
 }
 
 impl<'a> DeliveryGuard<'a> {
     async fn bind(
         consumer: &mut PullConsumer,
         stream: &'a str,
-        warned: &'a mut BTreeSet<DeliveryRejection>,
+        diagnostics: &'a mut ReaderDiagnostics,
     ) -> Result<Self, String> {
         let config = &consumer.info().await.map_err(|e| e.to_string())?.config;
         let mut filters = config.filter_subjects.clone();
@@ -1029,7 +1075,7 @@ impl<'a> DeliveryGuard<'a> {
         Ok(Self {
             stream,
             filters,
-            warned,
+            diagnostics,
         })
     }
 
@@ -1066,7 +1112,7 @@ impl<'a> DeliveryGuard<'a> {
             let Some(rejection) = self.rejection(message) else {
                 return true;
             };
-            if self.warned.insert(rejection) {
+            if self.diagnostics.warned.insert(rejection) {
                 tracing::warn!(target: "events", subject=%message.subject, reason=rejection.reason(), "dropping off-subscription delivery");
             }
             // Do not use the rejected delivery's reply subject, even for an
@@ -1091,8 +1137,15 @@ impl<'a> DeliveryGuard<'a> {
                     .saturating_sub(i.published.unix_timestamp_nanos().div_euclid(1_000_000) as i64)
             })
             .max();
-        let (report, malformed) =
-            commit_batch_report(rt, custody, consent, &messages, true).await?;
+        let (report, malformed) = commit_batch_report(
+            rt,
+            custody,
+            consent,
+            &messages,
+            true,
+            self.diagnostics.malformed.clone(),
+        )
+        .await?;
         let elapsed = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         let mut h = health.lock().unwrap_or_else(|p| p.into_inner());
         h.backlog = h.backlog.saturating_sub(messages.len() as u64);
@@ -1137,9 +1190,9 @@ pub async fn commit_fetched_batch_for_test(
     stream: &str,
     messages: Vec<jetstream::Message>,
 ) -> Result<Health, String> {
-    let mut warned = BTreeSet::new();
+    let mut diagnostics = ReaderDiagnostics::default();
     let health = Mutex::new(Health::default());
-    let mut guard = DeliveryGuard::bind(consumer, stream, &mut warned).await?;
+    let mut guard = DeliveryGuard::bind(consumer, stream, &mut diagnostics).await?;
     guard
         .commit_batch(rt, None, None, &health, messages, Instant::now())
         .await?;
@@ -1170,7 +1223,7 @@ async fn reader_loop(
     transport: Arc<dyn Transport>,
     health: Arc<Mutex<Health>>,
     stop: Arc<AtomicBool>,
-    warned: &mut BTreeSet<DeliveryRejection>,
+    diagnostics: &mut ReaderDiagnostics,
 ) {
     let mut prior = None;
     let mut delay = 250u64;
@@ -1198,7 +1251,7 @@ async fn reader_loop(
             let work = async {
             let stream = &names.streams().event;
             let mut consumer = bind(&connection, stream).await?;
-            let mut guard = DeliveryGuard::bind(&mut consumer, stream, warned).await?;
+            let mut guard = DeliveryGuard::bind(&mut consumer, stream, diagnostics).await?;
             {
                 let mut h = health.lock().unwrap_or_else(|p| p.into_inner());
                 h.connected = true; h.disconnected_since_ms = None; h.error = None; h.retry_in_ms = 0;

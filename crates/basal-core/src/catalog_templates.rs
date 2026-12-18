@@ -102,12 +102,13 @@ fn unavailable(package: &str, version: Option<u32>, code: &'static str, reason: 
 
 pub(crate) fn get(conn: &Connection, package: &str, version: u32) -> Result<Option<Approved>> {
     let row = conn
-        .query_row(
+        .prepare_cached(
             "SELECT code_hash,script,manifest FROM catalog_installs
          WHERE package=?1 AND version=?2 AND json_type(manifest,'$.params')='object'",
-            params![package, version],
-            |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get(1)?, r.get(2)?)),
-        )
+        )?
+        .query_row(params![package, version], |r| {
+            Ok((r.get::<_, Vec<u8>>(0)?, r.get(1)?, r.get(2)?))
+        })
         .optional()?;
     row.map(|(hash, script, manifest)| {
         Ok(Approved {
@@ -126,11 +127,12 @@ pub(crate) fn approved(
     package: &str,
     version: u32,
 ) -> Result<Option<Approved>> {
-    let serving: bool = conn.query_row(
+    let serving: bool = conn.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM catalog_installs i JOIN template_instances t ON t.flow_id=?3
          JOIN instance_install_ids pin ON pin.flow_id=t.flow_id AND pin.version=i.version
          WHERE i.package=?1 AND i.version=?2 AND t.current_version=i.version AND i.revoked_at IS NULL
-           AND EXISTS(SELECT 1 FROM catalog_installs active WHERE active.package=i.package AND active.installed=1))",
+            AND EXISTS(SELECT 1 FROM catalog_installs active WHERE active.package=i.package AND active.installed=1))",
+    )?.query_row(
         params![package, version, flow],
         |r| r.get(0),
     )?;
