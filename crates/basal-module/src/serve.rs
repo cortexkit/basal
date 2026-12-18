@@ -705,6 +705,11 @@ fn start(path: PathBuf, machine_id: Option<String>, handler: &BasalHandler) {
                     drop(module);
                     return;
                 }
+                // A vault grant on an install card must be held on this
+                // computer; the filer checks it against the daemon's ID.
+                if let Some(machine_id) = machine_id.as_deref().filter(|id| !id.is_empty()) {
+                    module.consent.set_machine_id(machine_id);
+                }
                 ready();
                 if let Some(transport) = event_transport.as_ref() {
                     let catalog = crate::catalog_consumer::Worker::start(

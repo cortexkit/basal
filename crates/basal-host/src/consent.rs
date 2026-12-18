@@ -388,13 +388,50 @@ pub struct InstallAnswer {
     pub presence_verified: bool,
 }
 
+/// The vault's prepared, unsigned grant for one key: a `fleet-grant/v1`
+/// record and its one-row `grant-payload/v2` payload, carried on the install
+/// card byte for byte for the approving device to sign.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct VaultGrant {
+    pub record_b64url: String,
+    pub payload_b64url: String,
+}
+
+/// What an install card carries for one key. A forwarding vault answers with
+/// a statement for Approvals to show; a fleet-mode vault answers with a grant.
+/// Each serializes as the member Approvals reads on a `flow_install.secrets[]`
+/// entry: `statement_b64url` or `grant`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(untagged)]
+pub enum CarriedApproval {
+    Statement { statement_b64url: String },
+    Grant { grant: VaultGrant },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct PreparedStatement {
     pub request_id: String,
-    pub statement_b64url: String,
+    #[serde(flatten)]
+    pub carried: CarriedApproval,
+    /// For a statement, when its request expires; for a grant, the record's
+    /// `deliver_until_ms`.
     pub expires_at_ms: i64,
     #[serde(skip)]
     pub requires_entry_card: bool,
+}
+
+impl PreparedStatement {
+    /// The statement's bytes, or `None` for a grant.
+    pub fn statement_b64url(&self) -> Option<&str> {
+        match &self.carried {
+            CarriedApproval::Statement { statement_b64url } => Some(statement_b64url),
+            CarriedApproval::Grant { .. } => None,
+        }
+    }
+
+    pub fn is_grant(&self) -> bool {
+        matches!(self.carried, CarriedApproval::Grant { .. })
+    }
 }
 
 /// Core's synchronous disposition of an install request. A policy reply is
@@ -439,6 +476,16 @@ pub trait Consent: Send + Sync {
     fn supports_entry_statement_cards(&self, _provider: &str) -> bool {
         false
     }
+
+    /// Whether this provider can carry the vault's grants on install cards.
+    fn supports_flow_install_grants(&self, _provider: &str) -> bool {
+        false
+    }
+
+    /// Records the daemon's ID for this computer, which a vault grant's
+    /// holder must name. Until it is known, a grant cannot be checked and is
+    /// refused.
+    fn set_machine_id(&self, _machine_id: &str) {}
 
     fn prepare_install_statement(
         &self,

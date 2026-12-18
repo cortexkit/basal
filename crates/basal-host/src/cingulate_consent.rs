@@ -44,6 +44,14 @@ impl Consent for CingulateConsent {
         self.core.supports_entry_statement_cards(provider)
     }
 
+    fn supports_flow_install_grants(&self, provider: &str) -> bool {
+        self.core.supports_flow_install_grants(provider)
+    }
+
+    fn set_machine_id(&self, machine_id: &str) {
+        self.core.set_machine_id(machine_id);
+    }
+
     fn install_catalog(&self) -> Result<(String, Vec<serde_json::Value>), ConsentError> {
         self.core.install_catalog()
     }

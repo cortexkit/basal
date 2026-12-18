@@ -1731,8 +1731,13 @@ impl InstallFiler {
         let members = statements
             .iter()
             .map(|statement| {
+                // A grant names no vault member: its holder already names this
+                // computer, which the filer checked.
+                let Some(statement_b64url) = statement.statement_b64url() else {
+                    return Ok(None);
+                };
                 let member = URL_SAFE_NO_PAD
-                    .decode(&statement.statement_b64url)
+                    .decode(statement_b64url)
                     .ok()
                     .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
                     .and_then(|value| {
@@ -1758,13 +1763,21 @@ impl InstallFiler {
                 format!("this flow's keys live in two vaults ({}); keep its keys on one computer's vault, or split it into two flows", members.into_iter().collect::<Vec<_>>().join(", ")),
             ).with_detail(Some(json!({"retryable":false}))));
         }
-        if statements
+        let has_grants = statements.iter().any(PreparedStatement::is_grant);
+        let has_statements = statements.iter().any(|statement| !statement.is_grant());
+        // Approvals shows a card mixing grants and statements only to devices
+        // that can read both, so such a card needs entry-statement support too.
+        if (statements
             .iter()
             .any(|statement| statement.requires_entry_card)
+            || (has_grants && has_statements))
             && !self
                 .consent
                 .supports_entry_statement_cards(&attempt.provider)
         {
+            return Err(secret_card_unsupported());
+        }
+        if has_grants && !self.consent.supports_flow_install_grants(&attempt.provider) {
             return Err(secret_card_unsupported());
         }
         let fields: Value = serde_json::from_str(&attempt.card.card)
@@ -1773,7 +1786,7 @@ impl InstallFiler {
             .iter()
             .map(|s| card_render::SecretStatement {
                 request_id: &s.request_id,
-                statement_b64url: &s.statement_b64url,
+                carried: &s.carried,
             })
             .collect();
         let (audience_name, workspace_name_error) = match &manifest.audience {

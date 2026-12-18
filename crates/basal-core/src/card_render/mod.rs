@@ -112,12 +112,13 @@ impl Author<'_> {
     }
 }
 
-/// Secret statements already checked by the filer against this attempt. Their
-/// bytes must be passed on without re-encoding.
+/// Secret statements and grants already checked by the filer against this
+/// attempt. Their bytes must be passed on without re-encoding.
 #[derive(Serialize)]
 pub struct SecretStatement<'a> {
     pub request_id: &'a str,
-    pub statement_b64url: &'a str,
+    #[serde(flatten)]
+    pub carried: &'a basal_host::consent::CarriedApproval,
 }
 
 pub struct FlowDetails<'a> {

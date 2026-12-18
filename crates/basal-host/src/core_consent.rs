@@ -1,5 +1,7 @@
 //! Consent providers retain answers until basal has durably applied the page.
-use crate::consent::{InstallAnswer, InstallChoice, InstallKind, PreparedStatement};
+use crate::consent::{
+    CarriedApproval, InstallAnswer, InstallChoice, InstallKind, PreparedStatement,
+};
 use crate::transport::{Transport, WireError};
 use crate::{
     Consent, ConsentError, DecisionAnswer, DecisionCard, DecisionContext, DecisionKind,
@@ -18,6 +20,13 @@ pub const SCOPE_UNKNOWN: &str = "flow_install_scope_unknown";
 pub const SCOPE_ENDED: &str = "flow_install_scope_ended";
 
 fn vault_statement_error(failure: WireError, connected_provider: bool) -> ConsentError {
+    if let WireError::Refused { code, message } | WireError::RefusedDetails { code, message, .. } =
+        &failure
+        && code == crate::flow_grant::CLIENT_FEATURE_REQUIRED
+    {
+        tracing::info!(vault_message = %message, "vault requires flow install grants");
+        return grant_card_unsupported(Some(message.clone()).filter(|m| !m.is_empty()));
+    }
     let (code, message, detail) = match failure {
         WireError::Refused { code, message } => (code, Some(message), None),
         WireError::RefusedDetails {
@@ -59,6 +68,21 @@ fn provider_statement_code(code: String, retryable: bool) -> (String, bool) {
     match code.as_str() {
         "entry_choice_required" => ("secret_vault_choice_required".into(), false),
         _ => (code, retryable),
+    }
+}
+
+/// The vault answers this computer's key approvals with grants (it runs in
+/// fleet mode), but this install can't carry one: Approvals or the vault
+/// doesn't list the capability, so the request did not ask for grants.
+fn grant_card_unsupported(vault_message: Option<String>) -> ConsentError {
+    ConsentError::Secret {
+        code: SECRET_CARD_UNSUPPORTED.into(),
+        retryable: false,
+        vault_message: Some(vault_message.unwrap_or_else(|| {
+            "it answered with a signed grant, which Approvals can't carry on this install card yet"
+                .into()
+        })),
+        vault_detail: None,
     }
 }
 
@@ -808,10 +832,14 @@ pub struct CoreConsent {
     catalog: crate::subc_catalog::SubcCatalog,
     state: Arc<State>,
     polling: bool,
+    /// The daemon's ID for this computer, once known. A vault grant's holder
+    /// must name it.
+    machine_id: Mutex<Option<String>>,
 }
 impl CoreConsent {
     pub fn new(transport: Arc<dyn Transport>) -> Self {
         Self {
+            machine_id: Mutex::new(None),
             catalog: crate::subc_catalog::SubcCatalog::new(transport.clone()),
             state: Arc::new(State {
                 transport,
@@ -829,6 +857,17 @@ impl CoreConsent {
     }
     pub(crate) fn supports_card_no_answer(&self, provider: &str) -> bool {
         provider == "cingulate" && self.catalog.cached_provides(provider, "card-no-answer/v1")
+    }
+
+    /// Whether a key approval may ask the vault for a grant: Approvals must be
+    /// able to carry it on the install card, and the vault must accept the
+    /// `client_features` member that asks for it.
+    fn flow_install_grants(&self) -> bool {
+        self.supports_flow_install_grants("cingulate")
+            && self.catalog.cached_provides(
+                "claustrum",
+                crate::flow_grant::VAULT_FLOW_APPROVAL_CLIENT_FEATURES,
+            )
     }
 
     /// A decision card is about to be sent: start the poller if it is not
@@ -1140,6 +1179,18 @@ impl Consent for CoreConsent {
                 .cached_provides(provider, ENTRY_STATEMENT_CARDS)
     }
 
+    fn supports_flow_install_grants(&self, provider: &str) -> bool {
+        provider == "cingulate"
+            && self
+                .catalog
+                .cached_provides(provider, crate::flow_grant::FLOW_INSTALL_GRANTS_V1)
+    }
+
+    fn set_machine_id(&self, machine_id: &str) {
+        *self.machine_id.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some(machine_id.to_owned()).filter(|id| !id.is_empty());
+    }
+
     fn install_catalog(&self) -> Result<(String, Vec<Value>), ConsentError> {
         let catalog = self.state.transport.catalog().map_err(error)?;
         let modules = catalog["modules"]
@@ -1187,11 +1238,57 @@ impl Consent for CoreConsent {
         if let Some(methods) = secret.get("methods") {
             request["methods"] = methods.clone();
         }
+        let grants = self.flow_install_grants();
+        if grants {
+            request["client_features"] = json!([crate::flow_grant::FLOW_INSTALL_GRANTS_FEATURE]);
+        }
         let reply = self
             .state
             .transport
             .management("claustrum", "secret.request_flow_approval", request)
             .map_err(|error| vault_statement_error(error, connect_ref.is_some()))?;
+        if crate::flow_grant::is_grant_reply(&reply) {
+            if !grants {
+                tracing::warn!("vault sent a flow grant that was not asked for");
+                return Err(grant_card_unsupported(None));
+            }
+            let machine_id = self
+                .machine_id
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+                .ok_or_else(|| {
+                    ConsentError::Unavailable(
+                        "this computer's machine ID is not known yet, so the vault's grant can't be checked"
+                            .into(),
+                    )
+                })?;
+            let ask = crate::flow_grant::GrantAsk {
+                flow,
+                machine_id: &machine_id,
+                secret,
+                name,
+                credential: (field == "credential").then_some(key),
+                provider: (field == "provider").then_some(key),
+            };
+            let checked = crate::flow_grant::read(&reply, &ask).map_err(|reason| {
+                tracing::warn!(%reason, "vault flow grant does not match the request");
+                ConsentError::Secret {
+                    code: "secret_statement_mismatch".into(),
+                    retryable: false,
+                    vault_message: Some(format!("its grant does not match this install: {reason}")),
+                    vault_detail: None,
+                }
+            })?;
+            return Ok(PreparedStatement {
+                request_id: checked.request_id,
+                carried: CarriedApproval::Grant {
+                    grant: checked.grant,
+                },
+                expires_at_ms: checked.deliver_until_ms,
+                requires_entry_card: false,
+            });
+        }
         let statement_b64url = reply["statement_b64url"].as_str();
         let statement = statement_b64url.and_then(decode_flow_statement);
         let kind = statement
@@ -1295,7 +1392,9 @@ impl Consent for CoreConsent {
         }
         Ok(PreparedStatement {
             request_id: request_id.into(),
-            statement_b64url: statement_b64url.into(),
+            carried: CarriedApproval::Statement {
+                statement_b64url: statement_b64url.into(),
+            },
             expires_at_ms,
             requires_entry_card: !legacy_flow_statement(kind),
         })
@@ -1309,17 +1408,27 @@ impl Consent for CoreConsent {
     ) -> Result<String, WireError> {
         // A stored request may be resent after the provider's capabilities
         // change. Check the original bytes without re-encoding them.
-        if !self.supports_entry_statement_cards(provider)
-            && request["flow_install"]["secrets"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|secret| {
-                    let statement = secret["statement_b64url"]
-                        .as_str()
-                        .and_then(decode_flow_statement);
-                    !legacy_flow_statement(statement.as_ref().and_then(|s| s["v"].as_str()))
-                })
+        let secrets = request["flow_install"]["secrets"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let has_grants = secrets.iter().any(|secret| secret.get("grant").is_some());
+        let has_statements = secrets
+            .iter()
+            .any(|secret| secret.get("statement_b64url").is_some());
+        let entry_statements = secrets.iter().any(|secret| {
+            secret.get("grant").is_none() && {
+                let statement = secret["statement_b64url"]
+                    .as_str()
+                    .and_then(decode_flow_statement);
+                !legacy_flow_statement(statement.as_ref().and_then(|s| s["v"].as_str()))
+            }
+        });
+        // Approvals shows a card mixing grants and statements only to devices
+        // that can read both, so such a card needs entry-statement support too.
+        let needs_entry_statements = entry_statements || (has_grants && has_statements);
+        if (needs_entry_statements && !self.supports_entry_statement_cards(provider))
+            || (has_grants && !self.supports_flow_install_grants(provider))
         {
             return Err(WireError::Refused {
                 code: SECRET_CARD_UNSUPPORTED.into(),
