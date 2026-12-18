@@ -1148,6 +1148,59 @@ fn final_package_versions_omit_persona_including_a_drift_held_reregister() {
 }
 
 #[test]
+fn a_card_approved_version_tells_the_persona_it_was_approved_by_card() {
+    let f = setup("persona-card-approved");
+    let id = "persona-card-approved";
+    let m = package(id);
+    let filed = f
+        .module
+        .handle(
+            &Caller::Core,
+            "package.register",
+            json!({"script":SCRIPT,"manifest":m.to_string()}),
+        )
+        .unwrap();
+    assert!(f.consent.decide(
+        filed["card_id"].as_str().unwrap(),
+        CardDecision::Approve,
+        "operator"
+    ));
+    // The version runs, but the persona did not approve it.
+    let expected = json!({"approved":false,"reason":"approved_by_card","grew":[],"card":"none"});
+    // The first register attaches the persona to the approved version; the
+    // repeat reads the stored binding back.
+    for attempt in ["attach", "repeat"] {
+        let reply = register_persona(&f, &m);
+        assert_eq!(reply["state"], "approved", "{attempt}: {reply}");
+        assert_eq!(reply["approval"], json!({"kind":"card"}), "{attempt}");
+        assert_eq!(reply["persona"], expected, "{attempt}");
+    }
+    let mut args = ensure_args(id);
+    args["persona"] = person();
+    let ensured = f
+        .module
+        .handle(&Caller::Core, "flow.instance.ensure", args)
+        .unwrap();
+    assert_eq!(ensured["persona"], expected);
+    // The reason is reported, not recorded: the binding itself keeps no
+    // reason, so readers of the stored binding (flow overview and details)
+    // are unchanged.
+    let stored: Option<String> = f
+        .module
+        .rt
+        .store()
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT reason FROM package_personas WHERE package=?1",
+                [id],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(stored, None);
+}
+
+#[test]
 fn ensure_attaches_to_an_imported_version_and_preserves_same_id_provenance() {
     let (f, catalog) = setup_ensure_catalog("persona-attach-import");
     let id = "persona-attach-import";
@@ -1178,7 +1231,7 @@ fn ensure_attaches_to_an_imported_version_and_preserves_same_id_provenance() {
     assert!(attached.get("approval").is_none());
     assert_eq!(
         attached["persona"],
-        json!({"approved":false,"reason":null,"grew":[],"card":"none"})
+        json!({"approved":false,"reason":"approved_by_import","grew":[],"card":"none"})
     );
     for (generation, field, value) in [
         (4, "source", json!({"kind":"agent","agent_id":OWNER})),

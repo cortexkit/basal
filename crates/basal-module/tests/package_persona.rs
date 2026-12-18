@@ -1,5 +1,6 @@
 mod common;
 
+use basal_host::CardDecision;
 use basal_module::caller::Caller;
 use common::{Fixture, Options, fixture, fixture_with_store};
 use serde_json::{Value, json};
@@ -265,9 +266,78 @@ fn persona_title_intake_validates_register_and_ensure() {
 
 #[test]
 fn package_persona_vectors_match_real_dispatch_and_sha256sums() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/package-persona-v1");
+    check_vectors("package-persona-v1", exchanges());
+}
+
+/// A version approved by its own card, then bound to a persona, next to a
+/// version the persona approves.
+fn approved_by_exchanges() -> BTreeMap<&'static str, Value> {
+    let f = fixture_with_store("package-persona-approved-by", Options::default(), |store| {
+        // Pin the random install IDs, as in `exchanges`.
+        store
+            .write(|tx| {
+                tx.execute_batch(
+                    "CREATE TRIGGER vector_package_install_id AFTER INSERT ON package_approvals BEGIN
+                         UPDATE package_approvals SET install_id=printf('%032x', NEW.rowid)
+                         WHERE rowid=NEW.rowid;
+                     END;",
+                )?;
+                Ok(())
+            })
+            .map_err(|error| error.to_string())
+    });
+    let alfonso = persona("alfonso", "a", "prefrontal");
+    let mut exchanges = BTreeMap::new();
+
+    let capture = register(&f, &persona_manifest(), &alfonso);
+    assert_eq!(
+        capture["reply"]["approval"],
+        json!({"kind": "persona"}),
+        "{capture}"
+    );
+    assert_eq!(
+        capture["reply"]["persona"],
+        json!({"approved": true, "reason": null, "grew": [], "card": "none"})
+    );
+    exchanges.insert("register-persona-approved.json", capture);
+
+    let mut card_approved = persona_manifest();
+    card_approved["id"] = json!("persona-sample-card-approved");
+    let filed = exchange(
+        &f,
+        "package.register",
+        json!({"script": "return 1;", "manifest": card_approved.to_string()}),
+    );
+    let card = filed["reply"]["card_id"].as_str().unwrap();
+    assert!(f.consent.decide(card, CardDecision::Approve, "operator"));
+    let capture = register(&f, &card_approved, &alfonso);
+    assert_eq!(capture["reply"]["state"], "approved", "{capture}");
+    assert_eq!(
+        capture["reply"]["approval"],
+        json!({"kind": "card"}),
+        "{capture}"
+    );
+    assert_eq!(
+        capture["reply"]["persona"],
+        json!({"approved": false, "reason": "approved_by_card", "grew": [], "card": "none"})
+    );
+    exchanges.insert("register-card-approved.json", capture);
+    exchanges
+}
+
+#[test]
+fn package_persona_approved_by_vectors_match_real_dispatch_and_sha256sums() {
+    check_vectors("package-persona-v1.1", approved_by_exchanges());
+}
+
+fn check_vectors(folder: &str, exchanges: BTreeMap<&'static str, Value>) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors")
+        .join(folder);
     let write = std::env::var_os("BASAL_WRITE_VECTORS").is_some();
-    let exchanges = exchanges();
+    if write {
+        fs::create_dir_all(&dir).unwrap();
+    }
     let mut sums = String::new();
     for (name, capture) in &exchanges {
         let actual = serde_json::to_string_pretty(capture).unwrap() + "\n";

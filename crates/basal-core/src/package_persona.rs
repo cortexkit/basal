@@ -19,7 +19,24 @@ struct Existing {
     /// Whether this persona id already has a binding on the version. Its
     /// stored digest and source are not compared: a revised persona keeps it.
     bound: bool,
+    /// The reason recorded on this persona's binding, if any. `status.reason`
+    /// may instead carry a reason derived from how the version was approved;
+    /// that one is reported to the caller but never written to the binding.
+    stored_reason: Option<String>,
     status: PersonaStatus,
+}
+
+/// Why an approved version reports `approved: false` to a persona: the
+/// version runs, but something other than a persona approved it. The name
+/// follows the stored approval kind; a missing kind reads as `unknown`, as it
+/// does in install status replies.
+fn approved_by(kind: Option<&str>) -> &'static str {
+    match kind {
+        Some("card") => "approved_by_card",
+        Some("import") => "approved_by_import",
+        Some("policy") => "approved_by_policy",
+        _ => "approved_by_unknown",
+    }
 }
 
 fn existing(
@@ -30,30 +47,38 @@ fn existing(
 ) -> crate::Result<Option<Existing>> {
     let row = conn.query_row(
         "SELECT a.state,a.state='approved' AND a.approval_kind IS 'policy' AND a.approval_rule IS 'persona',
-                p.digest,p.source,p.reason,p.grew
+                p.digest,p.source,p.reason,p.grew,a.approval_kind
          FROM package_approvals a LEFT JOIN package_personas p
            ON p.package=a.package AND p.version=a.version AND p.persona_id=?3
          WHERE a.package=?1 AND a.version=?2",
         params![package, version, persona_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get::<_,Option<String>>(2)?, r.get::<_,Option<String>>(3)?,
-            r.get(4)?, r.get::<_,Option<String>>(5)?)),
+        |r| Ok((r.get::<_,String>(0)?, r.get::<_,bool>(1)?, r.get::<_,Option<String>>(2)?, r.get::<_,Option<String>>(3)?,
+            r.get::<_,Option<String>>(4)?, r.get::<_,Option<String>>(5)?, r.get::<_,Option<String>>(6)?)),
     ).optional()?;
-    row.map(|(state, approved, digest, source, reason, grew)| {
-        // Decoding still rejects a corrupt stored source.
-        let source: Option<PersonaSource> = decode_stored(source.as_deref())?;
-        let bound = digest.is_some() && source.is_some();
-        let status = PersonaStatus {
-            approved,
-            reason,
-            grew: decode_stored(grew.as_deref())?.unwrap_or_default(),
-            ..PersonaStatus::default()
-        };
-        Ok(Existing {
-            state,
-            bound,
-            status,
-        })
-    })
+    row.map(
+        |(state, approved, digest, source, stored_reason, grew, kind)| {
+            // Decoding still rejects a corrupt stored source.
+            let source: Option<PersonaSource> = decode_stored(source.as_deref())?;
+            let bound = digest.is_some() && source.is_some();
+            // A version approved some other way (for example by its own card)
+            // still runs, but the persona did not approve it, so `approved` stays
+            // false and the reason says why. A reason recorded on the binding wins.
+            let derived =
+                (state == "approved" && !approved).then(|| approved_by(kind.as_deref()).to_owned());
+            let status = PersonaStatus {
+                approved,
+                reason: stored_reason.clone().or(derived),
+                grew: decode_stored(grew.as_deref())?.unwrap_or_default(),
+                ..PersonaStatus::default()
+            };
+            Ok(Existing {
+                state,
+                bound,
+                stored_reason,
+                status,
+            })
+        },
+    )
     .transpose()
 }
 
@@ -297,6 +322,10 @@ pub(super) enum Transition {
     Existing(PersonaStatus),
     Attach {
         status: PersonaStatus,
+        /// The reason written to the new binding. It differs from
+        /// `status.reason` only when that reason was derived from how an
+        /// already-approved version was approved.
+        stored_reason: Option<String>,
         kinds: Option<OpKinds>,
         approve: bool,
     },
@@ -328,6 +357,7 @@ pub(super) fn transition(
         if row.state == "approved" {
             return Ok(Transition::Attach {
                 status: row.status,
+                stored_reason: row.stored_reason,
                 kinds: None,
                 approve: false,
             });
@@ -386,6 +416,7 @@ pub(super) fn transition(
             grew,
             ..PersonaStatus::default()
         },
+        stored_reason: reason.map(str::to_owned),
         kinds,
         approve: reason.is_none(),
     })
@@ -399,7 +430,7 @@ impl Transition {
         persona: &Persona,
         now: i64,
     ) -> crate::Result<Option<PersonaStatus>> {
-        let (status, kinds, approve) = match self {
+        let (status, stored_reason, kinds, approve) = match self {
             Self::Omit => return Ok(None),
             Self::Existing(status) => {
                 // Omission means the persona's declaration no longer has a
@@ -413,9 +444,10 @@ impl Transition {
             }
             Self::Attach {
                 status,
+                stored_reason,
                 kinds,
                 approve,
-            } => (status, kinds, approve),
+            } => (status, stored_reason, kinds, approve),
         };
         let kinds = kinds.map(|kinds| {
             let ops: Vec<_> = kinds
@@ -442,7 +474,7 @@ impl Transition {
             "INSERT INTO package_personas(package,version,persona_id,digest,source,op_kinds,reason,grew,title)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             params![manifest.id, manifest.version, persona.id, persona.digest,
-                serde_json::json!(persona.source).to_string(), kinds, status.reason, grew, persona.title],
+                serde_json::json!(persona.source).to_string(), kinds, stored_reason, grew, persona.title],
         )?;
         if approve {
             tx.execute(
