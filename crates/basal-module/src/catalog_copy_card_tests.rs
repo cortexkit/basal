@@ -483,6 +483,122 @@ fn catalog_ensure_template_defaults_records_copy_and_runs_at_bound_cron() {
     );
 }
 
+/// A catalog copy keeps its ensured values in `catalog_copies`, not in
+/// `template_instances`. Event admission must read them there: before, every
+/// notice failed this copy with `event.corrupt` and never admitted a run.
+#[test]
+fn catalog_template_copy_runs_its_schedule_and_admits_its_events() {
+    use basal_core::schedule::spec::with_system_zone_for_test;
+
+    let f = Fixture::new();
+    f.catalog.mock.set_event(
+        "plexus",
+        "pull_request_review",
+        1,
+        basal_host::EventDecl {
+            headers: vec!["repo".into()],
+            origin: basal_host::EventOrigin::External,
+            body: basal_host::EventBody::Inline,
+        },
+    );
+    let mut m = defaulted_cron_manifest(1);
+    m["trigger"]["events"] = json!([{"module":"plexus","name":"pull_request_review","version":1}]);
+    install(&f, m, "return 1;");
+    // Running the scheduled fire needs real workers and a published flow scope.
+    let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
+    let consent = Arc::new(CoreConsent::new(peer.clone()));
+    let f = reopen(f, consent, Arc::new(RevokeHost::default()), true);
+    let authority: Arc<dyn Transport> = peer.clone();
+    f.module.rt.start_flow_scope_authority(&authority);
+    let mut publisher = basal_core::flow_scope::ScopePublisher::default();
+    let ensured = with_system_zone_for_test(Some("America/New_York"), || {
+        ensure(&f.module, ensure_params(1))
+    })
+    .unwrap();
+    assert_eq!(ensured["approval"], json!({"kind":"catalog_install"}));
+    assert_eq!(count(&f.module, "template_instances"), 0);
+    assert!(!publisher.reconcile(&f.module.rt, peer.as_ref()));
+    let flow = ensured["flow_id"].as_str().unwrap();
+
+    let at = |text: &str| text.parse::<jiff::Timestamp>().unwrap();
+    let scheduled: Vec<String> = f
+        .module
+        .rt
+        .scheduler()
+        .unwrap()
+        .tick_at(at("1970-01-01T14:00:00Z"))
+        .unwrap()
+        .new_runs()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(scheduled.len(), 1);
+    // The engine starts a run only once the runtime clock reaches its fire.
+    f.module
+        .rt
+        .config()
+        .clock
+        .set(at("1970-01-01T14:00:00Z").as_millisecond());
+    f.module.engine.run_until_idle(50).unwrap();
+    let run = f.module.rt.run(&scheduled[0]).unwrap();
+    // Activation binds the schedule's placeholders from the run's frozen
+    // values, so success also shows admission froze the copy's values.
+    assert_eq!(run.result.as_deref(), Some("1"), "{run:?}");
+
+    let first_approved: i64 = f
+        .module
+        .rt
+        .store()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT first_approved_at FROM flows WHERE flow_id=?1",
+                [flow],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    let notice = |subject: &str, key: char| basal_core::events::Notice {
+        subject: subject.into(),
+        event_key: key.to_string().repeat(64),
+        digest: "0".repeat(64),
+        headers: [("repo".to_owned(), "owner/repo".to_owned())].into(),
+        published_at_ms: first_approved,
+    };
+    let unrelated = f
+        .module
+        .rt
+        .admit_events(&[notice("ck.account.event.subc.activity.v1", 'a')])
+        .unwrap();
+    assert_eq!(unrelated.matched, 0);
+    let subscribed = f
+        .module
+        .rt
+        .admit_events(&[notice(
+            "ck.account.event.plexus.pull_request_review.v1",
+            'b',
+        )])
+        .unwrap();
+    assert_eq!((subscribed.matched, subscribed.admitted), (1, 1));
+    assert_eq!(
+        f.module
+            .rt
+            .store()
+            .read(|c| Ok(c.query_row(
+                "SELECT COUNT(*) FROM audit WHERE action='event.corrupt'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?))
+            .unwrap(),
+        0
+    );
+    assert!(
+        f.module
+            .rt
+            .has_enabled_event_subscription("plexus", "pull_request_review")
+            .unwrap()
+    );
+}
+
 #[test]
 fn catalog_ensure_template_defaults_refuses_missing_defaults() {
     let f = Fixture::new();

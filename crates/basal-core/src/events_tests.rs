@@ -254,6 +254,103 @@ fn event_admission_reuses_parsed_approved_manifest() {
     assert_eq!(f.rt.admit_events(&[notice(1)]).unwrap().duplicate, 1);
     assert_eq!(parses(), 1);
 }
+
+/// Instantiate a registered template for an agent, then delete its stored
+/// values so reading its effective manifest fails for that flow alone.
+fn template_without_values(f: &Fixture, manifest: serde_json::Value, params: serde_json::Value) {
+    let owner = "agent_47120287c700722b";
+    f.catalog.add_named_agent(owner, "Owner");
+    let id = manifest["id"].as_str().unwrap().to_owned();
+    f.rt.register_approved_package_fixture("return 1;", &manifest.to_string())
+        .unwrap();
+    let flow = f.rt.instantiate(&id, 1, owner, &params, "1h").unwrap()["flow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    f.rt.store()
+        .write(|tx| {
+            tx.execute(
+                "DELETE FROM template_event_outbox WHERE flow_id=?1",
+                [&flow],
+            )?;
+            tx.execute("DELETE FROM template_instances WHERE flow_id=?1", [&flow])?;
+            Ok(())
+        })
+        .unwrap();
+    let enabled = f.rt.store().read(|c| {
+        Ok(
+            c.query_row("SELECT state FROM flows WHERE flow_id=?1", [&flow], |r| {
+                r.get::<_, String>(0)
+            })?,
+        )
+    });
+    assert_eq!(enabled.unwrap(), "enabled");
+}
+
+fn corrupt_audits(f: &Fixture) -> i64 {
+    f.rt.store()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM audit WHERE action='event.corrupt'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap()
+}
+
+#[test]
+fn event_admission_skips_schedule_only_flows_before_reading_their_parameters() {
+    let f = Fixture::new(60);
+    template_without_values(
+        &f,
+        json!({"id":"timer","version":1,"purpose":"Run on a timer",
+            "explanation":"Exercises a parameterised schedule for a test, without additional effects.",
+            "trigger":{"schedule":{"cron":"$params.at"}},
+            "params":{"at":{"type":"cron","max_per_day":1}},
+            "template":{"max_per_agent":1,"max_lifetime":"1d"}}),
+        json!({"at":"0 9 * * 1-5"}),
+    );
+    f.approve("flow");
+    let report = f.rt.admit_events(&[notice(1)]).unwrap();
+    assert_eq!(report.admitted, 1);
+    assert_eq!(corrupt_audits(&f), 0);
+}
+
+#[test]
+fn event_subscription_lookup_skips_an_unreadable_flow_and_warns_once() {
+    let f = Fixture::new(60);
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&f.request("watch").manifest).unwrap();
+    manifest["params"] = json!({"repo":{"type":"string","max_bytes":4096}});
+    manifest["template"] = json!({"max_per_agent":10,"max_lifetime":"1d"});
+    manifest["trigger"]["events"][0]["match"] = json!({"repo":"$params.repo"});
+    template_without_values(&f, manifest, json!({"repo":"owner/repo"}));
+    f.approve("flow");
+    let logs = CapturedLogs::default();
+    assert!(
+        f.rt.has_enabled_event_subscription("plexus", "github_pr_changed")
+            .unwrap()
+    );
+    assert!(
+        !f.rt
+            .has_enabled_event_subscription("subc", "activity")
+            .unwrap()
+    );
+    assert!(
+        !f.rt
+            .has_enabled_event_subscription("broca", "route_fact")
+            .unwrap()
+    );
+    let events = logs.0.lock().unwrap();
+    let skipped: Vec<_> = events
+        .iter()
+        .filter(|(_, fields)| fields.contains("event subscriptions cannot be read"))
+        .collect();
+    assert_eq!(skipped.len(), 1, "{events:?}");
+    assert_eq!(skipped[0].0, tracing::Level::WARN);
+    assert!(skipped[0].1.contains("flow_id=watch_"), "{skipped:?}");
+}
 fn reply() -> serde_json::Value {
     json!({"result":{"body":BODY,"digest":notice(0).digest,"event_key":notice(0).event_key,"event_name":"github_pr_changed"}})
 }

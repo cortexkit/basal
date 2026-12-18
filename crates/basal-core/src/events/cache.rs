@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -11,7 +11,12 @@ const SUBSCRIPTION_BOUND: usize = 512;
 const MANIFEST_BOUND: usize = 256;
 
 #[derive(Default)]
-pub(crate) struct SubscriptionDiagnostics(Mutex<HashMap<(String, String), CachedSubscription>>);
+pub(crate) struct SubscriptionDiagnostics(
+    Mutex<HashMap<(String, String), CachedSubscription>>,
+    // Flows whose subscriptions could not be read, so each is reported once
+    // per process however many lookups skip it.
+    Mutex<HashSet<String>>,
+);
 
 struct CachedSubscription {
     read_at: Instant,
@@ -38,6 +43,18 @@ impl SubscriptionDiagnostics {
                 subscribed,
             },
         );
+    }
+
+    /// Whether this is the first time the process skips `flow` in a lookup.
+    pub(super) fn first_skip(&self, flow: &str) -> bool {
+        let mut skipped = lock(&self.1);
+        if skipped.contains(flow) {
+            return false;
+        }
+        if skipped.len() == SUBSCRIPTION_BOUND {
+            skipped.clear();
+        }
+        skipped.insert(flow.to_owned())
     }
 }
 

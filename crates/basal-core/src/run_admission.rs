@@ -222,12 +222,19 @@ impl RunAdmission {
             code_hash: grant.code_hash,
             snapshot_id: snapshot,
         };
+        // Catalog and package copies keep their ensured values outside
+        // template_instances. Ensuring refuses parameters that bind a grant
+        // root, so a copy's guard list is always empty.
         let (self_input, params_input, grant_guards, incarnation, end_instance):
             (Option<String>, Option<String>, Option<String>, Option<i64>, bool) = tx.prepare_cached(
             "SELECT CASE WHEN f.package IS NOT NULL THEN json_object('agent_id',f.owner) END,
-             i.params,i.grant_guards,i.incarnation,
+             COALESCE(i.params, CASE WHEN json_type(?2,'$.params') IS NOT NULL THEN COALESCE(c.params,f.params) END),
+             CASE WHEN i.flow_id IS NOT NULL THEN i.grant_guards
+                  WHEN json_type(?2,'$.params') IS NOT NULL AND COALESCE(c.params,f.params) IS NOT NULL THEN '[]' END,
+             i.incarnation,
                  CASE WHEN i.flow_id IS NOT NULL AND ?3!='created' AND json_type(?2,'$.trigger.schedule.at')='text' THEN 1 ELSE 0 END
-                  FROM flows f LEFT JOIN template_instances i ON i.flow_id=f.flow_id WHERE f.flow_id=?1",
+                  FROM flows f LEFT JOIN template_instances i ON i.flow_id=f.flow_id
+                  LEFT JOIN catalog_copies c ON c.flow_id=f.flow_id WHERE f.flow_id=?1",
               )?.query_row(
                  params![flow, spec.manifest, kind], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?;
@@ -375,8 +382,13 @@ impl RunAdmission {
         let Some(approved) = install::approved(tx, flow)? else {
             return Ok(());
         };
-        let manifest =
-            events::effective_manifest(tx, &self.store.event_manifests, &approved, flow)?;
+        // A flow without an event trigger never matches; skipping it here also
+        // keeps an unrelated problem with its parameters out of every event.
+        let Some(manifest) =
+            events::event_manifest(tx, &self.store.event_manifests, &approved, flow)?
+        else {
+            return Ok(());
+        };
         match events::matches(&manifest, notice, flow)? {
             HeaderMatch::Unrelated => return Ok(()),
             HeaderMatch::Filtered => {
