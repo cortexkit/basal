@@ -14,10 +14,64 @@ use cortexkit_role_tool_display::{
 };
 use cortexkit_role_tool_provider::call::ToolCallRequest;
 use cortexkit_role_tool_provider::views::{
-    ViewEntry, ViewManifest, ViewTool, ViewsReply, ViewsRequest,
+    Summary, SummaryCase, SummaryWhat, SummaryWhen, ViewEntry, ViewManifest, ViewTool, ViewsReply,
+    ViewsRequest,
 };
 use serde_json::{Map, Value, json};
 use subc_protocol::{ErrorBody, Principal};
+
+/// The view revision that carries the summary words. Views served before had
+/// revision 0 and no words; the contract lets words change only with a higher
+/// revision, so a display server that kept the old view replaces it, and the
+/// schema pins stay the same.
+const SUMMARY_REVISION: u64 = 1;
+
+/// One summary case with a noun, so a group reads "Ran 3 programs".
+fn counted(verb: &str, now: &str, one: &str, many: &str, kind: &str) -> SummaryCase {
+    let mut case = SummaryCase::new(verb, now);
+    case.one = Some(one.into());
+    case.many = Some(many.into());
+    case.kind = Some(kind.into());
+    case
+}
+
+/// The words for a codemode call: "Ran 3 programs" / "Running". Every outcome
+/// shares them; apps mark failed and held calls from the standard `outcome`.
+fn codemode_summary() -> Summary {
+    Summary::new(vec![counted(
+        "Ran", "Running", "program", "programs", "command",
+    )])
+}
+
+/// The words for a flow call, chosen by its recorded `action`. Reading the
+/// flows is housekeeping, a dry run previews one flow, and every action that
+/// changes a flow counts as an edit so the collapsed view never hides it.
+/// Calls on the same `flow_id` count once.
+fn flow_summary() -> Summary {
+    let mut checked = SummaryCase::new("Checked flows", "Checking flows");
+    checked.when = Some(SummaryWhen::new("action", json!(["list", "events"])));
+    checked.kind = Some("housekeeping".into());
+
+    let on_flow = |action: Value, verb: &str, now: &str, kind: &str| {
+        let mut case = counted(verb, now, "flow", "flows", kind);
+        case.when = Some(SummaryWhen::new("action", action));
+        case.same = Some("flow_id".into());
+        case.what = Some(SummaryWhat::new("flow_id", None));
+        case
+    };
+    Summary::new(vec![
+        checked,
+        on_flow(json!("dry_run"), "Previewed", "Previewing", "read"),
+        // `FlowFields::from_arguments` records these write actions. A future
+        // write action must be added here too, or its calls get no words.
+        on_flow(
+            json!(["install", "instantiate", "enable", "disable", "end"]),
+            "Changed",
+            "Changing",
+            "edit",
+        ),
+    ])
+}
 
 static VIEWS: LazyLock<BTreeMap<String, ViewManifest>> = LazyLock::new(|| {
     use FieldKind::{Boolean, Code, Id, Integer};
@@ -36,6 +90,7 @@ static VIEWS: LazyLock<BTreeMap<String, ViewManifest>> = LazyLock::new(|| {
                     ("held".into(), Boolean),
                 ]),
             ),
+            codemode_summary(),
         ),
         (
             crate::flow_tool::catalog_tool(),
@@ -51,10 +106,13 @@ static VIEWS: LazyLock<BTreeMap<String, ViewManifest>> = LazyLock::new(|| {
                     ("template".into(), Id),
                 ]),
             ),
+            flow_summary(),
         ),
     ];
-    for (current, history, record) in definitions {
+    for (current, history, record, summary) in definitions {
         record.validate().expect("static record schema");
+        // The contract forbids serving a view whose words fail this check.
+        summary.validate_for(&record).expect("static summary words");
         let historical = history.iter().map(|schema| {
             let schema = serde_json::from_str(schema).expect("shipped input schema");
             // Both tools shipped these older schemas under legacy semantics 1.
@@ -63,7 +121,10 @@ static VIEWS: LazyLock<BTreeMap<String, ViewManifest>> = LazyLock::new(|| {
         for tool in std::iter::once(ViewTool::from(&current)).chain(historical) {
             let pin = tool.schema_pin().expect("shipped tool definition");
             // An empty template keeps the default tool chip; the app can still join records.
-            let view = ViewManifest::new(record.clone(), vec![], json!({})).with_tool(tool);
+            let view = ViewManifest::new(record.clone(), vec![], json!({}))
+                .with_tool(tool)
+                .with_template_revision(SUMMARY_REVISION)
+                .with_summary(summary.clone());
             assert!(
                 views.insert(pin, view).is_none(),
                 "duplicate published view"

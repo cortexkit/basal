@@ -247,6 +247,48 @@ async fn tool_display_views_and_inline_records() {
         assert!(view.check_pin(pin).unwrap());
         assert!(view.reads.is_empty());
         assert_eq!(view.template, json!({}));
+        // Every pin, old ones included, carries the summary words at a higher
+        // revision than the wordless views served before, so a display server
+        // that kept one of those replaces it instead of seeing a conflict.
+        let summary = view.summary.as_ref().expect("view carries summary words");
+        summary.validate_for(&view.record_schema).unwrap();
+        assert_eq!(view.template_revision, 1);
+        let mut wordless = view.clone();
+        wordless.template_revision = 0;
+        wordless.summary = None;
+        assert_eq!(
+            view.compare_with_kept(&wordless),
+            cortexkit_role_tool_provider::views::ViewChange::NewerTemplate
+        );
+        let words = serde_json::to_value(summary).unwrap();
+        let expected = if view.tool.as_ref().unwrap().name == "codemode" {
+            json!([{"verb":"Ran","now":"Running","one":"program","many":"programs","kind":"command"}])
+        } else {
+            json!([
+                {"when":{"field":"action","is":["list","events"]},
+                 "verb":"Checked flows","now":"Checking flows","kind":"housekeeping"},
+                {"when":{"field":"action","is":"dry_run"},
+                 "verb":"Previewed","now":"Previewing","one":"flow","many":"flows",
+                 "same":"flow_id","kind":"read","what":{"field":"flow_id"}},
+                {"when":{"field":"action","is":["install","instantiate","enable","disable","end"]},
+                 "verb":"Changed","now":"Changing","one":"flow","many":"flows",
+                 "same":"flow_id","kind":"edit","what":{"field":"flow_id"}}
+            ])
+        };
+        assert_eq!(words, expected, "summary words for {pin}");
+        // Every action the pinned flow tool accepts gets words.
+        let tool = view.tool.as_ref().unwrap();
+        if let Some(actions) = tool.input_schema["properties"]["action"]["enum"].as_array() {
+            for action in actions {
+                assert!(
+                    words.as_array().unwrap().iter().any(|case| {
+                        let is = &case["when"]["is"];
+                        is == action || is.as_array().is_some_and(|is| is.contains(action))
+                    }),
+                    "flow action {action} has no summary words"
+                );
+            }
+        }
     }
     save_sample("tool-views.json", &reply);
 
