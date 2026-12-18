@@ -75,7 +75,9 @@ async fn reader_unsubscribed_inline_is_skipped_silently() {
     let logs = captured_logs();
     let server = Server::start().await;
     let (rt, _) = fixture(&server).await;
-    let subject = "ck.account.event.subc.activity.v3";
+    // Log capture is shared across this test binary, so use a subject no
+    // other test logs about.
+    let subject = "ck.account.event.subc.inline_skip_probe.v3";
     let js = async_nats::jetstream::new(server.bus.client());
     js.publish(subject, "inline payload".into())
         .await
