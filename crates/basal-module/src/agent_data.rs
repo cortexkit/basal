@@ -31,9 +31,10 @@
 //! a door call after its commit: a repeat finds the cut prepared without a
 //! reply and resumes the upload.
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use basal_core::agent_move::{self, ActivateRefusal, Cut, DecodeError, FORMAT, Local, STREAM_CAP};
 use basal_core::{CoreError, Runtime};
@@ -171,14 +172,30 @@ fn take_cause() -> Option<String> {
 /// Notes a peer failure's code: the refusal code it answered with, or why
 /// its outcome is unknown. Never its message, which is another module's text.
 fn note_wire_cause(error: &WireError) {
-    match error.refusal_code() {
-        Some(code) => note_cause(code),
-        None => note_cause(
-            error
-                .unknown_reason()
-                .map_or("never_sent", |reason| reason.as_str()),
-        ),
+    note_cause(wire_cause(error));
+}
+
+fn wire_cause(error: &WireError) -> &str {
+    error.refusal_code().unwrap_or_else(|| {
+        error
+            .unknown_reason()
+            .map_or("never_sent", |reason| reason.as_str())
+    })
+}
+
+fn waiting_read_failed(agent: &str, cause: &str, message: &str) -> Refusal {
+    // Keep the first failure visible without warning on every reconcile or
+    // reminder retry for the same agent, even if the peer's refusal changes.
+    static WARNED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+    let first = WARNED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(agent.to_owned());
+    if first {
+        tracing::warn!(target: "agent_move", agent, cause, "could not read waiting flow data status from Agents and Projects");
     }
+    note_cause(cause);
+    unavailable(message)
 }
 
 /// The kind of a store error, for the refusal's log line.
@@ -302,7 +319,7 @@ impl AgentData {
         self.door.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
-    fn waiting_for(&self, agent: &str) -> Result<WaitingForReply, Refusal> {
+    pub(crate) fn waiting_for(&self, agent: &str) -> Result<WaitingForReply, Refusal> {
         let reply = self
             .transport
             .management(
@@ -311,20 +328,32 @@ impl AgentData {
                 to_value(WaitingForRequest::new(agent)),
             )
             .map_err(|error| {
-                note_wire_cause(&error);
-                unavailable("could not read waiting flow data status from Agents and Projects")
+                waiting_read_failed(
+                    agent,
+                    wire_cause(&error),
+                    "could not read waiting flow data status from Agents and Projects",
+                )
             })?;
-        let status: WaitingForReply = serde_json::from_value(reply)
-            .map_err(|_| unavailable("Agents and Projects returned an invalid waiting status"))?;
+        let status: WaitingForReply = serde_json::from_value(reply).map_err(|_| {
+            waiting_read_failed(
+                agent,
+                "invalid_waiting_status",
+                "Agents and Projects returned an invalid waiting status",
+            )
+        })?;
         if status.agent_id != agent {
-            return Err(unavailable("the waiting status names a different agent"));
+            return Err(waiting_read_failed(
+                agent,
+                "wrong_waiting_agent",
+                "the waiting status names a different agent",
+            ));
         }
         Ok(status)
     }
 
-    /// An unanswered read cannot establish that it is safe to create or
-    /// export flows without the agent's waiting copy.
-    pub(crate) fn is_waiting(&self, agent: &str) -> bool {
+    /// With no answer, block export so it cannot replace the agent's
+    /// waiting data with an empty copy.
+    fn is_waiting(&self, agent: &str) -> bool {
         self.waiting_for(agent)
             .map_or(true, |status| status.waiting)
     }

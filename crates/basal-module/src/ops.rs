@@ -635,14 +635,18 @@ impl Module {
     }
 
     fn refuse_waiting(&self, agent: &str) -> Result<(), OpError> {
-        if self.agent_data.is_waiting(agent) {
-            return Err(OpError::new(
+        let error = match self.agent_data.waiting_for(agent) {
+            Ok(status) if !status.waiting => return Ok(()),
+            Ok(_) => OpError::new(
                 "agent_data_waiting",
                 format!("agent {agent}'s flows are not available here yet; retry later"),
-            )
-            .with_detail(Some(json!({"agent_id": agent, "retryable": true}))));
-        }
-        Ok(())
+            ),
+            Err(_) => OpError::new(
+                "agent_data_check_unavailable",
+                "Automations could not ask Agents and Projects whether this Fonso's automations are still arriving; retry later",
+            ),
+        };
+        Err(error.with_detail(Some(json!({"agent_id": agent, "retryable": true}))))
     }
 
     /// Refuses a change to `agent`'s flows while the agent is moving to

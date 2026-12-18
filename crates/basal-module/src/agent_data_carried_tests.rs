@@ -2,15 +2,21 @@ use super::*;
 
 /// A committed waiting row whose state can change between receiver steps.
 pub(super) struct WaitingPeer {
+    agent: &'static str,
     reply: Mutex<Result<Value, WireError>>,
     calls: Mutex<usize>,
 }
 
 impl WaitingPeer {
     pub(super) fn at(cut: &str) -> Arc<Self> {
+        Self::for_agent(AGENT, cut)
+    }
+
+    fn for_agent(agent: &'static str, cut: &str) -> Arc<Self> {
         Arc::new(Self {
+            agent,
             reply: Mutex::new(Ok(
-                json!({"agent_id": AGENT, "waiting": true, "cut_id": cut}),
+                json!({"agent_id": agent, "waiting": true, "cut_id": cut}),
             )),
             calls: Mutex::new(0),
         })
@@ -28,7 +34,7 @@ impl Transport for WaitingPeer {
 
     fn management(&self, module: &str, op: &str, params: Value) -> Result<Value, WireError> {
         assert_eq!((module, op), ("entorhinal", WAITING_FOR));
-        assert_eq!(params, json!({"agent_id": AGENT}));
+        assert_eq!(params, json!({"agent_id": self.agent}));
         basal_core::test_support::assert_not_in_store_write();
         *self.calls.lock().unwrap() += 1;
         self.reply.lock().unwrap().clone()
@@ -104,7 +110,7 @@ fn carried_late_rechecks_authority_and_replays_committed_replies() {
 }
 
 #[test]
-fn carried_waiting_refuses_source_and_per_agent_creation_even_without_an_answer() {
+fn carried_waiting_refuses_source_even_without_an_answer() {
     let door = FakeDoor::new();
     let waiting = WaitingPeer::at(CUT);
     let computer = Computer::with_transport("waiting-operations", &door, waiting.clone());
@@ -118,35 +124,111 @@ fn carried_waiting_refuses_source_and_per_agent_creation_even_without_an_answer(
             let result = computer.sample("source", op.method(), BACK);
             assert_eq!(code(result), RefusalCode::AgentDataWaiting);
         }
-        for (method, caller, params) in [
-            (
-                "flow.instance.ensure",
-                Caller::Core,
-                json!({"package":"p","version":1,"agent_id":AGENT,"generation":1}),
-            ),
-            (
-                "flow.instance.ensure",
-                Caller::Core,
-                json!({"package":"catalog-p","agent_id":AGENT,"generation":1}),
-            ),
-            (
-                "flow.instantiate",
-                computer.agent(),
-                json!({"template":"t","version":1,"params":{},"expires_in":"1h"}),
-            ),
-        ] {
-            let error = computer.module.handle(&caller, method, params).unwrap_err();
-            assert_eq!(error.code, "agent_data_waiting", "{method}");
-            assert_eq!(
-                error.detail,
-                Some(json!({"agent_id":AGENT,"retryable":true}))
-            );
-        }
     }
-    assert_eq!(*waiting.calls.lock().unwrap(), 15);
+    assert_eq!(*waiting.calls.lock().unwrap(), 6);
     assert!(door.calls().is_empty());
     assert!(computer.sql("SELECT flow_id FROM flows").is_empty());
     assert!(computer.sql("SELECT kind FROM agent_move_holds").is_empty());
+}
+
+fn assert_creation_refused(computer: &Computer, agent: &str, expected: &str, message: &str) {
+    for (method, caller, params) in [
+        (
+            "flow.instance.ensure",
+            Caller::Core,
+            json!({"package":"p","version":1,"agent_id":agent,"generation":1}),
+        ),
+        (
+            "flow.instance.ensure",
+            Caller::Core,
+            json!({"package":"catalog-p","agent_id":agent,"generation":1}),
+        ),
+        (
+            "flow.instantiate",
+            Caller::Agent {
+                agent_id: agent.into(),
+                scope_ref: "scope-1".into(),
+                scope_kind: subc_protocol::scope::ScopeKind::Head,
+            },
+            json!({"template":"t","version":1,"params":{},"expires_in":"1h"}),
+        ),
+    ] {
+        let error = computer.module.handle(&caller, method, params).unwrap_err();
+        assert_eq!(error.code, expected, "{method}");
+        assert!(
+            error.message.contains(message),
+            "{method}: {}",
+            error.message
+        );
+        assert_eq!(
+            error.detail,
+            Some(json!({"agent_id":agent,"retryable":true}))
+        );
+    }
+    assert!(computer.sql("SELECT flow_id FROM flows").is_empty());
+}
+
+#[test]
+fn carried_instance_creation_refuses_confirmed_waiting_data() {
+    let door = FakeDoor::new();
+    let computer = Computer::with_transport("confirmed-waiting", &door, WaitingPeer::at(CUT));
+    assert_creation_refused(
+        &computer,
+        AGENT,
+        "agent_data_waiting",
+        "not available here yet",
+    );
+}
+
+#[test]
+fn carried_instance_creation_refuses_unavailable_waiting_status() {
+    use basal_host::test_support::logs::CapturedLogs;
+
+    const OFFLINE: &str = "agent_0000000000000051";
+    const MALFORMED: &str = "agent_0000000000000052";
+    let door = FakeDoor::new();
+    let logs = CapturedLogs::new();
+    for (agent, reply, cause) in [
+        (
+            OFFLINE,
+            Err(WireError::Refused {
+                code: "fixture_busy".into(),
+                message: "fixture peer refusal text".into(),
+            }),
+            "fixture_busy",
+        ),
+        (
+            MALFORMED,
+            Ok(json!({"agent_id":MALFORMED,"waiting":true})),
+            "invalid_waiting_status",
+        ),
+    ] {
+        let waiting = WaitingPeer::for_agent(agent, CUT);
+        waiting.answer(reply);
+        for tag in ["unavailable-waiting", "unavailable-waiting-reopened"] {
+            let computer = Computer::with_transport(tag, &door, waiting.clone());
+            assert_creation_refused(
+                &computer,
+                agent,
+                "agent_data_check_unavailable",
+                "could not ask Agents and Projects",
+            );
+        }
+        let events = logs.0.lock().unwrap();
+        let warnings: Vec<_> = events
+            .iter()
+            .filter(|(level, fields)| {
+                *level == tracing::Level::WARN && fields.contains(&format!("agent={agent:?}"))
+            })
+            .collect();
+        assert_eq!(
+            warnings.len(),
+            1,
+            "expected one warning for {agent}: {warnings:?}"
+        );
+        assert!(warnings[0].1.contains(&format!("cause={cause:?}")));
+        assert!(!warnings[0].1.contains("fixture peer refusal text"));
+    }
 }
 
 #[test]
