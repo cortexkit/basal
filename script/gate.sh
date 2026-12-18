@@ -160,11 +160,11 @@ remote_lane() {
             echo 'NOTE visible-proc enforcement is CI-only: MOTOR hides other processes in /proc'
             unix_tests linux
             if rustup toolchain list | grep -q '^1\.89\.0[- ]'; then
-                run rustc +1.89.0 --version
-                run cargo +1.89.0 check --workspace --all-targets --locked
-                run cargo +1.89.0 check --workspace --all-targets --locked --features basal-module/rig-kill-hook
+                run rustc +1.91.0 --version
+                run cargo +1.91.0 check --workspace --all-targets --locked
+                run cargo +1.91.0 check --workspace --all-targets --locked --features basal-module/rig-kill-hook
             else
-                echo 'SKIP minimum-rust: Rust 1.89.0 is not provisioned; MOTOR rustup homes are read-only'
+                echo 'SKIP minimum-rust: Rust 1.91.0 is not provisioned; MOTOR rustup homes are read-only'
             fi
             ;;
         macos)
@@ -286,7 +286,7 @@ if [[ $print_plan == yes ]]; then
     echo 'script/gate.sh --clean-tools'
     echo '# SKIP native linux-arm64/trace and second Windows image: no MOTOR selector'
     echo '# Windows locked Git dependencies are bundled from the top-level checkout; fetch errors fail normally.'
-    echo '# minimum-rust runs on Linux only if Rust 1.89.0 is already provisioned; otherwise an explicit skip is logged.'
+    echo '# minimum-rust runs on Linux only if Rust 1.91.0 is already provisioned; otherwise an explicit skip is logged.'
     exit
 fi
 for tool in ck rustfmt shellcheck gitleaks; do
