@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 #[path = "../examples/catalog-packages/generate.rs"]
 mod generate;
-use generate::{REPO_URL, generate, revision, root};
+use generate::{REPO_URL, generate_from_worktree, root};
 
 struct Scratch(PathBuf);
 
@@ -133,9 +133,9 @@ fn catalog_packages_match_basal_intake() {
     let out = scratch.0.join("out");
     let again = scratch.0.join("again");
     let root = root();
-    let rev = revision(&root).unwrap();
-    generate(&root, &rev, &out).unwrap();
-    generate(&root, &rev, &again).unwrap();
+    let rev = "0123456789abcdef0123456789abcdef01234567";
+    generate_from_worktree(&root, rev, &out).unwrap();
+    generate_from_worktree(&root, rev, &again).unwrap();
 
     let rt = Runtime::new(
         Arc::new(Store::open(scratch.0.join("basal.db"), Durability::throwaway()).unwrap()),
