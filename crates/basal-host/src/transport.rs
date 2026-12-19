@@ -212,7 +212,8 @@ pub trait Transport: Send + Sync {
     /// daemon reports it disabled and does not expect it back. A module
     /// stopped for an update or a restart is not turned off. Any doubt,
     /// including a failed read, answers false, so callers keep treating the
-    /// module as only temporarily unavailable.
+    /// module as only temporarily unavailable. The catalog check consults it
+    /// only for flows with no version installed on this computer.
     fn module_turned_off(&self, _module: &str) -> bool {
         false
     }

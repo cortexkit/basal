@@ -374,6 +374,20 @@ impl Runtime {
         self.prepare_catalog_root_inner(root, true)
     }
 
+    /// Whether any version of a catalog package is installed on this
+    /// computer, matched by its Basal id `package` or its catalog name
+    /// `item_id`.
+    pub fn catalog_package_installed(&self, package: &str, item_id: &str) -> Result<bool, Error> {
+        Ok(self.store().read(|conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM catalog_installs
+                 WHERE installed=1 AND (package=?1 OR item_id=?2))",
+                params![package, item_id],
+                |row| row.get(0),
+            )?)
+        })?)
+    }
+
     fn prepare_catalog_root_inner(
         &self,
         root: Root,

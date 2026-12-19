@@ -294,13 +294,22 @@ impl Module {
             let (root, script_member) =
                 package.fetch(self.flow_transport.as_ref(), String::new())?;
             if !prefetch
+                && !present
                 && skip_module_off
+                && !self
+                    .rt
+                    .catalog_package_installed(&root.package, &root.item_id)
+                    .map_err(|error| core_failure(&package.name, error))?
                 && let Some(module) = self.turned_off_module(&root.manifest)
             {
                 // Validating this flow would wait on a module the operator
                 // turned off, and the caller retries a failed check forever.
                 // The caller leaves a skipped package out of this computer's
-                // install target and asks again on its next build.
+                // install target and asks again on its next build. So only a
+                // package with no version installed here is skipped: leaving
+                // an installed flow or an update of one out of the target
+                // would uninstall it. The store is read before the module
+                // probe, which goes to the daemon.
                 if !skipped_names.insert(package.name.clone()) {
                     return Err(content(
                         &package.name,

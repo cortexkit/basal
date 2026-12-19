@@ -2032,6 +2032,41 @@ fn catalog_consumer_check_skips_a_flow_whose_module_is_turned_off_and_reviews_th
 }
 
 #[test]
+fn catalog_consumer_check_never_skips_a_present_flow_at_its_installed_bytes() {
+    let f = Fixture::new();
+    let mut present = f.version(NAME, "1.0.0", plexus_ops_manifest(), "return 1;");
+    f.generation(1, vec![present.clone()]);
+    f.apply().unwrap();
+    present["status"] = json!("present");
+    let before = check_with_skips(&f, std::slice::from_ref(&present), None).unwrap();
+    assert_eq!(before["ok"], true, "{before}");
+
+    turn_off(&f, "plexus");
+    let added = f.version(SECOND, "1.0.0", plexus_ops_manifest(), "return 2;");
+    let reply = check_with_skips(&f, &[present, added], Some(json!(["module_off"]))).unwrap();
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["skipped"], json!([module_off(SECOND, "plexus")]));
+    assert_eq!(reply["flows"], before["flows"]);
+    assert_eq!(reply["card_section"], before["card_section"]);
+    assert_eq!(reply["card_facts"], before["card_facts"]);
+}
+
+#[test]
+fn catalog_consumer_check_never_skips_an_update_of_an_installed_flow() {
+    let f = Fixture::new();
+    let installed = f.version(NAME, "1.0.0", plexus_ops_manifest(), "return 1;");
+    f.generation(1, vec![installed]);
+    f.apply().unwrap();
+
+    turn_off(&f, "plexus");
+    let mut newer = plexus_ops_manifest();
+    newer["version"] = json!(2);
+    let update = f.version(NAME, "2.0.0", newer, "return 2;");
+    let error = check_with_skips(&f, &[update], Some(json!(["module_off"]))).unwrap_err();
+    assert_eq!(error.code, "catalog_unavailable", "{error:?}");
+}
+
+#[test]
 fn catalog_consumer_check_without_the_module_off_skip_code_stays_unavailable() {
     let f = Fixture::new();
     turn_off(&f, "plexus");
