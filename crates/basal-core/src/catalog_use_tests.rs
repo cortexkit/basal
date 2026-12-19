@@ -289,8 +289,10 @@ fn queued_revisions_are_sent_in_order_across_reopen() {
             Ok(())
         }
     });
+    // Alice's set is superseded by her clear, and Bob's set by the clear
+    // queued while Alice's call is in flight, so neither set is sent.
     assert!(sender.step().unwrap());
-    assert_eq!(state(&store), (4, 0, false, 3));
+    assert_eq!(state(&store), (4, 0, false, 2));
     drop(store);
 
     let store = f.open();
@@ -298,14 +300,162 @@ fn queued_revisions_are_sent_in_order_across_reopen() {
     assert_order(
         &index,
         &[
-            (COMPUTER, 1, "set"),
             (COMPUTER, 2, "clear"),
-            (COMPUTER, 3, "set"),
             (COMPUTER, 4, "clear"),
             (COMPUTER, 4, "sync"),
         ],
     );
     assert_eq!(state(&store), (4, 4, false, 0));
+}
+
+/// The calls the sender made, without the final inventory sync.
+fn mutations(index: &Index) -> Vec<(i64, &'static str)> {
+    index
+        .take_calls()
+        .iter()
+        .map(identity)
+        .filter(|(_, _, call)| *call != "sync")
+        .map(|(_, rev, call)| (rev, call))
+        .collect()
+}
+
+#[test]
+fn alternating_changes_to_one_copy_send_only_its_newest_call() {
+    let f = Fixture::new("one-copy-churn");
+    let store = f.open();
+    install(&store);
+    let index = local_index();
+    let mut sender = Sender::new(&store, &index, COMPUTER);
+    for round in 0..9 {
+        let change = if round % 2 == 0 {
+            Change::Set
+        } else {
+            Change::Clear
+        };
+        use_change(&store, "alice", change);
+    }
+    assert_eq!(state(&store), (9, 0, false, 9));
+    assert!(sender.step().unwrap());
+    assert_order(&index, &[(COMPUTER, 9, "set")]);
+    assert_eq!(state(&store), (9, 0, false, 0));
+    assert!(index.contains(ITEM, "alice"));
+    while sender.step().unwrap() {}
+    assert_order(&index, &[(COMPUTER, 9, "sync")]);
+    assert!(index.contains(ITEM, "alice"));
+}
+
+#[test]
+fn coalescing_keeps_copies_independent_and_in_revision_order() {
+    let f = Fixture::new("two-copies");
+    let store = f.open();
+    install(&store);
+    let index = local_index();
+    let mut sender = Sender::new(&store, &index, COMPUTER);
+    use_change(&store, "alice", Change::Set);
+    use_change(&store, "bob", Change::Set);
+    use_change(&store, "alice", Change::Clear);
+    use_change(&store, "alice", Change::Set);
+    use_change(&store, "bob", Change::Clear);
+    assert!(sender.step().unwrap());
+    assert_eq!(state(&store), (5, 0, false, 1));
+    assert!(sender.step().unwrap());
+    assert_eq!(state(&store), (5, 0, false, 0));
+    assert_eq!(mutations(&index), [(4, "set"), (5, "clear")]);
+    assert!(index.contains(ITEM, "alice"));
+    assert!(!index.contains(ITEM, "bob"));
+}
+
+#[test]
+fn calls_queued_while_a_copy_is_in_flight_follow_it_coalesced() {
+    let f = Fixture::new("in-flight-copy");
+    let store = f.open();
+    install(&store);
+    let index = local_index();
+    let mut sender = Sender::new(&store, &index, COMPUTER);
+    use_change(&store, "alice", Change::Set);
+    index.before({
+        let store = store.clone();
+        move |call| {
+            assert_eq!(identity(call), (COMPUTER, 1, "set"));
+            use_change(&store, "alice", Change::Clear);
+            use_change(&store, "alice", Change::Set);
+            use_change(&store, "alice", Change::Clear);
+            Ok(())
+        }
+    });
+    // The in-flight set completes as before. Its three successors leave no
+    // revision gap, so the sender does not mistake them for a refresh request.
+    assert!(sender.step().unwrap());
+    assert_eq!(state(&store), (4, 0, false, 3));
+    assert!(index.contains(ITEM, "alice"));
+    assert!(sender.step().unwrap());
+    assert_eq!(state(&store), (4, 0, false, 0));
+    assert_order(&index, &[(COMPUTER, 1, "set"), (COMPUTER, 4, "clear")]);
+    assert!(!index.contains(ITEM, "alice"));
+    while sender.step().unwrap() {}
+    assert_order(&index, &[(COMPUTER, 4, "sync")]);
+}
+
+#[test]
+fn restart_collapses_a_churned_backlog_to_each_copys_newest_call() {
+    const COPIES: usize = 74;
+    const ROUNDS: usize = 170;
+    let f = Fixture::new("backlog");
+    let store = f.open();
+    install(&store);
+    let index = local_index();
+    let agents: Vec<String> = (0..COPIES).map(|copy| format!("agent-{copy:02}")).collect();
+    for agent in &agents {
+        index.reside(COMPUTER, agent);
+    }
+    // Queue the churn in one transaction. The last round touches the copies in
+    // reverse order, so revision order differs from copy order.
+    let mut newest = BTreeMap::new();
+    store
+        .write(|tx| {
+            for round in 0..=ROUNDS {
+                for copy in 0..COPIES {
+                    let copy = if round == ROUNDS {
+                        COPIES - 1 - copy
+                    } else {
+                        copy
+                    };
+                    let (change, call) = if (round + copy) % 2 == 0 {
+                        (Change::Set, "set")
+                    } else {
+                        (Change::Clear, "clear")
+                    };
+                    let agent = &agents[copy];
+                    let rev = append(tx, change, agent, PACKAGE, agent)?;
+                    newest.insert(agent.clone(), (rev, call));
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    let queued = (COPIES * (ROUNDS + 1)) as i64;
+    assert_eq!(state(&store), (queued, 0, false, queued));
+    drop(store);
+
+    let store = f.open();
+    let mut sender = Sender::new(&store, &index, COMPUTER);
+    let started = Instant::now();
+    assert!(sender.step().unwrap());
+    eprintln!(
+        "first claim over {queued} queued calls took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(state(&store), (queued, 0, false, COPIES as i64 - 1));
+    while state(&store).3 > 0 {
+        assert!(sender.step().unwrap());
+        assert!(!state(&store).2, "a coalesced row must not force a sync");
+    }
+    let mut expected: Vec<_> = newest.values().copied().collect();
+    expected.sort();
+    assert_eq!(mutations(&index), expected);
+    for (copy, agent) in agents.iter().enumerate() {
+        assert_eq!(index.contains(ITEM, agent), copy % 2 == 0, "{agent}");
+    }
 }
 
 #[test]
@@ -513,9 +663,11 @@ fn residence_move_keeps_the_destination_set_after_a_higher_revision_source_clear
         .unwrap();
     let index = local_index();
     let mut source = Sender::new(&store, &index, COMPUTER);
+    // Send each change before queueing the next, so the clear does not
+    // supersede the set while both are queued.
     use_change(&store, "alice", Change::Set);
-    use_change(&store, "alice", Change::Clear);
     assert!(source.step().unwrap());
+    use_change(&store, "alice", Change::Clear);
     assert!(source.step().unwrap());
     let old = assert_order(&index, &[(COMPUTER, 899, "set"), (COMPUTER, 900, "clear")]);
     assert!(!index.contains(ITEM, "alice"));

@@ -235,11 +235,8 @@ fn catalog_index_clears_on_turn_off_move_out_and_detach_and_refreshes_after_move
     let staged = cut(rt, CUT);
     leave(rt, CUT);
     index.drain(rt.store(), "source");
-    expect(&[
-        ("source", 3, "set"),
-        ("source", 4, "clear"),
-        ("source", 4, "sync"),
-    ]);
+    // The clear queued by the move supersedes the approval's queued set.
+    expect(&[("source", 4, "clear"), ("source", 4, "sync")]);
     assert!(!index.contains("item-1", AGENT));
 
     let destination = runtime();
