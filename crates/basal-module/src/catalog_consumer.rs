@@ -347,11 +347,18 @@ impl Module {
         let mut sections = Vec::with_capacity(flows.len());
         let mut flow_views = Vec::with_capacity(flows.len());
         if !flows.is_empty() {
-            let (_, catalog) = self.consent.install_catalog().map_err(|e| {
+            let (_, mut catalog) = self.consent.install_catalog().map_err(|e| {
                 Failure::Read(WireError::Unreadable(format!(
                     "install card catalog unavailable: {e:?}"
                 )))
             })?;
+            for (prepared, ..) in &flows {
+                card_render::add_dynamic_tools(
+                    &mut catalog,
+                    &prepared.root().manifest,
+                    self.rt.catalog(),
+                );
+            }
             let mut seen = HashSet::with_capacity(flows.len());
             for (prepared, present, script_member) in &flows {
                 let root = prepared.root();

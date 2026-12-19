@@ -128,17 +128,8 @@ fn read_tool_catalog_with(
     mut send: impl FnMut(&str, Value) -> Result<Value, WireError>,
 ) -> Result<(CatalogAnswer, bool), WireError> {
     use cortexkit_role_tool_provider::catalog::CatalogRequest;
-    use cortexkit_role_tool_provider::describe::check_describe;
-    let describe = send("role.describe", json!({}))?;
-    check_describe(&describe)
-        .map_err(|problems| WireError::Unreadable(format!("role.describe: {problems:?}")))?;
-    let mut read = |request: &CatalogRequest| -> Result<CatalogAnswer, WireError> {
-        let request =
-            serde_json::to_value(request).map_err(|e| WireError::NeverSent(e.to_string()))?;
-        let answer = send("tool.catalog", request)?;
-        serde_json::from_value(answer)
-            .map_err(|e| WireError::Unreadable(format!("tool.catalog answer: {e}")))
-    };
+    describe_then(&mut send)?;
+    let mut read = |request: &CatalogRequest| catalog_read(&mut send, request);
     let mut request = CatalogRequest::new(Default::default());
     let mut answer = read(&request)?;
     let serves_preset =
@@ -153,6 +144,48 @@ fn read_tool_catalog_with(
         answer = read(&request)?;
     }
     Ok((answer, serves_preset))
+}
+
+/// Reads and checks the provider's `role.describe`, which must precede a
+/// `tool.catalog` read.
+fn describe_then(
+    send: &mut impl FnMut(&str, Value) -> Result<Value, WireError>,
+) -> Result<(), WireError> {
+    use cortexkit_role_tool_provider::describe::check_describe;
+    let describe = send("role.describe", json!({}))?;
+    check_describe(&describe)
+        .map(|_| ())
+        .map_err(|problems| WireError::Unreadable(format!("role.describe: {problems:?}")))
+}
+
+fn catalog_read(
+    send: &mut impl FnMut(&str, Value) -> Result<Value, WireError>,
+    request: &cortexkit_role_tool_provider::catalog::CatalogRequest,
+) -> Result<CatalogAnswer, WireError> {
+    let request = serde_json::to_value(request).map_err(|e| WireError::NeverSent(e.to_string()))?;
+    let answer = send("tool.catalog", request)?;
+    serde_json::from_value(answer)
+        .map_err(|e| WireError::Unreadable(format!("tool.catalog answer: {e}")))
+}
+
+/// Reads `module`'s `tool.catalog` answer for the `flow` preset on basal's
+/// own route: `role.describe`, then one `tool.catalog` naming the preset. A
+/// provider serving dynamic tools lists there the plugin tools flows may
+/// call, which its preset-less answer and its daemon manifest don't name.
+///
+/// Each request is bounded by the transport's call timeout. A failed call,
+/// an invalid description, or an answer that does not decode is an error.
+pub fn read_flow_preset_catalog(
+    transport: &dyn Transport,
+    module: &str,
+) -> Result<CatalogAnswer, WireError> {
+    let mut send =
+        |name: &str, arguments: Value| transport.tool(module, name, arguments, &role_call_key());
+    describe_then(&mut send)?;
+    let mut request =
+        cortexkit_role_tool_provider::catalog::CatalogRequest::new(Default::default());
+    request.preset = Some("flow".to_owned());
+    catalog_read(&mut send, &request)
 }
 
 pub use crate::core_identity::CORE_MODULE as CORE;
@@ -225,6 +258,48 @@ impl SubcCatalog {
         self.resolve_entry(module, op, entry)
     }
 
+    /// `resolve_for_dispatch` for a flow call. An op the provider's daemon
+    /// manifest doesn't declare resolves, when the provider declares
+    /// `tool-catalog-dynamic/v1`, as a plugin read tool (see
+    /// `catalog::dynamic_read_decl`): install admitted it from the
+    /// provider's `flow`-preset row, and the provider refuses the call if
+    /// the tool is no longer read-only.
+    pub fn resolve_flow_call(
+        &self,
+        module: &str,
+        op: &str,
+    ) -> Result<(Option<CatalogOp>, bool), WireError> {
+        let catalog = self.snapshot_for(module)?;
+        let Some(entry) = catalog.module(module) else {
+            return Err(WireError::Typed(crate::flow_refusal::FlowRefusal::new(
+                crate::flow_refusal::RefusalReason::ProviderNotCatalogued,
+                module,
+                op,
+            )));
+        };
+        let (found, flow_capable) = self.resolve_entry(module, op, entry)?;
+        if found.is_some() || !entry.provides(crate::run_scope::TOOL_CATALOG_DYNAMIC_CAPABILITY) {
+            return Ok((found, flow_capable));
+        }
+        let mut declaration = crate::catalog::dynamic_read_decl();
+        declaration.shell_capable = self.denied(module, op);
+        Ok((
+            Some(CatalogOp {
+                declaration,
+                surface: Surface::Tool,
+                execution_mode: None,
+            }),
+            flow_capable,
+        ))
+    }
+
+    /// Whether the operator's shell denylist names `module`'s `op`.
+    fn denied(&self, module: &str, op: &str) -> bool {
+        self.denylist
+            .iter()
+            .any(|(m, o)| m.eq_ignore_ascii_case(module) && o.eq_ignore_ascii_case(op))
+    }
+
     fn resolve_entry(
         &self,
         module: &str,
@@ -270,10 +345,7 @@ impl SubcCatalog {
                 // The protocol describes replay safety but does not declare
                 // whether an operation runs a shell. The operator's denylist
                 // supplies that missing declaration for known shell operations.
-                let shell_capable = self
-                    .denylist
-                    .iter()
-                    .any(|(m, o)| m.eq_ignore_ascii_case(module) && o.eq_ignore_ascii_case(op));
+                let shell_capable = self.denied(module, op);
                 found = Some(CatalogOp {
                     declaration: OpDecl {
                         kind: Some(kind),
@@ -675,6 +747,29 @@ impl Catalog for SubcCatalog {
         let tool = tools
             .next()
             .ok_or_else(|| WireError::Unreadable("tool missing from provider catalog".into()))?;
+        if tools.next().is_some() {
+            return Err(WireError::Unreadable("duplicate provider tool".into()));
+        }
+        serde_json::to_value(tool)
+            .map(Some)
+            .map_err(|e| WireError::Unreadable(e.to_string()))
+    }
+    fn serves_dynamic_tools(&self, module: &str) -> Result<bool, WireError> {
+        let catalog = self.snapshot_for(module)?;
+        Ok(catalog
+            .module(module)
+            .is_some_and(|entry| entry.provides(crate::run_scope::TOOL_CATALOG_DYNAMIC_CAPABILITY)))
+    }
+    fn dynamic_flow_tool(&self, module: &str, op: &str) -> Result<Option<Value>, WireError> {
+        let (declared, _) = self.resolve_for_dispatch(module, op)?;
+        if declared.is_some() || !self.serves_dynamic_tools(module)? {
+            return Ok(None);
+        }
+        let answer = read_flow_preset_catalog(self.transport.as_ref(), module)?;
+        let mut tools = answer.tools.into_iter().filter(|tool| tool.name == op);
+        let Some(tool) = tools.next() else {
+            return Ok(None);
+        };
         if tools.next().is_some() {
             return Err(WireError::Unreadable("duplicate provider tool".into()));
         }

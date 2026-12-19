@@ -1909,3 +1909,92 @@ fn drive_transport_retries(f: &common::Fixture, run: &str) {
         f.clock.set(deferred.retry_not_before);
     }
 }
+
+/// A plugin read tool a provider serves without declaring it in its daemon
+/// manifest: install reads its row from the provider's `flow`-preset catalog,
+/// refuses a flow that belongs to no Fonso before any card, shows the row's
+/// access line under "Can read", and records the op as a query. When the
+/// provider later refuses the call because the tool is no longer read-only,
+/// the run fails with that code and the call is never repeated.
+#[test]
+fn plugin_reads_install_from_the_flow_preset_and_fail_the_run_once_not_read_only() {
+    let fake = Fake::new();
+    fake.catalog.lock().unwrap()["modules"][0]["capabilities"]["provides"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(
+            basal_host::run_scope::TOOL_CATALOG_DYNAMIC_CAPABILITY
+        ));
+    let flow_preset = json!({"generation":"g","catalog_digest":"flow","tools":[{
+        "name":"linear_list_issues","schema_digest":"0".repeat(64),"semantics":1,
+        "read_only":true,"modes":["flow"],"capabilities":["plugin:linear"],
+        "description":"Linear: List issues. Lists a team's open issues.",
+        "input_schema":{"type":"object"}}]});
+    fake.enqueue("tool.catalog", vec![Ok(flow_preset); 16]);
+    let consent = Arc::new(CoreConsent::new(fake.clone()));
+    let f = worker_fixture(fake.clone(), consent, "plugin-reads");
+    let m = json!({"id":"host-flow","version":1,
+        "explanation":"Reads Linear issues for a test and changes nothing.",
+        "purpose":"Read Linear issues","trigger":{"schedule":{"interval":"1h"}},
+        "ops":[{"module":"mock","op":"linear_list_issues"}]});
+    let script = "await ops.call('mock','linear_list_issues',{}); return 'read';";
+
+    let refused = f
+        .module
+        .handle(
+            &Caller::Operator,
+            "flow.install",
+            json!({"script":script,"manifest":m.to_string()}),
+        )
+        .unwrap_err();
+    assert_eq!(refused.code, "plugin_needs_fonso", "{refused:?}");
+    assert!(fake.install_requests().is_empty(), "refused before a card");
+
+    common::install(&f, &agent_on_scope("ag_synapse", "scope-live"), script, &m);
+    let catalog_reads = fake.calls("tool.catalog");
+    assert!(
+        catalog_reads
+            .iter()
+            .any(|read| read["arguments"] == json!({"params":{},"preset":"flow"})),
+        "{catalog_reads:?}"
+    );
+    let sent = fake.install_requests().remove(0);
+    let reads = sent["capabilities"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["label"] == "Can read")
+        .unwrap_or_else(|| panic!("no Can read row in {sent:#}"));
+    assert_eq!(reads["value"], "Linear: List issues.");
+    let cards = f.module.rt.cards("host-flow").unwrap();
+    let fields: Value = serde_json::from_str(&cards[0].card).unwrap();
+    assert_eq!(fields["ops"][0]["kind"], "query");
+    approve(&fake, &f.module);
+
+    fake.enqueue(
+        "linear_list_issues",
+        vec![Err(WireError::Refused {
+            code: "tool_not_read_only".into(),
+            message: "this tool is no longer marked read-only".into(),
+        })],
+    );
+    let run = common::admit(&f, "host-flow", "one");
+    f.module.engine.run_until_idle(50).unwrap();
+    let ended = f.module.rt.run(&run).unwrap();
+    assert_eq!(ended.state, RunState::Failed, "{ended:?}");
+    // The run record carries the provider's reason, and the call's journaled
+    // outcome its refusal code.
+    assert_eq!(
+        ended.error_detail.as_deref(),
+        Some("HostError: this tool is no longer marked read-only"),
+        "{ended:?}"
+    );
+    let calls = f.module.rt.calls(&run).unwrap();
+    assert!(
+        format!("{:?}", calls[0].outcome).contains("tool_not_read_only"),
+        "{:?}",
+        calls[0].outcome
+    );
+    assert_eq!(fake.calls("linear_list_issues").len(), 1);
+    assert_eq!(calls[0].class, basal_core::StoredClass::Query);
+}

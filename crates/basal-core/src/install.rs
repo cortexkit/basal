@@ -102,6 +102,12 @@ pub enum InstallError {
         module: String,
         op: String,
     },
+    /// The flow calls a plugin tool but belongs to no single Fonso: plugin
+    /// permission is given per Fonso, so there is none to call it with.
+    PluginNeedsFonso {
+        module: String,
+        op: String,
+    },
     /// Intake cannot validate an op while its provider or catalog is unavailable.
     OpCatalogUnavailable {
         module: String,
@@ -534,6 +540,10 @@ mod attribution_tests;
 mod core_identity_tests;
 
 #[cfg(test)]
+#[path = "plugin_flow_reads_tests.rs"]
+mod plugin_flow_reads_tests;
+
+#[cfg(test)]
 mod agentless_audience_warning_tests {
     use super::*;
 
@@ -822,22 +832,77 @@ fn op_for_install(
     module: &str,
     op: &str,
 ) -> std::result::Result<Option<basal_host::catalog::OpDecl>, InstallError> {
-    catalog.lookup_op(module, op).map_err(|error| {
-        let reason = match &error {
-            basal_host::transport::WireError::Typed(refusal)
-                if refusal.reason
-                    == basal_host::flow_refusal::RefusalReason::ProviderNotCatalogued =>
-            {
-                format!("provider {module} is not currently catalogued; retry after it registers")
-            }
-            _ => format!("catalog unavailable: {error:?}"),
-        };
-        InstallError::OpCatalogUnavailable {
+    catalog
+        .lookup_op(module, op)
+        .map_err(|error| op_catalog_unavailable(module, op, &error))
+}
+
+fn op_catalog_unavailable(
+    module: &str,
+    op: &str,
+    error: &basal_host::transport::WireError,
+) -> InstallError {
+    let reason = match error {
+        basal_host::transport::WireError::Typed(refusal)
+            if refusal.reason == basal_host::flow_refusal::RefusalReason::ProviderNotCatalogued =>
+        {
+            format!("provider {module} is not currently catalogued; retry after it registers")
+        }
+        _ => format!("catalog unavailable: {error:?}"),
+    };
+    InstallError::OpCatalogUnavailable {
+        module: module.into(),
+        op: op.into(),
+        reason,
+    }
+}
+
+/// The row for an op its provider's daemon manifest doesn't declare: a
+/// plugin tool the provider serves dynamically and lists in its `flow`-preset
+/// `tool.catalog` answer. Install admits it only as a read (`read_only` true,
+/// `modes` including `flow`). An op no row lists stays an unknown op, as for
+/// any provider; a row that isn't a read is not served to flows.
+fn dynamic_op_for_install(
+    catalog: &dyn Catalog,
+    module: &str,
+    op: &str,
+) -> std::result::Result<Value, InstallError> {
+    let row = catalog
+        .dynamic_flow_tool(module, op)
+        .map_err(|error| op_catalog_unavailable(module, op, &error))?;
+    let Some(row) = row else {
+        return Err(InstallError::UnknownOp {
             module: module.into(),
             op: op.into(),
-            reason,
-        }
-    })
+        });
+    };
+    if !basal_host::catalog::flow_preset_row_is_read(&row) {
+        return Err(InstallError::FlowOpNotServed {
+            module: module.into(),
+            op: op.into(),
+            surface: basal_host::subc_catalog::Surface::Tool,
+            allowed: None,
+            reason: "the provider does not offer this plugin tool to flows as read-only".into(),
+        });
+    }
+    Ok(row)
+}
+
+/// Whether the flow belongs to a single Fonso, whose plugin permissions its
+/// plugin calls are checked against. Each copy of a package (a template or
+/// persona flow, owned through `$self`) belongs to the Fonso it was made
+/// for, and an ordinary flow to the agent that installed it. A flow
+/// installed by the operator or an unverified local caller, or one whose
+/// audience is global or a workspace, acts for no single Fonso.
+fn plugin_owner_is_fonso(manifest: &Manifest, author: &str, package: bool) -> bool {
+    if matches!(
+        manifest.audience,
+        Some(Audience::Global {} | Audience::Workspace { .. })
+    ) {
+        return false;
+    }
+    package
+        || (author != crate::decisions::OPERATOR_ACTOR && author != crate::decisions::LOCAL_AUTHOR)
 }
 
 fn module_choice_error(
@@ -986,17 +1051,26 @@ pub(crate) fn validate_observed(
                     let (module, op) = pair();
                     return Err(InstallError::ShellCapable { module, op });
                 }
-                let Some(decl) = op_for_install(catalog, module, op)? else {
-                    let (module, op) = pair();
-                    return Err(InstallError::UnknownOp { module, op });
-                };
-                let tool = catalog.tool_contract(module, op).map_err(|error| {
-                    InstallError::ToolContractUnreadable {
-                        module: module.clone(),
-                        op: op.clone(),
-                        reason: format!("{error:?}"),
+                let (decl, tool) = match op_for_install(catalog, module, op)? {
+                    Some(decl) => {
+                        let tool = catalog.tool_contract(module, op).map_err(|error| {
+                            InstallError::ToolContractUnreadable {
+                                module: module.clone(),
+                                op: op.clone(),
+                                reason: format!("{error:?}"),
+                            }
+                        })?;
+                        (decl, tool)
                     }
-                })?;
+                    None => {
+                        let row = dynamic_op_for_install(catalog, module, op)?;
+                        if !plugin_owner_is_fonso(manifest, author, package) {
+                            let (module, op) = pair();
+                            return Err(InstallError::PluginNeedsFonso { module, op });
+                        }
+                        (basal_host::catalog::dynamic_read_decl(), Some(row))
+                    }
+                };
                 crate::flow_ops::validate_with_catalog_errors(
                     catalog,
                     module,

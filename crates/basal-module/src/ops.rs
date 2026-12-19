@@ -486,6 +486,13 @@ impl InstallFiler {
                 "self_requires_package",
                 "$self is available only in package manifests",
             ),
+            InstallError::PluginNeedsFonso { module, op } => OpError::new(
+                "plugin_needs_fonso",
+                format!(
+                    "{module}.{op} is a plugin tool, and plugins can be used only by a flow that belongs to one Fonso; this flow belongs to none"
+                ),
+            )
+            .with_detail(Some(json!({"module":module,"op":op}))),
             InstallError::NotOwner { .. } | InstallError::NotYourDisable { .. } => {
                 OpError::new("not_permitted", e.to_string())
             }
@@ -1601,7 +1608,9 @@ impl InstallFiler {
             .install_filing(kind, id, version)
             .map_err(|e| self.install_error(e))?;
         if matches!(filing, Filing::New) {
-            let (provider, catalog) = self.consent.install_catalog().map_err(consent_refusal)?;
+            let (provider, mut catalog) =
+                self.consent.install_catalog().map_err(consent_refusal)?;
+            card_render::add_dynamic_tools(&mut catalog, &request.manifest, self.catalog.as_ref());
             let dry_run = self
                 .dry
                 .run_install(
@@ -1864,8 +1873,10 @@ impl InstallFiler {
                 .and_then(|profile| profile.name)
                 .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| attempt.card.author.clone());
-            let (provider, catalog) = self.consent.install_catalog().map_err(consent_refusal)?;
+            let (provider, mut catalog) =
+                self.consent.install_catalog().map_err(consent_refusal)?;
             let stored = self.card_versions(kind, id, version)?;
+            card_render::add_dynamic_tools(&mut catalog, &stored.manifest, self.catalog.as_ref());
             let manifest = Manifest::parse_stored(&stored.manifest)
                 .map_err(|e| self.core_error(CoreError::Corrupt(e.to_string())))?;
             filing = self.begin_filing(kind, id, version, &provider, &Value::Null)?;
@@ -2005,8 +2016,10 @@ impl InstallFiler {
                 // before filing. Validate before replacing it, not before a resend.
                 validate_new()?;
             }
-            let (provider, catalog) = self.consent.install_catalog().map_err(consent_refusal)?;
+            let (provider, mut catalog) =
+                self.consent.install_catalog().map_err(consent_refusal)?;
             let stored = self.card_versions(kind, id, version)?;
+            card_render::add_dynamic_tools(&mut catalog, &stored.manifest, self.catalog.as_ref());
             if new {
                 filing = self.begin_filing(kind, id, version, &provider, &Value::Null)?;
             }

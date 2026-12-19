@@ -1128,3 +1128,63 @@ fn built_in_template_grants_name_the_configured_parameter() {
         "the site it is set up with (GET)"
     );
 }
+
+/// A plugin tool its provider serves without declaring it in the daemon
+/// manifest appears under "Can read" with the access line from the
+/// provider's `flow`-preset row, not with the op name or the provider's
+/// display name. A row that isn't read-only stays an op of unknown effect.
+#[test]
+fn plugin_read_tools_show_the_providers_access_line() {
+    let mut value = manifest(1);
+    value["ops"] = json!([
+        {"module":"plexus","op":"linear_list_issues"},
+        {"module":"plexus","op":"linear_create_issue"}
+    ]);
+    let manifest_json = value.to_string();
+    let reader = basal_host::MockCatalog::new();
+    let row = |name: &str, description: &str, read_only: bool| {
+        let mut row = json!({"name":name,"modes":["flow"],"description":description,
+            "input_schema":{"type":"object"}});
+        if read_only {
+            row["read_only"] = json!(true);
+        }
+        row
+    };
+    reader.set_dynamic_flow_tool(
+        "plexus",
+        "linear_list_issues",
+        row(
+            "linear_list_issues",
+            "Linear: List issues. Lists a team's issues.",
+            true,
+        ),
+    );
+    reader.set_dynamic_flow_tool(
+        "plexus",
+        "linear_create_issue",
+        row("linear_create_issue", "Linear: Create an issue.", false),
+    );
+    let mut catalog = vec![
+        provider(false),
+        json!({"module_id":"plexus","display_name":"Service Connections","roles":[],
+            "capabilities":{"provides":["tool-catalog-dynamic/v1"]}}),
+    ];
+    add_dynamic_tools(&mut catalog, &manifest_json, &reader);
+
+    let card = flow(&input(&manifest_json, &catalog), &details()).unwrap();
+    assert_eq!(capability_row(&card, "Can read"), "Linear: List issues.");
+    assert_eq!(
+        capability_row(&card, "Can call"),
+        "Linear: Create an issue."
+    );
+
+    let view = catalog_install_flow_view(
+        Version {
+            manifest_json: &manifest_json,
+            script: SCRIPT,
+        },
+        &catalog,
+    )
+    .unwrap();
+    assert_eq!(view["can_read"], json!(["Linear: List issues."]));
+}

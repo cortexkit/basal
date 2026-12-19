@@ -621,6 +621,7 @@ impl DryRunner {
                 basal_core::manifest::ManifestError::Notice { .. },
             )
             | basal_core::InstallError::FlowOpNotServed { .. }
+            | basal_core::InstallError::PluginNeedsFonso { .. }
             | basal_core::InstallError::FlowScopeUnsupported { .. }
             | basal_core::InstallError::ToolContractUnreadable { .. }
             | basal_core::InstallError::AudienceIdNotStable { .. }

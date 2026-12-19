@@ -111,10 +111,9 @@ impl ModuleOpsHost {
             }));
         }
         let result = (|| {
-            let (decl, flow_capable) =
-                self.catalog.resolve_for_dispatch(module, op).map_err(|e| {
-                    WireError::NeverSent(format!("catalog lookup before dispatch: {e:?}"))
-                })?;
+            let (decl, flow_capable) = self.catalog.resolve_flow_call(module, op).map_err(|e| {
+                WireError::NeverSent(format!("catalog lookup before dispatch: {e:?}"))
+            })?;
             let carrier =
                 is_core_carrier_op(module, op) && matches!(request.kind, CallKind::Op { .. });
             if crate::core_identity::is_core_module(module) && !carrier && !flow_capable {
@@ -282,7 +281,11 @@ impl Host for ModuleOpsHost {
     }
     fn classify(&self, kind: &CallKind) -> CallClass {
         if let CallKind::Op { module, op } | CallKind::OpFor { module, op } = kind
-            && let Some(decl) = self.catalog.resolve(module, op).ok().flatten()
+            && let Some(decl) = self
+                .catalog
+                .resolve_flow_call(module, op)
+                .ok()
+                .and_then(|(decl, _)| decl)
         {
             return self.declared_class(module, op, &decl);
         }

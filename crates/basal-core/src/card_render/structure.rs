@@ -134,6 +134,9 @@ fn canonical_module(id: &str) -> &str {
 pub(super) struct CatalogOperation<'a> {
     pub declaration: &'a Value,
     pub kind: Option<&'a str>,
+    /// A plugin tool its provider serves without declaring it in its daemon
+    /// manifest; `declaration` is the provider's `flow`-preset row for it.
+    pub dynamic: bool,
 }
 
 fn catalog_operation<'a>(
@@ -141,10 +144,9 @@ fn catalog_operation<'a>(
     module: &str,
     op: &str,
 ) -> Option<CatalogOperation<'a>> {
-    catalog_module(catalog, module)?["roles"]
-        .as_array()?
-        .iter()
-        .find_map(|role| match role["role"].as_str() {
+    let entry = catalog_module(catalog, module)?;
+    let declared = entry["roles"].as_array().and_then(|roles| {
+        roles.iter().find_map(|role| match role["role"].as_str() {
             Some("management_surface") => role["operations"]
                 .as_array()?
                 .iter()
@@ -152,6 +154,7 @@ fn catalog_operation<'a>(
                 .map(|declaration| CatalogOperation {
                     kind: declaration["kind"].as_str(),
                     declaration,
+                    dynamic: false,
                 }),
             Some("tool_provider") => role["tools"]
                 .as_array()?
@@ -164,9 +167,35 @@ fn catalog_operation<'a>(
                         None => None,
                     },
                     declaration,
+                    dynamic: false,
                 }),
             _ => None,
         })
+    });
+    // A name the daemon manifest declares always takes the declared path.
+    declared.or_else(|| {
+        entry[super::DYNAMIC_TOOLS]
+            .as_array()?
+            .iter()
+            .find(|row| row["name"].as_str() == Some(op))
+            .map(|declaration| CatalogOperation {
+                kind: basal_host::catalog::flow_preset_row_is_read(declaration).then_some("query"),
+                declaration,
+                dynamic: true,
+            })
+    })
+}
+
+/// The provider's `flow`-preset row when `op` is a plugin tool its provider
+/// serves undeclared, so its card line is the row's own access line.
+pub(super) fn dynamic_operation<'a>(
+    catalog: &'a [Value],
+    module: &str,
+    op: &str,
+) -> Option<&'a Value> {
+    catalog_operation(catalog, module, op)
+        .filter(|operation| operation.dynamic)
+        .map(|operation| operation.declaration)
 }
 
 pub(super) fn operation_description(catalog: &[Value], module: &str, op: &str) -> Option<String> {
@@ -428,6 +457,9 @@ enum Member {
 impl Member {
     fn words(&self, facts: &FlowCardFacts, catalog: &[Value]) -> Vec<String> {
         vec![match self {
+            Self::Op(op) if dynamic_operation(catalog, &op.module, &op.name).is_some() => {
+                return words::operation_lines(facts, catalog, [op]);
+            }
             Self::Op(op) => words::op(op),
             Self::UnclassifiedOp(op) => {
                 return words::operation_lines(facts, catalog, [op]);

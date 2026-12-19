@@ -199,6 +199,25 @@ pub trait Catalog: Send + Sync {
     ) -> Result<Option<serde_json::Value>, crate::transport::WireError> {
         Ok(None)
     }
+    /// Whether `module` declares `tool-catalog-dynamic/v1`: it serves tools
+    /// its daemon manifest doesn't name, such as the tools of the plugins and
+    /// MCP servers it connects to. Only the daemon catalog is read.
+    fn serves_dynamic_tools(&self, _module: &str) -> Result<bool, crate::transport::WireError> {
+        Ok(false)
+    }
+    /// The row `module`'s own `tool.catalog` answer for the `flow` preset
+    /// lists for `op`, when `module` serves dynamic tools (see
+    /// `serves_dynamic_tools`) and its daemon manifest doesn't declare `op`.
+    /// `Ok(None)` means the provider isn't dynamic, declares `op` itself, or
+    /// its answer doesn't list `op`; a failed read is an error. Read only
+    /// while validating an install or a dry run.
+    fn dynamic_flow_tool(
+        &self,
+        _module: &str,
+        _op: &str,
+    ) -> Result<Option<serde_json::Value>, crate::transport::WireError> {
+        Ok(None)
+    }
     /// Whether calling `module`'s tool `op` can make `module` emit an event,
     /// as the module declares it on the tool in its own `tool.catalog`
     /// answer. `Ok(Some(false))` is the module's promise that no call to the
@@ -304,11 +323,53 @@ pub trait Catalog: Send + Sync {
     }
 }
 
+/// The declaration a flow call uses for a plugin tool: an op the daemon
+/// manifest of a provider serving dynamic tools doesn't declare. Install
+/// admits such an op only when the provider's `flow`-preset row marks it
+/// read-only, and the provider refuses any call to a tool that isn't, so it
+/// is a query here. The shell denylist is checked separately.
+pub fn dynamic_read_decl() -> OpDecl {
+    OpDecl {
+        kind: Some(OpKind::Query),
+        cause_echo: false,
+        shell_capable: false,
+    }
+}
+
+/// Whether a provider's `flow`-preset `tool.catalog` row offers the tool to
+/// flows as a read: `read_only` is true and `modes` includes `flow`.
+pub fn flow_preset_row_is_read(row: &serde_json::Value) -> bool {
+    row["read_only"].as_bool() == Some(true)
+        && row["modes"]
+            .as_array()
+            .is_some_and(|modes| modes.iter().any(|mode| mode == "flow"))
+}
+
+/// `catalog.lookup_op` for a call a flow makes: an op the daemon manifest
+/// doesn't declare, on a provider serving dynamic tools, is a plugin read
+/// (see `dynamic_read_decl`). Install has already checked the provider's
+/// row for it, and the provider checks the tool again on every call.
+pub fn lookup_flow_op(
+    catalog: &dyn Catalog,
+    module: &str,
+    op: &str,
+) -> Result<Option<OpDecl>, crate::transport::WireError> {
+    match catalog.lookup_op(module, op)? {
+        Some(decl) => Ok(Some(decl)),
+        None if catalog.serves_dynamic_tools(module)? => Ok(Some(dynamic_read_decl())),
+        None => Ok(None),
+    }
+}
+
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Default)]
 struct Entries {
     tool_contracts: BTreeMap<(String, String), serde_json::Value>,
     tool_contract_reads: Vec<(String, String)>,
+    /// Providers that declare `tool-catalog-dynamic/v1`.
+    dynamic_providers: BTreeSet<String>,
+    /// The `flow`-preset rows of tools dynamic providers serve undeclared.
+    dynamic_flow_tools: BTreeMap<(String, String), serde_json::Value>,
     flow_capable: BTreeSet<String>,
     flow_call_support: BTreeMap<String, bool>,
     events: BTreeMap<(String, String, u32), EventDecl>,
@@ -356,6 +417,19 @@ impl MockCatalog {
         self.write()
             .tool_contracts
             .insert((module.into(), op.into()), entry);
+    }
+    /// Makes `module` a provider serving dynamic tools (it declares
+    /// `tool-catalog-dynamic/v1`).
+    pub fn set_dynamic_provider(&self, module: &str) {
+        self.write().dynamic_providers.insert(module.into());
+    }
+    /// Lists `row` for `op` in dynamic provider `module`'s `flow`-preset
+    /// catalog answer.
+    pub fn set_dynamic_flow_tool(&self, module: &str, op: &str, row: serde_json::Value) {
+        self.set_dynamic_provider(module);
+        self.write()
+            .dynamic_flow_tools
+            .insert((module.into(), op.into()), row);
     }
     pub fn set_flow_capable(&self, module: &str, capable: bool) {
         self.write()
@@ -536,6 +610,21 @@ impl Catalog for MockCatalog {
             .tool_contracts
             .get(&(module.into(), op.into()))
             .cloned())
+    }
+    fn serves_dynamic_tools(&self, module: &str) -> Result<bool, crate::transport::WireError> {
+        Ok(self.read().dynamic_providers.contains(module))
+    }
+    fn dynamic_flow_tool(
+        &self,
+        module: &str,
+        op: &str,
+    ) -> Result<Option<serde_json::Value>, crate::transport::WireError> {
+        let entries = self.read();
+        let key = (module.to_owned(), op.to_owned());
+        if !entries.dynamic_providers.contains(module) || entries.ops.contains_key(&key) {
+            return Ok(None);
+        }
+        Ok(entries.dynamic_flow_tools.get(&key).cloned())
     }
     fn workspace_name(&self, id: &str) -> Result<Option<String>, crate::transport::WireError> {
         Ok(self.read().workspace_names.get(id).cloned())

@@ -5,7 +5,7 @@
 
 use super::structure::{
     Event, Fetch, FlowCardFacts, Key, Op, Runs, Schedule, Secret, SecretSelector, Sink,
-    catalog_module, operation_description,
+    catalog_module, dynamic_operation, operation_description,
 };
 use crate::templates::is_placeholder;
 use serde_json::Value;
@@ -209,6 +209,16 @@ pub(super) fn operation_lines<'a>(
             lines.insert(format!("the chosen module: {}", readable_name(&op.name)));
         }
         for module in modules {
+            // A plugin tool's row carries its own access line, already naming
+            // the plugin ("Linear: List issues."), so no module name is added.
+            if let Some(line) = dynamic_operation(catalog, module, &op.name)
+                .and_then(|row| row["description"].as_str())
+                .map(short_description)
+                .filter(|text| !text.is_empty())
+            {
+                lines.insert(line);
+                continue;
+            }
             let description = operation_description(catalog, module, &op.name)
                 .map(|text| short_description(&text))
                 .filter(|text| !text.is_empty())

@@ -106,7 +106,11 @@ pub fn fields(input: &CardInput<'_>) -> Value {
         .ops
         .iter()
         .map(|o| {
-            let decl = input.catalog.op(&o.module, &o.op);
+            // A plugin read tool its provider serves undeclared records as a
+            // query, as install admitted it.
+            let decl = basal_host::catalog::lookup_flow_op(input.catalog, &o.module, &o.op)
+                .ok()
+                .flatten();
             // Install reads a tool's emits_events only for an op the loop
             // rule would otherwise refuse, and records the result as a
             // warning. So this is `false` for an op that passed the rule by

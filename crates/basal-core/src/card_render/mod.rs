@@ -8,6 +8,7 @@ mod structure;
 mod templates;
 mod words;
 
+use basal_host::Catalog;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -343,6 +344,48 @@ pub fn provider_advertises(catalog: &[Value], provider: &str, capability: &str) 
                 .and_then(Value::as_array)
                 .is_some_and(|caps| caps.iter().any(|cap| cap.as_str() == Some(capability)))
     })
+}
+
+/// The member of a daemon catalog entry, added by `add_dynamic_tools`, that
+/// holds the `flow`-preset rows of plugin tools the provider serves without
+/// declaring them. Only basal's own card renderer reads it.
+const DYNAMIC_TOOLS: &str = "basal_flow_preset_tools";
+
+/// Adds to `catalog`, the daemon catalog a card renders against, the
+/// `flow`-preset row of each plugin tool `manifest_json` lists that its
+/// provider serves without declaring it, so the card can say what the tool
+/// reads with the provider's own access line. Only providers declaring
+/// `tool-catalog-dynamic/v1` are asked. A row that can't be read is left
+/// out; the card then shows the op as one whose effect it doesn't know.
+pub fn add_dynamic_tools(catalog: &mut [Value], manifest_json: &str, reader: &dyn Catalog) {
+    let Ok(manifest) = serde_json::from_str::<Value>(manifest_json) else {
+        return;
+    };
+    for grant in manifest["ops"].as_array().into_iter().flatten() {
+        let (Some(module), Some(op)) = (grant["module"].as_str(), grant["op"].as_str()) else {
+            continue;
+        };
+        let Some(entry) = catalog
+            .iter_mut()
+            .find(|entry| entry["module_id"].as_str() == Some(module))
+        else {
+            continue;
+        };
+        let Ok(Some(row)) = reader.dynamic_flow_tool(module, op) else {
+            continue;
+        };
+        let Some(entry) = entry.as_object_mut() else {
+            continue;
+        };
+        let rows = entry
+            .entry(DYNAMIC_TOOLS)
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(rows) = rows.as_array_mut()
+            && !rows.iter().any(|known| known["name"].as_str() == Some(op))
+        {
+            rows.push(row);
+        }
+    }
 }
 
 #[derive(Deserialize)]

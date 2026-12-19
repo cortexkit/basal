@@ -221,7 +221,9 @@ fn checked_op(
             "op ({module}, {op}) can run commands and is never available to flows"
         )));
     }
-    let decl = catalog.lookup_op(module, op).map_err(|error| {
+    // A plugin read tool the provider serves undeclared resolves as a query;
+    // install checked its row, and the provider checks it on every call.
+    let decl = basal_host::catalog::lookup_flow_op(catalog, module, op).map_err(|error| {
         use basal_host::flow_refusal::RefusalReason;
         let (reason, message) = match error {
             basal_host::transport::WireError::Typed(ref refusal)
