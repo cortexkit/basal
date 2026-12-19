@@ -98,17 +98,16 @@ pub fn recorded_call(call: &Value) -> Call {
     }
 }
 
-/// The vault owner's pre-tag recordings of `secret.request_flow_approval` for
+/// The vault owner's tagged recordings of `secret.request_flow_approval` for
 /// fleet secret permissions, each case made with the vault in a named mode
 /// (see the README beside them). Unlike [`VECTORS`], they are replayed
 /// exactly as recorded.
-pub const FLEET_READER_REQUESTS: &str = include_str!(
-    "../../../../test-vectors/vault-secret-fleet-readers-v1-pretag/flow-requests.json"
-);
+pub const FLEET_READER_REQUESTS: &str =
+    include_str!("../../../../test-vectors/vault-secret-fleet-readers-v1/flow-requests.json");
 
-/// The SHA-256 list the vault owner shipped beside the recordings.
+/// The SHA-256 list pinning the tagged flow requests and README.
 pub const FLEET_READER_SUMS: &str =
-    include_str!("../../../../test-vectors/vault-secret-fleet-readers-v1-pretag/SUMS.pretag");
+    include_str!("../../../../test-vectors/vault-secret-fleet-readers-v1/SHA256SUMS");
 
 /// The fleet-readers case named `name`, recorded with the vault in `mode`
 /// (`fleet` or `forwarded`).

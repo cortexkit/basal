@@ -564,7 +564,7 @@ mod fleet_readers {
             FLEET_READER_SUMS
                 .lines()
                 .any(|line| line == format!("{digest}  flow-requests.json")),
-            "flow-requests.json hashes to {digest}, which SUMS.pretag does not list"
+            "flow-requests.json hashes to {digest}, which SHA256SUMS does not list"
         );
         let parsed: Value = serde_json::from_str(FLEET_READER_REQUESTS).unwrap();
         assert_eq!(
