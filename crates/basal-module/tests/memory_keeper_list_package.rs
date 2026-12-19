@@ -132,6 +132,23 @@ fn change(index: u64) -> Value {
     })
 }
 
+/// An applied text change as Magic Context sends it: no `archived_revision`
+/// and no `calls`, because ctx_memory's restore only brings back archived
+/// memories and this change archived nothing.
+fn text_change(id: u64) -> Value {
+    let note = "Synthetic shorten note: invented evidence showed the memory was wordy";
+    json!({
+        "confidence": 93,
+        "decision_key": format!("synthetic-run:keeper:shorten:{id}"),
+        "evidence": evidence(id, 93, note, "shorten"),
+        "id": id,
+        "new_text": "Invented shorter memory: use the synthetic gate.",
+        "old_text": "Invented longer memory: always use the synthetic gate, which is the gate to use.",
+        "reason": "Synthetic routing reason, not the keeper note",
+        "verdict": "shorten"
+    })
+}
+
 fn undecided(index: u64) -> Value {
     json!({
         "id": 7_000 + index,
@@ -418,7 +435,7 @@ impl Test {
             .handle(
                 &Caller::Core,
                 "flow.instance.ensure",
-                json!({"package": PACKAGE, "version": 3, "agent_id": ALFONSO_A, "generation": 1}),
+                json!({"package": PACKAGE, "version": 4, "agent_id": ALFONSO_A, "generation": 1}),
             )
             .unwrap()["flow_id"]
             .as_str()
@@ -868,6 +885,91 @@ fn memory_keeper_list_package_quotes_nonstandard_calls_in_full() {
     }
 }
 
+fn render_one(body: &Value) -> String {
+    let t = Test::new(body, Options::with_worker());
+    let flow_id = t.ensure_copy();
+    assert_eq!(t.admit(Some(ALFONSO_A)), 1);
+    t.run_one(&flow_id);
+    let digests = t.digests();
+    assert_eq!(digests.len(), 1, "{digests:#?}");
+    assert_common_digest_fields(&digests[0]);
+    digests[0]["item"]["body"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn memory_keeper_list_package_leaves_out_the_restore_line_without_a_restore_call() {
+    let mut nonstandard = change(2);
+    nonstandard["calls"]["restore"]["ids"][1] = json!(99);
+    let body = json!({
+        "project_id": PROJECT,
+        "list_date": DATE,
+        "proposals": [],
+        "changes": [text_change(6_100), change(1), nonstandard],
+        "could_not_decide": []
+    });
+    assert_eq!(
+        keys(&body["changes"][0]),
+        BTreeSet::from([
+            "confidence",
+            "decision_key",
+            "evidence",
+            "id",
+            "new_text",
+            "old_text",
+            "reason",
+            "verdict"
+        ])
+    );
+    // The text change gets no call line; both archived changes keep their
+    // restore call, compact when standard and quoted in full otherwise.
+    let expected = format!(
+        "{CALL_SHAPE}\n\nApplied changes:\n\
+         - 6100 shorten (93): Synthetic shorten note: invented evidence showed the memory was wordy\n\
+         - 6001 restore (91): Synthetic change note 1: invented evidence justified this keeper decision — ids [6001,2]\n\
+         - 6002 restore (92): Synthetic change note 2: invented evidence justified this keeper decision\n  \
+         restore ctx_memory {}\n\n\
+         0 proposals, 3 changes, 0 undecided.",
+        body["changes"][2]["calls"]["restore"]
+    );
+    let rendered = render_one(&body);
+    assert!(!rendered.contains("undefined"), "{rendered}");
+    assert_eq!(rendered, expected);
+}
+
+#[test]
+fn memory_keeper_list_package_leaves_out_missing_proposal_calls_and_details() {
+    let mut accept_only = proposal(1, false);
+    accept_only["calls"]
+        .as_object_mut()
+        .unwrap()
+        .remove("decline");
+    // A rewrite with no calls, keeper note, replacement text or truncation
+    // marker renders only its id, verdict and confidence.
+    let mut bare = proposal(3, false);
+    for field in ["calls", "evidence", "new_text"] {
+        bare.as_object_mut().unwrap().remove(field);
+    }
+    assert_eq!(bare["verdict"], "rewrite");
+    let body = json!({
+        "project_id": PROJECT,
+        "list_date": DATE,
+        "proposals": [accept_only, bare],
+        "changes": [],
+        "could_not_decide": []
+    });
+    let expected = format!(
+        "{CALL_SHAPE}\n\nProposals:\n\
+         - 5001 retire (51): Synthetic keeper note 1: the invented evidence supports this decision and uses extra detail\n  \
+         accept ctx_memory {}\n\
+         - 5003 rewrite (53)\n\n\
+         2 proposals, 0 changes, 0 undecided.",
+        body["proposals"][0]["calls"]["accept"]
+    );
+    let rendered = render_one(&body);
+    assert!(!rendered.contains("undefined"), "{rendered}");
+    assert_eq!(rendered, expected);
+}
+
 #[test]
 fn memory_keeper_list_package_writes_nothing_without_a_body_project_id() {
     let mut body = changes_fixture();
@@ -890,8 +992,8 @@ fn memory_keeper_list_package_registration_requires_the_agent_header() {
     t.declare_event(&["event_key", "project_id", "agent"]);
     let registration = t.register().unwrap();
     assert_eq!(registration["package"], PACKAGE);
-    assert_eq!(registration["version"], 3);
-    let stored = t.f.module.rt.get_package(PACKAGE, 3).unwrap();
+    assert_eq!(registration["version"], 4);
+    let stored = t.f.module.rt.get_package(PACKAGE, 4).unwrap();
     assert_eq!(stored["manifest"], MANIFEST);
     assert_eq!(stored["script"], SCRIPT);
     let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
