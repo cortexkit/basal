@@ -1,4 +1,4 @@
-//! Approvals' tagged `flow-install-grants-v1.2` install cards whose grant
+//! Approvals' tagged `flow-install-grants-v1.4` install cards whose grant
 //! entries are the vault's own bytes (see the README of the vault's
 //! `secret-fleet-readers-v1` recordings for the source cases), replayed
 //! against what Automations files and how it reads the answers.
@@ -18,22 +18,22 @@ use crate::{Consent, InstallCard};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-/// The digest of Approvals' `SHA256SUMS` at the `flow-install-grants-v1.2` tag.
-const TAGGED_SUMS_SHA256: &str = "970c0087bb81de75c5ba15ec570c358517c353f6e58629b39448eb56d8caa6eb";
+/// The digest of Approvals' `SHA256SUMS` at the `flow-install-grants-v1.4` tag.
+const TAGGED_SUMS_SHA256: &str = "d8aeb23e894a8e6832d788239f83e7894e8f3250b843627f5d422a8e6fb61b26";
 
-const SUMS: &str = include_str!("../../../test-vectors/flow-install-grants-v1.2/SHA256SUMS");
+const SUMS: &str = include_str!("../../../test-vectors/flow-install-grants-v1.4/SHA256SUMS");
 
 /// Each pinned file with the vault's fleet-mode case it was built from.
 const FILES: [(&str, &str, &str); 2] = [
     (
         "vault-declared.json",
-        include_str!("../../../test-vectors/flow-install-grants-v1.2/vault-declared.json"),
+        include_str!("../../../test-vectors/flow-install-grants-v1.4/vault-declared.json"),
         "declared",
     ),
     (
         "vault-mixed-flow-and-connection-batch.json",
         include_str!(
-            "../../../test-vectors/flow-install-grants-v1.2/vault-mixed-flow-and-connection-batch.json"
+            "../../../test-vectors/flow-install-grants-v1.4/vault-mixed-flow-and-connection-batch.json"
         ),
         "mixed-flow-and-connection-batch",
     ),

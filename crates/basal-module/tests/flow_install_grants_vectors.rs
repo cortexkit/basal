@@ -1,13 +1,14 @@
-//! Approvals' tagged `flow-install-grants-v1.2` filings, compared with the
+//! Approvals' tagged `flow-install-grants-v1.4` filings, compared with the
 //! filing Automations' real `flow.install` produces for the same automation and
 //! the vault's recorded fleet-mode replies.
 //!
 //! The samples' code hash is synthetic (`0123…`), and no script hashes to it,
 //! so Automations files under its real hash. Each vault grant names the code
-//! hash in its row's holder, so this test re-encodes the recorded grant for
-//! the real hash (recomputing the payload digest) before Automations reads it,
-//! and maps the real hash back to the synthetic one before comparing. The
-//! vault's exact grant bytes are compared with the samples in basal-host's
+//! hash in its row's holder, and each vault statement names it in its flow, so
+//! this test re-encodes the recorded grant or statement for the real hash
+//! (recomputing a grant's payload digest) before Automations reads it, and
+//! maps the real hash back to the synthetic one before comparing. The vault's
+//! exact grant bytes are compared with the samples in basal-host's
 //! `flow_install_grants_vectors_tests`.
 mod common;
 
@@ -15,14 +16,17 @@ use std::sync::{Arc, Mutex};
 
 use basal_core::Store;
 use basal_core::card_render::{CARD_EXPLANATIONS, CARD_TEXT};
-use basal_host::Consent;
-use basal_host::MockCatalog;
 use basal_host::catalog_snapshot::CatalogSnapshot;
 use basal_host::cingulate_consent::CingulateConsent;
+use basal_host::consent::PreparedStatement;
 use basal_host::mock::MockHost;
 use basal_host::routing::{ModuleOpsHost, RoutingHost};
 use basal_host::subc_catalog::SubcCatalog;
 use basal_host::transport::{Transport, WireError};
+use basal_host::{
+    Consent, ConsentError, DecisionCard, DecisionPath, DecisionSink, InstallCard, InstallOutcome,
+    MockCatalog,
+};
 use basal_module::module::Hosts;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
@@ -67,10 +71,16 @@ fn decoded(encoded: &Value) -> String {
     String::from_utf8(URL_SAFE_NO_PAD.decode(encoded.as_str().unwrap()).unwrap()).unwrap()
 }
 
-/// `reply` with its grant held by the flow under `real` instead of the
-/// synthetic code hash. Only the hash and the payload digest change.
+/// `reply` with its grant or statement naming the flow under `real` instead
+/// of the synthetic code hash. Only the hash and a grant's payload digest
+/// change.
 fn rehash(reply: &Value, real: &str) -> Value {
     let mut reply = reply.clone();
+    if let Some(statement) = reply.get("statement_b64url") {
+        let statement = decoded(statement).replace(SYNTHETIC_HASH, real);
+        reply["statement_b64url"] = json!(URL_SAFE_NO_PAD.encode(statement));
+        return reply;
+    }
     let Some(grant) = reply.get("grant").cloned() else {
         return reply;
     };
@@ -133,9 +143,107 @@ impl Transport for Wire {
     }
 }
 
-/// Installs the sample's automation as its author agent and returns the
-/// install reply and the wire.
-fn install(case: &str, manifest: &str) -> (Result<Value, String>, Arc<Wire>) {
+/// Automations' consent plane, except that a provider secret is asked for with
+/// `connect_ref`. Automations sends a Connect reference to the vault only for
+/// a catalog copy, from the copy's `catalog_installs.connect_refs`; an
+/// author's `flow.install` has none. Supplying it here lets the author's
+/// install produce the filing a catalog copy with that reference would ask
+/// the vault for, without a catalog round trip.
+struct WithConnectRef {
+    inner: Arc<CingulateConsent>,
+    connect_ref: Option<&'static str>,
+}
+
+impl Consent for WithConnectRef {
+    fn raise(&self, card: &InstallCard) -> Result<InstallOutcome, ConsentError> {
+        self.inner.raise(card)
+    }
+
+    fn install_catalog(&self) -> Result<(String, Vec<Value>), ConsentError> {
+        self.inner.install_catalog()
+    }
+
+    fn supports_card_presence(&self, provider: &str) -> bool {
+        self.inner.supports_card_presence(provider)
+    }
+
+    fn supports_entry_statement_cards(&self, provider: &str) -> bool {
+        self.inner.supports_entry_statement_cards(provider)
+    }
+
+    fn supports_flow_install_grants(&self, provider: &str) -> bool {
+        self.inner.supports_flow_install_grants(provider)
+    }
+
+    fn set_machine_id(&self, machine_id: &str) {
+        self.inner.set_machine_id(machine_id)
+    }
+
+    fn prepare_install_statement(
+        &self,
+        flow: &Value,
+        secret: &Value,
+        connect_ref: Option<&str>,
+    ) -> Result<PreparedStatement, ConsentError> {
+        // As Automations does for a catalog copy: only a provider secret
+        // carries the reference.
+        let connect_ref =
+            connect_ref.or(self.connect_ref.filter(|_| secret["provider"].is_string()));
+        self.inner
+            .prepare_install_statement(flow, secret, connect_ref)
+    }
+
+    fn file_install(
+        &self,
+        provider: &str,
+        request: &Value,
+        local_card: &InstallCard,
+    ) -> Result<String, WireError> {
+        self.inner.file_install(provider, request, local_card)
+    }
+
+    fn decision_path(&self) -> Result<DecisionPath, ConsentError> {
+        self.inner.decision_path()
+    }
+
+    fn raise_decision_on(
+        &self,
+        path: &DecisionPath,
+        card: &DecisionCard,
+    ) -> Result<String, ConsentError> {
+        self.inner.raise_decision_on(path, card)
+    }
+
+    fn withdraw_decision_on(
+        &self,
+        path: &DecisionPath,
+        elicitation_id: &str,
+    ) -> Result<(), ConsentError> {
+        self.inner.withdraw_decision_on(path, elicitation_id)
+    }
+
+    fn attach(&self, sink: Arc<dyn DecisionSink>) {
+        self.inner.attach(sink)
+    }
+
+    fn card_settled(&self) {
+        self.inner.card_settled()
+    }
+
+    fn card_settled_on(&self, path: DecisionPath) {
+        self.inner.card_settled_on(path)
+    }
+}
+
+/// Installs the sample's automation as its author agent, under the install ID
+/// the vault's replies name and asking for provider secrets with
+/// `connect_ref`, and returns the install reply and the wire.
+fn install(
+    case: &str,
+    manifest: &str,
+    install_id: &str,
+    connect_ref: Option<&'static str>,
+) -> (Result<Value, String>, Arc<Wire>) {
     let wire = Arc::new(Wire {
         snapshot: CatalogSnapshot::from_value(catalog()).unwrap(),
         replies: Mutex::new(
@@ -149,7 +257,10 @@ fn install(case: &str, manifest: &str) -> (Result<Value, String>, Arc<Wire>) {
     });
     let agents = MockCatalog::new();
     agents.add_named_agent(AGENT_ID, "Sample Agent");
-    let consent = Arc::new(CingulateConsent::new(wire.clone()));
+    let consent = Arc::new(WithConnectRef {
+        inner: Arc::new(CingulateConsent::new(wire.clone())),
+        connect_ref,
+    });
     consent.set_machine_id(MACHINE_ID);
     let f = common::fixture_with_store(
         "flow-install-grants-vectors",
@@ -170,15 +281,15 @@ fn install(case: &str, manifest: &str) -> (Result<Value, String>, Arc<Wire>) {
             dry_run_max_fires: Some(0),
             ..Default::default()
         },
-        // The vault's grants name install `install-A`; pin the minted ID to it.
-        |store: Arc<Store>| {
+        // The vault's replies name the install; pin the minted ID to it.
+        move |store: Arc<Store>| {
             store
                 .write(|tx| {
-                    tx.execute_batch(
+                    tx.execute_batch(&format!(
                         "CREATE TRIGGER vector_install_id AFTER INSERT ON installs BEGIN
-                            UPDATE installs SET install_id='install-A' WHERE rowid=NEW.rowid;
-                         END;",
-                    )?;
+                            UPDATE installs SET install_id='{install_id}' WHERE rowid=NEW.rowid;
+                         END;"
+                    ))?;
                     Ok(())
                 })
                 .map_err(|e| e.to_string())
@@ -200,75 +311,71 @@ fn filing(text: &str) -> Value {
     filing["params"].clone()
 }
 
-/// Automations asks the vault exactly the recorded request and files the
-/// sample's card, except in two places where the sample does not follow
-/// Automations' renderer: Automations lists the web host and the secret among
-/// the card's capability rows, and, for a manifest without a title, its prompt
-/// writes the automation's ID with spaces for hyphens ("daily fetch").
-#[test]
-fn declared_filing_matches_automations_except_its_rows_and_prompt() {
-    let expected = filing(include_str!(
-        "../../../test-vectors/flow-install-grants-v1.2/vault-declared.json"
-    ));
+/// Installs the automation of the sample in `text`, built from the vault's
+/// fleet-mode `case`, and checks that Automations asks the vault exactly the
+/// recorded requests and files exactly the sample's card.
+fn assert_files_sample(text: &str, case: &str, connect_ref: Option<&'static str>) {
+    let expected = filing(text);
     let manifest = expected["flow_install"]["manifest_json"].as_str().unwrap();
-    let (reply, wire) = install("declared", manifest);
+    let install_id = expected["flow_install"]["flow_identity"]["install_id"]
+        .as_str()
+        .unwrap();
+    let (reply, wire) = install(case, manifest, install_id, connect_ref);
     let reply = reply.unwrap();
-    assert_eq!(reply["outcome"], "card_raised");
+    assert_eq!(reply["outcome"], "card_raised", "{case}");
     let real = reply["code_hash"].as_str().unwrap().to_owned();
     assert_ne!(real, SYNTHETIC_HASH);
 
-    let calls = vault_calls("declared");
+    let calls = vault_calls(case);
     let sent = wire.vault_requests.lock().unwrap().clone();
     let sent: Vec<_> = sent.iter().map(|r| as_synthetic(r, &real)).collect();
     let recorded: Vec<_> = calls.iter().map(|call| call["request"].clone()).collect();
-    assert_eq!(sent, recorded);
+    assert_eq!(sent, recorded, "{case}: vault requests");
 
     let filings = wire.filings.lock().unwrap().clone();
     let [filed] = filings.as_slice() else {
-        panic!("one filing: {filings:?}");
+        panic!("{case}: one filing: {filings:?}");
     };
     let mut filed = filed.clone();
-    // The grant Automations filed is the (re-encoded) vault grant, unchanged;
-    // put the vault's original bytes back for the comparison.
+    // Each grant or statement Automations filed is the (re-encoded) vault
+    // reply's, unchanged; put the vault's original bytes back for the
+    // comparison.
     for (index, call) in calls.iter().enumerate() {
-        assert_eq!(
-            filed["flow_install"]["secrets"][index]["grant"],
-            rehash(&call["reply"], &real)["grant"]
-        );
-        filed["flow_install"]["secrets"][index]["grant"] = call["reply"]["grant"].clone();
+        let rehashed = rehash(&call["reply"], &real);
+        let carried = ["grant", "statement_b64url"]
+            .into_iter()
+            .find(|key| call["reply"].get(key).is_some())
+            .unwrap_or_else(|| panic!("{case}: reply {index} carries no approval"));
+        let entry = &mut filed["flow_install"]["secrets"][index];
+        assert_eq!(entry[carried], rehashed[carried], "{case}: entry {index}");
+        entry[carried] = call["reply"][carried].clone();
     }
     let filed = as_synthetic(&filed, &real);
-
-    let mut expected = expected;
-    expected["capabilities"]["rows"] = json!([
-        {"label":"Runs","value":"Every hour"},
-        {"label":"Can read","value":"Nothing"},
-        {"label":"Can change","value":"Nothing"},
-        {"label":"Reaches the web","value":"api.example.test (GET)"},
-        {"label":"Uses secrets","value":"release-key for api.example.test"},
-        {"label":"Notifies","value":"Nothing"},
-    ]);
-    expected["prompt"] = json!("Install daily fetch?");
-    assert_eq!(filed, expected);
+    assert_eq!(filed, expected, "{case}");
 }
 
-/// The mixed sample's manifest declares its connection as
-/// `{connect_ref, name, provider, …}`. Automations' manifests have no
-/// `connect_ref` and name a provider secret by its provider alone; a
-/// Connect reference reaches the vault only with a catalog copy. So
-/// `flow.install` refuses this manifest, and the card can't come from it.
+/// Automations asks the vault exactly the recorded request and files exactly
+/// the sample's card.
 #[test]
-fn mixed_filing_manifest_is_not_one_automations_accepts() {
-    let expected = filing(include_str!(
-        "../../../test-vectors/flow-install-grants-v1.2/vault-mixed-flow-and-connection-batch.json"
-    ));
-    let manifest = expected["flow_install"]["manifest_json"].as_str().unwrap();
-    let (reply, wire) = install("mixed-flow-and-connection-batch", manifest);
-    let error = reply.unwrap_err();
-    assert!(
-        error.starts_with("install_refused:") && error.contains("unknown field `connect_ref`"),
-        "{error}"
+fn declared_filing_matches_automations() {
+    assert_files_sample(
+        include_str!("../../../test-vectors/flow-install-grants-v1.4/vault-declared.json"),
+        "declared",
+        None,
     );
-    assert!(wire.vault_requests.lock().unwrap().is_empty());
-    assert!(wire.filings.lock().unwrap().is_empty());
+}
+
+/// The mixed sample's provider secret is approved through the vault's Connect
+/// reference `new-key`, which Automations sends only for a catalog copy (see
+/// [`WithConnectRef`]). Given that reference, Automations asks the vault
+/// exactly the recorded requests and files exactly the sample's card.
+#[test]
+fn mixed_filing_matches_automations_given_the_connect_ref() {
+    assert_files_sample(
+        include_str!(
+            "../../../test-vectors/flow-install-grants-v1.4/vault-mixed-flow-and-connection-batch.json"
+        ),
+        "mixed-flow-and-connection-batch",
+        Some("new-key"),
+    );
 }
