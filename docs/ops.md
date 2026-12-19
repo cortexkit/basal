@@ -310,10 +310,10 @@ revoked, returns `new: false`. A revoked version cannot be reinstalled, and a
 never-approved version older than the approved version cannot raise a card.
 
 When the daemon's catalog advertises Cingulate's `card-presence/v1`, new Basal
-flow install, package, template and flow decision cards ask for the person's own
-check on approval (such as Face ID, Touch ID, Windows Hello or a system password).
-Basal does not apply an approval without a verified check when it asked for one.
-A decline never prompts. A card carrying vault statements uses the vault's batch
+flow install, package, template and flow decision cards ask the person to
+"Verify it's you" on approval (Face ID, Touch ID, Windows Hello or a system
+password). Basal does not apply an approval that skipped Verify it's you when it
+asked for it. A decline never prompts. A card carrying vault statements uses the vault's batch
 approval for that check instead, so one approval never prompts twice. Older
 Cingulate versions keep the previous card behavior.
 
