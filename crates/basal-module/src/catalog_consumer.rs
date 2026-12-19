@@ -26,6 +26,9 @@ const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_FLOW_VIEW_BYTES: usize = 16 * 1024;
 const STARTUP_OMISSION_HOLD_MS: i64 = 120_000;
 pub(crate) const INSTALL_MARKER_KEY: &str = "catalog.install";
+/// The `check` skip code for a flow that needs a module the operator turned
+/// off on this computer.
+const MODULE_OFF: &str = "module_off";
 
 #[derive(Debug, Serialize)]
 struct Refusal {
@@ -211,6 +214,16 @@ impl Module {
             return Err(OpError::not_permitted(op, caller));
         }
         let review = params.get("review").cloned();
+        // The caller opts in to skips by listing the codes it can read. A
+        // caller that predates skips sends nothing and keeps getting
+        // `catalog_unavailable` for a turned-off module. Codes this build
+        // does not know are ignored rather than refused. Prefetch only reads
+        // archives and never asks a module anything, so it has nothing to skip.
+        let skip_module_off = !prefetch
+            && params
+                .get("skip_codes")
+                .and_then(Value::as_array)
+                .is_some_and(|codes| codes.iter().any(|code| code == MODULE_OFF));
         #[derive(Deserialize)]
         struct Params {
             packages: Vec<Value>,
@@ -239,7 +252,7 @@ impl Module {
                 "status must be \"added\" or \"present\"",
             ));
         }
-        match self.check_catalog(p.packages, prefetch, compact_v2) {
+        match self.check_catalog(p.packages, prefetch, compact_v2, skip_module_off) {
             Ok(reply) => Ok(reply),
             Err(Failure::Content(refusal)) => {
                 let accepted = if prefetch { "ready" } else { "ok" };
@@ -270,13 +283,48 @@ impl Module {
         packages: Vec<Value>,
         prefetch: bool,
         compact_v2: bool,
+        skip_module_off: bool,
     ) -> Result<Value, Failure> {
         let mut flows = Vec::new();
+        let mut skipped = Vec::new();
+        let mut skipped_names = HashSet::new();
         for value in packages.into_iter().filter(|value| value["kind"] == "flow") {
             let present = value["status"] == "present";
             let package = Package::decode(value)?;
             let (root, script_member) =
                 package.fetch(self.flow_transport.as_ref(), String::new())?;
+            if !prefetch
+                && !present
+                && skip_module_off
+                && !self
+                    .rt
+                    .catalog_package_installed(&root.package, &root.item_id)
+                    .map_err(|error| core_failure(&package.name, error))?
+                && let Some(module) = self.turned_off_module(&root.manifest)
+            {
+                // Validating this flow would wait on a module the operator
+                // turned off, and the caller retries a failed check forever.
+                // The caller leaves a skipped package out of this computer's
+                // install target and asks again on its next build. So only a
+                // package with no version installed here is skipped: leaving
+                // an installed flow or an update of one out of the target
+                // would uninstall it. The store is read before the module
+                // probe, which goes to the daemon.
+                if !skipped_names.insert(package.name.clone()) {
+                    return Err(content(
+                        &package.name,
+                        "packages",
+                        "check repeats a flow package",
+                    ));
+                }
+                skipped.push(json!({
+                    "package": package.name,
+                    "version": package.version,
+                    "code": MODULE_OFF,
+                    "module": module,
+                }));
+                continue;
+            }
             if !prefetch {
                 let prepared = if present {
                     self.rt.prepare_present_catalog_root(root)
@@ -384,7 +432,7 @@ impl Module {
                     }
                     flow_views.push(entry);
                 }
-                if !seen.insert(root.item_id.as_str()) {
+                if skipped_names.contains(&root.item_id) || !seen.insert(root.item_id.as_str()) {
                     return Err(content(
                         &root.item_id,
                         "packages",
@@ -424,6 +472,9 @@ impl Module {
                     .collect::<Vec<_>>()
             );
         }
+        if !skipped.is_empty() {
+            reply["skipped"] = Value::Array(skipped);
+        }
         if compact_v2
             && basal_core::codemode::canonical::to_canonical_json(&reply).len()
                 > basal_proto::MAX_VALUE_BYTES
@@ -446,6 +497,18 @@ impl Module {
             ));
         }
         Ok(reply)
+    }
+
+    /// The first module this flow reaches that the operator turned off, in
+    /// the order install validation reads them. A manifest that does not
+    /// parse names none, so validation refuses it as it always has.
+    fn turned_off_module(&self, manifest: &str) -> Option<String> {
+        basal_core::Manifest::parse(manifest)
+            .ok()?
+            .reached_modules()
+            .ok()?
+            .into_iter()
+            .find(|module| self.flow_transport.module_turned_off(module))
     }
 }
 

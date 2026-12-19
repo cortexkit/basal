@@ -862,6 +862,32 @@ impl Manifest {
             .flat_map(|event| event.header_match.values())
     }
 
+    /// Every module install validation reads for this flow, in the order it
+    /// reads them: trigger event modules first, then the modules of granted
+    /// ops. A module slot filled from a parameter contributes each of its
+    /// approved alternatives, since validation checks every one. An event
+    /// whose body is fetched with an op reads that op from the event's own
+    /// module, so it adds nothing. Each module appears once, at its first
+    /// position.
+    pub fn reached_modules(&self) -> Result<Vec<String>, ManifestError> {
+        let mut modules: Vec<String> = Vec::new();
+        let slots = self
+            .trigger
+            .events
+            .iter()
+            .flatten()
+            .map(|event| &event.module)
+            .chain(self.ops.iter().map(|grant| &grant.module));
+        for slot in slots {
+            for module in crate::templates::module_choices(self, slot)? {
+                if !modules.contains(&module) {
+                    modules.push(module);
+                }
+            }
+        }
+        Ok(modules)
+    }
+
     /// Decodes and validates new manifest bytes for intake.
     pub fn parse(text: &str) -> Result<Self, ManifestError> {
         let manifest = Self::decode(text)?;
@@ -1898,6 +1924,24 @@ mod tests {
         }
         let duplicate = format!("{{\"ends\":\"first_match\",{}", &ordinary[1..]);
         assert!(Manifest::parse_stored(&duplicate).is_err());
+    }
+
+    #[test]
+    fn reached_modules_list_triggers_then_ops_with_every_template_choice_once() {
+        let mut manifest = title_manifest();
+        manifest["ops"] = serde_json::json!([
+            {"module":"$params.source","op":"pr.get"},
+            {"module":"broca","op":"run.get"},
+            {"module":"aft","op":"read"}
+        ]);
+        manifest["params"] =
+            serde_json::json!({"source":{"type":"enum","values":["plexus","broca","github"]}});
+        manifest["template"] = serde_json::json!({"max_per_agent":2,"max_lifetime":"1d"});
+        let parsed = Manifest::parse(&manifest.to_string()).unwrap();
+        assert_eq!(
+            parsed.reached_modules().unwrap(),
+            ["broca", "plexus", "github", "aft"]
+        );
     }
 
     #[test]
