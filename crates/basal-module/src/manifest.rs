@@ -290,6 +290,11 @@ pub fn manifest() -> ModuleManifest {
                 // the field as attribution only and never acts as that agent.
                 subc_protocol::scope::SCOPE_ON_BEHALF_OF_CAPABILITY.into(),
                 basal_host::catalog_consumer::FLOW_CAPABILITY.into(),
+                // This build reads `cron` template settings. A catalog flow that
+                // needs them lists `cap/basal.cron@1` in `requires.capabilities`,
+                // so a computer with an older Automations skips that version
+                // instead of refusing the whole install set.
+                "cap-basal-cron/v1".into(),
             ],
             requires: vec![],
             must_never_reach: vec![],
