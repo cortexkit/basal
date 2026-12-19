@@ -530,6 +530,9 @@ const TRANSIENT_BODY_REFUSALS: &[&str] = &[
     // Daemon readiness refusals can also arrive inside completed provider replies.
     "module_warming",
     "module_reloading",
+    // Plexus replicates event records to each computer after publishing the
+    // notice; a later read succeeds once the record arrives here.
+    "event_not_yet_available",
 ];
 
 fn provider_refusal_code(reply: &serde_json::Value) -> &str {

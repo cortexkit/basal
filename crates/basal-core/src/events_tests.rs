@@ -1174,6 +1174,7 @@ fn provider_retryability_field_overrides_legacy_classification() {
         "resource_exhausted",
         "module_warming",
         "module_reloading",
+        "event_not_yet_available",
         "scope_not_synced",
         "target_unavailable",
         "module_timeout",
@@ -1256,6 +1257,103 @@ fn transient_provider_refusal_retries_then_delivers_the_body() {
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0].attempt, 1);
     assert_eq!(calls[1].attempt, 2);
+}
+
+/// Plexus refuses this way, without a retryable flag, until the event record
+/// has replicated to this computer.
+fn event_not_yet_available() -> serde_json::Value {
+    json!({"error":{
+        "code":"event_not_yet_available",
+        "message":"event record has not reached this computer yet"
+    }})
+}
+
+#[test]
+fn event_not_yet_available_retries_then_delivers_the_body() {
+    let f = Fixture::new(60);
+    let run = f.run();
+    let manifest = Manifest::parse(&run.manifest).unwrap();
+    f.reply(event_not_yet_available(), Settlement::Rejected);
+    assert!(matches!(
+        f.rt.event_preamble(&run, &manifest).unwrap(),
+        Preamble::Retry
+    ));
+    let retry_at: i64 =
+        f.rt.saved_event_body(&run.run_id)
+            .unwrap()
+            .unwrap()
+            .2
+            .unwrap();
+    assert!(retry_at > f.rt.config.clock.now_ms());
+    f.rt.config.clock.set(retry_at);
+    f.reply(reply(), Settlement::Fulfilled);
+    let Preamble::Ready(trigger) = f.rt.event_preamble(&run, &manifest).unwrap() else {
+        panic!("body was not delivered once the event record arrived")
+    };
+    let trigger: serde_json::Value = serde_json::from_str(trigger.as_str()).unwrap();
+    assert_eq!(trigger["event"]["body"], json!({"changed":true}));
+    let calls = f.source.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].attempt, 2);
+}
+
+#[test]
+fn event_not_yet_available_until_the_deadline_fails_the_run_and_warns_once() {
+    let f = Fixture::new(60);
+    let run = f.run();
+    let mut worker = crate::test_support::ScriptedWorker::new(vec![]);
+    let logs = CapturedLogs::default();
+    // Retry times grow with backoff and are capped at the run deadline, so the
+    // refusals reach the deadline within a bounded number of fetches.
+    let mut fetches = 0;
+    loop {
+        assert!(fetches < 64, "backoff never reached the run deadline");
+        f.reply(event_not_yet_available(), Settlement::Rejected);
+        let end = f.rt.activate(&run.run_id, &mut worker).unwrap();
+        assert!(matches!(end, crate::ActivationEnd::Requeued), "{end:?}");
+        fetches += 1;
+        let retry_at =
+            f.rt.saved_event_body(&run.run_id)
+                .unwrap()
+                .unwrap()
+                .2
+                .unwrap();
+        f.rt.config.clock.set(retry_at);
+        let deadline = f.rt.run(&run.run_id).unwrap().deadline_at.unwrap();
+        if retry_at >= deadline {
+            break;
+        }
+    }
+    assert!(fetches > 1, "the refusal was not retried");
+    assert_eq!(f.source.calls.lock().unwrap().len(), fetches);
+    assert_eq!(f.rt.enforce_deadlines().unwrap(), [run.run_id.as_str()]);
+
+    let failed = f.rt.run(&run.run_id).unwrap();
+    assert_eq!(failed.state, crate::RunState::Failed);
+    assert_eq!(
+        failed.error_kind.as_deref(),
+        Some("event_not_yet_available")
+    );
+    assert_eq!(
+        failed.error_detail,
+        Some(event_not_yet_available().to_string())
+    );
+    assert!(worker.sent.is_empty(), "the script must not have started");
+    let events = logs.0.lock().unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].0, tracing::Level::WARN);
+    for field in [
+        "flow_id=flow",
+        "event_name=github_pr_changed",
+        "reason=\"event_not_yet_available\"",
+        "event body fetch was refused",
+    ] {
+        assert!(
+            events[0].1.contains(field),
+            "missing {field}: {:?}",
+            events[0]
+        );
+    }
 }
 
 #[test]
