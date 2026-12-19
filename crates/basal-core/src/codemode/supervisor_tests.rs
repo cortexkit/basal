@@ -792,6 +792,9 @@ mod restart;
 #[path = "dollar_tests.rs"]
 mod dollars;
 
+#[path = "plugin_result_vectors.rs"]
+mod plugin_result_vectors;
+
 #[test]
 fn shutdown_joins_a_driver_after_its_active_slot_is_released() {
     let f = Fixture::new();

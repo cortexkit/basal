@@ -34,6 +34,11 @@ const UNGRANTED: &[u8] = include_bytes!(
 );
 const SUMS: &[u8] =
     include_bytes!("../../../../test-vectors/plexus-tool-catalog-dynamic-v1.1/SHA256SUMS");
+const PLUGIN_SUMS_SHA256: &str = "b78e6c2475c0e66ef78e7ac22abb3a6bc404e5f50c1216f9f25629827818ac67";
+const PLUGIN_CATALOG_JSON: &[u8] =
+    include_bytes!("../../../../test-vectors/plexus-plugin-codemode-v2-pretag/catalog.json");
+const PLUGIN_SUMS: &[u8] =
+    include_bytes!("../../../../test-vectors/plexus-plugin-codemode-v2-pretag/SHA256SUMS");
 
 /// The manifest schemas of the two search tools. A name the daemon manifest
 /// declares keeps this schema; the live catalog answer does not replace it.
@@ -51,14 +56,9 @@ fn record(bytes: &[u8]) -> Value {
     serde_json::from_slice(bytes).expect("recorded catalog file is JSON")
 }
 
-fn assert_folder_sums() {
-    assert_eq!(format!("{:x}", Sha256::digest(SUMS)), SUMS_SHA256);
-    let files = [
-        ("catalog.json", CATALOG_JSON),
-        ("discovery-granted.json", GRANTED),
-        ("discovery-ungranted.json", UNGRANTED),
-    ];
-    let text = std::str::from_utf8(SUMS).expect("SHA256SUMS is utf-8");
+fn assert_sums(sums: &[u8], sums_sha256: &str, files: &[(&str, &[u8])]) {
+    assert_eq!(format!("{:x}", Sha256::digest(sums)), sums_sha256);
+    let text = std::str::from_utf8(sums).expect("SHA256SUMS is utf-8");
     let mut seen = Vec::new();
     for line in text.lines() {
         let (hash, name) = line
@@ -72,12 +72,24 @@ fn assert_folder_sums() {
         assert_eq!(hash, format!("{:x}", Sha256::digest(bytes)), "{name}");
         seen.push(name);
     }
-    let mut names: Vec<_> = files.map(|(name, _)| name).into();
+    let mut names: Vec<_> = files.iter().map(|(name, _)| *name).collect();
     names.sort_unstable();
     seen.sort_unstable();
     assert_eq!(
         seen, names,
-        "SHA256SUMS must cover exactly the three JSON files"
+        "SHA256SUMS must cover exactly the pinned files"
+    );
+}
+
+fn assert_folder_sums() {
+    assert_sums(
+        SUMS,
+        SUMS_SHA256,
+        &[
+            ("catalog.json", CATALOG_JSON),
+            ("discovery-granted.json", GRANTED),
+            ("discovery-ungranted.json", UNGRANTED),
+        ],
     );
 }
 
@@ -368,5 +380,94 @@ fn pinned_discovery_replies_admit_granted_plugin_tools() {
             tags.iter()
                 .all(|tag| !tag.as_str().is_some_and(is_plugin_tag))
         );
+    }
+}
+
+/// Every recorded dynamic plugin row survives admission with its result format;
+/// the supervisor uses that field to unwrap the matching tool replies.
+#[test]
+fn pinned_plugin_tool_result_catalog_admits_all_plugins() {
+    let files: [(&str, &[u8]); 8] = [
+        (
+            "card-declined.json",
+            include_bytes!(
+                "../../../../test-vectors/plexus-plugin-codemode-v2-pretag/card-declined.json"
+            ),
+        ),
+        ("catalog.json", PLUGIN_CATALOG_JSON),
+        (
+            "outcome-unknown.json",
+            include_bytes!(
+                "../../../../test-vectors/plexus-plugin-codemode-v2-pretag/outcome-unknown.json"
+            ),
+        ),
+        (
+            "success-json-text.json",
+            include_bytes!(
+                "../../../../test-vectors/plexus-plugin-codemode-v2-pretag/success-json-text.json"
+            ),
+        ),
+        (
+            "success-not-negotiated.json",
+            include_bytes!(
+                "../../../../test-vectors/plexus-plugin-codemode-v2-pretag/success-not-negotiated.json"
+            ),
+        ),
+        (
+            "success-prose.json",
+            include_bytes!(
+                "../../../../test-vectors/plexus-plugin-codemode-v2-pretag/success-prose.json"
+            ),
+        ),
+        (
+            "success-structured.json",
+            include_bytes!(
+                "../../../../test-vectors/plexus-plugin-codemode-v2-pretag/success-structured.json"
+            ),
+        ),
+        (
+            "vendor-error.json",
+            include_bytes!(
+                "../../../../test-vectors/plexus-plugin-codemode-v2-pretag/vendor-error.json"
+            ),
+        ),
+    ];
+    assert_sums(PLUGIN_SUMS, PLUGIN_SUMS_SHA256, &files);
+
+    let recorded = record(PLUGIN_CATALOG_JSON);
+    assert_eq!(recorded["request"]["name"], "tool.catalog");
+    assert_eq!(recorded["route"]["call_mode"], "codemode");
+    assert_eq!(
+        recorded["route"]["consumer_capabilities"],
+        json!(["tool-result/v1"])
+    );
+    let answer: CatalogAnswer =
+        serde_json::from_value(recorded["reply"].clone()).expect("plugin catalog decodes");
+    assert_eq!(plugin_tagged(&answer).as_slice(), PLUGINS.as_slice());
+    let search = recorded["reply"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "zeta_search")
+        .unwrap();
+    assert_eq!(
+        search["description"],
+        "Search workspaces by title. Reads data.\nReturns: { documents[] { id, owner { id, name }, title }, total }"
+    );
+
+    let (resolved, admitted) = admit(&recorded["reply"], &PLUGINS, true);
+    assert!(resolved.gaps.is_empty(), "{:?}", resolved.gaps);
+    assert_eq!(callable_names(&admitted), PLUGINS);
+    assert_eq!(plugin_names(&admitted), PLUGINS);
+    for entry in admitted.callable.as_array().unwrap() {
+        let name = entry["name"].as_str().unwrap();
+        assert_eq!(entry["module"], PROVIDER);
+        assert_eq!(entry["op"], name);
+        assert_eq!(entry["capabilities"], json!(["plugin:zeta/v1"]));
+        assert_eq!(entry["result_format"], "tool-result/v1");
+        assert!(matches!(
+            admitted.tools[name].result_format.as_ref(),
+            Some(cortexkit_role_tool_provider::result::ResultFormat::ToolResultV1)
+        ));
     }
 }
