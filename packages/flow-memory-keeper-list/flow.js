@@ -71,16 +71,18 @@ function compactIds(item, kind) {
   return null;
 }
 
+// A call the list leaves out gets no line at all. Magic Context adds a restore
+// call only when a change archived a memory; a text change such as "shorten"
+// has nothing to restore, so printing a line for it would show "undefined".
+function callLine(call, fallback) {
+  return call == null ? [] : [`  ${line(call.action || fallback)} ctx_memory ${JSON.stringify(call)}`];
+}
+
 function fullCallLines(item, kind) {
-  if (kind === 'change') {
-    const call = item.calls?.restore;
-    return [`  ${line(call?.action || 'restore')} ctx_memory ${JSON.stringify(call)}`];
-  }
-  const accept = item.calls?.accept;
-  const decline = item.calls?.decline;
+  if (kind === 'change') return callLine(item.calls?.restore, 'restore');
   return [
-    `  ${line(accept?.action || 'accept')} ctx_memory ${JSON.stringify(accept)}`,
-    `  ${line(decline?.action || 'keep')} ctx_memory ${JSON.stringify(decline)}`,
+    ...callLine(item.calls?.accept, 'accept'),
+    ...callLine(item.calls?.decline, 'keep'),
   ];
 }
 
