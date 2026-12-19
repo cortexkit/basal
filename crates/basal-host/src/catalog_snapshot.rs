@@ -10,6 +10,10 @@ use subc_protocol::manifest::{EventDeclaration, ProviderRole};
 pub struct Module {
     /// The product name operators see, rather than the routing id.
     pub display_name: Option<String>,
+    /// The daemon's lifecycle state for the module. Older daemons omit it.
+    /// The daemon also lists a disabled module here, from its last
+    /// registration, so a listed module is not necessarily reachable.
+    pub state: Option<subc_client_rs::CatalogState>,
     pub roles: Vec<ProviderRole>,
     pub provides: Vec<String>,
     pub events: Option<Vec<EventDeclaration>>,
@@ -102,6 +106,7 @@ impl CatalogSnapshot {
                         m.module_id,
                         Module {
                             display_name: m.display_name,
+                            state: m.state,
                             roles: m.roles,
                             provides: m.capabilities.map(|c| c.provides).unwrap_or_default(),
                             events: m.events,

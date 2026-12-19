@@ -208,6 +208,14 @@ pub trait Transport: Send + Sync {
     ) -> Option<Result<Arc<crate::catalog_snapshot::CatalogSnapshot>, WireError>> {
         None
     }
+    /// Whether the operator has turned `module` off on this computer: the
+    /// daemon reports it disabled and does not expect it back. A module
+    /// stopped for an update or a restart is not turned off. Any doubt,
+    /// including a failed read, answers false, so callers keep treating the
+    /// module as only temporarily unavailable.
+    fn module_turned_off(&self, _module: &str) -> bool {
+        false
+    }
     /// Dispatch to an already resolved module id. Callers targeting core use
     /// their declaration snapshot or `core_module`, never another catalog read.
     fn management(&self, module: &str, op: &str, params: Value) -> Result<Value, WireError>;
@@ -309,6 +317,25 @@ pub trait Transport: Send + Sync {
 }
 
 pub type RunScopeEnded = dyn Fn(&str) + Send + Sync;
+
+/// How long a turned-off probe keeps retrying a route the daemon says is
+/// coming back. One local `route.open` answer takes milliseconds.
+const MODULE_OFF_PROBE_DEADLINE: Duration = Duration::from_secs(2);
+
+/// Whether a `route.open` refusal says the operator turned the module off:
+/// `target_unavailable` with the supervisor state `disabled` and an explicit
+/// `expected_back: false`. A module stopped for an update carries the same
+/// state with `expected_back: true`, and a module that lacks the requested
+/// role says `expected_back: false` without a state; neither is turned off.
+fn module_off_refusal(body: &subc_protocol::ErrorBody) -> bool {
+    let detail = body.detail.as_ref();
+    body.code == subc_protocol::error_codes::TARGET_UNAVAILABLE
+        && detail.and_then(|d| d.get("state")).and_then(Value::as_str) == Some("disabled")
+        && detail
+            .and_then(|d| d.get("expected_back"))
+            .and_then(Value::as_bool)
+            == Some(false)
+}
 
 /// Configuration copied from the invoking bind; it doesn't establish who the caller is.
 #[derive(Clone)]
@@ -1605,6 +1632,59 @@ impl Transport for SubcTransport {
             .is_serving(seen)
             .then(|| self.read_catalog_snapshot(true))
     }
+    fn module_turned_off(&self, module: &str) -> bool {
+        // The catalog lists a disabled module with its last registration, so
+        // its lifecycle state is the cheap first test. A module listed in any
+        // other state is not turned off, and a daemon that omits the state
+        // keeps the caller's ordinary handling.
+        let Ok(catalog) = self.catalog_snapshot() else {
+            return false;
+        };
+        let Some(entry) = catalog.module(module) else {
+            return false;
+        };
+        if entry.state != Some(subc_client_rs::CatalogState::Disabled) {
+            return false;
+        }
+        // A module stopped for an update is listed as disabled too. Only the
+        // daemon's refusal of a route says whether it expects the module
+        // back, so open one. The open is unscoped, as ordinary calls are.
+        let target = if entry.roles.iter().any(|role| {
+            matches!(
+                role,
+                subc_protocol::manifest::ProviderRole::ToolProvider { .. }
+            )
+        }) {
+            RouteTarget::ToolProvider {
+                module_id: module.into(),
+            }
+        } else {
+            RouteTarget::ManagementSurface {
+                module_id: module.into(),
+            }
+        };
+        let Ok(consumer) = self.consumer() else {
+            return false;
+        };
+        // The client stops at the first refusal that says the module is not
+        // coming back. A refusal that invites a retry would otherwise keep
+        // the probe waiting for the whole call timeout, and the answer is
+        // already known: not turned off.
+        let options = CallOptions {
+            timeout: self.timeout,
+            route_retry_deadline: MODULE_OFF_PROBE_DEADLINE.min(self.timeout),
+            ..Default::default()
+        };
+        match self
+            .handle
+            .block_on(consumer.open_route(target, self.identity.clone(), options))
+        {
+            // The module came back since the catalog was read. The client
+            // keeps the route for the calls that follow.
+            Ok(_) => false,
+            Err(error) => error.route_open_refusal().is_some_and(module_off_refusal),
+        }
+    }
     fn on_catalog_change(&self, notify: Arc<dyn Fn() + Send + Sync>) {
         self.catalog_changes.subscribe(notify);
     }
@@ -2035,6 +2115,52 @@ mod tests {
     use super::*;
     use crate::UnknownReason;
 
+    #[test]
+    fn only_a_disabled_module_the_daemon_does_not_expect_back_is_turned_off() {
+        let refusal = |code: &str, detail: Option<Value>| {
+            let body = subc_protocol::ErrorBody::new(code, "module_id 'plexus' is not active");
+            module_off_refusal(&match detail {
+                Some(detail) => body.with_detail(detail),
+                None => body,
+            })
+        };
+        // The shape the daemon sends for a module the operator disabled.
+        assert!(refusal(
+            "target_unavailable",
+            Some(json!({"state":"disabled","expected_back":false}))
+        ));
+        // Stopped for an update: same state, but the daemon expects it back.
+        assert!(!refusal(
+            "target_unavailable",
+            Some(
+                json!({"state":"disabled","expected_back":true,"reason":"updating","until_ms":1_800_000_600_000_u64})
+            )
+        ));
+        // A daemon that could not read its recovery verdict omits it.
+        assert!(!refusal(
+            "target_unavailable",
+            Some(json!({"state":"disabled"}))
+        ));
+        assert!(!refusal("target_unavailable", None));
+        // A crashed module that will not restart is broken, not turned off.
+        assert!(!refusal(
+            "target_unavailable",
+            Some(json!({"state":"failed","expected_back":false}))
+        ));
+        // A live module without the requested role is not turned off either.
+        assert!(!refusal(
+            "target_unavailable",
+            Some(json!({"reason":"role_not_provided","expected_back":false}))
+        ));
+        assert!(!refusal(
+            "unknown_module",
+            Some(json!({"state":"disabled","expected_back":false}))
+        ));
+        assert!(!refusal(
+            "target_unavailable",
+            Some(json!({"state":"disabled","expected_back":"false"}))
+        ));
+    }
     #[test]
     fn observed_catalog_generation_wakes_once_per_change() {
         use std::sync::atomic::{AtomicUsize, Ordering};

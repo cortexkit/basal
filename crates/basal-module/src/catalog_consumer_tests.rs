@@ -120,6 +120,9 @@ struct CheckedCatalog {
     op_failures: AtomicUsize,
     agent_failures: AtomicUsize,
     before_agent: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Modules whose ops and tool contracts cannot be read, as when the
+    /// daemon refuses a route to a module that is not running.
+    unreachable: Mutex<BTreeSet<String>>,
 }
 
 fn consume(counter: &AtomicUsize) -> bool {
@@ -138,6 +141,15 @@ impl Catalog for CheckedCatalog {
         assert_not_in_store_write();
         self.mock.event(module, name, version)
     }
+    fn lookup_event(
+        &self,
+        module: &str,
+        name: &str,
+        version: u32,
+    ) -> Result<Option<EventDecl>, WireError> {
+        self.reach(module)?;
+        Ok(self.event(module, name, version))
+    }
     fn supports_flow_calls(&self, module: &str) -> bool {
         self.mock.supports_flow_calls(module)
     }
@@ -149,10 +161,12 @@ impl Catalog for CheckedCatalog {
         if consume(&self.op_failures) {
             return Err(WireError::TimedOut("module catalog offline".into()));
         }
+        self.reach(module)?;
         self.mock.lookup_op(module, op)
     }
     fn tool_contract(&self, module: &str, op: &str) -> Result<Option<Value>, WireError> {
         assert_not_in_store_write();
+        self.reach(module)?;
         self.mock.tool_contract(module, op)
     }
     fn agent_known(&self, agent: &str) -> Result<bool, WireError> {
@@ -181,6 +195,17 @@ impl Catalog for CheckedCatalog {
 }
 
 type DelayedRead = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+
+impl CheckedCatalog {
+    fn reach(&self, module: &str) -> Result<(), WireError> {
+        if self.unreachable.lock().unwrap().contains(module) {
+            return Err(WireError::NeverSent(format!(
+                "target_unavailable: module_id '{module}' is supervised but not available"
+            )));
+        }
+        Ok(())
+    }
+}
 
 struct StatusWatchPeer {
     opens: std::sync::mpsc::Sender<Option<String>>,
@@ -220,6 +245,8 @@ struct Entorhinal {
     ack_failures: AtomicUsize,
     ack_replies: Mutex<BTreeMap<String, Result<Value, WireError>>>,
     status_watch: Mutex<Option<StatusWatchPeer>>,
+    /// Modules the daemon reports as turned off by the operator.
+    modules_off: Mutex<BTreeSet<String>>,
 }
 
 impl Transport for Entorhinal {
@@ -311,6 +338,11 @@ impl Transport for Entorhinal {
 
     fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
         panic!("generation must not invoke a tool")
+    }
+
+    fn module_turned_off(&self, module: &str) -> bool {
+        assert_not_in_store_write();
+        self.modules_off.lock().unwrap().contains(module)
     }
 }
 
@@ -438,6 +470,7 @@ impl Fixture {
             op_failures: 0.into(),
             agent_failures: 0.into(),
             before_agent: Mutex::default(),
+            unreachable: Mutex::default(),
         });
         catalog.mock.add_agent(AGENT);
         let entorhinal = Arc::new(Entorhinal {
@@ -452,6 +485,7 @@ impl Fixture {
             ack_failures: 0.into(),
             ack_replies: Mutex::default(),
             status_watch: Mutex::default(),
+            modules_off: Mutex::default(),
         });
         let consent = MockConsent::new();
         let module = Self::open_configured(
@@ -1937,6 +1971,134 @@ fn catalog_consumer_check_binds_added_provider_needs_to_packages_and_omits_prese
     assert_eq!(
         mixed["needs"],
         json!([{"provider":"github","package":"@example/another","version":"1.0.0"},{"provider":"github","package":"@example/flow-note","version":"1.0.0"}])
+    );
+}
+
+fn plexus_ops_manifest() -> Value {
+    let mut m = manifest(1);
+    m["ops"] = json!([{"module":"plexus","op":"pr.get"}]);
+    m
+}
+
+/// The operator turned `module` off: the daemon refuses routes to it, so
+/// validation cannot read its ops, and reports it as not coming back.
+fn turn_off(f: &Fixture, module: &str) {
+    f.catalog.unreachable.lock().unwrap().insert(module.into());
+    f.entorhinal
+        .modules_off
+        .lock()
+        .unwrap()
+        .insert(module.into());
+}
+
+fn check_with_skips(f: &Fixture, packages: &[Value], skip_codes: Option<Value>) -> OpResult {
+    let mut params = check_params(packages);
+    if let Some(codes) = skip_codes {
+        params["skip_codes"] = codes;
+    }
+    f.module.handle(&caller(), "catalog_consumer.check", params)
+}
+
+fn module_off(package: &str, module: &str) -> Value {
+    json!({"package":package,"version":"1.0.0","code":"module_off","module":module})
+}
+
+#[test]
+fn catalog_consumer_check_skips_a_flow_whose_module_is_turned_off_and_reviews_the_rest() {
+    let f = Fixture::new();
+    turn_off(&f, "plexus");
+    let off = f.version(NAME, "1.0.0", plexus_ops_manifest(), "return 1;");
+    let live = f.version(SECOND, "1.0.0", card_manifest(1), "return 2;");
+    let reply = check_with_skips(&f, &[off, live.clone()], Some(json!(["module_off"]))).unwrap();
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["skipped"], json!([module_off(NAME, "plexus")]));
+    let flows: Vec<_> = reply["flows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|flow| flow["name"].clone())
+        .collect();
+    assert_eq!(flows, [json!(SECOND)]);
+    let facts = reply["card_facts"].as_object().unwrap();
+    assert_eq!(facts.keys().collect::<Vec<_>>(), [SECOND]);
+
+    // The package that needs only live modules is reviewed exactly as it is
+    // without the skip.
+    let alone = check_with_skips(&f, &[live], None).unwrap();
+    assert_eq!(alone["card_section"], reply["card_section"]);
+    assert_eq!(alone["card_facts"], reply["card_facts"]);
+    assert_eq!(alone["flows"], reply["flows"]);
+    assert!(alone.get("skipped").is_none());
+}
+
+#[test]
+fn catalog_consumer_check_without_the_module_off_skip_code_stays_unavailable() {
+    let f = Fixture::new();
+    turn_off(&f, "plexus");
+    let off = f.version(NAME, "1.0.0", plexus_ops_manifest(), "return 1;");
+    let live = f.version(SECOND, "1.0.0", card_manifest(1), "return 2;");
+    for codes in [
+        None,
+        Some(json!([])),
+        Some(json!(["something_else"])),
+        Some(json!(["something_else", 7, null])),
+    ] {
+        let error = check_with_skips(&f, &[off.clone(), live.clone()], codes.clone()).unwrap_err();
+        assert_eq!(error.code, "catalog_unavailable", "{codes:?}: {error:?}");
+    }
+}
+
+#[test]
+fn catalog_consumer_check_keeps_retrying_a_module_expected_back() {
+    let f = Fixture::new();
+    // Stopped for an update: unreachable now, but not turned off.
+    f.catalog
+        .unreachable
+        .lock()
+        .unwrap()
+        .insert("plexus".into());
+    let stopped = f.version(NAME, "1.0.0", plexus_ops_manifest(), "return 1;");
+    let error = check_with_skips(&f, &[stopped], Some(json!(["module_off"]))).unwrap_err();
+    assert_eq!(error.code, "catalog_unavailable", "{error:?}");
+}
+
+#[test]
+fn catalog_consumer_check_with_every_package_skipped_is_ok_with_only_skips() {
+    let f = Fixture::new();
+    turn_off(&f, "plexus");
+    let mut event = manifest(1);
+    event["trigger"] =
+        json!({"events":[{"module":"plexus","name":"pull_request_review","version":1}]});
+    let mut template = manifest(1);
+    template["params"] = json!({"source":{"type":"enum","values":["mock","plexus"]}});
+    template["template"] = json!({"max_per_agent":2,"max_lifetime":"1d"});
+    template["ops"] = json!([{"module":"$params.source","op":"pr.get"}]);
+    let packages = [
+        f.version(NAME, "1.0.0", plexus_ops_manifest(), "return 1;"),
+        f.version(SECOND, "1.0.0", event, "return 2;"),
+        f.version("@example/template", "1.0.0", template, "return 3;"),
+    ];
+    let reply = check_with_skips(&f, &packages, Some(json!(["other", "module_off"]))).unwrap();
+    assert_eq!(
+        reply,
+        json!({"ok":true,"card_section":"","card_facts":{},"flows":[],"skipped":[
+            module_off(NAME, "plexus"),
+            module_off(SECOND, "plexus"),
+            module_off("@example/template", "plexus"),
+        ]})
+    );
+}
+
+#[test]
+fn catalog_consumer_check_refuses_a_skipped_package_named_twice() {
+    let f = Fixture::new();
+    turn_off(&f, "plexus");
+    let off = f.version(NAME, "1.0.0", plexus_ops_manifest(), "return 1;");
+    let reply = check_with_skips(&f, &[off.clone(), off], Some(json!(["module_off"]))).unwrap();
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(
+        reply["refusals"][0]["reason"],
+        "check repeats a flow package"
     );
 }
 
