@@ -1559,3 +1559,7 @@ impl Drop for CoreConsent {
 #[cfg(test)]
 #[path = "core_consent_tests.rs"]
 mod polling_tests;
+
+#[cfg(test)]
+#[path = "flow_install_grants_vectors_tests.rs"]
+mod flow_install_grants_vectors_tests;
