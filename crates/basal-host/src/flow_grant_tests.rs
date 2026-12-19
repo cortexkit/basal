@@ -81,6 +81,135 @@ fn recorded_grants_are_read_from_the_vault_replies() {
     }
 }
 
+/// The vault may refuse in the reply body instead of with a wire refusal.
+/// A code Automations doesn't know is still the vault's refusal, with its
+/// message and detail, not an unreadable statement.
+#[test]
+fn an_in_body_vault_error_is_read_as_its_refusal() {
+    let call = calls(&case("one-key")).remove(0);
+    for (class, detail, retryable) in [
+        (Some("permanent"), Some(json!({"why": "smoke"})), false),
+        (Some("transient"), None, true),
+        (None, None, true),
+    ] {
+        let mut error = json!({"code": "vault_on_fire", "message": "the vault is on fire"});
+        if let Some(class) = class {
+            error["class"] = json!(class);
+        }
+        if let Some(detail) = &detail {
+            error["detail"] = detail.clone();
+        }
+        let vault = Vault::fleet();
+        vault.answer(Ok(json!({ "error": error })));
+        let result = vault
+            .consent()
+            .prepare_install_statement(&call.flow, &call.secret, None);
+        assert_eq!(
+            result,
+            Err(ConsentError::Secret {
+                code: "vault_on_fire".into(),
+                retryable,
+                vault_message: Some("the vault is on fire".into()),
+                vault_detail: detail,
+            }),
+            "{class:?}"
+        );
+        assert_eq!(vault_requests(&vault).len(), 1, "nothing is filed");
+    }
+}
+
+/// The vault's own refusals, in the in-body form it sends them (no message),
+/// keep each code's meaning, and their class decides whether they are retried.
+#[test]
+fn the_vaults_in_body_refusals_keep_their_meaning() {
+    let named = calls(&case("one-key")).remove(0);
+    let connect = calls(&case("saved-key-plus-connection")).remove(1);
+    let candidates = json!([{"id": "apikey:openai", "label": null},
+        {"id": "apikey:openai:work", "label": "work"}]);
+    let cases = [
+        (
+            "client_feature_required",
+            &named,
+            json!({"class": "permanent", "code": "client_feature_required",
+                "detail": {"feature": FLOW_INSTALL_GRANTS_FEATURE}}),
+            SECRET_CARD_UNSUPPORTED,
+            false,
+        ),
+        (
+            "grant_conflict",
+            &named,
+            json!({"class": "permanent", "code": "grant_conflict"}),
+            "grant_conflict",
+            false,
+        ),
+        (
+            "grant_conflict, transient",
+            &named,
+            json!({"class": "transient", "code": "grant_conflict"}),
+            "grant_conflict",
+            true,
+        ),
+        (
+            "not_found, transient",
+            &named,
+            json!({"class": "transient", "code": "not_found"}),
+            "not_found",
+            true,
+        ),
+        (
+            "entry_choice_required",
+            &named,
+            json!({"class": "permanent", "code": "entry_choice_required",
+                "candidates": candidates}),
+            "entry_choice_required",
+            false,
+        ),
+        (
+            "entry_choice_required, connect",
+            &connect,
+            json!({"class": "permanent", "code": "entry_choice_required",
+                "candidates": candidates}),
+            "secret_vault_choice_required",
+            false,
+        ),
+        (
+            "needs_connect",
+            &connect,
+            json!({"class": "permanent", "code": "needs_connect", "provider": "anthropic"}),
+            "needs_connect",
+            false,
+        ),
+    ];
+    for (label, call, error, code, retryable) in cases {
+        let vault = Vault::fleet();
+        vault.answer(Ok(json!({ "error": error })));
+        let connect_ref = if label == "needs_connect" {
+            // The vault asks for a connection when a provider request names
+            // no key to connect.
+            None
+        } else {
+            call.connect_ref.as_deref()
+        };
+        let result =
+            vault
+                .consent()
+                .prepare_install_statement(&call.flow, &call.secret, connect_ref);
+        match result {
+            Err(ConsentError::Secret {
+                code: read,
+                retryable: read_retryable,
+                ..
+            }) => assert_eq!(
+                (read.as_str(), read_retryable),
+                (code, retryable),
+                "{label}"
+            ),
+            other => panic!("{label}: expected the vault's refusal, got {other:?}"),
+        }
+        assert_eq!(vault_requests(&vault).len(), 1, "{label}: nothing is filed");
+    }
+}
+
 #[test]
 fn binding_mismatch_is_refused() {
     let vault = Vault::fleet();
@@ -333,4 +462,285 @@ fn a_grant_entry_serializes_as_approvals_reads_it() {
         serde_json::to_value(&prepared).unwrap(),
         json!({"request_id":"r1","grant":{"record_b64url":"rec","payload_b64url":"pay"},"expires_at_ms":5})
     );
+}
+
+/// The vault owner's fleet-readers recordings of
+/// `secret.request_flow_approval`, replayed through [`crate::core_consent::CoreConsent`]
+/// with every request and reply exactly as recorded.
+mod fleet_readers {
+    use super::*;
+    use crate::test_support::flow_grant_vectors::{
+        FLEET_READER_REQUESTS, FLEET_READER_SUMS, card_entry, fleet_reader_case, recorded_call,
+    };
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use std::sync::Arc;
+
+    const CASES: [(&str, &str); 7] = [
+        ("declared", "fleet"),
+        ("undeclared-refused", "fleet"),
+        ("connection-item", "fleet"),
+        ("connection-item", "forwarded"),
+        ("declared-connection-only", "fleet"),
+        ("member-present", "forwarded"),
+        ("mixed-flow-and-connection-batch", "fleet"),
+    ];
+
+    /// The case's `secret.request_flow_approval` calls, leaving out the
+    /// phone's `secret.approve`.
+    fn flow_calls(case: &Value) -> Vec<Call> {
+        case["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|call| call["method"] == "secret.request_flow_approval")
+            .map(recorded_call)
+            .collect()
+    }
+
+    /// Daemons whose capabilities match a recorded request: when it names
+    /// `client_features`, both Approvals and the vault list grants; when it
+    /// doesn't, either or both of them leave grants out.
+    fn matching_daemons(declared: bool) -> Vec<(&'static str, Arc<Vault>)> {
+        if declared {
+            return vec![("both list grants", Vault::fleet())];
+        }
+        vec![
+            (
+                "Approvals lists no grants",
+                Vault::with(
+                    &["consent/v1", ENTRY_STATEMENT_CARDS],
+                    &[VAULT_FLOW_APPROVAL_CLIENT_FEATURES],
+                ),
+            ),
+            (
+                "the vault lists no grants",
+                Vault::with(
+                    &["consent/v1", FLOW_INSTALL_GRANTS_V1, ENTRY_STATEMENT_CARDS],
+                    &[],
+                ),
+            ),
+            (
+                "neither lists grants",
+                Vault::with(&["consent/v1", ENTRY_STATEMENT_CARDS], &[]),
+            ),
+        ]
+    }
+
+    /// `text` with the whitespace outside JSON strings removed.
+    fn compact(text: &str) -> String {
+        let (mut out, mut in_string, mut escaped) = (String::new(), false, false);
+        for c in text.chars() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    in_string = false;
+                }
+            } else if c == '"' {
+                in_string = true;
+            } else if c.is_ascii_whitespace() {
+                continue;
+            }
+            out.push(c);
+        }
+        out
+    }
+
+    /// The copy is the vault owner's file byte for byte, and its bytes are
+    /// serde_json's own serialization of what they hold, pretty-printed. So
+    /// comparing serde_json's bytes for a sent request with its bytes for the
+    /// recorded one compares the members, their order and every value with
+    /// the recording as written.
+    #[test]
+    fn fleet_reader_recordings_are_the_shipped_bytes() {
+        use sha2::{Digest, Sha256};
+        let digest: String = Sha256::digest(FLEET_READER_REQUESTS.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert!(
+            FLEET_READER_SUMS
+                .lines()
+                .any(|line| line == format!("{digest}  flow-requests.json")),
+            "flow-requests.json hashes to {digest}, which SUMS.pretag does not list"
+        );
+        let parsed: Value = serde_json::from_str(FLEET_READER_REQUESTS).unwrap();
+        assert_eq!(
+            compact(FLEET_READER_REQUESTS),
+            serde_json::to_string(&parsed).unwrap()
+        );
+    }
+
+    /// Checks what Automations read from `call`'s recorded reply.
+    fn check_reading(label: &str, call: &Call, result: Result<PreparedStatement, ConsentError>) {
+        let reply = &call.reply;
+        if let Some(grant) = reply.get("grant") {
+            let prepared = result.unwrap_or_else(|error| panic!("{label}: refused: {error:?}"));
+            assert_eq!(prepared.request_id, reply["request_id"], "{label}");
+            assert_eq!(
+                prepared.carried,
+                CarriedApproval::Grant {
+                    grant: VaultGrant {
+                        record_b64url: grant["record_b64url"].as_str().unwrap().into(),
+                        payload_b64url: grant["payload_b64url"].as_str().unwrap().into(),
+                    }
+                },
+                "{label}"
+            );
+            assert_eq!(
+                prepared.expires_at_ms,
+                reply["deliver_until_ms"].as_i64().unwrap(),
+                "{label}"
+            );
+            assert!(!prepared.requires_entry_card, "{label}");
+        } else if let Some(encoded) = reply["statement_b64url"].as_str() {
+            let prepared = result.unwrap_or_else(|error| panic!("{label}: refused: {error:?}"));
+            assert_eq!(prepared.request_id, reply["request_id"], "{label}");
+            assert_eq!(prepared.statement_b64url(), Some(encoded), "{label}");
+            assert_eq!(
+                prepared.expires_at_ms,
+                reply["expires_at_ms"].as_i64().unwrap(),
+                "{label}"
+            );
+            let statement: Value =
+                serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded).unwrap()).unwrap();
+            // A connect statement goes only on a card for Approvals that
+            // reads entry statements; today's key statement goes on any card.
+            let entry_card = match statement["v"].as_str() {
+                Some("ck-secret-flow-connect-statement/v1") => true,
+                Some("ck-secret-flow-statement/v1") => false,
+                other => panic!("{label}: unexpected statement {other:?}"),
+            };
+            assert_eq!(prepared.requires_entry_card, entry_card, "{label}");
+        } else {
+            assert_eq!(reply["error"]["code"], CLIENT_FEATURE_REQUIRED, "{label}");
+            assert_eq!(
+                reply["error"]["detail"]["feature"], FLOW_INSTALL_GRANTS_FEATURE,
+                "{label}"
+            );
+            let (code, _) = refusal(result);
+            assert_eq!(code, SECRET_CARD_UNSUPPORTED, "{label}");
+        }
+    }
+
+    /// Each recorded request is the exact request Automations sends under the
+    /// matching capabilities, and each recorded reply is read as the vault
+    /// meant it. The vault's replies are fed as the recorded `result` of the
+    /// management call.
+    #[test]
+    fn fleet_reader_requests_and_replies_replay_through_core_consent() {
+        for (name, mode) in CASES {
+            let calls = flow_calls(&fleet_reader_case(name, mode));
+            let declared = calls[0].request.get("client_features").is_some();
+            assert!(
+                calls
+                    .iter()
+                    .all(|call| call.request.get("client_features").is_some() == declared),
+                "{name} ({mode}): every call of one install declares the same features"
+            );
+            for (daemon, vault) in matching_daemons(declared) {
+                let consent = vault.consent();
+                for (index, call) in calls.iter().enumerate() {
+                    let label = format!("{name} ({mode}), call {index}, {daemon}");
+                    let result = vault.prepare(&consent, call);
+                    let sent = vault_requests(&vault)
+                        .pop()
+                        .unwrap_or_else(|| panic!("{label}: nothing was sent"));
+                    let sent_bytes = serde_json::to_string(&sent).unwrap();
+                    let recorded_bytes = serde_json::to_string(&call.request).unwrap();
+                    assert_eq!(
+                        sent_bytes, recorded_bytes,
+                        "{label}: Automations' request (left) differs from the recorded request (right)"
+                    );
+                    if call.connect_ref.is_some() {
+                        assert_eq!(sent["name"], sent["provider"], "{label}");
+                    }
+                    check_reading(&label, call, result);
+                }
+                // Only the vault was asked: nothing was filed with Approvals.
+                assert_eq!(
+                    vault_requests(&vault).len(),
+                    calls.len(),
+                    "{name} ({mode}), {daemon}"
+                );
+            }
+        }
+    }
+
+    /// The mixed batch's card carries the saved key's grant and the
+    /// connection's statement, so it is sent only to Approvals that read both
+    /// grants and entry statements. The phone's recorded approval answers the
+    /// card's statement.
+    #[test]
+    fn fleet_reader_mixed_batch_card_carries_a_grant_and_a_statement() {
+        let case = fleet_reader_case("mixed-flow-and-connection-batch", "fleet");
+        let calls = flow_calls(&case);
+        let vault = Vault::fleet();
+        let consent = vault.consent();
+        let secrets: Vec<Value> = calls
+            .iter()
+            .map(|call| {
+                let prepared = vault.prepare(&consent, call).unwrap();
+                let mut entry = serde_json::to_value(&prepared.carried).unwrap();
+                entry["request_id"] = json!(prepared.request_id);
+                entry
+            })
+            .collect();
+        let expected: Vec<_> = calls.iter().map(|call| card_entry(&call.reply)).collect();
+        assert_eq!(secrets, expected);
+        let [grant, statement] = secrets.as_slice() else {
+            panic!("two entries: {secrets:?}");
+        };
+        assert!(grant.get("grant").is_some(), "{grant}");
+        assert!(statement.get("statement_b64url").is_some(), "{statement}");
+
+        let approve = &case["calls"][2];
+        assert_eq!(approve["method"], "secret.approve");
+        assert_eq!(
+            approve["reply"]["results"],
+            json!([{"outcome": "granted", "request_id": statement["request_id"]}])
+        );
+
+        let request = json!({"kind":"flow_install","flow_install":{"secrets":secrets}});
+        let card = InstallCard {
+            card_id: "card".into(),
+            flow_id: "weekly-report".into(),
+            version: 7,
+            fields: json!({}),
+        };
+        for (provides, sent) in [
+            (&[FLOW_INSTALL_GRANTS_V1, ENTRY_STATEMENT_CARDS][..], true),
+            (&[FLOW_INSTALL_GRANTS_V1][..], false),
+            (&[ENTRY_STATEMENT_CARDS][..], false),
+        ] {
+            let mut cingulate = vec!["consent/v1"];
+            cingulate.extend(provides);
+            let approvals = Vault::with(&cingulate, &[]);
+            let result = approvals
+                .consent()
+                .file_install("cingulate", &request, &card);
+            if sent {
+                assert_eq!(result.unwrap(), "el-grant", "{provides:?}");
+                assert_eq!(
+                    approvals.calls(),
+                    [(
+                        "cingulate".into(),
+                        "consent.request".into(),
+                        request.clone()
+                    )]
+                );
+            } else {
+                assert!(
+                    matches!(&result, Err(WireError::Refused { code, .. }) if code == SECRET_CARD_UNSUPPORTED),
+                    "{provides:?}: {result:?}"
+                );
+                assert!(
+                    approvals.calls().is_empty(),
+                    "{provides:?}: nothing is sent"
+                );
+            }
+        }
+    }
 }
