@@ -377,10 +377,19 @@ impl<'a> Sender<'a> {
 
     fn claim(&self) -> crate::Result<Option<(Change, UseMutation)>> {
         self.store.write(|tx| {
+            // Only the newest queued call for a copy decides its entry in the
+            // index; sending older ones just churns the peer. Claim the lowest
+            // revision that is still its copy's newest. Every row below it has
+            // a newer row for its own copy, so those rows are dropped unsent.
+            // Rows above the claim stay queued, which keeps the revision count
+            // that finish_mutation compares exact. The grouping sorts the
+            // queue once per claim, which stays cheap without an index.
             let Some((rev, package, agent, call)) = tx
                 .query_row(
                     "SELECT use_rev,package,agent_id,call FROM catalog_use_calls
-                 WHERE (SELECT use_dirty=0 FROM catalog_generation) ORDER BY use_rev LIMIT 1",
+                 WHERE (SELECT use_dirty=0 FROM catalog_generation)
+                   AND use_rev=(SELECT min(newest) FROM (SELECT max(use_rev) AS newest
+                       FROM catalog_use_calls GROUP BY flow_id,package,agent_id))",
                     [],
                     |r| {
                         Ok((
@@ -410,7 +419,7 @@ impl<'a> Sender<'a> {
             // Remove the claim before sending. If the process stops before
             // recording a reply, the next sender repairs the index by syncing
             // rather than replaying a possibly delivered mutation.
-            tx.execute("DELETE FROM catalog_use_calls WHERE use_rev=?1", [rev])?;
+            tx.execute("DELETE FROM catalog_use_calls WHERE use_rev<=?1", [rev])?;
             tx.execute("UPDATE catalog_generation SET use_dirty=1", [])?;
             Ok(Some((change, request)))
         })
