@@ -122,9 +122,9 @@ fn settings_schema() -> Value {
             "title":"Automation approvals",
             "type":"object", "unevaluatedProperties":false,
             "properties":{
-                "self":{"title":"Own automations need no approval",
+                "self":{"title":"Own automations",
                     "type":"string", "oneOf":[{"const":"allow","title":"Don't ask"},{"const":"ask","title":"Ask me first"}], "default":"allow",
-                    "description":"Whether a Fonso may start an automation that reports only to itself without asking you first.",
+                    "description":"Whether a Fonso asks you before it starts an automation that reports only to itself.",
                     "x-ck-bound":"raise_only", "x-ck-ordering":["allow","ask"],
                     "x-ck-safety":{
                         "open":{"value":"allow","line":"Automations that report only to their creator can start without asking you."},
@@ -133,9 +133,9 @@ fn settings_schema() -> Value {
                         "locked":{"value":"ask","line":"Automations that report only to their creator need your approval to start."}
                     },
                     "x-ck-apply":"live", "x-ck-layers":["user"]},
-                "workspace":{"title":"Workspace automations need no approval",
+                "workspace":{"title":"Workspace automations",
                     "type":"string", "oneOf":[{"const":"allow","title":"Don't ask"},{"const":"ask","title":"Ask me first"}], "default":"ask",
-                    "description":"Whether a Fonso may start an automation that reports to the Fonsos of its workspace without asking you first.",
+                    "description":"Whether a Fonso asks you before it starts an automation that reports to the Fonsos of its workspace.",
                     "x-ck-bound":"raise_only", "x-ck-ordering":["allow","ask"],
                     "x-ck-safety":{
                         "open":{"value":"allow","line":"A Fonso can start workspace automations without asking you."},
@@ -144,15 +144,15 @@ fn settings_schema() -> Value {
                         "locked":{"value":"ask","line":"A Fonso asks before starting a workspace automation."}
                     },
                     "x-ck-apply":"live", "x-ck-layers":["user"]},
-                "persona":{"title":"Personality automations need no approval",
+                "persona":{"title":"Persona automations",
                     "type":"string", "oneOf":[{"const":"allow","title":"Don't ask"},{"const":"ask","title":"Ask me first"}], "default":"allow",
-                    "description":"Whether automations that a Fonso's personality names may start without asking you first, within a fixed limit.",
+                    "description":"Whether you're asked before the automations a Fonso's persona names start, within a fixed limit.",
                     "x-ck-bound":"raise_only", "x-ck-ordering":["allow","ask"],
                     "x-ck-safety":{
-                        "open":{"value":"allow","line":"Personality automations can start without asking you, up to a limit."},
-                        "balanced":{"value":"allow","line":"Personality automations can start without asking you, up to a limit."},
-                        "careful":{"value":"allow","line":"Personality automations can start without asking you, up to a limit."},
-                        "locked":{"value":"ask","line":"Personality automations need your approval to start."}
+                        "open":{"value":"allow","line":"Persona automations can start without asking you, up to a limit."},
+                        "balanced":{"value":"allow","line":"Persona automations can start without asking you, up to a limit."},
+                        "careful":{"value":"allow","line":"Persona automations can start without asking you, up to a limit."},
+                        "locked":{"value":"ask","line":"Persona automations need your approval to start."}
                     },
                     "x-ck-apply":"live", "x-ck-layers":["user"]},
                 "net_hosts":{"title":"Websites reachable without approval",

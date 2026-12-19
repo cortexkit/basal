@@ -136,15 +136,15 @@ These settings decide when a new automation can skip the approval card. Changes 
 
 ### `/flow_install/self`
 
-**Own automations need no approval.** Whether an agent can install an automation that sends only to itself without a card. Values: `allow` or `ask`. Default: `allow`. Set it to `ask` to review every automation an agent makes for itself.
+**Own automations.** Whether an agent asks you (with a card) before it installs an automation that sends only to itself. Values: `allow` (Don't ask) or `ask` (Ask me first). Default: `allow`. Set it to `ask` to review every automation an agent makes for itself.
 
 ### `/flow_install/workspace`
 
-**Workspace automations need no approval.** Whether an agent that leads a project can install an automation for that project's workspace without a card. Values: `allow` or `ask`. Default: `ask`. Set it to `allow` if you trust your project leads with shared automations. If Automations cannot confirm the agent leads a project there, it still asks.
+**Workspace automations.** Whether an agent that leads a project asks you (with a card) before it installs an automation for that project's workspace. Values: `allow` (Don't ask) or `ask` (Ask me first). Default: `ask`. Set it to `allow` if you trust your project leads with shared automations. If Automations cannot confirm the agent leads a project there, it still asks.
 
 ### `/flow_install/persona`
 
-**Personality automations need no approval.** Whether automations named by the personality of a Fonso (a long-lived AI partner) may start without asking you first. Values: `allow` or `ask`. Default: `allow`, which skips the card only for versions within the [persona approval limit](../packages.md#persona-approval). Set it to `ask` to review new versions instead. Previously approved versions stay approved.
+**Persona automations.** Whether you're asked before automations named by the persona of a Fonso (a long-lived AI partner) start. Values: `allow` (Don't ask) or `ask` (Ask me first). Default: `allow`, which skips the card only for versions within the [persona approval limit](../packages.md#persona-approval). Set it to `ask` to review new versions instead. Previously approved versions stay approved.
 
 ### `/flow_install/net_hosts`
 
