@@ -1,8 +1,28 @@
 use super::*;
 
+#[path = "plugin_flow_read_vectors.rs"]
+mod vectors;
+
 const PLUGIN_READ: &str = "zeta_list_issues";
 
 fn install_plexus_flow(tag: &str, op: &str, script: &str) -> (Arc<Fake>, common::Fixture) {
+    let catalog_reply = json!({"generation":"g","catalog_digest":"flow","tools":[{
+        "name":op,"schema_digest":"0".repeat(64),"semantics":1,
+        "read_only":true,"modes":["flow"],"capabilities":["plugin:zeta/v1"],
+        "description":"Zeta: List issues.","input_schema":{"type":"object"},
+        "result_format":"tool-result/v1"
+    }]});
+    let (fake, f) = plexus_flow(tag, op, script, catalog_reply);
+    approve(&fake, &f.module);
+    (fake, f)
+}
+
+fn plexus_flow(
+    tag: &str,
+    op: &str,
+    script: &str,
+    catalog_reply: Value,
+) -> (Arc<Fake>, common::Fixture) {
     let fake = Fake::new();
     {
         let provider = &mut fake.catalog.lock().unwrap()["modules"][0];
@@ -14,18 +34,7 @@ fn install_plexus_flow(tag: &str, op: &str, script: &str) -> (Arc<Fake>, common:
                 basal_host::run_scope::TOOL_CATALOG_DYNAMIC_CAPABILITY
             ));
     }
-    fake.enqueue(
-        "tool.catalog",
-        vec![
-            Ok(json!({"generation":"g","catalog_digest":"flow","tools":[{
-                "name":op,"schema_digest":"0".repeat(64),"semantics":1,
-                "read_only":true,"modes":["flow"],"capabilities":["plugin:zeta/v1"],
-                "description":"Zeta: List issues.","input_schema":{"type":"object"},
-                "result_format":"tool-result/v1"
-            }]}));
-            16
-        ],
-    );
+    fake.enqueue("tool.catalog", vec![Ok(catalog_reply); 16]);
     let m = json!({"id":"host-flow","version":1,
         "explanation":"Reads Zeta issues for a test and changes nothing.",
         "purpose":"Read Zeta issues","trigger":{"schedule":{"interval":"1h"}},
@@ -33,7 +42,6 @@ fn install_plexus_flow(tag: &str, op: &str, script: &str) -> (Arc<Fake>, common:
     let consent = Arc::new(CoreConsent::new(fake.clone()));
     let f = worker_fixture(fake.clone(), consent, tag);
     common::install(&f, &agent_on_scope("ag_synapse", "scope-live"), script, &m);
-    approve(&fake, &f.module);
     (fake, f)
 }
 

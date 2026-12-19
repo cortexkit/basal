@@ -122,10 +122,9 @@ fn plugin_success_vectors_deliver_the_values_a_program_reads() {
                 assert_eq!(actual["id"], "c9");
             }
             "success-not-negotiated.json" => {
-                // It is valid tool-result/v1, but its structured value wraps
-                // the result under `response` and has no top-level `documents`.
-                assert_eq!(actual["response"]["total"], 1);
-                assert!(actual.get("documents").is_none());
+                assert_eq!(actual["documents"][0]["owner"]["name"], "Ada");
+                assert_eq!(actual["total"], 1);
+                assert!(actual.get("response").is_none());
             }
             _ => {}
         }
