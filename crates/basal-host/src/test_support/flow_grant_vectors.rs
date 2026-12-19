@@ -52,37 +52,75 @@ pub fn calls(case: &Value) -> Vec<Call> {
         .expect("a case lists its calls")
         .iter()
         .map(|call| {
-            let mut request = call["request"].clone();
-            let mut reply = call["reply"].clone();
-            let connect_ref = request["connect_ref"].as_str().map(str::to_owned);
-            let mut secret = json!({"target": request["target"]});
-            if let Some(methods) = request.get("methods") {
-                secret["methods"] = methods.clone();
-            }
-            if connect_ref.is_some() {
-                let provider = request["provider"].clone();
-                secret["provider"] = provider.clone();
-                request["name"] = provider.clone();
-                let encoded = reply["statement_b64url"].as_str().expect("a statement");
+            let mut call = recorded_call(call);
+            if call.connect_ref.is_some() {
+                let provider = call.request["provider"].clone();
+                call.request["name"] = provider.clone();
+                let encoded = call.reply["statement_b64url"]
+                    .as_str()
+                    .expect("a statement");
                 let mut statement: Value =
                     serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded).unwrap()).unwrap();
                 statement["connect"]["name"] = provider;
-                reply["statement_b64url"] = json!(URL_SAFE_NO_PAD.encode(statement.to_string()));
-            } else if let Some(credential) = request.get("credential") {
-                secret["credential"] = credential.clone();
-                secret["name"] = request["name"].clone();
-            } else {
-                secret["name"] = request["name"].clone();
+                call.reply["statement_b64url"] =
+                    json!(URL_SAFE_NO_PAD.encode(statement.to_string()));
             }
-            Call {
-                flow: request["flow"].clone(),
-                secret,
-                connect_ref,
-                request,
-                reply,
-            }
+            call
         })
         .collect()
+}
+
+/// One recorded `secret.request_flow_approval` call with its request and
+/// reply exactly as recorded, and the manifest declaration Automations builds
+/// that request from: a connect request's key is the provider, a saved key's
+/// is its credential with the secret's name, and any other key is the name.
+pub fn recorded_call(call: &Value) -> Call {
+    let request = call["request"].clone();
+    let connect_ref = request["connect_ref"].as_str().map(str::to_owned);
+    let mut secret = json!({"target": request["target"]});
+    if let Some(methods) = request.get("methods") {
+        secret["methods"] = methods.clone();
+    }
+    if connect_ref.is_some() {
+        secret["provider"] = request["provider"].clone();
+    } else if let Some(credential) = request.get("credential") {
+        secret["credential"] = credential.clone();
+        secret["name"] = request["name"].clone();
+    } else {
+        secret["name"] = request["name"].clone();
+    }
+    Call {
+        flow: request["flow"].clone(),
+        secret,
+        connect_ref,
+        request,
+        reply: call["reply"].clone(),
+    }
+}
+
+/// The vault owner's pre-tag recordings of `secret.request_flow_approval` for
+/// fleet secret permissions, each case made with the vault in a named mode
+/// (see the README beside them). Unlike [`VECTORS`], they are replayed
+/// exactly as recorded.
+pub const FLEET_READER_REQUESTS: &str = include_str!(
+    "../../../../test-vectors/vault-secret-fleet-readers-v1-pretag/flow-requests.json"
+);
+
+/// The SHA-256 list the vault owner shipped beside the recordings.
+pub const FLEET_READER_SUMS: &str =
+    include_str!("../../../../test-vectors/vault-secret-fleet-readers-v1-pretag/SUMS.pretag");
+
+/// The fleet-readers case named `name`, recorded with the vault in `mode`
+/// (`fleet` or `forwarded`).
+pub fn fleet_reader_case(name: &str, mode: &str) -> Value {
+    let cases: Value = serde_json::from_str(FLEET_READER_REQUESTS).expect("recordings are JSON");
+    cases
+        .as_array()
+        .expect("recordings are a list of cases")
+        .iter()
+        .find(|case| case["case"] == name && case["mode"] == mode)
+        .unwrap_or_else(|| panic!("no recorded case {name} in {mode} mode"))
+        .clone()
 }
 
 /// The `flow_install.secrets[]` entry Approvals expects for a recorded reply:

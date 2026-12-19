@@ -19,7 +19,15 @@ pub const SCOPE_UNKNOWN: &str = "flow_install_scope_unknown";
 /// Core's refusal of a scope author whose scope is no longer live.
 pub const SCOPE_ENDED: &str = "flow_install_scope_ended";
 
-fn vault_statement_error(failure: WireError, connected_provider: bool) -> ConsentError {
+/// Reads the vault's refusal of `secret.request_flow_approval`. `class` is the
+/// refusal's class when the vault answered with an error in the reply body;
+/// when present it decides: `permanent` is never retried and `transient` is.
+/// Without it (a wire refusal), the code decides.
+fn vault_statement_error(
+    failure: WireError,
+    connected_provider: bool,
+    class: Option<&str>,
+) -> ConsentError {
     if let WireError::Refused { code, message } | WireError::RefusedDetails { code, message, .. } =
         &failure
         && code == crate::flow_grant::CLIENT_FEATURE_REQUIRED
@@ -47,10 +55,14 @@ fn vault_statement_error(failure: WireError, connected_provider: bool) -> Consen
         vault_message = vault_message.as_deref().unwrap_or_default(),
         "vault refused flow key approval"
     );
-    let retryable = !matches!(
-        code.as_str(),
-        "invalid_params" | "limit_exceeded" | "not_found" | "secret_setup_incomplete"
-    );
+    let retryable = match class {
+        Some("permanent") => false,
+        Some("transient") => true,
+        _ => !matches!(
+            code.as_str(),
+            "invalid_params" | "limit_exceeded" | "not_found" | "secret_setup_incomplete"
+        ),
+    };
     let (code, retryable) = if connected_provider {
         provider_statement_code(code, retryable)
     } else {
@@ -1246,7 +1258,7 @@ impl Consent for CoreConsent {
             .state
             .transport
             .management("claustrum", "secret.request_flow_approval", request)
-            .map_err(|error| vault_statement_error(error, connect_ref.is_some()))?;
+            .map_err(|error| vault_statement_error(error, connect_ref.is_some(), None))?;
         if crate::flow_grant::is_grant_reply(&reply) {
             if !grants {
                 tracing::warn!("vault sent a flow grant that was not asked for");
@@ -1318,25 +1330,32 @@ impl Consent for CoreConsent {
                 ConsentError::Unavailable("vault returned an unreadable flow statement".into())
             }
         };
-        if connect_ref.is_some()
+        // `secret.request_flow_approval` refuses in the reply body,
+        // `{"error": {"code", "class"?, "message"?, "detail"?}}`; only the bus
+        // refuses with a wire refusal, before the vault sees the request.
+        // Both are read the same way, for connect and other requests alike.
+        if statement_b64url.is_none()
             && let Some(error) = reply.get("error")
         {
             let code = error["code"]
                 .as_str()
                 .filter(|code| !code.is_empty())
-                .ok_or_else(malformed)?;
-            let retryable = match error["class"].as_str() {
-                Some("transient") => true,
-                Some("permanent") => false,
-                _ => return Err(malformed()),
+                .ok_or_else(malformed)?
+                .to_owned();
+            let message = error["message"].as_str().unwrap_or_default().to_owned();
+            let failure = match error.get("detail") {
+                Some(detail) => WireError::RefusedDetails {
+                    code,
+                    message,
+                    detail: detail.clone(),
+                },
+                None => WireError::Refused { code, message },
             };
-            let (code, retryable) = provider_statement_code(code.into(), retryable);
-            return Err(ConsentError::Secret {
-                code,
-                retryable,
-                vault_message: None,
-                vault_detail: None,
-            });
+            return Err(vault_statement_error(
+                failure,
+                connect_ref.is_some(),
+                error["class"].as_str(),
+            ));
         }
         if reply["status"] != "approval_required" {
             return Err(malformed());
