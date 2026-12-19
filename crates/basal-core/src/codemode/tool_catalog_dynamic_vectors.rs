@@ -36,9 +36,9 @@ const SUMS: &[u8] =
     include_bytes!("../../../../test-vectors/plexus-tool-catalog-dynamic-v1.1/SHA256SUMS");
 const PLUGIN_SUMS_SHA256: &str = "b78e6c2475c0e66ef78e7ac22abb3a6bc404e5f50c1216f9f25629827818ac67";
 const PLUGIN_CATALOG_JSON: &[u8] =
-    include_bytes!("../../../../test-vectors/plexus-plugin-codemode-v2-pretag/catalog.json");
+    include_bytes!("../../../../test-vectors/plexus-plugin-codemode-v2/catalog.json");
 const PLUGIN_SUMS: &[u8] =
-    include_bytes!("../../../../test-vectors/plexus-plugin-codemode-v2-pretag/SHA256SUMS");
+    include_bytes!("../../../../test-vectors/plexus-plugin-codemode-v2/SHA256SUMS");
 
 /// The manifest schemas of the two search tools. A name the daemon manifest
 /// declares keeps this schema; the live catalog answer does not replace it.
@@ -390,46 +390,40 @@ fn pinned_plugin_tool_result_catalog_admits_all_plugins() {
     let files: [(&str, &[u8]); 8] = [
         (
             "card-declined.json",
-            include_bytes!(
-                "../../../../test-vectors/plexus-plugin-codemode-v2-pretag/card-declined.json"
-            ),
+            include_bytes!("../../../../test-vectors/plexus-plugin-codemode-v2/card-declined.json"),
         ),
         ("catalog.json", PLUGIN_CATALOG_JSON),
         (
             "outcome-unknown.json",
             include_bytes!(
-                "../../../../test-vectors/plexus-plugin-codemode-v2-pretag/outcome-unknown.json"
+                "../../../../test-vectors/plexus-plugin-codemode-v2/outcome-unknown.json"
             ),
         ),
         (
             "success-json-text.json",
             include_bytes!(
-                "../../../../test-vectors/plexus-plugin-codemode-v2-pretag/success-json-text.json"
+                "../../../../test-vectors/plexus-plugin-codemode-v2/success-json-text.json"
             ),
         ),
         (
             "success-not-negotiated.json",
             include_bytes!(
-                "../../../../test-vectors/plexus-plugin-codemode-v2-pretag/success-not-negotiated.json"
+                "../../../../test-vectors/plexus-plugin-codemode-v2/success-not-negotiated.json"
             ),
         ),
         (
             "success-prose.json",
-            include_bytes!(
-                "../../../../test-vectors/plexus-plugin-codemode-v2-pretag/success-prose.json"
-            ),
+            include_bytes!("../../../../test-vectors/plexus-plugin-codemode-v2/success-prose.json"),
         ),
         (
             "success-structured.json",
             include_bytes!(
-                "../../../../test-vectors/plexus-plugin-codemode-v2-pretag/success-structured.json"
+                "../../../../test-vectors/plexus-plugin-codemode-v2/success-structured.json"
             ),
         ),
         (
             "vendor-error.json",
-            include_bytes!(
-                "../../../../test-vectors/plexus-plugin-codemode-v2-pretag/vendor-error.json"
-            ),
+            include_bytes!("../../../../test-vectors/plexus-plugin-codemode-v2/vendor-error.json"),
         ),
     ];
     assert_sums(PLUGIN_SUMS, PLUGIN_SUMS_SHA256, &files);

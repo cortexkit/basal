@@ -7,25 +7,22 @@
 use super::*;
 
 const CATALOG: &[u8] =
-    include_bytes!("../../../../test-vectors/plexus-plugin-codemode-v2-pretag/catalog.json");
-const STRUCTURED: &[u8] = include_bytes!(
-    "../../../../test-vectors/plexus-plugin-codemode-v2-pretag/success-structured.json"
-);
-const JSON_TEXT: &[u8] = include_bytes!(
-    "../../../../test-vectors/plexus-plugin-codemode-v2-pretag/success-json-text.json"
-);
+    include_bytes!("../../../../test-vectors/plexus-plugin-codemode-v2/catalog.json");
+const STRUCTURED: &[u8] =
+    include_bytes!("../../../../test-vectors/plexus-plugin-codemode-v2/success-structured.json");
+const JSON_TEXT: &[u8] =
+    include_bytes!("../../../../test-vectors/plexus-plugin-codemode-v2/success-json-text.json");
 const PROSE: &[u8] =
-    include_bytes!("../../../../test-vectors/plexus-plugin-codemode-v2-pretag/success-prose.json");
+    include_bytes!("../../../../test-vectors/plexus-plugin-codemode-v2/success-prose.json");
 const NOT_NEGOTIATED: &[u8] = include_bytes!(
-    "../../../../test-vectors/plexus-plugin-codemode-v2-pretag/success-not-negotiated.json"
+    "../../../../test-vectors/plexus-plugin-codemode-v2/success-not-negotiated.json"
 );
 const CARD_DECLINED: &[u8] =
-    include_bytes!("../../../../test-vectors/plexus-plugin-codemode-v2-pretag/card-declined.json");
+    include_bytes!("../../../../test-vectors/plexus-plugin-codemode-v2/card-declined.json");
 const VENDOR_ERROR: &[u8] =
-    include_bytes!("../../../../test-vectors/plexus-plugin-codemode-v2-pretag/vendor-error.json");
-const OUTCOME_UNKNOWN: &[u8] = include_bytes!(
-    "../../../../test-vectors/plexus-plugin-codemode-v2-pretag/outcome-unknown.json"
-);
+    include_bytes!("../../../../test-vectors/plexus-plugin-codemode-v2/vendor-error.json");
+const OUTCOME_UNKNOWN: &[u8] =
+    include_bytes!("../../../../test-vectors/plexus-plugin-codemode-v2/outcome-unknown.json");
 
 fn record(bytes: &[u8]) -> Value {
     serde_json::from_slice(bytes).expect("recorded plugin reply is JSON")
