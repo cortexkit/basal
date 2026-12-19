@@ -9,7 +9,8 @@ const PLUGIN_READ: &str = "linear_list_issues";
 fn row(name: &str, read_only: bool, modes: Value) -> Value {
     let mut row = json!({"name":name,"schema_digest":"0".repeat(64),"semantics":1,
         "capabilities":["plugin:linear"],"modes":modes,
-        "description":"Linear: List issues.","input_schema":{"type":"object"}});
+        "description":"Linear: List issues.","input_schema":{"type":"object"},
+        "result_format":"tool-result/v1"});
     if read_only {
         row["read_only"] = json!(true);
     }
@@ -103,6 +104,33 @@ fn a_plugin_row_that_is_not_a_flow_read_is_refused() {
                 Err(InstallError::FlowOpNotServed { ref op, .. }) if op == "linear_create_issue"
             ),
             "read_only={read_only} modes={modes}: {refused:?}"
+        );
+    }
+}
+
+#[test]
+fn a_plugin_read_must_declare_tool_result_v1() {
+    for format in [None, Some("other-format/v1")] {
+        let catalog = catalog();
+        let mut row = row(PLUGIN_READ, true, json!(["flow"]));
+        match format {
+            Some(format) => row["result_format"] = json!(format),
+            None => {
+                row.as_object_mut().unwrap().remove("result_format");
+            }
+        }
+        catalog.set_dynamic_flow_tool("plexus", PLUGIN_READ, row);
+        let refused = install(
+            &manifest(PLUGIN_READ, None),
+            "ALF",
+            &catalog,
+            false,
+            &mut Default::default(),
+        );
+        assert!(
+            matches!(refused, Err(InstallError::FlowOpNotServed { ref reason, .. })
+                if reason.contains("tool-result/v1")),
+            "format={format:?}: {refused:?}"
         );
     }
 }

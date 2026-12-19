@@ -199,6 +199,7 @@ pub struct CatalogOp {
     pub declaration: OpDecl,
     pub surface: Surface,
     pub execution_mode: Option<ExecutionMode>,
+    pub(crate) dynamic_flow_tool: bool,
 }
 
 pub struct SubcCatalog {
@@ -288,6 +289,7 @@ impl SubcCatalog {
                 declaration,
                 surface: Surface::Tool,
                 execution_mode: None,
+                dynamic_flow_tool: true,
             }),
             flow_capable,
         ))
@@ -354,6 +356,7 @@ impl SubcCatalog {
                     },
                     surface,
                     execution_mode,
+                    dynamic_flow_tool: false,
                 });
             }
         }

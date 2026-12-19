@@ -2,11 +2,29 @@
 use crate::builtins::BuiltinHost;
 use crate::core_host::{is_core_carrier_op, outcome};
 use crate::subc_catalog::{SubcCatalog, Surface};
+use crate::tool_reply::{Reply, classify};
 use crate::transport::{Transport, WireError};
 use crate::{CallClass, CallRequest, CompletionSink, Dispatched, Host, OpKind, TransportError};
 use basal_proto::{CallKind, Primitive};
+use cortexkit_role_tool_provider::result::ResultFormat;
+use serde_json::Value;
 use std::collections::BTreeSet;
 use std::sync::{Arc, RwLock};
+
+fn decode_plugin_flow_reply(value: Value) -> Result<Value, WireError> {
+    // The dynamic plugin tool contract requires tool-result/v1 on every
+    // route, including when a tool is no longer listed in the flow preset.
+    let detail = match classify(value, Some(&ResultFormat::ToolResultV1)) {
+        Reply::Final(Err(WireError::Unreadable(detail))) => detail.chars().take(200).collect(),
+        Reply::Final(result) => return result,
+        Reply::Held { .. } => "flows cannot receive held tool replies".into(),
+    };
+    Err(WireError::RefusedDetails {
+        code: "reply_unreadable".into(),
+        message: "The plugin reply could not be read.".into(),
+        detail: Value::String(detail),
+    })
+}
 
 #[cfg(feature = "test-support")]
 type TestDescribe = dyn Fn(
@@ -174,8 +192,19 @@ impl ModuleOpsHost {
                         .tool_for_flow(&flow, module, op, args, &request.idempotency_key)
                 }
             }
+            .map(|value| (value, decl.dynamic_flow_tool))
         })();
-        outcome(result.map_err(|e| crate::transport::contextual(e, module, op)))
+        outcome(
+            result
+                .map_err(|e| crate::transport::contextual(e, module, op))
+                .and_then(|(value, dynamic)| {
+                    if dynamic {
+                        decode_plugin_flow_reply(value)
+                    } else {
+                        Ok(value)
+                    }
+                }),
+        )
     }
 }
 impl Host for ModuleOpsHost {

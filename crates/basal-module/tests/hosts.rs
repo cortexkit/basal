@@ -12,6 +12,8 @@ mod flow_scope_refusal;
 mod flow_sink_identity;
 #[path = "hosts/notice.rs"]
 mod notice;
+#[path = "hosts/plugin_flow_reads.rs"]
+mod plugin_flow_reads;
 #[path = "hosts/room_post.rs"]
 mod room_post;
 #[path = "hosts/wait_resolve.rs"]
@@ -1929,6 +1931,7 @@ fn plugin_reads_install_from_the_flow_preset_and_fail_the_run_once_not_read_only
         "name":"linear_list_issues","schema_digest":"0".repeat(64),"semantics":1,
         "read_only":true,"modes":["flow"],"capabilities":["plugin:linear"],
         "description":"Linear: List issues. Lists a team's open issues.",
+        "result_format":"tool-result/v1",
         "input_schema":{"type":"object"}}]});
     fake.enqueue("tool.catalog", vec![Ok(flow_preset); 16]);
     let consent = Arc::new(CoreConsent::new(fake.clone()));
@@ -1970,13 +1973,16 @@ fn plugin_reads_install_from_the_flow_preset_and_fail_the_run_once_not_read_only
     let fields: Value = serde_json::from_str(&cards[0].card).unwrap();
     assert_eq!(fields["ops"][0]["kind"], "query");
     approve(&fake, &f.module);
+    let catalog_reads_before_dispatch = fake.calls("tool.catalog").len();
 
     fake.enqueue(
         "linear_list_issues",
-        vec![Err(WireError::Refused {
-            code: "tool_not_read_only".into(),
-            message: "this tool is no longer marked read-only".into(),
-        })],
+        vec![Ok(json!({
+            "content":[{"type":"text","text":"this tool is no longer marked read-only"}],
+            "isError":true,
+            "errorCode":"tool_not_read_only",
+            "structuredContent":{"transmission":"not_sent"}
+        }))],
     );
     let run = common::admit(&f, "host-flow", "one");
     f.module.engine.run_until_idle(50).unwrap();
@@ -1990,10 +1996,15 @@ fn plugin_reads_install_from_the_flow_preset_and_fail_the_run_once_not_read_only
         "{ended:?}"
     );
     let calls = f.module.rt.calls(&run).unwrap();
-    assert!(
-        format!("{:?}", calls[0].outcome).contains("tool_not_read_only"),
-        "{:?}",
-        calls[0].outcome
+    let outcome = calls[0].outcome.as_ref().unwrap();
+    assert_eq!(outcome.settlement, Settlement::Rejected);
+    let error: Value = serde_json::from_str(outcome.value.as_str()).unwrap();
+    assert_eq!(error["code"], "tool_not_read_only");
+    assert_eq!(error["detail"], json!({"transmission":"not_sent"}));
+    assert_eq!(
+        fake.calls("tool.catalog").len(),
+        catalog_reads_before_dispatch,
+        "a relabelled tool may no longer be in the flow preset"
     );
     assert_eq!(fake.calls("linear_list_issues").len(), 1);
     assert_eq!(calls[0].class, basal_core::StoredClass::Query);

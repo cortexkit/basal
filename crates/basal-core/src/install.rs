@@ -859,9 +859,9 @@ fn op_catalog_unavailable(
 
 /// The row for an op its provider's daemon manifest doesn't declare: a
 /// plugin tool the provider serves dynamically and lists in its `flow`-preset
-/// `tool.catalog` answer. Install admits it only as a read (`read_only` true,
-/// `modes` including `flow`). An op no row lists stays an unknown op, as for
-/// any provider; a row that isn't a read is not served to flows.
+/// `tool.catalog` answer. Install admits only a read (`read_only` true,
+/// `modes` including `flow`) that declares the plugin reply format. An op
+/// no row lists stays unknown.
 fn dynamic_op_for_install(
     catalog: &dyn Catalog,
     module: &str,
@@ -883,6 +883,15 @@ fn dynamic_op_for_install(
             surface: basal_host::subc_catalog::Surface::Tool,
             allowed: None,
             reason: "the provider does not offer this plugin tool to flows as read-only".into(),
+        });
+    }
+    if row["result_format"] != "tool-result/v1" {
+        return Err(InstallError::FlowOpNotServed {
+            module: module.into(),
+            op: op.into(),
+            surface: basal_host::subc_catalog::Surface::Tool,
+            allowed: None,
+            reason: "the plugin tool does not declare tool-result/v1 replies".into(),
         });
     }
     Ok(row)

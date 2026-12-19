@@ -47,6 +47,7 @@ pub mod subc_catalog;
 pub mod target_scope;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+pub mod tool_reply;
 pub mod transport;
 
 #[cfg(any(test, feature = "test-support"))]
