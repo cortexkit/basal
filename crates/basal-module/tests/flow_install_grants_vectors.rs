@@ -1,4 +1,4 @@
-//! Approvals' tagged `flow-install-grants-v1.5` filings, compared with the
+//! Approvals' tagged `flow-install-grants-v1.6` filings, compared with the
 //! filing Automations' real `flow.install` produces for the same automation and
 //! the vault's recorded fleet-mode replies.
 //!
@@ -24,8 +24,7 @@ use basal_host::mock::MockHost;
 use basal_host::routing::{ModuleOpsHost, RoutingHost};
 use basal_host::subc_catalog::SubcCatalog;
 use basal_host::test_support::flow_grant_vectors::{
-    CONNECT_FLOW_MACHINE_ID, CONNECT_FLOW_V21_MACHINE_ID, Call, card_entry, connect_flow_calls,
-    connect_flow_v21_calls, recorded_call,
+    CONNECT_FLOW_V21_MACHINE_ID, Call, card_entry, connect_flow_v21_calls, recorded_call,
 };
 use basal_host::transport::{Transport, WireError};
 use basal_host::{
@@ -357,7 +356,7 @@ fn assert_files_sample(text: &str) {
     assert_eq!(filing["method"], "consent.request");
     let expected = &filing["params"];
     let case = sample["source"]["case"].as_str().unwrap();
-    let calls = connect_flow_calls(case);
+    let calls = connect_flow_v21_calls(case);
     let calls: Vec<_> = expected["flow_install"]["secrets"]
         .as_array()
         .unwrap()
@@ -373,7 +372,7 @@ fn assert_files_sample(text: &str) {
     let (reply, filed) = replay_filing(
         expected,
         &calls,
-        CONNECT_FLOW_MACHINE_ID,
+        CONNECT_FLOW_V21_MACHINE_ID,
         Ok(json!({"elicitation_id":"el_1"})),
     );
     assert_eq!(reply.unwrap()["outcome"], "card_raised", "{case}");
@@ -390,7 +389,7 @@ macro_rules! filing_test {
         #[test]
         fn $test() {
             assert_files_sample(include_str!(concat!(
-                "../../../test-vectors/flow-install-grants-v1.5/",
+                "../../../test-vectors/flow-install-grants-v1.6/",
                 $file
             )));
         }
@@ -422,7 +421,7 @@ fn mixed_filing_keeps_the_vault_member_distinct_from_the_grant_holder() {
         .map(recorded_call)
         .collect();
     let sample: Value = serde_json::from_str(include_str!(
-        "../../../test-vectors/flow-install-grants-v1.5/fleet-mixed-flow-and-connection-batch.json"
+        "../../../test-vectors/flow-install-grants-v1.6/fleet-mixed-flow-and-connection-batch.json"
     ))
     .unwrap();
     let request = &sample["routes"]["local-desktop"]["file"]["params"];
@@ -443,7 +442,7 @@ fn mixed_filing_keeps_the_vault_member_distinct_from_the_grant_holder() {
 #[test]
 fn fleet_home_statement_with_grant_filing_reaches_approvals() {
     let sample: Value = serde_json::from_str(include_str!(
-        "../../../test-vectors/flow-install-grants-v1.5/fleet-refusals.json"
+        "../../../test-vectors/flow-install-grants-v1.6/fleet-refusals.json"
     ))
     .unwrap();
     let refusal = &sample["grant_with_home_statement"];
@@ -452,13 +451,13 @@ fn fleet_home_statement_with_grant_filing_reaches_approvals() {
     let recorded_error = &refusal["reply"]["error"];
     assert_eq!(recorded_error["code"], "elicitation_invalid_request");
     let calls = [
-        connect_flow_calls("mixed-flow-and-connection-batch").remove(0),
-        connect_flow_calls("home-v1-registered-key-granted").remove(0),
+        connect_flow_v21_calls("mixed-flow-and-connection-batch").remove(0),
+        connect_flow_v21_calls("home-v1-registered-key-granted").remove(0),
     ];
     let (reply, filed) = replay_filing(
         expected,
         &calls,
-        CONNECT_FLOW_MACHINE_ID,
+        CONNECT_FLOW_V21_MACHINE_ID,
         Err(WireError::Refused {
             code: recorded_error["code"].as_str().unwrap().into(),
             message: recorded_error["message"].as_str().unwrap().into(),
@@ -475,7 +474,7 @@ fn fleet_home_statement_with_grant_filing_reaches_approvals() {
 fn flow_v21_filing_keeps_the_vault_member_and_daemon_machine_separate() {
     const VAULT_MEMBER: &str = "fed-computer:0000000000000000000000000000000a";
     let template: Value = serde_json::from_str(include_str!(
-        "../../../test-vectors/flow-install-grants-v1.5/fleet-mixed-flow-and-connection-batch.json"
+        "../../../test-vectors/flow-install-grants-v1.6/fleet-mixed-flow-and-connection-batch.json"
     ))
     .unwrap();
     let template = &template["routes"]["local-desktop"]["file"]["params"];

@@ -3891,6 +3891,6 @@
   "source": {
     "case": "connection-item",
     "file": "cases.json",
-    "provider_snapshot": "connect-flow-v2-pretag"
+    "provider_snapshot": "connect-flow-v2.1"
   }
 }

@@ -1,5 +1,5 @@
-//! Approvals' tagged `flow-install-grants-v1.5` install cards, replayed with
-//! the vault's `connect-flow-v2-pretag` replies and Automations' answer reader.
+//! Approvals' tagged `flow-install-grants-v1.6` install cards, replayed with
+//! the vault's `connect-flow-v2.1-pretag` replies and Automations' answer reader.
 //!
 //! Each file records the same exchanges on three routes (`local-desktop`,
 //! `paired-desktop`, `paired-phone`): the filing, the readers' get, list and
@@ -11,20 +11,22 @@ use crate::core_consent::{
     ENTRY_STATEMENT_CARDS, FLEET_STATEMENT_CARDS, SECRET_CARD_UNSUPPORTED, install_answer,
 };
 use crate::flow_grant::{FLOW_INSTALL_GRANTS_V1, VAULT_FLOW_APPROVAL_CLIENT_FEATURES};
-use crate::test_support::flow_grant_vectors::{CONNECT_FLOW_MACHINE_ID, Vault, connect_flow_calls};
+use crate::test_support::flow_grant_vectors::{
+    CONNECT_FLOW_V21_MACHINE_ID, Vault, connect_flow_v21_calls,
+};
 use crate::transport::WireError;
 use crate::{Consent, InstallCard};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-/// The digest of Approvals' `SHA256SUMS` at the `flow-install-grants-v1.5` tag.
-const TAGGED_SUMS_SHA256: &str = "b206a7ad8924943b8ab2f1fd8c05e7cb926961f2872aa984b6fd499cee6f491b";
+/// The digest of Approvals' `SHA256SUMS` at the `flow-install-grants-v1.6` tag.
+const TAGGED_SUMS_SHA256: &str = "976a4a5b506d24b35d1e074775e5c1ccec69ca77cfa82769a046c9a4e19486d2";
 
-const SUMS: &str = include_str!("../../../test-vectors/flow-install-grants-v1.5/SHA256SUMS");
+const SUMS: &str = include_str!("../../../test-vectors/flow-install-grants-v1.6/SHA256SUMS");
 
 macro_rules! vector_files {
     ($($name:literal),+ $(,)?) => {
-        [$(($name, include_str!(concat!("../../../test-vectors/flow-install-grants-v1.5/", $name)))),+]
+        [$(($name, include_str!(concat!("../../../test-vectors/flow-install-grants-v1.6/", $name)))),+]
     };
 }
 
@@ -80,7 +82,7 @@ fn filed_secrets_are_what_automations_builds_from_the_vault_replies() {
     for (name, text) in FILING_FILES {
         let sample = sample(text);
         let expected = &sample["routes"]["local-desktop"]["file"]["params"];
-        let calls = connect_flow_calls(sample["source"]["case"].as_str().unwrap());
+        let calls = connect_flow_v21_calls(sample["source"]["case"].as_str().unwrap());
         // A filing can use only part of a recording: the bound credential uses
         // the reply after connecting, and the grant-only card omits the connection.
         let calls: Vec<_> = expected["flow_install"]["secrets"]
@@ -110,7 +112,7 @@ fn filed_secrets_are_what_automations_builds_from_the_vault_replies() {
             vault_features,
         );
         let consent = vault.consent();
-        consent.set_machine_id(CONNECT_FLOW_MACHINE_ID);
+        consent.set_machine_id(CONNECT_FLOW_V21_MACHINE_ID);
         let entries: Vec<Value> = calls
             .iter()
             .map(|call| {
