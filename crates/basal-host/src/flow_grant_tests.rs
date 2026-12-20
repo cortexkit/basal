@@ -9,6 +9,9 @@ use crate::transport::WireError;
 use crate::{Consent, InstallCard};
 use serde_json::{Value, json};
 
+#[path = "flow_grant_v11_tests.rs"]
+mod v11;
+
 fn vault_requests(vault: &Vault) -> Vec<Value> {
     vault
         .calls()
@@ -502,7 +505,7 @@ mod fleet_readers {
     /// Daemons whose capabilities match a recorded request: when it names
     /// `client_features`, both Approvals and the vault list grants; when it
     /// doesn't, either or both of them leave grants out.
-    fn matching_daemons(declared: bool) -> Vec<(&'static str, Arc<Vault>)> {
+    pub(super) fn matching_daemons(declared: bool) -> Vec<(&'static str, Arc<Vault>)> {
         if declared {
             return vec![("both list grants", Vault::fleet())];
         }
@@ -576,7 +579,11 @@ mod fleet_readers {
     }
 
     /// Checks what Automations read from `call`'s recorded reply.
-    fn check_reading(label: &str, call: &Call, result: Result<PreparedStatement, ConsentError>) {
+    pub(super) fn check_reading(
+        label: &str,
+        call: &Call,
+        result: Result<PreparedStatement, ConsentError>,
+    ) -> Option<PreparedStatement> {
         let reply = &call.reply;
         if let Some(grant) = reply.get("grant") {
             let prepared = result.unwrap_or_else(|error| panic!("{label}: refused: {error:?}"));
@@ -597,6 +604,8 @@ mod fleet_readers {
                 "{label}"
             );
             assert!(!prepared.requires_entry_card, "{label}");
+            assert!(!prepared.requires_fleet_statement_card, "{label}");
+            Some(prepared)
         } else if let Some(encoded) = reply["statement_b64url"].as_str() {
             let prepared = result.unwrap_or_else(|error| panic!("{label}: refused: {error:?}"));
             assert_eq!(prepared.request_id, reply["request_id"], "{label}");
@@ -608,14 +617,18 @@ mod fleet_readers {
             );
             let statement: Value =
                 serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded).unwrap()).unwrap();
-            // A connect statement goes only on a card for Approvals that
-            // reads entry statements; today's key statement goes on any card.
-            let entry_card = match statement["v"].as_str() {
-                Some("ck-secret-flow-connect-statement/v1") => true,
-                Some("ck-secret-flow-statement/v1") => false,
+            let (entry_card, fleet_card) = match statement["v"].as_str() {
+                Some("ck-secret-flow-connect-statement/v2") => (true, true),
+                Some("ck-secret-flow-connect-statement/v1") => (true, false),
+                Some("ck-secret-flow-statement/v1") => (false, false),
                 other => panic!("{label}: unexpected statement {other:?}"),
             };
             assert_eq!(prepared.requires_entry_card, entry_card, "{label}");
+            assert_eq!(
+                prepared.requires_fleet_statement_card, fleet_card,
+                "{label}"
+            );
+            Some(prepared)
         } else {
             assert_eq!(reply["error"]["code"], CLIENT_FEATURE_REQUIRED, "{label}");
             assert_eq!(
@@ -624,6 +637,7 @@ mod fleet_readers {
             );
             let (code, _) = refusal(result);
             assert_eq!(code, SECRET_CARD_UNSUPPORTED, "{label}");
+            None
         }
     }
 
@@ -659,7 +673,7 @@ mod fleet_readers {
                     if call.connect_ref.is_some() {
                         assert_eq!(sent["name"], sent["provider"], "{label}");
                     }
-                    check_reading(&label, call, result);
+                    let _ = check_reading(&label, call, result);
                 }
                 // Only the vault was asked: nothing was filed with Approvals.
                 assert_eq!(
