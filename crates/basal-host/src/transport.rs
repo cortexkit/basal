@@ -2112,7 +2112,7 @@ mod run_scope_wire_tests;
 mod catalog_watch_wire_tests;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::UnknownReason;
 
@@ -2353,12 +2353,56 @@ mod tests {
     }
 
     fn with_request_observer(
+        pause: Option<(
+            std::sync::mpsc::SyncSender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+        call_timeout: Duration,
+        observe: impl Fn(u16, &[u8]) + Send + 'static,
+        test: impl FnOnce(
+            Arc<SubcTransport>,
+            Arc<Mutex<Vec<Value>>>,
+            Arc<Mutex<Vec<(u16, Value)>>>,
+            std::sync::mpsc::Receiver<()>,
+        ),
+    ) {
+        with_reply_override(pause, call_timeout, observe, |_| None, test);
+    }
+
+    pub(crate) fn with_secret_use_reply(
+        ty: subc_protocol::FrameType,
+        bytes: &'static [u8],
+        test: impl FnOnce(Arc<SubcTransport>),
+    ) {
+        with_reply_override(
+            None,
+            Duration::from_secs(10),
+            |_, _| {},
+            move |body| (body["method"] == "secret.use").then(|| (ty, bytes.to_vec())),
+            |transport, opens, calls, _| {
+                test(transport);
+                assert_eq!(opens.lock().unwrap()[0]["target"]["module_id"], "claustrum");
+                let calls = calls.lock().unwrap();
+                assert_eq!(
+                    calls
+                        .iter()
+                        .filter(|(_, body)| body["method"] == "secret.use")
+                        .count(),
+                    1,
+                    "{calls:?}"
+                );
+            },
+        );
+    }
+
+    fn with_reply_override(
         mut pause: Option<(
             std::sync::mpsc::SyncSender<()>,
             tokio::sync::oneshot::Receiver<()>,
         )>,
         call_timeout: Duration,
         observe: impl Fn(u16, &[u8]) + Send + 'static,
+        answer: impl Fn(&Value) -> Option<(subc_protocol::FrameType, Vec<u8>)> + Send + 'static,
         test: impl FnOnce(
             Arc<SubcTransport>,
             Arc<Mutex<Vec<Value>>>,
@@ -2422,6 +2466,18 @@ mod tests {
                 observe(frame.header.channel, &frame.body);
                 let body: Value = serde_json::from_slice(&frame.body).unwrap();
                 recorded_calls.lock().unwrap().push((frame.header.channel,body.clone()));
+                if let Some((ty, bytes)) = answer(&body) {
+                    let reply = Frame::build(
+                        ty,
+                        Flags::new(false, Priority::Passive, false),
+                        frame.header.channel,
+                        frame.header.epoch,
+                        frame.header.corr,
+                        bytes,
+                    ).unwrap();
+                    write_frame(&mut stream, &reply).await.unwrap();
+                    continue;
+                }
                 if body["method"] == "cut_scope" {
                     let push=Frame::build(FrameType::Push,Flags::new(false,Priority::Passive,false),0,0,0,
                         serde_json::to_vec(&json!({"op":"route.closed","channels":[frame.header.channel],"reason":"scope_ended"})).unwrap()).unwrap();

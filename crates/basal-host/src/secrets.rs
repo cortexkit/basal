@@ -273,6 +273,26 @@ pub(crate) fn use_attested(
     transport.management("claustrum", "secret.use", params)
 }
 
+pub(crate) fn decode_use_reply(
+    mut result: serde_json::Value,
+) -> Result<serde_json::Value, crate::transport::WireError> {
+    // The management transport removes `result`; the vault puts refusals
+    // inside it as well as answering with protocol errors.
+    let Some(error) = result.get("error") else {
+        return Ok(result);
+    };
+    let code = error["code"]
+        .as_str()
+        .filter(|code| !code.is_empty())
+        .unwrap_or("secret_refused")
+        .to_owned();
+    clear_reply(&mut result);
+    Err(crate::transport::WireError::Refused {
+        code,
+        message: "secret use was refused".into(),
+    })
+}
+
 pub(crate) fn attested_stamp(
     scope: &crate::flow_scope::FlowScope,
     request: &crate::CallRequest,

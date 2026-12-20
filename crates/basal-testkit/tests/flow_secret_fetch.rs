@@ -1,0 +1,166 @@
+use basal_core::{ActivationEnd, Clock, Config, InstallGate, NoHooks, RunState, Runtime, Store};
+use basal_host::builtins::{BuiltinConfig, BuiltinHost, NetConfig, StaticResolver};
+use basal_host::transport::WireError;
+use basal_host::{CallClass, CallRequest, Dispatched, Host, TransportError};
+use basal_proto::{CallKind, JsonText};
+use basal_testkit::harness::World;
+use basal_testkit::https::{Reply, TestServer};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const FLOW: &str = "secret-fetch";
+
+struct Vault(Mutex<VecDeque<Value>>);
+
+impl Host for Vault {
+    fn secret_use(&self, _: &CallRequest, _: &str, _: Value) -> Result<Value, WireError> {
+        let envelope = self.0.lock().unwrap().pop_front().expect("vault reply");
+        // The management transport has already removed the outer envelope.
+        Ok(envelope.get("result").expect("management result").clone())
+    }
+
+    fn classify(&self, _: &CallKind) -> CallClass {
+        CallClass::Query
+    }
+
+    fn dispatch(&self, _: &CallRequest) -> Result<Dispatched, TransportError> {
+        panic!("the vault fixture only serves secret.use")
+    }
+
+    fn now_ms(&self) -> f64 {
+        0.0
+    }
+
+    fn random(&self) -> f64 {
+        0.5
+    }
+
+    fn attach(&self, _: Arc<dyn basal_host::CompletionSink>) {}
+}
+
+struct Fixture {
+    rt: Runtime,
+    run: String,
+    vault: Arc<Vault>,
+    server: TestServer,
+    world: World,
+}
+
+impl Fixture {
+    fn new(replies: impl IntoIterator<Item = Value>) -> Self {
+        let world = World::new(FLOW);
+        let server = TestServer::start(|_| {
+            BTreeMap::from([("/resource".into(), Reply::text(200, "resource body"))])
+        });
+        let vault = Arc::new(Vault(Mutex::new(replies.into_iter().collect())));
+        let host = BuiltinHost::new(BuiltinConfig {
+            net: NetConfig {
+                resolver: Arc::new(StaticResolver(BTreeMap::from([(
+                    "api.test".into(),
+                    vec![server.addr()],
+                )]))),
+                trust_anchors: Some(vec![server.trust_der()]),
+                private_hosts: ["api.test".into()].into_iter().collect(),
+                ..Default::default()
+            },
+        })
+        .with_secret_host(vault.clone());
+        let rt = Runtime::new(
+            Arc::new(Store::open(world.store_path(), world.durability).unwrap()),
+            Arc::new(host),
+            Arc::new(world.catalog.clone()),
+            Arc::new(NoHooks),
+            Some(world.source.clone()),
+            Config {
+                clock: Clock::manual(1_000),
+                install_gate: InstallGate::Off,
+                deferral_retry: Duration::from_millis(100),
+                auto_resume: false,
+                ..Config::default()
+            },
+        )
+        .unwrap();
+        rt.retain_detail_for_test().unwrap();
+        let script = r#"
+            try {
+                const out = await net.fetch('https://api.test/resource', {method: 'POST', secret: 'key'});
+                return {status: out.status, body: out.body};
+            } catch (error) {
+                return {code: error.code, dataCode: error.data.code, message: error.message};
+            }
+        "#;
+        world
+            .spec_with(
+                &rt,
+                script,
+                &json!({
+                    "id": FLOW,
+                    "explanation": "Exercise the vault's response to a secret fetch.",
+                    "purpose": "Check secret fetch refusal handling.",
+                    "trigger": {"schedule":{"interval":"1h"}},
+                    "net": {"fetch":[{"host":"api.test","methods":["POST"]}]},
+                    "secrets": [{"name":"key","target":{"scheme":"https","host":"api.test","path":"/resource"},"methods":["POST"]}]
+                }),
+            )
+            .unwrap();
+        let run = rt
+            .admit_trigger(FLOW, "one", JsonText::null())
+            .unwrap()
+            .run_id()
+            .unwrap()
+            .to_owned();
+        Self {
+            rt,
+            run,
+            vault,
+            server,
+            world,
+        }
+    }
+
+    fn activate(&self) -> ActivationEnd {
+        let end = self
+            .rt
+            .activate(&self.run, &mut self.world.source.spawn().unwrap())
+            .unwrap();
+        self.rt.quiesce();
+        end
+    }
+
+    fn result(&self) -> Value {
+        let run = self.rt.run(&self.run).unwrap();
+        assert_eq!(run.state, RunState::Succeeded, "{run:?}");
+        serde_json::from_str(run.result.unwrap().as_str()).unwrap()
+    }
+}
+
+#[test]
+fn in_body_approval_required_reaches_the_script_without_retry() {
+    let f = Fixture::new([json!({"result":{"error":{
+        "code":"approval_required","class":"permanent","detail":{"note":"private vault detail"}
+    }}})]);
+    f.activate();
+    assert_eq!(
+        f.result(),
+        json!({
+            "code":"approval_required","dataCode":"approval_required","message":"secret use was refused"
+        })
+    );
+    assert!(f.vault.0.lock().unwrap().is_empty());
+    assert_eq!(f.server.connections(), 0);
+    assert!(f.rt.fixture_deferral(&f.run, 0).is_err());
+}
+
+#[test]
+fn in_body_store_error_defers_the_fetch_unsent() {
+    let f = Fixture::new([json!({"result":{"error":{"code":"store_error"}}})]);
+    assert_eq!(f.activate(), ActivationEnd::Suspended { awaited: vec![0] });
+    let deferred = f.rt.fixture_deferral(&f.run, 0).unwrap();
+    assert!(deferred.proven_unsent);
+    assert!(deferred.refund_dispatch);
+    assert_eq!(deferred.retry_not_before, 1_100);
+    assert!(f.vault.0.lock().unwrap().is_empty());
+    assert_eq!(f.server.connections(), 0);
+}

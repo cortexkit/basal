@@ -1034,13 +1034,13 @@ impl Transport for ReplacementRelease {
     }
 }
 
-struct AttestedReplacement {
+struct AttestedReplacement<T> {
     host: crate::mock::MockHost,
     scope: crate::flow_scope::FlowScope,
-    vault: Arc<ReplacementRelease>,
+    vault: Arc<T>,
 }
 
-impl Host for AttestedReplacement {
+impl<T: Transport> Host for AttestedReplacement<T> {
     fn secret_use(
         &self,
         request: &CallRequest,
@@ -1063,6 +1063,86 @@ impl Host for AttestedReplacement {
         panic!("no forwarding")
     }
     crate::live_host_services!();
+}
+
+fn dispatch_wire_vault_reply(
+    ty: subc_protocol::FrameType,
+    bytes: &'static [u8],
+) -> Result<Dispatched, TransportError> {
+    let mut dispatched = None;
+    crate::transport::tests::with_secret_use_reply(ty, bytes, |vault| {
+        let description = description();
+        let scope = crate::flow_scope::FlowScope {
+            owner: description.scope.as_ref().unwrap().owner.clone(),
+            scope_ref: "flow:scope".into(),
+            epoch: 7,
+        };
+        let mock = crate::mock::MockHost::new();
+        mock.set_scope_description(scope.owner.clone(), &scope.scope_ref, Ok(description));
+        let carrier = Arc::new(AttestedReplacement {
+            host: mock,
+            scope,
+            vault,
+        });
+        let host = BuiltinHost::default().with_secret_host(carrier);
+        let mut frozen = crate::builtins::envelope(
+            &json!({"url":"https://x.test/repos/a","options":{"secret":"key"}}),
+            &grant(),
+        );
+        frozen["flow_code_hash"] = json!(HASH);
+        dispatched = Some(host.dispatch(&request(frozen)));
+    });
+    dispatched.expect("the wire fixture dispatched the fetch")
+}
+
+fn assert_final_vault_refusal(reply: Result<Dispatched, TransportError>, code: &str) {
+    let Dispatched::Completed(outcome) = reply.unwrap() else {
+        panic!("expected a final vault refusal");
+    };
+    assert_eq!(outcome.settlement, basal_proto::Settlement::Rejected);
+    let result: Value = serde_json::from_str(outcome.value.as_str()).unwrap();
+    assert_eq!(
+        result,
+        json!({"code":code,"message":"secret use was refused"})
+    );
+}
+
+#[test]
+fn secret_use_wire_in_body_approval_required_is_final() {
+    assert_final_vault_refusal(
+        dispatch_wire_vault_reply(
+            subc_protocol::FrameType::Response,
+            br#"{"result":{"error":{"code":"approval_required","class":"permanent","detail":{"note":"private vault detail"}}}}"#,
+        ),
+        "approval_required",
+    );
+}
+
+#[test]
+fn secret_use_wire_in_body_store_error_defers() {
+    let reply = dispatch_wire_vault_reply(
+        subc_protocol::FrameType::Response,
+        br#"{"result":{"error":{"code":"store_error","class":"transient"}}}"#,
+    );
+    assert!(
+        matches!(
+            &reply,
+            Err(TransportError::Refused(refusal))
+                if refusal.reason == crate::flow_refusal::RefusalReason::SecretVaultUnavailable
+        ),
+        "{reply:?}"
+    );
+}
+
+#[test]
+fn secret_use_wire_protocol_error_stays_final() {
+    assert_final_vault_refusal(
+        dispatch_wire_vault_reply(
+            subc_protocol::FrameType::Error,
+            br#"{"code":"invalid_params","message":"invalid target"}"#,
+        ),
+        "invalid_params",
+    );
 }
 
 #[test]

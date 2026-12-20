@@ -590,7 +590,9 @@ impl BuiltinHost {
             envelope["flow_code_hash"].as_str().unwrap_or(""),
             params,
         );
-        let mut reply = reply.map_err(vault_failure)?;
+        let mut reply = reply
+            .and_then(crate::secrets::decode_use_reply)
+            .map_err(vault_failure)?;
         if reply["kind"] != "agent_api_key" || reply["status"] != "released" {
             crate::secrets::clear_reply(&mut reply);
             return Err(
