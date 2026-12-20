@@ -351,7 +351,7 @@ pub(super) fn script_changed() -> String {
 }
 
 pub(super) fn script_unverified() -> String {
-    "Prefrontal couldn't load the approved version's script, so it can't say whether the script changed. The source view shows this version.".into()
+    "Automations couldn't load the approved version's script, so it can't say whether the script changed. The source view shows this version.".into()
 }
 
 pub(super) fn missing_event(event: &Event, backup: Option<&Schedule>) -> String {
