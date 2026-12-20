@@ -46,6 +46,9 @@ aa9ee787be737eaf3726cf54e701b0d5c03f6897:test-vectors/flow-decision-phone-v1.3/d
 # connect-flow-v2 samples: synthetic P-256 public keys recorded from fixed seeds
 72b8d00cbe6a8a95505e59494bbdd5796c19c888:test-vectors/claustrum-connect-flow-v2-pretag/cases.json:generic-api-key:1422
 72b8d00cbe6a8a95505e59494bbdd5796c19c888:test-vectors/claustrum-connect-flow-v2-pretag/cases.json:generic-api-key:1426
+# Connect flow v2.1 repeats the fingerprints of the v2 fixture's synthetic public keys.
+4d302905d370ead77ef6916785b690202b6926e8:test-vectors/claustrum-connect-flow-v2.1-pretag/cases.json:generic-api-key:1422
+4d302905d370ead77ef6916785b690202b6926e8:test-vectors/claustrum-connect-flow-v2.1-pretag/cases.json:generic-api-key:1426
 # github-comment-times samples: synthetic Plexus event keys, not credentials
 da59d8b33fd3e8cbed386ea813c93a8aada05516:test-vectors/plexus-github-comment-times-v1-pretag/fresh-comment.json:generic-api-key:14
 da59d8b33fd3e8cbed386ea813c93a8aada05516:test-vectors/plexus-github-comment-times-v1-pretag/no-comment.json:generic-api-key:16
