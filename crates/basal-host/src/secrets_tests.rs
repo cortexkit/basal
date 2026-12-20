@@ -1146,6 +1146,33 @@ fn secret_use_wire_protocol_error_stays_final() {
 }
 
 #[test]
+fn secret_use_wire_pending_revocations_preserve_the_code_in_the_deferral() {
+    let reply = dispatch_wire_vault_reply(
+        subc_protocol::FrameType::Response,
+        br#"{"result":{"error":{"code":"grant_revocations_pending","class":"transient"}}}"#,
+    );
+    let Err(TransportError::Refused(refusal)) = reply else {
+        panic!("expected a vault deferral, got {reply:?}");
+    };
+    let saved = serde_json::to_value(&refusal).unwrap();
+    assert_eq!(saved["reason"], "secret_vault_unavailable");
+    assert_eq!(saved["provider_code"], "grant_revocations_pending");
+    let restored: crate::flow_refusal::FlowRefusal = serde_json::from_value(saved).unwrap();
+    assert_eq!(restored, refusal);
+}
+
+#[test]
+fn secret_use_wire_unknown_transient_refusal_stays_final() {
+    assert_final_vault_refusal(
+        dispatch_wire_vault_reply(
+            subc_protocol::FrameType::Response,
+            br#"{"result":{"error":{"code":"future_vault_conflict","class":"transient"}}}"#,
+        ),
+        "future_vault_conflict",
+    );
+}
+
+#[test]
 fn connect_flow_v12_confirmed_replacement_releases_key_and_fetches() {
     use std::io::{Read, Write};
     let sample: Value = serde_json::from_str(CONFIRMED_REPLACEMENT).unwrap();

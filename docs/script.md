@@ -37,10 +37,16 @@ Body/query locations give `secret_location_unsupported`; logins cannot be used
 through fetch. Authenticated fetches return redirects without following them:
 a redirect is a new authorization decision and never receives the released key.
 
-All vault refusal codes other than `store_error`, including unknown future
-codes, are final and reach `error.code` and `error.data.code` without provider
-detail or retries. For a catalog flow, `needs_connect` means the provider must
-be connected and `approval_required` means the vault grant still needs approval.
+If the vault is still applying queued grant revocations, it returns
+`grant_revocations_pending` without releasing a key. Basal waits and retries
+with the same bounded backoff as `store_error`. If the run's deadline expires
+while the fetch is waiting to retry, Basal stops the run and records the fetch
+as rejected without sending it, keeping the vault's code. Apart from
+`grant_revocations_pending` and `store_error`, vault refusal codes are final
+and reach `error.code` and `error.data.code` without provider detail or retries,
+even if the vault labels them `transient`. For a catalog flow, `needs_connect`
+means the provider must be connected and `approval_required` means the vault
+grant still needs approval.
 Both reject the fetch; Basal does not file an approval card for them.
 Vault store/transport failures defer with bounded backoff; route readiness
 follows the ordinary scope rules. No error text

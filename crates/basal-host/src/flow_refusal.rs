@@ -37,6 +37,7 @@ pub enum RefusalReason {
     FlowHasNoAudience,
     ScopeExpiryTooFar,
     FlowTargetScopePrincipalRefused,
+    GrantRevocationsPending,
 }
 
 impl RefusalReason {
@@ -68,6 +69,7 @@ impl RefusalReason {
             Self::SinkAudienceUnavailable => "sink_audience_unavailable",
             Self::SinkStoreFailed => "sink_store_failed",
             Self::SecretVaultUnavailable => "secret_vault_unavailable",
+            Self::GrantRevocationsPending => "grant_revocations_pending",
             Self::SinkBoardTargetUnavailable => "sink_board_target_unavailable",
             Self::FlowHasNoAudience => "flow_has_no_audience",
             Self::ScopeExpiryTooFar => "scope_expiry_too_far",
@@ -92,8 +94,8 @@ pub struct FlowRefusal {
 }
 
 // Older builds decode persisted deferral causes with a closed reason enum.
-// ResourceBusy has the same unsent retry/refund behavior as model-send waits. Keep
-// that legacy reason on disk and carry the exact provider code in a field
+// ResourceBusy and SecretVaultUnavailable already retry and refund unsent calls.
+// Keep those reasons on disk and carry the exact provider code in a field
 // older builds ignore, so rolling back never makes a run log unreadable.
 #[derive(Serialize, Deserialize)]
 struct PersistedRefusal {
@@ -109,14 +111,21 @@ struct PersistedRefusal {
 
 impl From<FlowRefusal> for PersistedRefusal {
     fn from(refusal: FlowRefusal) -> Self {
-        let model_wait = refusal.model_send_wait();
-        let provider_code = model_wait.then(|| refusal.reason.as_str().into());
+        let (reason, provider_code) = if refusal.model_send_wait() {
+            (
+                RefusalReason::ResourceBusy,
+                Some(refusal.reason.as_str().into()),
+            )
+        } else if refusal.reason == RefusalReason::GrantRevocationsPending {
+            (
+                RefusalReason::SecretVaultUnavailable,
+                Some(refusal.reason.as_str().into()),
+            )
+        } else {
+            (refusal.reason, None)
+        };
         Self {
-            reason: if model_wait {
-                RefusalReason::ResourceBusy
-            } else {
-                refusal.reason
-            },
+            reason,
             provider: refusal.provider,
             action: refusal.action,
             retry_after_ms: refusal.retry_after_ms,
@@ -130,15 +139,18 @@ impl From<FlowRefusal> for PersistedRefusal {
 impl From<PersistedRefusal> for FlowRefusal {
     fn from(refusal: PersistedRefusal) -> Self {
         Self {
-            reason: if refusal.reason == RefusalReason::ResourceBusy {
-                match refusal.provider_code.as_deref() {
-                    Some("transient") => RefusalReason::Transient,
-                    Some("account_selection_refused") => RefusalReason::AccountSelectionRefused,
-                    Some("account_limit_exhausted") => RefusalReason::AccountLimitExhausted,
-                    _ => refusal.reason,
+            reason: match (refusal.reason, refusal.provider_code.as_deref()) {
+                (RefusalReason::ResourceBusy, Some("transient")) => RefusalReason::Transient,
+                (RefusalReason::ResourceBusy, Some("account_selection_refused")) => {
+                    RefusalReason::AccountSelectionRefused
                 }
-            } else {
-                refusal.reason
+                (RefusalReason::ResourceBusy, Some("account_limit_exhausted")) => {
+                    RefusalReason::AccountLimitExhausted
+                }
+                (RefusalReason::SecretVaultUnavailable, Some("grant_revocations_pending")) => {
+                    RefusalReason::GrantRevocationsPending
+                }
+                _ => refusal.reason,
             },
             provider: refusal.provider,
             action: refusal.action,
@@ -260,6 +272,9 @@ impl FlowRefusal {
             }
             RefusalReason::SinkStoreFailed => "core could not store the board write",
             RefusalReason::SecretVaultUnavailable => "the secret vault is temporarily unavailable",
+            RefusalReason::GrantRevocationsPending => {
+                "the secret vault is applying queued grant revocations"
+            }
             RefusalReason::SinkBoardTargetUnavailable => "core's agent registry is unavailable",
             RefusalReason::FlowHasNoAudience => "the approved flow has no audience",
             RefusalReason::ScopeExpiryTooFar => {
