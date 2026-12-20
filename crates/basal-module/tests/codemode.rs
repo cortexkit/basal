@@ -1,6 +1,8 @@
 #[path = "codemode/abilities.rs"]
 mod abilities;
 mod common;
+#[path = "codemode/provider_names.rs"]
+mod provider_names;
 #[path = "codemode/tool_routes.rs"]
 mod tool_routes;
 
@@ -79,6 +81,7 @@ struct Core {
     late_acks: AtomicUsize,
     routing: Mutex<Option<tool_routes::Routing>>,
     abilities: Mutex<Option<abilities::Provider>>,
+    dynamic_tools: AtomicBool,
 }
 
 impl Core {
@@ -106,6 +109,19 @@ impl Core {
     }
 }
 impl Transport for Core {
+    fn provider_ready(
+        &self,
+        _: &str,
+        module: &str,
+        op: &str,
+    ) -> Result<(), basal_host::flow_refusal::FlowRefusal> {
+        if self.dynamic_tools.load(Ordering::SeqCst) {
+            assert_eq!(module, "mock");
+            assert!(provider_names::DYNAMIC_TOOLS.contains(&op), "wire op {op}");
+        }
+        Ok(())
+    }
+
     fn configure_flow(&self, run: &str, scope: Option<basal_host::flow_scope::RegisteredScope>) {
         if let Some(routing) = self.routing.lock().unwrap().as_mut()
             && let Some(scope) = scope
@@ -181,6 +197,11 @@ impl Transport for Core {
         }
         if module != "mock" {
             return Ok(input);
+        }
+        if self.dynamic_tools.load(Ordering::SeqCst) {
+            return Ok(
+                json!({"content":[{"type":"text","text":name}],"structuredContent":{"op":name}}),
+            );
         }
         if !self.held_provider.load(Ordering::SeqCst)
             && let Some(result) = self.tool_result.lock().unwrap().as_ref()
@@ -277,11 +298,16 @@ impl Transport for Core {
             };
             return Ok(json!({"modules":[module("aft","read"),module("cerebellum","recall")]}));
         }
-        Ok(
-            json!({"modules":[{"module_id":"mock","capabilities":{"provides":["agent-run-scopes/v1"]},"roles":[{
+        let mut answer = json!({"modules":[{"module_id":"mock","capabilities":{"provides":["agent-run-scopes/v1"]},"roles":[{
             "role":"tool_provider","identity_scope":[],"concurrency":"module_managed","emits_push":false,"sub_supervises":false,
-            "tools":[{"name":"echo","execution_mode":"mutating","schema":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}}]}]}]}),
-        )
+            "tools":[{"name":"echo","execution_mode":"mutating","schema":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}}]}]}]});
+        if self.dynamic_tools.load(Ordering::SeqCst) {
+            answer["modules"][0]["capabilities"]["provides"] = json!([
+                cortexkit_role_tool_provider::CALL_MODES_CAPABILITY,
+                basal_host::run_scope::TOOL_CATALOG_DYNAMIC_CAPABILITY
+            ]);
+        }
+        Ok(answer)
     }
     fn management(&self, module: &str, op: &str, params: Value) -> Result<Value, WireError> {
         assert_eq!(module, "prefrontal");
@@ -593,6 +619,17 @@ impl Transport for Core {
                 }
                 let mut answer =
                     json!({"generation":"test","catalog_digest":"test","tools":[tool]});
+                if self.dynamic_tools.load(Ordering::SeqCst) {
+                    answer["tools"][0]["modes"] = json!(["codemode"]);
+                    let tools = answer["tools"].as_array_mut().unwrap();
+                    tools.extend(provider_names::DYNAMIC_TOOLS.map(|name| {
+                        json!({
+                            "name":name,"schema_digest":"0".repeat(64),"semantics":1,
+                            "capabilities":["plugin:synthetic"],"input_schema":{"type":"object"},
+                            "modes":["codemode"],"result_format":"tool-result/v1"
+                        })
+                    }));
+                }
                 if module == "aft" && preset.is_none() {
                     answer["presets"] = json!(presets);
                 }
@@ -2241,7 +2278,7 @@ fn a_bad_catalog_entry_does_not_stop_valid_tool_calls_and_stays_in_run_diagnosti
         &rig,
         "bad-catalog-entry",
         r#"
-        const blocked = ["llm.classify/v1", "__proto__", "constructor", "prototype", "tools", "console"];
+        const blocked = ["llm.classify/v1", "llm_classify/v1", "__proto__", "constructor", "prototype", "tools", "console"];
         const reachable = blocked.filter(name => name in tools);
         return {echo: await tools.echo({n:42}), reachable};
     "#,
@@ -2262,11 +2299,11 @@ fn a_bad_catalog_entry_does_not_stop_valid_tool_calls_and_stays_in_run_diagnosti
     let warning = &warnings[0];
     assert_eq!(warning["code"], "tool_entry_invalid");
     assert_eq!(warning["module"], "mock");
-    assert_eq!(warning["tool"], "llm.classify/v1");
+    assert_eq!(warning["tool"], "llm_classify/v1");
     assert_eq!(warning["reason"], "invalid tool name");
     assert_eq!(
         warning["message"],
-        "Catalog entry \"llm.classify/v1\" was dropped: invalid tool name."
+        "Catalog entry \"llm_classify/v1\" was dropped: invalid tool name."
     );
     let text = result["content"][0]["text"].as_str().unwrap();
     assert!(!text.contains("Warning:"), "{text}");

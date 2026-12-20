@@ -1739,8 +1739,11 @@ impl Driver {
             }
             WorkerMessage::Finished {
                 activation_id: 1,
-                result,
+                mut result,
             } => {
+                if let ActivationResult::Failed(Failure::Script { message }) = &mut result {
+                    self.hint_for_original_name(message);
+                }
                 let terminal = activation_end(result, &self.rejections);
                 if terminal.status == Status::Completed {
                     self.completion = Some(terminal);
@@ -1750,6 +1753,28 @@ impl Driver {
                 }
             }
             _ => self.end(failed("engine_error", "unexpected worker frame")),
+        }
+    }
+
+    fn hint_for_original_name(&self, message: &mut String) {
+        // The worker lists program names only. Suggest a replacement only
+        // when admission saw the exact spelling used in the worker's error.
+        let Some((original, rest)) = message
+            .strip_prefix("TypeError: tools.")
+            .and_then(|error| error.split_once(" is not available in this codemode run."))
+        else {
+            return;
+        };
+        let name = super::names::program_name(original);
+        if self
+            .start
+            .tools
+            .get(name.as_ref())
+            .and_then(|tool| tool.original_name.as_deref())
+            == Some(original)
+        {
+            let end = message.len() - rest.len();
+            message.insert_str(end, &format!(" Use tools.{name} instead."));
         }
     }
 
