@@ -29,7 +29,7 @@ A flow is a script plus a manifest. The manifest says everything the flow may do
 | `status` | list of agent names | no | `[]` | Agents whose status line the flow may set. |
 | `board_read` | list of agent references (strings) | no | `[]` | Agents whose boards the flow may read. Requires `prefrontal` / `board.read` in `ops`, and that op requires a nonempty `board_read`. |
 | `board` | list of board lane grants | no | `[]` | Agents whose boards the flow may write, each with an approved lane title. Independent of `board_read`. |
-| `claims` | list of claims | no | `[]` | Source kinds the flow takes over from core for an agent. |
+| `claims` | list of claims | no | `[]` | Source kinds the flow asks to take over for an agent. Agent Coordination doesn't act on claims today. |
 | `ops` | list of op references | no | `[]` | Every module op the flow may call. Anything else is refused at run time. |
 | `facts` | facts grant | no | none | Whose facts the flow may read. Without it, `facts()` is refused. |
 | `model_cost_usd` | `{per_run, usd, window}` | for tagged model tool ops | none | Dollar caps for `llm.classify/v1`, `llm.complete/v1`, and `llm.extract/v1` op grants; see [model dollar caps](#model-dollar-caps). |
@@ -556,7 +556,7 @@ agent board (`virtual:flow:<flow_id>`); scripts cannot pick a lane. See
 
 ### Claim
 
-`{ "agent": "BASAL", "source_kind": "idleness" }`. The agent must be known. Core enforces claims; basal shows them on the card.
+`{ "agent": "BASAL", "source_kind": "idleness" }`. The agent must be known. Basal checks the shape, shows the claim on the card and counts a new claim as wider access on update. Agent Coordination currently ignores claims: a digest item from a claiming flow is delivered as an ordinary flow item, and no built-in handling is taken over.
 
 ### Op reference
 
