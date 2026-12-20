@@ -1,0 +1,637 @@
+{
+  "envelope": {
+    "local-desktop": {
+      "approve": {
+        "method": "consent.answer",
+        "params": {
+          "choiceId": "approve",
+          "clientFeatures": [
+            "secret-use-approval",
+            "flow-install-entry-statements",
+            "flow-install-fleet-statements"
+          ],
+          "elicitationId": "el_1",
+          "envelope_b64url": "eyJkZWNpc2lvbiI6ImFsbG93IiwiZGV2aWNlX2ZpbmdlcnByaW50IjoiMjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiLCJkdXJhdGlvbiI6InZlcnNpb24iLCJncmFudF9leHBpcmVzX2F0X21zIjowLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsIml0ZW1zIjpbeyJyZXF1ZXN0X2lkIjoiMDFNQ0M1Uk0wMDAwMDAwMDAwMDAwMDAwMDEiLCJzdGF0ZW1lbnRfc2hhMjU2IjoiMjg5Y2E5NWNjY2JiMDYwYmMxNjQ1YzgxZGIwOWE1YmQyZWJiODVlM2MyYzhiY2EzYWU5ZmJkODE4ODU0ZTA5NSJ9XSwidiI6ImNrLXNlY3JldC11c2UtZW52ZWxvcGUvdjEifQ"
+        },
+        "reply": {
+          "error": {
+            "code": "invalid_params",
+            "message": "envelope_b64url is not accepted for fleet flow install statements"
+          }
+        }
+      },
+      "decline": {
+        "method": "consent.answer",
+        "params": {
+          "choiceId": "decline",
+          "clientFeatures": [
+            "secret-use-approval",
+            "flow-install-entry-statements",
+            "flow-install-fleet-statements"
+          ],
+          "elicitationId": "el_1",
+          "envelope_b64url": "eyJkZWNpc2lvbiI6ImFsbG93IiwiZGV2aWNlX2ZpbmdlcnByaW50IjoiMjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiLCJkdXJhdGlvbiI6InZlcnNpb24iLCJncmFudF9leHBpcmVzX2F0X21zIjowLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsIml0ZW1zIjpbeyJyZXF1ZXN0X2lkIjoiMDFNQ0M1Uk0wMDAwMDAwMDAwMDAwMDAwMDEiLCJzdGF0ZW1lbnRfc2hhMjU2IjoiMjg5Y2E5NWNjY2JiMDYwYmMxNjQ1YzgxZGIwOWE1YmQyZWJiODVlM2MyYzhiY2EzYWU5ZmJkODE4ODU0ZTA5NSJ9XSwidiI6ImNrLXNlY3JldC11c2UtZW52ZWxvcGUvdjEifQ"
+        },
+        "reply": {
+          "error": {
+            "code": "invalid_params",
+            "message": "envelope_b64url is not accepted for fleet flow install statements"
+          }
+        }
+      }
+    },
+    "paired-desktop": {
+      "approve": {
+        "method": "consent.answer",
+        "params": {
+          "choiceId": "approve",
+          "clientFeatures": [
+            "secret-use-approval",
+            "flow-install-entry-statements",
+            "flow-install-fleet-statements"
+          ],
+          "elicitationId": "el_1",
+          "envelope_b64url": "eyJkZWNpc2lvbiI6ImFsbG93IiwiZGV2aWNlX2ZpbmdlcnByaW50IjoiMjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiLCJkdXJhdGlvbiI6InZlcnNpb24iLCJncmFudF9leHBpcmVzX2F0X21zIjowLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsIml0ZW1zIjpbeyJyZXF1ZXN0X2lkIjoiMDFNQ0M1Uk0wMDAwMDAwMDAwMDAwMDAwMDEiLCJzdGF0ZW1lbnRfc2hhMjU2IjoiMjg5Y2E5NWNjY2JiMDYwYmMxNjQ1YzgxZGIwOWE1YmQyZWJiODVlM2MyYzhiY2EzYWU5ZmJkODE4ODU0ZTA5NSJ9XSwidiI6ImNrLXNlY3JldC11c2UtZW52ZWxvcGUvdjEifQ"
+        },
+        "reply": {
+          "error": {
+            "code": "invalid_params",
+            "message": "envelope_b64url is not accepted for fleet flow install statements"
+          }
+        }
+      },
+      "decline": {
+        "method": "consent.answer",
+        "params": {
+          "choiceId": "decline",
+          "clientFeatures": [
+            "secret-use-approval",
+            "flow-install-entry-statements",
+            "flow-install-fleet-statements"
+          ],
+          "elicitationId": "el_1",
+          "envelope_b64url": "eyJkZWNpc2lvbiI6ImFsbG93IiwiZGV2aWNlX2ZpbmdlcnByaW50IjoiMjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiLCJkdXJhdGlvbiI6InZlcnNpb24iLCJncmFudF9leHBpcmVzX2F0X21zIjowLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsIml0ZW1zIjpbeyJyZXF1ZXN0X2lkIjoiMDFNQ0M1Uk0wMDAwMDAwMDAwMDAwMDAwMDEiLCJzdGF0ZW1lbnRfc2hhMjU2IjoiMjg5Y2E5NWNjY2JiMDYwYmMxNjQ1YzgxZGIwOWE1YmQyZWJiODVlM2MyYzhiY2EzYWU5ZmJkODE4ODU0ZTA5NSJ9XSwidiI6ImNrLXNlY3JldC11c2UtZW52ZWxvcGUvdjEifQ"
+        },
+        "reply": {
+          "error": {
+            "code": "invalid_params",
+            "message": "envelope_b64url is not accepted for fleet flow install statements"
+          }
+        }
+      }
+    },
+    "paired-phone": {
+      "approve": {
+        "method": "consent.answer",
+        "params": {
+          "choiceId": "approve",
+          "clientFeatures": [
+            "secret-use-approval",
+            "flow-install-entry-statements",
+            "flow-install-fleet-statements"
+          ],
+          "elicitationId": "el_1",
+          "envelope_b64url": "eyJkZWNpc2lvbiI6ImFsbG93IiwiZGV2aWNlX2ZpbmdlcnByaW50IjoiMjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiLCJkdXJhdGlvbiI6InZlcnNpb24iLCJncmFudF9leHBpcmVzX2F0X21zIjowLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsIml0ZW1zIjpbeyJyZXF1ZXN0X2lkIjoiMDFNQ0M1Uk0wMDAwMDAwMDAwMDAwMDAwMDEiLCJzdGF0ZW1lbnRfc2hhMjU2IjoiMjg5Y2E5NWNjY2JiMDYwYmMxNjQ1YzgxZGIwOWE1YmQyZWJiODVlM2MyYzhiY2EzYWU5ZmJkODE4ODU0ZTA5NSJ9XSwidiI6ImNrLXNlY3JldC11c2UtZW52ZWxvcGUvdjEifQ"
+        },
+        "reply": {
+          "error": {
+            "code": "invalid_params",
+            "message": "envelope_b64url is not accepted for fleet flow install statements"
+          }
+        }
+      },
+      "decline": {
+        "method": "consent.answer",
+        "params": {
+          "choiceId": "decline",
+          "clientFeatures": [
+            "secret-use-approval",
+            "flow-install-entry-statements",
+            "flow-install-fleet-statements"
+          ],
+          "elicitationId": "el_1",
+          "envelope_b64url": "eyJkZWNpc2lvbiI6ImFsbG93IiwiZGV2aWNlX2ZpbmdlcnByaW50IjoiMjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiLCJkdXJhdGlvbiI6InZlcnNpb24iLCJncmFudF9leHBpcmVzX2F0X21zIjowLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsIml0ZW1zIjpbeyJyZXF1ZXN0X2lkIjoiMDFNQ0M1Uk0wMDAwMDAwMDAwMDAwMDAwMDEiLCJzdGF0ZW1lbnRfc2hhMjU2IjoiMjg5Y2E5NWNjY2JiMDYwYmMxNjQ1YzgxZGIwOWE1YmQyZWJiODVlM2MyYzhiY2EzYWU5ZmJkODE4ODU0ZTA5NSJ9XSwidiI6ImNrLXNlY3JldC11c2UtZW52ZWxvcGUvdjEifQ"
+        },
+        "reply": {
+          "error": {
+            "code": "invalid_params",
+            "message": "envelope_b64url is not accepted for fleet flow install statements"
+          }
+        }
+      }
+    }
+  },
+  "grant_with_home_statement": {
+    "method": "consent.request",
+    "params": {
+      "args_digest": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "binding": {
+        "attempt": 1,
+        "code_hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "flow_id": "daily-fetch",
+        "version": 7
+      },
+      "capabilities": {
+        "rows": [
+          {
+            "label": "Runs",
+            "value": "Every hour"
+          },
+          {
+            "label": "Can read",
+            "value": "Nothing"
+          },
+          {
+            "label": "Can change",
+            "value": "Nothing"
+          },
+          {
+            "label": "Reaches the web",
+            "value": "api.anthropic.com (GET)\napi.openai.com (GET)"
+          },
+          {
+            "label": "Uses secrets",
+            "value": "anthropic provider for api.anthropic.com\nfetch-key (credential apikey:openai) for api.openai.com"
+          },
+          {
+            "label": "Notifies",
+            "value": "Nothing"
+          }
+        ]
+      },
+      "dedup_key": "flow_install:daily-fetch:7:1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "default": "decline",
+      "dry_run_text": {
+        "problems": [],
+        "summary": "In the last 24 hours it would have run 24 times, every hour; the dry run tried the newest 0.",
+        "would": []
+      },
+      "explanation": {
+        "label": "What it does",
+        "text": "Fetches the daily release data."
+      },
+      "facts": [
+        {
+          "label": "Code hash",
+          "value": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        },
+        {
+          "label": "Flow",
+          "value": "daily-fetch"
+        },
+        {
+          "label": "Version",
+          "value": "7"
+        },
+        {
+          "label": "Author",
+          "value": "Sample Agent (verified)"
+        }
+      ],
+      "flow_install": {
+        "author": {
+          "scope": "scope-of-ag_vector_sample"
+        },
+        "code_hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "dry_run_summary": {
+          "mode": "capture",
+          "partial": false,
+          "runs": [],
+          "warnings": [],
+          "window": {
+            "capped": true,
+            "covered": null,
+            "due_times_in_window": 24,
+            "due_times_is_lower_bound": false,
+            "kind": "schedule",
+            "replayed": 0,
+            "requested": {
+              "from": "2026-04-30T00:00:00Z",
+              "to": "2026-05-01T00:00:00Z"
+            }
+          }
+        },
+        "flow_id": "daily-fetch",
+        "flow_identity": {
+          "code_hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "flow_id": "daily-fetch",
+          "install_id": "install-A",
+          "version": 7
+        },
+        "manifest_json": "{\"explanation\":\"Fetches the daily release data.\",\"id\":\"daily-fetch\",\"net\":{\"fetch\":[{\"host\":\"api.openai.com\",\"methods\":[\"GET\"]},{\"host\":\"api.anthropic.com\",\"methods\":[\"GET\"]}]},\"purpose\":\"Review service status\",\"secrets\":[{\"credential\":\"apikey:openai\",\"methods\":[\"GET\"],\"name\":\"fetch-key\",\"target\":{\"host\":\"api.openai.com\",\"path\":\"/v1\",\"scheme\":\"https\"}},{\"methods\":[\"GET\"],\"provider\":\"anthropic\",\"target\":{\"host\":\"api.anthropic.com\",\"path\":\"/v1\",\"scheme\":\"https\"}}],\"trigger\":{\"schedule\":{\"interval\":\"1h\"}},\"version\":7}",
+        "placement": null,
+        "script": "return 1;",
+        "secrets": [
+          {
+            "grant": {
+              "payload_b64url": "eyJjb21wdXRlcnMiOlsiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMGEiXSwiZGVjaXNpb24iOiJ1c2UiLCJleHBpcmVzX2F0X21zIjpudWxsLCJncmFudF9pZCI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAyMDIwMDAwIiwiaXNzdWVyIjoiY2xhdXN0cnVtIiwia2luZCI6ImdyYW50LXBheWxvYWQvdjIiLCJyZXBsYWNlcyI6W10sInJvd3MiOlt7ImFjdGlvbnMiOlt7ImRlZmluaXRpb25fZGlnZXN0IjoiNjg4MzAyNjlmM2RiZWFlMGZiOTVjODlhMzUyMmI3MDNhOWRkZTRjZmQ2NzNjOTlkYjY2Nzk1NGYzZTRmOGJiZSIsImVmZmVjdCI6InNlbmQiLCJpZCI6InVzZSIsImxhYmVsIjoiVXNlIHRoaXMgc2VjcmV0In1dLCJob2xkZXIiOnsiY29kZV9oYXNoIjoiMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZiIsImZsb3dfaWQiOiJkYWlseS1mZXRjaCIsImluc3RhbGxfaWQiOiJpbnN0YWxsLUEiLCJraW5kIjoiZmxvdyIsIm1hY2hpbmVfaWQiOiIwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwYSIsInZlcnNpb24iOjd9LCJtZXRob2RzIjpbIkdFVCJdLCJzdWJqZWN0Ijp7ImRlc3RpbmF0aW9uIjp7ImtpbmQiOiJhZ2VudF9hcGlfa2V5IiwidXNlIjp7Imhvc3QiOiJhcGkub3BlbmFpLmNvbSIsImxvY2F0aW9uIjoiYXV0aG9yaXphdGlvbl9iZWFyZXIiLCJwYXRoX3ByZWZpeCI6Ii92MSJ9fSwiaWQiOiJjcmVkZW50aWFsOmFwaWtleTpvcGVuYWkiLCJraW5kIjoiY3JlZGVudGlhbCJ9fV19",
+              "record_b64url": "eyJjb21wdXRlcnMiOlsiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMGEiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTgwMDA4NjQwMDAwMCwiZmxlZXRfaWQiOiIwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwZiIsImlkIjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDIwMjAwMDAiLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiNWY0NjQzMjQwNzYzYmUxZDliOTM5Y2QyOWQyOGU3ZGRiN2FlOWE3ZjJkNWJjM2MzNDI4NzUxNzRmNzc1NGU0MSJ9"
+            },
+            "request_id": "01MCC5RM000000000000104001"
+          },
+          {
+            "request_id": "01MCC5RM000000000000000003",
+            "statement_b64url": "eyJjb25uZWN0Ijp7ImNvbm5lY3RfcmVmIjoibmV3LWtleSIsIm5hbWUiOiJhbnRocm9waWMiLCJwcm92aWRlciI6ImFudGhyb3BpYyJ9LCJkdXJhdGlvbnMiOlsidmVyc2lvbiJdLCJmbG93Ijp7ImNvZGVfaGFzaCI6IjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYiLCJmbG93X2lkIjoiZGFpbHktZmV0Y2giLCJpbnN0YWxsX2lkIjoiaW5zdGFsbC1BIiwidmVyc2lvbiI6N30sIm1lbWJlcl9pZCI6ImZlZC1jb21wdXRlcjowMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwYSIsInJlcXVlc3RfZXhwaXJlc19hdF9tcyI6MTgwMDA4NjQwMDAwMCwicmVxdWVzdF9pZCI6IjAxTUNDNVJNMDAwMDAwMDAwMDAwMDAwMDAzIiwidXNlIjp7Imhvc3QiOiJhcGkuYW50aHJvcGljLmNvbSIsImxvY2F0aW9uIjoiaGVhZGVyOngtYXBpLWtleSIsIm1ldGhvZHMiOlsiR0VUIl0sInBhdGhfcHJlZml4IjoiL3YxIn0sInYiOiJjay1zZWNyZXQtZmxvdy1jb25uZWN0LXN0YXRlbWVudC92MSJ9"
+          }
+        ],
+        "token_usage": {
+          "cache_read": 0,
+          "cache_write": 0,
+          "fresh_input": 0,
+          "output": 0,
+          "window": "1d"
+        },
+        "version": 7,
+        "warnings": []
+      },
+      "kind": "flow_install",
+      "late_execution": "notify_only",
+      "material_damage": false,
+      "on_expiry": "deny",
+      "options": [
+        {
+          "effect": "grant",
+          "id": "approve",
+          "label": "Approve"
+        },
+        {
+          "effect": "decline",
+          "id": "decline",
+          "label": "Decline"
+        }
+      ],
+      "prompt": "Install daily fetch?",
+      "source": {
+        "language": "javascript",
+        "text": "return 1;"
+      },
+      "target": {
+        "kind": "flow",
+        "label": "daily-fetch v7"
+      },
+      "title": "New flow",
+      "urgency": "normal"
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "flow_install.secrets[1].statement_b64url: grant entries cannot appear with home statements"
+      }
+    }
+  },
+  "missing_grant_signatures": {
+    "method": "consent.answer",
+    "params": {
+      "choiceId": "approve",
+      "clientFeatures": [
+        "secret-use-approval",
+        "flow-install-grants",
+        "flow-install-entry-statements",
+        "flow-install-fleet-statements"
+      ],
+      "elicitationId": "el_1"
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_answer",
+        "message": "approve requires grantSignatures: [{grant_id, signer, signature_b64url}], one for every grant entry"
+      }
+    }
+  },
+  "mixed_statement_versions": {
+    "method": "consent.request",
+    "params": {
+      "args_digest": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "binding": {
+        "attempt": 1,
+        "code_hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "flow_id": "daily-fetch",
+        "version": 7
+      },
+      "capabilities": {
+        "rows": [
+          {
+            "label": "Runs",
+            "value": "Every hour"
+          },
+          {
+            "label": "Can read",
+            "value": "Nothing"
+          },
+          {
+            "label": "Can change",
+            "value": "Nothing"
+          },
+          {
+            "label": "Reaches the web",
+            "value": "api.anthropic.com (GET)\napi.openai.com (GET)"
+          },
+          {
+            "label": "Uses secrets",
+            "value": "anthropic provider for api.anthropic.com\nfetch-key (credential apikey:openai) for api.openai.com"
+          },
+          {
+            "label": "Notifies",
+            "value": "Nothing"
+          }
+        ]
+      },
+      "dedup_key": "flow_install:daily-fetch:7:1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "default": "decline",
+      "dry_run_text": {
+        "problems": [],
+        "summary": "In the last 24 hours it would have run 24 times, every hour; the dry run tried the newest 0.",
+        "would": []
+      },
+      "explanation": {
+        "label": "What it does",
+        "text": "Fetches the daily release data."
+      },
+      "facts": [
+        {
+          "label": "Code hash",
+          "value": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        },
+        {
+          "label": "Flow",
+          "value": "daily-fetch"
+        },
+        {
+          "label": "Version",
+          "value": "7"
+        },
+        {
+          "label": "Author",
+          "value": "Sample Agent (verified)"
+        }
+      ],
+      "flow_install": {
+        "author": {
+          "scope": "scope-of-ag_vector_sample"
+        },
+        "code_hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "dry_run_summary": {
+          "mode": "capture",
+          "partial": false,
+          "runs": [],
+          "warnings": [],
+          "window": {
+            "capped": true,
+            "covered": null,
+            "due_times_in_window": 24,
+            "due_times_is_lower_bound": false,
+            "kind": "schedule",
+            "replayed": 0,
+            "requested": {
+              "from": "2026-04-30T00:00:00Z",
+              "to": "2026-05-01T00:00:00Z"
+            }
+          }
+        },
+        "flow_id": "daily-fetch",
+        "flow_identity": {
+          "code_hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "flow_id": "daily-fetch",
+          "install_id": "install-A",
+          "version": 7
+        },
+        "manifest_json": "{\"explanation\":\"Fetches the daily release data.\",\"id\":\"daily-fetch\",\"net\":{\"fetch\":[{\"host\":\"api.openai.com\",\"methods\":[\"GET\"]},{\"host\":\"api.anthropic.com\",\"methods\":[\"GET\"]}]},\"purpose\":\"Review service status\",\"secrets\":[{\"credential\":\"apikey:openai\",\"methods\":[\"GET\"],\"name\":\"fetch-key\",\"target\":{\"host\":\"api.openai.com\",\"path\":\"/v1\",\"scheme\":\"https\"}},{\"methods\":[\"GET\"],\"provider\":\"anthropic\",\"target\":{\"host\":\"api.anthropic.com\",\"path\":\"/v1\",\"scheme\":\"https\"}}],\"trigger\":{\"schedule\":{\"interval\":\"1h\"}},\"version\":7}",
+        "placement": null,
+        "script": "return 1;",
+        "secrets": [
+          {
+            "grant": {
+              "payload_b64url": "eyJjb21wdXRlcnMiOlsiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMGEiXSwiZGVjaXNpb24iOiJ1c2UiLCJleHBpcmVzX2F0X21zIjpudWxsLCJncmFudF9pZCI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAyMDIwMDAwIiwiaXNzdWVyIjoiY2xhdXN0cnVtIiwia2luZCI6ImdyYW50LXBheWxvYWQvdjIiLCJyZXBsYWNlcyI6W10sInJvd3MiOlt7ImFjdGlvbnMiOlt7ImRlZmluaXRpb25fZGlnZXN0IjoiNjg4MzAyNjlmM2RiZWFlMGZiOTVjODlhMzUyMmI3MDNhOWRkZTRjZmQ2NzNjOTlkYjY2Nzk1NGYzZTRmOGJiZSIsImVmZmVjdCI6InNlbmQiLCJpZCI6InVzZSIsImxhYmVsIjoiVXNlIHRoaXMgc2VjcmV0In1dLCJob2xkZXIiOnsiY29kZV9oYXNoIjoiMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZiIsImZsb3dfaWQiOiJkYWlseS1mZXRjaCIsImluc3RhbGxfaWQiOiJpbnN0YWxsLUEiLCJraW5kIjoiZmxvdyIsIm1hY2hpbmVfaWQiOiIwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwYSIsInZlcnNpb24iOjd9LCJtZXRob2RzIjpbIkdFVCJdLCJzdWJqZWN0Ijp7ImRlc3RpbmF0aW9uIjp7ImtpbmQiOiJhZ2VudF9hcGlfa2V5IiwidXNlIjp7Imhvc3QiOiJhcGkub3BlbmFpLmNvbSIsImxvY2F0aW9uIjoiYXV0aG9yaXphdGlvbl9iZWFyZXIiLCJwYXRoX3ByZWZpeCI6Ii92MSJ9fSwiaWQiOiJjcmVkZW50aWFsOmFwaWtleTpvcGVuYWkiLCJraW5kIjoiY3JlZGVudGlhbCJ9fV19",
+              "record_b64url": "eyJjb21wdXRlcnMiOlsiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMGEiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTgwMDA4NjQwMDAwMCwiZmxlZXRfaWQiOiIwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwZiIsImlkIjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDIwMjAwMDAiLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiNWY0NjQzMjQwNzYzYmUxZDliOTM5Y2QyOWQyOGU3ZGRiN2FlOWE3ZjJkNWJjM2MzNDI4NzUxNzRmNzc1NGU0MSJ9"
+            },
+            "request_id": "01MCC5RM000000000000104001"
+          },
+          {
+            "request_id": "01MCC5RM000000000000000001",
+            "statement_b64url": "eyJjb25uZWN0Ijp7ImNvbm5lY3RfcmVmIjoibmV3LWtleSIsIm5hbWUiOiJhbnRocm9waWMiLCJwcm92aWRlciI6ImFudGhyb3BpYyJ9LCJkdXJhdGlvbnMiOlsidmVyc2lvbiJdLCJmbG93Ijp7ImNvZGVfaGFzaCI6IjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYiLCJmbG93X2lkIjoiZGFpbHktZmV0Y2giLCJpbnN0YWxsX2lkIjoiaW5zdGFsbC1BIiwidmVyc2lvbiI6N30sIm1lbWJlcl9pZCI6ImZlZC1jb21wdXRlcjowMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwYSIsIm1vZGUiOiJmbGVldCIsInJlcXVlc3RfZXhwaXJlc19hdF9tcyI6MTgwMDA4NjQwMDAwMCwicmVxdWVzdF9pZCI6IjAxTUNDNVJNMDAwMDAwMDAwMDAwMDAwMDAxIiwidXNlIjp7Imhvc3QiOiJhcGkuYW50aHJvcGljLmNvbSIsImxvY2F0aW9uIjoiaGVhZGVyOngtYXBpLWtleSIsIm1ldGhvZHMiOlsiR0VUIl0sInBhdGhfcHJlZml4IjoiL3YxIn0sInYiOiJjay1zZWNyZXQtZmxvdy1jb25uZWN0LXN0YXRlbWVudC92MiJ9"
+          },
+          {
+            "request_id": "01MCC5RM000000000000000003",
+            "statement_b64url": "eyJjb25uZWN0Ijp7ImNvbm5lY3RfcmVmIjoibmV3LWtleSIsIm5hbWUiOiJhbnRocm9waWMiLCJwcm92aWRlciI6ImFudGhyb3BpYyJ9LCJkdXJhdGlvbnMiOlsidmVyc2lvbiJdLCJmbG93Ijp7ImNvZGVfaGFzaCI6IjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYiLCJmbG93X2lkIjoiZGFpbHktZmV0Y2giLCJpbnN0YWxsX2lkIjoiaW5zdGFsbC1BIiwidmVyc2lvbiI6N30sIm1lbWJlcl9pZCI6ImZlZC1jb21wdXRlcjowMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwYSIsInJlcXVlc3RfZXhwaXJlc19hdF9tcyI6MTgwMDA4NjQwMDAwMCwicmVxdWVzdF9pZCI6IjAxTUNDNVJNMDAwMDAwMDAwMDAwMDAwMDAzIiwidXNlIjp7Imhvc3QiOiJhcGkuYW50aHJvcGljLmNvbSIsImxvY2F0aW9uIjoiaGVhZGVyOngtYXBpLWtleSIsIm1ldGhvZHMiOlsiR0VUIl0sInBhdGhfcHJlZml4IjoiL3YxIn0sInYiOiJjay1zZWNyZXQtZmxvdy1jb25uZWN0LXN0YXRlbWVudC92MSJ9"
+          }
+        ],
+        "token_usage": {
+          "cache_read": 0,
+          "cache_write": 0,
+          "fresh_input": 0,
+          "output": 0,
+          "window": "1d"
+        },
+        "version": 7,
+        "warnings": []
+      },
+      "kind": "flow_install",
+      "late_execution": "notify_only",
+      "material_damage": false,
+      "on_expiry": "deny",
+      "options": [
+        {
+          "effect": "grant",
+          "id": "approve",
+          "label": "Approve"
+        },
+        {
+          "effect": "decline",
+          "id": "decline",
+          "label": "Decline"
+        }
+      ],
+      "prompt": "Install daily fetch?",
+      "source": {
+        "language": "javascript",
+        "text": "return 1;"
+      },
+      "target": {
+        "kind": "flow",
+        "label": "daily-fetch v7"
+      },
+      "title": "New flow",
+      "urgency": "normal"
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "flow_install.secrets[2].statement_b64url: fleet and home statements cannot appear on the same card"
+      }
+    }
+  },
+  "old_reader": {
+    "answer": {
+      "method": "consent.answer",
+      "params": {
+        "choiceId": "approve",
+        "clientFeatures": [
+          "secret-use-approval",
+          "flow-install-grants",
+          "flow-install-entry-statements"
+        ],
+        "elicitationId": "el_1"
+      },
+      "reply": {
+        "error": {
+          "code": "elicitation_flow_install_fleet_statements_required",
+          "message": "fleet flow install statements require clientFeatures flow-install-fleet-statements"
+        }
+      }
+    },
+    "get": {
+      "method": "consent.get",
+      "params": {
+        "clientFeatures": [
+          "secret-use-approval",
+          "flow-install-grants",
+          "flow-install-entry-statements"
+        ],
+        "elicitationId": "el_1"
+      },
+      "reply": {
+        "error": {
+          "code": "elicitation_not_found",
+          "message": "elicitation not found"
+        }
+      }
+    },
+    "list_pending": {
+      "method": "consent.list_pending",
+      "params": {
+        "clientFeatures": [
+          "secret-use-approval",
+          "flow-install-grants",
+          "flow-install-entry-statements"
+        ]
+      },
+      "reply": {
+        "result": {
+          "records": [],
+          "revision": "pending-v1:1:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a:secret-use:flow-install-entry-statements:flow-install-grants:a56031b1ec51fa34a6fa3321d10d6c7d61e90fcc253b38a679364f4b06ba053f"
+        }
+      }
+    },
+    "watch_after_pruning": {
+      "items": [
+        {
+          "cursor": {
+            "instance": "0123456789abcdef0123456789abcdef",
+            "version": 6
+          },
+          "elicitation_id": "el_2",
+          "type": "removed"
+        }
+      ],
+      "params": {
+        "clientFeatures": [
+          "secret-use-approval",
+          "flow-install-grants",
+          "flow-install-entry-statements"
+        ],
+        "cursor": {
+          "instance": "0123456789abcdef0123456789abcdef",
+          "version": 0
+        }
+      }
+    },
+    "watch_pending": {
+      "items": [
+        {
+          "type": "reread"
+        },
+        {
+          "card": {
+            "createdAtMs": 1800000000000,
+            "default": "decline",
+            "elicitationId": "el_2",
+            "facts": [],
+            "flowInstall": {
+              "flow": "weekly-digest"
+            },
+            "kind": "flow_install",
+            "lateExecution": "notify_only",
+            "materialDamage": false,
+            "onExpiry": "deny",
+            "options": [
+              {
+                "effect": "grant",
+                "id": "install",
+                "label": "Install"
+              },
+              {
+                "effect": "decline",
+                "id": "decline",
+                "label": "Decline"
+              }
+            ],
+            "prompt": "Review the automation and the vault access it will use.",
+            "requesterLabel": "reserved:basal",
+            "requesterName": "Automations",
+            "scope": {},
+            "state": "pending",
+            "subject": {
+              "label": "reserved:basal"
+            },
+            "target": {
+              "kind": "flow",
+              "label": "weekly-digest"
+            },
+            "title": "Install daily-fetch",
+            "urgency": "normal"
+          },
+          "cursor": {
+            "instance": "0123456789abcdef0123456789abcdef",
+            "version": 2
+          },
+          "type": "changed"
+        }
+      ],
+      "later_filing": {
+        "method": "consent.request",
+        "params": {
+          "default": "decline",
+          "flow_install": {
+            "flow": "weekly-digest"
+          },
+          "kind": "flow_install",
+          "late_execution": "notify_only",
+          "material_damage": false,
+          "on_expiry": "deny",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "install",
+              "label": "Install"
+            },
+            {
+              "effect": "decline",
+              "id": "decline",
+              "label": "Decline"
+            }
+          ],
+          "prompt": "Review the automation and the vault access it will use.",
+          "scope": {},
+          "target": {
+            "kind": "flow",
+            "label": "weekly-digest"
+          },
+          "title": "Install daily-fetch",
+          "urgency": "normal"
+        },
+        "reply": {
+          "result": {
+            "elicitation_id": "el_2"
+          }
+        }
+      },
+      "params": {
+        "clientFeatures": [
+          "secret-use-approval",
+          "flow-install-grants",
+          "flow-install-entry-statements"
+        ]
+      }
+    }
+  }
+}

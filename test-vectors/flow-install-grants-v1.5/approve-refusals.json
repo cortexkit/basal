@@ -1,0 +1,89 @@
+{
+  "extra": {
+    "method": "consent.answer",
+    "params": {
+      "choiceId": "install",
+      "clientFeatures": [
+        "secret-use-approval",
+        "flow-install-grants"
+      ],
+      "elicitationId": "el_1",
+      "grantSignatures": [
+        {
+          "grant_id": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+          "signature_b64url": "MEQCIGRc9VD8dsQ6iFk0qAeJv8ppbrn92LmTVQMDwlEcn6LEAiA-o-UrLyneAV-ecizrc-XPiesAY6g7bOY7hJxptb6HDA",
+          "signer": "c8f193e678e762f9c4b28fc9e11a6e43d5cd792d2e1e376e56b80a76f22744ac"
+        },
+        {
+          "grant_id": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+          "signature_b64url": "MEUCIQDzIVKKCcrYTY1V1SQf9lI4kmV6m42MsnirWptDJSoKmAIgVvAOmrP67SO2NyX6q1yqhgMGBdvJsCOum2zrLYo8jYA",
+          "signer": "c8f193e678e762f9c4b28fc9e11a6e43d5cd792d2e1e376e56b80a76f22744ac"
+        },
+        {
+          "grant_id": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+          "signature_b64url": "MEUCIQCvnBfO-ntL9uOsS16O4r9y-3BgGHWrEnkIwXBwS8SVWAIgQukAcAWjTDO40RpbPfMetB6Li2OoNwHtPPAJCNYKs5k",
+          "signer": "c8f193e678e762f9c4b28fc9e11a6e43d5cd792d2e1e376e56b80a76f22744ac"
+        }
+      ]
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_answer",
+        "message": "grantSignatures[2].grant_id names no grant entry on this card"
+      }
+    }
+  },
+  "malformed": {
+    "method": "consent.answer",
+    "params": {
+      "choiceId": "install",
+      "clientFeatures": [
+        "secret-use-approval",
+        "flow-install-grants"
+      ],
+      "elicitationId": "el_1",
+      "grantSignatures": [
+        {
+          "grant_id": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+          "signature_b64url": "MEQCIGRc9VD8dsQ6iFk0qAeJv8ppbrn92LmTVQMDwlEcn6LEAiA-o-UrLyneAV-ecizrc-XPiesAY6g7bOY7hJxptb6HDA",
+          "signer": "c8f193e678e762f9c4b28fc9e11a6e43d5cd792d2e1e376e56b80a76f22744ac"
+        },
+        {
+          "grant_id": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+          "signature_b64url": "AAAA",
+          "signer": "c8f193e678e762f9c4b28fc9e11a6e43d5cd792d2e1e376e56b80a76f22744ac"
+        }
+      ]
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_answer",
+        "message": "grantSignatures[1].signature_b64url must decode to 256 bytes or a P-256 DER sequence"
+      }
+    }
+  },
+  "missing": {
+    "method": "consent.answer",
+    "params": {
+      "choiceId": "install",
+      "clientFeatures": [
+        "secret-use-approval",
+        "flow-install-grants"
+      ],
+      "elicitationId": "el_1",
+      "grantSignatures": [
+        {
+          "grant_id": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+          "signature_b64url": "MEQCIGRc9VD8dsQ6iFk0qAeJv8ppbrn92LmTVQMDwlEcn6LEAiA-o-UrLyneAV-ecizrc-XPiesAY6g7bOY7hJxptb6HDA",
+          "signer": "c8f193e678e762f9c4b28fc9e11a6e43d5cd792d2e1e376e56b80a76f22744ac"
+        }
+      ]
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_answer",
+        "message": "grantSignatures must hold exactly one signature for every grant entry"
+      }
+    }
+  }
+}

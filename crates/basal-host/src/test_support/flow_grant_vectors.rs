@@ -17,6 +17,29 @@ pub const VECTORS: &str = include_str!(
 /// The computer every recorded grant row is held on.
 pub const MACHINE_ID: &str = "deadbeef100000000000000000000000";
 
+/// The computer used by the vault's pre-tag Connect recordings.
+pub const CONNECT_FLOW_MACHINE_ID: &str = "0000000000000000000000000000000a";
+
+const CONNECT_FLOW_CASES: &str =
+    include_str!("../../../../test-vectors/claustrum-connect-flow-v2-pretag/cases.json");
+
+/// The vault's Connect approval requests, without the subsequent device approvals.
+pub fn connect_flow_calls(case: &str) -> Vec<Call> {
+    let recordings: Value = serde_json::from_str(CONNECT_FLOW_CASES).unwrap();
+    recordings["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|sample| sample["case"] == case)
+        .unwrap_or_else(|| panic!("no Connect recording {case}"))["calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|call| call["method"] == "secret.request_flow_approval")
+        .map(recorded_call)
+        .collect()
+}
+
 /// The recorded case named `name`.
 pub fn case(name: &str) -> Value {
     let cases: Value = serde_json::from_str(VECTORS).expect("vectors are JSON");

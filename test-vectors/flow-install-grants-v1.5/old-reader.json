@@ -1,0 +1,209 @@
+{
+  "answer": {
+    "method": "consent.answer",
+    "params": {
+      "choiceId": "decline",
+      "clientFeatures": [
+        "secret-use-approval",
+        "flow-install-entry-statements"
+      ],
+      "elicitationId": "el_1"
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_flow_install_grants_required",
+        "message": "automation install grants require clientFeatures flow-install-grants, and flow-install-entry-statements when the card also has statement entries"
+      }
+    }
+  },
+  "get": {
+    "method": "consent.get",
+    "params": {
+      "clientFeatures": [
+        "secret-use-approval",
+        "flow-install-entry-statements"
+      ],
+      "elicitationId": "el_1"
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_not_found",
+        "message": "elicitation not found"
+      }
+    }
+  },
+  "list_pending": {
+    "method": "consent.list_pending",
+    "params": {
+      "clientFeatures": [
+        "secret-use-approval",
+        "flow-install-entry-statements"
+      ]
+    },
+    "reply": {
+      "result": {
+        "records": [
+          {
+            "createdAtMs": 1800000000000,
+            "default": "decline",
+            "elicitationId": "el_2",
+            "facts": [],
+            "flowInstall": {
+              "flow": "weekly-digest"
+            },
+            "kind": "flow_install",
+            "lateExecution": "notify_only",
+            "materialDamage": false,
+            "onExpiry": "deny",
+            "options": [
+              {
+                "effect": "grant",
+                "id": "install",
+                "label": "Install"
+              },
+              {
+                "effect": "decline",
+                "id": "decline",
+                "label": "Decline"
+              }
+            ],
+            "prompt": "Review the automation and the vault access it will use.",
+            "requesterLabel": "reserved:basal",
+            "requesterName": "Automations",
+            "scope": {},
+            "state": "pending",
+            "subject": {
+              "label": "reserved:basal"
+            },
+            "target": {
+              "kind": "flow",
+              "label": "weekly-digest"
+            },
+            "title": "Install daily-fetch",
+            "urgency": "normal"
+          }
+        ],
+        "revision": "pending-v1:2:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a:secret-use:flow-install-entry-statements"
+      }
+    }
+  },
+  "watch_after_pruning": {
+    "items": [
+      {
+        "cursor": {
+          "instance": "0123456789abcdef0123456789abcdef",
+          "version": 6
+        },
+        "elicitation_id": "el_2",
+        "type": "removed"
+      }
+    ],
+    "params": {
+      "clientFeatures": [
+        "secret-use-approval",
+        "flow-install-entry-statements"
+      ],
+      "cursor": {
+        "instance": "0123456789abcdef0123456789abcdef",
+        "version": 0
+      }
+    }
+  },
+  "watch_pending": {
+    "items": [
+      {
+        "type": "reread"
+      },
+      {
+        "card": {
+          "createdAtMs": 1800000000000,
+          "default": "decline",
+          "elicitationId": "el_2",
+          "facts": [],
+          "flowInstall": {
+            "flow": "weekly-digest"
+          },
+          "kind": "flow_install",
+          "lateExecution": "notify_only",
+          "materialDamage": false,
+          "onExpiry": "deny",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "install",
+              "label": "Install"
+            },
+            {
+              "effect": "decline",
+              "id": "decline",
+              "label": "Decline"
+            }
+          ],
+          "prompt": "Review the automation and the vault access it will use.",
+          "requesterLabel": "reserved:basal",
+          "requesterName": "Automations",
+          "scope": {},
+          "state": "pending",
+          "subject": {
+            "label": "reserved:basal"
+          },
+          "target": {
+            "kind": "flow",
+            "label": "weekly-digest"
+          },
+          "title": "Install daily-fetch",
+          "urgency": "normal"
+        },
+        "cursor": {
+          "instance": "0123456789abcdef0123456789abcdef",
+          "version": 2
+        },
+        "type": "changed"
+      }
+    ],
+    "later_filing": {
+      "method": "consent.request",
+      "params": {
+        "default": "decline",
+        "flow_install": {
+          "flow": "weekly-digest"
+        },
+        "kind": "flow_install",
+        "late_execution": "notify_only",
+        "material_damage": false,
+        "on_expiry": "deny",
+        "options": [
+          {
+            "effect": "grant",
+            "id": "install",
+            "label": "Install"
+          },
+          {
+            "effect": "decline",
+            "id": "decline",
+            "label": "Decline"
+          }
+        ],
+        "prompt": "Review the automation and the vault access it will use.",
+        "scope": {},
+        "target": {
+          "kind": "flow",
+          "label": "weekly-digest"
+        },
+        "title": "Install daily-fetch",
+        "urgency": "normal"
+      },
+      "reply": {
+        "result": {
+          "elicitation_id": "el_2"
+        }
+      }
+    },
+    "params": {
+      "clientFeatures": [
+        "secret-use-approval",
+        "flow-install-entry-statements"
+      ]
+    }
+  }
+}

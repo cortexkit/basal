@@ -1,14 +1,14 @@
-//! Approvals' tagged `flow-install-grants-v1.4` filings, compared with the
+//! Approvals' tagged `flow-install-grants-v1.5` filings, compared with the
 //! filing Automations' real `flow.install` produces for the same automation and
 //! the vault's recorded fleet-mode replies.
 //!
-//! The samples' code hash is synthetic (`0123…`), and no script hashes to it,
-//! so Automations files under its real hash. Each vault grant names the code
-//! hash in its row's holder, and each vault statement names it in its flow, so
-//! this test re-encodes the recorded grant or statement for the real hash
-//! (recomputing a grant's payload digest) before Automations reads it, and
-//! maps the real hash back to the synthetic one before comparing. The vault's
-//! exact grant bytes are compared with the samples in basal-host's
+//! The samples use a synthetic code hash (`0123…`) rather than the hash of the
+//! script and manifest, so Automations files under its real hash. A grant names
+//! that hash in its row's holder, and a statement names it in its flow. These
+//! tests re-encode the recorded grant or statement for the real hash (including
+//! the grant's payload digest) before Automations reads it, and map the real
+//! hash back to the synthetic one before comparing. The unmodified vault
+//! replies are compared with the samples in basal-host's
 //! `flow_install_grants_vectors_tests`.
 mod common;
 
@@ -16,12 +16,16 @@ use std::sync::{Arc, Mutex};
 
 use basal_core::Store;
 use basal_core::card_render::{CARD_EXPLANATIONS, CARD_TEXT};
+use basal_core::ids::{code_hash, hex};
 use basal_host::catalog_snapshot::CatalogSnapshot;
 use basal_host::cingulate_consent::CingulateConsent;
 use basal_host::consent::PreparedStatement;
 use basal_host::mock::MockHost;
 use basal_host::routing::{ModuleOpsHost, RoutingHost};
 use basal_host::subc_catalog::SubcCatalog;
+use basal_host::test_support::flow_grant_vectors::{
+    CONNECT_FLOW_MACHINE_ID, Call, connect_flow_calls,
+};
 use basal_host::transport::{Transport, WireError};
 use basal_host::{
     Consent, ConsentError, DecisionCard, DecisionPath, DecisionSink, InstallCard, InstallOutcome,
@@ -33,38 +37,19 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const SYNTHETIC_HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-/// The computer the vault's grant rows are held on.
-const MACHINE_ID: &str = "deadbeef100000000000000000000000";
 const AGENT_ID: &str = "ag_vector_sample";
 const SCRIPT: &str = "return 1;";
 
-const VAULT_REQUESTS: &str =
-    include_str!("../../../test-vectors/vault-secret-fleet-readers-v1/flow-requests.json");
-
-/// Approvals with grants and entry statements, and a vault that accepts
-/// `client_features`.
-fn catalog() -> Value {
+fn catalog(vault_accepts_client_features: bool) -> Value {
+    let vault_features: &[_] = if vault_accepts_client_features {
+        &["flow-install-grants/v1"]
+    } else {
+        &[]
+    };
     json!({"modules":[{"module_id":"cingulate","capabilities":{
         "provides":["consent/v1",CARD_EXPLANATIONS,CARD_TEXT,"consent-no-expiry/v1",
-            "flow-install-grants/v1","flow-install-entry-statements/v1"]}},
-        {"module_id":"claustrum","capabilities":{"provides":["flow-install-grants/v1"]}}]})
-}
-
-/// The vault's recorded `secret.request_flow_approval` calls for `case`.
-fn vault_calls(case: &str) -> Vec<Value> {
-    let cases: Value = serde_json::from_str(VAULT_REQUESTS).unwrap();
-    cases
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["case"] == case && c["mode"] == "fleet")
-        .unwrap_or_else(|| panic!("no fleet case {case}"))["calls"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|call| call["method"] == "secret.request_flow_approval")
-        .cloned()
-        .collect()
+            "flow-install-grants/v1","flow-install-entry-statements/v1","flow-install-fleet-statements/v1"]}},
+        {"module_id":"claustrum","capabilities":{"provides":vault_features}}]})
 }
 
 fn decoded(encoded: &Value) -> String {
@@ -107,15 +92,17 @@ fn as_synthetic(value: &Value, real: &str) -> Value {
 }
 
 struct Wire {
+    catalog: Value,
     snapshot: Arc<CatalogSnapshot>,
     replies: Mutex<Vec<Value>>,
     vault_requests: Mutex<Vec<Value>>,
     filings: Mutex<Vec<Value>>,
+    filing_reply: Result<Value, WireError>,
 }
 
 impl Transport for Wire {
     fn catalog(&self) -> Result<Value, WireError> {
-        Ok(catalog())
+        Ok(self.catalog.clone())
     }
 
     fn cached_catalog_snapshot(&self) -> Option<Arc<CatalogSnapshot>> {
@@ -130,7 +117,7 @@ impl Transport for Wire {
         match (provider, method) {
             ("cingulate", "consent.request") => {
                 self.filings.lock().unwrap().push(params);
-                Ok(json!({"elicitation_id":"el_1"}))
+                self.filing_reply.clone()
             }
             ("claustrum", "secret.request_flow_approval") => {
                 let real = params["flow"]["code_hash"].as_str().unwrap().to_owned();
@@ -138,6 +125,7 @@ impl Transport for Wire {
                 let reply = self.replies.lock().unwrap().remove(0);
                 Ok(rehash(&reply, &real))
             }
+            ("claustrum", "secret.revoke_flow_grants") => Ok(json!({"revoked":0})),
             _ => panic!("unexpected management call {provider}:{method}"),
         }
     }
@@ -151,7 +139,7 @@ impl Transport for Wire {
 /// the vault for, without a catalog round trip.
 struct WithConnectRef {
     inner: Arc<CingulateConsent>,
-    connect_ref: Option<&'static str>,
+    connect_ref: Option<String>,
 }
 
 impl Consent for WithConnectRef {
@@ -171,6 +159,10 @@ impl Consent for WithConnectRef {
         self.inner.supports_entry_statement_cards(provider)
     }
 
+    fn supports_fleet_statement_cards(&self, provider: &str) -> bool {
+        self.inner.supports_fleet_statement_cards(provider)
+    }
+
     fn supports_flow_install_grants(&self, provider: &str) -> bool {
         self.inner.supports_flow_install_grants(provider)
     }
@@ -187,8 +179,10 @@ impl Consent for WithConnectRef {
     ) -> Result<PreparedStatement, ConsentError> {
         // As Automations does for a catalog copy: only a provider secret
         // carries the reference.
-        let connect_ref =
-            connect_ref.or(self.connect_ref.filter(|_| secret["provider"].is_string()));
+        let connect_ref = connect_ref.or(self
+            .connect_ref
+            .as_deref()
+            .filter(|_| secret["provider"].is_string()));
         self.inner
             .prepare_install_statement(flow, secret, connect_ref)
     }
@@ -239,29 +233,30 @@ impl Consent for WithConnectRef {
 /// the vault's replies name and asking for provider secrets with
 /// `connect_ref`, and returns the install reply and the wire.
 fn install(
-    case: &str,
-    manifest: &str,
-    install_id: &str,
-    connect_ref: Option<&'static str>,
+    expected: &Value,
+    calls: &[Call],
+    filing_reply: Result<Value, WireError>,
 ) -> (Result<Value, String>, Arc<Wire>) {
+    let manifest = expected["flow_install"]["manifest_json"].as_str().unwrap();
+    let install_id = expected["flow_install"]["flow_identity"]["install_id"]
+        .as_str()
+        .unwrap();
+    let catalog = catalog(calls[0].request.get("client_features").is_some());
     let wire = Arc::new(Wire {
-        snapshot: CatalogSnapshot::from_value(catalog()).unwrap(),
-        replies: Mutex::new(
-            vault_calls(case)
-                .iter()
-                .map(|call| call["reply"].clone())
-                .collect(),
-        ),
+        snapshot: CatalogSnapshot::from_value(catalog.clone()).unwrap(),
+        catalog,
+        replies: Mutex::new(calls.iter().map(|call| call.reply.clone()).collect()),
         vault_requests: Mutex::default(),
         filings: Mutex::default(),
+        filing_reply,
     });
     let agents = MockCatalog::new();
     agents.add_named_agent(AGENT_ID, "Sample Agent");
     let consent = Arc::new(WithConnectRef {
         inner: Arc::new(CingulateConsent::new(wire.clone())),
-        connect_ref,
+        connect_ref: calls.iter().find_map(|call| call.connect_ref.clone()),
     });
-    consent.set_machine_id(MACHINE_ID);
+    consent.set_machine_id(CONNECT_FLOW_MACHINE_ID);
     let f = common::fixture_with_store(
         "flow-install-grants-vectors",
         common::Options {
@@ -304,78 +299,121 @@ fn install(
     (reply, wire)
 }
 
-fn filing(text: &str) -> Value {
-    let sample: Value = serde_json::from_str(text).unwrap();
-    let filing = &sample["routes"]["local-desktop"]["file"];
-    assert_eq!(filing["method"], "consent.request");
-    filing["params"].clone()
-}
-
-/// Installs the automation of the sample in `text`, built from the vault's
-/// fleet-mode `case`, and checks that Automations asks the vault exactly the
-/// recorded requests and files exactly the sample's card.
-fn assert_files_sample(text: &str, case: &str, connect_ref: Option<&'static str>) {
-    let expected = filing(text);
-    let manifest = expected["flow_install"]["manifest_json"].as_str().unwrap();
-    let install_id = expected["flow_install"]["flow_identity"]["install_id"]
-        .as_str()
-        .unwrap();
-    let (reply, wire) = install(case, manifest, install_id, connect_ref);
-    let reply = reply.unwrap();
-    assert_eq!(reply["outcome"], "card_raised", "{case}");
-    let real = reply["code_hash"].as_str().unwrap().to_owned();
+fn replay_filing(
+    expected: &Value,
+    calls: &[Call],
+    filing_reply: Result<Value, WireError>,
+) -> (Result<Value, String>, Value) {
+    let (reply, wire) = install(expected, calls, filing_reply);
+    let real = hex(&code_hash(
+        SCRIPT,
+        expected["flow_install"]["manifest_json"].as_str().unwrap(),
+    ));
     assert_ne!(real, SYNTHETIC_HASH);
 
-    let calls = vault_calls(case);
     let sent = wire.vault_requests.lock().unwrap().clone();
     let sent: Vec<_> = sent.iter().map(|r| as_synthetic(r, &real)).collect();
-    let recorded: Vec<_> = calls.iter().map(|call| call["request"].clone()).collect();
-    assert_eq!(sent, recorded, "{case}: vault requests");
+    let recorded: Vec<_> = calls.iter().map(|call| call.request.clone()).collect();
+    assert_eq!(sent, recorded, "vault requests");
 
     let filings = wire.filings.lock().unwrap().clone();
     let [filed] = filings.as_slice() else {
-        panic!("{case}: one filing: {filings:?}");
+        panic!("expected one filing, got {filings:?}; install: {reply:?}");
     };
     let mut filed = filed.clone();
     // Each grant or statement Automations filed is the (re-encoded) vault
     // reply's, unchanged; put the vault's original bytes back for the
     // comparison.
     for (index, call) in calls.iter().enumerate() {
-        let rehashed = rehash(&call["reply"], &real);
+        let rehashed = rehash(&call.reply, &real);
         let carried = ["grant", "statement_b64url"]
             .into_iter()
-            .find(|key| call["reply"].get(key).is_some())
-            .unwrap_or_else(|| panic!("{case}: reply {index} carries no approval"));
+            .find(|key| call.reply.get(key).is_some())
+            .unwrap_or_else(|| panic!("reply {index} carries no approval"));
         let entry = &mut filed["flow_install"]["secrets"][index];
-        assert_eq!(entry[carried], rehashed[carried], "{case}: entry {index}");
-        entry[carried] = call["reply"][carried].clone();
+        assert_eq!(entry[carried], rehashed[carried], "entry {index}");
+        entry[carried] = call.reply[carried].clone();
     }
-    let filed = as_synthetic(&filed, &real);
-    assert_eq!(filed, expected, "{case}");
+    (reply, as_synthetic(&filed, &real))
 }
 
-/// Automations asks the vault exactly the recorded request and files exactly
-/// the sample's card.
-#[test]
-fn declared_filing_matches_automations() {
-    assert_files_sample(
-        include_str!("../../../test-vectors/flow-install-grants-v1.4/vault-declared.json"),
-        "declared",
-        None,
+fn assert_files_sample(text: &str) {
+    let sample: Value = serde_json::from_str(text).unwrap();
+    let filing = &sample["routes"]["local-desktop"]["file"];
+    assert_eq!(filing["method"], "consent.request");
+    let expected = &filing["params"];
+    let case = sample["source"]["case"].as_str().unwrap();
+    let calls = connect_flow_calls(case);
+    let calls: Vec<_> = expected["flow_install"]["secrets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            calls
+                .iter()
+                .find(|call| call.reply["request_id"] == entry["request_id"])
+                .unwrap()
+                .clone()
+        })
+        .collect();
+    let (reply, filed) = replay_filing(expected, &calls, Ok(json!({"elicitation_id":"el_1"})));
+    assert_eq!(reply.unwrap()["outcome"], "card_raised", "{case}");
+
+    assert_eq!(
+        filed.to_string(),
+        expected.to_string(),
+        "{case}: filing body"
     );
 }
 
-/// The mixed sample's provider secret is approved through the vault's Connect
-/// reference `new-key`, which Automations sends only for a catalog copy (see
-/// [`WithConnectRef`]). Given that reference, Automations asks the vault
-/// exactly the recorded requests and files exactly the sample's card.
+macro_rules! filing_test {
+    ($test:ident, $file:literal) => {
+        #[test]
+        fn $test() {
+            assert_files_sample(include_str!(concat!(
+                "../../../test-vectors/flow-install-grants-v1.5/",
+                $file
+            )));
+        }
+    };
+}
+
+filing_test!(fleet_connect_only_filing, "fleet-connect-only.json");
+filing_test!(fleet_bound_credential_filing, "fleet-bound-credential.json");
+filing_test!(
+    fleet_mixed_filing,
+    "fleet-mixed-flow-and-connection-batch.json"
+);
+filing_test!(vault_declared_filing, "vault-declared.json");
+
+// Automations accepts the two vault replies individually. Approvals is where
+// this combination is refused, and flow.install must report that refusal.
 #[test]
-fn mixed_filing_matches_automations_given_the_connect_ref() {
-    assert_files_sample(
-        include_str!(
-            "../../../test-vectors/flow-install-grants-v1.4/vault-mixed-flow-and-connection-batch.json"
-        ),
-        "mixed-flow-and-connection-batch",
-        Some("new-key"),
+fn fleet_home_statement_with_grant_filing_reaches_approvals() {
+    let sample: Value = serde_json::from_str(include_str!(
+        "../../../test-vectors/flow-install-grants-v1.5/fleet-refusals.json"
+    ))
+    .unwrap();
+    let refusal = &sample["grant_with_home_statement"];
+    assert_eq!(refusal["method"], "consent.request");
+    let expected = &refusal["params"];
+    let recorded_error = &refusal["reply"]["error"];
+    assert_eq!(recorded_error["code"], "elicitation_invalid_request");
+    let calls = [
+        connect_flow_calls("mixed-flow-and-connection-batch").remove(0),
+        connect_flow_calls("home-v1-registered-key-granted").remove(0),
+    ];
+    let (reply, filed) = replay_filing(
+        expected,
+        &calls,
+        Err(WireError::Refused {
+            code: recorded_error["code"].as_str().unwrap().into(),
+            message: recorded_error["message"].as_str().unwrap().into(),
+        }),
     );
+    assert_eq!(
+        reply.unwrap_err(),
+        "consent_refused: Cingulate refused the install card: elicitation_invalid_request"
+    );
+    assert_eq!(filed.to_string(), expected.to_string());
 }

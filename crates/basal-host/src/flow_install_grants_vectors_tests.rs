@@ -1,42 +1,50 @@
-//! Approvals' tagged `flow-install-grants-v1.4` install cards whose grant
-//! entries are the vault's own bytes (see the README of the vault's
-//! `secret-fleet-readers-v1` recordings for the source cases), replayed
-//! against what Automations files and how it reads the answers.
+//! Approvals' tagged `flow-install-grants-v1.5` install cards, replayed with
+//! the vault's `connect-flow-v2-pretag` replies and Automations' answer reader.
 //!
 //! Each file records the same exchanges on three routes (`local-desktop`,
 //! `paired-desktop`, `paired-phone`): the filing, the readers' get, list and
-//! watch, an approval with `grantSignatures`, the requester's `consent.get`
+//! watch, an approval (with `grantSignatures` for grants), the requester's `consent.get`
 //! after it, and a decline with the requester's `consent.get` after that.
 //! Automations is a party to the filing and to the requester's reads only.
-use super::install_answer;
 use crate::consent::{InstallChoice, InstallKind};
-use crate::core_consent::{ENTRY_STATEMENT_CARDS, SECRET_CARD_UNSUPPORTED};
-use crate::flow_grant::FLOW_INSTALL_GRANTS_V1;
-use crate::test_support::flow_grant_vectors::{Vault, fleet_reader_case, recorded_call};
+use crate::core_consent::{
+    ENTRY_STATEMENT_CARDS, FLEET_STATEMENT_CARDS, SECRET_CARD_UNSUPPORTED, install_answer,
+};
+use crate::flow_grant::{FLOW_INSTALL_GRANTS_V1, VAULT_FLOW_APPROVAL_CLIENT_FEATURES};
+use crate::test_support::flow_grant_vectors::{CONNECT_FLOW_MACHINE_ID, Vault, connect_flow_calls};
 use crate::transport::WireError;
 use crate::{Consent, InstallCard};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-/// The digest of Approvals' `SHA256SUMS` at the `flow-install-grants-v1.4` tag.
-const TAGGED_SUMS_SHA256: &str = "d8aeb23e894a8e6832d788239f83e7894e8f3250b843627f5d422a8e6fb61b26";
+/// The digest of Approvals' `SHA256SUMS` at the `flow-install-grants-v1.5` tag.
+const TAGGED_SUMS_SHA256: &str = "b206a7ad8924943b8ab2f1fd8c05e7cb926961f2872aa984b6fd499cee6f491b";
 
-const SUMS: &str = include_str!("../../../test-vectors/flow-install-grants-v1.4/SHA256SUMS");
+const SUMS: &str = include_str!("../../../test-vectors/flow-install-grants-v1.5/SHA256SUMS");
 
-/// Each pinned file with the vault's fleet-mode case it was built from.
-const FILES: [(&str, &str, &str); 2] = [
-    (
-        "vault-declared.json",
-        include_str!("../../../test-vectors/flow-install-grants-v1.4/vault-declared.json"),
-        "declared",
-    ),
-    (
-        "vault-mixed-flow-and-connection-batch.json",
-        include_str!(
-            "../../../test-vectors/flow-install-grants-v1.4/vault-mixed-flow-and-connection-batch.json"
-        ),
-        "mixed-flow-and-connection-batch",
-    ),
+macro_rules! vector_files {
+    ($($name:literal),+ $(,)?) => {
+        [$(($name, include_str!(concat!("../../../test-vectors/flow-install-grants-v1.5/", $name)))),+]
+    };
+}
+
+const FILING_FILES: [(&str, &str); 4] = vector_files![
+    "fleet-connect-only.json",
+    "fleet-bound-credential.json",
+    "fleet-mixed-flow-and-connection-batch.json",
+    "vault-declared.json",
+];
+
+const OTHER_FILES: [(&str, &str); 9] = vector_files![
+    "README.md",
+    "approve-refusals.json",
+    "filing-refusals.json",
+    "fleet-refusals.json",
+    "old-reader.json",
+    "one-key.json",
+    "requester-reads.json",
+    "saved-key-and-connection.json",
+    "two-keys.json",
 ];
 
 const ROUTES: [&str; 3] = ["local-desktop", "paired-desktop", "paired-phone"];
@@ -52,22 +60,11 @@ fn sample(text: &str) -> Value {
     serde_json::from_str(text).expect("the sample is JSON")
 }
 
-/// The vault's recorded `secret.request_flow_approval` calls for `case`, in
-/// order, leaving out the phone's `secret.approve` of a connect statement.
-fn vault_calls(case: &str) -> Vec<crate::test_support::flow_grant_vectors::Call> {
-    fleet_reader_case(case, "fleet")["calls"]
-        .as_array()
-        .expect("a case lists its calls")
-        .iter()
-        .filter(|call| call["method"] == "secret.request_flow_approval")
-        .map(recorded_call)
-        .collect()
-}
-
 #[test]
 fn pinned_files_are_the_tagged_bytes() {
     assert_eq!(hex_sha256(SUMS.as_bytes()), TAGGED_SUMS_SHA256);
-    for (name, text, _) in FILES {
+    assert_eq!(SUMS.lines().count(), FILING_FILES.len() + OTHER_FILES.len());
+    for (name, text) in FILING_FILES.into_iter().chain(OTHER_FILES) {
         let line = format!("{}  {name}", hex_sha256(text.as_bytes()));
         assert!(
             SUMS.lines().any(|listed| listed == line),
@@ -76,17 +73,44 @@ fn pinned_files_are_the_tagged_bytes() {
     }
 }
 
-/// The card's `secrets[]` are the entries Automations builds from the vault's
-/// recorded replies, after asking the vault exactly the recorded requests, and
-/// its `flow_identity` is the flow those requests name. The filing is the same
-/// on every route.
+/// Replay the vault's exact bytes through Automations' consent transport.
+/// The module-level replay checks the fields that the install renderer builds.
 #[test]
 fn filed_secrets_are_what_automations_builds_from_the_vault_replies() {
-    for (name, text, case) in FILES {
+    for (name, text) in FILING_FILES {
         let sample = sample(text);
-        let calls = vault_calls(case);
-        let vault = Vault::fleet();
+        let expected = &sample["routes"]["local-desktop"]["file"]["params"];
+        let calls = connect_flow_calls(sample["source"]["case"].as_str().unwrap());
+        // A filing can use only part of a recording: the bound credential uses
+        // the reply after connecting, and the grant-only card omits the connection.
+        let calls: Vec<_> = expected["flow_install"]["secrets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                calls
+                    .iter()
+                    .find(|call| call.reply["request_id"] == entry["request_id"])
+                    .unwrap_or_else(|| panic!("{name}: no vault reply for {entry}"))
+            })
+            .collect();
+        // The connection-only recording does not ask the vault for grants.
+        let vault_features: &[_] = if calls[0].request.get("client_features").is_some() {
+            &[VAULT_FLOW_APPROVAL_CLIENT_FEATURES]
+        } else {
+            &[]
+        };
+        let vault = Vault::with(
+            &[
+                "consent/v1",
+                FLOW_INSTALL_GRANTS_V1,
+                ENTRY_STATEMENT_CARDS,
+                FLEET_STATEMENT_CARDS,
+            ],
+            vault_features,
+        );
         let consent = vault.consent();
+        consent.set_machine_id(CONNECT_FLOW_MACHINE_ID);
         let entries: Vec<Value> = calls
             .iter()
             .map(|call| {
@@ -105,42 +129,75 @@ fn filed_secrets_are_what_automations_builds_from_the_vault_replies() {
             .collect();
         let recorded: Vec<Value> = calls.iter().map(|call| call.request.clone()).collect();
         assert_eq!(sent, recorded, "{name}: Automations' vault requests");
+        assert!(
+            calls.iter().all(|call| call.flow == calls[0].flow),
+            "{name}"
+        );
+        let mut request = expected.clone();
+        request["flow_install"]["secrets"] = json!(entries);
+        request["flow_install"]["flow_identity"] = calls[0].flow.clone();
+        let card = local_card(&request);
+        assert_eq!(
+            consent.file_install("cingulate", &request, &card).unwrap(),
+            "el-grant"
+        );
+        let (provider, method, params) = vault.calls().pop().unwrap();
+        assert_eq!(provider, "cingulate", "{name}");
         for route in ROUTES {
             let filing = &sample["routes"][route]["file"];
-            assert_eq!(filing["method"], "consent.request", "{name} {route}");
-            let card = &filing["params"]["flow_install"];
-            assert_eq!(card["secrets"], json!(entries), "{name} {route}");
-            assert!(
-                calls.iter().all(|call| card["flow_identity"] == call.flow),
-                "{name} {route}: flow_identity"
+            assert_eq!(method, filing["method"], "{name} {route}");
+            assert_eq!(params, filing["params"], "{name} {route}");
+            assert_eq!(
+                serde_json::to_vec(&params).unwrap(),
+                serde_json::to_vec(&filing["params"]).unwrap(),
+                "{name} {route}: request body bytes"
             );
         }
     }
 }
 
-/// Automations sends each filing, as recorded, only to Approvals that can
-/// show it: one with grants, and for the mixed card, whose connect statement
-/// sits next to a grant, one that also shows entry statements.
+fn local_card(request: &Value) -> InstallCard {
+    InstallCard {
+        card_id: "card".into(),
+        flow_id: request["flow_install"]["flow_id"].as_str().unwrap().into(),
+        version: 7,
+        fields: json!({}),
+    }
+}
+
+/// Automations sends each filing only to Approvals that can show all of its entries.
 #[test]
 fn each_filing_goes_only_to_approvals_that_can_show_it() {
-    for (name, text, _) in FILES {
+    for (name, text) in FILING_FILES {
         let sample = sample(text);
         let request = &sample["routes"]["local-desktop"]["file"]["params"];
-        let card = InstallCard {
-            card_id: "card".into(),
-            flow_id: request["flow_install"]["flow_id"].as_str().unwrap().into(),
-            version: 7,
-            fields: json!({}),
-        };
-        let has_statement = request["flow_install"]["secrets"]
-            .as_array()
-            .unwrap()
+        let card = local_card(request);
+        let entries = request["flow_install"]["secrets"].as_array().unwrap();
+        let has_statement = entries
             .iter()
             .any(|entry| entry.get("statement_b64url").is_some());
+        let has_grant = entries.iter().any(|entry| entry.get("grant").is_some());
         for (provides, sent) in [
-            (&[FLOW_INSTALL_GRANTS_V1, ENTRY_STATEMENT_CARDS][..], true),
-            (&[FLOW_INSTALL_GRANTS_V1][..], !has_statement),
-            (&[ENTRY_STATEMENT_CARDS][..], false),
+            (
+                &[
+                    FLOW_INSTALL_GRANTS_V1,
+                    ENTRY_STATEMENT_CARDS,
+                    FLEET_STATEMENT_CARDS,
+                ][..],
+                true,
+            ),
+            (
+                &[FLOW_INSTALL_GRANTS_V1, ENTRY_STATEMENT_CARDS][..],
+                !has_statement,
+            ),
+            (
+                &[FLOW_INSTALL_GRANTS_V1, FLEET_STATEMENT_CARDS][..],
+                !has_statement,
+            ),
+            (
+                &[ENTRY_STATEMENT_CARDS, FLEET_STATEMENT_CARDS][..],
+                !has_grant,
+            ),
         ] {
             let mut cingulate = vec!["consent/v1"];
             cingulate.extend(provides);
@@ -180,7 +237,7 @@ fn each_filing_goes_only_to_approvals_that_can_show_it() {
 /// publisher delivers them to the vaults. Automations only needs the answer.
 #[test]
 fn requester_reads_settle_the_install() {
-    for (name, text, _) in FILES {
+    for (name, text) in FILING_FILES {
         let sample = sample(text);
         for route in ROUTES {
             let label = format!("{name} {route}");
