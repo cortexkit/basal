@@ -28,9 +28,15 @@ const HISTORY_PREDICATES: &[(&str, &str)] = &[
         "quarantine",
         "at<=?1 AND NOT EXISTS (SELECT 1 FROM run_identities r WHERE r.run_id=quarantine.run_id)",
     ),
+    // The audit row is the only marker distinguishing a quarantined schedule
+    // from one stopped by removal. Keep it until that disable is superseded.
     (
         "audit",
-        "at<=?1 AND NOT EXISTS (SELECT 1 FROM run_identities r WHERE r.run_id=audit.run_id) AND NOT EXISTS (SELECT 1 FROM decision_cards d WHERE d.elicitation_id=audit.elicitation_id AND d.state='open')",
+        "at<=?1 AND NOT EXISTS (SELECT 1 FROM run_identities r WHERE r.run_id=audit.run_id)
+         AND NOT EXISTS (SELECT 1 FROM decision_cards d WHERE d.elicitation_id=audit.elicitation_id AND d.state='open')
+         AND (action<>'schedule.corrupt' OR NOT EXISTS (
+            SELECT 1 FROM schedules s WHERE s.state='disabled' AND s.updated_at<=audit.at
+            AND s.flow_id=json_extract(CASE WHEN json_valid(audit.detail) THEN audit.detail END,'$.flow_id')))",
     ),
     (
         "outbox",
