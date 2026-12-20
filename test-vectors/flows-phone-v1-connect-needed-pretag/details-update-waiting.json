@@ -1,0 +1,126 @@
+{
+  "request": {
+    "method": "flow.details",
+    "params": {
+      "flow_id": "example--flow-watch_fa0c99df808d3088"
+    }
+  },
+  "response": {
+    "result": {
+      "approval": {
+        "card_id": "card:example--flow-watch_fa0c99df808d3088:v1:559010a7826c6efb:a1",
+        "kind": "flow_install"
+      },
+      "audience": {
+        "id": "agent_0123456789abcdef",
+        "kind": "agent"
+      },
+      "disabled": null,
+      "flow_id": "example--flow-watch_fa0c99df808d3088",
+      "installs": [
+        {
+          "approval": {
+            "card_id": "card:example--flow-watch_fa0c99df808d3088:v1:559010a7826c6efb:a1",
+            "kind": "flow_install"
+          },
+          "code_hash": "559010a7826c6efbaf0317b075dd818d58ab022033f30de9cfe738b038345044",
+          "decided_at_ms": 27000,
+          "requested_at_ms": 20000,
+          "requested_by": "agent_0123456789abcdef",
+          "state": "approved",
+          "version": 1
+        }
+      ],
+      "last_run": null,
+      "made_by": {
+        "kind": "module",
+        "module": "prefrontal"
+      },
+      "manifest": {
+        "audience": {
+          "id": "$self",
+          "kind": "agent"
+        },
+        "board": [
+          {
+            "agent": "$audience",
+            "title": "My work"
+          }
+        ],
+        "changes": "Connect to the configured provider.",
+        "explanation": "An automation for checking the install target. It does not run when installed.",
+        "id": "example--flow-watch",
+        "net": {
+          "fetch": [
+            {
+              "host": "api.openai.com",
+              "methods": [
+                "GET"
+              ]
+            }
+          ]
+        },
+        "purpose": "Review or install a catalog flow",
+        "secrets": [
+          {
+            "methods": [
+              "GET"
+            ],
+            "provider": "openai",
+            "target": {
+              "host": "api.openai.com",
+              "path": "/apps",
+              "scheme": "https"
+            }
+          }
+        ],
+        "sinks": [
+          {
+            "agent": "$audience",
+            "digest_max": "wake"
+          }
+        ],
+        "title": "Catalog fixture",
+        "trigger": {
+          "schedule": {
+            "interval": "1m"
+          }
+        },
+        "version": 1
+      },
+      "owner": "agent_0123456789abcdef",
+      "params": {},
+      "purpose": "Review or install a catalog flow",
+      "runs": [],
+      "state": "enabled",
+      "title": "Catalog fixture",
+      "trigger": "every 1 minute",
+      "update_pending": {
+        "card_id": "card:example--flow-watch_fa0c99df808d3088:v2:cee216fc994f231f:a1",
+        "connect_needed": [
+          {
+            "connect_ref": "00000000000000000000000000000002",
+            "expires_at_ms": 120000,
+            "install": {
+              "flow_code_hash": "cee216fc994f231ff53560ddf443aadecca1ef920cb8b7e0a3f2870436809c1d",
+              "flow_install_id": "00000000000000000000000000000102",
+              "flow_version": 2
+            },
+            "name": "openai",
+            "provider": "openai",
+            "vault": "fed-computer:00000000000000000000000000000011"
+          }
+        ],
+        "version": 2,
+        "waiting_on": "keys"
+      },
+      "version": 1,
+      "when": {
+        "repeats": true,
+        "schedule": {
+          "interval": "1m"
+        }
+      }
+    }
+  }
+}

@@ -7,6 +7,7 @@ use crate::{
     Consent, ConsentError, DecisionAnswer, DecisionCard, DecisionContext, DecisionKind,
     DecisionPath, DecisionSink, InstallCard, InstallOutcome,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -156,6 +157,32 @@ pub fn is_fleet_approval_entry(entry: &Value) -> bool {
             .is_some_and(|statement| {
                 statement["mode"] == "fleet" && fleet_entry_statement(statement["v"].as_str())
             })
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct FleetConnection {
+    pub provider: String,
+    pub connect_ref: String,
+    pub vault: String,
+}
+
+/// Extract the Add key target from an already checked, stored fleet statement.
+pub fn stored_fleet_connection(entry: &Value) -> Option<FleetConnection> {
+    let statement = decode_flow_statement(entry["statement_b64url"].as_str()?)?;
+    if statement["v"] != CONNECT_STATEMENT_V2 || statement["mode"] != "fleet" {
+        return None;
+    }
+    let connect = &statement["connect"];
+    let vault = statement["member_id"].as_str()?;
+    let member = vault.strip_prefix("fed-computer:")?;
+    if member.len() != 32 || !member.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(FleetConnection {
+        provider: connect["provider"].as_str()?.to_owned(),
+        connect_ref: connect["connect_ref"].as_str()?.to_owned(),
+        vault: vault.to_owned(),
+    })
 }
 
 pub(crate) fn error(e: WireError) -> ConsentError {

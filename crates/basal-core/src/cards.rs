@@ -90,6 +90,7 @@ pub struct CardRecord {
 }
 
 pub const WAITING_ON_KEYS: &str = crate::secret_install_wait::WAITING;
+pub use crate::secret_install_wait::connect_needed;
 
 pub fn key_decline_reason(reason: &str) -> Option<&str> {
     matches!(

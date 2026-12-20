@@ -1,9 +1,11 @@
 //! Durable vault confirmation for a fleet install that the person approved.
 
 use basal_host::consent::{InstallAnswer, InstallChoice, InstallKind, PreparedStatement};
-use basal_host::flow_install_keys::{Identity, Key, State};
+use basal_host::core_consent::{FleetConnection, stored_fleet_connection};
+use basal_host::flow_install_keys::{Identity, Key, State, Status};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeSet;
 
 use crate::cards::{CardRecord, CardState, table};
@@ -148,6 +150,85 @@ struct Wait {
     expected: BTreeSet<Key>,
     deadline: i64,
     answer: InstallAnswer,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    latest: Option<Status>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    connect_needed: Vec<ConnectNeeded>,
+}
+
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
+struct ConnectNeeded {
+    name: String,
+    #[serde(flatten)]
+    connection: FleetConnection,
+    install: Identity,
+    expires_at_ms: i64,
+}
+
+impl Wait {
+    fn pending_connections(
+        &self,
+        conn: &Connection,
+        status: &Status,
+    ) -> Result<Vec<ConnectNeeded>> {
+        if !self.expected.iter().any(|key| status.can_connect(key)) {
+            return Ok(Vec::new());
+        }
+        let (table, _) = table(self.kind);
+        let statements: Option<String> = conn
+            .query_row(
+                &format!("SELECT statements FROM {table} WHERE card_id=?1 AND install_id=?2"),
+                params![self.card_id, self.identity.flow_install_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(statements) = statements else {
+            return Ok(Vec::new());
+        };
+        let entries: Vec<Value> = serde_json::from_str(&statements)
+            .map_err(|error| CoreError::Corrupt(format!("stored fleet statements: {error}")))?;
+        Ok(entries
+            .iter()
+            .filter_map(|entry| {
+                let key = Key::deserialize(entry.get("fleet_key")?).ok()?;
+                if !self.expected.contains(&key) || !status.can_connect(&key) {
+                    return None;
+                }
+                Some(ConnectNeeded {
+                    name: key.name,
+                    connection: stored_fleet_connection(entry)?,
+                    install: self.identity.clone(),
+                    expires_at_ms: self.deadline,
+                })
+            })
+            .collect())
+    }
+}
+
+/// Read the cached Add key targets for the waiting attempt selected by the caller.
+pub fn connect_needed(
+    conn: &Connection,
+    flow_id: &str,
+    card_id: &str,
+    install_id: &str,
+    now: i64,
+) -> Result<Option<Value>> {
+    let cached: Option<String> = conn
+        .query_row(
+            "SELECT json_extract(body,'$.connect_needed') FROM outbox
+             WHERE kind=?1 AND flow_id=?2 AND delivered_at IS NULL
+             AND json_extract(body,'$.card_id')=?3 AND json_extract(body,'$.identity.flow_install_id')=?4
+             AND json_extract(body,'$.deadline')>?5 ORDER BY seq DESC LIMIT 1",
+            params![JOB, flow_id, card_id, install_id, now],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    cached
+        .map(|json| serde_json::from_str(&json))
+        .transpose()
+        .map_err(|error| CoreError::Corrupt(format!("cached connection targets: {error}")))
 }
 
 pub(crate) fn enqueue(
@@ -184,6 +265,8 @@ pub(crate) fn enqueue(
         expected: keys,
         deadline,
         answer: answer.clone(),
+        latest: None,
+        connect_needed: Vec::new(),
     };
     let body =
         serde_json::to_string(&wait).map_err(|error| CoreError::Invalid(error.to_string()))?;
@@ -257,10 +340,14 @@ impl Runtime {
                 self.finish_key_poll(seq)?;
                 continue;
             }
-            let status = self.shared.host.flow_install_key_status(&wait.identity);
+            let status = self
+                .shared
+                .host
+                .flow_install_key_status(&wait.identity)
+                .ok();
             let now = self.config().clock.now_ms();
-            let (result, retry_by) = match status {
-                Ok(status)
+            let (result, retry_by) = match status.as_ref() {
+                Some(status)
                     if wait
                         .expected
                         .iter()
@@ -268,7 +355,7 @@ impl Runtime {
                 {
                     (Some(Some(ENDED)), None)
                 }
-                Ok(status)
+                Some(status)
                     if wait
                         .expected
                         .iter()
@@ -279,6 +366,9 @@ impl Runtime {
                 _ if now >= wait.deadline => (Some(Some(DEADLINE)), None),
                 _ => (None, Some(wait.deadline)),
             };
+            if status.is_some() || result.is_some() {
+                self.cache_key_poll(seq, &mut wait, status, result.is_some())?;
+            }
             if let Some(reason) = result {
                 wait.answer.kind = wait.kind;
                 let path = basal_host::DecisionPath::Consent(wait.provider);
@@ -298,6 +388,50 @@ impl Runtime {
             } else {
                 self.retry_key_poll(seq, attempts, now, retry_by)?;
             }
+        }
+        Ok(())
+    }
+
+    fn cache_key_poll(
+        &self,
+        seq: i64,
+        wait: &mut Wait,
+        status: Option<Status>,
+        settling: bool,
+    ) -> Result<()> {
+        let changed = self.store().write(|tx| {
+            let needed = match status.as_ref() {
+                Some(status) if !settling => wait.pending_connections(tx, status)?,
+                _ => Vec::new(),
+            };
+            let changed = wait.connect_needed != needed;
+            wait.connect_needed = needed;
+            if status.is_some() {
+                wait.latest = status;
+            }
+            let body = serde_json::to_string(wait)
+                .map_err(|error| CoreError::Invalid(error.to_string()))?;
+            let (table, _) = table(wait.kind);
+            let updated = tx.execute(
+                &format!(
+                    "UPDATE outbox SET body=?2 WHERE seq=?1 AND delivered_at IS NULL
+                          AND EXISTS (SELECT 1 FROM {table} WHERE card_id=?3 AND install_id=?4
+                                      AND state='pending' AND disposition=?5)"
+                ),
+                params![
+                    seq,
+                    body,
+                    wait.card_id,
+                    wait.identity.flow_install_id,
+                    WAITING
+                ],
+            )?;
+            Ok(updated != 0 && changed)
+        })?;
+        // The outbox isn't itself a watched table. Wake overview readers only
+        // after the changed connection targets are committed.
+        if changed {
+            self.store().overview_changes().publish();
         }
         Ok(())
     }

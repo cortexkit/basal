@@ -1,0 +1,50 @@
+{
+  "request": {
+    "method": "flow.overview",
+    "params": {
+      "agent_id": "agent_0123456789abcdef"
+    }
+  },
+  "response": {
+    "result": {
+      "as_of_ms": 23000,
+      "flows": [
+        {
+          "audience": {
+            "id": "agent_0123456789abcdef",
+            "kind": "agent"
+          },
+          "disabled": null,
+          "flow_id": "example--flow-watch_fa0c99df808d3088",
+          "last_run": null,
+          "made_by": {
+            "kind": "module",
+            "module": "prefrontal"
+          },
+          "managed_by": {
+            "kind": "module",
+            "module": "prefrontal"
+          },
+          "owner": "agent_0123456789abcdef",
+          "params": {},
+          "projected": true,
+          "purpose": "Review or install a catalog flow",
+          "state": "pending_approval",
+          "title": "example--flow-watch_fa0c99df808d3088",
+          "trigger": "every 1 minute",
+          "version": 1,
+          "waiting_on": "keys",
+          "when": {
+            "repeats": true,
+            "schedule": {
+              "interval": "1m"
+            }
+          }
+        }
+      ],
+      "removed_count": 0,
+      "removed_next_cursor": null,
+      "workspace_membership": "unavailable"
+    }
+  }
+}

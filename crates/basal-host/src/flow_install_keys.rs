@@ -3,13 +3,13 @@
 use crate::transport::{Transport, WireError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 const VAULT: &str = "claustrum";
 const OP: &str = "secret.flow_install_status";
 const CAPABILITY: &str = "secret-flow-install-status/v1";
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Identity {
     pub flow_install_id: String,
     pub flow_version: u32,
@@ -30,7 +30,7 @@ pub struct Key {
     pub name: String,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
     Granted,
@@ -38,14 +38,38 @@ pub enum State {
     Ended,
 }
 
-#[derive(Debug)]
-pub struct Status(BTreeMap<Key, State>);
+#[derive(Debug, Deserialize, Serialize)]
+struct Item {
+    #[serde(flatten)]
+    key: Key,
+    state: State,
+    #[serde(default)]
+    bound: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(transparent)]
+pub struct Status(Vec<Item>);
 
 impl Status {
     pub fn state(&self, key: &Key) -> State {
         // The vault removes consumed or expired requests. A missing pair is
         // no longer approvable, just like an explicit ended item.
-        self.0.get(key).copied().unwrap_or(State::Ended)
+        self.item(key).map_or(State::Ended, |item| item.state)
+    }
+
+    /// An unanswered device request cannot bind a key, even though it is pending.
+    pub fn can_connect(&self, key: &Key) -> bool {
+        key.kind == Kind::Connect
+            && self.item(key).is_some_and(|item| {
+                item.state == State::Pending && !item.bound && item.request_id.is_none()
+            })
+    }
+
+    fn item(&self, key: &Key) -> Option<&Item> {
+        self.0.iter().find(|item| &item.key == key)
     }
 }
 
@@ -67,12 +91,6 @@ pub(crate) fn read(transport: &dyn Transport, identity: &Identity) -> Result<Sta
 }
 
 fn decode(reply: Value) -> Result<Status, WireError> {
-    #[derive(Deserialize)]
-    struct Item {
-        #[serde(flatten)]
-        key: Key,
-        state: State,
-    }
     let unreadable = || WireError::Unreadable("vault install status reply is invalid".into());
     if let Some(error) = reply.get("error") {
         return Err(WireError::Refused {
@@ -84,14 +102,17 @@ fn decode(reply: Value) -> Result<Status, WireError> {
     if items.len() > 64 {
         return Err(unreadable());
     }
-    let mut states = BTreeMap::new();
-    for item in items {
-        let Item { key, state } = Item::deserialize(item).map_err(|_| unreadable())?;
-        if key.name.is_empty() || states.insert(key, state).is_some() {
+    let items = items
+        .iter()
+        .map(|item| Item::deserialize(item).map_err(|_| unreadable()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut seen = BTreeSet::new();
+    for item in &items {
+        if item.key.name.is_empty() || !seen.insert(&item.key) {
             return Err(unreadable());
         }
     }
-    Ok(Status(states))
+    Ok(Status(items))
 }
 
 #[cfg(test)]

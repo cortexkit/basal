@@ -1,0 +1,63 @@
+{
+  "request": {
+    "method": "flow.overview",
+    "params": {
+      "agent_id": "agent_0123456789abcdef"
+    }
+  },
+  "response": {
+    "result": {
+      "as_of_ms": 27000,
+      "flows": [
+        {
+          "audience": {
+            "id": "agent_0123456789abcdef",
+            "kind": "agent"
+          },
+          "disabled": null,
+          "flow_id": "example--flow-watch_fa0c99df808d3088",
+          "last_run": null,
+          "made_by": {
+            "kind": "module",
+            "module": "prefrontal"
+          },
+          "owner": "agent_0123456789abcdef",
+          "params": {},
+          "purpose": "Review or install a catalog flow",
+          "state": "enabled",
+          "title": "Catalog fixture",
+          "trigger": "every 1 minute",
+          "update_pending": {
+            "card_id": "card:example--flow-watch_fa0c99df808d3088:v2:cee216fc994f231f:a1",
+            "connect_needed": [
+              {
+                "connect_ref": "00000000000000000000000000000002",
+                "expires_at_ms": 120000,
+                "install": {
+                  "flow_code_hash": "cee216fc994f231ff53560ddf443aadecca1ef920cb8b7e0a3f2870436809c1d",
+                  "flow_install_id": "00000000000000000000000000000102",
+                  "flow_version": 2
+                },
+                "name": "openai",
+                "provider": "openai",
+                "vault": "fed-computer:00000000000000000000000000000011"
+              }
+            ],
+            "version": 2,
+            "waiting_on": "keys"
+          },
+          "version": 1,
+          "when": {
+            "repeats": true,
+            "schedule": {
+              "interval": "1m"
+            }
+          }
+        }
+      ],
+      "removed_count": 0,
+      "removed_next_cursor": null,
+      "workspace_membership": "unavailable"
+    }
+  }
+}

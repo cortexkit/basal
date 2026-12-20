@@ -40,6 +40,10 @@ fn flow_install_status_replays_every_vault_sample() {
         kind: Kind::Connect,
         name: "anthropic".into(),
     };
+    let other_connect = Key {
+        kind: Kind::Connect,
+        name: "anthropic-other".into(),
+    };
     for (sample, (name, connect_state, grant_state)) in cases.iter().zip([
         ("empty", State::Ended, State::Ended),
         ("pending", State::Pending, State::Pending),
@@ -48,6 +52,17 @@ fn flow_install_status_replays_every_vault_sample() {
         // A connection approved before its key is added stays pending.
         ("connect-approved-unbound", State::Pending, State::Ended),
         ("connect-bound", State::Granted, State::Ended),
+        (
+            "connect-bound-key-unavailable",
+            State::Pending,
+            State::Ended,
+        ),
+        ("connect-bound-key-removed", State::Ended, State::Ended),
+        (
+            "connect-same-provider-distinct-refs",
+            State::Granted,
+            State::Ended,
+        ),
         ("ended", State::Ended, State::Ended),
         ("same-name-different-kinds", State::Ended, State::Granted),
         ("request-cleaned-up", State::Ended, State::Granted),
@@ -76,8 +91,30 @@ fn flow_install_status_replays_every_vault_sample() {
         let status = status.unwrap();
         assert_eq!(status.state(&connect), connect_state, "{name}");
         assert_eq!(status.state(&grant), grant_state, "{name}");
+        assert_eq!(
+            status.can_connect(&connect),
+            name == "connect-approved-unbound",
+            "{name}"
+        );
+        assert_eq!(
+            status.item(&connect).is_some_and(|item| item.bound),
+            matches!(
+                name,
+                "partial"
+                    | "all-granted"
+                    | "connect-bound"
+                    | "connect-bound-key-unavailable"
+                    | "connect-bound-key-removed"
+                    | "connect-same-provider-distinct-refs"
+            ),
+            "{name}"
+        );
+        if name == "connect-same-provider-distinct-refs" {
+            assert_eq!(status.state(&other_connect), State::Pending);
+            assert!(status.can_connect(&other_connect));
+        }
     }
-    assert_eq!(cases.len(), 10);
+    assert_eq!(cases.len(), 13);
     let sample = &cases[0];
     let identity = serde_json::from_value(sample["request"].clone()).unwrap();
     assert!(matches!(
@@ -105,5 +142,43 @@ fn flow_install_status_rejects_ambiguous_or_over_limit_lists() {
             .unwrap_err()
             .refusal_code(),
         Some("limit_exceeded")
+    );
+}
+
+#[test]
+fn flow_install_status_only_unbound_pending_connections_can_take_keys() {
+    let reply = json!({"items":[
+        {"kind":"connect","name":"first","state":"pending","bound":true},
+        {"kind":"connect","name":"second","state":"pending","bound":false},
+        {"kind":"connect","name":"third","state":"pending"},
+        {"kind":"connect","name":"unanswered","state":"pending","request_id":"synthetic-request"},
+        {"kind":"connect","name":"active","state":"granted"},
+        {"kind":"connect","name":"closed","state":"ended"},
+        {"kind":"grant","name":"second","state":"pending"},
+        {"kind":"credential","name":"third","state":"pending"}
+    ]});
+    let status = decode(reply).unwrap();
+    let status: Status = serde_json::from_value(serde_json::to_value(status).unwrap()).unwrap();
+    for (kind, name, state, can_connect) in [
+        (Kind::Connect, "first", State::Pending, false),
+        (Kind::Connect, "second", State::Pending, true),
+        (Kind::Connect, "third", State::Pending, true),
+        (Kind::Connect, "unanswered", State::Pending, false),
+        (Kind::Connect, "active", State::Granted, false),
+        (Kind::Connect, "closed", State::Ended, false),
+        (Kind::Connect, "missing", State::Ended, false),
+        (Kind::Grant, "second", State::Pending, false),
+        (Kind::Credential, "third", State::Pending, false),
+    ] {
+        let key = Key {
+            kind,
+            name: name.into(),
+        };
+        assert_eq!(status.state(&key), state, "{key:?}");
+        assert_eq!(status.can_connect(&key), can_connect, "{key:?}");
+    }
+    assert!(
+        decode(json!({"items":[{"kind":"connect","name":"key","state":"pending","bound":"true"}]}))
+            .is_err()
     );
 }

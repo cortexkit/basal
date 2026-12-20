@@ -133,7 +133,7 @@ impl Module {
             .store()
             .read(|c| {
                 let reconcile = basal_core::ops::reconcile_flows(c, &candidates)?;
-                entries(c, None, &reconcile)
+                entries(c, None, &reconcile, now)
             })
             .map_err(|e| self.core_error(e))?;
         let entries_ms = entries_start.elapsed().as_millis() as u64;
@@ -290,6 +290,7 @@ impl Module {
         // inside the entries transaction stays in entries_ms.
         let total_start = Instant::now();
         let membership_ms: u64 = 0;
+        let now = self.rt.config().clock.now_ms();
         let candidates = self.rt.reconcile_candidates();
         let last_runs_start = Instant::now();
         let log_runs = self
@@ -303,7 +304,7 @@ impl Module {
             .store()
             .read(|c| {
                 let reconcile = basal_core::ops::reconcile_flows(c, &candidates)?;
-                let Some(mut entry) = entries(c, Some(&p.flow_id), &reconcile)?.pop() else {
+                let Some(mut entry) = entries(c, Some(&p.flow_id), &reconcile, now)?.pop() else {
                     return Ok(None);
                 };
                 last_runs(c, std::slice::from_mut(&mut entry.value))?;
@@ -669,6 +670,7 @@ fn entries(
     c: &rusqlite::Connection,
     flow_id: Option<&str>,
     log_reconcile: &std::collections::BTreeSet<String>,
+    now: i64,
 ) -> basal_core::Result<Vec<Entry>> {
     let reconcile_sql = { "0" };
     // An agent can also instantiate its own copies of the package. Only the
@@ -702,7 +704,7 @@ fn entries(
                 latest.state, latest.disposition,
                 CASE WHEN cc.flow_id IS NULL AND local_card.state='declined' THEN local_card.rejected_reason
                      WHEN latest.state='declined' THEN latest.rejected_reason END,
-                fu.flow_id IS NOT NULL
+                 fu.flow_id IS NOT NULL, local_card.install_id, latest.card_id, latest.install_id, a.install_id
           FROM flow_rows f
            LEFT JOIN first_use fu ON fu.flow_id=f.flow_id
            LEFT JOIN catalog_copies cc ON cc.flow_id=f.flow_id AND cc.package=f.package AND cc.agent_id=f.owner
@@ -759,6 +761,7 @@ fn entries(
         if r.get::<_, bool>(38)? {
             value["projected"] = json!(true);
         }
+        let mut waiting_attempt = None;
         if let Some(version) = r.get::<_, Option<u32>>(27)? {
             if let Some(code) = r.get::<_, Option<String>>(28)? {
                 value["update_pending"] = json!({"version":version,"card_id":null,"code":code});
@@ -766,6 +769,7 @@ fn entries(
                 value["update_pending"] = json!({"version":version,"card_id":card_id});
                 if r.get::<_, Option<String>>(30)?.as_deref() == Some(basal_core::cards::WAITING_ON_KEYS) {
                     value["update_pending"]["waiting_on"] = json!("keys");
+                    waiting_attempt = r.get::<_, Option<String>>(42)?.map(|install| (card_id, install, true));
                 }
             }
         }
@@ -774,13 +778,17 @@ fn entries(
         };
         if !removed {
             if waiting(r.get(33)?, r.get(34)?) {
+                let card_id: String = r.get(32)?;
                 if approved.is_some() {
-                    value["update_pending"] = json!({"version":r.get::<_,u32>(31)?,"card_id":r.get::<_,String>(32)?,"waiting_on":"keys"});
+                    value["update_pending"] = json!({"version":r.get::<_,u32>(31)?,"card_id":card_id,"waiting_on":"keys"});
                 } else {
                     value["waiting_on"] = json!("keys");
                 }
+                waiting_attempt = r.get::<_, Option<String>>(39)?.map(|install| (card_id, install, approved.is_some()));
             } else if approved.is_none() && waiting(r.get(35)?, r.get(36)?) {
                 value["waiting_on"] = json!("keys");
+                let card_id: String = r.get(40)?;
+                waiting_attempt = r.get::<_, Option<String>>(41)?.map(|install| (card_id, install, false));
             }
             let reason: Option<String> = r.get(37)?;
             if let Some(reason) = reason.as_deref().and_then(basal_core::cards::key_decline_reason) {
@@ -810,7 +818,7 @@ fn entries(
             None
         };
         let removal = if removed { Some(RemovedKey(r.get(21)?, flow_id)) } else { None };
-        Ok((value, r.get::<_,Option<String>>(7)?, package, r.get::<_,Option<String>>(11)?, r.get::<_,Option<i64>>(12)?,r.get::<_,Option<String>>(14)?,approved.is_some(),r.get::<_,Option<String>>(20)?,manager,r.get::<_,Option<String>>(26)?,removal))
+        Ok((value, r.get::<_,Option<String>>(7)?, package, r.get::<_,Option<String>>(11)?, r.get::<_,Option<i64>>(12)?,r.get::<_,Option<String>>(14)?,approved.is_some(),r.get::<_,Option<String>>(20)?,manager,r.get::<_,Option<String>>(26)?,removal,waiting_attempt))
     })?.collect::<rusqlite::Result<Vec<_>>>()?;
     let mut entries = Vec::new();
     let mut display_cache = copy_display::ApprovedDisplays::default();
@@ -826,9 +834,22 @@ fn entries(
         manager,
         catalog_approved_card,
         removal,
+        waiting_attempt,
     ) in rows
     {
         let flow_id = value["flow_id"].as_str().expect("flow id").to_owned();
+        if removal.is_none()
+            && let Some((card_id, install_id, update)) = waiting_attempt
+            && let Some(needed) =
+                basal_core::cards::connect_needed(c, &flow_id, &card_id, &install_id, now)?
+        {
+            let attempt = if update {
+                &mut value["update_pending"]
+            } else {
+                &mut value
+            };
+            attempt["connect_needed"] = needed;
+        }
         let raw_manifest = text
             .as_deref()
             .map(parse_json)
