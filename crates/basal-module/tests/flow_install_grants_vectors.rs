@@ -25,7 +25,7 @@ use basal_host::routing::{ModuleOpsHost, RoutingHost};
 use basal_host::subc_catalog::SubcCatalog;
 use basal_host::test_support::flow_grant_vectors::{
     CONNECT_FLOW_MACHINE_ID, CONNECT_FLOW_V21_MACHINE_ID, Call, card_entry, connect_flow_calls,
-    connect_flow_v21_calls,
+    connect_flow_v21_calls, recorded_call,
 };
 use basal_host::transport::{Transport, WireError};
 use basal_host::{
@@ -315,9 +315,10 @@ fn install(
 fn replay_filing(
     expected: &Value,
     calls: &[Call],
+    machine_id: &str,
     filing_reply: Result<Value, WireError>,
 ) -> (Result<Value, String>, Value) {
-    let (reply, wire, _) = install(expected, calls, filing_reply, CONNECT_FLOW_MACHINE_ID, None);
+    let (reply, wire, _) = install(expected, calls, filing_reply, machine_id, None);
     let real = hex(&code_hash(
         SCRIPT,
         expected["flow_install"]["manifest_json"].as_str().unwrap(),
@@ -369,7 +370,12 @@ fn assert_files_sample(text: &str) {
                 .clone()
         })
         .collect();
-    let (reply, filed) = replay_filing(expected, &calls, Ok(json!({"elicitation_id":"el_1"})));
+    let (reply, filed) = replay_filing(
+        expected,
+        &calls,
+        CONNECT_FLOW_MACHINE_ID,
+        Ok(json!({"elicitation_id":"el_1"})),
+    );
     assert_eq!(reply.unwrap()["outcome"], "card_raised", "{case}");
 
     assert_eq!(
@@ -399,6 +405,39 @@ filing_test!(
 );
 filing_test!(vault_declared_filing, "vault-declared.json");
 
+#[test]
+fn mixed_filing_keeps_the_vault_member_distinct_from_the_grant_holder() {
+    let recordings: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../test-vectors/vault-flow-approval-grant-replies-v1.1-pretag/cases.json"
+    ))
+    .unwrap();
+    let case = recordings
+        .iter()
+        .find(|case| case["case"] == "saved-key-plus-connection")
+        .unwrap();
+    let calls: Vec<_> = case["calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(recorded_call)
+        .collect();
+    let sample: Value = serde_json::from_str(include_str!(
+        "../../../test-vectors/flow-install-grants-v1.5/fleet-mixed-flow-and-connection-batch.json"
+    ))
+    .unwrap();
+    let request = &sample["routes"]["local-desktop"]["file"]["params"];
+    let (reply, filed) = replay_filing(
+        request,
+        &calls,
+        "deadbeef200000000000000000000000",
+        Ok(json!({"elicitation_id":"el_1"})),
+    );
+    assert_eq!(reply.unwrap()["outcome"], "card_raised");
+    assert_eq!(filed["flow_install"]["flow_identity"], calls[0].flow);
+    let entries: Vec<_> = calls.iter().map(|call| card_entry(&call.reply)).collect();
+    assert_eq!(filed["flow_install"]["secrets"], json!(entries));
+}
+
 // Automations accepts the two vault replies individually. Approvals is where
 // this combination is refused, and flow.install must report that refusal.
 #[test]
@@ -419,6 +458,7 @@ fn fleet_home_statement_with_grant_filing_reaches_approvals() {
     let (reply, filed) = replay_filing(
         expected,
         &calls,
+        CONNECT_FLOW_MACHINE_ID,
         Err(WireError::Refused {
             code: recorded_error["code"].as_str().unwrap().into(),
             message: recorded_error["message"].as_str().unwrap().into(),

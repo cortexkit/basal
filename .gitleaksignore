@@ -53,3 +53,16 @@ aa9ee787be737eaf3726cf54e701b0d5c03f6897:test-vectors/flow-decision-phone-v1.3/d
 da59d8b33fd3e8cbed386ea813c93a8aada05516:test-vectors/plexus-github-comment-times-v1-pretag/fresh-comment.json:generic-api-key:14
 da59d8b33fd3e8cbed386ea813c93a8aada05516:test-vectors/plexus-github-comment-times-v1-pretag/no-comment.json:generic-api-key:16
 da59d8b33fd3e8cbed386ea813c93a8aada05516:test-vectors/plexus-github-comment-times-v1-pretag/edited-comment.json:generic-api-key:16
+# Vault fleet v1.1 sample envelopes and card dedup keys are synthetic, not credentials.
+f27302105405438584b7ca428038029e7110d25e:test-vectors/vault-secret-fleet-readers-v1.1-pretag/card-answers.json:generic-api-key:11
+f27302105405438584b7ca428038029e7110d25e:test-vectors/vault-secret-fleet-readers-v1.1-pretag/card-answers.json:generic-api-key:16
+f27302105405438584b7ca428038029e7110d25e:test-vectors/vault-secret-fleet-readers-v1.1-pretag/card-answers.json:generic-api-key:38
+f27302105405438584b7ca428038029e7110d25e:test-vectors/vault-secret-fleet-readers-v1.1-pretag/card-answers.json:generic-api-key:43
+f27302105405438584b7ca428038029e7110d25e:test-vectors/vault-secret-fleet-readers-v1.1-pretag/card-answers.json:generic-api-key:74
+f27302105405438584b7ca428038029e7110d25e:test-vectors/vault-secret-fleet-readers-v1.1-pretag/card-answers.json:generic-api-key:79
+f27302105405438584b7ca428038029e7110d25e:test-vectors/vault-secret-fleet-readers-v1.1-pretag/card-answers.json:generic-api-key:110
+f27302105405438584b7ca428038029e7110d25e:test-vectors/vault-secret-fleet-readers-v1.1-pretag/card-answers.json:generic-api-key:115
+f27302105405438584b7ca428038029e7110d25e:test-vectors/vault-secret-fleet-readers-v1.1-pretag/card-answers.json:generic-api-key:150
+f27302105405438584b7ca428038029e7110d25e:test-vectors/vault-secret-fleet-readers-v1.1-pretag/card-answers.json:generic-api-key:186
+f27302105405438584b7ca428038029e7110d25e:test-vectors/vault-secret-fleet-readers-v1.1-pretag/switch-cards.json:generic-api-key:6
+f27302105405438584b7ca428038029e7110d25e:test-vectors/vault-secret-fleet-readers-v1.1-pretag/switch-cards.json:generic-api-key:26
