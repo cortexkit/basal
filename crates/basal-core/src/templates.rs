@@ -1442,7 +1442,14 @@ pub(crate) fn expire_schedules(tx: &rusqlite::Transaction<'_>, now: i64) -> crat
         )?;
         crate::catalog_templates::clear_last_use(tx, &id)?;
     }
-    tx.execute("UPDATE schedules SET state='disabled',updated_at=?1 WHERE flow_id IN (SELECT flow_id FROM template_instances WHERE expires_at<=?1)", [now])?;
+    // Scheduler batches for other due work must leave already-disabled schedules alone.
+    tx.execute(
+        "UPDATE schedules SET state='disabled',updated_at=?1
+         WHERE state<>'disabled' AND flow_id IN (
+             SELECT flow_id FROM template_instances WHERE expires_at<=?1
+         )",
+        [now],
+    )?;
     Ok(())
 }
 

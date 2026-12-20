@@ -260,6 +260,14 @@ fn request(id: &str) -> basal_core::InstallRequest {
     }
 }
 
+fn scheduled_request(id: &str) -> basal_core::InstallRequest {
+    let mut request = request(id);
+    let mut manifest: serde_json::Value = serde_json::from_str(&request.manifest).unwrap();
+    manifest["trigger"] = serde_json::json!({"schedule":{"interval":"1m"}});
+    request.manifest = manifest.to_string();
+    request
+}
+
 /// Wait observers are barriers, not elapsed-time assertions. The fallback is
 /// ten minutes, far longer than the unchanged 60s observer hang bound.
 fn wake_case(event: impl FnOnce(&Engine), raw_admit: bool) {
@@ -432,8 +440,7 @@ fn a_late_unknown_dispatch_wakes_the_sleeping_engine() {
     cleanup(engine, path);
 }
 
-fn template(rt: &Runtime) -> String {
-    let mut request = request("watch");
+fn template(rt: &Runtime, mut request: basal_core::InstallRequest) -> String {
     let mut m: serde_json::Value = serde_json::from_str(&request.manifest).unwrap();
     m["params"] = serde_json::json!({});
     m["template"] = serde_json::json!({"max_per_agent":1,"max_lifetime":"1h"});
@@ -448,7 +455,7 @@ fn template_instantiation_wakes_sleeping_engine() {
     wake_case(
         |engine| {
             let rt = &engine.inner.rt;
-            let agent = template(rt);
+            let agent = template(rt, request("watch"));
             rt.instantiate("watch", 1, &agent, &serde_json::json!({}), "1m")
                 .unwrap();
         },
@@ -466,7 +473,7 @@ fn idle_engine_wakes_at_unscheduled_instance_expiry() {
         },
     );
     let rt = &engine.inner.rt;
-    let agent = template(rt);
+    let agent = template(rt, request("watch"));
     rt.instantiate("watch", 1, &agent, &serde_json::json!({}), "1m")
         .unwrap();
     let mut waits = Vec::new();
@@ -482,6 +489,55 @@ fn idle_engine_wakes_at_unscheduled_instance_expiry() {
     let events = rt.pending_template_events(32).unwrap();
     assert_eq!(events.len(), 2);
     assert_eq!(events[1].event_name, "flow_instance_expired");
+    cleanup(engine, path);
+}
+
+#[test]
+fn settled_template_expiry_is_not_rewritten_by_other_due_work() {
+    let (engine, path) = engine_with_spawner(
+        Arc::new(RefuseOrPanic(false)),
+        EngineConfig {
+            // Admit the other schedule without starting an activation thread.
+            max_concurrent_activations: 0,
+            ..Default::default()
+        },
+    );
+    let rt = &engine.inner.rt;
+    let clock = &rt.config().clock;
+    let agent = template(rt, scheduled_request("watch"));
+    let instance = rt
+        .instantiate("watch", 1, &agent, &serde_json::json!({}), "1m")
+        .unwrap();
+    let flow_id = instance["flow_id"].as_str().unwrap();
+    let schedule = || -> (String, i64) {
+        rt.store()
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT state, updated_at FROM schedules WHERE flow_id=?1",
+                    [flow_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .unwrap()
+    };
+    clock.set(instance["expires_at"].as_i64().unwrap());
+    engine.pass().unwrap();
+    let settled = schedule();
+    assert_eq!(settled, ("disabled".into(), clock.now_ms()));
+
+    let installed = rt.install(&scheduled_request("due")).unwrap();
+    rt.approve("due", 1, &installed.code_hash, "operator")
+        .unwrap();
+    clock.advance(60_000);
+    assert_eq!(engine.pass().unwrap().admitted.len(), 1);
+    assert_eq!(schedule(), settled, "settled expiry was rewritten");
+
+    let writes = rt.store().write_transactions_for_test();
+    let wake = engine.inner.wake.snapshot();
+    engine.pass().unwrap();
+    assert_eq!(rt.store().write_transactions_for_test(), writes);
+    assert_eq!(engine.inner.wake.snapshot(), wake);
+    assert!(engine.next_wait().unwrap() > Duration::ZERO);
     cleanup(engine, path);
 }
 
@@ -652,11 +708,11 @@ fn a_schedule_wakes_at_its_due_time_before_the_fallback() {
             ..EngineConfig::default()
         },
     );
-    let mut request = request("scheduled");
-    let mut manifest: serde_json::Value = serde_json::from_str(&request.manifest).unwrap();
-    manifest["trigger"] = serde_json::json!({"schedule":{"interval":"1m"}});
-    request.manifest = manifest.to_string();
-    let installed = engine.inner.rt.install(&request).unwrap();
+    let installed = engine
+        .inner
+        .rt
+        .install(&scheduled_request("scheduled"))
+        .unwrap();
     engine
         .inner
         .rt
