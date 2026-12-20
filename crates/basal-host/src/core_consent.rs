@@ -138,6 +138,15 @@ fn legacy_flow_statement(kind: Option<&str>) -> bool {
     )
 }
 
+const CONNECT_STATEMENT_V1: &str = "ck-secret-flow-connect-statement/v1";
+const CONNECT_STATEMENT_V2: &str = "ck-secret-flow-connect-statement/v2";
+const CREDENTIAL_STATEMENT_V1: &str = "ck-secret-flow-credential-statement/v1";
+const CREDENTIAL_STATEMENT_V2: &str = "ck-secret-flow-credential-statement/v2";
+
+fn fleet_entry_statement(kind: Option<&str>) -> bool {
+    matches!(kind, Some(CONNECT_STATEMENT_V2 | CREDENTIAL_STATEMENT_V2))
+}
+
 pub(crate) fn error(e: WireError) -> ConsentError {
     match e {
         WireError::Refused { code, .. } | WireError::RefusedDetails { code, .. }
@@ -221,9 +230,12 @@ pub const FLOW_INSTALL_DRY_RUN_TEXT_V1: &str = "flow-install-dry-run-text/v1";
 pub const FLOW_INSTALL_ID_V1: &str = "flow-install-id/v1";
 pub const FLOW_INSTALL_SECRETS_V1: &str = "flow-install-secrets/v1";
 pub const ENTRY_STATEMENT_CARDS: &str = "flow-install-entry-statements/v1";
+pub const FLEET_STATEMENT_CARDS: &str = "flow-install-fleet-statements/v1";
 pub const SECRET_CARD_UNSUPPORTED: &str = "secret_card_unsupported";
 pub const SECRET_CARD_UNSUPPORTED_MESSAGE: &str =
     "Approvals can't show this kind of key approval yet";
+pub const FLEET_STATEMENT_CARD_UNSUPPORTED_MESSAGE: &str =
+    "Approvals can't show fleet statements on install cards yet";
 
 /// The `flow.install_request` for an install card. With `dry_run_text`, and
 /// when the card holds one, the body also carries the dry run in plain words
@@ -1191,6 +1203,13 @@ impl Consent for CoreConsent {
                 .cached_provides(provider, ENTRY_STATEMENT_CARDS)
     }
 
+    fn supports_fleet_statement_cards(&self, provider: &str) -> bool {
+        provider == "cingulate"
+            && self
+                .catalog
+                .cached_provides(provider, FLEET_STATEMENT_CARDS)
+    }
+
     fn supports_flow_install_grants(&self, provider: &str) -> bool {
         provider == "cingulate"
             && self
@@ -1299,6 +1318,7 @@ impl Consent for CoreConsent {
                 },
                 expires_at_ms: checked.deliver_until_ms,
                 requires_entry_card: false,
+                requires_fleet_statement_card: false,
             });
         }
         let statement_b64url = reply["statement_b64url"].as_str();
@@ -1364,6 +1384,18 @@ impl Consent for CoreConsent {
         let statement_b64url = statement_b64url.ok_or_else(malformed)?;
         let expires_at_ms = reply["expires_at_ms"].as_i64().ok_or_else(malformed)?;
         let statement = statement.as_ref().ok_or_else(malformed)?;
+        let fleet_entry = fleet_entry_statement(kind);
+        let mode_matches = if fleet_entry {
+            statement["mode"] == "fleet"
+        } else if matches!(kind, Some(CONNECT_STATEMENT_V1 | CREDENTIAL_STATEMENT_V1)) {
+            statement.get("mode").is_none()
+        } else {
+            true
+        };
+        let credential_kind = matches!(
+            kind,
+            Some(CREDENTIAL_STATEMENT_V1 | CREDENTIAL_STATEMENT_V2)
+        );
         let credential_matches = || {
             let credential = &statement["credential"];
             credential["id"].as_str().is_some_and(|id| {
@@ -1377,7 +1409,7 @@ impl Consent for CoreConsent {
         };
         let selector_matches = if let Some(reference) = connect_ref {
             match kind {
-                Some("ck-secret-flow-connect-statement/v1") => {
+                Some(CONNECT_STATEMENT_V1 | CONNECT_STATEMENT_V2) => {
                     statement["connect"]["connect_ref"] == reference
                         && statement["connect"]["provider"] == key
                         && statement["connect"]["name"] == key
@@ -1385,10 +1417,9 @@ impl Consent for CoreConsent {
                             .get("use")
                             .is_none_or(|scope| provider_statement_use_matches(scope, secret))
                 }
-                Some("ck-secret-flow-credential-statement/v1") => credential_matches(),
-                _ => false,
+                _ => credential_kind && credential_matches(),
             }
-        } else if field != "name" && kind == Some("ck-secret-flow-credential-statement/v1") {
+        } else if field != "name" && credential_kind {
             credential_matches()
         } else {
             if !legacy_flow_statement(kind)
@@ -1399,7 +1430,10 @@ impl Consent for CoreConsent {
             }
             true
         };
-        if !selector_matches || statement["flow"] != *flow || statement["request_id"] != request_id
+        if !selector_matches
+            || !mode_matches
+            || statement["flow"] != *flow
+            || statement["request_id"] != request_id
         {
             warn_unreadable();
             return Err(ConsentError::Secret {
@@ -1416,6 +1450,7 @@ impl Consent for CoreConsent {
             },
             expires_at_ms,
             requires_entry_card: !legacy_flow_statement(kind),
+            requires_fleet_statement_card: fleet_entry,
         })
     }
 
@@ -1435,14 +1470,25 @@ impl Consent for CoreConsent {
         let has_statements = secrets
             .iter()
             .any(|secret| secret.get("statement_b64url").is_some());
-        let entry_statements = secrets.iter().any(|secret| {
-            secret.get("grant").is_none() && {
-                let statement = secret["statement_b64url"]
-                    .as_str()
-                    .and_then(decode_flow_statement);
-                !legacy_flow_statement(statement.as_ref().and_then(|s| s["v"].as_str()))
-            }
-        });
+        let mut entry_statements = false;
+        let mut fleet_statements = false;
+        for secret in secrets
+            .iter()
+            .filter(|secret| secret.get("grant").is_none())
+        {
+            let statement = secret["statement_b64url"]
+                .as_str()
+                .and_then(decode_flow_statement);
+            let kind = statement.as_ref().and_then(|s| s["v"].as_str());
+            entry_statements |= !legacy_flow_statement(kind);
+            fleet_statements |= fleet_entry_statement(kind);
+        }
+        if fleet_statements && !self.supports_fleet_statement_cards(provider) {
+            return Err(WireError::Refused {
+                code: SECRET_CARD_UNSUPPORTED.into(),
+                message: FLEET_STATEMENT_CARD_UNSUPPORTED_MESSAGE.into(),
+            });
+        }
         // Approvals shows a card mixing grants and statements only to devices
         // that can read both, so such a card needs entry-statement support too.
         let needs_entry_statements = entry_statements || (has_grants && has_statements);
@@ -1563,3 +1609,7 @@ mod polling_tests;
 #[cfg(test)]
 #[path = "flow_install_grants_vectors_tests.rs"]
 mod flow_install_grants_vectors_tests;
+
+#[cfg(test)]
+#[path = "flow_statement_v2_tests.rs"]
+mod flow_statement_v2_tests;

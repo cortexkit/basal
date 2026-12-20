@@ -58,7 +58,11 @@ use basal_core::packages::{
 use basal_core::persona::{Persona, PersonaSource, PersonaStatus};
 use basal_core::{Actor, CoreError, InstallError, InstallRequest, Resolution};
 use basal_host::consent::{InstallKind, PreparedStatement};
-use basal_host::core_consent::{SECRET_CARD_UNSUPPORTED, SECRET_CARD_UNSUPPORTED_MESSAGE};
+use basal_host::core_consent::{
+    FLEET_STATEMENT_CARD_UNSUPPORTED_MESSAGE, SECRET_CARD_UNSUPPORTED,
+    SECRET_CARD_UNSUPPORTED_MESSAGE,
+};
+use basal_host::transport::WireError;
 use basal_host::{ConsentError, HostOutcome, InstallCard};
 use basal_proto::{JsonText, Settlement};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -209,9 +213,8 @@ fn consent_unavailable(message: &str) -> OpError {
     .with_detail(Some(json!({"retryable":true})))
 }
 
-fn secret_card_unsupported() -> OpError {
-    OpError::new(SECRET_CARD_UNSUPPORTED, SECRET_CARD_UNSUPPORTED_MESSAGE)
-        .with_detail(Some(json!({"retryable":false})))
+fn secret_card_unsupported(message: &str) -> OpError {
+    OpError::new(SECRET_CARD_UNSUPPORTED, message).with_detail(Some(json!({"retryable":false})))
 }
 
 fn consent_refusal(error: ConsentError) -> OpError {
@@ -1211,7 +1214,7 @@ impl Module {
                 .with_detail(Some(detail))
             }
             PackageError::CatalogFirstUseRefused(code) if code == SECRET_CARD_UNSUPPORTED => {
-                secret_card_unsupported()
+                secret_card_unsupported(SECRET_CARD_UNSUPPORTED_MESSAGE)
             }
             PackageError::CatalogFirstUseRefused(code) => OpError::new(&code, &code),
             PackageError::TemplateMoved { target } => OpError::new(
@@ -1772,6 +1775,17 @@ impl InstallFiler {
                 format!("this flow's keys live in two vaults ({}); keep its keys on one computer's vault, or split it into two flows", members.into_iter().collect::<Vec<_>>().join(", ")),
             ).with_detail(Some(json!({"retryable":false}))));
         }
+        if statements
+            .iter()
+            .any(|statement| statement.requires_fleet_statement_card)
+            && !self
+                .consent
+                .supports_fleet_statement_cards(&attempt.provider)
+        {
+            return Err(secret_card_unsupported(
+                FLEET_STATEMENT_CARD_UNSUPPORTED_MESSAGE,
+            ));
+        }
         let has_grants = statements.iter().any(PreparedStatement::is_grant);
         let has_statements = statements.iter().any(|statement| !statement.is_grant());
         // Approvals shows a card mixing grants and statements only to devices
@@ -1784,10 +1798,10 @@ impl InstallFiler {
                 .consent
                 .supports_entry_statement_cards(&attempt.provider)
         {
-            return Err(secret_card_unsupported());
+            return Err(secret_card_unsupported(SECRET_CARD_UNSUPPORTED_MESSAGE));
         }
         if has_grants && !self.consent.supports_flow_install_grants(&attempt.provider) {
-            return Err(secret_card_unsupported());
+            return Err(secret_card_unsupported(SECRET_CARD_UNSUPPORTED_MESSAGE));
         }
         let fields: Value = serde_json::from_str(&attempt.card.card)
             .map_err(|e| self.core_error(CoreError::Corrupt(e.to_string())))?;
@@ -2115,7 +2129,15 @@ impl InstallFiler {
                             .map_err(|e| self.core_error(e))?;
                     }
                     if error.refusal_code() == Some(SECRET_CARD_UNSUPPORTED) {
-                        return Err(secret_card_unsupported());
+                        let message = match error {
+                            WireError::Refused { message, .. }
+                                if message == FLEET_STATEMENT_CARD_UNSUPPORTED_MESSAGE =>
+                            {
+                                FLEET_STATEMENT_CARD_UNSUPPORTED_MESSAGE
+                            }
+                            _ => SECRET_CARD_UNSUPPORTED_MESSAGE,
+                        };
+                        return Err(secret_card_unsupported(message));
                     }
                     return Err(
                         if let Some(code) = error

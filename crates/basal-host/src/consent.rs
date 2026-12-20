@@ -418,6 +418,8 @@ pub struct PreparedStatement {
     pub expires_at_ms: i64,
     #[serde(skip)]
     pub requires_entry_card: bool,
+    #[serde(skip)]
+    pub requires_fleet_statement_card: bool,
 }
 
 impl PreparedStatement {
@@ -474,6 +476,11 @@ pub trait Consent: Send + Sync {
 
     /// Whether this provider can display entry and Connect statements on install cards.
     fn supports_entry_statement_cards(&self, _provider: &str) -> bool {
+        false
+    }
+
+    /// Whether this provider can display fleet entry statements on install cards.
+    fn supports_fleet_statement_cards(&self, _provider: &str) -> bool {
         false
     }
 

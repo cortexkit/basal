@@ -44,6 +44,10 @@ impl Consent for CingulateConsent {
         self.core.supports_entry_statement_cards(provider)
     }
 
+    fn supports_fleet_statement_cards(&self, provider: &str) -> bool {
+        self.core.supports_fleet_statement_cards(provider)
+    }
+
     fn supports_flow_install_grants(&self, provider: &str) -> bool {
         self.core.supports_flow_install_grants(provider)
     }

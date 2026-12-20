@@ -457,6 +457,7 @@ fn a_grant_entry_serializes_as_approvals_reads_it() {
         },
         expires_at_ms: 5,
         requires_entry_card: false,
+        requires_fleet_statement_card: false,
     };
     assert_eq!(
         serde_json::to_value(&prepared).unwrap(),

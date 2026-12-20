@@ -5,7 +5,9 @@ mod wire;
 
 use basal_core::NoHooks;
 use basal_host::catalog_snapshot::CatalogSnapshot;
-use basal_host::core_consent::{CoreConsent, request};
+use basal_host::core_consent::{
+    CoreConsent, ENTRY_STATEMENT_CARDS, FLEET_STATEMENT_CARDS, request,
+};
 use basal_host::core_host::CoreHost;
 use basal_host::routing::{ModuleOpsHost, RoutingHost};
 use basal_host::subc_catalog::SubcCatalog;
@@ -103,7 +105,7 @@ impl<T: Transport> Transport for BoundVault<T> {
         let request_id = format!("request-{key}");
         let mut statement = if matches!(
             params["credential"].as_str(),
-            Some("apikey:openai:work" | "apikey:openai:missing")
+            Some("apikey:openai:work" | "apikey:openai:missing" | "apikey:openai:fleet-work")
         ) {
             json!({"v":"ck-secret-flow-credential-statement/v1",
                 "credential":{"id":params["credential"],"name":params["name"],"incarnation":"fixture"},
@@ -122,6 +124,10 @@ impl<T: Transport> Transport for BoundVault<T> {
         }
         if params["credential"] == "apikey:openai:missing" {
             statement.as_object_mut().unwrap().remove("member_id");
+        }
+        if params["credential"] == "apikey:openai:fleet-work" {
+            statement["v"] = json!("ck-secret-flow-credential-statement/v2");
+            statement["mode"] = json!("fleet");
         }
         let encoded =
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(statement.to_string());
@@ -475,6 +481,45 @@ fn flow_secrets_ordinary_credential_card_requires_approvals_capability() {
             );
             assert_eq!(error.detail, Some(json!({"retryable":false})));
             assert!(fake.install_requests().is_empty());
+        }
+    }
+}
+
+#[test]
+fn flow_secrets_fleet_credential_card_requires_approvals_capability() {
+    for supported in [false, true] {
+        let fake = Fake::new().with_consent_provider();
+        let mut catalog = fake.catalog().unwrap();
+        let cingulate = catalog["modules"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|module| module["module_id"] == "cingulate")
+            .unwrap();
+        let provides = cingulate["capabilities"]["provides"]
+            .as_array_mut()
+            .unwrap();
+        provides.push(json!(ENTRY_STATEMENT_CARDS));
+        if supported {
+            provides.push(json!(FLEET_STATEMENT_CARDS));
+        }
+        *fake.cached_catalog.lock().unwrap() = Some(CatalogSnapshot::from_value(catalog).unwrap());
+
+        let f = fixture(fake.clone());
+        let (_, result) = install_with_reference(&f, "credential", "apikey:openai:fleet-work");
+        if supported {
+            assert_eq!(result.unwrap()["state"], "pending");
+            assert_eq!(fake.install_requests().len(), 1);
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.code, "secret_card_unsupported");
+            assert_eq!(
+                error.message,
+                "Approvals can't show fleet statements on install cards yet"
+            );
+            assert_eq!(error.detail, Some(json!({"retryable":false})));
+            assert!(fake.install_requests().is_empty());
+            assert_eq!(fake.calls("secret.revoke_flow_grants").len(), 1);
         }
     }
 }
