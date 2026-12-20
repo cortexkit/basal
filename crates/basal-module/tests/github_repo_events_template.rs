@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const TEMPLATE: &str = "github-repo-events";
+const VERSION: u32 = 3;
 const MANIFEST: &str = include_str!("../../../templates/github-repo-events/manifest.json");
 const SCRIPT: &str = include_str!("../../../templates/github-repo-events/flow.js");
 const GLOBAL_MANIFEST: &str = include_str!("../../../flows/github-events/manifest.json");
@@ -191,7 +192,7 @@ impl Test {
                 )
                 .unwrap();
             assert_eq!(registered["package"], TEMPLATE);
-            let stored = f.module.rt.get_package(TEMPLATE, 2).unwrap();
+            let stored = f.module.rt.get_package(TEMPLATE, VERSION).unwrap();
             assert_eq!(stored["manifest"], MANIFEST);
             assert_eq!(stored["script"], SCRIPT);
             assert_eq!(registered["outcome"], "card_raised");
@@ -202,7 +203,7 @@ impl Test {
             ));
             assert!(consent.undelivered().is_empty(), "the decision was applied");
             let instance = f.module.handle(&agent(OWNER), "flow.instantiate",
-                json!({"template":TEMPLATE,"version":2,"params":{"repo":repo},"expires_in":"365d"})).unwrap();
+                json!({"template":TEMPLATE,"version":VERSION,"params":{"repo":repo},"expires_in":"365d"})).unwrap();
             assert_eq!(instance["agent_id"], OWNER);
             assert_eq!(instance["params"], json!({"repo":repo}));
             instance["flow_id"].as_str().unwrap().into()
@@ -350,11 +351,11 @@ fn plexus_comment_samples_wake_with_the_first_line_and_link() {
     assert_eq!(writes.len(), 2);
     for (write, (line, url)) in writes.iter().zip([
         (
-            "New comment by elliot at 12:02Z: \"I can reproduce this.\"",
+            "Comment by elliot seen at 12:02Z: \"I can reproduce this.\"",
             "https://github.com/fixture-org/lanterns/issues/3#issuecomment-1",
         ),
         (
-            "New comment by mira at 12:03Z: \"Thanks for the fix!\"",
+            "Comment by mira seen at 12:03Z: \"Thanks for the fix!\"",
             "https://github.com/fixture-org/lanterns/pull/7#issuecomment-1",
         ),
     ]) {
@@ -364,6 +365,36 @@ fn plexus_comment_samples_wake_with_the_first_line_and_link() {
             Some(line)
         );
         assert_eq!(write["item"]["links"][1], json!({"kind":"url","url":url}));
+    }
+}
+
+#[test]
+fn comment_timestamps_show_late_arrivals_and_edits() {
+    let t = Test::new(REPO, false);
+    let mut late = sample(ISSUE_SAMPLE);
+    late["comment_created_at"] = json!("2026-08-20T11:50:00Z");
+    late["comment_updated_at"] = late["comment_created_at"].clone();
+    late["observed_at"] = json!("2026-08-20T12:00:00Z");
+    t.run(ISSUE, REPO, late);
+
+    let mut edited = sample(PR_SAMPLE);
+    edited["action"] = json!("edited");
+    edited["comment_created_at"] = json!("2026-08-20T11:50:00Z");
+    // Exactly ten minutes before the second run is not late.
+    edited["comment_updated_at"] = json!("2026-08-20T11:53:03.456+00:00");
+    t.run(PR, REPO, edited);
+
+    let writes = t.writes();
+    assert_eq!(writes.len(), 2);
+    for (write, byline) in writes.iter().zip([
+        "New comment by elliot at 11:50Z (seen 12:02Z): \"I can reproduce this.\"",
+        "Comment edited by mira at 11:53Z: \"Thanks for the fix!\"",
+    ]) {
+        assert_eq!(write["action"], "wake");
+        assert_eq!(
+            write["item"]["body"].as_str().unwrap().lines().nth(1),
+            Some(byline)
+        );
     }
 }
 
@@ -399,7 +430,7 @@ fn bot_comments_and_pushes_are_quiet() {
     assert_eq!(writes[0]["replace_key"], writes[1]["replace_key"]);
     assert_eq!(
         writes[1]["item"]["body"],
-        "- fixture-org/lanterns PR #7 updated at 12:02Z and 12:03Z: \"Fix the lantern timer\"\nNew comment by builder[BOT] at 12:03Z: \"Thanks for the fix!\""
+        "- fixture-org/lanterns PR #7 updated at 12:02Z and 12:03Z: \"Fix the lantern timer\"\nComment by builder[BOT] seen at 12:03Z: \"Thanks for the fix!\""
     );
 }
 
@@ -414,7 +445,7 @@ fn marker_only_excerpt_hides_the_marker_but_keeps_author_and_time() {
     assert_eq!(writes[0]["action"], "wake");
     assert_eq!(
         writes[0]["item"]["body"],
-        "- fixture-org/lanterns Issue #3 new comment observed at 12:02Z. \"The lantern flickers\"\nNew comment by elliot at 12:02Z."
+        "- fixture-org/lanterns Issue #3 new comment observed at 12:02Z. \"The lantern flickers\"\nComment by elliot seen at 12:02Z."
     );
 }
 

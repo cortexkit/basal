@@ -31,7 +31,7 @@ registered and approved, the agent creates an instance:
 ```json
 {
   "template": "github-repo-events",
-  "version": 1,
+  "version": 3,
   "params": { "repo": "owner/name" },
   "expires_in": "365d"
 }
