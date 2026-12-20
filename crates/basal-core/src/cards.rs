@@ -14,6 +14,7 @@ use crate::error::{CoreError, Result};
 use crate::install::{self, InstallError};
 use crate::runtime::Runtime;
 use crate::schedule::SchedulerConfig;
+use crate::secret_install_wait::{self, AnswerPhase};
 
 /// Where a card stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +87,16 @@ pub struct CardRecord {
     pub attempt: Option<i64>,
     /// Stable request identity. Legacy rows acquire one before being resent.
     pub install_id: Option<String>,
+}
+
+pub const WAITING_ON_KEYS: &str = crate::secret_install_wait::WAITING;
+
+pub fn key_decline_reason(reason: &str) -> Option<&str> {
+    matches!(
+        reason,
+        crate::secret_install_wait::ENDED | crate::secret_install_wait::DEADLINE
+    )
+    .then_some(reason)
 }
 
 /// The decision on a card.
@@ -379,7 +390,7 @@ pub enum Filing {
     },
 }
 
-fn table(kind: InstallKind) -> (&'static str, &'static str) {
+pub(crate) fn table(kind: InstallKind) -> (&'static str, &'static str) {
     match kind {
         InstallKind::Flow => ("install_cards", "flow_id"),
         InstallKind::Package => ("package_cards", "package"),
@@ -715,8 +726,7 @@ impl Runtime {
             .map(|statement| statement.expires_at_ms)
             .min();
         let had_statements = !statements.is_empty();
-        let statements = serde_json::to_string(statements)
-            .map_err(|error| CoreError::Invalid(error.to_string()))?;
+        let statements = crate::secret_install_wait::store_statements(statements)?;
         self.store().write(|tx| {
             if !current_attempt(tx, attempt)? {
                 return Ok(false);
@@ -1020,11 +1030,20 @@ impl Runtime {
         path: &basal_host::DecisionPath,
         answer: &InstallAnswer,
     ) -> Result<bool> {
+        self.apply_install_answer(path, answer, AnswerPhase::Person)
+    }
+
+    pub(crate) fn apply_install_answer(
+        &self,
+        path: &basal_host::DecisionPath,
+        answer: &InstallAnswer,
+        phase: AnswerPhase<'_>,
+    ) -> Result<bool> {
         let basal_host::DecisionPath::Consent(provider) = path;
         // Standalone flows and catalog copies both use flow_install. Resolve
         // the retained catalog attempt before trying the standalone table.
         if matches!(answer.kind, InstallKind::Flow | InstallKind::CatalogCopy) {
-            let matched = self.answer_catalog_copy(provider, answer)?;
+            let matched = self.answer_catalog_copy(provider, answer, phase)?;
             if matched || answer.kind == InstallKind::CatalogCopy {
                 return Ok(matched);
             }
@@ -1037,31 +1056,53 @@ impl Runtime {
         let Some(initial) = initial else {
             return Ok(false);
         };
-        let targets =
-            if answer.kind == InstallKind::Flow && answer.choice == InstallChoice::Approved {
-                self.store().read(|conn| {
-                    let attempt = matched_open_attempt(conn, provider, answer, &initial)?;
-                    if let Some((binding, require_presence)) = attempt
-                        && (!require_presence || answer.presence_verified)
-                        && equal_binding(&binding, &initial, answer)?
-                    {
-                        return crate::grant_loss::retirement_lookups(
-                            conn,
-                            &initial.flow_id,
-                            initial.version,
-                        );
-                    }
-                    Ok(Default::default())
-                })?
-            } else {
-                Default::default()
-            };
+        if !phase.applies_to(&initial) {
+            return Ok(true);
+        }
+        let bound_approval = answer.kind == InstallKind::Flow
+            && answer.choice == InstallChoice::Approved
+            && phase.decline_reason().is_none()
+            && self.store().read(|conn| {
+                let Some((binding, require_presence)) =
+                    matched_open_attempt(conn, provider, answer, &initial)?
+                else {
+                    return Ok(false);
+                };
+                Ok((!require_presence || answer.presence_verified)
+                    && equal_binding(&binding, &initial, answer)?)
+            })?;
+        let gate_keys =
+            bound_approval && self.gate_fleet_keys(phase, answer.kind, &initial, answer)?;
+        let targets = if bound_approval && !gate_keys {
+            self.store().read(|conn| {
+                let attempt = matched_open_attempt(conn, provider, answer, &initial)?;
+                if let Some((binding, require_presence)) = attempt
+                    && (!require_presence || answer.presence_verified)
+                    && equal_binding(&binding, &initial, answer)?
+                {
+                    return crate::grant_loss::retirement_lookups(
+                        conn,
+                        &initial.flow_id,
+                        initial.version,
+                    );
+                }
+                Ok(Default::default())
+            })?
+        } else {
+            Default::default()
+        };
         let resolved = crate::grant_loss::resolve_agents(self.catalog(), &targets);
         let (matched, changed, approved) = self.store().write(|tx| {
             let Some(card) = matched_card(tx, provider, answer)? else { return Ok((false, false, false)); };
+            if !phase.applies_to(&card) { return Ok((true, false, false)); }
             let Some((binding, require_presence)) = matched_open_attempt(tx, provider, answer, &card)? else { return Ok((true, false, false)); };
             if !equal_binding(&binding, &card, answer)? {
                 finish_attempt(tx, answer.kind, &card, "refused", Some("binding_mismatch"), now)?;
+                return Ok((true, true, false));
+            }
+            if let Some(reason) = phase.decline_reason() {
+                secret_install_wait::set_reason(tx, answer.kind, &card, reason)?;
+                finish_attempt(tx, answer.kind, &card, "declined", None, now)?;
                 return Ok((true, true, false));
             }
             if answer.choice != InstallChoice::Approved {
@@ -1072,6 +1113,9 @@ impl Runtime {
             if require_presence && !answer.presence_verified {
                 tracing::warn!(target: "consent", elicitation = %answer.elicitation_id, "install answer refused: approval lacks verified presence");
                 return Ok((false, false, false));
+            }
+            if gate_keys && secret_install_wait::enqueue(tx, answer.kind, &card, provider, answer, now)? {
+                return Ok((true, true, false));
             }
             let provenance = (answer.elicitation_id.as_str(), install::ApprovalProvenance::Card);
             match answer.kind {

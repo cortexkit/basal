@@ -54,16 +54,62 @@ impl VersionStatus {
 
 fn flow_status(conn: &Connection, flow: &str, version: Option<u32>) -> Result<Option<Value>> {
     let stored = conn.query_row(
-        "SELECT i.code_hash,i.state,i.approval_kind,i.approval_rule,c.state,c.rejected_reason,i.revoked_at IS NOT NULL
+        "SELECT i.code_hash,i.state,i.approval_kind,i.approval_rule,c.state,c.rejected_reason,i.revoked_at IS NOT NULL,c.disposition
          FROM installs i JOIN flows f USING(flow_id) LEFT JOIN install_cards c USING(flow_id,version)
          WHERE i.flow_id=?1 AND (?2 IS NULL OR i.version=?2)
          ORDER BY (i.revoked_at IS NULL AND i.version IS f.approved_version) DESC,i.version DESC LIMIT 1",
         params![flow, version],
-        |row| Ok((VersionStatus::read(row)?, row.get(6)?)),
+        |row| Ok((VersionStatus::read(row)?, row.get(6)?, row.get::<_,Option<String>>(7)?)),
     ).optional()?;
     stored
-        .map(|(status, revoked)| status.reply(revoked, false))
+        .map(|(status, revoked, disposition)| {
+            let reason = status.rejected_reason.clone();
+            let mut reply = status.reply(revoked, false)?;
+            if reply["state"] == "pending"
+                && disposition.as_deref() == Some(crate::cards::WAITING_ON_KEYS)
+            {
+                reply["waiting_on"] = json!("keys");
+            }
+            if reply["state"] == "declined"
+                && let Some(reason) = reason.as_deref().and_then(crate::cards::key_decline_reason)
+            {
+                reply["reason"] = json!(reason);
+            }
+            Ok(reply)
+        })
         .transpose()
+}
+
+fn catalog_key_status(
+    conn: &Connection,
+    flow: &str,
+    version: Option<u32>,
+) -> Result<Option<Value>> {
+    let card = conn.query_row(
+        "SELECT a.code_hash,a.state,a.disposition,a.rejected_reason FROM catalog_copy_cards a
+         JOIN catalog_copies c USING(flow_id)
+         WHERE a.flow_id=?1 AND (?2 IS NULL OR a.version=?2) AND a.intent_seq=c.intent_seq AND c.intent='on'
+         ORDER BY a.created_at DESC,a.version DESC,a.attempt DESC LIMIT 1",
+        params![flow, version],
+        |r| Ok((r.get::<_,Vec<u8>>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?)),
+    ).optional()?;
+    let Some((hash, state, disposition, reason)) = card else {
+        return Ok(None);
+    };
+    let hash = crate::ids::hex(&crate::model::digest(hash)?);
+    if state == "pending" && disposition.as_deref() == Some(crate::cards::WAITING_ON_KEYS) {
+        return Ok(Some(
+            json!({"state":"pending","waiting_on":"keys","code_hash":hash}),
+        ));
+    }
+    if state == "declined"
+        && let Some(reason) = reason.as_deref().and_then(crate::cards::key_decline_reason)
+    {
+        return Ok(Some(
+            json!({"state":"declined","reason":reason,"code_hash":hash}),
+        ));
+    }
+    Ok(None)
 }
 
 fn package_status(
@@ -133,10 +179,13 @@ fn status(conn: &Connection, flow: &str, version: Option<u32>) -> Result<Option<
     match package {
         Some(Some(package)) => match instance_version(conn, flow, version)? {
             Some((version, revoked)) => package_status(conn, &package, Some(version), revoked),
-            None => Ok(None),
+            None => catalog_key_status(conn, flow, version),
         },
         Some(None) => flow_status(conn, flow, version),
-        None => package_status(conn, flow, version, false),
+        None => match catalog_key_status(conn, flow, version)? {
+            Some(status) => Ok(Some(status)),
+            None => package_status(conn, flow, version, false),
+        },
     }
 }
 

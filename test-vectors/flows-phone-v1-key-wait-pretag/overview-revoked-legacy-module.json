@@ -1,0 +1,36 @@
+{
+  "request": {
+    "method": "flow.overview",
+    "params": {}
+  },
+  "response": {
+    "result": {
+      "as_of_ms": 1777593600000,
+      "flows": [
+        {
+          "audience": null,
+          "disabled": null,
+          "flow_id": "revoked-legacy_0c427ec7aab89ed4",
+          "last_run": null,
+          "made_by": {
+            "kind": "module",
+            "module": "magic-context"
+          },
+          "managed_by": {
+            "kind": "module",
+            "module": "magic-context"
+          },
+          "owner": "agent_phone_owner",
+          "params": {},
+          "purpose": null,
+          "state": "pending_approval",
+          "title": "revoked-legacy_0c427ec7aab89ed4",
+          "trigger": null,
+          "version": null
+        }
+      ],
+      "removed_count": 0,
+      "removed_next_cursor": null
+    }
+  }
+}

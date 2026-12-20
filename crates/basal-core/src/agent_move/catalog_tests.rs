@@ -98,7 +98,10 @@ fn filed(rt: &Runtime, id: &str, choice: InstallChoice, statements: bool) -> Ins
 }
 
 fn answer(rt: &Runtime, answer: &InstallAnswer) {
-    assert!(rt.answer_catalog_copy(PROVIDER, answer).unwrap());
+    assert!(
+        rt.answer_install_on(&basal_host::DecisionPath::Consent(PROVIDER.into()), answer)
+            .unwrap()
+    );
 }
 
 fn approve(rt: &Runtime, generation: i64, statements: bool) {

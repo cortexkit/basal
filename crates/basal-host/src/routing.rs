@@ -212,6 +212,15 @@ impl Host for ModuleOpsHost {
         self.transport
             .management("claustrum", "secret.revoke_flow_grants", params)
     }
+    fn supports_flow_install_status(&self) -> Result<bool, WireError> {
+        crate::flow_install_keys::supported(self.transport.as_ref())
+    }
+    fn flow_install_key_status(
+        &self,
+        identity: &crate::flow_install_keys::Identity,
+    ) -> Result<crate::flow_install_keys::Status, WireError> {
+        crate::flow_install_keys::read(self.transport.as_ref(), identity)
+    }
     fn secret_use(
         &self,
         request: &CallRequest,
@@ -404,6 +413,15 @@ impl Host for RoutingHost {
 
     fn secret_revoke(&self, params: serde_json::Value) -> Result<serde_json::Value, WireError> {
         self.ops.secret_revoke(params)
+    }
+    fn supports_flow_install_status(&self) -> Result<bool, WireError> {
+        self.ops.supports_flow_install_status()
+    }
+    fn flow_install_key_status(
+        &self,
+        identity: &crate::flow_install_keys::Identity,
+    ) -> Result<crate::flow_install_keys::Status, WireError> {
+        self.ops.flow_install_key_status(identity)
     }
     fn scope_describe(
         &self,

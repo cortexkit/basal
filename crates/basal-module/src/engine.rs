@@ -398,6 +398,7 @@ impl Engine {
         inner.rt.poll_lost_grants().map_err(fatal)?;
         // Moved flows waiting for local approval.
         inner.rt.check_due_moved_flows().map_err(fatal)?;
+        inner.rt.poll_flow_install_keys().map_err(fatal)?;
         inner.rt.drain_secret_revocations().map_err(fatal)?;
         inner.rt.drain_event_backlog().map_err(fatal)?;
         let tick = inner.scheduler.tick().map_err(fatal)?;

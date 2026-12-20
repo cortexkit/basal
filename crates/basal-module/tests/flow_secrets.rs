@@ -105,7 +105,12 @@ impl<T: Transport> Transport for BoundVault<T> {
         let request_id = format!("request-{key}");
         let mut statement = if matches!(
             params["credential"].as_str(),
-            Some("apikey:openai:work" | "apikey:openai:missing" | "apikey:openai:fleet-work")
+            Some(
+                "apikey:openai:work"
+                    | "apikey:openai:missing"
+                    | "apikey:openai:fleet-work"
+                    | "apikey:openai:fleet-second"
+            )
         ) {
             json!({"v":"ck-secret-flow-credential-statement/v1",
                 "credential":{"id":params["credential"],"name":params["name"],"incarnation":"fixture"},
@@ -125,7 +130,10 @@ impl<T: Transport> Transport for BoundVault<T> {
         if params["credential"] == "apikey:openai:missing" {
             statement.as_object_mut().unwrap().remove("member_id");
         }
-        if params["credential"] == "apikey:openai:fleet-work" {
+        if matches!(
+            params["credential"].as_str(),
+            Some("apikey:openai:fleet-work" | "apikey:openai:fleet-second")
+        ) {
             statement["v"] = json!("ck-secret-flow-credential-statement/v2");
             statement["mode"] = json!("fleet");
         }
@@ -523,6 +531,9 @@ fn flow_secrets_fleet_credential_card_requires_approvals_capability() {
         }
     }
 }
+
+#[path = "support/flow_install_key_wait.rs"]
+mod key_wait;
 
 #[test]
 fn flow_secrets_install_forwards_vault_refusal_diagnostics() {

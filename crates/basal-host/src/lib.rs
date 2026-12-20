@@ -33,6 +33,7 @@ pub mod core_host;
 pub mod core_identity;
 pub mod door;
 pub mod flow_grant;
+pub mod flow_install_keys;
 pub mod flow_refusal;
 pub mod flow_scope;
 pub mod identity_watch;
@@ -517,6 +518,17 @@ pub trait Host: Send + Sync {
     ) -> Result<serde_json::Value, transport::WireError> {
         Err(transport::WireError::NeverSent(
             "vault cleanup unavailable".into(),
+        ))
+    }
+    fn supports_flow_install_status(&self) -> Result<bool, transport::WireError> {
+        Ok(false)
+    }
+    fn flow_install_key_status(
+        &self,
+        _identity: &flow_install_keys::Identity,
+    ) -> Result<flow_install_keys::Status, transport::WireError> {
+        Err(transport::WireError::NeverSent(
+            "vault install status unavailable".into(),
         ))
     }
     /// Release only to the parent-side HTTP implementation, never to a worker.
