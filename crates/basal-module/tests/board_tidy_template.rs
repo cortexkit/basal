@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 const MANIFEST: &str = include_str!("../../../templates/board-tidy/manifest.json");
 const SCRIPT: &str = include_str!("../../../templates/board-tidy/flow.js");
-const VERSION: u32 = 7;
+const VERSION: u32 = 9;
 const V1_MANIFEST: &str = include_str!("fixtures/board-tidy-v1/manifest.json");
 const V1_SCRIPT: &str = include_str!("fixtures/board-tidy-v1/flow.js");
 const LEGACY_MANIFEST: &str = include_str!("../../../flows/board-hygiene/manifest.json");
@@ -708,7 +708,13 @@ fn item_wait_unresolved_nudges_at_the_effective_eta() {
         Some(NOW),
     );
     blocked["eta_source"] = json!("wait_unresolved");
-    let mut t = Test::new(vec![board(OWNER, vec![lane("Work", vec![blocked])])]);
+    // Keep an active item in the lane so the all-waiting reminder does not
+    // overlap with the unresolved item's ETA boundary.
+    let active = item("in-progress", "active", NOW - MIN);
+    let mut t = Test::new(vec![board(
+        OWNER,
+        vec![lane("Work", vec![blocked, active])],
+    )]);
 
     assert!(t.run(NOW - 1).is_empty());
     let writes = t.run(NOW);
@@ -725,7 +731,7 @@ fn item_wait_unresolved_nudges_at_the_effective_eta() {
 #[test]
 fn item_wait_other_eta_sources_still_do_not_nudge() {
     let since = NOW - 7 * HOUR;
-    let items = [None, Some("wait"), Some("manual")]
+    let mut items: Vec<_> = [None, Some("wait"), Some("manual")]
         .into_iter()
         .map(|source| {
             let mut blocked = waiting(
@@ -740,13 +746,15 @@ fn item_wait_other_eta_sources_still_do_not_nudge() {
             blocked
         })
         .collect();
+    // This test checks item reminders, not lanes where every item waits.
+    items.push(item("in-progress", "active", NOW - MIN));
     let mut t = Test::new(vec![board(OWNER, vec![lane("Work", items)])]);
 
     assert!(t.run(NOW).is_empty());
 }
 
 #[test]
-fn board_wait_root_sample_nudges_removed_and_unresolved_only() {
+fn board_wait_root_sample_nudges_removed_unresolved_and_overdue_items() {
     // The fixture is pinned byte for byte to the published prefrontal reply.
     assert_eq!(
         format!("{:x}", Sha256::digest(WAIT_ROOT_REPLY.as_bytes())),
@@ -756,8 +764,8 @@ fn board_wait_root_sample_nudges_removed_and_unresolved_only() {
     assert_eq!(reply["agentId"], WAIT_ROOT_AGENT);
     let items = reply["laneBlocks"][0]["items"].as_array().unwrap();
     assert_eq!(items.len(), 5);
-    // board-tidy v5 does not read `wait.root`; the sample carries it on both
-    // pending chains, so reaching a verdict below proves it decodes past it.
+    // Both pending chains carry `wait.root`; the reminder still names the
+    // directly referenced item and owner, not the root of the chain.
     assert!(items[0]["wait"]["root"].is_object());
     assert!(items[1]["wait"]["root"].is_object());
     // The published reply is the single-board form; the harness answers the
@@ -772,7 +780,7 @@ fn board_wait_root_sample_nudges_removed_and_unresolved_only() {
     let now = 1_700_021_600_000u64;
     let writes = t.run(now);
     assert_eq!(t.result["boards_scanned"], 1);
-    assert_eq!(writes.len(), 2, "{writes:#?}");
+    assert_eq!(writes.len(), 3, "{writes:#?}");
     assert!(
         writes.iter().all(|write| write["action"] == "wake"),
         "{writes:#?}"
@@ -792,9 +800,21 @@ fn board_wait_root_sample_nudges_removed_and_unresolved_only() {
         body.contains("waits on item:ag_root_leaf/it_0000000000000099, which can't be found; check with its owner or re-point the wait"),
         "{body}"
     );
-    // The two `item:` chains stay pending (`eta_source: "wait"`) and the
-    // external wait carries no ETA yet, so neither rule may mention them:
-    // exactly these two digests were sent.
+    // Past-due pending item chains get their own digest without changing how
+    // ended and unresolved waits are classified. The external wait has no ETA
+    // and appears in none of the three exact item lists.
+    let overdue = digest(&writes, "item_wait_overdue");
+    assert_eq!(
+        item_ids(overdue),
+        ["it_0000000000000001", "it_0000000000000002"]
+    );
+    for (entry, expected) in overdue["data"]["entries"].as_array().unwrap().iter().zip([
+        "item:ag_root_bridge/it_0000000000000006",
+        "item:ag_root_bridge/it_0000000000000007",
+    ]) {
+        assert_eq!(entry["ref"], expected);
+        assert_eq!(entry["target_agent_id"], "ag_root_bridge");
+    }
 }
 
 #[test]

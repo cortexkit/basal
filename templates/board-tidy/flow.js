@@ -1,7 +1,7 @@
 const MINUTE = 60 * 1000;
 const HOUR = 60 * MINUTE;
 const RULES = ['wait_ended', 'eta_passed', 'stale_wait', 'stale_pending', 'idle_pending', 'stale_active',
-  'lane_done', 'unreviewed_delivery', 'unsettled_merged'];
+  'lane_done', 'unreviewed_delivery', 'unsettled_merged', 'pushed_back', 'item_wait_overdue', 'stale_lane'];
 // Entry rules within the shared ETA digest, not separate lists.
 const MISSING_WAIT_ITEM = 'missing_wait_item';
 const ITEM_WAIT_NO_ETA = 'item_wait_no_eta';
@@ -9,7 +9,21 @@ const REPEAT_CLOCKS = {
   wait_ended: {field: 'wait_ended_wake_ms', interval: 2 * HOUR},
   eta_passed: {field: 'item_wait_wake_ms', interval: 2 * HOUR},
   stale_pending: {field: 'stale_pending_wake_ms', interval: 24 * HOUR},
+  pushed_back: {field: 'pushed_back_wake_ms', interval: 24 * HOUR},
+  item_wait_overdue: {field: 'item_wait_overdue_wake_ms', interval: 24 * HOUR},
+  stale_lane: {field: 'stale_lane_wake_ms', interval: 24 * HOUR},
 };
+// An item whose date was pushed back this many times needs a decision, not
+// another date. Core counts each write that moves a stored date later.
+const PUSHBACK_DECISION_AFTER = 3;
+// Core gives a wait on an undated item six hours before calling the item late;
+// the waiter's own reminder starts at the same point.
+const ITEM_NO_ETA_AFTER = 6 * HOUR;
+// A lane's status line unchanged this long is stale. The board does not record
+// when a status line changed, so this flow remembers when it first saw each
+// lane's current status text; a reset memory restarts every lane's clock.
+const STALE_LANE_AFTER = 3 * 24 * HOUR;
+const LANE_STATUS_KEY = 'lane_status_seen';
 // A merged delivery nudges its owner once it has been seen merged and
 // unsettled for this long, counted from the first run that saw it merged:
 // core does not report when the merge happened.
@@ -132,6 +146,61 @@ function removedWaitTarget(item) {
   return item?.wait?.ref_end === 'removed';
 }
 
+// Core flags a pending ask wait whose ask the owner's ask tool won't show (filed
+// by another session or agent). The owner can't follow it up, so it counts as
+// ended from the moment the wait began.
+function unreadableAsk(item) {
+  return item?.wait?.ref_unreadable === true && item.wait.ref_state !== 'terminal' &&
+    typeof item.wait.ref === 'string' && item.wait.ref.startsWith('ask:');
+}
+
+// When an item's wait ended: the ref's end, or the wait's start for an ask the
+// owner can't read.
+function waitEndedAt(item) {
+  const wait = item?.wait;
+  if (wait?.ref_state === 'terminal' && Number.isFinite(wait.ref_terminal_at_ms)) return wait.ref_terminal_at_ms;
+  return unreadableAsk(item) && Number.isFinite(wait.since_ms) ? wait.since_ms : undefined;
+}
+
+function needsDecision(item) {
+  return (item?.state === 'pending' || item?.state === 'active') &&
+    Number.isInteger(item.eta_pushback_count) && item.eta_pushback_count >= PUSHBACK_DECISION_AFTER;
+}
+
+// The owner of another agent's item named by a wait ref, or undefined.
+function otherItemOwner(ref, agent) {
+  const match = typeof ref === 'string' ? /^item:([^/]+)\/(.+)$/.exec(ref) : null;
+  return match && match[1] !== agent ? match[1] : undefined;
+}
+
+// When a still-open wait on another agent's item became overdue: the item has
+// no date (six hours into the wait) or its date passed. Undefined otherwise.
+function itemWaitOverdueSince(item, agent, now) {
+  const wait = item?.wait;
+  if (item?.state !== 'blocked' || wait?.ref_state !== 'pending' || wait.declined_by != null ||
+      otherItemOwner(wait.ref, agent) === undefined) return undefined;
+  const target = wait.target_item;
+  if (target && typeof target === 'object') {
+    if (target.state === 'done') return undefined;
+    if (Number.isFinite(target.eta_ms)) return target.eta_ms <= now ? target.eta_ms : undefined;
+    return Number.isFinite(wait.since_ms) ? wait.since_ms + ITEM_NO_ETA_AFTER : undefined;
+  }
+  // A target on another machine's board carries no target_item; its date
+  // reaches this item as a wait-derived ETA.
+  if (!Number.isFinite(item.eta_ms)) return undefined;
+  if (item.eta_source === 'wait_item_no_eta') return item.eta_ms;
+  return item.eta_source === 'wait' && item.eta_ms <= now ? item.eta_ms : undefined;
+}
+
+function fnv(text) {
+  let hash = 0x811c9dc5;
+  for (const ch of text) {
+    hash ^= ch.codePointAt(0);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, '0');
+}
+
 // board.waits_on_me routes overdue peer waits to the peer. Resolved item waits
 // follow the target item's ETA; ref-less waits and terminal or declined peer
 // waits leave the next step to the waiting owner.
@@ -174,8 +243,19 @@ function etaTime(now, eta) {
 function itemCondition(rule, item, since, now) {
   if (rule === 'wait_ended') {
     const ref = shortText(item.wait?.ref ?? item.wait?.on ?? 'its wait');
+    if (unreadableAsk(item)) return `waits on ${ref}, an ask you can't open, so it will never end for you (waiting ${span(now, since)})`;
     return removedWaitTarget(item) ? `the item it waits on (${ref}) was removed ${age(now, since)}` :
       `wait on ${ref} ended ${age(now, since)}`;
+  }
+  if (rule === 'pushed_back') {
+    const due = Number.isFinite(item.eta_ms) ? `, due ${etaTime(now, item.eta_ms)}` : ', no date';
+    return `date pushed back ${item.eta_pushback_count} times (${item.state}${due})`;
+  }
+  if (rule === 'item_wait_overdue') {
+    const target = item.wait.target_item;
+    const late = (target && !Number.isFinite(target.eta_ms)) || item.eta_source === 'wait_item_no_eta' ?
+      'has no ETA' : `ETA passed ${etaTime(now, since)}`;
+    return `waits on ${shortText(item.wait.ref)} (${otherItemOwner(item.wait.ref)}), which ${late}`;
   }
   if (rule === 'eta_passed') {
     return unresolvedItemWait(item) ?
@@ -201,10 +281,28 @@ function startPlanned(target) {
 function digestInstruction(rule, entries) {
   if (rule === 'wait_ended') {
     const endedAction = 'Mark each item done, make it active, or point it at what you wait for now.';
-    if (!entries.some(({item}) => removedWaitTarget(item))) return endedAction;
+    const unreadable = entries.some(({item}) => unreadableAsk(item)) ?
+      ' For a wait on an ask you can\'t open: file your own ask if you still need the answer, or point the item at what you wait for now, or mark it done.' : '';
+    if (!entries.some(({item}) => removedWaitTarget(item))) return endedAction + unreadable;
     const removedAction = 'Re-point the wait at what you now wait for, or mark the item done if it no longer needs it.';
-    return entries.every(({item}) => removedWaitTarget(item)) ? removedAction :
-      `For ended waits: ${endedAction} For waits on removed items: ${removedAction}`;
+    return (entries.every(({item}) => removedWaitTarget(item)) ? removedAction :
+      `For ended waits: ${endedAction} For waits on removed items: ${removedAction}`) + unreadable;
+  }
+  if (rule === 'pushed_back') {
+    return 'Decide each item now: mark it done, block it on the named thing it waits for, or remove it. A new date doesn\'t clear this reminder; it repeats daily until one of those happens.';
+  }
+  if (rule === 'item_wait_overdue') {
+    const instructions = [];
+    if (entries.some(({item}) => item)) {
+      instructions.push('For your waits on other agents\' items: ask the owner when it will be done if you still need it, or point your item at something else, or mark it done.');
+    }
+    if (entries.some(({peer}) => peer)) {
+      instructions.push('For your items that other agents wait on: set a new ETA, or decline the wait with the ref shown.');
+    }
+    return instructions.join(' ');
+  }
+  if (rule === 'stale_lane') {
+    return 'Update each lane\'s status line to say where its work stands, or retire the lane if nothing in it is still yours to do.';
   }
   if (rule === 'eta_passed') {
     const directWaits = entries.some(({peer, missingItemId}) => peer && missingItemId === undefined && !itemWaitNeedsEta(peer));
@@ -279,7 +377,8 @@ function workEntry(rule, agent, work, since, now) {
   return bounded({title: `Merged, not settled: ${text}`, body, data}, 3600, 7000);
 }
 
-function entry(rule, agent, lane, item, since, now) {
+// `stale` describes why a lane is stale, for the stale_lane rule only.
+function entry(rule, agent, lane, item, since, now, stale) {
   const data = {kind: 'board_nudge', rule, agent_id: agent, lane_id: lane.id,
     lane_title: lane.title, since_ms: since};
   if (item) {
@@ -300,6 +399,18 @@ function entry(rule, agent, lane, item, since, now) {
     }
     if (item.wait?.ref !== undefined) data.ref = item.wait.ref;
     if (item.wait?.ref_terminal_at_ms !== undefined) data.ref_terminal_at_ms = item.wait.ref_terminal_at_ms;
+    if (rule === 'wait_ended' && unreadableAsk(item)) data.ref_unreadable = true;
+    if (rule === 'item_wait_overdue') {
+      data.target_agent_id = otherItemOwner(item.wait.ref);
+      if (Number.isFinite(item.wait.target_item?.eta_ms)) data.target_eta_ms = item.wait.target_item.eta_ms;
+    }
+  }
+  if (stale) {
+    data.status = lane.status;
+    data.reasons = stale.reasons;
+    if (stale.reasons.includes('status_unchanged')) data.status_seen_since_ms = stale.statusSince;
+    data.open_count = stale.open;
+    data.waiting_count = stale.waiting;
   }
   const text = cut(item?.text ?? lane.title, 600);
   let title;
@@ -313,21 +424,49 @@ function entry(rule, agent, lane, item, since, now) {
     title = `Wait unchanged: ${text}`;
   } else if (rule === 'stale_active') {
     title = `Active item unchanged: ${text}`;
+  } else if (rule === 'pushed_back') {
+    title = `Date pushed back ${item.eta_pushback_count} times: ${text}`;
+  } else if (rule === 'item_wait_overdue') {
+    title = `Waits on a late or undated item: ${text}`;
+  } else if (rule === 'stale_lane') {
+    title = `Stale lane: ${text}`;
   } else {
     title = `Lane complete: ${text}`;
   }
   const laneTitle = shortText(lane.title ?? lane.id);
-  const pushbacks = data.eta_pushback_count === undefined ? '' : `, date pushed back ${data.eta_pushback_count} times`;
-  const condition = item ? itemCondition(rule, item, since, now) + pushbacks : `all items done ${age(now, since)}`;
-  const body = rule === 'lane_done' ?
+  const pushbacks = data.eta_pushback_count === undefined || rule === 'pushed_back' ? '' :
+    `, date pushed back ${data.eta_pushback_count} times`;
+  const condition = item ? itemCondition(rule, item, since, now) + pushbacks :
+    stale ? staleLaneCondition(lane, stale, now) : `all items done ${age(now, since)}`;
+  const body = !item ?
     `- ${JSON.stringify(laneTitle)}: ${condition}` :
     `- ${JSON.stringify(laneTitle)}: ${JSON.stringify(shortText(item?.text ?? lane.title ?? lane.id))} (${item.id}): ${condition}`;
   return bounded({title, body, data}, 3600, 7000);
 }
 
-function peerEntry({peer, missingItemId, since}, now) {
+function staleLaneCondition(lane, stale, now) {
+  const parts = [];
+  if (stale.reasons.includes('status_unchanged')) {
+    parts.push(`status line ${JSON.stringify(shortText(lane.status))} unchanged for ${span(now, stale.statusSince)}`);
+  }
+  if (stale.reasons.includes('all_waiting')) {
+    parts.push(`all ${stale.open} open items wait on others`);
+  }
+  return parts.join('; ');
+}
+
+function peerEntry({peer, missingItemId, since}, now, rule) {
   const {agent_id, lane_title, item_id, text, wait_ref} = peer;
   const waiter = typeof peer.name === 'string' && peer.name !== '' ? peer.name : agent_id;
+  if (rule === 'item_wait_overdue') {
+    const body = `- ${JSON.stringify(shortText(lane_title))}: ${JSON.stringify(shortText(text))} (${item_id}): ` +
+      `${waiter} waits on your item (${wait_ref}), whose ETA passed ${etaTime(now, since)}. ` +
+      `set a new ETA, or decline with ref item:${agent_id}/${item_id}`;
+    const data = {kind: 'board_nudge', rule, agent_id, lane_title, item_id, item_text: text,
+      since_ms: since, eta_ms: since, ref: wait_ref, waiter_name: waiter};
+    return bounded({title: `Another agent waits on your late item: ${cut(text, 600)}`,
+      body, data}, 3600, 7000);
+  }
   const missing = missingItemId !== undefined;
   const noEta = itemWaitNeedsEta(peer);
   const condition = noEta ?
@@ -350,7 +489,7 @@ function contentFingerprint(rule, entries) {
   // wording, without changing its membership or re-waking the agent.
   // Likewise, replace old reminders that told planned items to set a new date.
   const rewordPlanned = rule === 'eta_passed' || rule === 'stale_pending';
-  const parts = entries.map(({member, lane, item, work, peer, missingItemId, since}) => peer ?
+  const parts = entries.map(({member, lane, item, work, peer, missingItemId, since, stale}) => peer ?
     JSON.stringify([member, peer.name ?? null, peer.lane_title, peer.text, peer.wait_ref, since,
       ...(itemWaitNeedsEta(peer) ? [ITEM_WAIT_NO_ETA, peer.lane_id] :
         missingItemId === undefined ? [] : [MISSING_WAIT_ITEM])]) : work ?
@@ -360,14 +499,12 @@ function contentFingerprint(rule, entries) {
       item?.eta_ms ?? null, item?.wait?.ref ?? null, since,
       ...(Number.isInteger(item?.eta_pushback_count) && item.eta_pushback_count > 0 ? [item.eta_pushback_count] : []),
       ...(rewordPlanned && item?.state === 'pending' ? ['start_or_block'] : []),
-      ...(rule === 'wait_ended' && removedWaitTarget(item) ? ['removed_target'] : [])]));
+      ...(rule === 'wait_ended' && removedWaitTarget(item) ? ['removed_target'] : []),
+      ...(rule === 'wait_ended' && unreadableAsk(item) ? ['unreadable_ask'] : []),
+      ...(rule === 'item_wait_overdue' ? [item.wait?.target_item?.eta_ms ?? null, item.eta_source ?? null] : []),
+      ...(stale ? [lane.status ?? null, stale.reasons, stale.statusSince, stale.open, stale.waiting] : [])]));
   parts.sort();
-  let hash = 0x811c9dc5;
-  for (const ch of parts.join('\n')) {
-    hash ^= ch.codePointAt(0);
-    hash = Math.imul(hash, 0x01000193) >>> 0;
-  }
-  return hash.toString(16).padStart(8, '0');
+  return fnv(parts.join('\n'));
 }
 
 function digest(agent, rule, entries, now) {
@@ -381,6 +518,9 @@ function digest(agent, rule, entries, now) {
     rule === 'stale_pending' ? `${count} planned ${noun} idle with no ETA.` :
     rule === 'idle_pending' ? `${count} planned ${noun} untouched for a day.` :
     rule === 'stale_active' ? `${count} stale active ${noun}.` :
+    rule === 'pushed_back' ? `${count} ${noun} pushed back ${PUSHBACK_DECISION_AFTER} or more times ${count === 1 ? 'needs' : 'need'} a decision.` :
+    rule === 'item_wait_overdue' ? `${count} ${count === 1 ? 'wait' : 'waits'} on late or undated items between you and other agents.` :
+    rule === 'stale_lane' ? `${count} stale ${count === 1 ? 'lane' : 'lanes'}.` :
     rule === 'unsettled_merged' ? `${count} merged ${count === 1 ? 'delivery is' : 'deliveries are'} waiting to be settled.` :
     review ? `${count} ${count === 1 ? 'delivery is' : 'deliveries are'} waiting for review.` :
     `${count} completed board ${count === 1 ? 'lane' : 'lanes'}.`;
@@ -401,9 +541,9 @@ function digest(agent, rule, entries, now) {
     (a.member < b.member ? -1 : a.member > b.member ? 1 : 0));
   for (const candidate of entries) {
     if (review && lines.length === UNREVIEWED_DELIVERIES_SHOWN) break;
-    const next = candidate.peer ? peerEntry(candidate, now) :
+    const next = candidate.peer ? peerEntry(candidate, now, rule) :
       candidate.work ? workEntry(rule, candidate.agent, candidate.work, candidate.since, now) :
-      entry(rule, candidate.agent, candidate.lane, candidate.item, candidate.since, now);
+      entry(rule, candidate.agent, candidate.lane, candidate.item, candidate.since, now, candidate.stale);
     const remaining = count - lines.length - 1;
     const suffix = remaining ? `\n${moreLine(remaining)}` : '';
     const separator = 1;
@@ -542,12 +682,12 @@ async function run() {
     }
   }
 
-  function collect(rule, since, {lane, item, work, peer, missingItemId}) {
+  function collect(rule, since, {lane, item, work, peer, missingItemId, stale}) {
     if (!groups.has(rule)) groups.set(rule, new Map());
     const member = JSON.stringify([peer?.agent_id ?? agent, peer?.item_id ?? work?.item_id ?? item?.id ?? lane.id]);
     // Delay rendering until the group's complete membership fits in KV (64 KiB).
     // digest() renders candidates only until the first one exceeds its size limits.
-    groups.get(rule).set(member, {agent, lane, item, work, peer, missingItemId, since, member});
+    groups.get(rule).set(member, {agent, lane, item, work, peer, missingItemId, stale, since, member});
   }
 
   function check(rule, lane, item, condition, since, firstDelay) {
@@ -558,6 +698,26 @@ async function run() {
   // An active item untouched this long, while its owner has been working,
   // is probably stalled.
   const STALE_ACTIVE_AFTER = 3 * HOUR;
+  // When this flow first saw each live lane's current status text: [lane id,
+  // status hash, first-seen ms]. Lanes missing from the board (retired or
+  // removed) are forgotten. An unreadable board leaves the memory alone.
+  const statusBefore = new Map();
+  let storedStatus;
+  const statusSeen = own?.board == null ? null : new Map();
+  if (statusSeen !== null) {
+    storedStatus = await kv.get(LANE_STATUS_KEY);
+    for (const kept of Array.isArray(storedStatus) ? storedStatus : []) {
+      if (Array.isArray(kept) && typeof kept[0] === 'string' && typeof kept[1] === 'string' &&
+          Number.isFinite(kept[2])) statusBefore.set(kept[0], kept);
+    }
+  }
+  function laneStatusSeen(id, status) {
+    const hash = fnv(status);
+    const kept = statusBefore.get(id);
+    const since = kept && kept[1] === hash ? kept[2] : now;
+    statusSeen?.set(id, [id, hash, since]);
+    return since;
+  }
   {
     const staleCandidate = lanes.some(lane => lane.items.some(item =>
       item.state === 'active' && Number.isFinite(item.changed_at_ms) && now - item.changed_at_ms >= STALE_ACTIVE_AFTER));
@@ -579,26 +739,34 @@ async function run() {
       if (lane.status === 'retired') continue;
       for (const item of lane.items) {
         // An open ask already reaches the person and owns the wait's timing;
-        // no overdue or stale-item reminder can help its blocked owner.
-        if (item.state === 'blocked' && item.wait?.ref_state !== 'terminal' &&
+        // no overdue or stale-item reminder can help its blocked owner. An ask
+        // the owner can't open is the exception: it counts as an ended wait.
+        if (item.state === 'blocked' && item.wait?.ref_state !== 'terminal' && !unreadableAsk(item) &&
             typeof item.wait?.ref === 'string' && item.wait.ref.startsWith('ask:')) continue;
         // An item still blocked on a wait that has ended is the owner's to move,
         // even when it changed after the end or the wait was set on something
         // already finished. The 30 minutes count from the later of the end and
         // the item's last change, so an owner mid-update isn't nudged.
-        const terminal = item.wait?.ref_terminal_at_ms;
+        const terminal = waitEndedAt(item);
         check('wait_ended', lane, item,
-          item.state === 'blocked' && item.wait?.ref_state === 'terminal' &&
-            Number.isFinite(terminal) &&
+          item.state === 'blocked' && Number.isFinite(terminal) &&
             now >= Math.max(terminal, Number.isFinite(item.changed_at_ms) ? item.changed_at_ms : terminal) + 30 * MINUTE,
           terminal, 0);
         // A wait-derived date belongs to the target, and wait_ended covers
         // terminal item waits. If the target cannot be found, the effective ETA
         // instead limits how long the owner should wait before checking the ref.
+        // An item whose date was pushed back too often gets the decision
+        // reminder instead, which a new date doesn't clear.
         check('eta_passed', lane, item,
-          item.state !== 'done' && Number.isFinite(item.eta_ms) &&
+          item.state !== 'done' && Number.isFinite(item.eta_ms) && !needsDecision(item) &&
             item.eta_source !== 'wait' && (unresolvedItemWait(item) || !etaBelongsToWait(item.wait)),
           item.eta_ms, 0);
+        const pushedSince = Number.isFinite(item.changed_at_ms) ? item.changed_at_ms : lane.updated_at_ms;
+        check('pushed_back', lane, item, needsDecision(item) && Number.isFinite(pushedSince), pushedSince, 0);
+        // A wait on another agent's item is checked on that item's board too;
+        // this side asks the waiter to confirm the wait still holds.
+        const overdueSince = itemWaitOverdueSince(item, agent, now);
+        check('item_wait_overdue', lane, item, overdueSince !== undefined, overdueSince, 0);
         // A blocked item whose wait has not changed for a day, with no ETA to
         // bound it, may be waiting on something that went silent (a worker that
         // never finished, a peer that never answered). Ended or declined waits
@@ -636,16 +804,45 @@ async function run() {
           item.changed_at_ms, STALE_ACTIVE_AFTER);
       }
       const newest = Math.max(...lane.items.map(item => item.changed_at_ms ?? lane.updated_at_ms));
-      check('lane_done', lane, null,
-        lane.items.length > 0 && lane.items.every(item => item.state === 'done') && Number.isFinite(newest),
-        newest, 30 * MINUTE);
+      const allDone = lane.items.length > 0 && lane.items.every(item => item.state === 'done');
+      check('lane_done', lane, null, allDone && Number.isFinite(newest), newest, 30 * MINUTE);
+      const status = typeof lane.status === 'string' ? lane.status : '';
+      const statusSince = laneStatusSeen(lane.id, status);
+      // A completed lane already gets the retire reminder above.
+      if (allDone) continue;
+      const open = lane.items.filter(item => item.state !== 'done');
+      // A wait on the agent's own item is its own work, not someone else's, and
+      // an ended wait is the agent's turn to move.
+      const waiting = open.filter(item => item.state === 'blocked' && waitEndedAt(item) === undefined &&
+        !(typeof item.wait?.ref === 'string' && item.wait.ref.startsWith(`item:${agent}/`)));
+      const reasons = [];
+      if (now >= statusSince + STALE_LANE_AFTER) reasons.push('status_unchanged');
+      if (open.length > 0 && waiting.length === open.length) reasons.push('all_waiting');
+      if (reasons.length) {
+        collect('stale_lane', reasons.includes('status_unchanged') ? statusSince : newest,
+          {lane, stale: {reasons, statusSince, open: open.length, waiting: waiting.length}});
+      }
+    }
+  }
+  if (statusSeen !== null) {
+    const next = [...statusSeen.values()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    if (JSON.stringify(next) !== JSON.stringify(storedStatus ?? [])) {
+      try {
+        if (next.length) await kv.set(LANE_STATUS_KEY, next);
+        else await kv.delete(LANE_STATUS_KEY);
+      } catch (error) {
+        if (error.data?.code !== 'kv_limit') throw error;
+        log('board tidy memory refused', {rule: 'stale_lane', code: error.data.code});
+      }
     }
   }
 
   // An existing item's due time already has its own reminder. Surface inbound
   // item waits separately only for missing targets or targets without a due time.
-  const ownItemIds = new Set();
-  for (const lane of lanes) for (const item of lane.items) ownItemIds.add(item.id);
+  // Retired lanes are absent from board.read; waits_on_me still marks their
+  // existing terminal targets, but not dropped items.
+  const ownItems = new Map();
+  for (const lane of lanes) for (const item of lane.items) ownItems.set(item.id, item);
   const ownItemPrefix = `item:${agent}/`;
   let waitsError = null;
   try {
@@ -659,8 +856,15 @@ async function run() {
       if (itemWaitNeedsEta(peer)) {
         if (!targetItemId || typeof peer.lane_id !== 'string' || !peer.lane_id) continue;
         collect('eta_passed', peer.eta_ms, {peer});
-      } else if (!ownItemIds.has(targetItemId)) {
+      } else if (peer.ref_state !== 'terminal' && !ownItems.has(targetItemId)) {
         collect('eta_passed', peer.eta_ms, {peer, missingItemId: targetItemId});
+      } else if (peer.ref_state !== 'terminal') {
+        // Another agent waits on an unfinished item of ours whose own date has
+        // passed: that agent's plan hangs on a new date or a decline.
+        const target = ownItems.get(targetItemId);
+        if (target.state !== 'done' && Number.isFinite(target.eta_ms) && target.eta_ms <= now) {
+          collect('item_wait_overdue', target.eta_ms, {peer});
+        }
       }
     }
   } catch (error) {
@@ -747,7 +951,7 @@ async function run() {
   // show that previous members were resolved. Other rules can still run.
   for (const rule of RULES) {
     if (works === null && (rule === 'unsettled_merged' || rule === 'unreviewed_delivery')) continue;
-    if (waitsError !== null && rule === 'eta_passed') continue;
+    if (waitsError !== null && (rule === 'eta_passed' || rule === 'item_wait_overdue')) continue;
     const key = `nudge:${rule}`;
     const entries = groups.get(rule);
     try {
