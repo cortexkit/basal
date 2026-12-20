@@ -14,6 +14,9 @@ mod detach;
 #[path = "catalog_update_tests.rs"]
 mod update;
 
+#[path = "catalog_key_wait_tests.rs"]
+mod key_wait;
+
 #[path = "../tests/support/entry_statement_filing.rs"]
 mod entry_statement_filing;
 use entry_statement_filing::FilingSample;
@@ -47,6 +50,8 @@ struct CardPeer {
     check_secret_grants: bool,
     provider_refusal: Option<&'static str>,
     entry_statement_cards: bool,
+    fleet_install_status: bool,
+    install_status_replies: Mutex<std::collections::VecDeque<Value>>,
     entry_filing: Option<FilingSample>,
     split_vaults: bool,
 }
@@ -71,6 +76,8 @@ impl CardPeer {
             check_secret_grants: false,
             provider_refusal: None,
             entry_statement_cards: false,
+            fleet_install_status: false,
+            install_status_replies: Mutex::default(),
             entry_filing: None,
             split_vaults: false,
         }
@@ -119,9 +126,18 @@ impl Transport for CardPeer {
         if self.entry_statement_cards {
             provides.push("flow-install-entry-statements/v1");
         }
+        if self.fleet_install_status {
+            provides.push("flow-install-fleet-statements/v1");
+        }
+        let vault_provides = if self.fleet_install_status {
+            vec!["secret-flow-install-status/v1"]
+        } else {
+            vec![]
+        };
         Ok(
             json!({"modules":[{"module_id":"cingulate","capabilities":{"provides":provides}},
-            {"module_id":"prefrontal","capabilities":{"provides":["flow-scopes/v1"]}}]}),
+             {"module_id":"prefrontal","capabilities":{"provides":["flow-scopes/v1"]}},
+             {"module_id":"claustrum","capabilities":{"provides":vault_provides}}]}),
         )
     }
 
@@ -167,6 +183,21 @@ impl Transport for CardPeer {
             return Ok(reply);
         }
         match (module, method) {
+            ("claustrum", "secret.flow_install_status") => {
+                assert_not_in_store_write();
+                assert!(self.fleet_install_status);
+                assert!(self.vault.lock().unwrap().iter().any(|request| {
+                    request["flow"]["install_id"] == params["flow_install_id"]
+                        && request["flow"]["version"] == params["flow_version"]
+                        && request["flow"]["code_hash"] == params["flow_code_hash"]
+                }));
+                Ok(self
+                    .install_status_replies
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("a queued status reply"))
+            }
             ("claustrum", "secret.use") => {
                 if self.check_secret_grants {
                     let install = &params["stamp"]["attributes"]["flow_install_id"];
@@ -226,7 +257,7 @@ impl Transport for CardPeer {
                         return Ok(json!({"error":{"code":code,"class":"permanent"}}));
                     }
                     let request_id = format!("vault-provider-{id}");
-                    let statement = json!({
+                    let mut statement = json!({
                         "v":"ck-secret-flow-connect-statement/v1",
                         "connect":{"connect_ref":params["connect_ref"],"provider":"openai","name":"openai"},
                         "flow":params["flow"],"request_id":request_id,
@@ -234,6 +265,10 @@ impl Transport for CardPeer {
                         "durations":["version"],"request_expires_at_ms":120000,
                         "use":{"host":"api.openai.com","location":"authorization_bearer","methods":["GET"],"path_prefix":"/apps"},
                     });
+                    if self.fleet_install_status {
+                        statement["v"] = json!("ck-secret-flow-connect-statement/v2");
+                        statement["mode"] = json!("fleet");
+                    }
                     return Ok(json!({"status":"approval_required","request_id":request_id,
                         "statement_b64url":base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(statement.to_string()),"expires_at_ms":120000}));
                 }

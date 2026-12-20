@@ -359,7 +359,7 @@ pub trait DecisionSink: Send + Sync {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub enum InstallKind {
     Flow,
     Package,
@@ -367,14 +367,14 @@ pub enum InstallKind {
     CatalogCopy,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub enum InstallChoice {
     Approved,
     Declined,
     Expired,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct InstallAnswer {
     pub kind: InstallKind,
     pub elicitation_id: String,
@@ -420,6 +420,8 @@ pub struct PreparedStatement {
     pub requires_entry_card: bool,
     #[serde(skip)]
     pub requires_fleet_statement_card: bool,
+    #[serde(skip)]
+    pub fleet_key: Option<crate::flow_install_keys::Key>,
 }
 
 impl PreparedStatement {

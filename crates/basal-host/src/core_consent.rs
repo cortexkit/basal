@@ -147,6 +147,17 @@ fn fleet_entry_statement(kind: Option<&str>) -> bool {
     matches!(kind, Some(CONNECT_STATEMENT_V2 | CREDENTIAL_STATEMENT_V2))
 }
 
+/// Recognize a stored entry's format for diagnostics, not as proof of approval.
+pub fn is_fleet_approval_entry(entry: &Value) -> bool {
+    entry["grant"].is_object()
+        || entry["statement_b64url"]
+            .as_str()
+            .and_then(decode_flow_statement)
+            .is_some_and(|statement| {
+                statement["mode"] == "fleet" && fleet_entry_statement(statement["v"].as_str())
+            })
+}
+
 pub(crate) fn error(e: WireError) -> ConsentError {
     match e {
         WireError::Refused { code, .. } | WireError::RefusedDetails { code, .. }
@@ -1319,6 +1330,10 @@ impl Consent for CoreConsent {
                 expires_at_ms: checked.deliver_until_ms,
                 requires_entry_card: false,
                 requires_fleet_statement_card: false,
+                fleet_key: Some(crate::flow_install_keys::Key {
+                    kind: crate::flow_install_keys::Kind::Grant,
+                    name: name.into(),
+                }),
             });
         }
         let statement_b64url = reply["statement_b64url"].as_str();
@@ -1451,6 +1466,14 @@ impl Consent for CoreConsent {
             expires_at_ms,
             requires_entry_card: !legacy_flow_statement(kind),
             requires_fleet_statement_card: fleet_entry,
+            fleet_key: fleet_entry.then(|| crate::flow_install_keys::Key {
+                kind: if credential_kind {
+                    crate::flow_install_keys::Kind::Credential
+                } else {
+                    crate::flow_install_keys::Kind::Connect
+                },
+                name: name.into(),
+            }),
         })
     }
 

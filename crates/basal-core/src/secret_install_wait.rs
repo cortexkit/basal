@@ -1,0 +1,329 @@
+//! Durable vault confirmation for a fleet install that the person approved.
+
+use basal_host::consent::{InstallAnswer, InstallChoice, InstallKind, PreparedStatement};
+use basal_host::flow_install_keys::{Identity, Key, State};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+use crate::cards::{CardRecord, CardState, table};
+use crate::{CoreError, Result, Runtime};
+
+const JOB: &str = "secret.flow_install_status";
+pub const WAITING: &str = "waiting_on_keys";
+pub const ENDED: &str = "keys_ended";
+pub const DEADLINE: &str = "keys_deadline_elapsed";
+
+#[derive(Clone, Copy)]
+pub(crate) enum AnswerPhase<'a> {
+    Person,
+    Keys {
+        install_id: &'a str,
+        reason: Option<&'static str>,
+    },
+}
+
+impl AnswerPhase<'_> {
+    pub(crate) fn applies_to(self, card: &CardRecord) -> bool {
+        match self {
+            Self::Person => !card.waiting_on_keys(),
+            Self::Keys { install_id, .. } => {
+                card.waiting_on_keys() && card.install_id.as_deref() == Some(install_id)
+            }
+        }
+    }
+
+    pub(crate) fn decline_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Person => None,
+            Self::Keys { reason, .. } => reason,
+        }
+    }
+}
+
+impl CardRecord {
+    pub fn waiting_on_keys(&self) -> bool {
+        self.state == CardState::Pending && self.disposition.as_deref() == Some(WAITING)
+    }
+}
+
+#[derive(Serialize)]
+struct StoredStatement<'a> {
+    #[serde(flatten)]
+    statement: &'a PreparedStatement,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fleet_key: Option<&'a Key>,
+}
+
+pub(crate) fn store_statements(statements: &[PreparedStatement]) -> Result<String> {
+    let rows: Vec<_> = statements
+        .iter()
+        .map(|statement| StoredStatement {
+            statement,
+            fleet_key: statement.fleet_key.as_ref(),
+        })
+        .collect();
+    serde_json::to_string(&rows).map_err(|error| CoreError::Invalid(error.to_string()))
+}
+
+fn expected(conn: &Connection, kind: InstallKind, card: &CardRecord) -> Result<BTreeSet<Key>> {
+    // Only filings that record fleet keys take this path. No fleet vault was
+    // enabled before that metadata shipped, so older cards should have none.
+    let (table, _) = table(kind);
+    let mut statement = conn.prepare(&format!(
+        "SELECT json_extract(s.value,'$.fleet_key') FROM {table} c, json_each(c.statements) s
+         WHERE c.card_id=?1 AND c.install_id=?2 AND json_type(s.value,'$.fleet_key')='object'"
+    ))?;
+    statement
+        .query_map(params![card.card_id, card.install_id], |r| {
+            r.get::<_, String>(0)
+        })?
+        .map(|row| {
+            serde_json::from_str(&row?)
+                .map_err(|error| CoreError::Corrupt(format!("stored fleet key: {error}")))
+        })
+        .collect()
+}
+
+impl Runtime {
+    pub fn warn_untracked_fleet_cards(&self) -> Result<()> {
+        let rows = self.store().read(|c| {
+            let mut query = c.prepare(
+                "SELECT card_id,statements FROM install_cards WHERE state='pending' AND statements IS NOT NULL
+                 AND (sending=1 OR send_result IN ('filed','unknown'))
+                 UNION ALL SELECT card_id,statements FROM catalog_copy_cards WHERE state='pending' AND statements IS NOT NULL
+                 AND (sending=1 OR send_result IN ('filed','unknown'))",
+            )?;
+            Ok(query
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        for (card, statements) in rows {
+            let Ok(entries) = serde_json::from_str::<Vec<serde_json::Value>>(&statements) else {
+                continue;
+            };
+            if entries.iter().any(|entry| {
+                entry.get("fleet_key").is_none()
+                    && basal_host::core_consent::is_fleet_approval_entry(entry)
+            }) {
+                tracing::warn!(target: "consent", %card, "pending card has fleet approval entries without install-status tracking");
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn gate_fleet_keys(
+        &self,
+        phase: AnswerPhase<'_>,
+        kind: InstallKind,
+        card: &CardRecord,
+        answer: &InstallAnswer,
+    ) -> Result<bool> {
+        if !matches!(phase, AnswerPhase::Person)
+            || kind == InstallKind::Package
+            || card.state != CardState::Pending
+            || card.waiting_on_keys()
+            || answer.choice != InstallChoice::Approved
+            || self.store().read(|c| expected(c, kind, card))?.is_empty()
+        {
+            return Ok(false);
+        }
+        self.shared
+            .host
+            .supports_flow_install_status()
+            .map_err(|error| {
+                CoreError::Unavailable(format!(
+                    "checking the vault's install status capability: {error:?}"
+                ))
+            })
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct Wait {
+    provider: String,
+    card_id: String,
+    kind: InstallKind,
+    identity: Identity,
+    expected: BTreeSet<Key>,
+    deadline: i64,
+    answer: InstallAnswer,
+}
+
+pub(crate) fn enqueue(
+    tx: &Transaction<'_>,
+    kind: InstallKind,
+    card: &CardRecord,
+    provider: &str,
+    answer: &InstallAnswer,
+    now: i64,
+) -> Result<bool> {
+    let keys = expected(tx, kind, card)?;
+    if keys.is_empty() {
+        return Ok(false);
+    }
+    let (table, _) = table(kind);
+    let deadline: i64 = tx.query_row(
+        &format!("SELECT statements_expires_at_ms FROM {table} WHERE card_id=?1"),
+        [&card.card_id],
+        |r| r.get(0),
+    )?;
+    let install_id = card
+        .install_id
+        .clone()
+        .ok_or_else(|| CoreError::Corrupt("fleet card has no install id".into()))?;
+    let wait = Wait {
+        provider: provider.into(),
+        card_id: card.card_id.clone(),
+        kind,
+        identity: Identity {
+            flow_install_id: install_id,
+            flow_version: card.version,
+            flow_code_hash: crate::ids::hex(&card.code_hash),
+        },
+        expected: keys,
+        deadline,
+        answer: answer.clone(),
+    };
+    let body =
+        serde_json::to_string(&wait).map_err(|error| CoreError::Invalid(error.to_string()))?;
+    // Keep the card pending, but never resend an already answered request.
+    tx.execute(&format!("UPDATE {table} SET disposition=?2,sending=0,send_result='filed',request_id=?3 WHERE card_id=?1"),
+        params![card.card_id, WAITING, answer.elicitation_id])?;
+    tx.execute(
+        "INSERT INTO outbox(at,kind,flow_id,body,retry_at) VALUES (?1,?2,?3,?4,?1)",
+        params![now, JOB, card.flow_id, body],
+    )?;
+    Ok(true)
+}
+
+pub(crate) fn set_reason(
+    tx: &Transaction<'_>,
+    kind: InstallKind,
+    card: &CardRecord,
+    reason: &str,
+) -> Result<()> {
+    let (table, _) = table(kind);
+    tx.execute(
+        &format!("UPDATE {table} SET rejected_reason=?2 WHERE card_id=?1"),
+        params![card.card_id, reason],
+    )?;
+    Ok(())
+}
+
+impl Runtime {
+    pub(crate) fn secret_install_wait_next_wake(&self) -> Result<Option<i64>> {
+        self.store().read(|c| {
+            Ok(c.query_row(
+                "SELECT MIN(retry_at) FROM outbox WHERE kind=?1 AND delivered_at IS NULL",
+                [JOB],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
+    pub fn poll_flow_install_keys(&self) -> Result<()> {
+        let rows = self.store().read(|c| {
+            Ok(c.prepare(
+                "SELECT seq,body,attempts FROM outbox WHERE kind=?1 AND delivered_at IS NULL
+                AND retry_at<=?2 ORDER BY retry_at,seq LIMIT 64",
+            )?
+            .query_map(params![JOB, self.config().clock.now_ms()], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, u32>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        for (seq, body, attempts) in rows {
+            let mut wait: Wait = serde_json::from_str(&body)
+                .map_err(|error| CoreError::Corrupt(format!("fleet key wait: {error}")))?;
+            let (table, _) = table(wait.kind);
+            let current = self.store().read(|c| {
+                Ok(c.query_row(
+                    &format!(
+                        "SELECT 1 FROM {table} WHERE card_id=?1 AND install_id=?2
+                    AND state='pending' AND disposition=?3"
+                    ),
+                    params![wait.card_id, wait.identity.flow_install_id, WAITING],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some())
+            })?;
+            if !current {
+                self.finish_key_poll(seq)?;
+                continue;
+            }
+            let status = self.shared.host.flow_install_key_status(&wait.identity);
+            let now = self.config().clock.now_ms();
+            let (result, retry_by) = match status {
+                Ok(status)
+                    if wait
+                        .expected
+                        .iter()
+                        .any(|key| status.state(key) == State::Ended) =>
+                {
+                    (Some(Some(ENDED)), None)
+                }
+                Ok(status)
+                    if wait
+                        .expected
+                        .iter()
+                        .all(|key| status.state(key) == State::Granted) =>
+                {
+                    (Some(None), None)
+                }
+                _ if now >= wait.deadline => (Some(Some(DEADLINE)), None),
+                _ => (None, Some(wait.deadline)),
+            };
+            if let Some(reason) = result {
+                wait.answer.kind = wait.kind;
+                let path = basal_host::DecisionPath::Consent(wait.provider);
+                let phase = AnswerPhase::Keys {
+                    install_id: &wait.identity.flow_install_id,
+                    reason,
+                };
+                match self.apply_install_answer(&path, &wait.answer, phase) {
+                    Ok(_) => self.finish_key_poll(seq)?,
+                    // Catalog materialization can require an agent-identity
+                    // read. Losing that service is not a storage failure.
+                    Err(CoreError::Unavailable(_)) => {
+                        self.retry_key_poll(seq, attempts, now, None)?
+                    }
+                    Err(error) => return Err(error),
+                }
+            } else {
+                self.retry_key_poll(seq, attempts, now, retry_by)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_key_poll(&self, seq: i64) -> Result<()> {
+        self.store().write(|tx| {
+            tx.execute(
+                "UPDATE outbox SET delivered_at=?2 WHERE seq=?1 AND delivered_at IS NULL",
+                params![seq, self.config().clock.now_ms()],
+            )?;
+            Ok(())
+        })
+    }
+
+    fn retry_key_poll(
+        &self,
+        seq: i64,
+        attempts: u32,
+        now: i64,
+        deadline: Option<i64>,
+    ) -> Result<()> {
+        let retry = now.saturating_add(1000_i64 * (1_i64 << attempts.min(8)));
+        self.store().write(|tx| {
+            tx.execute("UPDATE outbox SET attempts=attempts+1,retry_at=?2 WHERE seq=?1 AND delivered_at IS NULL",
+                params![seq, deadline.map_or(retry, |deadline| retry.min(deadline))])?;
+            Ok(())
+        })
+    }
+}

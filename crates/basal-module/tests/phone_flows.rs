@@ -1193,6 +1193,10 @@ fn managed_by_persona_names_the_binding_and_omits_a_missing_title() {
         }
         for row in [&overview["flows"][0], &detail] {
             assert_eq!(row["managed_by"], manager);
+            assert_ne!(
+                row["state"], "pending_approval",
+                "a stored persona copy already serves an approved version"
+            );
             assert_eq!(
                 row["made_by"],
                 json!({"kind":"module","module":"prefrontal"})
@@ -1208,8 +1212,85 @@ fn managed_by_module_names_the_reconciler() {
     for row in [&overview["flows"][0], &detail] {
         let manager = json!({"kind":"module","module":"magic-context"});
         assert_eq!(row["managed_by"], manager);
+        assert_ne!(
+            row["state"], "pending_approval",
+            "a stored module copy already serves an approved version"
+        );
         assert_eq!(row["made_by"], manager);
         assert!(row.get("persona").is_none());
+    }
+}
+
+#[test]
+fn managed_by_revoked_legacy_copies_are_stored_not_projected() {
+    for (kind, reconciler, persona) in [
+        ("persona", Caller::Core, Some(alfonso_persona(None))),
+        (
+            "module",
+            Caller::Module {
+                module_id: "magic-context".into(),
+            },
+            None,
+        ),
+    ] {
+        let f = setup("phone-managed-revoked");
+        let package = "revoked-legacy";
+        let m = managed_copy_manifest(package, "Revoked legacy copy");
+        register_copy_package(&f, &reconciler, &m, persona.as_ref());
+        let reply = ensure_copy(&f, &reconciler, &m, persona.as_ref());
+        assert!(
+            f.module
+                .rt
+                .store()
+                .write(|tx| { basal_core::install::revoke(tx, package, 1, "revoked for test", T0) })
+                .unwrap()
+        );
+        let (overview, detail) = managed_copy_views(&f, &reply);
+        for row in [&overview["flows"][0], &detail] {
+            assert_eq!(row["state"], "pending_approval");
+            assert_eq!(row["managed_by"]["kind"], kind);
+            assert!(row.get("projected").is_none());
+        }
+        if kind == "module" {
+            let sample = json!({
+                "request":{"method":"flow.overview","params":{}},
+                "response":{"result":overview},
+            });
+            let recording = std::env::var_os("BASAL_RECORD_KEY_WAIT_PHONE_VECTORS");
+            let dir = recording
+                .as_ref()
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| {
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../test-vectors/flows-phone-v1-key-wait-pretag")
+                });
+            let file = dir.join("overview-revoked-legacy-module.json");
+            let text = serde_json::to_string_pretty(&sample).unwrap() + "\n";
+            if recording.is_some() {
+                std::fs::create_dir_all(dir).unwrap();
+                std::fs::write(&file, &text).unwrap();
+            }
+            assert_eq!(std::fs::read_to_string(file).unwrap(), text);
+        }
+        let error = f
+            .module
+            .handle(
+                &Caller::OperatorApp,
+                "flow.uninstall",
+                json!({"flow_id":reply["flow_id"]}),
+            )
+            .unwrap_err();
+        assert_eq!(error.code, "managed_by_core");
+        let removed = f
+            .module
+            .handle(
+                &reconciler,
+                "flow.instance.remove",
+                json!({"package":package,"agent_id":OWNER,"generation":2}),
+            )
+            .unwrap();
+        assert_eq!(removed["flow_id"], reply["flow_id"]);
+        assert_eq!(removed["removed"], true);
     }
 }
 

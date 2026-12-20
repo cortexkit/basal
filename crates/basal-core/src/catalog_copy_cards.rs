@@ -302,6 +302,7 @@ pub(crate) fn expire_retained(
         return Ok(false);
     };
     match card.state {
+        CardState::Pending if card.waiting_on_keys() => {}
         CardState::Pending => finish(tx, &card, "expired", None, now)?,
         CardState::Superseded => {
             tx.execute(
@@ -399,6 +400,7 @@ impl Runtime {
         &self,
         provider: &str,
         answer: &InstallAnswer,
+        phase: crate::secret_install_wait::AnswerPhase<'_>,
     ) -> Result<bool> {
         let Some(hash) = answer.code_hash.get(..16) else {
             return Ok(false);
@@ -416,12 +418,19 @@ impl Runtime {
         if card.state == CardState::Approved {
             return Ok(true);
         }
+        if !phase.applies_to(&card) {
+            return Ok(true);
+        }
+        let gate_keys = self.gate_fleet_keys(phase, InstallKind::CatalogCopy, &card, answer)?;
         let now = self.config().clock.now_ms();
         let apply = |tx: &Transaction<'_>, refusal: Option<&str>| {
             let Some(card) = matched(tx, provider, &id, answer)? else {
                 return Ok(());
             };
             if card.state == CardState::Approved {
+                return Ok(());
+            }
+            if !phase.applies_to(&card) {
                 return Ok(());
             }
             if card.state != CardState::Pending {
@@ -432,6 +441,13 @@ impl Runtime {
                     )?;
                 }
                 if answer.choice == InstallChoice::Approved
+                    && card.rejected_reason.as_deref().is_none_or(|reason| {
+                        !matches!(
+                            reason,
+                            crate::secret_install_wait::ENDED
+                                | crate::secret_install_wait::DEADLINE
+                        )
+                    })
                     && tx.execute(
                         "UPDATE catalog_copy_cards SET disposition='late_approval'
                         WHERE card_id=?1 AND disposition IS NOT 'late_approval'",
@@ -453,7 +469,12 @@ impl Runtime {
             if refusal.is_some() {
                 return finish(tx, &card, "refused", refusal, now);
             }
-            match answer.choice {
+            let choice = if phase.decline_reason().is_some() {
+                InstallChoice::Declined
+            } else {
+                answer.choice
+            };
+            match choice {
                 InstallChoice::Approved => {
                     // A card filed with require_presence is approved only by an
                     // answer carrying the person's verified check, as for
@@ -467,9 +488,29 @@ impl Runtime {
                         tracing::warn!(target: "consent", elicitation = %answer.elicitation_id, "catalog copy answer refused: approval lacks verified presence");
                         return Ok(());
                     }
+                    if gate_keys
+                        && crate::secret_install_wait::enqueue(
+                            tx,
+                            InstallKind::CatalogCopy,
+                            &card,
+                            provider,
+                            answer,
+                            now,
+                        )?
+                    {
+                        return Ok(());
+                    }
                     materialize(tx, &card, &copy, answer, now, &self.config().schedule)
                 }
                 InstallChoice::Declined => {
+                    if let Some(reason) = phase.decline_reason() {
+                        crate::secret_install_wait::set_reason(
+                            tx,
+                            InstallKind::CatalogCopy,
+                            &card,
+                            reason,
+                        )?;
+                    }
                     if copy.origin == "update" {
                         tx.execute("UPDATE catalog_copies SET update_version=NULL,update_code=NULL WHERE flow_id=?1", [&card.flow_id])?;
                     } else {
@@ -494,7 +535,10 @@ impl Runtime {
                 InstallChoice::Expired => finish(tx, &card, "expired", None, now),
             }
         };
-        if answer.choice == InstallChoice::Approved && card.state == CardState::Pending {
+        if answer.choice == InstallChoice::Approved
+            && phase.decline_reason().is_none()
+            && card.state == CardState::Pending
+        {
             let seen = identity::before_read(self, &card.author)?;
             if self
                 .store()

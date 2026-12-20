@@ -59,6 +59,7 @@ impl Runtime {
             gate,
             pool_next,
             self.secret_revocation_next_wake()?,
+            self.secret_install_wait_next_wake()?,
         ]
         .into_iter()
         .flatten()

@@ -379,6 +379,16 @@ pub(super) fn summary(action: &str, result: &Value, list_text: &FlowListText) ->
     let mut lines = match action {
         "install" => {
             let approval = match result["card_id"].as_str() {
+                _ if result["waiting_on"] == "keys" => {
+                    "Approved by the operator; waiting for the vault to confirm its keys.".into()
+                }
+                _ if result["reason"] == "keys_ended" => {
+                    "Declined: the vault did not grant every requested key.".into()
+                }
+                _ if result["reason"] == "keys_deadline_elapsed" => {
+                    "Declined: the deadline passed before the vault confirmed every requested key."
+                        .into()
+                }
                 Some(card) => format!("The approval card is on the operator's phone ({card})."),
                 None if result["approval"]["kind"] == "policy" => {
                     "Approved by install policy; no approval card is needed.".into()

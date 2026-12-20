@@ -2227,6 +2227,19 @@ impl InstallFiler {
         if let Some(approval) = approval {
             reply["approval"] = approval;
         }
+        if let Some(card) = card.as_ref() {
+            if card.waiting_on_keys() {
+                reply["waiting_on"] = json!("keys");
+            }
+            if state == "declined"
+                && let Some(reason) = card
+                    .rejected_reason
+                    .as_deref()
+                    .and_then(basal_core::cards::key_decline_reason)
+            {
+                reply["reason"] = json!(reason);
+            }
+        }
         if let Some(install_id) = install_id {
             reply["install_id"] = json!(install_id);
         }

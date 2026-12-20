@@ -1023,13 +1023,15 @@ impl Runtime {
               OR EXISTS(SELECT 1 FROM decision_answer_cursors WHERE consent_path=?1 AND ack_pending=1)
               OR EXISTS(SELECT 1 FROM install_cards c JOIN installs v USING(flow_id,version)
                   WHERE c.state='pending' AND c.provider=?2 AND v.revoked_at IS NULL AND v.state='validated'
+                    AND c.disposition IS NOT ?3
                     AND (c.sending=1 OR c.send_result IN ('filed','unknown')))
                OR EXISTS(SELECT 1 FROM package_cards c JOIN package_approvals v USING(package,version)
                    WHERE c.state='pending' AND c.provider=?2 AND v.state='pending'
                     AND (c.sending=1 OR c.send_result IN ('filed','unknown')))
-               OR EXISTS(SELECT 1 FROM catalog_copy_cards c WHERE c.provider=?2 AND c.state IN ('pending','superseded')
+                OR EXISTS(SELECT 1 FROM catalog_copy_cards c WHERE c.provider=?2 AND c.state IN ('pending','superseded')
+                     AND (c.state<>'pending' OR c.disposition IS NOT ?3)
                     AND (c.sending=1 OR c.send_result IN ('filed','unknown')))",
-            params![path.key(),provider], |r| r.get(0),
+             params![path.key(),provider,crate::secret_install_wait::WAITING], |r| r.get(0),
         )?)
         })
     }

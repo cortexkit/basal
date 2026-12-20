@@ -255,6 +255,8 @@ impl Module {
         .map_err(|e| format!("configuring recovered flow runtime: {e}"))?;
         rt.recover()
             .map_err(|e| format!("requeueing recovered flow runs: {e}"))?;
+        rt.warn_untracked_fleet_cards()
+            .map_err(|e| format!("checking pending fleet approval entries: {e}"))?;
         rt.recover_unprepared_install_attempts()
             .map_err(|e| format!("recovering unsent install attempts: {e}"))?;
         let scheduler = rt

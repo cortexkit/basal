@@ -108,6 +108,7 @@ pub mod runtime;
 pub mod schedule;
 #[path = "run_cutover/schema.rs"]
 pub mod schema;
+mod secret_install_wait;
 mod secret_revocation;
 mod staged_runtime;
 #[cfg(any(test, feature = "test-support"))]
