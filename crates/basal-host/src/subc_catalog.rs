@@ -845,6 +845,10 @@ impl SubcCatalog {
 }
 
 #[cfg(test)]
+#[path = "install_tool_contract_vectors_tests.rs"]
+mod install_tool_contract_vectors_tests;
+
+#[cfg(test)]
 mod event_tests {
     use super::*;
 
