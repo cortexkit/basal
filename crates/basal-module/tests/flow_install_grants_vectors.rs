@@ -19,12 +19,13 @@ use basal_core::card_render::{CARD_EXPLANATIONS, CARD_TEXT};
 use basal_core::ids::{code_hash, hex};
 use basal_host::catalog_snapshot::CatalogSnapshot;
 use basal_host::cingulate_consent::CingulateConsent;
-use basal_host::consent::PreparedStatement;
+use basal_host::consent::{InstallAnswer, InstallChoice, InstallKind, PreparedStatement};
 use basal_host::mock::MockHost;
 use basal_host::routing::{ModuleOpsHost, RoutingHost};
 use basal_host::subc_catalog::SubcCatalog;
 use basal_host::test_support::flow_grant_vectors::{
-    CONNECT_FLOW_MACHINE_ID, Call, connect_flow_calls,
+    CONNECT_FLOW_MACHINE_ID, CONNECT_FLOW_V21_MACHINE_ID, Call, card_entry, connect_flow_calls,
+    connect_flow_v21_calls,
 };
 use basal_host::transport::{Transport, WireError};
 use basal_host::{
@@ -40,12 +41,14 @@ const SYNTHETIC_HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef01
 const AGENT_ID: &str = "ag_vector_sample";
 const SCRIPT: &str = "return 1;";
 
-fn catalog(vault_accepts_client_features: bool) -> Value {
-    let vault_features: &[_] = if vault_accepts_client_features {
-        &["flow-install-grants/v1"]
-    } else {
-        &[]
-    };
+fn catalog(vault_accepts_client_features: bool, vault_install_status: bool) -> Value {
+    let mut vault_features = Vec::new();
+    if vault_accepts_client_features {
+        vault_features.push("flow-install-grants/v1");
+    }
+    if vault_install_status {
+        vault_features.push("secret-flow-install-status/v1");
+    }
     json!({"modules":[{"module_id":"cingulate","capabilities":{
         "provides":["consent/v1",CARD_EXPLANATIONS,CARD_TEXT,"consent-no-expiry/v1",
             "flow-install-grants/v1","flow-install-entry-statements/v1","flow-install-fleet-statements/v1"]}},
@@ -98,6 +101,7 @@ struct Wire {
     vault_requests: Mutex<Vec<Value>>,
     filings: Mutex<Vec<Value>>,
     filing_reply: Result<Value, WireError>,
+    install_status: Option<Value>,
 }
 
 impl Transport for Wire {
@@ -124,6 +128,9 @@ impl Transport for Wire {
                 self.vault_requests.lock().unwrap().push(params);
                 let reply = self.replies.lock().unwrap().remove(0);
                 Ok(rehash(&reply, &real))
+            }
+            ("claustrum", "secret.flow_install_status") => {
+                Ok(self.install_status.clone().expect("mock install status"))
             }
             ("claustrum", "secret.revoke_flow_grants") => Ok(json!({"revoked":0})),
             _ => panic!("unexpected management call {provider}:{method}"),
@@ -231,17 +238,22 @@ impl Consent for WithConnectRef {
 
 /// Installs the sample's automation as its author agent, under the install ID
 /// the vault's replies name and asking for provider secrets with
-/// `connect_ref`, and returns the install reply and the wire.
+/// `connect_ref`, and returns the install reply, the wire and the running fixture.
 fn install(
     expected: &Value,
     calls: &[Call],
     filing_reply: Result<Value, WireError>,
-) -> (Result<Value, String>, Arc<Wire>) {
+    machine_id: &str,
+    install_status: Option<Value>,
+) -> (Result<Value, String>, Arc<Wire>, common::Fixture) {
     let manifest = expected["flow_install"]["manifest_json"].as_str().unwrap();
     let install_id = expected["flow_install"]["flow_identity"]["install_id"]
         .as_str()
         .unwrap();
-    let catalog = catalog(calls[0].request.get("client_features").is_some());
+    let catalog = catalog(
+        calls[0].request.get("client_features").is_some(),
+        install_status.is_some(),
+    );
     let wire = Arc::new(Wire {
         snapshot: CatalogSnapshot::from_value(catalog.clone()).unwrap(),
         catalog,
@@ -249,6 +261,7 @@ fn install(
         vault_requests: Mutex::default(),
         filings: Mutex::default(),
         filing_reply,
+        install_status,
     });
     let agents = MockCatalog::new();
     agents.add_named_agent(AGENT_ID, "Sample Agent");
@@ -256,7 +269,7 @@ fn install(
         inner: Arc::new(CingulateConsent::new(wire.clone())),
         connect_ref: calls.iter().find_map(|call| call.connect_ref.clone()),
     });
-    consent.set_machine_id(CONNECT_FLOW_MACHINE_ID);
+    consent.set_machine_id(machine_id);
     let f = common::fixture_with_store(
         "flow-install-grants-vectors",
         common::Options {
@@ -296,7 +309,7 @@ fn install(
         "flow.install",
         json!({"script":SCRIPT,"manifest":manifest}),
     );
-    (reply, wire)
+    (reply, wire, f)
 }
 
 fn replay_filing(
@@ -304,7 +317,7 @@ fn replay_filing(
     calls: &[Call],
     filing_reply: Result<Value, WireError>,
 ) -> (Result<Value, String>, Value) {
-    let (reply, wire) = install(expected, calls, filing_reply);
+    let (reply, wire, _) = install(expected, calls, filing_reply, CONNECT_FLOW_MACHINE_ID, None);
     let real = hex(&code_hash(
         SCRIPT,
         expected["flow_install"]["manifest_json"].as_str().unwrap(),
@@ -416,4 +429,97 @@ fn fleet_home_statement_with_grant_filing_reaches_approvals() {
         "consent_refused: Cingulate refused the install card: elicitation_invalid_request"
     );
     assert_eq!(filed.to_string(), expected.to_string());
+}
+
+#[test]
+fn flow_v21_filing_keeps_the_vault_member_and_daemon_machine_separate() {
+    const VAULT_MEMBER: &str = "fed-computer:0000000000000000000000000000000a";
+    let template: Value = serde_json::from_str(include_str!(
+        "../../../test-vectors/flow-install-grants-v1.5/fleet-mixed-flow-and-connection-batch.json"
+    ))
+    .unwrap();
+    let template = &template["routes"]["local-desktop"]["file"]["params"];
+    let calls = connect_flow_v21_calls("mixed-flow-and-connection-batch");
+    let status = json!({"items":[
+        {"kind":"grant","name":"fetch-key","state":"pending"},
+        {"kind":"connect","name":"anthropic","state":"pending"}
+    ]});
+    let (reply, wire, fixture) = install(
+        template,
+        &calls,
+        Ok(json!({"elicitation_id":"el_1"})),
+        CONNECT_FLOW_V21_MACHINE_ID,
+        Some(status),
+    );
+    let reply = reply.unwrap();
+    assert_eq!(reply["outcome"], "card_raised");
+    let filings = wire.filings.lock().unwrap();
+    let [filed] = filings.as_slice() else {
+        panic!("expected one mixed filing, got {filings:?}");
+    };
+    let flow = &filed["flow_install"];
+    let code_hash = flow["code_hash"].as_str().unwrap();
+    let expected_entries: Vec<_> = calls
+        .iter()
+        .map(|call| card_entry(&rehash(&call.reply, code_hash)))
+        .collect();
+    assert_eq!(flow["secrets"], json!(expected_entries));
+
+    let rt = &fixture.module.rt;
+    let flow_id = flow["flow_id"].as_str().unwrap();
+    assert!(
+        rt.answer_install_on(
+            &DecisionPath::Consent("cingulate".into()),
+            &InstallAnswer {
+                kind: InstallKind::Flow,
+                elicitation_id: "el_1".into(),
+                dedup_key: Some(filed["dedup_key"].as_str().unwrap().into()),
+                subject: flow_id.into(),
+                version: 7,
+                code_hash: code_hash.into(),
+                binding: filed["binding"].clone(),
+                attempt: 1,
+                choice: InstallChoice::Approved,
+                presence_verified: true,
+            }
+        )
+        .unwrap()
+    );
+    rt.poll_flow_install_keys().unwrap();
+    let targets = rt
+        .store()
+        .read(|conn| {
+            basal_core::cards::connect_needed(
+                conn,
+                flow_id,
+                reply["card_id"].as_str().unwrap(),
+                "install-A",
+                fixture.clock.now_ms(),
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        targets.unwrap(),
+        json!([{
+            "name":"anthropic", "provider":"anthropic", "connect_ref":"new-key",
+            "vault":VAULT_MEMBER,
+            "install":{"flow_install_id":"install-A","flow_version":7,"flow_code_hash":code_hash},
+            "expires_at_ms":1800086400000_i64
+        }])
+    );
+
+    let (reply, wire, _) = install(
+        template,
+        &calls,
+        Ok(json!({"elicitation_id":"el_1"})),
+        VAULT_MEMBER.strip_prefix("fed-computer:").unwrap(),
+        None,
+    );
+    let error = reply.unwrap_err();
+    assert!(error.starts_with("secret_statement_mismatch:"), "{error}");
+    assert!(
+        error.contains("the grant row is not held by this automation version on this computer"),
+        "{error}"
+    );
+    assert!(wire.filings.lock().unwrap().is_empty());
 }

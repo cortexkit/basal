@@ -23,9 +23,23 @@ pub const CONNECT_FLOW_MACHINE_ID: &str = "0000000000000000000000000000000a";
 const CONNECT_FLOW_CASES: &str =
     include_str!("../../../../test-vectors/claustrum-connect-flow-v2-pretag/cases.json");
 
+/// The daemon's ID in the v2.1 recordings, distinct from the vault member.
+pub const CONNECT_FLOW_V21_MACHINE_ID: &str = "0000000000000000000000000000000b";
+
+pub const CONNECT_FLOW_V21_CASES: &str =
+    include_str!("../../../../test-vectors/claustrum-connect-flow-v2.1-pretag/cases.json");
+
 /// The vault's Connect approval requests, without the subsequent device approvals.
 pub fn connect_flow_calls(case: &str) -> Vec<Call> {
-    let recordings: Value = serde_json::from_str(CONNECT_FLOW_CASES).unwrap();
+    connect_flow_calls_from(CONNECT_FLOW_CASES, case)
+}
+
+pub fn connect_flow_v21_calls(case: &str) -> Vec<Call> {
+    connect_flow_calls_from(CONNECT_FLOW_V21_CASES, case)
+}
+
+fn connect_flow_calls_from(cases: &str, case: &str) -> Vec<Call> {
+    let recordings: Value = serde_json::from_str(cases).unwrap();
     recordings["cases"]
         .as_array()
         .unwrap()

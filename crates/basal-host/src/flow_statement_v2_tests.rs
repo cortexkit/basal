@@ -3,7 +3,9 @@ use super::{
 };
 use crate::consent::{ConsentError, PreparedStatement};
 use crate::flow_grant::FLOW_INSTALL_GRANTS_V1;
-use crate::test_support::flow_grant_vectors::{Call, Vault, card_entry, recorded_call};
+use crate::test_support::flow_grant_vectors::{
+    CONNECT_FLOW_V21_CASES, CONNECT_FLOW_V21_MACHINE_ID, Call, Vault, card_entry, recorded_call,
+};
 use crate::transport::WireError;
 use crate::{Consent, InstallCard};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -14,6 +16,8 @@ const CASES: &str =
     include_str!("../../../test-vectors/claustrum-connect-flow-v2-pretag/cases.json");
 const SUMS: &str =
     include_str!("../../../test-vectors/claustrum-connect-flow-v2-pretag/SHA256SUMS");
+const V21_SUMS: &str =
+    include_str!("../../../test-vectors/claustrum-connect-flow-v2.1-pretag/SHA256SUMS");
 const MACHINE_ID: &str = "0000000000000000000000000000000a";
 
 fn recordings() -> Value {
@@ -44,7 +48,31 @@ fn pinned_files_are_the_recorded_bytes() {
 
 #[test]
 fn recorded_flow_approval_replies_replay() {
-    let recordings = recordings();
+    replay_flow_approval_replies(&recordings(), MACHINE_ID);
+}
+
+#[test]
+fn v21_pinned_files_are_the_recorded_bytes() {
+    assert_eq!(
+        format!("{:x}", Sha256::digest(V21_SUMS.as_bytes())),
+        "81aa4e1f0ea3e628dfbc6b756bc9f06aff800374fa0ab20619a311702062a22e"
+    );
+    assert_eq!(
+        V21_SUMS,
+        format!(
+            "{:x}  cases.json\n",
+            Sha256::digest(CONNECT_FLOW_V21_CASES.as_bytes())
+        )
+    );
+}
+
+#[test]
+fn v21_recorded_flow_approval_replies_replay() {
+    let recordings: Value = serde_json::from_str(CONNECT_FLOW_V21_CASES).unwrap();
+    replay_flow_approval_replies(&recordings, CONNECT_FLOW_V21_MACHINE_ID);
+}
+
+fn replay_flow_approval_replies(recordings: &Value, machine_id: &str) {
     let cases = recordings["cases"].as_array().unwrap();
     let expected = [
         ("connection-item", 1),
@@ -76,7 +104,7 @@ fn recorded_flow_approval_replies_replay() {
             Vault::with(&["consent/v1", ENTRY_STATEMENT_CARDS], &[])
         };
         let consent = vault.consent();
-        consent.set_machine_id(MACHINE_ID);
+        consent.set_machine_id(machine_id);
         let mut entries = Vec::new();
         for (index, call) in calls.iter().enumerate() {
             let prepared = vault
