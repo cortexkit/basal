@@ -26,7 +26,7 @@ cargo test -p basal-core --test catalog_packages --locked catalog_packages_match
 | `cortexkit--flow-watch-git` | 5 | `6f2b0bf65bde37ce66fd90046c3c804a7e22e2d0f0eed7b54041d6b5e0263358` |
 | `cortexkit--flow-watch-github` | 7 | `6c12b0e176728ceff72a082ebbf77ecc04be60c64a6c95cca57101da9c6d2a92` |
 | `cortexkit--flow-review-findings` | 2 | `4e20ad24a3ee796046dbb72f45fb7e812a7425b17a2c4be752d476ac4043a986` |
-| `cortexkit--flow-github-repo-events` | 2 | `1ac8712d4c47db128cf2ddfa8640f57fe427bd26cfbae8cd28a71fa71c6e13ac` |
+| `cortexkit--flow-github-repo-events` | 3 | `139f619dbbe19da159996c84259a0d7ada145cf32949fceaef874b30a668ed78` |
 | `cortexkit--flow-github-ci-watch` | 3 | `ec0f8eb18d089bc9f02e838e1e717b2e2c9891493361dcbdeac4e4b72f0a2257` |
 | `cortexkit--flow-board-tidy` | 7 | `0dafe59535ab16f3bd25ab35b4d3dd39a9b9fc13bbc1a8a5aac572ed7bd62f84` |
 | `cortexkit--flow-daily-check-in` | 2 | `efe000545d2ab250df1bfd795e088b5a219b8f4c7709c247ea3e14cf22d800ac` |

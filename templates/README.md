@@ -138,8 +138,11 @@ A standing digest for one GitHub repository, using Plexus **v2**
 `github_issue_changed`, `github_pr_changed`, and `github_release_published`.
 New issues, new pull requests, and comments by people wake the creating agent.
 Pushes, bot comments, and releases appear in the digest without waking it.
-Comment lines name the author and show the UTC observation time and a first-line
-excerpt, when there is one. Hidden-marker-only excerpts are not quoted.
+Comment lines name the author and show GitHub's comment time in UTC, using the
+edit time for edited comments. If the flow saw the comment more than ten minutes
+later, it also shows when it saw it. If GitHub's comment time is unavailable,
+it shows only when the flow saw the comment. A first-line excerpt is included
+when available, except for excerpts containing only a hidden marker.
 
 | Parameter | Meaning |
 | --- | --- |
