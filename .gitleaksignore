@@ -43,3 +43,6 @@ c30a796705a39f38a5e72b52a34acb4036db55d0:test-vectors/plexus-ci-times-v1/ci_job_
 d5c3a9149835807d6f80b8963872c0639f2b68dd:test-vectors/flow-decision-phone-v1.2/decision-reconcile-request.json:generic-api-key:22
 # The v1.3 reconcile vector repeats the synthetic call key from v1.2, not a credential.
 aa9ee787be737eaf3726cf54e701b0d5c03f6897:test-vectors/flow-decision-phone-v1.3/decision-reconcile-request.json:generic-api-key:22
+# connect-flow-v2 samples: synthetic P-256 public keys recorded from fixed seeds
+72b8d00cbe6a8a95505e59494bbdd5796c19c888:test-vectors/claustrum-connect-flow-v2-pretag/cases.json:generic-api-key:1422
+72b8d00cbe6a8a95505e59494bbdd5796c19c888:test-vectors/claustrum-connect-flow-v2-pretag/cases.json:generic-api-key:1426
