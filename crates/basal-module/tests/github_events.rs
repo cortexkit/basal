@@ -356,7 +356,7 @@ fn item(kind: &str, action: &str) -> Value {
 fn manifest_declares_v2_repo_events_global_sink_and_only_read_ops() {
     Manifest::parse_stored(MANIFEST).unwrap();
     let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
-    assert_eq!(manifest["version"], 13);
+    assert_eq!(manifest["version"], 14);
     // The trigger, global sink and two read operations are the only requested capabilities.
     assert_eq!(
         manifest.as_object().unwrap().keys().collect::<Vec<_>>(),
@@ -752,9 +752,9 @@ fn comment_lines_and_links_survive_pushes() {
     assert_eq!(
         digest["body"],
         "- cortexkit/basal PR #42 updated at 10:00Z, 10:01Z, 10:02Z, 10:03Z, 10:04Z, 10:05Z and 7 more: \"Synthetic subject\"\n\
-         New comment by rowan at 10:09Z.\n\
-         New comment by sky at 10:05Z.\n\
-         New comment by river at 10:01Z."
+         Comment by rowan seen at 10:09Z.\n\
+         Comment by sky seen at 10:05Z.\n\
+         Comment by river seen at 10:01Z."
     );
     assert_eq!(
         digest["links"],
@@ -800,13 +800,13 @@ fn plexus_comment_excerpt_vectors_render_link_and_wake() {
         (
             issue,
             "github_issue_changed",
-            "New comment by elliot at 12:02Z: \"I can reproduce this.\"",
+            "Comment by elliot seen at 12:02Z: \"I can reproduce this.\"",
             "https://github.com/fixture-org/lanterns/issues/3#issuecomment-1",
         ),
         (
             pr,
             "github_pr_changed",
-            "New comment by mira at 12:02Z: \"Thanks for the fix!\"",
+            "Comment by mira seen at 12:02Z: \"Thanks for the fix!\"",
             "https://github.com/fixture-org/lanterns/pull/7#issuecomment-1",
         ),
     ];
@@ -834,41 +834,203 @@ fn plexus_comment_excerpt_vectors_render_link_and_wake() {
 }
 
 #[test]
+fn comment_timestamps_replay_plexus_samples() {
+    let sums =
+        include_str!("../../../test-vectors/plexus-github-comment-times-v1-pretag/SHA256SUMS");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(sums)),
+        "4421512cd20bcdb31a29c042ca1d5d795a7377e52e8feac1e9eeddca8825905b"
+    );
+
+    let t = comment_timestamp_test();
+    set_clock(&t, "2030-10-08T09:00:00Z");
+    let cases = [
+        (
+            "fresh-comment.json",
+            include_str!(
+                "../../../test-vectors/plexus-github-comment-times-v1-pretag/fresh-comment.json"
+            ),
+            EVENTS[0],
+            "wake",
+            Some("New comment by sample-commenter at 08:51Z: \"A synthetic reply.\""),
+        ),
+        (
+            "edited-comment.json",
+            include_str!(
+                "../../../test-vectors/plexus-github-comment-times-v1-pretag/edited-comment.json"
+            ),
+            EVENTS[1],
+            "wake",
+            Some("Comment edited by sample-commenter at 08:55Z: \"A synthetic reply.\""),
+        ),
+        (
+            "no-comment.json",
+            include_str!(
+                "../../../test-vectors/plexus-github-comment-times-v1-pretag/no-comment.json"
+            ),
+            EVENTS[1],
+            "piggyback",
+            None,
+        ),
+    ];
+    for (i, (name, fixture, event, action, byline)) in cases.into_iter().enumerate() {
+        let checksum = format!("{:x}  {name}", Sha256::digest(fixture));
+        assert!(sums.lines().any(|line| line == checksum), "{name}");
+        let mut body: Value = serde_json::from_str(fixture).unwrap();
+        let key = body["event_key"].clone();
+        let mut links = vec![json!({"kind":"url", "url":body["url"]})];
+        if let Some(comment_url) = body["comment_url"].as_str() {
+            links.push(json!({"kind":"url", "url":comment_url}));
+        }
+        // Route the fixture through a synthetic binding in the flow's watched org.
+        body["repo"] = json!(COMMENT_TIMESTAMP_REPO);
+        let result = Test::successful_result(t.run_keyed_notice(
+            body,
+            event,
+            COMMENT_TIMESTAMP_REPO,
+            t.f.clock.now_ms(),
+        ));
+        assert_eq!(result["delivered"], 1, "{name}");
+        assert_eq!(result["events"][0]["event_key"], key, "{name}");
+        let write = &t.writes()[i];
+        assert_eq!(write["agent"], BASAL, "{name}");
+        assert_eq!(write["action"], action, "{name}");
+        assert_eq!(comment_byline(write), byline, "{name}");
+        assert_eq!(write["item"]["links"], json!(links), "{name}");
+    }
+}
+
+#[test]
+fn comment_timestamps_late_arrival_uses_github_time() {
+    let t = comment_timestamp_test();
+    set_clock(&t, "2026-07-01T04:08:40Z");
+    let mut body = comment_timestamp_body();
+    body["comment_created_at"] = json!("2026-07-01T03:38:36Z");
+    body["comment_updated_at"] = body["comment_created_at"].clone();
+    body["observed_at"] = json!("2026-07-01T03:39:00Z");
+
+    assert_eq!(t.event(body.clone())["delivered"], 1);
+    let expected = Some("New comment by sample-reader at 03:38Z (seen 04:08Z).");
+    assert_eq!(comment_byline(&t.writes()[0]), expected);
+
+    // A later push must keep the original comment observation time.
+    set_clock(&t, "2026-07-01T04:09:00Z");
+    body["action"] = json!("synchronize");
+    for field in [
+        "comment_author",
+        "comment_url",
+        "comment_created_at",
+        "comment_updated_at",
+    ] {
+        body[field] = Value::Null;
+    }
+    assert_eq!(t.event(body)["delivered"], 1);
+    assert_eq!(comment_byline(&t.writes()[1]), expected);
+}
+
+#[test]
+fn comment_timestamps_handle_missing_malformed_and_partial_times() {
+    let t = comment_timestamp_test();
+    set_clock(&t, "2026-07-01T04:08:40Z");
+    let fallback = "Comment by sample-reader seen at 04:08Z.";
+    let cases = [
+        (None, None, fallback),
+        (Some("2026-07-01"), Some("2026-06-31T04:05:00Z"), fallback),
+        (
+            Some("2026-07-01T03:58:40Z"),
+            Some("garbled"),
+            "Comment by sample-reader at 03:58Z.",
+        ),
+        (
+            None,
+            Some("2026-07-01T03:58:39.999Z"),
+            "Comment by sample-reader at 03:58Z (seen 04:08Z).",
+        ),
+        (
+            Some("2026-07-01T03:58:40Z"),
+            Some("2026-07-01T03:57:00Z"),
+            "New comment by sample-reader at 03:58Z.",
+        ),
+    ];
+    for (i, (created, updated, byline)) in cases.into_iter().enumerate() {
+        let mut body = comment_timestamp_body();
+        body["action"] = json!("edited");
+        body["number"] = json!(i + 1);
+        body["comment_created_at"] = json!(created);
+        body["comment_updated_at"] = json!(updated);
+        assert_eq!(t.event(body)["delivered"], 1, "case {i}");
+        assert_eq!(comment_byline(&t.writes()[i]), Some(byline), "case {i}");
+    }
+}
+
+const COMMENT_TIMESTAMP_REPO: &str = "cortexkit/fixture-lanterns";
+
+fn comment_timestamp_test() -> Test {
+    let t = Test::new();
+    t.host.bindings.set(github_bindings::reply(json!({
+        "generation": 1,
+        "bindings": [{
+            "repository": COMMENT_TIMESTAMP_REPO,
+            "agent_id": BASAL,
+            "app_handle_id": "fixture-lanterns-app"
+        }]
+    })));
+    t
+}
+
+fn comment_timestamp_body() -> Value {
+    let mut body = item("pull_request", "created");
+    body["repo"] = json!(COMMENT_TIMESTAMP_REPO);
+    body["url"] = json!(format!(
+        "https://github.com/{COMMENT_TIMESTAMP_REPO}/pull/42"
+    ));
+    body["comment_url"] = json!(format!(
+        "https://github.com/{COMMENT_TIMESTAMP_REPO}/pull/42#discussion_r8"
+    ));
+    body["comment_author"] = json!("sample-reader");
+    body
+}
+
+fn comment_byline(write: &Value) -> Option<&str> {
+    write["item"]["body"].as_str().unwrap().lines().nth(1)
+}
+
+#[test]
 fn comment_excerpt_is_optional_quoted_sanitized_and_byte_capped() {
     let t = Test::new();
     set_clock(&t, "2026-07-01T10:00:00Z");
     let cases = [
-        (None, "reader", "New comment by reader at 10:00Z.".into()),
+        (None, "reader", "Comment by reader seen at 10:00Z.".into()),
         (
             Some(Value::Null),
             "reader",
-            "New comment by reader at 10:00Z.".into(),
+            "Comment by reader seen at 10:00Z.".into(),
         ),
         (
             Some(json!(42)),
             "reader",
-            "New comment by reader at 10:00Z.".into(),
+            "Comment by reader seen at 10:00Z.".into(),
         ),
         (
             Some(json!("")),
             "reader",
-            "New comment by reader at 10:00Z.".into(),
+            "Comment by reader seen at 10:00Z.".into(),
         ),
         (
             Some(json!("I pushed the changes…")),
             "reader",
-            "New comment by reader at 10:00Z: \"I pushed the changes…\"".into(),
+            "Comment by reader seen at 10:00Z: \"I pushed the changes…\"".into(),
         ),
         (
             Some(json!("a \"quote\"\n<and another line>\r")),
             "re<\"ad\r\ner",
-            "New comment by re‹'ad  er at 10:00Z: \"a 'quote' ‹and another line> \"".into(),
+            "Comment by re‹'ad  er seen at 10:00Z: \"a 'quote' ‹and another line> \"".into(),
         ),
         (
             Some(json!("🦀".repeat(100))),
             "reader",
             format!(
-                "New comment by reader at 10:00Z: \"{}...\"",
+                "Comment by reader seen at 10:00Z: \"{}...\"",
                 "🦀".repeat(69)
             ),
         ),
@@ -925,26 +1087,26 @@ fn assert_comment_excerpt_line(excerpt: &str, expected: &str) {
 fn comment_excerpt_marker_only_has_no_quote() {
     assert_comment_excerpt_line(
         "  <!-- design-gate -->  ",
-        "New comment by reader at 10:00Z.",
+        "Comment by reader seen at 10:00Z.",
     );
 }
 
 #[test]
 fn comment_excerpt_cut_marker_has_no_quote() {
-    assert_comment_excerpt_line("<!-- design-gate", "New comment by reader at 10:00Z.");
+    assert_comment_excerpt_line("<!-- design-gate", "Comment by reader seen at 10:00Z.");
 }
 
 #[test]
 fn comment_excerpt_closed_marker_followed_by_text_is_quoted() {
     assert_comment_excerpt_line(
         "<!-- x --> Thanks",
-        "New comment by reader at 10:00Z: \"‹!-- x --> Thanks\"",
+        "Comment by reader seen at 10:00Z: \"‹!-- x --> Thanks\"",
     );
 }
 
 #[test]
 fn comment_excerpt_ordinary_text_is_quoted() {
-    assert_comment_excerpt_line("Thanks", "New comment by reader at 10:00Z: \"Thanks\"");
+    assert_comment_excerpt_line("Thanks", "Comment by reader seen at 10:00Z: \"Thanks\"");
 }
 
 #[test]
@@ -992,7 +1154,7 @@ fn many_comments_keep_six_newest_with_excerpts_under_memory_and_digest_limits() 
     let lines = digest["body"].as_str().unwrap().lines().skip(1);
     let expected = (14..=19)
         .rev()
-        .map(|i| format!("New comment by reader-{i} at 10:{i}Z: \"{excerpt}\""))
+        .map(|i| format!("Comment by reader-{i} seen at 10:{i}Z: \"{excerpt}\""))
         .chain(["14 earlier comments.".into()])
         .collect::<Vec<_>>();
     assert_eq!(lines.collect::<Vec<_>>(), expected);
@@ -1029,7 +1191,7 @@ fn commenter_wake_policy_leaves_echo_and_actor_suppression_in_place() {
             write["item"]["body"]
                 .as_str()
                 .unwrap()
-                .contains(&format!("\nNew comment by {author} at "))
+                .contains(&format!("\nComment by {author} seen at "))
         );
     }
     body["actor_logins"] = json!(["ualtinok"]);
@@ -1657,7 +1819,7 @@ fn assert_utc_digest_time(timestamp: &str) {
     t.event(body);
     assert_eq!(
         t.writes()[0]["item"]["body"],
-        "- cortexkit/basal Issue #42 new comment observed at 10:15Z. \"Synthetic subject\"\nNew comment by reader at 10:15Z."
+        "- cortexkit/basal Issue #42 new comment observed at 10:15Z. \"Synthetic subject\"\nComment by reader seen at 10:15Z."
     );
 }
 

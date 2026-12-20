@@ -53,6 +53,7 @@ const SUPPRESS_ACTORS_BY_REPO = { 'cortexkit/aft': ['cubic-dev-ai', 'greptile-ap
 const MAX_AGE_MS = 6 * 60 * 60 * 1000;
 const ROLLING_MS = 30 * 60 * 1000;
 const CAP_MS = 60 * 60 * 1000;
+const COMMENT_DELAY_MS = 10 * 60 * 1000;
 const MAX_COMMENTS = 6;
 const MAX_COMMENT_AUTHOR_BYTES = 128;
 const MAX_COMMENT_EXCERPT_BYTES = 280;
@@ -166,6 +167,13 @@ function utcHHMM(ms) {
   return new Date(ms).toISOString().slice(11, 16) + 'Z';
 }
 
+function commentTimestamp(text) {
+  if (typeof text !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|\+00:00)$/.test(text)) return;
+  const ms = Date.parse(text);
+  // Date.parse can roll an invalid calendar date into the following month.
+  if (Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 19) === text.slice(0, 19)) return ms;
+}
+
 function render(repo, kind, number, action, history, summary) {
   const labels = new Map([['issue', 'Issue'], ['pull_request', 'PR'], ['release', 'Release']]);
   const label = labels.get(kind) ?? sanitize(kind);
@@ -188,8 +196,18 @@ function render(repo, kind, number, action, history, summary) {
   }
   const comments = history.comments ?? [];
   let suffix = '';
-  for (const { author, time, excerpt } of comments) {
-    suffix += `\nNew comment by ${author} at ${utcHHMM(time)}`;
+  for (const { author, time, created_ms, updated_ms, excerpt } of comments) {
+    const bothKnown = created_ms != null && updated_ms != null;
+    const edited = bothKnown && updated_ms > created_ms;
+    const activity = edited ? updated_ms : (created_ms ?? updated_ms);
+    const label = edited ? 'Comment edited' : bothKnown ? 'New comment' : 'Comment';
+    suffix += `\n${label} by ${author}`;
+    if (activity == null) {
+      suffix += ` seen at ${utcHHMM(time)}`;
+    } else {
+      suffix += ` at ${utcHHMM(activity)}`;
+      if (time - activity > COMMENT_DELAY_MS) suffix += ` (seen ${utcHHMM(time)})`;
+    }
     suffix += excerpt ? `: "${excerpt}"` : '.';
   }
   if (history.comment_count > comments.length) {
@@ -329,7 +347,10 @@ if (commentAuthor != null) {
     (trimmedExcerpt.endsWith('-->') || !trimmedExcerpt.includes('-->'));
   const comment = {
     author: short(sanitize(commentAuthor), MAX_COMMENT_AUTHOR_BYTES),
+    // Like history.times, the observation time is when this flow ran.
     time: now,
+    created_ms: commentTimestamp(body.comment_created_at),
+    updated_ms: commentTimestamp(body.comment_updated_at),
     comment_url: typeof commentUrl === 'string' && bytes(JSON.stringify(commentUrl)) <= MAX_COMMENT_URL_JSON_BYTES ?
       commentUrl : null,
     excerpt: typeof excerpt === 'string' && excerpt.length > 0 && !markerOnly ?
