@@ -719,7 +719,7 @@ fn malformed_catalog_entries_are_dropped_individually() {
 
 #[test]
 fn a_slash_in_one_tool_name_does_not_refuse_the_catalog() {
-    dropped_entry(entry("llm.classify/v1"), "invalid tool name");
+    dropped_entry(entry("llm_classify/v1"), "invalid tool name");
 }
 
 #[test]
@@ -729,7 +729,7 @@ fn tool_names_are_ascii_identifiers_of_at_most_128_bytes() {
     for name in [
         "1abc".to_owned(),
         "".to_owned(),
-        "a-b".to_owned(),
+        "a b".to_owned(),
         "é".to_owned(),
         "x".repeat(129),
     ] {
@@ -751,10 +751,49 @@ fn tool_names_are_ascii_identifiers_of_at_most_128_bytes() {
 }
 
 #[test]
+fn provider_names_are_mapped_only_in_the_program_catalog() {
+    let t = temp_store();
+    let h = host("agent");
+    let mut req = request("run", "agent");
+    req["catalog"] = json!([
+        {"name":"notion_notion-search", "input_schema":true, "module":"mock", "op":"notion_notion-search"},
+        {"name":"other.read-v2", "input_schema":true, "module":"mock", "op":"other.read-v2"},
+        entry("_A0")
+    ]);
+    let (run, start) = stored(accept(&t.store, &h, &Clock::manual(NOW), &req));
+    let tools = start.unwrap().tools;
+    assert_eq!(
+        tools.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["_A0", "notion_notion_search", "other_read_v2"]
+    );
+    assert_eq!(tools["notion_notion_search"].op, "notion_notion-search");
+    assert_eq!(tools["other_read_v2"].op, "other.read-v2");
+    let issued = json!([
+        {"name":"notion_notion_search", "input_schema":true, "module":"mock", "op":"notion_notion-search"},
+        {"name":"other_read_v2", "input_schema":true, "module":"mock", "op":"other.read-v2"},
+        entry("_A0")
+    ]);
+    assert_eq!(serde_json::from_str::<Value>(&run.catalog).unwrap(), issued);
+    assert_eq!(run.catalog_digest, catalog_digest(&issued).unwrap());
+}
+
+#[test]
 fn reserved_tool_names_are_dropped_and_never_exposed() {
     for name in ["__proto__", "constructor", "prototype", "tools", "console"] {
         dropped_entry(entry(name), "reserved tool name");
     }
+}
+
+#[test]
+fn mapped_catalog_names_still_have_to_be_valid_and_unreserved() {
+    let catalog = catalog(&json!([entry("1-a"), entry("--proto--")]), &[]).unwrap();
+    assert!(catalog.tools.is_empty());
+    assert!(catalog.unavailable.is_empty());
+    assert_eq!(catalog.warnings.len(), 2);
+    assert_eq!(catalog.warnings[0]["tool"], "1_a");
+    assert_eq!(catalog.warnings[0]["reason"], "invalid tool name");
+    assert_eq!(catalog.warnings[1]["tool"], "__proto__");
+    assert_eq!(catalog.warnings[1]["reason"], "reserved tool name");
 }
 
 #[test]
@@ -780,6 +819,34 @@ fn duplicate_tool_names_drop_every_claim_and_warn_once() {
         callable
     );
     assert_eq!(run.catalog_digest, catalog_digest(&callable).unwrap());
+}
+
+#[test]
+fn mapped_catalog_names_drop_all_clashing_spellings_and_warn_once() {
+    let catalog = catalog(
+        &json!([
+            entry("notion_notion-search"),
+            entry("notion_notion.search"),
+            entry("notion_notion_search"),
+            entry("other")
+        ]),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(catalog.callable, json!([entry("other")]));
+    assert!(!catalog.tools.contains_key("notion_notion_search"));
+    assert_eq!(catalog.warnings.len(), 1);
+    let warning = &catalog.warnings[0];
+    assert_eq!(warning["tool"], "notion_notion_search");
+    assert_eq!(warning["reason"], "duplicate tool name");
+    assert_eq!(
+        warning["message"],
+        "Catalog entry \"notion_notion_search\" was dropped: duplicate tool name; \"notion_notion-search\", \"notion_notion.search\", \"notion_notion_search\" map to the same name."
+    );
+    assert_eq!(
+        catalog.unavailable["notion_notion_search"].message,
+        warning["message"].as_str().unwrap()
+    );
 }
 
 #[test]
@@ -823,6 +890,7 @@ fn unavailable_names_are_checked_and_collisions_drop_every_claim() {
     let catalog = catalog(&json!([entry("good"), malformed, entry("retained")]), &gaps).unwrap();
     assert_eq!(catalog.tools.keys().collect::<Vec<_>>(), vec!["retained"]);
     assert!(!catalog.unavailable.contains_key("llm.classify/v1"));
+    assert!(!catalog.unavailable.contains_key("llm_classify/v1"));
     assert!(!catalog.unavailable.contains_key("constructor"));
     for name in ["good", "repeated", "malformed"] {
         assert_eq!(catalog.unavailable[name].reason, "duplicate tool name");
@@ -838,6 +906,30 @@ fn unavailable_names_are_checked_and_collisions_drop_every_claim() {
     assert_eq!(catalog.unavailable["lost"].reason, "catalog_unreadable");
     assert_eq!(catalog.warnings.len(), 5);
     assert_eq!(catalog.callable, json!([entry("retained")]));
+}
+
+#[test]
+fn mapped_catalog_gaps_keep_their_program_names_and_block_colliding_entries() {
+    use basal_host::run_scope::{CatalogGap, RefusalReason};
+    let gap = CatalogGap {
+        module: "mock".into(),
+        tools: vec!["lost.tool".into(), "a-tool".into()],
+        reason: RefusalReason::CatalogUnreadable,
+        problem: "catalog refused".into(),
+        detail: None,
+        refusal: None,
+    };
+    let catalog = catalog(&json!([entry("a_tool")]), &[gap]).unwrap();
+    assert!(catalog.tools.is_empty());
+    assert_eq!(catalog.unavailable["a_tool"].reason, "duplicate tool name");
+    assert_eq!(
+        catalog.unavailable["lost_tool"].reason,
+        "catalog_unreadable"
+    );
+    assert_eq!(
+        catalog.unavailable["lost_tool"].message,
+        "codemode can't use lost_tool, a_tool from provider mock: catalog refused"
+    );
 }
 
 #[test]

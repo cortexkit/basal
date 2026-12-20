@@ -7,6 +7,8 @@ use basal_proto::MAX_NAME_BYTES;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::names::{Claim, group_claims};
+
 pub(super) const TOOL: &str = "ability_use";
 pub(super) const PROVIDER: &str = "cerebellum";
 
@@ -131,26 +133,24 @@ fn build(
             continue;
         }
         let (ability, operations) = rows.into_iter().next().unwrap();
-        let mut actions = BTreeMap::<_, Vec<_>>::new();
-        for action in operations {
-            actions
-                .entry(action.replace('.', "_"))
-                .or_default()
-                .push(action);
-        }
         let mut namespace = Namespace {
             ability,
             actions: BTreeMap::new(),
         };
-        for (mapped, mut originals) in actions {
-            if originals.len() > 1 {
-                warn(
-                    warnings,
-                    &namespace.ability,
-                    &format!("{name}.{mapped}"),
-                    &format!("operations {} map to the same name", originals.join(", ")),
-                );
-            } else if !super::admission::valid_name(&mapped)
+        for (mapped, claim) in group_claims(operations) {
+            let original = match claim {
+                Claim::Unique(original) => original,
+                Claim::Clash(originals) => {
+                    warn(
+                        warnings,
+                        &namespace.ability,
+                        &format!("{name}.{mapped}"),
+                        &format!("operations {} map to the same name", originals.join(", ")),
+                    );
+                    continue;
+                }
+            };
+            if !super::admission::valid_name(&mapped)
                 || name.len() + 1 + mapped.len() > MAX_NAME_BYTES
             {
                 warn(
@@ -160,7 +160,7 @@ fn build(
                     "it is not a usable action name",
                 );
             } else {
-                namespace.actions.insert(mapped, originals.pop().unwrap());
+                namespace.actions.insert(mapped, original);
             }
         }
         names.0.insert(name, namespace);

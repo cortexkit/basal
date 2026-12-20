@@ -18,6 +18,7 @@ use subc_protocol::Principal;
 
 use super::abilities::{self, AbilityNames};
 use super::catalog::{InputSchema, catalog_digest, compile_input_schema};
+use super::names::{Claim, group_claims, program_name};
 use super::store::{self, Budget, Lookup, NewRun, RunError, RunRecord, Status, Terminal};
 use crate::clock::Clock;
 use crate::error::{CoreError, Result};
@@ -79,6 +80,8 @@ impl Default for Limits {
 pub struct Tool {
     pub module: String,
     pub op: String,
+    /// The catalog spelling before mapping, if different from the program name.
+    pub(super) original_name: Option<String>,
     pub input_schema: InputSchema,
     pub result_format: Option<cortexkit_role_tool_provider::result::ResultFormat>,
     pub classify_cost: bool,
@@ -585,15 +588,32 @@ struct Catalog {
 }
 
 impl Catalog {
-    fn drop_entry(&mut self, name: Option<&str>, module: Option<&str>, index: usize, reason: &str) {
-        if reason == "duplicate tool name"
-            && !self.warned_duplicates.insert(name.unwrap().to_owned())
-        {
+    fn drop_entry(
+        &mut self,
+        name: Option<&str>,
+        module: Option<&str>,
+        index: usize,
+        reason: &str,
+        clash: Option<&[&str]>,
+    ) {
+        if clash.is_some() && !self.warned_duplicates.insert(name.unwrap().to_owned()) {
             return;
         }
         let tool = name.map_or_else(|| Value::from(index), Value::from);
         let label = name.map_or_else(|| index.to_string(), |name| format!("{name:?}"));
-        let message = format!("Catalog entry {label} was dropped: {reason}.");
+        let originals: BTreeSet<_> = clash.into_iter().flatten().copied().collect();
+        let message = if originals.iter().any(|original| Some(*original) != name) {
+            let originals = originals
+                .iter()
+                .map(|name| format!("{name:?}"))
+                .collect::<Vec<_>>();
+            format!(
+                "Catalog entry {label} was dropped: {reason}; {} map to the same name.",
+                originals.join(", ")
+            )
+        } else {
+            format!("Catalog entry {label} was dropped: {reason}.")
+        };
         let mut warning = serde_json::json!({
             "code":"tool_entry_invalid", "tool":tool, "reason":reason, "message":message
         });
@@ -623,26 +643,35 @@ fn catalog(value: &Value, gaps: &[basal_host::run_scope::CatalogGap]) -> Checked
         .ok_or_else(|| Refusal::new("invalid_catalog", "catalog must be an array"))?;
     // Count claims before validating entries: even a malformed claim makes
     // routing that name ambiguous, including claims from unavailable providers.
-    let mut claims = BTreeMap::<&str, usize>::new();
-    for name in entries
-        .iter()
-        .filter_map(|entry| entry.get("name").and_then(Value::as_str))
-        .chain(
-            gaps.iter()
-                .flat_map(|gap| gap.tools.iter().map(String::as_str)),
-        )
-    {
-        *claims.entry(name).or_default() += 1;
-    }
+    let claims = group_claims(
+        entries
+            .iter()
+            .filter_map(|entry| entry.get("name").and_then(Value::as_str))
+            .chain(
+                gaps.iter()
+                    .flat_map(|gap| gap.tools.iter().map(String::as_str)),
+            ),
+    );
     let mut catalog = Catalog::default();
     let mut callable = Vec::new();
     for (index, entry) in entries.iter().enumerate() {
-        let name = entry.get("name").and_then(Value::as_str);
+        let original = entry.get("name").and_then(Value::as_str);
+        let mapped = original.map(program_name);
+        let name = mapped.as_deref();
         let module = entry.get("module").and_then(Value::as_str);
+        if let Some(name) = name
+            && let Claim::Clash(originals) = &claims[name]
+        {
+            catalog.drop_entry(
+                Some(name),
+                module,
+                index,
+                "duplicate tool name",
+                Some(originals),
+            );
+            continue;
+        }
         let checked = (|| -> std::result::Result<Tool, String> {
-            if name.is_some_and(|name| claims[name] > 1) {
-                return Err("duplicate tool name".into());
-            }
             let fields = entry.as_object().ok_or("must be an object")?;
             if fields.len()
                 != 4 + usize::from(fields.contains_key("result_format"))
@@ -683,6 +712,9 @@ fn catalog(value: &Value, gaps: &[basal_host::run_scope::CatalogGap]) -> Checked
             Ok(Tool {
                 module: module.to_owned(),
                 op: op.to_owned(),
+                original_name: original
+                    .filter(|original| *original != name)
+                    .map(str::to_owned),
                 input_schema,
                 result_format,
                 classify_cost: crate::classify_cost::is_model_tool(entry),
@@ -691,10 +723,13 @@ fn catalog(value: &Value, gaps: &[basal_host::run_scope::CatalogGap]) -> Checked
         })();
         match checked {
             Ok(tool) => {
-                catalog.tools.insert(name.unwrap().to_owned(), tool);
-                callable.push(entry.clone());
+                let name = name.unwrap();
+                let mut issued = entry.clone();
+                issued["name"] = Value::from(name);
+                catalog.tools.insert(name.to_owned(), tool);
+                callable.push(issued);
             }
-            Err(reason) => catalog.drop_entry(name, module, index, &reason),
+            Err(reason) => catalog.drop_entry(name, module, index, &reason, None),
         }
     }
     unavailable_tools(gaps, &claims, &mut catalog);
@@ -721,18 +756,24 @@ fn check_name(name: &str) -> std::result::Result<(), &'static str> {
 /// must not prevent unrelated tools from running.
 fn unavailable_tools(
     gaps: &[basal_host::run_scope::CatalogGap],
-    claims: &BTreeMap<&str, usize>,
+    claims: &BTreeMap<String, Claim<&str>>,
     catalog: &mut Catalog,
 ) {
     for gap in gaps {
+        let gap = program_gap(gap);
         for name in &gap.tools {
-            let reason = if claims[name.as_str()] > 1 {
-                Some("duplicate tool name")
-            } else {
-                check_name(name).err()
-            };
-            if let Some(reason) = reason {
-                catalog.drop_entry(Some(name), Some(&gap.module), 0, reason);
+            if let Claim::Clash(originals) = &claims[name] {
+                catalog.drop_entry(
+                    Some(name),
+                    Some(&gap.module),
+                    0,
+                    "duplicate tool name",
+                    Some(originals),
+                );
+                continue;
+            }
+            if let Err(reason) = check_name(name) {
+                catalog.drop_entry(Some(name), Some(&gap.module), 0, reason, None);
                 continue;
             }
             catalog.unavailable.insert(
@@ -746,6 +787,16 @@ fn unavailable_tools(
             );
         }
     }
+}
+
+fn program_gap(gap: &basal_host::run_scope::CatalogGap) -> basal_host::run_scope::CatalogGap {
+    let mut gap = gap.clone();
+    for name in &mut gap.tools {
+        if let std::borrow::Cow::Owned(mapped) = program_name(name) {
+            *name = mapped;
+        }
+    }
+    gap
 }
 
 pub(super) fn valid_name(name: &str) -> bool {
@@ -1067,12 +1118,13 @@ pub fn admit_tool(
         let mut catalog = catalog(&resolved.catalog, &gaps)
             .map_err(|e| json!({"code":e.code,"message":e.message}))?;
         for (name, routes) in resolved.tool_routes {
-            if let Some(tool) = catalog.tools.get_mut(&name) {
+            if let Some(tool) = catalog.tools.get_mut(program_name(&name).as_ref()) {
                 tool.routes = Some(routes);
             }
         }
         let mut warnings: Vec<Value> = gaps
             .iter()
+            .map(program_gap)
             .map(|gap| {
                 let mut warning = json!({"code":"tools_unavailable","module":gap.module,"reason":gap.reason.code(),
                     "tools":gap.tools,"message":gap.message()});

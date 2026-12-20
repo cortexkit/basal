@@ -643,6 +643,7 @@ impl Fixture {
                 (
                     name.to_string(),
                     Tool {
+                        original_name: None,
                         routes: None,
                         classify_cost: self
                             .catalog
