@@ -136,15 +136,15 @@ from Automations' real `flow.install` request:
 
 ## Changes since the flow-install-grants-v1.4 tag
 
-To be tagged `flow-install-grants-v1.5`. These samples use unchanged statement
-and grant bytes from the vault's **pre-tag** `connect-flow-v2` set (`cases.json`):
+Version `flow-install-grants-v1.5` added the fleet cards. The generator now
+uses the vault's tagged `connect-flow-v2.1` `cases.json` for these cases:
 
 | File | Vault source case |
 |---|---|
 | `fleet-connect-only.json` | `connection-item`: a new connection. |
 | `fleet-bound-credential.json` | `fleet-bound-credential-v2-granted`: an already-bound credential. |
 | `fleet-mixed-flow-and-connection-batch.json` | `mixed-flow-and-connection-batch`: a saved-key grant row alongside a new connection. |
-| `vault-declared.json` | Re-recorded from the saved-key grant in `mixed-flow-and-connection-batch`. The pre-tag set has no grant-only case. |
+| `vault-declared.json` | The saved-key grant from `mixed-flow-and-connection-batch`, filed without the connection statement. |
 | `fleet-refusals.json` | The connection-only and mixed cases above, plus `home-v1-registered-key-granted` for the rejected home/fleet mix. |
 
 The saved-key grant's subject is `kind: "credential"`, `id: "credential:<id>"`,
@@ -172,6 +172,23 @@ reader's list and watch omit the card, get returns `elicitation_not_found`, and
 answer refuses `elicitation_flow_install_fleet_statements_required`.
 `SHA256SUMS` records the four additions, the re-recorded `vault-declared.json`,
 the removal and the new README digest. All other vectors are byte-identical.
+
+## Changes since the flow-install-grants-v1.5 tag
+
+To be tagged `flow-install-grants-v1.6`. The generator reads the vault's
+tagged `connect-flow-v2.1` inputs. A statement's `member_id`
+(`fed-computer:0000000000000000000000000000000a`) and a grant row's
+`holder.machine_id` (`0000000000000000000000000000000b`) are distinct by
+design: one is the federation member and the other is the Connected Devices
+machine ID for the same computer.
+
+- `vault-declared.json` and `fleet-mixed-flow-and-connection-batch.json`
+  carry the new grant record and payload bytes, rendered holder machine ID,
+  signatures and requester containers. The mixed card's connection statement
+  is unchanged.
+- `fleet-connect-only.json` and `fleet-bound-credential.json` only change
+  `source.provider_snapshot`. `fleet-refusals.json` carries the new grant
+  bytes in the rejected filings; the refusal codes and messages are unchanged.
 
 Regenerate with:
 
