@@ -2,6 +2,7 @@
 //! registry decoration and reach filtering happen after the snapshot is released.
 
 use super::*;
+use basal_core::display::{Name, Part};
 use basal_core::manifest::{Audience, Trigger};
 use basal_host::catalog::AgentProfile;
 use basal_host::core_identity::CORE_MODULE;
@@ -50,6 +51,7 @@ struct Entry {
     value: Value,
     manifest: Option<Manifest>,
     copy_display: Option<Arc<Manifest>>,
+    family_title: Option<String>,
     raw_manifest: Value,
     catalog_approved_card: Option<String>,
     removal: Option<RemovedKey>,
@@ -491,6 +493,14 @@ impl Module {
                 entry.value["name"] = json!(name);
             }
         }
+        if entry.value.get("name").is_none()
+            && let Some(title) = entry.family_title.take()
+        {
+            entry.value["name"] = json!(Name {
+                parts: vec![Part::Text(title.clone())],
+                text: title,
+            });
+        }
     }
 }
 
@@ -548,7 +558,7 @@ const PENDING_DISPLAY_MANIFEST: &str = "(SELECT manifest FROM installs pending
     ORDER BY version DESC LIMIT 1)";
 
 fn display_title(
-    flow_id: &str,
+    fallback: &str,
     manifest: &Manifest,
     use_manifest_title: bool,
     pending: Option<&str>,
@@ -558,8 +568,25 @@ fn display_title(
         .then_some(manifest.title.as_deref())
         .flatten()
         .or_else(|| pending.as_ref().and_then(|p| p["title"].as_str()))
-        .unwrap_or(flow_id)
+        .unwrap_or(fallback)
         .to_owned())
+}
+
+fn registered_family_title(
+    c: &rusqlite::Connection,
+    package: &str,
+) -> basal_core::Result<Option<String>> {
+    // Ownership is recorded once per package, not per version. Use the exact
+    // package key, since one owner can register multiple unrelated templates.
+    Ok(c.query_row(
+        "SELECT json_extract(v.manifest,'$.title')
+         FROM package_owners o JOIN package_versions v ON v.package=o.package
+         WHERE o.package=?1 AND json_type(v.manifest,'$.title')='text'
+         ORDER BY v.version DESC LIMIT 1",
+        [package],
+        |r| r.get(0),
+    )
+    .optional()?)
 }
 
 #[derive(Default, Deserialize)]
@@ -704,7 +731,8 @@ fn entries(
                 latest.state, latest.disposition,
                 CASE WHEN cc.flow_id IS NULL AND local_card.state='declined' THEN local_card.rejected_reason
                      WHEN latest.state='declined' THEN latest.rejected_reason END,
-                 fu.flow_id IS NOT NULL, local_card.install_id, latest.card_id, latest.install_id, a.install_id
+                  fu.flow_id IS NOT NULL, local_card.install_id, latest.card_id, latest.install_id, a.install_id,
+                  p.version IS NOT NULL
           FROM flow_rows f
            LEFT JOIN first_use fu ON fu.flow_id=f.flow_id
            LEFT JOIN catalog_copies cc ON cc.flow_id=f.flow_id AND cc.package=f.package AND cc.agent_id=f.owner
@@ -818,10 +846,11 @@ fn entries(
             None
         };
         let removal = if removed { Some(RemovedKey(r.get(21)?, flow_id)) } else { None };
-        Ok((value, r.get::<_,Option<String>>(7)?, package, r.get::<_,Option<String>>(11)?, r.get::<_,Option<i64>>(12)?,r.get::<_,Option<String>>(14)?,approved.is_some(),r.get::<_,Option<String>>(20)?,manager,r.get::<_,Option<String>>(26)?,removal,waiting_attempt))
+        Ok((value, r.get::<_,Option<String>>(7)?, package, r.get::<_,Option<String>>(11)?, r.get::<_,Option<i64>>(12)?,r.get::<_,Option<String>>(14)?,approved.is_some(),r.get::<_,Option<String>>(20)?,manager,r.get::<_,Option<String>>(26)?,removal,waiting_attempt,r.get::<_,bool>(43)?))
     })?.collect::<rusqlite::Result<Vec<_>>>()?;
     let mut entries = Vec::new();
     let mut display_cache = copy_display::ApprovedDisplays::default();
+    let mut family_titles = BTreeMap::new();
     for (
         mut value,
         text,
@@ -835,6 +864,7 @@ fn entries(
         catalog_approved_card,
         removal,
         waiting_attempt,
+        registered,
     ) in rows
     {
         let flow_id = value["flow_id"].as_str().expect("flow id").to_owned();
@@ -875,13 +905,28 @@ fn entries(
         if let Some(maker) = maker {
             value["made_by"] = maker;
         }
+        let mut family_title = None;
         if let Some(m) = &mut manifest {
             if let Some(params) = &params {
                 basal_core::templates::effective(m, params);
                 value["template"] = json!(package);
                 value["expires_at_ms"] = json!(expires_at);
+                if registered
+                    && m.title.is_none()
+                    && let Some(package) = &package
+                {
+                    if !family_titles.contains_key(package) {
+                        family_titles.insert(package.clone(), registered_family_title(c, package)?);
+                    }
+                    family_title = family_titles[package].clone();
+                }
             }
-            value["title"] = json!(display_title(&flow_id, m, approved, pending.as_deref())?);
+            value["title"] = json!(display_title(
+                family_title.as_deref().unwrap_or(&flow_id),
+                m,
+                approved,
+                pending.as_deref(),
+            )?);
             value["purpose"] = json!(m.purpose);
             value["trigger"] = json!(render_trigger(&m.trigger));
             value["when"] = trigger_when(&m.trigger);
@@ -914,6 +959,7 @@ fn entries(
             value,
             manifest,
             copy_display,
+            family_title,
             raw_manifest,
             catalog_approved_card,
             removal,

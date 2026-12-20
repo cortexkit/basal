@@ -1442,6 +1442,119 @@ fn instantiate(f: &Fixture, caller: &Caller, version: u32, limit: u32) -> Value 
     f.module.handle(caller, "flow.instantiate", params).unwrap()
 }
 
+fn template_copy_rows(f: &Fixture, copy: &Value) -> [Value; 2] {
+    let flow_id = &copy["flow_id"];
+    let overview = op(f, "flow.overview", json!({}));
+    let row = overview["flows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["flow_id"] == *flow_id)
+        .unwrap();
+    [
+        row.clone(),
+        op(f, "flow.details", json!({"flow_id":flow_id})),
+    ]
+}
+
+#[test]
+fn template_family_titles_use_newest_titled_registration_and_preserve_explicit_display() {
+    let f = setup("phone-copy-family-title");
+    register_template(&f, 1);
+    let old = instantiate(&f, &agent(OWNER), 1, 2);
+
+    let mut second: Value = serde_json::from_str(&template_manifest(2)).unwrap();
+    second["title"] = json!("Explicit running title");
+    f.module
+        .rt
+        .register_package("return 1;", &second.to_string())
+        .unwrap();
+    let mut third = second.clone();
+    third["version"] = json!(3);
+    third["title"] = json!("Newest family title");
+    f.module
+        .rt
+        .register_package("return 1;", &third.to_string())
+        .unwrap();
+    f.module
+        .rt
+        .register_package("return 1;", &template_manifest(4))
+        .unwrap();
+
+    for row in template_copy_rows(&f, &old) {
+        assert_eq!(row["template"], PHONE_TEMPLATE);
+        assert_eq!(row["version"], 1);
+        assert_eq!(row["title"], "Newest family title");
+        assert_eq!(
+            row["name"],
+            json!({"text":"Newest family title","parts":[{"text":"Newest family title"}]})
+        );
+    }
+    let detail = op(&f, "flow.details", json!({"flow_id":old["flow_id"]}));
+    assert!(detail["manifest"].get("title").is_none());
+
+    f.module
+        .rt
+        .approve_package_fixture(PHONE_TEMPLATE, 2)
+        .unwrap();
+    let titled = instantiate(&f, &agent(OWNER), 2, 3);
+    for row in template_copy_rows(&f, &titled) {
+        assert_eq!(row["version"], 2);
+        assert_eq!(row["title"], "Explicit running title");
+    }
+    for row in template_copy_rows(&f, &old) {
+        assert_eq!(row["title"], "Newest family title");
+        assert_eq!(
+            row["name"],
+            json!({"text":"Quick for Owner","parts":[{"text":"Quick for Owner"}]})
+        );
+    }
+}
+
+#[test]
+fn template_family_titles_stay_in_the_package_and_follow_pending_title() {
+    let f = setup("phone-copy-family-isolation");
+    register_template(&f, 1);
+    let copy = instantiate(&f, &agent(OWNER), 1, 2);
+    let flow_id = copy["flow_id"].as_str().unwrap();
+    for row in template_copy_rows(&f, &copy) {
+        assert_eq!(row["title"], flow_id);
+        assert!(row.get("name").is_none());
+    }
+
+    let mut second: Value = serde_json::from_str(&template_manifest(2)).unwrap();
+    second["id"] = json!("other-phone-template");
+    second["title"] = json!("Other owner's title");
+    register_copy_package(&f, &Caller::Operator, &second, None);
+    for row in template_copy_rows(&f, &copy) {
+        assert_eq!(row["title"], flow_id);
+        assert!(row.get("name").is_none());
+    }
+
+    second["id"] = json!(PHONE_TEMPLATE);
+    second["title"] = json!("Family title");
+    f.module
+        .rt
+        .register_package("return 1;", &second.to_string())
+        .unwrap();
+    let mut pending = second;
+    pending["version"] = json!(3);
+    pending["title"] = json!("Pending install title");
+    f.module.rt.store().write(|tx| {
+        tx.execute(
+            "INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,state,installed_at)
+             VALUES (?1,3,zeroblob(32),?2,'return 1;','operator','validated',?3)",
+            params![flow_id, pending.to_string(), T0],
+        )?;
+        Ok(())
+    }).unwrap();
+    for row in template_copy_rows(&f, &copy) {
+        assert_eq!(row["version"], 1);
+        assert_eq!(row["title"], "Pending install title");
+        assert_eq!(row["name"]["text"], "Family title");
+    }
+}
+
 #[test]
 fn copy_display_uses_latest_approval_and_the_older_copys_params() {
     let f = setup("phone-copy-display");
