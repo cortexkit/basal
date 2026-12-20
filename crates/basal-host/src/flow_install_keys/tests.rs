@@ -45,6 +45,9 @@ fn flow_install_status_replays_every_vault_sample() {
         ("pending", State::Pending, State::Pending),
         ("partial", State::Granted, State::Pending),
         ("all-granted", State::Granted, State::Granted),
+        // A connection approved before its key is added stays pending.
+        ("connect-approved-unbound", State::Pending, State::Ended),
+        ("connect-bound", State::Granted, State::Ended),
         ("ended", State::Ended, State::Ended),
         ("same-name-different-kinds", State::Ended, State::Granted),
         ("request-cleaned-up", State::Ended, State::Granted),
@@ -74,7 +77,7 @@ fn flow_install_status_replays_every_vault_sample() {
         assert_eq!(status.state(&connect), connect_state, "{name}");
         assert_eq!(status.state(&grant), grant_state, "{name}");
     }
-    assert_eq!(cases.len(), 8);
+    assert_eq!(cases.len(), 10);
     let sample = &cases[0];
     let identity = serde_json::from_value(sample["request"].clone()).unwrap();
     assert!(matches!(
