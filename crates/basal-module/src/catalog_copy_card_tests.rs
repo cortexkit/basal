@@ -14,6 +14,9 @@ mod detach;
 #[path = "catalog_update_tests.rs"]
 mod update;
 
+#[path = "catalog_copy_schedule_tests.rs"]
+mod schedules;
+
 #[path = "catalog_key_wait_tests.rs"]
 mod key_wait;
 

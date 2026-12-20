@@ -825,6 +825,8 @@ pub(crate) fn arm_copy_schedule(
         )?;
         if crate::install::is_disabled(tx, flow)? {
             schedule::table::disable(tx, flow, time)?;
+        } else {
+            crate::packages::catalog_copies::resume_copy_schedules(tx, Some(flow), time)?;
         }
     } else {
         schedule::table::remove(tx, flow)?;

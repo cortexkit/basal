@@ -174,7 +174,15 @@ pub fn load(c: &Connection, flow_id: &str) -> Result<Option<ScheduleRow>> {
         [flow_id],
         decode_row,
     )
-    .optional()?
+    .optional()
+    .map_err(|error| match error {
+        rusqlite::Error::FromSqlConversionFailure(..)
+        | rusqlite::Error::IntegralValueOutOfRange(..)
+        | rusqlite::Error::InvalidColumnType(..) => {
+            CoreError::Corrupt(format!("schedule of {flow_id}: {error}"))
+        }
+        other => other.into(),
+    })?
     .transpose()
 }
 

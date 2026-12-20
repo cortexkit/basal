@@ -265,6 +265,39 @@ fn history_predicates_keep_identity_dependencies_and_latest_reenable() {
 }
 
 #[test]
+fn history_preserves_current_schedule_quarantine() {
+    let f = Fixture::new();
+    f.store
+        .write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO schedules(flow_id,version,spec,state,anchor_ms,updated_at)
+             VALUES ('quarantined',1,'{}','disabled',0,10),
+                    ('resumed',1,'{}','active',0,10);
+             INSERT INTO audit(at,actor,action,detail) VALUES
+             (1,'runtime','schedule.corrupt','{\"flow_id\":\"quarantined\"}'),
+             (10,'runtime','schedule.corrupt','{\"flow_id\":\"quarantined\"}'),
+             (10,'runtime','schedule.corrupt','{\"flow_id\":\"resumed\"}'),
+             (10,'runtime','schedule.corrupt','invalid');",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    prune_history(&f.store, 100, 100, |_| vec![]).unwrap();
+    assert_eq!(f.count("audit"), 1);
+    let kept: (i64, String) = f
+        .store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT at,json_extract(detail,'$.flow_id') FROM audit",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(kept, (10, "quarantined".into()));
+}
+
+#[test]
 fn outbox_retention_keeps_each_unfinished_delivery_path() {
     let f = Fixture::new();
     f.store

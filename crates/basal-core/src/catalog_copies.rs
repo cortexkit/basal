@@ -4,6 +4,7 @@
 #[path = "catalog_update_tests.rs"]
 mod update_tests;
 
+use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 
@@ -283,6 +284,75 @@ pub(super) fn turn_off(
     let reply = json!({"flow_id":id,"generation":generation,"removed":removed});
     record(tx, package, agent, generation, "remove", &reply)?;
     Ok((reply, removed))
+}
+
+// Removal stops the schedule without disabling the flow. Only a serving
+// copy with matching approvals and no independent stop can resume that clock.
+const RESUMABLE_SCHEDULES: &str = "FROM schedules s
+    JOIN catalog_copies c USING (flow_id)
+    JOIN flows f ON f.flow_id=s.flow_id AND f.package=c.package AND f.owner=c.agent_id
+    WHERE s.state='disabled' AND c.intent='on' AND f.removed=0 AND f.state='enabled'
+      AND s.version=c.version AND s.version=f.approved_version
+      AND c.removed_by IS NULL AND c.detach_generation IS NULL AND c.detach_deferred IS NULL
+      AND f.agent_retirement IS NULL AND f.disabled_reason IS NOT 'agent_retired'
+      AND NOT EXISTS (SELECT 1 FROM audit a WHERE a.action='schedule.corrupt' AND a.at>=s.updated_at
+          AND json_extract(CASE WHEN json_valid(a.detail) THEN a.detail END,'$.flow_id')=s.flow_id)";
+
+pub(crate) fn resume_copy_schedules(
+    tx: &Transaction<'_>,
+    only_flow: Option<&str>,
+    now: Timestamp,
+) -> crate::Result<Vec<String>> {
+    let candidates: Vec<(String, String)> = if let Some(flow) = only_flow {
+        tx.prepare_cached(&format!(
+            "SELECT s.flow_id,c.agent_id {RESUMABLE_SCHEDULES} AND s.flow_id=?1"
+        ))?
+        .query_row([flow], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?
+        .into_iter()
+        .collect()
+    } else {
+        tx.prepare(&format!(
+            "SELECT s.flow_id,c.agent_id {RESUMABLE_SCHEDULES} ORDER BY s.flow_id"
+        ))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?
+    };
+    let mut resumed = Vec::new();
+    for (flow, agent) in candidates {
+        if agent_move::flow_held(tx, &flow)?
+            || identity::for_agent(tx, &agent)?.is_some()
+            || crate::persona_off::instance_is_off(tx, &flow)?
+            || crate::grant_loss::has_polling(tx, &flow)?
+        {
+            continue;
+        }
+        match crate::schedule::table::enable(tx, &flow, now) {
+            Ok(true) => resumed.push(flow),
+            Ok(false) => {}
+            Err(error @ (CoreError::Corrupt(_) | CoreError::Invalid(_))) => {
+                tracing::warn!(flow_id = %flow, %error, "leaving malformed catalog copy schedule disabled");
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(resumed)
+}
+
+pub(crate) fn reconcile_schedules_at_startup(rt: &Runtime) -> crate::Result<()> {
+    let now = Timestamp::from_millisecond(rt.config().clock.now_ms())
+        .map_err(|error| CoreError::Invalid(error.to_string()))?;
+    let resumed = rt
+        .store()
+        .write(|tx| resume_copy_schedules(tx, None, now))?;
+    for flow in &resumed {
+        tracing::info!(flow_id = %flow, "resumed catalog copy schedule at startup");
+    }
+    tracing::info!(
+        resumed = resumed.len(),
+        "reconciled catalog copy schedules at startup"
+    );
+    Ok(())
 }
 
 struct Installed {

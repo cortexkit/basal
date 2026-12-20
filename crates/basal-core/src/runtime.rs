@@ -472,6 +472,7 @@ impl Runtime {
                 "removed runs are still closing during startup".into(),
             ));
         }
+        crate::packages::catalog_copies::reconcile_schedules_at_startup(&rt)?;
         rt.attach_host();
         rt.flush_staged_live_refusals()?;
         rt.flush_refusals()?;
