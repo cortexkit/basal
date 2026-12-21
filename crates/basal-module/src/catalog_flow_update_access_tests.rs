@@ -1,0 +1,440 @@
+use super::*;
+use std::collections::BTreeSet;
+
+const DIRECTORY: &str = "catalog-flow-update-access-v1";
+const SCRIPT: &str = "return null;";
+const ROOTS_SAMPLE: &str = "roots.json";
+#[cfg(not(windows))]
+const ROOTS_CHILD: &str = "BASAL_CATALOG_UPDATE_ACCESS_ROOTS_CHILD";
+const SAMPLE_FILES: &[&str] = &[
+    "ops.json",
+    "sinks.json",
+    "facts-claims.json",
+    ROOTS_SAMPLE,
+    "web-keys.json",
+    "spend-events-templates.json",
+    "clearing.json",
+];
+
+fn grants(version: u32, title: &str, purpose: &str, fields: Value) -> Value {
+    let mut value = manifest(version);
+    value["title"] = json!(title);
+    value["purpose"] = json!(purpose);
+    value["explanation"] = json!(purpose);
+    value
+        .as_object_mut()
+        .unwrap()
+        .extend(fields.as_object().unwrap().clone());
+    value
+}
+
+fn install_versions(fixture: &Fixture, packages: Vec<Value>) {
+    fixture.generation(1, packages);
+    fixture.apply().unwrap();
+}
+
+fn record_update(name: &str, fixture: &Fixture, packages: &[Value]) {
+    let reply = check_compact_v2(fixture, packages);
+    assert_eq!(reply["ok"], true, "{name}: {reply}");
+    assert_eq!(reply["flows"].as_array().unwrap().len(), packages.len());
+    for (flow, package) in reply["flows"].as_array().unwrap().iter().zip(packages) {
+        assert_eq!(flow["name"], package["name"], "{name}");
+        assert_eq!(flow["version"], "2.0.0", "{name}");
+        assert_eq!(flow["flow"]["update"]["from_version"], 1, "{name}");
+        assert_eq!(
+            reply["card_facts"][flow["name"].as_str().unwrap()]["version"],
+            2
+        );
+    }
+    flow_vector_for(DIRECTORY, name, &reply);
+}
+
+fn record_pair(name: &str, package: &str, fixture: &Fixture, before: Value, after: Value) {
+    install_versions(
+        fixture,
+        vec![fixture.version(package, "1.0.0", before, SCRIPT)],
+    );
+    record_update(
+        name,
+        fixture,
+        &[fixture.version(package, "2.0.0", after, SCRIPT)],
+    );
+}
+
+fn ops() {
+    const PACKAGE: &str = "@example/ticket-triage";
+    let fixture = Fixture::new();
+    model_op(&fixture, OpKind::Query);
+    fixture
+        .catalog
+        .mock
+        .set_tool_contract("mock", "get", json!({"modes":["flow"]}));
+    let before = grants(
+        1,
+        "Ticket triage",
+        "Classify tickets and route follow-ups.",
+        json!({
+            "audience":{"kind":"agent","id":AGENT},
+            "ops":[{"module":"mock","op":"get"}]
+        }),
+    );
+    install_versions(
+        &fixture,
+        vec![fixture.version(PACKAGE, "1.0.0", before, SCRIPT)],
+    );
+
+    model_op(&fixture, OpKind::Mutate);
+    let after = grants(
+        2,
+        "Ticket triage",
+        "Classify tickets and route follow-ups.",
+        json!({
+            "changes":"Classify tickets with a model and let the flow act for its audience.",
+            "audience":{"kind":"global"},
+            "ops":[{"module":"mock","op":"get","for_target":"delegate"},{"module":"mock","op":"echo"}],
+            "model_cost_usd":{"per_run":0.25,"usd":1.0,"window":"1h"}
+        }),
+    );
+    record_update(
+        "ops.json",
+        &fixture,
+        &[fixture.version(PACKAGE, "2.0.0", after, SCRIPT)],
+    );
+}
+
+fn sinks() {
+    const PACKAGE: &str = "@example/queue-alerts";
+    let fixture = Fixture::new();
+    let before = grants(
+        1,
+        "Queue alerts",
+        "Report delays in the example queue.",
+        json!({
+            "audience":{"kind":"agent","id":AGENT},
+            "sinks":[{"agent":"$audience","digest_max":"silent"}]
+        }),
+    );
+    let after = grants(
+        2,
+        "Queue alerts",
+        "Report delays in the example queue.",
+        json!({
+            "changes":"Wake the recipient for delays and mention them in the example room.",
+            "audience":{"kind":"agent","id":AGENT},
+            "sinks":[{"agent":"$audience","digest_max":"wake","break_through":true},
+                     {"kind":"room","room_id":"rm_example_queue","mentions":[AGENT]}]
+        }),
+    );
+    record_pair("sinks.json", PACKAGE, &fixture, before, after);
+}
+
+fn facts_claims() {
+    const PACKAGE: &str = "@example/case-board";
+    let fixture = Fixture::new();
+    let before = grants(
+        1,
+        "Case board",
+        "Summarize activity on the example case board.",
+        json!({"max_targets":1}),
+    );
+    let after = grants(
+        2,
+        "Case board",
+        "Summarize activity on the example case board.",
+        json!({
+            "changes":"Read case details, claim cases and start tracking two targets.",
+            "status":[AGENT], "max_targets":2,
+            "facts":{"targets":[AGENT],"text":true},
+            "claims":[{"agent":AGENT,"source_kind":"case"}],
+            "private_content_providers":["example-models"]
+        }),
+    );
+    record_pair("facts-claims.json", PACKAGE, &fixture, before, after);
+}
+
+fn web_keys() {
+    const PACKAGE: &str = "@example/inventory-sync";
+    let fixture = Fixture::new();
+    let before = grants(
+        1,
+        "Inventory sync",
+        "Synchronize the example inventory services.",
+        json!({
+            "net":{"fetch":[{"host":"inventory.example.com","methods":["GET"]}]},
+            "secrets":[{"provider":"example-inventory","target":{"scheme":"https","host":"inventory.example.com","path":"/stock"},"methods":["GET"]}]
+        }),
+    );
+    let after = grants(
+        2,
+        "Inventory sync",
+        "Synchronize the example inventory services.",
+        json!({
+            "changes":"Write inventory records and read from the archive service.",
+            "net":{"fetch":[{"host":"inventory.example.com","methods":["GET","POST"]},
+                            {"host":"archive.example.com","methods":["GET"]}]},
+            "secrets":[{"provider":"example-inventory","target":{"scheme":"https","host":"inventory.example.com","path":"/stock"},"methods":["GET","POST"]},
+                       {"provider":"example-archive","target":{"scheme":"https","host":"archive.example.com","path":"/stock"},"methods":["GET"]}]
+        }),
+    );
+    record_pair("web-keys.json", PACKAGE, &fixture, before, after);
+}
+
+fn spend_events_templates() {
+    const SUMMARIES: &str = "@example/ticket-summaries";
+    const REMINDER: &str = "@example/shipment-reminder";
+    let fixture = Fixture::new();
+    model_op(&fixture, OpKind::Query);
+    fixture.catalog.mock.set_event(
+        "example-shipping",
+        "shipment_ready",
+        1,
+        EventDecl {
+            headers: vec![],
+            origin: EventOrigin::External,
+            body: EventBody::Inline,
+        },
+    );
+    let summaries = |version| {
+        let mut value = model_manifest(version);
+        value["title"] = json!("Ticket summaries");
+        value["purpose"] = json!("Summarize example tickets in batches.");
+        value["explanation"] = value["purpose"].clone();
+        value
+    };
+    let reminder = |version| {
+        grants(
+            version,
+            "Shipment reminder",
+            "Send a reminder for example shipments.",
+            json!({
+                "params":{"batch_size":{"type":"integer","min":1,"max":5}},
+                "template":{"max_per_agent":4,"max_lifetime":"1h"}
+            }),
+        )
+    };
+    install_versions(
+        &fixture,
+        vec![
+            fixture.version(SUMMARIES, "1.0.0", summaries(1), SCRIPT),
+            fixture.version(REMINDER, "1.0.0", reminder(1), SCRIPT),
+        ],
+    );
+
+    let mut more_spend = summaries(2);
+    more_spend["changes"] = json!("Summarize larger batches more often.");
+    more_spend["model_cost_usd"] = json!({"per_run":0.75,"usd":2.0,"window":"30m"});
+    let mut event = reminder(2);
+    event["changes"] = json!("Also run when a shipment is ready and allow larger, longer batches.");
+    event["trigger"]["events"] =
+        json!([{"module":"example-shipping","name":"shipment_ready","version":1}]);
+    event["params"]["batch_size"]["max"] = json!(10);
+    event["template"]["max_lifetime"] = json!("2h");
+    record_update(
+        "spend-events-templates.json",
+        &fixture,
+        &[
+            fixture.version(SUMMARIES, "2.0.0", more_spend, SCRIPT),
+            fixture.version(REMINDER, "2.0.0", event, SCRIPT),
+        ],
+    );
+}
+
+fn clearing() {
+    let before = grants(
+        1,
+        "Stock counter",
+        "Keep a running count of example stock.",
+        json!({}),
+    );
+    let mut after = before.clone();
+    after["version"] = json!(2);
+    after["state_epoch"] = json!(2);
+    after["changes"] = json!("Start the stock count over for the new reporting period.");
+    record_pair(
+        "clearing.json",
+        "@example/stock-counter",
+        &Fixture::new(),
+        before,
+        after,
+    );
+}
+
+fn notice_refusal() {
+    let fixture = Fixture::new();
+    let mut notice = grants(
+        1,
+        "Queue alerts",
+        "Report delays in the example queue.",
+        json!({
+            "audience":{"kind":"agent","id":AGENT}
+        }),
+    );
+    const PACKAGE: &str = "@example/queue-notice";
+    install_versions(
+        &fixture,
+        vec![fixture.version(PACKAGE, "1.0.0", notice.clone(), SCRIPT)],
+    );
+    notice["version"] = json!(2);
+    notice["changes"] = json!("Report delays as notices.");
+    let check_notice = |severity| {
+        let mut next = notice.clone();
+        next["sinks"] = json!([{"kind":"notice","severity_max":severity}]);
+        check_compact_v2(&fixture, &[fixture.version(PACKAGE, "2.0.0", next, SCRIPT)])
+    };
+    let reply = check_notice("info");
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(reply["refusals"][0]["field"], "manifest", "{reply}");
+    assert_eq!(
+        reply["refusals"][0]["reason"],
+        "sinks.notice: notices require an ordinary flow install with per-instance approval"
+    );
+    assert_eq!(reply, check_notice("attention"));
+    flow_vector_for(DIRECTORY, "notice-refused.json", &reply);
+}
+
+#[cfg(not(windows))]
+fn roots() {
+    let before = grants(
+        1,
+        "Export index",
+        "Index the example export folders.",
+        json!({
+            "fs":{"read":["~/example-exports/daily"]}
+        }),
+    );
+    let after = grants(
+        2,
+        "Export index",
+        "Index the example export folders.",
+        json!({
+            "changes":"Index all exports and reference files, and write the daily index.",
+            "fs":{"read":["~/example-exports","~/example-reference"],"write":["~/example-exports/daily"]}
+        }),
+    );
+    record_pair(
+        ROOTS_SAMPLE,
+        "@example/export-index",
+        &Fixture::new(),
+        before,
+        after,
+    );
+}
+
+#[cfg(not(windows))]
+fn record_roots_in_scratch_home() {
+    // Intake checks that roots exist. Only the child gets a scratch HOME, so
+    // parallel tests do not see a different environment and the reply keeps
+    // the same synthetic paths on every machine.
+    let home = tempfile::tempdir().unwrap();
+    for path in ["example-exports/daily", "example-reference"] {
+        std::fs::create_dir_all(home.path().join(path)).unwrap();
+    }
+    let (_, module) = module_path!().split_once("::").unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("{module}::catalog_flow_update_access_recordings"),
+            "--nocapture",
+        ])
+        .env("HOME", home.path())
+        .env(ROOTS_CHILD, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("recorded example roots"),
+        "root recording failed: {stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn assert_coverage() {
+    let committed = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors")
+        .join(DIRECTORY);
+    let recording = flow_vector_record_dir();
+    let mut items = BTreeSet::new();
+    for name in SAMPLE_FILES {
+        // Windows resolves ~ through the OS profile, not HOME, so it checks
+        // the committed roots sample without creating folders in that profile.
+        let directory = if cfg!(windows) && *name == ROOTS_SAMPLE {
+            vector_checksum(DIRECTORY, name);
+            &committed
+        } else {
+            recording.as_ref().unwrap_or(&committed)
+        };
+        let reply: Value =
+            serde_json::from_slice(&std::fs::read(directory.join(name)).unwrap()).unwrap();
+        for facts in reply["card_facts"].as_object().unwrap().values() {
+            let update = &facts["update"];
+            let growth = update["growth"].as_array().unwrap();
+            assert_eq!(update["wider"], !growth.is_empty(), "{name}");
+            assert_eq!(update["clears_values"], *name == "clearing.json", "{name}");
+            assert_eq!(growth.is_empty(), *name == "clearing.json", "{name}");
+            for entry in growth {
+                items.insert((
+                    entry["kind"].as_str().unwrap().to_owned(),
+                    entry["item"].as_str().unwrap().to_owned(),
+                ));
+            }
+        }
+    }
+    for (kind, item) in [
+        ("op_model_spend", "mock.get"),
+        ("op_model_spend", "model_cost_usd"),
+        ("spend_cap_higher", "per_run"),
+        ("spend_cap_higher", "usd"),
+        ("spend_cap_higher", "window"),
+        ("template_changed", "params"),
+        ("template_changed", "template"),
+    ] {
+        assert!(
+            items.contains(&(kind.into(), item.into())),
+            "missing {kind}: {item}"
+        );
+    }
+    // Read the literal kind passed at each emission site so a new kind cannot
+    // silently miss the vectors. A nonliteral kind also requires a test update.
+    let source = include_str!("../../basal-core/src/grant_growth.rs");
+    let emitted: BTreeSet<_> = source
+        .split("self.add(")
+        .skip(1)
+        .map(|site| {
+            site.trim_start()
+                .strip_prefix('"')
+                .and_then(|literal| literal.split_once('"'))
+                .expect("a grant growth kind must be a string literal")
+                .0
+        })
+        .collect();
+    let recorded: BTreeSet<_> = items.iter().map(|(kind, _)| kind.as_str()).collect();
+    assert!(recorded.is_subset(&emitted));
+    assert_eq!(
+        emitted.difference(&recorded).copied().collect::<Vec<_>>(),
+        ["notice_louder", "notice_sink_added"],
+        "every other grant growth kind needs a real catalog reply"
+    );
+    if recording.is_none() {
+        vector_checksum(DIRECTORY, "README.md");
+    }
+}
+
+#[test]
+fn catalog_flow_update_access_recordings() {
+    #[cfg(not(windows))]
+    if std::env::var_os(ROOTS_CHILD).is_some() {
+        roots();
+        println!("recorded example roots");
+        return;
+    }
+    ops();
+    sinks();
+    facts_claims();
+    web_keys();
+    spend_events_templates();
+    clearing();
+    notice_refusal();
+    #[cfg(not(windows))]
+    record_roots_in_scratch_home();
+    assert_coverage();
+}

@@ -1,0 +1,133 @@
+{
+  "card_facts": {
+    "@example/shipment-reminder": {
+      "basal_id": "example--shipment-reminder",
+      "code_hash": "99feafd7eab5d865299d56aa56f8c0e6c9d458acc9c0d9e740d52e32d89ff715",
+      "update": {
+        "clears_values": false,
+        "growth": [
+          {
+            "item": "example-shipping",
+            "kind": "event_trigger_added"
+          },
+          {
+            "item": "params",
+            "kind": "template_changed"
+          },
+          {
+            "item": "template",
+            "kind": "template_changed"
+          }
+        ],
+        "wider": true
+      },
+      "version": 2
+    },
+    "@example/ticket-summaries": {
+      "basal_id": "example--ticket-summaries",
+      "code_hash": "7029e5095927fafd86dcf6a56f2d79c84328ec90b6598dfe0ce20b7f7c05a767",
+      "update": {
+        "clears_values": false,
+        "growth": [
+          {
+            "item": "per_run",
+            "kind": "spend_cap_higher"
+          },
+          {
+            "item": "usd",
+            "kind": "spend_cap_higher"
+          },
+          {
+            "item": "window",
+            "kind": "spend_cap_higher"
+          }
+        ],
+        "wider": true
+      },
+      "version": 2
+    }
+  },
+  "card_section": "Flow update\nUpdate “Ticket summaries” to version 2?\nAudience: agent agent_0123456789abcdef\nActs for at most: 64 agents per run\nPackage: example--ticket-summaries\nVersion: 2\nRuns as: nothing runs until you turn it on for a Fonso\nWhat it does: Summarize example tickets in batches.\nWhat changed: Summarize larger batches more often.\n\nTemplate update\nUpdate “Shipment reminder” to version 2?\nPackage: example--shipment-reminder\nVersion: 2\nParameter batch_size: A whole number from 1 to 10\nInstances per agent: At most 4\nInstance lifetime: Up to 2 hours\nRuns as: Agents can start copies of this template for themselves.\nWhat it does: Send a reminder for example shipments.\nWhat changed: Also run when a shipment is ready and allow larger, longer batches.\nexample-shipping doesn't send its shipment_ready event yet, so for now this flow runs only every minute.\nUpdates version 1, installed on your computers\nRuns: Every minute → When example-shipping sends its shipment_ready event, and every minute as a backup",
+  "flows": [
+    {
+      "flow": {
+        "can_change": [],
+        "can_read": [],
+        "explanation": "Summarize example tickets in batches.",
+        "extra": [
+          {
+            "label": "Model spend",
+            "value": "up to $0.75 per run"
+          },
+          {
+            "label": "Runs as",
+            "value": "Fonso agent_0123456789abcdef; at most 64 Fonsos per run"
+          },
+          {
+            "label": "Can call",
+            "value": "mock: get"
+          }
+        ],
+        "purpose": "Summarize example tickets in batches.",
+        "runs": "Every minute",
+        "source": {
+          "bytes": 12,
+          "language": "javascript",
+          "member": "src/main.js",
+          "sha256": "4ad2292cb6c5c2d31325739acfa4452421493ab7819e55fbaef0c55ac99bab33"
+        },
+        "title": "Ticket summaries",
+        "update": {
+          "changes": "Summarize larger batches more often.",
+          "from_version": 1,
+          "rows": []
+        },
+        "warnings": []
+      },
+      "name": "@example/ticket-summaries",
+      "status": "added",
+      "version": "2.0.0"
+    },
+    {
+      "flow": {
+        "can_change": [],
+        "can_read": [],
+        "explanation": "Send a reminder for example shipments.",
+        "extra": [
+          {
+            "label": "Settings",
+            "value": "batch_size: A whole number from 1 to 10"
+          }
+        ],
+        "purpose": "Send a reminder for example shipments.",
+        "runs": "When example-shipping sends shipment ready, and every minute as a backup",
+        "source": {
+          "bytes": 12,
+          "language": "javascript",
+          "member": "src/main.js",
+          "sha256": "4ad2292cb6c5c2d31325739acfa4452421493ab7819e55fbaef0c55ac99bab33"
+        },
+        "title": "Shipment reminder",
+        "update": {
+          "changes": "Also run when a shipment is ready and allow larger, longer batches.",
+          "from_version": 1,
+          "rows": [
+            {
+              "after": "When example-shipping sends its shipment_ready event, and every minute as a backup",
+              "before": "Every minute",
+              "change": "changed",
+              "label": "Runs"
+            }
+          ]
+        },
+        "warnings": [
+          "example-shipping doesn't send its shipment_ready event yet, so for now this flow runs only every minute."
+        ]
+      },
+      "name": "@example/shipment-reminder",
+      "status": "added",
+      "version": "2.0.0"
+    }
+  ],
+  "ok": true
+}

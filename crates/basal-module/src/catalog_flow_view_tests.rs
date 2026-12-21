@@ -5,6 +5,8 @@ use basal_host::{EventBody, EventOrigin};
 
 #[path = "catalog_flow_view_v2_tests.rs"]
 mod compact_v2;
+#[path = "catalog_flow_update_access_tests.rs"]
+mod update_access;
 
 const KEEPER: &str = "@cortexkit/flow-memory-keeper-list";
 const BOARD_TIDY: &str = "@cortexkit/flow-board-tidy";
@@ -76,17 +78,17 @@ fn flow_vector(name: &str, reply: &Value) {
     flow_vector_for(FLOW_VIEW_VECTOR_DIRECTORY, name, reply);
 }
 
+fn flow_vector_record_dir() -> Option<PathBuf> {
+    std::env::var_os("BASAL_RECORD_CATALOG_FLOW_VIEW_VECTORS").map(|directory| {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(directory)
+    })
+}
+
 fn flow_vector_for(vector_directory: &str, name: &str, reply: &Value) {
     let text = format!("{}\n", serde_json::to_string_pretty(reply).unwrap());
-    if let Some(directory) = std::env::var_os("BASAL_RECORD_CATALOG_FLOW_VIEW_VECTORS") {
-        let directory = PathBuf::from(directory);
-        let directory = if directory.is_absolute() {
-            directory
-        } else {
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../..")
-                .join(directory)
-        };
+    if let Some(directory) = flow_vector_record_dir() {
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(directory.join(name), text).unwrap();
     } else {
