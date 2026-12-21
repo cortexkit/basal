@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -36,6 +37,49 @@ Version needs section '.gnu.version_r' contains 2 entries:
         f"  0x{(index + 3) * 16:04x}:   Name: {version}  Flags: none  Version: {index + 3}\n"
         for index, version in enumerate(versions)
     )
+
+
+def pe_fixture(*, direct=(), delay=(), by_address=False, pe32=False):
+    # One section with room for both tables, their zero terminators, and names.
+    image = bytearray(0x600)
+    image[:2] = b"MZ"
+    struct.pack_into("<I", image, 0x3C, 0x80)
+    image[0x80:0x84] = b"PE\0\0"
+    optional = 0x98
+    optional_size = 0xE0 if pe32 else 0xF0
+    machine = 0x14C if pe32 else 0x8664
+    struct.pack_into("<HHIIIHH", image, 0x84, machine, 1, 0, 0, 0, optional_size, 2)
+    image_base = 0x400000 if pe32 or by_address else 0x140000000
+    if pe32:
+        struct.pack_into("<H", image, optional, 0x10B)
+        struct.pack_into("<I", image, optional + 28, image_base)
+        directories = optional + 96
+    else:
+        struct.pack_into("<H", image, optional, 0x20B)
+        struct.pack_into("<Q", image, optional + 24, image_base)
+        directories = optional + 112
+    struct.pack_into("<I", image, directories - 4, 16)
+    struct.pack_into("<I", image, optional + 60, 0x200)
+    struct.pack_into("<8sIIII", image, optional + optional_size, b".rdata", 0x400, 0x1000, 0x400, 0x200)
+
+    name_offset = 0x300
+    for index, names, offset, stride in ((1, direct, 0x200, 20), (13, delay, 0x280, 32)):
+        if not names:
+            continue
+        struct.pack_into("<II", image, directories + 8 * index, offset + 0xE00, (len(names) + 1) * stride)
+        for dll in names:
+            name_rva = name_offset + 0xE00
+            name = dll.encode("ascii") + b"\0"
+            image[name_offset:name_offset + len(name)] = name
+            name_offset += len(name)
+            if index == 1:
+                struct.pack_into("<I", image, offset + 12, name_rva)
+            elif by_address:
+                struct.pack_into("<II", image, offset, 0, image_base + name_rva)
+            else:
+                struct.pack_into("<II", image, offset, 1, name_rva)
+            offset += stride
+    return image
 
 
 class ReleaseAssets(unittest.TestCase):
@@ -161,6 +205,73 @@ exec cat -- "$4"
             f"{worker}: requires GLIBC_2.29 (limit GLIBC_2.28)",
         ])
         self.assertIn(f"{worker}: requires GLIBC_2.29, not supported by glibc 2.28", result.stderr)
+
+    def windows_fixture(self, image):
+        path = self.source / "fixture.exe"
+        path.write_bytes(image)
+        return path
+
+    def test_windows_crt_accepts_system_dlls_and_ucrt(self):
+        path = self.windows_fixture(pe_fixture(
+            direct=("KERNEL32.dll", "msvcrt.dll", "ucrtbase.dll"),
+            delay=("api-ms-win-crt-runtime-l1-1-0.dll",),
+        ))
+        assets.verify_windows_crt(path, path.name)
+
+    def test_windows_crt_command_refuses_direct_vcruntime(self):
+        path = self.windows_fixture(pe_fixture(direct=("KERNEL32.dll", "VCRUNTIME140.dll")))
+        result = subprocess.run([sys.executable, assets.__file__, "check-windows-crt", path],
+                                capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f"{path}: imports Visual C++ runtime DLL(s): VCRUNTIME140.dll", result.stderr)
+
+    def test_windows_crt_refuses_delay_loaded_msvcp(self):
+        path = self.windows_fixture(pe_fixture(delay=("MSVCP140.dll",)))
+        with self.assertRaisesRegex(ValueError, r"fixture\.exe: imports .* MSVCP140\.dll"):
+            assets.verify_windows_crt(path, path.name)
+
+    def test_windows_crt_refuses_by_address_delay_import(self):
+        for pe32 in (False, True):
+            with self.subTest(pe32=pe32):
+                path = self.windows_fixture(pe_fixture(delay=("mSvCp140_1.DlL",), by_address=True, pe32=pe32))
+                with self.assertRaisesRegex(ValueError, r"fixture\.exe: imports .* mSvCp140_1\.DlL"):
+                    assets.verify_windows_crt(path, path.name)
+
+    def test_windows_crt_refuses_other_redistributable_families(self):
+        for dll in ("MSVCR120.dll", "CONCRT140.dll", "VCOMP140.dll", "VCCORLIB140.dll", "UCRTBASED.DLL"):
+            with self.subTest(dll=dll):
+                path = self.windows_fixture(pe_fixture(direct=(dll,)))
+                with self.assertRaises(ValueError) as failure:
+                    assets.verify_windows_crt(path, path.name)
+                self.assertEqual(str(failure.exception), f"fixture.exe: imports Visual C++ runtime DLL(s): {dll}")
+
+    def test_windows_crt_refuses_non_pe(self):
+        path = self.windows_fixture(b"not a PE file")
+        with self.assertRaisesRegex(ValueError, r"fixture\.exe: invalid PE: missing PE DOS signature"):
+            assets.verify_windows_crt(path, path.name)
+
+    def test_windows_crt_refuses_truncated_delay_directory(self):
+        path = self.windows_fixture(pe_fixture(delay=("KERNEL32.dll",))[:0x290])
+        with self.assertRaisesRegex(ValueError, r"fixture\.exe: invalid PE: truncated PE import directory 13"):
+            assets.verify_windows_crt(path, path.name)
+
+    def test_windows_crt_checks_both_packaged_binaries_before_checksums(self):
+        for target in WINDOWS_TARGETS:
+            for blocked in BINARIES:
+                with self.subTest(target=target, blocked=blocked), patch.object(assets, "probe") as probe:
+                    self.built = self.root / f"built-{target}-{blocked}"
+                    for binary in BINARIES:
+                        path = self.source / f"{binary}.exe"
+                        imports = ("VCRUNTIME140.dll",) if binary == blocked else ()
+                        path.write_bytes(pe_fixture(direct=imports))
+                        self.pack(target, binary)
+                        # The check must read the archive member, not the build output.
+                        path.write_bytes(pe_fixture())
+                    error = rf"{blocked}-{target}\.zip: {blocked}\.exe: .* VCRUNTIME140\.dll"
+                    with self.assertRaisesRegex(ValueError, error):
+                        assets.verify_target(self.args(target))
+                    probe.assert_not_called()
+                    self.assertEqual(list(self.built.glob("*.sha256")), [])
 
     def test_macos_worker_gate_must_accept_the_extracted_worker(self):
         gate = self.root / "sign-worker.sh"
