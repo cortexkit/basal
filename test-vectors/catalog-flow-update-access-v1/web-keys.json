@@ -1,0 +1,112 @@
+{
+  "card_facts": {
+    "@example/inventory-sync": {
+      "basal_id": "example--inventory-sync",
+      "code_hash": "e618639fba817b5bc1065a24fca45493482205c60f21897d1b04a607bc664f84",
+      "update": {
+        "clears_values": false,
+        "growth": [
+          {
+            "item": "provider:example-archive {\"scheme\":\"https\",\"host\":\"archive.example.com\",\"path\":\"/stock\"}",
+            "kind": "secret_added"
+          },
+          {
+            "item": "provider:example-inventory {\"scheme\":\"https\",\"host\":\"inventory.example.com\",\"path\":\"/stock\"}",
+            "kind": "secret_changed"
+          },
+          {
+            "item": "archive.example.com",
+            "kind": "web_host_added"
+          },
+          {
+            "item": "inventory.example.com POST",
+            "kind": "web_method_added"
+          }
+        ],
+        "wider": true
+      },
+      "version": 2
+    }
+  },
+  "card_section": "Flow update\nUpdate “Inventory sync” to version 2?\nPackage: example--inventory-sync\nVersion: 2\nRuns as: nothing runs until you turn it on for a Fonso\nWhat it does: Synchronize the example inventory services.\nWhat changed: Write inventory records and read from the archive service.\nUpdates version 1, installed on your computers\nCan change: + Web requests to inventory.example.com (POST)\nReaches the web: − inventory.example.com (GET)\nReaches the web: + archive.example.com (GET)\ninventory.example.com (GET, POST)\nUses secrets: + example-archive provider for archive.example.com",
+  "flows": [
+    {
+      "flow": {
+        "can_change": [
+          "Web requests to inventory.example.com (POST)"
+        ],
+        "can_read": [
+          "archive.example.com (GET)",
+          "inventory.example.com (GET)"
+        ],
+        "explanation": "Synchronize the example inventory services.",
+        "extra": [
+          {
+            "label": "Uses secrets",
+            "value": "example-archive provider for archive.example.com"
+          },
+          {
+            "label": "Uses secrets",
+            "value": "example-inventory provider for inventory.example.com"
+          }
+        ],
+        "purpose": "Synchronize the example inventory services.",
+        "runs": "Every minute",
+        "source": {
+          "bytes": 12,
+          "language": "javascript",
+          "member": "src/main.js",
+          "sha256": "4ad2292cb6c5c2d31325739acfa4452421493ab7819e55fbaef0c55ac99bab33"
+        },
+        "title": "Inventory sync",
+        "update": {
+          "changes": "Write inventory records and read from the archive service.",
+          "from_version": 1,
+          "rows": [
+            {
+              "after": "Web requests to inventory.example.com (POST)",
+              "before": null,
+              "change": "added",
+              "label": "Can change"
+            },
+            {
+              "after": null,
+              "before": "inventory.example.com (GET)",
+              "change": "removed",
+              "label": "Reaches the web"
+            },
+            {
+              "after": "archive.example.com (GET)\ninventory.example.com (GET, POST)",
+              "before": null,
+              "change": "added",
+              "label": "Reaches the web"
+            },
+            {
+              "after": "example-archive provider for archive.example.com",
+              "before": null,
+              "change": "added",
+              "label": "Uses secrets"
+            }
+          ]
+        },
+        "warnings": []
+      },
+      "name": "@example/inventory-sync",
+      "status": "added",
+      "version": "2.0.0"
+    }
+  ],
+  "needs": [
+    {
+      "package": "@example/inventory-sync",
+      "provider": "example-archive",
+      "version": "2.0.0"
+    },
+    {
+      "package": "@example/inventory-sync",
+      "provider": "example-inventory",
+      "version": "2.0.0"
+    }
+  ],
+  "ok": true
+}

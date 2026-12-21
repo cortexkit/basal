@@ -1,0 +1,85 @@
+{
+  "card_facts": {
+    "@example/queue-alerts": {
+      "basal_id": "example--queue-alerts",
+      "code_hash": "03b68d0b5c1044a88c2bc08736d2e3131defe9b625f35d9ed0214e3db81e4955",
+      "update": {
+        "clears_values": false,
+        "growth": [
+          {
+            "item": "$audience",
+            "kind": "break_through"
+          },
+          {
+            "item": "wake",
+            "kind": "digest_louder"
+          },
+          {
+            "item": "rm_example_queue",
+            "kind": "room_mentions_added"
+          },
+          {
+            "item": "room",
+            "kind": "sink_added"
+          }
+        ],
+        "wider": true
+      },
+      "version": 2
+    }
+  },
+  "card_section": "Flow update\nUpdate “Queue alerts” to version 2?\nAudience: agent agent_0123456789abcdef\nActs for at most: 64 agents per run\nPackage: example--queue-alerts\nVersion: 2\nSends digests to: An agent in that audience, chosen per write, may wake it, may break through quiet hours\nRuns as: nothing runs until you turn it on for a Fonso\nWhat it does: Report delays in the example queue.\nWhat changed: Wake the recipient for delays and mention them in the example room.\nUpdates version 1, installed on your computers\nNotifies: − An agent in its audience, quietly\nNotifies: + An agent in its audience, waking it, even during do-not-disturb\nThe room rm_example_queue",
+  "flows": [
+    {
+      "flow": {
+        "can_change": [
+          "Room posts"
+        ],
+        "can_read": [],
+        "explanation": "Report delays in the example queue.",
+        "extra": [
+          {
+            "label": "Notifies",
+            "value": "Wakes a Fonso in its audience, even during do-not-disturb"
+          },
+          {
+            "label": "Runs as",
+            "value": "Fonso agent_0123456789abcdef; at most 64 Fonsos per run"
+          }
+        ],
+        "purpose": "Report delays in the example queue.",
+        "runs": "Every minute",
+        "source": {
+          "bytes": 12,
+          "language": "javascript",
+          "member": "src/main.js",
+          "sha256": "4ad2292cb6c5c2d31325739acfa4452421493ab7819e55fbaef0c55ac99bab33"
+        },
+        "title": "Queue alerts",
+        "update": {
+          "changes": "Wake the recipient for delays and mention them in the example room.",
+          "from_version": 1,
+          "rows": [
+            {
+              "after": null,
+              "before": "An agent in its audience, quietly",
+              "change": "removed",
+              "label": "Notifies"
+            },
+            {
+              "after": "An agent in its audience, waking it, even during do-not-disturb\nThe room rm_example_queue",
+              "before": null,
+              "change": "added",
+              "label": "Notifies"
+            }
+          ]
+        },
+        "warnings": []
+      },
+      "name": "@example/queue-alerts",
+      "status": "added",
+      "version": "2.0.0"
+    }
+  ],
+  "ok": true
+}

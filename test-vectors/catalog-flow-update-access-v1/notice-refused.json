@@ -1,0 +1,10 @@
+{
+  "ok": false,
+  "refusals": [
+    {
+      "field": "manifest",
+      "package": "@example/queue-notice",
+      "reason": "sinks.notice: notices require an ordinary flow install with per-instance approval"
+    }
+  ]
+}
