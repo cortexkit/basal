@@ -11,7 +11,6 @@ const REPEAT_CLOCKS = {
   stale_pending: {field: 'stale_pending_wake_ms', interval: 24 * HOUR},
   pushed_back: {field: 'pushed_back_wake_ms', interval: 24 * HOUR},
   item_wait_overdue: {field: 'item_wait_overdue_wake_ms', interval: 24 * HOUR},
-  stale_lane: {field: 'stale_lane_wake_ms', interval: 24 * HOUR},
 };
 // An item whose date was pushed back this many times needs a decision, not
 // another date. Core counts each write that moves a stored date later.
@@ -152,6 +151,15 @@ function removedWaitTarget(item) {
 function unreadableAsk(item) {
   return item?.wait?.ref_unreadable === true && item.wait.ref_state !== 'terminal' &&
     typeof item.wait.ref === 'string' && item.wait.ref.startsWith('ask:');
+}
+
+// board.read follows local item chains. Across owners, root.ask is present
+// only while the question is open; the root kind alone can outlive it.
+function waitingForAnswer(item) {
+  const wait = item?.wait;
+  if (item?.state !== 'blocked' || !wait || wait.ref_state === 'terminal' || unreadableAsk(item)) return false;
+  if (typeof wait.ref === 'string' && wait.ref.startsWith('ask:')) return true;
+  return wait.ref_state === 'pending' && wait.root?.kind === 'ask' && wait.root.ask != null;
 }
 
 // When an item's wait ended: the ref's end, or the wait's start for an ask the
@@ -741,8 +749,7 @@ async function run() {
         // An open ask already reaches the person and owns the wait's timing;
         // no overdue or stale-item reminder can help its blocked owner. An ask
         // the owner can't open is the exception: it counts as an ended wait.
-        if (item.state === 'blocked' && item.wait?.ref_state !== 'terminal' && !unreadableAsk(item) &&
-            typeof item.wait?.ref === 'string' && item.wait.ref.startsWith('ask:')) continue;
+        if (waitingForAnswer(item)) continue;
         // An item still blocked on a wait that has ended is the owner's to move,
         // even when it changed after the end or the wait was set on something
         // already finished. The 30 minutes count from the later of the end and
@@ -809,19 +816,16 @@ async function run() {
       const status = typeof lane.status === 'string' ? lane.status : '';
       const statusSince = laneStatusSeen(lane.id, status);
       // A completed lane already gets the retire reminder above.
-      if (allDone) continue;
+      if (allDone || now < statusSince + STALE_LANE_AFTER) continue;
       const open = lane.items.filter(item => item.state !== 'done');
       // A wait on the agent's own item is its own work, not someone else's, and
       // an ended wait is the agent's turn to move.
       const waiting = open.filter(item => item.state === 'blocked' && waitEndedAt(item) === undefined &&
         !(typeof item.wait?.ref === 'string' && item.wait.ref.startsWith(`item:${agent}/`)));
-      const reasons = [];
-      if (now >= statusSince + STALE_LANE_AFTER) reasons.push('status_unchanged');
+      const reasons = ['status_unchanged'];
       if (open.length > 0 && waiting.length === open.length) reasons.push('all_waiting');
-      if (reasons.length) {
-        collect('stale_lane', reasons.includes('status_unchanged') ? statusSince : newest,
-          {lane, stale: {reasons, statusSince, open: open.length, waiting: waiting.length}});
-      }
+      collect('stale_lane', statusSince,
+        {lane, stale: {reasons, statusSince, open: open.length, waiting: waiting.length}});
     }
   }
   if (statusSeen !== null) {
@@ -853,6 +857,7 @@ async function run() {
           typeof peer.wait_ref !== 'string' || !Number.isFinite(peer.eta_ms) || peer.eta_ms > now) continue;
       const targetItemId = peer.wait_ref.startsWith(ownItemPrefix) ?
         peer.wait_ref.slice(ownItemPrefix.length) : undefined;
+      if (waitingForAnswer(ownItems.get(targetItemId))) continue;
       if (itemWaitNeedsEta(peer)) {
         if (!targetItemId || typeof peer.lane_id !== 'string' || !peer.lane_id) continue;
         collect('eta_passed', peer.eta_ms, {peer});
@@ -950,6 +955,7 @@ async function run() {
   // Leave lists backed by an incomplete read alone: missing pages do not
   // show that previous members were resolved. Other rules can still run.
   for (const rule of RULES) {
+    if (rule === 'stale_lane' && statusSeen === null) continue;
     if (works === null && (rule === 'unsettled_merged' || rule === 'unreviewed_delivery')) continue;
     if (waitsError !== null && (rule === 'eta_passed' || rule === 'item_wait_overdue')) continue;
     const key = `nudge:${rule}`;
@@ -978,6 +984,34 @@ async function run() {
       // A silent replacement can demote a pending wake. Leave the digest and
       // its recorded members alone until the cooldown ends.
       if (coolingDown) continue;
+      // Staggered lane deadlines must not re-send yesterday's list just
+      // because one more lane is due. Keep only the current lanes' clocks.
+      let laneWakes;
+      if (rule === 'stale_lane') {
+        const last = new Map(previous?.lane_wakes ?? []);
+        const due = [];
+        laneWakes = [];
+        for (const [member, entry] of entries) {
+          const at = last.get(member);
+          if (Number.isFinite(at) && at >= entry.since && now < at + 24 * HOUR) {
+            laneWakes.push([member, at]);
+          } else {
+            due.push(member);
+            laneWakes.push([member, now]);
+          }
+        }
+        if (!due.length) {
+          // A pending reminder can outlive the last lane it named, while
+          // unrelated stale lanes are still on their own daily clocks.
+          if (previous.members.length && previous.members.every(id => !entries.has(id))) {
+            if (await clearList(digest(agent, rule, []))) {
+              await kv.set(key, {members: [], lane_wakes: laneWakes});
+            }
+          }
+          continue;
+        }
+        for (const member of entries.keys()) if (!due.includes(member)) entries.delete(member);
+      }
       const members = [...entries.keys()].sort();
       const previousMembers = new Set(previous?.members ?? []);
       const joined = members.some(member => !previousMembers.has(member));
@@ -988,12 +1022,13 @@ async function run() {
       const lastRepeatWake = clock && previous?.[clock.field];
       const repeat = clock &&
         (!Number.isFinite(lastRepeatWake) || now >= lastRepeatWake + clock.interval);
-      const action = joined || repeat ? 'wake' : 'silent';
+      const action = laneWakes !== undefined || joined || repeat ? 'wake' : 'silent';
       const fingerprint = contentFingerprint(rule, items);
       // Write only when the list changed. Rewriting an unchanged list every
       // five minutes replaced a still-undelivered wake with a silent update.
       if (action === 'silent' && members.length === previousMembers.size && previous?.fingerprint === fingerprint) continue;
       const value = {members, fingerprint};
+      if (laneWakes) value.lane_wakes = laneWakes;
       if (clock) value[clock.field] = action === 'wake' ? now : lastRepeatWake;
       if (review && (action === 'wake' || Number.isFinite(lastWake))) {
         value.last_wake_ms = action === 'wake' ? now : lastWake;
