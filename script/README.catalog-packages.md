@@ -28,5 +28,5 @@ cargo test -p basal-core --test catalog_packages --locked catalog_packages_match
 | `cortexkit--flow-review-findings` | 2 | `4e20ad24a3ee796046dbb72f45fb7e812a7425b17a2c4be752d476ac4043a986` |
 | `cortexkit--flow-github-repo-events` | 3 | `139f619dbbe19da159996c84259a0d7ada145cf32949fceaef874b30a668ed78` |
 | `cortexkit--flow-github-ci-watch` | 3 | `ec0f8eb18d089bc9f02e838e1e717b2e2c9891493361dcbdeac4e4b72f0a2257` |
-| `cortexkit--flow-board-tidy` | 9 | `8c14164295a2234b52d27ea9462e6c3e936de1b4d3f7bf6cb3422748f3d9483d` |
+| `cortexkit--flow-board-tidy` | 10 | `f113d5477d6a814554c78f90a72a779d2da44486e76f281688bf634f948b562f` |
 | `cortexkit--flow-daily-check-in` | 2 | `efe000545d2ab250df1bfd795e088b5a219b8f4c7709c247ea3e14cf22d800ac` |
