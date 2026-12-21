@@ -10,8 +10,11 @@ uncommitted edits are not packaged and each `ck.json` links to the source files
 at the named commit.
 `flow.js` is copied byte for byte. `flow.json` changes only the `id` value to
 Basal's catalog id and is serialized with sorted object keys, two-space
-indentation and a final newline. The catalog version is `<flow version>.0.0`;
-when signing later, use the integer flow version as the record's `flow_version`.
+indentation and a final newline. The catalog version is `<flow version>.0.0`.
+To release a new flow version as a patch of an earlier catalog version, add
+`--package-version <flow-name>=<major.minor.patch>`, for example
+`--package-version board-tidy=9.0.1` for flow version 10.
+When signing later, use the integer flow version as the record's `flow_version`.
 
 To regenerate the code hash rows, run the focused test from the repo root:
 
