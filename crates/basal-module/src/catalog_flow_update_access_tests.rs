@@ -61,6 +61,74 @@ fn record_pair(name: &str, package: &str, fixture: &Fixture, before: Value, afte
     );
 }
 
+#[test]
+fn board_tidy_v10_update_needs_no_new_access() {
+    const V9: &str = include_str!("../tests/fixtures/board-tidy-v9/manifest.json");
+    const V9_SCRIPT: &str = include_str!("../tests/fixtures/board-tidy-v9/flow.js");
+    const V10: &str = include_str!("../../../templates/board-tidy/manifest.json");
+    const V10_SCRIPT: &str = include_str!("../../../templates/board-tidy/flow.js");
+
+    let fixture = Fixture::new();
+    fixture.catalog.mock.set_flow_capable("prefrontal", true);
+    for op in ["board.read", "board.waits_on_me", "work.unsettled"] {
+        fixture.catalog.mock.set_op(
+            "prefrontal",
+            op,
+            OpDecl {
+                kind: Some(OpKind::Query),
+                cause_echo: false,
+                shell_capable: false,
+            },
+        );
+    }
+    let mut before: Value = serde_json::from_str(V9).unwrap();
+    let mut after: Value = serde_json::from_str(V10).unwrap();
+    assert_eq!(before["version"], 9);
+    assert_eq!(after["version"], 10);
+    let package = |semver: &str, flow: &Value, script: &str| {
+        let mut flow = flow.clone();
+        flow["id"] = json!(wire::map_name(BOARD_TIDY).unwrap());
+        let manifest = release_json(flow);
+        if semver == "9.0.0" {
+            assert_eq!(
+                basal_core::ids::hex(&basal_core::ids::code_hash(script, &manifest)),
+                "8c14164295a2234b52d27ea9462e6c3e936de1b4d3f7bf6cb3422748f3d9483d"
+            );
+        }
+        let envelope = release_json(json!({
+            "schema":"ck-package/v1","kind":"flow","name":BOARD_TIDY,"version":semver,
+            "files":[],"body":{"manifest":"flow.json","script":"flow.js"}
+        }));
+        let archive = ustar(&[
+            ("ck.json", &envelope),
+            ("flow.json", &manifest),
+            ("flow.js", script),
+        ]);
+        fixture.add_archive(BOARD_TIDY, semver, &envelope, archive)
+    };
+    install_versions(&fixture, vec![package("9.0.0", &before, V9_SCRIPT)]);
+    let reply = check_compact_v2(&fixture, &[package("9.0.1", &after, V10_SCRIPT)]);
+    assert_eq!(reply["ok"], true, "{reply}");
+    let facts = &reply["card_facts"][BOARD_TIDY];
+    assert_eq!(facts["version"], 10);
+    assert_eq!(
+        facts["update"],
+        json!({"wider":false,"growth":[],"clears_values":false})
+    );
+    let flow = &reply["flows"][0];
+    assert_eq!(flow["name"], BOARD_TIDY);
+    assert_eq!(flow["version"], "9.0.1");
+    assert_eq!(flow["flow"]["update"]["from_version"], 9);
+    assert_eq!(flow["asks"], false);
+
+    for field in ["version", "explanation", "changes"] {
+        let old = before.as_object_mut().unwrap().remove(field).unwrap();
+        let new = after.as_object_mut().unwrap().remove(field).unwrap();
+        assert_ne!(old, new, "{field}");
+    }
+    assert_eq!(before, after, "no other manifest field may change");
+}
+
 fn ops() {
     const PACKAGE: &str = "@example/ticket-triage";
     let fixture = Fixture::new();

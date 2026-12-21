@@ -16,11 +16,11 @@ on_exit() {
 trap on_exit EXIT
 trap 'exit 1' INT TERM
 
-if [ "$#" -ne 1 ] || [ -z "$1" ]; then
-    echo 'Usage: script/catalog-packages.sh <out-dir>' >&2
+if { [ "$#" -ne 1 ] && [ "$#" -ne 3 ]; } || [ -z "$1" ]; then
+    echo 'Usage: script/catalog-packages.sh <out-dir> [--package-version <flow-name>=<major.minor.patch>]' >&2
     exit 2
 fi
 
 root=$(CDPATH='' cd "$(dirname "$0")/.." && pwd -P)
-cargo run --locked --manifest-path "$root/Cargo.toml" -p basal-core --example catalog-packages -- "$1"
+cargo run --locked --manifest-path "$root/Cargo.toml" -p basal-core --example catalog-packages -- "$@"
 finished=1
