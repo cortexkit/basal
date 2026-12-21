@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 #[path = "../examples/catalog-packages/generate.rs"]
 mod generate;
-use generate::{REPO_URL, generate_from_worktree, root};
+use generate::{REPO_URL, VersionOverride, generate_from_worktree, root};
 
 struct Scratch(PathBuf);
 
@@ -132,10 +132,13 @@ fn catalog_packages_match_basal_intake() {
     let _work_root = WorkRoot::new();
     let out = scratch.0.join("out");
     let again = scratch.0.join("again");
+    let patched = scratch.0.join("patched");
     let root = root();
     let rev = "0123456789abcdef0123456789abcdef01234567";
-    generate_from_worktree(&root, rev, &out).unwrap();
-    generate_from_worktree(&root, rev, &again).unwrap();
+    generate_from_worktree(&root, rev, &out, None).unwrap();
+    generate_from_worktree(&root, rev, &again, None).unwrap();
+    let patch = VersionOverride::parse("board-tidy=9.0.1").unwrap();
+    generate_from_worktree(&root, rev, &patched, Some(patch)).unwrap();
 
     let rt = Runtime::new(
         Arc::new(Store::open(scratch.0.join("basal.db"), Durability::throwaway()).unwrap()),
@@ -175,7 +178,7 @@ fn catalog_packages_match_basal_intake() {
         };
         let script = read("flow.js");
         let manifest = read("flow.json");
-        let ck: Value = serde_json::from_str(&read("ck.json")).unwrap();
+        let mut ck: Value = serde_json::from_str(&read("ck.json")).unwrap();
         let flow: Value = serde_json::from_str(&manifest).unwrap();
         let mut original: Value =
             serde_json::from_slice(&fs::read(source.join("manifest.json")).unwrap()).unwrap();
@@ -183,7 +186,29 @@ fn catalog_packages_match_basal_intake() {
         let name = format!("@cortexkit/{dir}");
         let id = map_name(&name).unwrap();
         let version = u32::try_from(original["version"].as_u64().unwrap()).unwrap();
-        let semver = format!("{version}.0.0");
+        assert_eq!(ck["version"], format!("{version}.0.0"));
+        let semver = if flow_name == "board-tidy" {
+            assert_eq!(version, 10);
+            "9.0.1".to_owned()
+        } else {
+            format!("{version}.0.0")
+        };
+        ck["version"] = json!(semver);
+        let patched = patched.join(&dir);
+        assert_eq!(
+            serde_json::from_str::<Value>(&fs::read_to_string(patched.join("ck.json")).unwrap())
+                .unwrap(),
+            ck,
+            "only board-tidy's catalog version may change: {flow_name}"
+        );
+        assert_eq!(
+            fs::read(patched.join("flow.js")).unwrap(),
+            script.as_bytes()
+        );
+        assert_eq!(
+            fs::read(patched.join("flow.json")).unwrap(),
+            manifest.as_bytes()
+        );
         assert_eq!(script.as_bytes(), fs::read(source.join("flow.js")).unwrap());
         original["id"] = json!(id);
         assert_eq!(
@@ -200,7 +225,6 @@ fn catalog_packages_match_basal_intake() {
         assert_eq!(ck.as_object().unwrap().len(), 10);
         assert_eq!(ck["schema"], "ck-package/v1");
         assert_eq!(ck["name"], name);
-        assert_eq!(ck["version"], semver);
         assert_eq!(ck["kind"], "flow");
         assert_eq!(ck["license"], "MIT");
         assert_eq!(

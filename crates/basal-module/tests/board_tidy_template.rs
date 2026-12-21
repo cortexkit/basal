@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 const MANIFEST: &str = include_str!("../../../templates/board-tidy/manifest.json");
 const SCRIPT: &str = include_str!("../../../templates/board-tidy/flow.js");
-const VERSION: u32 = 9;
+const VERSION: u32 = 10;
 const V1_MANIFEST: &str = include_str!("fixtures/board-tidy-v1/manifest.json");
 const V1_SCRIPT: &str = include_str!("fixtures/board-tidy-v1/flow.js");
 const LEGACY_MANIFEST: &str = include_str!("../../../flows/board-hygiene/manifest.json");
@@ -611,6 +611,99 @@ fn owner_rules_match_v22_wording_and_age_thresholds() {
 }
 
 #[test]
+fn waiting_lanes_need_three_days_and_repeat_on_their_own_clocks() {
+    let waiting_lane = |id| {
+        lane(
+            id,
+            vec![waiting(
+                id,
+                NOW,
+                json!({"ref":"ask:ask_open","ref_state":"pending"}),
+                None,
+            )],
+        )
+    };
+    let mut t = Test::new(vec![board(
+        OWNER,
+        vec![waiting_lane("first"), waiting_lane("second")],
+    )]);
+    let writes = t.run(NOW);
+    assert!(writes.is_empty(), "new all-waiting lanes: {writes:#?}");
+    t.host.boards.lock().unwrap()[0]["board"]["laneBlocks"][1]["status"] = json!("Review queued");
+    assert!(t.run(NOW + HOUR).is_empty());
+
+    let first_due = NOW + 72 * HOUR;
+    for (time, id, unchanged_since) in [
+        (first_due, "first", NOW),
+        (first_due + HOUR, "second", NOW + HOUR),
+        (first_due + 24 * HOUR, "first", NOW),
+        (first_due + 25 * HOUR, "second", NOW + HOUR),
+    ] {
+        assert!(t.run(time - 1).is_empty());
+        let writes = t.run(time);
+        assert_eq!(writes.len(), 1, "{writes:#?}");
+        assert_eq!(writes[0]["action"], "wake");
+        let entries = digest(&writes, "stale_lane")["data"]["entries"]
+            .as_array()
+            .unwrap();
+        assert_eq!(entries.len(), 1, "don't repeat other lanes: {entries:#?}");
+        assert_eq!(entries[0]["lane_id"], id);
+        assert_eq!(entries[0]["status_seen_since_ms"], unchanged_since);
+        assert_eq!(
+            entries[0]["reasons"],
+            json!(["status_unchanged", "all_waiting"])
+        );
+    }
+}
+
+#[test]
+fn open_questions_suppress_deadline_reminders_on_both_sides_of_item_waits() {
+    let direct = waiting(
+        "direct",
+        NOW - HOUR,
+        json!({"ref":"ask:ask_open","ref_state":"pending"}),
+        Some(NOW),
+    );
+    let mut chain = waiting(
+        "chain",
+        NOW - HOUR,
+        json!({"ref":"item:ag_bridge/handoff","ref_state":"pending",
+               "root":{"kind":"ask","ref":"ask:ask_open","ask":{"id":"ask_open"}}}),
+        Some(NOW),
+    );
+    chain["eta_source"] = json!("wait");
+    let mut t = Test::new(vec![board(OWNER, vec![lane("Work", vec![direct, chain])])]);
+    let mut inbound = parse(waits_vector!("item-wait.json"))["reply"].clone();
+    let template = inbound["items"][0].clone();
+    inbound["items"] = json!(["direct", "chain"].map(|target| {
+        let mut peer = template.clone();
+        peer["item_id"] = json!(format!("waiting-on-{target}"));
+        peer["eta_ms"] = json!(NOW);
+        peer["wait_ref"] = json!(format!("item:{OWNER}/{target}"));
+        peer
+    }));
+    *t.host.waits.lock().unwrap() = vec![inbound];
+
+    let writes = t.run(NOW);
+    assert!(
+        writes.is_empty(),
+        "an open question owns both waits: {writes:#?}"
+    );
+
+    // The ref can still name an ask after the answer. Without an open ask in
+    // the root, reminders about the still-pending item dependency resume.
+    t.host.boards.lock().unwrap()[0]["board"]["laneBlocks"][0]["items"][1]["wait"]["root"]
+        .as_object_mut()
+        .unwrap()
+        .remove("ask");
+    let writes = t.run(NOW + MIN);
+    assert_eq!(writes.len(), 1, "{writes:#?}");
+    let mut ids = item_ids(digest(&writes, "item_wait_overdue"));
+    ids.sort_unstable();
+    assert_eq!(ids, ["chain", "waiting-on-chain"]);
+}
+
+#[test]
 fn item_wait_removed_target_updates_the_ended_wait_digest() {
     let target = "item:ag_other/dropped";
     let blocked = waiting(
@@ -764,10 +857,10 @@ fn board_wait_root_sample_nudges_removed_unresolved_and_overdue_items() {
     assert_eq!(reply["agentId"], WAIT_ROOT_AGENT);
     let items = reply["laneBlocks"][0]["items"].as_array().unwrap();
     assert_eq!(items.len(), 5);
-    // Both pending chains carry `wait.root`; the reminder still names the
-    // directly referenced item and owner, not the root of the chain.
-    assert!(items[0]["wait"]["root"].is_object());
-    assert!(items[1]["wait"]["root"].is_object());
+    // Both pending chains are overdue, but only the first ends at an open question.
+    assert_eq!(items[0]["wait"]["root"]["kind"], "ask");
+    assert!(items[0]["wait"]["root"]["ask"].is_object());
+    assert_eq!(items[1]["wait"]["root"]["kind"], "peer");
     // The published reply is the single-board form; the harness answers the
     // paged form, so wrap it as the paged entry for its agent.
     let mut t = Test::new_for(
@@ -800,21 +893,13 @@ fn board_wait_root_sample_nudges_removed_unresolved_and_overdue_items() {
         body.contains("waits on item:ag_root_leaf/it_0000000000000099, which can't be found; check with its owner or re-point the wait"),
         "{body}"
     );
-    // Past-due pending item chains get their own digest without changing how
-    // ended and unresolved waits are classified. The external wait has no ETA
-    // and appears in none of the three exact item lists.
+    // The question keeps its own timing. Only the peer chain belongs in this
+    // digest, which names its directly referenced item and owner, not the root.
     let overdue = digest(&writes, "item_wait_overdue");
-    assert_eq!(
-        item_ids(overdue),
-        ["it_0000000000000001", "it_0000000000000002"]
-    );
-    for (entry, expected) in overdue["data"]["entries"].as_array().unwrap().iter().zip([
-        "item:ag_root_bridge/it_0000000000000006",
-        "item:ag_root_bridge/it_0000000000000007",
-    ]) {
-        assert_eq!(entry["ref"], expected);
-        assert_eq!(entry["target_agent_id"], "ag_root_bridge");
-    }
+    assert_eq!(item_ids(overdue), ["it_0000000000000002"]);
+    let entry = &overdue["data"]["entries"][0];
+    assert_eq!(entry["ref"], "item:ag_root_bridge/it_0000000000000007");
+    assert_eq!(entry["target_agent_id"], "ag_root_bridge");
 }
 
 #[test]

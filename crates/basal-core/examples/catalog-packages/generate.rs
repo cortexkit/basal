@@ -23,6 +23,35 @@ pub const REPO_URL: &str = "https://github.com/cortexkit/basal";
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+#[derive(Clone, Copy)]
+pub struct VersionOverride<'a> {
+    flow_name: &'a str,
+    semver: &'a str,
+}
+
+impl<'a> VersionOverride<'a> {
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn parse(arg: &'a str) -> Result<Self> {
+        let (flow_name, semver) = arg
+            .split_once('=')
+            .ok_or("expected <flow-name>=<version>")?;
+        if !BUILT_INS.contains(&flow_name) {
+            return Err(format!("unknown built-in flow: {flow_name}").into());
+        }
+        let mut parts = semver.split('.');
+        if parts.clone().count() != 3
+            || !parts.all(|part| {
+                !part.is_empty()
+                    && (part.len() == 1 || !part.starts_with('0'))
+                    && part.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        {
+            return Err(format!("expected a major.minor.patch version, got {semver}").into());
+        }
+        Ok(Self { flow_name, semver })
+    }
+}
+
 pub fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -70,6 +99,7 @@ impl Package {
     fn read(
         revision: &str,
         flow_name: &str,
+        version_override: Option<VersionOverride<'_>>,
         read: &impl Fn(&str, &str) -> io::Result<Vec<u8>>,
     ) -> Result<Self> {
         let directory = format!("flow-{flow_name}");
@@ -94,10 +124,13 @@ impl Package {
             .to_owned();
         flow["id"] = json!(id);
         let manifest = pretty_json(flow)?;
+        let catalog_version = version_override
+            .filter(|value| value.flow_name == flow_name)
+            .map_or_else(|| format!("{version}.0.0"), |value| value.semver.to_owned());
         let envelope = pretty_json(json!({
             "schema": "ck-package/v1",
             "name": name,
-            "version": format!("{version}.0.0"),
+            "version": catalog_version,
             "kind": "flow",
             "summary": summary,
             "license": env!("CARGO_PKG_LICENSE"),
@@ -125,9 +158,14 @@ impl Package {
 }
 
 #[cfg_attr(test, allow(dead_code))]
-pub fn generate(root: &Path, revision: &str, out: &Path) -> Result<()> {
+pub fn generate(
+    root: &Path,
+    revision: &str,
+    out: &Path,
+    version: Option<VersionOverride<'_>>,
+) -> Result<()> {
     // Read both files from the same commit the source URL names, even in a dirty checkout.
-    generate_with_reader(revision, out, |flow_name, file| {
+    generate_with_reader(revision, out, version, |flow_name, file| {
         git(
             root,
             &["show", &format!("{revision}:templates/{flow_name}/{file}")],
@@ -137,8 +175,13 @@ pub fn generate(root: &Path, revision: &str, out: &Path) -> Result<()> {
 
 #[cfg(test)]
 #[allow(dead_code)]
-pub fn generate_from_worktree(root: &Path, revision: &str, out: &Path) -> Result<()> {
-    generate_with_reader(revision, out, |flow_name, file| {
+pub fn generate_from_worktree(
+    root: &Path,
+    revision: &str,
+    out: &Path,
+    version: Option<VersionOverride<'_>>,
+) -> Result<()> {
+    generate_with_reader(revision, out, version, |flow_name, file| {
         fs::read(root.join("templates").join(flow_name).join(file))
     })
 }
@@ -146,6 +189,7 @@ pub fn generate_from_worktree(root: &Path, revision: &str, out: &Path) -> Result
 fn generate_with_reader(
     revision: &str,
     out: &Path,
+    version: Option<VersionOverride<'_>>,
     read: impl Fn(&str, &str) -> io::Result<Vec<u8>>,
 ) -> Result<()> {
     if out.try_exists()? && fs::read_dir(out)?.next().is_some() {
@@ -153,7 +197,7 @@ fn generate_with_reader(
     }
     let packages = BUILT_INS
         .into_iter()
-        .map(|flow_name| Package::read(revision, flow_name, &read))
+        .map(|flow_name| Package::read(revision, flow_name, version, &read))
         .collect::<Result<Vec<_>>>()?;
     fs::create_dir_all(out)?;
     for package in packages {
