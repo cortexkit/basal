@@ -554,10 +554,11 @@ fn codemode_uncaught_unknown_tool_is_a_script_error_naming_it() {
     let report = run(request("return await tools.ctx_expand({});"));
     match &report.result {
         ActivationResult::Failed(Failure::Script { message }) => {
-            // Codemode hides stack traces, so the message is the whole text.
+            // Codemode hides stack traces: the message and the program's own line
+            // are the whole text.
             assert_eq!(
                 message,
-                "TypeError: tools.ctx_expand is not available in this codemode run. Available tools: echo (1). Not every tool is available inside programs; call a missing one directly, outside the program. To wait inside a program, use waitFor or sleep."
+                "TypeError: tools.ctx_expand is not available in this codemode run. Available tools: echo (1). Not every tool is available inside programs; call a missing one directly, outside the program. To wait inside a program, use waitFor or sleep.\nat line 1: return await tools.ctx_expand({});"
             );
         }
         other => panic!("expected a script failure: {other:?}"),
