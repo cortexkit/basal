@@ -11,7 +11,8 @@ pub const UNBOUND: &[(&str, &str)] = &[
     ("cortexkit/motor-private", "agent_ef98bc82ef005a63"),
 ];
 
-// Synthetic bindings, not a snapshot of Plexus's deployed repository inventory.
+// Synthetic bindings, except flow-named repositories and fallback owner ids;
+// basal and plexus remain for generic tests.
 pub fn snapshot() -> Value {
     serde_json::from_str(include_str!("../data/github-read-bindings.json")).unwrap()
 }
@@ -95,11 +96,14 @@ fn fixture_has_the_documented_bindings_shape() {
     let snapshot = snapshot();
     assert_eq!(snapshot["generation"].as_u64(), Some(38));
     let bindings = snapshot["bindings"].as_array().unwrap();
-    assert!(!bindings.is_empty());
+    assert_eq!(bindings.len(), 32);
     let mut previous = "";
     for binding in bindings {
         assert_eq!(binding.as_object().unwrap().len(), 3);
-        assert!(binding["agent_id"].as_str().unwrap().starts_with("agent_"));
+        let agent_id = binding["agent_id"].as_str().unwrap();
+        let hex = agent_id.strip_prefix("agent_").unwrap();
+        assert_eq!(hex.len(), 16);
+        assert!(hex.chars().all(|ch| ch.is_ascii_hexdigit()));
         assert!(!binding["app_handle_id"].as_str().unwrap().is_empty());
         let repo = binding["repository"].as_str().unwrap();
         assert_eq!(repo, repo.to_ascii_lowercase());

@@ -22,8 +22,8 @@ use sha2::{Digest, Sha256};
 
 const MANIFEST: &str = include_str!("../../../flows/ci-failure-router/manifest.json");
 const SCRIPT: &str = include_str!("../../../flows/ci-failure-router/flow.js");
-const BASAL: &str = "agent_12eb4c0c42cecdb5";
-const PLEX: &str = "agent_309edd5e94fbb2fe";
+const BASAL: &str = "agent_0000000000000009";
+const PLEX: &str = "agent_0000000000000024";
 
 #[derive(Default)]
 struct CiHost {
@@ -827,7 +827,7 @@ fn job_without_workflow_name_from_ignored_repo_still_wakes() {
     t.ci(body);
     assert_eq!(t.writes().len(), 1);
     assert_eq!(t.writes()[0]["action"], "wake");
-    assert_eq!(t.writes()[0]["agent"], "agent_ab64ea0873bbee0c");
+    assert_eq!(t.writes()[0]["agent"], "agent_0000000000000001");
 }
 
 #[test]
@@ -837,7 +837,7 @@ fn quiet_repo_updates_silently_while_other_repos_still_wake() {
     let writes = t.writes();
     assert_eq!(writes.len(), 1);
     assert_eq!(writes[0]["action"], "silent");
-    assert_eq!(writes[0]["agent"], "agent_b1a9c546c33b84c9");
+    assert_eq!(writes[0]["agent"], "agent_0000000000000012");
     assert_eq!(
         writes[0]["replace_key"],
         "ci-branch:cortexkit/cerebellum:main"
@@ -1719,9 +1719,9 @@ fn tests_failures_on_land_branches_in_aft_still_wake() {
     let writes = t.writes();
     assert_eq!(writes.len(), 2);
     assert_eq!(writes[0]["action"], "wake");
-    assert_eq!(writes[0]["agent"], "agent_ab64ea0873bbee0c");
+    assert_eq!(writes[0]["agent"], "agent_0000000000000001");
     assert_eq!(writes[1]["action"], "wake");
-    assert_eq!(writes[1]["agent"], "agent_ab64ea0873bbee0c");
+    assert_eq!(writes[1]["agent"], "agent_0000000000000001");
 }
 
 #[test]
@@ -1729,7 +1729,7 @@ fn contributor_branch_failures_record_silently_and_seat_branches_wake() {
     // A contributor's branch, such as a draft held by a design gate, is the
     // contributor's to fix: its failure is recorded without waking the owner.
     let contributor = |id: u64, tweak: &dyn Fn(&mut Value)| {
-        let mut body = job("cortexkit/claustrum", id);
+        let mut body = job("cortexkit/sample-10", id);
         body["run_id"] = json!(id);
         body["head_branch"] = json!("feat/opencode-v2-plugin");
         tweak(&mut body);
@@ -1769,7 +1769,7 @@ fn contributor_branch_failures_record_silently_and_seat_branches_wake() {
         ),
         (
             "seat bot push",
-            &|b| b["actor"] = json!("ckcred-alfonso[bot]"),
+            &|b| b["actor"] = json!("seat-alfonso[bot]"),
             "wake",
         ),
         (
@@ -1829,7 +1829,7 @@ fn protected_branches_wake_whoever_started_the_run() {
         "release/0.4",
     ]) {
         let t = Test::new();
-        let mut body = job("cortexkit/claustrum", id);
+        let mut body = job("cortexkit/sample-10", id);
         body["run_id"] = json!(id);
         body["head_branch"] = json!(branch);
         body["actor"] = json!("some-contributor");
@@ -2419,15 +2419,15 @@ fn fleet_memory_is_byte_bounded_and_age_pruned_across_many_repos() {
         "basal",
         "aft",
         "plexus",
-        "broca",
-        "prefrontal",
-        "insula",
-        "engram",
-        "motor",
-        "synapse",
-        "astrocyte",
+        "sample-08",
+        "sample-23",
+        "sample-20",
+        "sample-17",
+        "sample-21",
+        "sample-25",
+        "sample-06",
         "cerebellum",
-        "wernicke",
+        "sample-27",
     ];
     for id in 1..=120 {
         // Separate admissions so the runtime's hourly run limit does not mask KV eviction.
