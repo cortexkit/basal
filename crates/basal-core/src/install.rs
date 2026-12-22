@@ -396,6 +396,8 @@ pub fn protected_root_warnings(manifest: &Manifest) -> Vec<Warning> {
                 warnings.extend(
                     under
                         .into_iter()
+                        // Not a folder: which ones it stands for differs by computer.
+                        .filter(|path| path != crate::project_folders::PROJECTS)
                         .filter_map(|path| protected_root_warning(&field, &path)),
                 );
             }

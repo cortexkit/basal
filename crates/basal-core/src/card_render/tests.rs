@@ -1379,3 +1379,33 @@ fn plugin_read_tools_show_the_providers_access_line() {
     .unwrap();
     assert_eq!(view["can_read"], json!(["Linear: List issues."]));
 }
+
+#[test]
+fn a_projects_bound_reads_as_the_persons_projects() {
+    let words =
+        |kind: &str, under: Value| super::fact_text::parameter(&json!({"type":kind,"under":under}));
+    assert_eq!(
+        words("path", json!(["$projects"])),
+        "A file in one of your projects on this computer"
+    );
+    assert_eq!(
+        words("repo", json!(["$projects"])),
+        "A Git repository in one of your projects on this computer"
+    );
+    assert_eq!(
+        words("path", json!(["~/Work", "$projects"])),
+        "A file in one of your projects on this computer or under ~/Work"
+    );
+    assert_eq!(
+        words("repo", json!(["$projects", "~/Work", "/srv/code"])),
+        "A Git repository in one of your projects on this computer or under ~/Work or /srv/code"
+    );
+    assert_eq!(
+        words("path", json!(["~/Work", "/srv/code"])),
+        "A path under ~/Work or /srv/code"
+    );
+    assert_eq!(
+        words("repo", json!(["~/Work"])),
+        "A repository under ~/Work"
+    );
+}

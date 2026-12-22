@@ -225,6 +225,8 @@ fn catalog_packages_match_basal_intake() {
             assert_eq!(ck["name"], "@cortexkit/flow-mail-address");
             assert_eq!(ck["version"], "1.0.0");
             json!(["cap/mail.address@1"])
+        } else if matches!(flow_name, "watch-file" | "watch-git") {
+            json!(["cap/basal.project-folders@1"])
         } else {
             json!([])
         };

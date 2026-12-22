@@ -166,7 +166,7 @@ fn fire_is_due_remind_at_reply_live_and_lifecycle_events() {
 #[test]
 fn fire_is_due_watch_file_and_older_template_default_false() {
     let f = setup("fire-is-due-watch-file");
-    std::fs::create_dir_all(basal_host::builtins::expand_home("~/Work").unwrap()).unwrap();
+    f.catalog.set_project_folders(&[&f.dir]);
     basal_core::test_support::seed_stored_version(
         &f.module.rt,
         include_str!("../../../templates/watch-file/flow.js"),
@@ -177,9 +177,9 @@ fn fire_is_due_watch_file_and_older_template_default_false() {
     let file_watch = create(
         &f,
         "watch-file",
-        6,
+        7,
         json!({
-            "note":"Watch for the release", "path":"~/Work/release.txt",
+            "note":"Watch for the release", "path":f.dir.join("release.txt"),
             "condition":"exists", "text":"", "every":"5m"
         }),
         "1d",

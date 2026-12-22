@@ -286,7 +286,22 @@ struct WriterProbeCatalog {
     on_lookup: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
+impl WriterProbeCatalog {
+    fn assert_writer_free(&self, read: &str) {
+        let conn = basal_core::sqlite::open(&self.store_path).unwrap();
+        conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        assert!(
+            conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK;").is_ok(),
+            "{read} must not hold the SQLite writer"
+        );
+    }
+}
+
 impl basal_host::Catalog for WriterProbeCatalog {
+    fn project_folders(&self) -> Result<Vec<String>, basal_host::transport::WireError> {
+        self.assert_writer_free("reading the project folders");
+        self.catalog.project_folders()
+    }
     fn supports_flow_scopes(&self, module: &str) -> bool {
         self.catalog.supports_flow_scopes(module)
     }
@@ -309,12 +324,7 @@ impl basal_host::Catalog for WriterProbeCatalog {
         self.catalog.agent_known(agent)
     }
     fn agent_id(&self, agent: &str) -> Result<Option<String>, basal_host::transport::WireError> {
-        let conn = basal_core::sqlite::open(&self.store_path).unwrap();
-        conn.busy_timeout(std::time::Duration::ZERO).unwrap();
-        assert!(
-            conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK;").is_ok(),
-            "agent lookup must not hold the SQLite writer"
-        );
+        self.assert_writer_free("agent lookup");
         self.lookups
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if let Some(before_reply) = self.on_lookup.lock().unwrap().take() {
@@ -362,6 +372,58 @@ fn instance_agent_lookup_leaves_the_sqlite_writer_available() {
     let first = rt.ensure_instance("dark-wake", 1, OWNER, 1).unwrap();
     assert_eq!(rt.ensure_instance("dark-wake", 1, OWNER, 1).unwrap(), first);
     assert_eq!(catalog.lookups.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[test]
+fn project_folder_reads_leave_the_sqlite_writer_available() {
+    let world = World::new("pkg-projects-lock");
+    world.catalog.add_agent(OWNER);
+    let catalog = Arc::new(WriterProbeCatalog {
+        catalog: world.catalog.clone(),
+        store_path: world.store_path(),
+        lookups: Default::default(),
+        on_lookup: Default::default(),
+    });
+    let clock = basal_core::Clock::manual(1_777_593_600_000);
+    let rt = basal_core::Runtime::new(
+        Arc::new(basal_core::Store::open(world.store_path(), world.durability).unwrap()),
+        Arc::new(world.mock.clone()),
+        catalog,
+        Arc::new(NoHooks),
+        Some(world.source.clone()),
+        Config {
+            auto_resume: false,
+            install_gate: InstallGate::Off,
+            clock: clock.clone(),
+            ..common::config()
+        },
+    )
+    .unwrap();
+    let site = world.dir.join("site");
+    std::fs::create_dir(&site).unwrap();
+    world.catalog.set_project_folders(&[&site]);
+    let mut template = manifest(1);
+    template["id"] = json!("watch");
+    template["params"] = json!({"path":{"type":"path","under":["$projects"]}});
+    template["fs"] = json!({"read":["$params.path"]});
+    template["template"] = json!({"max_per_agent":1,"max_lifetime":"1h"});
+    rt.register_approved_package_fixture(
+        "return (await fs.stat(params.path)).exists;",
+        &template.to_string(),
+    )
+    .unwrap();
+    let values = json!({"path":site.join("report.txt")});
+    let instance = rt.instantiate("watch", 1, OWNER, &values, "1h").unwrap();
+    assert_eq!(world.catalog.project_folder_reads(), 1);
+    // A run after the list has aged reads it again.
+    clock.advance(60_000);
+    let run = admit(&rt, instance["flow_id"].as_str().unwrap(), "later");
+    let end = rt.resume(&run).unwrap();
+    assert!(
+        matches!(&end, ActivationEnd::Succeeded { value } if value == "false"),
+        "{end:?}"
+    );
+    assert_eq!(world.catalog.project_folder_reads(), 2);
 }
 
 #[test]

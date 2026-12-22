@@ -2365,7 +2365,19 @@ impl Module {
                     caller,
                 ));
             }
-            let (agent_id, values, guards) = match &instance {
+            // Read after the caller is known to be allowed, and once: the runs
+            // of the dry run use the list the values were checked with.
+            let read_projects = || {
+                basal_core::project_folders::needed(&manifest)
+                    .then(|| self.rt.read_project_folders())
+                    .transpose()
+                    .map_err(|_| {
+                        self.template_error(
+                            basal_core::templates::project_folders_unavailable().into(),
+                        )
+                    })
+            };
+            let (agent_id, values, guards, projects) = match &instance {
                 Some((_, owner, _, values, guards, _, _)) => {
                     if !matches!(caller, Caller::Operator)
                         && !matches!(caller,Caller::Agent {agent_id,..} if agent_id==owner)
@@ -2376,6 +2388,7 @@ impl Module {
                         owner.clone(),
                         serde_json::from_str(values).map_err(invalid_params)?,
                         serde_json::from_str(guards).map_err(invalid_params)?,
+                        read_projects()?,
                     )
                 }
                 None => {
@@ -2392,14 +2405,17 @@ impl Module {
                         }
                         Err(e) => return Err(agent_registry_unavailable(&e)),
                     }
-                    let values = basal_core::templates::validate_values(
+                    let projects = read_projects()?;
+                    let folders = projects.clone().unwrap_or_default();
+                    let values = basal_core::templates::validate_values_in(
                         &manifest,
                         &p.params,
                         self.rt.config().clock.now_ms(),
+                        &folders,
                     )
                     .map_err(|e| self.template_error(e.into()))?;
-                    let guards = basal_core::templates::grant_guards(&manifest, &values);
-                    (agent_id.clone(), values, guards)
+                    let guards = basal_core::templates::grant_guards(&manifest, &values, &folders);
+                    (agent_id.clone(), values, guards, projects)
                 }
             };
             Some(crate::dryrun::TemplateDryRun {
@@ -2410,6 +2426,7 @@ impl Module {
                     .clone(),
                 params: values,
                 guards,
+                projects,
                 agent_id,
             })
         } else {

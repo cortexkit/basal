@@ -70,8 +70,8 @@ You approve each template version once. After that, any agent creates its own wa
 | Template | What it does |
 | --- | --- |
 | `cortexkit--flow-remind-at` | Wakes the agent once at a set time. |
-| `watch-file` | Checks a file, inside the folders the template version allows, for existing, containing some text, or lacking it. |
-| `watch-git` | Checks a git repository, inside the folders the template version allows, for a branch or tag, or a new commit whose subject matches some text. |
+| `watch-file` | Checks a file in one of your projects on this computer for existing, containing some text, or lacking it. |
+| `watch-git` | Checks a git repository in one of your projects on this computer for a branch or tag, or a new commit whose subject matches some text. |
 | `watch-github` | Wakes the agent when a GitHub pull request or issue is merged, closed or changed, or a release is published. |
 | `github-repo-events` | Keeps a running digest of one GitHub repository's activity. |
 | `review-findings` | Wakes the agent for review comments on one repository's pull requests. |

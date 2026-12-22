@@ -1,11 +1,11 @@
 {
   "format": 1,
   "id": "watch-git",
-  "version": 6,
+  "version": 7,
   "title": "Watch a Git repository",
   "purpose": "Wake a Fonso once when a Git ref exists or a new commit subject matches text.",
-  "explanation": "Wakes a Fonso once when a branch or tag appears in a Git repository, or when a matching new commit lands. It checks one repository under ~/Work at the interval the Fonso chose, using only Git reads. The first check records the current commit, so older history never counts. When the condition is met, it sends the Fonso its note, marks its board wait on this watch as met, and ends. If the history is rewritten, can't be read, or grows by 500 commits or more between checks, it wakes the Fonso to say the watch stopped, and ends. It changes nothing in the repository and nothing else on any board.",
-  "changes": "A clearer name and description. How it runs doesn't change.",
+  "explanation": "Wakes a Fonso once when a branch or tag appears in a Git repository, or when a matching new commit lands. It checks one repository in one of your projects on this computer at the interval the Fonso chose, using only Git reads. The first check records the current commit, so older history never counts. When the condition is met, it sends the Fonso its note, marks its board wait on this watch as met, and ends. If the history is rewritten, can't be read, or grows by 500 commits or more between checks, or if the repository no longer belongs to a project, it wakes the Fonso to say the watch stopped, and ends. It changes nothing in the repository and nothing else on any board.",
+  "changes": "The repository can now be in any of your projects on this computer. Before, it had to be under ~/Work.",
   "display": {
     "icon": "git-commit-horizontal",
     "name": [
@@ -20,7 +20,7 @@
   "git": { "read": ["$params.repo"] },
   "params": {
     "note": { "type": "string", "max_bytes": 4096, "title": "Note" },
-    "repo": { "type": "repo", "under": ["~/Work"], "title": "Repository" },
+    "repo": { "type": "repo", "under": ["$projects"], "title": "Repository" },
     "condition": { "type": "enum", "values": ["ref_exists", "commit_matching"], "title": "Wake when", "labels": { "ref_exists": "ref exists", "commit_matching": "new commit" } },
     "ref": { "type": "string", "max_bytes": 256, "title": "Ref" },
     "pattern": { "type": "string", "max_bytes": 256, "title": "Commit subject contains" },

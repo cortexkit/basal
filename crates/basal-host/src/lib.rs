@@ -40,6 +40,7 @@ pub mod identity_watch;
 pub mod install_settings;
 #[cfg(any(test, feature = "test-support"))]
 pub mod mock;
+pub mod project_folders;
 pub mod routing;
 pub mod run_scope;
 pub mod scope_describe;

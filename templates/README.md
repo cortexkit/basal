@@ -60,12 +60,12 @@ captured reads cannot prove that a condition is met.
 
 ## `watch-file`
 
-Checks one canonical `path` under `~/Work`, using only `fs.stat` and `fs.read`.
-Symlink escapes are refused.
+Checks one canonical `path` in a [registered project](../docs/templates.md#project-folders)
+on this computer, using only `fs.stat` and `fs.read`. Symlink escapes are refused.
 
 | Parameter | Meaning |
 | --- | --- |
-| `path` | File or future file path under `~/Work`. |
+| `path` | File or future file path in a project folder. |
 | `condition` | `exists`, `contains`, or `lacks`. |
 | `text` | Case-sensitive literal substring, at most 1024 UTF-8 bytes. Ignored for `exists` (pass `""`). Empty text for `contains` or `lacks` stops as misconfigured. |
 | `every` | Check interval, from `5m` through `1d`. |
@@ -74,18 +74,20 @@ A missing file never satisfies `lacks`: the file must exist and be readable.
 `exists` requires only a successful stat, so it also detects directories.
 Content checks stop for a non-file target. Oversized files (the read cap is
 106 KiB), non-UTF-8 contents, and temporary read errors retry: the contents may
-change. A denied path or malformed built-in argument stops the watch.
+change. A denied path, including one whose folder no longer belongs to a
+project, or a malformed built-in argument stops the watch.
 
 Example values:
-`{"note":"Review the generated report","path":"~/Work/project/report.txt","condition":"contains","text":"READY","every":"5m"}`.
+`{"note":"Review the generated report","path":"~/projects/site/report.txt","condition":"contains","text":"READY","every":"5m"}`.
 
 ## `watch-git`
 
-Checks one canonical Git `repo` under `~/Work`, using only Git read built-ins.
+Checks one canonical Git `repo` in a [registered project](../docs/templates.md#project-folders)
+on this computer, using only Git read built-ins.
 
 | Parameter | Meaning |
 | --- | --- |
-| `repo` | An existing Git repository under `~/Work`. |
+| `repo` | An existing Git repository in a project folder, or the project folder itself. |
 | `condition` | `ref_exists` or `commit_matching`. |
 | `ref` | Branch, tag, or commit ref, such as `main`, `refs/tags/v1`, or `HEAD~1`. Required; `""` selects the current `HEAD`. Only ASCII letters, digits and `._/-~^@{}+` are accepted, and a nonempty ref cannot start with `-`. See [Git built-ins](../docs/builtins.md#git). |
 | `pattern` | Case-sensitive literal substring, at most 256 UTF-8 bytes, matched against **commit subjects**, not bodies. Ignored for `ref_exists` (pass `""`); an empty pattern for `commit_matching` matches any new commit. |
@@ -107,7 +109,7 @@ the read built-ins do not expose remote hosting information, so the template
 does not guess a GitHub address for a local repository.
 
 Example values:
-`{"note":"Start the release review","repo":"~/Work/project","condition":"commit_matching","ref":"main","pattern":"Release","every":"5m"}`.
+`{"note":"Start the release review","repo":"~/projects/site","condition":"commit_matching","ref":"main","pattern":"Release","every":"5m"}`.
 
 ## `watch-github`
 

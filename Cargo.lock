@@ -327,6 +327,7 @@ dependencies = [
  "basal-launch",
  "basal-proto",
  "base64",
+ "cortexkit-paths",
  "cortexkit-resource-busy",
  "cortexkit-role-llm-runner",
  "cortexkit-role-tool-provider",
@@ -857,6 +858,12 @@ dependencies = [
  "serde_json",
  "sha2",
 ]
+
+[[package]]
+name = "cortexkit-paths"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57e7ea934b88f1cd195c79fdeb56bda1a4595252a444eba543689fda561ea7a4"
 
 [[package]]
 name = "cortexkit-resource-busy"

@@ -95,6 +95,103 @@ fn unreadable_workspace_registry_fails_closed() {
     assert!(wire.calls.lock().unwrap().is_empty());
 }
 
+/// A `rootRecords` entry as Agents and Projects sends it.
+fn root_record(root: &str, state: &str) -> Value {
+    json!({"approval":{"journalSeq":(state == "approved").then_some(7),"state":state},"root":root})
+}
+
+fn project(id: &str, records: &[Value]) -> Value {
+    let roots: Vec<_> = records.iter().map(|record| &record["root"]).collect();
+    json!({"implicit":false,"name":id,"projectId":id,"refKind":"local","rootRecords":records,"roots":roots})
+}
+
+const SITE: &str = if cfg!(windows) {
+    r"C:\fixture\site"
+} else {
+    "/fixture/site"
+};
+const DOCS: &str = if cfg!(windows) {
+    r"C:\fixture\docs"
+} else {
+    "/fixture/docs"
+};
+const DRAFT: &str = if cfg!(windows) {
+    r"C:\fixture\draft"
+} else {
+    "/fixture/draft"
+};
+
+#[test]
+fn project_folders_are_the_approved_roots_of_an_unfiltered_enumerate() {
+    let mut remote = project("project_remote", &[]);
+    remote["refKind"] = json!("remote");
+    remote["workspaceId"] = json!("team");
+    let wire = Wire::new(Ok(json!({"generation":1,"workspaces":[],"projects":[
+        project("project_site", &[root_record(SITE, "approved"), root_record(DOCS, "approved")]),
+        project("project_draft", &[root_record(DRAFT, "unapproved")]),
+        remote,
+        {"projectId":"project_rootless","roots":[]},
+    ]})));
+    let catalog = SubcCatalog::new(wire.clone());
+    assert_eq!(catalog.project_folders().unwrap(), [SITE, DOCS]);
+    assert_eq!(
+        *wire.calls.lock().unwrap(),
+        vec![("entorhinal".into(), "enumerate".into(), json!({}))]
+    );
+    let none = SubcCatalog::new(Wire::new(Ok(json!({"projects":[]}))));
+    assert_eq!(none.project_folders().unwrap(), [""; 0]);
+}
+
+#[test]
+fn an_unreadable_or_malformed_project_list_is_an_error_not_an_empty_list() {
+    assert!(
+        SubcCatalog::new(Wire::new(Err(WireError::NeverSent("offline".into()))))
+            .project_folders()
+            .is_err()
+    );
+    let good = || project("project_site", &[root_record(SITE, "approved")]);
+    let with = |field: &str, value: Value| {
+        let mut row = good();
+        row[field] = value;
+        row
+    };
+    let without = |field: &str| {
+        let mut row = good();
+        row.as_object_mut().unwrap().remove(field);
+        row
+    };
+    for row in [
+        json!(null),
+        without("projectId"),
+        with("projectId", json!(" ")),
+        without("roots"),
+        with("roots", json!([7])),
+        without("rootRecords"),
+        with("rootRecords", json!(null)),
+        with("rootRecords", json!([])),
+        with("rootRecords", json!([{"approval":{"state":"approved"}}])),
+        with("rootRecords", json!([{"root":SITE}])),
+        with("rootRecords", json!([{"root":SITE,"approved":true}])),
+        with("rootRecords", json!([root_record(SITE, "waiting")])),
+        with(
+            "rootRecords",
+            json!([root_record("fixture/site", "approved")]),
+        ),
+    ] {
+        // One bad row spoils the reply, wherever it is.
+        let reply = json!({"generation":1,"workspaces":[],"projects":[good(), row]});
+        let catalog = SubcCatalog::new(Wire::new(Ok(reply)));
+        assert!(catalog.project_folders().is_err(), "{row}");
+    }
+    for reply in [json!({}), json!({"projects":null}), json!({"projects":{}})] {
+        assert!(
+            SubcCatalog::new(Wire::new(Ok(reply)))
+                .project_folders()
+                .is_err()
+        );
+    }
+}
+
 #[test]
 fn workspace_display_name_uses_the_exact_enumerate_entry() {
     for (reply, expected) in [

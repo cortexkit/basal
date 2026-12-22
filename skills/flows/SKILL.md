@@ -190,8 +190,8 @@ returns the same id; it can extend the expiry or select a newer approved version
 | Template | Params | Use |
 |---|---|---|
 | `cortexkit--flow-remind-at` | `note`, `at` (RFC 3339 UTC, up to 365 d ahead) | One-shot reminder. Set the expiry to cover the reminder time. |
-| `watch-file` | `note`, `path` under `~/Work`, `condition` (`exists`, `contains`, `lacks`), `text`, `every` (`5m` to `1d`) | Wake once when a file matches. |
-| `watch-git` | `note`, `repo` under `~/Work`, `condition` (`ref_exists`, `commit_matching`), `ref`, `pattern`, `every` (`5m` to `1d`) | Wake once when a ref exists or a new commit subject contains the pattern. |
+| `watch-file` | `note`, `path` in a project on this computer, `condition` (`exists`, `contains`, `lacks`), `text`, `every` (`5m` to `1d`) | Wake once when a file matches. |
+| `watch-git` | `note`, `repo` in a project on this computer, `condition` (`ref_exists`, `commit_matching`), `ref`, `pattern`, `every` (`5m` to `1d`) | Wake once when a ref exists or a new commit subject contains the pattern. |
 | `watch-github` | `note`, `repo`, `kind` (`pr`, `issue`, `release`), `number`, `state` (`merged`, `closed`, `any_change`) | Wake once for a matching PR, issue or release. Outside watches may start with at most 30 d to expiry. |
 | `github-ci-watch` | `repo`, `branch`, `main_branch`, `note` | Watch GitHub CI failures, updating one digest item per run attempt. |
 | `github-repo-events` | `repo` | Standing digest of GitHub issues, pull requests and releases for a connected repository. |

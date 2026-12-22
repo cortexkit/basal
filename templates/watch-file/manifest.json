@@ -1,11 +1,11 @@
 {
   "format": 1,
   "id": "watch-file",
-  "version": 6,
+  "version": 7,
   "title": "Watch a file",
   "purpose": "Wake a Fonso once when a file exists, contains text, or lacks text.",
-  "explanation": "Wakes a Fonso once when a file appears, contains a given text, or doesn't contain it. It checks one file under ~/Work at the interval the Fonso chose, using only file status and file reads. When the condition is met, it sends the Fonso its note, marks its board wait on this watch as met, and ends. If the file can no longer be read under its approved path, or the condition can never be met, it wakes the Fonso to say the watch stopped, and ends. It writes no files and changes nothing else on any board or repository.",
-  "changes": "A clearer name and description. How it runs doesn't change.",
+  "explanation": "Wakes a Fonso once when a file appears, contains a given text, or doesn't contain it. It checks one file in one of your projects on this computer at the interval the Fonso chose, using only file status and file reads. When the condition is met, it sends the Fonso its note, marks its board wait on this watch as met, and ends. If the file can no longer be read under its approved path, its folder no longer belongs to a project, or the condition can never be met, it wakes the Fonso to say the watch stopped, and ends. It writes no files and changes nothing else on any board or repository.",
+  "changes": "The file can now be in any of your projects on this computer. Before, it had to be under ~/Work.",
   "display": {
     "icon": "file-search",
     "name": ["{path} {condition} “{text}”", "{path} {condition}", "{path} changes"]
@@ -15,7 +15,7 @@
   "fs": { "read": ["$params.path"] },
   "params": {
     "note": { "type": "string", "max_bytes": 4096, "title": "Note" },
-    "path": { "type": "path", "under": ["~/Work"], "title": "File" },
+    "path": { "type": "path", "under": ["$projects"], "title": "File" },
     "condition": { "type": "enum", "values": ["exists", "contains", "lacks"], "title": "Wake when the file" },
     "text": { "type": "string", "max_bytes": 1024, "title": "Text" },
     "every": { "type": "duration", "min": "5m", "max": "1d", "title": "Check every" }

@@ -311,6 +311,15 @@ pub trait Catalog: Send + Sync {
     ) -> Result<Vec<String>, crate::transport::WireError> {
         self.workspaces_of(agent_id)
     }
+    /// Absolute paths of the approved folders of every project registered on
+    /// this computer, as registered. Callers must still filter them with
+    /// `ProjectFolders::from_registered`. A failed or unreadable read is an
+    /// error: an empty list means that no project has a folder here.
+    fn project_folders(&self) -> Result<Vec<String>, crate::transport::WireError> {
+        Err(crate::transport::WireError::Unreadable(
+            "project folders unavailable".into(),
+        ))
+    }
     /// Read the workspace's current live agent IDs within the caller's budget.
     fn workspace_agents(
         &self,
@@ -389,6 +398,9 @@ struct Entries {
     /// When set, every agent registry read fails with this error, as when
     /// core's `agent.list` cannot be read.
     agent_registry_failure: Option<crate::transport::WireError>,
+    /// `None` until a test sets it, which reads as unavailable.
+    project_folders: Option<Result<Vec<String>, crate::transport::WireError>>,
+    project_folder_reads: usize,
 }
 
 /// An in-memory catalog. Cloning shares the same entries, so a test can
@@ -588,6 +600,22 @@ impl MockCatalog {
         self.write().membership_failure = error;
     }
 
+    /// Sets the registered, approved project folders every later read answers.
+    pub fn set_project_folders(&self, folders: &[&std::path::Path]) {
+        self.write().project_folders = Some(Ok(folders
+            .iter()
+            .map(|path| path.to_str().expect("test paths are UTF-8").to_owned())
+            .collect()));
+    }
+    /// Makes every later read of the project folders fail with `failure`.
+    pub fn fail_project_folders(&self, failure: crate::transport::WireError) {
+        self.write().project_folders = Some(Err(failure));
+    }
+    /// How often the project folders were read, failed reads included.
+    pub fn project_folder_reads(&self) -> usize {
+        self.read().project_folder_reads
+    }
+
     pub fn add_named_agent(&self, agent_id: &str, name: &str) {
         let mut entries = self.write();
         entries
@@ -599,6 +627,15 @@ impl MockCatalog {
 
 #[cfg(any(test, feature = "test-support"))]
 impl Catalog for MockCatalog {
+    fn project_folders(&self) -> Result<Vec<String>, crate::transport::WireError> {
+        let mut entries = self.write();
+        entries.project_folder_reads += 1;
+        entries.project_folders.clone().unwrap_or_else(|| {
+            Err(crate::transport::WireError::Unreadable(
+                "the test set no project folders".into(),
+            ))
+        })
+    }
     fn tool_contract(
         &self,
         module: &str,

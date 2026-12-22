@@ -336,6 +336,7 @@ pub(crate) fn typed_scope_rejection(value: &str, readiness_only: bool) -> bool {
         Some(
             "no_flow_scope"
             | "target_flow_unsupported"
+            | "project_folders_unavailable"
             | "flow_delegation_unsupported"
             | "for_target_requires_delegate",
         ) => true,

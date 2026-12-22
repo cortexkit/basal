@@ -25,6 +25,22 @@ fn basal_declares_no_routing_consumers() {
 }
 
 #[test]
+fn declares_the_template_features_catalog_flows_can_require() {
+    let provides = basal_module::manifest::manifest()
+        .capabilities
+        .unwrap()
+        .provides;
+    // The watch packages require `cap/basal.project-folders@1`, so without this
+    // declaration every computer would skip them.
+    for capability in ["cap-basal-cron/v1", "cap-basal-project-folders/v1"] {
+        assert!(
+            provides.iter().any(|cap| cap == capability),
+            "{capability}: {provides:?}"
+        );
+    }
+}
+
+#[test]
 fn declares_callosum_phone_operations_and_no_third_party_code() {
     // The expected Callosum declaration block, copied inline so the test
     // does not read an external file to pass.

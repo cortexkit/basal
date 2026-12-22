@@ -84,7 +84,7 @@ A template manifest adds a `params` object, mapping a parameter name to its decl
 
 | `type` | Value | Bounds |
 |---|---|---|
-| `path` | an absolute path, after `~` expansion | `under`: a list of roots. The value must resolve inside one of them. |
+| `path` | an absolute path, after `~` expansion | `under`: a list of roots. The value must resolve inside one of them. A root is an absolute path or [`"$projects"`](#project-folders). |
 | `repo` | an absolute path with a Git repository layout | `under`: a list of roots, as for `path`. Creation recognizes ordinary, bare and worktree layouts without running Git; Git itself validates the repository on every read. A malformed layout inside the bounds can therefore be created, but its reads fail with the git built-in's normal error. Layout pointer files inspected at creation are capped at 1 MiB to bound validation memory. |
 | `url` | an `https` URL | `hosts`: allowed hosts. The URL's host must be one of them. No wildcards and no IP literals, as for `net.fetch`. |
 | `duration` | a duration string, such as `"15m"` | `min` and `max`. |
@@ -112,9 +112,47 @@ The manifest also gains a `template` object, required whenever `params` is prese
 - `max_live` (optional): 1 to 10,000. The most live instances of this template across all agents.
 - `max_lifetime`: a duration. Every instance expires, and none may outlive this.
 
-A `duration` parameter's `min` must be at least basal's minimum schedule interval (60 seconds), including a script-only duration. A template whose `min` is lower is refused at registration with `template_bound_invalid`. A duration used as `trigger.schedule.interval` must also have `max` at most `365d`, the scheduler's ceiling. A script-only duration may have a larger positive maximum. Minimums must not exceed maximums; path/repo roots must be absolute after `~` expansion; host, root and enum lists contain distinct entries. Host and root lists are nonempty, with at most 64 entries.
+A `duration` parameter's `min` must be at least basal's minimum schedule interval (60 seconds), including a script-only duration. A template whose `min` is lower is refused at registration with `template_bound_invalid`. A duration used as `trigger.schedule.interval` must also have `max` at most `365d`, the scheduler's ceiling. A script-only duration may have a larger positive maximum. Minimums must not exceed maximums; path/repo roots must be absolute after `~` expansion, or `"$projects"`; host, root and enum lists contain distinct entries. Host and root lists are nonempty, with at most 64 entries.
 
 A path/repo root need not exist at registration: a package must install on a computer that doesn't have the folder yet. While none of a parameter's roots exists, `flow.instantiate` refuses every value with `param_out_of_bounds` and names the missing folders. Creating a folder later is enough; no new registration or approval is needed.
+
+### Project folders
+
+`"$projects"` in a `path` or `repo` parameter's `under` stands for every folder
+of a project registered on this computer. It can be the only root or stand
+beside literal roots:
+
+```json
+"path": { "type": "path", "under": ["$projects"], "title": "File" }
+```
+
+It is allowed only there. In `fs`, `git` or any other list it is refused, because
+a script must not reach every project without a chosen path.
+
+Basal asks Agents and Projects for the registered folders. A folder counts only
+if its registration is approved and it exists. A drive, network share or file
+system root never counts, nor does the home folder, a folder above it, or a
+folder that contains or is inside CortexKit's own data, state or settings folders.
+
+- **Creating an instance** always asks again, so a project registered a moment
+  ago counts. If the folders can't be read, `flow.instantiate` and `flow.dry_run`
+  return `project_folders_unavailable` and nothing is created. The instance
+  records only the project folders its path is in.
+- **Every run** compares the recorded folders with the registered ones, from a
+  list at most 60 seconds old. A folder must be in both to bound the path. If the
+  project was removed, or its folder was moved or replaced by a symlink, file and
+  Git calls are refused as `denied`; `fs.stat` doesn't report the path as missing.
+- **If the folders can't be read during a run**, the call waits up to 60 seconds
+  and continues when they can. After that it is rejected with
+  `project_folders_unavailable`. Neither counts as a failure of the flow.
+
+A `path` or `repo` default must be under a literal root, because which projects
+exist depends on the computer.
+
+Older versions of Automations refuse a manifest with `"$projects"`. Automations
+that support it declare `cap-basal-project-folders/v1`, so a catalog flow that
+uses it lists `cap/basal.project-folders@1` in its package's
+`requires.capabilities`. Older computers then skip that version.
 
 ### Parameters only narrow
 
@@ -133,7 +171,7 @@ A parameter may appear in a grant only where it narrows what the template's own 
 | `trigger.events[].module` | `enum` | Listen to the selected module's declared event. |
 | `ops[].module` | `enum` | Grant the operation on exactly the selected module. |
 
-At registration, basal checks every placeholder: it names a declared parameter; that parameter's type fits the position; a `path` or `repo` placeholder sits in a grant list, and its `under` roots meet that list's rules (absolute, existing at registration); and a `url` parameter's `hosts` meet `net.fetch`'s host rules. Anything else is refused with `template_placeholder_invalid`, naming the field. Grants without placeholders apply to every instance as written.
+At registration, basal checks every placeholder: it names a declared parameter; that parameter's type fits the position; a `path` or `repo` placeholder sits in a grant list, and its `under` roots are absolute or `"$projects"`; and a `url` parameter's `hosts` meet `net.fetch`'s host rules. Anything else is refused with `template_placeholder_invalid`, naming the field. Grants without placeholders apply to every instance as written.
 
 **Module choices are approved alternatives.** At registration, every enum value in a module slot must be a valid module id and pass the same catalog checks as a literal module. Each event choice must declare the named event and version, with any `resolve_op` a query granted in `ops`. Every operation choice must exist and be served to flows, including management `flow_operations`, tool `modes`, and `flow-scopes/v1` or `call-modes/v1` support. One bad value refuses registration with `template_placeholder_invalid`, naming the field and value. Only `enum` is allowed in module slots, not `string` or other parameter types.
 
@@ -368,6 +406,7 @@ no instances. This is a preview only and never resets real state.
 | `agent_unknown` | core's agent registry answered, and no agent has the creating agent's stable id | |
 | `agent_registry_unavailable` | core's agent registry could not be read (core restarting, a timeout, an unreadable reply); nothing is created, and the same call can be repeated | `{"retryable": true}` |
 | `param_missing`, `param_unknown`, `param_out_of_bounds` | one parameter is missing, undeclared, or outside its bounds | `{"param": name, "bound": ...}`; parameters are checked in name order and the first failure is reported |
+| `project_folders_unavailable` | a parameter is bound to [the registered projects](#project-folders), and their folders can't be read; nothing is created, and the same call can be repeated | `{"retryable": true}` |
 | `lifetime_too_long` | `expires_in` exceeds `max_lifetime` | |
 | `instance_limit_reached` | the agent already has `max_per_agent` live instances of this template, or the template has `max_live` across all agents | `{"limit": n, "scope": "agent" \| "template"}`; expired and ended instances don't count |
 | `template_placeholder_invalid` | at registration: a placeholder is in a position or of a type this document doesn't allow | names the field |

@@ -213,19 +213,11 @@ impl Host for TemplateHost {
     }
 }
 
+/// The folder of the one project registered in these tests.
 struct WorkDirectory(PathBuf);
 impl WorkDirectory {
     fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let root = basal_host::builtins::expand_home("~/Work").unwrap();
-        std::fs::create_dir_all(&root).unwrap();
-        let path = root.join(format!(
-            "basal-template-test-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir(&path).unwrap();
-        Self(common::canonical(&path))
+        Self(common::canonical(&common::scratch("template-project")))
     }
 }
 impl Drop for WorkDirectory {
@@ -297,6 +289,7 @@ impl Test {
 
     fn with_catalog(catalog: MockCatalog) -> Self {
         let work = WorkDirectory::new();
+        catalog.set_project_folders(&[&work.0]);
         let host = Arc::new(TemplateHost::default());
         let f = fixture(
             "published-templates",
@@ -343,7 +336,7 @@ impl Test {
         let version = match template {
             "watch-github" => 5,
             "remind-at" => 7,
-            "watch-file" | "watch-git" => 6,
+            "watch-file" | "watch-git" => 7,
             "github-ci-watch" => 4,
             _ => 2,
         };
@@ -725,7 +718,7 @@ fn published_templates_declare_exact_bounds_and_self_only_grants() {
             "watch-github" => 5,
             "remind-at" => 7,
             "github-ci-watch" => 4,
-            _ => 6,
+            _ => 7,
         };
         assert_eq!(m["version"], expected_version);
         if name == "watch-github" {
@@ -790,7 +783,7 @@ fn published_templates_declare_exact_bounds_and_self_only_grants() {
             );
             assert_eq!(m["trigger"]["schedule"]["interval"], "$params.every");
             let parameter = if name == "watch-file" { "path" } else { "repo" };
-            assert_eq!(m["params"][parameter]["under"], json!(["~/Work"]));
+            assert_eq!(m["params"][parameter]["under"], json!(["$projects"]));
         }
     }
 }
@@ -1569,7 +1562,7 @@ fn reminder_dry_run_text_matches_its_committed_fixture() {
 }
 
 #[test]
-fn exact_file_and_git_template_roots_refuse_values_outside_work() {
+fn published_file_and_git_templates_refuse_values_outside_every_project() {
     let t = Test::new();
     let outside = t.f.dir.join("outside");
     std::fs::create_dir(&outside).unwrap();
@@ -1592,7 +1585,7 @@ fn exact_file_and_git_template_roots_refuse_values_outside_work() {
                     &agent(OWNER),
                     "flow.instantiate",
                     json!({
-                        "template":template,"version":6,"params":values,"expires_in":"1d",
+                        "template":template,"version":7,"params":values,"expires_in":"1d",
                     }),
                 )
                 .unwrap_err();

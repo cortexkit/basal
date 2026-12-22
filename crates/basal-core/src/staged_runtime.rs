@@ -53,7 +53,9 @@ impl Services {
         let bounded = |r: &FlowRefusal| {
             matches!(
                 r.reason,
-                RefusalReason::NoFlowScope | RefusalReason::TargetFlowUnsupported
+                RefusalReason::NoFlowScope
+                    | RefusalReason::TargetFlowUnsupported
+                    | RefusalReason::ProjectFoldersUnavailable
             )
         };
         if refusal.is_some_and(|r| !bounded(r)) {
@@ -427,10 +429,49 @@ impl run_driver::Services for Services {
         if let Some(agent) = live.self_input["agent_id"].as_str() {
             crate::authorize::resolve_self(&mut manifest, agent);
         }
+        let mut lost_folders = Vec::new();
         if manifest.params.is_some() {
-            let guards: Vec<basal_host::builtins::TemplateRoot> =
+            let mut guards: Vec<basal_host::builtins::TemplateRoot> =
                 serde_json::from_value(live.grant_guards.clone())
                     .map_err(|e| CoreError::Corrupt(e.to_string()))?;
+            if crate::project_folders::bounds_call(&manifest, &call.kind) {
+                match rt.recent_project_folders() {
+                    Ok(folders) => {
+                        lost_folders =
+                            crate::project_folders::narrow(&manifest, &mut guards, &folders);
+                    }
+                    // Not knowing the projects is no reason to refuse the path
+                    // or to fail the run: wait as for an unregistered scope.
+                    Err(_) => {
+                        let refusal = basal_host::flow_refusal::FlowRefusal::new(
+                            basal_host::flow_refusal::RefusalReason::ProjectFoldersUnavailable,
+                            "entorhinal",
+                            &call.kind.to_string(),
+                        );
+                        let class = rt.class_of(&call.kind, None);
+                        return Ok(
+                            match self.defer_refusal(
+                                &rt,
+                                live,
+                                view.current.as_ref(),
+                                None,
+                                &refusal,
+                            )? {
+                                Some((retry_not_before, cause)) => Prepared::Deferred {
+                                    class,
+                                    cause,
+                                    retry_not_before,
+                                },
+                                None => Prepared::Refused {
+                                    class,
+                                    value: refusal.outcome().value,
+                                    notify: false,
+                                },
+                            },
+                        );
+                    }
+                }
+            }
             crate::templates::effective_instance(&mut manifest, &live.params_input, &guards);
         }
         let effective_call = if let CallKind::Op { module, op } | CallKind::OpFor { module, op } =
@@ -479,7 +520,14 @@ impl run_driver::Services for Services {
         .prepare(effective_call);
         let mut prepared = match preparation {
             Ok(prepared) => prepared,
-            Err(refusal) => {
+            Err(mut refusal) => {
+                if refusal.code == crate::authorize::codes::DENIED
+                    && !lost_folders.is_empty()
+                    && let Ok(args) = serde_json::from_str(call.args.as_str())
+                    && let Some(lost) = crate::project_folders::lost_access(&lost_folders, &args)
+                {
+                    refusal = lost;
+                }
                 let reason = match refusal.code.as_str() {
                     "no_flow_scope" => Some(basal_host::flow_refusal::RefusalReason::NoFlowScope),
                     "target_flow_unsupported" => {
@@ -1445,7 +1493,9 @@ impl Runtime {
             let mut manifest = Manifest::parse_stored(&run.manifest)
                 .map_err(|e| CoreError::Invalid(e.to_string()))?;
             // The stored template still has placeholders. Check the event body's grant
-            // with the run's frozen bindings, just as call authorization does.
+            // with the run's frozen bindings, just as call authorization does. Only
+            // module grants matter for the body, so the path boundaries are used as
+            // recorded; `prepare` checks them against the current project folders.
             if let Some(agent) = live.self_input["agent_id"].as_str() {
                 crate::authorize::resolve_self(&mut manifest, agent);
             }

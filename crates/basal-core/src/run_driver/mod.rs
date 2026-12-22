@@ -772,7 +772,11 @@ impl Activation {
                     .is_some_and(|v| {
                         matches!(
                             v["code"].as_str(),
-                            Some("no_flow_scope" | "target_flow_unsupported")
+                            Some(
+                                "no_flow_scope"
+                                    | "target_flow_unsupported"
+                                    | "project_folders_unavailable"
+                            )
                         )
                     })
             {

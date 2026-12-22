@@ -267,6 +267,7 @@ pub(crate) struct Shared {
     event_scope_warnings: Mutex<EventScopeWarnings>,
     // Missing-scope warnings survive retries and run closure until restart.
     warned_missing_flow_scopes: Mutex<HashSet<String>>,
+    pub(crate) project_folders: Mutex<crate::project_folders::Cache>,
 
     pub(crate) signal: Signal,
     threads: Mutex<Vec<JoinHandle<()>>>,
@@ -514,6 +515,7 @@ impl Runtime {
             gate_backoff: Mutex::new(HashMap::new()),
             event_scope_warnings: Mutex::new(EventScopeWarnings::default()),
             warned_missing_flow_scopes: Mutex::new(HashSet::new()),
+            project_folders: Default::default(),
 
             signal: Signal {
                 epoch: Mutex::new(0),

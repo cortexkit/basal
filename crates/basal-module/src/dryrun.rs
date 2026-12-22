@@ -145,6 +145,8 @@ pub(crate) struct TemplateDryRun {
     pub manifest: String,
     pub params: Value,
     pub guards: Vec<basal_host::builtins::TemplateRoot>,
+    /// The registered project folders, when a setting is bound to them.
+    pub projects: Option<Arc<basal_host::project_folders::ProjectFolders>>,
     pub agent_id: String,
 }
 
@@ -543,6 +545,9 @@ impl DryRunner {
         )
         .map_err(failed)?;
         let rt = &*scratch;
+        if let Some(projects) = request.template.and_then(|t| t.projects.clone()) {
+            rt.pin_project_folders(projects);
+        }
         let install_result = if request.template.is_some() {
             let validation = basal_core::install::Validation {
                 warnings: Vec::new(),

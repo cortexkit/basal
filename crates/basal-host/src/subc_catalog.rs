@@ -437,6 +437,10 @@ impl SubcCatalog {
     }
 
     fn enumerate_workspace(&self, id: &str) -> Result<Value, WireError> {
+        self.enumerate(json!({"workspaceId": id}))
+    }
+
+    fn enumerate(&self, params: Value) -> Result<Value, WireError> {
         let Some(op) = self.resolve("entorhinal", "enumerate")? else {
             return Err(WireError::Unreadable("entorhinal.enumerate missing".into()));
         };
@@ -445,8 +449,7 @@ impl SubcCatalog {
                 "entorhinal.enumerate is not a management query".into(),
             ));
         }
-        self.transport
-            .management("entorhinal", "enumerate", json!({"workspaceId": id}))
+        self.transport.management("entorhinal", "enumerate", params)
     }
 
     fn workspace_entry(&self, id: &str) -> Result<Option<Value>, WireError> {
@@ -613,6 +616,49 @@ impl SubcCatalog {
         Ok(membership)
     }
 }
+
+/// The approved folders in Agents and Projects' reply to `enumerate`. One
+/// malformed row refuses the whole reply: skipping it could turn a reply this
+/// build doesn't understand into "no project has a folder here".
+fn registered_folders(reply: &Value) -> Result<Vec<String>, WireError> {
+    let malformed = |what: &str| WireError::Unreadable(format!("entorhinal.enumerate {what}"));
+    let mut folders = Vec::new();
+    for project in reply["projects"]
+        .as_array()
+        .ok_or_else(|| malformed("projects missing"))?
+    {
+        if !project["projectId"]
+            .as_str()
+            .is_some_and(|id| !id.trim().is_empty())
+        {
+            return Err(malformed("project projectId missing"));
+        }
+        let roots = project["roots"]
+            .as_array()
+            .filter(|roots| roots.iter().all(Value::is_string))
+            .ok_or_else(|| malformed("project roots invalid"))?;
+        // Approval is only in the records. Roots without records come from an
+        // Agents and Projects that can't say which of them are approved.
+        let records = match project.get("rootRecords") {
+            Some(Value::Array(records)) if !records.is_empty() || roots.is_empty() => records,
+            None | Some(Value::Null) if roots.is_empty() => continue,
+            _ => return Err(malformed("project rootRecords missing or invalid")),
+        };
+        for record in records {
+            let root = record["root"]
+                .as_str()
+                .filter(|root| std::path::Path::new(root).is_absolute())
+                .ok_or_else(|| malformed("project folder path invalid"))?;
+            match record["approval"]["state"].as_str() {
+                Some("approved") => folders.push(root.to_owned()),
+                Some("unapproved") => {}
+                _ => return Err(malformed("project folder approval invalid")),
+            }
+        }
+    }
+    Ok(folders)
+}
+
 impl Catalog for SubcCatalog {
     fn resolve_agent_identity(
         &self,
@@ -683,6 +729,9 @@ impl Catalog for SubcCatalog {
             }
         }
         Ok(ids)
+    }
+    fn project_folders(&self) -> Result<Vec<String>, WireError> {
+        registered_folders(&self.enumerate(json!({}))?)
     }
     fn workspace_agents(
         &self,

@@ -247,6 +247,45 @@ fn all_parameter_declarations_require_closed_valid_bounds() {
 }
 
 #[test]
+fn the_projects_bound_is_allowed_only_under_a_path_or_repo_setting() {
+    for under in [json!(["$projects"]), json!(["$projects", TMP])] {
+        for kind in ["path", "repo"] {
+            assert!(parse(&with_parameter(json!({"type":kind,"under":under}))).is_ok());
+        }
+    }
+    for decl in [
+        json!({"type":"path","under":["$projects","$projects"]}),
+        json!({"type":"path","under":["$projects/site"]}),
+        json!({"type":"path","under":["$Projects"]}),
+        json!({"type":"url","hosts":["$projects"]}),
+        json!({"type":"enum","values":["$projects","other"]}),
+        // Which projects exist depends on the computer, so a default can't be
+        // checked against them.
+        json!({"type":"path","under":["$projects"],"default":under_tmp("report.txt")}),
+    ] {
+        assert!(
+            matches!(
+                parse(&with_parameter(decl.clone())),
+                Err(ManifestError::TemplateBoundInvalid { .. })
+            ),
+            "{decl}"
+        );
+    }
+    for grants in [
+        json!({"fs":{"read":["$projects"]}}),
+        json!({"fs":{"write":["$projects"]}}),
+        json!({"git":{"read":["$projects"]}}),
+        json!({"net":{"fetch":[{"host":"$projects"}]}}),
+    ] {
+        let mut m = with_parameter(json!({"type":"path","under":["$projects"]}));
+        for (field, value) in grants.as_object().unwrap() {
+            m[field] = value.clone();
+        }
+        assert!(parse(&m).is_err(), "{grants}");
+    }
+}
+
+#[test]
 fn duration_minimum_and_interval_maximum_apply_at_registration() {
     let m = with_parameter(json!({"type":"duration","min":"59s","max":"1h"}));
     assert!(matches!(

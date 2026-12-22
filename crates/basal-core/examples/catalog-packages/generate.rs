@@ -133,9 +133,11 @@ impl Package {
         let catalog_version = version_override
             .filter(|value| value.flow_name == flow_name)
             .map_or_else(|| format!("{version}.0.0"), |value| value.semver.to_owned());
-        // Skip installing the flow on computers where the mail tool isn't served.
+        // A computer without the capability skips the flow: no mail tool is
+        // served there, or its Automations can't read a `$projects` bound.
         let capabilities: &[&str] = match flow_name {
             "mail-address" => &["cap/mail.address@1"],
+            "watch-file" | "watch-git" => &["cap/basal.project-folders@1"],
             _ => &[],
         };
         let envelope = pretty_json(json!({

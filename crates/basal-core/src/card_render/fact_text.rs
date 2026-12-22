@@ -401,6 +401,25 @@ pub(super) fn warnings(warnings: &Value) -> Option<String> {
     (!sentences.is_empty()).then(|| sentences.join(" "))
 }
 
+/// Where a path setting may point. `plain` names the value beside literal roots
+/// alone, and `in_project` names it when it may be in any registered project.
+fn bounded_path(plain: &str, in_project: &str, under: &Value) -> Option<String> {
+    let under = under.as_array()?;
+    let literal: Vec<_> = under
+        .iter()
+        .filter(|root| *root != crate::project_folders::PROJECTS)
+        .map(words)
+        .collect();
+    if literal.len() == under.len() {
+        return Some(format!("A {plain} under {}", literal.join(" or ")));
+    }
+    let mut text = format!("A {in_project} in one of your projects on this computer");
+    if !literal.is_empty() {
+        text.push_str(&format!(" or under {}", literal.join(" or ")));
+    }
+    Some(text)
+}
+
 /// One template parameter's type, bounds and optional default.
 pub(super) fn parameter(declaration: &Value) -> String {
     let fields = declaration.as_object();
@@ -437,10 +456,10 @@ pub(super) fn parameter(declaration: &Value) -> String {
         Some("duration") if known(&["min", "max"]) => Some(range("A duration", &duration_words)),
         Some("enum") if known(&["values"]) => list("values", ", ").map(|v| format!("One of: {v}")),
         Some("path") if known(&["under"]) => {
-            list("under", " or ").map(|v| format!("A path under {v}"))
+            field("under").and_then(|under| bounded_path("path", "file", under))
         }
         Some("repo") if known(&["under"]) => {
-            list("under", " or ").map(|v| format!("A repository under {v}"))
+            field("under").and_then(|under| bounded_path("repository", "Git repository", under))
         }
         Some("url") if known(&["hosts"]) => list("hosts", " or ").map(|v| format!("A URL on {v}")),
         Some("timestamp") if known(&["max_ahead"]) => Some(match field("max_ahead") {

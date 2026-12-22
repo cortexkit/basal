@@ -4,7 +4,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+use basal_host::project_folders::ProjectFolders;
+
 use crate::manifest::{Manifest, ManifestError, duration_ms};
+use crate::project_folders::{PROJECTS, uses_projects};
 use crate::schedule::{ScheduleSpec, spec as schedule_spec};
 
 // Activation input is parsed by JavaScript, so every accepted integer must
@@ -187,9 +190,9 @@ pub(crate) fn check(manifest: &Manifest) -> Result<(), ManifestError> {
                     !under.is_empty()
                         && under.len() <= 64
                         && under.iter().collect::<BTreeSet<_>>().len() == under.len()
-                        && under
-                            .iter()
-                            .all(|root| crate::manifest::check_root(&field, root).is_ok())
+                        && under.iter().all(|root| {
+                            root == PROJECTS || crate::manifest::check_root(&field, root).is_ok()
+                        })
                 }
                 Parameter::Url { hosts } => {
                     !hosts.is_empty()
@@ -211,6 +214,9 @@ pub(crate) fn check(manifest: &Manifest) -> Result<(), ManifestError> {
                 Parameter::String { max_bytes } => (1..=4096).contains(max_bytes),
                 Parameter::Enum { values } => {
                     (1..=32).contains(&values.len())
+                        // Only a path or repo bound can name the projects. As
+                        // a choice it would look like that access without being it.
+                        && !values.iter().any(|value| value == PROJECTS)
                         && values.iter().collect::<BTreeSet<_>>().len() == values.len()
                 }
                 Parameter::Timestamp { max_ahead } => duration_ms(max_ahead).is_some(),
@@ -435,12 +441,22 @@ pub(crate) fn ensured_live_for(
 
 /// Check defaults only on intake: today's time and filesystem must not make
 /// a previously approved manifest unreadable. Copies recheck their values.
+/// A path default must be under a literal root: which projects a computer has
+/// is no property of the manifest, so `$projects` never admits a default.
 pub(crate) fn check_defaults(manifest: &Manifest, now: i64) -> Result<(), ManifestError> {
     for (name, decl) in declarations(manifest)? {
         if let Some(value) = declared_default(manifest, &name)
             && !is_local_default(&decl, value)
             && (value.as_str() == Some("local")
-                || canonical_value(manifest, &name, &decl, value, now).is_none())
+                || canonical_value(
+                    manifest,
+                    &name,
+                    &decl,
+                    value,
+                    now,
+                    &ProjectFolders::default(),
+                )
+                .is_none())
         {
             return Err(bound(
                 format!("params.{name}"),
@@ -574,6 +590,10 @@ enum ParameterProblem<'a> {
     Unknown,
     Missing(&'a Parameter),
     OutOfBounds(&'a Parameter),
+    /// A usable path that is in no registered project.
+    OutsideProjects(&'a Parameter, &'a [String]),
+    /// The same, on a computer where no project has a folder yet.
+    NoProjects(&'a Parameter, &'a [String]),
 }
 
 fn duration_words(text: &str) -> String {
@@ -590,10 +610,20 @@ fn duration_words(text: &str) -> String {
     format!("{amount} {unit}{plural}")
 }
 
+/// Where a path or repo value may be, for the Fonso that supplies it.
+fn describe_roots(under: &[String]) -> String {
+    let literal: Vec<_> = under.iter().filter(|root| *root != PROJECTS).collect();
+    match (literal.len() < under.len(), literal.is_empty()) {
+        (false, _) => format!("under {literal:?}"),
+        (true, true) => "in a project on this computer".into(),
+        (true, false) => format!("in a project on this computer or under {literal:?}"),
+    }
+}
+
 fn describe_parameter(decl: &Parameter) -> String {
     match decl {
-        Parameter::Path { under } => format!("file path under {under:?}"),
-        Parameter::Repo { under } => format!("Git repository under {under:?}"),
+        Parameter::Path { under } => format!("file path {}", describe_roots(under)),
+        Parameter::Repo { under } => format!("Git repository {}", describe_roots(under)),
         Parameter::Url { hosts } => format!("HTTPS URL on {}", hosts.join(", ")),
         Parameter::Duration { min, max } => format!("duration from `{min}` to `{max}`"),
         Parameter::Integer { min, max } => format!("whole number from {min} to {max}"),
@@ -635,14 +665,15 @@ fn describe_parameters(manifest: &Manifest, decls: &BTreeMap<String, Parameter>)
 }
 
 /// A template may be installed before any of its folders exists. Then no path
-/// can meet the bound, so the refusal names the folders instead.
+/// can meet the bound, so the refusal names the folders instead. `$projects`
+/// is no folder; [`outside_projects`] explains a refusal under it.
 fn missing_roots(bound: &Parameter) -> Option<String> {
     let (Parameter::Path { under } | Parameter::Repo { under }) = bound else {
         return None;
     };
     under
         .iter()
-        .all(|root| basal_host::builtins::canonical_root(root).is_none())
+        .all(|root| root != PROJECTS && basal_host::builtins::canonical_root(root).is_none())
         .then(|| under.join(" or "))
 }
 
@@ -680,6 +711,22 @@ fn parameter_refusal(
                 ),
                 None => format!("parameter `{name}` does not meet the bounds for {template}."),
             },
+        ),
+        ParameterProblem::OutsideProjects(bound, under) => (
+            "param_out_of_bounds",
+            Some(bound),
+            format!(
+                "parameter `{name}` must be {}, and this path isn't.",
+                describe_roots(under)
+            ),
+        ),
+        ParameterProblem::NoProjects(bound, under) => (
+            "param_out_of_bounds",
+            Some(bound),
+            format!(
+                "parameter `{name}` must be {}, and no project has a folder here yet. Add the folder to a project first.",
+                describe_roots(under)
+            ),
         ),
     };
     let params: Vec<_> = decls
@@ -749,16 +796,48 @@ fn repository_pointer(path: &std::path::Path) -> Option<String> {
     (text.len() as u64 <= LIMIT).then_some(text)
 }
 
+/// [`validate_values_in`] for a template without a parameter bound to the
+/// registered projects. A path under such a bound is refused.
+pub fn validate_values(manifest: &Manifest, values: &Value, now: i64) -> Result<Value, Refusal> {
+    validate_values_in(manifest, values, now, &ProjectFolders::default())
+}
+
 /// Checks the union of supplied and declared names in byte order, reporting only
 /// its first failure. Returned values are canonical; paths resolve to their effective grants.
-pub fn validate_values(manifest: &Manifest, values: &Value, now: i64) -> Result<Value, Refusal> {
-    resolve_values(manifest, values, now, schedule_spec::system_zone_name).map(|(values, _)| values)
+/// `projects` holds the registered project folders (see [`crate::project_folders::needed`]).
+pub fn validate_values_in(
+    manifest: &Manifest,
+    values: &Value,
+    now: i64,
+    projects: &ProjectFolders,
+) -> Result<Value, Refusal> {
+    resolve_values(
+        manifest,
+        values,
+        now,
+        projects,
+        schedule_spec::system_zone_name,
+    )
+    .map(|(values, _)| values)
+}
+
+/// The refusal for a request that needs the registered project folders while
+/// they can't be read. It says nothing about the supplied path.
+pub fn project_folders_unavailable() -> Refusal {
+    Refusal {
+        code: "project_folders_unavailable",
+        message: Some(
+            "The folders of this computer's projects can't be read right now. Nothing was created; try again in a moment.".into(),
+        ),
+        detail: json!({"retryable": true}),
+    }
 }
 
 fn resolve_values(
     manifest: &Manifest,
     values: &Value,
     now: i64,
+    projects: &ProjectFolders,
     system_zone: impl FnOnce() -> Option<String>,
 ) -> Result<(Value, Vec<Value>), Refusal> {
     let decls = declarations(manifest).expect("registered bounds were validated");
@@ -778,17 +857,17 @@ fn resolve_values(
         let decl = decls
             .get(name)
             .ok_or_else(|| refuse(ParameterProblem::Unknown))?;
-        let canonical = if let Some(value) = object.get(name) {
-            canonical_value(manifest, name, decl, value, now)
+        let check = |value: &Value| canonical_value(manifest, name, decl, value, now, projects);
+        let supplied = object.get(name);
+        let canonical = if let Some(value) = supplied {
+            check(value)
         } else if let Some(value) = declared_default(manifest, name) {
             if is_local_default(decl, value) {
-                let resolved = local
-                    .as_ref()
-                    .and_then(|zone| canonical_value(manifest, name, decl, &json!(zone), now));
+                let resolved = local.as_ref().and_then(|zone| check(&json!(zone)));
                 Some(match resolved {
                     Some(zone) => zone,
                     None => {
-                        let utc = canonical_value(manifest, name, decl, &json!("UTC"), now)
+                        let utc = check(&json!("UTC"))
                             .ok_or_else(|| refuse(ParameterProblem::Missing(decl)))?;
                         warnings.push(
                             json!({"code":"local_zone_unresolved","param":name,"used":"UTC"}),
@@ -797,15 +876,53 @@ fn resolve_values(
                     }
                 })
             } else {
-                canonical_value(manifest, name, decl, value, now)
+                check(value)
             }
         } else {
             return Err(refuse(ParameterProblem::Missing(decl)));
         };
-        let canonical = canonical.ok_or_else(|| refuse(ParameterProblem::OutOfBounds(decl)))?;
+        let canonical = canonical.ok_or_else(|| {
+            refuse(
+                supplied
+                    .and_then(|value| outside_projects(decl, value, projects))
+                    .unwrap_or(ParameterProblem::OutOfBounds(decl)),
+            )
+        })?;
         validated.insert(name.clone(), canonical);
     }
     Ok((Value::Object(validated), warnings))
+}
+
+/// Whether canonical `path` is inside one of the `under` roots.
+fn is_under(path: &std::path::Path, under: &[String], projects: &ProjectFolders) -> bool {
+    under.iter().any(|root| {
+        if root == PROJECTS {
+            projects.containing(path).next().is_some()
+        } else {
+            basal_host::builtins::canonical_root(root).is_some_and(|root| path.starts_with(root))
+        }
+    })
+}
+
+/// Why a refused value isn't in a project, when that is the reason. The answer
+/// never says which folders the projects have.
+fn outside_projects<'a>(
+    decl: &'a Parameter,
+    value: &Value,
+    projects: &ProjectFolders,
+) -> Option<ParameterProblem<'a>> {
+    let (Parameter::Path { under } | Parameter::Repo { under }) = decl else {
+        return None;
+    };
+    let path = value.as_str().and_then(resolved_path)?;
+    if !uses_projects(decl) || is_under(&path, under, projects) {
+        return None;
+    }
+    Some(if projects.is_empty() && under.len() == 1 {
+        ParameterProblem::NoProjects(decl, under)
+    } else {
+        ParameterProblem::OutsideProjects(decl, under)
+    })
 }
 
 fn canonical_value(
@@ -814,15 +931,13 @@ fn canonical_value(
     decl: &Parameter,
     value: &Value,
     now: i64,
+    projects: &ProjectFolders,
 ) -> Option<Value> {
     let mut canonical = value.clone();
     let fits = match decl {
         Parameter::Path { under } | Parameter::Repo { under } => {
             value.as_str().and_then(resolved_path).is_some_and(|real| {
-                let inside = under
-                    .iter()
-                    .filter_map(|root| basal_host::builtins::canonical_root(root))
-                    .any(|root| real.starts_with(root));
+                let inside = is_under(&real, under, projects);
                 if let Some(text) = real.to_str() {
                     canonical = Value::String(text.into());
                 } else {
@@ -891,9 +1006,12 @@ fn canonical_value(
 }
 
 /// Records path boundaries for validated values, shared by instances and previews.
+/// `projects` must be the folders the values were validated with. Only those
+/// around the value are recorded, so a guard never lists a person's projects.
 pub fn grant_guards(
     manifest: &Manifest,
     values: &Value,
+    projects: &ProjectFolders,
 ) -> Vec<basal_host::builtins::TemplateRoot> {
     let granted: BTreeSet<_> = manifest
         .roots()
@@ -912,10 +1030,18 @@ pub fn grant_guards(
                 _ => return None,
             };
             let root = values[&name].as_str().expect("validated path").to_owned();
-            let under = under
+            let mut folders = Vec::new();
+            for entry in &under {
+                if entry == PROJECTS {
+                    let around = projects.containing(std::path::Path::new(&root));
+                    folders.extend(around.map(std::path::Path::to_path_buf));
+                } else {
+                    folders.extend(basal_host::builtins::canonical_root(entry));
+                }
+            }
+            let under = folders
                 .iter()
-                .filter_map(|r| basal_host::builtins::canonical_root(r))
-                .filter_map(|r| r.to_str().map(str::to_owned))
+                .filter_map(|folder| folder.to_str().map(str::to_owned))
                 .collect();
             Some(basal_host::builtins::TemplateRoot {
                 param: name,
@@ -1164,10 +1290,23 @@ impl crate::Runtime {
         // read is not evidence that the agent is unknown: it is refused as
         // retryable, and only an answered read without the agent is final.
         let known_agent = self.catalog().agent_id(agent);
+        // Another module's answer too, so it is read before the write lock.
+        // Always a new read: the project may have been registered just now.
+        let projects = crate::project_folders::needed(&manifest)
+            .then(|| self.read_project_folders())
+            .transpose();
         let now = self.config().clock.now_ms();
         let prepared = (|| -> Result<_, TemplateError> {
-            let (values, warnings) =
-                resolve_values(&manifest, values, now, schedule_spec::system_zone_name)?;
+            let projects = projects
+                .map_err(|_| project_folders_unavailable())?
+                .unwrap_or_default();
+            let (values, warnings) = resolve_values(
+                &manifest,
+                values,
+                now,
+                &projects,
+                schedule_spec::system_zone_name,
+            )?;
             let lifetime = duration_ms(expires_in)
                 .ok_or_else(|| refused("invalid_params", json!({"field":"expires_in"})))?;
             if lifetime > duration_ms(&limits.max_lifetime).unwrap() {
@@ -1177,7 +1316,7 @@ impl crate::Runtime {
                 .checked_add(lifetime)
                 .ok_or_else(|| refused("invalid_params", json!({"field":"expires_in"})))?;
             let id = instance_id(template, agent, &values);
-            let guards = grant_guards(&manifest, &values);
+            let guards = grant_guards(&manifest, &values, &projects);
             let grant_guards = serde_json::to_string(&guards).expect("guards serialize");
             let mut effective_manifest = manifest;
             effective(&mut effective_manifest, &values);

@@ -355,6 +355,62 @@ fn spend_events_templates() {
     );
 }
 
+#[test]
+fn moving_a_watch_from_one_folder_to_all_projects_is_new_access() {
+    let release = |text: &str, id: &str| {
+        let mut flow: Value = serde_json::from_str(text).unwrap();
+        flow["id"] = json!(wire::map_name(id).unwrap());
+        flow
+    };
+    for (package, setting, manifest, script, words) in [
+        (
+            "@cortexkit/flow-watch-file",
+            "path",
+            include_str!("../../../templates/watch-file/manifest.json"),
+            include_str!("../../../templates/watch-file/flow.js"),
+            "File: A file in one of your projects on this computer",
+        ),
+        (
+            "@cortexkit/flow-watch-git",
+            "repo",
+            include_str!("../../../templates/watch-git/manifest.json"),
+            include_str!("../../../templates/watch-git/flow.js"),
+            "Repository: A Git repository in one of your projects on this computer",
+        ),
+    ] {
+        let after = release(manifest, package);
+        assert_eq!(after["version"], 7);
+        let mut before = after.clone();
+        before["version"] = json!(6);
+        before["params"][setting]["under"] = json!(["~/Work"]);
+        let fixture = Fixture::new();
+        install_versions(
+            &fixture,
+            vec![fixture.version(package, "5.0.1", before, script)],
+        );
+        let reply = check_compact_v2(
+            &fixture,
+            &[fixture.version(package, "5.1.0", after, script)],
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        let update = &reply["card_facts"][package]["update"];
+        assert_eq!(update["wider"], true, "{reply}");
+        assert_eq!(
+            update["growth"],
+            json!([{"item":"params","kind":"template_changed"}])
+        );
+        let flow = &reply["flows"][0]["flow"];
+        assert!(
+            flow["extra"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({"label":"Settings","value":words})),
+            "{flow:#}"
+        );
+        assert_eq!(flow["warnings"], json!([]));
+    }
+}
+
 fn clearing() {
     let before = grants(
         1,

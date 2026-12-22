@@ -38,6 +38,7 @@ pub enum RefusalReason {
     ScopeExpiryTooFar,
     FlowTargetScopePrincipalRefused,
     GrantRevocationsPending,
+    ProjectFoldersUnavailable,
 }
 
 impl RefusalReason {
@@ -74,6 +75,7 @@ impl RefusalReason {
             Self::FlowHasNoAudience => "flow_has_no_audience",
             Self::ScopeExpiryTooFar => "scope_expiry_too_far",
             Self::FlowTargetScopePrincipalRefused => "flow_target_scope_principal_refused",
+            Self::ProjectFoldersUnavailable => "project_folders_unavailable",
         }
     }
 }
@@ -94,7 +96,8 @@ pub struct FlowRefusal {
 }
 
 // Older builds decode persisted deferral causes with a closed reason enum.
-// ResourceBusy and SecretVaultUnavailable already retry and refund unsent calls.
+// ResourceBusy and SecretVaultUnavailable already retry and refund unsent calls,
+// and TargetFlowUnsupported waits for up to a minute without failing the run.
 // Keep those reasons on disk and carry the exact provider code in a field
 // older builds ignore, so rolling back never makes a run log unreadable.
 #[derive(Serialize, Deserialize)]
@@ -119,6 +122,11 @@ impl From<FlowRefusal> for PersistedRefusal {
         } else if refusal.reason == RefusalReason::GrantRevocationsPending {
             (
                 RefusalReason::SecretVaultUnavailable,
+                Some(refusal.reason.as_str().into()),
+            )
+        } else if refusal.reason == RefusalReason::ProjectFoldersUnavailable {
+            (
+                RefusalReason::TargetFlowUnsupported,
                 Some(refusal.reason.as_str().into()),
             )
         } else {
@@ -149,6 +157,9 @@ impl From<PersistedRefusal> for FlowRefusal {
                 }
                 (RefusalReason::SecretVaultUnavailable, Some("grant_revocations_pending")) => {
                     RefusalReason::GrantRevocationsPending
+                }
+                (RefusalReason::TargetFlowUnsupported, Some("project_folders_unavailable")) => {
+                    RefusalReason::ProjectFoldersUnavailable
                 }
                 _ => refusal.reason,
             },
@@ -282,6 +293,9 @@ impl FlowRefusal {
             }
             RefusalReason::FlowTargetScopePrincipalRefused => {
                 "basal used the wrong carrier principal for flow.target_scope"
+            }
+            RefusalReason::ProjectFoldersUnavailable => {
+                "the folders of this computer's projects can't be read right now; waiting for Agents and Projects"
             }
             _ => "the flow scope is not currently admitted",
         }
@@ -433,6 +447,24 @@ mod tests {
                 RefusalReason::ResourceBusy
             );
         }
+    }
+
+    #[test]
+    fn a_wait_for_project_folders_is_readable_by_an_older_build() {
+        let refusal = FlowRefusal::new(
+            RefusalReason::ProjectFoldersUnavailable,
+            "entorhinal",
+            "fs.stat",
+        );
+        let cause = serde_json::to_value(&refusal).unwrap();
+        // An older build has no such reason. This one makes it wait as well.
+        assert_eq!(cause["reason"], "target_flow_unsupported");
+        assert_eq!(
+            serde_json::from_value::<FlowRefusal>(cause).unwrap(),
+            refusal
+        );
+        let value: Value = serde_json::from_str(refusal.outcome().value.as_str()).unwrap();
+        assert_eq!(value["code"], "project_folders_unavailable");
     }
 
     #[test]
