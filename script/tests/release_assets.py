@@ -422,15 +422,18 @@ exec cat -- "$4"
                 self.source = self.root / f"source-{index}"
                 self.source.mkdir()
                 self.built = self.root / f"built-{index}"
-                name = assets.member_name(target, binary)
-                path = self.source / name
-                if target in WINDOWS_TARGETS:
-                    contents = bytes(pe_fixture())
-                else:
-                    contents = b"#!/usr/bin/env python3\n"
-                path.write_bytes(contents + b"\0" + payload.encode() + b"\0")
-                path.chmod(0o644 if target in WINDOWS_TARGETS else 0o755)
-                self.pack(target, binary)
+                for member in BINARIES:
+                    name = assets.member_name(target, member)
+                    path = self.source / name
+                    if target in WINDOWS_TARGETS:
+                        contents = bytes(pe_fixture())
+                    else:
+                        contents = b"#!/usr/bin/env python3\n"
+                    if member == binary:
+                        contents += b"\0" + payload.encode() + b"\0"
+                    path.write_bytes(contents)
+                    path.chmod(0o644 if target in WINDOWS_TARGETS else 0o755)
+                    self.pack(target, member)
                 with self.assertRaises(ValueError) as failure:
                     assets.verify_target(self.args(target))
                 self.assertIn(expected, str(failure.exception))

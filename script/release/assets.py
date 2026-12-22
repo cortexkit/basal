@@ -237,10 +237,10 @@ def check_build_paths(executable, checkout):
     roots = list(BUILD_PATH_ROOTS)
     folder = os.fspath(checkout).rstrip("/\\")
     if folder:
-        checkout_patterns = (
-            re.compile(re.escape(folder.replace("\\", "/").encode("utf-8")) + rb"/"),
-            re.compile(re.escape(folder.replace("/", "\\").encode("utf-8")) + rb"\\"),
-        )
+        checkout_patterns = tuple(dict.fromkeys((
+            re.compile(re.escape(folder.replace("\\", "/").encode("utf-8")) + rb"[\\/]"),
+            re.compile(re.escape(folder.replace("/", "\\").encode("utf-8")) + rb"[\\/]"),
+        )))
         roots.append((f"checkout {folder}", checkout_patterns))
     found = []
     for label, patterns in roots:
