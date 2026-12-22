@@ -367,7 +367,7 @@ read -r macos selected <<< "$(cd "$scratch/linux"; "$python" script/gate_support
 echo "Selected packages: $selected"
 outcomes=()
 # Cargo's resolver is authoritative; keep Cargo off the local Mac entirely.
-if ck motor run --cwd "$scratch/linux" --platform linux --vcpus 2 --timeout 300 --secret-file "$scratch/locked.secret" -- 'echo BASAL_GATE_LANE_STARTED locked; cargo metadata --locked --format-version 1 > /dev/null' >"$logs/locked.log" 2>&1; then
+if ck motor run --cwd "$scratch/linux" --platform linux --vcpus 2 --timeout 300 --queue-wait 14400 --allow-spill --secret-file "$scratch/locked.secret" -- 'echo BASAL_GATE_LANE_STARTED locked; cargo metadata --locked --format-version 1 > /dev/null' >"$logs/locked.log" 2>&1; then
     echo "PASS locked metadata preflight ($((SECONDS - started))s since start)"
 else
     result=$?
@@ -425,7 +425,7 @@ for lane in ${lanes[@]+"${lanes[@]}"}; do
         set +e
         # A job refused after the default 30-minute queue wait loses its place,
         # so a rerun starts at the back of the queue again.
-        ck motor run --cwd "$scratch/$lane" --platform "$lane" --vcpus "$cpus" --timeout 7200 --queue-wait 7200 --secret-file "$scratch/$lane.secret" -- bash script/gate.sh --lane "$lane" ${packages[@]+"${packages[@]}"} &
+        ck motor run --cwd "$scratch/$lane" --platform "$lane" --vcpus "$cpus" --timeout 7200 --queue-wait 14400 --secret-file "$scratch/$lane.secret" -- bash script/gate.sh --lane "$lane" ${packages[@]+"${packages[@]}"} &
         motor_pid=$!
         trap 'kill "$motor_pid" 2>/dev/null || true; wait "$motor_pid" || true; exit 130' INT TERM
         wait "$motor_pid"
