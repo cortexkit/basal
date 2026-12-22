@@ -51,11 +51,7 @@ pub fn schema() -> Value {
     json!({"type":"object","properties":{
         "code":{"type":"string","maxLength":1_048_576},
         "description":{"type":"string","maxLength":1_024},
-        "limits":{"type":"object","properties":{
-            "wall_ms":{"type":"integer","minimum":1,"maximum":1_800_000},
-            "tool_calls":{"type":"integer","minimum":1,"maximum":200},
-            "output_bytes":{"type":"integer","minimum":1,"maximum":65_536},
-            "model_cost_usd":{"type":"number","minimum":0,"maximum":0.50}},"additionalProperties":false},
+        "limits":basal_core::codemode::admission::limits_schema(),
         "run_id":{"type":"string"},
         "offset":{"type":"integer","minimum":0}},
         "additionalProperties":false})

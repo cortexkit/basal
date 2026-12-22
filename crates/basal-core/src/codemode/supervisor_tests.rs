@@ -2251,6 +2251,12 @@ fn uncaught_tool_rejection_ends_the_run_with_the_provider_code_as_plain_text() {
     f.issue(0, "read", json!({}));
     f.attempt()
         .reply
+        .send(Ok(json!({"content":"previous result"})))
+        .unwrap();
+    assert_eq!(f.delivery().settlement, Settlement::Fulfilled);
+    f.issue(1, "read", json!({}));
+    f.attempt()
+        .reply
         .send(Err(WireError::RefusedDetails {
             code: "no_session".into(),
             message: "No session.\nCall browser.launch, then retry the browser action.".into(),
@@ -2264,7 +2270,7 @@ fn uncaught_tool_rejection_ends_the_run_with_the_provider_code_as_plain_text() {
         .send(WorkerMessage::Finished {
             activation_id: 1,
             result: ActivationResult::Failed(Failure::ScriptHostRejection {
-                position: 0,
+                position: 1,
                 message: "HostError: No session.\n    at deliver (codemode_prelude.js:77:5)".into(),
             }),
         })
@@ -2273,9 +2279,9 @@ fn uncaught_tool_rejection_ends_the_run_with_the_provider_code_as_plain_text() {
     assert_eq!(result["status"], "failed");
     assert_eq!(
         result["error"],
-        json!({"code":"no_session","message":"read (call 1) failed: No session. Call browser.launch, then retry the browser action. Reason: no browser session is open."})
+        json!({"code":"no_session","message":"read (call 2) failed: No session. Call browser.launch, then retry the browser action. Reason: no browser session is open."})
     );
-    assert_eq!(result["calls"][0]["code"], "no_session");
+    assert_eq!(result["calls"][1]["code"], "no_session");
 }
 
 #[test]
@@ -2293,6 +2299,62 @@ fn script_error_is_the_plain_javascript_message() {
     assert_eq!(
         f.terminal()["error"],
         json!({"code":"script","message":"TypeError: tools.work is not available in this codemode run."})
+    );
+}
+
+#[test]
+fn script_error_lists_the_three_most_recent_delivered_tools() {
+    let f = Fixture::new();
+    for op in ["glob", "grep", "search"] {
+        f.catalog.set_op(
+            "notes",
+            op,
+            OpDecl {
+                kind: Some(OpKind::Query),
+                cause_echo: false,
+                shell_capable: false,
+            },
+        );
+    }
+    f.start(
+        &[
+            ("read", "notes", "read", json!({})),
+            ("glob", "notes", "glob", json!({})),
+            ("grep", "notes", "grep", json!({})),
+            ("search", "notes", "search", json!({})),
+        ],
+        Limits::default(),
+        10_000,
+    );
+    assert!(matches!(
+        f.parent.recv_timeout(TIMEOUT).unwrap(),
+        ParentMessage::Activate(_)
+    ));
+    for (position, (tool, answer)) in [
+        ("read", json!({"old":null})),
+        ("glob", json!({"paths":vec!["synthetic path"; 58]})),
+        ("grep", json!(null)),
+        ("search", json!("synthetic text")),
+        ("read", json!({"content":"new value"})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        f.issue(position as u64, tool, json!({}));
+        f.attempt().reply.send(Ok(answer)).unwrap();
+        assert_eq!(f.delivery().settlement, Settlement::Fulfilled);
+    }
+    f.worker
+        .send(WorkerMessage::Finished {
+            activation_id: 1,
+            result: ActivationResult::Failed(Failure::Script {
+                message: "TypeError: not a function".into(),
+            }),
+        })
+        .unwrap();
+    assert_eq!(
+        f.terminal()["error"]["message"],
+        "TypeError: not a function\nWhat the tools returned last: read: object with content (text); search: text; grep: null"
     );
 }
 

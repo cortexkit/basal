@@ -185,7 +185,7 @@ fn compact_missing_tool_errors_suggest_callable_ability_actions() {
     assert_eq!(run["call_count"], 0);
     assert_eq!(
         run["error"]["message"],
-        "TypeError: tools.calendar.events_save is not available in this codemode run. Similar: calendar.events_get, calendar.events_list. Object.keys(tools.calendar) lists all 21."
+        "TypeError: tools.calendar.events_save is not available in this codemode run. Similar: calendar.events_get, calendar.events_list. Object.keys(tools.calendar) lists all 21.\nat line 1: return await tools.calendar.events_save({});"
     );
 }
 

@@ -18,6 +18,7 @@
 //! retry timer.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
@@ -719,6 +720,10 @@ struct Driver {
     /// The tool, provider code and message of each call that rejected, so a
     /// program ending on an uncaught rejection reports them as plain text.
     rejections: BTreeMap<u64, Rejection>,
+    result_shapes: VecDeque<(String, String)>,
+    /// Named abilities unwrap their result in the prelude; remember the name
+    /// the program used so diagnostics describe the payload it actually saw.
+    tool_aliases: BTreeMap<u64, String>,
     /// The reason each provider gave when it held a call. Only the
     /// tool-provider person-wait reasons mean a person must act; see
     /// `waits_on_person`.
@@ -779,6 +784,8 @@ impl Driver {
             provider_waits: BTreeMap::new(),
             tool_calls: BTreeMap::new(),
             rejections: BTreeMap::new(),
+            result_shapes: VecDeque::new(),
+            tool_aliases: BTreeMap::new(),
             hold_reasons: BTreeMap::new(),
             person_time: held_time::PersonTime::default(),
             late_entries: BTreeSet::new(),
@@ -1753,7 +1760,7 @@ impl Driver {
                     warnings.push(result_not_kept(*bytes, *cap));
                     self.run.warnings = serde_json::to_string(&warnings).unwrap();
                 }
-                let terminal = activation_end(result, &self.rejections);
+                let terminal = activation_end(result, &self.rejections, &self.result_shapes);
                 if terminal.status == Status::Completed {
                     self.completion = Some(terminal);
                     Ok(())
@@ -1842,6 +1849,7 @@ impl Driver {
         // Resolve aliases before validation or recording so they follow the
         // same path as a direct ability_use call, even when waiting on approval.
         if let Some((ability, action)) = self.start.abilities.operation(name) {
+            self.tool_aliases.insert(call.position, name.clone());
             call.kind = CallKind::Tool {
                 name: super::abilities::TOOL.into(),
             };
@@ -2329,8 +2337,27 @@ impl Driver {
         let CallKind::Tool { name } = &call.kind else {
             unreachable!()
         };
+        let alias = self.tool_aliases.remove(&call.position);
         let (settlement, value) = if mapped.outcome == Outcome::Ok {
-            (Settlement::Fulfilled, mapped.value.unwrap())
+            let value = mapped.value.unwrap();
+            if let Ok(result) = serde_json::from_str::<Value>(value.as_str()) {
+                let tool = alias.as_ref().unwrap_or(name);
+                let mut shape = String::new();
+                if alias.is_some() && result.get("result").is_none() {
+                    shape.push_str("undefined");
+                } else {
+                    let result = if alias.is_some() {
+                        &result["result"]
+                    } else {
+                        &result
+                    };
+                    result_shape(&mut shape, result, 2);
+                }
+                self.result_shapes.retain(|(previous, _)| previous != tool);
+                self.result_shapes.truncate(2);
+                self.result_shapes.push_front((tool.clone(), shape));
+            }
+            (Settlement::Fulfilled, value)
         } else {
             let mut rejection = json!({
                 "code":mapped.code, "tool":name, "outcome":mapped.outcome.as_str(),
@@ -2959,7 +2986,11 @@ fn exhausted(budget: Budget) -> Terminal {
     )
 }
 
-fn activation_end(result: ActivationResult, rejections: &BTreeMap<u64, Rejection>) -> Terminal {
+fn activation_end(
+    result: ActivationResult,
+    rejections: &BTreeMap<u64, Rejection>,
+    result_shapes: &VecDeque<(String, String)>,
+) -> Terminal {
     match result {
         ActivationResult::Completed { value } => {
             if serde_json::from_str::<Value>(value.as_str()).is_err() {
@@ -2983,6 +3014,21 @@ fn activation_end(result: ActivationResult, rejections: &BTreeMap<u64, Rejection
             let rejection = &rejections[&position];
             failed(&rejection.code, rejection.message.clone())
         }
+        ActivationResult::Failed(Failure::Script { mut message }) => {
+            if (message.starts_with("TypeError: ") || message.starts_with("SyntaxError: "))
+                && !result_shapes.is_empty()
+            {
+                let mut addition = String::from("\nWhat the tools returned last: ");
+                for (index, (name, shape)) in result_shapes.iter().enumerate() {
+                    if index != 0 {
+                        addition.push_str("; ");
+                    }
+                    let _ = write!(addition, "{name}: {shape}");
+                }
+                message.push_str(basal_proto::utf8_prefix(&addition, RESULT_SHAPE_BYTES));
+            }
+            failed("script", message)
+        }
         ActivationResult::Failed(failure) => {
             let code = match &failure {
                 // The program finished and its calls ran, so size alone is no
@@ -3002,6 +3048,74 @@ fn activation_end(result: ActivationResult, rejections: &BTreeMap<u64, Rejection
             };
             failed(code, failure.to_string())
         }
+    }
+}
+
+const RESULT_SHAPE_BYTES: usize = 600;
+const RESULT_SHAPE_MEMBERS: usize = 12;
+
+fn result_kind(value: &Value) -> (&'static str, &'static str) {
+    match value {
+        Value::Null => ("null", "nulls"),
+        Value::Bool(_) => ("boolean", "booleans"),
+        Value::Number(_) => ("number", "numbers"),
+        Value::String(_) => ("text", "texts"),
+        Value::Array(_) => ("array", "arrays"),
+        Value::Object(_) => ("object", "objects"),
+    }
+}
+
+fn result_shape(text: &mut String, value: &Value, depth: usize) {
+    if text.len() >= RESULT_SHAPE_BYTES {
+        return;
+    }
+    match value {
+        Value::Object(map) if !map.is_empty() => {
+            text.push_str("object with ");
+            for (index, (name, value)) in map.iter().take(RESULT_SHAPE_MEMBERS).enumerate() {
+                if index != 0 {
+                    text.push_str(", ");
+                }
+                for ch in name.chars().flat_map(char::escape_debug) {
+                    if text.len() >= RESULT_SHAPE_BYTES {
+                        return;
+                    }
+                    text.push(ch);
+                }
+                if depth > 0 && !matches!(value, Value::Bool(_) | Value::Number(_)) {
+                    text.push_str(" (");
+                    result_shape(text, value, depth - 1);
+                    text.push(')');
+                }
+            }
+            if map.len() > RESULT_SHAPE_MEMBERS {
+                text.push_str(", …");
+            }
+        }
+        Value::Array(values) => {
+            let len = values.len();
+            let _ = write!(text, "array of {len}");
+            if let Some(first) = values.first() {
+                let (kind, plural) = result_kind(first);
+                if !matches!(first, Value::Object(_) | Value::Array(_))
+                    && values.iter().all(|value| result_kind(value).0 == kind)
+                {
+                    let _ = write!(text, " {}", if len == 1 { kind } else { plural });
+                } else if depth > 0 {
+                    text.push_str(": ");
+                    for (index, value) in values.iter().take(RESULT_SHAPE_MEMBERS).enumerate() {
+                        if index != 0 {
+                            text.push_str(", ");
+                        }
+                        result_shape(text, value, depth - 1);
+                    }
+                    if len > RESULT_SHAPE_MEMBERS {
+                        text.push_str(", …");
+                    }
+                }
+            }
+        }
+        _ => text.push_str(result_kind(value).0),
     }
 }
 

@@ -196,6 +196,96 @@ fn codemode_missing_tool_suggestion_matches_case_insensitively() {
 }
 
 #[test]
+fn codemode_missing_tool_does_not_suggest_a_shared_suffix() {
+    let program = r#"
+        return ['web_search', 'mcp_Search'].map(name => {
+            try { return tools[name]; } catch (e) { return e.message; }
+        });
+    "#;
+    for large in [false, true] {
+        let mut req = request(program);
+        req.tools.push("search".into());
+        if large {
+            req.tools.extend((0..20).map(|i| format!("tool_{i}")));
+        }
+        let report = run(req);
+        let result = value(&report);
+        let web = result[0].as_str().unwrap();
+        assert!(
+            !web.contains("Did you mean") && !web.contains(" Similar:"),
+            "{web}"
+        );
+        let host = result[1].as_str().unwrap();
+        let hint = if large {
+            "Similar: search."
+        } else {
+            "Did you mean tools.search?"
+        };
+        assert!(host.contains(hint), "{host}");
+    }
+}
+
+#[test]
+fn codemode_stack_observer_keeps_private_frames_out_of_programs() {
+    let report = run(request(
+        r#"
+        let called = 0;
+        const probe = () => { called++; return 'unexpected'; };
+        try { WeakMap.prototype.set = probe; } catch (_) {}
+        try { Error.prepareStackTrace = probe; } catch (_) {}
+        try { Error.stackTraceLimit = 64; } catch (_) {}
+        const error = new Error('test');
+        Object.defineProperty(error, 'message', { get: probe });
+        Object.defineProperty(error, 'name', { get: probe });
+        const target = {};
+        try { Error.captureStackTrace(target); } catch (_) {}
+        try { Error.captureStackTrace(error); } catch (_) {}
+        try { await tools.missing({}); } catch (e) {
+            return [called, Error.prepareStackTrace, Error.stackTraceLimit,
+                target.stack ?? '', e.stack ?? ''];
+        }
+    "#,
+    ));
+    assert_eq!(value(&report), json!([0, null, null, "", ""]));
+}
+
+#[test]
+fn codemode_stack_observer_bounds_source_and_leaves_flows_unchanged() {
+    let prefix = "throw new Error('x'); // ";
+    let source = format!("{prefix}{}", "é".repeat(400));
+    let report = run(request(&source));
+    assert_eq!(
+        report.result,
+        ActivationResult::Failed(Failure::Script {
+            message: format!(
+                "Error: x\nat line 1: {prefix}{}",
+                "é".repeat(160 - prefix.len())
+            ),
+        })
+    );
+
+    let report = common::parent().run("flow-error", &source);
+    assert_eq!(
+        *common::finished(&report),
+        ActivationResult::Failed(Failure::Script {
+            message: "Error: x".into()
+        })
+    );
+}
+
+#[test]
+fn codemode_stack_observer_many_errors_stay_within_budget() {
+    let started = std::time::Instant::now();
+    let mut req = request(
+        "for (let i = 0; i < 100000; i++) { try { throw new Error('caught'); } catch (_) {} } return true;",
+    );
+    req.budgets.memory_bytes = 2 * 1024 * 1024;
+    let report = run(req);
+    assert_eq!(value(&report), json!(true));
+    eprintln!("100,000 caught errors: {:?}", started.elapsed());
+}
+
+#[test]
 fn codemode_missing_tool_without_match_has_no_suggestion() {
     let mut req = request(
         r#"

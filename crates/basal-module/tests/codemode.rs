@@ -5,6 +5,8 @@ mod common;
 mod large_results;
 #[path = "codemode/provider_names.rs"]
 mod provider_names;
+#[path = "codemode/script_diagnostics.rs"]
+mod script_diagnostics;
 #[path = "codemode/tool_routes.rs"]
 mod tool_routes;
 
