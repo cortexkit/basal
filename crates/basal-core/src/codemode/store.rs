@@ -173,9 +173,11 @@ pub struct RunError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Terminal {
     pub status: Status,
-    /// The program's return value as JSON text, only when `Completed`.
+    /// The program's return value as JSON text, only when `Completed`. Also
+    /// absent for a completed run whose value was too large to keep.
     pub value: Option<String>,
-    /// A text prefix of an oversized return, only for `result_too_large`.
+    /// A text prefix of an oversized return. Only runs stored by builds that
+    /// failed such a run with `result_too_large` have one.
     pub value_head: Option<String>,
     pub error: Option<RunError>,
     /// The kept `console.log` lines.
@@ -421,15 +423,45 @@ pub enum RunOwner<'a> {
     Worker(&'a str),
 }
 
+impl<'a> RunOwner<'a> {
+    /// The test for this owner's rows, with the owner's key as `?1`. A worker
+    /// run's row has an empty agent_id and its worker's scope ref in
+    /// worker_scope; an agent run's row has no worker_scope.
+    fn rows(self) -> (&'static str, &'a str) {
+        match self {
+            Self::Agent(agent_id) => ("worker_scope IS NULL AND agent_id = ?1", agent_id),
+            Self::Worker(scope_ref) => ("worker_scope = ?1", scope_ref),
+        }
+    }
+}
+
+/// The status of `run_id` and when it ended, if `owner` ran it. A run of
+/// another owner looks exactly like one that never existed.
+pub fn owned_run(
+    conn: &Connection,
+    run_id: &str,
+    owner: RunOwner<'_>,
+) -> Result<Option<(Status, Option<i64>)>> {
+    let (own, key) = owner.rows();
+    let row: Option<(String, Option<i64>)> = conn
+        .query_row(
+            &format!("SELECT status, ended_at FROM codemode_runs WHERE {own} AND run_id = ?2"),
+            [key, run_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    row.map(|(status, ended_at)| {
+        Status::parse(&status)
+            .map(|status| (status, ended_at))
+            .ok_or_else(|| CoreError::Corrupt(format!("codemode run status {status:?}")))
+    })
+    .transpose()
+}
+
 /// Running runs: `(of owner, in total)`. Admission counts both in the
 /// transaction that inserts, against the per-caller and per-basal caps.
 pub fn running_counts(conn: &Connection, owner: RunOwner<'_>) -> Result<(u64, u64)> {
-    // A worker run's row has an empty agent_id and its worker's scope ref in
-    // worker_scope; an agent run's row has no worker_scope.
-    let (own, key) = match owner {
-        RunOwner::Agent(agent_id) => ("worker_scope IS NULL AND agent_id = ?1", agent_id),
-        RunOwner::Worker(scope_ref) => ("worker_scope = ?1", scope_ref),
-    };
+    let (own, key) = owner.rows();
     let (agent, total): (i64, i64) = conn.query_row(
         &format!(
             "SELECT COUNT(CASE WHEN {own} THEN 1 END), COUNT(*) FROM codemode_runs \

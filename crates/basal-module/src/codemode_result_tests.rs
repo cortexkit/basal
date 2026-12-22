@@ -343,18 +343,20 @@ fn content_size_cap_marks_omissions_without_changing_success_or_failure() {
 }
 
 #[test]
-fn oversized_console_and_summaries_truncate_text_explicitly_on_utf8_boundaries() {
+fn oversized_console_and_summaries_keep_the_console_end_and_mark_what_is_missing() {
     let mut run = successful_run();
-    run["output"] = "\u{0}λ".repeat(MAX_RESULT_BYTES).into();
+    run["output"] = format!("{}last λ line\n", "\u{0}λ".repeat(MAX_RESULT_BYTES)).into();
     run["calls"][0]["tool"] = "λ".repeat(MAX_RESULT_BYTES).into();
     let result = render("codemode:example", run);
     assert!(serialized_size(&result) < MAX_RESULT_BYTES);
+    let text = checked_text(&result);
     assert!(
-        result["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains(TEXT_TRUNCATED)
+        text.contains("[The start of the output is left out.]\n"),
+        "{text}"
     );
+    assert!(text.contains("last λ line\n"));
+    assert!(text.contains("\n[The rest of this part is left out.]\n"));
+    assert!(text.ends_with(STRUCTURED_OMITTED));
     assert_eq!(result["structuredContent"]["output"]["omitted"], true);
     assert_eq!(result["structuredContent"]["calls"]["omitted"], true);
     assert!(result.get("isError").is_none());
@@ -484,29 +486,28 @@ fn nested_refusal_details_are_bounded_without_omitting_the_error_code() {
         result["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains(TEXT_TRUNCATED)
+            .contains("\n[The rest of this part is left out.]\n")
     );
 }
 
 #[test]
-fn structured_omission_keeps_large_but_deliverable_model_text() {
+fn a_long_error_is_shortened_in_the_text_and_whole_in_structured_content() {
     let mut run = successful_run();
     run["status"] = "failed".into();
-    run["error"] = json!({"code":"script","message":"x".repeat(2 * 1024 * 1024)});
-    let text = format!(
-        "failed · 10 ms · 1 calls · person wait 0 ms\nError (script): {}\n\nReturn value:\n{{\n  \"answer\": 42\n}}\n\nOutput:\npartial\nλ\n{TABLE}echo | completed | false | 8\n",
-        "x".repeat(2 * 1024 * 1024)
-    );
+    run.as_object_mut().unwrap().remove("value");
+    let message = "x".repeat(2 * 1024 * 1024);
+    run["error"] = json!({"code":"script","message":message});
     let result = render("codemode:example", run);
-    assert_eq!(
-        result["content"][0]["text"],
-        format!("{text}{STRUCTURED_OMITTED}")
-    );
+    let text = checked_text(&result);
+    assert!(text.starts_with("failed · 10 ms · 1 calls · person wait 0 ms\nError (script): xxxx"));
+    // Nothing that can be read on is missing, so no reading on is offered.
+    assert!(!text.contains("Large result"));
+    assert!(text.ends_with(&format!(
+        "x\n[The rest of this part is left out.]\n\nOutput:\npartial\nλ\n{TABLE}echo | completed | false | 8\n"
+    )));
     assert_eq!(result["errorCode"], "script");
-    assert_eq!(
-        result["structuredContent"]["error"]["message"]["omitted"],
-        true
-    );
+    assert_eq!(result["structuredContent"]["error"]["message"], message);
+    assert!(result["structuredContent"].get("partial").is_none());
     assert!(serialized_size(&result) < MAX_RESULT_BYTES);
 }
 
@@ -537,4 +538,298 @@ fn withdrawn_call_is_distinct_from_unsent_cancellation_in_text_and_structure() {
         result["structuredContent"]["calls"][1]["outcome"],
         "cancelled"
     );
+}
+
+/// The reply's text, after checking it with the contract's own counts.
+fn checked_text(reply: &Value) -> String {
+    use cortexkit_role_tool_provider::result::{
+        MAX_MODEL_VISIBLE_BYTES, MAX_MODEL_VISIBLE_LINES, model_visible_bytes, model_visible_lines,
+    };
+    let decoded: ToolResult = serde_json::from_value(reply.clone()).unwrap();
+    validate(&decoded).unwrap();
+    assert!(model_visible_bytes(&decoded) <= MAX_MODEL_VISIBLE_BYTES);
+    assert!(model_visible_lines(&decoded) <= MAX_MODEL_VISIBLE_LINES);
+    text(reply).to_owned()
+}
+
+/// A run whose caller knows `run_id`, with no calls.
+fn returned(value: Value, output: &str) -> Value {
+    json!({"status":"completed","value":value,"output":output,"calls":[],"warnings":[],
+        "duration_ms":10,"person_wait_ms":0,"call_count":0,"keyless":false,"read_on":true})
+}
+
+/// Reads from `offset` to the end, following each reply's own next offset.
+fn read_to_end(run: &Value, mut offset: usize) -> (String, Vec<String>) {
+    let mut whole = String::new();
+    let mut lines = Vec::new();
+    loop {
+        let reply = large_result::read("codemode:example", run, offset as u64);
+        assert!(Room::REPLY.holds(&reply));
+        let (line, piece) = reply.split_once('\n').unwrap();
+        assert!(!piece.is_empty());
+        whole.push_str(piece);
+        lines.push(line.to_owned());
+        if line.ends_with("(end)") {
+            return (whole, lines);
+        }
+        let call = line.split_once(". Read on: codemode(").unwrap().1;
+        let call: Value = serde_json::from_str(call.strip_suffix(')').unwrap()).unwrap();
+        assert_eq!(call["run_id"], "codemode:example");
+        offset = usize::try_from(call["offset"].as_u64().unwrap()).unwrap();
+    }
+}
+
+#[test]
+fn a_result_that_does_not_fit_completes_and_names_its_size_and_offset() {
+    let array = json!((0..9_000).map(|n| format!("item-{n}")).collect::<Vec<_>>());
+    let lines = "short line\n".repeat(5_000);
+    let indented = json!({"text":"x".repeat(39_900)});
+    for (value, output, readable) in [
+        (json!("x".repeat(60_000)), "", "x".repeat(60_000)),
+        // Too long to indent, so the readable text is compact.
+        (array.clone(), "", array.to_string()),
+        (json!(lines), "", lines),
+        // Small enough to stay indented beside a console that doesn't fit.
+        (
+            indented.clone(),
+            "y\n",
+            serde_json::to_string_pretty(&indented).unwrap(),
+        ),
+    ] {
+        let output = output.repeat(10_000);
+        let run = returned(value.clone(), &output);
+        let reply = render("codemode:example", run.clone());
+        let text = checked_text(&reply);
+        assert!(reply.get("isError").is_none());
+        assert!(reply.get("errorCode").is_none());
+        let fields = &reply["structuredContent"];
+        assert_eq!(fields["status"], "completed");
+        assert_eq!(fields["value"], value);
+        assert_eq!(fields["output"], output);
+        assert_eq!(fields["partial"], true);
+        assert!(fields.get("error").is_none());
+        assert!(fields.get("value_head").is_none());
+        assert!(fields.get("read_on").is_none());
+
+        let whole = if output.is_empty() {
+            readable.clone()
+        } else {
+            format!("{readable}\n\nOutput:\n{output}")
+        };
+        let mut parts = text.splitn(3, '\n');
+        assert_eq!(
+            parts.next().unwrap(),
+            "completed · 10 ms · 0 calls · person wait 0 ms"
+        );
+        let line = parts.next().unwrap();
+        let shown = line.split_once("\"offset\":").unwrap().1;
+        let shown: usize = shown.split_once('}').unwrap().0.parse().unwrap();
+        assert!(shown > 20_000, "{line}");
+        assert_eq!(
+            line,
+            format!(
+                "Large result: {} bytes, the first {} are shown. Read on from any byte for 24 hours: codemode({{\"run_id\":\"codemode:example\",\"offset\":{shown}}})",
+                basal_core::codemode::grouped(whole.len() as u64),
+                basal_core::codemode::grouped(shown as u64),
+            )
+        );
+        let cut = if shown < readable.len() { ", cut" } else { "" };
+        assert!(
+            parts
+                .next()
+                .unwrap()
+                .starts_with(&format!("\nReturn value{cut}:\n{}", &whole[..shown]))
+        );
+        let (rest, _) = read_to_end(&run, shown);
+        assert_eq!(rest, whole[shown..]);
+    }
+}
+
+#[test]
+fn reading_on_returns_the_whole_text_byte_for_byte() {
+    // Four-byte characters behind one odd byte put the byte limit inside a
+    // character in every piece.
+    let value = format!("a{}\n", "😀".repeat(40_000));
+    let output = format!("λ{}", "→ line\n".repeat(7_000));
+    let run = returned(json!(value), &output);
+    let expected = format!("{value}\nOutput:\n{output}");
+    let (whole, lines) = read_to_end(&run, 0);
+    assert_eq!(whole, expected);
+    assert_eq!(whole.len(), expected.len());
+    assert!(lines.len() > 4, "{lines:?}");
+    assert!(lines[0].starts_with("Bytes 0 to 5"));
+    let total = basal_core::codemode::grouped(expected.len() as u64);
+    assert!(
+        lines
+            .last()
+            .unwrap()
+            .ends_with(&format!(" of {total} (end)"))
+    );
+
+    // Every offset inside a character reads from that character's start.
+    for offset in 1..=4 {
+        let piece = large_result::read("codemode:example", &run, offset);
+        let (line, piece) = piece.split_once('\n').unwrap();
+        assert!(line.starts_with("Bytes 1 to "), "{line}");
+        assert!(expected[1..].starts_with(piece));
+    }
+    for offset in [expected.len() as u64, u64::MAX] {
+        assert_eq!(
+            large_result::read("codemode:example", &run, offset),
+            format!("The end is reached: the text has {total} bytes.\n")
+        );
+    }
+}
+
+#[test]
+fn large_json_that_fits_without_indentation_is_shown_whole() {
+    let value = json!((0..9_000).collect::<Vec<_>>());
+    assert!(value.to_string().len() < 50_000);
+    let reply = render("codemode:example", returned(value.clone(), ""));
+    assert_eq!(
+        checked_text(&reply),
+        format!("completed · 10 ms · 0 calls · person wait 0 ms\n\nReturn value:\n{value}\n")
+    );
+    assert!(reply["structuredContent"].get("partial").is_none());
+}
+
+#[test]
+fn a_cut_value_leaves_the_console_calls_and_warnings_visible() {
+    let mut run = returned(
+        json!("v".repeat(200_000)),
+        &format!("{}the last console line\n", "early\n".repeat(3_000)),
+    );
+    run["calls"] = json!([
+        call_row("read", "ok", false, 8),
+        call_row("write", "error", false, 9)
+    ]);
+    run["warnings"] = json!([{"code":"unhandled_rejection","message":"nobody awaited this"}]);
+    run["budgets"] = json!({"model_cost_usd":{"limit":0.5,"spent":0.1,"remaining":0.4}});
+    let text = checked_text(&render("codemode:example", run));
+    let mut at = 0;
+    for part in [
+        "completed · ",
+        "Large result: ",
+        "Model-call dollars: $0.1",
+        "\nReturn value, cut:\nvvvv",
+        "\nOutput:\n[The start of the output is left out.]\n",
+        "the last console line\n",
+        "write | error | false | 9\n",
+        "Warning: nobody awaited this\n",
+    ] {
+        at += text[at..]
+            .find(part)
+            .unwrap_or_else(|| panic!("missing {part:?}"));
+    }
+}
+
+#[test]
+fn many_failed_calls_and_long_warnings_share_their_part_of_a_cut_reply() {
+    let mut run = returned(json!("v".repeat(200_000)), "");
+    run["calls"] = vec![call_row("write", "error", false, 9); 200].into();
+    run["warnings"] = json!([{"message":format!("first warning {}", "w".repeat(20_000))}]);
+    let text = checked_text(&render("codemode:example", run));
+    assert!(text.contains("write | error | false | 9\n"));
+    assert!(text.contains("\nWarning: first warning www"));
+    assert_eq!(
+        text.matches("[The rest of this part is left out.]\n")
+            .count(),
+        2
+    );
+    let calls_and_warnings = &text[text.find("\nTool | Outcome").unwrap()..];
+    assert!(calls_and_warnings.len() <= 4 * 1024);
+    assert!(calls_and_warnings.lines().count() <= 80);
+}
+
+#[test]
+fn a_caller_with_an_earlier_definition_is_not_offered_reading_on() {
+    let mut run = returned(json!("x".repeat(93_411)), "");
+    run.as_object_mut().unwrap().remove("read_on");
+    let text = checked_text(&render("codemode:example", run));
+    let line = text.lines().nth(1).unwrap();
+    assert!(
+        line.starts_with("Large result: 93,411 bytes, the first "),
+        "{line}"
+    );
+    assert!(
+        line.ends_with(" are shown. Return less to see it whole."),
+        "{line}"
+    );
+    assert!(!text.contains("run_id"));
+}
+
+#[test]
+fn a_console_that_does_not_fit_is_cut_without_a_value_and_after_a_failure() {
+    let output = format!("{}last\n", "0123456789\n".repeat(5_000));
+    let mut failed = returned(json!(null), &output);
+    failed["status"] = "failed".into();
+    failed["error"] = json!({"code":"script","message":"stopped"});
+    failed.as_object_mut().unwrap().remove("value");
+    for run in [returned(json!(null), &output), failed] {
+        let reply = render("codemode:example", run.clone());
+        let text = checked_text(&reply);
+        let line = text.lines().nth(1).unwrap();
+        assert!(
+            line.starts_with("Large result: 55,013 bytes, the last "),
+            "{line}"
+        );
+        assert!(line.contains("\"offset\":0"), "{line}");
+        assert!(text.contains("\nlast\n"));
+        assert_eq!(reply["isError"] == true, run["status"] == "failed");
+        assert_eq!(read_to_end(&run, 0).0, format!("Output:\n{output}"));
+    }
+}
+
+#[test]
+fn a_result_that_was_not_kept_is_a_success_that_says_so_in_every_reply() {
+    const SENTENCE: &str = "The program finished and its tool calls ran. Its result has 2,955,615 bytes; results over 1 MiB are not kept, so return less to see it.\n";
+    let mut run = returned(json!(null), "console\n");
+    run.as_object_mut().unwrap().remove("value");
+    run["warnings"] =
+        json!([{"code":"result_not_kept","bytes":2_955_615,"message":SENTENCE.trim_end()}]);
+    let reply = render("codemode:example", run.clone());
+    assert_eq!(
+        checked_text(&reply),
+        format!("completed · 10 ms · 0 calls · person wait 0 ms\n{SENTENCE}\nOutput:\nconsole\n")
+    );
+    assert!(reply.get("isError").is_none());
+    assert!(reply.get("errorCode").is_none());
+    let fields = &reply["structuredContent"];
+    assert_eq!(fields["status"], "completed");
+    assert_eq!(fields["partial"], true);
+    assert_eq!(
+        fields["value"],
+        json!({"omitted":true,"original_bytes":2_955_615})
+    );
+    assert_eq!(fields["warnings"], run["warnings"]);
+    assert_eq!(
+        large_result::read("codemode:example", &run, 0),
+        format!("{SENTENCE}Bytes 0 to 16 of 16 (end)\nOutput:\nconsole\n")
+    );
+    run["output"] = "".into();
+    assert_eq!(large_result::read("codemode:example", &run, 0), SENTENCE);
+    // With a console that doesn't fit either, both lines lead.
+    run["output"] = "line\n".repeat(20_000).into();
+    let text = checked_text(&render("codemode:example", run));
+    assert!(
+        text.starts_with(&format!(
+            "completed · 10 ms · 0 calls · person wait 0 ms\n{SENTENCE}Large result: 100,008 bytes, the last "
+        )),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_provider_reason_never_makes_a_running_reply_too_long() {
+    let result = running(
+        "codemode:example",
+        &[Hold {
+            index: 0,
+            tool: "browser".into(),
+            reason: Some("r".repeat(100_000)),
+            detail: None,
+        }],
+        None,
+    );
+    assert!(checked_text(&result).starts_with("Waiting on the person: browser (call 1)"));
 }

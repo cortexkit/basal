@@ -520,6 +520,21 @@ impl BasalHandler {
         let call = crate::display::Call::new(&context.principal, &request);
         let start = std::time::Instant::now();
         let transport = call.as_ref().map(|_| module.flow_transport.clone());
+        if crate::codemode::is_read(&request) {
+            let codemode = module.codemode.clone();
+            let result = tokio::task::spawn_blocking(move || codemode.read_on(&context, &request))
+                .await
+                .unwrap_or_else(|error| {
+                    Err(subc_protocol::ErrorBody::new("internal", error.to_string()))
+                });
+            let fields = crate::display::read_record(result.as_ref(), start.elapsed());
+            let reply = tool_result_outcome(result, accepts_tool_result_v1);
+            if let (Some(call), Some(transport)) = (call, transport) {
+                self.display
+                    .publish(transport, call, crate::display::Publication::Record(fields));
+            }
+            return reply;
+        }
         let finish = |result: Result<Value, subc_protocol::ErrorBody>, deferred| {
             let publication = call.as_ref().map(|_| {
                 let elapsed = start.elapsed();

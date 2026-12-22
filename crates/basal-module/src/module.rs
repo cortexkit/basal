@@ -131,6 +131,9 @@ impl Module {
         if request.name != "codemode" {
             return self.codemode.role(context, &request);
         }
+        if crate::codemode::is_read(&request) {
+            return self.codemode.read_on(context, &request);
+        }
         let keyed = request.call_key.is_some();
         let id = self.codemode.begin(context, &request)?;
         let timeout = if keyed {

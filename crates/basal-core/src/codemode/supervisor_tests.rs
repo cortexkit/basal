@@ -2025,40 +2025,28 @@ fn manual_clock_fires_omitted_wall_at_deadline_and_wall_one_at_admission_plus_on
 }
 
 #[test]
-fn return_boundary_non_json_and_stalled_have_exact_terminal_codes() {
-    for (value, status, code) in [
-        (format!("\"{}\"", "x".repeat(16_382)), "completed", None),
-        (
-            format!("\"{}\"", "x".repeat(16_383)),
-            "failed",
-            Some("result_too_large"),
-        ),
-        ("undefined".into(), "failed", Some("result_not_json")),
-    ] {
+fn large_returns_are_kept_whole_and_non_json_and_stalled_have_exact_terminal_codes() {
+    // The last length fills the largest value the worker can send.
+    for length in [16_382, 16_383, 93_411, MAX_VALUE_BYTES - 2] {
         let f = Fixture::new();
         f.standard();
-        f.finish(&value);
+        f.finish(&format!("\"{}\"", "x".repeat(length)));
         let result = f.terminal();
-        assert_eq!(result["status"], status);
-        if let Some(code) = code {
-            assert_eq!(result["error"]["code"], code);
-        } else {
-            assert_eq!(result["value"].as_str().unwrap().len(), 16_382);
-        }
-        if code == Some("result_too_large") {
-            assert!(
-                result["error"]["message"]
-                    .as_str()
-                    .unwrap()
-                    .contains("16385")
-            );
-            assert!(result.get("value").is_none());
-            assert!(result["value_head"].as_str().unwrap().starts_with('"'));
-        } else {
-            assert!(result.get("value_head").is_none());
-        }
+        assert_eq!(result["status"], "completed");
+        assert_eq!(result["value"], "x".repeat(length));
+        assert_eq!(result["warnings"], json!([]));
+        assert!(result.get("error").is_none());
+        assert!(result.get("value_head").is_none());
         f.assert_order();
     }
+    let f = Fixture::new();
+    f.standard();
+    f.finish("undefined");
+    let result = f.terminal();
+    assert_eq!(result["status"], "failed");
+    assert_eq!(result["error"]["code"], "result_not_json");
+    assert!(result.get("value").is_none());
+    f.assert_order();
     let f = Fixture::new();
     f.standard();
     f.worker
@@ -2072,43 +2060,48 @@ fn return_boundary_non_json_and_stalled_have_exact_terminal_codes() {
 }
 
 #[test]
-fn oversized_return_keeps_a_utf8_head_without_becoming_a_value() {
-    let mut cut_inside_character = false;
-    for padding in ["", "x"] {
-        let value = format!("\"{padding}{}\"", "λ".repeat(RESULT_BYTES));
-        let f = Fixture::new();
-        f.standard();
-        f.finish(&value);
-        let result = f.terminal();
-        assert_eq!(result["status"], "failed");
-        assert_eq!(result["error"]["code"], "result_too_large");
-        assert_eq!(
-            result["error"]["message"],
-            format!(
-                "return value has {} bytes; the limit is {RESULT_BYTES}. The tool calls above already ran. Return only what is needed next, such as counts, ids or the first items",
-                value.len()
-            )
-        );
-        assert!(result.get("value").is_none());
-        let head = result["value_head"].as_str().expect("kept return head");
-        let (prefix, counts) = head.split_once("\n… cut: ").expect("cut marker");
-        assert!(value.starts_with(prefix));
-        assert!(value.is_char_boundary(prefix.len()));
-        assert_eq!(
-            counts,
-            format!(
-                "{} bytes returned, the first {} shown",
-                value.len(),
-                prefix.len()
-            )
-        );
-        assert!(head.len() <= RESULT_BYTES);
-        assert_eq!(value[prefix.len()..].chars().next(), Some('λ'));
-        assert!(head.len() + 'λ'.len_utf8() > RESULT_BYTES);
-        cut_inside_character |= head.len() < RESULT_BYTES;
-        f.assert_order();
+fn a_return_over_the_worker_cap_completes_and_records_that_it_was_not_kept() {
+    let f = Fixture::new();
+    f.standard();
+    f.worker
+        .send(WorkerMessage::Console {
+            line: "kept\n".into(),
+        })
+        .unwrap();
+    f.worker
+        .send(WorkerMessage::Finished {
+            activation_id: 1,
+            result: ActivationResult::Failed(Failure::ResultTooLarge {
+                bytes: 2_955_615,
+                cap: MAX_VALUE_BYTES as u64,
+            }),
+        })
+        .unwrap();
+    let result = f.terminal();
+    assert_eq!(result["status"], "completed");
+    assert_eq!(result["output"], "kept\n");
+    for absent in ["value", "value_head", "error"] {
+        assert!(result.get(absent).is_none(), "{absent}");
     }
-    assert!(cut_inside_character, "a character straddled the byte cap");
+    assert_eq!(
+        result["warnings"],
+        json!([{"code":"result_not_kept","bytes":2_955_615,
+            "message":"The program finished and its tool calls ran. Its result has 2,955,615 bytes; results over 1 MiB are not kept, so return less to see it."}])
+    );
+    f.assert_order();
+}
+
+#[test]
+fn sizes_are_grouped_by_thousands() {
+    for (n, text) in [
+        (0, "0"),
+        (999, "999"),
+        (1_000, "1,000"),
+        (93_411, "93,411"),
+        (2_955_615, "2,955,615"),
+    ] {
+        assert_eq!(crate::codemode::grouped(n), text);
+    }
 }
 
 #[test]
@@ -2166,13 +2159,6 @@ fn activation_failure_table_and_engine_budgets_are_exhaustive() {
                 cap: 1_048_576,
             },
             "arguments_too_large",
-        ),
-        (
-            Failure::ResultTooLarge {
-                bytes: 1_048_577,
-                cap: 1_048_576,
-            },
-            "result_too_large",
         ),
         (
             Failure::ResultNotSerializable {

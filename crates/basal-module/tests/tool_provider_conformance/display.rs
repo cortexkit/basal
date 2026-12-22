@@ -114,10 +114,14 @@ impl PersonWait {
     }
 }
 
-const HISTORY: [(&str, &str); 4] = [
+const HISTORY: [(&str, &str); 5] = [
     (
         "codemode",
         include_str!("../../src/schema_history/codemode-c917d2eb.json"),
+    ),
+    (
+        "codemode",
+        include_str!("../../src/schema_history/codemode-30a862f9.json"),
     ),
     (
         "flow",
@@ -238,9 +242,14 @@ async fn tool_display_views_and_inline_records() {
     views
         .validate_writer_for(&ViewsRequest::new(wanted.clone()))
         .unwrap();
-    assert_eq!(views.views.len(), 7);
+    assert_eq!(views.views.len(), 8);
+    let recorded: Value = serde_json::from_str(include_str!(
+        "../../../../test-vectors/basal-tool-views-v1.1/tool-views.json"
+    ))
+    .unwrap();
+    let recorded: ViewsReply = serde_json::from_value(recorded).unwrap();
     assert_eq!(reply["views"]["not-a-served-pin"], "unknown");
-    for pin in wanted.iter().take(6) {
+    for pin in wanted.iter().take(7) {
         let ViewEntry::Manifest(view) = &views.views[pin] else {
             panic!("pin has no view: {pin}")
         };
@@ -252,7 +261,8 @@ async fn tool_display_views_and_inline_records() {
         // that kept one of those replaces it instead of seeing a conflict.
         let summary = view.summary.as_ref().expect("view carries summary words");
         summary.validate_for(&view.record_schema).unwrap();
-        assert_eq!(view.template_revision, 1);
+        let is_codemode = view.tool.as_ref().unwrap().name == "codemode";
+        assert_eq!(view.template_revision, if is_codemode { 2 } else { 1 });
         let mut wordless = view.clone();
         wordless.template_revision = 0;
         wordless.summary = None;
@@ -260,9 +270,22 @@ async fn tool_display_views_and_inline_records() {
             view.compare_with_kept(&wordless),
             cortexkit_role_tool_provider::views::ViewChange::NewerTemplate
         );
+        // A display server that kept the views recorded before codemode could
+        // read on takes the new ones; flow's are unchanged.
+        if let Some(ViewEntry::Manifest(kept)) = recorded.views.get(pin) {
+            use cortexkit_role_tool_provider::views::ViewChange;
+            let expected = if is_codemode {
+                ViewChange::NewerTemplate
+            } else {
+                ViewChange::Same
+            };
+            assert_eq!(view.compare_with_kept(kept), expected, "{pin}");
+        }
         let words = serde_json::to_value(summary).unwrap();
-        let expected = if view.tool.as_ref().unwrap().name == "codemode" {
-            json!([{"verb":"Ran","now":"Running","one":"program","many":"programs","kind":"command"}])
+        let expected = if is_codemode {
+            json!([{"when":{"field":"action","is":"read_result"},
+                 "verb":"Read","now":"Reading","one":"result part","many":"result parts","kind":"read"},
+                {"verb":"Ran","now":"Running","one":"program","many":"programs","kind":"command"}])
         } else {
             json!([
                 {"when":{"field":"action","is":["list","events"]},
@@ -358,7 +381,65 @@ async fn tool_display_views_and_inline_records() {
     assert!(succeeded["body"].get("error_code").is_none());
     assert_eq!(succeeded["schema_pin"], pins["codemode"]);
 
-    for write in [&flow, &flow_refusal, &failed, &succeeded] {
+    // A result shown in part is a success: the program finished.
+    let reply = response(
+        &route,
+        json!({"name":"codemode","schema_pin":pins["codemode"],"call_key":"program-large",
+            "arguments":{"code":"return 'x'.repeat(60000);"}}),
+    )
+    .await;
+    assert_eq!(reply["structuredContent"]["partial"], true);
+    let large = peer.wait_for("program-large", "record").await;
+    assert_eq!(large["body"]["outcome"], "success");
+    assert_eq!(large["body"]["basal_outcome"], "ok");
+    assert!(large["body"].get("error_code").is_none());
+    assert!(large["body"].get("action").is_none());
+
+    let run_id = reply["structuredContent"]["run_id"].clone();
+    let reply = response(
+        &route,
+        json!({"name":"codemode","schema_pin":pins["codemode"],"call_key":"result-read",
+            "arguments":{"run_id":run_id,"offset":59_998}}),
+    )
+    .await;
+    assert_eq!(
+        reply["content"][0]["text"],
+        "Bytes 59,998 to 60,000 of 60,000 (end)\nxx"
+    );
+    let read = peer.wait_for("result-read", "record").await;
+    assert_eq!(read["body"]["action"], "read_result");
+    assert_eq!(read["body"]["outcome"], "success");
+    assert_eq!(read["body"]["basal_outcome"], "ok");
+    // It ran no program, so it reports no calls.
+    assert!(read["body"].get("tools_called").is_none());
+
+    let refused = route
+        .request(
+            json!({"name":"codemode","schema_pin":pins["codemode"],"call_key":"result-missing",
+                "arguments":{"run_id":"no-such-run"}}),
+        )
+        .await
+        .unwrap();
+    let ObservedFrame::Error(error) =
+        cortexkit_role_tool_provider_conformance::single_terminal(&refused).unwrap()
+    else {
+        panic!("expected a refusal to read an unknown run");
+    };
+    assert_eq!(error.code, "run_not_found");
+    let missing = peer.wait_for("result-missing", "record").await;
+    assert_eq!(missing["body"]["action"], "read_result");
+    assert_eq!(missing["body"]["outcome"], "error");
+    assert_eq!(missing["body"]["error_code"], "run_not_found");
+
+    for write in [
+        &flow,
+        &flow_refusal,
+        &failed,
+        &succeeded,
+        &large,
+        &read,
+        &missing,
+    ] {
         check_write(&views, write);
     }
 
@@ -370,7 +451,10 @@ async fn tool_display_views_and_inline_records() {
             flow.clone(),
             flow_refusal.clone(),
             failed.clone(),
-            succeeded.clone()
+            succeeded.clone(),
+            large.clone(),
+            read.clone(),
+            missing.clone()
         ]
     );
     save_sample(
@@ -379,7 +463,10 @@ async fn tool_display_views_and_inline_records() {
             named_write(flow),
             named_write(flow_refusal),
             named_write(failed),
-            named_write(succeeded)
+            named_write(succeeded),
+            named_write(large),
+            named_write(read),
+            named_write(missing)
         ]),
     );
     std::fs::remove_dir_all(root).unwrap();

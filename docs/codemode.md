@@ -163,8 +163,8 @@ result body:
 ## Model text and program data
 
 Consumers build model input from ordered `content` parts only, never from
-`structuredContent`. Codemode emits one text part. For a run that fits the
-size bound it holds, in order: the status/duration/call-count/person-wait line,
+`structuredContent`. Codemode emits one text part. For a run that fits in
+[one reply](#large-results) it holds, in order: the status/duration/call-count/person-wait line,
 the model dollar budget line,
 the error if present (`Error (<code>): <message>`, plus an `Error detail:` line
 with the provider detail as JSON when there is one), the return value if
@@ -176,9 +176,9 @@ The return value is rendered for reading: a string verbatim, without quotes and
 with real line breaks; an object or array as JSON pretty-printed with a 2-space
 indent (strings inside it are still JSON-escaped); a number or boolean as JSON;
 and null, which is also what returning `undefined` gives, as `Return value:
-none`. `structuredContent.value` always holds the raw JSON value, unchanged.
-The JSON return value is capped at 16 KiB and console output at 64 KiB by the
-worker. No text is synthesized from the machine fields by the consumer.
+none`. `structuredContent.value` holds the raw JSON value, unchanged, even when
+the text shows only its start. Console output is capped at 64 KiB. No text is
+synthesized from the machine fields by the consumer.
 
 `structuredContent` carries the machine-readable fields: status, return value,
 console output, call summaries, warnings, optional error and provider detail,
@@ -312,16 +312,72 @@ example `"js_cpu"` or `"tool_calls"`) without requiring string parsing. Other
 terminal error codes are unchanged. A success has neither `isError` nor
 `errorCode`.
 
+## Large results
+
+The text of every reply stays within the tool-provider contract's
+model-visible limits: 51,200 bytes and 2,000 lines, console output included.
+Size alone never makes a program fail. A run whose text needs more is
+`completed`, and its first reply shows part of it:
+
+```text
+completed · 812 ms · 3 calls · person wait 0 ms
+Large result: 93,411 bytes, the first 50,960 are shown. Read on from any byte for 24 hours: codemode({"run_id":"…","offset":50960})
+
+Return value, cut:
+…
+```
+
+- The second line gives the size of the whole text and the offset where the
+  shown value ends. It comes first because some harnesses shorten a reply
+  further; any other offset can be read too.
+- The model dollar budget line, the start of the value, the console, the calls
+  and the warnings follow. The console takes at most 8 KiB and 200 lines (its
+  end, with a mark that the start is missing), and calls and warnings together
+  at most 4 KiB and 80 lines. The value gets the rest.
+- `structuredContent` keeps the complete `value` and `output`, and has
+  `partial: true`.
+
+`codemode({run_id, offset})` reads on. `offset` defaults to 0 and counts UTF-8
+bytes in the run's readable text: the returned value (a string verbatim,
+anything else as indented JSON up to 40,000 bytes and 1,500 lines and as compact
+JSON above that), then a blank line, `Output:` and the console output. An
+offset inside a character moves back to its start. Each reply is one line and
+the next piece of the text:
+
+```text
+Bytes 50,960 to 93,411 of 93,411 (end)
+…
+```
+
+While more follows, the line ends with `Read on: codemode({…})` instead. An
+offset at or past the end gets a normal reply that says so. A failed run's
+console output can be read in the same way.
+
+Reading starts no program, opens no run scope, needs no concurrency slot and
+stores nothing. It works for 24 hours after the run ended, and only for the
+caller that ran the program: the same agent, or the same worker scope. Any
+other caller, an unknown ID and an expired run all get `run_not_found`. A
+program that is still running gets `run_not_finished`. A call has either `code`
+or `run_id`, and `limits` and `description` go only with `code`; anything else
+is refused with `invalid_request`.
+
+A call pinned to an earlier definition of the tool still runs, but its caller
+may not know `run_id`. Its line ends with `Return less to see it whole.`
+
+A return value over 1 MiB of JSON is not kept. The run is `completed` all the
+same, and the line under the status says `The program finished and its tool
+calls ran. Its result has 2,955,615 bytes; results over 1 MiB are not kept, so
+return less to see it.` Reading on gives the same sentence and the console
+output. `structuredContent.value` is then `{"omitted": true, "original_bytes": n}`,
+beside `partial: true` and a `result_not_kept` warning.
+
 ## Size bound
 
 The entire serialized result, including machine data and JSON escaping, is
-strictly **under 3 MiB**. Normal runs retain all text and machine data. As a
-backstop for oversized console output or summaries, model text is bounded to
-the wire budget minus 4 KiB of framing and metadata headroom using its serialized
-JSON size, with a UTF-8-safe prefix
-and an explicit `[Model text truncated for the 3 MiB result limit.]` marker.
+strictly **under 3 MiB**. A page of `late_results` ends early, with
+`more: true`, before its entries would pass that size together.
 
-If the complete reply still exceeds the bound, the largest reducible machine
+If the machine data doesn't fit beside the text, the largest reducible machine
 fields (such as call summaries, provider detail or output) are replaced one at
 a time with `{"omitted": true, "original_bytes": n}`. `original_bytes` counts
 the field's original serialized JSON bytes. An oversized error message may be
