@@ -15,6 +15,7 @@ mod tests;
 
 pub const FLOW_DIGEST_REPLACE_KEY_V1: &str = "flow-digest-replace-key/v1";
 pub const FLOW_DIGEST_WITHDRAW_V1: &str = "flow-digest-withdraw/v1";
+pub const FLOW_DIGEST_TITLE_V1: &str = "flow-digest-title/v1";
 pub const FLOW_WAIT_RESOLVE_V1: &str = "flow-wait-resolve/v1";
 pub const FLOW_ROOM_POST_V1: &str = "flow-room-post/v1";
 pub const FLOW_NOTICE_V1: &str = "flow-notice/v1";
@@ -455,6 +456,16 @@ impl Host for CoreHost {
             }));
         }
         outcome(params.and_then(|mut v| {
+            // The name was frozen while core accepted it. An older core refuses
+            // the whole digest over the unknown field, so send it without.
+            if p == Primitive::SinkDigest
+                && v.get("flow_title").is_some()
+                && !self.supports_capability(FLOW_DIGEST_TITLE_V1)
+            {
+                v.as_object_mut()
+                    .expect("indexed as an object")
+                    .remove("flow_title");
+            }
             if matches!(
                 p,
                 Primitive::SinkBoard | Primitive::SinkWaitResolve | Primitive::SinkRoomPost

@@ -970,3 +970,86 @@ fn legacy_sink_intent_replays_without_adding_identity() {
     drop(rt);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn digest_names_the_flow_only_for_a_core_that_accepts_the_field() {
+    use basal_host::core_host::FLOW_DIGEST_TITLE_V1;
+
+    let dir = common::scratch("digest-title");
+    let wire = Wire::new();
+    let stored = json!({"disposition":"stored","fire_id":"wf_1","replayed":false});
+    wire.fake.enqueue(
+        "sink.digest",
+        vec![
+            Ok(stored.clone()),
+            Ok(stored.clone()),
+            Ok(json!({"disposition":"withdrawn","fire_id":null,"replayed":false})),
+            Ok(stored.clone()),
+            Ok(stored),
+        ],
+    );
+    let rt = runtime(&dir, &wire);
+    let sinks = json!([{"agent":"$audience","digest_max":"piggyback"}]);
+    let audience = json!({"kind":"agent","id":AGENT});
+    let titled = seed(
+        &rt,
+        "titled-flow",
+        AGENT,
+        json!({"title":"Board reminders","audience":audience,"sinks":sinks}),
+        false,
+    );
+    let untitled = seed(
+        &rt,
+        "untitled-flow",
+        AGENT,
+        json!({"audience":audience,"sinks":sinks}),
+        false,
+    );
+    let digest = CallKind::Primitive(Primitive::SinkDigest);
+    let write = json!({"agent":AGENT,"action":"piggyback",
+        "item":{"title":"Example","body":"Synthetic digest."}});
+    let send = |flow, manifest: &str, run, args: &Value| {
+        capture(
+            &rt,
+            &wire,
+            flow,
+            manifest,
+            run,
+            digest.clone(),
+            args.clone(),
+        )
+    };
+
+    let old_core = send("titled-flow", &titled, "old-core", &write);
+    assert!(old_core.get("flow_title").is_none());
+
+    set_core_capability(&wire.fake, FLOW_DIGEST_TITLE_V1, true);
+    let named = send("titled-flow", &titled, "digest-title", &write);
+    assert_eq!(named["flow_title"], "Board reminders");
+    let sample = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/flow-digest-title-v1/request.json");
+    assert_eq!(
+        format!("{named}\n"),
+        std::fs::read_to_string(sample).unwrap()
+    );
+    let withdraw = json!({"agent":AGENT,"withdraw":true,"options":{"replace_key":"daily"}});
+    let withdrawn = send("titled-flow", &titled, "withdrawal", &withdraw);
+    assert!(withdrawn.get("flow_title").is_none());
+    let unnamed = send("untitled-flow", &untitled, "no-title", &write);
+    assert!(unnamed.get("flow_title").is_none());
+
+    // Core was replaced by an older build after the request was frozen.
+    set_core_capability(&wire.fake, FLOW_DIGEST_TITLE_V1, false);
+    let host = CoreHost::new(wire.clone());
+    host.dispatch(&call(Primitive::SinkDigest, named.clone()))
+        .unwrap();
+    let mut expected = named;
+    expected.as_object_mut().unwrap().remove("flow_title");
+    assert_eq!(
+        wire.fake.calls("sink.digest").last().unwrap()["params"],
+        expected
+    );
+    rt.quiesce();
+    drop(rt);
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -598,7 +598,7 @@ impl CallPreparation<'_> {
                 };
                 // Store the entire core request with the intent so a restart
                 // reuses its timestamps instead of sampling a new clock.
-                let value = if *p == Primitive::Facts {
+                let mut value = if *p == Primitive::Facts {
                     basal_host::core_host::facts_intent(&args, &self.run.flow_id, version)
                 } else {
                     basal_host::core_host::intent(
@@ -613,6 +613,18 @@ impl CallPreparation<'_> {
                         },
                     )
                 };
+                // The reader sees this name instead of the flow's id.
+                if *p == Primitive::SinkDigest
+                    && args["withdraw"] != true
+                    && let Some(title) = &manifest.title
+                    && self
+                        .rt
+                        .shared
+                        .host
+                        .supports_core_capability(basal_host::core_host::FLOW_DIGEST_TITLE_V1)
+                {
+                    value["flow_title"] = Value::String(title.clone());
+                }
                 let request = JsonText::new(value.to_string())
                     .map_err(|e| Refusal::new(codes::INVALID_ARGUMENTS, e.to_string()))?;
                 Ok(Prepared {

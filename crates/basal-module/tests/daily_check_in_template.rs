@@ -218,11 +218,11 @@ impl Test {
             )
             .unwrap();
         assert_eq!(package["package"], "daily-check-in");
-        assert_eq!(package["version"], 2);
+        assert_eq!(package["version"], 3);
         assert_eq!(package["new"], true);
         f.module
             .rt
-            .approve_package_fixture("daily-check-in", 2)
+            .approve_package_fixture("daily-check-in", 3)
             .unwrap();
         let instance =
             basal_core::schedule::spec::with_system_zone_for_test(Some("Europe/Berlin"), || {
@@ -230,7 +230,7 @@ impl Test {
                     .handle(
                         &common::agent(OWNER),
                         "flow.instantiate",
-                        json!({"template":"daily-check-in","version":2,"expires_in":"365d"}),
+                        json!({"template":"daily-check-in","version":3,"expires_in":"365d"}),
                     )
                     .unwrap()
             });

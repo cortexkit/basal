@@ -540,6 +540,10 @@ replacement behavior belongs to core: within one flow, a write with the same
 key replaces that agent's earlier undelivered item; after delivery, the next
 write starts fresh.
 
+Basal adds the flow's `title` to a digest as `flow_title` when prefrontal's
+catalog advertises `flow-digest-title/v1`, so the reader sees a name instead of
+the flow's id. A flow without a title sends no such field.
+
 A flow may withdraw that pending item without replacing it with a placeholder:
 `await sink.digest.withdraw(agent, { replace_key })`. It uses the same digest
 sink grant and the same 1-to-200-byte, no-control-character key validation as a
