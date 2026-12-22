@@ -66,3 +66,4 @@ f27302105405438584b7ca428038029e7110d25e:test-vectors/vault-secret-fleet-readers
 f27302105405438584b7ca428038029e7110d25e:test-vectors/vault-secret-fleet-readers-v1.1-pretag/card-answers.json:generic-api-key:186
 f27302105405438584b7ca428038029e7110d25e:test-vectors/vault-secret-fleet-readers-v1.1-pretag/switch-cards.json:generic-api-key:6
 f27302105405438584b7ca428038029e7110d25e:test-vectors/vault-secret-fleet-readers-v1.1-pretag/switch-cards.json:generic-api-key:26
+b3597d8fd9a64936d27be5d94cc52e2c97c66911:crates/basal-testkit/tests/flow_secret_fetch.rs:generic-api-key:175
