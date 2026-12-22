@@ -33,11 +33,24 @@ def member_name(target, binary):
     return f"{binary}.exe" if target.startswith("windows-") else binary
 
 
+NOTICE_NAME = "THIRD-PARTY-NOTICES.md"
+
+
+def notice_bytes(directory, binary):
+    path = directory / binary / NOTICE_NAME
+    contents = path.read_bytes()
+    if not contents:
+        raise ValueError(f"{path}: notices file is empty")
+    return contents
+
+
 def pack(args):
     name = member_name(args.target, args.binary)
+    notices = notice_bytes(args.notices, args.binary)
     args.directory.mkdir(parents=True, exist_ok=True)
     with ZipFile(archive_path(args.directory, args.target, args.binary), "x", ZIP_DEFLATED) as archive:
         archive.write(args.source / name, arcname=name)
+        archive.writestr(NOTICE_NAME, notices)
 
 
 def checksum(archive):
@@ -48,16 +61,24 @@ def checksum(archive):
     return f"{digest.hexdigest()}  {archive.name}\n".encode("ascii")
 
 
-def archive_member(archive, target, binary):
+def archive_member(archive, target, binary, notices=None):
     expected = member_name(target, binary)
     entries = archive.infolist()
-    if len(entries) != 1 or entries[0].filename != expected or not entries[0].file_size:
-        raise ValueError(f"{archive.filename}: expected only a nonempty {expected} at the ZIP root")
+    if sorted(entry.filename for entry in entries) != sorted((expected, NOTICE_NAME)):
+        raise ValueError(f"{archive.filename}: expected only {expected} and {NOTICE_NAME} at the ZIP root")
+    executable = archive.getinfo(expected)
+    if not executable.file_size:
+        raise ValueError(f"{archive.filename}: {expected} is empty")
+    notice = archive.getinfo(NOTICE_NAME)
+    if not notice.file_size or stat.S_IFMT(notice.external_attr >> 16) not in (0, stat.S_IFREG):
+        raise ValueError(f"{archive.filename}: {NOTICE_NAME} must be a nonempty regular file")
+    if notices is not None and (notice.file_size != len(notices) or archive.read(notice) != notices):
+        raise ValueError(f"{archive.filename}: {NOTICE_NAME} does not match the generated notices for {binary}")
     if not target.startswith("windows-"):
-        mode = entries[0].external_attr >> 16
+        mode = executable.external_attr >> 16
         if not stat.S_ISREG(mode) or not mode & stat.S_IXUSR:
             raise ValueError(f"{archive.filename}: {expected} must be a regular executable")
-    return entries[0]
+    return executable
 
 
 def probe(path, flag):
@@ -198,7 +219,7 @@ def verify_target(args):
         for binary in BINARIES:
             path = archive_path(args.directory, args.target, binary)
             with ZipFile(path) as archive:
-                member = archive_member(archive, args.target, binary)
+                member = archive_member(archive, args.target, binary, notice_bytes(args.notices, binary))
                 # Run the archived bytes side by side, with the same suffix
                 # relationship as the installed names, but under ckdev- names
                 # to distinguish verification from a running installation.
@@ -301,11 +322,13 @@ def main():
     packaging.add_argument("directory", type=Path)
     packaging.add_argument("target", choices=TARGETS)
     packaging.add_argument("binary", choices=BINARIES)
+    packaging.add_argument("notices", type=Path, help="directory containing one notices file per binary subdirectory")
     verification = commands.add_parser("verify-target")
     verification.add_argument("directory", type=Path)
     verification.add_argument("target", choices=TARGETS)
     verification.add_argument("version")
     verification.add_argument("revision")
+    verification.add_argument("notices", type=Path, help="directory containing one notices file per binary subdirectory")
     glibc = commands.add_parser("check-glibc")
     glibc.add_argument("binaries", nargs="+", type=Path)
     windows_crt = commands.add_parser("check-windows-crt")
