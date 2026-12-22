@@ -158,7 +158,7 @@ fn compact_missing_tool_errors_keep_provider_notes_before_the_catalog_pointer() 
         assert_eq!(
             run["error"]["message"],
             format!(
-                "TypeError: tools.{key} is not available in this codemode run.{hint}{similar} Object.keys(tools) lists all 351. {CLOSING}"
+                "TypeError: tools.{key} is not available in this codemode run.{hint}{similar} Object.keys(tools) lists all 351. {CLOSING}\nat line 1: return await tools[{key:?}]({{}});"
             )
         );
     }
@@ -185,7 +185,7 @@ fn compact_missing_tool_error_keeps_the_original_provider_name_hint() {
     assert_eq!(
         result["structuredContent"]["error"]["message"],
         format!(
-            "TypeError: tools.notion_notion-search is not available in this codemode run. Use tools.notion_notion_search instead. Similar: notion_notion_search. Object.keys(tools) lists all 351. {CLOSING}"
+            "TypeError: tools.notion_notion-search is not available in this codemode run. Use tools.notion_notion_search instead. Similar: notion_notion_search. Object.keys(tools) lists all 351. {CLOSING}\nat line 1: return await tools['notion_notion-search']({{}});"
         )
     );
 }
@@ -203,7 +203,7 @@ fn compact_missing_tool_error_bounds_a_small_catalog_of_long_names() {
     assert_eq!(
         result["structuredContent"]["error"]["message"],
         format!(
-            "TypeError: tools.missing is not available in this codemode run. Object.keys(tools) lists all 20. {CLOSING}"
+            "TypeError: tools.missing is not available in this codemode run. Object.keys(tools) lists all 20. {CLOSING}\nat line 1: return await tools.missing({{}});"
         )
     );
 }
@@ -244,7 +244,7 @@ fn removed_tool_catalog_adds_recorded_reason_only_to_the_uncaught_error() {
     assert_eq!(
         run["error"]["message"],
         format!(
-            "TypeError: {MISSING} Provider note: \"Zeta Workspace Search removed this tool on 21 December 2000. Read the plugin's current tool list.\" {AVAILABLE}"
+            "TypeError: {MISSING} Provider note: \"Zeta Workspace Search removed this tool on 21 December 2000. Read the plugin's current tool list.\" {AVAILABLE}\nat line 1: return await tools.zeta_Old_Search({{}});"
         )
     );
     let result = call(
@@ -275,7 +275,9 @@ fn removed_tool_catalog_neither_requests_nor_displays_unsupported_notices() {
     );
     assert_eq!(
         result["structuredContent"]["error"]["message"],
-        format!("TypeError: {MISSING} {AVAILABLE}")
+        format!(
+            "TypeError: {MISSING} {AVAILABLE}\nat line 1: return await tools.zeta_Old_Search({{}});"
+        )
     );
     assert_eq!(
         *rig.core.catalog_arguments.lock().unwrap(),
@@ -302,7 +304,7 @@ fn removed_tool_catalog_finds_a_hyphenated_name_by_its_program_spelling() {
     assert_eq!(
         result["structuredContent"]["error"]["message"],
         format!(
-            "TypeError: {MISSING} Provider note: \"Zeta Workspace Search removed this tool on 21 December 2000. Read the plugin's current tool list.\" {AVAILABLE}"
+            "TypeError: {MISSING} Provider note: \"Zeta Workspace Search removed this tool on 21 December 2000. Read the plugin's current tool list.\" {AVAILABLE}\nat line 1: return await tools.zeta_Old_Search({{}});"
         )
     );
 }

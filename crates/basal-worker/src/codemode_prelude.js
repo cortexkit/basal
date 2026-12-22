@@ -47,14 +47,28 @@
   const regexpTest = RegExp.prototype.test;
   const regexpExec = RegExp.prototype.exec;
   const stringToLowerCase = String.prototype.toLowerCase;
+  const stringStartsWith = String.prototype.startsWith;
   const stringEndsWith = String.prototype.endsWith;
   const stringSlice = String.prototype.slice;
   const stringCodePointAt = String.prototype.codePointAt;
 
-  // QuickJS stores Error.prepareStackTrace and Error.stackTraceLimit in context
-  // state. Rust installed a stack-budget observer before evaluating this file.
-  // Hiding both setters prevents its replacement and keeps CallSites that could
-  // expose private bridge functions out of the script's reach.
+  const errorLines = new WeakMapCtor();
+  let getFileName;
+  let getLineNumber;
+  function recordErrorLine(error, line) { apply(weakSet, errorLines, [error, line]); }
+  {
+    // Capture the engine's getters from a private trace before running any
+    // program. CallSites can contain private functions; only a number survives.
+    const observer = ErrorCtor.prepareStackTrace;
+    ErrorCtor.prepareStackTrace = (_, frames) => {
+      ({ getFileName, getLineNumber } = prototypeOf(frames[0]));
+      return '';
+    };
+    new ErrorCtor();
+    ErrorCtor.prepareStackTrace = observer;
+  }
+  // QuickJS stores these settings in context state. Hiding both setters keeps
+  // the callback private and prevents programs from receiving CallSites.
   for (const key of ['prepareStackTrace', 'stackTraceLimit']) {
     define(ErrorCtor, key, { value: undefined, writable: false, enumerable: false, configurable: false });
   }
@@ -254,6 +268,8 @@
     const best = [];
     for (let i = 0; i < entries.length; i++) {
       const entry = entries[i];
+      // A suffix alone could name a different tool (web_search vs search).
+      if (apply(stringEndsWith, lower, ['_' + entry.lower]) && hostName(lower) !== entry.lower) continue;
       let shared = 0;
       let hasUncommonWord = false;
       for (let j = 0; j < entry.words.length; j++) {
@@ -300,14 +316,20 @@
     return end;
   }
 
+  function hostName(lower) {
+    // These are host-added prefixes, not part of the program's tool name.
+    if (apply(stringStartsWith, lower, ['mcp_']) || apply(stringStartsWith, lower, ['aft_'])) {
+      return apply(stringSlice, lower, [4]);
+    }
+  }
+
   function smallCatalogHint(key) {
-    // Hosts can show renamed tools (such as aft_inspect) even when a program
-    // must use the catalog name. Keep the existing hint for a unique match.
-    const lowerKey = apply(stringToLowerCase, key, []);
+    const lowerKey = hostName(apply(stringToLowerCase, key, []));
+    if (lowerKey === undefined) return '';
     let match = null;
     for (let i = 0; i < lowerToolNames.length; i++) {
       const lowerName = lowerToolNames[i];
-      if (lowerKey === lowerName || apply(stringEndsWith, lowerKey, ['_' + lowerName])) {
+      if (lowerKey === lowerName) {
         if (match !== null) return '';
         match = topToolNames[i];
       }
@@ -477,6 +499,7 @@
   let failureKind = '';
   let failureText = '';
   let failureHostPosition = null;
+  let failureLine = null;
   const errorPrototypes = [Error, EvalError, RangeError, ReferenceError, SyntaxError,
     TypeError, URIError, AggregateError, InternalError].map(ctor => [ctor.prototype, ctor.name]);
   function ownString(object, key) {
@@ -505,6 +528,7 @@
     failureKind = position === undefined ? described[0] : 'host_rejection';
     failureHostPosition = position === undefined ? null : position;
     failureText = described[1];
+    failureLine = apply(weakGet, errorLines, [error]) ?? null;
     state = 2;
   }
   function finish(value) {
@@ -522,6 +546,7 @@
     const promise = new PromiseCtor((resolve) => resolve(main()));
     apply(then, promise, [finish, fail]);
   }
-  function status() { return [state, state === 1 ? resultText : failureKind, failureText, failureHostPosition]; }
-  return { deliver, start, status, roots };
+  function status() { return [state, state === 1 ? resultText : failureKind, failureText, failureHostPosition, failureLine]; }
+  function errorLine(error) { return apply(weakGet, errorLines, [error]); }
+  return { deliver, start, status, recordErrorLine, errorLine, getFileName, getLineNumber, roots };
 })

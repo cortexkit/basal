@@ -25,6 +25,7 @@ use basal_proto::{
     Nondeterminism, PreludeHash, Primitive, Profile, RecordedCall, Settlement,
 };
 use rquickjs::context::{EvalOptions, intrinsic};
+use rquickjs::function::This;
 use rquickjs::{Array, Context, Ctx, Exception, Function, Object, Persistent, Runtime, Value, qjs};
 
 use crate::clock::JsClock;
@@ -86,6 +87,7 @@ const MAX_STACK_BYTES: u64 = 4 * 1024 * 1024;
 const SETUP_STACK_BYTES: usize = 1024 * 1024;
 // Positions cross into JavaScript as numbers, which are exact up to 2^53.
 const MAX_POSITION: u64 = 1 << 53;
+const USER_SOURCE_NAME: &std::ffi::CStr = c"flow.js";
 
 /// A recorded asynchronous outcome waiting to be released.
 #[derive(Debug, Clone, Copy)]
@@ -147,6 +149,33 @@ fn truncate(mut text: String) -> String {
         let end = basal_proto::utf8_prefix(&text, MAX_DETAIL_BYTES).len();
         text.truncate(end);
     }
+    text
+}
+
+fn script_message(mut text: String, source: &str, line: Option<usize>) -> String {
+    let Some(line) = line else {
+        return truncate(text);
+    };
+    // The wrapper starts on the same line as the program; count the same
+    // terminators as JavaScript, treating CRLF as a single terminator.
+    const TERMINATORS: [char; 4] = ['\n', '\r', '\u{2028}', '\u{2029}'];
+    let mut after_cr = false;
+    let mut lines = source.split_inclusive(TERMINATORS).filter(|part| {
+        let second_half = after_cr && *part == "\n";
+        after_cr = part.ends_with('\r');
+        !second_half
+    });
+    let Some(source_line) = line.checked_sub(1).and_then(|index| lines.nth(index)) else {
+        return truncate(text);
+    };
+    let shown: String = source_line
+        .trim_end_matches(TERMINATORS)
+        .chars()
+        .take(160)
+        .collect();
+    let location = format!("\nat line {line}: {shown}");
+    text.truncate(basal_proto::utf8_prefix(&text, MAX_DETAIL_BYTES - location.len()).len());
+    text.push_str(&location);
     text
 }
 
@@ -576,26 +605,71 @@ fn native_bridge<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> rquickjs::Result<O
 struct Hooks {
     deliver: Persistent<Function<'static>>,
     status: Persistent<Function<'static>>,
+    error_line: Option<Persistent<Function<'static>>>,
+    // The engine callback holds only a weak reference to the private hooks.
+    _trace: Option<Rc<RefCell<Option<TraceHooks>>>>,
 }
 
-/// QuickJS builds a backtrace before JavaScript can catch an engine RangeError.
-/// Store a Rust stack-budget observer in Error.prepareStackTrace's context state,
-/// then hide that setter and Error.stackTraceLimit in the prelude. Returning only
-/// a string prevents CallSites from exposing the private native bridge functions.
-fn install_stack_observer<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> rquickjs::Result<()> {
+struct TraceHooks {
+    file_name: Persistent<Function<'static>>,
+    line_number: Persistent<Function<'static>>,
+    record: Persistent<Function<'static>>,
+}
+
+impl TraceHooks {
+    fn record<'js>(&self, error: Value<'js>, sites: Array<'js>) -> rquickjs::Result<()> {
+        let ctx = sites.ctx();
+        let file_name = self.file_name.clone().restore(ctx)?;
+        let line_number = self.line_number.clone().restore(ctx)?;
+        for frame in sites.iter::<Value>() {
+            let frame = frame?;
+            let file: Option<String> = file_name.call((This(frame.clone()),))?;
+            if file.as_deref().map(str::as_bytes) == Some(USER_SOURCE_NAME.to_bytes()) {
+                let line: Option<usize> = line_number.call((This(frame),))?;
+                if let Some(line) = line.filter(|&line| line > 0) {
+                    self.record
+                        .clone()
+                        .restore(ctx)?
+                        .call::<_, ()>((error, line))?;
+                }
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// QuickJS calls this before a program can catch stack exhaustion. Keep that
+/// check native at the stack limit, and never expose the engine's CallSites.
+fn install_stack_observer<'js>(
+    ctx: &Ctx<'js>,
+    shared: &Rc<Shared>,
+    trace: &Rc<RefCell<Option<TraceHooks>>>,
+) -> rquickjs::Result<()> {
     let error: Object = ctx.globals().get("Error")?;
-    error.set("stackTraceLimit", 0)?;
+    error.set("stackTraceLimit", 16)?;
     let shared = shared.clone();
+    let trace = Rc::downgrade(trace);
     error.set(
         "prepareStackTrace",
         Function::new(
             ctx.clone(),
-            move |error: Value<'js>, _sites: Value<'js>| -> String {
+            move |error: Value<'js>, sites: Value<'js>| -> String {
                 if matches!(
-                    classify_exception(error),
+                    classify_exception(error.clone()),
                     ActivationResult::BudgetExhausted(BudgetKind::Stack)
                 ) {
                     shared.stack_exhausted.set(true);
+                } else if let (Some(trace), Some(sites)) = (trace.upgrade(), sites.into_array())
+                    && let Ok(trace) = trace.try_borrow()
+                    && let Some(trace) = trace.as_ref()
+                    && matches!(
+                        trace.record(error, sites.clone()),
+                        Err(rquickjs::Error::Exception)
+                    )
+                {
+                    // A location is optional; the formatter must not throw.
+                    sites.ctx().catch();
                 }
                 String::new()
             },
@@ -610,6 +684,7 @@ enum ScriptState {
         kind: String,
         text: String,
         host_position: Option<u64>,
+        line: Option<usize>,
     },
 }
 
@@ -703,7 +778,7 @@ fn compile_only<'js>(ctx: &Ctx<'js>, source: &std::ffi::CStr) -> rquickjs::Resul
             ctx.as_raw().as_ptr(),
             source.as_ptr(),
             source.to_bytes().len() as _,
-            c"flow.js".as_ptr(),
+            USER_SOURCE_NAME.as_ptr(),
             (qjs::JS_EVAL_TYPE_GLOBAL | strict | qjs::JS_EVAL_FLAG_COMPILE_ONLY) as i32,
         );
         if raw.tag == qjs::JS_TAG_EXCEPTION as i64 {
@@ -749,7 +824,7 @@ fn compile_user_source<'js>(
 
 type Rejections = Rc<RefCell<Vec<(Persistent<Value<'static>>, String)>>>;
 
-struct Activation {
+struct Activation<'a> {
     // Field order is drop order: persistent handles must be released before
     // the context, and the context before the runtime.
     hooks: Option<Hooks>,
@@ -757,11 +832,12 @@ struct Activation {
     ctx: Context,
     rt: Runtime,
     shared: Rc<Shared>,
+    script: &'a str,
     #[cfg(test)]
     expose_raw_bridge: bool,
 }
 
-impl Drop for Activation {
+impl Drop for Activation<'_> {
     fn drop(&mut self) {
         self.rt.set_host_promise_rejection_tracker(None);
         self.rejections.borrow_mut().clear();
@@ -908,6 +984,7 @@ fn run(
         ctx,
         rt,
         shared,
+        script: &request.script,
         #[cfg(test)]
         expose_raw_bridge,
     };
@@ -1017,7 +1094,7 @@ fn plan(
     })
 }
 
-impl Activation {
+impl Activation<'_> {
     /// The result for an engine error, preferring the reason the activation
     /// was stopped over the exception that stopping it produced.
     fn engine_error(&self, error: rquickjs::Error) -> ActivationResult {
@@ -1034,7 +1111,29 @@ impl Activation {
             return ActivationResult::BudgetExhausted(BudgetKind::Memory);
         }
         match error {
-            rquickjs::Error::Exception => self.ctx.with(|ctx| classify_exception(ctx.catch())),
+            rquickjs::Error::Exception => self.ctx.with(|ctx| {
+                let error = ctx.catch();
+                let line = self.hooks.as_ref().and_then(|hooks| {
+                    let line = hooks.error_line.clone()?.restore(&ctx).ok()?;
+                    match line.call::<_, Option<usize>>((error.clone(),)) {
+                        Ok(line) => line,
+                        Err(error) => {
+                            if error.is_exception() {
+                                ctx.catch();
+                            }
+                            None
+                        }
+                    }
+                });
+                match classify_exception(error) {
+                    ActivationResult::Failed(Failure::Script { message }) => {
+                        failed(Failure::Script {
+                            message: script_message(message, self.script, line),
+                        })
+                    }
+                    other => other,
+                }
+            }),
             rquickjs::Error::Allocation => ActivationResult::BudgetExhausted(BudgetKind::Memory),
             other => failed(Failure::Engine {
                 detail: truncate(other.to_string()),
@@ -1088,8 +1187,9 @@ impl Activation {
                     ctx.globals().set("__rawBridge", native.clone())?;
                 }
                 let mut options = EvalOptions::default();
+                let trace = Rc::new(RefCell::new(None));
                 let hooks: Object = if codemode {
-                    install_stack_observer(&ctx, &shared)?;
+                    install_stack_observer(&ctx, &shared, &trace)?;
                     options.filename = Some("codemode_prelude.js".into());
                     let prelude: Function = ctx.eval_with_options(CODEMODE_PRELUDE, options)?;
                     let names = Array::new(ctx.clone())?;
@@ -1112,11 +1212,28 @@ impl Activation {
                 let start: Function = hooks.get("start")?;
                 let status: Function = hooks.get("status")?;
                 let roots: Vec<Value> = hooks.get("roots")?;
+                let error_line = if codemode {
+                    let save = |name| {
+                        hooks
+                            .get::<_, Function>(name)
+                            .map(|f| Persistent::save(&ctx, f))
+                    };
+                    *trace.borrow_mut() = Some(TraceHooks {
+                        file_name: save("getFileName")?,
+                        line_number: save("getLineNumber")?,
+                        record: save("recordErrorLine")?,
+                    });
+                    Some(save("errorLine")?)
+                } else {
+                    None
+                };
                 harden(&ctx, roots)?;
                 Ok((
                     Hooks {
                         deliver: Persistent::save(&ctx, deliver),
                         status: Persistent::save(&ctx, status),
+                        error_line,
+                        _trace: codemode.then_some(trace),
                     },
                     Persistent::save(&ctx, start),
                 ))
@@ -1242,6 +1359,7 @@ impl Activation {
             let first: String = reply.get(1)?;
             let second: String = reply.get(2)?;
             let host_position: Option<u64> = reply.get(3)?;
+            let line: Option<usize> = reply.get(4)?;
             Ok(match state {
                 0 => ScriptState::Pending,
                 1 => ScriptState::Fulfilled(first),
@@ -1249,6 +1367,7 @@ impl Activation {
                     kind: first,
                     text: second,
                     host_position,
+                    line,
                 },
             })
         })
@@ -1338,6 +1457,7 @@ impl Activation {
                     kind,
                     text,
                     host_position,
+                    line,
                 } if outstanding.is_empty() => {
                     if self.shared.memory_exhausted.get() {
                         return Ok(ActivationResult::BudgetExhausted(BudgetKind::Memory));
@@ -1354,7 +1474,7 @@ impl Activation {
                             })
                         }
                         _ => failed(Failure::Script {
-                            message: truncate(text),
+                            message: script_message(text, self.script, line),
                         }),
                     });
                 }

@@ -1,6 +1,50 @@
 use super::*;
 
 #[test]
+fn limits_diagnostics_name_values_and_advertised_bounds() {
+    for (field, maximum) in [
+        ("wall_ms", 1_800_000),
+        ("tool_calls", 200),
+        ("output_bytes", 65_536),
+    ] {
+        for value in [json!(0), json!(maximum + 1), json!("1"), json!(1.5)] {
+            let refusal = limits(Some(&json!({field: value}))).unwrap_err();
+            assert_eq!(refusal.code, "invalid_limits");
+            assert_eq!(
+                refusal.message,
+                format!(
+                    "limits.{field} is {value}; it must be a whole number from 1 to {maximum}."
+                )
+            );
+        }
+        let schema = &limits_schema()["properties"][field];
+        assert_eq!(schema["minimum"], 1);
+        assert_eq!(schema["maximum"], maximum);
+    }
+    for value in [json!(-0.01), json!(0.51), json!(true)] {
+        let refusal = limits(Some(&json!({"model_cost_usd":value}))).unwrap_err();
+        assert_eq!(refusal.code, "invalid_limits");
+        assert_eq!(
+            refusal.message,
+            format!("limits.model_cost_usd is {value}; it must be a number from 0 to 0.5.")
+        );
+    }
+    assert_eq!(
+        limits_schema()["properties"]["model_cost_usd"]["maximum"],
+        0.5
+    );
+    let refusal = limits(Some(&json!({"timeout_ms":"unknown"}))).unwrap_err();
+    assert_eq!(refusal.code, "invalid_limits");
+    assert_eq!(
+        refusal.message,
+        "limits.timeout_ms is not a limit. Limits are wall_ms, tool_calls, output_bytes and model_cost_usd."
+    );
+    let refusal = limits(Some(&json!([1]))).unwrap_err();
+    assert_eq!(refusal.code, "invalid_limits");
+    assert_eq!(refusal.message, "limits is [1]; it must be an object.");
+}
+
+#[test]
 fn program_dollar_limits_are_defaulted_lower_only_and_nonnegative() {
     assert_eq!(limits(None).unwrap().model_cost_usd, 0.50);
     for amount in [0.0, 0.30, 0.50] {

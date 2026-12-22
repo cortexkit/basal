@@ -13,7 +13,7 @@ use basal_proto::{MAX_NAME_BYTES, MAX_SCRIPT_BYTES};
 use cortexkit_role_llm_runner::tool_routes::{ToolRoute, ToolRoutes};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use subc_protocol::Principal;
 
 use super::abilities::{self, AbilityNames};
@@ -27,6 +27,24 @@ use crate::store::Store;
 pub const MAX_DESCRIPTION_BYTES: usize = 1_024;
 pub const MAX_AGENT_RUNS: u64 = 2;
 pub const MAX_BASAL_RUNS: u64 = 16;
+
+const MIN_INTEGER_LIMIT: i64 = 1;
+const MAX_WALL_MS: i64 = basal_host::run_scope::WALL_MS;
+const MAX_TOOL_CALLS: i64 = 200;
+const MAX_OUTPUT_BYTES: i64 = 65_536;
+const MIN_MODEL_COST_USD: i64 = 0;
+const MAX_MODEL_COST_USD: f64 = crate::classify_cost::DEFAULT_USD;
+
+/// Codemode's advertised limits, using the same bounds as admission.
+pub fn limits_schema() -> Value {
+    let integer = |maximum| json!({"type":"integer","minimum":MIN_INTEGER_LIMIT,"maximum":maximum});
+    json!({"type":"object","properties":{
+        "wall_ms":integer(MAX_WALL_MS),
+        "tool_calls":integer(MAX_TOOL_CALLS),
+        "output_bytes":integer(MAX_OUTPUT_BYTES),
+        "model_cost_usd":{"type":"number","minimum":MIN_MODEL_COST_USD,"maximum":MAX_MODEL_COST_USD}
+    },"additionalProperties":false})
+}
 
 /// The admission caller's operating system. Scope and budget checks are the
 /// same on every supported platform; worker confinement is checked at launch.
@@ -60,15 +78,15 @@ pub struct Limits {
 }
 
 fn default_model_cost() -> f64 {
-    crate::classify_cost::DEFAULT_USD
+    MAX_MODEL_COST_USD
 }
 
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            wall_ms: Some(basal_host::run_scope::WALL_MS),
-            tool_calls: 200,
-            output_bytes: 65_536,
+            wall_ms: Some(MAX_WALL_MS),
+            tool_calls: MAX_TOOL_CALLS as u64,
+            output_bytes: MAX_OUTPUT_BYTES as u64,
             model_cost_usd: default_model_cost(),
         }
     }
@@ -567,22 +585,53 @@ fn limits(value: Option<&Value>) -> Checked<Limits> {
     let Some(value) = value else {
         return Ok(limits);
     };
-    let invalid = || Refusal::new("invalid_limits", "invalid codemode limits");
-    let fields = value.as_object().ok_or_else(invalid)?;
+    let invalid = |message| Refusal::new("invalid_limits", message);
+    let shown = |value: &Value| {
+        let text = value.to_string();
+        let prefix = basal_proto::utf8_prefix(&text, 160);
+        if prefix.len() == text.len() {
+            text
+        } else {
+            format!("{prefix}…")
+        }
+    };
+    let fields = value
+        .as_object()
+        .ok_or_else(|| invalid(format!("limits is {}; it must be an object.", shown(value))))?;
     for (key, value) in fields {
         if key == "model_cost_usd" {
             limits.model_cost_usd = value
                 .as_f64()
-                .filter(|n| n.is_finite() && *n >= 0.0 && *n <= default_model_cost())
-                .ok_or_else(invalid)?;
+                .filter(|n| (MIN_MODEL_COST_USD as f64..=MAX_MODEL_COST_USD).contains(n))
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "limits.{key} is {}; it must be a number from {MIN_MODEL_COST_USD} to {MAX_MODEL_COST_USD}.",
+                        shown(value)
+                    ))
+                })?;
             continue;
         }
-        let n = value.as_i64().filter(|n| *n >= 1).ok_or_else(invalid)?;
+        let integer = |maximum| {
+            value
+                .as_i64()
+                .filter(|n| (MIN_INTEGER_LIMIT..=maximum).contains(n))
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "limits.{key} is {}; it must be a whole number from {MIN_INTEGER_LIMIT} to {maximum}.",
+                        shown(value)
+                    ))
+                })
+        };
         match key.as_str() {
-            "wall_ms" if n <= basal_host::run_scope::WALL_MS => limits.wall_ms = Some(n),
-            "tool_calls" if n <= 200 => limits.tool_calls = n as u64,
-            "output_bytes" if n <= 65_536 => limits.output_bytes = n as u64,
-            _ => return Err(invalid()),
+            "wall_ms" => limits.wall_ms = Some(integer(MAX_WALL_MS)?),
+            "tool_calls" => limits.tool_calls = integer(MAX_TOOL_CALLS)? as u64,
+            "output_bytes" => limits.output_bytes = integer(MAX_OUTPUT_BYTES)? as u64,
+            _ => {
+                let key: String = key.chars().take(128).flat_map(char::escape_debug).collect();
+                return Err(invalid(format!(
+                    "limits.{key} is not a limit. Limits are wall_ms, tool_calls, output_bytes and model_cost_usd."
+                )));
+            }
         }
     }
     Ok(limits)
