@@ -4,7 +4,7 @@
   "version": 6,
   "title": "Watch a Git repository",
   "purpose": "Wake a Fonso once when a Git ref exists or a new commit subject matches text.",
-  "explanation": "Wakes a Fonso once when a branch or tag appears in a Git repository, or when a matching new commit lands. It checks one repository under ~/Work at the interval the Fonso chose, using only Git reads. The first check records the current commit, so older history never counts. When the condition is met, it sends the Fonso its note, marks its board wait on this watch as met, and ends. If the history is rewritten, can't be read, or grows by more than 500 commits between checks, it wakes the Fonso to say the watch stopped, and ends. It changes nothing in the repository and nothing else on any board.",
+  "explanation": "Wakes a Fonso once when a branch or tag appears in a Git repository, or when a matching new commit lands. It checks one repository under ~/Work at the interval the Fonso chose, using only Git reads. The first check records the current commit, so older history never counts. When the condition is met, it sends the Fonso its note, marks its board wait on this watch as met, and ends. If the history is rewritten, can't be read, or grows by 500 commits or more between checks, it wakes the Fonso to say the watch stopped, and ends. It changes nothing in the repository and nothing else on any board.",
   "changes": "A clearer name and description. How it runs doesn't change.",
   "display": {
     "icon": "git-commit-horizontal",
