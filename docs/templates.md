@@ -31,7 +31,7 @@ registered and approved, the agent creates an instance:
 ```json
 {
   "template": "github-repo-events",
-  "version": 3,
+  "version": 4,
   "params": { "repo": "owner/name" },
   "expires_in": "365d"
 }
@@ -57,7 +57,7 @@ is registered and approved, an agent creates an instance for its repository:
 ```json
 {
   "template": "review-findings",
-  "version": 1,
+  "version": 3,
   "params": { "repo": "owner/name" },
   "expires_in": "365d"
 }
@@ -213,7 +213,7 @@ Add `"on_create": true` to a template's `trigger` alongside its events or schedu
 
 Basal admits this run in the same transaction as the new or reopened instance and its `flow_instance_created` event. If an admission gate refuses it, the instance is not created or reopened and `flow.instantiate` returns `on_create_not_admitted` with the reason. Repeating or extending a live instance does not start another creation run. A creation run does not consume a one-shot schedule or end its instance by itself.
 
-For example, `watch-github` v6 uses the creation run to ask Plexus to watch one public GitHub item outside the fleet. A successful registration is silent; a failed registration wakes the creating agent, resolves the wait as failed, and ends the instance. Outside watches can start with at most 30 days to expiry. Extending a live template instance does not extend its existing watch in Plexus. The operator must [approve the v6 package version](packages.md#packageregister) separately before agents can create v6 instances.
+For example, `watch-github` v8 uses the creation run to ask Plexus to watch one public GitHub item outside the fleet. A successful registration is silent; a failed registration wakes the creating agent, resolves the wait as failed, and ends the instance. Outside watches can start with at most 30 days to expiry. Extending a live template instance does not extend its existing watch in Plexus. The operator must [approve the v8 package version](packages.md#packageregister) separately before agents can create v8 instances.
 
 ## Instances
 

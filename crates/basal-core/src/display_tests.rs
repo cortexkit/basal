@@ -581,7 +581,7 @@ fn shipped_templates_name_their_copies() {
             include_str!("../../../templates/board-tidy/manifest.json"),
             json!({}),
             Some("MC"),
-            Some("Tidy MC's board"),
+            Some("Board reminders for MC"),
         ),
         (
             "board-tidy",
