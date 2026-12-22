@@ -121,6 +121,8 @@ jobs:
       LINUX_RUST_TARGET: ${{ startsWith(matrix.target, 'linux-') && matrix.rust_target || '' }}
       RELEASE_DIR: ${{ startsWith(matrix.target, 'linux-') && format('target/{0}/release', matrix.rust_target) || 'target/release' }}
       RELEASE_NOTICES: target/release-notices
+      NOTICES_RUST_TARGET: ${{ startsWith(matrix.target, 'linux-') && format('{0}.2.28', matrix.rust_target) || matrix.rust_target }}
+      NOTICES_LINKER: ${{ startsWith(matrix.target, 'linux-') && 'zig' || '' }}
     defaults:
       run:
         shell: bash
@@ -170,13 +172,15 @@ jobs:
         if: runner.os == 'Linux'
         run: python script/release/assets.py check-glibc "$RELEASE_DIR/ck-basal" "$RELEASE_DIR/ck-basal-worker"
 
-      # Use the active build toolchain and Cargo defaults. The Linux .2.28
-      # suffix is a Zig linker setting, not part of the Rust target triple.
+      # Use the active build toolchain and Cargo defaults. The glibc suffix
+      # lets the action identify which startup code Zig links into Linux builds.
       - name: Generate ck-basal third-party notices
-        uses: &third-party-notices cortexkit/commons/.github/actions/third-party-notices@1ea438a063c3b98a566cbf6f8e8b99b2ae873d2e
+        uses: &third-party-notices cortexkit/commons/.github/actions/third-party-notices@f2b7e501a87a7f6d119086b331c7743406807ded
         with:
           manifest-paths: crates/basal-module/Cargo.toml
-          target: ${{ matrix.rust_target }}
+          target: ${{ env.NOTICES_RUST_TARGET }}
+          linker: ${{ env.NOTICES_LINKER }}
+          repository: https://github.com/cortexkit/basal
           program-name: ck-basal
           output: ${{ env.RELEASE_NOTICES }}/ck-basal/THIRD-PARTY-NOTICES.md
 
@@ -184,7 +188,9 @@ jobs:
         uses: *third-party-notices
         with:
           manifest-paths: crates/basal-worker/Cargo.toml
-          target: ${{ matrix.rust_target }}
+          target: ${{ env.NOTICES_RUST_TARGET }}
+          linker: ${{ env.NOTICES_LINKER }}
+          repository: https://github.com/cortexkit/basal
           program-name: ck-basal-worker
           output: ${{ env.RELEASE_NOTICES }}/ck-basal-worker/THIRD-PARTY-NOTICES.md
 
@@ -244,7 +250,9 @@ jobs:
         with:
           mode: check
           manifest-paths: crates/basal-module/Cargo.toml
-          target: ${{ matrix.rust_target }}
+          target: ${{ env.NOTICES_RUST_TARGET }}
+          linker: ${{ env.NOTICES_LINKER }}
+          repository: https://github.com/cortexkit/basal
           program-name: ck-basal
           archive: target/release-assets/ck-basal-${{ matrix.target }}.zip
 
@@ -253,7 +261,9 @@ jobs:
         with:
           mode: check
           manifest-paths: crates/basal-worker/Cargo.toml
-          target: ${{ matrix.rust_target }}
+          target: ${{ env.NOTICES_RUST_TARGET }}
+          linker: ${{ env.NOTICES_LINKER }}
+          repository: https://github.com/cortexkit/basal
           program-name: ck-basal-worker
           archive: target/release-assets/ck-basal-worker-${{ matrix.target }}.zip
 

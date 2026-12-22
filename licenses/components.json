@@ -14,13 +14,6 @@
     "text_file": "jiff-tzdb.txt"
   },
   {
-    "name": "QuickJS-NG (vendored by rquickjs-sys)",
-    "version": "0.16.2",
-    "license": "MIT",
-    "source": "https://github.com/quickjs-ng/quickjs/tree/0fdea21ff1090084e91dad812b343d92e79ba9d9",
-    "text_file": "quickjs-ng.txt"
-  },
-  {
     "name": "Unicode Character Database tables in QuickJS-NG",
     "version": "17.0.0",
     "license": "Unicode-3.0",
