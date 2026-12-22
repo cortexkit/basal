@@ -91,9 +91,7 @@ fn runs(manifest: &Value, facts: &FlowCardFacts, catalog: &[Value]) -> String {
             "{events}, and {} as a backup",
             words::schedule(schedule, false)
         ))),
-        (Some(schedule), true) => {
-            parts.push(words::schedule(schedule, true).replace("each agent", "each Fonso"));
-        }
+        (Some(schedule), true) => parts.push(words::schedule(schedule, true)),
         (None, false) => parts.push(words::capitalized(events)),
         (None, true) => {}
     }
@@ -475,7 +473,7 @@ mod tests {
         assert_eq!(
             view["can_change"],
             json!([
-                "Board writes: This agent, lane Reviews",
+                "Board writes: This Fonso, lane Reviews",
                 "Files under /work/output",
                 "Resolves board waits",
                 "Web requests to the host it is set up with (POST)"

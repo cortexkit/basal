@@ -383,7 +383,7 @@ fn catalog_flow_view_extra_access_and_template_real_handler_samples() {
     assert_eq!(
         flow["can_change"],
         json!([
-            "Board writes: This agent, lane Reviews",
+            "Board writes: This Fonso, lane Reviews",
             "Web requests to example.com (POST)"
         ])
     );
@@ -421,7 +421,7 @@ fn catalog_flow_view_extra_access_and_template_real_handler_samples() {
     );
     assert_eq!(
         flow["can_change"],
-        json!(["Board writes: This agent, lane Watches"])
+        json!(["Board writes: This Fonso, lane Watches"])
     );
     assert_eq!(
         flow["extra"],

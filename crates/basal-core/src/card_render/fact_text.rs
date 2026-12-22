@@ -10,8 +10,8 @@ use serde_json::Value;
 /// Names the agent a grant points at, in words the operator recognises.
 pub(super) fn agent(raw: &str) -> String {
     match raw {
-        "$self" => "this agent".into(),
-        "$audience" => "an agent in that audience, chosen per write".into(),
+        "$self" => "this Fonso".into(),
+        "$audience" => "a Fonso in that audience, chosen per write".into(),
         other => other.into(),
     }
 }
@@ -25,10 +25,10 @@ pub(super) fn capitalize(text: &str) -> String {
     }
 }
 
-/// Upper-cases a leading "this agent" or "an agent" phrase, and leaves a
+/// Upper-cases a leading "this Fonso" or "a Fonso" phrase, and leaves a
 /// value that starts with an agent id as written, since ids are case-sensitive.
 fn capitalize_phrase(text: &str) -> String {
-    if text.starts_with("this agent") || text.starts_with("an agent") {
+    if text.starts_with("this Fonso") || text.starts_with("a Fonso") {
         capitalize(text)
     } else {
         text.into()
@@ -79,7 +79,7 @@ pub(super) fn digests(sinks: Option<&Value>) -> Option<String> {
         .iter()
         .filter(|sink| sink["kind"] != "wait" && sink["kind"] != "room")
         .map(|sink| {
-            let who = agent(sink["agent"].as_str().unwrap_or("an unnamed agent"));
+            let who = agent(sink["agent"].as_str().unwrap_or("an unnamed Fonso"));
             let delivery = match sink["digest_max"].as_str() {
                 Some("wake") => "may wake it".to_string(),
                 Some("piggyback") => "delivered with its next turn".to_string(),
@@ -112,20 +112,26 @@ pub(super) fn board_reads(manifest: &Value) -> Option<String> {
         .iter()
         .filter_map(Value::as_str)
         .map(|target| match target {
-            "$self" => "this Fonso",
+            "$self" => ("this Fonso", false),
             "$audience" => match audience["kind"].as_str() {
-                Some("agent") if audience["id"] == "$self" => "this Fonso",
-                Some("agent") => audience["id"].as_str().unwrap_or("the Fonso it runs for"),
-                Some("global") => "any Fonso in any workspace, chosen on each read",
-                _ => "any Fonso in its audience, chosen on each read",
+                Some("agent") if audience["id"] == "$self" => ("this Fonso", false),
+                Some("agent") => (
+                    audience["id"].as_str().unwrap_or("the Fonso it runs for"),
+                    false,
+                ),
+                Some("global") => ("any Fonso in any workspace, chosen on each read", true),
+                _ => ("any Fonso in its audience, chosen on each read", true),
             },
-            named => named,
+            named => (named, false),
         })
         .collect::<Vec<_>>();
     match names.as_slice() {
         [] => None,
-        ["this Fonso"] => Some("This Fonso's board".into()),
-        _ => Some(format!("Boards of {}", names.join(", "))),
+        [(name, false)] => Some(format!("What's on {name}'s board")),
+        _ => {
+            let boards = names.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+            Some(format!("Boards of {}", boards.join(", ")))
+        }
     }
 }
 
@@ -135,7 +141,7 @@ pub(super) fn claims(claims: Option<&Value>) -> Option<String> {
         .as_array()?
         .iter()
         .map(|claim| {
-            let who = agent(claim["agent"].as_str().unwrap_or("an unnamed agent"));
+            let who = agent(claim["agent"].as_str().unwrap_or("an unnamed Fonso"));
             match claim["source_kind"].as_str() {
                 Some("idleness") => format!("{who}, when it is idle"),
                 Some(kind) => format!("{who}, {kind}"),
@@ -150,22 +156,33 @@ pub(super) fn claims(claims: Option<&Value>) -> Option<String> {
 pub(super) fn facts_access(facts: Option<&Value>) -> Option<String> {
     let facts = facts?;
     let targets = facts.get("targets")?;
+    let with_text = facts["text"].as_bool() == Some(true);
     if targets
         .as_array()
         .is_some_and(|targets| targets.iter().any(|target| target == "$audience"))
     {
-        return Some("Facts for every agent (global audience); private text is not granted".into());
+        if with_text {
+            // A global facts grant cannot include private text.
+            return Some(
+                "Facts for every Fonso (global audience); private text is not granted".into(),
+            );
+        }
+        return Some("How busy every Fonso is (global audience): its status, model and chat, and counts of its work, questions and messages. It can't see what they say.".into());
     }
     let names = agents_of(targets);
-    if names.is_empty() {
-        return None;
+    let (last, rest) = names.split_last()?;
+    if with_text {
+        return Some(format!("Facts and private text for {}", names.join(", ")));
     }
-    let names = names.join(", ");
-    Some(if facts["text"].as_bool() == Some(true) {
-        format!("Facts and private text for {names}")
-    } else {
-        format!("Facts for {names}; private text is not granted")
-    })
+    if rest.is_empty() {
+        return Some(format!(
+            "How busy {last} is: its status, model and chat, and counts of its work, questions and messages. It can't see what they say."
+        ));
+    }
+    let first = rest.join(", ");
+    Some(format!(
+        "How busy {first} and {last} are: their status, model and chat, and counts of their work, questions and messages. It can't see what they say."
+    ))
 }
 
 /// `board`: which board lanes the flow may post to.
@@ -174,7 +191,7 @@ pub(super) fn board(lanes: Option<&Value>) -> Option<String> {
         .as_array()?
         .iter()
         .map(|lane| {
-            let who = agent(lane["agent"].as_str().unwrap_or("an unnamed agent"));
+            let who = agent(lane["agent"].as_str().unwrap_or("an unnamed Fonso"));
             match lane["title"].as_str() {
                 Some(title) => format!("{who}, lane {title}"),
                 None => who,

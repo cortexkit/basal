@@ -22,7 +22,7 @@ pub(super) fn manifest_facts(
         let name = flow.and_then(|details| details.audience_name);
         let text = match audience {
             Audience::Global {} => {
-                "every agent in every workspace (global); only with your explicit approval".into()
+                "every Fonso in every workspace (global); only with your explicit approval".into()
             }
             Audience::Workspace { id } => {
                 let name = name.unwrap_or(&id);
@@ -31,11 +31,11 @@ pub(super) fn manifest_facts(
                 } else {
                     ""
                 };
-                format!("every agent in workspace {name}{suffix}")
+                format!("every Fonso in workspace {name}{suffix}")
             }
             Audience::Agent { id } => match catalog_self_audience {
                 Some(audience) if id == "$self" => audience.to_owned(),
-                _ => format!("agent {}", name.unwrap_or(&id)),
+                _ => format!("Fonso {}", name.unwrap_or(&id)),
             },
         };
         push(&mut facts, "Audience", text);
@@ -55,7 +55,7 @@ pub(super) fn manifest_facts(
         if !delegates.is_empty() {
             push(
                 &mut facts,
-                "Can act as each agent in the audience for",
+                "Can act as each Fonso in the audience for",
                 delegates.join(", "),
             );
         }
@@ -63,7 +63,7 @@ pub(super) fn manifest_facts(
         push(
             &mut facts,
             "Acts for at most",
-            format!("{max_targets} agents per run"),
+            format!("{max_targets} Fonsos per run"),
         );
     }
     push(
@@ -190,7 +190,7 @@ pub(super) fn package_runs_as(facts: &mut Vec<Fact>, catalog_install: bool) {
     let value = if catalog_install {
         "nothing runs until you turn it on for a Fonso"
     } else {
-        "This flow runs as each agent whose persona lists it. Agent-scoped grants apply to this agent's own data only."
+        "This flow runs as each Fonso whose persona lists it. Fonso-scoped grants apply to this Fonso's own data only."
     };
     push(facts, "Runs as", value.to_owned());
 }
