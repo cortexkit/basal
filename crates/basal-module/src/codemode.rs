@@ -9,9 +9,11 @@ use std::time::Duration;
 use basal_core::channel::{ChannelError, WorkerChannel, WorkerSource};
 use basal_core::codemode::admission::{self, Admission};
 use basal_core::codemode::supervisor::{Hold, Supervisor};
+use basal_core::codemode::{READ_ON, RESULT_NOT_KEPT};
 use basal_core::{Clock, CoreError, Store};
 use basal_host::Host;
 use cortexkit_role_tool_provider::call::ToolCallRequest;
+use cortexkit_role_tool_provider::result::MAX_MODEL_VISIBLE_BYTES;
 use cortexkit_role_tool_provider::{call, late_results, ops::TOOL_STOP_SESSION, withdraw};
 use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
@@ -20,7 +22,11 @@ use subc_protocol::ErrorBody;
 use crate::pool::{Binding, Pool};
 
 mod admission_wait;
+mod large_result;
 mod stop_session;
+
+use large_result::Room;
+pub(crate) use large_result::is_read;
 
 fn storage(error: CoreError) -> ErrorBody {
     ErrorBody::new("storage_unavailable", error.to_string())
@@ -218,44 +224,9 @@ impl Codemode {
         request: &ToolCallRequest,
         cancelled: impl Fn() -> bool,
     ) -> Result<Invocation, ErrorBody> {
-        let pin = call::check_call(request)?;
-        if let Some(pin) = pin {
-            let current = crate::tool::catalog_tool();
-            if pin.schema_digest != current.schema_digest
-                && !crate::schema_history::CODEMODE.contains(&pin.schema_digest)
-            {
-                return Err(ErrorBody::new("tool_schema_changed","codemode input schema changed")
-                    .with_detail(json!({"tool":"codemode","expected":pin.schema_digest,"current":current.schema_digest})));
-            }
-            if pin.semantics != current.semantics {
-                return Err(ErrorBody::new("tool_semantics_changed","codemode semantics changed")
-                    .with_detail(json!({"tool":"codemode","expected":pin.semantics,"current":current.semantics})));
-            }
-        }
+        let read_on = check_pin(request)?;
         let carrier = crate::tool::principal(&context.principal)?;
-        let Some(scope) = &context.scope else {
-            return Err(ErrorBody::new("no_scope", "codemode needs an agent scope"));
-        };
-        if scope.attributes.run_id.is_some() {
-            return Err(ErrorBody::new(
-                "scope_mismatch",
-                "codemode cannot recurse from a run scope",
-            ));
-        }
-        // A head runs programs as itself. A worker session (a mason, or a
-        // sidekick session working for a head or a mason) runs them as a
-        // worker run: core decides whether the worker may, and which head the
-        // run works for, and basal never acts as that head.
-        let caller = match crate::caller::from_route(Some(&context.principal), Some(scope)) {
-            crate::caller::Caller::Agent { agent_id, .. } => Some(agent_id),
-            _ if crate::caller::worker_scope(scope).is_some() => None,
-            _ => {
-                return Err(ErrorBody::new(
-                    "scope_mismatch",
-                    "the stamp does not identify a core-owned agent or worker",
-                ));
-            }
-        };
+        let (scope, caller) = runner(context)?;
         let id = match (&request.call_key, &caller) {
             (Some(key), Some(agent_id)) => run_id(agent_id, key),
             (Some(key), None) => worker_run_id(&scope.scope_ref, key),
@@ -324,6 +295,7 @@ impl Codemode {
                 record_scope: &record_scope,
                 custodian: &custodian,
                 bind_identity: &context.bind_identity,
+                read_on,
                 cancelled: &cancelled_before_insert,
             };
             let mut newly_tracked = None;
@@ -632,7 +604,7 @@ impl Codemode {
         late_results::check_since(&self.incarnation, head, request.since.as_ref())?;
         let limit = request.limit.unwrap_or(100).clamp(1, 1000) as usize;
         let since = request.since.map_or(0, |cursor| cursor.seq);
-        let rows = self.store.read(|conn| {
+        let (rows, more) = self.store.read(|conn| {
             let sql_since = sql_integer(since)?;
             let sql_limit = i64::try_from(limit + 1)
                 .map_err(|_| CoreError::Invalid(format!("late result limit {limit} is too large")))?;
@@ -642,13 +614,26 @@ impl Codemode {
                 "SELECT seq, CASE WHEN expired=0 AND settled_at<=?4 THEN {EXPIRED_ENTRY} ELSE entry END
                  FROM codemode_late_results WHERE custodian=?1 AND seq>?2 ORDER BY seq LIMIT ?3",
             ))?;
-            Ok(statement.query_map(rusqlite::params![custodian,sql_since,sql_limit,late_cutoff(&self.clock)],|row| Ok((read_late_sequence(row)?,row.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)
+            let mut rows = statement.query_map(rusqlite::params![custodian,sql_since,sql_limit,late_cutoff(&self.clock)],|row| Ok((read_late_sequence(row)?,row.get::<_,String>(1)?)))?;
+            // One entry can hold a result near the transport bound, so a page
+            // also ends at that size. Its first entry always goes out.
+            let mut page = Vec::new();
+            let mut bytes = 0;
+            while let Some((seq, entry)) = rows.next().transpose()? {
+                bytes += entry.len();
+                if page.len() == limit
+                    || (!page.is_empty()
+                        && bytes > cortexkit_role_tool_provider::result::MAX_RESULT_BYTES)
+                {
+                    return Ok((page, true));
+                }
+                page.push((seq, entry));
+            }
+            Ok((page, false))
         }).map_err(storage)?;
-        let more = rows.len() > limit;
         let mut cursor = since;
         let entries = rows
             .into_iter()
-            .take(limit)
             .map(|(seq, entry)| {
                 cursor = seq;
                 serde_json::from_str::<Value>(&entry).expect("stored late entry")
@@ -680,6 +665,57 @@ impl Codemode {
 
     pub(crate) fn stop(&self) -> Result<(), CoreError> {
         self.supervisor.shutdown()
+    }
+}
+
+/// Checks the definition a `codemode` call is pinned to, and returns whether
+/// that definition has `run_id`. A call without a pin was made from the
+/// current one.
+fn check_pin(request: &ToolCallRequest) -> Result<bool, ErrorBody> {
+    let Some(pin) = call::check_call(request)? else {
+        return Ok(true);
+    };
+    let current = crate::tool::catalog_tool();
+    let is_current = pin.schema_digest == current.schema_digest;
+    if !is_current && !crate::schema_history::CODEMODE.contains(&pin.schema_digest) {
+        return Err(ErrorBody::new("tool_schema_changed","codemode input schema changed")
+            .with_detail(json!({"tool":"codemode","expected":pin.schema_digest,"current":current.schema_digest})));
+    }
+    if pin.semantics != current.semantics {
+        return Err(
+            ErrorBody::new("tool_semantics_changed", "codemode semantics changed").with_detail(
+                json!({"tool":"codemode","expected":pin.semantics,"current":current.semantics}),
+            ),
+        );
+    }
+    Ok(is_current)
+}
+
+/// Who may use `codemode` on this route: its scope, and the agent it is, or
+/// none for a worker session.
+fn runner(
+    context: &crate::tool::Context,
+) -> Result<(&subc_protocol::scope::ScopeStamp, Option<String>), ErrorBody> {
+    let Some(scope) = &context.scope else {
+        return Err(ErrorBody::new("no_scope", "codemode needs an agent scope"));
+    };
+    if scope.attributes.run_id.is_some() {
+        return Err(ErrorBody::new(
+            "scope_mismatch",
+            "codemode cannot recurse from a run scope",
+        ));
+    }
+    // A head runs programs as itself. A worker session (a mason, or a
+    // sidekick session working for a head or a mason) runs them as a
+    // worker run: core decides whether the worker may, and which head the
+    // run works for, and basal never acts as that head.
+    match crate::caller::from_route(Some(&context.principal), Some(scope)) {
+        crate::caller::Caller::Agent { agent_id, .. } => Ok((scope, Some(agent_id))),
+        _ if crate::caller::worker_scope(scope).is_some() => Ok((scope, None)),
+        _ => Err(ErrorBody::new(
+            "scope_mismatch",
+            "the stamp does not identify a core-owned agent or worker",
+        )),
     }
 }
 
@@ -720,26 +756,34 @@ pub fn worker_run_id(scope_ref: &str, key: &str) -> String {
     hash.finalize().to_hex().to_string()
 }
 
-/// Whether the program finished but its return value was over the cap, so
-/// only its head was kept. Such a run is reported as a partial success, not a
-/// failure: its tool calls ran and their effects stand, and a caller that
-/// reads "failed" tends to repeat work that already happened.
+/// Whether the run was stored by a build that failed an oversized return
+/// value and kept only its head. Such a run is reported as a partial success,
+/// not a failure: its tool calls ran and their effects stand, and a caller
+/// that reads "failed" tends to repeat work that already happened.
 fn cut_return(result: &Value) -> bool {
     result["status"] == "failed"
         && result["error"]["code"] == "result_too_large"
         && result.get("value_head").is_some_and(Value::is_string)
 }
 
-fn render_text(result: &mut Value) -> String {
-    let cut = cut_return(result);
-    let status = if cut {
-        "completed, return value cut".to_owned()
-    } else {
-        result["status"]
-            .as_str()
-            .unwrap_or("failed")
-            .replace("budget_exhausted:", "budget_exhausted: ")
-    };
+fn not_kept_warning(result: &Value) -> Option<&Value> {
+    result["warnings"]
+        .as_array()?
+        .iter()
+        .find(|warning| warning["code"] == RESULT_NOT_KEPT)
+}
+
+/// The line saying that the return value was too large to keep, or nothing.
+fn not_kept(result: &Value) -> String {
+    not_kept_warning(result)
+        .and_then(|warning| warning["message"].as_str())
+        .map(|message| format!("{message}\n"))
+        .unwrap_or_default()
+}
+
+/// Leaves out warnings about tools the program never called, and adds what
+/// the run's own fields say.
+fn settle_warnings(result: &mut Value) {
     let calls = result["calls"].as_array().map_or(&[][..], Vec::as_slice);
     let mut warnings = result["warnings"].as_array().cloned().unwrap_or_default();
     // Omitted providers have no known tool names, so their warnings must reach
@@ -762,8 +806,23 @@ fn render_text(result: &mut Value) -> String {
     {
         warnings.push(json!({"code":"calls_unsettled","message":"Some calls have unknown outcomes and may still be running; they were never retried."}));
     }
-    let mut text = BoundedText::default();
-    text.push_fmt(format_args!(
+    result["warnings"] = warnings.into();
+}
+
+/// The text of a settled run within `room`, and whether part of its value or
+/// console output is missing from it.
+fn render_text(id: &str, result: &Value, room: Room) -> (String, bool) {
+    let cut = cut_return(result);
+    let status = if cut {
+        "completed, return value cut".to_owned()
+    } else {
+        result["status"]
+            .as_str()
+            .unwrap_or("failed")
+            .replace("budget_exhausted:", "budget_exhausted: ")
+    };
+    let calls = result["calls"].as_array().map_or(&[][..], Vec::as_slice);
+    let status = format!(
         "{status} · {} ms · {} calls · person wait {} ms\n",
         result["duration_ms"],
         result
@@ -771,66 +830,94 @@ fn render_text(result: &mut Value) -> String {
             .and_then(Value::as_u64)
             .unwrap_or(calls.len() as u64),
         result["person_wait_ms"]
-    ));
+    );
     // Most programs call no model tool, so the budget line shows only once
     // something was charged against it. The structured result always keeps
     // the budget.
-    if let Some(budget) = result
+    let dollars = result
         .get("budgets")
         .and_then(|b| b.get("model_cost_usd"))
         .filter(|budget| budget["spent"].as_f64().is_some_and(|spent| spent != 0.0))
-    {
-        text.push_str(&format!(
-            "Model-call dollars: ${} spent · ${} remaining (limit ${})\n",
-            budget["spent"], budget["remaining"], budget["limit"]
-        ));
-    }
+        .map(|budget| {
+            format!(
+                "Model-call dollars: ${} spent · ${} remaining (limit ${})\n",
+                budget["spent"], budget["remaining"], budget["limit"]
+            )
+        })
+        .unwrap_or_default();
+    // A section that reaches this limit makes the whole text too long, so it
+    // is never shown as if it were complete.
+    let section = || BoundedText::new(MAX_MODEL_VISIBLE_BYTES);
+    let mut error = section();
     if cut {
         // The stored error message points "above" at the call table, which this
         // layout prints below, and the cut marker already gives the sizes.
-        text.push_str(
+        error.push_str(
             "The program finished and its tool calls ran. Its return value was over the 16 KiB limit, so only its start is shown. Return counts, ids or the first items to fit.\n",
         );
-    } else if let Some(error) = result.get("error") {
-        error_text(&mut text, error);
+    } else if let Some(stored) = result.get("error") {
+        error_text(&mut error, stored);
     }
+    let mut value = section();
     if let Some(head) = result.get("value_head").and_then(Value::as_str) {
-        text.push_str("\nReturn value, cut:\n");
-        text.push_str(head);
+        value.push_str("\nReturn value, cut:\n");
+        value.push_str(head);
         if !head.ends_with('\n') {
-            text.push('\n');
+            value.push('\n');
         }
     }
-    if let Some(value) = result.get("value") {
-        return_value_text(&mut text, value);
+    if let Some(stored) = result.get("value") {
+        return_value_text(&mut value, stored);
     }
     // Empty sections are left out rather than printed as bare headings.
-    let output = result["output"].as_str().unwrap_or("");
-    if !output.is_empty() {
-        text.push_str("\nOutput:\n");
-        text.push_str(output);
-        if !output.ends_with('\n') {
-            text.push('\n');
+    let mut output = section();
+    let stored = result["output"].as_str().unwrap_or("");
+    if !stored.is_empty() {
+        output.push_str("\nOutput:\n");
+        output.push_str(stored);
+        if !stored.ends_with('\n') {
+            output.push('\n');
         }
     }
-    call_tables(&mut text, calls);
-    if !warnings.is_empty() {
-        text.push('\n');
-    }
-    for warning in &warnings {
-        if text.full {
+    let mut table = section();
+    call_tables(&mut table, calls);
+    let mut warned = section();
+    let warnings = result["warnings"].as_array().map_or(&[][..], Vec::as_slice);
+    for warning in warnings
+        .iter()
+        // Its message is the line under the status.
+        .filter(|warning| warning["code"] != RESULT_NOT_KEPT)
+    {
+        if warned.full {
             break;
         }
-        text.push_str("Warning: ");
-        if let Some(message) = warning.get("message").and_then(Value::as_str) {
-            text.push_str(message);
-        } else {
-            text.json(warning, false);
+        if warned.text.is_empty() {
+            warned.push('\n');
         }
-        text.push('\n');
+        warned.push_str("Warning: ");
+        if let Some(message) = warning.get("message").and_then(Value::as_str) {
+            warned.push_str(message);
+        } else {
+            warned.json(warning, false);
+        }
+        warned.push('\n');
     }
-    result["warnings"] = warnings.into();
-    text.finish()
+    let sections = large_result::Sections {
+        status,
+        not_kept: not_kept(result),
+        dollars,
+        error: error.text,
+        value: value.text,
+        output: output.text,
+        calls: table.text,
+        warnings: warned.text,
+    };
+    let whole = sections.whole();
+    if room.holds(&whole) {
+        (whole, false)
+    } else {
+        sections.cut(result, id, room)
+    }
 }
 
 fn call_tables(text: &mut BoundedText, calls: &[Value]) {
@@ -937,7 +1024,27 @@ fn error_text(text: &mut BoundedText, error: &Value) {
 
 fn render(id: &str, mut result: Value) -> Value {
     let cut = cut_return(&result);
-    let text = render_text(&mut result);
+    settle_warnings(&mut result);
+    // Decided before the text is laid out, so the note about it has room.
+    let omits_fields = serialized_size(&result) >= MAX_FIELDS_BYTES;
+    let (text, text_is_cut) = if omits_fields {
+        let (mut text, cut) = render_text(id, &result, Room::REPLY.less(STRUCTURED_OMITTED));
+        text.push_str(STRUCTURED_OMITTED);
+        (text, cut)
+    } else {
+        render_text(id, &result, Room::REPLY)
+    };
+    let not_kept_bytes = not_kept_warning(&result).map(|warning| warning["bytes"].clone());
+    if omits_fields {
+        omit_fields(result.as_object_mut().expect("codemode fields"));
+    }
+    result
+        .as_object_mut()
+        .expect("codemode fields")
+        .remove(READ_ON);
+    if let Some(bytes) = &not_kept_bytes {
+        result["value"] = json!({"omitted":true,"original_bytes":bytes});
+    }
     result["run_id"] = id.into();
     result["termination_reason"] = result["status"].clone();
     let code = result["error"]["code"]
@@ -950,12 +1057,13 @@ fn render(id: &str, mut result: Value) -> Value {
     let mut reply = cortexkit_role_tool_provider::result::ToolResult::new(vec![
         cortexkit_role_tool_provider::result::ContentPart::text(text),
     ]);
-    if cut {
-        // structuredContent keeps the stored status and error for readers that
-        // check them; `partial` says the value is a head. The reply itself is
-        // not an error, so callers don't take the run's work as lost.
+    if cut || text_is_cut || not_kept_bytes.is_some() {
         result["partial"] = true.into();
-    } else if let Some(code) = code {
+    }
+    // A run stored as failed for its size keeps that status and error in
+    // structuredContent, for readers that check them. The reply itself is
+    // not an error, so callers don't take the run's work as lost.
+    if !cut && let Some(code) = code {
         let code = if let Some(budget) = code.strip_prefix("budget_exhausted:") {
             result["budget"] = budget.into();
             "budget_exhausted".to_owned()
@@ -964,8 +1072,11 @@ fn render(id: &str, mut result: Value) -> Value {
         };
         reply = reply.with_error(code);
     }
-    reply.structured_content = result.as_object().cloned();
-    bounded_result(reply)
+    let Value::Object(fields) = result else {
+        unreachable!("codemode fields");
+    };
+    reply.structured_content = Some(fields);
+    checked(&reply)
 }
 
 /// What the person is asked to do, by the provider's held reason.
@@ -1007,8 +1118,10 @@ fn running_text(holds: &[Hold]) -> String {
 }
 
 pub(crate) fn running(id: &str, holds: &[Hold], consumer_capabilities: Option<&[String]>) -> Value {
+    // Providers name the reasons, so the text has no bound of its own.
+    let text = large_result::shorten(running_text(holds), Room::REPLY);
     let mut reply = cortexkit_role_tool_provider::result::ToolResult::new(vec![
-        cortexkit_role_tool_provider::result::ContentPart::text(running_text(holds)),
+        cortexkit_role_tool_provider::result::ContentPart::text(text),
     ])
     .with_structured_content(
         json!({"status":"running","run_id":id})
@@ -1031,32 +1144,37 @@ pub(crate) fn running(id: &str, holds: &[Hold], consumer_capabilities: Option<&[
         }
         reply = reply.with_held(held);
     }
-    bounded_result(reply)
+    checked(&reply)
 }
 
 fn serialized_size(value: &impl serde::Serialize) -> usize {
     serde_json::to_vec(value).expect("JSON result").len()
 }
 
-const TEXT_TRUNCATED: &str = "\n[Model text truncated for the 3 MiB result limit.]\n";
 const STRUCTURED_OMITTED: &str = "\nStructured fields were omitted for size.\n";
 
-#[derive(Default)]
+/// The most the structured fields may take, so that the reply stays under the
+/// transport bound beside the longest text. JSON escaping makes a control
+/// character six bytes. The rest is for identity, outcome and omission markers.
+const MAX_FIELDS_BYTES: usize =
+    cortexkit_role_tool_provider::result::MAX_RESULT_BYTES - 6 * MAX_MODEL_VISIBLE_BYTES - 8 * 1024;
+
+/// Text up to `limit` bytes. A full writer stops serde's traversal, so a
+/// value far over the limit is never rendered whole.
 struct BoundedText {
     text: String,
-    escaped: usize,
+    limit: usize,
     full: bool,
 }
 
-fn escaped_bytes(byte: u8) -> usize {
-    match byte {
-        b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 8 | 12 => 2,
-        0..=31 => 6,
-        _ => 1,
-    }
-}
-
 impl BoundedText {
+    fn new(limit: usize) -> Self {
+        Self {
+            text: String::new(),
+            limit,
+            full: false,
+        }
+    }
     fn push_str(&mut self, part: &str) {
         let _ = std::io::Write::write_all(self, part.as_bytes());
     }
@@ -1070,20 +1188,11 @@ impl BoundedText {
         if self.full {
             return;
         }
-        // A full writer stops serde's traversal as soon as the displayed prefix
-        // is known. Structured content still keeps the original value.
         if pretty {
             let _ = serde_json::to_writer_pretty(self, value);
         } else {
             let _ = serde_json::to_writer(self, value);
         }
-    }
-    fn finish(self) -> String {
-        let mut text = self.text;
-        if self.full {
-            trim_text(&mut text);
-        }
-        text
     }
 }
 
@@ -1092,20 +1201,10 @@ impl std::io::Write for BoundedText {
         if self.full {
             return Err(std::io::ErrorKind::WriteZero.into());
         }
-        let limit = cortexkit_role_tool_provider::result::MAX_RESULT_BYTES - 4096 - 3;
-        let mut end = 0;
-        for &byte in bytes {
-            let cost = escaped_bytes(byte);
-            if self.escaped + cost > limit {
-                self.full = true;
-                break;
-            }
-            self.escaped += cost;
-            end += 1;
-        }
-        // JSON writes UTF-8 fragments; hold only a valid prefix when a fragment
-        // crosses the budget boundary.
-        let mut valid = end;
+        let mut valid = bytes.len().min(self.limit - self.text.len());
+        self.full = valid < bytes.len();
+        // JSON writes whole characters; keep only a valid prefix when one
+        // crosses the limit.
         while std::str::from_utf8(&bytes[..valid]).is_err() {
             valid -= 1;
         }
@@ -1114,7 +1213,7 @@ impl std::io::Write for BoundedText {
         if self.full {
             Err(std::io::ErrorKind::WriteZero.into())
         } else {
-            Ok(end)
+            Ok(valid)
         }
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -1122,97 +1221,58 @@ impl std::io::Write for BoundedText {
     }
 }
 
-fn bound_text(text: &mut String) {
-    use cortexkit_role_tool_provider::result::MAX_RESULT_BYTES;
-    // Leave room for identity, outcome, budget counters and omission markers.
-    // Count escaped JSON bytes: control characters can expand sixfold.
-    let limit = MAX_RESULT_BYTES - 4096;
-    if serialized_size(text) < limit {
-        return;
-    }
-    trim_text(text);
-}
-
-fn trim_text(text: &mut String) {
-    let limit = cortexkit_role_tool_provider::result::MAX_RESULT_BYTES - 4096;
-    let mut used = serialized_size(&TEXT_TRUNCATED);
-    let mut end = 0;
-    for (index, ch) in text.char_indices() {
-        let cost = ch
-            .encode_utf8(&mut [0; 4])
-            .bytes()
-            .map(escaped_bytes)
-            .sum::<usize>();
-        if used + cost >= limit {
-            break;
-        }
-        used += cost;
-        end = index + ch.len_utf8();
-    }
-    text.truncate(end);
-    text.push_str(TEXT_TRUNCATED);
-}
-
 #[cfg(test)]
 mod producer_tests {
     use super::*;
 
     #[test]
-    fn model_text_never_builds_the_omitted_output_tail() {
-        let mut result = json!({"status":"completed","duration_ms":1,"person_wait_ms":0,"output":"x".repeat(16*1024*1024),"calls":[],"warnings":[]});
+    fn model_text_never_builds_the_omitted_output_start() {
+        let result = json!({"status":"completed","duration_ms":1,"person_wait_ms":0,"output":"x".repeat(16*1024*1024),"calls":[],"warnings":[]});
         let largest = producer_alloc::largest(|| {
-            let text = render_text(&mut result);
-            assert!(text.starts_with("completed · 1 ms · 0 calls · person wait 0 ms\n\nOutput:\n"));
-            assert!(text.ends_with(TEXT_TRUNCATED));
-            assert!(
-                serialized_size(&text)
-                    < cortexkit_role_tool_provider::result::MAX_RESULT_BYTES - 4096
-            );
+            let mut section = BoundedText::new(MAX_MODEL_VISIBLE_BYTES);
+            section.push_str(result["output"].as_str().unwrap());
+            section.json(&result, true);
+            assert!(section.full);
+            assert_eq!(section.text.len(), MAX_MODEL_VISIBLE_BYTES);
         });
         assert!(
-            largest <= 8 * 1024 * 1024,
+            largest <= 128 * 1024,
             "omitted model text allocated {largest} bytes"
         );
     }
 
     #[test]
-    fn streaming_text_cut_matches_the_escaped_unicode_prefix() {
-        let input = "é\u{0000}\"\\\n".repeat(400_000);
-        let mut expected = input.clone();
-        bound_text(&mut expected);
-        let mut writer = BoundedText::default();
-        writer.push_str(&input);
-        assert_eq!(writer.finish(), expected);
+    fn a_streamed_cut_keeps_a_valid_prefix_of_split_characters() {
+        let input = "é\u{0000}\"\\\n".repeat(400);
+        for limit in 0..32 {
+            let mut writer = BoundedText::new(limit);
+            writer.push_str(&input);
+            assert_eq!(writer.text, basal_proto::utf8_prefix(&input, limit));
+            assert!(writer.full);
+        }
     }
 }
 
-fn bounded_result(mut reply: cortexkit_role_tool_provider::result::ToolResult) -> Value {
-    use cortexkit_role_tool_provider::result::{ContentPart, MAX_RESULT_BYTES, validate};
-    let ContentPart::Text { text } = &mut reply.content[0] else {
-        unreachable!("codemode emits one text part");
-    };
-    bound_text(text);
+/// Replaces the largest reducible fields with markers until the rest fits.
+fn omit_fields(fields: &mut serde_json::Map<String, Value>) {
     let mut omitted = std::collections::BTreeSet::new();
-    while serialized_size(&reply) >= MAX_RESULT_BYTES {
-        let fields = reply.structured_content.as_mut().expect("codemode fields");
+    while serialized_size(fields) >= MAX_FIELDS_BYTES {
         // Keep outcome, identity, error code and budget accounting intact. A
         // successful run may have made writes; size must never turn it into an
         // error that encourages the caller to retry those writes.
-        let largest = fields
+        let (key, bytes) = fields
             .iter()
             .filter(|(key, _)| {
                 !matches!(
                     key.as_str(),
-                    "run_id"
-                        | "status"
-                        | "termination_reason"
-                        | "budget"
+                    "status"
                         | "budgets"
                         | "duration_ms"
                         | "person_wait_ms"
                         | "call_count"
                         | "keyless"
                         | "error"
+                        | READ_ON
                 ) && !omitted.contains(key.as_str())
             })
             .map(|(key, value)| (key.clone(), serialized_size(value)))
@@ -1228,22 +1288,23 @@ fn bounded_result(mut reply: cortexkit_role_tool_provider::result::ToolResult) -
             )
             .max_by_key(|(_, bytes)| *bytes)
             .expect("oversized results have a reducible field");
-        let (key, bytes) = largest;
         let marker = json!({"omitted":true,"original_bytes":bytes});
         if let Some(member) = key.strip_prefix("error.") {
             fields.get_mut("error").unwrap()[member] = marker;
         } else {
             fields.insert(key.clone(), marker);
         }
-        if omitted.is_empty() {
-            let ContentPart::Text { text } = &mut reply.content[0] else {
-                unreachable!()
-            };
-            text.push_str(STRUCTURED_OMITTED);
-        }
         omitted.insert(key);
     }
-    validate(&reply).expect("bounded codemode tool-result/v1 result");
+}
+
+fn checked(reply: &cortexkit_role_tool_provider::result::ToolResult) -> Value {
+    use cortexkit_role_tool_provider::result::{
+        MAX_MODEL_VISIBLE_LINES, model_visible_bytes, model_visible_lines, validate,
+    };
+    debug_assert!(model_visible_bytes(reply) <= MAX_MODEL_VISIBLE_BYTES);
+    debug_assert!(model_visible_lines(reply) <= MAX_MODEL_VISIBLE_LINES);
+    validate(reply).expect("bounded codemode tool-result/v1 result");
     serde_json::to_value(reply).expect("JSON result")
 }
 

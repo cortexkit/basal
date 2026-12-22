@@ -20,11 +20,17 @@ use cortexkit_role_tool_provider::views::{
 use serde_json::{Map, Value, json};
 use subc_protocol::{ErrorBody, Principal};
 
-/// The view revision that carries the summary words. Views served before had
-/// revision 0 and no words; the contract lets words change only with a higher
-/// revision, so a display server that kept the old view replaces it, and the
-/// schema pins stay the same.
-const SUMMARY_REVISION: u64 = 1;
+/// The view revisions that carry the current summary words. Views served
+/// before had revision 0 and no words; the contract lets words change only
+/// with a higher revision, so a display server that kept the old view replaces
+/// it, and the schema pins stay the same. Codemode's second revision tells
+/// reading on in a result apart from running a program.
+const CODEMODE_REVISION: u64 = 2;
+const FLOW_REVISION: u64 = 1;
+
+/// The `action` of a codemode call that read on in an earlier result. A call
+/// that ran a program has no `action`.
+const READ_RESULT: &str = "read_result";
 
 /// One summary case with a noun, so a group reads "Ran 3 programs".
 fn counted(verb: &str, now: &str, one: &str, many: &str, kind: &str) -> SummaryCase {
@@ -35,12 +41,16 @@ fn counted(verb: &str, now: &str, one: &str, many: &str, kind: &str) -> SummaryC
     case
 }
 
-/// The words for a codemode call: "Ran 3 programs" / "Running". Every outcome
+/// The words for a codemode call: "Read 2 result parts" for reading on in an
+/// earlier result, otherwise "Ran 3 programs" / "Running". Every outcome
 /// shares them; apps mark failed and held calls from the standard `outcome`.
 fn codemode_summary() -> Summary {
-    Summary::new(vec![counted(
-        "Ran", "Running", "program", "programs", "command",
-    )])
+    let mut read = counted("Read", "Reading", "result part", "result parts", "read");
+    read.when = Some(SummaryWhen::new("action", json!(READ_RESULT)));
+    Summary::new(vec![
+        read,
+        counted("Ran", "Running", "program", "programs", "command"),
+    ])
 }
 
 /// The words for a flow call, chosen by its recorded `action`. Reading the
@@ -82,8 +92,9 @@ static VIEWS: LazyLock<BTreeMap<String, ViewManifest>> = LazyLock::new(|| {
             crate::schema_history::CODEMODE_SCHEMAS.as_slice(),
             RecordSchema::new(
                 "basal.codemode",
-                1,
+                2,
                 BTreeMap::from([
+                    ("action".into(), Code),
                     ("basal_outcome".into(), Code),
                     ("error_code".into(), Code),
                     ("tools_called".into(), Integer),
@@ -91,6 +102,7 @@ static VIEWS: LazyLock<BTreeMap<String, ViewManifest>> = LazyLock::new(|| {
                 ]),
             ),
             codemode_summary(),
+            CODEMODE_REVISION,
         ),
         (
             crate::flow_tool::catalog_tool(),
@@ -107,9 +119,10 @@ static VIEWS: LazyLock<BTreeMap<String, ViewManifest>> = LazyLock::new(|| {
                 ]),
             ),
             flow_summary(),
+            FLOW_REVISION,
         ),
     ];
-    for (current, history, record, summary) in definitions {
+    for (current, history, record, summary, revision) in definitions {
         record.validate().expect("static record schema");
         // The contract forbids serving a view whose words fail this check.
         summary.validate_for(&record).expect("static summary words");
@@ -123,7 +136,7 @@ static VIEWS: LazyLock<BTreeMap<String, ViewManifest>> = LazyLock::new(|| {
             // An empty template keeps the default tool chip; the app can still join records.
             let view = ViewManifest::new(record.clone(), vec![], json!({}))
                 .with_tool(tool)
-                .with_template_revision(SUMMARY_REVISION)
+                .with_template_revision(revision)
                 .with_summary(summary.clone());
             assert!(
                 views.insert(pin, view).is_none(),
@@ -286,6 +299,23 @@ pub(crate) fn codemode_record(
     final_codemode(facts, millis(elapsed), error_code(result))
 }
 
+/// The record of a call that read on in an earlier result. It ran no program,
+/// so it counts no tools and never reports the read run's own outcome.
+pub(crate) fn read_record(
+    result: Result<&Value, &ErrorBody>,
+    elapsed: Duration,
+) -> Map<String, Value> {
+    let error = error_code(result);
+    let mut fields = record(
+        if error.is_some() { "error" } else { "success" },
+        if error.is_some() { "failed" } else { "ok" },
+        millis(elapsed),
+        error,
+    );
+    fields.insert("action".into(), READ_RESULT.into());
+    fields
+}
+
 fn person_wait(facts: &Value) -> i64 {
     facts["person_wait_ms"].as_i64().unwrap_or(0)
 }
@@ -308,11 +338,12 @@ fn final_codemode(facts: &Value, elapsed: i64, reply_error: Option<&str>) -> Map
     let error = reply_error
         .or_else(|| facts["error"]["code"].as_str())
         .or(status.filter(|status| *status != "completed"));
+    // A completed run whose reply shows only part of its result is a success:
+    // the program finished, and its size says nothing about its outcome.
     let (outcome, basal_outcome) = match (status, error) {
         (Some("interrupted"), _) | (_, Some("outcome_unknown")) => ("partial", "outcome_unknown"),
         (_, Some(_)) if facts["partial"] == true => ("partial", "failed"),
         (_, Some(_)) => ("error", "failed"),
-        (_, None) if facts["partial"] == true => ("partial", "ok"),
         _ => ("success", "ok"),
     };
     let held_ms = person_wait(facts);

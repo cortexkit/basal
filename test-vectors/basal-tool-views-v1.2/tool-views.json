@@ -1,0 +1,778 @@
+{
+  "views": {
+    "not-a-served-pin": "unknown",
+    "tp1:codemode:30a862f90a3a50d71e4d33f7c96a5b171bce128bc6a864f0ca68b117e220119e:1": {
+      "reads": [],
+      "record_schema": {
+        "fields": {
+          "action": "code",
+          "basal_outcome": "code",
+          "error_code": "code",
+          "held": "boolean",
+          "tools_called": "integer"
+        },
+        "name": "basal.codemode",
+        "revision": 2
+      },
+      "summary": [
+        {
+          "kind": "read",
+          "many": "result parts",
+          "now": "Reading",
+          "one": "result part",
+          "verb": "Read",
+          "when": {
+            "field": "action",
+            "is": "read_result"
+          }
+        },
+        {
+          "kind": "command",
+          "many": "programs",
+          "now": "Running",
+          "one": "program",
+          "verb": "Ran"
+        }
+      ],
+      "template": {},
+      "template_revision": 2,
+      "tool": {
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "code": {
+              "maxLength": 1048576,
+              "type": "string"
+            },
+            "description": {
+              "maxLength": 1024,
+              "type": "string"
+            },
+            "limits": {
+              "additionalProperties": false,
+              "properties": {
+                "model_cost_usd": {
+                  "maximum": 0.5,
+                  "minimum": 0,
+                  "type": "number"
+                },
+                "output_bytes": {
+                  "maximum": 65536,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "tool_calls": {
+                  "maximum": 200,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "wall_ms": {
+                  "maximum": 1800000,
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            }
+          },
+          "required": [
+            "code"
+          ],
+          "type": "object"
+        },
+        "name": "codemode",
+        "semantics": 1
+      }
+    },
+    "tp1:codemode:7ce81a4e9360735bb6c54b1e5119dcb82a7eba3d69897d01a79c90dfe2ea9391:1": {
+      "reads": [],
+      "record_schema": {
+        "fields": {
+          "action": "code",
+          "basal_outcome": "code",
+          "error_code": "code",
+          "held": "boolean",
+          "tools_called": "integer"
+        },
+        "name": "basal.codemode",
+        "revision": 2
+      },
+      "summary": [
+        {
+          "kind": "read",
+          "many": "result parts",
+          "now": "Reading",
+          "one": "result part",
+          "verb": "Read",
+          "when": {
+            "field": "action",
+            "is": "read_result"
+          }
+        },
+        {
+          "kind": "command",
+          "many": "programs",
+          "now": "Running",
+          "one": "program",
+          "verb": "Ran"
+        }
+      ],
+      "template": {},
+      "template_revision": 2,
+      "tool": {
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "code": {
+              "maxLength": 1048576,
+              "type": "string"
+            },
+            "description": {
+              "maxLength": 1024,
+              "type": "string"
+            },
+            "limits": {
+              "additionalProperties": false,
+              "properties": {
+                "output_bytes": {
+                  "maximum": 65536,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "tool_calls": {
+                  "maximum": 200,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "wall_ms": {
+                  "maximum": 1800000,
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            }
+          },
+          "required": [
+            "code"
+          ],
+          "type": "object"
+        },
+        "name": "codemode",
+        "semantics": 1
+      }
+    },
+    "tp1:codemode:cfa139269226539143dbd3db552293a2947df1f9340971dd18366fac4af11419:1": {
+      "reads": [],
+      "record_schema": {
+        "fields": {
+          "action": "code",
+          "basal_outcome": "code",
+          "error_code": "code",
+          "held": "boolean",
+          "tools_called": "integer"
+        },
+        "name": "basal.codemode",
+        "revision": 2
+      },
+      "summary": [
+        {
+          "kind": "read",
+          "many": "result parts",
+          "now": "Reading",
+          "one": "result part",
+          "verb": "Read",
+          "when": {
+            "field": "action",
+            "is": "read_result"
+          }
+        },
+        {
+          "kind": "command",
+          "many": "programs",
+          "now": "Running",
+          "one": "program",
+          "verb": "Ran"
+        }
+      ],
+      "template": {},
+      "template_revision": 2,
+      "tool": {
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "code": {
+              "maxLength": 1048576,
+              "type": "string"
+            },
+            "description": {
+              "maxLength": 1024,
+              "type": "string"
+            },
+            "limits": {
+              "additionalProperties": false,
+              "properties": {
+                "model_cost_usd": {
+                  "maximum": 0.5,
+                  "minimum": 0,
+                  "type": "number"
+                },
+                "output_bytes": {
+                  "maximum": 65536,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "tool_calls": {
+                  "maximum": 200,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "wall_ms": {
+                  "maximum": 1800000,
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            },
+            "offset": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "run_id": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "name": "codemode",
+        "semantics": 1
+      }
+    },
+    "tp1:flow:0495edd026837798a2a042d0fc3f21fe556edae807c90a12ed910ab48ee26162:1": {
+      "reads": [],
+      "record_schema": {
+        "fields": {
+          "action": "code",
+          "basal_outcome": "code",
+          "error_code": "code",
+          "flow_id": "id",
+          "template": "id"
+        },
+        "name": "basal.flow",
+        "revision": 1
+      },
+      "summary": [
+        {
+          "kind": "housekeeping",
+          "now": "Checking flows",
+          "verb": "Checked flows",
+          "when": {
+            "field": "action",
+            "is": [
+              "list",
+              "events"
+            ]
+          }
+        },
+        {
+          "kind": "read",
+          "many": "flows",
+          "now": "Previewing",
+          "one": "flow",
+          "same": "flow_id",
+          "verb": "Previewed",
+          "what": {
+            "field": "flow_id"
+          },
+          "when": {
+            "field": "action",
+            "is": "dry_run"
+          }
+        },
+        {
+          "kind": "edit",
+          "many": "flows",
+          "now": "Changing",
+          "one": "flow",
+          "same": "flow_id",
+          "verb": "Changed",
+          "what": {
+            "field": "flow_id"
+          },
+          "when": {
+            "field": "action",
+            "is": [
+              "install",
+              "instantiate",
+              "enable",
+              "disable",
+              "end"
+            ]
+          }
+        }
+      ],
+      "template": {},
+      "template_revision": 1,
+      "tool": {
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "enum": [
+                "install",
+                "dry_run",
+                "disable",
+                "enable",
+                "list",
+                "instantiate",
+                "end",
+                "events"
+              ],
+              "type": "string"
+            },
+            "expires_in": {
+              "type": "string"
+            },
+            "flow_id": {
+              "type": "string"
+            },
+            "flow_ids": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "manifest_path": {
+              "type": "string"
+            },
+            "module": {
+              "type": "string"
+            },
+            "params": {
+              "type": "object"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "script_path": {
+              "type": "string"
+            },
+            "template": {
+              "type": "string"
+            },
+            "trigger": {
+              "type": "object"
+            },
+            "version": {
+              "maximum": 4294967295,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "window": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        },
+        "name": "flow",
+        "semantics": 1
+      }
+    },
+    "tp1:flow:1cb94af50e3f9537cf66b7e40a32b2f75949476167bd254e2778cd23b4569be4:1": {
+      "reads": [],
+      "record_schema": {
+        "fields": {
+          "action": "code",
+          "basal_outcome": "code",
+          "error_code": "code",
+          "flow_id": "id",
+          "template": "id"
+        },
+        "name": "basal.flow",
+        "revision": 1
+      },
+      "summary": [
+        {
+          "kind": "housekeeping",
+          "now": "Checking flows",
+          "verb": "Checked flows",
+          "when": {
+            "field": "action",
+            "is": [
+              "list",
+              "events"
+            ]
+          }
+        },
+        {
+          "kind": "read",
+          "many": "flows",
+          "now": "Previewing",
+          "one": "flow",
+          "same": "flow_id",
+          "verb": "Previewed",
+          "what": {
+            "field": "flow_id"
+          },
+          "when": {
+            "field": "action",
+            "is": "dry_run"
+          }
+        },
+        {
+          "kind": "edit",
+          "many": "flows",
+          "now": "Changing",
+          "one": "flow",
+          "same": "flow_id",
+          "verb": "Changed",
+          "what": {
+            "field": "flow_id"
+          },
+          "when": {
+            "field": "action",
+            "is": [
+              "install",
+              "instantiate",
+              "enable",
+              "disable",
+              "end"
+            ]
+          }
+        }
+      ],
+      "template": {},
+      "template_revision": 1,
+      "tool": {
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "enum": [
+                "install",
+                "dry_run",
+                "disable",
+                "enable",
+                "list",
+                "instantiate",
+                "end"
+              ],
+              "type": "string"
+            },
+            "expires_in": {
+              "type": "string"
+            },
+            "flow_id": {
+              "type": "string"
+            },
+            "flow_ids": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "manifest_path": {
+              "type": "string"
+            },
+            "params": {
+              "type": "object"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "script_path": {
+              "type": "string"
+            },
+            "template": {
+              "type": "string"
+            },
+            "trigger": {
+              "type": "object"
+            },
+            "version": {
+              "maximum": 4294967295,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "window": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        },
+        "name": "flow",
+        "semantics": 1
+      }
+    },
+    "tp1:flow:5b5d5b4f6562219358c629d2156347f7f05b1648da8760204f813f8d34fae203:1": {
+      "reads": [],
+      "record_schema": {
+        "fields": {
+          "action": "code",
+          "basal_outcome": "code",
+          "error_code": "code",
+          "flow_id": "id",
+          "template": "id"
+        },
+        "name": "basal.flow",
+        "revision": 1
+      },
+      "summary": [
+        {
+          "kind": "housekeeping",
+          "now": "Checking flows",
+          "verb": "Checked flows",
+          "when": {
+            "field": "action",
+            "is": [
+              "list",
+              "events"
+            ]
+          }
+        },
+        {
+          "kind": "read",
+          "many": "flows",
+          "now": "Previewing",
+          "one": "flow",
+          "same": "flow_id",
+          "verb": "Previewed",
+          "what": {
+            "field": "flow_id"
+          },
+          "when": {
+            "field": "action",
+            "is": "dry_run"
+          }
+        },
+        {
+          "kind": "edit",
+          "many": "flows",
+          "now": "Changing",
+          "one": "flow",
+          "same": "flow_id",
+          "verb": "Changed",
+          "what": {
+            "field": "flow_id"
+          },
+          "when": {
+            "field": "action",
+            "is": [
+              "install",
+              "instantiate",
+              "enable",
+              "disable",
+              "end"
+            ]
+          }
+        }
+      ],
+      "template": {},
+      "template_revision": 1,
+      "tool": {
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "enum": [
+                "install",
+                "dry_run",
+                "disable",
+                "enable",
+                "list",
+                "instantiate",
+                "end"
+              ],
+              "type": "string"
+            },
+            "expires_in": {
+              "type": "string"
+            },
+            "flow_id": {
+              "type": "string"
+            },
+            "flow_ids": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "manifest_path": {
+              "type": "string"
+            },
+            "params": {
+              "type": "object"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "script_path": {
+              "type": "string"
+            },
+            "template": {
+              "type": "string"
+            },
+            "trigger": {},
+            "version": {
+              "maximum": 4294967295,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "window": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        },
+        "name": "flow",
+        "semantics": 1
+      }
+    },
+    "tp1:flow:a02c2cdc3ba81d4191615c359ffbae8c356424ea0057010c0b387c017e5307d3:1": {
+      "reads": [],
+      "record_schema": {
+        "fields": {
+          "action": "code",
+          "basal_outcome": "code",
+          "error_code": "code",
+          "flow_id": "id",
+          "template": "id"
+        },
+        "name": "basal.flow",
+        "revision": 1
+      },
+      "summary": [
+        {
+          "kind": "housekeeping",
+          "now": "Checking flows",
+          "verb": "Checked flows",
+          "when": {
+            "field": "action",
+            "is": [
+              "list",
+              "events"
+            ]
+          }
+        },
+        {
+          "kind": "read",
+          "many": "flows",
+          "now": "Previewing",
+          "one": "flow",
+          "same": "flow_id",
+          "verb": "Previewed",
+          "what": {
+            "field": "flow_id"
+          },
+          "when": {
+            "field": "action",
+            "is": "dry_run"
+          }
+        },
+        {
+          "kind": "edit",
+          "many": "flows",
+          "now": "Changing",
+          "one": "flow",
+          "same": "flow_id",
+          "verb": "Changed",
+          "what": {
+            "field": "flow_id"
+          },
+          "when": {
+            "field": "action",
+            "is": [
+              "install",
+              "instantiate",
+              "enable",
+              "disable",
+              "end"
+            ]
+          }
+        }
+      ],
+      "template": {},
+      "template_revision": 1,
+      "tool": {
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "enum": [
+                "install",
+                "dry_run",
+                "disable",
+                "enable",
+                "list",
+                "instantiate",
+                "end"
+              ],
+              "type": "string"
+            },
+            "expires_in": {
+              "type": "string"
+            },
+            "flow_id": {
+              "type": "string"
+            },
+            "flow_ids": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "manifest_path": {
+              "type": "string"
+            },
+            "params": {
+              "type": "object"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "script_path": {
+              "type": "string"
+            },
+            "template": {
+              "type": "string"
+            },
+            "trigger": {
+              "type": [
+                "object",
+                "array",
+                "string",
+                "number",
+                "boolean",
+                "null"
+              ]
+            },
+            "version": {
+              "maximum": 4294967295,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "window": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        },
+        "name": "flow",
+        "semantics": 1
+      }
+    }
+  }
+}

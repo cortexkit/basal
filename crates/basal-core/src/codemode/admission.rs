@@ -555,6 +555,13 @@ fn request_fields(request: &Value) -> Checked<Fields<'_>> {
     })
 }
 
+/// Whether a run's stored limits carry the [`READ_ON`](super::READ_ON) mark.
+pub(super) fn caller_can_read_on(limits: &str) -> Result<bool> {
+    let limits: Value =
+        serde_json::from_str(limits).map_err(|e| CoreError::Corrupt(e.to_string()))?;
+    Ok(limits[super::READ_ON] == true)
+}
+
 fn limits(value: Option<&Value>) -> Checked<Limits> {
     let mut limits = Limits::default();
     let Some(value) = value else {
@@ -851,6 +858,10 @@ pub struct ToolInvocation<'a> {
     pub record_scope: &'a str,
     pub custodian: &'a str,
     pub bind_identity: &'a subc_protocol::BindIdentity,
+    /// Whether the definition the caller holds has `run_id`, so its replies
+    /// may offer reading on. Kept with the run, because a late result can be
+    /// rendered after a restart.
+    pub read_on: bool,
     /// Checked in the insertion transaction so a cancellation while waiting
     /// for the store does not leave a run or carrier record behind.
     pub cancelled: &'a dyn Fn() -> bool,
@@ -963,6 +974,15 @@ pub fn admit_tool(
             "unknown codemode argument",
         )));
     }
+    if !fields_in.contains_key("code") {
+        return Ok(Admission::Refused(Refusal {
+            field: Some("code"),
+            ..Refusal::new(
+                "invalid_request",
+                "Give code to run a program, or run_id to read on in an earlier result.",
+            )
+        }));
+    }
     let started = clock.now_ms();
     let expires_at_ms = started.saturating_add(run_scope::SCOPE_LIFETIME_MS);
     let agent_id = match invocation.caller {
@@ -1001,7 +1021,11 @@ pub fn admit_tool(
             (store::RunOwner::Worker(reference), Some(reference))
         }
     };
-    let limits_text = serde_json::to_string(&limits).unwrap();
+    let mut stored_limits = serde_json::to_value(limits).unwrap();
+    if invocation.read_on {
+        stored_limits[super::READ_ON] = true.into();
+    }
+    let limits_text = stored_limits.to_string();
     let empty_digest = catalog_digest(&json!([])).unwrap();
     let won = store.write(|tx| {
         if (invocation.cancelled)() {

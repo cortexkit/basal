@@ -51,7 +51,6 @@ use cortexkit_role_llm_runner::tool_routes::{ToolRoute, ToolRoutes};
 
 const IN_FLIGHT: usize = 8;
 const QUEUED_BYTES: usize = 4 * 1024 * 1024;
-const RESULT_BYTES: usize = 16_384;
 const PROVIDER_HOLD_MS: i64 = 15_000;
 const PROVIDER_RECHECK_MS: i64 = 1_000;
 /// The longest single `sleep` a program may ask for. The worker's prelude
@@ -497,6 +496,9 @@ impl Supervisor {
             let spent = crate::classify_cost::spent(conn, "program", id)?;
             value["budgets"] = json!({"model_cost_usd": {"limit":limits.model_cost_usd,
                 "spent":spent,"remaining":limits.model_cost_usd - spent}});
+            if super::admission::caller_can_read_on(&run.limits)? {
+                value[super::READ_ON] = true.into();
+            }
             if let Some(result) = run.value { value["value"] = parse(&result)?; }
             if run.status == Status::Failed
                 && run.error.as_ref().is_some_and(|error| error.code == "result_too_large")
@@ -1744,6 +1746,13 @@ impl Driver {
                 if let ActivationResult::Failed(Failure::Script { message }) = &mut result {
                     self.hint_for_original_name(message);
                 }
+                if let ActivationResult::Failed(Failure::ResultTooLarge { bytes, cap }) = &result {
+                    // `end` stores this list with the terminal status.
+                    let mut warnings: Vec<Value> = serde_json::from_str(&self.run.warnings)
+                        .map_err(|e| CoreError::Corrupt(e.to_string()))?;
+                    warnings.push(result_not_kept(*bytes, *cap));
+                    self.run.warnings = serde_json::to_string(&warnings).unwrap();
+                }
                 let terminal = activation_end(result, &self.rejections);
                 if terminal.status == Status::Completed {
                     self.completion = Some(terminal);
@@ -2953,17 +2962,7 @@ fn exhausted(budget: Budget) -> Terminal {
 fn activation_end(result: ActivationResult, rejections: &BTreeMap<u64, Rejection>) -> Terminal {
     match result {
         ActivationResult::Completed { value } => {
-            if value.as_str().len() > RESULT_BYTES {
-                let mut terminal = failed(
-                    "result_too_large",
-                    format!(
-                        "return value has {} bytes; the limit is {RESULT_BYTES}. The tool calls above already ran. Return only what is needed next, such as counts, ids or the first items",
-                        value.as_str().len()
-                    ),
-                );
-                terminal.value_head = Some(value_head(value.as_str()));
-                terminal
-            } else if serde_json::from_str::<Value>(value.as_str()).is_err() {
+            if serde_json::from_str::<Value>(value.as_str()).is_err() {
                 failed("result_not_json", "return value is not JSON")
             } else {
                 terminal(Status::Completed, Some(value.as_str().into()), None)
@@ -2986,10 +2985,13 @@ fn activation_end(result: ActivationResult, rejections: &BTreeMap<u64, Rejection
         }
         ActivationResult::Failed(failure) => {
             let code = match &failure {
+                // The program finished and its calls ran, so size alone is no
+                // failure. The worker sent only the size, which a stored
+                // warning reports.
+                Failure::ResultTooLarge { .. } => return terminal(Status::Completed, None, None),
                 Failure::ProfileViolation { .. } => "profile_violation",
                 Failure::EngineMismatch { .. } => "engine_mismatch",
                 Failure::ArgumentsTooLarge { .. } => "arguments_too_large",
-                Failure::ResultTooLarge { .. } => "result_too_large",
                 Failure::ResultNotSerializable { .. } => "result_not_json",
                 Failure::Script { .. } | Failure::ScriptHostRejection { .. } => "script",
                 Failure::Nondeterminism(_)
@@ -3003,20 +3005,18 @@ fn activation_end(result: ActivationResult, rejections: &BTreeMap<u64, Rejection
     }
 }
 
-fn value_head(value: &str) -> String {
-    let marker = |shown| {
-        format!(
-            "\n… cut: {} bytes returned, the first {shown} shown",
-            value.len()
-        )
-    };
-    // Reserve the marker before cutting so the head and its byte counts fit
-    // within the return-value allowance, even at a multi-byte character.
-    let mut end = RESULT_BYTES - marker(RESULT_BYTES).len();
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}{}", &value[..end], marker(end))
+/// The warning of a completed run whose return value was over the worker's
+/// value cap. `bytes` is the size of the value as JSON.
+fn result_not_kept(bytes: u64, cap: u64) -> Value {
+    json!({
+        "code": super::RESULT_NOT_KEPT,
+        "bytes": bytes,
+        "message": format!(
+            "The program finished and its tool calls ran. Its result has {} bytes; results over {} MiB are not kept, so return less to see it.",
+            super::grouped(bytes),
+            cap / (1024 * 1024)
+        ),
+    })
 }
 
 /// A tool call's rejection as the program received it.

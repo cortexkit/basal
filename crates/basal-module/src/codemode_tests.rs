@@ -331,3 +331,51 @@ fn withdrawing_a_pruned_run_does_not_return_its_cached_result() {
     drop((codemode, store));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn a_page_of_large_late_results_ends_before_the_transport_bound() {
+    let (store, _, codemode, context, root) = late_fixture();
+    store
+        .write(|tx| {
+            for id in ["one", "two", "three"] {
+                let entry = late_results::LateEntry::new(
+                    "result",
+                    "reserved:broca",
+                    "scope",
+                    1,
+                    "reserved:broca",
+                    id,
+                    id,
+                    WEEK_MS as u64,
+                )
+                .with_result(json!("x".repeat(1_300_000)));
+                tx.execute(
+                    "INSERT INTO codemode_late_results(custodian,entry,event_id,settled_at)
+                     VALUES ('reserved:broca',?1,?2,?3)",
+                    rusqlite::params![serde_json::to_string(&entry).unwrap(), id, WEEK_MS],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let mut since = Value::Null;
+    let mut pages = Vec::new();
+    loop {
+        let page = codemode.late(&context, json!({"since":since})).unwrap();
+        pages.push(
+            page["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry["event_id"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>(),
+        );
+        since = page["cursor"].clone();
+        if page["more"] == false {
+            break;
+        }
+    }
+    assert_eq!(pages, [vec!["one", "two"], vec!["three"]]);
+    drop((codemode, store));
+    std::fs::remove_dir_all(root).unwrap();
+}

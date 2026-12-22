@@ -123,6 +123,7 @@ impl Fixture {
             record_scope: "null",
             custodian: "reserved:prefrontal",
             bind_identity: &self.bind,
+            read_on: true,
             cancelled: &|| false,
         }
     }
@@ -337,6 +338,7 @@ fn core_refusing_a_worker_run_reaches_the_caller_with_cores_code() {
             record_scope: "null",
             custodian: "reserved:prefrontal",
             bind_identity: &f.bind,
+            read_on: true,
             cancelled: &|| false,
         },
         &json!({"code":"return 42;"}),

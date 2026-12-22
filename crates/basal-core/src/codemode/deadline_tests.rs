@@ -160,6 +160,7 @@ fn tool_scope_open_checks_the_attested_deadline() {
             record_scope: "parent",
             custodian: "reserved:prefrontal",
             bind_identity: &bind,
+            read_on: true,
             cancelled: &|| false,
         },
         &json!({"code":"return 42;"}),

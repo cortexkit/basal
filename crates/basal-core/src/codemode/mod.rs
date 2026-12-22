@@ -28,3 +28,27 @@ pub mod retention;
 pub mod scope;
 pub mod store;
 pub mod supervisor;
+
+/// The code of the stored warning for a completed run whose return value was
+/// too large to keep. Its `bytes` is the value's size and its `message` the
+/// sentence the reader sees.
+pub const RESULT_NOT_KEPT: &str = "result_not_kept";
+
+/// Set to true beside a run's stored limits, and in its result, when the
+/// definition its caller holds has `run_id`, so a reply may offer reading on.
+/// Absent for a call pinned to an earlier definition and for runs stored
+/// before the tool had `run_id`.
+pub const READ_ON: &str = "read_on";
+
+/// `93411` as `93,411`.
+pub fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut text = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index != 0 && (digits.len() - index).is_multiple_of(3) {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+    text
+}

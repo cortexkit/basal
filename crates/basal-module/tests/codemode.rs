@@ -1,6 +1,8 @@
 #[path = "codemode/abilities.rs"]
 mod abilities;
 mod common;
+#[path = "codemode/large_results.rs"]
+mod large_results;
 #[path = "codemode/provider_names.rs"]
 mod provider_names;
 #[path = "codemode/tool_routes.rs"]
@@ -1790,11 +1792,7 @@ fn catalog_generation_tracks_content_and_schema_pins_refuse_changes() {
 fn shipped_schema_pins_codemode() {
     use cortexkit_role_tool_provider::{call::SchemaPin, catalog::schema_digest};
 
-    let schema =
-        serde_json::from_str(include_str!("../src/schema_history/codemode-c917d2eb.json")).unwrap();
-    let old = schema_digest(&schema).unwrap();
     let current = basal_module::tool::catalog_tool().schema_digest;
-    assert_ne!(old, current);
     let rig = rig("shipped-schema-pins", false);
     let pinned = |digest: &str, key: &str| {
         ToolCallRequest::new(
@@ -1804,12 +1802,19 @@ fn shipped_schema_pins_codemode() {
         .with_schema_pin(&SchemaPin::new("codemode", digest, 1))
         .with_call_key(key)
     };
-    let reply = rig
-        .fixture
-        .module
-        .handle_tool(&context(), pinned(&old, "old"), Duration::from_secs(180))
-        .unwrap();
-    assert_eq!(reply["structuredContent"]["status"], "completed");
+    for schema in [
+        include_str!("../src/schema_history/codemode-c917d2eb.json"),
+        include_str!("../src/schema_history/codemode-30a862f9.json"),
+    ] {
+        let old = schema_digest(&serde_json::from_str(schema).unwrap()).unwrap();
+        assert_ne!(old, current);
+        let reply = rig
+            .fixture
+            .module
+            .handle_tool(&context(), pinned(&old, &old), Duration::from_secs(180))
+            .unwrap();
+        assert_eq!(reply["structuredContent"]["status"], "completed");
+    }
 
     let unknown = "0".repeat(64);
     let error = rig

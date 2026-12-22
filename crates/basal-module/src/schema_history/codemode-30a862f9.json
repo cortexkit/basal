@@ -1,0 +1,19 @@
+{
+  "type": "object",
+  "properties": {
+    "code": {"type": "string", "maxLength": 1048576},
+    "description": {"type": "string", "maxLength": 1024},
+    "limits": {
+      "type": "object",
+      "properties": {
+        "wall_ms": {"type": "integer", "minimum": 1, "maximum": 1800000},
+        "tool_calls": {"type": "integer", "minimum": 1, "maximum": 200},
+        "output_bytes": {"type": "integer", "minimum": 1, "maximum": 65536},
+        "model_cost_usd": {"type": "number", "minimum": 0, "maximum": 0.5}
+      },
+      "additionalProperties": false
+    }
+  },
+  "required": ["code"],
+  "additionalProperties": false
+}
