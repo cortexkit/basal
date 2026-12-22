@@ -20,7 +20,15 @@ let {cursor, pending} = previous;
 let address;
 let more = false;
 for (let call = 0; call < MAX_CALLS; call++) {
-  const reply = await ops.call('cerebellum', 'mail_address_new', cursor ? {cursor} : {});
+  let reply;
+  try {
+    reply = await ops.call('cerebellum', 'mail_address_new', cursor ? {cursor} : {});
+  } catch (error) {
+    // The provider no longer has the answer to a repeated call. A new call with the same
+    // cursor counts the same mail again.
+    if (error?.code === 'call_result_not_retained') continue;
+    throw error;
+  }
   if (reply.outcome === 'mail_address_off') {
     // The address was removed. Even a page from earlier in this run is no longer reportable.
     cursor = null;
@@ -56,7 +64,7 @@ if (pending > 0 && address !== undefined && sent.length < MAX_NOTICES &&
   const mail = pending === 1 ? 'email' : 'emails';
   const pronoun = pending === 1 ? 'it' : 'them';
   const count = more ? `At least ${pending}` : `${pending}`;
-  const body = `${count} new ${mail} to ${address}. Read ${pronoun} with ability_use: ability @cortexkit/ability-mail-address, action messages.list.`;
+  const body = `${count} new ${mail} to ${address}. Read ${pronoun} from a program with \`tools.mail_address.messages_list\`.`;
   // Keep the old cursor until the notice succeeds, so a failed run cannot lose mail.
   await sink.digest('$self', {title: titleFor(address), body}, 'wake');
   const delivered = Date.now();

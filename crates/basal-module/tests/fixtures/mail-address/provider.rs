@@ -20,6 +20,7 @@ pub enum Interruption {
     Unavailable,
     UnexpectedOutcome,
     Rejected,
+    NotRetained,
 }
 
 pub fn cursor(grant: u32, at: u32) -> Value {
@@ -30,6 +31,9 @@ pub struct Inbox {
     pub total: u32,
     pub grant: u32,
     pub address: Value,
+    /// Calls that only get past other people's mail: `more` stays true. They come after
+    /// all new mail is counted, and the cursor names how many are left.
+    pub empty_pages: u32,
     pub interrupt_after: Option<(usize, Interruption)>,
     pub calls: Vec<Value>,
 }
@@ -40,6 +44,7 @@ impl Default for Inbox {
             total: 0,
             grant: 1,
             address: json!(ADDRESS),
+            empty_pages: 0,
             interrupt_after: None,
             calls: Vec::new(),
         }
@@ -67,6 +72,11 @@ impl Inbox {
                         json!({"outcome":"mail_unavailable","reason":"not_running"})
                     }
                     Interruption::UnexpectedOutcome => json!({"outcome":"unknown_error"}),
+                    Interruption::NotRetained => {
+                        return HostOutcome::rejected(text(json!({
+                            "code":"call_result_not_retained", "message":"The result is gone"
+                        })));
+                    }
                     Interruption::Rejected => {
                         return HostOutcome::rejected(text(json!({
                             "code":"unknown_error", "message":"Mail check failed"
@@ -78,9 +88,10 @@ impl Inbox {
             *remaining -= 1;
         }
 
-        let resume = args
-            .get("cursor")
-            .map(|requested| (0..=self.total).find(|at| *requested == cursor(self.grant, *at)));
+        let resume = args.get("cursor").map(|requested| {
+            let requested = requested.as_str().unwrap().split('+').next().unwrap();
+            (0..=self.total).find(|at| cursor(self.grant, *at) == requested)
+        });
         let at = resume.flatten().unwrap_or(self.total);
         let count = (self.total - at).min(50);
         let next = at + count;
@@ -90,6 +101,11 @@ impl Inbox {
             "count": count,
             "more": next < self.total
         });
+        if next == self.total && self.empty_pages > 0 {
+            reply["cursor"] = json!(format!("grant{}/{next}+{}", self.grant, self.empty_pages));
+            reply["more"] = json!(true);
+            self.empty_pages -= 1;
+        }
         if resume == Some(None) {
             reply["reset"] = json!(true);
         }

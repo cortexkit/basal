@@ -205,7 +205,7 @@ fn notice(item: &Value, title: &str, sentence: &str, pronoun: &str) {
     assert_eq!(
         item["body"],
         format!(
-            "{sentence} Read {pronoun} with ability_use: ability @cortexkit/ability-mail-address, action messages.list."
+            "{sentence} Read {pronoun} from a program with `tools.mail_address.messages_list`."
         )
     );
 }
@@ -492,6 +492,62 @@ fn unknown_error_fails_visibly_without_consuming_the_cursor() {
     let notices = t.notices();
     assert_eq!(notices.len(), 1);
     billing_notice(&notices[0], "51 new emails to billing@example.com.", "them");
+}
+
+#[test]
+fn an_unfinished_look_without_new_mail_goes_on_quietly() {
+    let mut t = Test::new();
+    t.receive(3);
+    t.host.inbox.lock().unwrap().empty_pages = 7;
+    // Five calls per run: the first look needs a second run to finish.
+    assert_eq!(t.run(NOW), [saved(json!("grant1/3+3"), 0, &[])]);
+    assert_eq!(t.calls().len(), 5);
+    assert_eq!(t.run(NOW + 5 * MIN), [saved(cursor(1, 3), 0, &[])]);
+    assert_eq!(
+        t.calls(),
+        [
+            json!({"cursor":"grant1/3+3"}),
+            json!({"cursor":"grant1/3+2"}),
+            json!({"cursor":"grant1/3+1"})
+        ]
+    );
+    assert!(t.notices().is_empty());
+
+    t.receive(7);
+    t.host.inbox.lock().unwrap().empty_pages = 9;
+    let at = NOW + 10 * MIN;
+    t.run(at);
+    let notices = t.notices();
+    assert_eq!(notices.len(), 1);
+    billing_notice(
+        &notices[0],
+        "At least 7 new emails to billing@example.com.",
+        "them",
+    );
+}
+
+#[test]
+fn an_answer_the_provider_dropped_is_asked_again_with_the_same_cursor() {
+    let mut t = Test::new();
+    t.run(NOW);
+    t.calls();
+    t.receive(51);
+    t.host.inbox.lock().unwrap().interrupt_after = Some((1, Interruption::NotRetained));
+    let at = NOW + 5 * MIN;
+    assert_eq!(t.run(at), [saved(cursor(1, 51), 0, &[at])]);
+    assert_eq!(
+        t.calls(),
+        [
+            json!({"cursor":cursor(1, 0)}),
+            json!({"cursor":cursor(1, 50)}),
+            json!({"cursor":cursor(1, 50)})
+        ]
+    );
+    billing_notice(
+        &t.notices()[0],
+        "51 new emails to billing@example.com.",
+        "them",
+    );
 }
 
 #[test]
