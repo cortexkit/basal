@@ -1427,7 +1427,7 @@ fn tools_model_is_reported_as_a_missing_tool() {
     let message = run["error"]["message"].as_str().unwrap();
     assert_eq!(
         message,
-        "TypeError: tools.model is not available in this codemode run. Available tools: echo (1). Not every tool is available inside programs; call a missing one directly, outside the program. To wait inside a program, use waitFor or sleep."
+        "TypeError: tools.model is not available in this codemode run. Available tools: echo (1). Not every tool is available inside programs; call a missing one directly, outside the program. To wait inside a program, use waitFor or sleep.\nat line 1: return await tools.model({prompt:'hello'});"
     );
     assert_eq!(rig.core.state.lock().unwrap().0, 0);
 }
