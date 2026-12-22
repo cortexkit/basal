@@ -1,6 +1,6 @@
 # Watches and reminders
 
-Except for the persona package `board-tidy`, each directory is a flow template:
+Except for the packages `board-tidy` and `mail-address`, each directory is a flow template:
 register its exact `manifest.json`
 and `flow.js` bytes with `package.register`, approve that version once, then
 create watches with `flow.instantiate`. Each instance writes only to the agent
@@ -25,6 +25,20 @@ sends reminders only to that agent. Unlike global `board-hygiene`, it has no
 global board-owner lookup: peers hear about overdue waits only through
 `board.waits_on_me`. It changes nothing on any board. See the
 [package documentation](../docs/packages.md#board-tidy).
+
+## `mail-address`
+
+This package runs as one instance per agent, for agents whose person chose an
+email address in Browser and Computer Use. Every five minutes it asks that
+module's `mail_address_new` tool how many emails are new since a stored cursor
+and wakes only its own agent. Strangers decide when mail arrives, so notices are
+limited to one per 30 minutes and 20 per 24 hours; mail in between is counted
+into the next one. A notice is sent before the cursor is saved, so a failed run
+can repeat one but never lose mail. The script stores no address. The catalog
+package requires the capability `cap/mail.address@1`, so computers without the
+tool skip it.
+
+## One-shot watches and reminders
 
 The four one-shot templates require `note`: a string of at most **4096 UTF-8 bytes**, without
 control characters. The digest body is exactly that note, including for a
