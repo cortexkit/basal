@@ -108,19 +108,19 @@ unix_tests() {
     local platform=$1
     package_args basal-proto basal-core basal-host basal-launch
     if [[ $platform == linux && ${#args[@]} -gt 0 ]]; then
-        run cargo test --locked "${args[@]}"
+        run cargo test --locked --no-fail-fast "${args[@]}"
         if [[ " $selected " == *' basal-host '* ]]; then
-            run cargo test --locked "${args[@]}" --features basal-host/rig-kill-hook
+            run cargo test --locked --no-fail-fast "${args[@]}" --features basal-host/rig-kill-hook
         fi
     fi
     package_args basal-worker basal-module basal-testkit basal-rig
     if [[ ${#args[@]} -gt 0 ]]; then
-        run cargo test --locked "${args[@]}"
+        run cargo test --locked --no-fail-fast "${args[@]}"
         # The hook doesn't change basal-worker or basal-testkit: a second run
         # would repeat the same test programs for about seven minutes.
         if [[ " $selected " == *' basal-module '* ]]; then
             package_args basal-module basal-rig
-            run cargo test --locked "${args[@]}" --features basal-module/rig-kill-hook
+            run cargo test --locked --no-fail-fast "${args[@]}" --features basal-module/rig-kill-hook
         fi
     fi
 }
