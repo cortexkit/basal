@@ -27,6 +27,26 @@ fn vault_connect_ref_bound_recording_checksums() {
     assert_eq!(SUMS, expected);
 }
 
+/// Waits until the update's card reached the peer and its filing is recorded.
+/// The filing thread writes that record after the peer has the request, and a
+/// watch opened by the test would otherwise see the write as a change.
+fn second_card_filed(f: &Fixture, peer: &CardPeer) {
+    wait_for(|| peer.requests.lock().unwrap().len() == 2);
+    wait_for(|| {
+        f.module
+            .rt
+            .store()
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT NOT EXISTS(SELECT 1 FROM catalog_copy_cards WHERE send_result IS NOT 'filed')",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap()
+    });
+}
+
 fn fixture() -> (Fixture, Arc<CardPeer>, Arc<CoreConsent>) {
     let f = Fixture::new();
     let mut peer = CardPeer::new(&f.entorhinal.db);
@@ -355,7 +375,7 @@ fn catalog_fleet_key_wait_phone_vectors() {
                 poll(&f, &peer, "granted");
                 assert_eq!(read_state(&f.module, first_card).0, "approved");
                 publish(&f, 2);
-                wait_for(|| peer.requests.lock().unwrap().len() == 2);
+                second_card_filed(&f, &peer);
                 peer.answer(2, Some("approve"));
                 consent.poll_once().unwrap();
                 ("update", 2)
@@ -536,7 +556,7 @@ fn catalog_fleet_connect_needed_phone_vectors() {
     assert!(row(&active).get("connect_needed").is_none());
 
     publish(&f, 2);
-    wait_for(|| peer.requests.lock().unwrap().len() == 2);
+    second_card_filed(&f, &peer);
     extra_fleet_items(&f, 2, false);
     peer.answer(2, Some("approve"));
     consent.poll_once().unwrap();
