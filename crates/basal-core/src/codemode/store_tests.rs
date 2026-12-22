@@ -812,3 +812,339 @@ fn held_migration_backfills_person_waits_and_preserves_calls_children_and_trigge
         "deleting a codemode Broca call still forgets its wait"
     );
 }
+
+// Tool lists shared by the runs that name them.
+
+pub(crate) const READ_TOOL: &str =
+    r#"[{"input_schema":true,"module":"notes","name":"read","op":"read"}]"#;
+pub(crate) const WRITE_TOOL: &str =
+    r#"[{"input_schema":true,"module":"notes","name":"write","op":"write"}]"#;
+
+pub(crate) fn digest_of(catalog: &str) -> String {
+    super::super::catalog::catalog_digest(&serde_json::from_str(catalog).unwrap()).unwrap()
+}
+
+pub(crate) fn admit_with_catalog(store: &Store, run_id: &str, catalog: &str) {
+    admit(
+        store,
+        &NewRun {
+            catalog,
+            catalog_digest: &digest_of(catalog),
+            ..new_run(run_id)
+        },
+    );
+}
+
+/// The list as an older build wrote it: in the run's own row only.
+pub(crate) fn admit_as_older_build(conn: &Connection, run_id: &str, catalog: &str) {
+    conn.execute(
+        "INSERT INTO codemode_runs(run_id,agent_id,program,catalog,catalog_digest,limits,scope,deadline_ms,status,admitted_at)
+         VALUES (?1,'agent','return 1;',?2,?3,'{}','{}',0,'running',100)",
+        [run_id, catalog, &digest_of(catalog)],
+    )
+    .unwrap();
+}
+
+/// What the run's own `catalog` column holds, and the list it reads back.
+fn own_and_read(store: &Store, run_id: &str) -> (String, String) {
+    store
+        .read(|c| {
+            let own = c.query_row(
+                "SELECT catalog FROM codemode_runs WHERE run_id=?1",
+                [run_id],
+                |r| r.get(0),
+            )?;
+            Ok((own, run_catalog(c, run_id)?.unwrap()))
+        })
+        .unwrap()
+}
+
+pub(crate) fn shared_digests(store: &Store) -> Vec<String> {
+    store
+        .read(|c| {
+            Ok(
+                c.prepare("SELECT digest FROM codemode_catalogs ORDER BY digest")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?,
+            )
+        })
+        .unwrap()
+}
+
+#[test]
+fn runs_with_the_same_tools_store_one_list_and_a_changed_one_a_second() {
+    let t = temp_store();
+    admit_with_catalog(&t.store, "one", READ_TOOL);
+    admit_with_catalog(&t.store, "two", READ_TOOL);
+    assert_eq!(shared_digests(&t.store), [digest_of(READ_TOOL)]);
+    admit_with_catalog(&t.store, "three", WRITE_TOOL);
+    let mut both = [digest_of(READ_TOOL), digest_of(WRITE_TOOL)];
+    both.sort();
+    assert_eq!(shared_digests(&t.store), both);
+    for (run, list) in [
+        ("one", READ_TOOL),
+        ("two", READ_TOOL),
+        ("three", WRITE_TOOL),
+    ] {
+        assert_eq!(
+            own_and_read(&t.store, run),
+            ("[]".to_owned(), list.to_owned())
+        );
+    }
+}
+
+#[test]
+fn a_run_keeps_its_own_list_when_the_digest_names_a_different_text() {
+    let list = |maximum: &str, names: [&str; 2]| {
+        let tools = names.map(|name| {
+            format!(
+                r#"{{"input_schema":{{"maximum":{maximum}}},"module":"notes","name":"{name}","op":"{name}"}}"#
+            )
+        });
+        format!("[{}]", tools.join(","))
+    };
+    let first = list("9223372036854775807", ["read", "write"]);
+    for other in [
+        // The digest sorts entries by name, writes 2^63 for every integer that
+        // rounds to it, and ignores how a number is spelled.
+        list("9223372036854775807", ["write", "read"]),
+        list("9223372036854775806", ["read", "write"]),
+        list("9223372036854775807.0", ["read", "write"]),
+    ] {
+        let t = temp_store();
+        assert_eq!(digest_of(&first), digest_of(&other));
+        admit_with_catalog(&t.store, "first", &first);
+        admit_with_catalog(&t.store, "other", &other);
+        assert_eq!(
+            own_and_read(&t.store, "first"),
+            ("[]".to_owned(), first.clone())
+        );
+        assert_eq!(own_and_read(&t.store, "other"), (other.clone(), other));
+        assert_eq!(shared_digests(&t.store).len(), 1);
+    }
+}
+
+#[test]
+fn a_run_of_an_older_build_reads_back_its_own_list() {
+    let t = temp_store();
+    t.store
+        .write(|tx| {
+            admit_as_older_build(tx, "old", READ_TOOL);
+            admit_as_older_build(tx, "old-empty", "[]");
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(own_and_read(&t.store, "old").1, READ_TOOL);
+    assert_eq!(own_and_read(&t.store, "old-empty").1, "[]");
+    assert_eq!(t.store.read(|c| run_catalog(c, "never")).unwrap(), None);
+}
+
+#[test]
+fn a_run_and_its_list_are_stored_together_or_not_at_all() {
+    let t = temp_store();
+    raw(
+        &t.store,
+        "CREATE TRIGGER stop BEFORE INSERT ON codemode_catalogs
+         BEGIN SELECT RAISE(ABORT, 'stopped before the list'); END",
+    )
+    .unwrap();
+    let digest = digest_of(READ_TOOL);
+    let run = NewRun {
+        catalog: READ_TOOL,
+        catalog_digest: &digest,
+        ..new_run("r1")
+    };
+    let err = t.store.write(|tx| insert_run(tx, &run, None)).unwrap_err();
+    assert!(err.to_string().contains("stopped before the list"), "{err}");
+    assert_eq!(t.store.read(|c| lookup(c, "r1")).unwrap(), Lookup::Unknown);
+
+    raw(&t.store, "DROP TRIGGER stop").unwrap();
+    // A text the table refuses is an error too, never a run without its list.
+    let bad = NewRun {
+        catalog: "{}",
+        ..run.clone()
+    };
+    assert!(t.store.write(|tx| insert_run(tx, &bad, None)).is_err());
+    assert_eq!(t.store.read(|c| lookup(c, "r1")).unwrap(), Lookup::Unknown);
+    // A refused admission leaves no list behind either.
+    admit(&t.store, &new_run("r1"));
+    assert!(!t.store.write(|tx| insert_run(tx, &run, None)).unwrap());
+    assert!(shared_digests(&t.store).is_empty());
+}
+
+#[test]
+fn a_list_that_is_gone_is_reported_not_read_as_empty() {
+    let t = temp_store();
+    admit_with_catalog(&t.store, "r1", READ_TOOL);
+    raw(&t.store, "DELETE FROM codemode_catalogs").unwrap();
+    assert!(matches!(
+        t.store.read(|c| run_catalog(c, "r1")),
+        Err(CoreError::Corrupt(_))
+    ));
+}
+
+/// Opens `path` the way a build without the shared lists does: the same
+/// migrations and version check, and nothing more.
+fn open_as_previous_build(path: &std::path::Path) -> cortexkit_store::SqliteStore {
+    use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
+    crate::sqlite::initialize().unwrap();
+    let store = cortexkit_store::open_sqlite(&StorageDescriptor {
+        module_id: "basal".into(),
+        storage_namespace: "core".into(),
+        isolation: Isolation::Module,
+        backend: StorageBackend::Sqlite {
+            path: path.to_string_lossy().into_owned(),
+        },
+    })
+    .unwrap();
+    let recorded = store
+        .migrate(crate::schema::NAMESPACE, crate::schema::MIGRATIONS)
+        .unwrap()
+        .recorded;
+    assert_eq!(recorded, 76, "the shared lists need no new schema version");
+    assert_eq!(recorded, crate::schema::program_version());
+    // As in a real start, the first fenced write creates the store's own
+    // `cortexkit_fence` table.
+    store.with_conn_fenced(|_| Ok(())).unwrap();
+    store
+}
+
+#[test]
+fn an_existing_store_gets_the_list_table_and_the_previous_build_still_opens_it() {
+    const ADDED: &str =
+        "('codemode_catalogs','codemode_runs_catalog','sqlite_autoindex_codemode_catalogs_1')";
+    let schema = |c: &Connection| -> rusqlite::Result<Vec<(String, Option<String>)>> {
+        c.prepare(&format!(
+            "SELECT name,sql FROM sqlite_schema WHERE name NOT IN {ADDED} ORDER BY name"
+        ))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect()
+    };
+    let added = |c: &Connection| -> rusqlite::Result<i64> {
+        c.query_row(
+            &format!("SELECT COUNT(*) FROM sqlite_schema WHERE name IN {ADDED}"),
+            [],
+            |r| r.get(0),
+        )
+    };
+    let dir = crate::test_support::timestamp_scratch("codemode-store", "existing-v76");
+    let path = dir.join("core.db");
+    let previous = open_as_previous_build(&path);
+    let before = previous
+        .with_conn(|c| {
+            assert_eq!(added(c)?, 0);
+            c.execute(
+                "INSERT INTO meta(key,value) VALUES ('store_id','0123456789abcdef')",
+                [],
+            )?;
+            admit_as_older_build(c, "old", READ_TOOL);
+            schema(c)
+        })
+        .unwrap();
+    drop(previous);
+
+    let store = Store::open(&path, Durability::throwaway()).unwrap();
+    assert_eq!(store.read(|c| Ok(added(c)?)).unwrap(), 3);
+    assert_eq!(own_and_read(&store, "old").1, READ_TOOL);
+    admit_with_catalog(&store, "new", READ_TOOL);
+    assert_eq!(own_and_read(&store, "new").0, "[]");
+    drop(store);
+
+    let previous = open_as_previous_build(&path);
+    previous
+        .with_conn(|c| {
+            assert_eq!(schema(c)?, before);
+            // The previous build loads this column with each run and passes it
+            // on as text; it writes whole lists itself.
+            let own: String = c.query_row(
+                "SELECT catalog FROM codemode_runs WHERE run_id='new'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(own, "[]");
+            admit_as_older_build(c, "after-rollback", WRITE_TOOL);
+            Ok(())
+        })
+        .unwrap();
+    drop(previous);
+
+    let store = Store::open(&path, Durability::throwaway()).unwrap();
+    for (run, list) in [
+        ("old", READ_TOOL),
+        ("new", READ_TOOL),
+        ("after-rollback", WRITE_TOOL),
+    ] {
+        assert_eq!(own_and_read(&store, run).1, list, "{run}");
+    }
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The digest index is for the unused-list check alone. SQLite must not pick
+/// it, or give up a better index, for any read of `codemode_runs` that was
+/// there before it.
+#[test]
+fn the_digest_index_changes_no_other_read_of_runs() {
+    let own_agent = RunOwner::Agent("agent").rows().0;
+    let own_worker = RunOwner::Worker("scope").rows().0;
+    let mut reads: Vec<String> = [
+        "SELECT status, ended_at FROM codemode_runs WHERE {own} AND run_id = ?2",
+        "SELECT COUNT(CASE WHEN {own} THEN 1 END), COUNT(*) FROM codemode_runs WHERE status = 'running'",
+    ]
+    .iter()
+    .flat_map(|sql| [own_agent, own_worker].map(|own| sql.replace("{own}", own)))
+    .collect();
+    reads.push(format!(
+        "SELECT {RUN_COLUMNS} FROM codemode_runs WHERE run_id = ?1"
+    ));
+    reads.extend(
+        [
+            "SELECT run_id FROM codemode_runs WHERE status = 'running' ORDER BY admitted_at, run_id",
+            "SELECT EXISTS (SELECT 1 FROM codemode_runs WHERE run_id = ?1 AND status = 'running')",
+            "SELECT EXISTS (SELECT 1 FROM codemode_runs WHERE run_id = ?1)",
+            "SELECT keyless,person_wait_ms,tool_call_count FROM codemode_runs WHERE run_id=?1",
+            "SELECT bind_identity FROM codemode_runs WHERE run_id=?1",
+            "SELECT ended_at FROM codemode_runs WHERE run_id=?1",
+            "SELECT COALESCE(on_behalf_of_agent,agent_id),bind_identity FROM codemode_runs WHERE run_id=?1",
+            "SELECT MIN(ended_at) FROM codemode_runs WHERE ended_at IS NOT NULL",
+            "SELECT run_id FROM codemode_runs WHERE ended_at IS NOT NULL AND ended_at < ?1 ORDER BY ended_at, run_id LIMIT 128",
+            "SELECT EXISTS (SELECT 1 FROM codemode_runs WHERE ended_at IS NOT NULL AND ended_at < ?1 AND run_id = ?2)",
+            "SELECT c.run_id,c.scope,c.withdrawal, r.run_id IS NOT NULL FROM codemode_tool_calls c
+             LEFT JOIN codemode_runs r USING(run_id) WHERE c.carrier=?1 AND c.call_key=?2",
+            "UPDATE codemode_runs SET warnings=?2 WHERE run_id=?1 AND status='running'",
+            "DELETE FROM codemode_runs WHERE run_id = ?1",
+        ]
+        .map(str::to_owned),
+    );
+    let t = temp_store();
+    let plans = || -> Vec<Vec<String>> {
+        t.store
+            .read(|c| {
+                reads
+                    .iter()
+                    .map(|sql| {
+                        let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                        let parameters = stmt.parameter_count();
+                        Ok(stmt
+                            .query_map(rusqlite::params_from_iter(vec!["x"; parameters]), |r| {
+                                r.get::<_, String>(3)
+                            })?
+                            .collect::<rusqlite::Result<_>>()?)
+                    })
+                    .collect()
+            })
+            .unwrap()
+    };
+    let with = plans();
+    raw(&t.store, "DROP INDEX codemode_runs_catalog").unwrap();
+    let without = plans();
+    for ((sql, with), without) in reads.iter().zip(&with).zip(&without) {
+        assert_eq!(with, without, "{sql}");
+    }
+    assert!(
+        with.iter()
+            .flatten()
+            .any(|step| step.contains("codemode_runs_ended")),
+        "{with:?}"
+    );
+}

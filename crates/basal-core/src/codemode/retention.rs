@@ -8,6 +8,10 @@
 //! leaves the next one due at once. Uncollected late results are also swept
 //! in bounded batches, without scheduling a separate wake.
 //!
+//! Runs share their tool lists, so a list outlives each of its runs until no
+//! stored run names it. Every sweep checks for such lists once, which also
+//! finds those whose runs an older build pruned.
+//!
 //! A run's `codemode_scopes` row goes with the run once its scope is settled.
 //! Older builds left those rows behind; [`sweep_settled_scopes`] removes them.
 
@@ -58,7 +62,8 @@ pub fn next_sweep_at(conn: &Connection) -> Result<Option<i64>> {
 
 /// Prunes up to one batch of runs that ended more than [`RETENTION_MS`]
 /// before `now_ms`, oldest first, and returns their ids. A running run is
-/// never pruned. Also prunes up to one batch of overdue late results.
+/// never pruned. Also prunes up to one batch each of tool lists no run names
+/// any more and of overdue late results.
 pub fn sweep(store: &Store, now_ms: i64) -> Result<Vec<String>> {
     let cutoff = now_ms.saturating_sub(RETENTION_MS);
     let ids: Vec<String> = store.read(|c| {
@@ -76,9 +81,40 @@ pub fn sweep(store: &Store, now_ms: i64) -> Result<Vec<String>> {
             pruned.push(id);
         }
     }
+    sweep_unused_catalogs(store)?;
     sweep_pruned_payloads(store)?;
     sweep_late_results(store, now_ms)?;
     Ok(pruned)
+}
+
+/// Tool lists no stored run names. Both sides are read from indexes alone: the
+/// lists' digests, of which there are few, and one lookup of each among the
+/// runs. A run that kept its own list still counts as naming the digest.
+const UNUSED_CATALOG: &str = "SELECT c.digest FROM codemode_catalogs c
+     WHERE NOT EXISTS (SELECT 1 FROM codemode_runs r WHERE r.catalog_digest = c.digest)";
+
+fn sweep_unused_catalogs(store: &Store) -> Result<()> {
+    let due: bool = store.read(|conn| {
+        Ok(
+            conn.query_row(&format!("SELECT EXISTS({UNUSED_CATALOG})"), [], |r| {
+                r.get(0)
+            })?,
+        )
+    })?;
+    if due {
+        // The write repeats the test, because a run may have been admitted
+        // with the list since the read.
+        store.write(|tx| {
+            tx.execute(
+                &format!(
+                    "DELETE FROM codemode_catalogs WHERE digest IN ({UNUSED_CATALOG} LIMIT {BATCH})"
+                ),
+                [],
+            )?;
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 // Include runs pruned by older builds. Their tombstones prove that no model

@@ -269,6 +269,7 @@ impl Store {
             )));
         }
         store.store_id = store.write(|tx| {
+            tx.execute_batch(crate::schema::CODEMODE_CATALOGS)?;
             let existing: Option<String> = tx
                 .query_row("SELECT value FROM meta WHERE key = 'store_id'", [], |r| {
                     r.get(0)

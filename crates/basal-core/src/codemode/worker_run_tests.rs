@@ -21,11 +21,57 @@ fn core() -> Principal {
 #[derive(Default)]
 struct Core {
     opens: Mutex<Vec<Value>>,
+    /// The tools of provider `notes` that every run gets.
+    tools: Mutex<Vec<&'static str>>,
 }
+
+const PROVIDER: &str = "notes";
 
 impl Transport for Core {
     fn catalog(&self) -> std::result::Result<Value, WireError> {
-        Ok(json!({"modules":[]}))
+        let tools = self.tools.lock().unwrap();
+        if tools.is_empty() {
+            return Ok(json!({"modules":[]}));
+        }
+        let tools: Vec<_> = tools
+            .iter()
+            .map(|name| json!({"name":name,"execution_mode":"pure","schema":{"type":"object"}}))
+            .collect();
+        Ok(json!({"modules":[{
+            "module_id": PROVIDER,
+            "capabilities": {"provides": [cortexkit_role_tool_provider::CALL_MODES_CAPABILITY]},
+            "roles": [{"role":"tool_provider","tools":tools,"identity_scope":[],
+                "concurrency":"serial","emits_push":false,"sub_supervises":false}]
+        }]}))
+    }
+    fn role_on_run_scope(
+        &self,
+        _: &subc_protocol::scope::ScopeSelector,
+        _: &subc_protocol::BindIdentity,
+        module: &str,
+        name: &str,
+        _: Value,
+    ) -> std::result::Result<Value, WireError> {
+        assert_eq!(module, PROVIDER);
+        match name {
+            "role.describe" => Ok(json!({"majors":[{"version":"tool-provider/v1",
+                "ops":["role.describe","tool.catalog"],"stability":"alpha"}],
+                "implementation_version":"1"})),
+            "tool.catalog" => {
+                let tools: Vec<_> = self
+                    .tools
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|name| {
+                        json!({"name":name,"schema_digest":"0".repeat(64),"semantics":1,
+                            "capabilities":[],"input_schema":{"type":"object"},"modes":["codemode"]})
+                    })
+                    .collect();
+                Ok(json!({"generation":"1","catalog_digest":"notes","tools":tools}))
+            }
+            other => panic!("unexpected role op {other}"),
+        }
     }
     fn management(
         &self,
@@ -36,9 +82,16 @@ impl Transport for Core {
         match op {
             "codemode.run_scope.open" => {
                 self.opens.lock().unwrap().push(params.clone());
+                let catalog: Vec<_> = self
+                    .tools
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|name| json!({"tool":name,"module":PROVIDER,"op":name}))
+                    .collect();
                 Ok(
                     json!({"scope":{"ref":format!("rs-{}", params["run_id"].as_str().unwrap()),"epoch":7},
-                    "expires_at_ms":params["expires_at_ms"],"catalog":[]}),
+                    "expires_at_ms":params["expires_at_ms"],"catalog":catalog}),
                 )
             }
             "codemode.run_scope.close" => Ok(json!({"closed":true,"already_closed":false})),
@@ -396,4 +449,86 @@ fn the_overall_cap_counts_worker_and_agent_runs_together() {
         Admission::Refused(refusal) => assert_eq!(refusal.code, "busy"),
         other => panic!("expected busy, got {other:?}"),
     }
+}
+
+/// What `run`'s row holds itself, and the names in the list it was admitted
+/// with.
+fn catalog_of(store: &Store, run: &str) -> (String, Vec<String>) {
+    let (own, list): (String, String) = store
+        .read(|conn| {
+            let own = conn.query_row(
+                "SELECT catalog FROM codemode_runs WHERE run_id=?1",
+                [run],
+                |row| row.get(0),
+            )?;
+            Ok((own, store::run_catalog(conn, run)?.unwrap()))
+        })
+        .unwrap();
+    let list: Vec<Value> = serde_json::from_str(&list).unwrap();
+    let names = list
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap().to_owned())
+        .collect();
+    (own, names)
+}
+
+fn shared_catalogs(store: &Store) -> i64 {
+    store
+        .read(|conn| {
+            Ok(
+                conn.query_row("SELECT COUNT(*) FROM codemode_catalogs", [], |row| {
+                    row.get(0)
+                })?,
+            )
+        })
+        .unwrap()
+}
+
+#[test]
+fn programs_with_the_same_tools_share_one_stored_list() {
+    let f = Fixture::new();
+    *f.core.tools.lock().unwrap() = vec!["read", "write"];
+    for (run, worker) in [("one", "w1"), ("two", "w2")] {
+        worker_stamp(&f.host, run, worker);
+        started(f.admit(run, RunCaller::Worker, worker));
+    }
+    let both = vec!["read".to_owned(), "write".to_owned()];
+    for run in ["one", "two"] {
+        assert_eq!(catalog_of(&f.store.store, run), ("[]".into(), both.clone()));
+    }
+    assert_eq!(shared_catalogs(&f.store.store), 1);
+
+    // A provider that drops a tool changes the list, not the earlier runs'.
+    *f.core.tools.lock().unwrap() = vec!["read"];
+    worker_stamp(&f.host, "three", "w3");
+    started(f.admit("three", RunCaller::Worker, "w3"));
+    assert_eq!(shared_catalogs(&f.store.store), 2);
+    assert_eq!(
+        catalog_of(&f.store.store, "three"),
+        ("[]".into(), vec!["read".to_owned()])
+    );
+    assert_eq!(catalog_of(&f.store.store, "one").1, both);
+}
+
+#[test]
+fn a_program_whose_list_cannot_be_stored_never_names_it() {
+    let f = Fixture::new();
+    *f.core.tools.lock().unwrap() = vec!["read"];
+    f.store
+        .store
+        .write(|tx| {
+            tx.execute_batch(
+                "CREATE TRIGGER stop BEFORE INSERT ON codemode_catalogs
+                 BEGIN SELECT RAISE(ABORT, 'stopped before the list'); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    worker_stamp(&f.host, "one", "w1");
+    failed(
+        f.admit("one", RunCaller::Worker, "w1"),
+        "storage_unavailable",
+    );
+    // The run still has the empty list it was inserted with, which reads back.
+    assert_eq!(catalog_of(&f.store.store, "one"), ("[]".into(), Vec::new()));
 }

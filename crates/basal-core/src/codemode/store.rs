@@ -1,6 +1,7 @@
 //! The codemode run store: one row per run in `codemode_runs`, one row per
-//! recorded tool call in `codemode_calls`, and a permanent tombstone per
-//! pruned run id in `codemode_tombstones`.
+//! recorded tool call in `codemode_calls`, a permanent tombstone per pruned
+//! run id in `codemode_tombstones`, and each different tool list once in
+//! `codemode_catalogs`.
 //!
 //! These functions are the only writers. Every write that could race
 //! another is conditional and reports whether it took effect:
@@ -209,7 +210,6 @@ pub struct RunRecord {
     pub run_id: String,
     pub agent_id: String,
     pub program: String,
-    pub catalog: String,
     pub catalog_digest: String,
     pub description: Option<String>,
     pub limits: String,
@@ -257,8 +257,8 @@ fn sql_i64(n: u64) -> Result<i64> {
 
 /// Inserts an admitted run, `running` when `ended` is `None` and otherwise
 /// already terminal at `admitted_at` (a run admitted at or after its
-/// deadline). Returns `false`, writing nothing, when the id is already
-/// stored or was pruned.
+/// deadline), and shares its tool list. Returns `false`, writing nothing,
+/// when the id is already stored or was pruned.
 pub fn insert_run(tx: &Transaction, run: &NewRun, ended: Option<&Terminal>) -> Result<bool> {
     let terminal = ended.filter(|t| t.status.is_terminal());
     if ended.is_some() && terminal.is_none() {
@@ -267,6 +267,7 @@ pub fn insert_run(tx: &Transaction, run: &NewRun, ended: Option<&Terminal>) -> R
         ));
     }
     let status = terminal.map_or(Status::Running, |t| t.status);
+    let own = own_catalog(tx, run.catalog_digest, run.catalog)?;
     let inserted = tx.execute(
         "INSERT INTO codemode_runs (run_id, agent_id, program, catalog, catalog_digest, description, \
          limits, scope, deadline_ms, status, value, error_code, error_message, output, warnings, \
@@ -278,7 +279,7 @@ pub fn insert_run(tx: &Transaction, run: &NewRun, ended: Option<&Terminal>) -> R
             run.run_id,
             run.agent_id,
             run.program,
-            run.catalog,
+            own,
             run.catalog_digest,
             run.description,
             run.limits,
@@ -296,40 +297,122 @@ pub fn insert_run(tx: &Transaction, run: &NewRun, ended: Option<&Terminal>) -> R
             terminal.and_then(|t| t.value_head.as_deref()),
         ],
     )?;
+    if inserted == 1 {
+        share_catalog(tx, run.catalog_digest, run.catalog)?;
+    }
     Ok(inserted == 1)
 }
 
-const RUN_COLUMNS: &str = "run_id, agent_id, program, catalog, catalog_digest, description, limits, \
-     scope, deadline_ms, status, value, error_code, error_message, output, warnings, admitted_at, \
+/// Records a running run's resolved tool list and its digest. Returns
+/// `false`, writing nothing, when the run is not running.
+pub fn set_catalog(tx: &Transaction, run_id: &str, catalog: &str, digest: &str) -> Result<bool> {
+    let changed = tx.execute(
+        "UPDATE codemode_runs SET catalog = ?2, catalog_digest = ?3 \
+         WHERE run_id = ?1 AND status = 'running'",
+        params![run_id, own_catalog(tx, digest, catalog)?, digest],
+    )?;
+    if changed == 1 {
+        share_catalog(tx, digest, catalog)?;
+    }
+    Ok(changed == 1)
+}
+
+/// The `catalog` column of a run whose list is in `codemode_catalogs`, and of
+/// a run that can call no tools.
+const NO_OWN_CATALOG: &str = "[]";
+
+/// What a run with this list keeps in its own `catalog` column: nothing,
+/// unless the digest already names a list with different text. The digest
+/// ignores the order of entries, how a number is spelled and the low digits of
+/// integers beyond 2^53, so such a run keeps its exact list itself.
+fn own_catalog<'a>(conn: &Connection, digest: &str, catalog: &'a str) -> Result<&'a str> {
+    if catalog == NO_OWN_CATALOG {
+        return Ok(catalog);
+    }
+    let differs: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM codemode_catalogs WHERE digest = ?1 AND catalog <> ?2)",
+        [digest, catalog],
+        |r| r.get(0),
+    )?;
+    Ok(if differs { catalog } else { NO_OWN_CATALOG })
+}
+
+/// Stores a list under its digest unless that digest has one. It must run in
+/// the transaction that writes the run, or a crash could leave the run without
+/// its list. `INSERT OR IGNORE` would also skip a list that fails the table's
+/// checks, so only the digest's conflict is ignored.
+fn share_catalog(tx: &Transaction, digest: &str, catalog: &str) -> Result<()> {
+    if catalog != NO_OWN_CATALOG {
+        tx.execute(
+            "INSERT INTO codemode_catalogs (digest, catalog) VALUES (?1, ?2) \
+             ON CONFLICT (digest) DO NOTHING",
+            [digest, catalog],
+        )?;
+    }
+    Ok(())
+}
+
+/// The tool list `run_id` was admitted with, as JSON array text, if the run is
+/// stored. Nothing in basal needs it to run or answer for a program; it is
+/// here for diagnosis. Runs of builds that did not share lists have it in
+/// their own row.
+pub fn run_catalog(conn: &Connection, run_id: &str) -> Result<Option<String>> {
+    let row: Option<(String, String, Option<String>)> = conn
+        .query_row(
+            "SELECT r.catalog, r.catalog_digest, c.catalog FROM codemode_runs r \
+             LEFT JOIN codemode_catalogs c ON c.digest = r.catalog_digest WHERE r.run_id = ?1",
+            [run_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((own, digest, shared)) = row else {
+        return Ok(None);
+    };
+    if own != NO_OWN_CATALOG {
+        return Ok(Some(own));
+    }
+    if let Some(shared) = shared {
+        return Ok(Some(shared));
+    }
+    // An empty list is never shared, so only its own digest may have no row.
+    if super::catalog::catalog_digest(&serde_json::json!([])).is_ok_and(|empty| empty == digest) {
+        return Ok(Some(own));
+    }
+    Err(CoreError::Corrupt(format!(
+        "codemode run {run_id} names tool list {digest}, which is not stored"
+    )))
+}
+
+const RUN_COLUMNS: &str = "run_id, agent_id, program, catalog_digest, description, limits, scope, \
+     deadline_ms, status, value, error_code, error_message, output, warnings, admitted_at, \
      ended_at, duration_ms, value_head";
 
 fn run_record(r: &Row) -> rusqlite::Result<(RunRecord, String)> {
-    let code: Option<String> = r.get(11)?;
-    let message: Option<String> = r.get(12)?;
+    let code: Option<String> = r.get(10)?;
+    let message: Option<String> = r.get(11)?;
     Ok((
         RunRecord {
             run_id: r.get(0)?,
             agent_id: r.get(1)?,
             program: r.get(2)?,
-            catalog: r.get(3)?,
-            catalog_digest: r.get(4)?,
-            description: r.get(5)?,
-            limits: r.get(6)?,
-            scope: r.get(7)?,
-            deadline_ms: r.get(8)?,
+            catalog_digest: r.get(3)?,
+            description: r.get(4)?,
+            limits: r.get(5)?,
+            scope: r.get(6)?,
+            deadline_ms: r.get(7)?,
             status: Status::Running,
-            value: r.get(10)?,
-            value_head: r.get(18)?,
+            value: r.get(9)?,
+            value_head: r.get(17)?,
             error: code
                 .zip(message)
                 .map(|(code, message)| RunError { code, message }),
-            output: r.get(13)?,
-            warnings: r.get(14)?,
-            admitted_at: r.get(15)?,
-            ended_at: r.get(16)?,
-            duration_ms: r.get(17)?,
+            output: r.get(12)?,
+            warnings: r.get(13)?,
+            admitted_at: r.get(14)?,
+            ended_at: r.get(15)?,
+            duration_ms: r.get(16)?,
         },
-        r.get(9)?,
+        r.get(8)?,
     ))
 }
 
