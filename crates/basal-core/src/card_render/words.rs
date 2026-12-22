@@ -76,29 +76,93 @@ fn interval(raw: &str) -> String {
     }
 }
 
+fn cron_number(field: &str, max: u8) -> Option<u8> {
+    if field.is_empty() || field.len() > 2 || !field.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    field.parse::<u8>().ok().filter(|&n| n <= max)
+}
+
+fn cron_step(field: &str, period: u8) -> Option<u8> {
+    let step = cron_number(field.strip_prefix("*/")?, period)?;
+    // At the next hour or day the cron starts counting from zero again.
+    (step >= 2 && period.is_multiple_of(step)).then_some(step)
+}
+
+/// Only paraphrase five-field patterns whose fields all have a known meaning.
+fn cron_words(cron: &str, zone: &str) -> Option<String> {
+    let mut fields = cron.split_ascii_whitespace();
+    let (minute, hour, day, month, weekday) = (
+        fields.next()?,
+        fields.next()?,
+        fields.next()?,
+        fields.next()?,
+        fields.next()?,
+    );
+    if day != "*" || month != "*" || fields.next().is_some() {
+        return None;
+    }
+    if weekday == "*" {
+        if hour == "*" {
+            return Some(if minute == "*" {
+                "every minute".into()
+            } else if let Some(step) = cron_step(minute, 60) {
+                format!("every {step} minutes")
+            } else {
+                match cron_number(minute, 59)? {
+                    0 => "every hour".into(),
+                    minute => format!("every hour at :{minute:02}"),
+                }
+            });
+        }
+        if cron_number(minute, 59) == Some(0)
+            && let Some(step) = cron_step(hour, 24)
+        {
+            return Some(format!("every {step} hours"));
+        }
+    }
+    let minute = cron_number(minute, 59)?;
+    let hour = cron_number(hour, 23)?;
+    // The scheduler's croner parser uses 0 and 7 for Sunday, and 1 for Monday.
+    let day = match weekday {
+        "*" => "daily",
+        "1-5" => "weekdays",
+        "0" | "7" => "Sundays",
+        "1" => "Mondays",
+        "2" => "Tuesdays",
+        "3" => "Wednesdays",
+        "4" => "Thursdays",
+        "5" => "Fridays",
+        "6" => "Saturdays",
+        _ => return None,
+    };
+    let zone = if zone.is_empty() { " (UTC)" } else { zone };
+    Some(format!("{day} at {hour:02}:{minute:02}{zone}"))
+}
+
 /// Parameter descriptions read as a continuation of the Runs label. Fixed
 /// schedules keep their leading capital when they appear in a row by themselves.
 pub(super) fn schedule(schedule: &Schedule, standalone: bool) -> String {
     let zone = if schedule.timezone.is_empty() {
         String::new()
     } else if is_placeholder(&schedule.timezone) {
-        " in a time zone each agent sets".into()
+        " in a time zone each Fonso sets".into()
     } else {
         format!(" ({})", schedule.timezone)
     };
     let phrase = if let Some(value) = &schedule.interval {
         if is_placeholder(value) {
-            return "on an interval each agent sets".into();
+            return "on an interval each Fonso sets".into();
         }
         interval(value)
     } else if let Some(cron) = &schedule.cron {
         if is_placeholder(cron) {
-            return "on a schedule each agent sets".into();
+            return "on a schedule each Fonso sets".into();
         }
-        format!("on the schedule `{cron}`{zone}")
+        cron_words(cron, &zone).unwrap_or_else(|| format!("on the schedule `{cron}`{zone}"))
     } else if let Some(at) = &schedule.at {
         if is_placeholder(at) {
-            return "once, at a time each agent sets".into();
+            return "once, at a time each Fonso sets".into();
         }
         format!("once, at {at}{zone}")
     } else {
@@ -300,8 +364,8 @@ pub(super) fn secret(secret: &Secret) -> String {
 
 pub(super) fn sink(sink: &Sink) -> String {
     let target = match (&sink.agent, &sink.room) {
-        (Some(agent), _) if agent == SELF_AGENT => "This agent".to_owned(),
-        (Some(agent), _) if agent == AUDIENCE_AGENT => "An agent in its audience".to_owned(),
+        (Some(agent), _) if agent == SELF_AGENT => "This Fonso".to_owned(),
+        (Some(agent), _) if agent == AUDIENCE_AGENT => "A Fonso in its audience".to_owned(),
         (Some(agent), _) => agent.clone(),
         (None, Some(room)) => format!("The room {room}"),
         (None, None) => "Its owner".to_owned(),
@@ -390,10 +454,10 @@ mod sink_words_tests {
 
     #[test]
     fn manifest_placeholders_are_said_in_words() {
-        assert_eq!(super::sink(&sink("$self")), "This agent, waking it");
+        assert_eq!(super::sink(&sink("$self")), "This Fonso, waking it");
         assert_eq!(
             super::sink(&sink("$audience")),
-            "An agent in its audience, waking it"
+            "A Fonso in its audience, waking it"
         );
         assert_eq!(super::sink(&sink("ag_1")), "ag_1, waking it");
     }

@@ -500,7 +500,7 @@ fn prepare(
         if catalog_install && raw["params"].is_object() {
             presentation.facts.push(Fact {
                 label: "Runs as".into(),
-                value: "Agents can start copies of this template for themselves.".into(),
+                value: "Fonsos can start copies of this template for themselves.".into(),
             });
         } else {
             facts::package_runs_as(&mut presentation.facts, catalog_install);

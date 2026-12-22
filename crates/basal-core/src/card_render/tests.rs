@@ -72,7 +72,7 @@ fn approval_wording_addresses_operator_as_you() {
         assert!(facts.contains(&json!({"label":"Author","value":expected})));
         assert!(facts.contains(&json!({
             "label":"Audience",
-            "value":"every agent in every workspace (global); only with your explicit approval"
+            "value":"every Fonso in every workspace (global); only with your explicit approval"
         })));
     }
 }
@@ -206,24 +206,21 @@ fn approval_wording_describes_parameterized_schedules() {
     for (schedule, expected) in [
         (
             json!({"interval":"$params.frequency"}),
-            "on an interval each agent sets",
+            "on an interval each Fonso sets",
         ),
         (
             json!({"at":"$params.run_at"}),
-            "once, at a time each agent sets",
+            "once, at a time each Fonso sets",
         ),
         (
             json!({"cron":"$params.cron"}),
-            "on a schedule each agent sets",
+            "on a schedule each Fonso sets",
         ),
         (json!({"interval":"15m"}), "Every 15 minutes"),
-        (
-            json!({"cron":"0 12 * * *"}),
-            "On the schedule `0 12 * * *` (UTC)",
-        ),
+        (json!({"cron":"0 12 * * *"}), "Daily at 12:00 (UTC)"),
         (
             json!({"cron":"0 12 * * *","tz":"$params.zone"}),
-            "On the schedule `0 12 * * *` in a time zone each agent sets",
+            "Daily at 12:00 in a time zone each Fonso sets",
         ),
         (
             json!({"at":"2027-01-01T12:00:00Z"}),
@@ -242,6 +239,133 @@ fn approval_wording_describes_parameterized_schedules() {
             .find(|row| row["label"] == "Runs")
             .unwrap();
         assert_eq!(row["value"], expected, "{schedule}");
+    }
+}
+
+#[test]
+fn cron_schedule_wording_only_paraphrases_known_patterns() {
+    for (cron, zone, expected) in [
+        ("* * * * *", "Europe/Madrid", "every minute"),
+        ("*/5 * * * *", "Europe/Madrid", "every 5 minutes"),
+        ("*/2 * * * *", "", "every 2 minutes"),
+        ("0 * * * *", "UTC", "every hour"),
+        ("5 * * * *", "UTC", "every hour at :05"),
+        ("15 * * * *", "UTC", "every hour at :15"),
+        ("0 */6 * * *", "Europe/Madrid", "every 6 hours"),
+        ("0 12 * * *", "", "daily at 12:00 (UTC)"),
+        (
+            "30 9 * * 1-5",
+            "Europe/Madrid",
+            "weekdays at 09:30 (Europe/Madrid)",
+        ),
+        (
+            "0 12 * * *",
+            "$params.zone",
+            "daily at 12:00 in a time zone each Fonso sets",
+        ),
+        ("0 9 * * 0", "UTC", "Sundays at 09:00 (UTC)"),
+        ("0 9 * * 1", "UTC", "Mondays at 09:00 (UTC)"),
+        ("0 9 * * 2", "UTC", "Tuesdays at 09:00 (UTC)"),
+        ("0 9 * * 3", "UTC", "Wednesdays at 09:00 (UTC)"),
+        ("0 9 * * 4", "UTC", "Thursdays at 09:00 (UTC)"),
+        ("0 9 * * 5", "UTC", "Fridays at 09:00 (UTC)"),
+        ("0 9 * * 6", "UTC", "Saturdays at 09:00 (UTC)"),
+        ("0 9 * * 7", "UTC", "Sundays at 09:00 (UTC)"),
+    ] {
+        let schedule = cron_schedule(cron, zone);
+        assert_eq!(words::schedule(&schedule, false), expected, "{cron}");
+        let standalone = expected[..1].to_uppercase() + &expected[1..];
+        assert_eq!(words::schedule(&schedule, true), standalone, "{cron}");
+    }
+    for cron in [
+        "*/7 * * * *",
+        "*/1 * * * *",
+        "*/0 * * * *",
+        "0 */5 * * *",
+        "5 */6 * * *",
+        "0 9,17 * * *",
+        "0 9-17 * * *",
+        "0 9 * * 1-6",
+        "0 9 * * 1,5",
+        "0 9 * * MON",
+        "0 9 * * 8",
+        "0 9 1 * *",
+        "0 9 * 1 *",
+        "0 0 9 * * *",
+        "0 24 * * *",
+        "60 * * * *",
+        "+1 * * * *",
+    ] {
+        let schedule = cron_schedule(cron, "UTC");
+        assert_eq!(
+            words::schedule(&schedule, false),
+            format!("on the schedule `{cron}` (UTC)"),
+        );
+        assert_eq!(
+            words::schedule(&schedule, true),
+            format!("On the schedule `{cron}` (UTC)"),
+        );
+    }
+}
+
+fn cron_schedule(cron: &str, zone: &str) -> structure::Schedule {
+    structure::Schedule {
+        cron: Some(cron.into()),
+        timezone: zone.into(),
+        interval: None,
+        at: None,
+        missed: "once".into(),
+    }
+}
+
+#[test]
+fn day_of_week_wording_matches_the_schedulers_next_fire() {
+    use crate::schedule::{ScheduleSpec, validate};
+    use jiff::Timestamp;
+
+    let friday: Timestamp = "2027-03-05T12:00:00Z".parse().unwrap();
+    for (cron, zone, words, next) in [
+        (
+            "0 9 * * 0",
+            None,
+            "Sundays at 09:00 (UTC)",
+            "2027-03-07T09:00:00Z",
+        ),
+        (
+            "0 9 * * 7",
+            None,
+            "Sundays at 09:00 (UTC)",
+            "2027-03-07T09:00:00Z",
+        ),
+        (
+            "0 9 * * 1",
+            None,
+            "Mondays at 09:00 (UTC)",
+            "2027-03-08T09:00:00Z",
+        ),
+        (
+            "30 9 * * 1-5",
+            Some("Europe/Madrid"),
+            "Weekdays at 09:30 (Europe/Madrid)",
+            "2027-03-08T08:30:00Z",
+        ),
+    ] {
+        let compiled = validate(&ScheduleSpec {
+            cron: Some(cron.into()),
+            tz: zone.map(str::to_owned),
+            ..ScheduleSpec::default()
+        })
+        .unwrap();
+        assert_eq!(
+            compiled.next_due_after(friday, friday).unwrap(),
+            Some(next.parse().unwrap()),
+            "{cron}",
+        );
+        assert_eq!(
+            super::words::schedule(&cron_schedule(cron, zone.unwrap_or("")), true),
+            words,
+            "{cron}",
+        );
     }
 }
 
@@ -380,9 +504,30 @@ fn package_requests_match_handler_captures_with_template_titles() {
         } else {
             capture.replacen(r#""title":"New flow""#, r#""title":"New template""#, 1)
         };
+        let expected = package_capture_with_fonso_wording(expected);
         assert_eq!(rendered, serde_json::from_str::<Value>(&expected).unwrap());
         assert_eq!(serde_json::to_string(&rendered).unwrap(), expected);
     }
+}
+
+fn package_capture_with_fonso_wording(capture: String) -> String {
+    // Keep the published captures intact and allow only these complete display values.
+    const WORDING: &[(&str, &str)] = &[
+        (
+            "This agent, kept silent, never wakes it",
+            "This Fonso, kept silent, never wakes it",
+        ),
+        ("This agent, may wake it", "This Fonso, may wake it"),
+        ("This agent, quietly", "This Fonso, quietly"),
+        ("This agent, waking it", "This Fonso, waking it"),
+        (
+            "This flow runs as each agent whose persona lists it. Agent-scoped grants apply to this agent's own data only.",
+            "This flow runs as each Fonso whose persona lists it. Fonso-scoped grants apply to this Fonso's own data only.",
+        ),
+    ];
+    WORDING.iter().fold(capture, |capture, (old, new)| {
+        capture.replace(&format!("\"{old}\""), &format!("\"{new}\""))
+    })
 }
 
 fn historical_capture_matches_sha256sums(name: &str, capture: &str) {
@@ -395,6 +540,42 @@ fn historical_capture_matches_sha256sums(name: &str, capture: &str) {
             .any(|line| line == checksum),
         "historical capture does not match SHA256SUMS: {name}"
     );
+}
+
+#[test]
+fn facts_access_wording_names_the_targets_and_explains_the_text_limit() {
+    for (facts, expected) in [
+        (
+            json!({"targets":["$self"]}),
+            "How busy this Fonso is: its status, model and chat, and counts of its work, questions and messages. It can't see what they say.",
+        ),
+        (
+            json!({"targets":["Alba"],"text":false}),
+            "How busy Alba is: its status, model and chat, and counts of its work, questions and messages. It can't see what they say.",
+        ),
+        (
+            json!({"targets":["Alba","Basil"]}),
+            "How busy Alba and Basil are: their status, model and chat, and counts of their work, questions and messages. It can't see what they say.",
+        ),
+        (
+            json!({"targets":["$audience"]}),
+            "How busy every Fonso is (global audience): its status, model and chat, and counts of its work, questions and messages. It can't see what they say.",
+        ),
+        (
+            json!({"targets":["$self"],"text":true}),
+            "Facts and private text for this Fonso",
+        ),
+        (
+            json!({"targets":["Alba","Basil"],"text":true}),
+            "Facts and private text for Alba, Basil",
+        ),
+    ] {
+        assert_eq!(
+            fact_text::facts_access(Some(&facts)).as_deref(),
+            Some(expected)
+        );
+    }
+    assert_eq!(fact_text::facts_access(Some(&json!({"targets":[]}))), None);
 }
 
 #[test]
@@ -826,16 +1007,21 @@ fn install_review_board_reads_name_the_full_granted_audience() {
             Value::Null,
             "Boards of Alba, Basil",
         ),
-        (json!(["$self"]), Value::Null, "This Fonso's board"),
+        (json!(["Alba"]), Value::Null, "What's on Alba's board"),
+        (
+            json!(["$self"]),
+            Value::Null,
+            "What's on this Fonso's board",
+        ),
         (
             json!(["$audience"]),
             json!({"kind":"agent","id":"$self"}),
-            "This Fonso's board",
+            "What's on this Fonso's board",
         ),
         (
             json!(["$audience"]),
             json!({"kind":"agent","id":"Alba"}),
-            "Boards of Alba",
+            "What's on Alba's board",
         ),
         (
             json!(["$audience"]),
@@ -846,6 +1032,11 @@ fn install_review_board_reads_name_the_full_granted_audience() {
             json!(["$audience"]),
             json!({"kind":"global"}),
             "Boards of any Fonso in any workspace, chosen on each read",
+        ),
+        (
+            json!(["$self", "$audience"]),
+            json!({"kind":"workspace","id":"work"}),
+            "Boards of this Fonso, any Fonso in its audience, chosen on each read",
         ),
     ] {
         let mut raw = manifest(1);

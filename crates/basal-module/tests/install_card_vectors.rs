@@ -227,12 +227,15 @@ fn first_template_registration_at_v3_does_not_show_changes() {
 
 #[test]
 fn filed_install_requests_match_tagged_vectors() {
-    check_install_vectors(Wire::default(), "basal-flow-install-cards-v1", false);
+    let package = check_install_vectors(Wire::default(), "basal-flow-install-cards-v1", false);
+    check_template_vector("package-register.json", package);
 }
 
 #[test]
 fn filed_install_requests_ask_for_presence_except_with_vault_statements() {
-    check_install_vectors(wire_with_presence(), "basal-flow-install-cards-v1.1", true);
+    let package =
+        check_install_vectors(wire_with_presence(), "basal-flow-install-cards-v1.1", true);
+    check_template_vector("package-register-with-presence.json", package);
 }
 
 fn wire_with_presence() -> Wire {
@@ -359,7 +362,7 @@ fn filed_install_requests_show_built_in_grants() {
     );
 }
 
-fn check_install_vectors(wire: Wire, directory: &str, presence: bool) {
+fn check_install_vectors(wire: Wire, directory: &str, presence: bool) -> Value {
     let wire = Arc::new(wire);
     let f = fixture(&wire, Some(AGENT_NAME));
     let agent = common::agent(AGENT_ID);
@@ -450,7 +453,7 @@ fn check_install_vectors(wire: Wire, directory: &str, presence: bool) {
         ("flow-secrets.json", secret_flow),
         ("max-explanation.json", longest),
         ("operator-install.json", operator),
-        ("package-register.json", package),
+        ("package-register.json", package.clone()),
     ];
     for (name, request) in &vectors {
         let expected = (presence && *name != "flow-secrets.json").then_some(Value::Bool(true));
@@ -460,21 +463,32 @@ fn check_install_vectors(wire: Wire, directory: &str, presence: bool) {
             "{name}"
         );
     }
-    compare_vectors_with_history(directory, vectors, &["flow-secrets.json"]);
+    // Superseded captures still contribute their original bytes to the checksums.
+    compare_vectors_inner(
+        directory,
+        vectors,
+        &["flow-secrets.json", "package-register.json"],
+        &[],
+        false,
+    );
+    package
 }
 
 fn compare_vectors<const N: usize>(directory: &str, vectors: [(&str, Value); N]) {
-    compare_vectors_inner(directory, vectors, &[], &[]);
+    compare_vectors_with_additional(directory, vectors, &[]);
 }
 
-fn compare_vectors_with_history<const N: usize>(
-    directory: &str,
-    vectors: [(&str, Value); N],
-    historical: &[&str],
-) {
-    // Checksum-only cards contribute their bytes to SHA256SUMS but are not
-    // compared with the current renderer's output.
-    compare_vectors_inner(directory, vectors, historical, &[]);
+fn check_template_vector(name: &str, request: Value) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/basal-flow-install-cards-v1.9");
+    let write = std::env::var("BASAL_WRITE_VECTORS").as_deref() == Ok("1");
+    let bytes = format!("{}\n", serde_json::to_string_pretty(&request).unwrap());
+    write_or_check(&dir.join(name), bytes.as_bytes(), write);
+    if !write {
+        let checksum = format!("{:x}  {name}", Sha256::digest(bytes.as_bytes()));
+        let entries = std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
+        assert!(entries.lines().any(|entry| entry == checksum), "{name}");
+    }
 }
 
 fn compare_vectors_with_additional<const N: usize>(
@@ -482,7 +496,8 @@ fn compare_vectors_with_additional<const N: usize>(
     vectors: [(&str, Value); N],
     additional: &[&str],
 ) {
-    compare_vectors_inner(directory, vectors, &[], additional);
+    let write = std::env::var("BASAL_WRITE_VECTORS").as_deref() == Ok("1");
+    compare_vectors_inner(directory, vectors, &[], additional, write);
 }
 
 fn compare_vectors_inner<const N: usize>(
@@ -490,11 +505,11 @@ fn compare_vectors_inner<const N: usize>(
     vectors: [(&str, Value); N],
     historical: &[&str],
     additional: &[&str],
+    write: bool,
 ) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../test-vectors")
         .join(directory);
-    let write = std::env::var("BASAL_WRITE_VECTORS").as_deref() == Ok("1");
     let mut checksums = String::new();
     for (name, request) in vectors {
         let path = dir.join(name);
