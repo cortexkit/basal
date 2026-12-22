@@ -83,12 +83,10 @@ fn missing_original_provider_name_suggests_only_the_admitted_program_name() {
     }
 }
 
-const REMOVAL_REPLY: &[u8] = include_bytes!(
-    "../../../../test-vectors/plexus-tool-catalog-removed-v1-pretag/removed.reply.json"
-);
-const REMOVAL_REQUEST: &[u8] = include_bytes!(
-    "../../../../test-vectors/plexus-tool-catalog-removed-v1-pretag/removed.request.json"
-);
+const REMOVAL_REPLY: &[u8] =
+    include_bytes!("../../../../test-vectors/plexus-tool-catalog-removed-v1/removed.reply.json");
+const REMOVAL_REQUEST: &[u8] =
+    include_bytes!("../../../../test-vectors/plexus-tool-catalog-removed-v1/removed.request.json");
 
 pub(super) struct RemovalCatalog {
     pub advertises: bool,
@@ -108,7 +106,7 @@ fn rig_with_removal_catalog(tag: &str, advertises: bool) -> Rig {
 fn removed_tool_catalog_samples_match_pinned_checksums() {
     use sha2::{Digest, Sha256};
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-vectors/plexus-tool-catalog-removed-v1-pretag");
+        .join("../../test-vectors/plexus-tool-catalog-removed-v1");
     let sums = std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
     assert_eq!(
         format!("{:x}", Sha256::digest(&sums)),
