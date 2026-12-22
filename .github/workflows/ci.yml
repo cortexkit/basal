@@ -155,11 +155,13 @@ jobs:
         env:
           BASAL_REQUIRE_VISIBLE_PROC: ${{ runner.os == 'Linux' && '1' || '' }}
         run: cargo test --locked -p basal-core -p basal-worker -p basal-module -p basal-testkit -p basal-rig
-      - name: Test confined worker packages with the rig kill hook
+      # The hook doesn't change basal-worker or basal-testkit, and the step
+      # above has just run the same test programs and built the worker.
+      - name: Test the module with the rig kill hook
         if: matrix.platform != 'linux-arm64'
         env:
           BASAL_REQUIRE_VISIBLE_PROC: ${{ runner.os == 'Linux' && '1' || '' }}
-        run: cargo test --locked -p basal-worker -p basal-module -p basal-testkit -p basal-rig --features basal-module/rig-kill-hook
+        run: cargo test --locked -p basal-module -p basal-rig --features basal-module/rig-kill-hook
       - &final-build-size
         name: Measure final build folder
         shell: bash

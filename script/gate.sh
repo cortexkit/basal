@@ -116,7 +116,10 @@ unix_tests() {
     package_args basal-worker basal-module basal-testkit basal-rig
     if [[ ${#args[@]} -gt 0 ]]; then
         run cargo test --locked "${args[@]}"
+        # The hook doesn't change basal-worker or basal-testkit: a second run
+        # would repeat the same test programs for about seven minutes.
         if [[ " $selected " == *' basal-module '* ]]; then
+            package_args basal-module basal-rig
             run cargo test --locked "${args[@]}" --features basal-module/rig-kill-hook
         fi
     fi

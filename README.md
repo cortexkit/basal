@@ -46,7 +46,7 @@ The worker packages start real confined workers, so they run only where the work
 
 ```sh
 cargo test --locked -p basal-worker -p basal-module -p basal-testkit -p basal-rig
-cargo test --locked -p basal-worker -p basal-module -p basal-testkit -p basal-rig --features basal-module/rig-kill-hook
+cargo test --locked -p basal-module -p basal-rig --features basal-module/rig-kill-hook
 ```
 
 The script checks need Python 3.11 or newer and shellcheck:

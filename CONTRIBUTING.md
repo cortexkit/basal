@@ -18,7 +18,7 @@ Tests, with and without the rig kill hook. Portable production-mode tests run on
 cargo test --locked -p basal-proto -p basal-core -p basal-host
 cargo test --locked -p basal-proto -p basal-core -p basal-host --features basal-host/rig-kill-hook
 cargo test --locked -p basal-worker -p basal-module -p basal-testkit -p basal-rig
-cargo test --locked -p basal-worker -p basal-module -p basal-testkit -p basal-rig --features basal-module/rig-kill-hook
+cargo test --locked -p basal-module -p basal-rig --features basal-module/rig-kill-hook
 ```
 
 CI also builds every target at the declared minimum Rust version:
