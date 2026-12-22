@@ -196,6 +196,33 @@ impl Fixture {
             .approve(id, version, &installed.code_hash, "reader test")
             .unwrap();
     }
+    fn restart(self) -> Self {
+        let Self {
+            rt,
+            root,
+            host,
+            catalog,
+            clock,
+        } = self;
+        let store = rt.shared.store.clone();
+        drop(rt);
+        let rt = Runtime::new(
+            store,
+            host.clone(),
+            catalog.clone(),
+            Arc::new(NoHooks),
+            None,
+            config(&clock),
+        )
+        .unwrap();
+        Self {
+            rt,
+            root,
+            host,
+            catalog,
+            clock,
+        }
+    }
     fn admit(&self, id: &str, trigger: &str) -> String {
         match self
             .rt
@@ -387,6 +414,54 @@ fn staged_deadline_service_prunes_history_on_its_retention_cadence() {
             Ok(())
         })
         .unwrap();
+}
+
+#[test]
+fn a_trigger_never_runs_twice_before_or_after_its_run_is_pruned() {
+    let mut f = Fixture::new(false);
+    f.install("retained", 1, json!({}));
+    let first = f.admit("retained", "once");
+    let again = |rt: &Runtime| {
+        rt.admit_trigger(
+            "retained",
+            "once",
+            JsonText::new("{\"kind\":\"manual\"}").unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        again(&f.rt),
+        Admission::Duplicate {
+            run_id: first.clone()
+        }
+    );
+    let mut worker = ScriptedWorker::new(vec![op(0, "query", json!({})), finished()]);
+    f.rt.activate(&first, &mut worker).unwrap();
+    let refused = Admission::Tombstoned {
+        run_id: first.clone(),
+    };
+    let ended = f.clock.now_ms();
+    const DAY: i64 = 24 * 3_600_000;
+    // Right after the run ended, once its receipts are gone, and once the run
+    // itself is gone.
+    for (days, kept) in [(0, 1), (1, 1), (91, 0)] {
+        f.clock.set(ended + days * DAY);
+        *f.rt.shared.retention_next.lock().unwrap() = None;
+        f.rt.enforce_deadlines().unwrap();
+        for table in ["run_history", "trigger_inbox"] {
+            let rows: i64 = f
+                .rt
+                .store()
+                .read(|c| {
+                    Ok(c.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?)
+                })
+                .unwrap();
+            assert_eq!(rows, kept, "{table} after {days} days");
+        }
+        assert_eq!(again(&f.rt), refused, "after {days} days");
+        f = f.restart();
+        assert_eq!(again(&f.rt), refused, "after {days} days and a restart");
+    }
 }
 
 #[test]

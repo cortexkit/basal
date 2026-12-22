@@ -231,3 +231,44 @@ fn retention_checkpoints_a_live_run_before_reclaiming_the_finished_prefix() {
     assert_eq!(state.calls.len(), 1);
     assert!(state.calls[&0].accepted.is_some());
 }
+
+/// An agent that left this computer and comes back without its flows, or with
+/// flows from an older archive, takes the histories of its runs here away while
+/// the run log may still hold those runs. The trigger tombstone written when a
+/// run ended is then the only proof that it did, so the log can be reclaimed.
+#[test]
+fn a_move_that_drops_finished_histories_does_not_stop_log_reclaim() {
+    const AGENT: &str = "agent_mover";
+    let f = Fixture::new(false);
+    f.install("finished", 1, json!({}));
+    let store = f.rt.store();
+    store
+        .write(|tx| {
+            tx.execute("UPDATE flows SET owner=?1", [AGENT])?;
+            Ok(())
+        })
+        .unwrap();
+    let id = finish(&f, "before-the-move");
+    let sequence = seal(&f.rt);
+    let active = log(&f.rt).synced_lsn().sequence;
+    let now = f.clock.now_ms();
+    store
+        .write(|tx| {
+            crate::agent_move::release(tx, AGENT, "away", "elsewhere", now)?;
+            let nothing = crate::agent_move::stream::Staged {
+                agent: AGENT.into(),
+                cut_id: "back".into(),
+                counts: Default::default(),
+                records: vec![],
+            };
+            crate::agent_move::activate(tx, AGENT, "back", &nothing, now)?.unwrap();
+            Ok(())
+        })
+        .unwrap();
+    assert!(store.read(|c| Ok(sql::history(c, &id)?.is_none())).unwrap());
+
+    f.rt.enforce_deadlines().unwrap();
+    let after = floor(&f.rt);
+    assert_eq!(after.first_retained, active);
+    assert!(!segment(&f.root, after.log_epoch, sequence).exists());
+}

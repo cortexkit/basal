@@ -751,3 +751,80 @@ fn a_failed_arrival_sync_cannot_acknowledge_an_in_memory_duplicate() {
 
 #[path = "run_decisions_tests.rs"]
 mod decisions;
+
+#[test]
+fn a_late_answer_after_receipts_are_gone_is_a_duplicate_and_changes_nothing() {
+    let f = Fixture::new();
+    f.seed(true, true);
+    f.close();
+    // The call is still unsettled, so its run is passed over and its answer
+    // settles it as before.
+    crate::run_retention::trim_receipts(&f.store, 99).unwrap();
+    assert_eq!(f.obligation().state, ObligationState::Open);
+    assert_eq!(
+        f.hosts.complete(&f.completion()).unwrap(),
+        CompletionAck::Accepted
+    );
+    let saved = |f: &Fixture| -> Vec<String> {
+        f.store
+            .read(|c| {
+                Ok(c.prepare(
+                    "SELECT receipts||' '||state||' '||commit_seq FROM run_history
+                     UNION ALL SELECT 'obligation '||run_id FROM obligations
+                     UNION ALL SELECT 'cost '||charged FROM classify_costs
+                     UNION ALL SELECT 'quarantine '||position||' '||reason FROM quarantine",
+                )?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap()
+    };
+    assert!(saved(&f)[0].contains("value_hash"));
+    crate::run_retention::trim_receipts(&f.store, 100).unwrap();
+    let before = saved(&f);
+    assert_eq!(before.len(), 2, "{before:?}");
+    assert!(before[0].starts_with("{} "), "{before:?}");
+
+    let same = f.completion();
+    let mut contradicting = f.completion();
+    contradicting.outcome.value = JsonText::null();
+    let mut other_handle = f.completion();
+    other_handle.handle = "other".into();
+    for late in [&same, &contradicting, &other_handle] {
+        assert_eq!(f.hosts.complete(late).unwrap(), CompletionAck::Duplicate);
+    }
+    assert_eq!(
+        f.hosts.unknown(&f.unknown()).unwrap(),
+        CompletionAck::Duplicate
+    );
+    assert_eq!(saved(&f), before);
+
+    // The run issued one call. An answer for a second one is still unknown.
+    let mut never_issued = f.completion();
+    never_issued.position = 1;
+    assert_eq!(
+        f.hosts.complete(&never_issued).unwrap(),
+        CompletionAck::Quarantined
+    );
+    let mut quarantined = before;
+    quarantined.push("quarantine 1 unknown_call".into());
+    assert_eq!(saved(&f), quarantined);
+}
+
+#[test]
+fn a_run_passed_over_while_unsettled_still_settles_its_answer_once() {
+    let f = Fixture::new();
+    f.seed(true, true);
+    f.close();
+    crate::run_retention::trim_receipts(&f.store, 100).unwrap();
+    assert_eq!(f.obligation().state, ObligationState::Open);
+    assert_eq!(
+        f.hosts.complete(&f.completion()).unwrap(),
+        CompletionAck::Accepted
+    );
+    assert_eq!(
+        f.hosts.complete(&f.completion()).unwrap(),
+        CompletionAck::Duplicate
+    );
+    assert_eq!(f.obligation().state, ObligationState::Settled);
+}

@@ -43,6 +43,11 @@ impl Runtime {
             .retention_next
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        let trim = *self
+            .shared
+            .trim_next
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let now = self.config.clock.now_ms();
         let gate = self
             .shared
@@ -56,6 +61,7 @@ impl Runtime {
         Ok([
             durable,
             retention.or(Some(now)),
+            trim,
             gate,
             pool_next,
             self.secret_revocation_next_wake()?,

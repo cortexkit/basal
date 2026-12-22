@@ -271,6 +271,9 @@ pub(crate) struct Shared {
     pub(crate) signal: Signal,
     threads: Mutex<Vec<JoinHandle<()>>>,
     pub(crate) retention_next: Mutex<Option<i64>>,
+    /// When the next batch of [`Runtime::trim_backlog`] is due. `None` while
+    /// no batch is known to wait.
+    pub(crate) trim_next: Mutex<Option<i64>>,
     pub(crate) refusal_flush: Mutex<()>,
     /// The `fs.write` temporary files this process is writing now.
     pub(crate) fs_temps: crate::retention::FsTemps,
@@ -519,6 +522,7 @@ impl Runtime {
             },
             threads: Mutex::new(Vec::new()),
             retention_next: Mutex::new(None),
+            trim_next: Mutex::new(None),
             refusal_flush: Mutex::new(()),
             fs_temps: crate::retention::FsTemps::default(),
         });

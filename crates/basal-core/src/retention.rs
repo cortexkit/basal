@@ -3,7 +3,8 @@
 //! By default, a successful run's payloads and event body become eligible for
 //! pruning 24 hours after it ends; run summaries, call metadata, activations
 //! and code snapshots keep 90 days. Either is deferred while any call, dollar
-//! reservation or open decision card still needs the run.
+//! reservation or open decision card still needs the run. The receipts in a
+//! run's summary, which recognise a repeated answer, go with the payloads.
 //! Quarantine, call/audit history, delivered outbox notifications and dropped
 //! schedules keep thirty days; any existing run protects its dependent history. Unsent
 //! notifications and open reservations/cards stay until settled. Old rate
@@ -76,6 +77,33 @@ impl Runtime {
         crate::run_retention::prune(self.store(), now_ms, retention_ms)
     }
 
+    /// Removes data that finished runs no longer need but older builds kept:
+    /// settled receipts, and the scope rows of pruned codemode runs. It runs
+    /// with each retention pass, and after a full batch again a second later,
+    /// on a timer of its own, so that a long backlog does not repeat the other
+    /// retention queries every second.
+    fn trim_backlog(&self, now: i64, retention_due: bool) -> Result<()> {
+        let mut next = self
+            .shared
+            .trim_next
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if !retention_due && next.is_none_or(|at| now < at) {
+            return Ok(());
+        }
+        let config = &self.config.retention;
+        let receipts = crate::run_retention::trim_receipts(
+            self.store(),
+            now.saturating_sub(millis(config.payloads)),
+        )?;
+        let scopes = crate::codemode::retention::sweep_settled_scopes(self.store())?;
+        *next = (receipts || scopes).then(|| {
+            let interval = config.interval.min(Duration::from_secs(1));
+            now.saturating_add(millis(interval).max(1))
+        });
+        Ok(())
+    }
+
     pub(crate) fn retention_due(&self, now: i64) -> Result<()> {
         self.sweep_fs_temps()?;
         // Codemode runs are pruned when they are due, not on the flow
@@ -87,7 +115,9 @@ impl Runtime {
             .retention_next
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if next.is_some_and(|at| now < at) {
+        let due = next.is_none_or(|at| now >= at);
+        self.trim_backlog(now, due)?;
+        if !due {
             return Ok(());
         }
         // Before pruning, while the journal still names the directories

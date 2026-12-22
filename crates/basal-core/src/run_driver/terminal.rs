@@ -341,6 +341,12 @@ impl Projection {
             }
         }
         accounting::fold(tx, &history.flow_id, id, &self.state, &self.budgets)?;
+        // The run's `trigger_inbox` row already stops the trigger from running
+        // again until retention prunes the run. This tombstone proves the end of
+        // the run to run-log reclaim, which looks for the run id. When an agent
+        // that moved to another computer returns to this one, the histories of
+        // its flows here are deleted without writing tombstones. Without this
+        // one, reclaim would then stop at the run's segment forever.
         tx.execute("INSERT OR IGNORE INTO tombstones(kind,key,run_id,pruned_at) VALUES('trigger',?1,?2,?3)", params![crate::admission::trigger_key(&history.flow_id,&history.trigger_id),id,history.ended_at])?;
         let mut obligations = Vec::new();
         let mut unobserved = Vec::new();

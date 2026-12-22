@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-use crate::{Result, Store, admission::trigger_key, retention::PruneReport};
+use crate::{Result, Store, admission::trigger_key, retention::PruneReport, run_store_sql as sql};
 
 #[cfg(test)]
 #[path = "run_retention_tests.rs"]
@@ -63,6 +63,48 @@ fn candidates(conn: &Connection, cutoff: i64, unsettled: bool) -> Result<Vec<Str
     Ok(stmt
         .query_map([cutoff], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Finished runs considered for receipt removal in one transaction. Each one
+/// costs a few index lookups and at most one small row update.
+const RECEIPT_CHUNK: usize = 64;
+
+// Names the index so that the planner can never fall back to reading the whole
+// history. `?1` and `?2` are the saved position, `?3` the cutoff.
+const RECEIPT_CANDIDATES: &str =
+    "SELECT r.ended_at,r.run_id FROM run_history r INDEXED BY run_history_retention
+    WHERE (r.ended_at,r.run_id)>(?1,?2) AND r.ended_at<=?3 ORDER BY r.ended_at,r.run_id";
+
+/// Replaces the receipts of runs that ended at or before `cutoff` with an empty
+/// object, one batch per call, oldest run first. Returns whether a full batch
+/// was read, so more may wait.
+///
+/// The position in `meta` moves past every run once. A run that still has
+/// something unsettled at its turn is skipped and keeps its receipts until its
+/// history row is pruned. With no run past the position, this only reads.
+pub(crate) fn trim_receipts(store: &Store, cutoff: i64) -> Result<bool> {
+    let runs = store.read(|conn| {
+        let (ended_at, run_id) =
+            sql::meta_position(conn, sql::RECEIPTS_TRIMMED)?.unwrap_or((i64::MIN, String::new()));
+        let mut stmt = conn.prepare(&format!("{RECEIPT_CANDIDATES} LIMIT {BATCH}"))?;
+        Ok(stmt
+            .query_map(params![ended_at, run_id, cutoff], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<(i64, String)>>>()?)
+    })?;
+    for chunk in runs.chunks(RECEIPT_CHUNK) {
+        store.write(|tx| {
+            let mut trim = tx.prepare_cached(&format!(
+                "UPDATE run_history AS r SET receipts='{{}}' WHERE r.run_id=?1 AND r.receipts<>'{{}}' AND NOT ({OBLIGATIONS})"
+            ))?;
+            for (_, run_id) in chunk {
+                trim.execute([run_id])?;
+            }
+            sql::set_meta_position(tx, sql::RECEIPTS_TRIMMED, chunk.last().expect("a chunk is never empty"))
+        })?;
+    }
+    Ok(runs.len() == BATCH)
 }
 
 fn tombstone_calls(tx: &Transaction<'_>, run_id: &str, now: i64) -> Result<()> {
