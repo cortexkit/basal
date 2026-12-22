@@ -610,7 +610,7 @@ fn duration_words(text: &str) -> String {
     format!("{amount} {unit}{plural}")
 }
 
-/// Where a path or repo value may be, for the Fonso that supplies it.
+/// Where a path or repo value may be, as creation refusals word it.
 fn describe_roots(under: &[String]) -> String {
     let literal: Vec<_> = under.iter().filter(|root| *root != PROJECTS).collect();
     match (literal.len() < under.len(), literal.is_empty()) {
