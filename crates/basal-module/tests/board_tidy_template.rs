@@ -17,9 +17,11 @@ use sha2::{Digest, Sha256};
 
 const MANIFEST: &str = include_str!("../../../templates/board-tidy/manifest.json");
 const SCRIPT: &str = include_str!("../../../templates/board-tidy/flow.js");
-const VERSION: u32 = 10;
+const VERSION: u32 = 11;
 const V1_MANIFEST: &str = include_str!("fixtures/board-tidy-v1/manifest.json");
 const V1_SCRIPT: &str = include_str!("fixtures/board-tidy-v1/flow.js");
+const V10_MANIFEST: &str = include_str!("fixtures/board-tidy-v10/manifest.json");
+const V10_SCRIPT: &str = include_str!("fixtures/board-tidy-v10/flow.js");
 const LEGACY_MANIFEST: &str = include_str!("../../../flows/board-hygiene/manifest.json");
 const LEGACY_SCRIPT: &str = include_str!("../../../flows/board-hygiene/flow.js");
 const OWNER: &str = "ag_test";
@@ -611,7 +613,7 @@ fn owner_rules_match_v22_wording_and_age_thresholds() {
 }
 
 #[test]
-fn waiting_lanes_need_three_days_and_repeat_on_their_own_clocks() {
+fn waiting_lanes_need_three_days_and_only_repeat_due_entries_in_a_daily_batch() {
     let waiting_lane = |id| {
         lane(
             id,
@@ -633,11 +635,14 @@ fn waiting_lanes_need_three_days_and_repeat_on_their_own_clocks() {
     assert!(t.run(NOW + HOUR).is_empty());
 
     let first_due = NOW + 72 * HOUR;
-    for (time, id, unchanged_since) in [
-        (first_due, "first", NOW),
-        (first_due + HOUR, "second", NOW + HOUR),
-        (first_due + 24 * HOUR, "first", NOW),
-        (first_due + 25 * HOUR, "second", NOW + HOUR),
+    for (time, expected) in [
+        (first_due, &[("first", NOW)][..]),
+        (first_due + HOUR, &[("second", NOW + HOUR)][..]),
+        (first_due + 24 * HOUR, &[("first", NOW)][..]),
+        (
+            first_due + 48 * HOUR,
+            &[("first", NOW), ("second", NOW + HOUR)][..],
+        ),
     ] {
         assert!(t.run(time - 1).is_empty());
         let writes = t.run(time);
@@ -646,13 +651,15 @@ fn waiting_lanes_need_three_days_and_repeat_on_their_own_clocks() {
         let entries = digest(&writes, "stale_lane")["data"]["entries"]
             .as_array()
             .unwrap();
-        assert_eq!(entries.len(), 1, "don't repeat other lanes: {entries:#?}");
-        assert_eq!(entries[0]["lane_id"], id);
-        assert_eq!(entries[0]["status_seen_since_ms"], unchanged_since);
-        assert_eq!(
-            entries[0]["reasons"],
-            json!(["status_unchanged", "all_waiting"])
-        );
+        assert_eq!(entries.len(), expected.len(), "{entries:#?}");
+        for (entry, &(id, unchanged_since)) in entries.iter().zip(expected) {
+            assert_eq!(entry["lane_id"], id);
+            assert_eq!(entry["status_seen_since_ms"], unchanged_since);
+            assert_eq!(entry["reasons"], json!(["status_unchanged", "all_waiting"]));
+        }
+        if time == first_due + 24 * HOUR {
+            assert!(t.run(time + HOUR).is_empty(), "repeats share a daily batch");
+        }
     }
 }
 
@@ -844,6 +851,149 @@ fn item_wait_other_eta_sources_still_do_not_nudge() {
     let mut t = Test::new(vec![board(OWNER, vec![lane("Work", items)])]);
 
     assert!(t.run(NOW).is_empty());
+}
+
+#[test]
+fn undated_dependencies_need_a_board_deadline_not_running_work() {
+    let since = NOW - 6 * HOUR;
+    let running = waiting(
+        "running-work",
+        since,
+        json!({"ref":"item:ag_other/in-progress","since_ms":since,"ref_state":"pending",
+            "target_item":{"state":"blocked"},
+            "root":{"kind":"work","ref":"work:wi_running","agent_id":"ag_other","since_ms":since}}),
+        None,
+    );
+    let mut unstarted = waiting(
+        "unstarted-plan",
+        since,
+        json!({"ref":"item:ag_other/planned","since_ms":since,"ref_state":"pending",
+            "target_item":{"state":"pending"}}),
+        Some(NOW),
+    );
+    unstarted["eta_source"] = json!("wait_item_no_eta");
+    let mut t = Test::new(vec![board(
+        OWNER,
+        vec![lane("Work", vec![running, unstarted])],
+    )]);
+
+    assert!(t.run(NOW - 1).is_empty());
+    let writes = t.run(NOW);
+    assert_eq!(writes.len(), 1, "{writes:#?}");
+    assert_eq!(writes[0]["action"], "wake");
+    let overdue = digest(&writes, "item_wait_overdue");
+    assert_eq!(item_ids(overdue), ["unstarted-plan"]);
+    assert_eq!(overdue["data"]["entries"][0]["since_ms"], NOW);
+    assert!(overdue["body"].as_str().unwrap().contains("has no ETA"));
+}
+
+fn dated_dependency(id: &str, due: u64) -> Value {
+    let since = NOW - MIN;
+    let mut dependency = waiting(
+        id,
+        since,
+        json!({"ref":format!("item:ag_other/{id}"),"since_ms":since,"ref_state":"pending",
+            "target_item":{"state":"active","eta_ms":due}}),
+        Some(due),
+    );
+    dependency["eta_source"] = json!("wait");
+    dependency
+}
+
+#[test]
+fn a_new_overdue_dependency_does_not_repeat_recent_entries() {
+    let mut t = Test::new(vec![board(
+        OWNER,
+        vec![lane(
+            "Work",
+            vec![
+                dated_dependency("first", NOW),
+                dated_dependency("second", NOW + HOUR),
+            ],
+        )],
+    )]);
+    let day = 24 * HOUR;
+    for (when, ids) in [
+        (NOW, &["first"][..]),
+        (NOW + HOUR, &["second"][..]),
+        (NOW + day, &["first"][..]),
+        (NOW + 2 * day, &["first", "second"][..]),
+    ] {
+        let writes = t.run(when);
+        assert_eq!(writes.len(), 1, "{writes:#?}");
+        assert_eq!(writes[0]["action"], "wake");
+        let overdue = digest(&writes, "item_wait_overdue");
+        assert_eq!(item_ids(overdue), ids);
+        if when == NOW + HOUR {
+            assert!(
+                overdue["body"]
+                    .as_str()
+                    .unwrap()
+                    .contains("1 other entry from earlier reminders is still open")
+            );
+            assert!(t.run(NOW + day - 1).is_empty());
+        } else if when == NOW + day {
+            assert!(t.run(when + HOUR).is_empty());
+        }
+    }
+}
+
+#[test]
+fn v11_upgrade_keeps_reminder_clocks_written_by_v10() {
+    let boards = vec![board(
+        OWNER,
+        vec![lane(
+            "Work",
+            vec![
+                dated_dependency("first", NOW),
+                dated_dependency("second", NOW),
+            ],
+        )],
+    )];
+    let mut t = Test::with_package(boards, V10_SCRIPT, V10_MANIFEST, 10);
+    let writes = t.run(NOW);
+    assert_eq!(writes.len(), 1, "{writes:#?}");
+    assert_eq!(writes[0]["action"], "wake");
+    assert_eq!(
+        item_ids(digest(&writes, "item_wait_overdue")),
+        ["first", "second"]
+    );
+
+    let hash = register_package(&t.f, SCRIPT, MANIFEST, VERSION);
+    let upgraded = ensure_instance(&t.f, VERSION, 2);
+    assert_eq!(upgraded["flow_id"], t.flow);
+    assert_eq!(upgraded["previous_version"], 10);
+    let writes = t.run(NOW + 10 * MIN);
+    assert!(
+        writes.is_empty(),
+        "the upgrade should not resend reminders: {writes:#?}"
+    );
+    let read = t.host.args("board.read");
+    assert_eq!(read[0]["stamp"]["flow_version"], VERSION);
+    assert_eq!(read[0]["stamp"]["code_hash"], hash);
+
+    // Rescheduling a dependency removes it from the digest, but must not
+    // erase the clock copied from v10 when it becomes overdue again.
+    let rescheduled = NOW + 2 * HOUR;
+    t.host.boards.lock().unwrap()[0]["board"]["laneBlocks"][0]["items"][1] =
+        dated_dependency("second", rescheduled);
+    let writes = t.run(NOW + HOUR);
+    assert_eq!(writes.len(), 1, "{writes:#?}");
+    assert_eq!(writes[0]["action"], "silent");
+    assert_eq!(item_ids(digest(&writes, "item_wait_overdue")), ["first"]);
+    let writes = t.run(rescheduled);
+    assert!(
+        writes.is_empty(),
+        "same-day repeat after the upgrade: {writes:#?}"
+    );
+    assert!(t.run(NOW + 24 * HOUR - 1).is_empty());
+    let writes = t.run(NOW + 24 * HOUR);
+    assert_eq!(writes.len(), 1, "{writes:#?}");
+    assert_eq!(writes[0]["action"], "wake");
+    assert_eq!(
+        item_ids(digest(&writes, "item_wait_overdue")),
+        ["first", "second"]
+    );
 }
 
 #[test]
