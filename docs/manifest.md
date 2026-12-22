@@ -254,7 +254,7 @@ strings of at most 512 bytes; agent ids follow the agent-name rules above.
 At install and dry run, an agent audience's `id` must be the stable `agent_…`
 id returned by core's `agent.list` registry. A name is refused with
 `audience_id_not_stable`: the message names the stable id to use, and the detail
-contains `{"written":"CLOUD","stable":"agent_fb7fb88282f843b5"}`. Basal never
+contains `{"written":"CLOUD","stable":"agent_0123456789abcdef"}`. Basal never
 rewrites the manifest bytes, since approval binds to exactly what the author wrote.
 Stored versions with a name still decode and list, but dry runs refuse the name.
 Package and template manifests continue to use `$self` instead of a named agent.

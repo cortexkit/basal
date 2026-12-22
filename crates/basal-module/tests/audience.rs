@@ -486,7 +486,7 @@ fn install_and_dry_run_apply_audience_authorship_and_resolution() {
 #[test]
 fn agent_audience_names_are_refused_at_install() {
     let f = fixture("audience-stable-install", Options::default());
-    let stable = "agent_fb7fb88282f843b5";
+    let stable = "agent_0123456789abcdef";
     f.catalog.add_named_agent(stable, "CLOUD");
     for (n, caller) in [Caller::Operator, agent(stable), Caller::Local]
         .into_iter()
@@ -505,7 +505,7 @@ fn agent_audience_names_are_refused_at_install() {
         assert_eq!(err.code, "audience_id_not_stable");
         assert_eq!(
             err.message,
-            "audience.id \"CLOUD\" is a name; use the agent's stable id \"agent_fb7fb88282f843b5\""
+            "audience.id \"CLOUD\" is a name; use the agent's stable id \"agent_0123456789abcdef\""
         );
         assert_eq!(err.detail, Some(json!({"written":"CLOUD","stable":stable})));
         assert!(f.module.rt.flow(&id).unwrap().is_none());
@@ -534,8 +534,8 @@ fn agent_audience_names_are_refused_at_install() {
 #[test]
 fn agent_audience_packages_still_require_self() {
     let f = fixture("audience-package-self", Options::default());
-    f.catalog.add_named_agent("agent_fb7fb88282f843b5", "CLOUD");
-    for id in ["CLOUD", "agent_fb7fb88282f843b5"] {
+    f.catalog.add_named_agent("agent_0123456789abcdef", "CLOUD");
+    for id in ["CLOUD", "agent_0123456789abcdef"] {
         let m = audience_manifest("package-reach", json!({"kind":"agent","id":id}));
         let err = f
             .module
@@ -560,7 +560,7 @@ fn agent_audience_packages_still_require_self() {
 #[test]
 fn stored_agent_audience_name_lists_but_dry_run_refuses() {
     let f = fixture("audience-stored-name", Options::default());
-    let stable = "agent_fb7fb88282f843b5";
+    let stable = "agent_0123456789abcdef";
     f.catalog.add_named_agent(stable, "CLOUD");
     let text = audience_manifest("legacy", json!({"kind":"agent","id":"CLOUD"})).to_string();
     let m = Manifest::parse_stored(&text).unwrap();
