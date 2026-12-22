@@ -1,11 +1,11 @@
 {
   "format": 1,
   "id": "github-repo-events",
-  "version": 3,
-  "title": "GitHub activity for one repository",
-  "purpose": "Send the creating agent a standing digest of issues, pull requests and releases in one GitHub repository.",
-  "explanation": "Wake the agent that creates the watch when an issue or pull request opens or when a person comments. Keep pushes, bot comments and releases in its digest without waking it. The repository must be connected to that agent in Service Connections. The watch reads event details from Service Connections and makes no changes on GitHub.",
-  "changes": "Show GitHub's comment time, distinguish edits, and mark late observations. Without a comment time, show only when the flow saw it. Wake rules are unchanged.",
+  "version": 4,
+  "title": "GitHub activity",
+  "purpose": "Send one Fonso a standing digest of issues, pull requests and releases in one GitHub repository.",
+  "explanation": "Wakes a Fonso when an issue or pull request opens in one GitHub repository, or when a person comments. Pushes, bot comments and releases go into its digest without waking it. The repository must be connected to that Fonso in Service Connections. The watch reads event details from Service Connections and makes no changes on GitHub.",
+  "changes": "A clearer name and description. How it runs doesn't change.",
   "display": {
     "icon": "activity",
     "name": ["GitHub activity in {repo}"]

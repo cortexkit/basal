@@ -123,6 +123,11 @@ impl Package {
             .filter(|text| !text.is_empty())
             .ok_or_else(|| format!("{flow_name}: expected an explanation for the package summary"))?
             .to_owned();
+        // Without a title the catalog lists the package under its raw name.
+        let title = flow["title"]
+            .as_str()
+            .ok_or_else(|| format!("{flow_name}: expected a title for the catalog"))?
+            .to_owned();
         flow["id"] = json!(id);
         let manifest = pretty_json(flow)?;
         let catalog_version = version_override
@@ -138,6 +143,7 @@ impl Package {
             "name": name,
             "version": catalog_version,
             "kind": "flow",
+            "title": title,
             "summary": summary,
             "license": env!("CARGO_PKG_LICENSE"),
             "source": format!("{REPO_URL}/tree/{revision}/templates/{flow_name}"),
