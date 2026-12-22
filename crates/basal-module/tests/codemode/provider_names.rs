@@ -82,3 +82,123 @@ fn missing_original_provider_name_suggests_only_the_admitted_program_name() {
         );
     }
 }
+
+const REMOVAL_REPLY: &[u8] = include_bytes!(
+    "../../../../test-vectors/plexus-tool-catalog-removed-v1-pretag/removed.reply.json"
+);
+const REMOVAL_REQUEST: &[u8] = include_bytes!(
+    "../../../../test-vectors/plexus-tool-catalog-removed-v1-pretag/removed.request.json"
+);
+
+pub(super) struct RemovalCatalog {
+    pub advertises: bool,
+    pub reply: Value,
+}
+
+fn rig_with_removal_catalog(tag: &str, advertises: bool) -> Rig {
+    let rig = rig(tag, false);
+    *rig.core.removal_catalog.lock().unwrap() = Some(RemovalCatalog {
+        advertises,
+        reply: serde_json::from_slice(REMOVAL_REPLY).unwrap(),
+    });
+    rig
+}
+
+#[test]
+fn removed_tool_catalog_samples_match_pinned_checksums() {
+    use sha2::{Digest, Sha256};
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/plexus-tool-catalog-removed-v1-pretag");
+    let sums = std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&sums)),
+        "861f2cc292f5644d78d93407eeae30559434ab3e4e04edf210aa6f964ae59272"
+    );
+    for line in sums.lines() {
+        let (hash, name) = line.split_once("  ").unwrap();
+        let bytes = std::fs::read(dir.join(name)).unwrap();
+        assert_eq!(format!("{:x}", Sha256::digest(bytes)), hash, "{name}");
+    }
+}
+
+const MISSING: &str = "tools.zeta_Old_Search is not available in this codemode run.";
+const AVAILABLE: &str = "Available tools: web_search (1). Not every tool is available inside programs; call a missing one directly, outside the program. To wait inside a program, use waitFor or sleep.";
+
+#[test]
+fn removed_tool_catalog_adds_recorded_reason_only_to_the_uncaught_error() {
+    let rig = rig_with_removal_catalog("removed-tool-error", true);
+    let result = call(
+        &rig,
+        "missing-tool",
+        "return await tools.zeta_Old_Search({});",
+        Duration::from_secs(10),
+    );
+    let run = &result["structuredContent"];
+    assert_eq!(run["status"], "failed", "{run}");
+    assert_eq!(run["error"]["code"], "script");
+    assert_eq!(run["call_count"], 0);
+    assert_eq!(
+        run["error"]["message"],
+        format!(
+            "TypeError: {MISSING} Provider note: \"Zeta Workspace Search removed this tool on 21 December 2000. Read the plugin's current tool list.\" {AVAILABLE}"
+        )
+    );
+    let result = call(
+        &rig,
+        "caught-missing-tool",
+        "try { await tools.zeta_Old_Search({}); } catch (e) { return [Object.keys(tools), e.message]; }",
+        Duration::from_secs(10),
+    );
+    assert_eq!(
+        result["structuredContent"]["value"],
+        json!([["web_search"], format!("{MISSING} {AVAILABLE}")])
+    );
+    let request: Value = serde_json::from_slice(REMOVAL_REQUEST).unwrap();
+    assert_eq!(
+        *rig.core.catalog_arguments.lock().unwrap(),
+        vec![request; 2]
+    );
+}
+
+#[test]
+fn removed_tool_catalog_neither_requests_nor_displays_unsupported_notices() {
+    let rig = rig_with_removal_catalog("unsupported-removal-catalog", false);
+    let result = call(
+        &rig,
+        "missing-tool",
+        "return await tools.zeta_Old_Search({});",
+        Duration::from_secs(10),
+    );
+    assert_eq!(
+        result["structuredContent"]["error"]["message"],
+        format!("TypeError: {MISSING} {AVAILABLE}")
+    );
+    assert_eq!(
+        *rig.core.catalog_arguments.lock().unwrap(),
+        [json!({"params": {}})]
+    );
+}
+
+#[test]
+fn removed_tool_catalog_finds_a_hyphenated_name_by_its_program_spelling() {
+    let rig = rig_with_removal_catalog("mapped-removal-catalog", true);
+    rig.core
+        .removal_catalog
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .reply["removed"][0]["name"] = json!("zeta_Old-Search");
+    let result = call(
+        &rig,
+        "missing-tool",
+        "return await tools.zeta_Old_Search({});",
+        Duration::from_secs(10),
+    );
+    assert_eq!(
+        result["structuredContent"]["error"]["message"],
+        format!(
+            "TypeError: {MISSING} Provider note: \"Zeta Workspace Search removed this tool on 21 December 2000. Read the plugin's current tool list.\" {AVAILABLE}"
+        )
+    );
+}

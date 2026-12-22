@@ -323,6 +323,8 @@ pub struct ResolvedCatalog {
     /// result_format?}`, in the order core sent them.
     pub catalog: Value,
     pub gaps: Vec<CatalogGap>,
+    /// Valid removal notices from the providers read on this run's scope.
+    pub removed: Vec<cortexkit_role_tool_provider::catalog::RemovedTool>,
     /// The providers with usable entries whose preset-less catalog answer
     /// lists the run's preset in `presets` (see `provider_serves_preset`).
     /// Only tool calls to these providers carry the run's preset.
@@ -737,9 +739,16 @@ pub fn catalog_from_snapshot(
             Some((tool["name"].as_str()?.to_owned(), routes.as_ref()?.clone()))
         })
         .collect();
+    let removed = answers
+        .iter()
+        .filter(|(module, _)| !is_failed(module))
+        .filter_map(|(_, answer)| answer.as_ref().ok())
+        .flat_map(|answer| answer.answer.read_removed().cloned())
+        .collect();
     Ok(ResolvedCatalog {
         catalog: Value::Array(usable.into_iter().map(|(_, tool, _)| tool).collect()),
         gaps,
+        removed,
         preset_modules,
         tool_routes,
     })

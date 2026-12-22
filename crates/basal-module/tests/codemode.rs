@@ -82,6 +82,7 @@ struct Core {
     routing: Mutex<Option<tool_routes::Routing>>,
     abilities: Mutex<Option<abilities::Provider>>,
     dynamic_tools: AtomicBool,
+    removal_catalog: Mutex<Option<provider_names::RemovalCatalog>>,
 }
 
 impl Core {
@@ -301,6 +302,12 @@ impl Transport for Core {
         let mut answer = json!({"modules":[{"module_id":"mock","capabilities":{"provides":["agent-run-scopes/v1"]},"roles":[{
             "role":"tool_provider","identity_scope":[],"concurrency":"module_managed","emits_push":false,"sub_supervises":false,
             "tools":[{"name":"echo","execution_mode":"mutating","schema":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}}]}]}]});
+        if self.removal_catalog.lock().unwrap().is_some() {
+            answer["modules"][0]["module_id"] = json!("plexus");
+            answer["modules"][0]["roles"][0]["tools"] = json!([
+                {"name":"web_search","execution_mode":"pure","schema":{"type":"object"}}
+            ]);
+        }
         if self.dynamic_tools.load(Ordering::SeqCst) {
             answer["modules"][0]["capabilities"]["provides"] = json!([
                 cortexkit_role_tool_provider::CALL_MODES_CAPABILITY,
@@ -393,10 +400,15 @@ impl Transport for Core {
                         })
                         .into()
                 } else {
+                    let (module, name) = if self.removal_catalog.lock().unwrap().is_some() {
+                        ("plexus", "web_search")
+                    } else {
+                        ("mock", "echo")
+                    };
                     vec![basal_host::run_scope::CatalogEntry {
-                        tool: "echo".into(),
-                        module: "mock".into(),
-                        op: "echo".into(),
+                        tool: name.into(),
+                        module: module.into(),
+                        op: name.into(),
                     }]
                 };
                 entries.extend(self.extra_entries.lock().unwrap().iter().cloned());
@@ -491,6 +503,7 @@ impl Transport for Core {
     ) -> Result<Value, WireError> {
         assert!(
             matches!(module, "mock" | "aft" | "cerebellum")
+                || (module == "plexus" && self.removal_catalog.lock().unwrap().is_some())
                 || (module == "prefrontal" && self.sidekick.load(Ordering::SeqCst)),
             "{module}"
         );
@@ -552,14 +565,28 @@ impl Transport for Core {
             });
         }
         match name {
-            "role.describe" => Ok(
-                json!({"majors":[{"version":"tool-provider/v1","ops":["role.describe","tool.catalog"],"stability":"alpha"}],"implementation_version":"test"}),
-            ),
+            "role.describe" => {
+                let mut describe = json!({"majors":[{"version":"tool-provider/v1","ops":["role.describe","tool.catalog"],"stability":"alpha"}],"implementation_version":"test"});
+                if self
+                    .removal_catalog
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|c| c.advertises)
+                {
+                    describe["capabilities"] = json!(["tool-catalog-removed/v1"]);
+                }
+                Ok(describe)
+            }
             "tool.catalog" => {
                 self.catalog_arguments
                     .lock()
                     .unwrap()
                     .push(arguments.clone());
+                if let Some(catalog) = self.removal_catalog.lock().unwrap().as_ref() {
+                    assert_eq!(module, "plexus");
+                    return Ok(catalog.reply.clone());
+                }
                 let presets = ["head", "worker", "reader"];
                 let preset = arguments.get("preset");
                 if let Some(member) = arguments
