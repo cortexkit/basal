@@ -65,7 +65,8 @@ pub fn close(store: &Store, transport: &dyn Transport, id: &str) -> crate::error
     }
     store.write(|tx| {
         tx.execute("UPDATE codemode_scopes SET closed=1 WHERE run_id=?1", [id])?;
-        Ok(())
+        // Retention may have pruned the run while this close was owed.
+        super::retention::delete_settled_scope(tx, id)
     })
 }
 

@@ -7,10 +7,14 @@
 //! executor. Each pruned run is its own short transaction; a full run batch
 //! leaves the next one due at once. Uncollected late results are also swept
 //! in bounded batches, without scheduling a separate wake.
+//!
+//! A run's `codemode_scopes` row goes with the run once its scope is settled.
+//! Older builds left those rows behind; [`sweep_settled_scopes`] removes them.
 
 use rusqlite::{Connection, Transaction, params};
 
 use crate::error::Result;
+use crate::run_store_sql as sql;
 use crate::store::Store;
 
 /// How long an ended run stays readable: 24 hours on the runtime's clock.
@@ -27,6 +31,19 @@ const BATCH: usize = 128;
 /// write transaction so the two can never disagree: `?1` is the cutoff. A
 /// running run has no `ended_at` and never matches.
 const PRUNABLE: &str = "ended_at IS NOT NULL AND ended_at < ?1";
+
+/// A scope core closed, or refused to open so that there is nothing to close.
+/// Any other row still owes core a close, which startup recovery reads it for.
+const SETTLED_SCOPE: &str = "(closed<>0 OR refused<>0)";
+
+/// The `meta` key of the last tombstone, by rowid, whose scope row was
+/// considered for removal. Tombstones are only ever appended, so their rowids
+/// grow without gaps, and those an older build adds after a rollback come after
+/// this position too.
+const SCOPES_SWEPT: &str = "codemode_scopes_swept";
+
+/// Pruned runs whose scope rows one transaction considers.
+const SCOPE_CHUNK: usize = 64;
 
 /// When the earliest ended run becomes prunable, if any run has ended. A run
 /// is prunable once more than [`RETENTION_MS`] has passed since it ended.
@@ -99,6 +116,45 @@ fn sweep_pruned_payloads(store: &Store) -> Result<()> {
     Ok(())
 }
 
+/// Deletes the settled scope rows of runs an older build pruned, one batch of
+/// tombstones per call. Returns whether a full batch was read, so more may
+/// wait. With no tombstone past the saved position, this only reads.
+pub(crate) fn sweep_settled_scopes(store: &Store) -> Result<bool> {
+    let pruned = store.read(|conn| {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT rowid,run_id FROM codemode_tombstones WHERE rowid>?1 ORDER BY rowid LIMIT {BATCH}"
+        ))?;
+        Ok(stmt
+            .query_map([scopes_swept(conn)?], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<(i64, String)>>>()?)
+    })?;
+    for chunk in pruned.chunks(SCOPE_CHUNK) {
+        store.write(|tx| {
+            for (_, run_id) in chunk {
+                delete_settled_scope(tx, run_id)?;
+            }
+            let (last, _) = chunk.last().expect("a chunk is never empty");
+            sql::set_meta_position(tx, SCOPES_SWEPT, last)
+        })?;
+    }
+    Ok(pruned.len() == BATCH)
+}
+
+fn scopes_swept(conn: &Connection) -> Result<i64> {
+    Ok(sql::meta_position(conn, SCOPES_SWEPT)?.unwrap_or(0))
+}
+
+/// Deletes the scope row of a pruned run, unless its close is still owed.
+/// Closing the scope calls this again, so an owed row goes once it is closed.
+pub(super) fn delete_settled_scope(tx: &Transaction, run_id: &str) -> Result<()> {
+    tx.prepare_cached(&format!(
+        "DELETE FROM codemode_scopes WHERE run_id=?1 AND {SETTLED_SCOPE}
+         AND EXISTS (SELECT 1 FROM codemode_tombstones WHERE run_id=?1)"
+    ))?
+    .execute([run_id])?;
+    Ok(())
+}
+
 fn sweep_late_results(store: &Store, now_ms: i64) -> Result<()> {
     let cutoff = now_ms.saturating_sub(LATE_RESULT_RETENTION_MS);
     let due = store.read(|conn| {
@@ -161,6 +217,13 @@ fn prune(tx: &Transaction, run_id: &str, cutoff: i64, now_ms: i64) -> Result<boo
         "INSERT INTO codemode_tombstones (run_id, pruned_at) VALUES (?1, ?2)",
         params![run_id, now_ms],
     )?;
+    let tombstone = tx.last_insert_rowid();
+    delete_settled_scope(tx, run_id)?;
+    // This tombstone needs no visit from the backlog sweep. Skipping it keeps
+    // that sweep read-only once the older tombstones are done.
+    if scopes_swept(tx)? == tombstone - 1 {
+        sql::set_meta_position(tx, SCOPES_SWEPT, &tombstone)?;
+    }
     tx.execute("DELETE FROM codemode_calls WHERE run_id = ?1", [run_id])?;
     tx.execute("DELETE FROM codemode_runs WHERE run_id = ?1", [run_id])?;
     Ok(true)

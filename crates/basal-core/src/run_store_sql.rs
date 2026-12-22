@@ -665,9 +665,11 @@ pub fn obligation(conn: &Connection, run_id: &str, position: u64) -> Result<Opti
     if row.is_some() {
         return Ok(row);
     }
-    Ok(saved_receipts(conn, run_id)?
-        .and_then(|mut saved| saved.remove(&position))
-        .map(|receipt| Obligation {
+    let Some(mut saved) = saved_receipts(conn, run_id)? else {
+        return Ok(None);
+    };
+    if let Some(receipt) = saved.remove(&position) {
+        return Ok(Some(Obligation {
             run_id: run_id.into(),
             position,
             handle: receipt.handle,
@@ -676,7 +678,58 @@ pub fn obligation(conn: &Connection, run_id: &str, position: u64) -> Result<Opti
             detail: Value::Null,
             receipt: Some(receipt.value_hash.map_or(Receipt::Unknown, Receipt::Value)),
             settled_at: Some(receipt.settled_at),
-        }))
+        }));
+    }
+    if saved.is_empty() {
+        return settled_without_receipt(conn, run_id, position);
+    }
+    Ok(None)
+}
+
+/// The `meta` key of the last finished run whose receipts were considered for
+/// removal, as `[ended_at, run_id]`.
+pub(crate) const RECEIPTS_TRIMMED: &str = "receipts_trimmed";
+
+/// A settled call of a finished run whose receipts retention removed. Receipts
+/// go only once nothing in the run is unsettled, and a finished run never
+/// gains a call. So when such a run issued a call at `position` and the
+/// `obligations` table has no row for it, that call is settled. Its `receipt`
+/// and `settled_at` are `None`, because they are no longer known.
+///
+/// Positions count a run's calls from zero, so the call counts of the summary
+/// tell an issued call from one the run never made. Only a run whose log was
+/// lost has no counts; any position is taken as settled there, since its
+/// receipts can no longer say otherwise.
+fn settled_without_receipt(
+    conn: &Connection,
+    run_id: &str,
+    position: u64,
+) -> Result<Option<Obligation>> {
+    let Some(trimmed) = meta_position::<(i64, String)>(conn, RECEIPTS_TRIMMED)? else {
+        return Ok(None);
+    };
+    let Some(run) = history(conn, run_id)? else {
+        return Ok(None);
+    };
+    if (run.ended_at, run.run_id.as_str()) > (trimmed.0, trimmed.1.as_str()) {
+        return Ok(None);
+    }
+    let issued = run.call_counts.get("class").and_then(Value::as_object);
+    if issued
+        .is_some_and(|classes| position >= classes.values().filter_map(Value::as_u64).sum::<u64>())
+    {
+        return Ok(None);
+    }
+    Ok(Some(Obligation {
+        run_id: run_id.into(),
+        position,
+        handle: None,
+        state: ObligationState::Settled,
+        audit_at: run.ended_at,
+        detail: Value::Null,
+        receipt: None,
+        settled_at: None,
+    }))
 }
 
 pub fn mark_obligation_unknown(tx: &Transaction<'_>, run_id: &str, position: u64) -> Result<bool> {
@@ -702,8 +755,10 @@ pub fn mark_obligation_unknown_with(
     )? != 0)
 }
 
-/// Keep the settled receipt until history pruning. Redelivery is read-only:
-/// an unknown notification cannot erase an already established value.
+/// Redelivery is read-only: an unknown notification cannot erase an already
+/// established value. Retention removes the receipts of a run with nothing
+/// unsettled before it removes the run. From then on every answer for one of
+/// its calls is a duplicate, because nothing is left to compare it with.
 pub fn settle_obligation(
     tx: &Transaction<'_>,
     run_id: &str,
@@ -715,6 +770,9 @@ pub fn settle_obligation(
     let Some(mut row) = obligation(tx, run_id, position)? else {
         return Ok(SettleResult::Missing);
     };
+    if row.state == ObligationState::Settled && row.receipt.is_none() {
+        return Ok(SettleResult::Duplicate);
+    }
     if row.handle.as_deref() != handle {
         return Ok(SettleResult::Conflict);
     }
@@ -862,6 +920,27 @@ fn set_meta_value(tx: &Transaction<'_>, key: &str, value: &str) -> Result<()> {
         params![key, value],
     )?;
     Ok(())
+}
+
+/// Where a clean-up that walks a large table in index order left off. It is
+/// saved in the same transaction as the rows it covers, so a restart
+/// continues after the last committed step.
+pub(crate) fn meta_position<T: DeserializeOwned>(
+    conn: &Connection,
+    key: &str,
+) -> Result<Option<T>> {
+    conn.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
+        .optional()?
+        .map(decode)
+        .transpose()
+}
+
+pub(crate) fn set_meta_position<T: Serialize>(
+    tx: &Transaction<'_>,
+    key: &str,
+    position: &T,
+) -> Result<()> {
+    set_meta_value(tx, key, &encode(position)?)
 }
 
 pub fn meta(conn: &Connection) -> Result<Meta> {

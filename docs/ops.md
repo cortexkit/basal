@@ -1617,8 +1617,9 @@ kv values beyond that prefix may differ on re-execution.
 
 Successful runs retain a summary and result only. Failed, engine-mismatch and
 cancelled runs retain their call detail with the history row. Open obligations
-protect history from retention; settled host receipts survive until that history
-is pruned, so a redelivery does not cause another send.
+protect history from retention. Settled host receipts are removed 24 hours after
+a run ends, once nothing in it is unsettled. A later answer for one of its calls
+is still ignored as a duplicate, and a redelivery never causes another send.
 
 Runtime maintenance reclaims eligible sealed run-log segments on its first pass and then on the retention cadence (hourly by default), preserving every live run's replay start.
 

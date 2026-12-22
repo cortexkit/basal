@@ -52,8 +52,13 @@ fn fixture(now: i64) -> Fixture {
     ));
     let store = Store::open(dir.join("core.db"), crate::Durability::throwaway()).unwrap();
     let clock = Clock::manual(now);
-    let rt = Runtime::new(
-        Arc::new(store),
+    let rt = runtime(Arc::new(store), &clock);
+    Fixture { rt, clock, dir }
+}
+
+fn runtime(store: Arc<Store>, clock: &Clock) -> Runtime {
+    Runtime::new(
+        store,
         Arc::new(NoDispatch),
         Arc::new(basal_host::catalog::MockCatalog::new()),
         Arc::new(NoHooks),
@@ -71,8 +76,7 @@ fn fixture(now: i64) -> Fixture {
             ..Config::default()
         },
     )
-    .expect("runtime startup");
-    Fixture { rt, clock, dir }
+    .expect("runtime startup")
 }
 
 const ENDED_AT: i64 = 5_000;
@@ -501,4 +505,261 @@ fn migration_67_indexes_legacy_payload_cleanup_on_populated_v66() {
             .unwrap();
         assert_eq!(run, "run-128");
     }
+}
+
+/// Core, answering only the close of a run scope.
+struct ClosingCore;
+
+impl basal_host::transport::Transport for ClosingCore {
+    fn catalog(&self) -> std::result::Result<serde_json::Value, basal_host::transport::WireError> {
+        unreachable!("closing a scope reads no catalog")
+    }
+    fn management(
+        &self,
+        _: &str,
+        op: &str,
+        _: serde_json::Value,
+    ) -> std::result::Result<serde_json::Value, basal_host::transport::WireError> {
+        assert_eq!(op, "codemode.run_scope.close");
+        Ok(serde_json::json!({"closed":true,"already_closed":false}))
+    }
+    fn tool(
+        &self,
+        _: &str,
+        _: &str,
+        _: serde_json::Value,
+        _: &str,
+    ) -> std::result::Result<serde_json::Value, basal_host::transport::WireError> {
+        unreachable!("closing a scope calls no tool")
+    }
+}
+
+const OPENED: &str = r#"{"scope":{"ref":"scope","epoch":7},"expires_at_ms":1,"catalog":[]}"#;
+
+fn scopes(store: &Store) -> Vec<String> {
+    store
+        .read(|c| {
+            Ok(
+                c.prepare("SELECT run_id FROM codemode_scopes ORDER BY run_id")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?,
+            )
+        })
+        .unwrap()
+}
+
+#[test]
+fn a_settled_scope_goes_with_its_run_and_an_owed_one_waits_for_its_close() {
+    let f = fixture(ENDED_AT);
+    let store = f.rt.store();
+    for (run, refused, closed) in [("closed", 0, 1), ("refused", 1, 0), ("owed", 0, 0)] {
+        ended_run(&f, run);
+        store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO codemode_scopes(run_id,request,opened,refused,closed) VALUES (?1,'{}',?2,?3,?4)",
+                    params![run, OPENED, refused, closed],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    sweep(store, ENDED_AT + DAY_MS).unwrap();
+    assert_eq!(scopes(store).len(), 3, "the runs are still readable");
+    assert_eq!(sweep(store, ENDED_AT + DAY_MS + 1).unwrap().len(), 3);
+    assert_eq!(scopes(store), ["owed"]);
+    for run in ["closed", "refused", "owed"] {
+        assert_eq!(lookup_in(&f, run), Lookup::Pruned);
+    }
+
+    crate::codemode::scope::close(store, &ClosingCore, "owed").unwrap();
+    assert!(scopes(store).is_empty());
+    // Closing a scope that is gone asks core nothing.
+    crate::codemode::scope::close(store, &NoCore, "closed").unwrap();
+}
+
+#[test]
+fn a_repeated_call_key_of_a_pruned_run_is_refused_without_its_scope() {
+    use crate::codemode::admission::{Admission, RunCaller, ToolInvocation, admit_tool};
+    let f = fixture(ENDED_AT);
+    let store = f.rt.store();
+    ended_run(&f, "r1");
+    store
+        .write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO codemode_scopes(run_id,request,closed) VALUES ('r1','{}',1);
+                 INSERT INTO codemode_tool_calls(carrier,call_key,run_id,scope,custodian,published)
+                 VALUES ('reserved:broca','key','r1','parent','reserved:prefrontal',1);",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    sweep(store, ENDED_AT + DAY_MS + 1).unwrap();
+    assert!(scopes(store).is_empty());
+    let bind = subc_protocol::BindIdentity::new("test", "session");
+    let again = admit_tool(
+        store,
+        &NoDispatch,
+        &NoCore,
+        &f.clock,
+        &ToolInvocation {
+            run_id: "r1",
+            caller: RunCaller::Agent("agent"),
+            invoking_scope: basal_host::run_scope::Scope {
+                reference: "parent".into(),
+                epoch: 1,
+            },
+            carrier: "reserved:broca",
+            call_key: Some("key"),
+            record_scope: "parent",
+            custodian: "reserved:prefrontal",
+            bind_identity: &bind,
+            cancelled: &|| false,
+        },
+        &serde_json::json!({"code":"return 42;"}),
+        |_| panic!("a pruned run is never admitted again"),
+    )
+    .unwrap();
+    assert!(
+        matches!(&again, Admission::Refused(refusal) if refusal.code == "unknown_run"),
+        "{again:?}"
+    );
+    assert!(scopes(store).is_empty());
+}
+
+struct NoCore;
+
+impl basal_host::transport::Transport for NoCore {
+    fn catalog(&self) -> std::result::Result<serde_json::Value, basal_host::transport::WireError> {
+        unreachable!()
+    }
+    fn management(
+        &self,
+        _: &str,
+        _: &str,
+        _: serde_json::Value,
+    ) -> std::result::Result<serde_json::Value, basal_host::transport::WireError> {
+        unreachable!()
+    }
+    fn tool(
+        &self,
+        _: &str,
+        _: &str,
+        _: serde_json::Value,
+        _: &str,
+    ) -> std::result::Result<serde_json::Value, basal_host::transport::WireError> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn pruning_a_run_leaves_the_scope_sweep_nothing_to_write() {
+    let f = fixture(ENDED_AT);
+    let store = f.rt.store();
+    // A tombstone from an older build, then one from this build.
+    store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO codemode_tombstones(run_id,pruned_at) VALUES ('older',1)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(!sweep_settled_scopes(store).unwrap());
+    ended_run(&f, "r1");
+    sweep(store, ENDED_AT + DAY_MS + 1).unwrap();
+    let writes = store.write_transactions_for_test();
+    assert!(!sweep_settled_scopes(store).unwrap());
+    assert_eq!(store.write_transactions_for_test(), writes);
+}
+
+/// What an older build left behind: finished flow runs with receipts, and scope
+/// rows of codemode runs it pruned.
+fn seed_backlog(store: &Store, rows: i64) {
+    store
+        .write(|tx| {
+            tx.execute("INSERT INTO run_snapshots(snapshot_id,flow_id,flow_version,code_hash,script,manifest) VALUES(1,'flow',1,zeroblob(32),'return 1','{}')", [])?;
+            tx.execute(
+                "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<?1)
+                 INSERT INTO run_history(run_id,flow_id,flow_version,trigger_id,trigger_kind,trigger,admitted_at,admit_seq,ended_at,state,result_size,call_counts,writes_sent,tokens_charged,cost_microusd,broken,activation_count,script_started,phase,deadline_exempt,history_lost,commit_seq,snapshot_id,receipts)
+                 SELECT printf('run-%05d',n),'flow',1,printf('trigger-%05d',n),'schedule','{}',0,n,?2,'succeeded',0,'{\"class\":{\"query\":1}}',0,0,0,0,1,1,'script',0,0,n,1,
+                        '{\"0\":{\"handle\":null,\"audit_at\":1,\"value_hash\":null,\"settled_at\":2}}' FROM seq",
+                params![rows, ENDED_AT],
+            )?;
+            for sql in [
+                "INSERT INTO codemode_tombstones(run_id,pruned_at) SELECT printf('cm-%05d',n),1 FROM seq",
+                "INSERT INTO codemode_scopes(run_id,request,closed) SELECT printf('cm-%05d',n),'{}',n<>7 FROM seq",
+            ] {
+                tx.execute(
+                    &format!("WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<?1) {sql}"),
+                    [rows],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn an_old_backlog_empties_over_several_passes_and_a_restart_then_stays_idle() {
+    const ROWS: i64 = 300;
+    let dir = crate::test_support::timestamp_scratch("codemode-retention", "backlog");
+    let store = Arc::new(Store::open(dir.join("core.db"), crate::Durability::throwaway()).unwrap());
+    let clock = Clock::manual(ENDED_AT + DAY_MS);
+    let rt = runtime(store.clone(), &clock);
+    seed_backlog(&store, ROWS);
+    let left = || -> (i64, i64) {
+        store
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT (SELECT COUNT(*) FROM run_history WHERE receipts<>'{}'),
+                            (SELECT COUNT(*) FROM codemode_scopes)",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .unwrap()
+    };
+
+    rt.enforce_deadlines().unwrap();
+    let first = left();
+    assert_eq!(first, (ROWS - 128, ROWS - 127), "one batch of each");
+    // Work signals run passes far more often than the backlog's own timer.
+    rt.enforce_deadlines().unwrap();
+    assert_eq!(left(), first);
+    assert_eq!(rt.next_wake_at(None).unwrap(), Some(clock.now_ms() + 1_000));
+
+    drop(rt);
+    let rt = runtime(store.clone(), &clock);
+    let mut passes = 1;
+    loop {
+        rt.enforce_deadlines().unwrap();
+        passes += 1;
+        let next = rt.next_wake_at(None).unwrap().unwrap();
+        if next > clock.now_ms() + 1_000 {
+            break;
+        }
+        assert!(passes < 10, "the backlog never ends");
+        clock.set(next);
+    }
+    assert_eq!(passes, 3);
+    // The scope that still owes core its close stays.
+    assert_eq!(left(), (0, 1));
+    assert_eq!(scopes(&store), ["cm-00007"]);
+
+    let (writes, wake) = (
+        store.write_transactions_for_test(),
+        rt.next_wake_at(None).unwrap(),
+    );
+    assert!(wake > Some(clock.now_ms() + 6 * DAY_MS), "{wake:?}");
+    for _ in 0..3 {
+        clock.advance(60_000);
+        rt.enforce_deadlines().unwrap();
+        assert_eq!(rt.next_wake_at(None).unwrap(), wake);
+    }
+    assert_eq!(store.write_transactions_for_test(), writes);
+    drop(rt);
+    drop(store);
+    let _ = std::fs::remove_dir_all(dir);
 }

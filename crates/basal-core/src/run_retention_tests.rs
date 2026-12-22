@@ -417,3 +417,102 @@ fn live_rate_windows_do_not_starve_later_expired_windows() {
         })
         .unwrap();
 }
+
+fn receipts(f: &Fixture, run: &str) -> String {
+    f.store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT receipts FROM run_history WHERE run_id=?1",
+                [run],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap()
+}
+
+const RECEIPT: &str = r#"{"0":{"handle":"h","audit_at":1,"value_hash":null,"settled_at":2}}"#;
+
+fn add_with_receipt(tx: &Transaction<'_>, id: &str, ended: i64) -> Result<()> {
+    add_run(tx, id, ended)?;
+    tx.execute(
+        "UPDATE run_history SET receipts=?2 WHERE run_id=?1",
+        [id, RECEIPT],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn receipts_are_trimmed_in_batches_and_an_idle_pass_writes_nothing() {
+    let f = Fixture::new();
+    let runs = BATCH + 5;
+    f.store
+        .write(|tx| {
+            for n in 0..runs {
+                // Several runs end in the same millisecond, so the saved
+                // position has to tell them apart by run id.
+                add_with_receipt(tx, &format!("run-{n:03}"), 100 + n as i64 / 50)?;
+            }
+            add_with_receipt(tx, "young", 200)
+        })
+        .unwrap();
+    let left = "run_history WHERE receipts<>'{}'";
+    let writes = f.store.write_transactions_for_test();
+    assert!(trim_receipts(&f.store, 199).unwrap(), "a full batch");
+    assert_eq!(f.count(left), 5 + 1);
+    assert_eq!(
+        f.store.write_transactions_for_test() - writes,
+        BATCH.div_ceil(RECEIPT_CHUNK) as u64
+    );
+    assert!(!trim_receipts(&f.store, 199).unwrap());
+    assert_eq!(f.count(left), 1);
+    assert_eq!(receipts(&f, "young"), RECEIPT);
+
+    let writes = f.store.write_transactions_for_test();
+    assert!(!trim_receipts(&f.store, 199).unwrap());
+    assert_eq!(f.store.write_transactions_for_test(), writes);
+    // The summaries themselves stay for their own 90 days.
+    assert_eq!(f.count("run_history"), runs as i64 + 1);
+}
+
+#[test]
+fn a_run_with_anything_unsettled_keeps_its_receipts() {
+    let f = Fixture::new();
+    f.store
+        .write(|tx| {
+            for id in ["call", "dollars", "card", "broca", "refusal", "free"] {
+                add_with_receipt(tx, id, 100)?;
+            }
+            tx.execute("INSERT INTO obligations(run_id,position,state,audit_at,detail) VALUES('call',1,'open',50,'{}')", [])?;
+            tx.execute("INSERT INTO classify_costs(kind,run_id,position,flow_id,created_at,reserved,args) VALUES('flow','dollars',0,'flow',50,1,'{}')", [])?;
+            tx.execute("INSERT INTO decision_cards(dedup_key,kind,flow_id,version,run_id,position,call_key,instance,card,state,created_at) VALUES('card','reconcile','flow',1,'card',0,'key',1,'{}','open',50)", [])?;
+            tx.execute("INSERT INTO broca_calls VALUES('send','broca',0,'{\"acknowledged\":false}')", [])?;
+            tx.execute("INSERT INTO outbox(at,kind,flow_id,body) VALUES(50,'refusal_committed','flow','{\"run_id\":\"refusal\"}')", [])?;
+            Ok(())
+        })
+        .unwrap();
+    trim_receipts(&f.store, 100).unwrap();
+    for id in ["call", "dollars", "card", "broca", "refusal"] {
+        assert_eq!(receipts(&f, id), RECEIPT, "{id}");
+    }
+    assert_eq!(receipts(&f, "free"), "{}");
+}
+
+#[test]
+fn receipt_candidates_start_at_the_saved_position() {
+    let f = Fixture::new();
+    let plan: Vec<String> = f
+        .store
+        .read(|c| {
+            Ok(
+                c.prepare(&format!("EXPLAIN QUERY PLAN {RECEIPT_CANDIDATES}"))?
+                    .query_map(params![0, "", 0], |r| r.get(3))?
+                    .collect::<rusqlite::Result<_>>()?,
+            )
+        })
+        .unwrap();
+    assert_eq!(plan.len(), 1, "a sort would read every due run: {plan:?}");
+    assert!(
+        plan[0].starts_with("SEARCH r USING COVERING INDEX run_history_retention"),
+        "{plan:?}"
+    );
+}
