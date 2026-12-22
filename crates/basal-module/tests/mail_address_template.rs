@@ -436,7 +436,7 @@ fn unavailable_stops_paging_without_losing_an_earlier_page() {
     assert_eq!(notices.len(), 2);
     billing_notice(
         &notices[1],
-        "100 new emails to billing@example.com.",
+        "At least 100 new emails to billing@example.com.",
         "them",
     );
 }

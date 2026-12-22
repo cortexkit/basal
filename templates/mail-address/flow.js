@@ -28,10 +28,8 @@ for (let call = 0; call < MAX_CALLS; call++) {
     address = undefined;
     break;
   }
-  if (reply.outcome === 'mail_unavailable') {
-    more = false;
-    break;
-  }
+  // `more` keeps the earlier page's answer: mail this run didn't count is still waiting.
+  if (reply.outcome === 'mail_unavailable') break;
   if (reply.outcome !== undefined) throw new Error('Unexpected outcome checking for new mail');
   if (typeof reply.cursor !== 'string' || !reply.cursor ||
       !Number.isSafeInteger(reply.count) || reply.count < 0 || reply.count > 50 ||
