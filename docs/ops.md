@@ -1547,7 +1547,10 @@ names on each item.
   `import` refuses `local_advanced`. `activate` writes the flows in one transaction. A flow that was
   approved on the source arrives disabled with `disabled_by: "move"` and waits
   until this computer approves the code locally (for an instance, the matching
-  parent version must be registered and approved here). Basal then restores the
+  parent version must be registered and approved here). If this computer runs
+  another version of the parent, the instance also stops waiting once
+  `flow.instance.ensure`, or `flow.instantiate` with the same values, succeeds
+  at a version approved here; it then runs that version. Basal then restores the
   source's enable state, and the schedule's `missed` policy covers the time the
   move took. Basal checks after activation, at startup and when local approval
   changes; no approval lookup goes to prefrontal. Installing the flow again

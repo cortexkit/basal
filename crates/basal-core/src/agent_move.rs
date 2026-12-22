@@ -18,9 +18,12 @@
 //!   transaction ([`activate`]), disabled with `disabled_by = 'move'` where
 //!   the flow was approved on the source; each such flow waits in
 //!   `agent_move_pending` until the same code is approved locally, and is
-//!   then put back in the source's own enable state
-//!   ([`lift_move`]). Catalog copies instead arrive turned off, waiting for
-//!   a fresh ensure and a first-use card for the locally installed version.
+//!   then put back in the source's own enable state ([`lift_move`]). An
+//!   instance also stops waiting when it is ensured or instantiated again
+//!   here at any version this computer approved ([`lift_reissued`]), because
+//!   it then runs that version, not the source's. Catalog copies instead
+//!   arrive turned off, waiting for a fresh ensure and a first-use card for
+//!   the locally installed version.
 //!
 //! The per-cut checkpoint, the first reply to each state-changing request
 //! and the holds are store rows, so every step survives a restart and a
@@ -1778,6 +1781,30 @@ pub fn lift_move(tx: &Transaction, flow_id: &str, now_ms: i64) -> Result<bool> {
     Ok(true)
 }
 
+/// Ends the wait of a moved instance that an ensure or a repeated
+/// `flow.instantiate` points at a version approved here, whichever version
+/// the source ran. The caller has checked that approval in this transaction
+/// and saved the version on the flow. Call this before replacing the
+/// schedule: due times that passed during the move are then owed under
+/// `missed`, as when any running instance changes version.
+///
+/// `reopened` says the call also brings back a removed or expired instance.
+/// Its schedule then stays stopped for the caller to resume from now, so the
+/// time it spent ended never becomes catch-up work.
+pub(crate) fn lift_reissued(
+    tx: &Transaction,
+    flow_id: &str,
+    reopened: bool,
+    now_ms: i64,
+) -> Result<()> {
+    if lift_move(tx, flow_id, now_ms)? && reopened {
+        let now = jiff::Timestamp::from_millisecond(now_ms)
+            .map_err(|e| CoreError::Invalid(e.to_string()))?;
+        crate::schedule::table::disable(tx, flow_id, now)?;
+    }
+    Ok(())
+}
+
 /// What one approval check of the moved flows found.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CheckReport {
@@ -1851,25 +1878,32 @@ impl crate::Runtime {
                 )? {
                     continue;
                 }
-                let approved = match &p.package {
+                // An instance arrives with `approved_version` equal to the
+                // version it waits for, so another version there was set by an
+                // ensure or instantiate here. Those calls now end the wait
+                // themselves, but earlier builds left such rows waiting for a
+                // version the instance no longer runs.
+                let (version, approved) = match &p.package {
                     Some(package) => tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM package_approvals a JOIN package_versions v USING(package,version)
-                           JOIN flows f ON f.flow_id=?4
-                           WHERE a.package=?1 AND a.version=?2 AND a.state='approved' AND a.code_hash=?3
-                             AND v.code_hash=a.code_hash AND f.approved_version=a.version
-                             AND NOT EXISTS(SELECT 1 FROM instance_revocations r WHERE r.flow_id=f.flow_id AND r.version=a.version))",
-                        params![package, p.version, p.code_hash.as_slice(), p.flow_id], |row| row.get(0),
+                        "SELECT f.approved_version,EXISTS(SELECT 1 FROM package_approvals a JOIN package_versions v USING(package,version)
+                           WHERE a.package=?1 AND a.version=f.approved_version AND a.state='approved'
+                             AND (a.version<>?2 OR a.code_hash=?3) AND v.code_hash=a.code_hash
+                             AND NOT EXISTS(SELECT 1 FROM instance_revocations r WHERE r.flow_id=f.flow_id AND r.version=a.version))
+                         FROM flows f WHERE f.flow_id=?4",
+                        params![package, p.version, p.code_hash.as_slice(), p.flow_id],
+                        |row| Ok((row.get::<_, Option<u32>>(0)?.unwrap_or(p.version), row.get::<_, bool>(1)?)),
                     )?,
                     None => tx.query_row(
                         "SELECT EXISTS(SELECT 1 FROM installs i JOIN flows f USING(flow_id)
                            WHERE i.flow_id=?1 AND i.version=?2 AND i.code_hash=?3 AND i.state='approved'
                              AND i.revoked_at IS NULL AND f.approved_version=i.version)",
-                        params![p.flow_id, p.version, p.code_hash.as_slice()], |row| row.get(0),
+                        params![p.flow_id, p.version, p.code_hash.as_slice()],
+                        |row| Ok((p.version, row.get(0)?)),
                     )?,
                 };
                 if approved {
                     if p.package.is_some() {
-                        crate::packages::materialize_version(tx, &p.flow_id, p.version, now)?;
+                        crate::packages::materialize_version(tx, &p.flow_id, version, now)?;
                     }
                     lift_move(tx, &p.flow_id, now)?;
                     report.approved.push(p.flow_id);

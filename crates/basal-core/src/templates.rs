@@ -1281,6 +1281,7 @@ impl crate::Runtime {
                 packages::materialize_version(tx, &id, version, now)?;
                 tx.execute("INSERT INTO template_instances(flow_id,params,expires_at,grant_guards,current_version) VALUES (?1,?2,?3,?5,?6) ON CONFLICT(flow_id) DO UPDATE SET expires_at=excluded.expires_at,grant_guards=excluded.grant_guards,incarnation=template_instances.incarnation+?4,current_version=excluded.current_version", params![id,stored,expiry,i64::from(reopen),grant_guards,version])?;
                 crate::attribution::flow_approved(tx, &id, false, now)?;
+                crate::agent_move::lift_reissued(tx, &id, reopen, now)?;
                 tx.execute("UPDATE template_instances SET expiry_notified=0 WHERE flow_id=?1 AND expires_at>?2", params![id,now])?;
                 if first_catalog_use {
                     crate::catalog_use::append(

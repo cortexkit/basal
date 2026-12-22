@@ -311,7 +311,9 @@ The call makes the agent's instance of the package run the given version:
 - **Removed:** it clears the removed mark, so the instance runs again with the state it kept.
 - **Enable state:** disables by the operator, owning agent or runtime stay as
   they are. An instance moving under an off persona is paused; moving out from
-  under an off persona lifts only a disable caused by that switch.
+  under an off persona lifts only a disable caused by that switch. An instance
+  that moved in from another computer and still waits for approval here returns
+  to the enable state it had there, whichever approved version the call names.
 
 A newer generation with the same version returns `new: false` and
 `previous_version` equal to that version. A newly attached persona can still
