@@ -39,8 +39,10 @@ esac
 # Rust paths stay useful in backtraces (/cargo/registry/src/.../tokio-.../src/...).
 # CARGO_ENCODED_RUSTFLAGS separates arguments with \x1f and replaces both
 # RUSTFLAGS and target rustflags from .cargo/config.toml, so fold existing flags
-# in first and keep Windows' static CRT flag explicitly below. CFLAGS/CXXFLAGS are
-# appended to, not replaced, by the cc crate.
+# in first and keep Windows' static CRT flag explicitly below. On Linux and macOS,
+# -ffile-prefix-map is appended to CFLAGS/CXXFLAGS so C __FILE__ strings remap too;
+# on Windows CFLAGS/CXXFLAGS are left alone and release.yml points CARGO_HOME at
+# C:\cargo so C crate sources carry no user folder.
 unit_separator=$(printf '\037')
 tab=$(printf '\t')
 encoded_rustflags="${CARGO_ENCODED_RUSTFLAGS:-}"
@@ -112,17 +114,9 @@ if [ -n "${CARGO_BUILD_BUILD_DIR:-}" ]; then
   add_mapping "$build_dir_prefix" /target
 fi
 
-new_cflags="${CFLAGS:-}"
-new_cxxflags="${CXXFLAGS:-}"
-append_c_flag() {
-  new_cflags="${new_cflags:+$new_cflags }$1"
-  new_cxxflags="${new_cxxflags:+$new_cxxflags }$1"
-}
-
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*)
     # MSVC and cargo can both spell Windows paths with forward or backslashes.
-    # cl.exe uses /pathmap where gcc and clang use -ffile-prefix-map.
     while IFS="$tab" read -r folder name; do
       [ -n "$folder" ] || continue
       forward=$(cygpath -am "$folder" | tr -d '\r')
@@ -130,27 +124,29 @@ case "$(uname -s)" in
       backward="${forward//\//\\}"
       append_encoded_rustflag "--remap-path-prefix=$forward=$name"
       append_encoded_rustflag "--remap-path-prefix=$backward=$name"
-      append_c_flag "/pathmap:$forward=$name"
-      append_c_flag "/pathmap:$backward=$name"
     done <<< "$mappings"
     # Encoded flags replace target rustflags from .cargo/config.toml, which
     # sets static CRT for the MSVC targets.
     append_encoded_rustflag "-C"
     append_encoded_rustflag "target-feature=+crt-static"
-    # Stop MSYS from rewriting these values as POSIX paths before cargo sees them.
-    export MSYS2_ENV_CONV_EXCL="${MSYS2_ENV_CONV_EXCL:+$MSYS2_ENV_CONV_EXCL;}CARGO_ENCODED_RUSTFLAGS;CFLAGS;CXXFLAGS"
+    # Stop MSYS from rewriting the unit-separated flags as POSIX paths.
+    export MSYS2_ENV_CONV_EXCL="${MSYS2_ENV_CONV_EXCL:+$MSYS2_ENV_CONV_EXCL;}CARGO_ENCODED_RUSTFLAGS"
     ;;
   *)
+    new_cflags="${CFLAGS:-}"
+    new_cxxflags="${CXXFLAGS:-}"
     while IFS="$tab" read -r folder name; do
       [ -n "$folder" ] || continue
       append_encoded_rustflag "--remap-path-prefix=$folder=$name"
-      append_c_flag "-ffile-prefix-map=$folder=$name"
+      flag="-ffile-prefix-map=$folder=$name"
+      new_cflags="${new_cflags:+$new_cflags }$flag"
+      new_cxxflags="${new_cxxflags:+$new_cxxflags }$flag"
     done <<< "$mappings"
+    export CFLAGS="$new_cflags"
+    export CXXFLAGS="$new_cxxflags"
     ;;
 esac
 export CARGO_ENCODED_RUSTFLAGS="$encoded_rustflags"
-export CFLAGS="$new_cflags"
-export CXXFLAGS="$new_cxxflags"
 
 echo "building at $REV"
 CK_BUILD_GIT_SHA="$REV" CK_BUILD_GIT_DIRTY=false CARGO_TARGET_DIR=target cargo "${build[@]}" \
