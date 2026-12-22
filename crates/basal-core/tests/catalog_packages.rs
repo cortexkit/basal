@@ -17,6 +17,8 @@ use serde_json::{Value, json};
 mod generate;
 use generate::{REPO_URL, VersionOverride, generate_from_worktree, root};
 
+const MAIL_DESCRIPTION: &str = "Whether new mail arrived for the address you chose for this Fonso, without its sender, subject or text.";
+
 struct Scratch(PathBuf);
 
 impl Drop for Scratch {
@@ -52,7 +54,9 @@ fn mock_catalog() -> MockCatalog {
     let catalog = MockCatalog::new();
     catalog.set_flow_capable("prefrontal", true);
     catalog.set_flow_capable("magic-context", true);
+    catalog.set_flow_capable("cerebellum", true);
     for (module, op, kind) in [
+        ("cerebellum", "mail_address_new", OpKind::Query),
         ("magic-context", "events_get", OpKind::Query),
         ("plexus", "events_get", OpKind::Query),
         ("plexus", "github_read", OpKind::Query),
@@ -160,6 +164,7 @@ fn catalog_packages_match_basal_intake() {
         ("github-ci-watch", true),
         ("board-tidy", false),
         ("daily-check-in", true),
+        ("mail-address", false),
     ];
     assert_eq!(fs::read_dir(&out).unwrap().count(), packages.len());
     for (flow_name, is_template) in packages {
@@ -239,7 +244,17 @@ fn catalog_packages_match_basal_intake() {
                 .unwrap()
                 .starts_with(summary)
         );
-        assert_eq!(ck["requires"], json!({"capabilities": [], "packages": {}}));
+        let capabilities = if flow_name == "mail-address" {
+            assert_eq!(ck["name"], "@cortexkit/flow-mail-address");
+            assert_eq!(ck["version"], "1.0.0");
+            json!(["cap/mail.address@1"])
+        } else {
+            json!([])
+        };
+        assert_eq!(
+            ck["requires"],
+            json!({"capabilities": capabilities, "packages": {}})
+        );
         assert_eq!(
             ck["body"],
             json!({"manifest": "flow.json", "script": "flow.js"})
@@ -293,6 +308,31 @@ fn catalog_packages_match_basal_intake() {
                 }),
                 "{id} v{version} did not review as a per-Fonso flow: {section}"
             );
+            if flow_name == "mail-address" {
+                let catalog = [json!({
+                    "module_id": "cerebellum",
+                    "display_name": "Browser and Computer Use",
+                    "capabilities": {"provides": ["cap-mail-address/v1"]},
+                    "roles": [{"role": "tool_provider", "tools": [{
+                        "name": "mail_address_new",
+                        "execution_mode": "pure",
+                        "description": MAIL_DESCRIPTION
+                    }]}]
+                })];
+                let view = card_render::catalog_install_flow_view_v2(
+                    card_render::Version {
+                        manifest_json: &root.manifest,
+                        script: &root.script,
+                    },
+                    ck["body"]["script"].as_str().unwrap(),
+                    &catalog,
+                )
+                .unwrap();
+                assert_eq!(
+                    view["can_read"],
+                    json!([format!("Browser and Computer Use: {MAIL_DESCRIPTION}")])
+                );
+            }
         }
         println!("{id} {version} {}", hex(&review.code_hash));
     }

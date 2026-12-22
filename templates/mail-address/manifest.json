@@ -1,0 +1,12 @@
+{
+  "format": 1,
+  "id": "mail-address",
+  "version": 1,
+  "title": "New mail for one address",
+  "purpose": "Tell this Fonso when new mail arrives for the address you chose for it.",
+  "explanation": "Checks for new mail every 5 minutes without using an AI model. The notice tells this Fonso only the address and the number of new emails, never a sender, subject or message text. It sends at most one notice every 30 minutes and 20 in 24 hours. It stops when you remove the address.",
+  "display": {"icon": "bell"},
+  "trigger": {"schedule": {"interval": "5m", "missed": "skip"}},
+  "ops": [{"module": "cerebellum", "op": "mail_address_new"}],
+  "sinks": [{"agent": "$self", "digest_max": "wake"}]
+}

@@ -8,7 +8,7 @@ use std::{
 use basal_host::catalog_consumer::{map_name, sha256};
 use serde_json::{Value, json};
 
-const BUILT_INS: [&str; 9] = [
+const BUILT_INS: [&str; 10] = [
     "remind-at",
     "watch-file",
     "watch-git",
@@ -18,6 +18,7 @@ const BUILT_INS: [&str; 9] = [
     "github-ci-watch",
     "board-tidy",
     "daily-check-in",
+    "mail-address",
 ];
 pub const REPO_URL: &str = "https://github.com/cortexkit/basal";
 
@@ -127,6 +128,11 @@ impl Package {
         let catalog_version = version_override
             .filter(|value| value.flow_name == flow_name)
             .map_or_else(|| format!("{version}.0.0"), |value| value.semver.to_owned());
+        // Skip installing the flow on computers where the mail tool isn't served.
+        let capabilities: &[&str] = match flow_name {
+            "mail-address" => &["cap/mail.address@1"],
+            _ => &[],
+        };
         let envelope = pretty_json(json!({
             "schema": "ck-package/v1",
             "name": name,
@@ -135,8 +141,7 @@ impl Package {
             "summary": summary,
             "license": env!("CARGO_PKG_LICENSE"),
             "source": format!("{REPO_URL}/tree/{revision}/templates/{flow_name}"),
-            // These flows declare their grants in the manifest, not as catalog dependencies.
-            "requires": {"capabilities": [], "packages": {}},
+            "requires": {"capabilities": capabilities, "packages": {}},
             "files": [file("flow.js", &script), file("flow.json", manifest.as_bytes())],
             "body": {"manifest": "flow.json", "script": "flow.js"},
         }))?;

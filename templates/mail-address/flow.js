@@ -1,0 +1,68 @@
+const STATE_KEY = 'mail';
+const HALF_HOUR = 30 * 60 * 1000;
+const DAY = 24 * 60 * 60 * 1000;
+const MAX_NOTICES = 20;
+const MAX_CALLS = 5;
+
+function usableAddress(address) {
+  return typeof address === 'string' && address.length > 0 &&
+    [...address].length <= 254 && !/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(address);
+}
+
+function titleFor(address) {
+  const title = `New mail for ${address}`;
+  const chars = [...title];
+  return chars.length <= 200 ? title : `${chars.slice(0, 199).join('')}…`;
+}
+
+const previous = await kv.get(STATE_KEY) ?? {cursor: null, pending: 0, sent: []};
+let {cursor, pending} = previous;
+let address;
+let more = false;
+for (let call = 0; call < MAX_CALLS; call++) {
+  const reply = await ops.call('cerebellum', 'mail_address_new', cursor ? {cursor} : {});
+  if (reply.outcome === 'mail_address_off') {
+    // The address was removed. Even a page from earlier in this run is no longer reportable.
+    cursor = null;
+    pending = 0;
+    address = undefined;
+    break;
+  }
+  if (reply.outcome === 'mail_unavailable') {
+    more = false;
+    break;
+  }
+  if (reply.outcome !== undefined) throw new Error('Unexpected outcome checking for new mail');
+  if (typeof reply.cursor !== 'string' || !reply.cursor ||
+      !Number.isSafeInteger(reply.count) || reply.count < 0 || reply.count > 50 ||
+      typeof reply.more !== 'boolean') {
+    throw new Error('Invalid reply checking for new mail');
+  }
+  // Counts read with the old cursor may be for a different address.
+  if (reply.reset === true) {
+    pending = 0;
+    address = undefined;
+  }
+  cursor = reply.cursor;
+  pending += reply.count;
+  if (usableAddress(reply.address)) address = reply.address;
+  more = reply.more;
+  if (!more) break;
+}
+
+const now = Date.now();
+const sent = previous.sent.filter(at => now - at < DAY);
+const last = sent[sent.length - 1];
+if (pending > 0 && address !== undefined && sent.length < MAX_NOTICES &&
+    (last === undefined || now - last >= HALF_HOUR)) {
+  const mail = pending === 1 ? 'email' : 'emails';
+  const pronoun = pending === 1 ? 'it' : 'them';
+  const count = more ? `At least ${pending}` : `${pending}`;
+  const body = `${count} new ${mail} to ${address}. Read ${pronoun} with ability_use: ability @cortexkit/ability-mail-address, action messages.list.`;
+  // Keep the old cursor until the notice succeeds, so a failed run cannot lose mail.
+  await sink.digest('$self', {title: titleFor(address), body}, 'wake');
+  const delivered = Date.now();
+  await kv.set(STATE_KEY, {cursor, pending: 0, sent: [...sent.filter(at => delivered - at < DAY), delivered]});
+} else if (cursor !== previous.cursor || pending !== previous.pending) {
+  await kv.set(STATE_KEY, {cursor, pending, sent});
+}
