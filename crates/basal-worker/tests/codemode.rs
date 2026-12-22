@@ -236,6 +236,170 @@ fn codemode_missing_tool_with_two_matches_has_no_suggestion() {
 }
 
 #[test]
+fn codemode_missing_tool_compacts_351_names() {
+    let mut req = request(
+        r#"
+        const miss = (key) => {
+            try { return tools[key]; }
+            catch (e) { return [e instanceof TypeError, Object.keys(e), e.message]; }
+        };
+        return [Object.keys(tools).length, miss('linear_save_issue'), miss('linear_save'),
+            miss('linear_publish'), miss('aft_inspect'), miss('serach'), miss('events-get')];
+        "#,
+    );
+    req.tools = (0..340).map(|i| format!("linear_list_{i}")).collect();
+    req.tools.extend(
+        [
+            "linear_UpdateIssue",
+            "linear_CreateIssue",
+            "linear_IssueSearch",
+            "linear_save_IssueDraft",
+            "other_UpdateIssue",
+            "z_IssueHistory",
+            "inspect",
+            "search",
+            "calendar.events_get",
+            "calendar.events_list",
+            "echo",
+            "bash",
+        ]
+        .map(str::to_owned),
+    );
+    let report = run(req);
+    let expected = |key, similar| {
+        json!([
+            true,
+            [],
+            format!(
+                "tools.{key} is not available in this codemode run.{similar} Object.keys(tools) lists all 351. Not every tool is available inside programs; call a missing one directly, outside the program. To wait inside a program, use waitFor or sleep."
+            )
+        ])
+    };
+    assert_eq!(
+        value(&report),
+        json!([
+            351,
+            expected(
+                "linear_save_issue",
+                " Similar: linear_save_IssueDraft, linear_CreateIssue, linear_IssueSearch, linear_UpdateIssue, other_UpdateIssue."
+            ),
+            expected("linear_save", " Similar: linear_save_IssueDraft."),
+            expected("linear_publish", ""),
+            expected("aft_inspect", " Similar: inspect."),
+            expected("serach", " Similar: search."),
+            expected(
+                "events-get",
+                " Similar: calendar.events_get, calendar.events_list."
+            )
+        ])
+    );
+    assert!(report.calls.is_empty());
+}
+
+#[test]
+fn codemode_missing_tool_list_is_bounded_even_with_only_twenty_tools() {
+    let mut req = request("try { tools.issue_save; } catch (e) { return e.message; }");
+    let short: Vec<_> = (0..20).map(|i| format!("tool_{i:02}")).collect();
+    req.tools = short.clone();
+    let closing = "Not every tool is available inside programs; call a missing one directly, outside the program. To wait inside a program, use waitFor or sleep.";
+    assert_eq!(
+        value(&run(req.clone())),
+        format!(
+            "tools.issue_save is not available in this codemode run. Available tools: {} (20). {closing}",
+            short.join(", ")
+        )
+    );
+
+    let long: Vec<_> = (0..8)
+        .map(|i| format!("issue_{i}_{}", "x".repeat(120)))
+        .collect();
+    req.tools[..long.len()].clone_from_slice(&long);
+    let result = value(&run(req));
+    assert_eq!(
+        result,
+        format!(
+            "tools.issue_save is not available in this codemode run. Similar: {}. Object.keys(tools) lists all 20. {closing}",
+            long[..5].join(", ")
+        )
+    );
+    assert!(result.as_str().unwrap().len() < 1000);
+}
+
+#[test]
+fn codemode_missing_tool_abbreviates_a_computed_key_without_splitting_a_character() {
+    let mut req = request(
+        "try { tools['inspect_' + 'x'.repeat(119) + '🐈…']; } catch (e) { return e.message; }",
+    );
+    req.tools = (0..20).map(|i| format!("tool_{i:02}")).collect();
+    req.tools.push("inspect".into());
+    assert_eq!(
+        value(&run(req)),
+        format!(
+            "tools.inspect_{}🐈… is not available in this codemode run. Object.keys(tools) lists all 21. Not every tool is available inside programs; call a missing one directly, outside the program. To wait inside a program, use waitFor or sleep.",
+            "x".repeat(119)
+        )
+    );
+}
+
+#[test]
+fn codemode_missing_tool_suggestions_leave_cpu_budget_with_a_thousand_names() {
+    let mut req = request(
+        r#"
+        let matches = 0;
+        for (let i = 0; i < 8; i++) {
+            try { tools['events_missing_' + i]; }
+            catch (e) {
+                if (e.message.includes(' Similar: events_') &&
+                    e.message.endsWith('To wait inside a program, use waitFor or sleep.')) matches++;
+            }
+        }
+        return matches;
+        "#,
+    );
+    req.tools = (0..500)
+        .flat_map(|i| {
+            ["events", "calendars"].map(|kind| format!("{kind}_{i:03}_{}", "x".repeat(114)))
+        })
+        .collect();
+    // Completion proves indexing and eight ranked misses fit under 100 ms
+    // of engine CPU budget, regardless of time spent descheduled.
+    req.budgets.js_time_micros = 100_000;
+    assert_eq!(value(&run(req)), 8);
+}
+
+#[test]
+fn codemode_missing_tool_in_large_group_points_to_its_actions() {
+    let mut req = request(
+        r#"
+        const miss = (action) => {
+            try { return tools.calendar[action]; }
+            catch (e) { return [e instanceof TypeError, Object.keys(e), e.message]; }
+        };
+        return [miss('events_save'), miss('nope')];
+        "#,
+    );
+    req.tools
+        .extend((0..19).map(|i| format!("calendar.calendars_{i:02}")));
+    req.tools
+        .extend(["calendar.events_list".into(), "calendar.events_get".into()]);
+    assert_eq!(
+        value(&run(req)),
+        json!([
+            [
+                true,
+                [],
+                "tools.calendar.events_save is not available in this codemode run. Similar: calendar.events_get, calendar.events_list. Object.keys(tools.calendar) lists all 21."
+            ],
+            [
+                true,
+                [],
+                "tools.calendar.nope is not available in this codemode run. Object.keys(tools.calendar) lists all 21."
+            ]
+        ])
+    );
+}
+
+#[test]
 fn codemode_ability_namespaces_are_frozen_and_list_their_actions() {
     let mut req = request(
         r#"
@@ -275,22 +439,14 @@ fn codemode_ability_namespaces_are_frozen_and_list_their_actions() {
         assert_eq!(result[key], true, "{key}");
     }
     assert_eq!(result["json"], "{}");
-    for (field, missing) in [
-        ("missingTool", "missing"),
-        ("missingAction", "calendar.missing"),
-    ] {
-        let error = result[field].as_str().unwrap();
-        assert!(
-            error.starts_with(&format!(
-                "tools.{missing} is not available in this codemode run."
-            )),
-            "{error}"
-        );
-        assert!(
-            error.contains("calendar (events_get, events_list)"),
-            "{error}"
-        );
-    }
+    assert_eq!(
+        result["missingTool"],
+        "tools.missing is not available in this codemode run. Available tools: calendar (events_get, events_list), echo (2). Not every tool is available inside programs; call a missing one directly, outside the program. To wait inside a program, use waitFor or sleep."
+    );
+    assert_eq!(
+        result["missingAction"],
+        "tools.calendar.missing is not available in this codemode run. Available tools: calendar (events_get, events_list), echo (2)."
+    );
     assert_eq!(result["output"], json!({"from_ms":10}));
     assert_eq!(
         result["refusal"],

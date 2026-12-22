@@ -649,9 +649,11 @@ impl Transport for Core {
                 if self.dynamic_tools.load(Ordering::SeqCst) {
                     answer["tools"][0]["modes"] = json!(["codemode"]);
                     let tools = answer["tools"].as_array_mut().unwrap();
-                    tools.extend(provider_names::DYNAMIC_TOOLS.map(|name| {
+                    let entries = self.extra_entries.lock().unwrap();
+                    let entries = entries.iter().filter(|entry| entry.module == module);
+                    tools.extend(entries.map(|entry| {
                         json!({
-                            "name":name,"schema_digest":"0".repeat(64),"semantics":1,
+                            "name":entry.op,"schema_digest":"0".repeat(64),"semantics":1,
                             "capabilities":["plugin:synthetic"],"input_schema":{"type":"object"},
                             "modes":["codemode"],"result_format":"tool-result/v1"
                         })
@@ -1419,11 +1421,10 @@ fn tools_model_is_reported_as_a_missing_tool() {
     assert_eq!(run["error"]["code"], "script", "{run}");
     assert_eq!(run["call_count"], 0);
     let message = run["error"]["message"].as_str().unwrap();
-    assert!(
-        message.starts_with("TypeError: tools.model is not available"),
-        "{message}"
+    assert_eq!(
+        message,
+        "TypeError: tools.model is not available in this codemode run. Available tools: echo (1). Not every tool is available inside programs; call a missing one directly, outside the program. To wait inside a program, use waitFor or sleep."
     );
-    assert!(message.contains("Available tools: echo"), "{message}");
     assert_eq!(rig.core.state.lock().unwrap().0, 0);
 }
 

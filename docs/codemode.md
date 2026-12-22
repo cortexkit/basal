@@ -282,19 +282,27 @@ message`; codemode hides stack traces, so no line is given. Engine failures keep
 their codes with a plain-text message.
 
 A program that reads a name `tools` does not have, such as `tools.work`, gets a
-`TypeError` naming it and listing the run's tools, for example `tools.work is not
-available in this codemode run. Available tools: bash, echo (2). Not every tool
-is available inside programs yet.` `Object.keys(tools)`, `name in tools` and
-`typeof tools.<listed name>` work as usual, and `then`, `toJSON` and symbol keys
-read as undefined, so `await tools` and `JSON.stringify(tools)` don't throw. A caught tool
-refusal does not turn a successfully completed program into a failure; the call
-summary still records the refusal. Persisted terminal run-scope failures also
-retain their codes and details in the content result.
+`TypeError` starting with `tools.work is not available in this codemode run.`
+Catalogs of up to 20 tools list them all if the list fits within 1,000 characters,
+for example `Available tools: bash, echo (2).` Larger lists show up to five
+similar callable names, if any, followed by where to find all names, for example
+`Similar: linear_CreateIssue, linear_UpdateIssue. Object.keys(tools) lists all 351.`
+Ability actions appear as `calendar.events_get` in suggestions. A compact error
+for a missing `tools.calendar` action points to `Object.keys(tools.calendar)`.
+
+`Object.keys(tools)`, `name in tools` and `typeof tools.<listed name>` work as
+usual, and `then`, `toJSON` and symbol keys read as undefined, so `await tools`
+and `JSON.stringify(tools)` don't throw. A caught tool refusal does not turn a
+successfully completed program into a failure; the call summary still records
+the refusal. Persisted terminal run-scope failures also retain their codes and
+details in the tool result.
 
 When a provider reports why it removed a tool, an uncaught missing-tool error
-includes a quoted provider note before the available-tools list. Removed names
-are not callable and don't appear in `Object.keys(tools)`. If the program
-catches the error, it sees the usual `TypeError` without the note.
+includes a quoted provider note after the first sentence. If the program uses
+the exact provider spelling of a tool exposed under a different name, the
+error instead says `Use tools.<program name> instead.` Removed names are not
+callable and don't appear in `Object.keys(tools)`. If the program catches the
+error, it sees the usual `TypeError` without the provider hint.
 
 Budget stops map the existing `budget_exhausted:<budget>` code to
 `errorCode: "budget_exhausted"`, since tool-result/v1 requires a snake_case code.
