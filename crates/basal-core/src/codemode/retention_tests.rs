@@ -614,6 +614,7 @@ fn a_repeated_call_key_of_a_pruned_run_is_refused_without_its_scope() {
             record_scope: "parent",
             custodian: "reserved:prefrontal",
             bind_identity: &bind,
+            read_on: true,
             cancelled: &|| false,
         },
         &serde_json::json!({"code":"return 42;"}),
