@@ -23,8 +23,8 @@ use sha2::{Digest, Sha256};
 
 const MANIFEST: &str = include_str!("../../../flows/github-events/manifest.json");
 const SCRIPT: &str = include_str!("../../../flows/github-events/flow.js");
-const BASAL: &str = "agent_12eb4c0c42cecdb5";
-const PLEX: &str = "agent_309edd5e94fbb2fe";
+const BASAL: &str = "agent_0000000000000009";
+const PLEX: &str = "agent_0000000000000024";
 const EVENTS: [&str; 3] = [
     "github_issue_changed",
     "github_pr_changed",
@@ -1176,7 +1176,7 @@ fn commenter_wake_policy_leaves_echo_and_actor_suppression_in_place() {
         ("someone[BoT]", "piggyback"),
         ("UALTINOK", "piggyback"),
         ("CUBIC-dev-ai", "piggyback"),
-        ("aft-alfonso", "piggyback"),
+        ("one-bot", "piggyback"),
         ("someone", "wake"),
     ] {
         body["comment_author"] = json!(author);
@@ -1210,7 +1210,7 @@ fn commenter_wake_policy_leaves_echo_and_actor_suppression_in_place() {
 fn own_bot_authored_pr_with_only_automated_activity_is_suppressed() {
     let t = Test::new();
     let mut body = item("pull_request", "synchronize");
-    body["author"] = json!("BASAL-Alfonso[bot]");
+    body["author"] = json!("NINE-BOT[bot]");
     body["actor_logins"] = json!(["dependabot[bot]"]);
     let result = t.event(body);
     assert!(t.writes().is_empty());
@@ -1224,7 +1224,7 @@ fn own_bot_authored_pr_with_only_automated_activity_is_suppressed() {
 fn own_bot_subject_with_human_comment_is_delivered() {
     let t = Test::new();
     let mut body = item("pull_request", "updated");
-    body["author"] = json!("basal-alfonso[bot]");
+    body["author"] = json!("nine-bot[bot]");
     body["actor_logins"] = json!(["ualtinok"]);
     body["comment_author"] = json!("ualtinok");
     body["comment_url"] = json!("https://github.com/cortexkit/basal/pull/42#issuecomment-1");
@@ -1237,7 +1237,7 @@ fn sole_operator_and_all_suppressed_actors_are_dropped_case_insensitively() {
     let t = Test::new();
     for actors in [
         json!(["UALTINOK"]),
-        json!(["Alfonso-AFT", "mc-ALFONSO", "basal-alfonso[bot]"]),
+        json!(["Alfonso-AFT", "mc-ALFONSO", "nine-bot[bot]"]),
     ] {
         let mut body = item("issue", "updated");
         body["actor_logins"] = actors;
@@ -1258,12 +1258,12 @@ fn an_agents_own_action_and_the_automation_it_triggers_never_wake() {
     for (repo, actors) in [
         (
             "cortexkit/aft",
-            json!(["github-actions[bot]", "aft-alfonso[bot]"]),
+            json!(["github-actions[bot]", "one-bot[bot]"]),
         ),
         ("cortexkit/basal", json!(["GITHUB-ACTIONS", "ualtinok"])),
         (
             "cortexkit/basal",
-            json!(["basal-alfonso", "github-actions[bot]"]),
+            json!(["nine-bot", "github-actions[bot]"]),
         ),
     ] {
         let mut body = item("issue", "updated");
@@ -1348,12 +1348,7 @@ fn project_actor_set_is_scoped_and_combined_with_operator_and_own_bot() {
     let t = Test::new();
     let mut body = item("issue", "updated");
     body["repo"] = json!("cortexkit/aft");
-    body["actor_logins"] = json!([
-        "CUBIC-dev-ai",
-        "GREPTILE-apps",
-        "ualtinok",
-        "aft-alfonso[bot]"
-    ]);
+    body["actor_logins"] = json!(["CUBIC-dev-ai", "GREPTILE-apps", "ualtinok", "one-bot[bot]"]);
     assert_eq!(
         t.event(body.clone())["events"][0]["suppressed_reason"],
         "suppressed_actor_set"
@@ -1434,8 +1429,8 @@ fn unmapped_repo_is_counted_without_a_delivery() {
 fn bot_bindings_use_each_owners_login_and_missing_slugs_disable_only_bot_rule() {
     let t = Test::new();
     for (repo, bot) in [
-        ("cortexkit/alfonso-desktop", "ckdesk-alfonso[bot]"),
-        ("cortexkit/aft", "aft-alfonso[bot]"),
+        ("cortexkit/sample-01", "two-bot[bot]"),
+        ("cortexkit/aft", "one-bot[bot]"),
     ] {
         let mut body = item("pull_request", "updated");
         body["repo"] = json!(repo);
@@ -1446,13 +1441,13 @@ fn bot_bindings_use_each_owners_login_and_missing_slugs_disable_only_bot_rule() 
         );
     }
     for (repo, owner) in [
-        ("cortexkit/motor", "agent_ef98bc82ef005a63"),
-        ("cortexkit/cortexkit-cloud", "agent_fb7fb88282f843b5"),
+        ("cortexkit/sample-21", "agent_ef98bc82ef005a63"),
+        ("cortexkit/sample-15", "agent_0000000000000016"),
     ] {
         let mut body = item("pull_request", "updated");
         body["repo"] = json!(repo);
-        body["author"] = json!("unbound-alfonso[bot]");
-        body["actor_logins"] = json!(["unbound-alfonso[bot]"]);
+        body["author"] = json!("unrelated-bot[bot]");
+        body["actor_logins"] = json!(["unrelated-bot[bot]"]);
         assert_eq!(t.event(body.clone())["events"][0]["would_owner"], owner);
         body["actor_logins"] = json!(["ualtinok"]);
         assert_eq!(
@@ -1467,12 +1462,12 @@ fn bot_bindings_use_each_owners_login_and_missing_slugs_disable_only_bot_rule() 
 fn human_filer_is_not_a_commenter_and_bot_comments_do_not_bypass_authorship() {
     let t = Test::new();
     let mut body = item("pull_request", "updated");
-    body["actor_logins"] = json!(["basal-alfonso[bot]"]);
+    body["actor_logins"] = json!(["nine-bot[bot]"]);
     assert_eq!(
         t.event(body.clone())["events"][0]["suppressed_reason"],
         "suppressed_actor_set"
     );
-    body["author"] = json!("basal-alfonso[bot]");
+    body["author"] = json!("nine-bot[bot]");
     body["actor_logins"] = json!(["another-human"]);
     assert_eq!(
         t.event(body.clone())["events"][0]["suppressed_reason"],
