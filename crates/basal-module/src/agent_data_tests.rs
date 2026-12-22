@@ -291,9 +291,11 @@ fn allowed_refusal(result: Result<Value, ErrorBody>, op: Op, expected: RefusalCo
     error
 }
 
+const PENDING_CUT_CODES: [&str; 3] = ["cut_import_pending", "cut_not_published", "not_found"];
+
 const FINAL_CUT_CODES: [&str; 3] = [
-    "cut_not_published",
     "cut_takeover_closed",
+    "cut_digest_mismatch",
     "cut_range_not_local",
 ];
 
@@ -329,12 +331,14 @@ fn import_retries_a_pending_cut_then_accepts_a_verified_missing_item() {
         Op::Import,
         RefusalCode::CutNotReady,
     );
-    door.refuse_next("session.read", "not_found");
-    allowed_refusal(
-        b.sample("receiver", "agent_data.import", CUT),
-        Op::Import,
-        RefusalCode::CutNotReady,
-    );
+    for wire_code in ["cut_not_published", "not_found"] {
+        door.refuse_next("session.read", wire_code);
+        allowed_refusal(
+            b.sample("receiver", "agent_data.import", CUT),
+            Op::Import,
+            RefusalCode::CutNotReady,
+        );
+    }
     assert_eq!(
         b.sample("receiver", "agent_data.status", CUT).unwrap(),
         json!({"step": "none"})
@@ -351,10 +355,7 @@ fn import_retries_a_pending_cut_then_accepts_a_verified_missing_item() {
         b.sample("receiver", "agent_data.import", CUT).unwrap(),
         json!({"items": []})
     );
-    assert_eq!(
-        door.calls(),
-        ["session.read", "session.read", "session.read"]
-    );
+    assert_eq!(door.calls(), ["session.read"; 4]);
     assert!(!b.dir.join("agent-move").join(CUT).join("incoming").exists());
 }
 
@@ -469,7 +470,7 @@ fn diverged_probes_the_sealed_session_when_live_flows_match_the_last_cut() {
         diverged(CUT).unwrap(),
         json!({"refs": [{"state": "at_cut"}]})
     );
-    for wire_code in ["cut_import_pending", "not_found"] {
+    for wire_code in PENDING_CUT_CODES {
         door.refuse_next("session.read", wire_code);
         allowed_refusal(diverged(BACK), Op::Diverged, RefusalCode::CutNotReady);
     }
@@ -488,7 +489,7 @@ fn diverged_probes_the_sealed_session_when_live_flows_match_the_last_cut() {
         json!({"refs": [{"state": "advanced", "reason": NO_ITEM_REASON}]})
     );
     let calls = door.calls();
-    assert_eq!(calls[before..], ["session.read"; 9]);
+    assert_eq!(calls[before..], ["session.read"; 10]);
 }
 
 #[test]
@@ -508,7 +509,7 @@ fn prepare_and_export_map_door_failures_to_their_allowed_codes() {
         (Op::Prepare, "agent_data.prepare", "session.read"),
         (Op::Export, "agent_data.export", "session.cover"),
     ] {
-        for wire_code in ["cut_import_pending", "not_found"] {
+        for wire_code in PENDING_CUT_CODES {
             door.refuse_next(read, wire_code);
             allowed_refusal(
                 a.sample("source", method, CUT),

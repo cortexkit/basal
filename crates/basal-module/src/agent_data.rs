@@ -108,12 +108,16 @@ enum DoorReadFailure<'a> {
 
 fn door_read_failure(error: &WireError) -> DoorReadFailure<'_> {
     match error.refusal_code() {
-        // Older doors use not_found for cuts they cannot read yet.
-        Some("cut_import_pending" | "not_found") => DoorReadFailure::Pending,
+        // The cut may still become readable: `cut_not_published` means the
+        // door doesn't know it yet, and older doors answer `not_found`.
+        // The move's driver bounds the retries. Before Engram's
+        // engram-session-door-v1.2 it also covered a released or aborted cut,
+        // which now answers `cut_takeover_closed`.
+        Some("cut_import_pending" | "cut_not_published" | "not_found") => DoorReadFailure::Pending,
         Some("cut_item_missing") => DoorReadFailure::MissingItem,
         Some(
-            code @ ("cut_not_published"
-            | "cut_takeover_closed"
+            code @ ("cut_takeover_closed"
+            | "cut_digest_mismatch"
             | "cut_range_not_local"
             | "verify_failed"
             // Engram's writer-contract Stop codes: final, never retried.
