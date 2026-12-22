@@ -7,6 +7,8 @@
   const issuePrimitive = native.issuePrimitive;
   const emitConsole = native.console;
   const G = globalThis;
+  const create = Object.create;
+  const objectKeys = Object.keys;
   const define = Object.defineProperty;
   const descriptor = Object.getOwnPropertyDescriptor;
   const prototypeOf = Object.getPrototypeOf;
@@ -34,6 +36,7 @@
   const weakGet = WeakMap.prototype.get;
   const weakSet = WeakMap.prototype.set;
   const arrayPush = Array.prototype.push;
+  const arrayJoin = Array.prototype.join;
   const NativeDate = Date;
   const nativeNow = Date.now;
   const dateUTC = Date.UTC;
@@ -42,8 +45,11 @@
   const dateGetTime = Date.prototype.getTime;
   const dateToISOString = Date.prototype.toISOString;
   const regexpTest = RegExp.prototype.test;
+  const regexpExec = RegExp.prototype.exec;
   const stringToLowerCase = String.prototype.toLowerCase;
   const stringEndsWith = String.prototype.endsWith;
+  const stringSlice = String.prototype.slice;
+  const stringCodePointAt = String.prototype.codePointAt;
 
   // QuickJS stores Error.prepareStackTrace and Error.stackTraceLimit in context
   // state. Rust installed a stack-budget observer before evaluating this file.
@@ -175,27 +181,140 @@
       if (action !== '') exposeTool(target, action, name, true);
     }
   }
-  // A program that names a tool outside this run's catalog gets an error
-  // naming that tool and listing the ones it can call, instead of the bare
-  // "not a function" from calling undefined. The listing is built now, before
-  // any program code can replace Array methods.
-  const namespaceNames = Object.keys(namespaces);
-  const labels = [...Object.keys(catalog), ...namespaceNames].sort().map(name => {
-    if (namespaces[name] === undefined) return name;
-    const actions = Object.keys(namespaces[name]).sort();
-    return name + ' (' + (actions.length === 0 ? 'no actions' : actions.join(', ')) + ')';
-  });
-  const available = labels.length === 0
-    ? ' No tools are available in this run.'
-    : ' Available tools: ' + labels.join(', ') + ' (' + labels.length + ').';
-  // Hosts show renamed tools (for example aft_inspect or mcp_Flow) while a
-  // program must call the catalog name. The lowercase forms are precomputed
-  // here, before program code can replace String methods; the trap below uses
-  // only the captured methods through Reflect.apply. Only top-level tools are
-  // suggested, never namespace names.
-  const topToolNames = Object.keys(catalog);
-  const lowerToolNames = [];
-  for (const name of topToolNames) apply(arrayPush, lowerToolNames, [apply(stringToLowerCase, name, [])]);
+  // Keep the old full listing for small catalogs. Count actions as well as
+  // standalone tools, since one namespace can hide a large catalog of actions.
+  const namespaceNames = objectKeys(namespaces);
+  const topToolNames = objectKeys(catalog);
+  const topCount = topToolNames.length + namespaceNames.length;
+  function fullListing() {
+    if (names.length > 20) return '';
+    if (topCount === 0) return ' No tools are available in this run.';
+    const labels = [...topToolNames, ...namespaceNames].sort().map(name => {
+      if (namespaces[name] === undefined) return name;
+      const actions = objectKeys(namespaces[name]).sort();
+      return name + ' (' + (actions.length === 0 ? 'no actions' : actions.join(', ')) + ')';
+    });
+    const list = ' Available tools: ' + labels.join(', ') + ' (' + topCount + ').';
+    return list.length <= 1000 ? list : '';
+  }
+  const available = fullListing();
+  const lowerToolNames = available === '' ? [] : topToolNames.map(name => name.toLowerCase());
+
+  function wordsOf(name) {
+    const words = create(null);
+    const boundary = /[_.-]+|(?<=[a-z])(?=[A-Z])/g;
+    let start = 0;
+    let match;
+    while ((match = apply(regexpExec, boundary, [name])) !== null) {
+      if (match.index > start) {
+        words[apply(stringToLowerCase, apply(stringSlice, name, [start, match.index]), [])] = true;
+      }
+      start = boundary.lastIndex;
+      if (match[0].length === 0) boundary.lastIndex++;
+    }
+    if (start < name.length) words[apply(stringToLowerCase, apply(stringSlice, name, [start]), [])] = true;
+    return words;
+  }
+
+  function indexNames(keys, namespace) {
+    const entries = [];
+    const frequency = create(null);
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      const words = objectKeys(wordsOf(key));
+      for (let j = 0; j < words.length; j++) {
+        const word = words[j];
+        frequency[word] = (frequency[word] ?? 0) + 1;
+      }
+      apply(arrayPush, entries, [{ name: namespace === undefined ? key : namespace + '.' + key,
+        lower: apply(stringToLowerCase, key, []), words }]);
+    }
+    return { entries, frequency };
+  }
+
+  function commonPrefix(a, b) {
+    let i = 0;
+    while (i < a.length && i < b.length && a[i] === b[i]) i++;
+    return i;
+  }
+
+  // After their common prefix, allow one insertion, deletion, substitution,
+  // or adjacent swap. No distance matrix is needed for short whole names.
+  function oneEdit(a, b, i) {
+    if (a.length > b.length) return apply(stringSlice, a, [i + 1]) === apply(stringSlice, b, [i]);
+    if (b.length > a.length) return apply(stringSlice, a, [i]) === apply(stringSlice, b, [i + 1]);
+    return apply(stringSlice, a, [i + 1]) === apply(stringSlice, b, [i + 1]) ||
+      (a[i] === b[i + 1] && a[i + 1] === b[i] &&
+        apply(stringSlice, a, [i + 2]) === apply(stringSlice, b, [i + 2]));
+  }
+
+  function similarNames(key, { entries, frequency }) {
+    const words = wordsOf(key);
+    const lower = apply(stringToLowerCase, key, []);
+    const best = [];
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      let shared = 0;
+      let hasUncommonWord = false;
+      for (let j = 0; j < entry.words.length; j++) {
+        const word = entry.words[j];
+        if (words[word] === undefined) continue;
+        shared++;
+        // A word used across the catalog (often a provider prefix) can help
+        // rank relevant matches, but should not suggest unrelated tools.
+        if (frequency[word] < 5 || frequency[word] * 4 < entries.length * 3) hasUncommonWord = true;
+      }
+      const typo = lower.length >= 4 && lower.length <= 32 &&
+        entry.lower.length >= lower.length - 1 && entry.lower.length <= lower.length + 1;
+      if (!hasUncommonWord && !typo) continue;
+      const prefix = commonPrefix(lower, entry.lower);
+      if (!hasUncommonWord) {
+        if (!oneEdit(lower, entry.lower, prefix)) continue;
+        shared = 0;
+      }
+      // Retain only the five best matches rather than sorting the whole catalog.
+      let at = 0;
+      for (; at < best.length; at++) {
+        const prev = best[at];
+        if (shared > prev.shared || (shared === prev.shared &&
+            (prefix > prev.prefix || (prefix === prev.prefix && entry.name < prev.name)))) break;
+      }
+      if (at === 5) continue;
+      if (best.length < 5) apply(arrayPush, best, [null]);
+      for (let j = best.length - 1; j > at; j--) best[j] = best[j - 1];
+      best[at] = { name: entry.name, shared, prefix };
+    }
+    const suggestions = [];
+    for (let i = 0; i < best.length; i++) apply(arrayPush, suggestions, [best[i].name]);
+    return suggestions.length === 0 ? '' : ' Similar: ' + apply(arrayJoin, suggestions, [', ']) + '.';
+  }
+
+  function visibleKeyLength(key) {
+    // No provider name in the catalog exceeds 128 bytes. Bound what a computed
+    // property read can echo too, without cutting a UTF-16 surrogate pair.
+    if (key.length <= 128) return key.length;
+    let end = 0;
+    for (let i = 0; i < 128 && end < key.length; i++) {
+      end += apply(stringCodePointAt, key, [end]) > 0xffff ? 2 : 1;
+    }
+    return end;
+  }
+
+  function smallCatalogHint(key) {
+    // Hosts can show renamed tools (such as aft_inspect) even when a program
+    // must use the catalog name. Keep the existing hint for a unique match.
+    const lowerKey = apply(stringToLowerCase, key, []);
+    let match = null;
+    for (let i = 0; i < lowerToolNames.length; i++) {
+      const lowerName = lowerToolNames[i];
+      if (lowerKey === lowerName || apply(stringEndsWith, lowerKey, ['_' + lowerName])) {
+        if (match !== null) return '';
+        match = topToolNames[i];
+      }
+    }
+    return match === null ? '' : ' Did you mean tools.' + match +
+      '? In programs a tool is called by its catalog name, not the name your host shows.';
+  }
   const hasOwn = Object.prototype.hasOwnProperty;
   const reflectGet = Reflect.get;
   const ProxyCtor = Proxy;
@@ -204,37 +323,45 @@
   // catalog unchanged, so keys, `in`, descriptors and the refusal of writes
   // and redefinitions behave exactly as on the catalog itself. The catalog
   // and this handler are reachable only from this closure.
-  function catalogProxy(object, prefix, hint) {
+  function catalogProxy(object, namespace, keys) {
+    const topLevel = namespace === undefined;
+    const scope = topLevel ? 'tools' : 'tools.' + namespace;
+    const count = topLevel ? topCount : keys.length;
+    const closing = topLevel
+      ? ' Not every tool is available inside programs; call a missing one directly, outside the program.' +
+        ' To wait inside a program, use waitFor or sleep.'
+      : '';
+    const pointer = ' Object.keys(' + scope + ') lists all ' + count + '.';
+    // Build the index only on a missing lookup that needs suggestions. A
+    // program can use or enumerate a large catalog without tokenizing names.
+    let similarityIndex;
     const handler = Object.create(null);
     handler.get = function (target, key, receiver) {
       if (typeof key !== 'string' || apply(hasOwn, target, [key])) return reflectGet(target, key, receiver);
       // Await, JSON.stringify and inspection probe these names (and symbols).
       if (key === 'then' || key === 'toJSON') return undefined;
-      const lowerKey = apply(stringToLowerCase, key, []);
-      let match = null;
-      let matches = 0;
-      // A namespace miss gets no suggestion: the top-level names don't apply there.
-      for (let i = 0; prefix === 'tools.' && i < lowerToolNames.length; i++) {
-        const lowerName = lowerToolNames[i];
-        if (lowerKey === lowerName || apply(stringEndsWith, lowerKey, ['_' + lowerName])) {
-          matches++;
-          if (matches > 1) break;
-          match = topToolNames[i];
+      const end = visibleKeyLength(key);
+      const complete = end === key.length;
+      const displayed = complete ? key : apply(stringSlice, key, [0, end]) + '…';
+      let detail = available;
+      if (available !== '') {
+        if (topLevel && complete) detail = smallCatalogHint(key) + available;
+      } else {
+        detail = pointer;
+        if (complete) {
+          similarityIndex ??= indexNames(keys, namespace);
+          detail = similarNames(key, similarityIndex) + pointer;
         }
       }
-      const suggestion = matches === 1
-        ? ' Did you mean tools.' + match + '? In programs a tool is called by its catalog name, not the name your host shows.'
-        : '';
-      throw new TypeErrorCtor(prefix + key + ' is not available in this codemode run.' + suggestion + available + hint);
+      throw new TypeErrorCtor(scope + '.' + displayed + ' is not available in this codemode run.' + detail + closing);
     };
     return new ProxyCtor(Object.freeze(object), Object.freeze(handler));
   }
   for (const namespace of namespaceNames) {
-    define(catalog, namespace, { value: catalogProxy(namespaces[namespace], 'tools.' + namespace + '.', ''), enumerable: true });
+    const group = namespaces[namespace];
+    define(catalog, namespace, { value: catalogProxy(group, namespace, objectKeys(group)), enumerable: true });
   }
-  const tools = catalogProxy(catalog, 'tools.',
-    ' Not every tool is available inside programs; call a missing one directly, outside the program.' +
-    ' To wait inside a program, use waitFor or sleep.');
+  const tools = catalogProxy(catalog, undefined, names);
   define(G, 'tools', { value: tools, writable: false, configurable: false });
   const console = Object.create(null);
   define(console, 'log', { value: function log(...args) {

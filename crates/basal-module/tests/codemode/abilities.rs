@@ -165,6 +165,31 @@ fn codemode_ability_list_supplies_names_and_routes_calls_without_shadowing_tools
 }
 
 #[test]
+fn compact_missing_tool_errors_suggest_callable_ability_actions() {
+    let operations: Vec<_> = (0..19)
+        .map(|i| format!("calendars.item_{i}"))
+        .chain(["events.get", "events.list"].map(str::to_owned))
+        .collect();
+    let rig = rig_with_reply(json!({"result":{"abilities":[
+        {"ability":"@acme/ability-calendar", "namespace":"calendar", "operations":operations},
+    ]}}));
+    let reply = call(
+        &rig,
+        "missing-action",
+        "return await tools.calendar.events_save({});",
+        Duration::from_secs(30),
+    );
+    let run = &reply["structuredContent"];
+    assert_eq!(run["status"], "failed", "{run}");
+    assert_eq!(run["error"]["code"], "script");
+    assert_eq!(run["call_count"], 0);
+    assert_eq!(
+        run["error"]["message"],
+        "TypeError: tools.calendar.events_save is not available in this codemode run. Similar: calendar.events_get, calendar.events_list. Object.keys(tools.calendar) lists all 21."
+    );
+}
+
+#[test]
 fn codemode_ability_list_refusal_leaves_ability_use_callable() {
     let rig = rig_with_reply(serde_json::from_str(FOREIGN_AGENT).unwrap());
     let reply = call(

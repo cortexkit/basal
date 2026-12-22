@@ -102,6 +102,112 @@ fn rig_with_removal_catalog(tag: &str, advertises: bool) -> Rig {
     rig
 }
 
+fn extend_removal_catalog(rig: &Rig, names: impl IntoIterator<Item = String>) {
+    let mut catalog = rig.core.removal_catalog.lock().unwrap();
+    let tools = catalog.as_mut().unwrap().reply["tools"]
+        .as_array_mut()
+        .unwrap();
+    let mut entries = rig.core.extra_entries.lock().unwrap();
+    for name in names {
+        tools.push(json!({
+            "name": name, "schema_digest": "0".repeat(64), "semantics": 1,
+            "capabilities": [], "input_schema": {}, "modes": ["codemode"],
+        }));
+        entries.push(basal_host::run_scope::CatalogEntry {
+            tool: name.clone(),
+            module: "plexus".into(),
+            op: name,
+        });
+    }
+}
+
+const CLOSING: &str = "Not every tool is available inside programs; call a missing one directly, outside the program. To wait inside a program, use waitFor or sleep.";
+
+#[test]
+fn compact_missing_tool_errors_keep_provider_notes_before_the_catalog_pointer() {
+    let rig = rig_with_removal_catalog("compact-missing-tool", true);
+    extend_removal_catalog(
+        &rig,
+        (0..348)
+            .map(|i| format!("linear_list_{i}"))
+            .chain(["linear_UpdateIssue", "linear_CreateIssue"].map(str::to_owned)),
+    );
+    for (key, hint, similar) in [
+        (
+            "linear_save_issue",
+            "",
+            " Similar: linear_CreateIssue, linear_UpdateIssue.",
+        ),
+        ("linear_publish", "", ""),
+        (
+            "zeta_Old_Search",
+            " Provider note: \"Zeta Workspace Search removed this tool on 21 December 2000. Read the plugin's current tool list.\"",
+            " Similar: web_search.",
+        ),
+    ] {
+        let result = call(
+            &rig,
+            key,
+            &format!("return await tools[{key:?}]({{}});"),
+            Duration::from_secs(10),
+        );
+        let run = &result["structuredContent"];
+        assert_eq!(run["status"], "failed", "{run}");
+        assert_eq!(run["error"]["code"], "script");
+        assert_eq!(run["call_count"], 0);
+        assert_eq!(
+            run["error"]["message"],
+            format!(
+                "TypeError: tools.{key} is not available in this codemode run.{hint}{similar} Object.keys(tools) lists all 351. {CLOSING}"
+            )
+        );
+    }
+}
+
+#[test]
+fn compact_missing_tool_error_keeps_the_original_provider_name_hint() {
+    let rig = rig_with_dynamic_tools("compact-original-name-hint");
+    let fillers = (0..347).map(|i| {
+        let name = format!("linear_list_{i}");
+        basal_host::run_scope::CatalogEntry {
+            tool: name.clone(),
+            module: "mock".into(),
+            op: name,
+        }
+    });
+    rig.core.extra_entries.lock().unwrap().extend(fillers);
+    let result = call(
+        &rig,
+        "missing-original",
+        "return await tools['notion_notion-search']({});",
+        Duration::from_secs(10),
+    );
+    assert_eq!(
+        result["structuredContent"]["error"]["message"],
+        format!(
+            "TypeError: tools.notion_notion-search is not available in this codemode run. Use tools.notion_notion_search instead. Similar: notion_notion_search. Object.keys(tools) lists all 351. {CLOSING}"
+        )
+    );
+}
+
+#[test]
+fn compact_missing_tool_error_bounds_a_small_catalog_of_long_names() {
+    let rig = rig_with_removal_catalog("compact-long-names", true);
+    extend_removal_catalog(&rig, (0..19).map(|i| format!("{}_{i:02}", "x".repeat(125))));
+    let result = call(
+        &rig,
+        "bounded-list",
+        "return await tools.missing({});",
+        Duration::from_secs(10),
+    );
+    assert_eq!(
+        result["structuredContent"]["error"]["message"],
+        format!(
+            "TypeError: tools.missing is not available in this codemode run. Object.keys(tools) lists all 20. {CLOSING}"
+        )
+    );
+}
+
 #[test]
 fn removed_tool_catalog_samples_match_pinned_checksums() {
     use sha2::{Digest, Sha256};
