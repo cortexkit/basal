@@ -6,9 +6,10 @@ script_dir=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=script/signing.sh
 . "$script_dir/../signing.sh"
 
-source_dir="${1:?usage: $0 <source-dir> <asset-dir> <darwin-target>}"
+source_dir="${1:?usage: $0 <source-dir> <asset-dir> <darwin-target> <notices-dir>}"
 asset_dir="${2:?asset directory is required}"
 target="${3:?darwin target is required}"
+notices_dir="${4:?notices directory is required}"
 case "$target" in
     darwin-arm64) ;;
     *) echo "only darwin-arm64 can be signed for release, got: $target" >&2; exit 1 ;;
@@ -31,7 +32,7 @@ fi
 for binary in ck-basal ck-basal-worker; do
     codesign --force --options runtime --timestamp --sign "$identity" --identifier "$binary" "$source_dir/$binary"
     verify_hardened "$source_dir/$binary" "$binary"
-    python "$script_dir/assets.py" pack "$source_dir" "$asset_dir" "$target" "$binary"
+    python "$script_dir/assets.py" pack "$source_dir" "$asset_dir" "$target" "$binary" "$notices_dir"
     archive="$asset_dir/$binary-$target.zip"
     result=$(xcrun notarytool submit "$archive" \
         --key "$APP_STORE_CONNECT_API_KEY_PATH" \

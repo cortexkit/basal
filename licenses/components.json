@@ -1,0 +1,23 @@
+[
+  {
+    "name": "Basal embedded JavaScript preludes",
+    "version": "0.1.0",
+    "license": "MIT",
+    "source": "https://github.com/cortexkit/basal/tree/0a1d3eb361a39d7c40ae7f3486b6d5a924c95c73/crates/basal-worker/src",
+    "text_file": "basal-mit.txt"
+  },
+  {
+    "name": "Jiff packaged IANA Time Zone Database (2026c)",
+    "version": "0.1.8",
+    "license": "MIT",
+    "source": "https://crates.io/crates/jiff-tzdb/0.1.8",
+    "text_file": "jiff-tzdb.txt"
+  },
+  {
+    "name": "Unicode Character Database tables in QuickJS-NG",
+    "version": "17.0.0",
+    "license": "Unicode-3.0",
+    "source": "https://www.unicode.org/Public/17.0.0/ucd/",
+    "text_file": "quickjs-unicode.txt"
+  }
+]

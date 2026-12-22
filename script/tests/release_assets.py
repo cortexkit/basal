@@ -90,12 +90,19 @@ class ReleaseAssets(unittest.TestCase):
         self.source = self.root / "source"
         self.source.mkdir()
         self.built = self.root / "built"
+        self.notices = self.root / "notices"
+        for binary in BINARIES:
+            path = self.notices / binary / assets.NOTICE_NAME
+            path.parent.mkdir(parents=True)
+            path.write_bytes(f"Third-party notices for {binary}\n".encode())
 
     def pack(self, target, binary):
-        assets.pack(argparse.Namespace(source=self.source, directory=self.built, target=target, binary=binary))
+        assets.pack(argparse.Namespace(source=self.source, directory=self.built, target=target,
+                                       binary=binary, notices=self.notices))
 
     def args(self, target):
-        return argparse.Namespace(directory=self.built, target=target, revision=REVISION, version=VERSION)
+        return argparse.Namespace(directory=self.built, target=target, revision=REVISION,
+                                  version=VERSION, notices=self.notices)
 
     def build_pair(self, target, worker_revision=REVISION, dirty=False, confinement_ok=False):
         parent = self.source / "ck-basal"
@@ -137,6 +144,25 @@ else:
             archive = self.built / f"{binary}-linux-x64.zip"
             digest = hashlib.sha256(archive.read_bytes()).hexdigest()
             self.assertEqual(archive.with_suffix(".zip.sha256").read_text(), f"{digest}  {archive.name}\n")
+
+    @patch.object(assets, "verify_glibc")
+    def test_verify_target_refuses_missing_notices(self, _verify_glibc):
+        self.build_pair("linux-x64")
+        path = self.built / "ck-basal-worker-linux-x64.zip"
+        with ZipFile(path, "w") as archive:
+            archive.write(self.source / "ck-basal-worker", "ck-basal-worker")
+        with self.assertRaisesRegex(ValueError, r"ck-basal-worker-linux-x64\.zip: expected only .*THIRD-PARTY-NOTICES\.md"):
+            assets.verify_target(self.args("linux-x64"))
+        self.assertEqual(list(self.built.glob("*.sha256")), [])
+
+    @patch.object(assets, "verify_glibc")
+    def test_verify_target_refuses_stale_notices(self, _verify_glibc):
+        self.build_pair("linux-x64")
+        path = self.notices / "ck-basal-worker" / "THIRD-PARTY-NOTICES.md"
+        path.write_bytes(path.read_bytes().replace(b"Third-party", b"Stale-party"))
+        with self.assertRaisesRegex(ValueError, r"ck-basal-worker-linux-x64\.zip: THIRD-PARTY-NOTICES\.md does not match"):
+            assets.verify_target(self.args("linux-x64"))
+        self.assertEqual(list(self.built.glob("*.sha256")), [])
 
     @patch.object(assets, "verify_glibc")
     def test_rejects_dirty_or_mismatched_worker(self, _verify_glibc):
@@ -303,7 +329,9 @@ exec cat -- "$4"
                 self.pack(target, binary)
                 archive = self.built / f"{binary}-{target}.zip"
                 with ZipFile(archive) as zipped:
-                    self.assertEqual(zipped.namelist(), [name])
+                    self.assertCountEqual(zipped.namelist(), [name, "THIRD-PARTY-NOTICES.md"])
+                    self.assertEqual(zipped.read("THIRD-PARTY-NOTICES.md"),
+                                     f"Third-party notices for {binary}\n".encode())
                 digest = hashlib.sha256(archive.read_bytes()).hexdigest()
                 archive.with_suffix(".zip.sha256").write_text(f"{digest}  {archive.name}\n")
 
