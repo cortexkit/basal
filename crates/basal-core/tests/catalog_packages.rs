@@ -1,4 +1,4 @@
-use std::{fs, io, path::PathBuf, sync::Arc};
+use std::{fs, path::PathBuf, sync::Arc};
 
 use basal_core::{
     Config, Durability, NoHooks, Runtime, Store, card_render,
