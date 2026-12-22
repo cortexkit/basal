@@ -2828,6 +2828,7 @@ fn map_answer_inner(
                 | SinkAudienceUnavailable
                 | SinkStoreFailed
                 | SecretVaultUnavailable
+                | GrantRevocationsPending
                 | SinkBoardTargetUnavailable
                 | FlowHasNoAudience
                 | ScopeExpiryTooFar

@@ -276,6 +276,9 @@ pub(crate) fn use_attested(
 pub(crate) fn decode_use_reply(
     mut result: serde_json::Value,
 ) -> Result<serde_json::Value, crate::transport::WireError> {
+    use crate::flow_refusal::{FlowRefusal, RefusalReason};
+    use crate::transport::WireError;
+
     // The management transport removes `result`; the vault puts refusals
     // inside it as well as answering with protocol errors.
     let Some(error) = result.get("error") else {
@@ -287,7 +290,17 @@ pub(crate) fn decode_use_reply(
         .unwrap_or("secret_refused")
         .to_owned();
     clear_reply(&mut result);
-    Err(crate::transport::WireError::Refused {
+    // This code guarantees the vault released no key and consumed no use.
+    // A transient class alone does not make that guarantee.
+    let pending = RefusalReason::GrantRevocationsPending;
+    if code == pending.as_str() {
+        return Err(WireError::Typed(FlowRefusal::new(
+            pending,
+            "claustrum",
+            "secret.use",
+        )));
+    }
+    Err(WireError::Refused {
         code,
         message: "secret use was refused".into(),
     })

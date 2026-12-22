@@ -2,7 +2,7 @@ use basal_core::{ActivationEnd, Clock, Config, InstallGate, NoHooks, RunState, R
 use basal_host::builtins::{BuiltinConfig, BuiltinHost, NetConfig, StaticResolver};
 use basal_host::transport::WireError;
 use basal_host::{CallClass, CallRequest, Dispatched, Host, TransportError};
-use basal_proto::{CallKind, JsonText};
+use basal_proto::{CallKind, JsonText, Settlement};
 use basal_testkit::harness::World;
 use basal_testkit::https::{Reply, TestServer};
 use serde_json::{Value, json};
@@ -163,4 +163,77 @@ fn in_body_store_error_defers_the_fetch_unsent() {
     assert_eq!(deferred.retry_not_before, 1_100);
     assert!(f.vault.0.lock().unwrap().is_empty());
     assert_eq!(f.server.connections(), 0);
+}
+
+fn pending_revocations() -> Value {
+    json!({"result":{"error":{"code":"grant_revocations_pending","class":"transient"}}})
+}
+
+fn released_key() -> Value {
+    json!({"result":{
+        "kind":"agent_api_key","status":"released",
+        "key_b64url":"Zml4dHVyZS1rZXk","location":"header:X-Api-Key"
+    }})
+}
+
+#[test]
+fn pending_grant_revocations_retry_then_deliver_the_only_fetch() {
+    let f = Fixture::new([pending_revocations(), released_key()]);
+    assert_eq!(f.activate(), ActivationEnd::Suspended { awaited: vec![0] });
+    assert_eq!(f.server.connections(), 0);
+    assert_eq!(f.vault.0.lock().unwrap().len(), 1);
+    let deferred = f.rt.fixture_deferral(&f.run, 0).unwrap();
+    assert!(deferred.proven_unsent && deferred.refund_dispatch);
+    assert_eq!(deferred.retry_not_before, 1_100);
+
+    f.rt.config().clock.set(deferred.retry_not_before);
+    f.activate();
+    assert_eq!(f.result(), json!({"status":200,"body":"resource body"}));
+    let seen = f.server.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].header("x-api-key"), Some("fixture-key"));
+    assert!(f.vault.0.lock().unwrap().is_empty());
+    assert_eq!(f.rt.run(&f.run).unwrap().error_kind, None);
+    assert_eq!(f.rt.flow_health().unwrap()[0].consecutive_failures, 0);
+}
+
+#[test]
+fn pending_grant_revocations_settle_unsent_with_vault_code_at_deadline() {
+    let f = Fixture::new([pending_revocations(), pending_revocations(), released_key()]);
+    assert_eq!(f.activate(), ActivationEnd::Suspended { awaited: vec![0] });
+    let deadline = f.rt.run(&f.run).unwrap().deadline_at.unwrap();
+    f.rt.config().clock.set(deadline - 1);
+    assert_eq!(f.activate(), ActivationEnd::Suspended { awaited: vec![0] });
+    let deferred = f.rt.fixture_deferral(&f.run, 0).unwrap();
+    assert!(deferred.proven_unsent && deferred.refund_dispatch);
+    assert_eq!(deferred.retry_not_before, deadline);
+
+    f.rt.config().clock.set(deadline + 1);
+    assert_eq!(
+        f.rt.enforce_deadlines().unwrap().as_slice(),
+        std::slice::from_ref(&f.run)
+    );
+    let run = f.rt.run(&f.run).unwrap();
+    assert_eq!(run.state, RunState::Failed);
+    assert_eq!(run.error_kind.as_deref(), Some("deadline"));
+    let call = f.rt.fixture_call_state(&f.run, 0).unwrap();
+    assert!(call.unknown.is_none() && call.delivery_order.is_none());
+    let arrival = call.arrival.unwrap();
+    assert_eq!(arrival.settlement, Settlement::Rejected);
+    let result: Value = serde_json::from_str(arrival.value.as_str()).unwrap();
+    assert_eq!(result["code"], "grant_revocations_pending");
+    assert_eq!(f.vault.0.lock().unwrap().len(), 1);
+    assert_eq!(f.server.connections(), 0);
+}
+
+#[test]
+fn unknown_transient_vault_code_reaches_the_script_without_retry() {
+    let f = Fixture::new([json!({"result":{"error":{
+        "code":"future_vault_conflict","class":"transient"
+    }}})]);
+    f.activate();
+    assert_eq!(f.result()["code"], "future_vault_conflict");
+    assert!(f.vault.0.lock().unwrap().is_empty());
+    assert_eq!(f.server.connections(), 0);
+    assert!(f.rt.fixture_deferral(&f.run, 0).is_err());
 }
