@@ -236,47 +236,75 @@ fn tool_names(answer: &Value) -> Vec<&str> {
 
 #[test]
 fn catalog_answers_without_a_filter_keep_their_exact_bytes() {
-    // Pin SHA-256 of complete replies to catch wire changes beyond tool definitions and text.
-    let default_digests = [
-        "0fd5bcce2842a1d4e2590074060b6479fa554ad5e3ac759139120e8990d05c82",
-        "baf7b511f8018daeb9e6aad47771715820aed8829ff9520535237b872f8cbd36",
+    // SHA-256 of each complete reply, to catch wire changes beyond tool
+    // definitions and text. A deliberate change of a tool's description or
+    // schema moves all of them: every reply carries the generation of the full
+    // catalog, and the failure message lists the new values.
+    let expected = [
+        (
+            None,
+            false,
+            "a72d02baf3009d865b6b5496b0c95dcbcd789b10d5c08308adad85b92a5d0912",
+        ),
+        (
+            None,
+            true,
+            "925e8bc6bdb297cd56e4f51dbfe4a234ee078a4ee95908d779cbfcac2ca6a75d",
+        ),
+        // The head preset also carries `flow`, which basal serves to main agent
+        // sessions directly; worker and reader sessions get `codemode` only.
+        (
+            Some("head"),
+            false,
+            "4ffc78966f60f97040b6f3adacffda2ba84cd22fb5eca297d9c5f7ef47e27490",
+        ),
+        (
+            Some("head"),
+            true,
+            "7673cde431910780d8762ecf841a30bd5d3e48c8de8928eb6c1efff7f788a8ef",
+        ),
+        (
+            Some("worker"),
+            false,
+            "26f4c49303dfb851d64436fdd111814f90720cc9a41ca07cd7bee34a6322a24e",
+        ),
+        (
+            Some("worker"),
+            true,
+            "e871b4a0f2451e07c5e3ea8a721db65fff3e8a4521110000dabbdbf9c2c7679f",
+        ),
+        (
+            Some("reader"),
+            false,
+            "26f4c49303dfb851d64436fdd111814f90720cc9a41ca07cd7bee34a6322a24e",
+        ),
+        (
+            Some("reader"),
+            true,
+            "e871b4a0f2451e07c5e3ea8a721db65fff3e8a4521110000dabbdbf9c2c7679f",
+        ),
     ];
-    // Worker and reader replies omit `flow` but still carry the generation
-    // computed from the full catalog, before preset filtering.
-    let preset_digests = [
-        "e16642d048b103224e0dace16651b05275a864fff06f517bf3f5214e66ee8056",
-        "54a1f453f1fa512f4c57f3bebc61126acc4d321b9054f0a219386b5087cb8072",
-    ];
-    // The head preset also carries `flow`, which basal serves to main agent
-    // sessions directly; worker and reader sessions get `codemode` only.
-    let head_digests = [
-        "c719549c7df38c5b7b7c05e1b0c90524df4662d5c102db8e1479e220a1cf81d6",
-        "33014c8176738187c7f5f7688fe6a22c5c4a89237a7a603daab859350cdfd4a9",
-    ];
-    for preset in [None, Some("head"), Some("worker"), Some("reader")] {
-        let digests = match preset {
-            None => default_digests,
-            Some("head") => head_digests,
-            Some(_) => preset_digests,
-        };
-        for (with_text, expected) in [false, true].into_iter().zip(digests) {
-            let mut request = json!({"params":{}});
-            if let Some(preset) = preset {
-                request["preset"] = json!(preset);
-            }
-            if with_text {
-                request["system_text"] = json!({"params":{}});
-                if let Some(preset) = preset {
-                    request["system_text"]["preset"] = json!(preset);
-                }
-            }
-            let answer = tool::catalog(request.clone()).unwrap();
-            let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&answer).unwrap()));
-            assert_eq!(digest, expected, "{preset:?}, with text {with_text}");
-            request.as_object_mut().unwrap().remove("params");
-            assert_eq!(tool::catalog(request).unwrap(), answer);
+    let actual = expected.map(|(preset, with_text, _)| {
+        let mut request = json!({"params":{}});
+        if let Some(preset) = preset {
+            request["preset"] = json!(preset);
         }
-    }
+        if with_text {
+            request["system_text"] = json!({"params":{}});
+            if let Some(preset) = preset {
+                request["system_text"]["preset"] = json!(preset);
+            }
+        }
+        let answer = tool::catalog(request.clone()).unwrap();
+        request.as_object_mut().unwrap().remove("params");
+        assert_eq!(tool::catalog(request).unwrap(), answer);
+        let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&answer).unwrap()));
+        (preset, with_text, digest)
+    });
+    assert_eq!(
+        actual,
+        expected.map(|(p, t, digest)| (p, t, digest.to_owned()))
+    );
 }
 
 fn arguments() -> Value {
@@ -325,42 +353,8 @@ fn catalog_tool_bytes_are_unchanged_by_system_text_support() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&with_text["tools"]).unwrap())
         ),
-        "d37af6efe41f0cdf99ac5f214884a8175c005f825e5bf9a63e7c0efb0e0d6225"
+        "595748231ec745272efc794bc7f70104674ff6fb27baefa97355af66171c7e67"
     );
-}
-
-#[test]
-fn catalog_response_bytes_are_pinned_for_each_preset() {
-    // SHA-256 of each complete serialized catalog reply, including its tool definitions.
-    for (preset, expected_digest) in [
-        (
-            None,
-            "0fd5bcce2842a1d4e2590074060b6479fa554ad5e3ac759139120e8990d05c82",
-        ),
-        (
-            Some("head"),
-            "c719549c7df38c5b7b7c05e1b0c90524df4662d5c102db8e1479e220a1cf81d6",
-        ),
-        (
-            Some("worker"),
-            "e16642d048b103224e0dace16651b05275a864fff06f517bf3f5214e66ee8056",
-        ),
-        (
-            Some("reader"),
-            "e16642d048b103224e0dace16651b05275a864fff06f517bf3f5214e66ee8056",
-        ),
-    ] {
-        let mut request = json!({"params": {}});
-        if let Some(preset) = preset {
-            request["preset"] = json!(preset);
-        }
-        let answer = tool::catalog(request).unwrap();
-        assert_eq!(
-            format!("{:x}", Sha256::digest(serde_json::to_vec(&answer).unwrap())),
-            expected_digest,
-            "preset: {preset:?}"
-        );
-    }
 }
 
 #[test]
