@@ -1045,7 +1045,15 @@ impl ModuleHandler for BasalHandler {
                         .map(crate::events::Reader::health);
                     let mut metrics = module.metrics.to_json();
                     metrics["filtered_catalog_requests"] = crate::tool::filtered_catalog_requests();
-                    ready_health(metrics, pool.spawn_error, events, Instant::now())
+                    // The daemon refuses every record with this code when
+                    // `flow_scope_authority_owners` doesn't name basal.
+                    let refused = module
+                        .rt
+                        .flow_scope_issues()
+                        .iter()
+                        .filter(|issue| issue.code == "scope_attribute_not_permitted")
+                        .count();
+                    ready_health(metrics, pool.spawn_error, refused, events, Instant::now())
                 }
             },
         }
@@ -1055,6 +1063,7 @@ impl ModuleHandler for BasalHandler {
 pub(crate) fn ready_health(
     mut metrics: Value,
     spawn_error: Option<String>,
+    permissions_refused: usize,
     events: Option<crate::events::Health>,
     now: Instant,
 ) -> HealthReport {
@@ -1072,6 +1081,8 @@ pub(crate) fn ready_health(
     // The person-facing reason follows the same precedence as `detail`.
     let reason = if spawn_error.is_some() {
         Some(Unhealthy::WorkerSpawnFailed)
+    } else if permissions_refused > 0 {
+        Some(Unhealthy::PermissionsRefused(permissions_refused))
     } else if event_error.is_some() {
         Some(Unhealthy::EventReaderFailed)
     } else {
@@ -1082,6 +1093,7 @@ pub(crate) fn ready_health(
     };
     metrics["events"] = serde_json::to_value(events).unwrap_or(Value::Null);
     let detail = spawn_error
+        .or_else(|| (permissions_refused > 0).then(|| "scope_attribute_not_permitted".into()))
         .or(event_error)
         .or_else(|| bus_outage.map(|_| "bus_unreachable".into()));
     HealthReport {

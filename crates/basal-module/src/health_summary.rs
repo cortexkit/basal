@@ -23,6 +23,8 @@ pub(crate) enum Unhealthy {
     StoreFailed,
     /// The worker pool could not start a worker process.
     WorkerSpawnFailed,
+    /// The daemon refused to register the permissions of this many automations.
+    PermissionsRefused(usize),
     /// The bus event reader stopped on its own error and is retrying.
     EventReaderFailed,
     /// The message bus has been unreachable for this long.
@@ -39,6 +41,13 @@ pub(crate) fn health_summary(reason: Option<Unhealthy>) -> Option<String> {
         Unhealthy::WorkerSpawnFailed => {
             "Cannot start automation workers, so automations may not run".to_owned()
         }
+        Unhealthy::PermissionsRefused(1) => {
+            "This computer's service refuses the permissions of 1 automation, so it cannot act"
+                .to_owned()
+        }
+        Unhealthy::PermissionsRefused(count) => format!(
+            "This computer's service refuses the permissions of {count} automations, so they cannot act"
+        ),
         Unhealthy::EventReaderFailed => {
             "Event reader stopped and is retrying; event-triggered automations may be delayed"
                 .to_owned()
@@ -177,6 +186,8 @@ mod tests {
             Unhealthy::Stopping,
             Unhealthy::StoreFailed,
             Unhealthy::WorkerSpawnFailed,
+            Unhealthy::PermissionsRefused(1),
+            Unhealthy::PermissionsRefused(usize::MAX),
             Unhealthy::EventReaderFailed,
             Unhealthy::BusUnreachable(Duration::ZERO),
             Unhealthy::BusUnreachable(Duration::from_secs(3 * 60)),

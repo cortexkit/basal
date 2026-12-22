@@ -1383,7 +1383,26 @@ mod tests {
     use subc_client_rs::{HealthReport, HealthStatus};
 
     fn bus_health(health: &Health, now: Instant) -> HealthReport {
-        crate::serve::ready_health(json!({}), None, Some(health.clone()), now)
+        crate::serve::ready_health(json!({}), None, 0, Some(health.clone()), now)
+    }
+
+    #[test]
+    fn refused_permissions_degrade_health_and_say_how_many_automations() {
+        let now = Instant::now();
+        let health = |refused| crate::serve::ready_health(json!({}), None, refused, None, now);
+        assert_eq!(health(0).status, HealthStatus::Ok);
+        let report = health(2);
+        assert_eq!(report.status, HealthStatus::Degraded);
+        assert_eq!(
+            report.detail.as_deref(),
+            Some("scope_attribute_not_permitted")
+        );
+        assert_eq!(
+            report.summary.as_deref(),
+            Some(
+                "This computer's service refuses the permissions of 2 automations, so they cannot act"
+            )
+        );
     }
 
     #[test]
@@ -1521,6 +1540,7 @@ mod tests {
         let pool = crate::serve::ready_health(
             json!({}),
             Some("worker spawn failed".into()),
+            2,
             Some(health),
             later,
         );
