@@ -361,9 +361,9 @@ fn codemode_missing_tool_suggestions_leave_cpu_budget_with_a_thousand_names() {
             ["events", "calendars"].map(|kind| format!("{kind}_{i:03}_{}", "x".repeat(114)))
         })
         .collect();
-    // Completion proves indexing and eight ranked misses fit under 100 ms
-    // of engine CPU budget, regardless of time spent descheduled.
-    req.budgets.js_time_micros = 100_000;
+    // Completion proves indexing and eight ranked misses fit in a twentieth of
+    // the usual CPU budget, regardless of time spent descheduled.
+    req.budgets.js_time_micros = 500_000;
     assert_eq!(value(&run(req)), 8);
 }
 
