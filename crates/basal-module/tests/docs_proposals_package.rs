@@ -167,7 +167,7 @@ impl Test {
             .handle(
                 &Caller::Core,
                 "flow.instance.ensure",
-                json!({"package":PACKAGE, "version":1, "agent_id":ALFONSO_A, "generation":1}),
+                json!({"package":PACKAGE, "version":2, "agent_id":ALFONSO_A, "generation":1}),
             )
             .unwrap()["flow_id"]
             .as_str()
@@ -237,8 +237,8 @@ fn docs_proposals_package_registers_when_catalog_declares_agent_header() {
     t.declare_event(&["event_key", "project_id", "agent"]);
     let registration = t.register().unwrap();
     assert_eq!(registration["package"], PACKAGE);
-    assert_eq!(registration["version"], 1);
-    let stored = t.f.module.rt.get_package(PACKAGE, 1).unwrap();
+    assert_eq!(registration["version"], 2);
+    let stored = t.f.module.rt.get_package(PACKAGE, 2).unwrap();
     assert_eq!(stored["manifest"], MANIFEST);
     assert_eq!(stored["script"], SCRIPT);
 }
