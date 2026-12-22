@@ -39,6 +39,10 @@ fn keyed_transport_retries_keep_the_key_and_acknowledge_the_actual_attempt() {
         if attempt < 3 {
             assert_eq!(end, ActivationEnd::Suspended { awaited: vec![0] });
             let deferred = f.rt.fixture_call_state(&id, 0).unwrap().deferred.unwrap();
+            // The deferral is recorded before the old dispatch thread exits.
+            // Join it, or the next activation could find the call still in
+            // flight and requeue instead of sending the retry.
+            f.rt.quiesce();
             f.clock.set(deferred.retry_not_before);
         } else {
             assert!(matches!(end, ActivationEnd::Succeeded { .. }), "{end:?}");
