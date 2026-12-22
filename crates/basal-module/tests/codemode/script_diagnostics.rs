@@ -93,14 +93,14 @@ fn script_diagnostics_only_show_shapes_for_type_and_runtime_syntax_errors() {
 #[test]
 fn script_diagnostics_bound_and_escape_wide_or_nested_shapes() {
     let rig = rig("script-diagnostics-shapes", false);
-    let result = json!({"a\n\u{001b}":null,"content":[{"text":"SYNTHETIC_VALUE","type":"text"}],"nested":[[null],["SYNTHETIC_VALUE"]],"texts":vec!["SYNTHETIC_VALUE"; 58]});
+    let result = json!({"a\n\u{001b}":null,"content":[{"text":"SYNTHETIC_VALUE","type":"text"},{"text":"SYNTHETIC_VALUE","type":"text"}],"nested":[[null],["SYNTHETIC_VALUE"]],"texts":vec!["SYNTHETIC_VALUE"; 58]});
     let program = "const r = await tools.echo({n:1});\nr.split('');";
     object_result(&rig, result);
     let reply = call(&rig, "nested", program, WAIT);
     let message = reply["structuredContent"]["error"]["message"]
         .as_str()
         .unwrap();
-    assert!(message.ends_with("\nWhat the tools returned last: echo: object with a\\n\\u{1b} (null), content (array of 1: object with text, type), nested (array of 2: array of 1 null, array of 1 text), texts (array of 58 texts)"), "{message}");
+    assert!(message.ends_with("\nWhat the tools returned last: echo: object with a\\n\\u{1b} (null), content (array of 2: object with text, type), nested (array of 2: array of 1 null or array of 1 text), texts (array of 58 texts)"), "{message}");
     assert!(!message.contains("SYNTHETIC_VALUE"));
 
     let wide = (0..20)

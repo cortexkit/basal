@@ -3103,15 +3103,16 @@ fn result_shape(text: &mut String, value: &Value, depth: usize) {
                     let _ = write!(text, " {}", if len == 1 { kind } else { plural });
                 } else if depth > 0 {
                     text.push_str(": ");
-                    for (index, value) in values.iter().take(RESULT_SHAPE_MEMBERS).enumerate() {
-                        if index != 0 {
-                            text.push_str(", ");
+                    // Items mostly look alike; each different shape is named once.
+                    let mut shapes: Vec<String> = Vec::new();
+                    for value in values.iter().take(RESULT_SHAPE_MEMBERS) {
+                        let mut shape = String::new();
+                        result_shape(&mut shape, value, depth - 1);
+                        if !shapes.contains(&shape) {
+                            shapes.push(shape);
                         }
-                        result_shape(text, value, depth - 1);
                     }
-                    if len > RESULT_SHAPE_MEMBERS {
-                        text.push_str(", …");
-                    }
+                    text.push_str(&shapes.join(" or "));
                 }
             }
         }
