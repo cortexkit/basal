@@ -32,6 +32,7 @@ fn accounting_driver(f: &Fixture) -> Driver {
             presets: Default::default(),
             tools: Default::default(),
             unavailable: Default::default(),
+            removed: Default::default(),
             abilities: Default::default(),
             limits: Limits::default(),
             wall_deadline_ms: FAR_DEADLINE,

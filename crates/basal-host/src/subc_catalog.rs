@@ -3,7 +3,8 @@
 //! is open, so a revocation never outlives the generation that announced it.
 use crate::transport::{Transport, WireError};
 use crate::{Catalog, EventBody, EventDecl, EventOrigin, OpDecl, OpKind};
-use cortexkit_role_tool_provider::catalog::CatalogAnswer;
+use cortexkit_role_tool_provider::catalog::{CatalogAnswer, CatalogRequest};
+use cortexkit_role_tool_provider::{CATALOG_REMOVED, describe::RoleDescribe};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -93,7 +94,7 @@ pub fn read_tool_catalog(
     transport: &dyn Transport,
     module: &str,
 ) -> Result<CatalogAnswer, WireError> {
-    read_tool_catalog_with(Some("flow"), |name, arguments| {
+    read_tool_catalog_with(Some("flow"), false, |name, arguments| {
         transport.tool(module, name, arguments, &role_call_key())
     })
     .map(|(answer, _)| answer)
@@ -118,20 +119,33 @@ pub fn read_tool_catalog_on_run(
     module: &str,
     preset: Option<&str>,
 ) -> Result<(CatalogAnswer, bool), WireError> {
-    read_tool_catalog_with(preset, |name, arguments| {
+    read_tool_catalog_with(preset, true, |name, arguments| {
         transport.role_on_run_scope(scope, identity, module, name, arguments)
     })
 }
 
 fn read_tool_catalog_with(
     preset: Option<&str>,
+    want_removed: bool,
     mut send: impl FnMut(&str, Value) -> Result<Value, WireError>,
 ) -> Result<(CatalogAnswer, bool), WireError> {
-    use cortexkit_role_tool_provider::catalog::CatalogRequest;
-    describe_then(&mut send)?;
+    let describe = describe_then(&mut send)?;
+    let want_removed = want_removed
+        && describe
+            .capabilities
+            .iter()
+            .any(|cap| cap == CATALOG_REMOVED);
     let mut read = |request: &CatalogRequest| catalog_read(&mut send, request);
-    let mut request = CatalogRequest::new(Default::default());
+    let request = CatalogRequest::new(Default::default());
+    let request = if want_removed {
+        request.with_removed(true)
+    } else {
+        request
+    };
     let mut answer = read(&request)?;
+    if !want_removed {
+        answer.removed.clear();
+    }
     let serves_preset =
         preset.is_some_and(|preset| crate::run_scope::provider_serves_preset(&answer, preset));
     // A named preset may list only direct-call tools, omitting tools that
@@ -140,8 +154,11 @@ fn read_tool_catalog_with(
         return Ok((answer, serves_preset));
     }
     if let Some(preset) = preset.filter(|_| serves_preset) {
-        request.preset = Some(preset.to_owned());
-        answer = read(&request)?;
+        // The preset can narrow the tool list, but the removal reasons are
+        // for the program's unfiltered catalog, not for that preset.
+        let mut fallback = read(&CatalogRequest::new(Default::default()).with_preset(preset))?;
+        fallback.removed = answer.removed;
+        answer = fallback;
     }
     Ok((answer, serves_preset))
 }
@@ -150,17 +167,16 @@ fn read_tool_catalog_with(
 /// `tool.catalog` read.
 fn describe_then(
     send: &mut impl FnMut(&str, Value) -> Result<Value, WireError>,
-) -> Result<(), WireError> {
+) -> Result<RoleDescribe, WireError> {
     use cortexkit_role_tool_provider::describe::check_describe;
     let describe = send("role.describe", json!({}))?;
     check_describe(&describe)
-        .map(|_| ())
         .map_err(|problems| WireError::Unreadable(format!("role.describe: {problems:?}")))
 }
 
 fn catalog_read(
     send: &mut impl FnMut(&str, Value) -> Result<Value, WireError>,
-    request: &cortexkit_role_tool_provider::catalog::CatalogRequest,
+    request: &CatalogRequest,
 ) -> Result<CatalogAnswer, WireError> {
     let request = serde_json::to_value(request).map_err(|e| WireError::NeverSent(e.to_string()))?;
     let answer = send("tool.catalog", request)?;
@@ -182,8 +198,7 @@ pub fn read_flow_preset_catalog(
     let mut send =
         |name: &str, arguments: Value| transport.tool(module, name, arguments, &role_call_key());
     describe_then(&mut send)?;
-    let mut request =
-        cortexkit_role_tool_provider::catalog::CatalogRequest::new(Default::default());
+    let mut request = CatalogRequest::new(Default::default());
     request.preset = Some("flow".to_owned());
     catalog_read(&mut send, &request)
 }
@@ -1038,6 +1053,46 @@ mod emits_events_tests {
 
     fn read(plexus: &Arc<Plexus>, op: &str) -> Result<Option<bool>, WireError> {
         SubcCatalog::new(plexus.clone()).emits_events("plexus", op)
+    }
+
+    #[test]
+    fn removed_tool_catalog_preserves_notices_across_an_empty_answer_fallback() {
+        for on_run in [true, false] {
+            let mut description = describe();
+            description["capabilities"] = json!([CATALOG_REMOVED]);
+            let first = json!({"generation":"g","catalog_digest":"first","presets":["flow"],
+                "removed":[{"name":"old","message":"The provider removed this tool."}]});
+            let mut fallback = answer(None);
+            fallback["removed"] = json!([{"name":"preset_only","message":"Not requested."}]);
+            let mut replies = VecDeque::from([description, first, fallback]);
+            let mut calls = Vec::new();
+            let (catalog, serves_preset) =
+                read_tool_catalog_with(Some("flow"), on_run, |name, args| {
+                    calls.push((name.to_owned(), args));
+                    Ok(replies.pop_front().unwrap())
+                })
+                .unwrap();
+            assert!(serves_preset);
+            assert_eq!(catalog.tools[0].name, "react");
+            let names: Vec<_> = catalog.read_removed().map(|n| n.name.as_str()).collect();
+            let expected: &[&str] = if on_run { &["old"] } else { &[] };
+            assert_eq!(names, expected);
+            assert_eq!(
+                calls,
+                [
+                    ("role.describe".into(), json!({})),
+                    (
+                        "tool.catalog".into(),
+                        if on_run {
+                            json!({"params":{"removed":true}})
+                        } else {
+                            json!({"params":{}})
+                        }
+                    ),
+                    ("tool.catalog".into(), json!({"preset":"flow","params":{}})),
+                ]
+            );
+        }
     }
 
     #[test]

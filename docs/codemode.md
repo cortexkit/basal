@@ -291,6 +291,11 @@ refusal does not turn a successfully completed program into a failure; the call
 summary still records the refusal. Persisted terminal run-scope failures also
 retain their codes and details in the content result.
 
+When a provider reports why it removed a tool, an uncaught missing-tool error
+includes a quoted provider note before the available-tools list. Removed names
+are not callable and don't appear in `Object.keys(tools)`. If the program
+catches the error, it sees the usual `TypeError` without the note.
+
 Budget stops map the existing `budget_exhausted:<budget>` code to
 `errorCode: "budget_exhausted"`, since tool-result/v1 requires a snake_case code.
 The original code remains in `structuredContent.error.code`, the status stays

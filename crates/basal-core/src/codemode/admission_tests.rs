@@ -778,6 +778,45 @@ fn provider_names_are_mapped_only_in_the_program_catalog() {
 }
 
 #[test]
+fn removed_tool_catalog_drops_bad_notices_without_hiding_live_or_unavailable_tools() {
+    use cortexkit_role_tool_provider::catalog::{CatalogAnswer, MAX_REMOVED_TOOLS};
+
+    let admitted = catalog(
+        &json!([entry("still_live"), {
+            "name":"unavailable_tool", "input_schema":42, "module":"mock", "op":"unavailable_tool"
+        }]),
+        &[],
+    )
+    .unwrap();
+    assert!(admitted.tools.contains_key("still_live"));
+    assert!(admitted.unavailable.contains_key("unavailable_tool"));
+
+    let mut notices = vec![
+        json!({"name":"still-live", "message":"This cannot hide the live tool."}),
+        json!({"name":"unavailable-tool", "message":"This cannot override a drop."}),
+        json!({"name":"gone-bad", "message":7}),
+        json!({"name":"gone-big", "message":"é".repeat(151)}),
+        json!({"name":"gone-line", "message":"Line one\u{2028}Line two"}),
+        json!({"name":"gone-control", "message":"Contains an escape: \u{1b}"}),
+        json!({"name":"gone-direction", "message":"Contains a direction override: \u{202e}"}),
+        json!({"name":"gone/bad", "message":"Not a program name."}),
+        json!({"name":"gone-bad", "message":"The service removed this tool."}),
+        json!({"name":"gone.bad", "message":"An older notice for the same program name."}),
+    ];
+    notices.resize(MAX_REMOVED_TOOLS, Value::Null);
+    notices.push(json!({"name":"gone_late", "message":"Beyond the reply limit."}));
+    let answer: CatalogAnswer = serde_json::from_value(json!({
+        "generation":"g", "catalog_digest":"d", "removed":notices
+    }))
+    .unwrap();
+    let removed = removed_reasons(&admitted, answer.read_removed().cloned().collect());
+    assert_eq!(
+        removed,
+        BTreeMap::from([("gone_bad".into(), "The service removed this tool.".into())])
+    );
+}
+
+#[test]
 fn reserved_tool_names_are_dropped_and_never_exposed() {
     for name in ["__proto__", "constructor", "prototype", "tools", "console"] {
         dropped_entry(entry(name), "reserved tool name");
