@@ -6,12 +6,12 @@
       "version": 1
     }
   },
-  "card_section": "New template\nInstall “Synthetic parameterized web watch”?\nPackage: example--flow-note\nVersion: 1\nCan post to board: This agent, lane Watches\nParameter endpoint: A URL on one.example or two.example\nInstances per agent: At most 2\nInstance lifetime: Up to 7 days\nSet per instance: endpoint limits web fetches to the URL's host only, not the individual URL\nRuns as: Agents can start copies of this template for themselves.\nWhat it does: An automation for checking the install target. It does not run when installed.\nRuns: Every minute\nCan read: Nothing\nCan change: Nothing\nReaches the web: the endpoint it is set up with (GET, HEAD)\nNotifies: Nothing\nSource (JavaScript)\n```javascript\nreturn 'template';\n```",
+  "card_section": "New template\nInstall “Synthetic parameterized web watch”?\nPackage: example--flow-note\nVersion: 1\nCan post to board: This Fonso, lane Watches\nParameter endpoint: A URL on one.example or two.example\nCopies per Fonso: At most 2\nInstance lifetime: Up to 7 days\nSet per instance: endpoint limits web fetches to the URL's host only, not the individual URL\nRuns as: Fonsos can start copies of this template for themselves.\nWhat it does: An automation for checking the install target. It does not run when installed.\nRuns: Every minute\nCan read: Nothing\nCan change: Nothing\nReaches the web: the endpoint it is set up with (GET, HEAD)\nNotifies: Nothing\nSource (JavaScript)\n```javascript\nreturn 'template';\n```",
   "flows": [
     {
       "flow": {
         "can_change": [
-          "Board writes: This agent, lane Watches"
+          "Board writes: This Fonso, lane Watches"
         ],
         "can_read": [
           "the endpoint it is set up with (GET, HEAD)"

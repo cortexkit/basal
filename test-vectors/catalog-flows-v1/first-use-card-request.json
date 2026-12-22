@@ -39,11 +39,11 @@
         },
         {
           "label": "Audience",
-          "value": "agent agent_0123456789abcdef"
+          "value": "Fonso agent_0123456789abcdef"
         },
         {
           "label": "Acts for at most",
-          "value": "64 agents per run"
+          "value": "64 Fonsos per run"
         },
         {
           "label": "Flow",

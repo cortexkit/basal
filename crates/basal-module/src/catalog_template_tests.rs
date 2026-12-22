@@ -450,7 +450,7 @@ fn catalog_templates_review_shows_template_bounds() {
     let section = review["card_section"].as_str().unwrap();
     for line in [
         "New template",
-        "Runs as: Agents can start copies of this template for themselves.",
+        "Runs as: Fonsos can start copies of this template for themselves.",
         "Parameter count: A whole number from 1 to 5",
         "Instance lifetime: Up to 1 hour",
     ] {

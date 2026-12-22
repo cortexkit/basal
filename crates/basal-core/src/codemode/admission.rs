@@ -142,6 +142,8 @@ pub struct Start {
     pub tools: BTreeMap<String, Tool>,
     /// Dropped tools by name, never also in `tools`.
     pub unavailable: BTreeMap<String, Unavailable>,
+    /// Provider reasons for absent names, kept in the parent for terminal errors.
+    pub(super) removed: BTreeMap<String, String>,
     pub(super) abilities: AbilityNames,
     pub limits: Limits,
     pub wall_deadline_ms: i64,
@@ -322,6 +324,7 @@ pub fn admit(
                 presets: BTreeMap::new(),
                 tools: catalog.tools,
                 unavailable: catalog.unavailable,
+                removed: BTreeMap::new(),
                 abilities: AbilityNames::default(),
                 limits,
                 wall_deadline_ms,
@@ -752,6 +755,28 @@ fn check_name(name: &str) -> std::result::Result<(), &'static str> {
     Ok(())
 }
 
+fn removed_reasons(
+    catalog: &Catalog,
+    notices: Vec<cortexkit_role_tool_provider::catalog::RemovedTool>,
+) -> BTreeMap<String, String> {
+    let mut reasons = BTreeMap::new();
+    for notice in notices {
+        let name = program_name(&notice.name);
+        if check_name(&name).is_err()
+            || catalog.tools.contains_key(name.as_ref())
+            || catalog.unavailable.contains_key(name.as_ref())
+            // The catalog reader rejects control characters and line breaks.
+            // Reject direction controls too, so the quote cannot spoof its boundary.
+            || notice.message.contains(['\u{061c}', '\u{200e}', '\u{200f}'])
+            || notice.message.chars().any(|c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        {
+            continue;
+        }
+        reasons.entry(name.into_owned()).or_insert(notice.message);
+    }
+    reasons
+}
+
 /// Unavailable providers' names must be safe and unambiguous too; a bad name
 /// must not prevent unrelated tools from running.
 fn unavailable_tools(
@@ -1122,6 +1147,7 @@ pub fn admit_tool(
                 tool.routes = Some(routes);
             }
         }
+        let removed = removed_reasons(&catalog, resolved.removed);
         let mut warnings: Vec<Value> = gaps
             .iter()
             .map(program_gap)
@@ -1182,6 +1208,7 @@ pub fn admit_tool(
             presets,
             tools: catalog.tools,
             unavailable: catalog.unavailable,
+            removed,
             abilities,
             limits,
             wall_deadline_ms: started.saturating_add(limits.wall_ms.unwrap_or(run_scope::WALL_MS)),

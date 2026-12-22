@@ -910,6 +910,8 @@ async fn basal_tool_provider_conforms_for_declared_capabilities() {
             "reply_custody_retention_ack",
             // Basal's catalog does not advertise model selection.
             "catalog_model_malformed_refused",
+            // Basal reads removal notices from other providers but does not publish them.
+            "catalog_removed",
             // Legacy replies have direct route tests, not a shared-suite fixture.
             "tool_result_legacy_route_unchanged",
             // The shared held-reply case requires provider-owned approval execution;

@@ -1157,6 +1157,7 @@ impl Runtime {
             )?;
             materialize_version(tx, &id, version, now)?;
             crate::attribution::flow_approved(tx, &id, false, now)?;
+            crate::agent_move::lift_reissued(tx, &id, was_removed, now)?;
             // A same-version generation changes only ordering and removal.
             // In particular, a disabled schedule must not be reset by a resend.
             if previous != Some(version) {

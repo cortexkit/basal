@@ -1757,8 +1757,6 @@ impl Driver {
     }
 
     fn hint_for_original_name(&self, message: &mut String) {
-        // The worker lists program names only. Suggest a replacement only
-        // when admission saw the exact spelling used in the worker's error.
         let Some((original, rest)) = message
             .strip_prefix("TypeError: tools.")
             .and_then(|error| error.split_once(" is not available in this codemode run."))
@@ -1766,6 +1764,9 @@ impl Driver {
             return;
         };
         let name = super::names::program_name(original);
+        let end = message.len() - rest.len();
+        // Suggest a replacement only for the exact provider spelling, not
+        // for every alternate spelling that maps to the same program name.
         if self
             .start
             .tools
@@ -1773,8 +1774,12 @@ impl Driver {
             .and_then(|tool| tool.original_name.as_deref())
             == Some(original)
         {
-            let end = message.len() - rest.len();
             message.insert_str(end, &format!(" Use tools.{name} instead."));
+        } else if let Some(reason) = self.start.removed.get(name.as_ref()) {
+            // Quote the reason as data so it cannot impersonate the worker's
+            // available-tools list or the surrounding diagnostic.
+            let quoted = serde_json::to_string(reason).expect("a string encodes as JSON");
+            message.insert_str(end, &format!(" Provider note: {quoted}"));
         }
     }
 

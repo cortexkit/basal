@@ -1,11 +1,11 @@
 {
   "format": 1,
   "id": "board-tidy",
-  "version": 10,
-  "title": "Tidy this agent's board",
-  "purpose": "Keep this agent's forgotten work and dependencies visible without changing its board.",
-  "explanation": "Reminds this Fonso about overdue and inactive work, ended waits, completed lanes, and deliveries that need review. A lane gets a reminder after three days without a status change, then at most once a day. This also applies when every item is waiting. The Fonso gets a reminder every two hours after a wait ends. A question the Fonso cannot open counts as an ended wait. An open question for you keeps its own timing, even when another Fonso is waiting on the answer. Planned work without a due date gets a reminder after six hours without a text change, then daily. If another Fonso depends on an undated item, its owner gets a reminder after six hours, then every two hours. Both Fonsos get daily reminders about late or undated dependencies. After three date extensions, a daily reminder asks the owner to finish the item, name what it needs, or remove it. Only this Fonso receives the reminders. The flow does not change any board.",
-  "changes": "Waits three days before flagging a lane, even when all its items are waiting. A newly stale lane no longer repeats the others. Fonsos no longer get deadline reminders for work that depends on an open question for you.",
+  "version": 11,
+  "title": "Tidy this Fonso's board",
+  "purpose": "Keep this Fonso's forgotten work and dependencies visible without changing its board.",
+  "explanation": "Reminds this Fonso about overdue and inactive work, ended waits, completed lanes, and deliveries that need review. A lane gets a reminder after three days without a status change, then at most once a day. This also applies when every item is waiting. The Fonso gets a reminder every two hours after a wait ends. A question the Fonso cannot open counts as an ended wait. An open question for you keeps its own timing, even when another Fonso is waiting on the answer. Planned work without a due date gets a reminder after six hours without a text change, then daily. If another Fonso depends on an undated item, its owner gets a reminder after six hours, then every two hours. Both Fonsos get a reminder about a late or undated dependency at most once a day. A dependency that waits on running work, an automation or an open question needs no date. After three date extensions, a daily reminder asks the owner to finish the item, name what it needs, or remove it. Only this Fonso receives the reminders. The flow does not change any board.",
+  "changes": "Stops asking for a date when the item behind a wait depends on running work or an automation. A new reminder no longer repeats the earlier ones.",
   "display": {
     "icon": "list-checks",
     "name": ["Tidy {agent}'s board"]

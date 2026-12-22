@@ -420,7 +420,9 @@ for lane in ${lanes[@]+"${lanes[@]}"}; do
     (
         lane_started=$SECONDS
         set +e
-        ck motor run --cwd "$scratch/$lane" --platform "$lane" --vcpus "$cpus" --timeout 7200 --secret-file "$scratch/$lane.secret" -- bash script/gate.sh --lane "$lane" ${packages[@]+"${packages[@]}"} &
+        # A job refused after the default 30-minute queue wait loses its place,
+        # so a rerun starts at the back of the queue again.
+        ck motor run --cwd "$scratch/$lane" --platform "$lane" --vcpus "$cpus" --timeout 7200 --queue-wait 7200 --secret-file "$scratch/$lane.secret" -- bash script/gate.sh --lane "$lane" ${packages[@]+"${packages[@]}"} &
         motor_pid=$!
         trap 'kill "$motor_pid" 2>/dev/null || true; wait "$motor_pid" || true; exit 130' INT TERM
         wait "$motor_pid"

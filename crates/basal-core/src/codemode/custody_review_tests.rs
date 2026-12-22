@@ -321,6 +321,7 @@ fn mark_held_accounts_the_previous_person_interval_before_changing_state() {
             presets: Default::default(),
             tools: Default::default(),
             unavailable: Default::default(),
+            removed: Default::default(),
             abilities: Default::default(),
             limits: Limits::default(),
             wall_deadline_ms: FAR_DEADLINE,

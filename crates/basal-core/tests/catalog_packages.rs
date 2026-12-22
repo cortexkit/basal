@@ -137,7 +137,7 @@ fn catalog_packages_match_basal_intake() {
     let rev = "0123456789abcdef0123456789abcdef01234567";
     generate_from_worktree(&root, rev, &out, None).unwrap();
     generate_from_worktree(&root, rev, &again, None).unwrap();
-    let patch = VersionOverride::parse("board-tidy=9.0.1").unwrap();
+    let patch = VersionOverride::parse("board-tidy=9.0.2").unwrap();
     generate_from_worktree(&root, rev, &patched, Some(patch)).unwrap();
 
     let rt = Runtime::new(
@@ -188,8 +188,8 @@ fn catalog_packages_match_basal_intake() {
         let version = u32::try_from(original["version"].as_u64().unwrap()).unwrap();
         assert_eq!(ck["version"], format!("{version}.0.0"));
         let semver = if flow_name == "board-tidy" {
-            assert_eq!(version, 10);
-            "9.0.1".to_owned()
+            assert_eq!(version, 11);
+            "9.0.2".to_owned()
         } else {
             format!("{version}.0.0")
         };

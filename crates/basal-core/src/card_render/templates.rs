@@ -25,7 +25,7 @@ pub(super) fn append_facts(manifest: &Value, facts: &mut Vec<Fact>) -> Result<()
         );
     }
     for (key, label) in [
-        ("max_per_agent", "Instances per agent"),
+        ("max_per_agent", "Copies per Fonso"),
         ("max_live", "Live instances"),
         ("max_lifetime", "Instance lifetime"),
     ] {

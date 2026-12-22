@@ -669,6 +669,7 @@ impl Fixture {
                     presets: Default::default(),
                     tools,
                     unavailable,
+                    removed: Default::default(),
                     abilities: Default::default(),
                     limits,
                     wall_deadline_ms: deadline,
@@ -847,7 +848,7 @@ fn shutdown_refuses_to_start_a_new_driver() {
             targets: Default::default(),
         },
         presets: Default::default(),
-         tools: Default::default(), unavailable: Default::default(), abilities: Default::default(), limits: Limits::default(), wall_deadline_ms: 10000,
+         tools: Default::default(), unavailable: Default::default(), removed: Default::default(), abilities: Default::default(), limits: Limits::default(), wall_deadline_ms: 10000,
     }).unwrap_err();
     assert_eq!(
         error.to_string(),
@@ -2667,6 +2668,7 @@ fn panicking_driver_terminates_and_start_rejects_duplicate_or_terminal_runs() {
         presets: Default::default(),
         tools: Default::default(),
         unavailable: Default::default(),
+        removed: Default::default(),
         abilities: Default::default(),
         limits: Limits::default(),
         wall_deadline_ms: 10_000,

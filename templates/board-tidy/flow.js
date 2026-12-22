@@ -5,19 +5,21 @@ const RULES = ['wait_ended', 'eta_passed', 'stale_wait', 'stale_pending', 'idle_
 // Entry rules within the shared ETA digest, not separate lists.
 const MISSING_WAIT_ITEM = 'missing_wait_item';
 const ITEM_WAIT_NO_ETA = 'item_wait_no_eta';
-const REPEAT_CLOCKS = {
+// Lists that remember when each entry last woke the owner, with the shortest
+// time between two reminders of one entry. `field` is where version 10 kept
+// one clock for the whole list; its stale_lane kept entry clocks already.
+const ENTRY_CLOCKS = {
   wait_ended: {field: 'wait_ended_wake_ms', interval: 2 * HOUR},
-  eta_passed: {field: 'item_wait_wake_ms', interval: 2 * HOUR},
   stale_pending: {field: 'stale_pending_wake_ms', interval: 24 * HOUR},
   pushed_back: {field: 'pushed_back_wake_ms', interval: 24 * HOUR},
   item_wait_overdue: {field: 'item_wait_overdue_wake_ms', interval: 24 * HOUR},
+  stale_lane: {interval: 24 * HOUR},
 };
+// The ETA digest repeats only while it names an undated item others wait on.
+const ETA_REPEAT = {field: 'item_wait_wake_ms', interval: 2 * HOUR};
 // An item whose date was pushed back this many times needs a decision, not
 // another date. Core counts each write that moves a stored date later.
 const PUSHBACK_DECISION_AFTER = 3;
-// Core gives a wait on an undated item six hours before calling the item late;
-// the waiter's own reminder starts at the same point.
-const ITEM_NO_ETA_AFTER = 6 * HOUR;
 // A lane's status line unchanged this long is stale. The board does not record
 // when a status line changed, so this flow remembers when it first saw each
 // lane's current status text; a reset memory restarts every lane's clock.
@@ -181,23 +183,22 @@ function otherItemOwner(ref, agent) {
   return match && match[1] !== agent ? match[1] : undefined;
 }
 
-// When a still-open wait on another agent's item became overdue: the item has
-// no date (six hours into the wait) or its date passed. Undefined otherwise.
+// When a still-open wait on another agent's item became overdue: that item's
+// date passed, or it has none and needs one. Undefined otherwise.
 function itemWaitOverdueSince(item, agent, now) {
   const wait = item?.wait;
   if (item?.state !== 'blocked' || wait?.ref_state !== 'pending' || wait.declined_by != null ||
       otherItemOwner(wait.ref, agent) === undefined) return undefined;
   const target = wait.target_item;
-  if (target && typeof target === 'object') {
-    if (target.state === 'done') return undefined;
-    if (Number.isFinite(target.eta_ms)) return target.eta_ms <= now ? target.eta_ms : undefined;
-    return Number.isFinite(wait.since_ms) ? wait.since_ms + ITEM_NO_ETA_AFTER : undefined;
-  }
-  // A target on another machine's board carries no target_item; its date
-  // reaches this item as a wait-derived ETA.
-  if (!Number.isFinite(item.eta_ms)) return undefined;
-  if (item.eta_source === 'wait_item_no_eta') return item.eta_ms;
-  return item.eta_source === 'wait' && item.eta_ms <= now ? item.eta_ms : undefined;
+  if (target?.state === 'done') return undefined;
+  if (Number.isFinite(target?.eta_ms)) return target.eta_ms <= now ? target.eta_ms : undefined;
+  // The board dates a wait on an undated item only when the chain behind it
+  // ends at something that needs a date, six hours after the wait began. If it
+  // ends at running work, a consult, a flow or an open question, that sets its
+  // own time, and nobody in the chain can give a date. An item on another
+  // computer has no target_item; its date also arrives as this item's own.
+  if (!Number.isFinite(item.eta_ms) || item.eta_ms > now) return undefined;
+  return item.eta_source === 'wait_item_no_eta' || item.eta_source === 'wait' ? item.eta_ms : undefined;
 }
 
 function fnv(text) {
@@ -515,7 +516,9 @@ function contentFingerprint(rule, entries) {
   return fnv(parts.join('\n'));
 }
 
-function digest(agent, rule, entries, now) {
+// `others` counts open entries that an earlier reminder already listed. The new
+// digest replaces that one, which its owner may not have seen yet.
+function digest(agent, rule, entries, now, others = 0) {
   const count = entries.length;
   const review = rule === 'unreviewed_delivery';
   const noun = count === 1 ? 'board item' : 'board items';
@@ -534,7 +537,8 @@ function digest(agent, rule, entries, now) {
     `${count} completed board ${count === 1 ? 'lane' : 'lanes'}.`;
   const result = {title, body: '', data: {kind: 'board_nudge', rule, agent_id: agent,
     entries: [], total_count: count, more_count: count}};
-  const instruction = digestInstruction(rule, entries);
+  const instruction = digestInstruction(rule, entries) + (others ?
+    ` ${others} other ${others === 1 ? 'entry' : 'entries'} from earlier reminders ${others === 1 ? 'is' : 'are'} still open on your board.` : '');
   const lines = [];
   const moreSuffix = review ? ' waiting for review' : rule === 'eta_passed' && entries.some(({peer}) => peer) ?
     '; board(verb="show", waits_on_me=true) lists every wait on you' : '';
@@ -952,6 +956,79 @@ async function run() {
       }
     }
   }
+  // When each entry last woke the owner, as [member, time] pairs. Version 10
+  // stored one time for all members, except for stale lanes.
+  function entryWakes(previous, field) {
+    if (Array.isArray(previous?.wakes)) return previous.wakes;
+    if (Array.isArray(previous?.lane_wakes)) return previous.lane_wakes;
+    const at = previous?.[field];
+    return Number.isFinite(at) ? (previous.members ?? []).map(member => [member, at]) : [];
+  }
+
+  // Send only the entries that are due. A new one wakes the owner by itself and
+  // doesn't repeat the others. Repeats share one clock, so that entries that
+  // joined at different times don't each wake the owner again on their own.
+  async function sendDueEntries(rule, key, entries, previous) {
+    const {field, interval} = ENTRY_CLOCKS[rule];
+    const wakes = new Map();
+    const fresh = [];
+    const again = [];
+    let oldest = Infinity;
+    for (const [member, at] of entryWakes(previous, field)) {
+      if (entries.has(member)) {
+        wakes.set(member, at);
+        oldest = Math.min(oldest, at);
+        if (now >= at + interval) again.push(member);
+      } else if (rule === 'item_wait_overdue' && now < at + interval) {
+        // A dependency that got a new date can be late again the same day.
+        wakes.set(member, at);
+      }
+    }
+    for (const member of entries.keys()) if (!wakes.has(member)) fresh.push(member);
+    let repeatFrom = Number.isFinite(previous?.repeat_ms) ? previous.repeat_ms : oldest;
+    const repeats = again.length > 0 && now >= repeatFrom + interval;
+    if (!again.length && now >= repeatFrom + interval) repeatFrom = oldest;
+    const due = repeats ? [...fresh, ...again] : fresh;
+    const shown = due.length ? due : (previous?.members ?? []).filter(member => entries.has(member));
+    shown.sort();
+    const items = shown.map(member => entries.get(member));
+    const value = {members: shown};
+    if (shown.length) value.fingerprint = contentFingerprint(rule, items);
+    let action;
+    if (due.length) {
+      action = 'wake';
+      for (const member of due) wakes.set(member, now);
+      if (repeats || !Number.isFinite(repeatFrom)) repeatFrom = now;
+    } else if (!shown.length) {
+      if (previous?.members?.length) action = 'clear';
+    } else if (rule === 'stale_lane') {
+      // A silent update could demote a wake that hasn't been delivered yet, and
+      // lane counts change often. Keep describing what was sent.
+      value.members = previous.members;
+      value.fingerprint = previous.fingerprint;
+    } else if (shown.length !== previous.members.length || value.fingerprint !== previous.fingerprint) {
+      action = 'silent';
+    }
+    if (wakes.size) {
+      value.wakes = [...wakes].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+      if (Number.isFinite(repeatFrom)) value.repeat_ms = repeatFrom;
+    }
+    if (JSON.stringify(value) === JSON.stringify(previous)) return;
+    // Never save part of the memory: a forgotten entry would look new on every scan.
+    if (utf8Bytes(JSON.stringify(value)) > 65536) {
+      log('board tidy membership too large', {agent, rule});
+      return;
+    }
+    // Reserve memory before delivery so exhausted KV cannot create repeated wakes.
+    if (value.wakes || value.members.length) await kv.set(key, value);
+    else if (previous) await kv.delete(key);
+    const sent = action === undefined ||
+      (action === 'clear' ? await clearList(digest(agent, rule, [])) : await send(digest(agent, rule, items, now, entries.size - items.length), action));
+    if (sent) return;
+    if (previous) await kv.set(key, previous);
+    else await kv.delete(key);
+  }
+
   // Leave lists backed by an incomplete read alone: missing pages do not
   // show that previous members were resolved. Other rules can still run.
   for (const rule of RULES) {
@@ -962,6 +1039,10 @@ async function run() {
     const entries = groups.get(rule);
     try {
       const previous = await kv.get(key);
+      if (ENTRY_CLOCKS[rule]) {
+        if (entries || previous) await sendDueEntries(rule, key, entries ?? new Map(), previous);
+        continue;
+      }
       const review = rule === 'unreviewed_delivery';
       const lastWake = review ? previous?.last_wake_ms : undefined;
       const coolingDown = Number.isFinite(lastWake) && now - lastWake < UNREVIEWED_WAKE_COOLDOWN;
@@ -984,51 +1065,20 @@ async function run() {
       // A silent replacement can demote a pending wake. Leave the digest and
       // its recorded members alone until the cooldown ends.
       if (coolingDown) continue;
-      // Staggered lane deadlines must not re-send yesterday's list just
-      // because one more lane is due. Keep only the current lanes' clocks.
-      let laneWakes;
-      if (rule === 'stale_lane') {
-        const last = new Map(previous?.lane_wakes ?? []);
-        const due = [];
-        laneWakes = [];
-        for (const [member, entry] of entries) {
-          const at = last.get(member);
-          if (Number.isFinite(at) && at >= entry.since && now < at + 24 * HOUR) {
-            laneWakes.push([member, at]);
-          } else {
-            due.push(member);
-            laneWakes.push([member, now]);
-          }
-        }
-        if (!due.length) {
-          // A pending reminder can outlive the last lane it named, while
-          // unrelated stale lanes are still on their own daily clocks.
-          if (previous.members.length && previous.members.every(id => !entries.has(id))) {
-            if (await clearList(digest(agent, rule, []))) {
-              await kv.set(key, {members: [], lane_wakes: laneWakes});
-            }
-          }
-          continue;
-        }
-        for (const member of entries.keys()) if (!due.includes(member)) entries.delete(member);
-      }
       const members = [...entries.keys()].sort();
       const previousMembers = new Set(previous?.members ?? []);
       const joined = members.some(member => !previousMembers.has(member));
       const items = [...entries.values()];
-      // Only the no-ETA item waits make the shared ETA digest repeat.
-      const clock = rule === 'eta_passed' && !items.some(({peer}) => itemWaitNeedsEta(peer)) ?
-        undefined : REPEAT_CLOCKS[rule];
+      const clock = rule === 'eta_passed' && items.some(({peer}) => itemWaitNeedsEta(peer)) ? ETA_REPEAT : undefined;
       const lastRepeatWake = clock && previous?.[clock.field];
       const repeat = clock &&
         (!Number.isFinite(lastRepeatWake) || now >= lastRepeatWake + clock.interval);
-      const action = laneWakes !== undefined || joined || repeat ? 'wake' : 'silent';
+      const action = joined || repeat ? 'wake' : 'silent';
       const fingerprint = contentFingerprint(rule, items);
       // Write only when the list changed. Rewriting an unchanged list every
       // five minutes replaced a still-undelivered wake with a silent update.
       if (action === 'silent' && members.length === previousMembers.size && previous?.fingerprint === fingerprint) continue;
       const value = {members, fingerprint};
-      if (laneWakes) value.lane_wakes = laneWakes;
       if (clock) value[clock.field] = action === 'wake' ? now : lastRepeatWake;
       if (review && (action === 'wake' || Number.isFinite(lastWake))) {
         value.last_wake_ms = action === 'wake' ? now : lastWake;
