@@ -133,7 +133,8 @@ mod tests {
         }
 
         fn dir(&self, name: &str) -> String {
-            let path = self.0.join(name);
+            // Joined by component, so Windows gets its own separators.
+            let path = self.0.join(name.split('/').collect::<PathBuf>());
             std::fs::create_dir_all(&path).unwrap();
             path.to_str().unwrap().to_owned()
         }
