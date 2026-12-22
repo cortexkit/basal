@@ -352,7 +352,8 @@ exec cat -- "$4"
             self.assemble(release)
             self.assemble(approved, publish_windows=True)
         manifest = {"binaries": {"ck-basal": {"reports": REVISION},
-                                 "ck-basal-worker": {"reports": None}}}
+                                 "ck-basal-worker": {"reports": None}},
+                    "stores": {"store.db": assets.store_schema()}}
         self.assertEqual(json.loads((dry / "release-manifest.json").read_text()), manifest)
         self.assertEqual(json.loads((release / "release-manifest.json").read_text()),
                          {**manifest, "requires_core": "1.2.3"})
@@ -361,6 +362,15 @@ exec cat -- "$4"
                 expected = {f"{binary}-{target}.zip{suffix}"
                             for binary in BINARIES for target in targets for suffix in ("", ".sha256")}
                 self.assertEqual({p.name for p in output.glob("*.zip*")}, expected)
+
+    def test_the_store_version_is_the_newest_migration(self):
+        schema = self.root / "schema.rs"
+        with patch.object(assets, "SCHEMA", schema):
+            schema.write_text("        version: 1,\n        version: 2,\n        version: 7,\n")
+            self.assertEqual(assets.store_schema(), 7)
+            schema.write_text("pub const NOTHING: u32 = 1;\n")
+            with self.assertRaisesRegex(ValueError, "no migration versions"):
+                assets.store_schema()
 
     def test_assembly_publishes_the_module_page_with_a_checksum_sidecar(self):
         self.assertTrue(assets.MODULE_PAGE.is_file(), assets.MODULE_PAGE)

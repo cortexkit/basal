@@ -23,6 +23,7 @@ VC_RUNTIME_PREFIXES = ("vcruntime", "msvcp", "concrt", "vcomp", "vccorlib")
 # The public module page is published beside the binaries under this name.
 MODULE_PAGE = Path(__file__).resolve().parents[2] / "docs" / "module" / "basal.md"
 MODULE_PAGE_ASSET = "module-basal.md"
+SCHEMA = Path(__file__).resolve().parents[2] / "crates/basal-core/src/run_cutover/schema.rs"
 
 
 def archive_path(directory, target, binary):
@@ -308,10 +309,21 @@ def assemble(args):
         "ck-basal": {"reports": args.revision},
         "ck-basal-worker": {"reports": None},
     }}
+    # `ck upgrade` copies the stores named here before it replaces a program,
+    # so an undo can put back the store that the older build understands.
+    manifest["stores"] = {"store.db": store_schema()}
     if floor is not None:
         manifest["requires_core"] = floor
     (args.output / "release-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(f"Verified {len(archives)} ZIPs and sidecars; prepared {len(list(args.output.iterdir()))} files in {args.output}")
+
+
+def store_schema() -> int:
+    """The store version this source creates: its newest migration."""
+    versions = [int(v) for v in re.findall(r"^\s*version:\s*(\d+),", SCHEMA.read_text(encoding="utf-8"), re.MULTILINE)]
+    if not versions:
+        raise ValueError(f"{SCHEMA}: no migration versions found")
+    return max(versions)
 
 
 def main():
