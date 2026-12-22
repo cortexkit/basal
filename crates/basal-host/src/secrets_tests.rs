@@ -1147,18 +1147,67 @@ fn secret_use_wire_protocol_error_stays_final() {
 
 #[test]
 fn secret_use_wire_pending_revocations_preserve_the_code_in_the_deferral() {
-    let reply = dispatch_wire_vault_reply(
-        subc_protocol::FrameType::Response,
-        br#"{"result":{"error":{"code":"grant_revocations_pending","class":"transient"}}}"#,
+    for case in ["named-flow-key", "connection-entry"] {
+        let reply = dispatch_wire_vault_reply(
+            subc_protocol::FrameType::Response,
+            recorded_while_closed(case),
+        );
+        let Err(TransportError::Refused(refusal)) = reply else {
+            panic!("{case}: expected a vault deferral, got {reply:?}");
+        };
+        let saved = serde_json::to_value(&refusal).unwrap();
+        assert_eq!(saved["reason"], "secret_vault_unavailable", "{case}");
+        assert_eq!(
+            saved["provider_code"], "grant_revocations_pending",
+            "{case}"
+        );
+        let restored: crate::flow_refusal::FlowRefusal = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored, refusal, "{case}");
+    }
+}
+
+/// A flow without a grant hears so at once, also while the vault hasn't caught
+/// up with delayed permission removals, so waiting never hides a missing one.
+#[test]
+fn secret_use_wire_missing_grant_stays_final_while_revocations_are_pending() {
+    assert_final_vault_refusal(
+        dispatch_wire_vault_reply(
+            subc_protocol::FrameType::Response,
+            recorded_while_closed("missing-flow-grant"),
+        ),
+        "not_found",
     );
-    let Err(TransportError::Refused(refusal)) = reply else {
-        panic!("expected a vault deferral, got {reply:?}");
-    };
-    let saved = serde_json::to_value(&refusal).unwrap();
-    assert_eq!(saved["reason"], "secret_vault_unavailable");
-    assert_eq!(saved["provider_code"], "grant_revocations_pending");
-    let restored: crate::flow_refusal::FlowRefusal = serde_json::from_value(saved).unwrap();
-    assert_eq!(restored, refusal);
+}
+
+const REVOCATIONS_PENDING: &str =
+    include_str!("../../../test-vectors/vault-grant-revocations-pending-v1-pretag/cases.json");
+
+fn recorded_while_closed(case: &str) -> &'static [u8] {
+    let samples: Value = serde_json::from_str(REVOCATIONS_PENDING).unwrap();
+    let case = samples["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|sample| sample["case"] == case)
+        .unwrap();
+    serde_json::to_vec(&case["reply_while_closed"])
+        .unwrap()
+        .leak()
+}
+
+#[test]
+fn vault_revocations_pending_recording_matches_its_checksums() {
+    use sha2::{Digest, Sha256};
+    const SUMS: &str =
+        include_str!("../../../test-vectors/vault-grant-revocations-pending-v1-pretag/SHA256SUMS");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(SUMS)),
+        "0ff0627e338552c48416e2feed5e6ebc8acebab3bad5b7d6176611b809728542"
+    );
+    assert_eq!(
+        SUMS,
+        format!("{:x}  cases.json\n", Sha256::digest(REVOCATIONS_PENDING))
+    );
 }
 
 #[test]

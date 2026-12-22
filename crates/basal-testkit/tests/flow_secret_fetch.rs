@@ -165,15 +165,30 @@ fn in_body_store_error_defers_the_fetch_unsent() {
     assert_eq!(f.server.connections(), 0);
 }
 
+/// A reply the vault's own handler gave to `secret.use` for a named key:
+/// `reply_while_closed` before it had caught up with delayed permission
+/// removals, `reply_after_drain` once it had.
+fn recorded(reply: &str) -> Value {
+    let samples: Value = serde_json::from_str(include_str!(
+        "../../../test-vectors/vault-grant-revocations-pending-v1-pretag/cases.json"
+    ))
+    .unwrap();
+    let case = samples["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["case"] == "named-flow-key")
+        .unwrap();
+    assert_eq!(case["request"]["method"], "secret.use");
+    case[reply].clone()
+}
+
 fn pending_revocations() -> Value {
-    json!({"result":{"error":{"code":"grant_revocations_pending","class":"transient"}}})
+    recorded("reply_while_closed")
 }
 
 fn released_key() -> Value {
-    json!({"result":{
-        "kind":"agent_api_key","status":"released",
-        "key_b64url":"Zml4dHVyZS1rZXk","location":"header:X-Api-Key"
-    }})
+    recorded("reply_after_drain")
 }
 
 #[test]
@@ -191,7 +206,10 @@ fn pending_grant_revocations_retry_then_deliver_the_only_fetch() {
     assert_eq!(f.result(), json!({"status":200,"body":"resource body"}));
     let seen = f.server.seen();
     assert_eq!(seen.len(), 1);
-    assert_eq!(seen[0].header("x-api-key"), Some("fixture-key"));
+    assert_eq!(
+        seen[0].header("authorization"),
+        Some("Bearer fixture-not-a-secret")
+    );
     assert!(f.vault.0.lock().unwrap().is_empty());
     assert_eq!(f.rt.run(&f.run).unwrap().error_kind, None);
     assert_eq!(f.rt.flow_health().unwrap()[0].consecutive_failures, 0);
