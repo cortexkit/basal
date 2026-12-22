@@ -919,7 +919,7 @@ impl Driver {
                 Some(Event::ScopeEnded(code)) => {
                     self.scope_lost = true;
                     if !self.wall()? {
-                        self.end(interrupted(&code, "the daemon ended the run scope"))?;
+                        self.end(interrupted(&code, SCOPE_ENDED))?;
                     }
                 }
                 Some(Event::Held {
@@ -3050,6 +3050,11 @@ fn activation_end(
         }
     }
 }
+
+/// Agent Coordination owns every program's scope, and the daemon ends the
+/// scopes of a module that disconnects. So a restart of it is the usual cause,
+/// but not the only one: a worker's scope can also end before its program.
+const SCOPE_ENDED: &str = "The program was stopped because its access ended, usually because Agent Coordination restarted. Finished calls stand; a call that was still open may or may not have happened. Check those, then run the rest again.";
 
 const RESULT_SHAPE_BYTES: usize = 600;
 const RESULT_SHAPE_MEMBERS: usize = 12;
