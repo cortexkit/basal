@@ -4,7 +4,10 @@ use std::sync::Arc;
 use basal_host::{CallClass, CallRequest, CompletionSink, Dispatched, Host, TransportError};
 use basal_proto::CallKind;
 
-use crate::codemode::store::tests::{DIGEST, completed, new_run};
+use crate::codemode::store::tests::{
+    DIGEST, READ_TOOL, WRITE_TOOL, admit_with_catalog, completed, digest_of, new_run,
+    shared_digests,
+};
 use crate::codemode::store::{
     CallStart, Lookup, NewRun, Outcome, commit_terminal, insert_call, insert_run, lookup,
 };
@@ -763,4 +766,85 @@ fn an_old_backlog_empties_over_several_passes_and_a_restart_then_stays_idle() {
     drop(rt);
     drop(store);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A run admitted with `catalog` that ended at `ended_at`.
+fn ended_run_with_catalog(f: &Fixture, run_id: &str, catalog: &str, ended_at: i64) {
+    admit_with_catalog(f.rt.store(), run_id, catalog);
+    f.rt.store()
+        .write(|tx| commit_terminal(tx, run_id, &completed(), ended_at))
+        .unwrap();
+}
+
+#[test]
+fn a_tool_list_goes_with_the_last_run_that_names_it() {
+    let f = fixture(ENDED_AT);
+    let store = f.rt.store();
+    ended_run_with_catalog(&f, "first", READ_TOOL, ENDED_AT);
+    ended_run_with_catalog(&f, "last", READ_TOOL, ENDED_AT + 10);
+    ended_run_with_catalog(&f, "other", WRITE_TOOL, ENDED_AT);
+    // A running run keeps its list however old it is.
+    let live = READ_TOOL.replace("read", "live");
+    admit_with_catalog(store, "running", &live);
+    assert_eq!(shared_digests(store).len(), 3);
+
+    assert_eq!(
+        sweep(store, ENDED_AT + DAY_MS + 1).unwrap(),
+        ["first", "other"]
+    );
+    let mut kept = [digest_of(READ_TOOL), digest_of(&live)];
+    kept.sort();
+    assert_eq!(shared_digests(store), kept);
+    let list = store
+        .read(|c| crate::codemode::store::run_catalog(c, "last"))
+        .unwrap();
+    assert_eq!(list.as_deref(), Some(READ_TOOL));
+
+    assert_eq!(sweep(store, ENDED_AT + DAY_MS + 11).unwrap(), ["last"]);
+    assert_eq!(shared_digests(store), [digest_of(&live)]);
+    // Nothing is left to remove, so later passes only read.
+    let writes = store.write_transactions_for_test();
+    sweep(store, ENDED_AT + 10 * DAY_MS).unwrap();
+    assert_eq!(store.write_transactions_for_test(), writes);
+}
+
+#[test]
+fn lists_whose_runs_an_older_build_pruned_go_in_bounded_batches() {
+    let f = fixture(ENDED_AT);
+    let store = f.rt.store();
+    store
+        .write(|tx| {
+            tx.execute(
+                "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<?1)
+                 INSERT INTO codemode_catalogs(digest,catalog) SELECT printf('%064x',n),'[1]' FROM seq",
+                [crate::store::sqlite_integer(BATCH + 3)?],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    sweep(store, ENDED_AT).unwrap();
+    assert_eq!(shared_digests(store).len(), 3);
+    sweep(store, ENDED_AT).unwrap();
+    assert!(shared_digests(store).is_empty());
+}
+
+#[test]
+fn the_unused_list_check_reads_indexes_not_runs_or_lists() {
+    let f = fixture(ENDED_AT);
+    let plan: Vec<String> =
+        f.rt.store()
+            .read(|c| {
+                Ok(c.prepare(&format!("EXPLAIN QUERY PLAN {UNUSED_CATALOG}"))?
+                    .query_map([], |r| r.get(3))?
+                    .collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap();
+    assert_eq!(
+        plan,
+        [
+            "SCAN c USING COVERING INDEX sqlite_autoindex_codemode_catalogs_1",
+            "CORRELATED SCALAR SUBQUERY 1",
+            "SEARCH r USING COVERING INDEX codemode_runs_catalog (catalog_digest=?)",
+        ]
+    );
 }

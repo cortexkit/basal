@@ -1264,8 +1264,9 @@ pub fn admit_tool(
         // tools are reported in the warnings instead.
         let digest = catalog_digest(&catalog.callable).unwrap();
         store.write(|tx| {
-            tx.execute("UPDATE codemode_runs SET catalog=?2,catalog_digest=?3,scope=?4,warnings=?5 WHERE run_id=?1 AND status='running'",
-                rusqlite::params![invocation.run_id,catalog.callable.to_string(),digest,serde_json::to_string(&selector).unwrap(),serde_json::to_string(&warnings).unwrap()])?;
+            store::set_catalog(tx, invocation.run_id, &catalog.callable.to_string(), &digest)?;
+            tx.execute("UPDATE codemode_runs SET scope=?2,warnings=?3 WHERE run_id=?1 AND status='running'",
+                rusqlite::params![invocation.run_id,serde_json::to_string(&selector).unwrap(),serde_json::to_string(&warnings).unwrap()])?;
             Ok(())
         }).map_err(|e| json!({"code":"storage_unavailable","message":e.to_string()}))?;
         Ok(Start {

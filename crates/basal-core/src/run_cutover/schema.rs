@@ -544,6 +544,18 @@ INSERT OR IGNORE INTO package_tool_policies(package,version,module,op,policy)
     },
 ];
 
+/// Each different codemode tool list, stored once under its `catalog_digest`,
+/// and the index that finds whether any run still names it. `Store::open` runs
+/// this on every start rather than a numbered migration: both objects are
+/// additive, so a build that doesn't know them still opens the store.
+pub(crate) const CODEMODE_CATALOGS: &str = r#"
+CREATE TABLE IF NOT EXISTS codemode_catalogs (
+    digest  TEXT PRIMARY KEY NOT NULL CHECK (length(digest) = 64 AND digest NOT GLOB '*[^0-9a-f]*'),
+    catalog TEXT NOT NULL CHECK (json_valid(catalog) AND json_type(catalog) = 'array')
+);
+CREATE INDEX IF NOT EXISTS codemode_runs_catalog ON codemode_runs (catalog_digest);
+"#;
+
 // A worker run (a codemode run asked for by a worker session, such as a mason,
 // rather than a head) has no agent of its own. Its row keeps agent_id empty,
 // names the worker's own scope ref in worker_scope (the key of its per-caller

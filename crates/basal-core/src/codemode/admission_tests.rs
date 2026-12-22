@@ -193,6 +193,11 @@ fn row_count(store: &Store) -> i64 {
         .unwrap()
 }
 
+fn recorded_catalog(store: &Store, run_id: &str) -> Value {
+    let text = store.read(|c| store::run_catalog(c, run_id)).unwrap();
+    serde_json::from_str(&text.expect("a stored run")).unwrap()
+}
+
 fn entry(name: &str) -> Value {
     json!({"name": name, "input_schema": true, "module": "notes", "op": "list"})
 }
@@ -732,10 +737,7 @@ fn dropped_entry(bad: Value, reason: &str) {
         }
     }
     let callable = json!([entry("good")]);
-    assert_eq!(
-        serde_json::from_str::<Value>(&run.catalog).unwrap(),
-        callable
-    );
+    assert_eq!(recorded_catalog(&t.store, &run.run_id), callable);
     assert_eq!(run.catalog_digest, catalog_digest(&callable).unwrap());
 }
 
@@ -817,7 +819,7 @@ fn provider_names_are_mapped_only_in_the_program_catalog() {
         {"name":"other_read_v2", "input_schema":true, "module":"mock", "op":"other.read-v2"},
         entry("_A0")
     ]);
-    assert_eq!(serde_json::from_str::<Value>(&run.catalog).unwrap(), issued);
+    assert_eq!(recorded_catalog(&t.store, &run.run_id), issued);
     assert_eq!(run.catalog_digest, catalog_digest(&issued).unwrap());
 }
 
@@ -897,10 +899,7 @@ fn duplicate_tool_names_drop_every_claim_and_warn_once() {
     assert_eq!(warnings[0]["tool"], "read");
     assert_eq!(warnings[0]["reason"], "duplicate tool name");
     let callable = json!([entry("good")]);
-    assert_eq!(
-        serde_json::from_str::<Value>(&run.catalog).unwrap(),
-        callable
-    );
+    assert_eq!(recorded_catalog(&t.store, &run.run_id), callable);
     assert_eq!(run.catalog_digest, catalog_digest(&callable).unwrap());
 }
 
