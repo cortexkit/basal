@@ -24,12 +24,13 @@ cargo test -p basal-core --test catalog_packages --locked catalog_packages_match
 
 | Basal id | Flow version | Basal code hash |
 | --- | ---: | --- |
-| `cortexkit--flow-remind-at` | 6 | `d18c51f5beba0544864dfb7e54e45bb474ea03150c0fe677b250b6cf12a78a6a` |
-| `cortexkit--flow-watch-file` | 5 | `f05122cd1ea9a64f9afa4565bd60411e77d998d754a17d9f24ee7762bfef6db7` |
-| `cortexkit--flow-watch-git` | 5 | `6f2b0bf65bde37ce66fd90046c3c804a7e22e2d0f0eed7b54041d6b5e0263358` |
-| `cortexkit--flow-watch-github` | 7 | `6c12b0e176728ceff72a082ebbf77ecc04be60c64a6c95cca57101da9c6d2a92` |
-| `cortexkit--flow-review-findings` | 2 | `4e20ad24a3ee796046dbb72f45fb7e812a7425b17a2c4be752d476ac4043a986` |
-| `cortexkit--flow-github-repo-events` | 3 | `139f619dbbe19da159996c84259a0d7ada145cf32949fceaef874b30a668ed78` |
-| `cortexkit--flow-github-ci-watch` | 3 | `ec0f8eb18d089bc9f02e838e1e717b2e2c9891493361dcbdeac4e4b72f0a2257` |
-| `cortexkit--flow-board-tidy` | 11 | `7a2ea6104f802eacaaeea15273cc88c4ae76e24325a697f001692774190955ce` |
-| `cortexkit--flow-daily-check-in` | 3 | `cd9c7cac1ad7c03da44aff86253e893a4405cf0e163f2a6ed00fd39fb00b665a` |
+| `cortexkit--flow-remind-at` | 7 | `50b01aa20e65618f6206d6a746c24a4551194abb880d8b581462bafd33098bc5` |
+| `cortexkit--flow-watch-file` | 6 | `69043c411d7348ddf3b18cc9278081dd83677a856157c1d2dd002b7773860bfd` |
+| `cortexkit--flow-watch-git` | 6 | `12ad10db6528aae932e4ae12e52cca9e15e0571daae9e4acf85ac939e57e7230` |
+| `cortexkit--flow-watch-github` | 8 | `9b75072259f2156aa37cb99a37d0883937f71ce6a5a11b06d2f98370fe7e657b` |
+| `cortexkit--flow-review-findings` | 3 | `6e96790cd3bba4811eef362da537d195d96595b8bb62c5b5860934bc60123f5c` |
+| `cortexkit--flow-github-repo-events` | 4 | `c4b45e61b37fdf0209b97055ba1f48d0f77f9103707b2ab428a2c50e5b89f886` |
+| `cortexkit--flow-github-ci-watch` | 4 | `7e474ad337c40751e327d0a1f64e7b09e527e5e345fac5c5ecbbb5d7cf16a6d5` |
+| `cortexkit--flow-board-tidy` | 12 | `14c286dc4a8b5c51e3b0515a4ddafaf7c50d979029fbab8e001e6cfc9b8755e3` |
+| `cortexkit--flow-daily-check-in` | 3 | `006e6ea82741910fd9204f1442c457114746859788c62e7501258c248515cbdb` |
+| `cortexkit--flow-mail-address` | 1 | `c92a5f4dc5469fd431c8938a3d0570a5a7ced6dca655a8f4dffb1fddd3b2aed2` |

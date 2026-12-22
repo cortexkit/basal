@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const TEMPLATE: &str = "github-repo-events";
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const MANIFEST: &str = include_str!("../../../templates/github-repo-events/manifest.json");
 const SCRIPT: &str = include_str!("../../../templates/github-repo-events/flow.js");
 const GLOBAL_MANIFEST: &str = include_str!("../../../flows/github-events/manifest.json");

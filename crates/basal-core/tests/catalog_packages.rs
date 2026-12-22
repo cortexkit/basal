@@ -193,7 +193,7 @@ fn catalog_packages_match_basal_intake() {
         let version = u32::try_from(original["version"].as_u64().unwrap()).unwrap();
         assert_eq!(ck["version"], format!("{version}.0.0"));
         let semver = if flow_name == "board-tidy" {
-            assert_eq!(version, 11);
+            assert_eq!(version, 12);
             "9.0.2".to_owned()
         } else {
             format!("{version}.0.0")
@@ -227,10 +227,11 @@ fn catalog_packages_match_basal_intake() {
             assert!(flow.get("template").is_none(), "{flow_name} is a template");
         }
 
-        assert_eq!(ck.as_object().unwrap().len(), 10);
+        assert_eq!(ck.as_object().unwrap().len(), 11);
         assert_eq!(ck["schema"], "ck-package/v1");
         assert_eq!(ck["name"], name);
         assert_eq!(ck["kind"], "flow");
+        assert_eq!(ck["title"], original["title"]);
         assert_eq!(ck["license"], "MIT");
         assert_eq!(
             ck["source"],
@@ -286,7 +287,7 @@ fn catalog_packages_match_basal_intake() {
             assert_eq!(ck["version"], "3.0.0");
             assert_eq!(
                 hex(&review.code_hash),
-                "cd9c7cac1ad7c03da44aff86253e893a4405cf0e163f2a6ed00fd39fb00b665a"
+                "006e6ea82741910fd9204f1442c457114746859788c62e7501258c248515cbdb"
             );
         }
         if !is_template {

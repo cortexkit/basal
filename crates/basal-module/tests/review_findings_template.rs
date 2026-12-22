@@ -166,9 +166,9 @@ impl Test {
         );
         basal_core::test_support::seed_stored_version(&f.module.rt, SCRIPT, MANIFEST, true)
             .unwrap();
-        let registered = f.module.rt.get_package("review-findings", 2).unwrap();
+        let registered = f.module.rt.get_package("review-findings", 3).unwrap();
         assert_eq!(registered["package"], "review-findings");
-        let stored = f.module.rt.get_package("review-findings", 2).unwrap();
+        let stored = f.module.rt.get_package("review-findings", 3).unwrap();
         assert_eq!(stored["manifest"], MANIFEST);
         assert_eq!(stored["script"], SCRIPT);
         Self { f, host }
@@ -178,7 +178,7 @@ impl Test {
         self.f.module.handle(
             &agent(OWNER),
             "flow.instantiate",
-            json!({"template":"review-findings","version":2,"params":params,"expires_in":"365d"}),
+            json!({"template":"review-findings","version":3,"params":params,"expires_in":"365d"}),
         )
     }
 

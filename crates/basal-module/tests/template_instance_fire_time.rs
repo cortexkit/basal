@@ -99,35 +99,48 @@ fn live(f: &Fixture) -> Value {
     instance
 }
 
-fn remind(f: &Fixture) -> Value {
-    basal_core::test_support::seed_stored_version(
-        &f.module.rt,
-        include_str!("../../../templates/remind-at/flow.js"),
-        include_str!("../../../templates/remind-at/manifest.json"),
-        true,
-    )
-    .unwrap();
+fn remind_at(f: &Fixture, script: &str, manifest: &str, version: u32) -> Value {
+    basal_core::test_support::seed_stored_version(&f.module.rt, script, manifest, true).unwrap();
     create(
         f,
         "remind-at",
-        6,
+        version,
         json!({"at":"2026-05-01T01:00:00Z","note":"Review the release"}),
         "1d",
     )
 }
 
+fn remind(f: &Fixture) -> Value {
+    remind_at(
+        f,
+        include_str!("../../../templates/remind-at/flow.js"),
+        include_str!("../../../templates/remind-at/manifest.json"),
+        7,
+    )
+}
+
+fn remind_v6(f: &Fixture) -> Value {
+    // These shared recordings pin the originally published reply and event bytes.
+    remind_at(
+        f,
+        include_str!("fixtures/remind-at-v6/flow.js"),
+        include_str!("fixtures/remind-at-v6/manifest.json"),
+        6,
+    )
+}
+
 #[test]
-fn fire_is_due_remind_at_v5_reply_live_and_lifecycle_events() {
+fn fire_is_due_remind_at_reply_live_and_lifecycle_events() {
     let f = setup("fire-is-due-reminder");
     let first = remind(&f);
-    assert_eq!(first["version"], 6);
+    assert_eq!(first["version"], 7);
     assert_eq!(first["fire_is_due"], true);
     assert_eq!(live(&f)["fire_is_due"], true);
     assert_eq!(
         body(&f, id(&first), 1, "flow_instance_created")["fire_is_due"],
         true
     );
-    let renewed = create(&f, "remind-at", 6, first["params"].clone(), "2d");
+    let renewed = create(&f, "remind-at", 7, first["params"].clone(), "2d");
     assert_eq!(renewed["fire_is_due"], true);
     assert_eq!(
         body(&f, id(&first), 2, "flow_instance_extended")["fire_is_due"],
@@ -164,7 +177,7 @@ fn fire_is_due_watch_file_and_older_template_default_false() {
     let file_watch = create(
         &f,
         "watch-file",
-        5,
+        6,
         json!({
             "note":"Watch for the release", "path":"~/Work/release.txt",
             "condition":"exists", "text":"", "every":"5m"
@@ -249,7 +262,7 @@ fn fire_is_due_rescheduled_uses_approved_version_then_upgrade() {
 #[test]
 fn next_fire_at_remind_at_reply_created_live_and_vectors_agree() {
     let f = setup("next-fire-reminder");
-    let reply = remind(&f);
+    let reply = remind_v6(&f);
     assert_eq!(reply["next_fire_at_ms"], T0 + 3_600_000);
     assert_eq!(reply["fire_is_due"], true);
     let created_bytes = body_bytes(&f, id(&reply), 1, "flow_instance_created");
@@ -641,7 +654,7 @@ fn next_fire_at_one_shot_consumed_or_revoked_is_null() {
                 .rt
                 .store()
                 .write(|tx| {
-                    basal_core::install::revoke(tx, id(&first), 6, "revoked", T0)?;
+                    basal_core::install::revoke(tx, id(&first), 7, "revoked", T0)?;
                     Ok(())
                 })
                 .unwrap();
@@ -649,12 +662,12 @@ fn next_fire_at_one_shot_consumed_or_revoked_is_null() {
             assert_eq!(live(&f)["next_fire_at_ms"], Value::Null);
             let renewal = f.module.handle(
                 &agent(OWNER), "flow.instantiate",
-                json!({"template":"remind-at","version":6,"params":first["params"],"expires_in":"2d"}),
+                json!({"template":"remind-at","version":7,"params":first["params"],"expires_in":"2d"}),
             );
             assert_eq!(renewal.unwrap_err().code, "version_revoked");
             assert_eq!(
                 live(&f),
-                json!({"flow_id":id(&first),"template":"remind-at","version":6,"agent_id":OWNER,
+                json!({"flow_id":id(&first),"template":"remind-at","version":7,"agent_id":OWNER,
                     "expires_at":first["expires_at"],"params":first["params"],"seq":1,
                     "next_fire_at_ms":null,"fire_is_due":true})
             );

@@ -111,7 +111,7 @@ Example values:
 
 ## `watch-github`
 
-Template version **6** asks Plexus to watch the GitHub item when the instance is
+Template version **8** asks Plexus to watch the GitHub item when the instance is
 created. If Plexus already watches the repository for that kind of item, no new
 poll is needed. Otherwise Plexus can poll a public repository for up to 30 days.
 A successful setup is silent. If setup fails, the template wakes the creating
