@@ -319,6 +319,143 @@ exec cat -- "$4"
                     self.assertEqual(failure.exception.returncode, 3)
                     self.assertEqual(list(self.built.glob("*.sha256")), [])
 
+    def write_program_bytes(self, contents):
+        path = self.source / "program"
+        path.write_bytes(contents)
+        return path
+
+    def test_build_paths_refuses_macos_runner_home(self):
+        example = "/Users/runner/.cargo/registry/src/index.crates.io-abc/tokio-1.0.0/src/lib.rs"
+        path = self.write_program_bytes(b"\0" + example.encode() + b"\0")
+        with self.assertRaises(ValueError) as failure:
+            assets.check_build_paths(path, self.root / "checkout")
+        self.assertIn("/Users/runner/", str(failure.exception))
+        self.assertIn(example, str(failure.exception))
+
+    def test_build_paths_refuses_linux_runner_home(self):
+        example = "/home/runner/work/basal/crates/basal-core/src/lib.rs"
+        path = self.write_program_bytes(b"\0" + example.encode() + b"\0")
+        with self.assertRaises(ValueError) as failure:
+            assets.check_build_paths(path, self.root / "checkout")
+        self.assertIn("/home/runner/", str(failure.exception))
+        self.assertIn(example, str(failure.exception))
+
+    def test_build_paths_refuses_windows_workspace_root_with_either_slash(self):
+        for example in (r"D:\a\basal\basal\src\main.rs", "D:/a/basal/basal/src/main.rs", r"C:\a\lib.rs"):
+            with self.subTest(example=example):
+                path = self.write_program_bytes(b"\0" + example.encode() + b"\0")
+                with self.assertRaises(ValueError) as failure:
+                    assets.check_build_paths(path, self.root / "checkout")
+                self.assertIn(example, str(failure.exception))
+
+    def test_build_paths_refuses_windows_runner_home_with_either_slash(self):
+        for example in (r"C:\Users\runner\.cargo\registry\src\lib.rs", "C:/Users/runner/.cargo/registry/src/lib.rs"):
+            with self.subTest(example=example):
+                path = self.write_program_bytes(b"\0" + example.encode() + b"\0")
+                with self.assertRaises(ValueError) as failure:
+                    assets.check_build_paths(path, self.root / "checkout")
+                self.assertIn(example, str(failure.exception))
+
+    def test_build_paths_refuses_windows_runneradmin_home_with_either_slash(self):
+        for example in (r"C:\Users\runneradmin\.cargo\registry\src\lib.rs", "D:/Users/runneradmin/.cargo/registry/src/lib.rs"):
+            with self.subTest(example=example):
+                path = self.write_program_bytes(b"\0" + example.encode() + b"\0")
+                with self.assertRaises(ValueError) as failure:
+                    assets.check_build_paths(path, self.root / "checkout")
+                self.assertIn(example, str(failure.exception))
+
+    def test_build_paths_refuses_checkout_folder_with_either_slash(self):
+        for checkout, suffix in (
+            (self.root / "checkout", "/crates/basal-core/src/lib.rs"),
+            (Path("D:/work/checkout"), r"\src\main.rs"),
+            (Path("D:/work/checkout"), "/src/main.rs"),
+        ):
+            example = f"{checkout}{suffix}"
+            with self.subTest(example=example):
+                path = self.write_program_bytes(b"\0" + example.encode() + b"\0")
+                with self.assertRaises(ValueError) as failure:
+                    assets.check_build_paths(path, checkout)
+                self.assertIn(str(checkout), str(failure.exception))
+
+    def test_build_paths_quotes_one_example_for_each_root_kind_found(self):
+        examples = (
+            "/Users/runner/.cargo/a.rs",
+            "/home/runner/work/b.rs",
+            r"D:\a\repo\c.rs",
+            r"C:\Users\runner\.cargo\d.rs",
+        )
+        path = self.write_program_bytes("\0".join(examples).encode())
+        with self.assertRaises(ValueError) as failure:
+            assets.check_build_paths(path, self.root / "checkout")
+        for example in examples:
+            self.assertIn(f'"{example}"', str(failure.exception))
+
+    def test_build_paths_allows_remapped_and_similar_prefixes(self):
+        checkout = self.root / "checkout"
+        allowed = (
+            "/cargo/registry/src/index.crates.io-abc/tokio-1.4.0/src/runtime/mod.rs",
+            "/basal/crates/basal-core/src/lib.rs",
+            "/Users/<name>/example",
+            "/Users/<name>/example/src/main.rs",
+            "/home/runnership/work/src/main.rs",
+            f"{checkout}-old/crates/basal-core/src/lib.rs",
+            f"{checkout}2/src/lib.rs",
+            f"{checkout}",
+        )
+        for example in allowed:
+            with self.subTest(example=example):
+                path = self.write_program_bytes(b"\0" + example.encode() + b"\0")
+                assets.check_build_paths(path, checkout)
+
+    @patch.object(assets, "verify_glibc")
+    def test_verify_target_refuses_build_paths_for_every_target_without_checksums(self, _verify_glibc):
+        cases = (
+            ("/Users/runner/.cargo/registry/src/lib.rs", "/Users/runner/"),
+            ("/home/runner/.cargo/registry/src/lib.rs", "/home/runner/"),
+            (r"D:\a\basal\basal\src\main.rs", "D:\\a\\"),
+            ("C:/Users/runner/.cargo/registry/src/lib.rs", "C:/Users/runner/"),
+            (r"C:\Users\runneradmin\.cargo\registry\src\lib.rs", "C:\\Users\\runneradmin\\"),
+        )
+        for index, (target, binary) in enumerate((t, b) for t in TARGETS for b in BINARIES):
+            payload, expected = cases[index % len(cases)]
+            with self.subTest(target=target, binary=binary), patch.object(assets, "probe") as probe:
+                self.source = self.root / f"source-{index}"
+                self.source.mkdir()
+                self.built = self.root / f"built-{index}"
+                for member in BINARIES:
+                    name = assets.member_name(target, member)
+                    path = self.source / name
+                    if target in WINDOWS_TARGETS:
+                        contents = bytes(pe_fixture())
+                    else:
+                        contents = b"#!/usr/bin/env python3\n"
+                    if member == binary:
+                        contents += b"\0" + payload.encode() + b"\0"
+                    path.write_bytes(contents)
+                    path.chmod(0o644 if target in WINDOWS_TARGETS else 0o755)
+                    self.pack(target, member)
+                with self.assertRaises(ValueError) as failure:
+                    assets.verify_target(self.args(target))
+                self.assertIn(expected, str(failure.exception))
+                probe.assert_not_called()
+                self.assertEqual(list(self.built.glob("*.sha256")), [])
+
+    @patch.object(assets, "verify_glibc")
+    def test_verify_target_refuses_its_own_checkout_path_in_a_program(self, _verify_glibc):
+        payload = f"{assets.CHECKOUT}/crates/basal-core/src/lib.rs"
+        for binary in BINARIES:
+            path = self.source / binary
+            path.write_text("#!/usr/bin/env python3\n")
+            if binary == "ck-basal-worker":
+                with path.open("ab") as output:
+                    output.write(f"# {payload}\n".encode())
+            path.chmod(0o755)
+            self.pack("linux-x64", binary)
+        with self.assertRaises(ValueError) as failure:
+            assets.verify_target(self.args("linux-x64"))
+        self.assertIn(str(assets.CHECKOUT), str(failure.exception))
+        self.assertEqual(list(self.built.glob("*.sha256")), [])
+
     def make_inventory(self):
         for target in TARGETS:
             for binary in BINARIES:
