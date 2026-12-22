@@ -61,7 +61,7 @@ captured reads cannot prove that a condition is met.
 ## `watch-file`
 
 Checks one canonical `path` under `~/Work`, using only `fs.stat` and `fs.read`.
-`~/Work` must exist when registering the template. Symlink escapes are refused.
+Symlink escapes are refused.
 
 | Parameter | Meaning |
 | --- | --- |

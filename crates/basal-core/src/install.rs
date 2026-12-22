@@ -1231,26 +1231,6 @@ pub(crate) fn validate_observed(
             });
         }
     }
-    if manifest.params.is_some() {
-        for (name, declaration) in
-            crate::templates::declarations(manifest).map_err(InstallError::Manifest)?
-        {
-            if let crate::templates::Parameter::Path { under }
-            | crate::templates::Parameter::Repo { under } = declaration
-            {
-                for root in under {
-                    if !basal_host::builtins::expand_home(&root).is_some_and(|path| path.exists()) {
-                        return Err(InstallError::Manifest(
-                            crate::manifest::ManifestError::TemplateBoundInvalid {
-                                field: format!("params.{name}.under"),
-                                reason: "root must exist at registration".into(),
-                            },
-                        ));
-                    }
-                }
-            }
-        }
-    }
     Ok(Validation {
         warnings,
         tool_policies,

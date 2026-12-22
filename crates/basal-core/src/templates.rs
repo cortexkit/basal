@@ -634,6 +634,18 @@ fn describe_parameters(manifest: &Manifest, decls: &BTreeMap<String, Parameter>)
         .join(", ")
 }
 
+/// A template may be installed before any of its folders exists. Then no path
+/// can meet the bound, so the refusal names the folders instead.
+fn missing_roots(bound: &Parameter) -> Option<String> {
+    let (Parameter::Path { under } | Parameter::Repo { under }) = bound else {
+        return None;
+    };
+    under
+        .iter()
+        .all(|root| basal_host::builtins::canonical_root(root).is_none())
+        .then(|| under.join(" or "))
+}
+
 fn parameter_refusal(
     manifest: &Manifest,
     decls: &BTreeMap<String, Parameter>,
@@ -662,7 +674,12 @@ fn parameter_refusal(
         ParameterProblem::OutOfBounds(bound) => (
             "param_out_of_bounds",
             Some(bound),
-            format!("parameter `{name}` does not meet the bounds for {template}."),
+            match missing_roots(bound) {
+                Some(roots) => format!(
+                    "parameter `{name}` can't be used for {template} yet: this computer has no folder {roots}."
+                ),
+                None => format!("parameter `{name}` does not meet the bounds for {template}."),
+            },
         ),
     };
     let params: Vec<_> = decls

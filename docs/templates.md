@@ -112,7 +112,9 @@ The manifest also gains a `template` object, required whenever `params` is prese
 - `max_live` (optional): 1 to 10,000. The most live instances of this template across all agents.
 - `max_lifetime`: a duration. Every instance expires, and none may outlive this.
 
-A `duration` parameter's `min` must be at least basal's minimum schedule interval (60 seconds), including a script-only duration. A template whose `min` is lower is refused at registration with `template_bound_invalid`. A duration used as `trigger.schedule.interval` must also have `max` at most `365d`, the scheduler's ceiling. A script-only duration may have a larger positive maximum. Minimums must not exceed maximums; path/repo roots must be absolute after `~` expansion and exist at registration; host, root and enum lists contain distinct entries. Host and root lists are nonempty, with at most 64 entries.
+A `duration` parameter's `min` must be at least basal's minimum schedule interval (60 seconds), including a script-only duration. A template whose `min` is lower is refused at registration with `template_bound_invalid`. A duration used as `trigger.schedule.interval` must also have `max` at most `365d`, the scheduler's ceiling. A script-only duration may have a larger positive maximum. Minimums must not exceed maximums; path/repo roots must be absolute after `~` expansion; host, root and enum lists contain distinct entries. Host and root lists are nonempty, with at most 64 entries.
+
+A path/repo root need not exist at registration: a package must install on a computer that doesn't have the folder yet. While none of a parameter's roots exists, `flow.instantiate` refuses every value with `param_out_of_bounds` and names the missing folders. Creating a folder later is enough; no new registration or approval is needed.
 
 ### Parameters only narrow
 

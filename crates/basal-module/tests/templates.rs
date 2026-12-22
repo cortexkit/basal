@@ -1118,21 +1118,33 @@ fn path_and_repo_values_resolve_symlinks_and_future_ancestors_before_bounds() {
 }
 
 #[test]
-fn parameter_roots_must_exist_at_registration() {
-    let f = setup("template-root-exists", false);
+fn a_parameter_root_may_appear_after_registration() {
+    let f = setup("template-root-later", false);
+    let root = f.dir.join("projects");
     let mut m = manifest();
-    m["params"] = json!({"path":{"type":"path","under":[f.dir.join("absent")]}});
+    m["params"] = json!({"path":{"type":"path","under":[root]}});
     m["fs"] = json!({"read":["$params.path"]});
-    let e = f
-        .module
-        .handle(
-            &Caller::Operator,
-            "package.register",
-            json!({"script":"return 1;","manifest":m.to_string()}),
-        )
-        .unwrap_err();
-    assert_eq!(e.code, "template_bound_invalid");
-    assert_eq!(e.detail.unwrap()["field"], "params.path.under");
+    register(&f, &m, "return 1;");
+    let file = root.join("notes.txt");
+    let refused = create(&f, OWNER, json!({"path":file}), 1, "1h").unwrap_err();
+    assert_eq!(refused.code, "param_out_of_bounds");
+    assert!(
+        refused
+            .message
+            .contains(&format!("this computer has no folder {}", root.display())),
+        "{}",
+        refused.message
+    );
+
+    std::fs::create_dir(&root).unwrap();
+    create(&f, OWNER, json!({"path":file}), 1, "1h").unwrap();
+    let outside = create(&f, OWNER, json!({"path":f.dir.join("other.txt")}), 1, "1h").unwrap_err();
+    assert_eq!(outside.code, "param_out_of_bounds");
+    assert!(
+        !outside.message.contains("no folder"),
+        "{}",
+        outside.message
+    );
 }
 
 #[test]

@@ -27,29 +27,6 @@ impl Drop for Scratch {
     }
 }
 
-struct WorkRoot(Option<PathBuf>);
-
-impl WorkRoot {
-    fn new() -> Self {
-        // Intake requires the watch templates' declared path and repo root to exist.
-        let path = basal_host::builtins::expand_home("~/Work").unwrap();
-        match fs::create_dir(&path) {
-            Ok(()) => Self(Some(path)),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Self(None),
-            Err(error) => panic!("create {}: {error}", path.display()),
-        }
-    }
-}
-
-impl Drop for WorkRoot {
-    fn drop(&mut self) {
-        if let Some(path) = &self.0 {
-            // Never remove any files another process placed in the directory.
-            let _ = fs::remove_dir(path);
-        }
-    }
-}
-
 fn mock_catalog() -> MockCatalog {
     let catalog = MockCatalog::new();
     catalog.set_flow_capable("prefrontal", true);
@@ -133,7 +110,6 @@ fn mock_catalog() -> MockCatalog {
 #[test]
 fn catalog_packages_match_basal_intake() {
     let scratch = Scratch(timestamp_scratch("catalog-packages", "intake"));
-    let _work_root = WorkRoot::new();
     let out = scratch.0.join("out");
     let again = scratch.0.join("again");
     let patched = scratch.0.join("patched");
