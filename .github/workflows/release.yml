@@ -175,7 +175,7 @@ jobs:
       # Use the active build toolchain and Cargo defaults. The glibc suffix
       # lets the action identify which startup code Zig links into Linux builds.
       - name: Generate ck-basal third-party notices
-        uses: &third-party-notices cortexkit/commons/.github/actions/third-party-notices@f2b7e501a87a7f6d119086b331c7743406807ded
+        uses: &third-party-notices cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
         with:
           manifest-paths: crates/basal-module/Cargo.toml
           target: ${{ env.NOTICES_RUST_TARGET }}
