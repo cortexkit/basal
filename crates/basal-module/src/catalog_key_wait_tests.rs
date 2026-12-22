@@ -3,6 +3,29 @@ use super::*;
 const VECTORS: &str = "flows-phone-v1-key-wait-pretag";
 const CONNECT_VECTORS: &str = "flows-phone-v1-connect-needed-pretag";
 const SECOND_REF: &str = "00000000000000000000000000000042";
+const BOUND_PHONE: &str =
+    include_str!("../../../test-vectors/vault-connect-ref-bound-v1-pretag/phone.json");
+
+#[test]
+fn vault_connect_ref_bound_recording_checksums() {
+    const SUMS: &str =
+        include_str!("../../../test-vectors/vault-connect-ref-bound-v1-pretag/SHA256SUMS");
+    let readme = include_str!("../../../test-vectors/vault-connect-ref-bound-v1-pretag/README.md");
+    let desktop =
+        include_str!("../../../test-vectors/vault-connect-ref-bound-v1-pretag/desktop.json");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(SUMS)),
+        "4c8a6df639f9d9129dbb13561b4c20816efc543faa40f5916adf76df0030ca10"
+    );
+    let expected: String = [
+        ("README.md", readme),
+        ("desktop.json", desktop),
+        ("phone.json", BOUND_PHONE),
+    ]
+    .map(|(name, contents)| format!("{:x}  {name}\n", Sha256::digest(contents)))
+    .concat();
+    assert_eq!(SUMS, expected);
+}
 
 fn fixture() -> (Fixture, Arc<CardPeer>, Arc<CoreConsent>) {
     let f = Fixture::new();
@@ -11,21 +34,28 @@ fn fixture() -> (Fixture, Arc<CardPeer>, Arc<CoreConsent>) {
     peer.fleet_install_status = true;
     let peer = Arc::new(peer);
     let consent = Arc::new(CoreConsent::new(peer.clone()));
-    let vault = Arc::new(basal_host::routing::ModuleOpsHost::new(
-        peer.clone(),
-        Arc::new(basal_host::subc_catalog::SubcCatalog::new(peer.clone())),
-    ));
-    let f = reopen(f, consent.clone(), vault, false);
+    let f = reopen(f, consent.clone(), Arc::new(vault_host(&peer)), false);
     (f, peer, consent)
 }
 
+fn vault_host(peer: &Arc<CardPeer>) -> basal_host::routing::ModuleOpsHost {
+    basal_host::routing::ModuleOpsHost::new(
+        peer.clone(),
+        Arc::new(basal_host::subc_catalog::SubcCatalog::new(peer.clone())),
+    )
+}
+
 fn publish(f: &Fixture, version: u32) {
+    publish_with_ref(f, version, &format!("{version:032}"));
+}
+
+fn publish_with_ref(f: &Fixture, version: u32, connect_ref: &str) {
     let mut manifest = bound_manifest(version);
     manifest["changes"] = json!("Connect to the configured provider.");
     manifest["net"] = json!({"fetch":[{"host":"api.openai.com","methods":["GET"]}]});
     manifest["secrets"] = json!([{"provider":"openai","target":{"scheme":"https","host":"api.openai.com","path":"/apps"},"methods":["GET"]}]);
     let mut entry = f.version(NAME, &format!("{version}.0.0"), manifest, "return 1;");
-    entry["connect_ref"] = json!(format!("{version:032}"));
+    entry["connect_ref"] = json!(connect_ref);
     f.generation(i64::from(version), vec![entry]);
     f.apply().unwrap();
 }
@@ -39,10 +69,7 @@ fn poll(f: &Fixture, peer: &CardPeer, state: &str) {
 }
 
 fn poll_items(f: &Fixture, peer: &CardPeer, items: Value) {
-    peer.install_status_replies
-        .lock()
-        .unwrap()
-        .push_back(json!({"items":items}));
+    peer.queue_install_status(None, json!({"items":items}));
     f.module.rt.poll_flow_install_keys().unwrap();
     assert!(peer.install_status_replies.lock().unwrap().is_empty());
 }
@@ -151,6 +178,154 @@ fn assert_no_projected_actions(f: &Fixture, flow: &Value) {
         );
         assert_eq!(count(&f.module, "flows"), 0, "{method} created a flow");
     }
+}
+
+#[test]
+fn vault_connect_ref_bound_phone_replays_two_install_attempts() {
+    let recording: Value = serde_json::from_str(BOUND_PHONE).unwrap();
+    let steps = recording["steps"].as_array().unwrap();
+    let status_steps: Vec<_> = steps
+        .iter()
+        .filter(|step| step["method"] == "secret.flow_install_status")
+        .collect();
+    let [ended, unbound, granted, still_ended] = status_steps.as_slice() else {
+        panic!("expected four recorded status reads");
+    };
+    let request = &steps
+        .iter()
+        .find(|step| step["method"] == "secret.request_flow_approval")
+        .unwrap()["params"];
+    assert_eq!(ended["params"], still_ended["params"]);
+    assert_eq!(unbound["params"], granted["params"]);
+    assert_ne!(
+        ended["params"]["flow_install_id"],
+        request["flow"]["install_id"]
+    );
+    assert_eq!(
+        unbound["params"]["flow_install_id"],
+        request["flow"]["install_id"]
+    );
+
+    let version = serde_json::from_value::<u32>(request["flow"]["version"].clone()).unwrap();
+    let reference = request["connect_ref"].as_str().unwrap();
+    let name = request["name"].as_str().unwrap();
+    let (f, peer, consent) = fixture();
+    publish_with_ref(&f, version, reference);
+    let approve_attempt = |number: usize| {
+        let pending = ensure(&f.module, ensure_params(i64::try_from(number).unwrap())).unwrap();
+        assert_eq!(pending["state"], "pending", "attempt {number}");
+        let card = filed(&f.module, &pending).to_owned();
+        let identity = {
+            let asks = peer.vault.lock().unwrap();
+            let ask = &asks[number - 1];
+            assert_eq!(ask["connect_ref"], reference);
+            assert_eq!(ask["flow"]["version"], version);
+            assert_eq!(ask["flow"]["install_id"], read_state(&f.module, &card).1);
+            Identity {
+                flow_install_id: ask["flow"]["install_id"].as_str().unwrap().into(),
+                flow_version: version,
+                flow_code_hash: ask["flow"]["code_hash"].as_str().unwrap().into(),
+            }
+        };
+        // The recording names the connection openai-second, but Basal names
+        // provider keys after their providers. Seed the filed key name to replay
+        // the status replies, not the recorded approval request.
+        let seeded = f.module.rt.store().write(|tx| {
+            Ok(tx.execute(
+                "UPDATE catalog_copy_cards SET statements=json_set(statements,'$[0].fleet_key.name',?2)
+                 WHERE card_id=?1 AND state='pending' AND json_array_length(statements)=1",
+                rusqlite::params![card, name],
+            )?)
+        }).unwrap();
+        assert_eq!(seeded, 1, "attempt {number} has one filed fleet statement");
+        peer.answer(number, Some("approve"));
+        consent.poll_once().unwrap();
+        (pending["flow_id"].clone(), card, identity)
+    };
+
+    // The test catalog mints its own install IDs and code hashes. Match each
+    // queued reply to that attempt's actual request without changing its body.
+    let queue = |step: &Value, install: &Identity| {
+        assert_eq!(step["params"]["flow_version"], install.flow_version);
+        assert_eq!(step["reply"]["frame"], "Response");
+        peer.queue_install_status(
+            Some(install.clone()),
+            step["reply"]["body"]["result"].clone(),
+        );
+    };
+    let poll = |step: &Value, install: &Identity| {
+        queue(step, install);
+        f.module.rt.poll_flow_install_keys().unwrap();
+        assert!(peer.install_status_replies.lock().unwrap().is_empty());
+    };
+
+    let (flow, first_card, first_install) = approve_attempt(1);
+    let install_status = || {
+        f.module
+            .handle(
+                &Caller::Operator,
+                "flow.install_status",
+                json!({"flow_id":flow,"version":version}),
+            )
+            .unwrap()
+    };
+    poll(ended, &first_install);
+    let declined = install_status();
+    assert_eq!(declined["state"], "declined", "attempt 1 after key removal");
+    assert_eq!(declined["reason"], "keys_ended");
+
+    let (retry_flow, second_card, second_install) = approve_attempt(2);
+    assert_eq!(flow, retry_flow);
+    assert_ne!(
+        first_install.flow_install_id,
+        second_install.flow_install_id
+    );
+    poll(unbound, &second_install);
+    assert_eq!(
+        install_status()["state"],
+        "pending",
+        "attempt 2 before the new key"
+    );
+    let waiting = panel(&f);
+    assert_eq!(row(&waiting)["waiting_on"], "keys");
+    assert_eq!(
+        row(&waiting)["connect_needed"],
+        json!([{
+            "name": name, "provider": request["provider"], "connect_ref": reference,
+            "vault": "fed-computer:00000000000000000000000000000011",
+            "install": second_install, "expires_at_ms": 120000,
+        }])
+    );
+
+    f.module.rt.config().clock.advance(1000);
+    poll(granted, &second_install);
+    assert_eq!(
+        read_state(&f.module, &second_card).0,
+        "approved",
+        "attempt 2 after the new key"
+    );
+    let active = panel(&f);
+    assert_eq!(row(&active)["state"], "enabled");
+    assert!(row(&active).get("connect_needed").is_none());
+
+    // The ended wait is terminal, so only a direct vault read consumes the
+    // last recorded reply; the first card must still be declined in Basal.
+    queue(still_ended, &first_install);
+    let status =
+        basal_host::Host::flow_install_key_status(&vault_host(&peer), &first_install).unwrap();
+    assert_eq!(
+        serde_json::to_value(status).unwrap(),
+        still_ended["reply"]["body"]["result"]["items"]
+    );
+    let details = view(&f, "flow.details", json!({"flow_id":flow}));
+    let first = details["response"]["result"]["installs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|install| install["approval"]["card_id"] == first_card)
+        .expect("attempt 1 remains in the install history");
+    assert_eq!(first["state"], "declined");
+    assert_eq!(first["reason"], "keys_ended");
 }
 
 #[test]
