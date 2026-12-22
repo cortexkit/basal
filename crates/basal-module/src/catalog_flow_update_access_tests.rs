@@ -63,11 +63,44 @@ fn record_pair(name: &str, package: &str, fixture: &Fixture, before: Value, afte
 
 #[test]
 fn board_tidy_v10_update_needs_no_new_access() {
-    const V9: &str = include_str!("../tests/fixtures/board-tidy-v9/manifest.json");
-    const V9_SCRIPT: &str = include_str!("../tests/fixtures/board-tidy-v9/flow.js");
-    const V10: &str = include_str!("../../../templates/board-tidy/manifest.json");
-    const V10_SCRIPT: &str = include_str!("../../../templates/board-tidy/flow.js");
+    check_board_tidy_update(
+        (
+            "9.0.0",
+            9,
+            include_str!("../tests/fixtures/board-tidy-v9/manifest.json"),
+            include_str!("../tests/fixtures/board-tidy-v9/flow.js"),
+        ),
+        BOARD_TIDY_V10,
+        &["version", "explanation", "changes"],
+    );
+}
 
+const BOARD_TIDY_V10: (&str, u32, &str, &str) = (
+    "9.0.1",
+    10,
+    include_str!("../tests/fixtures/board-tidy-v10/manifest.json"),
+    include_str!("../tests/fixtures/board-tidy-v10/flow.js"),
+);
+
+#[test]
+fn board_tidy_v11_update_needs_no_new_access() {
+    check_board_tidy_update(
+        BOARD_TIDY_V10,
+        (
+            "9.0.2",
+            11,
+            include_str!("../../../templates/board-tidy/manifest.json"),
+            include_str!("../../../templates/board-tidy/flow.js"),
+        ),
+        &["version", "title", "purpose", "explanation", "changes"],
+    );
+}
+
+fn check_board_tidy_update(
+    (before_semver, before_version, before_manifest, before_script): (&str, u32, &str, &str),
+    (after_semver, after_version, after_manifest, after_script): (&str, u32, &str, &str),
+    changed_fields: &[&str],
+) {
     let fixture = Fixture::new();
     fixture.catalog.mock.set_flow_capable("prefrontal", true);
     for op in ["board.read", "board.waits_on_me", "work.unsettled"] {
@@ -81,18 +114,23 @@ fn board_tidy_v10_update_needs_no_new_access() {
             },
         );
     }
-    let mut before: Value = serde_json::from_str(V9).unwrap();
-    let mut after: Value = serde_json::from_str(V10).unwrap();
-    assert_eq!(before["version"], 9);
-    assert_eq!(after["version"], 10);
+    let mut before: Value = serde_json::from_str(before_manifest).unwrap();
+    let mut after: Value = serde_json::from_str(after_manifest).unwrap();
+    assert_eq!(before["version"], before_version);
+    assert_eq!(after["version"], after_version);
     let package = |semver: &str, flow: &Value, script: &str| {
         let mut flow = flow.clone();
         flow["id"] = json!(wire::map_name(BOARD_TIDY).unwrap());
         let manifest = release_json(flow);
-        if semver == "9.0.0" {
+        let published_hash = match semver {
+            "9.0.0" => Some("8c14164295a2234b52d27ea9462e6c3e936de1b4d3f7bf6cb3422748f3d9483d"),
+            "9.0.1" => Some("f113d5477d6a814554c78f90a72a779d2da44486e76f281688bf634f948b562f"),
+            _ => None,
+        };
+        if let Some(published_hash) = published_hash {
             assert_eq!(
                 basal_core::ids::hex(&basal_core::ids::code_hash(script, &manifest)),
-                "8c14164295a2234b52d27ea9462e6c3e936de1b4d3f7bf6cb3422748f3d9483d"
+                published_hash
             );
         }
         let envelope = release_json(json!({
@@ -106,22 +144,25 @@ fn board_tidy_v10_update_needs_no_new_access() {
         ]);
         fixture.add_archive(BOARD_TIDY, semver, &envelope, archive)
     };
-    install_versions(&fixture, vec![package("9.0.0", &before, V9_SCRIPT)]);
-    let reply = check_compact_v2(&fixture, &[package("9.0.1", &after, V10_SCRIPT)]);
+    install_versions(
+        &fixture,
+        vec![package(before_semver, &before, before_script)],
+    );
+    let reply = check_compact_v2(&fixture, &[package(after_semver, &after, after_script)]);
     assert_eq!(reply["ok"], true, "{reply}");
     let facts = &reply["card_facts"][BOARD_TIDY];
-    assert_eq!(facts["version"], 10);
+    assert_eq!(facts["version"], after_version);
     assert_eq!(
         facts["update"],
         json!({"wider":false,"growth":[],"clears_values":false})
     );
     let flow = &reply["flows"][0];
     assert_eq!(flow["name"], BOARD_TIDY);
-    assert_eq!(flow["version"], "9.0.1");
-    assert_eq!(flow["flow"]["update"]["from_version"], 9);
+    assert_eq!(flow["version"], after_semver);
+    assert_eq!(flow["flow"]["update"]["from_version"], before_version);
     assert_eq!(flow["asks"], false);
 
-    for field in ["version", "explanation", "changes"] {
+    for &field in changed_fields {
         let old = before.as_object_mut().unwrap().remove(field).unwrap();
         let new = after.as_object_mut().unwrap().remove(field).unwrap();
         assert_ne!(old, new, "{field}");
