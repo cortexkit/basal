@@ -101,10 +101,11 @@ add_mapping() {
 add_mapping "$(pwd -P)" /basal
 add_mapping "${CARGO_HOME:-${HOME:?HOME or CARGO_HOME is required}/.cargo}" /cargo
 add_mapping "$(rustc --print sysroot | tr -d '\r')/lib/rustlib/src/rust/library" /rust/library
-# Build servers can place Cargo's build directory (and so C OUT_DIR copies of
-# sources such as QuickJS's) outside both the checkout and Cargo home. Cargo
-# expands placeholders such as {workspace-path-hash} inside CARGO_BUILD_BUILD_DIR
-# itself, so remap the prefix before the first '{'. GitHub's release runners leave
+# Build servers can place Cargo's build directory outside both the checkout and
+# Cargo home. Build scripts copy C sources into that directory (for QuickJS, for
+# example), and C compilers record those paths in __FILE__ strings. Cargo expands
+# placeholders such as {workspace-path-hash} in CARGO_BUILD_BUILD_DIR itself, so
+# remap the prefix before the first '{'. GitHub's release runners leave
 # CARGO_BUILD_BUILD_DIR unset and use the three rules above.
 if [ -n "${CARGO_BUILD_BUILD_DIR:-}" ]; then
   build_dir_prefix="${CARGO_BUILD_BUILD_DIR%%\{*}"
