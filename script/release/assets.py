@@ -24,6 +24,16 @@ VC_RUNTIME_PREFIXES = ("vcruntime", "msvcp", "concrt", "vcomp", "vccorlib")
 MODULE_PAGE = Path(__file__).resolve().parents[2] / "docs" / "module" / "basal.md"
 MODULE_PAGE_ASSET = "module-basal.md"
 SCHEMA = Path(__file__).resolve().parents[2] / "crates/basal-core/src/run_cutover/schema.rs"
+CHECKOUT = Path(__file__).resolve().parents[2]
+# Trailing separators keep /home/runnership and similarly prefixed sibling folders
+# out of these roots; the checkout root adds its own separator below.
+BUILD_PATH_ROOTS = (
+    ("/Users/runner/", (re.compile(rb"/Users/runner/"),)),
+    ("/home/runner/", (re.compile(rb"/home/runner/"),)),
+    ("Windows workspace <drive>:\\a\\", (re.compile(rb"[A-Za-z]:[\\/]a[\\/]"),)),
+    ("Windows home <drive>:\\Users\\runner\\", (re.compile(rb"[A-Za-z]:[\\/]Users[\\/]runner[\\/]"),)),
+    ("Windows home <drive>:\\Users\\runneradmin\\", (re.compile(rb"[A-Za-z]:[\\/]Users[\\/]runneradmin[\\/]"),)),
+)
 
 
 def archive_path(directory, target, binary):
@@ -213,6 +223,35 @@ def verify_windows_crt(executable, label):
     print(f"{label}: no Visual C++ runtime DLL imports")
 
 
+def build_path_example(data, start):
+    end = start
+    limit = min(len(data), start + 160)
+    while end < limit and 32 <= data[end] < 127:
+        end += 1
+    return data[start:end].decode("ascii", errors="replace")
+
+
+def check_build_paths(executable, checkout):
+    """Refuse an unpacked program that still names build-machine paths."""
+    data = Path(executable).read_bytes()
+    roots = list(BUILD_PATH_ROOTS)
+    folder = os.fspath(checkout).rstrip("/\\")
+    if folder:
+        checkout_patterns = (
+            re.compile(re.escape(folder.replace("\\", "/").encode("utf-8")) + rb"/"),
+            re.compile(re.escape(folder.replace("/", "\\").encode("utf-8")) + rb"\\"),
+        )
+        roots.append((f"checkout {folder}", checkout_patterns))
+    found = []
+    for label, patterns in roots:
+        matches = [m for m in (pattern.search(data) for pattern in patterns) if m is not None]
+        if matches:
+            first = min(matches, key=lambda m: m.start())
+            found.append(f'{label}: "{build_path_example(data, first.start())}"')
+    if found:
+        raise ValueError(f"{executable}: build machine paths found: " + "; ".join(found))
+
+
 def verify_target(args):
     validate_revision(args.revision)
     with tempfile.TemporaryDirectory() as scratch:
@@ -227,6 +266,7 @@ def verify_target(args):
                 executable = Path(scratch) / f"ckdev-{member.filename.removeprefix('ck-')}"
                 with archive.open(member) as source, executable.open("xb") as destination:
                     shutil.copyfileobj(source, destination)
+                check_build_paths(executable, CHECKOUT)
                 if args.target.startswith("linux-"):
                     verify_glibc(executable, path)
                 elif args.target.startswith("windows-"):

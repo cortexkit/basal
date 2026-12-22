@@ -14,6 +14,29 @@ HOME_PATHS = (
 )
 # Add only fixtures that genuinely need an absolute home path; keep empty otherwise.
 ALLOWLIST = frozenset()
+# Release path verification names the GitHub runner account literally, and its
+# tests plant that account's roots plus the runnership prefix boundary case.
+# Only these exact literal prefixes are allowed there; any other user is refused.
+RUNNER_PREFIX_FILES = {
+    "script/release/assets.py": frozenset({"macos_runner", "linux_runner", "win_runner"}),
+    "script/tests/release_assets.py": frozenset({
+        "macos_runner", "linux_runner", "win_runner", "win_runneradmin", "runnership",
+    }),
+}
+
+
+def allowed_runner_prefix(kind, matched):
+    if kind == "macos_runner":
+        return matched == "/" + "Users" + "/runner/"
+    if kind == "linux_runner":
+        return matched == "/" + "home" + "/runner/"
+    if kind == "runnership":
+        return matched == "/" + "home" + "/runnership/"
+    if kind == "win_runneradmin":
+        return matched == "/" + "Users" + "/runneradmin/" or (
+            re.fullmatch(r"[A-Za-z]:\\Users\\runneradmin\\", matched, re.IGNORECASE) is not None
+        )
+    return re.fullmatch(r"[A-Za-z]:\\Users\\runner\\", matched, re.IGNORECASE) is not None
 
 
 def tracked_files(root):
@@ -39,9 +62,11 @@ def text_contents(path):
         return None
 
 
-def violations(text):
+def violations(text, allowed_prefixes=frozenset()):
     for pattern in HOME_PATHS:
         for match in pattern.finditer(text):
+            if any(allowed_runner_prefix(kind, match.group(0)) for kind in allowed_prefixes):
+                continue
             yield text.count("\n", 0, match.start()) + 1
 
 
@@ -68,7 +93,7 @@ def main():
         if text is None:
             continue
         checked += 1
-        for line in violations(text):
+        for line in violations(text, allowed_prefixes=RUNNER_PREFIX_FILES.get(relative, frozenset())):
             failures += 1
             print(f"{relative}:{line}: absolute home path is not allowed", file=sys.stderr)
 

@@ -35,6 +35,113 @@ case "${1:-}" in
   *) die "unsupported Linux release target: $1" ;;
 esac
 
+# Keep build-machine folder names out of panic locations and C metadata. Remapped
+# Rust paths stay useful in backtraces (/cargo/registry/src/.../tokio-.../src/...).
+# CARGO_ENCODED_RUSTFLAGS separates arguments with \x1f and replaces both
+# RUSTFLAGS and target rustflags from .cargo/config.toml, so fold existing flags
+# in first and keep Windows' static CRT flag explicitly below. CFLAGS/CXXFLAGS are
+# appended to, not replaced, by the cc crate.
+unit_separator=$(printf '\037')
+tab=$(printf '\t')
+encoded_rustflags="${CARGO_ENCODED_RUSTFLAGS:-}"
+if [ -z "$encoded_rustflags" ] && [ -n "${RUSTFLAGS:-}" ]; then
+  encoded_rustflags=""
+  # Intentional word splitting: RUSTFLAGS holds space-separated flags. Disable
+  # globbing so a * in a flag is not expanded against checkout files.
+  set -f
+  # shellcheck disable=SC2086
+  for flag in $RUSTFLAGS; do
+    if [ -n "$encoded_rustflags" ]; then
+      encoded_rustflags="$encoded_rustflags$unit_separator$flag"
+    else
+      encoded_rustflags="$flag"
+    fi
+  done
+  set +f
+fi
+
+append_encoded_rustflag() {
+  if [ -n "$encoded_rustflags" ]; then
+    encoded_rustflags="$encoded_rustflags$unit_separator$1"
+  else
+    encoded_rustflags="$1"
+  fi
+}
+
+strip_trailing_slashes() {
+  local value="$1"
+  while [ "$value" != "/" ] && [ "${value%/}" != "$value" ]; do
+    value="${value%/}"
+  done
+  printf '%s' "$value"
+}
+
+# Each mapping line is <folder><TAB><name>. Keep Cargo's folder even when it does
+# not exist yet (a fresh runner creates it on the first download), plus its
+# symlink-resolved spelling when the folder exists.
+mappings=""
+add_mapping() {
+  local folder name resolved
+  folder=$(strip_trailing_slashes "$1")
+  name="$2"
+  mappings="$mappings$folder$tab$name
+"
+  if [ -d "$folder" ]; then
+    resolved=$(cd "$folder" 2>/dev/null && pwd -P) || resolved=""
+    if [ -n "$resolved" ]; then
+      resolved=$(strip_trailing_slashes "$resolved")
+      if [ "$resolved" != "$folder" ]; then
+        mappings="$mappings$resolved$tab$name
+"
+      fi
+    fi
+  fi
+}
+
+add_mapping "$(pwd -P)" /basal
+add_mapping "${CARGO_HOME:-${HOME:?HOME or CARGO_HOME is required}/.cargo}" /cargo
+add_mapping "$(rustc --print sysroot | tr -d '\r')/lib/rustlib/src/rust/library" /rust/library
+
+new_cflags="${CFLAGS:-}"
+new_cxxflags="${CXXFLAGS:-}"
+append_c_flag() {
+  new_cflags="${new_cflags:+$new_cflags }$1"
+  new_cxxflags="${new_cxxflags:+$new_cxxflags }$1"
+}
+
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    # MSVC and cargo can both spell Windows paths with forward or backslashes.
+    # cl.exe uses /pathmap where gcc and clang use -ffile-prefix-map.
+    while IFS="$tab" read -r folder name; do
+      [ -n "$folder" ] || continue
+      forward=$(cygpath -am "$folder" | tr -d '\r')
+      forward=$(strip_trailing_slashes "$forward")
+      backward="${forward//\//\\}"
+      append_encoded_rustflag "--remap-path-prefix=$forward=$name"
+      append_encoded_rustflag "--remap-path-prefix=$backward=$name"
+      append_c_flag "/pathmap:$forward=$name"
+      append_c_flag "/pathmap:$backward=$name"
+    done <<< "$mappings"
+    # Encoded flags replace target rustflags from .cargo/config.toml, which
+    # sets static CRT for the MSVC targets.
+    append_encoded_rustflag "-C"
+    append_encoded_rustflag "target-feature=+crt-static"
+    # Stop MSYS from rewriting these values as POSIX paths before cargo sees them.
+    export MSYS2_ENV_CONV_EXCL="${MSYS2_ENV_CONV_EXCL:+$MSYS2_ENV_CONV_EXCL;}CARGO_ENCODED_RUSTFLAGS;CFLAGS;CXXFLAGS"
+    ;;
+  *)
+    while IFS="$tab" read -r folder name; do
+      [ -n "$folder" ] || continue
+      append_encoded_rustflag "--remap-path-prefix=$folder=$name"
+      append_c_flag "-ffile-prefix-map=$folder=$name"
+    done <<< "$mappings"
+    ;;
+esac
+export CARGO_ENCODED_RUSTFLAGS="$encoded_rustflags"
+export CFLAGS="$new_cflags"
+export CXXFLAGS="$new_cxxflags"
+
 echo "building at $REV"
 CK_BUILD_GIT_SHA="$REV" CK_BUILD_GIT_DIRTY=false CARGO_TARGET_DIR=target cargo "${build[@]}" \
   -p basal-module --bin ck-basal -p basal-worker --bin ck-basal-worker
