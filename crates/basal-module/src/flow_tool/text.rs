@@ -525,6 +525,10 @@ pub(super) fn summary(action: &str, result: &Value, list_text: &FlowListText) ->
     if lines.is_empty() {
         lines.push("No flows.".into());
     }
+    if !list_text.templates.is_empty() {
+        lines.push("Templates you can instantiate, with their params:".into());
+        lines.extend(list_text.templates.iter().map(|line| format!("- {line}")));
+    }
     lines.join("\n")
 }
 

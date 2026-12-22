@@ -20,7 +20,7 @@ use crate::{caller::Caller, module::Module, ops::FlowListText, tool::Context};
 
 mod text;
 
-pub const DESCRIPTION: &str = "Manage your own flows; installs need operator approval before running.\ninstall: read script_path and manifest_path from your files and submit the exact bytes for approval, with a capture dry run.\ndry_run: preview flow_id with optional version and window (for example 6h) or a sample trigger; no live effects.\ndisable: stop flow_id, with an optional reason.\nenable: resume flow_id if you disabled it yourself.\nlist: show your flows, optionally filtered by flow_ids.\ninstantiate: create or extend a bounded template with params and expires_in; version is optional and defaults to the newest approved.\nend: end your template instance by flow_id.\nevents: discover declared events, optionally filtered by module.";
+pub const DESCRIPTION: &str = "Manage your own flows; installs need operator approval before running.\ninstall: read script_path and manifest_path from your files and submit the exact bytes for approval, with a capture dry run.\ndry_run: preview flow_id with optional version and window (for example 6h) or a sample trigger; no live effects.\ndisable: stop flow_id, with an optional reason.\nenable: resume flow_id if you disabled it yourself.\nlist: show your flows, optionally filtered by flow_ids, and the templates you can instantiate with their params.\ninstantiate: start a ready-made flow from a template. params needs every param that has no default; expires_in (such as 2d) must reach past the time it waits for. Reminder: template \"cortexkit--flow-remind-at\", params {\"at\":\"2026-11-26T16:30:00Z\",\"note\":\"…\"}. For other templates, see list. version defaults to the newest approved.\nend: end your template instance by flow_id.\nevents: discover declared events, optionally filtered by module.";
 
 const FILE_READ_EXCERPT_BYTES: usize = 200;
 
@@ -465,6 +465,29 @@ mod tests {
         BindIdentity,
         scope::{ScopeAttributes, ScopeStamp},
     };
+
+    // The description is where a Fonso learns a reminder's params before its
+    // first call, so it must name exactly those the published template takes.
+    #[test]
+    fn the_description_names_every_param_of_a_reminder() {
+        let manifest: Value =
+            serde_json::from_str(include_str!("../../../templates/remind-at/manifest.json"))
+                .unwrap();
+        let start = DESCRIPTION.split_once("params {").unwrap().1;
+        let example = format!("{{{}}}", start.split_once('}').unwrap().0);
+        let example: Value = serde_json::from_str(&example).unwrap();
+        let names = |value: &Value| {
+            value
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&example), names(&manifest["params"]));
+        let id = basal_host::catalog_consumer::map_name("@cortexkit/flow-remind-at").unwrap();
+        assert!(DESCRIPTION.contains(&format!("template \"{id}\"")));
+    }
 
     #[test]
     fn file_read_excerpt_escapes_binary_bytes() {

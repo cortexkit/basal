@@ -626,7 +626,12 @@ fn parameter_rows<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Value>, 
     d.deserialize_map(Parameters)
 }
 
-fn templates(c: &rusqlite::Connection, now: i64) -> basal_core::Result<Vec<Value>> {
+/// The newest usable version of each template: its name, version, manifest
+/// text and number of live copies.
+fn available_templates(
+    c: &rusqlite::Connection,
+    now: i64,
+) -> basal_core::Result<Vec<(String, u32, String, i64)>> {
     let mut statement = c.prepare(
         "WITH newest AS (
             SELECT a.package, MAX(a.version) AS version FROM package_approvals a
@@ -648,16 +653,35 @@ fn templates(c: &rusqlite::Connection, now: i64) -> basal_core::Result<Vec<Value
          SELECT package,version,manifest,COALESCE(live.copies,0) FROM available
          LEFT JOIN live USING(package) ORDER BY package",
     )?;
+    let rows = statement.query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// One line for each template an agent can start, with the settings it takes.
+pub(super) fn startable_templates(
+    c: &rusqlite::Connection,
+    now: i64,
+) -> basal_core::Result<Vec<String>> {
+    let mut lines = Vec::new();
+    for (name, _, text, _) in available_templates(c, now)? {
+        let manifest =
+            Manifest::parse_stored(&text).map_err(|e| CoreError::Corrupt(e.to_string()))?;
+        if !basal_core::templates::agent_instantiable(&manifest) {
+            continue;
+        }
+        let settings = basal_core::templates::parameter_list(&manifest)
+            .map_err(|e| CoreError::Corrupt(e.to_string()))?;
+        lines.push(format!("{name}: {settings}"));
+    }
+    Ok(lines)
+}
+
+fn templates(c: &rusqlite::Connection, now: i64) -> basal_core::Result<Vec<Value>> {
     let mut personas = c.prepare(
         "SELECT persona_id,title FROM package_personas WHERE package=?1 AND version=?2 ORDER BY persona_id",
     )?;
-    let mut rows = statement.query([now])?;
     let mut templates = Vec::new();
-    while let Some(row) = rows.next()? {
-        let name: String = row.get(0)?;
-        let version: u32 = row.get(1)?;
-        let text: String = row.get(2)?;
-        let copies: i64 = row.get(3)?;
+    for (name, version, text, copies) in available_templates(c, now)? {
         let manifest =
             Manifest::parse_stored(&text).map_err(|e| CoreError::Corrupt(e.to_string()))?;
         let listing: TemplateListing =

@@ -86,6 +86,7 @@ mod phone_flows;
 pub(crate) struct FlowListText {
     pub(crate) hidden: HashSet<String>,
     pub(crate) names: BTreeMap<String, String>,
+    pub(crate) templates: Vec<String>,
 }
 
 #[path = "attribution.rs"]
@@ -2700,6 +2701,8 @@ impl Module {
         // List keeps a small row projection. Copy log-backed reconciliation
         // status before opening SQLite; the runtime reads each run under its
         // mutex, which must be acquired before the database connection.
+        let show_templates =
+            tool_text && p.flow_ids.is_none() && matches!(caller, Caller::Agent { .. });
         let ids = p.flow_ids.map(|ids| serde_json::json!(ids).to_string());
         let log_reconcile = {
             Some(
@@ -2808,6 +2811,13 @@ impl Module {
             hidden,
             ..FlowListText::default()
         };
+        if show_templates {
+            text.templates = self
+                .rt
+                .store()
+                .read(|c| phone_flows::startable_templates(c, as_of))
+                .map_err(|e| self.core_error(e))?;
+        }
         let mut agent_names = BTreeMap::new();
         for entry in &mut entries {
             let flow_id = entry["flow_id"].as_str().expect("flow id from store");

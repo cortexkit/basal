@@ -614,6 +614,26 @@ fn describe_parameter(decl: &Parameter) -> String {
     }
 }
 
+/// Every declared parameter with what it accepts, for a caller choosing values.
+pub fn parameter_list(manifest: &Manifest) -> Result<String, ManifestError> {
+    declarations(manifest).map(|decls| describe_parameters(manifest, &decls))
+}
+
+fn describe_parameters(manifest: &Manifest, decls: &BTreeMap<String, Parameter>) -> String {
+    decls
+        .iter()
+        .map(|(name, decl)| {
+            let mut description = describe_parameter(decl);
+            if let Some(value) = declared_default(manifest, name) {
+                let kind = matches!(decl, Parameter::Tz { .. }).then_some("tz");
+                description.push_str(&format!(", default {}", default_words(kind, value)));
+            }
+            format!("{name} ({description})")
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn parameter_refusal(
     manifest: &Manifest,
     decls: &BTreeMap<String, Parameter>,
@@ -652,18 +672,7 @@ fn parameter_refusal(
     let message = if params.is_empty() {
         format!("{problem} {template} takes no parameters.")
     } else {
-        let list = params
-            .iter()
-            .map(|param| {
-                let mut description = describe_parameter(param.bound);
-                if let Some(value) = declared_default(manifest, param.name) {
-                    let kind = matches!(param.bound, Parameter::Tz { .. }).then_some("tz");
-                    description.push_str(&format!(", default {}", default_words(kind, value)));
-                }
-                format!("{} ({description})", param.name)
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
+        let list = describe_parameters(manifest, decls);
         let requirement = if params
             .iter()
             .any(|p| declared_default(manifest, p.name).is_some())

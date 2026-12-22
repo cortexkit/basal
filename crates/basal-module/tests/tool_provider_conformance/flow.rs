@@ -1079,15 +1079,31 @@ async fn flow_list_hides_ended_remind_at_instances() {
     let ended_id = ended["structuredContent"]["flow_id"].as_str().unwrap();
     let pending_id = pending["structuredContent"]["flow_id"].as_str().unwrap();
     let before = call(&route, json!({"action":"list"})).await;
-    let before_text = before["content"][0]["text"].as_str().unwrap();
+    // Every unfiltered list ends with the templates and what they take.
+    let templates = "\nTemplates you can instantiate, with their params:\n\
+                     - remind-at: at (";
+    let flows = |list: &Value| {
+        let text = list["content"][0]["text"].as_str().unwrap();
+        let (flows, template) = text.split_once(templates).expect(text);
+        assert!(
+            template.contains("), note (text, up to 4096 bytes"),
+            "{text}"
+        );
+        assert_eq!(template.lines().count(), 1, "{text}");
+        flows.to_owned()
+    };
+    let before_text = flows(&before);
     assert_eq!(before_text.lines().count(), 3);
+    let filtered = call(&route, json!({"action":"list","flow_ids":[pending_id]})).await;
+    let filtered = filtered["content"][0]["text"].as_str().unwrap();
+    assert_eq!(filtered.lines().count(), 1, "{filtered}");
     assert!(!before_text.contains("not shown"));
 
     let end_reply = call(&route, json!({"action":"end","flow_id":ended_id})).await;
     assert_eq!(end_reply["structuredContent"]["ended"], true);
     let list = call(&route, json!({"action":"list"})).await;
     assert_eq!(
-        list["content"][0]["text"],
+        flows(&list),
         format!(
             "head-flow: enabled; approved version 1; last run none\n\
              {pending_id}: enabled; approved version 1; Remind at 2026-05-01 01:00Z with params {{\"at\":\"{at}\",\"note\":\"pending reminder\"}}; last run none\n\
@@ -1115,7 +1131,7 @@ async fn flow_list_hides_ended_remind_at_instances() {
     assert_eq!(uninstalled["result"]["removed"], true);
     let list = call(&route, json!({"action":"list"})).await;
     assert_eq!(
-        list["content"][0]["text"],
+        flows(&list),
         format!(
             "{pending_id}: disabled; approved version 1; Remind at 2026-05-01 01:00Z with params {{\"at\":\"{at}\",\"note\":\"pending reminder\"}}; last run none\n\
              1 ended template instances not shown."
@@ -1134,7 +1150,7 @@ async fn flow_list_hides_ended_remind_at_instances() {
         tx.commit().unwrap();
     }
     let list = call(&route, json!({"action":"list"})).await;
-    let text = list["content"][0]["text"].as_str().unwrap();
+    let text = flows(&list);
     assert!(text.starts_with(pending_id));
     assert!(!text.contains(revoked_id));
     assert!(text.ends_with("2 ended template instances not shown."));
@@ -1143,10 +1159,7 @@ async fn flow_list_hides_ended_remind_at_instances() {
         .clock
         .set(pending["structuredContent"]["expires_at"].as_i64().unwrap());
     let list = call(&route, json!({"action":"list"})).await;
-    assert_eq!(
-        list["content"][0]["text"],
-        "3 ended template instances not shown."
-    );
+    assert_eq!(flows(&list), "3 ended template instances not shown.");
 
     drop(live);
     subject.join_stopped().await;
