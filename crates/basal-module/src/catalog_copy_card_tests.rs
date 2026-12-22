@@ -3,6 +3,7 @@ use super::{card_manifest as manifest, *};
 use basal_core::packages::PackageReconciler;
 use basal_host::consent::{InstallAnswer, InstallChoice, InstallKind};
 use basal_host::core_consent::CoreConsent;
+use basal_host::flow_install_keys::Identity;
 use basal_host::flow_scope::ScopeSession;
 use sha2::{Digest, Sha256};
 use std::sync::atomic::AtomicBool;
@@ -54,9 +55,14 @@ struct CardPeer {
     provider_refusal: Option<&'static str>,
     entry_statement_cards: bool,
     fleet_install_status: bool,
-    install_status_replies: Mutex<std::collections::VecDeque<Value>>,
+    install_status_replies: Mutex<std::collections::VecDeque<InstallStatusReply>>,
     entry_filing: Option<FilingSample>,
     split_vaults: bool,
+}
+
+struct InstallStatusReply {
+    for_install: Option<Identity>,
+    result: Value,
 }
 
 impl CardPeer {
@@ -97,6 +103,16 @@ impl CardPeer {
         }
         self.answers.lock().unwrap().push(record.clone());
         record
+    }
+
+    fn queue_install_status(&self, for_install: Option<Identity>, result: Value) {
+        self.install_status_replies
+            .lock()
+            .unwrap()
+            .push_back(InstallStatusReply {
+                for_install,
+                result,
+            });
     }
 
     fn describe(
@@ -194,12 +210,16 @@ impl Transport for CardPeer {
                         && request["flow"]["version"] == params["flow_version"]
                         && request["flow"]["code_hash"] == params["flow_code_hash"]
                 }));
-                Ok(self
+                let reply = self
                     .install_status_replies
                     .lock()
                     .unwrap()
                     .pop_front()
-                    .expect("a queued status reply"))
+                    .expect("a queued status reply");
+                if let Some(identity) = reply.for_install {
+                    assert_eq!(params, serde_json::to_value(identity).unwrap());
+                }
+                Ok(reply.result)
             }
             ("claustrum", "secret.use") => {
                 if self.check_secret_grants {
