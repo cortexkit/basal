@@ -435,7 +435,7 @@ impl Test {
             .handle(
                 &Caller::Core,
                 "flow.instance.ensure",
-                json!({"package": PACKAGE, "version": 4, "agent_id": ALFONSO_A, "generation": 1}),
+                json!({"package": PACKAGE, "version": 5, "agent_id": ALFONSO_A, "generation": 1}),
             )
             .unwrap()["flow_id"]
             .as_str()
@@ -992,11 +992,140 @@ fn memory_keeper_list_package_registration_requires_the_agent_header() {
     t.declare_event(&["event_key", "project_id", "agent"]);
     let registration = t.register().unwrap();
     assert_eq!(registration["package"], PACKAGE);
-    assert_eq!(registration["version"], 4);
-    let stored = t.f.module.rt.get_package(PACKAGE, 4).unwrap();
+    assert_eq!(registration["version"], 5);
+    let stored = t.f.module.rt.get_package(PACKAGE, 5).unwrap();
     assert_eq!(stored["manifest"], MANIFEST);
     assert_eq!(stored["script"], SCRIPT);
     let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
     assert!(manifest.get("params").is_none());
     assert!(manifest.get("template").is_none());
+}
+
+fn open_member(count: u64) -> Value {
+    json!({
+        "count": count,
+        "read": {"action": "list", "category": "keeper-proposals", "content": "", "ids": []}
+    })
+}
+
+/// Magic Context names the number of open proposals and the call that reads
+/// them all. The digest then starts with that call and shows ten proposals,
+/// even when the rest has to be shortened to fit.
+#[test]
+fn memory_keeper_list_package_puts_the_call_for_all_open_proposals_first() {
+    let mut body = proposals_fixture();
+    body["open"] = open_member(135);
+    let mut first_ten = body.clone();
+    first_ten["proposals"].as_array_mut().unwrap().truncate(10);
+    // Ten proposals fit without losing a keeper note; only excerpts are cut.
+    let excerpts = (0..=detail_keys(&first_ten, true).len())
+        .find(|cut| expected_with_open(&first_ten, 135, *cut, 0).len() <= 4096)
+        .unwrap();
+    let rendered = render_one(&body);
+    assert_eq!(rendered, expected_with_open(&first_ten, 135, excerpts, 0));
+    assert!(rendered.starts_with(
+        "135 proposals are open in all. Read them with their texts: ctx_memory {\"action\":\"list\","
+    ));
+    assert!(rendered.ends_with("10 of 135 open proposals shown, 4 changes, 3 undecided."));
+}
+
+fn expected_with_open(body: &Value, count: u64, excerpts: usize, notes: usize) -> String {
+    let rest = expected_body(body, excerpts, notes);
+    let shown = body["proposals"].as_array().unwrap().len();
+    let rest = rest.replace(
+        &format!("{shown} proposals, "),
+        &format!("{shown} of {count} open proposals shown, "),
+    );
+    format!(
+        "{count} proposals are open in all. Read them with their texts: ctx_memory {}. Answer a page, then call it again until none is left.\n\n{rest}",
+        r#"{"action":"list","category":"keeper-proposals","content":"","ids":[]}"#
+    )
+}
+
+/// The digest prints the call for the agent to run, so a member in any other
+/// form is ignored and the list looks as it does without one.
+#[test]
+fn memory_keeper_list_package_ignores_an_open_member_in_another_form() {
+    let body = json!({
+        "project_id": PROJECT,
+        "list_date": DATE,
+        "proposals": (0..12).map(|index| proposal(index, true)).collect::<Vec<_>>(),
+        "changes": [],
+        "could_not_decide": []
+    });
+    let today = render_one(&body);
+    assert!(today.ends_with("12 proposals, 0 changes, 0 undecided."));
+    let mut other_action = open_member(135);
+    other_action["read"]["action"] = json!("accept");
+    let mut extra_argument = open_member(135);
+    extra_argument["read"]["level"] = json!("global");
+    let mut with_ids = open_member(135);
+    with_ids["read"]["ids"] = json!([5000, 1]);
+    for open in [
+        other_action,
+        extra_argument,
+        with_ids,
+        open_member(0),
+        // Fewer than the listed proposals can't be the number of all.
+        open_member(11),
+        json!({"count": 135}),
+        json!(null),
+    ] {
+        let mut changed = body.clone();
+        changed["open"] = open.clone();
+        assert_eq!(render_one(&changed), today, "{open}");
+    }
+}
+
+/// Magic Context's recorded bodies: a list with more open proposals than it
+/// has room for, and one where nothing waits.
+#[test]
+fn memory_keeper_list_package_reads_magic_contexts_open_samples() {
+    let more = include_str!("../../../test-vectors/daily-list-open-v1/more-open-than-listed.json");
+    let none = include_str!("../../../test-vectors/daily-list-open-v1/none-open.json");
+    let sums = include_str!("../../../test-vectors/daily-list-open-v1/SHA256SUMS");
+    for (name, text) in [
+        ("more-open-than-listed.json", more),
+        ("none-open.json", none),
+    ] {
+        assert!(
+            sums.contains(&format!("{}  {name}", sha256(text))),
+            "{name} differs from its recorded checksum"
+        );
+    }
+    let render = |text: &str| {
+        let body: Value = serde_json::from_str(text).unwrap();
+        let t = Test::new(&body, Options::with_worker());
+        let flow_id = t.ensure_copy();
+        assert_eq!(t.admit(Some(ALFONSO_A)), 1);
+        t.run_one(&flow_id);
+        let digests = t.digests();
+        assert_eq!(digests.len(), 1, "{digests:#?}");
+        assert_digest_limits(&digests[0]);
+        digests[0]["item"]["body"].as_str().unwrap().to_owned()
+    };
+
+    let rendered = render(more);
+    assert!(
+        rendered.starts_with("100 proposals are open in all. "),
+        "{rendered}"
+    );
+    let shown: Vec<_> = rendered.lines().filter(|l| l.starts_with("- ")).collect();
+    assert_eq!(shown.len(), 10, "{rendered}");
+    assert_eq!(
+        shown[0],
+        "- 1001 rewrite (86): The workflow now runs every fixture itself, so the manual checklist in this rule is out of date. — ids [1001,1]"
+    );
+    assert!(
+        rendered.ends_with("10 of 100 open proposals shown, 0 changes, 0 undecided."),
+        "{rendered}"
+    );
+
+    let rendered = render(none);
+    assert!(rendered.starts_with(CALL_SHAPE), "{rendered}");
+    assert!(
+        rendered.contains("- 6 merge (97): Both say the same. — ids [6,27]"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("Undecided memory ids: 9"), "{rendered}");
 }

@@ -5,6 +5,8 @@
 // bytes; see the item limits in docs/script.md.
 const BODY_MAX = 4096;
 const DETAIL_MAX = 120;
+// With a call that reads every open proposal, the first few are enough.
+const PROPOSALS_WITH_OPEN = 10;
 const CALL_SHAPE = 'Act on an item with ctx_memory: accept or keep a proposal as {"action":"accept"|"keep","category":"","content":"","ids":[memory, proposal]}; undo an applied change with {"action":"restore","category":"","content":"","ids":[memory, revision]}';
 
 function utf8Bytes(value) {
@@ -41,9 +43,10 @@ function hasTruncation(item) {
 }
 
 function note(item) {
-  // The keeper's explanation is evidence.note; top-level reason only explains
-  // why an item needs review and adds no useful decision context.
-  return hasTruncation(item) ? '' : clipped(item.evidence?.note);
+  // The keeper's explanation is evidence.note, or note on the item itself when
+  // Magic Context leaves out the evidence of a long list. Top-level reason only
+  // says why an item needs review and adds no useful decision context.
+  return hasTruncation(item) ? '' : clipped(item.evidence?.note ?? item.note);
 }
 
 function replacement(item) {
@@ -108,8 +111,26 @@ function block(item, kind, key, cuts) {
   return lines.join('\n');
 }
 
+// Newer Magic Context versions add how many proposals of the project are open,
+// the listed ones included, and the ctx_memory call that shows them page by
+// page. Anything but that exact form counts as missing, so that the digest
+// never shows a call the agent can't make.
+function openProposals(open, listed) {
+  const read = open?.read;
+  const valid = Number.isInteger(open?.count) && open.count >= Math.max(1, listed) &&
+    read && typeof read === 'object' && !Array.isArray(read) && Object.keys(read).length === 4 &&
+    read.action === 'list' && read.category === 'keeper-proposals' && read.content === '' &&
+    Array.isArray(read.ids) && read.ids.length === 0;
+  return valid ? { count: open.count, read } : null;
+}
+
+function openLine(open) {
+  const many = open.count === 1 ? '1 proposal is open' : `${open.count} proposals are open in all`;
+  return `${many}. Read ${open.count === 1 ? 'it with its text' : 'them with their texts'}: ctx_memory ${JSON.stringify(open.read)}. Answer a page, then call it again until none is left.`;
+}
+
 function render(proposals, changes, undecided, counts, cuts, omitted) {
-  const sections = [CALL_SHAPE];
+  const sections = counts.open ? [openLine(counts.open), CALL_SHAPE] : [CALL_SHAPE];
   if (proposals.length) {
     sections.push(`Proposals:\n${proposals.map((item, index) => block(item, 'proposal', `p${index}`, cuts)).join('\n')}`);
   }
@@ -125,7 +146,10 @@ function render(proposals, changes, undecided, counts, cuts, omitted) {
   }
   // Keep the original counts last, including items omitted only to fit Core's
   // digest body limit. No call is ever clipped to make a block smaller.
-  sections.push(`${counts.proposals} proposals, ${counts.changes} changes, ${counts.undecided} undecided.`);
+  const shown = counts.open
+    ? `${proposals.length} of ${counts.open.count} open proposals shown`
+    : `${counts.proposals} proposals`;
+  sections.push(`${shown}, ${counts.changes} changes, ${counts.undecided} undecided.`);
   return sections.join('\n\n');
 }
 
@@ -136,10 +160,12 @@ const list = event.body;
 const projectId = list?.project_id;
 if (typeof projectId !== 'string' || !projectId) return;
 
-const proposals = Array.isArray(list.proposals) ? list.proposals : [];
+const listed = Array.isArray(list.proposals) ? list.proposals : [];
+const open = openProposals(list.open, listed.length);
+const proposals = open ? listed.slice(0, PROPOSALS_WITH_OPEN) : listed;
 const changes = Array.isArray(list.changes) ? list.changes : [];
 const undecided = Array.isArray(list.could_not_decide) ? list.could_not_decide : [];
-const counts = { proposals: proposals.length, changes: changes.length, undecided: undecided.length };
+const counts = { open, proposals: listed.length, changes: changes.length, undecided: undecided.length };
 const listDate = line(list.list_date);
 
 const cuts = new Set();
@@ -174,7 +200,7 @@ if (utf8Bytes(body) > BODY_MAX) {
 }
 
 const item = {
-  title: title(`Memory keeper ${line(projectId)} ${listDate}: ${counts.proposals} proposals, ${counts.changes} changes, ${counts.undecided} undecided`),
+  title: title(`Memory keeper ${line(projectId)} ${listDate}: ${open ? `${open.count} open` : counts.proposals} proposals, ${counts.changes} changes, ${counts.undecided} undecided`),
   body,
   data: { project_id: projectId, list_date: listDate },
 };

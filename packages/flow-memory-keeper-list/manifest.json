@@ -1,11 +1,11 @@
 {
   "format": 1,
   "id": "cortexkit--flow-memory-keeper-list",
-  "version": 4,
+  "version": 5,
   "title": "Magic Context memory keeper list",
   "purpose": "Wakes a Fonso when its project's daily memory review is ready.",
   "explanation": "Suggested changes, changes the Fonso can undo, and memories that still need a decision. A new copy replaces any undelivered list for the same project and day.",
-  "changes": "Version 4: an applied change that cannot be undone no longer shows a broken undo line, and a missing call is left out instead of printed as undefined. The trigger and permissions are unchanged.",
+  "changes": "Version 5: each item shows the reviewer's reason again. The list also says how many proposals of the project are open in all and how to read every one of them; it then shows the first ten. The trigger and permissions are unchanged.",
   "display": {
     "icon": "list-checks",
     "name": ["Memory keeper list for {agent}"]

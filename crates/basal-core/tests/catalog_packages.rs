@@ -332,7 +332,7 @@ fn memory_keeper_list_package_matches_basal_catalog_intake() {
 
     let item_id = "@cortexkit/flow-memory-keeper-list";
     let package = map_name(item_id).unwrap();
-    let version = 4;
+    let version = 5;
     let script = include_str!("../../../packages/flow-memory-keeper-list/flow.js").to_owned();
     let manifest =
         include_str!("../../../packages/flow-memory-keeper-list/manifest.json").to_owned();
@@ -340,7 +340,7 @@ fn memory_keeper_list_package_matches_basal_catalog_intake() {
     let prepared = rt
         .prepare_catalog_root(Root {
             item_id: item_id.into(),
-            catalog_semver: "4.0.0".into(),
+            catalog_semver: "2.1.0".into(),
             package: package.clone(),
             version,
             incarnation: String::new(),
@@ -353,7 +353,7 @@ fn memory_keeper_list_package_matches_basal_catalog_intake() {
     assert_eq!(review.code_hash, expected_hash);
     assert_eq!(
         hex(&review.code_hash),
-        "b035129f60ebadc1168c9f11abaccca924265c7ff8ab9736c423572c0cfb127d"
+        "d9ed8352801d6c9f11538edaffd9309662ff6adff3a79f4549adcb0616ccba23"
     );
     assert!(review.previous.is_none());
     assert!(review.update.is_none());
