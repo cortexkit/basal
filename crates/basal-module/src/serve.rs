@@ -24,7 +24,6 @@ use subc_protocol::scope::ScopeStamp;
 use subc_protocol::{ModuleHelloAckBody, Principal};
 
 use crate::caller::{self, Caller};
-use crate::manifest::MODULE_ID;
 use crate::module::{Hosts, Module, ModuleConfig};
 use crate::pool::{ProcessSpawner, Spawn};
 
