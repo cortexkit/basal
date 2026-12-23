@@ -564,7 +564,15 @@ impl Harness for Subject {
             .unwrap()
             .unwrap();
         assert_eq!(hello.header.ty, FrameType::Hello);
-        write_frame(&mut stream,&frame(FrameType::HelloAck,0,hello.header.corr,json!({"negotiated_ver":subc_protocol::PROTOCOL_VERSION,"subc_ops":[],"subc_capabilities":[]}))).await.unwrap();
+        let storage = cortexkit_store_types::StorageDescriptor {
+            module_id: "basal".into(),
+            storage_namespace: "core".into(),
+            isolation: cortexkit_store_types::Isolation::Module,
+            backend: cortexkit_store_types::StorageBackend::Sqlite {
+                path: root.join("basal.db").to_string_lossy().into_owned(),
+            },
+        };
+        write_frame(&mut stream,&frame(FrameType::HelloAck,0,hello.header.corr,json!({"negotiated_ver":subc_protocol::PROTOCOL_VERSION,"subc_ops":[],"subc_capabilities":[],"storage":storage}))).await.unwrap();
         let (mut read, write) = stream.into_split();
         let pending: Pending = Arc::default();
         let replies = pending.clone();
