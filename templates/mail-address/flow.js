@@ -30,9 +30,11 @@ for (let call = 0; call < MAX_CALLS; call++) {
     throw error;
   }
   if (reply.outcome === 'mail_address_off') {
-    // The address was removed. Even a page from earlier in this run is no longer reportable.
-    cursor = null;
-    pending = 0;
+    // The outcome can also come while the address is just being changed, and
+    // forgetting the cursor could lose mail. Keep the cursor and everything
+    // counted so far, including pages from this run, and send no notice now
+    // (an unset address stops the notice below). If the address or permission
+    // really changed, the next check answers `reset: true` and drops the count.
     address = undefined;
     break;
   }
