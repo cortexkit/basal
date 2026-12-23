@@ -150,8 +150,8 @@ A `path` or `repo` default must be under a literal root, because which projects
 exist depends on the computer.
 
 Older versions of Automations refuse a manifest with `"$projects"`. Automations
-that support it declare `cap-basal-project-folders/v1`, so a catalog flow that
-uses it lists `cap/basal.project-folders@1` in its package's
+that support it declare `cap-basal-projects/v1`, so a catalog flow that
+uses it lists `cap/basal.projects@1` in its package's
 `requires.capabilities`. Older computers then skip that version.
 
 ### Parameters only narrow

@@ -296,8 +296,8 @@ pub fn manifest() -> ModuleManifest {
                 // instead of refusing the whole install set.
                 "cap-basal-cron/v1".into(),
                 // The same for templates whose path or repo setting lists
-                // `$projects`: they require `cap/basal.project-folders@1`.
-                "cap-basal-project-folders/v1".into(),
+                // `$projects`: they require `cap/basal.projects@1`.
+                "cap-basal-projects/v1".into(),
             ],
             requires: vec![],
             must_never_reach: vec![],

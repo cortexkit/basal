@@ -226,7 +226,7 @@ fn catalog_packages_match_basal_intake() {
             assert_eq!(ck["version"], "1.0.0");
             json!(["cap/mail.address@1"])
         } else if matches!(flow_name, "watch-file" | "watch-git") {
-            json!(["cap/basal.project-folders@1"])
+            json!(["cap/basal.projects@1"])
         } else {
             json!([])
         };

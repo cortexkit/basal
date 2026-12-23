@@ -25,7 +25,7 @@ script/catalog-packages.sh <out-dir-2> --package-version watch-git=5.1.0
 
 Take only `flow-watch-file` from the first directory and only `flow-watch-git`
 from the second. Both need an Automations that declares
-`cap-basal-project-folders/v1`; older computers skip them.
+`cap-basal-projects/v1`; older computers skip them.
 
 When signing later, use the integer flow version as the record's `flow_version`.
 

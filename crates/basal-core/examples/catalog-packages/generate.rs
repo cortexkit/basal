@@ -137,7 +137,7 @@ impl Package {
         // served there, or its Automations can't read a `$projects` bound.
         let capabilities: &[&str] = match flow_name {
             "mail-address" => &["cap/mail.address@1"],
-            "watch-file" | "watch-git" => &["cap/basal.project-folders@1"],
+            "watch-file" | "watch-git" => &["cap/basal.projects@1"],
             _ => &[],
         };
         let envelope = pretty_json(json!({
