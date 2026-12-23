@@ -1,11 +1,11 @@
 {
   "format": 1,
   "id": "github-repo-events",
-  "version": 4,
+  "version": 5,
   "title": "GitHub activity",
   "purpose": "Send one Fonso a standing digest of issues, pull requests and releases in one GitHub repository.",
-  "explanation": "Wakes a Fonso when an issue or pull request opens in one GitHub repository, or when a person comments. Pushes, bot comments and releases go into its digest without waking it. The repository must be connected to that Fonso in Service Connections. The watch reads event details from Service Connections and makes no changes on GitHub.",
-  "changes": "A clearer name and description. How it runs doesn't change.",
+  "explanation": "Wakes a Fonso when an issue or pull request opens in one GitHub repository, or when a person comments. Pushes, bot comments and releases go into its digest without waking it. The repository must belong to one of the Fonso's projects, or to its GitHub bot. The watch reads event details from Service Connections and makes no changes on GitHub.",
+  "changes": "The description says which repositories work: those of the Fonso's projects, and those of its GitHub bot. How it runs doesn't change.",
   "display": {
     "icon": "activity",
     "name": ["GitHub activity in {repo}"]

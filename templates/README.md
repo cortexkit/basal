@@ -164,8 +164,9 @@ when available, except for excerpts containing only a hidden marker.
 | --- | --- |
 | `repo` | Exact `owner/name`, at most 200 UTF-8 bytes, matched case-insensitively. |
 
-Connect the repository to the creating agent in Plexus first. Without that
-connection, Plexus sends no events to the agent and refuses event body fetches.
+The repository must belong to one of the creating agent's projects, or be bound
+to its GitHub bot. Otherwise Plexus refuses event body fetches with
+`event_not_visible`.
 The watch reads only event bodies; it does not write to GitHub. It stays live
 until expiry or until the agent ends it.
 

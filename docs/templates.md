@@ -31,16 +31,16 @@ registered and approved, the agent creates an instance:
 ```json
 {
   "template": "github-repo-events",
-  "version": 4,
+  "version": 5,
   "params": { "repo": "owner/name" },
   "expires_in": "365d"
 }
 ```
 
 `repo` is an exact `owner/name` string of at most 200 UTF-8 bytes, matched
-case-insensitively. Connect the repository to the creating agent in Plexus
-first: without that connection Plexus sends no events to the agent and refuses
-event body fetches.
+case-insensitively. The repository must belong to one of the creating
+agent's projects, or be bound to its GitHub bot; otherwise Plexus refuses event
+body fetches with `event_not_visible`.
 
 The watch uses Plexus v2 issue, pull request and release notices. It wakes the
 agent for newly opened issues and pull requests and comments by people. Pushes,

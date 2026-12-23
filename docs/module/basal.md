@@ -89,7 +89,7 @@ reply names the current one. For example, a Fonso sets a reminder like this:
 }
 ```
 
-For the GitHub templates, connect the repository to the Fonso in Service Connections first.
+The GitHub templates need a GitHub key under Sign-ins & keys. The repository must belong to one of the Fonso's projects, or to its GitHub bot. A Fonso with a GitHub bot is better off: without one it writes on GitHub under your name, and its own comments wake it, too.
 
 ### See, pause, resume and remove automations
 
@@ -189,4 +189,4 @@ Check the other system first. Choose "not applied" only if you are sure the call
 - the health summary does not report a stopped event reader or an unreachable Message Bus;
 - the event came after the automation was first approved, because earlier events never trigger it;
 - the event matches the automation's filters, such as the repository name;
-- for GitHub events, the repository is connected to the Fonso in Service Connections.
+- for GitHub events, there is a GitHub key under Sign-ins & keys, and the repository belongs to one of the Fonso's projects or to its GitHub bot.
