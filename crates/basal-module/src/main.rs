@@ -302,10 +302,7 @@ fn production_config(
     runtime: Config,
     pool: PoolConfig,
 ) -> ModuleConfig {
-    let scratch = store_path
-        .parent()
-        .map(|d| d.join("dry-run"))
-        .unwrap_or_else(|| std::env::temp_dir().join("ck-basal-dry-run"));
+    let scratch = store_path.with_file_name("dry-run");
     ModuleConfig {
         store_path,
         durability: Durability::default(),

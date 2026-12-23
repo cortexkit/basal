@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor, sqlite_store_path};
+use cortexkit_store_types::{StorageBackend, StorageDescriptor};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use subc_client_rs::{
@@ -626,33 +626,13 @@ impl BasalHandler {
     }
 }
 
-/// Where the store lives when the daemon names none: the fleet's data home,
-/// as entorhinal falls back.
-fn fallback_descriptor() -> StorageDescriptor {
-    let data_home = std::env::var_os("XDG_DATA_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(|home| PathBuf::from(home).join(".local/share"))
-        })
-        .unwrap_or_else(|| std::env::temp_dir().join("ck-basal-data"));
-    StorageDescriptor {
-        module_id: MODULE_ID.to_owned(),
-        storage_namespace: "core".to_owned(),
-        isolation: Isolation::Module,
-        backend: StorageBackend::Sqlite {
-            path: sqlite_store_path(&data_home.to_string_lossy(), "ck-basal"),
-        },
-    }
-}
-
+/// The daemon must name the store's place. A guessed one would open an empty
+/// store beside the real one, or in a folder other accounts share.
 fn store_path(ack: &ModuleHelloAckBody) -> Result<PathBuf, String> {
     let descriptor = match &ack.storage {
         Some(value) => serde_json::from_value::<StorageDescriptor>(value.clone())
             .map_err(|e| format!("HELLO_ACK's storage descriptor is invalid: {e}"))?,
-        None => fallback_descriptor(),
+        None => return Err("the daemon named no place for the store".to_owned()),
     };
     match descriptor.backend {
         StorageBackend::Sqlite { path } => Ok(PathBuf::from(path)),

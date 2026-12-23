@@ -5,6 +5,21 @@ use subc_client_rs::ModuleHandler;
 
 #[test]
 fn invalid_store_descriptor_exits_for_supervised_restart() {
+    exits_with_storage(
+        "invalid_store_descriptor_exits_for_supervised_restart",
+        serde_json::json!(7),
+    );
+}
+
+#[test]
+fn missing_store_descriptor_exits_instead_of_guessing_a_place() {
+    exits_with_storage(
+        "missing_store_descriptor_exits_instead_of_guessing_a_place",
+        serde_json::Value::Null,
+    );
+}
+
+fn exits_with_storage(test: &str, storage: serde_json::Value) {
     const CHILD: &str = "BASAL_DESCRIPTOR_TEST_CHILD";
     if std::env::var_os(CHILD).is_some() {
         let handler = BasalHandler::new(
@@ -13,7 +28,7 @@ fn invalid_store_descriptor_exits_for_supervised_restart() {
         );
         let ack = serde_json::from_value(serde_json::json!({
             "negotiated_ver": subc_protocol::PROTOCOL_VERSION,
-            "subc_ops": [], "subc_capabilities": [], "storage": 7, "machine_id": null,
+            "subc_ops": [], "subc_capabilities": [], "storage": storage, "machine_id": null,
         }))
         .unwrap();
         tokio::runtime::Builder::new_current_thread()
@@ -23,10 +38,7 @@ fn invalid_store_descriptor_exits_for_supervised_restart() {
         return;
     }
     let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "invalid_store_descriptor_exits_for_supervised_restart",
-        ])
+        .args(["--exact", test])
         .env(CHILD, "1")
         // Only the parent's test is a libtest case. The child exits inside
         // HELLO_ACK and cannot produce its own complete test summary.
