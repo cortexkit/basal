@@ -496,41 +496,40 @@ fn diverged_probes_the_sealed_session_when_live_flows_match_the_last_cut() {
 }
 
 #[test]
-fn prepare_and_export_map_door_failures_to_their_allowed_codes() {
+fn prepare_maps_door_failures_to_its_allowed_codes() {
     let door = FakeDoor::new();
     let a = Computer::new("session-source-errors", &door);
     a.flow("f-alpha");
-    door.fail_next("session.cover");
-    allowed_refusal(
-        a.sample("source", "agent_data.prepare", CUT),
-        Op::Prepare,
-        RefusalCode::Unavailable,
-    );
-    // Admission succeeded before cover failed. Prepare retries now read back
-    // the admitted chunk to verify it before checking cover again.
-    for (op, method, read) in [
-        (Op::Prepare, "agent_data.prepare", "session.read"),
-        (Op::Export, "agent_data.export", "session.cover"),
-    ] {
-        for wire_code in PENDING_CUT_CODES {
-            door.refuse_next(read, wire_code);
-            allowed_refusal(
-                a.sample("source", method, CUT),
-                op,
-                RefusalCode::Unavailable,
-            );
-        }
-        for wire_code in FINAL_CUT_CODES.into_iter().chain(["verify_failed"]) {
-            door.refuse_next(read, wire_code);
-            let error = allowed_refusal(
-                a.sample("source", method, CUT),
-                op,
-                RefusalCode::ParticipantFailed,
-            );
-            assert_eq!(error.detail, Some(json!({"reason": wire_code})));
-        }
-        a.sample("source", method, CUT).unwrap();
+    door.lose_next_admit_reply();
+    let prepare = || a.sample("source", "agent_data.prepare", CUT);
+    allowed_refusal(prepare(), Op::Prepare, RefusalCode::Unavailable);
+    // The door holds the chunk although its reply got lost. Prepare retries
+    // now read it back to verify it.
+    for wire_code in PENDING_CUT_CODES {
+        door.refuse_next("session.read", wire_code);
+        allowed_refusal(prepare(), Op::Prepare, RefusalCode::Unavailable);
     }
+    for wire_code in FINAL_CUT_CODES.into_iter().chain(["verify_failed"]) {
+        door.refuse_next("session.read", wire_code);
+        let error = allowed_refusal(prepare(), Op::Prepare, RefusalCode::ParticipantFailed);
+        assert_eq!(error.detail, Some(json!({"reason": wire_code})));
+    }
+    prepare().unwrap();
+}
+
+/// The stand-in door answers as a computer without cloud backup, where the
+/// cloud copy never comes. A move sends the data over the message bus the
+/// two computers share, so it must not wait for one.
+#[test]
+fn prepare_and_export_do_not_wait_for_a_cloud_copy() {
+    let door = FakeDoor::new();
+    let a = Computer::new("no-cloud-backup", &door);
+    a.flow("f-alpha");
+    let prepared = a.sample("source", "agent_data.prepare", CUT).unwrap();
+    let exported = a.sample("source", "agent_data.export", CUT).unwrap();
+    assert_eq!(prepared["items"], exported["items"]);
+    assert_eq!(prepared["items"].as_array().unwrap().len(), 1);
+    assert_eq!(door.calls(), ["session.admit"]);
 }
 
 #[test]
@@ -564,16 +563,9 @@ fn door_stop_codes_end_the_step_as_participant_failed() {
     }
     // The cut still prepares once the door answers.
     a.sample("source", "agent_data.prepare", CUT).unwrap();
-    // The same Stop mapping covers the door's other ops.
-    door.refuse_next("session.cover", "record_too_large");
-    let error = allowed_refusal(
-        a.sample("source", "agent_data.export", CUT),
-        Op::Export,
-        RefusalCode::ParticipantFailed,
-    );
-    assert_eq!(error.detail, Some(json!({"reason": "record_too_large"})));
     a.sample("source", "agent_data.export", CUT).unwrap();
 
+    // The same Stop mapping covers reading on the receiving computer.
     let b = Computer::new("session-receiver-stop", &door);
     door.refuse_next("session.read", "restore_recovery_pending");
     let error = allowed_refusal(
@@ -872,7 +864,7 @@ fn a_retried_prepare_returns_the_same_item_and_resumes_a_lost_upload() {
     let door = FakeDoor::new();
     let a = Computer::new("retry", &door);
     a.seed();
-    door.fail_next("session.cover");
+    door.lose_next_admit_reply();
     assert_eq!(
         code(a.sample("source", "agent_data.prepare", CUT)),
         RefusalCode::Unavailable
@@ -1499,7 +1491,7 @@ fn an_agent_with_nothing_here_ships_no_item_and_still_freezes_and_tombstones() {
     assert!(door.stream(&session_ref(AGENT, CUT)).is_empty());
     assert!(
         !door.calls().iter().any(|c| c.starts_with("session.")),
-        "no stream is admitted or covered: {:?}",
+        "no stream is admitted: {:?}",
         door.calls()
     );
     // The freeze holds all the same.

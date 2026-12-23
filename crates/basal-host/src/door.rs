@@ -1,10 +1,12 @@
 //! Engram's session door, as basal uses it to move an agent's flows.
 //!
 //! The door (`session-door`, an internal service of the `engram` module) is
-//! the only path an agent's data takes between computers. Basal uses three
-//! of its ops: `session.admit` hands it a stream's bytes, `session.cover`
-//! checks they are recorded, and `session.read` reads an item's bytes back
-//! with its sealed length and digest on the receiving computer.
+//! the only path an agent's data takes between computers. Basal uses two
+//! of its ops: `session.admit` hands it a stream's bytes and answers once
+//! they are durable on this computer, and `session.read` reads an item's
+//! bytes back with its sealed length and digest on the receiving computer.
+//! `session.cover` is not used: it reports the cloud copy, which a computer
+//! without cloud backup never gets.
 //! Requests and replies are JSON; bytes travel as lowercase hex.
 
 use std::sync::Arc;
@@ -74,6 +76,7 @@ mod fake {
         cuts: BTreeMap<String, Vec<Value>>,
         /// Op and code for one-shot refusals.
         refusals: Vec<(String, String)>,
+        lose_admit_reply: bool,
         calls: Vec<String>,
     }
 
@@ -129,6 +132,12 @@ mod fake {
                 .push((op.into(), code.into()));
         }
 
+        /// Stores the bytes of the next `session.admit` but answers
+        /// `unavailable`, as when the reply gets lost.
+        pub fn lose_next_admit_reply(&self) {
+            self.state.lock().unwrap().lose_admit_reply = true;
+        }
+
         /// The ops called so far, in order.
         pub fn calls(&self) -> Vec<String> {
             self.state.lock().unwrap().calls.clone()
@@ -162,11 +171,16 @@ mod fake {
                         ));
                     }
                     stream.extend(bytes);
-                    Ok(json!({"durableOffset": stream.len()}))
+                    let end = stream.len();
+                    if std::mem::take(&mut state.lose_admit_reply) {
+                        return Err(refused("unavailable", None));
+                    }
+                    Ok(json!({"durableOffset": end}))
                 }
+                // As on a computer without cloud backup.
                 "session.cover" => {
                     let end = state.streams.get(&session).map_or(0, Vec::len);
-                    Ok(json!({"durableOffset": end, "cloudOffset": end}))
+                    Ok(json!({"durableOffset": end, "cloudOffset": 0, "cloudBackup": false}))
                 }
                 "session.read" => {
                     let stored = state.streams.get(&session);

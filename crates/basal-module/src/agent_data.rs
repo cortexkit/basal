@@ -9,8 +9,11 @@
 //!
 //! - **Source:** `prepare` freezes the agent and encodes its flows as a
 //!   `basal-flows/1` stream into a private staging file in the same store
-//!   transaction, then admits the bytes through Engram's door and checks
-//!   them with `session.cover`. `export` checks the cover again; `release`
+//!   transaction, then admits the bytes through Engram's door. Once the
+//!   door has stored them on this computer the step is done: after
+//!   Entorhinal seals the cut, Engram sends it to the other computer over
+//!   the message bus the two share, so nothing here waits for a cloud
+//!   backup, which many computers don't have. `export` names the stream; `release`
 //!   turns the freeze into a tombstone, or, when the agent goes to an
 //!   archive file, into an archive hold that keeps its flows here as they
 //!   are; `abort` lifts it.
@@ -989,8 +992,9 @@ impl AgentData {
     }
 
     /// Admits `bytes` as the stream `session` through the door, resuming
-    /// after whatever an earlier attempt already admitted, then checks the
-    /// door has recorded all of it.
+    /// after whatever an earlier attempt already admitted. Every accepted
+    /// chunk is durable on this computer, and sealing the cut checks the
+    /// whole stream again.
     fn upload(&self, session: &str, bytes: &[u8]) -> Result<(), Refusal> {
         let door = self.door();
         let mut offset = 0usize;
@@ -1032,19 +1036,6 @@ impl AgentData {
             }
             offset = next;
         }
-        self.cover(session, bytes.len() as u64)
-    }
-
-    fn cover(&self, session: &str, end: u64) -> Result<(), Refusal> {
-        let cover = self
-            .door()
-            .call("session.cover", json!({"sessionRef": session}))
-            .map_err(|e| source_door_refusal("checking the cut's cover", e))?;
-        if cover["durableOffset"].as_u64() != Some(end)
-            || cover["cloudOffset"].as_u64().unwrap_or(0) < end
-        {
-            return Err(unavailable("the cut's stream is not covered yet"));
-        }
         Ok(())
     }
 
@@ -1055,15 +1046,10 @@ impl AgentData {
         cut: Cut,
         params: &Value,
     ) -> Result<Value, Refusal> {
-        // A cut with nothing to carry admitted no stream, so there is
-        // nothing for the door to cover.
+        // A cut with nothing to carry admitted no stream.
         let items = match cut.session_ref.clone() {
             None => vec![],
-            Some(session) => {
-                let end = cut.end_offset.unwrap_or(0);
-                self.cover(&session, end)?;
-                vec![ExportedItem::new(session, end)]
-            }
+            Some(session) => vec![ExportedItem::new(session, cut.end_offset.unwrap_or(0))],
         };
         let reply = to_value(ExportReply::new(items));
         self.record(
