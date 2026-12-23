@@ -40,7 +40,7 @@ pub const OPERATIONS: &[(&str, ManagementOperationKind, &str)] = &[
     (
         "flow.overview",
         ManagementOperationKind::Query,
-        "Summarize flows, optionally filtered by workspace or agent; operator only.",
+        "The list of automations, when each one runs and how its last run went.",
     ),
     (
         "flow.overview_watch",
@@ -50,12 +50,12 @@ pub const OPERATIONS: &[(&str, ManagementOperationKind, &str)] = &[
     (
         "flow.details",
         ManagementOperationKind::Query,
-        "Read a flow's manifest, installs and bounded run history; operator only.",
+        "What one automation may do, how it was approved, and its recent runs.",
     ),
     (
         "flow.templates",
         ManagementOperationKind::Query,
-        "List approved templates and packages, their parameters and live copy counts; operator only.",
+        "Ready-made automations, their settings and how many copies of each are on.",
     ),
     (
         "flow.display",
@@ -65,7 +65,7 @@ pub const OPERATIONS: &[(&str, ManagementOperationKind, &str)] = &[
     (
         "flow.uninstall",
         ManagementOperationKind::Mutate,
-        "Remove an operator-managed flow, retaining history; operator only.",
+        "Stop an automation for good. Its history is kept.",
     ),
     (
         "flow.instance.live",
@@ -184,8 +184,17 @@ pub const OPERATIONS: &[(&str, ManagementOperationKind, &str)] = &[
     ),
 ];
 
+/// Shown to people who choose what a paired phone may do: one title for each
+/// operation declared for phones. The operation's description stands below it.
+const OPERATION_TITLES: [(&str, &str); 4] = [
+    ("flow.overview", "See automations"),
+    ("flow.details", "See an automation's details"),
+    ("flow.templates", "See ready-made automations"),
+    ("flow.uninstall", "Remove automations"),
+];
+
 pub fn manifest() -> ModuleManifest {
-    ModuleManifest::builder(MODULE_ID, env!("CARGO_PKG_VERSION"))
+    let builder = ModuleManifest::builder(MODULE_ID, env!("CARGO_PKG_VERSION"))
         .display_name(Some("Automations".into()))
         .expect("static module display name")
         .module_name(Some("Basal".into()))
@@ -197,7 +206,14 @@ pub fn manifest() -> ModuleManifest {
         // script engine or outside library at run time. Flow and program
         // scripts run only in the separate sandboxed ck-basal-worker
         // process, so the parent must not link the QuickJS engine.
-        .hosts_third_party_code(false)
+        .hosts_third_party_code(false);
+    OPERATION_TITLES
+        .into_iter()
+        .fold(builder, |builder, (operation, title)| {
+            builder
+                .operation_title(operation, title)
+                .expect("static operation title")
+        })
         .protocol_ver(PROTOCOL_VERSION)
         .provides(vec![
             ProviderRole::ToolProvider {

@@ -71,6 +71,12 @@ fn declares_callosum_phone_operations_and_no_third_party_code() {
     // The expected Callosum declaration block, copied inline so the test
     // does not read an external file to pass.
     let expected = serde_json::json!({
+        "operation_titles": {
+            "flow.details": "See an automation's details",
+            "flow.overview": "See automations",
+            "flow.templates": "See ready-made automations",
+            "flow.uninstall": "Remove automations"
+        },
         "provider_declarations": {
             "callosum": {
                 "version": 1,
@@ -97,6 +103,8 @@ fn declares_callosum_phone_operations_and_no_third_party_code() {
         actual["hosts_third_party_code"],
         expected["hosts_third_party_code"],
     );
+    // A person sees a title for each of them, never a technical name.
+    assert_eq!(actual["operation_titles"], expected["operation_titles"]);
     // Every declared phone operation is a management operation basal serves.
     let served: BTreeSet<&str> = OPERATIONS.iter().map(|(name, _, _)| *name).collect();
     let phone_operations = actual["provider_declarations"]["callosum"]["phone_operations"]
