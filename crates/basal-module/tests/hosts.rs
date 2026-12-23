@@ -1045,6 +1045,57 @@ fn a_core_read_refused_right_after_cores_start_is_read_again() {
     assert_eq!(reads[0]["params"], reads[1]["params"]);
 }
 
+/// While the daemon or a module restarts, the daemon refuses a call before it
+/// reaches the module. The run waits and sends the same digest once more
+/// instead of failing and losing it.
+#[test]
+fn a_digest_refused_during_a_restart_is_sent_again() {
+    use basal_host::flow_refusal::{FlowRefusal, RefusalReason};
+    let fake = Fake::new();
+    let f = worker_fixture(
+        fake.clone(),
+        Arc::new(CoreConsent::new(fake.clone())),
+        "digest-reload",
+    );
+    common::install(
+        &f,
+        &Caller::Operator,
+        "const result = await sink.digest('SYNAPSE',{title:'x',body:'y'},'silent'); return result.fire_id;",
+        &manifest(),
+    );
+    approve(&fake, &f.module);
+    let reloading = || {
+        Err(WireError::Typed(FlowRefusal::new(
+            RefusalReason::ModuleReloading,
+            "prefrontal",
+            "sink.digest",
+        )))
+    };
+    // More refusals than a lost connection is retried: a restart may take
+    // longer than that.
+    let mut replies: Vec<_> = (0..6).map(|_| reloading()).collect();
+    replies.push(Ok(
+        json!({"disposition":"stored","fire_id":"wf_1","replayed":false}),
+    ));
+    fake.enqueue("sink.digest", replies);
+    let run = common::admit(&f, "host-flow", "digest-reload");
+    let rt = &f.module.rt;
+    for sends in 1..=6 {
+        f.module.engine.run_until_idle(50).unwrap();
+        assert_eq!(fake.calls("sink.digest").len(), sends);
+        let deferred = rt.fixture_call_state(&run, 0).unwrap().deferred.unwrap();
+        assert!(deferred.proven_unsent);
+        f.clock.set(deferred.retry_not_before);
+    }
+    f.module.engine.run_until_idle(50).unwrap();
+    let done = rt.run(&run).unwrap();
+    assert_eq!(done.state, RunState::Succeeded, "{done:?}");
+    assert_eq!(done.result.as_deref(), Some("\"wf_1\""));
+    let sent = fake.calls("sink.digest");
+    assert_eq!(sent.len(), 7);
+    assert!(sent.iter().all(|call| call["params"] == sent[0]["params"]));
+}
+
 #[test]
 fn digest_store_refusal_defers_twice_under_one_frozen_receipt() {
     let fake = Fake::new();

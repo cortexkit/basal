@@ -350,6 +350,22 @@ pub struct RunToolOptions {
     pub routed: bool,
 }
 
+/// The daemon's answer to a request for a module that is stopping for a
+/// restart or for an update of the daemon itself. The protocol guarantees that
+/// such a request never reached the module (`error_codes::MODULE_RELOADING`),
+/// so a flow run waits and sends the same call again. Only the error frame of
+/// the call carries that guarantee; the same code inside a provider's reply
+/// body does not, and is never read here.
+fn reloading(body: &subc_protocol::ErrorBody) -> Option<crate::flow_refusal::FlowRefusal> {
+    use crate::flow_refusal::{FlowRefusal, RefusalReason};
+    (body.code == subc_protocol::error_codes::MODULE_RELOADING).then(|| {
+        let mut refusal = FlowRefusal::new(RefusalReason::ModuleReloading, "", "");
+        refusal.message = Some(body.message.as_str().into());
+        refusal.detail.clone_from(&body.detail);
+        refusal
+    })
+}
+
 /// Maps the client's typed send disposition without guessing from prose.
 pub fn map_error(error: CallError) -> WireError {
     if let Some(body) = error.route_open_refusal() {
@@ -777,6 +793,17 @@ impl SubcTransport {
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .closed(handle, false);
+                }
+                if let Err(CallError::Module(body)) = &result
+                    && let Some(refusal) = reloading(body)
+                {
+                    // The daemon is about to close this route. Reopen it for
+                    // the next attempt instead of asking on it again.
+                    self.routes
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .closed(handle, false);
+                    return Err(contextual(WireError::Typed(refusal), module, action));
                 }
                 let mapped = result.map_err(map_error);
                 if mapped.as_ref().is_err_and(|e| e.unknown_reason().is_some())
@@ -3586,6 +3613,30 @@ pub(crate) mod tests {
     /// `OutcomeUnknown` built here carries no cause; the client offers no
     /// public way to attach one, so the tests below check each cause on
     /// `outcome_unknown` directly.
+    #[test]
+    fn only_the_daemons_reloading_answer_is_a_restart_wait() {
+        let body = subc_protocol::ErrorBody::new(
+            "module_reloading",
+            "route channel 7 is draining; reopen the route",
+        );
+        let refusal = reloading(&body).unwrap();
+        assert_eq!(refusal.reason.as_str(), "module_reloading");
+        assert_eq!(refusal.message.as_deref(), Some(body.message.as_str()));
+        let other = subc_protocol::ErrorBody::new("module_warming", "starting");
+        assert!(reloading(&other).is_none());
+        // A provider can pass this code on from a call of its own, after it has
+        // done part of the work. That reply must not be repeated as unsent.
+        let relayed = contextual(
+            WireError::Refused {
+                code: "module_reloading".into(),
+                message: "a module I called is restarting".into(),
+            },
+            "plexus",
+            "github_write",
+        );
+        assert!(matches!(relayed, WireError::Refused { .. }), "{relayed:?}");
+    }
+
     #[test]
     fn every_call_error_variant_maps_to_never_sent_or_one_unknown_reason() {
         let cases: Vec<(CallError, Option<UnknownReason>, bool)> = vec![

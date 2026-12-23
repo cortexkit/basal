@@ -138,6 +138,7 @@ fn vault_failure(error: crate::transport::WireError) -> Failure {
                     | R::FlowScopeRequired
                     | R::FlowDelegationUnsupported
                     | R::GrantRevocationsPending
+                    | R::ModuleReloading
             ) {
                 Failure::Transport(TransportError::Refused(refusal))
             } else {

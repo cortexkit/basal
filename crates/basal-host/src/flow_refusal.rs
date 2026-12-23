@@ -39,6 +39,7 @@ pub enum RefusalReason {
     FlowTargetScopePrincipalRefused,
     GrantRevocationsPending,
     ProjectFoldersUnavailable,
+    ModuleReloading,
 }
 
 impl RefusalReason {
@@ -76,6 +77,7 @@ impl RefusalReason {
             Self::ScopeExpiryTooFar => "scope_expiry_too_far",
             Self::FlowTargetScopePrincipalRefused => "flow_target_scope_principal_refused",
             Self::ProjectFoldersUnavailable => "project_folders_unavailable",
+            Self::ModuleReloading => "module_reloading",
         }
     }
 }
@@ -114,24 +116,25 @@ struct PersistedRefusal {
 
 impl From<FlowRefusal> for PersistedRefusal {
     fn from(refusal: FlowRefusal) -> Self {
-        let (reason, provider_code) = if refusal.model_send_wait() {
-            (
-                RefusalReason::ResourceBusy,
-                Some(refusal.reason.as_str().into()),
-            )
-        } else if refusal.reason == RefusalReason::GrantRevocationsPending {
-            (
-                RefusalReason::SecretVaultUnavailable,
-                Some(refusal.reason.as_str().into()),
-            )
-        } else if refusal.reason == RefusalReason::ProjectFoldersUnavailable {
-            (
-                RefusalReason::TargetFlowUnsupported,
-                Some(refusal.reason.as_str().into()),
-            )
-        } else {
-            (refusal.reason, None)
-        };
+        let (reason, provider_code) =
+            if refusal.model_send_wait() || refusal.reason == RefusalReason::ModuleReloading {
+                (
+                    RefusalReason::ResourceBusy,
+                    Some(refusal.reason.as_str().into()),
+                )
+            } else if refusal.reason == RefusalReason::GrantRevocationsPending {
+                (
+                    RefusalReason::SecretVaultUnavailable,
+                    Some(refusal.reason.as_str().into()),
+                )
+            } else if refusal.reason == RefusalReason::ProjectFoldersUnavailable {
+                (
+                    RefusalReason::TargetFlowUnsupported,
+                    Some(refusal.reason.as_str().into()),
+                )
+            } else {
+                (refusal.reason, None)
+            };
         Self {
             reason,
             provider: refusal.provider,
@@ -149,6 +152,9 @@ impl From<PersistedRefusal> for FlowRefusal {
         Self {
             reason: match (refusal.reason, refusal.provider_code.as_deref()) {
                 (RefusalReason::ResourceBusy, Some("transient")) => RefusalReason::Transient,
+                (RefusalReason::ResourceBusy, Some("module_reloading")) => {
+                    RefusalReason::ModuleReloading
+                }
                 (RefusalReason::ResourceBusy, Some("account_selection_refused")) => {
                     RefusalReason::AccountSelectionRefused
                 }
@@ -296,6 +302,7 @@ impl FlowRefusal {
             RefusalReason::FlowTargetScopePrincipalRefused => {
                 "basal used the wrong carrier principal for flow.target_scope"
             }
+            RefusalReason::ModuleReloading => "the module is restarting; the call was not sent",
             RefusalReason::ProjectFoldersUnavailable => {
                 "the folders of this computer's projects can't be read right now; waiting for Agents and Projects"
             }
@@ -449,6 +456,19 @@ mod tests {
                 RefusalReason::ResourceBusy
             );
         }
+    }
+
+    #[test]
+    fn a_wait_for_a_restarting_module_is_readable_by_an_older_build() {
+        let refusal = FlowRefusal::new(RefusalReason::ModuleReloading, "prefrontal", "sink.digest");
+        let cause = serde_json::to_value(&refusal).unwrap();
+        // An older build has no such reason. This one makes it wait as well.
+        assert_eq!(cause["reason"], "resource_busy");
+        assert_eq!(
+            serde_json::from_value::<FlowRefusal>(cause).unwrap(),
+            refusal
+        );
+        assert!(!refusal.terminal() && !refusal.readiness() && !refusal.grant_absent());
     }
 
     #[test]

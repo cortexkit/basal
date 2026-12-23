@@ -2875,9 +2875,8 @@ fn map_answer_inner(
                 | ScopeExpiryTooFar
                 | FlowTargetScopePrincipalRefused
                 | FlowScopeRequired
-                | ProjectFoldersUnavailable => {
-                    (Outcome::ToolUnavailable, "tool_unavailable", false)
-                }
+                | ProjectFoldersUnavailable
+                | ModuleReloading => (Outcome::ToolUnavailable, "tool_unavailable", false),
             };
             let mut mapped = Mapped::rejected(outcome, code, refusal.message());
             mapped.scope_loss = scope_loss;
