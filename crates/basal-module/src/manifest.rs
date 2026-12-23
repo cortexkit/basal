@@ -206,14 +206,7 @@ pub fn manifest() -> ModuleManifest {
         // script engine or outside library at run time. Flow and program
         // scripts run only in the separate sandboxed ck-basal-worker
         // process, so the parent must not link the QuickJS engine.
-        .hosts_third_party_code(false);
-    OPERATION_TITLES
-        .into_iter()
-        .fold(builder, |builder, (operation, title)| {
-            builder
-                .operation_title(operation, title)
-                .expect("static operation title")
-        })
+        .hosts_third_party_code(false)
         .protocol_ver(PROTOCOL_VERSION)
         .provides(vec![
             ProviderRole::ToolProvider {
@@ -360,7 +353,15 @@ pub fn manifest() -> ModuleManifest {
                 .chain(std::iter::once(copy_changed_event()))
                 .collect(),
         ))
-        .provenance(Some(build_provenance()))
+        .provenance(Some(build_provenance()));
+    // Titles name operations, so they come after the operations' declaration.
+    OPERATION_TITLES
+        .into_iter()
+        .fold(builder, |builder, (operation, title)| {
+            builder
+                .operation_title(operation, title)
+                .expect("static operation title")
+        })
         .build()
 }
 
