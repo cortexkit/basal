@@ -8,7 +8,7 @@ use std::{collections::BTreeMap, fs, path::Path};
 use subc_protocol::Principal;
 
 const PACKAGE: &str = "github-bot";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const MANIFEST: &str = include_str!("../../../../packages/github-bot/manifest.json");
 const SCRIPT: &str = include_str!("../../../../packages/github-bot/flow.js");
 const AGENT: &str = "agent_0000000000000001";
@@ -62,6 +62,18 @@ fn fixture() -> Fixture {
             },
         );
     }
+    f.catalog.set_event(
+        "plexus",
+        "github_security_report_submitted",
+        1,
+        EventDecl {
+            headers: ["kind", "repo", "agent"].map(str::to_owned).into(),
+            origin: EventOrigin::External,
+            body: EventBody::Resolved {
+                resolve_op: "events_get".into(),
+            },
+        },
+    );
     for agent in [AGENT, MOVED_AGENT, ARCHIVED_AGENT] {
         f.catalog.add_agent(agent);
     }
