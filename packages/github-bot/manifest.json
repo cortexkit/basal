@@ -3,9 +3,9 @@
   "id": "github-bot",
   "version": 2,
   "title": "GitHub bot: reactions and security reports",
-  "purpose": "Acknowledge new issues and pull requests with this Fonso's GitHub bot, and wake this Fonso about private security reports in repositories linked to it.",
-  "explanation": "Watches Service Connections events for repositories linked to this Fonso's GitHub bot, and only for this Fonso. Adds an eyes reaction as that bot when an issue or pull request opens, skips openings from the bot itself, and makes no other GitHub changes. When somebody privately reports a security problem in one of those repositories, wakes this Fonso at once with a short digest item naming the repository, its severity when known, a GitHub advisory link built from the repository and advisory id, and a reminder not to mention it in public. The digest never includes the report's title, text or reporter, and a repeat replaces the earlier undelivered item.",
-  "changes": "It now also wakes the Fonso when somebody privately reports a security problem in its repository. Reactions to new issues and pull requests are unchanged, and reaction failures no longer carry a special retry hint for an unheld connector home.",
+  "purpose": "React with 👀 to new issues and pull requests, and wake this Fonso when somebody privately reports a security problem.",
+  "explanation": "This works for the GitHub repositories that this Fonso's bot looks after. When somebody opens an issue or a pull request, the bot reacts with 👀, so that people see it has arrived. When somebody privately reports a security problem, the Fonso is woken at once, because such a report shouldn't wait. The message names the repository, how serious the report is, and its link on GitHub. It leaves out what the report says and who wrote it.",
+  "changes": "May now wake the Fonso when somebody reports a security problem privately in one of its repositories. The 👀 reactions stay as they are.",
   "trigger": {
     "events": [
       {"module": "plexus", "name": "github_issue_changed", "version": 2, "match": {"agent": "$self"}, "max_age": "6h"},
