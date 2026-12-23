@@ -193,7 +193,7 @@ const AGENT_HEADER_SUMS_SHA256: &str =
 const GITHUB_REACT_SUMS_SHA256: &str =
     "7b71368feeb236c2d19426e83cb7832313a5a1cd60e750b5a11a70a06394cb8b"; // Plexus folder github-react-v1.1
 const SECURITY_REPORT_SUMS_SHA256: &str =
-    "3769d02adbcbd6f58b054e0c1216420fb8d59a713e2d031f28a33ae2d8955d6b"; // Plexus folder github-security-report-v1-pretag
+    "3769d02adbcbd6f58b054e0c1216420fb8d59a713e2d031f28a33ae2d8955d6b"; // Plexus folder github-security-report-v1
 
 const BOUND_ISSUE: &str =
     include_str!("../vectors/plexus-github-bot-v1/github-events-agent-header-v1/bound-issue.json");
@@ -214,12 +214,10 @@ const AGENT_REPOSITORY_CONFLICT: &str = include_str!(
 const DELEGATING_SCOPE_REQUIRED: &str = include_str!(
     "../vectors/plexus-github-bot-v1/github-react-v1.1/delegating_scope_required.json"
 );
-const SECURITY_REPORT_PUBLISH: &str = include_str!(
-    "../vectors/plexus-github-bot-v1/github-security-report-v1-pretag/notice-publish.json"
-);
-const SECURITY_REPORT_WEBHOOK_FULL: &str = include_str!(
-    "../vectors/plexus-github-bot-v1/github-security-report-v1-pretag/webhook-full.json"
-);
+const SECURITY_REPORT_PUBLISH: &str =
+    include_str!("../vectors/plexus-github-bot-v1/github-security-report-v1/notice-publish.json");
+const SECURITY_REPORT_WEBHOOK_FULL: &str =
+    include_str!("../vectors/plexus-github-bot-v1/github-security-report-v1/webhook-full.json");
 
 /// Check one copied Plexus folder against its SHA256SUMS, the way the other
 /// pinned sets under tests/vectors are checked.
@@ -263,11 +261,7 @@ fn check_pinned_folder(subfolder: &str, expected_sums: &str, expected_entries: u
 fn plexus_github_bot_vectors_are_pinned() {
     check_pinned_folder("github-events-agent-header-v1", AGENT_HEADER_SUMS_SHA256, 4);
     check_pinned_folder("github-react-v1.1", GITHUB_REACT_SUMS_SHA256, 6);
-    check_pinned_folder(
-        "github-security-report-v1-pretag",
-        SECURITY_REPORT_SUMS_SHA256,
-        4,
-    );
+    check_pinned_folder("github-security-report-v1", SECURITY_REPORT_SUMS_SHA256, 4);
 }
 
 /// Build a notice from a Plexus agent-header sample. The files stay
