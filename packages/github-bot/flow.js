@@ -1,7 +1,38 @@
 const OWN_BOT_FIELD = 'author_is_agent_bot';
 
 const event = trigger.event;
-if (event?.module !== 'plexus' || event.version !== 2) return;
+if (event?.module !== 'plexus') return;
+
+if (event.name === 'github_security_report_submitted') {
+  if (event.version !== 1) return;
+  const report = event.body;
+  if (report === null || typeof report !== 'object' || Array.isArray(report)) {
+    throw new Error('github_security_report_submitted: body must be an object');
+  }
+  if (typeof report.repo !== 'string' || !/^[a-z0-9_.-]+\/[a-z0-9_.-]+$/i.test(report.repo)) {
+    throw new Error('github_security_report_submitted: invalid repo');
+  }
+  if (typeof report.ghsa_id !== 'string' || !/^GHSA(-[23456789cfghjmpqrvwx]{4}){3}$/.test(report.ghsa_id)) {
+    throw new Error('github_security_report_submitted: invalid ghsa_id');
+  }
+  // Unknown severities count as not given. The link is built from the validated
+  // repo and advisory id, never copied from the body's url.
+  const severity = ['critical', 'high', 'medium', 'low'].includes(report.severity) ? report.severity : null;
+  const repository = report.repo.toLowerCase();
+  const link = `https://github.com/${repository}/security/advisories/${report.ghsa_id}`;
+  const item = {
+    title: `Private security report in ${repository}`,
+    body: (severity === null ? '' : `Severity: ${severity}. `) + link +
+      ` Only the repository's administrators can open it on GitHub. If you can't, ask your person. Don't mention it in public: no issue, pull request, commit message or chat room, until it's fixed and published.`,
+    links: [{ kind: 'url', url: link }],
+  };
+  await sink.digest(self.agent_id, item, 'wake', {
+    replace_key: `github-security-report:${repository}:${report.ghsa_id}`,
+  });
+  return { woken: true };
+}
+
+if (event.version !== 2) return;
 const kind = event.name === 'github_issue_changed' ? 'issue' :
   event.name === 'github_pr_changed' ? 'pr' : null;
 if (kind === null) return;
@@ -32,8 +63,5 @@ if (!completed || answer?.error || answer?.isError) {
 return { reacted: true };
 
 function fail(code) {
-  if (code === 'connector_home_not_held') {
-    throw new Error('github_react: connector_home_not_held; retry when the connector home is held');
-  }
   throw new Error(`github_react: ${code ?? 'github_react_failed'}`);
 }

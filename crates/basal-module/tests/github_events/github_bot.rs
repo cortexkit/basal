@@ -10,9 +10,11 @@ use std::path::Path;
 
 const MANIFEST: &str = include_str!("../../../../packages/github-bot/manifest.json");
 const SCRIPT: &str = include_str!("../../../../packages/github-bot/flow.js");
+const SECURITY_REPORT_EVENT: &str = "github_security_report_submitted";
 
 fn setup() -> Test {
-    let (f, host, consent) = Test::fixture(&EVENTS[..2]);
+    let (f, host, consent) =
+        Test::fixture_versions(&[(EVENTS[0], 2), (EVENTS[1], 2), (SECURITY_REPORT_EVENT, 1)]);
     let plexus = Caller::Module {
         module_id: "plexus".into(),
     };
@@ -32,7 +34,7 @@ fn setup() -> Test {
                 &plexus,
                 "flow.instance.ensure",
                 json!({
-                    "package":"github-bot", "version":1, "agent_id":agent, "generation":1
+                    "package":"github-bot", "version":2, "agent_id":agent, "generation":1
                 }),
             )
             .unwrap();
@@ -46,8 +48,13 @@ fn notice(t: &Test, event: usize, key: u64, mut body: Value) -> Notice {
 }
 
 #[test]
-fn manifest_grants_only_own_scope_event_resolution_and_reactions() {
+fn manifest_grants_own_scope_events_reactions_and_wake_digests() {
     let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
+    assert_eq!(manifest["version"], 2);
+    assert_eq!(
+        manifest["title"],
+        "GitHub bot: reactions and security reports"
+    );
     assert_eq!(manifest["audience"], json!({"kind":"agent","id":"$self"}));
     assert_eq!(
         manifest["ops"],
@@ -56,11 +63,29 @@ fn manifest_grants_only_own_scope_event_resolution_and_reactions() {
             {"module":"plexus","op":"github_react"}
         ])
     );
-    let expected_events: Vec<_> = EVENTS[..2].iter().map(|name| {
+    let mut expected_events: Vec<_> = EVENTS[..2].iter().map(|name| {
         json!({"module":"plexus", "name":name, "version":2, "match":{"agent":"$self"}, "max_age":"6h"})
     }).collect();
+    expected_events.push(json!({
+        "module":"plexus", "name":SECURITY_REPORT_EVENT, "version":1,
+        "match":{"agent":"$self"}, "max_age":"7d"
+    }));
     assert_eq!(manifest["trigger"]["events"], json!(expected_events));
-    assert!(manifest.get("sinks").is_none());
+    assert_eq!(
+        manifest["sinks"],
+        json!([{"agent":"$audience", "digest_max":"wake"}])
+    );
+    for field in ["purpose", "explanation", "changes"] {
+        let text = manifest[field].as_str().unwrap();
+        assert!(!text.contains("agent"), "{field}: {text}");
+        assert!(text.contains("Fonso"), "{field}: {text}");
+    }
+    assert!(
+        !manifest["explanation"]
+            .as_str()
+            .unwrap()
+            .contains("Send no digests")
+    );
 }
 
 #[test]
@@ -127,12 +152,6 @@ fn reaction_refusals_fail_the_run_with_the_plexus_code() {
     let t = setup();
     for (index, (code, outcome)) in [
         (
-            "connector_home_not_held",
-            HostOutcome::rejected(text(json!({
-                "code":"connector_home_not_held", "message":"not held on this host"
-            }))),
-        ),
-        (
             "policy_blocked",
             HostOutcome::fulfilled(text(json!({"error":{"code":"policy_blocked"}}))),
         ),
@@ -160,19 +179,21 @@ fn reaction_refusals_fail_the_run_with_the_plexus_code() {
         let done = t.finish_run();
         assert_eq!(done.state, RunState::Failed, "{done:#?}");
         let detail = done.error_detail.unwrap();
-        assert!(detail.contains(code), "{detail}");
-        if code == "connector_home_not_held" {
-            assert!(detail.contains("retry"), "{detail}");
-        }
+        assert!(
+            detail.contains(&format!("github_react: {code}")),
+            "{detail}"
+        );
     }
 }
 
-// Pinned Plexus captures for the github-bot package. Both folders are copies
+// Pinned Plexus captures for the github-bot package. These folders are copies
 // of Plexus's publish and handler samples; the files stay byte-identical.
 const AGENT_HEADER_SUMS_SHA256: &str =
     "7c793c0e8ceda86079e5d010a3f130f7931c00fd6d402de7c84e7c6dccb5065e"; // Plexus folder github-events-agent-header-v1
 const GITHUB_REACT_SUMS_SHA256: &str =
-    "532f3c7f7367a160f630ff93cb98d64aab1f4826cdf4f75343c8921687f25e77"; // Plexus folder github-react-v1
+    "7b71368feeb236c2d19426e83cb7832313a5a1cd60e750b5a11a70a06394cb8b"; // Plexus folder github-react-v1.1
+const SECURITY_REPORT_SUMS_SHA256: &str =
+    "3769d02adbcbd6f58b054e0c1216420fb8d59a713e2d031f28a33ae2d8955d6b"; // Plexus folder github-security-report-v1-pretag
 
 const BOUND_ISSUE: &str =
     include_str!("../vectors/plexus-github-bot-v1/github-events-agent-header-v1/bound-issue.json");
@@ -182,17 +203,23 @@ const UNBOUND_ISSUE: &str = include_str!(
     "../vectors/plexus-github-bot-v1/github-events-agent-header-v1/unbound-issue.json"
 );
 const ISSUE_SUCCESS: &str =
-    include_str!("../vectors/plexus-github-bot-v1/github-react-v1/issue-success.json");
+    include_str!("../vectors/plexus-github-bot-v1/github-react-v1.1/issue-success.json");
 const PR_SUCCESS: &str =
-    include_str!("../vectors/plexus-github-bot-v1/github-react-v1/pr-success.json");
+    include_str!("../vectors/plexus-github-bot-v1/github-react-v1.1/pr-success.json");
 const RECEIPT_REPLAY: &str =
-    include_str!("../vectors/plexus-github-bot-v1/github-react-v1/receipt-replay.json");
-const AGENT_REPOSITORY_CONFLICT: &str =
-    include_str!("../vectors/plexus-github-bot-v1/github-react-v1/agent_repository_conflict.json");
-const DELEGATING_SCOPE_REQUIRED: &str =
-    include_str!("../vectors/plexus-github-bot-v1/github-react-v1/delegating_scope_required.json");
-const CONNECTOR_HOME_NOT_HELD: &str =
-    include_str!("../vectors/plexus-github-bot-v1/github-react-v1/connector_home_not_held.json");
+    include_str!("../vectors/plexus-github-bot-v1/github-react-v1.1/receipt-replay.json");
+const AGENT_REPOSITORY_CONFLICT: &str = include_str!(
+    "../vectors/plexus-github-bot-v1/github-react-v1.1/agent_repository_conflict.json"
+);
+const DELEGATING_SCOPE_REQUIRED: &str = include_str!(
+    "../vectors/plexus-github-bot-v1/github-react-v1.1/delegating_scope_required.json"
+);
+const SECURITY_REPORT_PUBLISH: &str = include_str!(
+    "../vectors/plexus-github-bot-v1/github-security-report-v1-pretag/notice-publish.json"
+);
+const SECURITY_REPORT_WEBHOOK_FULL: &str = include_str!(
+    "../vectors/plexus-github-bot-v1/github-security-report-v1-pretag/webhook-full.json"
+);
 
 /// Check one copied Plexus folder against its SHA256SUMS, the way the other
 /// pinned sets under tests/vectors are checked.
@@ -235,7 +262,12 @@ fn check_pinned_folder(subfolder: &str, expected_sums: &str, expected_entries: u
 #[test]
 fn plexus_github_bot_vectors_are_pinned() {
     check_pinned_folder("github-events-agent-header-v1", AGENT_HEADER_SUMS_SHA256, 4);
-    check_pinned_folder("github-react-v1", GITHUB_REACT_SUMS_SHA256, 7);
+    check_pinned_folder("github-react-v1.1", GITHUB_REACT_SUMS_SHA256, 6);
+    check_pinned_folder(
+        "github-security-report-v1-pretag",
+        SECURITY_REPORT_SUMS_SHA256,
+        4,
+    );
 }
 
 /// Build a notice from a Plexus agent-header sample. The files stay
@@ -384,14 +416,286 @@ fn plexus_github_react_refusals_fail_naming_the_code() {
     for (reply, code) in [
         (AGENT_REPOSITORY_CONFLICT, "agent_repository_conflict"),
         (DELEGATING_SCOPE_REQUIRED, "delegating_scope_required"),
-        (CONNECTOR_HOME_NOT_HELD, "connector_home_not_held"),
     ] {
         let done = run_with_reply(reply, UNBOUND_ISSUE);
         assert_eq!(done.state, RunState::Failed, "{done:#?}");
         let detail = done.error_detail.unwrap();
-        assert!(detail.contains(code), "{detail}");
-        if code == "connector_home_not_held" {
-            assert!(detail.contains("retry"), "{detail}");
+        assert!(
+            detail.contains(&format!("github_react: {code}")),
+            "{detail}"
+        );
+    }
+}
+
+fn security_sample() -> Value {
+    serde_json::from_str(SECURITY_REPORT_PUBLISH).unwrap()
+}
+
+fn security_body() -> Value {
+    serde_json::from_str(security_sample()["body"].as_str().unwrap()).unwrap()
+}
+
+/// Build a v1 notice from the recorded security-report publish capture. The
+/// file stays byte-identical; its `agent` header label is re-homed in memory to
+/// route the notice to a chosen Fonso's copy, the same way `real_notice` does.
+fn security_notice(t: &Test, mut body: Value, agent: Option<&str>) -> Notice {
+    let sample = security_sample();
+    let fresh = format!("{:064x}", t.host.bodies.lock().unwrap().len() + 1);
+    let key = body
+        .get("event_key")
+        .and_then(Value::as_str)
+        .filter(|key| !t.host.bodies.lock().unwrap().contains_key(*key))
+        .map(str::to_owned)
+        .unwrap_or(fresh);
+    if body.is_object() {
+        body["event_key"] = json!(key);
+    }
+    let body_text = body.to_string();
+    let digest = format!("{:x}", Sha256::digest(body_text.as_bytes()));
+    t.host.bodies.lock().unwrap().insert(key.clone(), body);
+    // Project wire headers the way the bus reader does: transport id and digest
+    // headers become Notice fields, and labels keep each header's last value.
+    let mut headers: BTreeMap<String, String> = sample["headers"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(name, _)| {
+            !name.eq_ignore_ascii_case("Nats-Msg-Id")
+                && !name.eq_ignore_ascii_case("Ck-Content-Digest")
+        })
+        .map(|(name, values)| {
+            (
+                name.clone(),
+                values
+                    .as_array()
+                    .unwrap()
+                    .last()
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            )
+        })
+        .collect();
+    match agent {
+        Some(agent) => {
+            headers.insert("agent".to_owned(), agent.to_owned());
+        }
+        None => {
+            headers.remove("agent");
         }
     }
+    Notice {
+        published_at_ms: t.f.clock.now_ms(),
+        subject: sample["subject"].as_str().unwrap().to_owned(),
+        event_key: key,
+        digest,
+        headers,
+    }
+}
+
+#[test]
+fn security_report_recorded_body_wakes_own_fonso_with_exact_text() {
+    let sample = security_sample();
+    let raw_body = sample["body"].as_str().unwrap();
+    let stored: Value = serde_json::from_str(raw_body).unwrap();
+    assert_eq!(
+        stored.to_string(),
+        raw_body,
+        "mock events_get re-serializes to the exact stored bytes"
+    );
+    assert_eq!(
+        sample["headers"]["Ck-Content-Digest"][0],
+        format!("{:x}", Sha256::digest(raw_body.as_bytes()))
+    );
+    assert_eq!(sample["headers"]["Nats-Msg-Id"][0], stored["event_key"]);
+
+    let full: Value = serde_json::from_str(SECURITY_REPORT_WEBHOOK_FULL).unwrap();
+    let advisory = &full["repository_advisory"];
+    for absent in ["summary", "description", "author", "sender"] {
+        assert!(stored.get(absent).is_none(), "stored body has {absent}");
+    }
+
+    let t = setup();
+    let notice = security_notice(&t, stored, Some(BASAL));
+    let report = t.f.module.rt.admit_events(&[notice]).unwrap();
+    assert_eq!((report.admitted, report.filtered_out), (1, 1));
+    let done = t.finish_run();
+    assert_eq!(done.state, RunState::Succeeded, "{done:#?}");
+    let result: Value = serde_json::from_str(done.result.as_deref().unwrap()).unwrap();
+    assert_eq!(result, json!({"woken": true}));
+    let writes = t.writes();
+    assert_eq!(writes.len(), 1);
+    let write = &writes[0];
+    assert_eq!(write["agent"], BASAL);
+    assert_eq!(write["action"], "wake");
+    assert_eq!(
+        write["item"]["title"],
+        "Private security report in example-org/example"
+    );
+    assert_eq!(
+        write["item"]["body"],
+        "Severity: high. https://github.com/example-org/example/security/advisories/GHSA-2222-3333-4444 Only the repository's administrators can open it on GitHub. If you can't, ask your person. Don't mention it in public: no issue, pull request, commit message or chat room, until it's fixed and published."
+    );
+    assert_eq!(
+        write["item"]["links"],
+        json!([{"kind":"url", "url":"https://github.com/example-org/example/security/advisories/GHSA-2222-3333-4444"}])
+    );
+    let text = format!(
+        "{}\n{}",
+        write["item"]["title"].as_str().unwrap(),
+        write["item"]["body"].as_str().unwrap()
+    );
+    for withheld in [
+        advisory["summary"].as_str().unwrap(),
+        advisory["description"].as_str().unwrap(),
+        advisory["author"]["login"].as_str().unwrap(),
+        full["sender"]["login"].as_str().unwrap(),
+    ] {
+        assert!(!text.contains(withheld), "leaked {withheld:?}");
+    }
+    assert!(t.host.reactions.lock().unwrap().is_empty());
+}
+
+#[test]
+fn security_report_unknown_or_null_severity_omits_sentence_and_ignores_body_url() {
+    for severity in [Value::Null, json!("unrated"), json!(42)] {
+        let t = setup();
+        let mut body = security_body();
+        body["severity"] = severity;
+        body["url"] = json!("https://attacker.example/not-the-advisory");
+        body["summary"] = json!("Secret summary that must not appear");
+        let notice = security_notice(&t, body, Some(BASAL));
+        assert_eq!(t.f.module.rt.admit_events(&[notice]).unwrap().admitted, 1);
+        let done = t.finish_run();
+        assert_eq!(done.state, RunState::Succeeded, "{done:#?}");
+        let writes = t.writes();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0]["agent"], BASAL);
+        assert_eq!(writes[0]["action"], "wake");
+        let item = &writes[0]["item"];
+        assert_eq!(
+            item["title"],
+            "Private security report in example-org/example"
+        );
+        assert_eq!(
+            item["body"],
+            "https://github.com/example-org/example/security/advisories/GHSA-2222-3333-4444 Only the repository's administrators can open it on GitHub. If you can't, ask your person. Don't mention it in public: no issue, pull request, commit message or chat room, until it's fixed and published."
+        );
+        assert!(t.host.reactions.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn security_report_malformed_body_fails_visibly_without_echoing_contents() {
+    let marker = "SECRET-DO-NOT-PRINT-body-marker";
+    let mut bad_alphabet = security_body();
+    bad_alphabet["ghsa_id"] = json!("GHSA-1111-2222-3333");
+    let mut lowercase_prefix = security_body();
+    lowercase_prefix["ghsa_id"] = json!("ghsa-2222-3333-4444");
+    let mut missing_ghsa = security_body();
+    missing_ghsa["ghsa_id"] = Value::Null;
+    let mut bad_repo = security_body();
+    bad_repo["repo"] = json!("not-a-repo");
+
+    for (name, body, expected) in [
+        ("ghsa alphabet", bad_alphabet, "invalid ghsa_id"),
+        ("ghsa prefix", lowercase_prefix, "invalid ghsa_id"),
+        ("missing ghsa", missing_ghsa, "invalid ghsa_id"),
+        ("repo pattern", bad_repo, "invalid repo"),
+        (
+            "non-object body",
+            json!("garbage"),
+            "body must be an object",
+        ),
+    ] {
+        let t = setup();
+        let mut body = body;
+        if body.is_object() {
+            body["summary"] = json!(format!("{marker} {name}"));
+            body["url"] = json!(format!("https://evil.example/{marker}"));
+        }
+        let notice = security_notice(&t, body, Some(BASAL));
+        assert_eq!(t.f.module.rt.admit_events(&[notice]).unwrap().admitted, 1);
+        let done = t.finish_run();
+        assert_eq!(done.state, RunState::Failed, "{name}: {done:#?}");
+        let detail = done.error_detail.unwrap();
+        assert!(
+            detail.contains("github_security_report_submitted"),
+            "{name}: {detail}"
+        );
+        assert!(detail.contains(expected), "{name}: {detail}");
+        assert!(
+            !detail.contains(marker),
+            "{name} leaked body text: {detail}"
+        );
+        assert!(t.writes().is_empty(), "{name}");
+        assert!(t.host.reactions.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn security_report_repeats_share_one_replace_key() {
+    let t = setup();
+    for key in [
+        "26e71cce093206501e4c7a5e437239c940f416a3dc9a5f786db9f2da2f6399ea",
+        "36e71cce093206501e4c7a5e437239c940f416a3dc9a5f786db9f2da2f6399eb",
+    ] {
+        let mut body = security_body();
+        body["event_key"] = json!(key);
+        let notice = security_notice(&t, body, Some(BASAL));
+        assert_eq!(t.f.module.rt.admit_events(&[notice]).unwrap().admitted, 1);
+        assert_eq!(t.finish_run().state, RunState::Succeeded);
+    }
+    let writes = t.writes();
+    assert_eq!(writes.len(), 2);
+    assert_eq!(writes[0]["replace_key"], writes[1]["replace_key"]);
+    let replace_key = writes[0]["replace_key"].as_str().unwrap();
+    assert!(
+        replace_key.contains("example-org/example") && replace_key.contains("GHSA-2222-3333-4444"),
+        "{replace_key}"
+    );
+    assert_eq!(t.host.items.lock().unwrap().len(), 1);
+
+    let mut other = security_body();
+    other["ghsa_id"] = json!("GHSA-5555-6666-7777");
+    other["event_key"] = json!("46e71cce093206501e4c7a5e437239c940f416a3dc9a5f786db9f2da2f6399ec");
+    assert_eq!(
+        t.f.module
+            .rt
+            .admit_events(&[security_notice(&t, other, Some(BASAL))])
+            .unwrap()
+            .admitted,
+        1
+    );
+    assert_eq!(t.finish_run().state, RunState::Succeeded);
+    let writes = t.writes();
+    assert_ne!(writes[0]["replace_key"], writes[2]["replace_key"]);
+    assert_eq!(t.host.items.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn security_report_filter_sends_only_to_the_bound_fonso() {
+    let t = setup();
+    // A report for PLEX never wakes BASAL's copy: only PLEX's own copy runs and
+    // receives the digest.
+    let to_plex = security_notice(&t, security_body(), Some(PLEX));
+    let report = t.f.module.rt.admit_events(&[to_plex]).unwrap();
+    assert_eq!((report.admitted, report.filtered_out), (1, 1));
+    assert_eq!(t.finish_run().state, RunState::Succeeded);
+    let writes = t.writes();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["agent"], PLEX);
+
+    // A report for another Fonso without a package copy here, or with no agent
+    // routing header, is filtered out of every copy and wakes nobody.
+    for agent in [Some("agent_ffffffffffffffff"), None] {
+        let notice = security_notice(&t, security_body(), agent);
+        let report = t.f.module.rt.admit_events(&[notice]).unwrap();
+        assert_eq!((report.admitted, report.filtered_out), (0, 2));
+    }
+    assert!(t.f.module.rt.startable().unwrap().is_empty());
+    assert_eq!(t.writes().len(), 1);
+    assert_eq!(t.writes()[0]["agent"], PLEX);
+    assert!(t.host.reactions.lock().unwrap().is_empty());
 }

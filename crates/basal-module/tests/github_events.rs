@@ -162,6 +162,11 @@ impl Test {
     }
 
     fn fixture(events: &[&str]) -> (Fixture, Arc<GithubHost>, MockConsent) {
+        let versions: Vec<_> = events.iter().map(|name| (*name, 2)).collect();
+        Self::fixture_versions(&versions)
+    }
+
+    fn fixture_versions(events: &[(&str, u32)]) -> (Fixture, Arc<GithubHost>, MockConsent) {
         let host = Arc::new(GithubHost::default());
         let catalog = MockCatalog::standard();
         catalog.set_op(
@@ -197,11 +202,11 @@ impl Test {
         for (_, owner, _) in github_bindings::routing() {
             catalog.add_agent(&owner);
         }
-        for &name in events {
+        for &(name, version) in events {
             catalog.set_event(
                 "plexus",
                 name,
-                2,
+                version,
                 EventDecl {
                     headers: ["kind", "repo", "agent"].map(str::to_owned).into(),
                     origin: EventOrigin::External,
