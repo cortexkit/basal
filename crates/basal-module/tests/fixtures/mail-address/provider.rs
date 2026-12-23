@@ -1,6 +1,9 @@
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use basal_host::mock::MockHost;
@@ -27,6 +30,12 @@ pub fn cursor(grant: u32, at: u32) -> Value {
     json!(format!("grant{grant}/{at}"))
 }
 
+/// One queued reply: the `arguments` the call must carry and the bare object to return.
+pub struct ScriptedReply {
+    pub arguments: Value,
+    pub reply: Value,
+}
+
 pub struct Inbox {
     pub total: u32,
     pub grant: u32,
@@ -35,6 +44,9 @@ pub struct Inbox {
     /// all new mail is counted, and the cursor names how many are left.
     pub empty_pages: u32,
     pub interrupt_after: Option<(usize, Interruption)>,
+    /// When set, each call must carry the next `arguments` and gets its `reply` instead
+    /// of a reply synthesized from the fields above. Used to replay recorded replies.
+    pub scripted: Option<VecDeque<ScriptedReply>>,
     pub calls: Vec<Value>,
 }
 
@@ -46,6 +58,7 @@ impl Default for Inbox {
             address: json!(ADDRESS),
             empty_pages: 0,
             interrupt_after: None,
+            scripted: None,
             calls: Vec::new(),
         }
     }
@@ -56,13 +69,22 @@ fn text(value: Value) -> JsonText {
 }
 
 impl Inbox {
-    // Keep the provider's wire replies here so recorded replies can replace them.
     fn reply(&mut self, args: Value) -> HostOutcome {
         assert_eq!(
             args.as_object().unwrap().len(),
             usize::from(args.get("cursor").is_some())
         );
         self.calls.push(args.clone());
+        if let Some(scripted) = &mut self.scripted {
+            let step = scripted
+                .pop_front()
+                .expect("mail_address_new called more times than scripted");
+            assert_eq!(
+                args, step.arguments,
+                "mail_address_new arguments differ from the scripted request"
+            );
+            return HostOutcome::fulfilled(text(step.reply));
+        }
         if let Some((remaining, _)) = &mut self.interrupt_after {
             if *remaining == 0 {
                 let (_, interruption) = self.interrupt_after.take().unwrap();
