@@ -338,8 +338,11 @@ impl RunAdmission {
             if notices.is_empty() {
                 return Ok(events::Report::default());
             }
+            // A removed flow keeps its row, and ended reminders keep state
+            // 'enabled' as well. They can never run again, so only the flows
+            // still in place cost a lookup for each event.
             let flows: Vec<(String, Option<i64>)> = tx.prepare_cached(
-                "SELECT flow_id,first_approved_at FROM flows WHERE state='enabled' ORDER BY flow_id"
+                "SELECT flow_id,first_approved_at FROM flows WHERE state='enabled' AND removed=0 ORDER BY flow_id"
             )?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
             let mut report = events::Report::default();
             for notice in notices {

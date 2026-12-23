@@ -419,7 +419,9 @@ impl Runtime {
         name: &str,
     ) -> Result<bool> {
         let flows: Vec<String> = conn
-            .prepare_cached("SELECT flow_id FROM flows WHERE state='enabled' ORDER BY flow_id")?
+            .prepare_cached(
+                "SELECT flow_id FROM flows WHERE state='enabled' AND removed=0 ORDER BY flow_id",
+            )?
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         for flow in flows {

@@ -402,12 +402,17 @@ impl Runtime {
             .ok_or_else(|| CoreError::Invalid("store needs a directory".into()))?
             .join("run-log");
         crate::run_cutover::Migration::new(store.clone(), &directory, hooks.clone()).run()?;
-        // Existing run-log stores may predate this index. It is additive, so
-        // no version bump is needed and older builds can still open the store.
+        // Existing run-log stores may predate these indexes. They are additive,
+        // so no version bump is needed and older builds can still open the store.
+        // outbox_waiting holds only rows still waiting, for the queries that run
+        // on every engine pass; published bus events stay in the table for 30
+        // days and would otherwise be read each time.
         store.write(|tx| {
             tx.execute_batch(
                 "CREATE INDEX IF NOT EXISTS run_history_flow_ended
-                 ON run_history(flow_id, ended_at DESC, admit_seq DESC, run_id DESC);",
+                 ON run_history(flow_id, ended_at DESC, admit_seq DESC, run_id DESC);
+                 CREATE INDEX IF NOT EXISTS outbox_waiting ON outbox(kind, seq)
+                 WHERE delivered_at IS NULL AND bus_published_at IS NULL;",
             )?;
             Ok(())
         })?;
@@ -792,7 +797,7 @@ impl Runtime {
         let _flush = lock(&self.shared.refusal_flush);
         let rows = self.store().read(|c| {
             let mut stmt = c.prepare(
-                "SELECT seq,body FROM outbox WHERE kind='refusal_committed' ORDER BY seq LIMIT 128",
+                "SELECT seq,body FROM outbox WHERE kind='refusal_committed' AND delivered_at IS NULL AND bus_published_at IS NULL ORDER BY seq LIMIT 128",
             )?;
             Ok(stmt
                 .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?

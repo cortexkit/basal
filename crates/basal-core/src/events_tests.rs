@@ -255,6 +255,31 @@ fn event_admission_reuses_parsed_approved_manifest() {
     assert_eq!(parses(), 1);
 }
 
+/// Ended reminders and watches keep their row with state 'enabled'. Hundreds
+/// of them pile up, so an event must not cost a lookup for each.
+#[test]
+fn events_do_not_look_up_removed_flows() {
+    let f = Fixture::new(60);
+    f.approve("gone");
+    f.rt.store()
+        .write(|tx| {
+            tx.execute("UPDATE flows SET removed=1 WHERE flow_id='gone'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let parses = || f.rt.store().event_manifests.parses.load(Ordering::Relaxed);
+    assert_eq!(f.rt.admit_events(&[notice(1)]).unwrap().matched, 0);
+    assert!(
+        !f.rt
+            .has_enabled_event_subscription("plexus", "github_pr_changed")
+            .unwrap()
+    );
+    assert_eq!(parses(), 0);
+    f.approve("here");
+    assert_eq!(f.rt.admit_events(&[notice(2)]).unwrap().admitted, 1);
+    assert_eq!(parses(), 1);
+}
+
 /// Instantiate a registered template for an agent, then delete its stored
 /// values so reading its effective manifest fails for that flow alone.
 fn template_without_values(f: &Fixture, manifest: serde_json::Value, params: serde_json::Value) {

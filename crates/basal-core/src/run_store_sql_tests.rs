@@ -832,6 +832,43 @@ fn run_history_completion_index_on_reopen() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// The engine looks for waiting outbox rows of one kind on every pass. The
+/// index that keeps this cheap is also added to stores of older builds.
+#[test]
+fn waiting_outbox_rows_are_found_by_index_on_reopen() {
+    let dir = crate::test_support::timestamp_scratch("run-store-sql", "outbox-waiting");
+    let path = dir.join("core.db");
+    let store = Arc::new(Store::open(&path, Durability::throwaway()).unwrap());
+    crate::run_cutover::Migration::new(store.clone(), dir.join("run-log"), Arc::new(NoHooks))
+        .run()
+        .unwrap();
+    drop(store);
+
+    let store = Arc::new(Store::open(&path, Durability::throwaway()).unwrap());
+    let recovered =
+        Runtime::recover_hosts(store.clone(), Arc::new(NoHooks), &Config::default()).unwrap();
+    for sql in [
+        "SELECT seq,body FROM outbox WHERE kind='refusal_committed' AND delivered_at IS NULL AND bus_published_at IS NULL ORDER BY seq LIMIT 128",
+        "SELECT MIN(retry_at) FROM outbox WHERE kind='k' AND delivered_at IS NULL AND bus_published_at IS NULL",
+    ] {
+        let plan = store
+            .read(|conn| {
+                Ok(conn
+                    .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+                    .query_map([], |r| r.get::<_, String>(3))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .unwrap();
+        assert!(
+            plan.len() == 1 && plan[0].contains("outbox_waiting (kind=?)"),
+            "{plan:?}"
+        );
+    }
+    drop(recovered);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn migration_65_preserves_populated_v64_instances_without_a_maker() {
     let conn = crate::sqlite::open_in_memory().unwrap();

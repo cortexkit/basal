@@ -177,7 +177,7 @@ impl Runtime {
     pub fn drain_secret_revocations(&self) -> Result<()> {
         let now = self.config().clock.now_ms();
         let rows = self.store().read(|connection| {
-            Ok(connection.prepare("SELECT seq,flow_id,body,attempts FROM outbox WHERE kind=?1 AND delivered_at IS NULL AND failed_at IS NULL AND retry_at<=?2 ORDER BY seq LIMIT 64")?
+            Ok(connection.prepare("SELECT seq,flow_id,body,attempts FROM outbox WHERE kind=?1 AND delivered_at IS NULL AND bus_published_at IS NULL AND failed_at IS NULL AND retry_at<=?2 ORDER BY seq LIMIT 64")?
                 .query_map(params![KIND, now], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, u32>(3)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?)
         })?;
@@ -268,7 +268,7 @@ impl Runtime {
     pub(crate) fn secret_revocation_next_wake(&self) -> Result<Option<i64>> {
         self.store().read(|connection| {
             Ok(connection.query_row(
-                "SELECT MIN(retry_at) FROM outbox WHERE kind=?1 AND delivered_at IS NULL AND failed_at IS NULL",
+                "SELECT MIN(retry_at) FROM outbox WHERE kind=?1 AND delivered_at IS NULL AND bus_published_at IS NULL AND failed_at IS NULL",
                 [KIND],
                 |row| row.get(0),
             )?)

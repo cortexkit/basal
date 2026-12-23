@@ -128,7 +128,7 @@ impl Runtime {
             Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
         };
         loop {
-            let pending=self.store().read(|c|Ok(c.prepare("SELECT seq,json_extract(body,'$.run_id') FROM outbox WHERE kind='run.removed' AND delivered_at IS NULL
+            let pending=self.store().read(|c|Ok(c.prepare("SELECT seq,json_extract(body,'$.run_id') FROM outbox WHERE kind='run.removed' AND delivered_at IS NULL AND bus_published_at IS NULL
                 AND (?1 IS NULL OR json_extract(body,'$.install_generation')<=?1) ORDER BY seq LIMIT 64")?.query_map([generation],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?))?;
             if pending.is_empty() {
                 return Ok(());

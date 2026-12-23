@@ -298,7 +298,7 @@ impl Runtime {
     pub(crate) fn secret_install_wait_next_wake(&self) -> Result<Option<i64>> {
         self.store().read(|c| {
             Ok(c.query_row(
-                "SELECT MIN(retry_at) FROM outbox WHERE kind=?1 AND delivered_at IS NULL",
+                "SELECT MIN(retry_at) FROM outbox WHERE kind=?1 AND delivered_at IS NULL AND bus_published_at IS NULL",
                 [JOB],
                 |r| r.get(0),
             )?)
@@ -309,7 +309,7 @@ impl Runtime {
         let rows = self.store().read(|c| {
             Ok(c.prepare(
                 "SELECT seq,body,attempts FROM outbox WHERE kind=?1 AND delivered_at IS NULL
-                AND retry_at<=?2 ORDER BY retry_at,seq LIMIT 64",
+                AND bus_published_at IS NULL AND retry_at<=?2 ORDER BY retry_at,seq LIMIT 64",
             )?
             .query_map(params![JOB, self.config().clock.now_ms()], |r| {
                 Ok((
