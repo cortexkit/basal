@@ -197,6 +197,13 @@ impl ModuleOpsHost {
         outcome(
             result
                 .map_err(|e| crate::transport::contextual(e, module, op))
+                .map_err(|e| {
+                    if crate::core_identity::is_core_module(module) {
+                        crate::core_host::store_failed_refusal(e, op)
+                    } else {
+                        e
+                    }
+                })
                 .and_then(|(value, dynamic)| {
                     if dynamic {
                         decode_plugin_flow_reply(value)

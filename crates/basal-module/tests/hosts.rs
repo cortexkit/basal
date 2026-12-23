@@ -993,6 +993,58 @@ fn stored_prefrontal_approval_dispatches_without_changing_manifest_bytes() {
     assert!(fake.install_requests().is_empty());
 }
 
+/// Core refuses flow reads with `sink_store_failed` for a few seconds after it
+/// starts. The run must wait and read again instead of failing: a flow that
+/// runs once a day would otherwise lose that day.
+#[test]
+fn a_core_read_refused_right_after_cores_start_is_read_again() {
+    let fake = Fake::new();
+    fake.catalog.lock().unwrap()["modules"].as_array_mut().unwrap().push(json!({"module_id":"prefrontal","roles":[
+        {"role":"management_surface","operations":[{"name":"board.read","kind":"query"}],"config_schema":{},"observability":[],"identity_scope":[],"concurrency":"serial"}
+    ],"control_ops":[]}));
+    let consent = Arc::new(CoreConsent::new(fake.clone()));
+    let f = worker_fixture(fake.clone(), consent, "core-read-retry");
+    let manifest = json!({"id":"reader","version":1,"purpose":"Read boards",
+        "trigger":{"schedule":{"interval":"1h"}},"board_read":["SYNAPSE"],
+        "ops":[{"module":"prefrontal","op":"board.read"}]})
+    .to_string();
+    basal_core::test_support::seed_stored_version(
+        &f.module.rt,
+        "return await ops.call('prefrontal','board.read',{});",
+        &manifest,
+        false,
+    )
+    .unwrap();
+    fake.enqueue(
+        "board.read",
+        vec![
+            Err(WireError::RefusedDetails {
+                code: "sink_store_failed".into(),
+                message: "revocations not loaded; nothing was written, retry".into(),
+                detail: json!({"reason":"sink_revocations_unavailable"}),
+            }),
+            Ok(json!({"read":true})),
+        ],
+    );
+    let run = common::admit(&f, "reader", "after-core-start");
+    let rt = &f.module.rt;
+    f.module.engine.run_until_idle(50).unwrap();
+    assert_eq!(fake.calls_to("prefrontal", "board.read").len(), 1);
+    assert_eq!(
+        rt.calls(&run).unwrap()[0].dispatch,
+        basal_core::DispatchState::Deferred
+    );
+    let deferred = rt.fixture_call_state(&run, 0).unwrap().deferred.unwrap();
+    f.clock.set(deferred.retry_not_before);
+    f.module.engine.run_until_idle(50).unwrap();
+    let done = rt.run(&run).unwrap();
+    assert_eq!(done.state, RunState::Succeeded, "{done:?}");
+    assert_eq!(done.result.as_deref(), Some(r#"{"read":true}"#));
+    let reads = fake.calls_to("prefrontal", "board.read");
+    assert_eq!(reads.len(), 2);
+    assert_eq!(reads[0]["params"], reads[1]["params"]);
+}
+
 #[test]
 fn digest_store_refusal_defers_twice_under_one_frozen_receipt() {
     let fake = Fake::new();

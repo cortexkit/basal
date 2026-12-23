@@ -281,7 +281,9 @@ impl FlowRefusal {
             RefusalReason::SinkAudienceUnavailable => {
                 "core cannot currently read the install audience"
             }
-            RefusalReason::SinkStoreFailed => "core could not store the board write",
+            RefusalReason::SinkStoreFailed => {
+                "core could not take the request yet and wrote nothing"
+            }
             RefusalReason::SecretVaultUnavailable => "the secret vault is temporarily unavailable",
             RefusalReason::GrantRevocationsPending => {
                 "the secret vault is applying queued grant revocations"

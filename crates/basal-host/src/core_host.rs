@@ -543,9 +543,11 @@ fn validate_wait_reply(value: Value) -> Result<Value, WireError> {
     }
 }
 
-/// Core refuses a sink storage failure before recording the receipt, so the
-/// runner can defer and resend the same request under the same receipt.
-fn store_failed_refusal(error: WireError, op: &str) -> WireError {
+/// Core answers `sink_store_failed` when it wrote nothing: its store failed
+/// before the receipt was recorded, or it has just started and hasn't loaded
+/// the revoked installs yet. Core's flow reads give the second answer too.
+/// The typed refusal makes the runner wait and send the same request again.
+pub(crate) fn store_failed_refusal(error: WireError, op: &str) -> WireError {
     match &error {
         WireError::Refused { code, .. } | WireError::RefusedDetails { code, .. }
             if code == "sink_store_failed" =>
