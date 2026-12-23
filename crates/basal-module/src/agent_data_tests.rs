@@ -527,8 +527,11 @@ fn prepare_and_export_do_not_wait_for_a_cloud_copy() {
     a.flow("f-alpha");
     let prepared = a.sample("source", "agent_data.prepare", CUT).unwrap();
     let exported = a.sample("source", "agent_data.export", CUT).unwrap();
-    assert_eq!(prepared["items"], exported["items"]);
-    assert_eq!(prepared["items"].as_array().unwrap().len(), 1);
+    let item = &prepared["items"][0];
+    assert_eq!(
+        exported["items"],
+        json!([{"sessionRef": item["sessionRef"], "endOffset": item["endOffset"]}])
+    );
     assert_eq!(door.calls(), ["session.admit"]);
 }
 
