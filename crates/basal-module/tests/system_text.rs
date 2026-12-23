@@ -51,7 +51,10 @@ fn catalog_capability_guides_follow_returned_tools() {
         if tags.contains(&automations) {
             let entry = &wire["capability_guides"][automations];
             assert_eq!(entry["title"], "Automations");
-            assert_eq!(entry["guide"], FLOWS_SKILL);
+            // Only the body: the front matter is for skill folders.
+            let guide = entry["guide"].as_str().unwrap();
+            assert!(guide.starts_with("# Write and install a flow\n"), "{guide}");
+            assert!(FLOWS_SKILL.ends_with(guide));
         }
     }
 }

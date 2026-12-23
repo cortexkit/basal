@@ -226,5 +226,6 @@ The refusal names a code and usually the field. Common ones:
 an undeclared event or version, a new `version` not above the approved one,
 `params_require_package` (`params` only belong in templates), and
 `sink_target_not_in_audience` (recipient outside your approved audience,
-reported at delivery). The full contracts are in the basal repository's
-`docs/manifest.md`, `docs/script.md`, `docs/templates.md` and `docs/ops.md`.
+reported at delivery). The full contracts are at
+https://github.com/cortexkit/basal/tree/main/docs: `manifest.md`, `script.md`,
+`templates.md` and `ops.md`.
