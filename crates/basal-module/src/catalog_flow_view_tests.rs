@@ -307,7 +307,7 @@ fn catalog_flow_view_keeper_v2_full_object_and_real_handler_samples() {
 }
 
 #[test]
-fn catalog_flow_view_keeper_v4_live_package() {
+fn catalog_flow_view_keeper_current_package() {
     let fixture = keeper_fixture();
     let v2 = keeper_package(
         &fixture,
@@ -317,8 +317,8 @@ fn catalog_flow_view_keeper_v4_live_package() {
     );
     fixture.generation(1, vec![v2]);
     fixture.apply().unwrap();
-    let v4 = keeper_package(&fixture, "4.0.0", KEEPER_MANIFEST, KEEPER_SCRIPT);
-    let reply = check(&fixture, std::slice::from_ref(&v4));
+    let current = keeper_package(&fixture, "4.0.0", KEEPER_MANIFEST, KEEPER_SCRIPT);
+    let reply = check(&fixture, std::slice::from_ref(&current));
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(reply["flows"][0]["name"], KEEPER);
     assert_eq!(reply["flows"][0]["version"], "4.0.0");
@@ -336,9 +336,10 @@ fn catalog_flow_view_keeper_v4_live_package() {
             "source":{"language":"javascript","text":KEEPER_SCRIPT}
         })
     );
-    assert!(reply["card_section"].as_str().unwrap().contains(
-        "Version 4: an applied change that cannot be undone no longer shows a broken undo line, and a missing call is left out instead of printed as undefined. The trigger and permissions are unchanged."
-    ));
+    let manifest: serde_json::Value = serde_json::from_str(KEEPER_MANIFEST).unwrap();
+    let changes = manifest["changes"].as_str().unwrap();
+    let card = reply["card_section"].as_str().unwrap();
+    assert!(card.contains(changes), "{card}");
 }
 
 #[test]
