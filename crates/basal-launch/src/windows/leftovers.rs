@@ -184,7 +184,8 @@ mod tests {
         std::fs::write(with_more.join("notes.txt"), "mine").unwrap();
         let others: Vec<_> = [
             format!("kind_{}", "a".repeat(31)),
-            format!("kind_{}", hex("A")),
+            // Windows ignores case, so this must not spell a folder from above.
+            format!("kind_{}", hex("E")),
             format!("kind_{}.old", hex("a")),
             hex("e"),
         ]
