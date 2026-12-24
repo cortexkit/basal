@@ -49,7 +49,7 @@ subc-protocol.workspace = true
 # Notify, so it names the features it uses rather than inheriting them.
 tokio = { workspace = true, features = ["sync", "time"] }
 tracing.workspace = true
-webpki-roots.workspace = true
+cortexkit-tls.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 # The git runner takes basal-launch's process-wide spawn lock while its

@@ -38,6 +38,88 @@ fn fetch_prefers_hybrid_tls_with_x25519_fallback() {
     );
 }
 
+/// A network that inspects connections signs them with a certificate that only
+/// the computer's list knows. `SSL_CERT_FILE` stands in for that list, and it
+/// must be set before the process starts, so the fetch runs in a child process.
+#[test]
+fn fetch_accepts_an_issuer_that_only_the_computers_list_knows() {
+    const CHILD: &str = "BASAL_TEST_COMPUTER_LIST_CHILD";
+    const NAME: &str =
+        "builtins::net::tests::fetch_accepts_an_issuer_that_only_the_computers_list_knows";
+    let fetch = |address| {
+        Client::new(NetConfig {
+            resolver: Arc::new(StaticResolver(BTreeMap::from([(
+                "api.test".into(),
+                vec![address],
+            )]))),
+            private_hosts: BTreeSet::from(["api.test".into()]),
+            ..NetConfig::default()
+        })
+        .fetch(
+            &parse_request(&json!({"url":"https://api.test/"})).unwrap(),
+            &[HostRule {
+                host: "api.test".into(),
+                methods: vec!["GET".into()],
+            }],
+        )
+    };
+    if let Ok(address) = std::env::var(CHILD) {
+        assert_eq!(fetch(address.parse().unwrap()).unwrap()["body"], "hello");
+        return;
+    }
+
+    let (config, certificate) = tls_server_config();
+    let config = Arc::new(config);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        // One connection without the computer's list, one with it.
+        for _ in 0..2 {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+            let connection = rustls::ServerConnection::new(config.clone()).unwrap();
+            let mut stream = rustls::StreamOwned::new(connection, socket);
+            let mut input = Vec::new();
+            let mut byte = [0];
+            while !input.ends_with(b"\r\n\r\n") && stream.read_exact(&mut byte).is_ok() {
+                input.push(byte[0]);
+            }
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+            stream.conn.send_close_notify();
+            let _ = stream.flush();
+        }
+    });
+    let list_file = std::env::temp_dir().join(format!("basal-tls-list-{}.pem", std::process::id()));
+    let run = |list: &str| {
+        std::fs::write(&list_file, list).unwrap();
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture"])
+            .env(CHILD, address.to_string())
+            .env("SSL_CERT_FILE", &list_file)
+            .env_remove("SSL_CERT_DIR")
+            .output()
+            .unwrap()
+    };
+    let without = run("");
+    let text = String::from_utf8_lossy(&without.stderr);
+    assert!(!without.status.success(), "{text}");
+    assert!(text.contains(codes::TLS), "{text}");
+    let pem = format!(
+        "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &certificate)
+    );
+    let with = run(&pem);
+    let _ = std::fs::remove_file(&list_file);
+    assert!(
+        with.status.success(),
+        "{}",
+        String::from_utf8_lossy(&with.stderr)
+    );
+    server.join().unwrap();
+}
+
 #[test]
 fn shutdown_interrupts_a_fetch_waiting_for_its_http_response() {
     let (config, certificate) = tls_server_config();

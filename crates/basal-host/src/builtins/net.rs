@@ -942,18 +942,22 @@ impl Client {
     fn tls(&self) -> Result<Arc<ClientConfig>, Denial> {
         self.tls
             .get_or_init(|| {
-                let mut roots = RootCertStore::empty();
-                match &self.config.trust_anchors {
-                    None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
-                    Some(anchors) => {
-                        for der in anchors {
-                            roots
-                                .add(CertificateDer::from(der.clone()))
-                                .map_err(|e| e.to_string())?;
-                        }
-                    }
-                }
                 let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+                let Some(anchors) = &self.config.trust_anchors else {
+                    // The computer's own certificate list counts as well, but
+                    // only for an issuer that the built-in list doesn't know:
+                    // some networks and antivirus programs inspect connections
+                    // with a certificate that their administrator put there.
+                    return cortexkit_tls::client_config(provider)
+                        .map(Arc::new)
+                        .map_err(|e| e.to_string());
+                };
+                let mut roots = RootCertStore::empty();
+                for der in anchors {
+                    roots
+                        .add(CertificateDer::from(der.clone()))
+                        .map_err(|e| e.to_string())?;
+                }
                 let config = ClientConfig::builder_with_provider(provider)
                     .with_safe_default_protocol_versions()
                     .map_err(|e| e.to_string())?

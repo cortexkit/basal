@@ -105,10 +105,11 @@ tracing-subscriber = "0.3"
 # the connection goes to the one address it checked, redirects are
 # followed by hand, and nothing reads cookies, proxies or credentials from
 # the environment. The fetch client uses AWS-LC to prefer hybrid post-quantum
-# key exchange. Server certificates are checked against the bundled Mozilla
-# roots, the same on every machine.
+# key exchange. Server certificates are checked by cortexkit-tls:
+# against the bundled Mozilla roots, and against the computer's own list only
+# when those don't know the issuer.
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12"] }
-webpki-roots = "1.0"
+cortexkit-tls = "0.1.0"
 httparse = "1.10"
 # Tests only: certificates for the local HTTPS server the net.fetch tests
 # talk to.
