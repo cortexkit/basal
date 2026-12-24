@@ -92,6 +92,22 @@ impl Peer {
     }
 }
 
+/// What the tool answers while its results are checked. Nobody may see it.
+pub(super) const HIDDEN_TEXT: &str = "marker-hidden-by-a-check";
+
+pub(super) fn hiding_plugin() -> Value {
+    json!({"plan_id":"plan","items":[{"provider":"fixture-mask","preset":"head",
+        "params":{"secret":HIDDEN_TEXT},"subscriptions":[{"hook":"post_tool","ops":["replace"],
+            "on_unavailable":"refuse","budget_ms":10_000}]}],
+        "user_grants":[{"module":"fixture-mask","hook":"post_tool","tools":["write_marker"]}]})
+}
+
+pub(super) fn hide(module: &str, call: &Value) -> Value {
+    assert_eq!(module, "fixture-mask");
+    assert!(call["blocks"][0].as_str().unwrap().contains(HIDDEN_TEXT));
+    json!({"answer":"ops","ops":[{"op":"replace","block":0,"value":"[hidden]"}]})
+}
+
 #[derive(Default)]
 pub(super) struct PersonWait {
     first_read: tokio::sync::Notify,
@@ -398,6 +414,26 @@ async fn tool_display_views_and_inline_records() {
     assert!(succeeded["body"].get("error_code").is_none());
     assert_eq!(succeeded["schema_pin"], pins["codemode"]);
 
+    // Neither the reply nor the chat's record has what a check took out.
+    live.core
+        .results_checked
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let code = code.replace("program-ok.marker", "program-checked.marker");
+    let reply = response(
+        &route,
+        json!({"name":"codemode","schema_pin":pins["codemode"],"call_key":"program-checked","arguments":{"code":code}}),
+    )
+    .await;
+    live.core
+        .results_checked
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(reply["structuredContent"]["value"], "[hidden]");
+    assert!(!reply.to_string().contains(HIDDEN_TEXT));
+    let checked = peer.wait_for("program-checked", "record").await;
+    assert_eq!(checked["body"]["outcome"], "success");
+    assert_eq!(checked["body"]["tools_called"], 1);
+    assert!(!checked.to_string().contains(HIDDEN_TEXT));
+
     // A result shown in part is a success: the program finished.
     let reply = response(
         &route,
@@ -454,6 +490,7 @@ async fn tool_display_views_and_inline_records() {
         &flow_refusal,
         &failed,
         &succeeded,
+        &checked,
         &large,
         &read,
         &missing,
@@ -471,6 +508,7 @@ async fn tool_display_views_and_inline_records() {
             flow_refusal.clone(),
             failed.clone(),
             succeeded.clone(),
+            checked.clone(),
             large.clone(),
             read.clone(),
             missing.clone()

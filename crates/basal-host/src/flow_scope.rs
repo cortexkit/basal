@@ -299,6 +299,9 @@ pub(crate) struct RouteKey {
     scope: ScopeKey,
     module: String,
     tool: bool,
+    /// A route for the checks of tool calls, which is bound with a role version
+    /// that a tool route to the same module doesn't have.
+    hooks: bool,
     identity: Option<(String, String)>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -508,6 +511,18 @@ impl<H: Copy + Eq> ScopedRoutes<H> {
         target: &subc_protocol::RouteTarget,
         identity: Option<&BindIdentity>,
     ) -> Result<RoutePlan<H>, WireError> {
+        self.prepare_for(flow, target, identity, false)
+    }
+
+    /// [`Self::prepare`], for a route that carries checks of tool calls if
+    /// `hooks` is set.
+    pub(crate) fn prepare_for(
+        &self,
+        flow: &str,
+        target: &subc_protocol::RouteTarget,
+        identity: Option<&BindIdentity>,
+        hooks: bool,
+    ) -> Result<RoutePlan<H>, WireError> {
         let (module, tool) = match target {
             subc_protocol::RouteTarget::ManagementSurface { module_id } => {
                 (module_id.as_str(), false)
@@ -523,6 +538,7 @@ impl<H: Copy + Eq> ScopedRoutes<H> {
             scope: scope_key.clone(),
             module: module.into(),
             tool,
+            hooks,
             identity: identity.map(|id| (id.harness.clone(), id.session.clone())),
         };
         if let Some((_, handle, _)) = self.routes.get(&key) {

@@ -310,6 +310,10 @@ pub fn manifest() -> ModuleManifest {
                 // The same for templates whose path or repo setting lists
                 // `$projects`: they require `cap/basal.projects@1`.
                 "cap-basal-projects/v1".into(),
+                // Codemode asks the plugins that check a session's tool calls
+                // for the calls of its programs, too. Core offers a checked
+                // tool in programs only to a build that declares this.
+                "program-step-hooks/v1".into(),
             ],
             requires: vec![],
             must_never_reach: vec![],

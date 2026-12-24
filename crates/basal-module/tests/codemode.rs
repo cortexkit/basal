@@ -1,5 +1,7 @@
 #[path = "codemode/abilities.rs"]
 mod abilities;
+#[path = "codemode/checks.rs"]
+mod checks;
 mod common;
 #[path = "codemode/large_results.rs"]
 mod large_results;
@@ -95,6 +97,8 @@ struct Core {
     hold_catalog: Mutex<Option<mpsc::Receiver<()>>>,
     dynamic_tools: AtomicBool,
     removal_catalog: Mutex<Option<provider_names::RemovalCatalog>>,
+    /// A plugin that checks the calls of the session's programs.
+    checker: Mutex<Option<checks::Checker>>,
 }
 
 impl Core {
@@ -122,6 +126,19 @@ impl Core {
     }
 }
 impl Transport for Core {
+    fn hook_for_run(
+        &self,
+        run: &str,
+        module: &str,
+        call: Value,
+        options: &basal_host::transport::RunToolOptions,
+    ) -> Result<Value, WireError> {
+        assert!(run.starts_with("codemode:"));
+        assert_eq!(options.identity, context().bind_identity);
+        let checker = self.checker.lock().unwrap();
+        checker.as_ref().expect("a checker").answer(module, &call)
+    }
+
     fn provider_ready(
         &self,
         _: &str,
@@ -210,6 +227,10 @@ impl Transport for Core {
         }
         if module != "mock" {
             return Ok(input);
+        }
+        if let Some(checker) = self.checker.lock().unwrap().as_ref() {
+            self.state.lock().unwrap().0 += 1;
+            return Ok(checker.reply(&input));
         }
         if self.dynamic_tools.load(Ordering::SeqCst) {
             return Ok(
@@ -445,6 +466,9 @@ impl Transport for Core {
                 {
                     reply["tool_routes"] = routes.clone();
                 }
+                if let Some(checker) = self.checker.lock().unwrap().as_ref() {
+                    checker.join(&mut reply);
+                }
                 Ok(reply)
             }
             "codemode.run_scope.close" => {
@@ -665,6 +689,7 @@ impl Transport for Core {
                 }
                 if self.held_provider.load(Ordering::SeqCst)
                     || self.tool_result.lock().unwrap().is_some()
+                    || self.checker.lock().unwrap().is_some()
                 {
                     tool["result_format"] = json!("tool-result/v1");
                 }

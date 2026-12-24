@@ -21,6 +21,7 @@ use super::abilities::{self, AbilityNames};
 use super::catalog::{InputSchema, catalog_digest, compile_input_schema};
 use super::names::{Claim, group_claims, program_name};
 use super::start_times::StartTimes;
+use super::step_hooks::{Checks, HookPlan};
 use super::store::{self, Budget, Lookup, NewRun, RunError, RunRecord, Status, Terminal};
 use crate::clock::Clock;
 use crate::error::{CoreError, Result};
@@ -169,6 +170,9 @@ pub struct Start {
     /// Provider reasons for absent names, kept in the parent for terminal errors.
     pub(super) removed: BTreeMap<String, String>,
     pub(super) abilities: AbilityNames,
+    /// The plugins to ask about the program's tool calls, if there are any.
+    /// In memory only, because their parameters can hold secrets.
+    pub(super) checks: Option<Arc<Checks>>,
     pub limits: Limits,
     pub wall_deadline_ms: i64,
     pub(super) times: StartTimes,
@@ -352,6 +356,7 @@ pub fn admit(
                 unavailable: catalog.unavailable,
                 removed: BTreeMap::new(),
                 abilities: AbilityNames::default(),
+                checks: None,
                 limits,
                 wall_deadline_ms,
                 times: times.clone(),
@@ -885,6 +890,56 @@ fn unavailable_tools(
     }
 }
 
+/// Gives the tools that core left out their names, so that a call to one ends
+/// with core's own code and message. A tool that the program has keeps its
+/// name.
+fn omit_tools(omitted: Vec<basal_host::run_scope::OmittedTool>, catalog: &mut Catalog) {
+    for tool in omitted {
+        let name = program_name(&tool.tool);
+        if check_name(&name).is_err()
+            || catalog.tools.contains_key(name.as_ref())
+            || catalog.unavailable.contains_key(name.as_ref())
+        {
+            continue;
+        }
+        catalog.unavailable.insert(
+            name.into_owned(),
+            Unavailable {
+                module: tool.module,
+                reason: tool.code.clone(),
+                message: tool.message.clone(),
+                refusal: Some(basal_host::run_scope::ProviderRefusal {
+                    code: tool.code,
+                    message: tool.message,
+                }),
+            },
+        );
+    }
+}
+
+/// Whom to ask about the program's tool calls, from the open reply. A program
+/// doesn't start with a check that Basal can't read: leaving it out would let
+/// through what it is there to stop.
+fn checks(run_id: &str, step_hooks: Option<Value>) -> std::result::Result<Option<HookPlan>, Value> {
+    let Some(step_hooks) = step_hooks else {
+        return Ok(None);
+    };
+    let plan = HookPlan::decode(&step_hooks).map_err(|problem| {
+        json!({"code":"step_hooks_unsupported","message":format!(
+            "The program did not start, so nothing ran: a module checks this session's tool calls, and Basal can't read that check ({problem}). Trying again won't help until one of them is updated.")})
+    })?;
+    if plan.is_empty() {
+        return Ok(None);
+    }
+    tracing::info!(
+        run_id,
+        providers = ?plan.providers(),
+        subscriptions = plan.subscriptions(),
+        "a program's tool calls are checked"
+    );
+    Ok(Some(plan))
+}
+
 fn program_gap(gap: &basal_host::run_scope::CatalogGap) -> basal_host::run_scope::CatalogGap {
     let mut gap = gap.clone();
     for name in &mut gap.tools {
@@ -1172,9 +1227,9 @@ pub fn admit_tool(
     let mut on_behalf_of_agent = None;
     let prepared = (|| -> std::result::Result<Start, Value> {
         let step = Instant::now();
-        let reply = run_scope::open_with_catalogs(transport, &open);
+        let reply = run_scope::open_for_start(transport, &open);
         times.open = step.elapsed();
-        let (opened, tool_catalogs) = match reply {
+        let (opened, for_this_start) = match reply {
             Ok(opened) => opened,
             Err(error) => {
                 if matches!(
@@ -1227,6 +1282,7 @@ pub fn admit_tool(
         }
         .map_err(|e| json!({"code":e.code,"message":e.message}))?;
         times.confirm = step.elapsed();
+        let plan = checks(invocation.run_id, for_this_start.step_hooks)?;
         let step = Instant::now();
         let daemon = transport
             .catalog_snapshot()
@@ -1267,7 +1323,7 @@ pub fn admit_tool(
                 &opened.catalog,
                 opened.preset.as_deref(),
                 &opened.tool_routes,
-                tool_catalogs,
+                for_this_start.tool_catalogs,
             );
             let list = match list {
                 Ok(list) => list
@@ -1297,6 +1353,7 @@ pub fn admit_tool(
                 tool.routes = Some(routes);
             }
         }
+        omit_tools(for_this_start.omitted_tools, &mut catalog);
         let removed = removed_reasons(&catalog, resolved.removed);
         let mut warnings: Vec<Value> = gaps
             .iter()
@@ -1338,21 +1395,24 @@ pub fn admit_tool(
                 rusqlite::params![invocation.run_id,serde_json::to_string(&selector).unwrap(),serde_json::to_string(&warnings).unwrap()])?;
             Ok(())
         }).map_err(|e| json!({"code":"storage_unavailable","message":e.to_string()}))?;
+        let mut targets: BTreeSet<String> = catalog
+            .tools
+            .values()
+            .flat_map(Tool::targets)
+            .map(str::to_owned)
+            .collect();
+        let checks = plan.map(|plan| {
+            targets.extend(plan.providers().into_iter().map(str::to_owned));
+            Arc::new(Checks::new(plan, resolved.result_ops))
+        });
         Ok(Start {
-            scope: RegisteredScope {
-                selector,
-                targets: catalog
-                    .tools
-                    .values()
-                    .flat_map(Tool::targets)
-                    .map(str::to_owned)
-                    .collect(),
-            },
+            scope: RegisteredScope { selector, targets },
             presets,
             tools: catalog.tools,
             unavailable: catalog.unavailable,
             removed,
             abilities,
+            checks,
             limits,
             wall_deadline_ms: started.saturating_add(limits.wall_ms.unwrap_or(run_scope::WALL_MS)),
             times,

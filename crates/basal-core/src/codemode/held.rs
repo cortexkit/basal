@@ -8,7 +8,7 @@ use cortexkit_role_tool_provider::late_results::{
 };
 use cortexkit_role_tool_provider::scope::ScopeIdentity;
 
-pub(super) use basal_host::tool_reply::{Reply, classify};
+pub(super) use basal_host::tool_reply::{Decoded, Reply, classify, decode};
 
 #[path = "custody.rs"]
 mod custody;
@@ -43,24 +43,68 @@ pub(super) fn intake_identity(provider: &str, raw: &Value) -> IntakeIdentity {
     }
 }
 
-pub(super) enum Update {
-    Final(Mapped),
+pub(super) enum Update<T = Late> {
+    Final(T),
     Held(cortexkit_role_tool_provider::result::HeldReply),
     Malformed(String),
 }
 
-#[cfg(test)]
-pub(super) fn map_entry(
-    entry: LateEntry,
-    format: Option<&cortexkit_role_tool_provider::result::ResultFormat>,
-) -> Option<Update> {
-    map_entry_with(entry, format, map_answer)
+pub(super) const NOT_STARTED: &str = "not_started";
+pub(super) const DID_NOT_START: &str = "provider did not start the call";
+
+/// What a late entry that ends its call says, as the provider sent it.
+pub(super) enum Late {
+    NotStarted {
+        reason: Option<String>,
+        detail: Option<Value>,
+    },
+    Reply(Decoded),
+    /// The provider kept no result, but perhaps a word on how the call ended.
+    Reduced(Option<String>),
+    Expired,
 }
 
-pub(super) fn map_entry_with(
+impl Late {
+    /// The outcome of the call, with `map_answer` for a result.
+    pub(super) fn map(
+        self,
+        map_answer: impl FnOnce(std::result::Result<Value, WireError>) -> Mapped,
+    ) -> Mapped {
+        match self {
+            Self::NotStarted { reason, detail } => {
+                let mut mapped = Mapped::rejected(
+                    Outcome::Withdrawn,
+                    NOT_STARTED,
+                    reason.as_deref().unwrap_or(DID_NOT_START),
+                );
+                mapped.detail = detail;
+                mapped
+            }
+            Self::Reply(reply) => match reply.into_reply() {
+                Reply::Final(result) => map_answer(result),
+                Reply::Held { .. } => Mapped::rejected(
+                    Outcome::OutcomeUnknown,
+                    "reply_unreadable",
+                    "a late result cannot hold the call again",
+                ),
+            },
+            Self::Reduced(outcome) => Mapped::rejected(
+                Outcome::OutcomeUnknown,
+                "result_reduced",
+                outcome.as_deref().unwrap_or("provider retained no result"),
+            ),
+            Self::Expired => Mapped::rejected(
+                Outcome::OutcomeUnknown,
+                "result_expired",
+                "provider result expired before intake",
+            ),
+        }
+    }
+}
+
+pub(super) fn read_entry(
     entry: LateEntry,
     format: Option<&cortexkit_role_tool_provider::result::ResultFormat>,
-    map_answer: impl FnOnce(std::result::Result<Value, WireError>) -> Mapped,
 ) -> Option<Update> {
     if entry.kind() == EntryKind::Held {
         return Some(match entry.validate().and_then(|()| entry.held()) {
@@ -73,47 +117,33 @@ pub(super) fn map_entry_with(
         });
     }
     Some(Update::Final(match entry.kind() {
-        EntryKind::NotStarted => {
-            let mut mapped = Mapped::rejected(
-                Outcome::Withdrawn,
-                "not_started",
-                entry
-                    .reason
-                    .as_deref()
-                    .unwrap_or("provider did not start the call"),
-            );
-            mapped.detail = entry.extra.get("detail").cloned();
-            mapped
-        }
+        EntryKind::NotStarted => Late::NotStarted {
+            detail: entry.extra.get("detail").cloned(),
+            reason: entry.reason,
+        },
         EntryKind::Result if !entry.reduced && entry.result.is_some() => {
-            match classify(entry.result.unwrap(), format) {
-                Reply::Final(result) => map_answer(result),
-                Reply::Held { .. } => Mapped::rejected(
-                    Outcome::OutcomeUnknown,
-                    "reply_unreadable",
-                    "a late result cannot hold the call again",
-                ),
-            }
+            Late::Reply(decode(entry.result.unwrap(), format))
         }
-        EntryKind::Result => Mapped::rejected(
-            Outcome::OutcomeUnknown,
-            "result_reduced",
-            entry
-                .outcome
-                .as_deref()
-                .unwrap_or("provider retained no result"),
-        ),
-        EntryKind::Expired => Mapped::rejected(
-            Outcome::OutcomeUnknown,
-            "result_expired",
-            "provider result expired before intake",
-        ),
+        EntryKind::Result => Late::Reduced(entry.outcome),
+        EntryKind::Expired => Late::Expired,
         // Progress and future non-result kinds are consumed without settling the call.
         _ => {
             tracing::debug!(kind = entry.kind, "skipping non-terminal late entry");
             return None;
         }
     }))
+}
+
+#[cfg(test)]
+pub(super) fn map_entry(
+    entry: LateEntry,
+    format: Option<&cortexkit_role_tool_provider::result::ResultFormat>,
+) -> Option<Update<Mapped>> {
+    Some(match read_entry(entry, format)? {
+        Update::Final(late) => Update::Final(late.map(map_answer)),
+        Update::Held(held) => Update::Held(held),
+        Update::Malformed(message) => Update::Malformed(message),
+    })
 }
 
 /// Withdrawal is cleanup after a run stops, so it has a short independent

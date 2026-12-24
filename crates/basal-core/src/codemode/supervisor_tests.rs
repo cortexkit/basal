@@ -121,9 +121,19 @@ struct FakeTransport {
     custody_attempts: mpsc::Sender<CustodyAttempt>,
     custody_count: AtomicUsize,
     content_results: AtomicBool,
+    hooks: hooks::Hooks,
 }
 
 impl Transport for FakeTransport {
+    fn hook_for_run(
+        &self,
+        run: &str,
+        module: &str,
+        call: Value,
+        options: &basal_host::transport::RunToolOptions,
+    ) -> std::result::Result<Value, WireError> {
+        self.hooks.ask(run, module, call, options)
+    }
     fn role_for_run(
         &self,
         run: &str,
@@ -589,6 +599,7 @@ impl Fixture {
             custody_attempts: custody_tx,
             custody_count: AtomicUsize::new(0),
             content_results: AtomicBool::new(false),
+            hooks: Default::default(),
         });
         catalog.set_op(
             "notes",
@@ -697,6 +708,7 @@ impl Fixture {
                     unavailable,
                     removed: Default::default(),
                     abilities: Default::default(),
+                    checks: self.host.hooks.checks(),
                     limits,
                     wall_deadline_ms: deadline,
                     times: StartTimes::since(Instant::now()),
@@ -841,6 +853,9 @@ mod dollars;
 #[path = "plugin_result_vectors.rs"]
 mod plugin_result_vectors;
 
+#[path = "hook_tests.rs"]
+mod hooks;
+
 #[test]
 fn shutdown_joins_a_driver_after_its_active_slot_is_released() {
     let f = Fixture::new();
@@ -892,7 +907,7 @@ fn shutdown_refuses_to_start_a_new_driver() {
             targets: Default::default(),
         },
         presets: Default::default(),
-         tools: Default::default(), unavailable: Default::default(), removed: Default::default(), abilities: Default::default(), limits: Limits::default(), wall_deadline_ms: 10000, times: StartTimes::since(Instant::now()),
+         tools: Default::default(), unavailable: Default::default(), removed: Default::default(), abilities: Default::default(), checks: None, limits: Limits::default(), wall_deadline_ms: 10000, times: StartTimes::since(Instant::now()),
     }).unwrap_err();
     assert_eq!(
         error.to_string(),
@@ -926,6 +941,7 @@ fn a_started_program_logs_its_start_once() {
         unavailable: Default::default(),
         removed: Default::default(),
         abilities: Default::default(),
+        checks: None,
         limits: Limits::default(),
         wall_deadline_ms: 10_000,
         times: StartTimes::since(Instant::now()),
@@ -3038,6 +3054,7 @@ fn panicking_driver_terminates_and_start_rejects_duplicate_or_terminal_runs() {
         unavailable: Default::default(),
         removed: Default::default(),
         abilities: Default::default(),
+        checks: None,
         limits: Limits::default(),
         wall_deadline_ms: 10_000,
         times: StartTimes::since(Instant::now()),

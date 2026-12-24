@@ -13,7 +13,8 @@
 //! Frames to the worker go out through the run's writer thread, so neither
 //! a worker that has stopped reading its input nor a full pipe can keep the
 //! driver from handling events or ending the run at its deadline.
-//! Calls held by a provider schedule bounded reads for their final replies.
+//! Plugins that check tool calls are asked on threads of their own, see
+//! [`checked_calls`]. Calls held by a provider schedule bounded reads for their final replies.
 //! Calls awaiting a restarting provider use the same event wait with a bounded
 //! retry timer.
 //!
@@ -31,6 +32,8 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[path = "checked_calls.rs"]
+mod checked_calls;
 #[path = "held.rs"]
 mod held;
 #[path = "held_time.rs"]
@@ -108,6 +111,8 @@ enum Event {
         intake: held::IntakeIdentity,
         ack: mpsc::SyncSender<()>,
     },
+    /// The checks of one call are over.
+    Checked(Box<checked_calls::Done>),
     CustodyChanged,
     CatalogChanged,
     Cancel(mpsc::SyncSender<Result<bool>>),
@@ -210,6 +215,9 @@ struct Shared {
     /// How often drivers have heard that their program waits.
     #[cfg(test)]
     waiting_reports: std::sync::atomic::AtomicUsize,
+    /// How many threads were started to ask about calls.
+    #[cfg(test)]
+    check_threads: std::sync::atomic::AtomicUsize,
     /// Frames queued for a writer thread and not yet through its write, so
     /// a test can wait until every queued delivery has reached the worker.
     #[cfg(test)]
@@ -357,6 +365,8 @@ impl Supervisor {
             wakes: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             waiting_reports: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            check_threads: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             unwritten: std::sync::atomic::AtomicUsize::new(0),
         }));
@@ -996,6 +1006,9 @@ struct Driver {
     /// occupy in-flight slots but have no row. They spend wall time, not person time.
     provider_waits: BTreeMap<u64, ProviderWait>,
     tool_calls: BTreeMap<u64, InFlightTool>,
+    /// Calls that plugins are asked about, before they go out or after they
+    /// were answered. They take no in-flight slot.
+    checking: checked_calls::Checking,
     /// The tool, provider code and message of each call that rejected, so a
     /// program ending on an uncaught rejection reports them as plain text.
     rejections: BTreeMap<u64, Rejection>,
@@ -1072,6 +1085,7 @@ impl Driver {
             held_positions: BTreeSet::new(),
             provider_waits: BTreeMap::new(),
             tool_calls: BTreeMap::new(),
+            checking: checked_calls::Checking::default(),
             rejections: BTreeMap::new(),
             result_shapes: VecDeque::new(),
             tool_aliases: BTreeMap::new(),
@@ -1195,6 +1209,7 @@ impl Driver {
             }
             if self.in_flight == 0
                 && self.queue.is_empty()
+                && self.checking.is_idle()
                 && self.shared.custody.is_idle(&self.run.run_id)
                 && let Some(terminal) = self.completion.take()
             {
@@ -1243,6 +1258,7 @@ impl Driver {
                 }
                 let _ = ack.send(());
             }
+            Some(Event::Checked(done)) => self.checked(*done)?,
             Some(Event::CustodyChanged) => {}
             Some(Event::CatalogChanged) => self.retry_providers(true)?,
             Some(Event::ScopeEnded(code)) => {
@@ -1724,37 +1740,44 @@ impl Driver {
         if !self.flight_positions.contains(&answer.call.position) {
             return Ok(());
         }
-        if let Ok(value) = answer.result {
-            let format = self.result_format(&answer.call);
-            match held::classify(value, format.as_ref()) {
-                held::Reply::Held { reason, detail } => {
-                    if self.wall()? {
-                        return Ok(());
-                    }
-                    self.account_time();
-                    let record = self
-                        .hold_reasons
-                        .entry(answer.call.position)
-                        .or_insert_with(|| held_time::Reason {
-                            reason: None,
-                            detail: None,
-                            since_ms: self.shared.clock.now_ms(),
-                        });
-                    if record.reason.is_none() {
-                        record.reason = Some(reason);
-                        record.detail = detail;
-                    }
-                    self.mark_held(answer.call.position, true)?;
-                    self.start_intake(answer.call.position)?;
+        let checked = self.checks_result(&answer.call);
+        let value = match answer.result {
+            Ok(value) => value,
+            Err(_) if checked => return self.check_refusal(answer),
+            Err(_) => return self.settle_answer(answer, None),
+        };
+        let format = self.result_format(&answer.call);
+        match held::decode(value, format.as_ref()) {
+            held::Decoded::Held { reason, detail } => {
+                if self.wall()? {
                     return Ok(());
                 }
-                held::Reply::Final(result) => {
-                    answer.result = result;
-                    answer.from_tool = true;
+                self.account_time();
+                let record = self
+                    .hold_reasons
+                    .entry(answer.call.position)
+                    .or_insert_with(|| held_time::Reason {
+                        reason: None,
+                        detail: None,
+                        since_ms: self.shared.clock.now_ms(),
+                    });
+                if record.reason.is_none() {
+                    record.reason = Some(reason);
+                    record.detail = detail;
                 }
+                self.mark_held(answer.call.position, true)?;
+                self.start_intake(answer.call.position)
+            }
+            reply if checked => self.check_answer(answer.call, reply),
+            reply => {
+                let held::Reply::Final(result) = reply.into_reply() else {
+                    unreachable!("a held reply is handled above")
+                };
+                answer.result = result;
+                answer.from_tool = true;
+                self.settle_answer(answer, None)
             }
         }
-        self.settle_answer(answer, None)
     }
 
     fn late_answer(
@@ -1773,20 +1796,18 @@ impl Driver {
             Ok(entry) => entry,
             Err(message) => return self.record_malformed_entry(&message),
         };
-        let Some(tool) = self.tool_calls.get(&call.position) else {
+        if !self.tool_calls.contains_key(&call.position) {
             return Ok(());
-        };
+        }
         let settled_at = i64::try_from(entry.settled_at).unwrap_or(i64::MAX);
         let format = self.result_format(&call);
-        match held::map_entry_with(*entry, format.as_ref(), |result| {
-            map_tool_answer(result, Some(tool), true)
-        }) {
+        match held::read_entry(*entry, format.as_ref()) {
             Some(held::Update::Held(held)) => {
                 self.mark_held(call.position, true)?;
                 self.update_hold_reason(call.position, held.reason, held.detail, settled_at)?;
             }
             Some(held::Update::Malformed(message)) => self.record_malformed_entry(&message)?,
-            Some(held::Update::Final(mapped)) => {
+            Some(held::Update::Final(late)) => {
                 self.mark_held(call.position, true)?;
                 self.account_time();
                 if self.waits_on_person(call.position)
@@ -1800,14 +1821,13 @@ impl Driver {
                     previous.reason = None;
                 }
                 self.mark_held(call.position, false)?;
-                self.settle_answer(
-                    Answer {
-                        call,
-                        result: Ok(Value::Null),
-                        from_tool: true,
-                    },
-                    Some(mapped),
-                )?;
+                if self.checks_result(&call) {
+                    self.check_late(call, late)?;
+                } else {
+                    let tool = self.tool_calls.get(&call.position);
+                    let mapped = late.map(|result| map_tool_answer(result, tool, true));
+                    self.settle_late(call, mapped)?;
+                }
             }
             None => {}
         }
@@ -1868,37 +1888,54 @@ impl Driver {
         if !self.flight_positions.contains(&answer.call.position) {
             return Ok(());
         }
+        let tool = self.release_flight(answer.call.position);
+        let reported = reported_cost(&answer.result);
+        let mapped = mapped
+            .unwrap_or_else(|| map_tool_answer(answer.result, tool.as_ref(), answer.from_tool));
+        let cost = self
+            .priced(&answer.call)
+            .then(|| cost_of(&mapped, reported));
+        self.conclude(&answer.call, mapped, cost)
+    }
+
+    fn priced(&self, call: &HostCall) -> bool {
+        matches!(&call.kind, CallKind::Tool { name }
+            if self.start.tools.get(name).is_some_and(|tool| tool.classify_cost))
+    }
+
+    /// Takes back the slot of a call that has its answer.
+    fn release_flight(&mut self, position: u64) -> Option<InFlightTool> {
         self.in_flight -= 1;
-        self.flight_positions.remove(&answer.call.position);
-        self.held_positions.remove(&answer.call.position);
-        self.forget_hold(answer.call.position);
-        self.hold_reasons.remove(&answer.call.position);
-        let tool = self.tool_calls.remove(&answer.call.position);
+        self.flight_positions.remove(&position);
+        self.held_positions.remove(&position);
+        self.forget_hold(position);
+        self.hold_reasons.remove(&position);
+        let tool = self.tool_calls.remove(&position);
         if let Some(tool) = &tool {
             self.shared
                 .custody
-                .remove(&tool.provider, &self.run.run_id, answer.call.position);
+                .remove(&tool.provider, &self.run.run_id, position);
         }
-        let priced = matches!(&answer.call.kind, CallKind::Tool { name }
-            if self.start.tools.get(name).is_some_and(|tool| tool.classify_cost));
-        let reported = answer
-            .result
-            .as_ref()
-            .ok()
-            .and_then(|value| value.get("cost_usd"))
-            .map(|cost| json!({"cost_usd":cost}));
-        let mapped = mapped
-            .unwrap_or_else(|| map_tool_answer(answer.result, tool.as_ref(), answer.from_tool));
+        tool
+    }
+
+    /// Notes the outcome of a call that was sent, and tells the program.
+    fn conclude(
+        &mut self,
+        call: &HostCall,
+        mapped: Mapped,
+        cost: Option<(Option<Value>, Option<String>)>,
+    ) -> Result<()> {
         // The program gets the answer below, before it is on disk: it can act
         // on it only through another call, and that call's start is never
         // committed before this outcome. If basal dies in between, the call
         // reads as unknown.
         self.unsaved.call(UnsavedCall::Settled {
-            position: answer.call.position,
+            position: call.position,
             outcome: mapped.outcome,
             code: mapped.code.clone(),
             at: self.shared.clock.now_ms(),
-            cost: priced.then(|| cost_of(&mapped, reported)),
+            cost,
         });
         if mapped.scope_loss {
             self.scope_lost = true;
@@ -1910,7 +1947,7 @@ impl Driver {
         if self.wall()? {
             return Ok(());
         }
-        self.deliver(&answer.call, mapped)
+        self.deliver(call, mapped)
     }
 
     fn cancel(&mut self, ack: mpsc::SyncSender<Result<bool>>) -> Result<()> {
@@ -1949,12 +1986,12 @@ impl Driver {
                 .copied()
                 .filter(|position| self.waits_on_person(*position))
                 .collect();
-            self.person_time.tick(
-                self.last_tick_ms,
-                now,
-                self.flight_positions.clone(),
-                people,
-            );
+            // A check is no person, so the time until it answers is the
+            // program's.
+            let mut flights = self.flight_positions.clone();
+            flights.extend(self.checking.positions());
+            self.person_time
+                .tick(self.last_tick_ms, now, flights, people);
             self.person_wait_ms = self.person_time.total();
         }
         self.last_tick_ms = now;
@@ -2007,7 +2044,7 @@ impl Driver {
     /// Whether the blocked program is waiting only on people. A pending sleep is the
     /// program's own wait, so it keeps the time on the wall budget.
     fn person_only(&self) -> bool {
-        if !self.sleeps.is_empty() {
+        if !self.sleeps.is_empty() || !self.checking.is_idle() {
             return false;
         }
         let person_holds = self
@@ -2280,8 +2317,9 @@ impl Driver {
         };
         if let Some(dropped) = self.start.unavailable.get(name) {
             // The daemon refused the provider for this run when the run
-            // started: the program sees that refusal with its own code and
-            // message, as it would from a call the provider refused.
+            // started, or core left the tool out of it: the program sees that
+            // refusal with its own code and message, as it would from a call
+            // the provider refused.
             if let Some(refusal) = &dropped.refusal {
                 let mut mapped =
                     Mapped::rejected(Outcome::Refused, &refusal.code, &refusal.message);
@@ -2302,6 +2340,15 @@ impl Driver {
             let message = format!("{name} was not admitted for this program");
             return self.refuse(call, Outcome::Refused, "unknown_tool", &message, true);
         };
+        if let Some(checks) = &self.start.checks
+            && checks.plan.asks_a_person(&tool.op)
+        {
+            let message = format!(
+                "{name} isn't available in programs: a module asks a person to approve this tool's calls, and a program can't wait for that."
+            );
+            let code = checked_calls::NEEDS_APPROVAL;
+            return self.refuse(call, Outcome::Refused, code, &message, true);
+        }
         let input: Value = match serde_json::from_str(call.args.as_str()) {
             Ok(value) => value,
             Err(error) => {
@@ -2329,13 +2376,7 @@ impl Driver {
         }
         if self.in_flight >= IN_FLIGHT || !self.queue.is_empty() {
             if self.queued_bytes.saturating_add(call.args.as_str().len()) > QUEUED_BYTES {
-                return self.refuse(
-                    call,
-                    Outcome::Refused,
-                    "queue_full",
-                    "the program's queued tool arguments exceed the queue byte limit",
-                    false,
-                );
+                return self.queue_full(call);
             }
             self.queued_bytes += call.args.as_str().len();
             self.queue.push_back(call);
@@ -2343,6 +2384,16 @@ impl Driver {
         } else {
             self.dispatch(call, None)
         }
+    }
+
+    fn queue_full(&mut self, call: HostCall) -> Result<()> {
+        self.refuse(
+            call,
+            Outcome::Refused,
+            "queue_full",
+            "the program's queued tool arguments exceed the queue byte limit",
+            false,
+        )
     }
 
     /// Notes the outcome of a call that is never sent.
@@ -2515,11 +2566,7 @@ impl Driver {
         if self.wall()? {
             return Ok(());
         }
-        self.placing = None;
-        self.in_flight += 1;
-        self.flight_positions.insert(call.position);
-        self.ready_since.get_or_insert_with(Instant::now);
-        self.ready.push(ReadyCall {
+        self.check_or_place(ReadyCall {
             call,
             module,
             op,
@@ -2527,8 +2574,16 @@ impl Driver {
             route: tool_route,
             preset,
             classify_cost,
-        });
-        Ok(())
+        })
+    }
+
+    /// Gives a call its in-flight slot. It goes out with the next start.
+    fn place(&mut self, ready: ReadyCall) {
+        self.placing = None;
+        self.in_flight += 1;
+        self.flight_positions.insert(ready.call.position);
+        self.ready_since.get_or_insert_with(Instant::now);
+        self.ready.push(ready);
     }
 
     /// How long the ready calls still wait for others, or nothing without a
@@ -2773,6 +2828,11 @@ impl Driver {
     }
 
     fn drain(&mut self) -> Result<()> {
+        while self.in_flight < IN_FLIGHT
+            && let Some(ready) = self.checking.next_passed()
+        {
+            self.place(ready);
+        }
         while self.in_flight < IN_FLIGHT && !self.queue.is_empty() {
             if self.wall()? {
                 break;
@@ -2859,6 +2919,7 @@ impl Driver {
     /// Takes away the run's permission to send, and its part in custody.
     fn revoke(&mut self) {
         self.entry.0 = None;
+        self.checking.stop();
         self.shared.custody.end(&self.run.run_id);
         self.shared.holds.lock().unwrap().remove(&self.run.run_id);
         self.account_time();
@@ -2876,6 +2937,11 @@ impl Driver {
             .take()
             .into_iter()
             .chain(ready.iter().map(|ready| CallRow::of(&ready.call)))
+            .chain(
+                self.checking
+                    .take_unsent()
+                    .map(|ready| CallRow::of(&ready.call)),
+            )
             .chain(self.queue.drain(..).map(|call| CallRow::of(&call)))
             .chain(waits.values().map(|wait| CallRow::of(&wait.call)));
         for row in rows {
@@ -2941,7 +3007,10 @@ impl Driver {
             }
         }
         self.cancel_unsent();
-        if terminal.status == Status::Completed && self.tool_calls.is_empty() {
+        if terminal.status == Status::Completed
+            && self.tool_calls.is_empty()
+            && !self.checking.has_answers()
+        {
             // No call is under way that closing the scope would have to stop,
             // so the caller need not wait for it.
             return self.end_before_release(terminal);
@@ -3346,6 +3415,12 @@ fn invalid_input(
     mapped.detail =
         Some(json!({"tool":tool, "errors":errors, "properties":properties, "required":required}));
     mapped
+}
+
+/// What a reply says at its top level that it cost.
+fn reported_cost(result: &std::result::Result<Value, WireError>) -> Option<Value> {
+    let cost = result.as_ref().ok()?.get("cost_usd")?;
+    Some(json!({"cost_usd":cost}))
 }
 
 /// The part of a priced call's answer that says what it cost, and the code to

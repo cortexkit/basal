@@ -83,6 +83,67 @@ A codemode call from any run scope, a head's or a worker's, is refused with
 `scope-on-behalf-of/v1` so that the daemon includes `on_behalf_of_agent` when
 it describes a worker run's scope to basal.
 
+## Checks on tool calls
+
+A session can have plugins that check its tool calls, for example one that refuses
+a command or one that hides keys in results. They check the calls of a program just
+as they check a direct call. Prefrontal says at the program's start which plugins
+there are and which tools they cover. That stays fixed for the whole program, and a
+session without such plugins runs as if there were none.
+
+For each call of a covered tool, Basal asks in this order:
+
+1. After the arguments fit the tool's schema, and before anything is sent or
+   recorded as started, the plugins that may change the input, each with the input
+   as the one before left it, and then those that may only refuse. A changed input
+   has to fit the schema again, and it can't raise the call's `max_cost_usd`.
+2. After the answer, also one that comes late because a person had to approve the
+   call: the plugins that check results, with the text and, if a plugin reads it,
+   the data. They see a tool's errors, too. A call that got no answer has nothing to
+   check.
+
+Each plugin has at most the time its subscription gives it, and never more than 30
+seconds. Checks count toward the program's 30 minutes, not toward its computing time
+or the time for people. Calls that run side by side are checked side by side.
+
+A program can catch these errors:
+
+| `error.code` | Meaning | Was the call sent? |
+| --- | --- | --- |
+| `pre_tool_denied` | A plugin refused the call. `error.message` is the plugin's text. | No |
+| `pre_tool_unavailable` | A plugin that must agree gave no usable answer. | No |
+| `invalid_input` | A plugin changed the input into one that the tool doesn't take. `error.message` names the plugin and says that the call was not sent. The program's own input was fine. | No |
+| `post_tool_unavailable` | The call was carried out, but a plugin that must see the result gave no usable answer, so the result is withheld. `error.detail` is `{"call": "completed"}`. Calling again would repeat the call. | Yes |
+| `step_hook_approval` | A plugin wants a person to approve this tool's calls, which a program can't wait for. | No |
+
+Some plugins may be missing without stopping the call. Then the call goes on, and
+the program's report says so.
+
+**What no plugin has seen, the program doesn't get either:**
+
+- If a plugin reads only the text of a tool's results, or didn't answer, the program
+  gets the text as one string instead of the data. An ability called by its own name,
+  such as `tools.contacts.contacts_list()`, then returns that string in place of its
+  usual value. An error then has no `error.detail`. `error.code` always stays.
+- A plugin can be sent 1 MiB of text and data. Longer text is cut there, and data
+  that doesn't fit beside the text is left out.
+- What a plugin replaced or removed is in no result, report, log or stored record.
+- A tool that answers with plain JSON instead of a `tool-result/v1` result is
+  checked as one text. If no plugin changed it, the program gets the JSON as usual,
+  otherwise the changed text as a string.
+
+The report lists, once per tool and cause and at most 20 lines, which tools (an
+ability by the name the program called it by) gave
+their text only, which text was cut, which plugins didn't answer, and what plugins
+added to results (up to 1 KiB of each).
+
+Prefrontal leaves out tools whose calls a person has to approve. A call to one ends
+with the code and sentence that Prefrontal gave for it. A program doesn't start at all if
+Basal can't read one of the checks: the call fails with `step_hooks_unsupported`,
+and the message names the part. Basal declares `program-step-hooks/v1` for all of
+this. Automations that a person installed have no session, so these checks don't
+cover them.
+
 ## Pauses
 
 The worker has no timers. A program pauses with two globals, defined before

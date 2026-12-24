@@ -14,6 +14,8 @@
 //!   caller permission to start a run.
 //! - [`supervisor`]: blocking worker supervision, one-attempt tool dispatch and
 //!   ordered termination, independent of the flow driver.
+//! - `step_hooks`: the plugins of a session that check tool calls, asked for
+//!   the calls of its programs.
 //!
 //! Codemode rows never enter the flow machinery: no journal row, lease,
 //! retry, suspension, replay, reconcile, flow retention or flow op reads or
@@ -27,6 +29,7 @@ mod names;
 pub mod retention;
 pub mod scope;
 mod start_times;
+mod step_hooks;
 pub mod store;
 pub mod supervisor;
 

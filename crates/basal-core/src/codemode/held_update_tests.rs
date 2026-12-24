@@ -54,6 +54,7 @@ fn accounting_driver(f: &Fixture) -> Driver {
             unavailable: Default::default(),
             removed: Default::default(),
             abilities: Default::default(),
+            checks: None,
             limits: Limits::default(),
             wall_deadline_ms: FAR_DEADLINE,
             times: StartTimes::since(Instant::now()),

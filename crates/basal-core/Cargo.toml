@@ -19,6 +19,7 @@ basal-proto.workspace = true
 blake3.workspace = true
 cortexkit-bus-naming.workspace = true
 cortexkit-role-llm-runner.workspace = true
+cortexkit-role-step-transform-provider.workspace = true
 cortexkit-role-tool-provider.workspace = true
 cortexkit-llm-tools.workspace = true
 cortexkit-store.workspace = true
@@ -53,3 +54,6 @@ basal-core-test-support = { package = "basal-core", path = ".", features = ["tes
 # Consume the immutable held-reply fixtures shipped by the wire-contract crate.
 cortexkit-role-tool-provider = { workspace = true, features = ["test-vectors"] }
 cortexkit-llm-tools = { workspace = true, features = ["test-vectors"] }
+# The recorded answers and subscriptions of the contract, which the asking of
+# checks is tested against.
+cortexkit-role-step-transform-provider = { workspace = true, features = ["test-vectors"] }
