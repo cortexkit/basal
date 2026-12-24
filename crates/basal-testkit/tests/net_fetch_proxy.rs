@@ -657,7 +657,7 @@ impl Proxies for NoneNamed {
 
 #[test]
 fn a_failed_direct_connection_names_the_script_that_would_choose_a_proxy() {
-    const HINT: &str = "; this computer chooses its proxy by a script, which Automations can't run; set HTTPS_PROXY instead";
+    const HINT: &str = "; this computer chooses its proxy by a script, which Automations can't run. Set the proxy's address for CortexKit";
     let server = server();
     // Accepts and hangs up, as a firewall in front of a proxy may.
     let hanging_up = TcpListener::bind("127.0.0.1:0").unwrap();

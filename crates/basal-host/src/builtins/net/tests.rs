@@ -910,7 +910,7 @@ fn a_fetch_with_a_key_still_names_the_trouble_with_the_proxy() {
     assert_eq!(sent, crate::Sent::Never);
     assert_eq!(
         detail,
-        "authenticated HTTP transport failed; this computer chooses its proxy by a script, which Automations can't run; set HTTPS_PROXY instead"
+        "authenticated HTTP transport failed; this computer chooses its proxy by a script, which Automations can't run. Set the proxy's address for CortexKit"
     );
 
     let refused = "the computer's proxy: proxy_refused (403)";

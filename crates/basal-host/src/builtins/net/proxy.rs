@@ -37,7 +37,7 @@ pub(super) const MAX_UNANSWERED: usize = 256;
 const FAILED: &str = "the computer's proxy: ";
 /// How the detail of a failed direct connection ends when a script would have
 /// chosen a proxy.
-const SCRIPT_HINT: &str = "; this computer chooses its proxy by a script, which Automations can't run; set HTTPS_PROXY instead";
+const SCRIPT_HINT: &str = "; this computer chooses its proxy by a script, which Automations can't run. Set the proxy's address for CortexKit";
 
 /// `otherwise` in place of `detail`, which may hold a server's words, but with
 /// what basal itself says about the proxy: the library's code with the proxy's
