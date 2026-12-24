@@ -170,9 +170,12 @@ impl RecoveredHosts {
                 match self.store.read(|c| decisions::stands(c, &card)) {
                     Ok(true) => due.push(card),
                     Ok(false) => {}
-                    // One unreadable card must not hold back the others.
+                    // One unreadable card must not hold back the others. This
+                    // runs with every work signal, so it is logged only once.
                     Err(error @ CoreError::Corrupt(_)) => {
-                        tracing::warn!(key = %card.dedup_key, "skipping an unreadable decision card: {error}");
+                        if basal_proto::util::lock(&self.unreadable_cards).insert(card.seq) {
+                            tracing::warn!(key = %card.dedup_key, "skipping an unreadable decision card: {error}");
+                        }
                     }
                     Err(error) => return Err(error),
                 }

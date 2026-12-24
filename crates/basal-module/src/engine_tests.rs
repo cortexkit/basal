@@ -367,6 +367,64 @@ fn cards_wait_out_a_backoff_and_an_idle_contact_loop_only_falls_back() {
     cleanup(engine, path);
 }
 
+/// The contact loop runs with every work signal, so without a waiting time one
+/// such card could write many lines a second.
+#[test]
+fn an_unreadable_card_waits_like_a_refused_one() {
+    let logs = basal_host::test_support::logs::CapturedLogs::new();
+    let consent = Arc::new(FlakyConsent::default());
+    let (engine, path) = engine_with_consent(
+        PoolConfig::new("missing", WorkerLaunch::Plain),
+        Arc::new(RefuseOrPanic(false)),
+        EngineConfig::default(),
+        Arc::new(MockHost::new()),
+        Arc::new(NoHooks),
+        Config {
+            clock: basal_core::Clock::manual(0),
+            ..Config::default()
+        },
+        consent.clone(),
+    );
+    engine
+        .inner
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO flows(flow_id,created_at,state,disabled_by) VALUES('paused',0,'disabled',?1)",
+                [basal_core::install::RUNTIME_ACTOR],
+            )?;
+            tx.execute(
+                "INSERT INTO decision_cards(dedup_key,kind,flow_id,version,instance,card,state,created_at)
+                 VALUES('unreadable','reenable','paused',1,1,'{}','open',0)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let warnings = || {
+        let logs = logs.0.lock().unwrap();
+        logs.iter()
+            .filter(|(_, fields)| fields.contains("unreadable decision card"))
+            .count()
+    };
+    let mut retries = CardRetries::default();
+    for (round, wait) in [(1, 1), (2, 2)] {
+        for _ in 0..5 {
+            engine.contact_pass(&mut retries).unwrap();
+            assert_eq!(warnings(), round);
+        }
+        let next = engine.next_contact_wait(&retries).unwrap();
+        let wait = Duration::from_secs(wait);
+        assert!(next <= wait && next > wait / 2, "{next:?}");
+        for (_, retry) in retries.refused.values_mut() {
+            retry.due = Instant::now();
+        }
+    }
+    assert!(consent.asked.lock().unwrap().is_empty());
+    cleanup(engine, path);
+}
+
 struct ObserveSpawn(std::sync::mpsc::Sender<()>);
 impl Spawn for ObserveSpawn {
     fn spawn(&self) -> Result<WorkerProcess, SpawnError> {

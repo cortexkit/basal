@@ -200,6 +200,30 @@ fn an_unknown_reason_with_other_text_still_raises_its_card() {
 }
 
 #[test]
+fn an_unreadable_card_is_logged_once() {
+    let logs = crate::test_support::logs::CapturedLogs::new();
+    let f = Fixture::new();
+    f.store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO decision_cards(dedup_key,kind,flow_id,version,run_id,instance,card,state,created_at)
+                 VALUES('unreadable','grant_lost','flow',1,'gone',1,'{}','open',0)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    for now in 100..103 {
+        assert!(f.hosts.decisions_due(now).unwrap().is_empty());
+    }
+    let logs = logs.0.lock().unwrap();
+    let warnings = logs
+        .iter()
+        .filter(|(_, fields)| fields.contains("unreadable decision card"));
+    assert_eq!(warnings.count(), 1, "{logs:?}");
+}
+
+#[test]
 fn decisions_due_revalidates_registry_generation_after_its_sqlite_transaction() {
     let f = Fixture::new();
     unknown(&f);
