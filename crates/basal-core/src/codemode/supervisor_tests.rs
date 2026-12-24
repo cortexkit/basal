@@ -1478,7 +1478,7 @@ fn invalid_input_enum_lists_all_action_values_with_discriminated_branches() {
         .collect();
     assert!(kinds.contains(&"enum".to_owned()), "{kinds:?}");
     assert!(kinds.contains(&"oneOf".to_owned()), "{kinds:?}");
-    let mapped = invalid_input("browser_use", &schema, Some(&input));
+    let mapped = invalid_input("browser_use", &schema, Ok(&input));
     let detail = mapped.detail.unwrap();
     let error = detail["errors"]
         .as_array()
@@ -1499,7 +1499,7 @@ fn invalid_input_enum_limits_values_and_reports_remaining_count() {
         .map(|i| format!("action_{i:03}_{}", "x".repeat(15)))
         .collect();
     let schema = compile_input_schema(&json!({"properties":{"action":{"enum":actions}}})).unwrap();
-    let mapped = invalid_input("tool", &schema, Some(&json!({"action":"wrong"})));
+    let mapped = invalid_input("tool", &schema, Ok(&json!({"action":"wrong"})));
     let detail = mapped.detail.unwrap();
     let error = &detail["errors"][0];
     let allowed = error["allowed"].as_array().unwrap();
@@ -1531,7 +1531,7 @@ fn invalid_input_missing_description_and_other_errors() {
         "properties":{"path":{"description":"File to read"}, "count":{"type":"integer"}},
         "required":["path"]}}}))
     .unwrap();
-    let mapped = invalid_input("read", &schema, Some(&json!({"outer":{"count":"bad"}})));
+    let mapped = invalid_input("read", &schema, Ok(&json!({"outer":{"count":"bad"}})));
     let detail = mapped.detail.unwrap();
     let errors = detail["errors"].as_array().unwrap();
     assert!(errors.iter().any(|e| e["message"]
@@ -1559,7 +1559,7 @@ fn invalid_input_detail_and_message_are_bounded_for_many_errors_and_unknown_prop
         .map(|name| (name.clone(), json!("wrong type")))
         .collect();
     for input in [json!(unknown), json!(wrong_types)] {
-        let mapped = invalid_input(&"r".repeat(128), &schema, Some(&input));
+        let mapped = invalid_input(&"r".repeat(128), &schema, Ok(&input));
         let detail = mapped.detail.unwrap();
         assert!(mapped.message.len() <= 1024, "{}", mapped.message.len());
         assert!(
@@ -1579,7 +1579,7 @@ fn invalid_input_detail_and_message_are_bounded_for_many_errors_and_unknown_prop
     let schema =
         compile_input_schema(&json!({"properties":{"path":{}}, "additionalProperties":false}))
             .unwrap();
-    let detail = invalid_input("read", &schema, Some(&json!(unknown)))
+    let detail = invalid_input("read", &schema, Ok(&json!(unknown)))
         .detail
         .unwrap();
     assert!(detail.to_string().len() <= 1024);
@@ -1600,11 +1600,51 @@ fn invalid_input_lists_only_own_top_level_properties_and_required() {
         "properties":{"own":{"properties":{"nested":{}}}}, "required":["own"]
     }))
     .unwrap();
-    let mapped = invalid_input("read", &schema, Some(&json!({})));
+    let mapped = invalid_input("read", &schema, Ok(&json!({})));
     let detail = mapped.detail.unwrap();
     assert_eq!(detail["properties"], json!(["own"]));
     assert_eq!(detail["required"], json!(["own"]));
     assert!(mapped.message.ends_with("read takes: own (required)."));
+}
+
+#[test]
+fn deeply_nested_json_is_refused_for_its_depth() {
+    let nested = |levels: usize| format!("{}{}", "[".repeat(levels), "]".repeat(levels));
+    for (levels, kept) in [(127, true), (128, false)] {
+        let f = Fixture::new();
+        f.standard();
+        f.worker
+            .send(WorkerMessage::HostCall(HostCall {
+                position: 0,
+                kind: CallKind::Tool {
+                    name: "read".into(),
+                },
+                args: JsonText::new(nested(levels)).unwrap(),
+            }))
+            .unwrap();
+        if kept {
+            f.attempt().reply.send(Ok(json!(1))).unwrap();
+            assert_eq!(f.delivery().settlement, Settlement::Fulfilled);
+        } else {
+            let value: Value = serde_json::from_str(f.delivery().value.as_str()).unwrap();
+            assert_eq!(value["code"], "invalid_input");
+            assert_eq!(
+                value["message"],
+                "read: arguments are nested deeper than 127 levels"
+            );
+        }
+        f.finish(&nested(levels));
+        let result = f.terminal();
+        if kept {
+            assert_eq!(result["status"], "completed");
+        } else {
+            assert_eq!(result["error"]["code"], "result_not_json");
+            assert_eq!(
+                result["error"]["message"],
+                "The program finished and its tool calls ran. Its return value is nested deeper than Basal can keep (127 levels). Return a flatter value."
+            );
+        }
+    }
 }
 
 #[test]

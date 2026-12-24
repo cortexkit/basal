@@ -702,6 +702,39 @@ fn codemode_console_formats_and_sends_lines_without_host_calls() {
 }
 
 #[test]
+fn codemode_half_an_emoji_becomes_a_replacement_character() {
+    let report = run(request(
+        r#"
+        const half = 'ab😀'.slice(0, 3);
+        console.log(half, '😀');
+        const input = {text: half, [half]: '\\ud83d', whole: '😀', low: '😀'.slice(1), end: half + '\\'};
+        const echoed = await tools.echo(input);
+        return {echoed, half};
+    "#,
+    ));
+    let input = json!({
+        "text":"ab\u{FFFD}", "ab\u{FFFD}":"\\ud83d", "whole":"😀", "low":"\u{FFFD}", "end":"ab\u{FFFD}\\",
+    });
+    assert_eq!(
+        serde_json::from_str::<Value>(report.calls[0].args.as_str()).unwrap(),
+        input
+    );
+    assert_eq!(report.lines, ["ab\u{FFFD} 😀\n"]);
+    assert_eq!(value(&report), json!({"echoed":input, "half":"ab\u{FFFD}"}));
+
+    for (script, message) in [
+        ("throw new Error('ab😀'.slice(0, 3));", "Error: ab\u{FFFD}"),
+        ("throw 'ab😀'.slice(0, 3);", "uncaught ab\u{FFFD}"),
+    ] {
+        let report = run(request(script));
+        let ActivationResult::Failed(Failure::Script { message: failure }) = &report.result else {
+            panic!("expected a script failure: {:?}", report.result);
+        };
+        assert!(failure.starts_with(message), "{failure}");
+    }
+}
+
+#[test]
 fn codemode_tool_input_crosses_as_json_and_unawaited_calls_drain() {
     let report = run(request("tools.echo({a:1}); tools.echo({b:2}); return 4;"));
     assert_eq!(value(&report), json!(4));

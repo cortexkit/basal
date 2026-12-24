@@ -26,7 +26,9 @@ use basal_proto::{
 };
 use rquickjs::context::{EvalOptions, intrinsic};
 use rquickjs::function::This;
-use rquickjs::{Array, Context, Ctx, Exception, Function, Object, Persistent, Runtime, Value, qjs};
+use rquickjs::{
+    Array, Context, Ctx, Exception, FromJs, Function, Object, Persistent, Runtime, Value, qjs,
+};
 
 use crate::clock::JsClock;
 use crate::harden::harden;
@@ -440,6 +442,70 @@ impl Shared {
     }
 }
 
+/// Text a script hands to the host. A JavaScript string can hold half of a
+/// surrogate pair, for example after `slice` cut through an emoji. UTF-8 has no
+/// form for such a half, so each one becomes U+FFFD.
+struct HostText(String);
+
+impl<'js> FromJs<'js> for HostText {
+    fn from_js(_: &Ctx<'js>, value: Value<'js>) -> rquickjs::Result<Self> {
+        well_formed(rquickjs::String::from_value(value)?).map(Self)
+    }
+}
+
+fn well_formed(string: rquickjs::String<'_>) -> rquickjs::Result<String> {
+    let text = string.to_cstring()?;
+    // SAFETY: the pointer and length name the engine's buffer, which `text`
+    // keeps alive. It is read as bytes because half a surrogate pair makes it
+    // invalid UTF-8.
+    let bytes = unsafe { std::slice::from_raw_parts(text.as_ptr().cast::<u8>(), text.len()) };
+    let mut bytes = match String::from_utf8(bytes.to_vec()) {
+        Ok(text) => return Ok(text),
+        Err(error) => error.into_bytes(),
+    };
+    // The engine writes such a half as the three bytes its code point would
+    // have. No valid UTF-8 has 0xA0 or more after 0xED.
+    for at in 0..bytes.len().saturating_sub(2) {
+        if bytes[at] == 0xED && bytes[at + 1] >= 0xA0 {
+            bytes[at..at + 3].copy_from_slice("\u{FFFD}".as_bytes());
+        }
+    }
+    String::from_utf8(bytes).map_err(|error| error.utf8_error().into())
+}
+
+/// Replaces escapes of half a surrogate pair in JSON text by U+FFFD.
+/// `JSON.stringify` writes them as `\ud83d`, which is no valid JSON string to
+/// the parent.
+fn well_formed_json(text: String) -> String {
+    if !text.contains("\\ud") && !text.contains("\\uD") {
+        return text;
+    }
+    let unit = |at: usize| {
+        let digits = text.get(at..at + 6)?.strip_prefix("\\u")?;
+        u16::from_str_radix(digits, 16).ok()
+    };
+    let mut repaired = String::with_capacity(text.len());
+    let (mut at, mut copied) = (0, 0);
+    while let Some(found) = text.get(at..).and_then(|rest| rest.find('\\')) {
+        at += found;
+        at += match unit(at) {
+            Some(0xD800..=0xDBFF) if matches!(unit(at + 6), Some(0xDC00..=0xDFFF)) => 12,
+            Some(0xD800..=0xDFFF) => {
+                repaired.push_str(&text[copied..at]);
+                repaired.push_str("\\ufffd");
+                copied = at + 6;
+                6
+            }
+            Some(_) => 6,
+            // Any other escape is the backslash and one character, which may
+            // be a backslash itself.
+            None => 2,
+        };
+    }
+    repaired.push_str(&text[copied..]);
+    repaired
+}
+
 /// Throws an error the script cannot catch, so a halted activation stops at
 /// once instead of letting the script carry on past a refused call.
 fn halt_exception<'js>(ctx: &Ctx<'js>) -> rquickjs::Error {
@@ -479,7 +545,9 @@ fn native_bridge<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> rquickjs::Result<O
                         "tool names must contain 1 to 128 bytes",
                     ));
                 }
-                match s.issue(CallKind::Tool { name }, args) {
+                // Flow calls keep their text as it is: a flow's recorded calls
+                // are matched by a digest of it when the run is replayed.
+                match s.issue(CallKind::Tool { name }, well_formed_json(args)) {
                     Ok(Issued::Async(position)) => Ok(position as f64),
                     _ => Err(halt_exception(&ctx)),
                 }
@@ -492,7 +560,7 @@ fn native_bridge<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> rquickjs::Result<O
         "console",
         Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'js>, line: String| -> rquickjs::Result<()> {
+            move |ctx: Ctx<'js>, line: HostText| -> rquickjs::Result<()> {
                 if let Some(budget) = s.sticky_budget() {
                     s.halt(budget);
                     return Err(halt_exception(&ctx));
@@ -500,7 +568,7 @@ fn native_bridge<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> rquickjs::Result<O
                 // Codemode output is capped at 65,536 bytes by the parent. A line
                 // beyond MAX_VALUE_BYTES is represented by a prefix still larger
                 // than that output cap, so it is dropped whole without large IPC.
-                let line = basal_proto::utf8_prefix(&line, MAX_VALUE_BYTES);
+                let line = basal_proto::utf8_prefix(&line.0, MAX_VALUE_BYTES);
                 let result = s.link.borrow_mut().console(line);
                 if let Err(error) = result {
                     s.halt(failed(Failure::HostLink {
@@ -698,7 +766,7 @@ fn classify_exception<'js>(value: Value<'js>) -> ActivationResult {
             message: truncate(
                 value
                     .as_string()
-                    .and_then(|s| s.to_string().ok())
+                    .and_then(|s| well_formed(s.clone()).ok())
                     .unwrap_or_else(|| format!("uncaught {}", value.type_name())),
             ),
         });
@@ -721,7 +789,7 @@ fn classify_exception<'js>(value: Value<'js>) -> ActivationResult {
             let data = Value::from_raw(ctx.clone(), desc.value);
             drop(Value::from_raw(ctx.clone(), desc.getter));
             drop(Value::from_raw(ctx.clone(), desc.setter));
-            data.as_string().and_then(|s| s.to_string().ok())
+            data.as_string().and_then(|s| well_formed(s.clone()).ok())
         }
     };
     let message = own_string("message").unwrap_or_default();
@@ -953,7 +1021,7 @@ fn run(
                 } else if tracked.len() < 256 {
                     let text = reason
                         .as_string()
-                        .and_then(|reason| reason.to_string().ok())
+                        .and_then(|reason| well_formed(reason.clone()).ok())
                         .unwrap_or_else(|| "unhandled promise rejection".into());
                     tracked.push((Persistent::save(&ctx, promise), truncate(text)));
                 }
@@ -1356,13 +1424,13 @@ impl Activation<'_> {
             let status = hooks.status.clone().restore(ctx)?;
             let reply: Array = status.call(())?;
             let state: i32 = reply.get(0)?;
-            let first: String = reply.get(1)?;
-            let second: String = reply.get(2)?;
+            let HostText(first) = reply.get(1)?;
+            let HostText(second) = reply.get(2)?;
             let host_position: Option<u64> = reply.get(3)?;
             let line: Option<usize> = reply.get(4)?;
             Ok(match state {
                 0 => ScriptState::Pending,
-                1 => ScriptState::Fulfilled(first),
+                1 => ScriptState::Fulfilled(well_formed_json(first)),
                 _ => ScriptState::Rejected {
                     kind: first,
                     text: second,

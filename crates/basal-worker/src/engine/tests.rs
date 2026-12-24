@@ -6,8 +6,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use basal_proto::{
-    ActivationRequest, ActivationResult, BudgetKind, Budgets, CallKind, Failure, HostCall,
-    JsonText, Outcome, Primitive, Profile, Settlement,
+    ActivationRequest, ActivationResult, ArgsDigest, BudgetKind, Budgets, CallKind, Failure,
+    HostCall, JsonText, Outcome, Primitive, Profile, RecordedCall, RecordedOutcome, Settlement,
 };
 
 use super::{run_activation, run_activation_with_raw_bridge};
@@ -542,4 +542,38 @@ fn sleep_waits_do_not_spend_the_js_cpu_budget() {
         }
     );
     assert_eq!(link.borrow().0.issued.len(), 3);
+}
+
+/// A flow returns half an emoji as U+FFFD, but its call arguments keep the
+/// escape: a run recorded with it is matched by a digest of that text.
+#[test]
+fn a_flow_that_returns_half_an_emoji_completes_and_still_replays() {
+    let mut req = request(
+        Profile::Flow,
+        "const half = 'ab😀'.slice(0, 3); await ops.call('notes', 'read', {text: half}); return half;",
+    );
+    let link = Rc::new(RefCell::new(EchoLink::default()));
+    let completed = ActivationResult::Completed {
+        value: JsonText::new("\"ab\\ufffd\"").unwrap(),
+    };
+    assert_eq!(run_activation(&req, link.clone()), completed);
+    let recorded = JsonText::new("{\"text\":\"ab\\ud83d\"}").unwrap();
+    assert_eq!(link.borrow().issued[0].args, recorded);
+
+    req.prefix = vec![RecordedCall {
+        position: 0,
+        kind: CallKind::Op {
+            module: "notes".into(),
+            op: "read".into(),
+        },
+        args_digest: ArgsDigest::of(&recorded),
+        outcome: Some(RecordedOutcome {
+            settlement: Settlement::Fulfilled,
+            value: JsonText::null(),
+            delivery_order: 1,
+        }),
+    }];
+    let link = Rc::new(RefCell::new(EchoLink::default()));
+    assert_eq!(run_activation(&req, link.clone()), completed);
+    assert!(link.borrow().issued.is_empty());
 }

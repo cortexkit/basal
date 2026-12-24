@@ -1964,14 +1964,16 @@ impl Driver {
             call.kind = CallKind::Tool {
                 name: super::abilities::TOOL.into(),
             };
-            let Ok(input) = serde_json::from_str::<Value>(call.args.as_str()) else {
-                return self.refuse(
-                    call,
-                    Outcome::Refused,
-                    "invalid_input",
-                    "ability input must be JSON",
-                    true,
-                );
+            let input = match serde_json::from_str::<Value>(call.args.as_str()) {
+                Ok(input) => input,
+                Err(error) => {
+                    let message = if too_deep(&error) {
+                        INPUT_TOO_DEEP
+                    } else {
+                        "ability input must be JSON"
+                    };
+                    return self.refuse(call, Outcome::Refused, "invalid_input", message, true);
+                }
             };
             let Ok(args) = JsonText::new(
                 json!({"ability": ability, "action": action, "input": input}).to_string(),
@@ -2027,8 +2029,13 @@ impl Driver {
         };
         let input: Value = match serde_json::from_str(call.args.as_str()) {
             Ok(value) => value,
-            Err(_) => {
-                let mapped = invalid_input(name, &tool.input_schema, None);
+            Err(error) => {
+                let problem = if too_deep(&error) {
+                    INPUT_TOO_DEEP
+                } else {
+                    "arguments are not valid JSON"
+                };
+                let mapped = invalid_input(name, &tool.input_schema, Err(problem));
                 return self.refuse_input(call, mapped);
             }
         };
@@ -2042,7 +2049,7 @@ impl Driver {
             input["max_cost_usd"] = 0.into();
         }
         if !tool.input_schema.is_valid(&input) {
-            let mapped = invalid_input(name, &tool.input_schema, Some(&input));
+            let mapped = invalid_input(name, &tool.input_schema, Ok(&input));
             return self.refuse_input(call, mapped);
         }
         if self.in_flight >= IN_FLIGHT || !self.queue.is_empty() {
@@ -2862,19 +2869,26 @@ fn input_error(error: &jsonschema::ValidationError<'_>, schema: &InputSchema) ->
     }
 }
 
-fn invalid_input(name: &str, schema: &InputSchema, input: Option<&Value>) -> Mapped {
+/// `input` is the parsed arguments, or why they could not be parsed.
+fn invalid_input(
+    name: &str,
+    schema: &InputSchema,
+    input: std::result::Result<&Value, &str>,
+) -> Mapped {
     let tool = name;
     let errors: Vec<Value> = match input {
-        Some(input) => schema
+        Ok(input) => schema
             .iter_errors(input)
             .take(INPUT_ERRORS)
             .map(|error| input_error(&error, schema))
             .collect(),
-        None => vec![json!({"path":"", "message":"arguments are not valid JSON"})],
+        Err(problem) => vec![json!({"path":"", "message":problem})],
     };
     let properties = diagnostic_names(&schema.properties);
     let required = diagnostic_names(&schema.required);
-    let message = if input.is_some() {
+    let message = if let Err(problem) = input {
+        format!("{tool}: {problem}")
+    } else {
         let errors = errors
             .iter()
             .map(|error| {
@@ -2907,8 +2921,6 @@ fn invalid_input(name: &str, schema: &InputSchema, input: Option<&Value>) -> Map
             "{tool}: invalid input: {errors}. {tool} takes: {}.",
             names.join(", ")
         )
-    } else {
-        format!("{tool}: arguments are not valid JSON")
     };
     let mut mapped = Mapped::rejected(
         Outcome::Refused,
@@ -3156,6 +3168,14 @@ fn exhausted(budget: Budget) -> Terminal {
     )
 }
 
+/// Whether JSON was refused for its depth. The parser has no other way to
+/// tell this from text that isn't JSON.
+fn too_deep(error: &serde_json::Error) -> bool {
+    error.to_string().starts_with("recursion limit exceeded")
+}
+
+const INPUT_TOO_DEEP: &str = "arguments are nested deeper than 127 levels";
+
 fn activation_end(
     result: ActivationResult,
     rejections: &BTreeMap<u64, Rejection>,
@@ -3163,10 +3183,13 @@ fn activation_end(
 ) -> Terminal {
     match result {
         ActivationResult::Completed { value } => {
-            if serde_json::from_str::<Value>(value.as_str()).is_err() {
-                failed("result_not_json", "return value is not JSON")
-            } else {
-                terminal(Status::Completed, Some(value.as_str().into()), None)
+            match serde_json::from_str::<Value>(value.as_str()) {
+                Err(error) if too_deep(&error) => failed(
+                    "result_not_json",
+                    "The program finished and its tool calls ran. Its return value is nested deeper than Basal can keep (127 levels). Return a flatter value.",
+                ),
+                Err(_) => failed("result_not_json", "return value is not JSON"),
+                Ok(_) => terminal(Status::Completed, Some(value.as_str().into()), None),
             }
         }
         ActivationResult::Stalled => failed("stalled", "program awaits an unsettled promise"),
