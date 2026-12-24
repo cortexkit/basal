@@ -867,3 +867,54 @@ fn a_host_without_an_answer_is_remembered_for_five_minutes_among_at_most_256() {
     assert!(!hosts.contains("api.test", again));
     assert!(hosts.contains("host0.test", again));
 }
+
+/// A computer that chooses its proxy by a script.
+struct OnlyAScript;
+
+impl Proxies for OnlyAScript {
+    fn for_target(&self, _: &str, _: u16) -> Option<Proxy> {
+        None
+    }
+    fn setting(&self) -> ProxySetting {
+        ProxySetting::OnlyScript(ProxyScript::Address)
+    }
+}
+
+/// A fetch with a key hides a server's words, but what basal itself says about
+/// the computer's proxy has to reach the person who can change it.
+#[test]
+fn a_fetch_with_a_key_still_names_the_trouble_with_the_proxy() {
+    let client = Client::new(NetConfig {
+        resolver: Arc::new(StaticResolver::default()),
+        proxies: Arc::new(OnlyAScript),
+        ..NetConfig::default()
+    });
+    let mut request =
+        parse_request(&serde_json::json!({"url": "https://api.test/", "options": {}})).unwrap();
+    let rules = [HostRule {
+        host: "api.test".into(),
+        methods: vec!["GET".into()],
+    }];
+    let failure = client
+        .fetch_secret(
+            &mut request,
+            &rules,
+            "service",
+            &mut b"key".to_vec(),
+            "authorization_bearer",
+        )
+        .unwrap_err();
+    let Failure::Transport(TransportError::Unavailable { sent, detail }) = failure else {
+        panic!("expected a failed connection, got {failure:?}");
+    };
+    assert_eq!(sent, crate::Sent::Never);
+    assert_eq!(
+        detail,
+        "authenticated HTTP transport failed; this computer chooses its proxy by a script, which Automations can't run; set HTTPS_PROXY instead"
+    );
+
+    let refused = "the computer's proxy: proxy_refused (403)";
+    assert_eq!(proxy::own_text(refused.into(), "failed"), refused);
+    let reflected = format!("a server said {refused}");
+    assert_eq!(proxy::own_text(reflected, "failed"), "failed");
+}

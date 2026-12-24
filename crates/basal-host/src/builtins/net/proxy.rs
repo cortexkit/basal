@@ -33,6 +33,25 @@ pub(super) const UNANSWERED_FOR: Duration = Duration::from_secs(5 * 60);
 /// How many of those hosts are remembered; the oldest makes room.
 pub(super) const MAX_UNANSWERED: usize = 256;
 
+/// How the detail of every failure of a proxy begins.
+const FAILED: &str = "the computer's proxy: ";
+/// How the detail of a failed direct connection ends when a script would have
+/// chosen a proxy.
+const SCRIPT_HINT: &str = "; this computer chooses its proxy by a script, which Automations can't run; set HTTPS_PROXY instead";
+
+/// `otherwise` in place of `detail`, which may hold a server's words, but with
+/// what basal itself says about the proxy: the library's code with the proxy's
+/// status, or the hint about a script.
+pub(super) fn own_text(detail: String, otherwise: &str) -> String {
+    if detail.starts_with(FAILED) {
+        detail
+    } else if detail.ends_with(SCRIPT_HINT) {
+        format!("{otherwise}{SCRIPT_HINT}")
+    } else {
+        otherwise.into()
+    }
+}
+
 /// Where `net.fetch` learns which proxy a connection has to take.
 pub trait Proxies: Send + Sync {
     /// The proxy for an HTTPS connection to `host:port`, or `None` for a direct
@@ -187,7 +206,7 @@ impl Client {
             reason.push_str(&format!(" ({status})"));
         }
         tracing::info!(target: "builtins", %proxy, %reason, "the computer's proxy failed");
-        unsent(format!("the computer's proxy: {reason}"))
+        unsent(format!("{FAILED}{reason}"))
     }
 
     /// `detail` of a failed direct connection. A computer that chooses its
@@ -197,9 +216,7 @@ impl Client {
         if !self.stopped()
             && self.config.proxies.setting() == ProxySetting::OnlyScript(ProxyScript::Address)
         {
-            format!(
-                "{detail}; this computer chooses its proxy by a script, which Automations can't run; set HTTPS_PROXY instead"
-            )
+            format!("{detail}{SCRIPT_HINT}")
         } else {
             detail
         }

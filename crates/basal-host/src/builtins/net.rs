@@ -1034,16 +1034,16 @@ impl Client {
             bytes.fill(0);
         }
         // HTTP diagnostics may reflect server-controlled bytes. Secret fetches
-        // keep only the disposition and a constant explanation on failure.
+        // keep only the disposition and one of basal's own texts on failure.
         result.map_err(|failure| match failure {
             Failure::Refused(denial) => Failure::Refused(Denial::new(
                 denial.code,
                 "authenticated HTTP request was refused",
             )),
-            Failure::Transport(TransportError::Unavailable { sent, .. }) => {
+            Failure::Transport(TransportError::Unavailable { sent, detail }) => {
                 Failure::Transport(TransportError::Unavailable {
                     sent,
-                    detail: "authenticated HTTP transport failed".into(),
+                    detail: proxy::own_text(detail, "authenticated HTTP transport failed"),
                 })
             }
             _ => Failure::Transport(TransportError::unsent(
