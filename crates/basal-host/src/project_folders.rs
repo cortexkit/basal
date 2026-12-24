@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::builtins::{canonical_root, resolved_path};
+use crate::builtins::{canonical_root, canonical_root_soon, expand_home, resolved_path};
 
 /// Registered project folders that may bound a parameter, each in its canonical
 /// spelling (see [`canonical_root`]).
@@ -23,11 +23,19 @@ impl ProjectFolders {
         Ok(Self::select(registered, &Excluded::of_this_computer()?))
     }
 
+    /// A folder on a drive that doesn't answer is kept as it is spelled. Leaving
+    /// it out would say that the project is gone, and waiting for it would hold up
+    /// the automations in all other projects. This can't widen access: every access
+    /// resolves its path again, and a resolved path never lies under a spelling that
+    /// goes through a symlink.
     fn select(registered: &[String], excluded: &Excluded) -> Self {
         let mut folders: Vec<PathBuf> = registered
             .iter()
-            .filter_map(|path| canonical_root(path))
-            .filter(|folder| folder.is_dir() && !excluded.covers(folder))
+            .filter_map(|path| match canonical_root_soon(path) {
+                Some(real) => real.filter(|folder| folder.is_dir()),
+                None => expand_home(path),
+            })
+            .filter(|folder| !excluded.covers(folder))
             .collect();
         folders.sort_unstable();
         folders.dedup();
@@ -48,14 +56,13 @@ impl ProjectFolders {
 
     /// Whether `folder`, a canonical path, is still one of these folders and
     /// still resolves to itself. The second check catches a folder that was
-    /// moved away or replaced by a symlink after the list was read.
+    /// moved away or replaced by a symlink after the list was read. If the
+    /// folder's drive doesn't answer, that is left to the access that follows: its
+    /// resolved path must lie under this same spelling.
     pub fn still_has(&self, folder: &str) -> bool {
-        let folder = Path::new(folder);
-        self.0.iter().any(|known| known == folder)
-            && folder
-                .to_str()
-                .and_then(canonical_root)
-                .is_some_and(|real| real == folder)
+        self.0.iter().any(|known| known == Path::new(folder))
+            && canonical_root_soon(folder)
+                .is_none_or(|real| real.is_some_and(|real| real == Path::new(folder)))
     }
 }
 
@@ -252,6 +259,25 @@ mod tests {
             ),
             [app]
         );
+    }
+
+    #[test]
+    fn a_project_on_a_drive_that_does_not_answer_stays_a_project() {
+        use crate::builtins::limit_test_support::{hold, with_limit};
+        let s = Scratch::new("no-answer");
+        let (app, gone, home) = (s.dir("app"), s.dir("nas"), s.dir("home"));
+        let excluded = excluded(&home, &[]);
+        let held = [hold(&gone), hold(&home)];
+        let folders = with_limit(std::time::Duration::from_millis(50), || {
+            let folders =
+                ProjectFolders::select(&[app.clone(), gone.clone(), home.clone()], &excluded);
+            assert!(folders.still_has(&gone));
+            folders
+        });
+        drop(held);
+        // The home folder never counts, whether its drive answers or not.
+        assert_eq!(folders.0, [PathBuf::from(&app), PathBuf::from(&gone)]);
+        assert!(folders.still_has(&app));
     }
 
     #[test]

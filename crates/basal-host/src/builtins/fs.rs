@@ -42,15 +42,13 @@ use std::os::unix::fs::OpenOptionsExt;
 #[cfg(unix)]
 use std::path::Component;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
-#[cfg(unix)]
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-#[cfg(unix)]
 use serde_json::{Value, json};
 
 #[cfg(unix)]
 use super::expand_home;
+use super::limit::{HELPERS, Place, Step, short_limit};
 use super::{Denial, codes};
 
 #[cfg(target_os = "linux")]
@@ -61,9 +59,10 @@ pub use linux::{
 
 pub mod windows;
 #[cfg(windows)]
+use windows::remove_temp_step;
+#[cfg(windows)]
 pub use windows::{
-    Target, list, open_checked, read, remove_legacy_temps, remove_temp, resolve, stat, write,
-    write_call,
+    Target, list, open_checked, read, remove_legacy_temps, resolve, stat, write_step,
 };
 
 /// `fs.read`'s default cap.
@@ -672,15 +671,39 @@ pub(super) fn check_write_size(bytes: usize) -> Result<(), Denial> {
     }
 }
 
-/// `fs.write` outside a journaled call, under a key of its own.
-#[cfg(unix)]
-pub fn write(path: &str, roots: &[String], text: &str) -> Result<Value, Denial> {
-    let key = format!(
+/// The key of a write outside a journaled call.
+pub(super) fn local_key() -> String {
+    format!(
         "local-{}-{}",
         std::process::id(),
         TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
-    );
-    write_call(path, roots, text, &key, None)
+    )
+}
+
+/// What `fs.write` answers.
+pub(super) fn written(bytes: usize) -> Value {
+    json!({ "bytes": bytes })
+}
+
+/// `fs.write` outside a journaled call, under a key of its own.
+pub fn write(path: &str, roots: &[String], text: &str) -> Result<Value, Denial> {
+    write_call(path, roots, text, &local_key(), None)
+}
+
+/// [`write_step`] for a caller that waits until the write ends.
+pub fn write_call(
+    path: &str,
+    roots: &[String],
+    text: &str,
+    call_key: &str,
+    ledger: Option<&dyn TempLedger>,
+) -> Result<Value, Denial> {
+    write_step(path, roots, text, call_key, ledger, &Step::default())
+}
+
+/// The refusal of work whose caller left.
+fn given_up() -> Denial {
+    Denial::new(codes::TIMEOUT, "the caller stopped waiting")
 }
 
 /// Resolves `path` for a write and opens its parent directory, checked
@@ -750,13 +773,17 @@ fn create_temp(dir: RawFd, name: &OsStr, c: &CString, mode: libc::mode_t) -> std
 /// `ledger`, the file is recorded there before it is created and the record
 /// is cleared only once the file is gone and that is durable, so however
 /// the call ends, crash included, a file it left behind is on record.
+///
+/// The rename is the write's [`Step`]: it doesn't happen once the caller has
+/// stopped waiting.
 #[cfg(unix)]
-pub fn write_call(
+pub fn write_step(
     path: &str,
     roots: &[String],
     text: &str,
     call_key: &str,
     ledger: Option<&dyn TempLedger>,
+    step: &Step,
 ) -> Result<Value, Denial> {
     // Public callers may bypass the argument parser, so enforce the shared
     // write limit here as well as before authorization.
@@ -820,6 +847,12 @@ pub fn write_call(
         .write_all(text.as_bytes())
         .and_then(|()| file.sync_all());
     drop(file);
+    if written.is_ok() && !step.begin() {
+        if unlink_regular(dirfd, &temp_name).is_ok() {
+            clear(hold);
+        }
+        return Err(given_up());
+    }
     let renamed = written.and_then(|()| {
         // SAFETY: both names are NUL-terminated and relative to the same
         // verified directory descriptor.
@@ -838,13 +871,14 @@ pub fn write_call(
         }
         return Err(io_denial(&parent.join(&name), &e));
     }
+    step.done();
     // Make the rename itself durable; a failure here leaves the new file
     // in place, so it is not an error. The record is cleared only after
     // this: until the rename is on disk, a power loss could bring the
     // temporary name back.
     let _ = dir.sync_all();
     clear(hold);
-    Ok(json!({ "bytes": text.len() }))
+    Ok(self::written(text.len()))
 }
 
 /// What [`remove_temp`] did with a recorded temporary file.
@@ -863,14 +897,34 @@ pub enum TempRemoval {
 
 /// Removes the temporary file `lease` records, only if it is still a
 /// regular file with exactly the recorded name, in exactly the recorded
-/// directory, inside one of the lease's roots. The directory is reached the
-/// way [`write_call`] reached it (beneath the root with `openat2` on Linux,
-/// checked with `F_GETPATH` on macOS), the name is examined without
-/// following a symlink, and nothing else is ever removed. Removing a file
-/// that is already gone is not an error, so this may run any number of
-/// times. `Err` is a failure that may pass: keep the record and try again.
-#[cfg(unix)]
+/// directory, inside one of the lease's roots. If the system doesn't answer soon,
+/// it gives up and the file stays for the next try: the caller holds up new
+/// writes and other upkeep meanwhile.
 pub fn remove_temp(lease: &TempLease) -> Result<TempRemoval, Denial> {
+    let place = Place::new(&lease.dir.to_string_lossy(), &lease.roots);
+    if !HELPERS.answers(&place) {
+        return Err(place.late(""));
+    }
+    let lease = lease.clone();
+    let job = HELPERS.start(&place, move |step| remove_temp_step(&lease, step))?;
+    HELPERS
+        .wait(&job, &place, short_limit())
+        .unwrap_or_else(|| {
+            // A later write of the same call uses the same name, so a removal
+            // that comes back late must leave the file alone.
+            job.step.cancel();
+            Err(place.late(""))
+        })
+}
+
+/// [`remove_temp`]'s work. The directory is reached the way [`write_step`]
+/// reached it (beneath the root with `openat2` on Linux, checked with
+/// `F_GETPATH` on macOS), the name is examined without following a symlink,
+/// and nothing else is ever removed. Removing a file that is already gone is
+/// not an error, so this may run any number of times. `Err` is a failure that
+/// may pass: keep the record and try again.
+#[cfg(unix)]
+fn remove_temp_step(lease: &TempLease, step: &Step) -> Result<TempRemoval, Denial> {
     if !is_temp_name(&lease.temp) && !is_legacy_temp_name(&lease.temp) {
         return Ok(TempRemoval::Refused(Denial::invalid(
             "the record does not name a temporary file",
@@ -894,6 +948,9 @@ pub fn remove_temp(lease: &TempLease) -> Result<TempRemoval, Denial> {
             joined.display(),
             parent.join(&name).display()
         ))));
+    }
+    if !step.begin() {
+        return Err(given_up());
     }
     Ok(match unlink_regular(dir.as_raw_fd(), &lease.temp)? {
         Unlinked::Removed => TempRemoval::Removed,

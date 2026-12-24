@@ -25,7 +25,7 @@ pub use super::{
     DEFAULT_READ_BYTES, MAX_LIST_ENTRIES, MAX_PATH_BYTES, MAX_READ_BYTES, MAX_WRITE_BYTES, Purpose,
     TempHold, TempLease, TempLedger, TempRemoval, inside, is_legacy_temp_name, temp_name,
 };
-use super::{TEMP_SEQ, check_write_size, io_denial, is_temp_name, outside};
+use super::{Step, check_write_size, given_up, io_denial, is_temp_name, outside};
 use crate::builtins::Denial;
 pub use crate::builtins::codes;
 
@@ -467,6 +467,10 @@ const DIR_WALK: u32 = ffi::FILE_READ_ATTRIBUTES | ffi::FILE_TRAVERSE | ffi::SYNC
 /// arbitrary pointer to `NtClose`.
 #[cfg(windows)]
 struct OwnedHandle(ffi::HANDLE);
+
+// SAFETY: a handle belongs to the process, not to the thread that opened it.
+#[cfg(windows)]
+unsafe impl Send for OwnedHandle {}
 
 #[cfg(windows)]
 impl OwnedHandle {
@@ -1605,16 +1609,6 @@ fn flush(handle: &OwnedHandle) -> ffi::NTSTATUS {
     unsafe { ffi::NtFlushBuffersFile(handle.raw(), &mut io_status) }
 }
 
-#[cfg(windows)]
-pub fn write(path: &str, roots: &[String], text: &str) -> Result<Value, Denial> {
-    let key = format!(
-        "local-{}-{}",
-        std::process::id(),
-        TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    );
-    write_call(path, roots, text, &key, None)
-}
-
 /// The directory a write to a path acts in, held open from the volume root
 /// down, and the name the write replaces in it.
 #[cfg(windows)]
@@ -1705,12 +1699,13 @@ fn open_write_parent(path: &str, roots: &[String], share: u32) -> Result<WritePa
 }
 
 #[cfg(windows)]
-pub fn write_call(
+pub fn write_step(
     path: &str,
     roots: &[String],
     text: &str,
     call_key: &str,
     ledger: Option<&dyn TempLedger>,
+    step: &Step,
 ) -> Result<Value, Denial> {
     check_write_size(text.len())?;
     validate_raw_spelling(path)?;
@@ -1720,7 +1715,7 @@ pub fn write_call(
         .ok_or_else(|| Denial::invalid("temporary file name is not valid UTF-8"))?;
 
     // `wp` holds every directory from the volume root down to the parent,
-    // opened without FILE_SHARE_DELETE, until write_call returns. Renaming
+    // opened without FILE_SHARE_DELETE, until this function returns. Renaming
     // or deleting a directory needs it opened for DELETE, which those
     // handles refuse, so none can be moved out of the root before the
     // rename below lands where the check said it would.
@@ -1893,6 +1888,10 @@ pub fn write_call(
         );
     }
 
+    if !step.begin() {
+        abandon(temp, hold);
+        return Err(given_up());
+    }
     let mut io_status = ffi::IO_STATUS_BLOCK {
         Status: 0,
         Information: 0,
@@ -1935,6 +1934,7 @@ pub fn write_call(
             rename_status,
         ));
     }
+    step.done();
     drop(temp);
 
     // Make the rename itself durable. Best effort, as on Unix: a failure
@@ -1948,11 +1948,11 @@ pub fn write_call(
     }
 
     clear(hold);
-    Ok(json!({ "bytes": text.len() }))
+    Ok(super::written(text.len()))
 }
 
 #[cfg(windows)]
-pub fn remove_temp(lease: &TempLease) -> Result<TempRemoval, Denial> {
+pub(super) fn remove_temp_step(lease: &TempLease, step: &Step) -> Result<TempRemoval, Denial> {
     if !is_temp_name(&lease.temp) && !is_legacy_temp_name(&lease.temp) {
         return Ok(TempRemoval::Refused(Denial::invalid(
             "the record does not name a temporary file",
@@ -1992,6 +1992,9 @@ pub fn remove_temp(lease: &TempLease) -> Result<TempRemoval, Denial> {
     }
 
     let temp_path = wp.dir.join(temp_str);
+    if !step.begin() {
+        return Err(given_up());
+    }
     Ok(match unlink_file(wp.parent().raw(), temp_str) {
         Ok(Unlinked::Removed) => TempRemoval::Removed,
         Ok(Unlinked::Absent) => TempRemoval::Absent,
@@ -2036,6 +2039,7 @@ pub fn remove_legacy_temps(path: &str, roots: &[String]) -> Result<usize, Denial
 
 #[cfg(test)]
 mod tests {
+    use super::super::{remove_temp, write, write_call};
     use super::*;
 
     #[test]

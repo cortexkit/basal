@@ -53,6 +53,14 @@ Every built-in is an async function that returns a promise. A refusal or a failu
 
 A ref, revision or pattern cannot start with `-`, and a path inside a repository must be relative with no `..`. Git output is capped at 106 KiB (with room for JSON escaping), and a git command including its output pipes may run for at most 20 seconds. The repository must belong to basal's uid: global `safe.directory` exceptions are deliberately ignored.
 
+### Time limits for files
+
+A file call, and opening a repository for a git built-in, may take at most 30 seconds. The same limit applies to resolving the path before the call is journaled. After that the call is refused with `timeout`, because the system may never answer: the server of a network share is gone, or macOS still shows its question about access to a folder and nobody has answered it.
+
+basal can't cancel such a call, so it leaves it to the system. A write that was given up this way never replaces the file later, even if the system finishes the call hours afterwards. The one exception is a time limit that passes while the system is replacing the file: then the outcome is unknown, and basal sends the write again under the same key.
+
+At most 4 such calls per approved folder and 64 altogether may be left waiting. Beyond that, further file calls are refused at once with `io_error` until one of the earlier calls ends.
+
 ### Network
 
 - **`net.fetch(url, {method?, headers?, body?})`** returns `{status, headers, body}`. `method` defaults to `GET`. `body` is text. The response's header names are lower-cased, and `Set-Cookie` is dropped. The response body is returned as text and capped at 106 KiB, with room for escaped headers and body below the 1 MiB encoded-result limit.
@@ -71,7 +79,8 @@ What happens when basal can't use the answer depends on whether the server may a
 | `not_found` | The file, repository or revision does not exist. |
 | `too_large` | Over a cap: file size, listing length, output or response body. |
 | `not_utf8` | The file or response is not UTF-8 text. |
-| `io_error`, `git_failed`, `tls_failed`, `net_failed`, `timeout` | The operation itself failed. |
+| `timeout` | A file call or a git command didn't finish in time. |
+| `io_error`, `git_failed`, `tls_failed`, `net_failed` | The operation itself failed. |
 
 ## Scope and safety rules
 

@@ -56,6 +56,10 @@ use super::{Denial, codes, expand_home, options, string_arg};
 
 /// How long one git command may run.
 pub const TIMEOUT: Duration = Duration::from_secs(20);
+/// How long to wait for a killed git to end. The system can keep it for as long as
+/// the drive it reads from doesn't answer.
+#[cfg(not(windows))]
+const REAP_GRACE: Duration = Duration::from_secs(2);
 pub(crate) const STDERR_BYTES: usize = 4096;
 /// The most output one git command may produce: a log, a blob or a diff.
 pub const MAX_OUTPUT_BYTES: usize = super::MAX_TEXT_RESULT_BYTES;
@@ -750,7 +754,14 @@ impl Drop for ProcessGroup {
             let _ = child.wait();
         }
         if let Some(waiter) = self.waiter.take() {
-            let _ = waiter.join();
+            let until = Instant::now() + REAP_GRACE;
+            while !waiter.is_finished() && Instant::now() < until {
+                thread::sleep(Duration::from_millis(2));
+            }
+            // Otherwise the waiter is left to collect the process later.
+            if waiter.is_finished() {
+                let _ = waiter.join();
+            }
         }
     }
 }
@@ -897,7 +908,11 @@ fn show_failure(ran: &Ran) -> Denial {
 
 /// Runs one git read in an approved repository.
 pub fn run(repo_arg: &str, repos: &[String], op: &Op) -> Result<Value, Denial> {
-    let dir = repo(repo_arg, repos)?;
+    run_in(&repo(repo_arg, repos)?, op)
+}
+
+/// Runs one git read in a repository that [`repo`] opened.
+pub(super) fn run_in(dir: &Repository, op: &Op) -> Result<Value, Denial> {
     #[cfg(all(test, unix))]
     tests::before_exec();
     match op {
@@ -927,7 +942,7 @@ pub fn run(repo_arg: &str, repos: &[String], op: &Op) -> Result<Value, Denial> {
             if let Some(p) = path {
                 args.push(p);
             }
-            let ran = git(&dir, &args)?;
+            let ran = git(dir, &args)?;
             if !ran.success {
                 return Err(failed(&ran));
             }
@@ -938,7 +953,7 @@ pub fn run(repo_arg: &str, repos: &[String], op: &Op) -> Result<Value, Denial> {
         Op::RevParse { reference } => {
             let peeled = format!("{reference}^{{commit}}");
             let ran = git(
-                &dir,
+                dir,
                 &[
                     "rev-parse",
                     "--verify",
@@ -969,7 +984,7 @@ pub fn run(repo_arg: &str, repos: &[String], op: &Op) -> Result<Value, Denial> {
             }
             // No tag reachable from HEAD (or no commit at all) is an answer,
             // not a failure: there is no nearest tag.
-            let ran = git(&dir, &describe)?;
+            let ran = git(dir, &describe)?;
             let nearest = if ran.success {
                 Some(utf8(ran.stdout, "the tag")?.trim().to_owned())
             } else if ran.stderr.contains("No names found")
@@ -985,9 +1000,9 @@ pub fn run(repo_arg: &str, repos: &[String], op: &Op) -> Result<Value, Denial> {
                 list.push(p);
             }
             #[cfg(not(windows))]
-            let mut command = hardened_command(&dir);
+            let mut command = hardened_command(dir);
             #[cfg(windows)]
-            let mut command = hardened_command(&dir)?;
+            let mut command = hardened_command(dir)?;
             command.args(&list);
             let ran = run_tags_command(command)?;
             if !ran.success {
@@ -1003,7 +1018,7 @@ pub fn run(repo_arg: &str, repos: &[String], op: &Op) -> Result<Value, Denial> {
         }
         Op::Show { rev, path } => {
             let spec = format!("{rev}:{path}");
-            let ran = git(&dir, &["cat-file", "blob", &spec])?;
+            let ran = git(dir, &["cat-file", "blob", &spec])?;
             if !ran.success {
                 return Err(show_failure(&ran));
             }
@@ -1023,7 +1038,7 @@ pub fn run(repo_arg: &str, repos: &[String], op: &Op) -> Result<Value, Denial> {
             if let Some(p) = path {
                 args.push(p);
             }
-            let ran = git(&dir, &args)?;
+            let ran = git(dir, &args)?;
             if !ran.success {
                 return Err(failed(&ran));
             }
