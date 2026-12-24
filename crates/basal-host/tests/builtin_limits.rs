@@ -13,6 +13,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 const SOON: Duration = Duration::from_millis(50);
+/// Enough for a slow machine to get from the start of a call to the held step.
+const REACHES_THE_HOLD: Duration = Duration::from_secs(2);
 const LONG: Duration = Duration::from_secs(20);
 
 struct Tree(PathBuf);
@@ -166,7 +168,7 @@ fn a_write_that_was_given_up_never_replaces_the_file_later() {
     *ledger.gate.lock().unwrap() = Some(gate);
 
     let slow = tree.envelope(json!({"path": file, "text": "slow"}));
-    let denial = refused(with_limit(SOON, || {
+    let denial = refused(with_limit(REACHES_THE_HOLD, || {
         host.run_call(Primitive::FsWrite, &slow, Some("slow"))
     }));
     assert_eq!(denial.code, codes::TIMEOUT);
@@ -195,7 +197,7 @@ fn a_repeated_write_waits_for_the_earlier_send_instead_of_competing_with_it() {
 
     // While the system replaces the file, nobody can say how that ends.
     let held = hold(&change_of(&file));
-    let first = with_limit(SOON, || {
+    let first = with_limit(REACHES_THE_HOLD, || {
         host.run_call(Primitive::FsWrite, &write, Some("same"))
     });
     assert!(
