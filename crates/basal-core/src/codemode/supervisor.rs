@@ -2604,9 +2604,9 @@ impl Driver {
                 }
                 rejection["detail"] = detail;
             }
-            let rejection = rejection.to_string();
-            let value =
-                JsonText::new(rejection).map_err(|error| CoreError::Invalid(error.to_string()))?;
+            let value = JsonText::new(rejection.to_string())
+                .or_else(|_| JsonText::new(small_rejection(rejection).to_string()))
+                .map_err(|error| CoreError::Invalid(error.to_string()))?;
             (Settlement::Rejected, value)
         };
         self.delivery_order += 1;
@@ -2710,6 +2710,19 @@ impl Driver {
         );
         ended.and(accounting)
     }
+}
+
+/// Makes a rejection that is over the size limit fit, so that the program can
+/// still catch it: its detail is left out and its message cut.
+fn small_rejection(mut rejection: Value) -> Value {
+    if rejection.get("detail").is_some() {
+        rejection["detail"] = json!({"omitted": true});
+    }
+    if let Some(message) = rejection["message"].as_str() {
+        const MESSAGE_BYTES: usize = 16 * 1024;
+        rejection["message"] = basal_proto::utf8_prefix(message, MESSAGE_BYTES).into();
+    }
+    rejection
 }
 
 /// Resolve presence and operation from one snapshot. Catalog::op flattens read

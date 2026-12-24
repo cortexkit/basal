@@ -3941,16 +3941,21 @@ fn onward_content_results_map_structured_text_and_errors_and_reject_malformed_he
 }
 
 #[test]
-fn tool_result_error_detail_over_one_mib_takes_existing_delivery_failure_path() {
-    for tool_result in [false, true] {
+fn a_refusal_larger_than_one_mib_only_rejects_its_call() {
+    let large = "x".repeat(MAX_VALUE_BYTES);
+    for (tool_result, message) in [
+        (false, "rate limited"),
+        (true, "rate limited"),
+        (false, large.as_str()),
+    ] {
         let f = Fixture::new();
         f.host.content_results.store(tool_result, Ordering::SeqCst);
         f.standard();
         f.issue(0, "read", json!({}));
-        let detail = json!({"padding":"x".repeat(MAX_VALUE_BYTES)});
+        let detail = json!({"padding":large});
         let reply = if tool_result {
             Ok(json!({
-                "content":[{"type":"text","text":"rate limited"}],
+                "content":[{"type":"text","text":message}],
                 "isError":true,
                 "errorCode":"rate_limited",
                 "structuredContent":detail
@@ -3958,24 +3963,23 @@ fn tool_result_error_detail_over_one_mib_takes_existing_delivery_failure_path() 
         } else {
             Err(WireError::RefusedDetails {
                 code: "rate_limited".into(),
-                message: "rate limited".into(),
+                message: message.into(),
                 detail,
             })
         };
         f.attempt().reply.send(reply).unwrap();
-        let result = f.terminal();
-        assert_eq!(result["status"], "failed", "{result}");
-        assert_eq!(result["error"]["code"], "engine_error");
-        assert!(
-            result["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("exceeds the cap of 1048576"),
-            "{result}"
-        );
+        let delivered = f.delivery();
+        assert_eq!(delivered.settlement, Settlement::Rejected);
+        let error: Value = serde_json::from_str(delivered.value.as_str()).unwrap();
+        assert_eq!(error["code"], "rate_limited");
+        assert_eq!(error["message"], message[..message.len().min(16 * 1024)]);
+        assert_eq!(error["detail"], json!({"omitted":true}));
         assert_eq!(f.calls()[0].outcome, Outcome::Error);
         assert_eq!(f.calls()[0].code.as_deref(), Some("rate_limited"));
-        assert!(f.parent.try_recv().is_err());
+        f.finish("42");
+        let result = f.terminal();
+        assert_eq!(result["status"], "completed", "{result}");
+        assert_eq!(result["value"], 42);
     }
 }
 
