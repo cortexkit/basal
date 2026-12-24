@@ -978,12 +978,53 @@ fn backlog_is_bounded_overflow_is_reported_and_oldest_runs_first() {
             })
             .unwrap();
     assert_eq!(trigger, notice(1).trigger_id());
+    // A real flood fills the queue again every minute.
+    let flood = |from: u64| {
+        let report =
+            f.rt.admit_events(&[notice(from), notice(from + 1)])
+                .unwrap();
+        assert_eq!((report.queued, report.overflow), (1, 1));
+        f.rt.flow("flow").unwrap().unwrap().enabled
+    };
+    assert!(flood(200), "two saturated windows are not enough");
     f.rt.config.clock.set(121_000);
-    f.rt.drain_event_backlog().unwrap();
-    assert!(
-        !f.rt.flow("flow").unwrap().unwrap().enabled,
-        "three saturated windows auto-disable"
+    assert_eq!(f.rt.drain_event_backlog().unwrap(), 1);
+    assert!(!flood(300), "three saturated windows auto-disable");
+}
+
+/// A laptop that was off for some days gets all its events at once.
+#[test]
+fn working_off_a_burst_of_events_does_not_pause_the_flow() {
+    let f = Fixture::new(60);
+    f.approve("flow");
+    let burst: Vec<_> = (0..180).map(notice).collect();
+    let report = f.rt.admit_events(&burst).unwrap();
+    assert_eq!(
+        (report.admitted, report.queued, report.overflow),
+        (60, 120, 0)
     );
+    let mut extra = Some(notice(180));
+    for (minute, admitted) in [(1, 60), (2, 60), (3, 1)] {
+        f.rt.config.clock.set(minute * 60_000 + 1_000);
+        assert_eq!(f.rt.drain_event_backlog().unwrap(), admitted);
+        assert_eq!(f.rt.drain_event_backlog().unwrap(), 0);
+        // One more event arrives while others still wait.
+        if let Some(notice) = extra.take() {
+            assert_eq!(f.rt.admit_events(&[notice]).unwrap().queued, 1);
+        }
+    }
+    assert!(f.rt.flow("flow").unwrap().unwrap().enabled);
+    let (runs, saturated): (i64, i64) =
+        f.rt.store()
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT (SELECT COUNT(*) FROM live_runs),(SELECT COUNT(*) FROM rate_windows WHERE saturated=1)",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .unwrap();
+    assert_eq!((runs, saturated), (181, 0));
 }
 
 #[test]

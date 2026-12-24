@@ -462,7 +462,10 @@ per flow, equivalent to two default 60-run rate windows. Overflow is refused,
 counted in `flow.health` (`event_backlog`, `event_overflow`, `overflowed`), and
 duplicates of a refused notice do not retry admission during its retention.
 By default, three consecutive one-minute windows in which an admission or
-dispatch is refused at its rate limit automatically disable the flow. Module
+dispatch is refused at its rate limit automatically disable the flow. An event
+that waits in the backlog is not such a refusal, so working off a burst never
+disables a flow: an event counts only when it arrives while the backlog is full
+and the minute's runs are used up. Module
 health exposes reader connection/backoff and first-batch age, size and elapsed
 time; those measurements let operators distinguish historical catch-up from
 current traffic.

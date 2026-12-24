@@ -360,9 +360,12 @@ pub(crate) fn offer_with(
     let outcome = if queued == 0 {
         admit(notice.trigger()?)?
     } else {
-        // Still check saturation when a queue is full: a sustained flood must
-        // trip the same auto-disable policy as any other admission source.
-        crate::rate::check(tx, flow, crate::rate::Kind::Run, ctx.now_ms, &ctx.rate)?;
+        // A sustained flood keeps the queue full. Only then does an arrival
+        // count towards the auto-disable policy: while the queue still takes
+        // it, it is part of a burst that basal is working off.
+        if queued >= BACKLOG_BOUND {
+            crate::rate::check(tx, flow, crate::rate::Kind::Run, ctx.now_ms, &ctx.rate)?;
+        }
         Admission::RateLimited
     };
     match outcome {

@@ -451,8 +451,10 @@ fn rate_breaker_enqueues_one_independent_auto_disable() {
         ..Default::default()
     };
     drive(&f, 1, Some("event_not_visible"), false);
-    f.rt.admit_events(&[notice(2)]).unwrap();
-    f.rt.admit_events(&[notice(3)]).unwrap();
+    // Only triggers without a queue to wait in trip the breaker at once.
+    for id in ["manual-1", "manual-2"] {
+        f.rt.admit_trigger("flow", id, JsonText::null()).unwrap();
+    }
     bus.drain(&f);
     assert_eq!(bus.sent.len(), 1);
     assert_eq!(bus.sent[0]["kind"], "auto_disabled");
@@ -471,7 +473,8 @@ fn auto_disabled_notice_carries_the_latest_admitted_run_id() {
     };
     drive(&f, 1, Some("event_not_visible"), false);
     let latest = drive(&f, 2, None, true);
-    f.rt.admit_events(&[notice(3)]).unwrap();
+    f.rt.admit_trigger("flow", "manual", JsonText::null())
+        .unwrap();
     bus.drain(&f);
     assert_eq!(bus.sent.len(), 1);
     assert_eq!(bus.sent[0]["kind"], "auto_disabled");

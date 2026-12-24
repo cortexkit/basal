@@ -10,6 +10,10 @@
 //! Windows are fixed intervals anchored at the Unix epoch, like token
 //! windows, so "consecutive" means adjacent window numbers: a window with
 //! no refusal, or no activity at all, breaks the streak.
+//!
+//! Events that wait in a flow's queue are not such a refusal. Working off a
+//! burst fills several windows in a row without anything being wrong, so an
+//! event marks a window only when it finds the queue full as well.
 
 use std::time::Duration;
 
@@ -117,6 +121,22 @@ pub(crate) fn take_staged(
     Ok(take)
 }
 
+/// Counts one admission of an event if its window has room. An event that finds
+/// the window full waits in its flow's queue instead of being lost, so this
+/// refusal does not mark the window as saturated, unlike [`take_staged`].
+pub(crate) fn take_queued(
+    tx: &Transaction,
+    flow_id: &str,
+    now_ms: i64,
+    limits: &RateLimits,
+) -> Result<Take> {
+    if !has_room(tx, flow_id, Kind::Run, now_ms, limits)? {
+        return Ok(Take::Refused { disabled: false });
+    }
+    increment(tx, flow_id, Kind::Run, now_ms, limits)?;
+    Ok(Take::Allowed)
+}
+
 fn column(kind: Kind, limits: &RateLimits) -> (&'static str, u32) {
     match kind {
         Kind::Run => ("runs", limits.max_runs),
@@ -207,6 +227,21 @@ fn check_with_notice(
     limits: &RateLimits,
     notice: fn(&Transaction, &str, i64) -> Result<()>,
 ) -> Result<Take> {
+    if has_room(tx, flow_id, kind, now_ms, limits)? {
+        return Ok(Take::Allowed);
+    }
+    saturate(tx, flow_id, kind, now_ms, limits, notice)
+}
+
+/// Whether the window that contains `now_ms` can take one more. Creates the
+/// window's row, which the caller may then count in.
+fn has_room(
+    tx: &Transaction,
+    flow_id: &str,
+    kind: Kind,
+    now_ms: i64,
+    limits: &RateLimits,
+) -> Result<bool> {
     let window_ms = limits.window_ms()?;
     let start = window_start(now_ms, window_ms);
     tx.execute(
@@ -222,10 +257,7 @@ fn check_with_notice(
         params![flow_id, window_ms, start],
         |r| r.get(0),
     )?;
-    if used < i64::from(max) {
-        return Ok(Take::Allowed);
-    }
-    saturate(tx, flow_id, kind, now_ms, limits, notice)
+    Ok(used < i64::from(max))
 }
 
 /// Commit the new-path saturation decision after its identity prefix is synced.

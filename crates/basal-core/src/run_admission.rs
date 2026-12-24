@@ -200,7 +200,14 @@ impl RunAdmission {
                     .prepare_cached("SELECT EXISTS(SELECT 1 FROM live_runs WHERE flow_id=?1)")?
                     .query_row([flow], |r| r.get(0))?)
             },
-            || crate::rate::take_staged(tx, flow, crate::rate::Kind::Run, ctx.now_ms, &ctx.rate),
+            || {
+                // An event refused here keeps waiting in the flow's queue. A
+                // retry of a finished run has no queue to wait in.
+                if kind == "event" && retry.is_none() {
+                    return crate::rate::take_queued(tx, flow, ctx.now_ms, &ctx.rate);
+                }
+                crate::rate::take_staged(tx, flow, crate::rate::Kind::Run, ctx.now_ms, &ctx.rate)
+            },
         )? {
             Ok(grant) => grant,
             Err(refused) => return Ok(refused),
