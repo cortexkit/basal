@@ -5,6 +5,26 @@ fn vectors() -> Value {
     serde_json::from_str(cortexkit_role_tool_provider::vectors::HELD_UPDATE_V1_JSON).unwrap()
 }
 
+/// Makes call 0 one that was sent and has no answer yet.
+pub(super) fn in_flight(driver: &mut Driver) {
+    driver.in_flight = 1;
+    driver.flight_positions.insert(0);
+    driver.tool_calls.insert(
+        0,
+        InFlightTool {
+            provider: "notes".into(),
+            call: HostCall {
+                position: 0,
+                kind: CallKind::Tool {
+                    name: "read".into(),
+                },
+                args: JsonText::null(),
+            },
+            route: None,
+        },
+    );
+}
+
 fn accounting_driver(f: &Fixture) -> Driver {
     f.host
         .store
@@ -41,8 +61,7 @@ fn accounting_driver(f: &Fixture) -> Driver {
         events,
         receiver,
     );
-    driver.in_flight = 1;
-    driver.flight_positions.insert(0);
+    in_flight(&mut driver);
     driver.blocked = true;
     driver.mark_held(0, true).unwrap();
     driver

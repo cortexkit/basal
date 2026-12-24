@@ -192,10 +192,10 @@ pub struct Terminal {
 pub enum CallStart<'a> {
     /// Waiting for an in-flight slot; no intent, not sent.
     Queued,
-    /// Combined intent and provider entry at `at`, for callers whose send
-    /// boundary is immediate. Supervisors use `Prepared` for the separate steps.
+    /// Sent at `at`: the intent and the provider entry in one.
     Intent { at: i64 },
-    /// Durable intent before provider entry; duration has not started yet.
+    /// An intent without a provider entry. Only older builds stored the two
+    /// apart; recovery still has to read a call that such a build left behind.
     Prepared { at: i64 },
     /// Settled by the parent without being sent (a refusal before send).
     Settled {
@@ -611,6 +611,30 @@ pub fn insert_call(
     Ok(inserted == 1)
 }
 
+/// Records that a call is being sent at `at`: its row, the intent and the
+/// provider entry in one. `target_provider` is the provider a routed tool
+/// chose. Returns `false`, writing nothing, when the run is not running; then
+/// the call must not be sent.
+pub(super) fn start_call(
+    tx: &Transaction,
+    run_id: &str,
+    position: u64,
+    tool: &str,
+    input_bytes: u64,
+    at: i64,
+    target_provider: Option<&str>,
+) -> Result<bool> {
+    let start = CallStart::Intent { at };
+    let started = insert_call(tx, run_id, position, tool, input_bytes, start)?;
+    if started && target_provider.is_some() {
+        tx.execute(
+            "UPDATE codemode_calls SET target_provider = ?3 WHERE run_id = ?1 AND position = ?2",
+            params![run_id, sql_i64(position)?, target_provider],
+        )?;
+    }
+    Ok(started)
+}
+
 /// Commits the intent to send a queued call, at `at`. Returns `false`,
 /// changing nothing, unless the call exists, is still pending and has no
 /// intent yet: a call termination already cancelled, or one whose intent was
@@ -620,25 +644,6 @@ pub fn begin_queued(tx: &Transaction, run_id: &str, position: u64, at: i64) -> R
         "UPDATE codemode_calls SET intent_at = ?3, entered_at = ?3 \
          WHERE run_id = ?1 AND position = ?2 AND outcome = 'pending' AND intent_at IS NULL",
         params![run_id, sql_i64(position)?, at],
-    )?;
-    Ok(changed == 1)
-}
-
-/// Records the durable intent without starting provider time. Unlike the
-/// combined `begin_queued` transition, a supervisor may crash between this
-/// transaction and entering the provider.
-pub fn prepare_queued(
-    tx: &Transaction,
-    run_id: &str,
-    position: u64,
-    at: i64,
-    target_provider: Option<&str>,
-) -> Result<bool> {
-    let changed = tx.execute(
-        "UPDATE codemode_calls SET intent_at = ?3, target_provider = ?4 \
-         WHERE run_id = ?1 AND position = ?2 AND outcome = 'pending' AND intent_at IS NULL \
-         AND EXISTS (SELECT 1 FROM codemode_runs WHERE run_id = ?1 AND status = 'running')",
-        params![run_id, sql_i64(position)?, at, target_provider],
     )?;
     Ok(changed == 1)
 }
@@ -653,19 +658,6 @@ pub(super) fn target_provider(
         params![run_id, sql_i64(position)?],
         |row| row.get(0),
     )?)
-}
-
-/// Starts provider time exactly once, only for a still-pending intent. A kill
-/// that has already settled the call prevents a scheduled attempt from starting.
-pub fn enter_call(tx: &Transaction, run_id: &str, position: u64, at: i64) -> Result<bool> {
-    let changed = tx.execute(
-        "UPDATE codemode_calls SET entered_at = ?3 \
-         WHERE run_id = ?1 AND position = ?2 AND outcome = 'pending' \
-         AND intent_at IS NOT NULL AND entered_at IS NULL \
-         AND EXISTS (SELECT 1 FROM codemode_runs WHERE run_id = ?1 AND status = 'running')",
-        params![run_id, sql_i64(position)?, at],
-    )?;
-    Ok(changed == 1)
 }
 
 /// Records a call's outcome at `at`, only if the call is still pending.

@@ -220,8 +220,8 @@ fn crash_child() {
         };
         std::process::exit(CRASH_EXIT);
     }
-    if seam == "intent" {
-        *f.supervisor.0.before_entry.lock().unwrap() =
+    if seam == "started" {
+        *f.supervisor.0.before_send.lock().unwrap() =
             Some(Arc::new(|| std::process::exit(CRASH_EXIT)));
     }
     if seam == "answer" {
@@ -234,6 +234,9 @@ fn crash_child() {
         f.catalog.op("notes", "read").unwrap().kind,
         Some(OpKind::Query)
     );
+    if seam == "delivered" {
+        f.save_only_when_needed();
+    }
     f.standard();
     if seam == "queued" {
         for position in 0..8 {
@@ -248,30 +251,46 @@ fn crash_child() {
             thread::yield_now();
         }
         f.issue(8, "read", json!({}));
-        f.wait_calls(9);
-        assert_eq!(f.calls()[8].intent_at, None);
+        // The driver has taken the ninth call once this line is stored.
+        f.console_handshake("queued");
         std::process::exit(CRASH_EXIT);
     }
     f.issue(0, "read", json!({"query":"one"}));
+    if seam == "completed" {
+        save_core_scope(&f);
+        *f.host.core_close.lock().unwrap() = Some(Arc::new(|| std::process::exit(CRASH_EXIT)));
+        assert_eq!(f.delivery().settlement, Settlement::Fulfilled);
+        f.finish("42");
+    }
     if seam == "recorded" {
         let delivery = f.delivery();
         assert_eq!(delivery.settlement, Settlement::Fulfilled);
         assert_eq!(f.calls()[0].outcome, Outcome::Ok);
         std::process::exit(CRASH_EXIT);
     }
+    if seam == "delivered" {
+        // The program has the answer, which only memory holds. What it does
+        // next needs a write, and the process dies before that write.
+        assert_eq!(f.delivery().settlement, Settlement::Fulfilled);
+        assert_eq!(f.stored_calls()[0].outcome, Outcome::Pending);
+        *f.supervisor.0.before_save.lock().unwrap() =
+            Some(Arc::new(|| std::process::exit(CRASH_EXIT)));
+        f.issue(1, "read", json!({"query":"two"}));
+    }
     // If the crash hook does not terminate the subprocess, fail instead of
     // waiting forever.
-    let _ = f.parent.recv_timeout(TIMEOUT);
+    while f.parent.recv_timeout(TIMEOUT).is_ok() {}
     panic!("crash seam {seam} did not exit");
 }
 
-fn restart_case(seam: &str, sends: usize, outcomes: &[&str]) {
+/// Runs a program in a process of its own that dies at `seam`, and returns
+/// the store it left behind.
+fn crash(seam: &str, provider: &ProviderServer) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "basal-restart-{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::SeqCst)
     ));
-    let provider = ProviderServer::new(matches!(seam, "answer" | "recorded"));
     let output = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", CHILD, "--nocapture"])
         .env("BASAL_RESTART_SEAM", seam)
@@ -286,6 +305,12 @@ fn restart_case(seam: &str, sends: usize, outcomes: &[&str]) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    dir
+}
+
+fn restart_case(seam: &str, sends: usize, outcomes: &[&str]) {
+    let provider = ProviderServer::new(matches!(seam, "answer" | "delivered" | "recorded"));
+    let dir = crash(seam, &provider);
     // These assertions observe the committed state before any recovery code
     // runs, so a crash hook accidentally placed after recording cannot pass.
     {
@@ -296,7 +321,7 @@ fn restart_case(seam: &str, sends: usize, outcomes: &[&str]) {
         assert_eq!(run.status, Status::Running);
         let calls = store.read(|c| store::calls(c, "r")).unwrap();
         assert_eq!(calls.len(), outcomes.len());
-        for (index, call) in calls.iter().enumerate() {
+        for call in &calls {
             assert_eq!(
                 call.outcome,
                 if seam == "recorded" {
@@ -305,11 +330,8 @@ fn restart_case(seam: &str, sends: usize, outcomes: &[&str]) {
                     Outcome::Pending
                 }
             );
-            assert_eq!(call.intent_at.is_some(), !(seam == "queued" && index == 8));
-            assert_eq!(
-                call.entered_at.is_some(),
-                seam != "intent" && !(seam == "queued" && index == 8)
-            );
+            assert!(call.intent_at.is_some());
+            assert_eq!(call.entered_at, call.intent_at);
         }
     }
     let f = Fixture::at_with_provider(
@@ -332,10 +354,7 @@ fn restart_case(seam: &str, sends: usize, outcomes: &[&str]) {
         } else {
             assert!(call.get("code").is_none());
         }
-        assert_eq!(
-            call.get("duration_ms").is_some(),
-            seam != "intent" && *outcome != "cancelled"
-        );
+        assert!(call.get("duration_ms").is_some());
     }
     assert_eq!(
         f.host
@@ -376,8 +395,8 @@ fn crash_after_admission_before_spawn_is_interrupted_at_construction() {
     restart_case("before-spawn", 0, &[]);
 }
 #[test]
-fn crash_after_intent_is_unknown_and_never_sent_on_restart() {
-    restart_case("intent", 0, &["outcome_unknown"]);
+fn crash_after_start_before_send_is_unknown_and_never_sent_on_restart() {
+    restart_case("started", 0, &["outcome_unknown"]);
 }
 #[test]
 fn crash_after_query_send_is_unknown_and_provider_sees_one_attempt() {
@@ -388,24 +407,35 @@ fn crash_after_answer_before_record_is_unknown_without_resend() {
     restart_case("answer", 1, &["outcome_unknown"]);
 }
 #[test]
-fn crash_after_queue_commit_cancels_only_the_unsent_call() {
-    restart_case(
-        "queued",
-        8,
-        &[
-            "outcome_unknown",
-            "outcome_unknown",
-            "outcome_unknown",
-            "outcome_unknown",
-            "outcome_unknown",
-            "outcome_unknown",
-            "outcome_unknown",
-            "outcome_unknown",
-            "cancelled",
-        ],
-    );
+fn crash_after_delivery_before_record_is_unknown_and_nothing_more_was_sent() {
+    restart_case("delivered", 1, &["outcome_unknown"]);
+}
+#[test]
+fn crash_while_a_call_waits_for_a_slot_leaves_no_trace_of_it() {
+    restart_case("queued", 8, &["outcome_unknown"; 8]);
 }
 #[test]
 fn recorded_ok_survives_process_restart_in_result() {
     restart_case("recorded", 1, &["ok"]);
+}
+#[test]
+fn crash_between_a_completed_end_and_its_scope_close_keeps_the_result_and_closes_the_scope() {
+    let provider = ProviderServer::new(true);
+    let dir = crash("completed", &provider);
+    {
+        let store = Store::open(dir.join("core.db"), Durability::throwaway()).unwrap();
+        let Lookup::Found(run) = store.read(|c| store::lookup(c, "r")).unwrap() else {
+            panic!()
+        };
+        assert_eq!(run.status, Status::Completed);
+        assert!(!scope_closed(&store));
+    }
+    let f = Fixture::at_with_provider(dir, None);
+    let result = f.supervisor.result("r").unwrap().unwrap();
+    assert_eq!(result["status"], "completed");
+    assert_eq!(result["value"], 42);
+    assert_eq!(result["calls"][0]["outcome"], "ok");
+    assert_eq!(*f.host.events.lock().unwrap(), ["core_close"]);
+    assert!(scope_closed(&f.host.store));
+    assert_eq!(provider.seen.lock().unwrap().len(), 1);
 }

@@ -46,6 +46,7 @@ fn input() -> Value {
 }
 
 fn spent(f: &Fixture) -> f64 {
+    f.save();
     f.host
         .store
         .read(|c| crate::classify_cost::spent(c, "program", "r"))
@@ -151,6 +152,81 @@ fn program_classify_exhausted_dollars_never_send() {
     assert_eq!(value["budget"], "model_cost_usd");
     assert!(f.attempts.try_recv().is_err());
     f.cleanup(true);
+}
+
+/// Calls made together reserve in the order the program made them. One that
+/// gets no money is refused alone, and money that an answered call did not use
+/// is there for a call made after that answer.
+#[test]
+fn calls_made_together_share_the_money_and_only_the_one_without_any_is_refused() {
+    let f = fixture(0.30, true);
+    f.only_the_programs_steps_write();
+    let ask = |position: u64, ceiling: f64| {
+        let mut args = input();
+        args["max_cost_usd"] = json!(ceiling);
+        f.issue(position, "llm_classify", args);
+    };
+    let near = |value: &Value, expected: f64| {
+        assert!((value.as_f64().unwrap() - expected).abs() < 1e-9, "{value}");
+    };
+    ask(0, 0.10);
+    ask(1, 1.0);
+    ask(2, 0.10);
+    f.blocked(&[0, 1, 2]);
+    let refused = f.delivery();
+    assert_eq!(refused.position, 2);
+    let value = parse(refused.value.as_str()).unwrap();
+    assert_eq!(value["code"], "budget_exhausted");
+    assert_eq!(value["outcome"], "refused");
+    let mut sent = [f.attempt(), f.attempt()];
+    sent.sort_by_key(|attempt| attempt.key != store::call_key("r", 0));
+    near(&sent[0].input["max_cost_usd"], 0.10);
+    near(&sent[1].input["max_cost_usd"], 0.20);
+    near(&json!(spent(&f)), 0.30);
+    for (attempt, cost) in sent.iter().zip([0.05, 0.20]) {
+        attempt.reply.send(Ok(json!({"cost_usd":cost}))).unwrap();
+        assert_eq!(f.delivery().settlement, Settlement::Fulfilled);
+    }
+    ask(3, 1.0);
+    f.blocked(&[3]);
+    let last = f.attempt();
+    near(&last.input["max_cost_usd"], 0.05);
+    last.reply.send(Ok(json!({"cost_usd":0.01}))).unwrap();
+    f.delivery();
+    f.finish("null");
+    let result = f.terminal();
+    near(&result["budgets"]["model_cost_usd"]["spent"], 0.26);
+    let calls = f.calls();
+    assert_eq!(calls[2].code.as_deref(), Some("budget_exhausted"));
+    assert_eq!(calls[2].intent_at, None);
+    assert!([0, 1, 3].iter().all(|n| calls[*n].outcome == Outcome::Ok));
+}
+
+#[test]
+fn a_call_that_waited_for_its_provider_reserves_before_a_later_one() {
+    let f = fixture(0.10, true);
+    f.only_the_programs_steps_write();
+    let mut args = input();
+    args["max_cost_usd"] = json!(0.10);
+    f.host.catalog_error.store(true, Ordering::SeqCst);
+    f.issue(0, "llm_classify", args.clone());
+    f.console_handshake("waiting for provider");
+    f.host.catalog_error.store(false, Ordering::SeqCst);
+    f.issue(1, "llm_classify", args);
+    // The sleep ends only after call 1 was taken in, so call 0 becomes ready
+    // second.
+    f.sleep(2, "0");
+    assert_eq!(f.delivery().position, 2);
+    f.catalog_notice();
+    f.blocked(&[0, 1]);
+    let refused = f.delivery();
+    assert_eq!(refused.position, 1);
+    assert_eq!(
+        parse(refused.value.as_str()).unwrap()["code"],
+        "budget_exhausted"
+    );
+    assert_eq!(f.attempt().key, store::call_key("r", 0));
+    assert!(f.attempts.try_recv().is_err());
 }
 
 #[test]
