@@ -143,6 +143,7 @@ struct BorrowedRequest<'a> {
 /// Canonical values and path limits captured before replay, without creating an instance.
 pub(crate) struct TemplateDryRun {
     pub manifest: String,
+    /// Null for a copy without settings.
     pub params: Value,
     pub guards: Vec<basal_host::builtins::TemplateRoot>,
     /// The registered project folders, when a setting is bound to them.
@@ -527,7 +528,7 @@ impl DryRunner {
             auto_resume: false,
             // A template replay has no real instance to end. Send its authorized
             // end calls to the capture host, leaving local KV replay unchanged.
-            capture_instance_end: request.template.is_some(),
+            capture_instance_end: request.template.is_some_and(|t| !t.params.is_null()),
             // No install gate: core has approved nothing for a dry run, and
             // its capture host never reaches core. Only module ops the
             // catalog marks as queries go out, in live mode; every sink

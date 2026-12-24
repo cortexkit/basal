@@ -2301,49 +2301,50 @@ impl Module {
             Some("live") => Mode::Live,
             Some(other) => return Err(invalid_params(format!("unknown mode {other:?}"))),
         };
-        let instance = self.rt.store().read(|conn| {
-            Ok(conn.query_row(
+        let instance = self
+            .rt
+            .store()
+            .read(|conn| {
+                Ok(conn.query_row(
                 "SELECT f.package,f.owner,f.approved_version,COALESCE(t.params,c.params,f.params),
-                        COALESCE(t.grant_guards,'[]'),t.flow_id IS NULL,c.params IS NOT NULL
+                        COALESCE(t.grant_guards,'[]'),t.flow_id IS NULL,c.flow_id IS NOT NULL
                  FROM flows f LEFT JOIN template_instances t USING(flow_id)
                  LEFT JOIN catalog_copies c ON c.flow_id=f.flow_id AND c.package=f.package
                    AND c.agent_id=f.owner AND c.version=f.approved_version
                  WHERE f.flow_id=?1 AND f.approved_version IS NOT NULL
-                   AND COALESCE(t.params,c.params,f.params) IS NOT NULL",
+                   AND f.package IS NOT NULL AND f.owner IS NOT NULL",
                 [&p.flow_id],
-                |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,u32>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,bool>(5)?,r.get::<_,bool>(6)?)),
+                |r| Ok(PackageCopy {
+                    package: r.get(0)?, owner: r.get(1)?, version: r.get(2)?, values: r.get(3)?,
+                    guards: r.get(4)?, untimed: r.get(5)?, catalog: r.get(6)?,
+                }),
             ).optional()?)
-        }).map_err(|e|self.core_error(e))?;
-        if instance.is_some() && params_present {
+            })
+            .map_err(|e| self.core_error(e))?;
+        let settings = instance.as_ref().is_some_and(|i| i.values.is_some());
+        if settings && params_present {
             return Err(OpError::new(
                 "params_not_allowed",
                 "an instance's parameters are fixed",
             ));
         }
-        if let Some((_, _, bound_version, _, _, true, _)) = &instance
-            && p.version.is_some_and(|version| version != *bound_version)
+        if let Some(copy) = &instance
+            && settings
+            && copy.untimed
+            && p.version.is_some_and(|version| version != copy.version)
         {
             return Err(OpError::new(
                 "not_found",
                 "the copy has no bound settings for that version",
             ));
         }
-        let package = instance
-            .as_ref()
-            .map_or(p.flow_id.as_str(), |i| i.0.as_str());
-        let package_version = self.rt.store().read(|conn| {
-            let version = p.version.or_else(||instance.as_ref().map(|i|i.2));
-            let sql = if instance.as_ref().is_some_and(|i| i.6) {
-                "SELECT version,script,manifest FROM catalog_installs WHERE package=?1 AND version=?2"
-            } else {
-                "SELECT version,script,manifest FROM package_versions WHERE package=?1 AND (?2 IS NULL OR version=?2) ORDER BY version DESC LIMIT 1"
-            };
-            Ok(conn.query_row(
-                sql,
-                rusqlite::params![package,version],
-                |r| Ok((r.get::<_,u32>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)),
-            ).optional()?)
-        }).map_err(|e|self.core_error(e))?;
+        let package_version = self
+            .rt
+            .store()
+            .read(|conn| dry_run_version(conn, &p.flow_id, p.version, instance.as_ref()))
+            .map_err(|e| self.core_error(e))?;
+        // A copy without settings still runs as its owner, so it takes the same
+        // path as a template instance.
         let template_manifest = package_version
             .as_ref()
             .map(|(_, _, text)| {
@@ -2351,9 +2352,9 @@ impl Module {
                     .map_err(|e| OpError::new("internal", e.to_string()))
             })
             .transpose()?
-            .filter(|m| m.params.is_some());
+            .filter(|m| m.params.is_some() || (instance.is_some() && !params_present));
         let template = if let Some(manifest) = template_manifest {
-            if instance.is_none() && !params_present {
+            if manifest.params.is_some() && !settings && !params_present {
                 return Err(OpError::new(
                     "template_values_required",
                     "template dry runs require params",
@@ -2378,16 +2379,21 @@ impl Module {
                     })
             };
             let (agent_id, values, guards, projects) = match &instance {
-                Some((_, owner, _, values, guards, _, _)) => {
+                Some(copy) => {
                     if !matches!(caller, Caller::Operator)
-                        && !matches!(caller,Caller::Agent {agent_id,..} if agent_id==owner)
+                        && !matches!(caller,Caller::Agent {agent_id,..} if *agent_id==copy.owner)
                     {
                         return Err(OpError::not_permitted("flow.dry_run", caller));
                     }
                     (
-                        owner.clone(),
-                        serde_json::from_str(values).map_err(invalid_params)?,
-                        serde_json::from_str(guards).map_err(invalid_params)?,
+                        copy.owner.clone(),
+                        copy.values
+                            .as_deref()
+                            .map(serde_json::from_str)
+                            .transpose()
+                            .map_err(invalid_params)?
+                            .unwrap_or_default(),
+                        serde_json::from_str(&copy.guards).map_err(invalid_params)?,
                         read_projects()?,
                     )
                 }
@@ -3221,6 +3227,55 @@ fn trace_refusal<T>(caller: &Caller, method: &str, result: &Result<T, OpError>) 
     if let Err(e) = result {
         tracing::info!(target: "ops", caller = %caller.label(), method, "refused: {e}");
     }
+}
+
+/// An instance or copy of a package, as a dry run needs it.
+struct PackageCopy {
+    package: String,
+    owner: String,
+    version: u32,
+    /// Its settings, if the package takes any.
+    values: Option<String>,
+    guards: String,
+    /// Made by a persona or from the catalog, not started with an expiry.
+    untimed: bool,
+    /// Its approval is kept with the catalog's copies.
+    catalog: bool,
+}
+
+/// The version, script and manifest a dry run of a package or of its copy
+/// uses. A package can have registered versions, catalog versions or both, so
+/// look where the flow itself would: a catalog copy runs the catalog's version,
+/// and any other instance prefers the registered one. A template named by
+/// itself is the one the catalog has installed, if any.
+fn dry_run_version(
+    conn: &rusqlite::Connection,
+    name: &str,
+    version: Option<u32>,
+    copy: Option<&PackageCopy>,
+) -> basal_core::Result<Option<(u32, String, String)>> {
+    const REGISTERED: &str = "SELECT version,script,manifest FROM package_versions
+         WHERE package=?1 AND (?2 IS NULL OR version=?2) ORDER BY version DESC LIMIT 1";
+    const CATALOG: &str = "SELECT version,script,manifest FROM catalog_installs
+         WHERE package=?1 AND (version=?2 OR (?2 IS NULL AND installed=1))";
+    let package = copy.map_or(name, |copy| &copy.package);
+    let version = version.or_else(|| copy.map(|copy| copy.version));
+    let sources = if copy.is_some_and(|copy| !copy.catalog) {
+        [REGISTERED, CATALOG]
+    } else {
+        [CATALOG, REGISTERED]
+    };
+    for source in sources {
+        let found = conn
+            .query_row(source, rusqlite::params![package, version], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?;
+        if found.is_some() {
+            return Ok(found);
+        }
+    }
+    Ok(None)
 }
 
 /// The install cards of each flow in a JSON array of flow ids, oldest version

@@ -2345,6 +2345,110 @@ fn catalog_copy_never_sent_reservation_is_filed_once_after_restart_and_retries_s
     );
 }
 
+fn agent_caller(id: &str) -> Caller {
+    Caller::Agent {
+        agent_id: id.into(),
+        scope_ref: "scope-of-agent".into(),
+        scope_kind: subc_protocol::scope::ScopeKind::Head,
+    }
+}
+
+fn with_workers(f: Fixture) -> Fixture {
+    let consent = Arc::new(f.consent.clone());
+    reopen(f, consent, Arc::new(MockHost::new()), true)
+}
+
+fn first_run(reply: &Value) -> &Value {
+    let run = &reply["summary"]["runs"][0];
+    assert_eq!(run["state"], "succeeded", "{reply:#}");
+    &run["result"]
+}
+
+#[test]
+fn a_catalog_template_and_its_instance_can_be_dry_run() {
+    let f = Fixture::new();
+    for version in [1, 2] {
+        let mut manifest = manifest(version);
+        manifest["params"] = json!({"count":{"type":"integer","min":1,"max":5}});
+        manifest["template"] = json!({"max_per_agent":4,"max_lifetime":"1h"});
+        manifest["changes"] = json!("Returns another number.");
+        let script = format!("return {version} * 10 + params.count;");
+        let package = f.version(NAME, &format!("{version}.0.0"), manifest, &script);
+        f.generation(i64::from(version), vec![package]);
+        f.apply().unwrap();
+    }
+    let f = with_workers(f);
+    let owner = agent_caller(AGENT);
+    let dry = |caller: &Caller, params: Value| f.module.handle(caller, "flow.dry_run", params);
+    let trigger = json!({"kind":"manual"});
+    let reply = dry(
+        &owner,
+        json!({"flow_id":ID,"params":{"count":1},"trigger":trigger}),
+    )
+    .unwrap();
+    assert_eq!(reply["version"], 2, "the installed version");
+    assert_eq!(*first_run(&reply), 21);
+
+    let instance = f
+        .module
+        .handle(
+            &owner,
+            "flow.instantiate",
+            json!({"template":ID,"params":{"count":3},"expires_in":"30m"}),
+        )
+        .unwrap();
+    let id = &instance["flow_id"];
+    for caller in [&owner, &Caller::Operator] {
+        let reply = dry(caller, json!({"flow_id":id,"trigger":trigger})).unwrap();
+        assert_eq!(reply["version"], 2);
+        assert_eq!(*first_run(&reply), 23);
+    }
+    let refused = |params| dry(&owner, params).unwrap_err().code;
+    assert_eq!(
+        refused(json!({"flow_id":id,"params":{"count":1}})),
+        "params_not_allowed"
+    );
+    assert_eq!(
+        refused(json!({"flow_id":ID,"trigger":trigger})),
+        "template_values_required"
+    );
+}
+
+#[test]
+fn a_catalog_copy_without_settings_can_be_dry_run() {
+    let f = Fixture::new();
+    // This package asks for so little that a copy needs no card.
+    install(&f, bound_manifest(1), "return self.agent_id;");
+    let copy = ensure(&f.module, ensure_params(1)).unwrap();
+    assert_eq!(copy["state"], "ensured");
+    let f = with_workers(f);
+    let dry = |caller: &Caller, extra: Value| {
+        let mut params = json!({"flow_id":copy["flow_id"],"trigger":{"kind":"manual"}});
+        for (key, value) in extra.as_object().unwrap() {
+            params[key] = value.clone();
+        }
+        f.module.handle(caller, "flow.dry_run", params)
+    };
+    for caller in [agent_caller(AGENT), Caller::Operator] {
+        let reply = dry(&caller, json!({})).unwrap();
+        assert_eq!(reply["version"], 1);
+        assert_eq!(*first_run(&reply), AGENT);
+    }
+    let other = agent_caller("agent_fedcba9876543210");
+    for (caller, extra, code) in [
+        (&other, json!({}), "not_permitted"),
+        (&Caller::Operator, json!({"mode":"live"}), "not_permitted"),
+        (&Caller::Operator, json!({"version":2}), "not_found"),
+        (
+            &Caller::Operator,
+            json!({"params":{}}),
+            "params_require_package",
+        ),
+    ] {
+        assert_eq!(dry(caller, extra).unwrap_err().code, code);
+    }
+}
+
 #[test]
 fn catalog_copy_card_cut_off_while_being_sent_is_sent_again_unchanged() {
     for restart in [false, true] {
