@@ -130,7 +130,8 @@ spends runs and lags; an event run starts when it happens.
   `ops`: for Plexus, `{"module": "plexus", "op": "events_get"}`. basal fetches
   and verifies the event body before your script starts. Plexus also publishes
   `github_issue_changed`, `github_release_published`, `github_ci_job_completed`
-  and `github_ci_job_failed`. Install refuses an event or version the module
+  and `github_ci_job_failed`. Don't wait for a job that GitHub skips: it may never be
+  announced. Install refuses an event or version the module
   doesn't declare. Plexus v2 bodies include every field defined for the event
   kind, using `null` for unknown values.
 - The script sees `trigger`: `{kind: "schedule", due}` for a fire, or
