@@ -15,8 +15,10 @@ use basal_module::{caller::Caller, module::Hosts};
 use basal_proto::{CallKind, JsonText};
 use common::{Fixture, Options, fixture};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 const PACKAGE: &str = "cortexkit--flow-docs-proposals";
+const VERSION: u32 = 3;
 const MANIFEST: &str = include_str!("../../../packages/flow-docs-proposals/manifest.json");
 const SCRIPT: &str = include_str!("../../../packages/flow-docs-proposals/flow.js");
 const ALFONSO_A: &str = "agent_47120287c700722b";
@@ -90,9 +92,13 @@ struct Test {
 
 impl Test {
     fn new(state: &str, options: Options) -> Self {
+        Self::with_events(state, sample(&format!("events-get-{state}.json")), options)
+    }
+
+    fn with_events(state: &str, events: Value, options: Options) -> Self {
         let host = Arc::new(DocsHost {
             mock: MockHost::default(),
-            events: sample(&format!("events-get-{state}.json")),
+            events,
             state: sample(&format!("state-{state}.json")),
             requests: Mutex::new(Vec::new()),
         });
@@ -167,7 +173,7 @@ impl Test {
             .handle(
                 &Caller::Core,
                 "flow.instance.ensure",
-                json!({"package":PACKAGE, "version":2, "agent_id":ALFONSO_A, "generation":1}),
+                json!({"package":PACKAGE, "version":VERSION, "agent_id":ALFONSO_A, "generation":1}),
             )
             .unwrap()["flow_id"]
             .as_str()
@@ -182,6 +188,8 @@ impl Test {
         if let Some(agent) = agent {
             headers.insert("agent".into(), agent.into());
         }
+        let digest = &self.host.events["response"]["result"]["digest"];
+        headers.insert("Ck-Content-Digest".into(), digest.as_str().unwrap().into());
         let now = self.f.clock.now_ms();
         self.host.mock.set_clock(now as f64);
         self.f
@@ -237,8 +245,8 @@ fn docs_proposals_package_registers_when_catalog_declares_agent_header() {
     t.declare_event(&["event_key", "project_id", "agent"]);
     let registration = t.register().unwrap();
     assert_eq!(registration["package"], PACKAGE);
-    assert_eq!(registration["version"], 2);
-    let stored = t.f.module.rt.get_package(PACKAGE, 2).unwrap();
+    assert_eq!(registration["version"], VERSION);
+    let stored = t.f.module.rt.get_package(PACKAGE, VERSION).unwrap();
     assert_eq!(stored["manifest"], MANIFEST);
     assert_eq!(stored["script"], SCRIPT);
 }
@@ -275,6 +283,44 @@ fn docs_proposals_package_wakes_only_addressed_alfonso_with_digest() {
             "data":{"proposal_id":1,"project_id":"pj-docs","file":".cortexkit/magic-context/docs-update-proposals/1.md"}
         })
     );
+}
+
+/// A proposal whose change list needs more bytes than a digest body may have,
+/// in characters that take several bytes each.
+fn with_long_changes(events: &mut Value) {
+    let mut body: Value =
+        serde_json::from_str(events["response"]["result"]["body"].as_str().unwrap()).unwrap();
+    let changes: Vec<Value> = (0..12)
+        .map(|n| json!({"action":"replace","heading":format!("## \u{1f980} {n}"),"reason":"\u{1f980}".repeat(100)}))
+        .collect();
+    body["documents"][0]["changes"] = json!(changes);
+    let body = body.to_string();
+    events["response"]["result"]["digest"] =
+        json!(format!("{:x}", Sha256::digest(body.as_bytes())));
+    events["response"]["result"]["body"] = json!(body);
+}
+
+/// The list is cut between characters, and the instruction stays whole.
+fn assert_cut_by_bytes(text: &str) {
+    assert!((4093..=4096).contains(&text.len()), "{} bytes", text.len());
+    let (list, instruction) = text.rsplit_once('\n').unwrap();
+    assert!(list.starts_with("ARCHITECTURE.md: 12 changes\n- replace ## \u{1f980} 0"));
+    assert!(list.ends_with("\u{1f980}…"), "{list}");
+    assert!(instruction.starts_with("Read .cortexkit/"));
+    assert!(instruction.ends_with("in Alfonso Desktop."));
+}
+
+#[test]
+fn docs_proposals_package_cuts_a_long_proposal_by_bytes_and_still_delivers_it() {
+    let mut events = sample("events-get-pending.json");
+    with_long_changes(&mut events);
+    let t = Test::with_events("pending", events, Options::with_worker());
+    let flow_id = t.ensure_copy();
+    assert_eq!(t.admit(Some(ALFONSO_A)), 1);
+    t.run_one(&flow_id);
+    let digests = t.digests();
+    assert_eq!(digests.len(), 1, "{digests:#?}");
+    assert_cut_by_bytes(digests[0]["item"]["body"].as_str().unwrap());
 }
 
 #[test]

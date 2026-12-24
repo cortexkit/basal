@@ -4,6 +4,7 @@
 // their inline comments already carry the findings. Skip the repository's own
 // bot using Plexus bindings; if those are unavailable, skip *-alfonso[bot] only.
 const BINDINGS_TTL_MS = 10 * 60 * 1000;
+const BODY_MAX = 4096;
 
 async function wake(item) {
   try {
@@ -46,16 +47,37 @@ const triggerValue = typeof trigger === 'string' ? JSON.parse(trigger) : trigger
 const event = triggerValue && triggerValue.event;
 if (!event || event.module !== 'plexus' || event.version !== 1 || !event.body) return;
 const body = event.body;
-if (body.repo !== params.repo) return;
+// GitHub ignores letter case in repository names, and so does the event filter.
+if (String(body.repo || '').toLowerCase() !== params.repo.toLowerCase()) return;
 const clean = (text) => String(text || '').replace(/<[^>]+>/g, '').replace(/\n{3,}/g, '\n\n').trim();
-const clip = (text, max) => (text.length > max ? text.slice(0, max - 1) + '…' : text);
+// Titles are limited in characters, and never cut inside one.
+const clip = (text, max) => {
+  const chars = Array.from(text);
+  return chars.length > max ? chars.slice(0, max - 1).join('') + '…' : text;
+};
+// Bodies are limited in UTF-8 bytes; most characters outside English take more
+// than one.
+const charBytes = (char) => {
+  const code = char.codePointAt(0);
+  return code <= 0x7f ? 1 : code <= 0x7ff ? 2 : code <= 0xffff ? 3 : 4;
+};
+const clipBytes = (text, max) => {
+  let kept = '';
+  let size = 0;
+  for (const char of text) {
+    size += charBytes(char);
+    if (size > max) return kept + '…';
+    if (size <= max - charBytes('…')) kept += char;
+  }
+  return text;
+};
 if (event.name === 'github_pr_review_comment_created' && body.kind === 'pull_request_review_comment') {
   if (await isOwnBot(body.author_login)) return;
   const where = body.path ? `${body.path}${body.line != null ? ':' + body.line : body.original_line != null ? ':' + body.original_line + ' (outdated)' : ''}` : 'general';
   const who = body.author_is_bot ? body.author_login : `${body.author_login} (person)`;
   const reply = body.in_reply_to_id != null ? ' (reply)' : '';
   const links = body.comment_url ? [{ kind: 'url', url: body.comment_url }] : [];
-  await wake({ title: clip(`PR #${body.pr} review comment${reply}: ${where}`, 200), body: clip(`${who} on head ${String(body.head_sha || '').slice(0, 12)}:\n\n${clean(body.body_excerpt)}${body.body_truncated ? '\n\n(truncated)' : ''}`, 4000), data: { pr: body.pr, path: body.path, line: body.line, comment_id: body.comment_id, head_sha: body.head_sha }, links });
+  await wake({ title: clip(`PR #${body.pr} review comment${reply}: ${where}`, 200), body: clipBytes(`${who} on head ${String(body.head_sha || '').slice(0, 12)}:\n\n${clean(body.body_excerpt)}${body.body_truncated ? '\n\n(truncated)' : ''}`, BODY_MAX), data: { pr: body.pr, path: body.path, line: body.line, comment_id: body.comment_id, head_sha: body.head_sha }, links });
   return;
 }
 if (event.name === 'github_pr_review_submitted' && body.kind === 'pull_request_review') {
@@ -63,5 +85,5 @@ if (event.name === 'github_pr_review_submitted' && body.kind === 'pull_request_r
   const requestsChanges = body.state === 'changes_requested';
   if (body.reviewer_is_bot && !requestsChanges) return;
   const links = body.review_url ? [{ kind: 'url', url: body.review_url }] : [];
-  await wake({ title: clip(`PR #${body.pr} review ${body.state} by ${body.reviewer_login}`, 200), body: clip(`Head ${String(body.head_sha || '').slice(0, 12)}:\n\n${clean(body.body_excerpt) || '(no review body)'}${body.body_truncated ? '\n\n(truncated)' : ''}`, 4000), data: { pr: body.pr, review_id: body.review_id, state: body.state, head_sha: body.head_sha }, links });
+  await wake({ title: clip(`PR #${body.pr} review ${body.state} by ${body.reviewer_login}`, 200), body: clipBytes(`Head ${String(body.head_sha || '').slice(0, 12)}:\n\n${clean(body.body_excerpt) || '(no review body)'}${body.body_truncated ? '\n\n(truncated)' : ''}`, BODY_MAX), data: { pr: body.pr, review_id: body.review_id, state: body.state, head_sha: body.head_sha }, links });
 }

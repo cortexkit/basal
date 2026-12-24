@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 
 const MANIFEST: &str = include_str!("../../../templates/review-findings/manifest.json");
 const SCRIPT: &str = include_str!("../../../templates/review-findings/flow.js");
+const VERSION: u32 = 4;
 const OWNER: &str = "agent_47120287c700722b";
 const REPO: &str = "example/project";
 const COMMENT: &str = "github_pr_review_comment_created";
@@ -166,9 +167,9 @@ impl Test {
         );
         basal_core::test_support::seed_stored_version(&f.module.rt, SCRIPT, MANIFEST, true)
             .unwrap();
-        let registered = f.module.rt.get_package("review-findings", 3).unwrap();
+        let registered = f.module.rt.get_package("review-findings", VERSION).unwrap();
         assert_eq!(registered["package"], "review-findings");
-        let stored = f.module.rt.get_package("review-findings", 3).unwrap();
+        let stored = f.module.rt.get_package("review-findings", VERSION).unwrap();
         assert_eq!(stored["manifest"], MANIFEST);
         assert_eq!(stored["script"], SCRIPT);
         Self { f, host }
@@ -178,7 +179,7 @@ impl Test {
         self.f.module.handle(
             &agent(OWNER),
             "flow.instantiate",
-            json!({"template":"review-findings","version":3,"params":params,"expires_in":"365d"}),
+            json!({"template":"review-findings","version":VERSION,"params":params,"expires_in":"365d"}),
         )
     }
 
@@ -203,8 +204,9 @@ impl Test {
                 headers: [("repo".into(), repo.into())].into(),
             }])
             .unwrap();
+        let watched = instance["params"]["repo"].as_str().unwrap();
         let expected =
-            usize::from(repo == instance["params"]["repo"] && age_ms <= 6 * 60 * 60 * 1000);
+            usize::from(repo.eq_ignore_ascii_case(watched) && age_ms <= 6 * 60 * 60 * 1000);
         assert_eq!(report.admitted, expected);
         let startable = self.f.module.rt.startable().unwrap();
         assert_eq!(startable.len(), expected, "{startable:?}");
@@ -499,6 +501,58 @@ fn another_repository_or_mismatched_verified_body_is_ignored() {
     t.notice(&instance, COMMENT, REPO, body, 0);
     assert!(t.items().is_empty());
     assert_eq!(t.host.reads.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn feedback_arrives_whatever_letter_case_names_the_repository() {
+    let t = Test::new();
+    let instance = t.create(json!({"repo":"Example/Project"})).unwrap();
+    t.event(&instance, comment("project-helper[bot]"));
+    assert!(t.items().is_empty(), "the repository's own bot is skipped");
+    t.event(&instance, comment("greptile[bot]"));
+    assert_eq!(
+        t.one_item()["title"],
+        "PR #42 review comment: src/lib.rs:17"
+    );
+    let mut body = review("reviewer", false, "approved");
+    body["repo"] = json!("EXAMPLE/project");
+    t.notice(&instance, REVIEW, "EXAMPLE/project", body, 0);
+    assert_eq!(t.items().len(), 2);
+}
+
+/// Four bytes in UTF-8, and two units in a JavaScript string.
+const WIDE: &str = "\u{1f980}";
+
+#[test]
+fn long_feedback_is_cut_by_bytes_between_characters() {
+    let t = Test::new();
+    let instance = t.instance();
+    let mut body = comment("greptile[bot]");
+    body["path"] = json!(WIDE.repeat(250));
+    // The prefix has 37 bytes, so the limit falls inside a character.
+    body["body_excerpt"] = json!(WIDE.repeat(1100));
+    t.event(&instance, body);
+    let item = t.one_item();
+    let title = item["title"].as_str().unwrap();
+    assert_eq!(title.chars().count(), 200);
+    assert!(title.ends_with(&format!("{WIDE}…")), "{title}");
+    let text = item["body"].as_str().unwrap();
+    assert!((4093..=4096).contains(&text.len()), "{} bytes", text.len());
+    assert_eq!(
+        text,
+        format!(
+            "greptile[bot] on head 0123456789ab:\n\n{}…",
+            WIDE.repeat(1014)
+        )
+    );
+
+    // Text that fits exactly stays whole.
+    let mut body = review("reviewer", false, "commented");
+    let prefix = "Head 0123456789ab:\n\n";
+    let whole = format!("a{}", "é".repeat((4096 - prefix.len() - 1) / 2));
+    body["body_excerpt"] = json!(whole);
+    t.event(&instance, body);
+    assert_eq!(t.items()[1]["item"]["body"], format!("{prefix}{whole}"));
 }
 
 #[test]

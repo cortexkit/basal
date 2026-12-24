@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const MANIFEST: &str = include_str!("../../../templates/docs-proposals/manifest.json");
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const SCRIPT: &str = include_str!("../../../templates/docs-proposals/flow.js");
 const OWNER: &str = "agent_47120287c700722b";
 const PROJECT: &str = "pj-docs";
@@ -318,6 +318,45 @@ impl Test {
     }
 }
 
+/// A proposal whose change list needs more bytes than a digest body may have,
+/// in characters that take several bytes each.
+fn with_long_changes(events: &mut Value) {
+    let mut body: Value =
+        serde_json::from_str(events["response"]["result"]["body"].as_str().unwrap()).unwrap();
+    let changes: Vec<Value> = (0..12)
+        .map(|n| json!({"action":"replace","heading":format!("## \u{1f980} {n}"),"reason":"\u{1f980}".repeat(100)}))
+        .collect();
+    body["documents"][0]["changes"] = json!(changes);
+    let body = body.to_string();
+    events["response"]["result"]["digest"] =
+        json!(format!("{:x}", Sha256::digest(body.as_bytes())));
+    events["response"]["result"]["body"] = json!(body);
+}
+
+/// The list is cut between characters, and the instruction stays whole.
+fn assert_cut_by_bytes(text: &str) {
+    assert!((4093..=4096).contains(&text.len()), "{} bytes", text.len());
+    let (list, instruction) = text.rsplit_once('\n').unwrap();
+    assert!(list.starts_with("ARCHITECTURE.md: 12 changes\n- replace ## \u{1f980} 0"));
+    assert!(list.ends_with("\u{1f980}…"), "{list}");
+    assert!(instruction.starts_with("Read .cortexkit/"));
+    assert!(instruction.ends_with("in Alfonso Desktop."));
+}
+
+#[test]
+fn a_long_proposal_in_any_script_is_cut_by_bytes_and_still_arrives() {
+    let mut host = DocsHost::new("pending");
+    with_long_changes(&mut host.events);
+    let digest = host.events["response"]["result"]["digest"].clone();
+    let t = Test::with_host(host);
+    let instance = t.instance();
+    let mut notice = sample("notice.json");
+    notice["headers"]["Ck-Content-Digest"] = digest;
+    assert_eq!(t.admit(&notice), 1);
+    t.run_one(&instance, RunState::Succeeded);
+    assert_cut_by_bytes(t.one_item()["body"].as_str().unwrap());
+}
+
 #[test]
 fn sample_files_match_upstream_checksums() {
     let dir = samples_dir();
@@ -530,7 +569,7 @@ fn long_pending_proposal_clips_body_but_preserves_instruction() {
         "Docs proposal for pj-docs: 30 changes in ARCHITECTURE.md"
     );
     let body = item["body"].as_str().unwrap();
-    assert_eq!(body.encode_utf16().count(), 4000);
+    assert_eq!(body.len(), 4096);
     assert!(body.starts_with("ARCHITECTURE.md: 30 changes\n- replace ## Section 0 — "));
     assert!(body.strip_suffix(INSTRUCTION).unwrap().ends_with("…\n"));
     assert_eq!(body.lines().last(), Some(INSTRUCTION));

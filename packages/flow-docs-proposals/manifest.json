@@ -1,11 +1,11 @@
 {
   "format": 1,
   "id": "cortexkit--flow-docs-proposals",
-  "version": 2,
+  "version": 3,
   "title": "Documentation proposals",
   "purpose": "Wake a Fonso when Magic Context proposes edits to its home project's ARCHITECTURE.md or STRUCTURE.md.",
   "explanation": "Each Fonso has its own copy of this flow. Magic Context proposes edits to a project's ARCHITECTURE.md and STRUCTURE.md without writing them. The flow wakes the Fonso only for proposals Magic Context addresses to it for its home project. It skips proposals that are no longer pending and sends a digest so the Fonso can decide what to apply. A newer proposal for the same project replaces an older digest that has not been delivered yet. The flow writes no files.",
-  "changes": "A clearer name and description. How it runs doesn't change.",
+  "changes": "A long proposal in any language is now shortened instead of getting lost.",
   "display": {
     "icon": "file-pen",
     "name": ["Docs proposals for {agent}"]

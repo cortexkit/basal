@@ -3,10 +3,31 @@
 // proposal is still pending comes from a separate state query; a proposal that
 // went stale, was applied or was dismissed before delivery is skipped quietly
 // rather than failing the run.
-const BODY_MAX = 4000;
+const BODY_MAX = 4096;
 const LIST_MAX = 12;
 
-const clip = (text, max) => (text.length > max ? text.slice(0, max - 1) + '…' : text);
+// Titles are limited in characters, and never cut inside one.
+const clip = (text, max) => {
+  const chars = Array.from(text);
+  return chars.length > max ? chars.slice(0, max - 1).join('') + '…' : text;
+};
+// Bodies are limited in UTF-8 bytes; most characters outside English take more
+// than one.
+const charBytes = (char) => {
+  const code = char.codePointAt(0);
+  return code <= 0x7f ? 1 : code <= 0x7ff ? 2 : code <= 0xffff ? 3 : 4;
+};
+const utf8Bytes = (text) => Array.from(text).reduce((size, char) => size + charBytes(char), 0);
+const clipBytes = (text, max) => {
+  let kept = '';
+  let size = 0;
+  for (const char of text) {
+    size += charBytes(char);
+    if (size > max) return kept + '…';
+    if (size <= max - charBytes('…')) kept += char;
+  }
+  return text;
+};
 const line = (text) => String(text ?? '').replace(/\s+/g, ' ').trim();
 
 const triggerValue = typeof trigger === 'string' ? JSON.parse(trigger) : trigger;
@@ -57,7 +78,7 @@ const footer = `\n${file ? `Read ${file}, then ${action}` : `Proposal ${proposal
 const item = {
   title: clip(`Docs proposal for ${params.project_id}: ${changeCount} change${changeCount === 1 ? '' : 's'}${names.length ? ` in ${names.join(', ')}` : ''}`, 200),
   // Clip the change list, never the instruction line.
-  body: clip(parts.join('\n'), BODY_MAX - footer.length) + footer,
+  body: clipBytes(parts.join('\n'), BODY_MAX - utf8Bytes(footer)) + footer,
   data: { proposal_id: proposal.id, project_id: proposal.project_id, file },
 };
 try {

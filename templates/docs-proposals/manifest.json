@@ -1,11 +1,11 @@
 {
   "format": 1,
   "id": "docs-proposals",
-  "version": 3,
+  "version": 4,
   "title": "Docs proposals for one project",
   "purpose": "Wake the creating agent when Magic Context proposes edits to its project's ARCHITECTURE.md or STRUCTURE.md.",
   "explanation": "Magic Context reads a project's work and proposes edits to its ARCHITECTURE.md and STRUCTURE.md, but never writes them. This template delivers each proposal to the agent that created the instance, which decides whether to apply it. It reads only proposals for the one project it was created for, skips any that are no longer pending, and sends one digest per proposal. A newer proposal replaces an older one that has not been delivered yet. It writes no files and calls nothing else.",
-  "changes": "Adds an icon and wording the apps use to name each copy and its settings. How it runs doesn't change: the script, trigger and permissions are the same.",
+  "changes": "A long proposal in any language is now shortened instead of getting lost.",
   "display": {
     "icon": "file-pen",
     "name": ["Docs proposals for {project_id}"]
