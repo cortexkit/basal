@@ -1305,8 +1305,8 @@ fn catalog_readiness_intake_refuses_unavailable_provider_with_clear_reason() {
 }
 
 /// An activation that reaches its time limit is followed by another one, which
-/// replays the recorded calls. That must charge nothing twice, and only an
-/// activation that got the run no further counts against it.
+/// replays the recorded calls. That must charge nothing twice, and only several
+/// in a row that get the run no further end it.
 #[test]
 fn activation_time_limits_charge_nothing_twice_and_count_only_idle_ones() {
     let f = Fixture::new(false);
@@ -1322,27 +1322,25 @@ fn activation_time_limits_charge_nothing_twice_and_count_only_idle_ones() {
     };
 
     let id = f.admit("limited", "first");
-    for (messages, broken) in [
-        (
-            vec![
-                op(0, "classify", json!({"max_cost_usd":1.0})),
-                WorkerMessage::Blocked { awaiting: vec![0] },
-                silent(),
-            ],
-            0,
-        ),
-        (
-            vec![
-                op(1, "query", json!({})),
-                WorkerMessage::Blocked { awaiting: vec![1] },
-                silent(),
-            ],
-            0,
-        ),
-        (vec![silent()], 1),
+    let progress = |position, name, args| {
+        vec![
+            op(position, name, args),
+            WorkerMessage::Blocked {
+                awaiting: vec![position],
+            },
+            silent(),
+        ]
+    };
+    // Four idle ones, more than a run may have in a row.
+    for messages in [
+        progress(0, "classify", json!({"max_cost_usd":1.0})),
+        vec![silent()],
+        vec![silent()],
+        progress(1, "query", json!({})),
+        vec![silent()],
+        vec![silent()],
     ] {
         assert_eq!(activate(&id, messages), (ActivationEnd::Requeued, true));
-        assert_eq!(rt.run(&id).unwrap().broken, broken);
         assert_eq!(rt.run(&id).unwrap().state, RunState::Pending);
     }
     let last = vec![
@@ -1370,7 +1368,7 @@ fn activation_time_limits_charge_nothing_twice_and_count_only_idle_ones() {
         .unwrap();
     assert_eq!(dispatches, 3);
     assert_eq!(history.cost_microusd, 900_000);
-    assert_eq!((history.activation_count, history.broken), (4, 1));
+    assert_eq!((history.activation_count, history.broken), (7, 0));
     assert!(history.script_started);
 
     let stuck = f.admit("limited", "second");

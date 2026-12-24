@@ -1512,7 +1512,7 @@ impl Runtime {
         lease: Lease,
         worker: &mut dyn WorkerChannel,
     ) -> ActivationEnd {
-        let idle = std::cell::Cell::new(false);
+        let idle = std::cell::Cell::new(0);
         let result = (|| {
             let live = self
                 .store()
@@ -1595,7 +1595,7 @@ impl Runtime {
             );
             idle.set(
                 activation
-                    .timed_out_idle
+                    .idle_in_a_row
                     .load(std::sync::atomic::Ordering::Relaxed),
             );
             end
@@ -1620,19 +1620,23 @@ impl Runtime {
             }
             other => other,
         };
-        let result = if matches!(result, Ok(ActivationEnd::Requeued))
-            && self
-                .staged_read(&lease.run_id, |s| s.broken)
-                .is_some_and(|broken| broken >= u64::from(self.config.max_broken_activations))
+        let limit = self.config.max_broken_activations;
+        let given_up = if !matches!(result, Ok(ActivationEnd::Requeued)) {
+            None
+        } else if idle.get() >= limit {
+            Some(format!(
+                "one call or the script's own work took longer than {:?} several times, so the run got no further",
+                self.config.activation_deadline
+            ))
+        } else if self
+            .staged_read(&lease.run_id, |s| s.broken)
+            .is_some_and(|broken| broken >= u64::from(limit))
         {
-            let detail = if idle.get() {
-                format!(
-                    "one call or the script's own work took longer than {:?} several times, so the run got no further",
-                    self.config.activation_deadline
-                )
-            } else {
-                "the worker channel ended during activation".to_owned()
-            };
+            Some("the worker channel ended during activation".to_owned())
+        } else {
+            None
+        };
+        let result = if let Some(detail) = given_up {
             self.staged_finish(
                 &lease.run_id,
                 RunState::Failed,

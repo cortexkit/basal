@@ -223,9 +223,9 @@ pub struct Activation {
     /// committer keeps other flows' groups open for it instead of committing
     /// them alone. Released once the run's own terminal write has committed.
     completion: std::sync::Mutex<Option<crate::run_store::Expected>>,
-    /// Whether this activation reached its time limit without getting the run
-    /// any further.
-    pub(crate) timed_out_idle: std::sync::atomic::AtomicBool,
+    /// Set when this activation reached its time limit: how many have done so in
+    /// a row, this one included, without the run getting any further.
+    pub(crate) idle_in_a_row: std::sync::atomic::AtomicU32,
 }
 
 pub enum Claim {
@@ -358,7 +358,7 @@ impl Driver {
             live,
             generation,
             completion,
-            timed_out_idle: Default::default(),
+            idle_in_a_row: Default::default(),
         })
     }
     /// Timers and the host integration call this after making an awaited call
@@ -537,7 +537,7 @@ impl Driver {
             live,
             generation,
             completion,
-            timed_out_idle: Default::default(),
+            idle_in_a_row: Default::default(),
         })))
     }
 }

@@ -95,8 +95,9 @@ pub struct Config {
     /// These retries replay an activation, rather than retrying a transport send.
     pub deferral_retry: Duration,
     pub deferral_retry_max: Duration,
-    /// After this many activations end with a broken worker, or reach their
-    /// time limit without getting the run any further, the run fails.
+    /// The run fails after this many activations have ended with a broken
+    /// worker, or after this many in a row have reached their time limit without
+    /// getting the run any further.
     pub max_broken_activations: u32,
     /// How long whoever ends a run waits for a call of it that has not
     /// returned. After that the run ends on a thread of its own.
