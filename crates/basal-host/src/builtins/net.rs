@@ -12,20 +12,31 @@
 //!   connection then goes to an address from that same answer, so a second
 //!   DNS answer cannot swap in another; TLS still verifies the certificate
 //!   against the host name.
+//! - When the computer's network settings name a proxy for the host, the
+//!   connection leads through it and the proxy resolves the name again. The
+//!   host is still looked up here first, and a private address refuses the
+//!   request, but no answer doesn't: such a computer often can't resolve
+//!   public names. A failing proxy fails the fetch, and nothing goes past it.
 //! - Redirects are followed by hand, at most [`MAX_REDIRECTS`], and every
 //!   hop is checked again from the top: scheme, host, method and address.
 //! - Connecting, the whole exchange and the response have limits: a connect
 //!   timeout, a deadline over every hop, and caps on the response head and
 //!   body.
-//! - Nothing is added from anywhere: no cookies are sent or kept, no proxy
-//!   or credential is read from the environment, and a script may not set
-//!   `Authorization`, `Cookie` or the headers that frame the request.
+//! - Nothing is added to a request from anywhere: no cookies are sent or
+//!   kept, no credential for a host is read from the environment, and a
+//!   script may not set `Authorization`, `Cookie` or the headers that frame
+//!   the request. A script can't choose the proxy either.
 //!
 //! basal speaks HTTP/1.1 itself, one request per connection, so each of
 //! those steps is in this file rather than inside a client library.
 
+mod proxy;
 #[cfg(test)]
 mod tests;
+
+#[cfg(any(test, feature = "test-support"))]
+pub use proxy::NoProxy;
+pub use proxy::{ComputerProxies, Proxies, Proxy, ProxyScript, ProxySetting};
 
 #[cfg(any(test, feature = "test-support"))]
 use std::collections::BTreeMap;
@@ -799,18 +810,21 @@ impl Resolve for StaticResolver {
 }
 
 /// Settings of `net.fetch`. The default is production's: the system
-/// resolver, the bundled Mozilla roots and no exceptions. Only tests change
-/// `trust_anchors` and `private_hosts`, and production has no setting that
-/// reaches them.
+/// resolver, the computer's proxy, the bundled Mozilla roots and no
+/// exceptions. Only tests change `proxies`, `trust_anchors` and
+/// `private_hosts`, and production has no setting that reaches them.
 #[derive(Clone)]
 pub struct NetConfig {
     pub resolver: Arc<dyn Resolve>,
+    pub proxies: Arc<dyn Proxies>,
     /// DER certificates trusted instead of the bundled roots.
     pub trust_anchors: Option<Vec<Vec<u8>>>,
     /// Hosts allowed to resolve to non-public addresses (a test server on
     /// the loopback interface).
     #[cfg(any(test, feature = "rig-kill-hook"))]
     pub private_hosts: BTreeSet<String>,
+    /// For each address of a host. Through a proxy, for the host's lookup, the
+    /// connection to the proxy and the talk with it together.
     pub connect_timeout: Duration,
     /// The deadline over a whole fetch, every redirect included.
     pub total_timeout: Duration,
@@ -821,6 +835,7 @@ impl Default for NetConfig {
     fn default() -> Self {
         Self {
             resolver: Arc::new(SystemResolver::default()),
+            proxies: Arc::new(ComputerProxies),
             trust_anchors: None,
             #[cfg(any(test, feature = "rig-kill-hook"))]
             private_hosts: BTreeSet::new(),
@@ -836,6 +851,7 @@ pub struct Client {
     config: NetConfig,
     tls: OnceLock<Result<Arc<ClientConfig>, String>>,
     connections: Mutex<Connections>,
+    unanswered: Mutex<proxy::Unanswered>,
 }
 
 #[derive(Default)]
@@ -874,6 +890,9 @@ struct Response {
     effect_possible: bool,
 }
 
+/// Why a fetch fails once the client has been shut down.
+const STOPPED: &str = "HTTP client stopped";
+
 /// A failure before any byte of this exchange's request was written.
 fn unsent(detail: String) -> Failure {
     Failure::Transport(TransportError::unsent(detail))
@@ -902,6 +921,7 @@ impl Client {
             config,
             tls: OnceLock::new(),
             connections: Mutex::new(Connections::default()),
+            unanswered: Mutex::default(),
         }
     }
 
@@ -930,7 +950,7 @@ impl Client {
         if connections.stopped {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Interrupted,
-                "HTTP client stopped",
+                STOPPED,
             ));
         }
         let id = connections.next;
@@ -1119,7 +1139,7 @@ impl Client {
     /// The checked addresses of `url`'s host.
     fn addresses(&self, url: &Url, deadline: Instant) -> Result<Vec<SocketAddr>, Failure> {
         if self.stopped() {
-            return Err(unsent("HTTP client stopped".into()));
+            return Err(unsent(STOPPED.into()));
         }
         let addrs = self
             .config
@@ -1129,6 +1149,12 @@ impl Client {
         if addrs.is_empty() {
             return Err(unsent(format!("{} resolved to no address", url.host)));
         }
+        self.require_public(url, &addrs)?;
+        Ok(addrs)
+    }
+
+    /// Refuses `url` if any address of its host is not public.
+    fn require_public(&self, url: &Url, addrs: &[SocketAddr]) -> Result<(), Denial> {
         if !self.private_host(&url.host)
             && let Some(bad) = addrs.iter().find(|a| !is_public(a.ip()))
         {
@@ -1136,14 +1162,44 @@ impl Client {
                 "{} resolves to {}, which is not a public address",
                 url.host,
                 bad.ip()
-            ))
-            .into());
+            )));
         }
-        Ok(addrs)
+        Ok(())
     }
 
-    /// One request and its response, over a connection to an address
-    /// checked by [`Client::addresses`].
+    /// A socket to an address of `url`'s host checked by
+    /// [`Client::addresses`], each address tried for at most `timeout`.
+    fn connect_directly(
+        &self,
+        url: &Url,
+        timeout: Duration,
+        deadline: Instant,
+    ) -> Result<(TcpStream, Connection<'_>), Failure> {
+        let addrs = self.addresses(url, deadline)?;
+        let mut last_error = String::new();
+        for addr in addrs.iter().take(MAX_ADDRESS_ATTEMPTS) {
+            if self.stopped() {
+                return Err(unsent(STOPPED.into()));
+            }
+            let left = timeout.min(deadline.saturating_duration_since(Instant::now()));
+            if left.is_zero() {
+                break;
+            }
+            match TcpStream::connect_timeout(addr, left) {
+                Ok(tcp) => {
+                    let connection = self
+                        .connection(&tcp)
+                        .map_err(|error| unsent(error.to_string()))?;
+                    return Ok((tcp, connection));
+                }
+                Err(e) => last_error = format!("connecting to {addr}: {e}"),
+            }
+        }
+        Err(unsent(last_error))
+    }
+
+    /// One request and its response, over a connection of its own: through
+    /// the computer's proxy if one counts for the host, and direct otherwise.
     fn exchange(
         &self,
         url: &Url,
@@ -1166,36 +1222,29 @@ impl Client {
                 unsent(detail)
             }
         };
-        let addrs = self
-            .addresses(url, deadline)
-            .map_err(|failure| match failure {
-                Failure::Transport(TransportError::Unavailable { detail, .. }) => before(detail),
-                refused => refused,
-            })?;
-        let mut last_error = String::new();
-        let mut tcp = None;
-        for addr in addrs.iter().take(MAX_ADDRESS_ATTEMPTS) {
-            if self.stopped() {
-                return Err(before("HTTP client stopped".into()));
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                break;
-            }
-            match TcpStream::connect_timeout(addr, self.config.connect_timeout.min(left)) {
-                Ok(s) => {
-                    tcp = Some(s);
-                    break;
-                }
-                Err(e) => last_error = format!("connecting to {addr}: {e}"),
-            }
+        if self.stopped() {
+            return Err(before(STOPPED.into()));
         }
-        let Some(tcp) = tcp else {
-            return Err(before(last_error));
+        let started = Instant::now();
+        let proxy = self.config.proxies.for_target(&url.host, url.port);
+        let not_connected = |detail: String| {
+            before(match &proxy {
+                Some(_) => detail,
+                None => self.explain_direct_failure(detail),
+            })
         };
-        let _connection = self
-            .connection(&tcp)
-            .map_err(|error| before(error.to_string()))?;
+        let connected = match &proxy {
+            Some(proxy) => self.connect_through(proxy, url, started, deadline),
+            None => {
+                // Reading the settings can take seconds of the connect timeout.
+                let timeout = (self.config.connect_timeout).saturating_sub(started.elapsed());
+                self.connect_directly(url, timeout, deadline)
+            }
+        };
+        let (tcp, _connection) = connected.map_err(|failure| match failure {
+            Failure::Transport(TransportError::Unavailable { detail, .. }) => not_connected(detail),
+            refused => refused,
+        })?;
         let _ = tcp.set_nodelay(true);
         let name = ServerName::try_from(url.host.clone())
             .map_err(|e| Denial::invalid(format!("{}: {e}", url.host)))?;
@@ -1220,7 +1269,7 @@ impl Client {
                     Some(tls) => {
                         Denial::new(codes::TLS, format!("TLS with {}: {tls}", url.host)).into()
                     }
-                    None => before(format!("TLS with {}: {e}", url.host)),
+                    None => not_connected(format!("TLS with {}: {e}", url.host)),
                 });
             }
         }
@@ -1392,7 +1441,7 @@ impl Interruptible<'_> {
             // Read helpers retry Interrupted; cancellation must be terminal.
             return Err(std::io::Error::new(
                 std::io::ErrorKind::ConnectionAborted,
-                "HTTP client stopped",
+                STOPPED,
             ));
         }
         set_timeouts(&self.socket, self.deadline)

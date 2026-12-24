@@ -1,6 +1,8 @@
 use basal_host::TransportError;
 use basal_host::builtins::Failure;
-use basal_host::builtins::net::{Client, HostRule, NetConfig, StaticResolver, parse_request};
+use basal_host::builtins::net::{
+    Client, HostRule, NetConfig, NoProxy, StaticResolver, parse_request,
+};
 use basal_testkit::https::{Reply, TestServer};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -14,6 +16,7 @@ fn config(server: &TestServer) -> NetConfig {
         )]))),
         trust_anchors: Some(vec![server.trust_der()]),
         private_hosts: ["api.test".into()].into_iter().collect(),
+        proxies: Arc::new(NoProxy),
         ..NetConfig::default()
     }
 }
@@ -155,6 +158,7 @@ fn unclean_tls_eof_cannot_fulfill_a_connection_framed_body() {
         trust_anchors: Some(vec![der]),
         private_hosts: ["api.test".into()].into_iter().collect(),
         total_timeout: Duration::from_secs(10),
+        proxies: Arc::new(NoProxy),
         ..NetConfig::default()
     };
     let req = parse_request(&json!({"url":"https://api.test/"})).unwrap();

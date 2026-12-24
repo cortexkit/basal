@@ -80,7 +80,7 @@ What happens when basal can't use the answer depends on whether the server may a
 | `too_large` | Over a cap: file size, listing length, output or response body. |
 | `not_utf8` | The file or response is not UTF-8 text. |
 | `timeout` | A file call or a git command didn't finish in time. |
-| `unavailable` | `net.fetch` got no answer: the host's name didn't resolve, the connection failed or was lost, or the time ran out. The error's message is "host unavailable", and `data.detail` names the cause. basal has already tried several times. A call with a method other than `GET` or `HEAD` gets this code only if its request provably never left. |
+| `unavailable` | `net.fetch` got no answer: the host's name didn't resolve, the connection failed or was lost, or the time ran out. The error's message is "host unavailable", and `data.detail` names the cause. basal has already tried several times. If the [computer's proxy](#the-computers-proxy) failed, `data.detail` is `the computer's proxy: ` with its code and, if there is one, the proxy's status, for example `the computer's proxy: proxy_refused (403)`. A call with a method other than `GET` or `HEAD` gets this code only if its request provably never left. |
 | `io_error`, `git_failed`, `tls_failed`, `net_failed` | The operation itself failed. For `net.fetch`, `net_failed` means that an answer came and basal can't use it. |
 
 ## Scope and safety rules
@@ -119,8 +119,28 @@ Tests plant repositories whose configuration, or a submodule's, names an fsmonit
 - Redirects are followed by hand, at most 5. Every hop is checked again from the top: scheme, host, port, method and address. A script's own headers go only to its original HTTPS origin (scheme, host and port).
 - A redirect that may not be followed refuses the call only while nothing has changed. Once a request with a method other than `GET` or `HEAD` has reached a server, the server may already have acted on it. If basal then stops following redirects (for example, because the next host is not approved), the call ends with the 3xx response basal did not follow (`{status, headers, body}`) as its answer, not with a refusal. The rules above for a refused body apply to that response too.
 - Before connecting, basal resolves the host once. If any address it resolves to is private, loopback, link-local, multicast, unspecified or otherwise reserved, the fetch is refused. An IPv4-mapped IPv6 address is judged by the IPv4 address it carries, and so is one in `64:ff9b::/96`, through which a network without IPv4 reaches IPv4 servers. Every other IPv6 range for address translation is refused. The connection then goes to an address from that same checked answer, so a second DNS answer cannot swap in another. TLS still verifies the certificate against the host name, using the bundled web roots. Only when those don't know the certificate's issuer, the computer's own certificate list decides, because some networks and antivirus programs inspect connections with a certificate that their administrator put there. Whoever runs such a program can read what the automation sends, a key included. A wrong name or an expired certificate is refused either way (`cortexkit-tls`).
-- Looking up a host's name and connecting may each take 10 seconds, and a whole fetch, DNS and redirects included, 30 seconds. The response head is capped at 64 KiB and the body at 106 KiB. A connection-framed body requires authenticated TLS close_notify: a missing close signal cannot silently truncate a fulfilled response.
-- No cookies are sent or kept, and no credentials or proxy settings are read from anywhere. A script may not set `Authorization`, `Proxy-Authorization`, `Cookie`, `Host`, method-override headers, `Accept-Encoding`, `User-Agent` or the headers that frame the request.
+- Looking up a host's name and connecting may each take 10 seconds. Through a proxy they share 10 seconds with the talk with the proxy. A whole fetch may take 30 seconds, DNS and redirects included. The response head is capped at 64 KiB and the body at 106 KiB. A connection-framed body requires authenticated TLS close_notify: a missing close signal cannot silently truncate a fulfilled response.
+- No cookies are sent or kept, and no credentials for a host are read from the environment. The only thing taken from the computer's settings is its proxy, with the sign-in for the proxy itself. A script may not set `Authorization`, `Proxy-Authorization`, `Cookie`, `Host`, method-override headers, `Accept-Encoding`, `User-Agent` or the headers that frame the request.
+
+#### The computer's proxy
+
+In many company networks, programs reach the internet only through a proxy. basal takes the one that is set on the computer. A script can't choose one and doesn't see its address.
+
+- **Which one:** the proxy from `HTTPS_PROXY`, then the one from `ALL_PROXY`, then the one from the network settings of macOS or Windows for the account basal runs as. Lower-case names of the variables count too. On Linux there are only the variables. They must be set for basal itself, not only in a terminal. `NO_PROXY` leaves out hosts, and so do the exceptions in the computer's settings for the proxy from there. Without a proxy for a host, everything is as described above.
+- **What works:** HTTP proxies and SOCKS5 proxies, with a name and password from the variable if the proxy wants a sign-in. Windows sign-in (NTLM, Kerberos) and proxies that are themselves reached over TLS (`https://`) don't work. Neither do scripts that choose a proxy (PAC). If the computer has the address of such a script and a direct connection fails, `data.detail` says so; set `HTTPS_PROXY` then.
+- **Each hop asks again.** A redirect is checked like any other hop first, and may lead through the proxy or go direct.
+- **The proxy resolves the host's name.** basal still looks it up first, for at most 2 seconds, and refuses the fetch if an address is private or reserved. But a lookup without an answer refuses nothing, because behind a proxy a computer often can't resolve public names. If a lookup takes too long, basal leaves it out for that host for 5 minutes. A direct connection never goes without it.
+- **What still protects:** the host must be approved by name, and TLS runs end to end with that host, inside the connection that the proxy opened. No byte of a request leaves before the certificate is verified for the approved name. So if the name leads to a server inside the network, that server gets no request unless it has a trusted certificate for exactly that name. The proxy learns the host's name, but not the path, the headers, the body or a key. The exception is a proxy that inspects connections with a certificate that the administrator put on this computer, as described above.
+- **Never past the proxy.** If the proxy doesn't answer, refuses or wants another sign-in, the fetch fails as `unavailable`, provably unsent. basal makes no direct attempt. The log names the proxy's address, never its password.
+
+| Code in `data.detail` | Meaning |
+|---|---|
+| `proxy_no_answer` | The proxy can't be reached, or it didn't answer completely in time. |
+| `proxy_refused` | The proxy doesn't connect to this host. |
+| `proxy_sign_in_required` | The proxy wants a name and password, or didn't accept them. |
+| `proxy_sign_in_unsupported` | The proxy only takes a sign-in that basal can't do, such as that of Windows. |
+| `proxy_malformed_answer` | The answer isn't what a proxy says. |
+| `proxy_unsupported` | The proxy that is set is of a kind that basal can't use, or its address can't be understood. |
 
 ### Authorization
 

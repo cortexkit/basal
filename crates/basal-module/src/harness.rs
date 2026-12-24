@@ -167,10 +167,12 @@ impl Hooks for HarnessHooks {
 }
 
 /// The built-ins' settings from the command line: production's unless a
-/// test points `net.fetch` at its own server.
+/// test points `net.fetch` at its own server. The proxy of the computer the
+/// test runs on never counts.
 #[cfg(feature = "rig-kill-hook")]
 fn builtins_config(args: &Args) -> Result<basal_host::builtins::BuiltinConfig, String> {
     let mut config = basal_host::builtins::BuiltinConfig::default();
+    config.net.proxies = Arc::new(basal_host::builtins::net::NoProxy);
     if let Some(path) = &args.builtins_trust_der {
         let der = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         config.net.trust_anchors = Some(vec![der]);

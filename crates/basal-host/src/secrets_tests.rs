@@ -1339,6 +1339,7 @@ fn connect_flow_v12_confirmed_replacement_releases_key_and_fetches() {
             )),
             trust_anchors: Some(vec![certificate.to_vec()]),
             private_hosts: std::collections::BTreeSet::from(["api.openai.com".into()]),
+            proxies: Arc::new(crate::builtins::net::NoProxy),
             ..crate::builtins::net::NetConfig::default()
         },
     };
@@ -1441,6 +1442,7 @@ fn flow_secrets_http_echo_is_scrubbed_before_script_delivery_and_never_follows_r
             )),
             trust_anchors: Some(vec![certificate.to_vec()]),
             private_hosts: std::collections::BTreeSet::from(["x.test".into()]),
+            proxies: Arc::new(crate::builtins::net::NoProxy),
             ..crate::builtins::net::NetConfig::default()
         },
     };

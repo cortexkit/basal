@@ -1,4 +1,5 @@
 use basal_core::{ActivationEnd, Clock, Config, InstallGate, NoHooks, RunState, Runtime, Store};
+use basal_host::builtins::net::NoProxy;
 use basal_host::builtins::{BuiltinConfig, BuiltinHost, NetConfig, StaticResolver};
 use basal_host::transport::WireError;
 use basal_host::{CallClass, CallRequest, Dispatched, Host, TransportError};
@@ -63,6 +64,7 @@ impl Fixture {
                 )]))),
                 trust_anchors: Some(vec![server.trust_der()]),
                 private_hosts: ["api.test".into()].into_iter().collect(),
+                proxies: Arc::new(NoProxy),
                 ..Default::default()
             },
         })
