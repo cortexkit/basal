@@ -51,7 +51,7 @@ Every built-in is an async function that returns a promise. A refusal or a failu
 - **`git.show(repo, rev, path)`** returns the text of `path` at `rev`.
 - **`git.diff(repo, from, to, {path?})`** returns the unified diff text from `from` to `to`.
 
-A ref, revision or pattern cannot start with `-`, and a path inside a repository must be relative with no `..`. Git output is capped at 106 KiB (with room for JSON escaping), and a git command including its output pipes may run for at most 20 seconds. The repository must belong to basal's uid: global `safe.directory` exceptions are deliberately ignored.
+A ref or revision is a name that git allows, or a form such as `HEAD~2`, `v1.0^` or `@{1}`. It cannot start with `-` or contain a space, a control character or any of `:`, `?`, `*`, `[` and `\`. The same goes for a pattern, except that `*`, `?` and `[...]` match other text there. A path inside a repository must be relative with no `..`. Git output is capped at 106 KiB (with room for JSON escaping), and a git command including its output pipes may run for at most 20 seconds. The repository must belong to basal's uid: global `safe.directory` exceptions are deliberately ignored.
 
 ### Time limits for files
 

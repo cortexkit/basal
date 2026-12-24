@@ -97,20 +97,30 @@ pub enum Op {
     },
 }
 
-/// A revision: letters, digits and `._/-~^@{}+`, not starting with `-`, so
-/// it can never be read as an option.
+/// The characters that can't be in the name of a branch or tag, apart from `~` and
+/// `^`, which have a meaning in a revision.
+const NEVER_IN_A_NAME: [char; 6] = [' ', ':', '?', '*', '[', '\\'];
+
+/// Whether git can be given `text` as an argument: it isn't read as an option, and
+/// it has only characters that a branch or tag name, or `also`, allows.
+fn plain_argument(text: &str, also: &[char]) -> bool {
+    !text.is_empty()
+        && text.len() <= MAX_ARG_BYTES
+        && !text.starts_with('-')
+        && !text
+            .chars()
+            .any(|c| c.is_control() || NEVER_IN_A_NAME.contains(&c) && !also.contains(&c))
+}
+
+/// A revision: a name git allows, with `~`, `^` and `@{...}` as git reads them.
+/// Without a colon it can't name a file, and `git.show` can add its path.
 fn check_rev(field: &str, rev: &str) -> Result<(), Denial> {
-    let ok = !rev.is_empty()
-        && rev.len() <= MAX_ARG_BYTES
-        && !rev.starts_with('-')
-        && rev
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._/-~^@{}+".contains(&b));
-    if ok {
+    if plain_argument(rev, &[]) {
         Ok(())
     } else {
         Err(Denial::invalid(format!(
-            "{field} {rev:?} is not a revision basal accepts"
+            "{field} {rev:?} is not a revision: it is 1 to {MAX_ARG_BYTES} bytes, doesn't start \
+             with - and has no space, control character or any of : ? * [ \\"
         )))
     }
 }
@@ -132,19 +142,14 @@ fn check_repo_path(path: &str) -> Result<(), Denial> {
     }
 }
 
-/// A tag pattern (a shell glob), not starting with `-`.
+/// A tag pattern: a tag name in which `*`, `?` and `[...]` stand for other text.
 fn check_pattern(pattern: &str) -> Result<(), Denial> {
-    let ok = !pattern.is_empty()
-        && pattern.len() <= MAX_ARG_BYTES
-        && !pattern.starts_with('-')
-        && pattern
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._/-*?[]+".contains(&b));
-    if ok {
+    if plain_argument(pattern, &['*', '?', '[']) {
         Ok(())
     } else {
         Err(Denial::invalid(format!(
-            "pattern {pattern:?} is not a tag pattern basal accepts"
+            "pattern {pattern:?} is not a tag pattern: it is 1 to {MAX_ARG_BYTES} bytes, doesn't \
+             start with - and has no space, control character, : or \\"
         )))
     }
 }
