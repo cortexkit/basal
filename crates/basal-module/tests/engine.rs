@@ -330,7 +330,9 @@ fn a_hanging_call_holds_up_only_its_own_flow() {
     let first = admit(&f, &hanging, "h-1");
     f.module.engine.spawn_loop();
     let until = std::time::Instant::now() + limit;
-    while rt.calls(&first).expect("calls").is_empty() {
+    // A call that has not reached the host when the deadline passes is never
+    // sent, and its run ends at once.
+    while !f.mock.gate_reached("hang") {
         assert!(std::time::Instant::now() < until, "the call never started");
         std::thread::sleep(Duration::from_millis(5));
     }
