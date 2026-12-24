@@ -6,7 +6,7 @@
 # docs/deploy.md describes the whole procedure and the rollback.
 #
 # Usage:
-#   script/stage.sh [--local-only] [--staging-root <dir>]
+#   script/stage.sh [--local-only] [--staging-root <dir>] [--packages <dir>]
 #                   [--basal-marker <string> --basal-control <string>]
 #                   [--worker-marker <string> --worker-control <string>]
 #   script/stage.sh --verify <stage dir>
@@ -17,6 +17,9 @@
 # --staging-root  where the stage directory and the .current files go;
 #                 default ~/.local/share/cortexkit/staging. Point it at a
 #                 temporary directory for anything but a real stage.
+# --packages      take the binaries from the release packages in <dir>, which
+#                 GitHub built from this commit, instead of building them on
+#                 this Mac. They are signed anew like a local build.
 # --basal-marker / --basal-control / --worker-marker / --worker-control
 #                 required when ck-basal already exists at the live destination:
 #                 each marker must read staged >= 1 / live 0, and each control
@@ -58,6 +61,7 @@ usage() {
 LOCAL_ONLY=0
 STAGING="$CK_SHARE/staging"
 VERIFY=""
+PACKAGES=""
 BASAL_MARKER=""
 BASAL_CONTROL=""
 WORKER_MARKER=""
@@ -67,6 +71,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --local-only) LOCAL_ONLY=1; shift ;;
     --staging-root) [ $# -ge 2 ] || usage; STAGING=$2; shift 2 ;;
+    --packages) [ $# -ge 2 ] || usage; PACKAGES=$2; shift 2 ;;
     --verify) [ $# -ge 2 ] || usage; VERIFY=$2; shift 2 ;;
     --basal-marker) [ $# -ge 2 ] || usage; BASAL_MARKER=$2; shift 2 ;;
     --basal-control) [ $# -ge 2 ] || usage; BASAL_CONTROL=$2; shift 2 ;;
@@ -104,7 +109,7 @@ fi
 
 # ---------------------------------------------------------------- tree
 
-for tool in git cargo codesign lldb shasum strings nm python3 perl lsof file; do
+for tool in git cargo codesign lldb shasum strings nm python3 perl lsof file unzip; do
   command -v "$tool" >/dev/null || die "$tool is not on PATH"
 done
 
@@ -175,21 +180,40 @@ trap 'exit 1' INT TERM
 # ---------------------------------------------------------------- build
 
 say ""
-say "=== build (release, CK_BUILD_GIT_SHA=$SHA CK_BUILD_GIT_DIRTY=$DIRTY)"
-(cd "$ROOT" && env CARGO_TARGET_DIR="$TARGET" CK_BUILD_GIT_SHA="$SHA" CK_BUILD_GIT_DIRTY="$DIRTY" \
-  cargo build --release --locked -p basal-module --bin ck-basal -p basal-worker --bin ck-basal-worker)
+if [ -n "$PACKAGES" ]; then
+  say "=== release packages from $PACKAGES"
+  BUILT="$CONTROL_DIR/packages"
+  mkdir "$BUILT"
+  for bin in $BINARIES; do
+    zip="$bin-darwin-arm64.zip"
+    [ -f "$PACKAGES/$zip.sha256" ] || die "$PACKAGES has no $zip.sha256; nothing staged"
+    want=$(awk '{ print $1; exit }' "$PACKAGES/$zip.sha256")
+    [ "$(shasum -a 256 "$PACKAGES/$zip" | awk '{ print $1 }')" = "$want" ] \
+      || die "$zip does not match its checksum; nothing staged"
+    unzip -q "$PACKAGES/$zip" "$bin" -d "$BUILT" || die "cannot unpack $bin; nothing staged"
+    count=$(strings -a "$BUILT/$bin" | grep -cF -- "$SHA" || true)
+    [ "$count" -ge 1 ] || die "$bin in $PACKAGES was not built from $SHA; nothing staged"
+  done
+  BUILD_LINE="release packages built by GitHub from $SHA, signed anew here, commit $PUSHED"
+else
+  say "=== build (release, CK_BUILD_GIT_SHA=$SHA CK_BUILD_GIT_DIRTY=$DIRTY)"
+  (cd "$ROOT" && env CARGO_TARGET_DIR="$TARGET" CK_BUILD_GIT_SHA="$SHA" CK_BUILD_GIT_DIRTY="$DIRTY" \
+    cargo build --release --locked -p basal-module --bin ck-basal -p basal-worker --bin ck-basal-worker)
+  BUILT="$TARGET/release"
+  BUILD_LINE="release, clean tree, CK_BUILD_GIT_SHA=$SHA CK_BUILD_GIT_DIRTY=$DIRTY, commit $PUSHED"
+fi
 [ -z "$(git -C "$ROOT" status --porcelain --untracked-files=all)" ] \
   || die "the build changed the tree; nothing staged"
 # shellcheck source=script/check-release-binaries.sh
 . "$ROOT/script/check-release-binaries.sh"
-check_release_binaries "$TARGET/release" '; nothing staged'
+check_release_binaries "$BUILT" '; nothing staged'
 
 # ---------------------------------------------------------------- sign
 
 say ""
 say "=== sign (ad hoc, hardened runtime, explicit identifier, no entitlements)"
 for bin in $BINARIES; do
-  cp "$TARGET/release/$bin" "$SCRATCH/$bin"
+  cp "$BUILT/$bin" "$SCRATCH/$bin"
   chmod 0755 "$SCRATCH/$bin"
   sign_hardened "$SCRATCH/$bin" "$bin" 2>/dev/null
   verify_hardened "$SCRATCH/$bin" "$bin" || die "$bin fails the signing policy; nothing staged"
@@ -565,7 +589,7 @@ macOS developer placement.
 - stage: $STAGE_DIR (both binaries)
 - ck-basal: $STAGE_DIR/ck-basal, sha256 $(sum_of ck-basal); basal.current revision $SHA
 - ck-basal-worker: $STAGE_DIR/ck-basal-worker, sha256 $(sum_of ck-basal-worker); basal-worker.current revision $SHA
-- build: release, clean tree, CK_BUILD_GIT_SHA=$SHA CK_BUILD_GIT_DIRTY=$DIRTY, commit $PUSHED.
+- build: $BUILD_LINE.
 - CI for that commit: $(ci_of)
 - daemon stack: built on subc-protocol $(locked_version subc-protocol) and subc-client-rs $(locked_version subc-client-rs); confirm the live daemon serves that stack before placing.
 
@@ -613,7 +637,7 @@ macOS developer placement.
 - stage: $STAGE_DIR (both binaries)
 - ck-basal: $STAGE_DIR/ck-basal, sha256 $(sum_of ck-basal); basal.current revision $SHA
 - ck-basal-worker: $STAGE_DIR/ck-basal-worker, sha256 $(sum_of ck-basal-worker); basal-worker.current revision $SHA
-- build: release, clean tree, CK_BUILD_GIT_SHA=$SHA CK_BUILD_GIT_DIRTY=$DIRTY, commit $PUSHED.
+- build: $BUILD_LINE.
 - CI for that commit (push event): $(ci_of)
 - daemon stack: built on subc-protocol $(locked_version subc-protocol) and subc-client-rs $(locked_version subc-client-rs); confirm the live daemon serves that stack before placing.
 

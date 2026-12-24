@@ -42,7 +42,7 @@ class StageBinaryChecks(unittest.TestCase):
         checks = checks.split('\n', 2)[2].split('# ---------------------------------------------------------------- sign')[0]
         code = '''set -eu
 ROOT=$1
-TARGET=/unused
+BUILT=/unused/release
 say() { :; }
 die() { echo "$*" >&2; exit 1; }
 uname() { echo Darwin; }
@@ -237,6 +237,7 @@ assert sys.stdin.buffer.read() == struct.pack(">IBI", 5, 1, 0)
 SHA=''' + shlex.quote(SHA) + '''
 DIRTY=false
 PUSHED='on origin/main (fixture)'
+BUILD_LINE="release, clean tree, CK_BUILD_GIT_SHA=$SHA CK_BUILD_GIT_DIRTY=$DIRTY, commit $PUSHED"
 STAGE_DIR="$HOME/stage with spaces"
 CONTROL_DIR="$HOME/controls"
 codesign_flags() { printf '0x10000(runtime)'; }

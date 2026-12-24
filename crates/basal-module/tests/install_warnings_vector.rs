@@ -101,6 +101,8 @@ fn protected_root_warning_is_unchanged_when_basal_files_on_cingulate() {
         }]),
     );
 
+    assert!(sent["flow_install"].get("token_usage").is_none());
+
     // Keep verifying the historical envelope from the card's actual fields;
     // it is still a pinned compatibility sample, not a production request.
     let card = f
@@ -127,6 +129,10 @@ fn protected_root_warning_is_unchanged_when_basal_files_on_cingulate() {
         basal_proto::util::hex(&Sha256::digest(&readme)),
         basal_proto::util::hex(&Sha256::digest(&bytes)),
     );
+    if std::env::var_os("BASAL_WRITE_VECTORS").is_some() {
+        std::fs::write(format!("{DIRECTORY}/{FILE}"), &bytes).expect("write vector");
+        std::fs::write(format!("{DIRECTORY}/SHA256SUMS"), &sums).expect("write checksums");
+    }
     let committed = std::fs::read(format!("{DIRECTORY}/{FILE}")).unwrap_or_default();
     assert!(
         committed == bytes,

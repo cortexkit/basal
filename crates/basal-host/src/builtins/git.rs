@@ -869,6 +869,51 @@ fn drain_pipe<R: Read + AsRawFd>(
     }
 }
 
+/// Whether starting `git` would only reach Apple's stand-in for it. On a Mac
+/// without the developer tools, `/usr/bin/git` runs nothing. It opens a window
+/// that asks the person to install them, again at every start, so an automation
+/// that looks at a repository every few minutes would keep opening it.
+#[cfg(any(target_os = "macos", test))]
+fn is_stand_in(git: Option<&Path>, developer_tools: Option<&Path>) -> bool {
+    git == Some(Path::new("/usr/bin/git"))
+        && !developer_tools.is_some_and(|tools| tools.join("usr/bin/git").is_file())
+}
+
+#[cfg(target_os = "macos")]
+fn require_developer_tools() -> Result<(), Denial> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Tools that are there stay there; missing ones may arrive at any time.
+    static FOUND: AtomicBool = AtomicBool::new(false);
+    if FOUND.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let git = std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .map(|folder| folder.join("git"))
+            .find(|git| git.is_file())
+    });
+    // Unlike the stand-in, `xcode-select -p` only prints the folder or fails.
+    let asked = Command::new("/usr/bin/xcode-select")
+        .arg("-p")
+        .env_clear()
+        .stdin(Stdio::null())
+        .output();
+    // Without an answer nothing is known, and git itself decides.
+    let Ok(asked) = asked else { return Ok(()) };
+    let tools = String::from_utf8_lossy(&asked.stdout);
+    let tools = asked.status.success().then(|| Path::new(tools.trim_end()));
+    if is_stand_in(git.as_deref(), tools) {
+        return Err(Denial::new(
+            codes::GIT,
+            "Git isn't installed on this Mac. Install Apple's command line developer tools: \
+             run `xcode-select --install` in Terminal.",
+        ));
+    }
+    FOUND.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
 fn git(repo: &Repository, args: &[&str]) -> Result<Ran, Denial> {
     #[cfg(not(windows))]
     let mut command = hardened_command(repo);
@@ -958,6 +1003,8 @@ pub fn run(repo_arg: &str, repos: &[String], op: &Op) -> Result<Value, Denial> {
 
 /// Runs one git read in a repository that [`repo`] opened.
 pub(super) fn run_in(dir: &Repository, op: &Op) -> Result<Value, Denial> {
+    #[cfg(target_os = "macos")]
+    require_developer_tools()?;
     #[cfg(all(test, unix))]
     tests::before_exec();
     match op {

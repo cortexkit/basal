@@ -1032,6 +1032,9 @@ fn an_auto_disabled_flow_raises_one_reenable_card_and_each_option_applies() {
         );
         assert_eq!(rig.fake.all_decision_cards().len(), 1, "{choice:?}");
         if enabled {
+            // The answer settled the card, so there is nothing to withdraw.
+            assert_eq!(rig.card(&key).state, CardState::Applied);
+            assert!(rig.m().rt.decision_withdrawals_on().unwrap().is_empty());
             // A second auto-disable is a new episode with its own card.
             assert!(rig.admit("third").is_none());
             rig.pass();
@@ -1045,11 +1048,13 @@ fn an_auto_disabled_flow_raises_one_reenable_card_and_each_option_applies() {
         }
     }
 
-    // The operator re-enabled the flow directly: the card's answer is stale.
+    // The operator re-enabled the flow directly, which closed the card. An
+    // answer given before the withdrawal reaches the person changes nothing.
     let rig = auto_disabled("decision-reenable-stale");
     rig.m()
         .handle(&Caller::Operator, "flow.enable", json!({"flow_id":FLOW}))
         .unwrap();
+    assert_eq!(rig.card(&key).state, CardState::Stale);
     rig.m()
         .handle(&Caller::Operator, "flow.disable", json!({"flow_id":FLOW}))
         .unwrap();
@@ -1061,9 +1066,106 @@ fn an_auto_disabled_flow_raises_one_reenable_card_and_each_option_applies() {
     );
     assert_eq!(rig.card(&key).state, CardState::Stale);
     let elicitation = answer["elicitation_id"].as_str().unwrap();
+    assert_eq!(rig.audit(elicitation), vec![], "no choice was applied");
+}
+
+/// The card's question is closed here and withdrawn from the person's list.
+fn assert_withdrawn(rig: &Rig, key: &str) {
+    assert_eq!(rig.card(key).state, CardState::Stale);
+    assert_eq!(rig.m().rt.decision_withdrawals_on().unwrap().len(), 1);
+    rig.pass();
+    assert!(rig.m().rt.decision_withdrawals_on().unwrap().is_empty());
     assert_eq!(
-        rig.audit(elicitation),
-        vec![("decision.stale".to_owned(), None, None)]
+        rig.fake.calls_to(wire::CONSENT, "consent.withdraw").len(),
+        1
+    );
+    assert!(rig.fake.decisions.lock().unwrap().open.is_empty());
+}
+
+#[test]
+fn a_resume_withdraws_the_reenable_card_and_the_next_automatic_stop_raises_a_new_one() {
+    let rig = auto_disabled("decision-reenable-resumed");
+    rig.m()
+        .handle(&Caller::OperatorApp, "flow.enable", json!({"flow_id":FLOW}))
+        .unwrap();
+    assert_withdrawn(&rig, &decisions::reenable_key(FLOW, 1));
+
+    assert!(rig.admit("third").is_none());
+    assert!(!rig.m().rt.flow(FLOW).unwrap().unwrap().enabled);
+    rig.pass();
+    let next = decisions::reenable_key(FLOW, 2);
+    assert_eq!(rig.card(&next).state, CardState::Open);
+    assert_eq!(rig.fake.decision_cards(&next).len(), 1);
+    assert_eq!(rig.fake.decisions.lock().unwrap().open.len(), 1);
+}
+
+#[test]
+fn an_uninstall_withdraws_the_reenable_card() {
+    let rig = auto_disabled("decision-reenable-uninstalled");
+    rig.m()
+        .handle(
+            &Caller::OperatorApp,
+            "flow.uninstall",
+            json!({"flow_id":FLOW}),
+        )
+        .unwrap();
+    assert_withdrawn(&rig, &decisions::reenable_key(FLOW, 1));
+}
+
+#[test]
+fn only_a_pause_that_takes_over_the_automatic_stop_withdraws_the_reenable_card() {
+    let rig = auto_disabled("decision-reenable-paused");
+    let key = decisions::reenable_key(FLOW, 1);
+    rig.m()
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute("UPDATE installs SET author='SYNAPSE'", [])?;
+            tx.execute("UPDATE flows SET owner='SYNAPSE'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    // The owner can't take the automatic stop over, so it still needs the
+    // person's decision.
+    let pause = |caller: &Caller| {
+        rig.m()
+            .handle(caller, "flow.disable", json!({"flow_id":FLOW}))
+            .unwrap()["changed"]
+            .clone()
+    };
+    assert_eq!(pause(&common::agent("SYNAPSE")), false);
+    assert_eq!(rig.card(&key).state, CardState::Open);
+    assert!(rig.m().rt.decision_withdrawals_on().unwrap().is_empty());
+
+    assert_eq!(pause(&Caller::OperatorApp), true);
+    assert_withdrawn(&rig, &key);
+}
+
+#[test]
+fn a_reenable_card_accepted_after_the_resume_is_withdrawn() {
+    let rig = Rig::new("decision-reenable-late", Some(tight()));
+    rig.install("return 1;");
+    rig.admit("first").expect("the first run is admitted");
+    assert!(rig.admit("second").is_none(), "the second is refused");
+    // The card is on its way to the provider when the person resumes.
+    let card = rig.m().rt.decisions_due().unwrap().remove(0);
+    let path = DecisionPath::Consent(wire::CONSENT.into());
+    rig.m()
+        .rt
+        .select_decision_path(card.seq, &path, false)
+        .unwrap();
+    rig.m()
+        .handle(&Caller::OperatorApp, "flow.enable", json!({"flow_id":FLOW}))
+        .unwrap();
+    assert_eq!(rig.card(&card.dedup_key).state, CardState::Stale);
+    assert!(rig.m().rt.decision_withdrawals_on().unwrap().is_empty());
+    rig.m()
+        .rt
+        .decision_raised(card.seq, card.revision, "late-card")
+        .unwrap();
+    assert_eq!(
+        rig.m().rt.decision_withdrawals_on().unwrap(),
+        [(path, "late-card".to_owned())]
     );
 }
 

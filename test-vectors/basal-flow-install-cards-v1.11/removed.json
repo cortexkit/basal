@@ -1,0 +1,120 @@
+{
+  "method": "consent.request",
+  "params": {
+    "args_digest": "df9c5d810b8014fb8672811543a246ecec2c446323e722f40c3abd6de9979b78",
+    "binding": {
+      "attempt": 1,
+      "code_hash": "df9c5d810b8014fb8672811543a246ecec2c446323e722f40c3abd6de9979b78",
+      "flow_id": "removed-queue",
+      "version": 2
+    },
+    "changes": {
+      "label": "What changed",
+      "text": "Checks twice as often so the queue stays short."
+    },
+    "comparison": {
+      "against": "version 1, which you approved",
+      "note": "Checks twice as often so the queue stays short.",
+      "rows": [
+        {
+          "after": "Every 30 minutes",
+          "before": "Every hour",
+          "change": "changed",
+          "label": "Runs"
+        }
+      ]
+    },
+    "dedup_key": "flow_install:removed-queue:2:1:df9c5d810b8014fb8672811543a246ecec2c446323e722f40c3abd6de9979b78",
+    "default": "decline",
+    "dry_run_text": {
+      "problems": [],
+      "summary": "In the last 24 hours it would have run 48 times, every 30 minutes; the dry run tried the newest 0.",
+      "would": []
+    },
+    "explanation": {
+      "label": "What it does",
+      "text": "Checks the queue every half hour."
+    },
+    "facts": [
+      {
+        "label": "Code hash",
+        "value": "df9c5d810b8014fb8672811543a246ecec2c446323e722f40c3abd6de9979b78"
+      },
+      {
+        "label": "Flow",
+        "value": "removed-queue"
+      },
+      {
+        "label": "Version",
+        "value": "2"
+      },
+      {
+        "label": "Removed before",
+        "value": "You removed this automation. Approving it lets it run again."
+      },
+      {
+        "label": "Author",
+        "value": "Sample Agent (verified)"
+      }
+    ],
+    "flow_install": {
+      "author": {
+        "agent_id": "ag_vector_sample",
+        "scope": "scope-of-ag_vector_sample"
+      },
+      "code_hash": "df9c5d810b8014fb8672811543a246ecec2c446323e722f40c3abd6de9979b78",
+      "dry_run_summary": {
+        "mode": "capture",
+        "partial": false,
+        "runs": [],
+        "warnings": [],
+        "window": {
+          "capped": true,
+          "covered": null,
+          "due_times_in_window": 48,
+          "due_times_is_lower_bound": false,
+          "kind": "schedule",
+          "replayed": 0,
+          "requested": {
+            "from": "2026-04-30T00:00:00Z",
+            "to": "2026-05-01T00:00:00Z"
+          }
+        }
+      },
+      "flow_id": "removed-queue",
+      "manifest_json": "{\"changes\":\"Checks twice as often so the queue stays short.\",\"explanation\":\"Checks the queue every half hour.\",\"id\":\"removed-queue\",\"purpose\":\"Review the queue\",\"trigger\":{\"schedule\":{\"interval\":\"30m\"}},\"version\":2}",
+      "placement": null,
+      "script": "return 1;",
+      "version": 2,
+      "warnings": []
+    },
+    "kind": "flow_install",
+    "late_execution": "notify_only",
+    "material_damage": false,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "approve",
+        "label": "Approve"
+      },
+      {
+        "effect": "decline",
+        "id": "decline",
+        "label": "Decline"
+      }
+    ],
+    "prompt": "Update removed queue to version 2?",
+    "source": {
+      "language": "javascript",
+      "text": "return 1;"
+    },
+    "target": {
+      "kind": "flow",
+      "label": "removed-queue v2"
+    },
+    "title": "Flow update",
+    "urgency": "normal"
+  },
+  "provider": "cingulate"
+}

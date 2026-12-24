@@ -164,9 +164,13 @@ jobs:
       # Keep Cargo's downloads on Windows in an account-free folder (MSVC puts C
       # source paths in the binary, and Rust's remap doesn't reach them). Written
       # to GITHUB_ENV so both the build and the notices steps inherit CARGO_HOME.
+      # The name can't be "cargo": strings lie side by side in a program, so a
+      # message ending in "c:" before a remapped /cargo/ path would look like this
+      # folder to the check for build paths. Eight letters at most, or Windows
+      # shortens it.
       - name: Use an account-free Cargo home on Windows
         if: runner.os == 'Windows'
-        run: echo 'CARGO_HOME=C:\cargo' >> "$GITHUB_ENV"
+        run: echo 'CARGO_HOME=C:\ckhome' >> "$GITHUB_ENV"
 
       - name: Build and stamp both binaries
         run: |

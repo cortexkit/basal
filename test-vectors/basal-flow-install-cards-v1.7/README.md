@@ -10,10 +10,13 @@ also asks Cingulate to verify the person's presence when they approve the card,
 for example with Face ID or a system password. `model-spend.json` uses a catalog
 that does not advertise that capability.
 
-Regenerate these captures and `SHA256SUMS` from the repository root:
+These files are pinned under the `basal-flow-install-cards-v1.7` tag and are
+never rewritten. Check them from the repository root with:
 
 ```sh
-BASAL_WRITE_VECTORS=1 cargo test --locked -p basal-module --test install_card_vectors filed_install_requests_show_declared_model_spend -- --exact
+cargo test --locked -p basal-module --test install_card_vectors filed_install_requests_show_declared_model_spend -- --exact
 ```
 
-Omit `BASAL_WRITE_VECTORS=1` to check the captured bytes and hashes.
+Current cards omit `flow_install.token_usage`, so the test compares with that
+member removed from these captures and checks `SHA256SUMS` against their
+unchanged bytes. `model_cost_nanousd` and the `Model spend` fact stay unchanged.

@@ -723,6 +723,10 @@ fn flow_secrets_real_install_preserves_the_pinned_phone_statement() {
     );
     assert!(fake.calls("flow.install_request").is_empty());
 
+    assert!(
+        sent.get("token_usage").is_none(),
+        "install card still sends token_usage"
+    );
     // The pinned install-request.json sample uses the former Prefrontal
     // request shape. Rebuild it from the local card and unchanged vault bytes.
     let card = f.module.rt.cards(FLOW).unwrap().remove(0);
@@ -742,6 +746,10 @@ fn flow_secrets_real_install_preserves_the_pinned_phone_statement() {
         basal_proto::util::hex(&Sha256::digest(readme)),
         basal_proto::util::hex(&Sha256::digest(&bytes))
     );
+    if std::env::var_os("BASAL_WRITE_VECTORS").is_some() {
+        std::fs::write(format!("{DIRECTORY}/install-request.json"), &bytes).unwrap();
+        std::fs::write(format!("{DIRECTORY}/SHA256SUMS"), &sums).unwrap();
+    }
     assert_eq!(
         std::fs::read(format!("{DIRECTORY}/install-request.json")).unwrap(),
         bytes

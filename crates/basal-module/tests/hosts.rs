@@ -600,10 +600,7 @@ fn install_card_is_byte_exact_and_scope_comes_from_the_route_stamp() {
     let operator = fake.install_requests().remove(1);
     assert!(operator.get("session_ref").is_none());
     assert_eq!(operator["flow_install"]["author"], json!({"operator":true}));
-    assert_eq!(
-        operator["flow_install"]["token_usage"],
-        json!({"window":"1d","fresh_input":0,"cache_write":0,"output":0,"cache_read":0})
-    );
+    assert!(operator["flow_install"].get("token_usage").is_none());
 }
 
 #[test]
@@ -780,7 +777,7 @@ fn card_author_is_scope_operator_or_local_and_nothing_else() {
         card_id: "card:f:v1:0123456789abcdef".into(),
         flow_id: "f".into(),
         version: 1,
-        fields: json!({"purpose":"Purpose","wire_author":author,"session_ref":"ses-from-a-bind","code_hash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","code":{"script":"return 1;","manifest":"{\"id\":\"f\",\"version\":1}"},"placement":"machine:local","warnings":[],"dry_run_summary":{},"token_cap":null,"token_window":null}),
+        fields: json!({"purpose":"Purpose","wire_author":author,"session_ref":"ses-from-a-bind","code_hash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","code":{"script":"return 1;","manifest":"{\"id\":\"f\",\"version\":1}"},"placement":"machine:local","warnings":[],"dry_run_summary":{}}),
     };
     for author in [
         json!({ "local": true }),
@@ -1614,12 +1611,12 @@ fn consent_hash_matches_shared_vectors_and_full_c2_envelope() {
             card_id: "local-card".into(),
             flow_id: "flow-x".into(),
             version: 3,
-            fields: json!({"purpose":"Purpose","wire_author":{"scope":"5e1f0c3a9b7d4e2f8a6c1b3d5f7e9a0c"},"placement":"machine:studio","warnings":[{"kind":"private_text_with_outbound_op","text":"Private text can leave"}],"dry_run_summary":summary,"code_hash":actual,"code":{"script":script,"manifest":manifest},"token_cap":{"window":"1d"},"token_window":{"input_tokens":11,"cache_write_tokens":12,"output_tokens":13,"cached_input_tokens":14}}),
+            fields: json!({"purpose":"Purpose","wire_author":{"scope":"5e1f0c3a9b7d4e2f8a6c1b3d5f7e9a0c"},"placement":"machine:studio","warnings":[{"kind":"private_text_with_outbound_op","text":"Private text can leave"}],"dry_run_summary":summary,"code_hash":actual,"code":{"script":script,"manifest":manifest}}),
         };
         let sent = request(&card).unwrap();
         assert_eq!(
             sent,
-            json!({"kind":"flow_install","title":"Install flow flow-x v3","prompt":"Purpose","options":[{"id":"approve","label":"Approve","effect":"grant"},{"id":"decline","label":"Decline","effect":"decline"}],"default":"decline","urgency":"normal","on_expiry":"deny","material_damage":false,"late_execution":"notify_only","args_digest":hash,"dedup_key":"flow_install:flow-x:3","target":{"kind":"flow","label":"flow-x v3"},"facts":[],"preview":{"label":"Code","text":script},"expires_in_ms":86400000,"flow_install":{"flow_id":"flow-x","version":3,"code_hash":hash,"script":script,"manifest_json":manifest,"author":{"scope":"5e1f0c3a9b7d4e2f8a6c1b3d5f7e9a0c"},"placement":"machine:studio","warnings":[{"code":"private_text_with_outbound_op","detail":"Private text can leave"}],"dry_run_summary":summary,"token_usage":{"window":"1d","fresh_input":11,"cache_write":12,"output":13,"cache_read":14}}})
+            json!({"kind":"flow_install","title":"Install flow flow-x v3","prompt":"Purpose","options":[{"id":"approve","label":"Approve","effect":"grant"},{"id":"decline","label":"Decline","effect":"decline"}],"default":"decline","urgency":"normal","on_expiry":"deny","material_damage":false,"late_execution":"notify_only","args_digest":hash,"dedup_key":"flow_install:flow-x:3","target":{"kind":"flow","label":"flow-x v3"},"facts":[],"preview":{"label":"Code","text":script},"expires_in_ms":86400000,"flow_install":{"flow_id":"flow-x","version":3,"code_hash":hash,"script":script,"manifest_json":manifest,"author":{"scope":"5e1f0c3a9b7d4e2f8a6c1b3d5f7e9a0c"},"placement":"machine:studio","warnings":[{"code":"private_text_with_outbound_op","detail":"Private text can leave"}],"dry_run_summary":summary}})
         );
     }
 }

@@ -395,7 +395,7 @@ no instances. This is a preview only and never resets real state.
 
 ### Listing, disabling and enabling
 
-`flow.list` (scoped to the caller as for every flow) shows instances with `template`, `version`, `params` and `expires_at`. `flow.disable` and `flow.enable` work on an agent's own instances as on any of its flows.
+`flow.list` (scoped to the caller as for every flow) shows instances with `template`, `version`, `params` and `expires_at`. An instance that ended, expired or was revoked has `over` set to that word; the `flow` tool lists it only when asked for its id. `flow.disable` and `flow.enable` work on an agent's own instances as on any of its flows.
 
 ### Refusals
 

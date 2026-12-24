@@ -340,6 +340,60 @@ fn filed_install_requests_name_a_verified_agent_by_id() {
 }
 
 #[test]
+fn filed_install_request_of_a_removed_flow_says_so() {
+    let wire = Arc::new(Wire::default());
+    let f = fixture(&wire, Some(AGENT_NAME));
+    let agent = common::agent(AGENT_ID);
+    let mut flow = manifest(
+        "removed-queue",
+        "Review the queue",
+        "Checks the queue once an hour.",
+    );
+    let v1 = install(&f, &agent, &flow, SCRIPT);
+    wire.take_request();
+    let hash = basal_core::ids::code_hash(SCRIPT, &flow.to_string());
+    f.module
+        .rt
+        .approve("removed-queue", 1, &hash, v1["card_id"].as_str().unwrap())
+        .unwrap();
+    common::call(
+        &f,
+        &Caller::Operator,
+        "flow.uninstall",
+        json!({"flow_id":"removed-queue"}),
+    )
+    .unwrap();
+
+    flow["version"] = json!(2);
+    flow["explanation"] = json!("Checks the queue every half hour.");
+    flow["changes"] = json!("Checks twice as often so the queue stays short.");
+    flow["trigger"]["schedule"]["interval"] = json!("30m");
+    install(&f, &agent, &flow, SCRIPT);
+    let request = wire.take_request();
+    let facts = request["params"]["facts"].as_array().unwrap();
+    let labels: Vec<_> = facts
+        .iter()
+        .map(|fact| fact["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        labels,
+        ["Code hash", "Flow", "Version", "Removed before", "Author"]
+    );
+    assert_eq!(
+        facts[3]["value"],
+        "You removed this automation. Approving it lets it run again."
+    );
+    // Not one of the pinned sets with `token_usage`: these are today's bytes.
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/basal-flow-install-cards-v1.11");
+    let write = std::env::var("BASAL_WRITE_VECTORS").as_deref() == Ok("1");
+    let bytes = format!("{}\n", serde_json::to_string_pretty(&request).unwrap()).into_bytes();
+    write_or_check(&dir.join("removed.json"), &bytes, write);
+    let sums = format!("{:x}  removed.json\n", Sha256::digest(&bytes));
+    write_or_check(&dir.join("SHA256SUMS"), sums.as_bytes(), write);
+}
+
+#[test]
 fn filed_install_requests_show_built_in_grants() {
     let wire = Arc::new(Wire::default());
     let f = fixture(&wire, Some(AGENT_NAME));
@@ -516,7 +570,6 @@ fn check_install_vectors(wire: Wire, directory: &str, presence: bool) -> Value {
         vectors,
         &["flow-secrets.json", "package-register.json"],
         &[],
-        false,
     );
     package
 }
@@ -543,16 +596,18 @@ fn compare_vectors_with_additional<const N: usize>(
     vectors: [(&str, Value); N],
     additional: &[&str],
 ) {
-    let write = std::env::var("BASAL_WRITE_VECTORS").as_deref() == Ok("1");
-    compare_vectors_inner(directory, vectors, &[], additional, write);
+    compare_vectors_inner(directory, vectors, &[], additional);
 }
 
+/// Compares with samples pinned under their Git tags, which are never
+/// rewritten. `token_usage` is removed from the pinned sample before comparing
+/// (`without_token_usage` also checks today's request omits it), and
+/// `SHA256SUMS` is checked against the pinned files' unchanged bytes.
 fn compare_vectors_inner<const N: usize>(
     directory: &str,
     vectors: [(&str, Value); N],
     historical: &[&str],
     additional: &[&str],
-    write: bool,
 ) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../test-vectors")
@@ -560,16 +615,18 @@ fn compare_vectors_inner<const N: usize>(
     let mut checksums = String::new();
     for (name, request) in vectors {
         let path = dir.join(name);
-        let bytes = if historical.contains(&name) {
-            std::fs::read(&path)
-                .unwrap_or_else(|error| panic!("read historical {}: {error}", path.display()))
-        } else {
-            let bytes =
-                format!("{}\n", serde_json::to_string_pretty(&request).unwrap()).into_bytes();
-            write_or_check(&path, &bytes, write);
-            bytes
-        };
-        writeln!(&mut checksums, "{:x}  {name}", Sha256::digest(bytes)).unwrap();
+        let pinned = std::fs::read(&path)
+            .unwrap_or_else(|error| panic!("read pinned {}: {error}", path.display()));
+        writeln!(&mut checksums, "{:x}  {name}", Sha256::digest(&pinned)).unwrap();
+        if !historical.contains(&name) {
+            let pinned_json = serde_json::from_slice(&pinned).unwrap();
+            let (pinned_json, current) = common::pinned_cards::without_token_usage(
+                pinned_json,
+                request,
+                "/params/flow_install",
+            );
+            assert_eq!(pinned_json, current, "{directory}/{name}");
+        }
     }
     for &name in additional {
         let path = dir.join(name);
@@ -577,7 +634,8 @@ fn compare_vectors_inner<const N: usize>(
             .unwrap_or_else(|error| panic!("read additional {}: {error}", path.display()));
         writeln!(&mut checksums, "{:x}  {name}", Sha256::digest(bytes)).unwrap();
     }
-    write_or_check(&dir.join("SHA256SUMS"), checksums.as_bytes(), write);
+    let pinned_sums = std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
+    assert_eq!(pinned_sums, checksums, "{directory}/SHA256SUMS");
 }
 
 fn write_or_check(path: &Path, bytes: &[u8], write: bool) {

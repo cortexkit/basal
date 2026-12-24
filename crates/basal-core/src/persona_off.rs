@@ -5,32 +5,40 @@ use crate::{Result, Runtime, install};
 pub(crate) const DISABLED_BY: &str = "persona-off";
 const DISABLED_REASON: &str = "persona_off";
 
+/// Whether every persona bound to a package version is off. NULL means the
+/// version has no bindings.
+fn version_is_off_sql(package: &str, version: &str) -> String {
+    format!(
+        "(SELECT MIN(o.persona_id IS NOT NULL) FROM package_personas b
+             LEFT JOIN persona_off o ON o.package=b.package AND o.persona_id=b.persona_id
+             WHERE b.package={package} AND b.version={version})"
+    )
+}
+
+/// Whether the persona switch holds the flow, for a query whose `f` has the
+/// columns of `flows`. A flow that names its persona follows that one alone.
+pub(crate) fn instance_is_off_sql() -> String {
+    format!(
+        "CASE WHEN f.package IS NULL OR f.approved_version IS NULL THEN 0
+              WHEN f.persona_id IS NOT NULL THEN EXISTS(SELECT 1 FROM persona_off o
+                  WHERE o.package=f.package AND o.persona_id=f.persona_id)
+              ELSE COALESCE({},0) END",
+        version_is_off_sql("f.package", "f.approved_version")
+    )
+}
+
 pub(crate) fn instance_is_off(conn: &Connection, flow_id: &str) -> Result<bool> {
-    let instance = conn
+    Ok(conn
         .query_row(
-            "SELECT package,approved_version,persona_id FROM flows
-             WHERE flow_id=?1 AND package IS NOT NULL AND approved_version IS NOT NULL",
+            &format!(
+                "SELECT {} FROM flows f WHERE f.flow_id=?1",
+                instance_is_off_sql()
+            ),
             [flow_id],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                ))
-            },
-        )
-        .optional()?;
-    match instance {
-        Some((package, _, Some(persona_id))) => Ok(conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM persona_off WHERE package=?1 AND persona_id=?2)",
-            params![package, persona_id],
             |r| r.get(0),
-        )?),
-        Some((package, version, None)) => {
-            Ok(version_is_off(conn, &package, version)? == Some(true))
-        }
-        None => Ok(false),
-    }
+        )
+        .optional()?
+        .unwrap_or(false))
 }
 
 /// `None` means the version has no bindings; `Some(true)` means all are off.
@@ -40,9 +48,7 @@ pub(crate) fn version_is_off(
     version: u32,
 ) -> Result<Option<bool>> {
     Ok(conn.query_row(
-        "SELECT MIN(o.persona_id IS NOT NULL) FROM package_personas p
-             LEFT JOIN persona_off o ON o.package=p.package AND o.persona_id=p.persona_id
-             WHERE p.package=?1 AND p.version=?2",
+        &format!("SELECT {}", version_is_off_sql("?1", "?2")),
         params![package, version],
         |r| r.get(0),
     )?)

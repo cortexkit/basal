@@ -64,6 +64,24 @@ fn a_repository_of_another_user_is_not_answered_with_advice_that_basal_ignores()
 }
 
 #[test]
+fn only_apples_git_without_the_developer_tools_is_a_stand_in() {
+    let tools = std::env::temp_dir().join(format!("basal-git-tools-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tools);
+    let apples = Some(Path::new("/usr/bin/git"));
+    assert!(is_stand_in(apples, None));
+    // The folder is still chosen, but the tools in it are gone.
+    assert!(is_stand_in(apples, Some(&tools)));
+    assert!(!is_stand_in(Some(Path::new("/opt/homebrew/bin/git")), None));
+    // Starting a missing git fails by itself and opens nothing.
+    assert!(!is_stand_in(None, None));
+
+    std::fs::create_dir_all(tools.join("usr/bin")).unwrap();
+    std::fs::write(tools.join("usr/bin/git"), "").unwrap();
+    assert!(!is_stand_in(apples, Some(&tools)));
+    std::fs::remove_dir_all(&tools).unwrap();
+}
+
+#[test]
 fn a_missing_revision_is_told_from_a_broken_repository() {
     let code = |stderr: &str| failure(stderr).code;
     for missing in [

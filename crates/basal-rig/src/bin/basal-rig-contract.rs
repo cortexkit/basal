@@ -606,6 +606,7 @@ fn render_manifest_card(flow: &Flow) -> Result<Value, String> {
         },
         &FlowDetails {
             author: Author::Local,
+            removed_before: false,
             session_ref: None,
             audience_name: None,
             workspace_name_error: None,
@@ -613,7 +614,6 @@ fn render_manifest_card(flow: &Flow) -> Result<Value, String> {
             deferred_digest_agents: &[],
             warnings: &Value::Null,
             dry_run_summary: &Value::Null,
-            token_usage: &Value::Null,
             dry_run_text: None,
             secrets: &[],
         },

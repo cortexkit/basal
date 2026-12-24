@@ -24,11 +24,13 @@ package cards in [v1.9](../basal-flow-install-cards-v1.9/README.md) have no auth
 
 Each file holds one outbound `cingulate` call as `provider`, `method` and
 `params`, captured after a real `flow.install`. All ids and names are
-synthetic. To regenerate the files and `SHA256SUMS` from the repository root:
+synthetic. These files are pinned under the `basal-flow-install-cards-v1.10`
+tag and are never rewritten. To check them from the repository root:
 
 ```sh
-BASAL_WRITE_VECTORS=1 cargo test --locked -p basal-module --test install_card_vectors filed_install_requests_name_a_verified_agent_by_id -- --exact
+cargo test --locked -p basal-module --test install_card_vectors filed_install_requests_name_a_verified_agent_by_id -- --exact
 ```
 
-Run the same command without `BASAL_WRITE_VECTORS` to check every file byte for
-byte and verify `SHA256SUMS`.
+These captures still carry `flow_install.token_usage`, which current cards omit.
+The test compares them with `token_usage` removed and verifies `SHA256SUMS`
+against the unchanged files, which also proves `author.agent_id` is unchanged.

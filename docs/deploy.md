@@ -24,6 +24,7 @@ script/stage.sh                                   # first install, from a pushed
 # distinguish the flow-scope/host-rejection build from its predecessor:
 script/stage.sh --basal-marker flow_scope_required --basal-control operator_attestation_required \
   --worker-marker hostRejection --worker-control rquickjs
+script/stage.sh --packages <dir> --basal-marker …         # an update from GitHub's release packages, without building here
 script/stage.sh --local-only --staging-root "$(mktemp -d)"   # rig testing only
 script/stage.sh --verify <stage dir>              # re-check an existing stage
 ```
@@ -31,7 +32,7 @@ script/stage.sh --verify <stage dir>              # re-check an existing stage
 In order, `stage.sh`:
 
 1. **Refuses a dirty tree**, untracked files included, and refuses unless basal has a remote `origin` and `HEAD` is on `origin/main` (it fetches `origin main` first). `--local-only` skips only the `origin/main` check, for staging an unpushed commit onto the rig; the card, and a `pushed=no` line in each `.current` file, then say it was not pushed. Such a stage is for testing, never for handing over.
-2. **Builds** `ck-basal` and `ck-basal-worker` in release mode, `--locked`, into `target/stage/`, with `CK_BUILD_GIT_SHA=<HEAD>` and `CK_BUILD_GIT_DIRTY` set as prefrontal's deploy script sets them. Each crate's `build.rs` embeds the commit: `ck-basal` declares it as the manifest's build provenance (`build_git_sha`), and both binaries print it from `--version`. It refuses if the build changed the tree, or if `ck-basal` contains the rig's kill switch (the string `BASAL_RIG_KILL_FILE`, present only in a `rig-kill-hook` build).
+2. **Builds** `ck-basal` and `ck-basal-worker` in release mode, `--locked`, into `target/stage/`, with `CK_BUILD_GIT_SHA=<HEAD>` and `CK_BUILD_GIT_DIRTY` set as prefrontal's deploy script sets them. Each crate's `build.rs` embeds the commit: `ck-basal` declares it as the manifest's build provenance (`build_git_sha`), and both binaries print it from `--version`. It refuses if the build changed the tree, or if `ck-basal` contains the rig's kill switch (the string `BASAL_RIG_KILL_FILE`, present only in a `rig-kill-hook` build). With `--packages <dir>` it builds nothing: it unpacks both macOS programs from the release packages in that folder, and refuses if a checksum differs or a program doesn't carry `HEAD`'s commit.
 3. **Signs for macOS** a copy of each, by the policy in [`script/signing.sh`](../script/signing.sh): `codesign --force --sign - --options runtime --identifier ck-basal` (and `ck-basal-worker`). Ad hoc, hardened runtime, a plain identifier, no entitlements: the worker's QuickJS is an interpreter and needs no JIT, and its macOS sandbox is a Seatbelt profile it applies to itself. Never `get-task-allow`. It then refuses unless the signature verifies strictly, the identifier is exact, the `flags=` line carries `runtime`, and there are no entitlements.
 4. **Smoke-tests the signed files** directly, never through cargo, which relinks a binary and silently reverts it to a linker signature:
    - `ck-basal --manifest` must name module `basal` and declare the commit as `build_git_sha`; `--version` on both must name the commit, clean;

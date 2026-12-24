@@ -1,4 +1,8 @@
 {
+  "allowed_actions": [
+    "pause",
+    "uninstall"
+  ],
   "audience": null,
   "disabled": null,
   "flow_id": "flow-phone-owned",

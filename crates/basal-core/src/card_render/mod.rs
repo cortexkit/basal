@@ -140,6 +140,8 @@ pub struct SecretStatement<'a> {
 
 pub struct FlowDetails<'a> {
     pub author: Author<'a>,
+    /// The operator removed this flow, and approving the card undoes that.
+    pub removed_before: bool,
     pub session_ref: Option<&'a str>,
     pub audience_name: Option<&'a str>,
     pub workspace_name_error: Option<&'a str>,
@@ -148,7 +150,6 @@ pub struct FlowDetails<'a> {
     /// Intake validation warnings, in provider `{code, detail}` form.
     pub warnings: &'a Value,
     pub dry_run_summary: &'a Value,
-    pub token_usage: &'a Value,
     pub dry_run_text: Option<&'a DryRunText>,
     pub secrets: &'a [SecretStatement<'a>],
 }
@@ -562,7 +563,6 @@ fn render(
         }
         card["warnings"] = flow.warnings.clone();
         card["dry_run_summary"] = flow.dry_run_summary.clone();
-        card["token_usage"] = flow.token_usage.clone();
         if !flow.secrets.is_empty() {
             card["flow_identity"] = json!({"flow_id":id,"version":number,"code_hash":hash,"install_id":input.install_id});
             card["secrets"] = json!(flow.secrets);

@@ -1610,6 +1610,10 @@ fn retried_key_attaches_to_running_run_and_finished_result() {
         call(&rig, "retry", "return 999;", Duration::from_secs(1)),
         result
     );
+    // The answer doesn't wait for the scope's close.
+    wait_for("the run's scope stays open", || {
+        !rig.core.closes.lock().unwrap().is_empty()
+    });
     assert_eq!(rig.core.closes.lock().unwrap().len(), 1);
 }
 

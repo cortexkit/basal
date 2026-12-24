@@ -128,14 +128,16 @@ fn install_rechecks_ownership_after_catalog_validation() {
     assert_eq!(cards[0].author, OWNER);
 }
 
-/// A successful op, an exact permission refusal, or a request for operator attestation.
+/// A successful op, an exact permission refusal, a request for operator
+/// attestation, or the Flows screens' refusal of an unstamped local route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Seen {
     Ran,
     Refused,
     NeedsOperator,
+    NeedsCarrier,
 }
-use Seen::{NeedsOperator as Attest, Ran as Yes, Refused as No};
+use Seen::{NeedsCarrier as Carrier, NeedsOperator as Attest, Ran as Yes, Refused as No};
 
 fn seen(r: &Result<Value, String>) -> Seen {
     match r {
@@ -143,6 +145,7 @@ fn seen(r: &Result<Value, String>) -> Seen {
         Err(e) => match e.split_once(": ").map(|(code, _)| code) {
             Some("not_permitted") => Seen::Refused,
             Some("operator_attestation_required") => Seen::NeedsOperator,
+            Some("operator_carrier_required") => Seen::NeedsCarrier,
             _ => panic!("unexpected operation error: {e}"),
         },
     }
@@ -249,7 +252,8 @@ fn authorization_matrix() {
     // Each row: op, params, and what happens for [operator, local, owner,
     // another agent, core, another module]: Yes ran, No refused
     // (not_permitted), Attest refused as needing the attested operator
-    // (operator_attestation_required).
+    // (operator_attestation_required), Carrier refused as needing the operator
+    // or a stamped app (operator_carrier_required).
     // The operator submits for the same author so this tests caller admission
     // rather than introducing an author that the owner cannot replace.
     let install_v2 = json!({ "script": SCRIPT, "manifest": v2().to_string(), "author": OWNER });
@@ -282,12 +286,12 @@ fn authorization_matrix() {
         (
             "flow.disable",
             json!({ "flow_id": FLOW }),
-            [Yes, Attest, Yes, No, No, No],
+            [Yes, Carrier, Yes, No, No, No],
         ),
         (
             "flow.enable",
             json!({ "flow_id": FLOW }),
-            [Yes, Attest, Yes, No, No, No],
+            [Yes, Carrier, Yes, No, No, No],
         ),
     ];
     for (method, params, expected) in cases {
@@ -328,9 +332,9 @@ fn authorization_matrix() {
         "flow.disable",
         json!({ "flow_id": FLOW, "reason": "local stop" }),
     );
-    assert_eq!(seen(&r), Attest, "local over the owner's disable: {r:?}");
+    assert_eq!(seen(&r), Carrier, "local over the owner's disable: {r:?}");
     let r = call(&f, &local, "flow.enable", flow.clone());
-    assert_eq!(seen(&r), Attest, "local after the owner's disable: {r:?}");
+    assert_eq!(seen(&r), Carrier, "local after the owner's disable: {r:?}");
     let record = f.module.rt.flow(FLOW).expect("flow").expect("exists");
     assert_eq!(record.disabled_reason.as_deref(), Some("mine"));
     let r = call(&f, &owner, "flow.enable", flow.clone());
@@ -350,7 +354,7 @@ fn authorization_matrix() {
     let r = call(&f, &owner, "flow.enable", flow.clone());
     assert!(refused(&r), "owner after an operator disable: {r:?}");
     let r = call(&f, &local, "flow.enable", flow.clone());
-    assert_eq!(seen(&r), Attest, "local after an operator disable: {r:?}");
+    assert_eq!(seen(&r), Carrier, "local after an operator disable: {r:?}");
     assert!(
         !f.module
             .rt
@@ -375,7 +379,7 @@ fn authorization_matrix() {
     let r = call(&f, &owner, "flow.enable", flow.clone());
     assert!(refused(&r), "owner after an auto-disable: {r:?}");
     let r = call(&f, &local, "flow.enable", flow.clone());
-    assert_eq!(seen(&r), Attest, "local after an auto-disable: {r:?}");
+    assert_eq!(seen(&r), Carrier, "local after an auto-disable: {r:?}");
     assert!(
         !f.module
             .rt

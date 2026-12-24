@@ -60,7 +60,6 @@ fn legacy_approved_manifest_remains_readable_and_upgradeable() {
     assert_eq!(list["flows"][0]["state"], "enabled");
     let health = common::call(&f, &Caller::Core, "flow.health", json!({})).unwrap();
     assert_eq!(health["flows"][0]["state"], "enabled");
-    assert_eq!(health["tokens"], json!([]));
     let details = common::call(
         &f,
         &Caller::Operator,

@@ -1,0 +1,15 @@
+{
+  "error": {
+    "code": "agent_retired",
+    "detail": {
+      "action": "agent.resolve",
+      "agent_id": "agent_phone_owner",
+      "agent_reference": null,
+      "at_ms": 1777593600000,
+      "merged_into": null,
+      "provider": "entorhinal",
+      "status": "retired"
+    },
+    "message": "flow flow-phone-paused involves a retired agent"
+  }
+}

@@ -62,6 +62,7 @@ mod driver;
 pub mod dry_run_text;
 pub mod error;
 pub mod events;
+pub mod flow_actions;
 mod flow_ops;
 pub mod flow_scope;
 #[cfg(test)]

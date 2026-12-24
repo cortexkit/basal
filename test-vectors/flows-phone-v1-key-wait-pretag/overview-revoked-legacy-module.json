@@ -8,6 +8,7 @@
       "as_of_ms": 1777593600000,
       "flows": [
         {
+          "allowed_actions": [],
           "audience": null,
           "disabled": null,
           "flow_id": "revoked-legacy_0c427ec7aab89ed4",

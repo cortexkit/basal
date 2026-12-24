@@ -295,7 +295,7 @@ Params:
 
 Reply:
 ```json
-{"flow_id":"string","version":"integer","code_hash":"string","card_id":"string|null","attempt":"integer|null","state":"pending|approved|declined","outcome":"card_raised|approved|declined","new":"boolean","warnings":"any","dry_run":"any","install_id?":"string","approval?":{"kind":"card|policy|import|unknown","rule?":"string"}}
+{"flow_id":"string","version":"integer","code_hash":"string","card_id":"string|null","attempt":"integer|null","state":"pending|approved|declined","outcome":"card_raised|approved|declined","new":"boolean","warnings":"any","dry_run":"any","install_id?":"string","note?":"string","approval?":{"kind":"card|policy|import|unknown","rule?":"string"}}
 ```
 `warnings` is an array of warning objects or null if unavailable. `dry_run` is the
 capture summary described under `flow.dry_run`, `{error: string}` if the capture
@@ -308,6 +308,18 @@ another card. `declined` is final for those bytes; a new version can ask again.
 Repeating an approved install, including a superseded version that was never
 revoked, returns `new: false`. A revoked version cannot be reinstalled, and a
 never-approved version older than the approved version cannot raise a card.
+
+`note` is present when the operator removed this flow before and its card is
+waiting: "The operator removed this automation before, so it runs again only if
+they approve this card. Don't install it under another id." The `flow` tool's
+text repeats it. The card itself then carries the fact `Removed before` after the
+version; see the [wire sample](../test-vectors/basal-flow-install-cards-v1.11/).
+A card filed before the removal stays as it was sent.
+
+Installing a version that was already approved before the removal, by a card or
+a policy, still replies `approved` and does not bring the flow back; `note` then
+says "The operator removed this automation, and this version stays removed.
+Install a new version to ask them for it again."
 
 When the daemon's catalog advertises Cingulate's `card-presence/v1`, new Basal
 flow install, package, template and flow decision cards ask the person to
@@ -400,7 +412,9 @@ an install requested under the route identity of an agent's main session (its
 head scope) for that agent, or for a workspace that contains a project it
 currently leads. The policy checks the allowed network hosts. A global
 audience, fixed recipients or secrets always require a
-card grant. Policy approval commits with the version at intake and includes
+card grant. So does a flow that the operator removed with `flow.uninstall`,
+whatever the settings say, until its card is approved. Policy approval commits
+with the version at intake and includes
 `approval: {kind: "policy", rule}`. Neither path reads an approval from prefrontal.
 
 A manifest carrying `params` or `template` is refused with `params_require_package`, naming the field. Those fields belong to [templates](templates.md), registered as packages, rather than ordinary installs. A manifest containing `$self` in any agent field is refused with `self_requires_package`: `$self` is available only in [package manifests](packages.md).
@@ -593,7 +607,14 @@ Params:
 ```json
 {"flow_id":"string","reason?":"string|null"}
 ```
-The operator or owning agent may disable. Absent reason becomes `disabled by request`.
+The operator, a daemon-stamped operator app or the owning agent may disable.
+The route rules and refusals for the operator and the app are those of
+[`flow.overview`](#flowoverview): an unstamped local caller receives
+`operator_carrier_required`. Phones may call this operation. A disable from
+Connected Devices is recorded as `operator:operator`, one from the desktop app
+as `operator:local-direct`; both are the operator's, so the owning agent can't
+undo either. Absent reason becomes `disabled by request`. Disabling a flow the
+operator already disabled returns `changed:false`.
 When an owning agent disables a flow that the persona switch paused, the
 disable becomes the agent's own and survives switching the persona back on.
 
@@ -608,7 +629,7 @@ Params:
 ```json
 {"flow_id":"string"}
 ```
-The operator may enable a flow unless it involves a retired agent. An owning agent may undo its own disable, or a `grant_lost` pause after restoration polling was stopped; it cannot undo an operator or automatic disable. Local callers are refused. A standing retirement returns the typed `agent_retired` refusal, including retirement evidence in `detail`, even to the operator.
+The operator and a daemon-stamped operator app may enable a flow unless it involves a retired agent. Phones may call this operation. An owning agent may undo its own disable, or a `grant_lost` pause after restoration polling was stopped; it cannot undo an operator or automatic disable. An unstamped local caller receives `operator_carrier_required`. Enabling an enabled flow returns `changed:false`. A standing retirement returns the typed `agent_retired` refusal, including retirement evidence in `detail`, even to the operator.
 If the flow's named persona pair is off, enabling is refused with
 `persona_off`, even for the operator and even if the flow has a different
 disable cause. A flow without a named persona is held only when its version
@@ -660,9 +681,9 @@ The reply shape below is validated by `crates/basal-module/tests/list_contract.r
 
 Reply (machine-checked by `list_contract`):
 ```json
-{"as_of":"integer","flows":[{"flow_id":"string","state_epoch":"integer","state":"enabled|disabled|unapproved","approved_version":"integer|null","approval":"approval|null","install_checks":[{"version":"integer","error":"string"}],"install_cards":[{"version":"integer","attempt":"integer|null","state":"pending|approved|declined|expired|rejected|stale","rejected_reason":"string|null","disposition":"string|null"}],"pending_version":"integer|null","disabled":{"by":"operator|owner|auto|core|persona","reason":"string","at":"integer"},"last_run":{"run_id":"string","state":"string","ended_at":"integer","error_kind":"string|null","error":"string|null"},"needs_reconcile":"boolean","grant_losses":[{"flow_id":"string","provider":"string","grant":"string","grant_label":"string","echoable":"boolean","run_id":"string","version":"integer","revision":"integer","state":"polling|stopped","failures":"integer","next_poll_at_ms":"integer","lost_at_ms":"integer"}],"agent_retirement":{"agent_id":"string|null","agent_reference":"string|null","provider":"string","action":"string","at_ms":"integer"}}]}
+{"as_of":"integer","flows":[{"flow_id":"string","state_epoch":"integer","state":"enabled|disabled|unapproved","approved_version":"integer|null","approval":"approval|null","install_checks":[{"version":"integer","error":"string"}],"install_cards":[{"version":"integer","attempt":"integer|null","state":"pending|approved|declined|expired|rejected|stale","rejected_reason":"string|null","disposition":"string|null"}],"pending_version":"integer|null","disabled":{"by":"operator|owner|auto|core|persona","reason":"string","at":"integer"},"last_run":{"run_id":"string","state":"string","ended_at":"integer","error_kind":"string|null","error":"string|null"},"needs_reconcile":"boolean","grant_losses":[{"flow_id":"string","provider":"string","grant":"string","grant_label":"string","echoable":"boolean","run_id":"string","version":"integer","revision":"integer","state":"polling|stopped","failures":"integer","next_poll_at_ms":"integer","lost_at_ms":"integer"}],"agent_retirement":{"agent_id":"string|null","agent_reference":"string|null","provider":"string","action":"string","at_ms":"integer"},"over":"string|null"}]}
 ```
-`disabled` and `last_run` may each be null, but their keys must be present. All times are Unix epoch milliseconds. `pending_version` is the newest undecided installed version (with a card or awaiting policy confirmation), or null; `approved_version` is null until approval. `state` uses the same approval-first computation as `flow.health`. `last_run` is the most recent finished run, not an in-flight run. For a run that did not succeed, `last_run.error_kind` is the run's stored error kind (such as `script`) and `last_run.error` is its error detail flattened to one plain line and cut to 200 characters, ending in `…` when cut; both are null for a successful run. The `flow` tool's `list` text adds the finish time, kind and error line after a failed run's id and leaves successful runs' lines unchanged. `needs_reconcile` is true if any run awaits reconciliation. The disable's actor kind, reason and time are the recorded disable, or null after enabling. `by` is `operator`, `owner` (the owning agent), `auto` (the runtime's loop protection), `core`, or `persona` (the persona switch). A `core` disable may mean core revoked the version, holds no install of that version, or approved a different code hash for it; it may also mean `grant_lost` or `agent_retired`. Losing core's approval also clears the approved version, so the flow lists as `unapproved`; approval of a newer version clears that stop, but does not override an operator or owner stop.
+`over` says why a flow no longer runs, whatever its `state`: `ended` (its owner ended the template instance), `expired`, `revoked` (the instance's approval was revoked) or `removed`; it is null while the flow can run. The `flow` tool's `list` leaves such flows out, in its text and in its structured reply, unless they are asked for in `flow_ids`; its text gives the number of template instances left out. `disabled` and `last_run` may each be null, but their keys must be present. All times are Unix epoch milliseconds. `pending_version` is the newest undecided installed version (with a card or awaiting policy confirmation), or null; `approved_version` is null until approval. `state` uses the same approval-first computation as `flow.health`. `last_run` is the most recent finished run, not an in-flight run. For a run that did not succeed, `last_run.error_kind` is the run's stored error kind (such as `script`) and `last_run.error` is its error detail flattened to one plain line and cut to 200 characters, ending in `…` when cut; both are null for a successful run. The `flow` tool's `list` text adds the finish time, kind and error line after a failed run's id and leaves successful runs' lines unchanged. `needs_reconcile` is true if any run awaits reconciliation. The disable's actor kind, reason and time are the recorded disable, or null after enabling. `by` is `operator`, `owner` (the owning agent), `auto` (the runtime's loop protection), `core`, or `persona` (the persona switch). A `core` disable may mean core revoked the version, holds no install of that version, or approved a different code hash for it; it may also mean `grant_lost` or `agent_retired`. Losing core's approval also clears the approved version, so the flow lists as `unapproved`; approval of a newer version clears that stop, but does not override an operator or owner stop.
 
 Template instance entries additionally contain `template`, `version`, canonical `params` and `expires_at` in Unix milliseconds. Persona and ordinary entries omit those keys. Expired and ended instances remain visible to their owner and the operator. The enable state is independent of ending and expiry; enabling cannot reopen an ended or expired instance.
 
@@ -670,7 +691,7 @@ Template instance entries additionally contain `template`, `version`, canonical 
 
 ## flow.overview
 
-The route must be unscoped and either attested as `reserved:callosum` or `direct` with the daemon's `operator_app` stamp (`operator-app/v1`). That stamp admits recognized release desktop apps and trusted development builds, not federated harnesses (with a `fed-` prefix) or the OpenCode plugin's shared channel (`alfonso` with session `prefrontal` or `prefrontal-core`). An unstamped or excluded local route still lists locally authored flows and can request an install with an unverified-local card, but receives `operator_carrier_required` here. Prefrontal, Occipital and Magic Context use the same code for an unstamped local app, so the desktop can show one "trust this build" notice. Core, agents and other modules receive `not_permitted`. The same admissions and refusals apply to `flow.overview_watch`, `flow.details` and `flow.uninstall`, before parameter decoding.
+The route must be unscoped and either attested as `reserved:callosum` or `direct` with the daemon's `operator_app` stamp (`operator-app/v1`). That stamp admits recognized release desktop apps and trusted development builds, not federated harnesses (with a `fed-` prefix) or the OpenCode plugin's shared channel (`alfonso` with session `prefrontal` or `prefrontal-core`). An unstamped or excluded local route still lists locally authored flows and can request an install with an unverified-local card, but receives `operator_carrier_required` here. Prefrontal, Occipital and Magic Context use the same code for an unstamped local app, so the desktop can show one "trust this build" notice. Core, agents and other modules receive `not_permitted`. The same admissions and refusals apply to `flow.overview_watch`, `flow.details` and `flow.uninstall`, before parameter decoding. `flow.disable` and `flow.enable` admit the same operator and app routes, and also the owning agent; they decode their parameters first.
 
 Params (an object with no other keys, or null for defaults):
 ```json
@@ -703,6 +724,21 @@ reads are integer Unix epoch milliseconds, with `*_at_ms` names
   `auto`, `core`, and `persona`. `persona` means the persona switch disabled
   the flow; the owning agent's own disable remains `owner` while the pair is
   off. A disable can coexist with `removed`.
+- `allowed_actions`: what an app may offer for the row, any of `pause`,
+  `resume` and `uninstall`, in that order. Always present, `[]` when there is
+  nothing to offer. Ignore a word you don't know. A row without the member comes
+  from an older version: offer neither pause nor resume for it. The list
+  describes the row at `as_of_ms`, and the operation still decides:
+
+  | Action | Operation | Listed when |
+  |---|---|---|
+  | `pause` | `flow.disable` | The flow is enabled, has an approved version, and is neither removed, ended nor expired. |
+  | `resume` | `flow.enable` | The flow is disabled, has an approved version, is neither removed, ended nor expired, and the operator's `flow.enable` would enable it: the persona switch doesn't hold it and its agent isn't retired. A copy that moved here from another computer and still waits for approval isn't resumed either. |
+  | `uninstall` | `flow.uninstall` | The flow isn't removed, and it isn't a package copy that another module keeps in place (`managed_by_core`). |
+
+  The list is empty for an archived agent's flows, whose changes are all
+  refused with `agent_archived`. A move in progress doesn't shorten the list:
+  the operations then refuse with the retryable `agent_moving`.
 - `trigger`: one plain line. Intervals render as `every 5 minutes`, cron as
   `cron */5 * * * *, Europe/Madrid` (UTC when no zone is given), one-shot
   template times as `at 2026-10-24 09:00:00 UTC`, and events as
@@ -803,14 +839,15 @@ and finished-run changes. Approving a new package or template version can
 change a copy's name or icon without changing its running version. The watch
 also wakes when core starts, updates or clears a temporary install hold
 (for example, because [catalog status is stale](#packagecatalog_status)),
-or when a live run starts or stops needing operator reconciliation of an
-unknown call outcome. No timer reads the store while nothing changes. Watches
-with the same params share their evaluations: there is at most one per 3 seconds
-for each distinct set of params, however many watches there are, and each watch
-gets at most one frame per 3 seconds. A change inside the window is retained
-until its end. A watch opened within 3 seconds of an evaluation starts with that
-state, and gets any later change like the others. A watch whose client reads
-slowly skips the states in between and gets the newest one. Reads of Entorhinal and
+when a live run starts or stops needing operator reconciliation of an
+unknown call outcome, or when an agent is archived or brought back. No timer
+reads the store while nothing changes. Watches with the same params share their
+evaluations: there is at most one per 3 seconds for each distinct set of params,
+however many watches there are, and each watch gets at most one frame per 3
+seconds. A change inside the window is retained until its end. A watch opened
+within 3 seconds of an evaluation starts with that state, and gets any later
+change like the others. A watch whose client reads slowly skips the states in
+between and gets the newest one. Reads of Entorhinal and
 prefrontal happen outside write transactions. A change only in Entorhinal's
 membership or workspace names, or in prefrontal's agent names, appears on
 the next basal change or on reconnect, not through a separate registry watch.
@@ -969,7 +1006,8 @@ queued event receipts so they cannot replay even after a reinstall. New
 notices are not admitted. `flow.enable` returns `flow_removed` for an
 operator-uninstalled flow. Core-removed packages and owner-ended templates
 retain their existing independent enable switch; enabling them never reopens
-their removed instance. A new installed version remains removed until normal approval commits;
+their removed instance. A new installed version remains removed until its card is
+approved, and no install policy can approve it instead;
 approval clears removal and the uninstall's disable, but not a pre-existing
 operator pause whose reason was preserved. Like an operator disable, uninstall
 takes over owner/runtime pauses. Reapproving or reinstalling the
@@ -1000,6 +1038,9 @@ Basal enqueues `failing` once when that streak reaches three, then `recovered`
 on the first succeeded run after that alert was enqueued. Recovery re-arms the
 latch; successes before three produce no notice. The independent rate breaker
 enqueues `auto_disabled` and still raises its operator re-enable decision card.
+When the flow is enabled another way, uninstalled, or paused by the operator,
+basal closes that card as `stale` and withdraws it. The owner's own pause doesn't
+replace an automatic stop, so the card then stays open.
 The run finish (or rate disable), episode latch and notice enqueue commit in
 one transaction. Episodes use a persistent, per-flow increasing integer;
 auto-disable gets its own episode without clearing an outstanding failing latch.

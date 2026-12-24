@@ -4,6 +4,10 @@
       "as_of_ms": 1777593600001,
       "flows": [
         {
+          "allowed_actions": [
+            "pause",
+            "uninstall"
+          ],
           "audience": {
             "kind": "global"
           },
@@ -27,6 +31,10 @@
           }
         },
         {
+          "allowed_actions": [
+            "pause",
+            "uninstall"
+          ],
           "audience": null,
           "disabled": null,
           "expires_at_ms": 1777597200000,
@@ -68,13 +76,17 @@
       "removed_count": 0,
       "removed_next_cursor": null
     },
-    "digest": "671cb1a0a58f7b44bda0960cc5ddc67074a830d70054126c51443a4d7abf5030",
+    "digest": "88fbe6ea37c9a02d5f2c78802acdeea312dae4de1c5da6c791e9dbfb3d7d6852",
     "frame": "snapshot"
   },
   "changedRead": {
     "as_of_ms": 1777593600001,
     "flows": [
       {
+        "allowed_actions": [
+          "pause",
+          "uninstall"
+        ],
         "audience": {
           "kind": "global"
         },
@@ -98,6 +110,10 @@
         }
       },
       {
+        "allowed_actions": [
+          "pause",
+          "uninstall"
+        ],
         "audience": null,
         "disabled": null,
         "expires_at_ms": 1777597200000,
@@ -147,6 +163,10 @@
     "as_of_ms": 1777593600000,
     "flows": [
       {
+        "allowed_actions": [
+          "pause",
+          "uninstall"
+        ],
         "audience": {
           "kind": "global"
         },
@@ -170,6 +190,10 @@
         }
       },
       {
+        "allowed_actions": [
+          "pause",
+          "uninstall"
+        ],
         "audience": null,
         "disabled": null,
         "expires_at_ms": 1777597200000,
@@ -222,6 +246,10 @@
       "as_of_ms": 1777593600000,
       "flows": [
         {
+          "allowed_actions": [
+            "pause",
+            "uninstall"
+          ],
           "audience": {
             "kind": "global"
           },
@@ -245,6 +273,10 @@
           }
         },
         {
+          "allowed_actions": [
+            "pause",
+            "uninstall"
+          ],
           "audience": null,
           "disabled": null,
           "expires_at_ms": 1777597200000,
@@ -286,7 +318,7 @@
       "removed_count": 0,
       "removed_next_cursor": null
     },
-    "digest": "bf42c4d1005dbd11520ae1da9443b615e2d42b8af9715c0fc4b803fa5e1e4b09",
+    "digest": "62fa28fc5af03911485b3410ff5e719e758d8d5adf70d9fdaf581607e8c4d512",
     "frame": "snapshot"
   }
 }

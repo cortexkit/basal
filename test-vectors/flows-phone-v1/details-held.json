@@ -1,4 +1,7 @@
 {
+  "allowed_actions": [
+    "pause"
+  ],
   "audience": null,
   "disabled": null,
   "flow_id": "flow-phone-held",

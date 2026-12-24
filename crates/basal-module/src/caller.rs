@@ -73,8 +73,8 @@ pub enum Caller {
     /// A daemon-stamped operator app on an eligible local route (see
     /// [`caller_for_route`]). It keeps every right a local caller has, and
     /// gains only `flow.overview` (and its watch), `flow.details`, `flow.templates`,
-    /// `flow.uninstall` and `flow.persona.switch`. Every other operator-only
-    /// op refuses it as local.
+    /// `flow.disable`, `flow.enable`, `flow.uninstall` and
+    /// `flow.persona.switch`. Every other operator-only op refuses it as local.
     OperatorApp,
     /// Core itself, on its own route (not under an agent's scope).
     Core,

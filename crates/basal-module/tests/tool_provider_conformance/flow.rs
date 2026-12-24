@@ -1143,14 +1143,36 @@ async fn flow_list_hides_ended_remind_at_instances() {
     );
     let agent_ops = management(&subject, &live, &stamp()).await;
     let management = response(&agent_ops, json!({"method":"flow.list","params":{}})).await;
-    assert_eq!(list["structuredContent"], management["result"]);
-    assert_eq!(list["structuredContent"], before["structuredContent"]);
-    assert!(
-        management["result"]["flows"]
+    let over = |reply: &Value| -> Vec<(String, Value)> {
+        reply["flows"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|row| row["flow_id"] == ended_id)
+            .map(|row| {
+                (
+                    row["flow_id"].as_str().unwrap().to_owned(),
+                    row["over"].clone(),
+                )
+            })
+            .collect()
+    };
+    let running = [
+        ("head-flow".to_owned(), Value::Null),
+        (pending_id.to_owned(), Value::Null),
+    ];
+    assert_eq!(over(&list["structuredContent"]), running);
+    let all = over(&management["result"]);
+    assert_eq!(all.len(), 3);
+    assert!(all.contains(&(ended_id.to_owned(), json!("ended"))));
+    let by_id = call(&route, json!({"action":"list","flow_ids":[ended_id]})).await;
+    assert_eq!(
+        over(&by_id["structuredContent"]),
+        [(ended_id.to_owned(), json!("ended"))]
+    );
+    let by_id = by_id["content"][0]["text"].as_str().unwrap();
+    assert!(
+        by_id.starts_with(&format!("{ended_id}: over (ended);")),
+        "{by_id}"
     );
 
     call(&route, json!({"action":"disable","flow_id":pending_id})).await;
@@ -1191,6 +1213,18 @@ async fn flow_list_hides_ended_remind_at_instances() {
         .set(pending["structuredContent"]["expires_at"].as_i64().unwrap());
     let list = call(&route, json!({"action":"list"})).await;
     assert_eq!(flows(&list), "3 ended template instances not shown.");
+    assert_eq!(list["structuredContent"]["flows"], json!([]));
+    let management = response(&agent_ops, json!({"method":"flow.list","params":{}})).await;
+    let mut all = over(&management["result"]);
+    all.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut expected = vec![
+        ("head-flow".to_owned(), json!("removed")),
+        (ended_id.to_owned(), json!("ended")),
+        (pending_id.to_owned(), json!("expired")),
+        (revoked_id.to_owned(), json!("revoked")),
+    ];
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(all, expected);
 
     drop(live);
     subject.join_stopped().await;
