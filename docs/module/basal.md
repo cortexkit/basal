@@ -34,7 +34,7 @@ Say it in the chat with your Fonso. These come ready-made. Name the project or t
 
 You approve each of these once. After that, every Fonso can use it for itself without asking again. It ends by itself when its job is done or its time is up, after a year at the latest. A new version of one needs your approval again.
 
-The ones for GitHub need a GitHub key under **Sign-ins & keys**. The repository must belong to one of the Fonso's projects, or to its GitHub bot. It works better with a GitHub bot: without one, the Fonso writes on GitHub under your name, and the automation also reports its own comments to it.
+The ones for GitHub need a GitHub key under **Sign-ins & keys**. The repository must belong to one of the Fonso's projects, or to its GitHub bot. The regular news checks this when it starts, and the Fonso hears at once if nothing will come. It works better with a GitHub bot: without one, the Fonso writes on GitHub under your name, and the automation also reports its own comments to it.
 
 ### Ask for something of your own
 

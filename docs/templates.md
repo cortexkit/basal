@@ -31,7 +31,7 @@ registered and approved, the agent creates an instance:
 ```json
 {
   "template": "github-repo-events",
-  "version": 5,
+  "version": 6,
   "params": { "repo": "owner/name" },
   "expires_in": "365d"
 }
@@ -40,7 +40,10 @@ registered and approved, the agent creates an instance:
 `repo` is an exact `owner/name` string of at most 200 UTF-8 bytes, matched
 case-insensitively. The repository must belong to one of the creating
 agent's projects, or be bound to its GitHub bot; otherwise Plexus refuses event
-body fetches with `event_not_visible`.
+body fetches with `event_not_visible`. When the instance is created, it asks
+Plexus once (`github_read` action `github.repository.coverage`) and wakes the
+agent if no notices will come for the repository, with the reason. A refusal of
+that question is ignored, and the watch stays live either way.
 
 The watch uses Plexus v2 issue, pull request and release notices. It wakes the
 agent for newly opened issues and pull requests and comments by people. Pushes,

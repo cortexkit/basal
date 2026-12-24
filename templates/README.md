@@ -167,8 +167,11 @@ when available, except for excerpts containing only a hidden marker.
 The repository must belong to one of the creating agent's projects, or be bound
 to its GitHub bot. Otherwise Plexus refuses event body fetches with
 `event_not_visible`.
-The watch reads only event bodies; it does not write to GitHub. It stays live
-until expiry or until the agent ends it.
+When the instance is created, it asks Plexus through `github_read` whether
+notices for the repository reach the agent, and wakes the agent with the reason
+if they won't. A refused question is ignored. After that the watch reads only
+event bodies. It does not write to GitHub. It stays live until expiry or until
+the agent ends it.
 
 Example values: `{"repo":"owner/project"}`.
 

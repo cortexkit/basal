@@ -8,6 +8,7 @@ const MAX_COMMENT_AUTHOR_BYTES = 128;
 const MAX_COMMENT_EXCERPT_BYTES = 280;
 // Leave room in KV for six links, their excerpts and observation history.
 const MAX_COMMENT_URL_JSON_BYTES = 4096;
+const MAX_REASON_BYTES = 128;
 
 function bytes(text) {
   return text.replace(/[\u0080-\u07ff]|[\ud800-\udbff][\udc00-\udfff]|[\u0800-\uffff]/g,
@@ -112,14 +113,17 @@ function commentTimestamp(text) {
   if (Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 19) === text.slice(0, 19)) return ms;
 }
 
-function render(repo, kind, number, action, history, summary) {
+function render(repo, kind, number, action, state, history, summary) {
   const labels = new Map([['issue', 'Issue'], ['pull_request', 'PR'], ['release', 'Release']]);
   const label = labels.get(kind) ?? sanitize(kind);
   const subject = `${repo} ${label} #${sanitize(number)}`;
   // Known actions have fixed words; unknown GitHub actions render as updates.
   const words = new Map([['opened', 'opened'], ['created', 'new comment'], ['edited', 'edit'],
     ['closed', 'closed'], ['reopened', 'reopened']]);
-  const word = words.get(action) ?? 'update';
+  // Plexus can report closing as a plain update that only its state reveals.
+  const nowClosed = state === 'closed' && (kind === 'issue' || kind === 'pull_request') &&
+    (action === 'closed' || !words.has(action)) ? ', now closed' : '';
+  const word = words.get(action) ?? `update${nowClosed}`;
   let prefix;
   if (history.count === 1) {
     prefix = `- ${subject} ${word} observed at ${utcHHMM(history.times[0])}. `;
@@ -127,7 +131,7 @@ function render(repo, kind, number, action, history, summary) {
     const times = history.times.map(utcHHMM);
     if (history.count > 6) times.push(`${history.count - 6} more`);
     const last = times.pop();
-    prefix = `- ${subject} updated at ${times.join(', ')} and ${last}: `;
+    prefix = `- ${subject} updated at ${times.join(', ')} and ${last}${nowClosed}: `;
   }
   const comments = history.comments ?? [];
   let suffix = '';
@@ -161,6 +165,43 @@ async function save(memory) {
     delete memory.items[oldest];
   }
   await kv.set('github-events', memory);
+}
+
+// Ask once, at creation, whether notices for the repository can reach this
+// agent. A misspelled name would otherwise wait for events that never come.
+async function checkCoverage() {
+  let answer;
+  try {
+    answer = await ops.call('plexus', 'github_read', {
+      action: 'github.repository.coverage', repository: params.repo,
+    });
+  } catch {
+    return;
+  }
+  // Only a clear "not covered" is worth a message. An older Plexus doesn't know
+  // the action, and a refusal says nothing about the repository.
+  if (answer?.error || answer?.result?.covered !== false) return;
+  const repo = sanitize(params.repo);
+  const reason = short(sanitize(answer.result.reason).trim() || 'unknown', MAX_REASON_BYTES);
+  const never = `No notices will come for ${repo}`;
+  const notYet = `No notices come for ${repo} yet`;
+  const texts = new Map([
+    ['not_your_project', `${never}. It's in none of your projects, and your GitHub bot isn't connected to it. Check the name. If it's wrong, end this automation and start it with the right one.`],
+    ['several_projects', `${never}. It belongs to more than one project on this computer, so no Fonso gets its notices.`],
+    ['repository_not_readable', `${never}. The GitHub sign-in on this computer can't read it.`],
+    ['no_github_sign_in', `${notYet}, because this computer has no GitHub sign-in. They start by themselves once there is one, so leave this automation running.`],
+    ['not_watched_yet', `${notYet}, because Service Connections isn't watching it at the moment. They start by themselves when it does, so leave this automation running.`],
+  ]);
+  const text = texts.get(reason) ??
+    `${never} as things stand: Service Connections doesn't cover it (${reason}).`;
+  const waiting = reason === 'no_github_sign_in' || reason === 'not_watched_yet';
+  const title = `No notices for ${repo}${waiting ? ' yet' : ''}`;
+  await sink.digest(self.agent_id, boundedDigest(title, text, { repo, reason }, {}, []), 'wake');
+}
+
+if (trigger?.kind === 'created') {
+  await checkCoverage();
+  return;
 }
 
 const event = trigger?.event;
@@ -239,7 +280,7 @@ const fields = { repo, kind, number, event_key: eventKey, state: state ?? null,
   observation_times: history.times, overflow: Math.max(0, history.count - 6) };
 const links = [{ kind: 'url', url: body.url }];
 for (const comment of history.comments ?? []) links.push({ kind: 'url', url: comment.comment_url });
-const item = boundedDigest(sanitize(`${repo} ${kind} #${number}`), render(repo, kind, number, body.action, history, summary),
+const item = boundedDigest(sanitize(`${repo} ${kind} #${number}`), render(repo, kind, number, body.action, state, history, summary),
   fields, { summary }, links);
 await sink.digest(self.agent_id, item, isNew || humanComment ? 'wake' : 'piggyback', { replace_key: key });
 memory.items[key] = history;
