@@ -498,20 +498,13 @@ impl Module {
     }
 
     pub(super) fn op_uninstall(&self, caller: &Caller, params: Value) -> OpResult {
-        operator(caller, "flow.uninstall")?;
+        let actor = operator_actor(caller, "flow.uninstall")?;
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Params {
             flow_id: String,
         }
         let p: Params = serde_json::from_value(params).map_err(invalid_params)?;
-        // The desktop app uninstalls as `operator:local-direct`, matching
-        // core's actor label for it, not as `operator`.
-        let actor = match caller {
-            Caller::Operator => basal_core::Actor::Operator("operator".into()),
-            Caller::OperatorApp => basal_core::Actor::Operator("local-direct".into()),
-            _ => unreachable!("admitted by operator() above"),
-        };
         self.refuse_moving_flow(&p.flow_id)?;
         let changed = self
             .rt
@@ -593,6 +586,20 @@ pub(super) fn operator(caller: &Caller, method: &str) -> Result<(), OpError> {
         )),
         _ => Err(OpError::not_permitted(method, caller)),
     }
+}
+
+/// The actor recorded for a change to a flow that [`operator`] admits. The
+/// desktop app acts as `operator:local-direct`, matching core's actor label
+/// for it, not as `operator:operator`.
+pub(super) fn operator_actor(caller: &Caller, method: &str) -> Result<Actor, OpError> {
+    operator(caller, method)?;
+    Ok(Actor::Operator(
+        match caller {
+            Caller::OperatorApp => "local-direct",
+            _ => "operator",
+        }
+        .into(),
+    ))
 }
 
 fn decode<T: serde::de::DeserializeOwned + Default>(params: Value) -> Result<T, OpError> {

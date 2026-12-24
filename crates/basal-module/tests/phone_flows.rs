@@ -861,6 +861,63 @@ fn phone_ops_refuse_every_non_operator_and_invalid_params() {
 }
 
 #[test]
+fn phone_pause_and_resume_admit_the_callers_that_uninstall_admits() {
+    let f = setup("phone-pause-admission");
+    seed(&f, "flow-pause", None, OWNER);
+    let params = json!({"flow_id":"flow-pause"});
+    let code = |caller: &Caller, method: &str| {
+        f.module
+            .handle(caller, method, params.clone())
+            .unwrap_err()
+            .code
+    };
+    for caller in [
+        Caller::Local,
+        Caller::Core,
+        agent(OTHER),
+        Caller::Module {
+            module_id: "broca".into(),
+        },
+        Caller::Other("synthetic".into()),
+    ] {
+        let refused = code(&caller, "flow.uninstall");
+        assert_eq!(code(&caller, "flow.disable"), refused, "{caller:?}");
+        assert_eq!(code(&caller, "flow.enable"), refused, "{caller:?}");
+    }
+    assert_eq!(
+        code(&Caller::Local, "flow.disable"),
+        "operator_carrier_required"
+    );
+
+    for (caller, by) in [
+        (Caller::Operator, "operator:operator"),
+        (Caller::OperatorApp, "operator:local-direct"),
+    ] {
+        let call = |method: &str| f.module.handle(&caller, method, params.clone()).unwrap();
+        for changed in [true, false] {
+            assert_eq!(
+                call("flow.disable"),
+                json!({"flow_id":"flow-pause","state":"disabled","changed":changed})
+            );
+        }
+        let flow = f.module.rt.flow("flow-pause").unwrap().unwrap();
+        assert_eq!(flow.disabled_by.as_deref(), Some(by));
+        assert_eq!(
+            op(&f, "flow.details", params.clone())["disabled"],
+            json!({"by":"operator","reason":"disabled by request"})
+        );
+        // It counts as the operator's pause, whichever app made it.
+        assert_eq!(code(&agent(OWNER), "flow.enable"), "not_permitted");
+        for changed in [true, false] {
+            assert_eq!(
+                call("flow.enable"),
+                json!({"flow_id":"flow-pause","state":"enabled","changed":changed})
+            );
+        }
+    }
+}
+
+#[test]
 fn phone_templates_admits_core_with_operator_reply() {
     let f = setup("phone-templates-core");
     let mut package = manifest("synthetic-package", None);
@@ -1927,6 +1984,60 @@ fn catalog_vectors() -> BTreeMap<String, Value> {
     ])
 }
 
+/// Pausing and resuming, each done twice, from a phone and from the desktop
+/// app, and the refusals an app can get.
+fn pause_vectors() -> BTreeMap<String, Value> {
+    let mut values = BTreeMap::new();
+    let f = setup("phone-vectors-pause");
+    let flow = json!({"flow_id":"flow-phone-paused"});
+    seed(&f, "flow-phone-paused", None, OWNER);
+    for (caller, from) in [
+        (Caller::Operator, "phone"),
+        (Caller::OperatorApp, "desktop"),
+    ] {
+        let call = |method: &str| f.module.handle(&caller, method, flow.clone()).unwrap();
+        for (method, name) in [("flow.disable", "pause"), ("flow.enable", "resume")] {
+            values.insert(format!("{name}-{from}.json"), call(method));
+            values.insert(format!("{name}-{from}-repeat.json"), call(method));
+            if name == "pause" {
+                values.insert(format!("details-paused-{from}.json"), call("flow.details"));
+            }
+        }
+    }
+    for (method, name) in [("flow.disable", "pause"), ("flow.enable", "resume")] {
+        values.insert(
+            format!("refusal-{name}-operator-carrier-required.json"),
+            refusal(&f, &Caller::Local, method, flow.clone()),
+        );
+    }
+    f.module
+        .rt
+        .observe_agent_identity(OWNER, basal_host::identity_watch::AgentIdentity::Retired)
+        .unwrap();
+    values.insert(
+        "refusal-resume-agent-retired.json".into(),
+        refusal(&f, &Caller::OperatorApp, "flow.enable", flow),
+    );
+
+    let f = setup("phone-vectors-pause-persona");
+    let copy = register_persona(&f, None)(OWNER);
+    op(
+        &f,
+        "flow.persona.switch",
+        json!({"package":"phone-persona","persona_id":"docs","on":false}),
+    );
+    values.insert(
+        "refusal-resume-persona-off.json".into(),
+        refusal(
+            &f,
+            &Caller::OperatorApp,
+            "flow.enable",
+            json!({"flow_id":copy}),
+        ),
+    );
+    values
+}
+
 fn vectors() -> BTreeMap<String, Value> {
     let f = setup("phone-vectors");
     seed(
@@ -2048,6 +2159,7 @@ fn vectors() -> BTreeMap<String, Value> {
             json!({"flow_id":"flow-phone-owned","runs":51}),
         ),
     );
+    values.extend(pause_vectors());
     values.extend(held_vectors());
     values.extend(persona_vectors());
     values.extend(persona_title_vectors());
@@ -2311,8 +2423,6 @@ fn phone_operator_app_is_refused_other_operator_only_ops() {
             json!({"run_id":"r","position":0,"resolution":"cancel"}),
         ),
         ("flow.drain", Value::Null),
-        ("flow.disable", json!({"flow_id":"flow-refuse"})),
-        ("flow.enable", json!({"flow_id":"flow-refuse"})),
         ("flow.display", json!({"flow_id":"flow-refuse"})),
         ("flow.audience", json!({"flow_id":"flow-refuse"})),
         (

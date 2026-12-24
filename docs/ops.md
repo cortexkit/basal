@@ -593,7 +593,14 @@ Params:
 ```json
 {"flow_id":"string","reason?":"string|null"}
 ```
-The operator or owning agent may disable. Absent reason becomes `disabled by request`.
+The operator, a daemon-stamped operator app or the owning agent may disable.
+The route rules and refusals for the operator and the app are those of
+[`flow.overview`](#flowoverview): an unstamped local caller receives
+`operator_carrier_required`. Phones may call this operation. A disable from
+Connected Devices is recorded as `operator:operator`, one from the desktop app
+as `operator:local-direct`; both are the operator's, so the owning agent can't
+undo either. Absent reason becomes `disabled by request`. Disabling a flow the
+operator already disabled returns `changed:false`.
 When an owning agent disables a flow that the persona switch paused, the
 disable becomes the agent's own and survives switching the persona back on.
 
@@ -608,7 +615,7 @@ Params:
 ```json
 {"flow_id":"string"}
 ```
-The operator may enable a flow unless it involves a retired agent. An owning agent may undo its own disable, or a `grant_lost` pause after restoration polling was stopped; it cannot undo an operator or automatic disable. Local callers are refused. A standing retirement returns the typed `agent_retired` refusal, including retirement evidence in `detail`, even to the operator.
+The operator and a daemon-stamped operator app may enable a flow unless it involves a retired agent. Phones may call this operation. An owning agent may undo its own disable, or a `grant_lost` pause after restoration polling was stopped; it cannot undo an operator or automatic disable. An unstamped local caller receives `operator_carrier_required`. Enabling an enabled flow returns `changed:false`. A standing retirement returns the typed `agent_retired` refusal, including retirement evidence in `detail`, even to the operator.
 If the flow's named persona pair is off, enabling is refused with
 `persona_off`, even for the operator and even if the flow has a different
 disable cause. A flow without a named persona is held only when its version
@@ -670,7 +677,7 @@ Template instance entries additionally contain `template`, `version`, canonical 
 
 ## flow.overview
 
-The route must be unscoped and either attested as `reserved:callosum` or `direct` with the daemon's `operator_app` stamp (`operator-app/v1`). That stamp admits recognized release desktop apps and trusted development builds, not federated harnesses (with a `fed-` prefix) or the OpenCode plugin's shared channel (`alfonso` with session `prefrontal` or `prefrontal-core`). An unstamped or excluded local route still lists locally authored flows and can request an install with an unverified-local card, but receives `operator_carrier_required` here. Prefrontal, Occipital and Magic Context use the same code for an unstamped local app, so the desktop can show one "trust this build" notice. Core, agents and other modules receive `not_permitted`. The same admissions and refusals apply to `flow.overview_watch`, `flow.details` and `flow.uninstall`, before parameter decoding.
+The route must be unscoped and either attested as `reserved:callosum` or `direct` with the daemon's `operator_app` stamp (`operator-app/v1`). That stamp admits recognized release desktop apps and trusted development builds, not federated harnesses (with a `fed-` prefix) or the OpenCode plugin's shared channel (`alfonso` with session `prefrontal` or `prefrontal-core`). An unstamped or excluded local route still lists locally authored flows and can request an install with an unverified-local card, but receives `operator_carrier_required` here. Prefrontal, Occipital and Magic Context use the same code for an unstamped local app, so the desktop can show one "trust this build" notice. Core, agents and other modules receive `not_permitted`. The same admissions and refusals apply to `flow.overview_watch`, `flow.details` and `flow.uninstall`, before parameter decoding. `flow.disable` and `flow.enable` admit the same operator and app routes, and also the owning agent; they decode their parameters first.
 
 Params (an object with no other keys, or null for defaults):
 ```json

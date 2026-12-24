@@ -31,6 +31,24 @@ BASAL_WRITE_VECTORS=1 RUST_TEST_THREADS=1 cargo test --locked -p basal-module --
 
 Run the same command without `BASAL_WRITE_VECTORS=1` to check for drift.
 
+## Pause and resume
+
+Pausing is `flow.disable {"flow_id":...}` and resuming is `flow.enable
+{"flow_id":...}`; the apps send no `reason`. The `phone` files are answers to
+Connected Devices, the `desktop` files to the stamped desktop app. The answers
+are the same for both.
+
+| File | What it shows |
+| --- | --- |
+| `pause-phone.json`, `pause-desktop.json` | The flow was running and is now paused: `changed: true`. |
+| `pause-phone-repeat.json`, `pause-desktop-repeat.json` | The same request again: `changed: false`. |
+| `resume-phone.json`, `resume-desktop.json` | The flow was paused and now runs again: `changed: true`. |
+| `resume-phone-repeat.json`, `resume-desktop-repeat.json` | The same request again: `changed: false`. |
+| `details-paused-phone.json`, `details-paused-desktop.json` | `flow.details` while paused from there. Both show `disabled.by: "operator"`. |
+| `refusal-resume-persona-off.json` | The persona switch holds the flow: `persona_off`. |
+| `refusal-resume-agent-retired.json` | The flow's agent is retired: `agent_retired`, with the evidence in `detail`. |
+| `refusal-pause-operator-carrier-required.json`, `refusal-resume-operator-carrier-required.json` | A local caller without the daemon's stamp. |
+
 ## Persona switch
 
 `overview-persona-off.json` is the result of `flow.overview {}` after an

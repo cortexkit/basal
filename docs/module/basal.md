@@ -52,7 +52,8 @@ No card is needed when an automation sends its results only to the Fonso that ma
 
 In the sidebar of the Alfonso app, open **Flows**. On the iPhone, tap the menu button at the top left, then **Flows**. Pick an automation to see what it may do and how its last runs went.
 
-- **Pause:** ask the Fonso that owns it, "Pause the automation that watches my releases." It stays off until the Fonso turns it on again.
+- **Pause:** press **Pause**. It stops at once, even in the middle of a run, and stays off until you press **Resume**. Its Fonso can't turn it on again. You can also ask the Fonso that owns it, "Pause the automation that watches my releases." Then the Fonso can turn it on again too.
+- **Resume:** press **Resume**. It runs again from its next time on. It doesn't make up for what it missed while it was paused.
 - **Remove:** press **Uninstall** in its details, and once more to confirm. It stops for good, and its history stays for a while. An automation that belongs to a Fonso's persona or to an ability has no **Uninstall** there. It goes when you turn that off.
 
 ## Features
@@ -102,7 +103,7 @@ Automations has no commands of its own. To check it, run `ck doctor` in a termin
 
 **An automation keeps failing.** After three failed runs in a row, its Fonso gets a message, and another one when it works again. Open the automation under **Flows** to see what went wrong, or ask the Fonso to look into it.
 
-**An automation was paused without you.** That happens to one that runs far too often. Its Fonso gets a message, and you get a card to turn it on again. Find out first why it ran so often.
+**An automation was paused without you.** That happens to one that runs far too often. Its Fonso gets a message, and you get a card to turn it on again. You can also press **Resume** under **Flows**. Find out first why it ran so often.
 
 **A card asks whether something happened.** The connection broke while the automation changed something. Look at the place in question first, for example on GitHub. Then choose:
 
