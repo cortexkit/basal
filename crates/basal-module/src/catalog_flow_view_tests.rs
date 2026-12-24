@@ -33,6 +33,7 @@ const REMIND_AT_FLOW: &str =
     include_str!("../../../test-vectors/catalog-flow-view-v1/packages/flow-remind-at/flow.json");
 const FLOW_VIEW_VECTOR_DIRECTORY: &str = "catalog-flow-view-v1";
 const PRESENT_VECTOR_DIRECTORY: &str = "catalog-flow-view-v1.1";
+const KEEPER_VECTOR_DIRECTORY: &str = "catalog-flow-view-v1.2";
 
 #[derive(Clone)]
 struct InstallCatalogConsent {
@@ -110,7 +111,7 @@ fn magic_context_catalog() -> Vec<Value> {
         "display_name":"Magic Context",
         "events":[{
             "name":"memory_keeper_list", "version":1,
-            "description":"a daily memory review"
+            "summary":"Magic Context's daily list of memory keeper decisions"
         }],
         "roles":[{"role":"management_surface","operations":[{
             "name":"events_get", "kind":"query",
@@ -270,7 +271,7 @@ fn catalog_flow_view_keeper_v2_full_object_and_real_handler_samples() {
         initial["flows"][0]["flow"]["can_change"],
         json!(["Nothing"])
     );
-    flow_vector("keeper-v1-initial.json", &initial);
+    flow_vector_for(KEEPER_VECTOR_DIRECTORY, "keeper-v1-initial.json", &initial);
 
     fixture.generation(1, vec![v1]);
     fixture.apply().unwrap();
@@ -286,7 +287,7 @@ fn catalog_flow_view_keeper_v2_full_object_and_real_handler_samples() {
         "title":"Magic Context memory keeper list",
         "purpose":"Wakes an Alfonso when its project's daily memory review is ready.",
         "explanation":"Suggested changes, changes the Alfonso can undo, and memories that still need a decision. A new copy replaces any undelivered list for the same project and day.",
-        "runs":"When Magic Context sends a daily memory review",
+        "runs":"When Magic Context's daily list of memory keeper decisions",
         "can_read":["Magic Context: Read an event body."],
         "can_change":["Nothing"],
         "extra":[{"label":"Notifies","value":"Wakes this Fonso"}],
@@ -303,7 +304,7 @@ fn catalog_flow_view_keeper_v2_full_object_and_real_handler_samples() {
         "keeper v2 code hash: {}",
         changed["card_facts"][KEEPER]["code_hash"].as_str().unwrap()
     );
-    flow_vector("keeper-v2-changed.json", &changed);
+    flow_vector_for(KEEPER_VECTOR_DIRECTORY, "keeper-v2-changed.json", &changed);
 }
 
 #[test]
@@ -328,7 +329,7 @@ fn catalog_flow_view_keeper_current_package() {
             "title":"Magic Context memory keeper list",
             "purpose":"Wakes a Fonso when its project's daily memory review is ready.",
             "explanation":"Suggested changes, changes the Fonso can undo, and memories that still need a decision. A new copy replaces any undelivered list for the same project and day.",
-            "runs":"When Magic Context sends a daily memory review",
+            "runs":"When Magic Context's daily list of memory keeper decisions",
             "can_read":["Magic Context: Read an event body."],
             "can_change":["Nothing"],
             "extra":[{"label":"Notifies","value":"Wakes this Fonso"}],

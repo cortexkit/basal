@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::BTreeSet;
 
-const DIRECTORY: &str = "catalog-flow-update-access-v1";
+const DIRECTORY: &str = "catalog-flow-update-access-v1.1";
 const SCRIPT: &str = "return null;";
 const ROOTS_SAMPLE: &str = "roots.json";
 #[cfg(not(windows))]

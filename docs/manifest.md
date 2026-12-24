@@ -366,6 +366,10 @@ and only queries may retry.
 - Both `events` and `schedule` may be present. Each admits runs independently for the same flow, and runs still execute one at a time. A schedule is a plain backstop: it fires on its interval or cron even when events arrived; events do not postpone it. A combined trigger cannot use `schedule.at`, because the one-shot fire ends the instance; intake refuses it with `trigger_combined_at`. Neither part present is refused with `trigger_kinds`.
 - Templates may add `"on_create": true` alongside `events` or `schedule` to start one run when an instance is created or reopened. Omission or `false` starts no creation run. The key is refused outside templates with `trigger_on_create_requires_template`, and alone it does not satisfy `trigger_kinds`. See [creation runs](templates.md#creation-runs) for the script payload and admission rules.
 
+The **Runs** text on install cards and compact reviews uses the catalog's
+`summary` for each event's exact module, name and version. If that declaration
+has no summary, it shows the module and event names instead.
+
 `match` has at most **8** keys. Keys are header names: **1–64 bytes** of
 `a-z`, `0-9`, or `_`, and must appear in that event version's catalog `headers`
 declaration. An unknown key (including when headers are absent or empty) is
