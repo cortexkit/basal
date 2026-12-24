@@ -833,6 +833,53 @@ fn create_temp(dir: RawFd, name: &OsStr, c: &CString, mode: libc::mode_t) -> std
     }
 }
 
+/// Makes the contents of `file` durable. On macOS, `sync_all` asks the drive itself
+/// to write out its cache (`F_FULLFSYNC`), which network shares refuse. There, a
+/// plain `fsync` is all the system offers.
+#[cfg(unix)]
+fn sync_contents(file: &File) -> std::io::Result<()> {
+    let synced = file.sync_all();
+    if cfg!(target_os = "macos") {
+        or_plain_fsync(synced, || {
+            // SAFETY: the descriptor is open for as long as `file` is borrowed.
+            match unsafe { libc::fsync(file.as_raw_fd()) } {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        })
+    } else {
+        synced
+    }
+}
+
+/// `fsync` instead of `synced` if that failed only because the file system doesn't
+/// know the request.
+#[cfg(unix)]
+fn or_plain_fsync(
+    synced: std::io::Result<()>,
+    fsync: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    match synced.as_ref().err().and_then(std::io::Error::raw_os_error) {
+        Some(libc::ENOTSUP | libc::EINVAL) => fsync(),
+        _ => synced,
+    }
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn only_an_unknown_full_sync_falls_back_to_a_plain_one() {
+    let failed = |code| Err(std::io::Error::from_raw_os_error(code));
+    for unknown in [libc::ENOTSUP, libc::EINVAL] {
+        assert!(or_plain_fsync(failed(unknown), || Ok(())).is_ok());
+        // The plain one can fail too, and then the write must.
+        let error = or_plain_fsync(failed(unknown), || failed(libc::ENOSPC)).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+    }
+    let error = or_plain_fsync(failed(libc::EIO), || panic!("a real failure")).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::EIO));
+    assert!(or_plain_fsync(Ok(()), || panic!("already synced")).is_ok());
+}
+
 /// `fs.write`: replaces the whole file with `text`, atomically. The text
 /// goes to a new temporary file in the same directory, which is flushed to
 /// disk and then renamed over the target, so a reader sees the old file or
@@ -915,7 +962,7 @@ pub fn write_step(
     }
     let written = file
         .write_all(text.as_bytes())
-        .and_then(|()| file.sync_all());
+        .and_then(|()| sync_contents(&file));
     drop(file);
     if written.is_ok() && !step.begin() {
         if unlink_regular(dirfd, &temp_name).is_ok() {
