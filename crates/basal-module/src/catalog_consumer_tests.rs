@@ -18,6 +18,9 @@ use crate::module::{Hosts, ModuleConfig};
 use crate::pool::{PoolConfig, Spawn};
 use crate::process::{SpawnError, WorkerLaunch, WorkerProcess};
 
+#[path = "../tests/common/pinned_cards.rs"]
+mod pinned_cards;
+
 #[path = "catalog_asks_tests.rs"]
 mod asks;
 #[path = "catalog_copy_card_tests.rs"]

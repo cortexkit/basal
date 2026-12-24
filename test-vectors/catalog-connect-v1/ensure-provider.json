@@ -83,13 +83,6 @@
             "statement_b64url": "eyJjb25uZWN0Ijp7ImNvbm5lY3RfcmVmIjoiMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJuYW1lIjoib3BlbmFpIiwicHJvdmlkZXIiOiJvcGVuYWkifSwiZHVyYXRpb25zIjpbInZlcnNpb24iXSwiZmxvdyI6eyJjb2RlX2hhc2giOiIzOWMzYTQxYjg2NWZiMjE2MWFmODU1YTg1ZWZlMjM5MTk5ODc4NGRjZWI1NTFlMjM4Mjk5NjM0MTgxYjBjY2M5IiwiZmxvd19pZCI6ImV4YW1wbGUtLWZsb3ctd2F0Y2hfZmEwYzk5ZGY4MDhkMzA4OCIsImluc3RhbGxfaWQiOiI8aW5zdGFsbF9pZD4iLCJ2ZXJzaW9uIjoxfSwibWVtYmVyX2lkIjoiZmVkLWNvbXB1dGVyOjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDExIiwicmVxdWVzdF9leHBpcmVzX2F0X21zIjoxMjAwMDAsInJlcXVlc3RfaWQiOiI8cmVxdWVzdF9pZD4iLCJ1c2UiOnsiaG9zdCI6ImFwaS5vcGVuYWkuY29tIiwibG9jYXRpb24iOiJhdXRob3JpemF0aW9uX2JlYXJlciIsIm1ldGhvZHMiOlsiR0VUIl0sInBhdGhfcHJlZml4IjoiL2FwcHMifSwidiI6ImNrLXNlY3JldC1mbG93LWNvbm5lY3Qtc3RhdGVtZW50L3YxIn0"
           }
         ],
-        "token_usage": {
-          "cache_read": 0,
-          "cache_write": 0,
-          "fresh_input": 0,
-          "output": 0,
-          "window": "1d"
-        },
         "version": 1,
         "warnings": []
       },

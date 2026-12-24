@@ -566,7 +566,6 @@ fn check_install_vectors(wire: Wire, directory: &str, presence: bool) -> Value {
         vectors,
         &["flow-secrets.json", "package-register.json"],
         &[],
-        false,
     );
     package
 }
@@ -593,16 +592,18 @@ fn compare_vectors_with_additional<const N: usize>(
     vectors: [(&str, Value); N],
     additional: &[&str],
 ) {
-    let write = std::env::var("BASAL_WRITE_VECTORS").as_deref() == Ok("1");
-    compare_vectors_inner(directory, vectors, &[], additional, write);
+    compare_vectors_inner(directory, vectors, &[], additional);
 }
 
+/// Compares with samples pinned under their Git tags, which are never
+/// rewritten. `token_usage` is removed from the pinned sample before comparing
+/// (`without_token_usage` also checks today's request omits it), and
+/// `SHA256SUMS` is checked against the pinned files' unchanged bytes.
 fn compare_vectors_inner<const N: usize>(
     directory: &str,
     vectors: [(&str, Value); N],
     historical: &[&str],
     additional: &[&str],
-    write: bool,
 ) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../test-vectors")
@@ -610,16 +611,18 @@ fn compare_vectors_inner<const N: usize>(
     let mut checksums = String::new();
     for (name, request) in vectors {
         let path = dir.join(name);
-        let bytes = if historical.contains(&name) {
-            std::fs::read(&path)
-                .unwrap_or_else(|error| panic!("read historical {}: {error}", path.display()))
-        } else {
-            let bytes =
-                format!("{}\n", serde_json::to_string_pretty(&request).unwrap()).into_bytes();
-            write_or_check(&path, &bytes, write);
-            bytes
-        };
-        writeln!(&mut checksums, "{:x}  {name}", Sha256::digest(bytes)).unwrap();
+        let pinned = std::fs::read(&path)
+            .unwrap_or_else(|error| panic!("read pinned {}: {error}", path.display()));
+        writeln!(&mut checksums, "{:x}  {name}", Sha256::digest(&pinned)).unwrap();
+        if !historical.contains(&name) {
+            let pinned_json = serde_json::from_slice(&pinned).unwrap();
+            let (pinned_json, current) = common::pinned_cards::without_token_usage(
+                pinned_json,
+                request,
+                "/params/flow_install",
+            );
+            assert_eq!(pinned_json, current, "{directory}/{name}");
+        }
     }
     for &name in additional {
         let path = dir.join(name);
@@ -627,7 +630,8 @@ fn compare_vectors_inner<const N: usize>(
             .unwrap_or_else(|error| panic!("read additional {}: {error}", path.display()));
         writeln!(&mut checksums, "{:x}  {name}", Sha256::digest(bytes)).unwrap();
     }
-    write_or_check(&dir.join("SHA256SUMS"), checksums.as_bytes(), write);
+    let pinned_sums = std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
+    assert_eq!(pinned_sums, checksums, "{directory}/SHA256SUMS");
 }
 
 fn write_or_check(path: &Path, bytes: &[u8], write: bool) {

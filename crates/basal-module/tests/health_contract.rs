@@ -82,6 +82,10 @@ fn health(f: &Fixture, caller: &Caller, params: Value) -> Value {
 }
 
 fn decode(raw: &Value) -> Reply {
+    assert!(
+        raw.get("tokens").is_none(),
+        "flow.health still carries the retired tokens list"
+    );
     serde_json::from_value(raw.clone())
         .unwrap_or_else(|e| panic!("core cannot decode: {e}\n{raw:#}"))
 }

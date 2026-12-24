@@ -1858,7 +1858,6 @@ impl InstallFiler {
             deferred_digest_agents: &[],
             warnings: &warnings,
             dry_run_summary: &fields["dry_run_summary"],
-            token_usage: &json!({"window":"1d","fresh_input":0,"cache_write":0,"output":0,"cache_read":0}),
             dry_run_text: Some(&dry_run_text),
             secrets: &secrets,
         };
@@ -3027,8 +3026,6 @@ impl Module {
                 "bound": pool.bound.iter().map(|(f, n)| json!({"flow_id": f, "idle": n})).collect::<Vec<_>>(),
             },
             "metrics": self.metrics.to_json(),
-            // Compatibility only; coordinate removing `tokens` from the health reply with prefrontal and operator clients.
-            "tokens": [],
             "active_activations": self.engine.active_count(),
         }))
     }

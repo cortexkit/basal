@@ -159,9 +159,6 @@ pub fn fields(input: &CardInput<'_>) -> Value {
         "claims": m.claims.iter().map(|c| json!({ "agent": c.agent, "source_kind": c.source_kind })).collect::<Vec<_>>(),
         "ops": ops,
         "facts": m.facts.as_ref().map(|f| json!({ "targets": f.targets, "private_text": f.text })),
-        // Compatibility only; `core_consent::request_for` reads both fields for prefrontal's install card.
-        "token_cap": null,
-        "token_window": null,
         "model_cost_usd": m.model_cost_usd.as_ref().map(|cap| json!({"per_run":cap.per_run,"usd":cap.usd,"window":cap.window})),
         // The built-in lines, as approved: roots as written (`~` is the
         // user's home) and each host with the methods it is approved for.

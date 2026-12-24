@@ -379,11 +379,13 @@ fn assert_files_sample(text: &str) {
     );
     assert_eq!(reply.unwrap()["outcome"], "card_raised", "{case}");
 
-    assert_eq!(
-        filed.to_string(),
-        expected.to_string(),
-        "{case}: filing body"
-    );
+    assert_filing_matches_sample(&filed, expected, &format!("{case}: filing body"));
+}
+
+fn assert_filing_matches_sample(filed: &Value, expected: &Value, label: &str) {
+    let (pinned, current) =
+        common::pinned_cards::without_token_usage(expected.clone(), filed.clone(), "/flow_install");
+    assert_eq!(pinned.to_string(), current.to_string(), "{label}");
 }
 
 macro_rules! filing_test {
@@ -469,7 +471,7 @@ fn fleet_home_statement_with_grant_filing_reaches_approvals() {
         reply.unwrap_err(),
         "consent_refused: Cingulate refused the install card: elicitation_invalid_request"
     );
-    assert_eq!(filed.to_string(), expected.to_string());
+    assert_filing_matches_sample(&filed, expected, "fleet home refusal filing");
 }
 
 #[test]
