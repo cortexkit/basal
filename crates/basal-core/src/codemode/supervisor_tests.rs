@@ -864,6 +864,49 @@ fn shutdown_refuses_to_start_a_new_driver() {
         CoreError::Invalid("codemode supervisor is stopped".into()).to_string()
     );
 }
+
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let until = Instant::now() + TIMEOUT;
+    while !done() {
+        assert!(Instant::now() < until, "{what}");
+        thread::yield_now();
+    }
+}
+
+/// The scope of a run can fail to open before or after its worker is ready.
+/// The worker must be ended in both cases.
+#[test]
+fn a_worker_whose_run_never_starts_is_ended() {
+    let killed = |f: &Fixture| *f.host.events.lock().unwrap() == ["kill"];
+
+    let ready = Fixture::new();
+    let starting = ready.supervisor.start_worker("r");
+    wait_until("the starter did not finish", || {
+        ready.supervisor.0.drivers.lock().unwrap().threads[0].is_finished()
+    });
+    assert!(ready.source.0.lock().unwrap().is_none(), "no worker taken");
+    drop(starting);
+    assert!(killed(&ready), "a ready worker outlived its run");
+
+    let late = Fixture::new();
+    // Holding the source keeps the starter waiting for its worker.
+    let source = late.source.0.lock().unwrap();
+    drop(late.supervisor.start_worker("r"));
+    drop(source);
+    // Shutdown returns only once the starter has handed over or ended it.
+    late.supervisor.shutdown().unwrap();
+    assert!(killed(&late), "a late worker outlived its run");
+}
+
+#[test]
+fn a_stopped_supervisor_asks_for_no_worker() {
+    let f = Fixture::new();
+    f.supervisor.shutdown().unwrap();
+    drop(f.supervisor.start_worker("r"));
+    assert!(f.supervisor.0.drivers.lock().unwrap().threads.is_empty());
+    assert!(f.source.0.lock().unwrap().is_some());
+}
+
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.cleanup(false);

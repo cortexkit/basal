@@ -1187,15 +1187,58 @@ fn a_slow_withdrawal_does_not_hold_up_another() {
     rig.core.release();
 }
 
+fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(std::time::Instant::now() < until, "{what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The one worker this rig started is gone and holds no place in the pool. It
+/// starts alongside the scope, so it may outlive the reply for a moment.
+fn wait_worker_ended(rig: &Rig) {
+    let pool = &rig.fixture.module.codemode_pool;
+    wait_for(
+        "the worker of a program that never started lives on",
+        || {
+            let workers = pool.handouts();
+            workers.len() == 1 && workers[0].end_reason.is_some() && pool.stats().live == 0
+        },
+    );
+}
+
 #[test]
-fn core_scope_shapes_and_stamp_mismatch_prevent_worker_start() {
+fn the_worker_is_asked_for_before_core_answers_the_scope_open() {
+    let rig = rig("worker-alongside-open", false);
+    let (entered, at_open) = mpsc::channel();
+    let (resume, parked) = mpsc::channel();
+    *rig.core.parked_open.lock().unwrap() = Some(ParkedOpen {
+        id: basal_module::codemode::run_id("agent", "alongside"),
+        entered,
+        resume: parked,
+    });
+    let pool = &rig.fixture.module.codemode_pool;
+    let reply = std::thread::scope(|threads| {
+        let program =
+            threads.spawn(|| call(&rig, "alongside", "return 42;", Duration::from_secs(180)));
+        at_open.recv_timeout(Duration::from_secs(15)).unwrap();
+        wait_for("no worker was asked for while the scope opened", || {
+            pool.handouts().len() == 1
+        });
+        resume.send(()).unwrap();
+        program.join().unwrap()
+    });
+    assert_eq!(reply["structuredContent"]["value"], json!(42), "{reply}");
+    assert_eq!(pool.handouts().len(), 1, "the program ran on that worker");
+}
+
+#[test]
+fn core_scope_shapes_and_stamp_mismatch_end_the_worker_without_a_program() {
     let rig = rig("tool-scope-mismatch", false);
     *rig.core.mismatch.lock().unwrap() = true;
     let result = call(&rig, "mismatch", "return 1;", Duration::from_secs(10));
-    assert!(
-        rig.fixture.module.codemode_pool.handouts().is_empty(),
-        "a mismatched stamp started a worker"
-    );
+    wait_worker_ended(&rig);
     assert_eq!(result["structuredContent"]["status"], "failed");
     assert_eq!(
         result["structuredContent"]["error"]["code"],
@@ -1371,7 +1414,7 @@ fn a_scope_naming_neither_an_agent_nor_a_worker_is_refused_before_core_is_asked(
 }
 
 #[test]
-fn refused_open_preserves_core_code_and_detail_without_worker() {
+fn refused_open_preserves_core_code_and_detail_and_ends_the_worker() {
     for (code, detail) in [
         ("not_granted", None),
         ("expiry_too_far", Some(json!({"ceiling_ms":2_700_000}))),
@@ -1393,10 +1436,7 @@ fn refused_open_preserves_core_code_and_detail_without_worker() {
             },
         });
         let result = call(&rig, code, "return 1;", Duration::from_secs(10));
-        assert!(
-            rig.fixture.module.codemode_pool.handouts().is_empty(),
-            "a refused open started a worker"
-        );
+        wait_worker_ended(&rig);
         assert_eq!(result["structuredContent"]["status"], code);
         assert_eq!(result["structuredContent"]["error"]["code"], code);
         assert_eq!(
