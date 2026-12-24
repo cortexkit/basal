@@ -4,7 +4,7 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
@@ -45,6 +45,8 @@ def member_name(target, binary):
 
 
 NOTICE_NAME = "THIRD-PARTY-NOTICES.md"
+# The app that commons' macos-module-app step makes of the macOS ck-basal.
+MACOS_APP = "CortexKit.app"
 
 
 def notice_bytes(directory, binary):
@@ -72,15 +74,48 @@ def checksum(archive):
     return f"{digest.hexdigest()}  {archive.name}\n".encode("ascii")
 
 
-def archive_member(archive, target, binary, notices=None):
-    expected = member_name(target, binary)
-    entries = archive.infolist()
-    if sorted(entry.filename for entry in entries) != sorted((expected, NOTICE_NAME)):
-        raise ValueError(f"{archive.filename}: expected only {expected} and {NOTICE_NAME} at the ZIP root")
+def is_app(target, binary, macos_app):
+    return macos_app and target.startswith("darwin-") and binary == "ck-basal"
+
+
+def app_files():
+    """Every file of a notarized app, all of which must be there."""
+    contents = f"{MACOS_APP}/Contents"
+    return (
+        f"{contents}/MacOS/ck-basal",
+        f"{contents}/Resources/{NOTICE_NAME}",
+        f"{contents}/Resources/CortexKit.icns",
+        f"{contents}/Info.plist",
+        f"{contents}/_CodeSignature/CodeResources",
+        # Apple's notarization ticket.
+        f"{contents}/CodeResources",
+    )
+
+
+def check_app_files(archive):
+    files = app_files()
+    folders = {f"{parent}/" for name in files for parent in PurePosixPath(name).parents if parent.name}
+    entries = [entry for entry in archive.infolist() if entry.filename not in folders]
+    names = sorted(entry.filename for entry in entries)
+    if names != sorted(files):
+        raise ValueError(f"{archive.filename}: expected exactly the files {sorted(files)}, found {names}")
+    for entry in entries:
+        if not entry.file_size or stat.S_IFMT(entry.external_attr >> 16) not in (0, stat.S_IFREG):
+            raise ValueError(f"{archive.filename}: {entry.filename} must be a nonempty regular file")
+
+
+def archive_member(archive, target, binary, notices=None, macos_app=False):
+    if is_app(target, binary, macos_app):
+        check_app_files(archive)
+        expected, notice_name = app_files()[:2]
+    else:
+        expected, notice_name = member_name(target, binary), NOTICE_NAME
+        if sorted(entry.filename for entry in archive.infolist()) != sorted((expected, NOTICE_NAME)):
+            raise ValueError(f"{archive.filename}: expected only {expected} and {NOTICE_NAME} at the ZIP root")
     executable = archive.getinfo(expected)
     if not executable.file_size:
         raise ValueError(f"{archive.filename}: {expected} is empty")
-    notice = archive.getinfo(NOTICE_NAME)
+    notice = archive.getinfo(notice_name)
     if not notice.file_size or stat.S_IFMT(notice.external_attr >> 16) not in (0, stat.S_IFREG):
         raise ValueError(f"{archive.filename}: {NOTICE_NAME} must be a nonempty regular file")
     if notices is not None and (notice.file_size != len(notices) or archive.read(notice) != notices):
@@ -252,20 +287,37 @@ def check_build_paths(executable, checkout):
         raise ValueError(f"{executable}: build machine paths found: " + "; ".join(found))
 
 
+def unpack_app(archive, scratch):
+    """Unpack the whole app, because its program's signature covers the other files too."""
+    app = scratch / f"ckdev-{MACOS_APP}"
+    for name in app_files():
+        path = app / PurePosixPath(name).relative_to(MACOS_APP)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with archive.open(name) as source, path.open("xb") as destination:
+            shutil.copyfileobj(source, destination)
+    return app / "Contents" / "MacOS" / "ck-basal"
+
+
 def verify_target(args):
     validate_revision(args.revision)
-    with tempfile.TemporaryDirectory() as scratch:
+    # macOS can take minutes to let a new app in $TMPDIR start, but not in /tmp.
+    folder = "/tmp" if is_app(args.target, "ck-basal", args.macos_app) else None
+    with tempfile.TemporaryDirectory(dir=folder) as scratch:
         executables = {}
         for binary in BINARIES:
             path = archive_path(args.directory, args.target, binary)
             with ZipFile(path) as archive:
-                member = archive_member(archive, args.target, binary, notice_bytes(args.notices, binary))
+                member = archive_member(archive, args.target, binary, notice_bytes(args.notices, binary), args.macos_app)
                 # Run the archived bytes side by side, with the same suffix
                 # relationship as the installed names, but under ckdev- names
                 # to distinguish verification from a running installation.
-                executable = Path(scratch) / f"ckdev-{member.filename.removeprefix('ck-')}"
-                with archive.open(member) as source, executable.open("xb") as destination:
-                    shutil.copyfileobj(source, destination)
+                executable = Path(scratch) / f"ckdev-{member_name(args.target, binary).removeprefix('ck-')}"
+                if is_app(args.target, binary, args.macos_app):
+                    # An installed app is also started through a link beside the worker.
+                    executable.symlink_to(unpack_app(archive, Path(scratch)))
+                else:
+                    with archive.open(member) as source, executable.open("xb") as destination:
+                        shutil.copyfileobj(source, destination)
                 check_build_paths(executable, CHECKOUT)
                 if args.target.startswith("linux-"):
                     verify_glibc(executable, path)
@@ -327,7 +379,7 @@ def assemble(args):
             if sidecar.read_bytes() != checksum(path):
                 raise ValueError(f"{sidecar}: checksum does not match the ZIP")
             with ZipFile(path) as archive:
-                archive_member(archive, target, binary)
+                archive_member(archive, target, binary, macos_app=args.macos_app)
                 if archive.testzip() is not None:
                     raise ValueError(f"{path}: ZIP integrity check failed")
             # All targets are verified even when Windows is not yet released.
@@ -381,6 +433,7 @@ def main():
     verification.add_argument("version")
     verification.add_argument("revision")
     verification.add_argument("notices", type=Path, help="directory containing one notices file per binary subdirectory")
+    verification.add_argument("--macos-app", action="store_true", help=f"the darwin ck-basal must be inside {MACOS_APP}")
     glibc = commands.add_parser("check-glibc")
     glibc.add_argument("binaries", nargs="+", type=Path)
     windows_crt = commands.add_parser("check-windows-crt")
@@ -391,6 +444,7 @@ def main():
     assembly.add_argument("revision")
     assembly.add_argument("--dry-run", action="store_true")
     assembly.add_argument("--publish-windows", action="store_true")
+    assembly.add_argument("--macos-app", action="store_true", help=f"the darwin ck-basal must be inside {MACOS_APP}")
     commands.add_parser("check-floor")
     args = parser.parse_args()
     try:

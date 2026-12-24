@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# Sign, pack and notarize the macOS programs that ship as plain files. When
+# ck-basal ships inside CortexKit.app, the release workflow names only
+# ck-basal-worker here, and a shared step makes the app.
+#
 # Sign before packaging; the release workflow checksums only the final ZIPs.
 set -euo pipefail
 
@@ -6,7 +10,7 @@ script_dir=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=script/signing.sh
 . "$script_dir/../signing.sh"
 
-source_dir="${1:?usage: $0 <source-dir> <asset-dir> <darwin-target> <notices-dir>}"
+source_dir="${1:?usage: $0 <source-dir> <asset-dir> <darwin-target> <notices-dir> <program>...}"
 asset_dir="${2:?asset directory is required}"
 target="${3:?darwin target is required}"
 notices_dir="${4:?notices directory is required}"
@@ -14,6 +18,14 @@ case "$target" in
     darwin-arm64) ;;
     *) echo "only darwin-arm64 can be signed for release, got: $target" >&2; exit 1 ;;
 esac
+shift 4
+(( $# > 0 )) || { echo "name the programs to sign: ck-basal, ck-basal-worker" >&2; exit 1; }
+for binary in "$@"; do
+    case "$binary" in
+        ck-basal|ck-basal-worker) ;;
+        *) echo "unknown release program: $binary" >&2; exit 1 ;;
+    esac
+done
 
 : "${APP_STORE_CONNECT_API_KEY_PATH:?App Store Connect API key path is required}"
 : "${APP_STORE_CONNECT_API_KEY_ID:?App Store Connect API key ID is required}"
@@ -29,7 +41,7 @@ if [[ -z "$identity" || "$identity" == *$'\n'* ]]; then
     exit 1
 fi
 
-for binary in ck-basal ck-basal-worker; do
+for binary in "$@"; do
     codesign --force --options runtime --timestamp --sign "$identity" --identifier "$binary" "$source_dir/$binary"
     verify_hardened "$source_dir/$binary" "$binary"
     python "$script_dir/assets.py" pack "$source_dir" "$asset_dir" "$target" "$binary" "$notices_dir"

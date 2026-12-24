@@ -6,6 +6,11 @@ on:
   # A manual run rehearses the same build, signing and verification without
   # writing to GitHub Releases, even when the core floor is not set yet.
   workflow_dispatch:
+    inputs:
+      macos_app:
+        description: Ship the macOS ck-basal inside CortexKit.app, whatever BASAL_MACOS_APP says
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -22,6 +27,10 @@ env:
   # Windows, and the verify job below requires those runs to have passed on
   # the tagged commit.
   BASAL_PUBLISH_WINDOWS: 'true'
+  # true ships the macOS ck-basal inside CortexKit.app instead of as a plain
+  # program. An older core can't install an app, so BASAL_REQUIRES_CORE must
+  # name a core that can before a release turns this on.
+  BASAL_MACOS_APP: false
 
 jobs:
   verify:
@@ -34,6 +43,7 @@ jobs:
     outputs:
       revision: ${{ steps.source.outputs.revision }}
       version: ${{ steps.source.outputs.version }}
+      macos_app: ${{ inputs.macos_app || env.BASAL_MACOS_APP == 'true' }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -119,6 +129,7 @@ jobs:
       RELEASE_TARGET: ${{ matrix.target }}
       RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
       RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+      RELEASE_MACOS_APP: ${{ needs.verify.outputs.macos_app }}
       LINUX_RUST_TARGET: ${{ startsWith(matrix.target, 'linux-') && matrix.rust_target || '' }}
       RELEASE_DIR: ${{ startsWith(matrix.target, 'linux-') && format('target/{0}/release', matrix.rust_target) || 'target/release' }}
       RELEASE_NOTICES: target/release-notices
@@ -187,7 +198,7 @@ jobs:
       # Use the active build toolchain and Cargo defaults. The glibc suffix
       # lets the action identify which startup code Zig links into Linux builds.
       - name: Generate ck-basal third-party notices
-        uses: &third-party-notices cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0
+        uses: &third-party-notices cortexkit/commons/.github/actions/third-party-notices@5db5f8b186f6927203b2654dcbf17cdd814d1a7e
         with:
           manifest-paths: crates/basal-module/Cargo.toml
           target: ${{ env.NOTICES_RUST_TARGET }}
@@ -227,7 +238,10 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
           rm -f "$CERTIFICATE_PATH"
 
-      - name: Sign, package and notarize both macOS archives
+      # With the app, ck-basal is signed and packed by the step after this one.
+      # Both steps read the App Store Connect key from the file written here,
+      # and "Remove signing credentials" deletes it even if one of them fails.
+      - name: Sign, package and notarize the plain macOS programs
         if: runner.os == 'macOS'
         env:
           APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
@@ -239,7 +253,25 @@ jobs:
           umask 077
           printf '%s' "$APP_STORE_CONNECT_API_KEY" > "$APP_STORE_CONNECT_API_KEY_PATH"
           unset APP_STORE_CONNECT_API_KEY
-          bash script/release/macos-sign-notarize.sh target/release target/release-assets "$RELEASE_TARGET" "$RELEASE_NOTICES"
+          programs=(ck-basal ck-basal-worker)
+          if [[ "$RELEASE_MACOS_APP" == true ]]; then
+            programs=(ck-basal-worker)
+          fi
+          bash script/release/macos-sign-notarize.sh target/release target/release-assets "$RELEASE_TARGET" "$RELEASE_NOTICES" "${programs[@]}"
+
+      - name: Sign, package and notarize ck-basal as an app
+        id: app
+        if: runner.os == 'macOS' && env.RELEASE_MACOS_APP == 'true'
+        uses: &macos-module-app cortexkit/commons/.github/actions/macos-module-app@5db5f8b186f6927203b2654dcbf17cdd814d1a7e
+        with:
+          module-id: basal
+          program: target/release/ck-basal
+          version: ${{ env.RELEASE_VERSION }}
+          notices: ${{ env.RELEASE_NOTICES }}/ck-basal/THIRD-PARTY-NOTICES.md
+          output: target/macos-app
+          api-key-path: ${{ runner.temp }}/notary-key.p8
+          api-key-id: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          api-issuer-id: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
 
       - name: Remove signing credentials
         if: always() && runner.os == 'macOS'
@@ -249,6 +281,26 @@ jobs:
           if [[ -f "$keychain" ]]; then
             security delete-keychain "$keychain"
           fi
+
+      # Only the ZIP and its checksum belong in the release. The unpacked app
+      # that the step also leaves stays behind.
+      - name: Put the app's ZIP beside the worker's
+        if: runner.os == 'macOS' && env.RELEASE_MACOS_APP == 'true'
+        env:
+          APP_ARCHIVE: ${{ steps.app.outputs.archive }}
+          APP_CHECKSUM: ${{ steps.app.outputs.checksum }}
+        run: mv "$APP_ARCHIVE" "$APP_CHECKSUM" target/release-assets/
+
+      - name: Check the app in the finished ZIP
+        if: runner.os == 'macOS' && env.RELEASE_MACOS_APP == 'true'
+        uses: *macos-module-app
+        with:
+          mode: check
+          module-id: basal
+          archive: target/release-assets/ck-basal-${{ matrix.target }}.zip
+          version: ${{ env.RELEASE_VERSION }}
+          notices: ${{ env.RELEASE_NOTICES }}/ck-basal/THIRD-PARTY-NOTICES.md
+          team-id: 5R5846NBPW
 
       - name: Package Linux and Windows archives
         if: runner.os != 'macOS'
@@ -280,7 +332,12 @@ jobs:
           archive: target/release-assets/ck-basal-worker-${{ matrix.target }}.zip
 
       - name: Verify packaged binaries (including Windows CRT imports) and checksum final ZIPs
-        run: python script/release/assets.py verify-target target/release-assets "$RELEASE_TARGET" "$RELEASE_VERSION" "$RELEASE_REVISION" "$RELEASE_NOTICES"
+        run: |
+          flags=()
+          if [[ "$RELEASE_MACOS_APP" == true ]]; then
+            flags+=(--macos-app)
+          fi
+          python script/release/assets.py verify-target target/release-assets "$RELEASE_TARGET" "$RELEASE_VERSION" "$RELEASE_REVISION" "$RELEASE_NOTICES" "${flags[@]}"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -309,6 +366,7 @@ jobs:
         shell: bash
         env:
           RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
+          RELEASE_MACOS_APP: ${{ needs.verify.outputs.macos_app }}
         run: |
           flags=()
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
@@ -316,6 +374,9 @@ jobs:
           fi
           if [[ "$BASAL_PUBLISH_WINDOWS" == true ]]; then
             flags+=(--publish-windows)
+          fi
+          if [[ "$RELEASE_MACOS_APP" == true ]]; then
+            flags+=(--macos-app)
           fi
           python3 script/release/assets.py assemble built-assets release-assets "$RELEASE_REVISION" "${flags[@]}"
 
