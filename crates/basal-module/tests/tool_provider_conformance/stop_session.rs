@@ -336,8 +336,12 @@ async fn stop_session_refuses_unbound_routes_and_call_keys() {
 }
 
 /// Runs a program that waits for a tool, cuts its request with `cut`, and
-/// returns the run's stored status and error code.
-async fn cut_request(name: &str, cut: impl AsyncFnOnce(&Route, u64)) -> (String, Option<String>) {
+/// returns the run's stored status and error code. `cut` answers whether the
+/// provider ends by itself after that.
+async fn cut_request(
+    name: &str,
+    cut: impl AsyncFnOnce(&Route, u64) -> bool,
+) -> (String, Option<String>) {
     let root = common::scratch(name);
     let subject = Subject {
         foreground: Some(Duration::from_secs(25)),
@@ -355,7 +359,7 @@ async fn cut_request(name: &str, cut: impl AsyncFnOnce(&Route, u64)) -> (String,
         .send(route.channel, program("cut", None, &code))
         .await;
     bounded("tool action entry", live.core.action_entered.notified()).await;
-    cut(&route, corr).await;
+    let provider_ends = cut(&route, corr).await;
     // Either the answer to the cut request or the end of the connection.
     bounded("the end of the request", reply.recv()).await;
     let read = || {
@@ -378,10 +382,13 @@ async fn cut_request(name: &str, cut: impl AsyncFnOnce(&Route, u64)) -> (String,
     .expect("the program never ended");
     *live.core.action_gate.lock().unwrap() = Some(true);
     live.core.action_changed.notify_all();
-    // How the provider ends depends on `cut`, so only wait for it: Windows can't
-    // delete the folder while the store in it is open.
+    // Windows can't delete the folder while the store in it is open. A provider
+    // that is shutting down must finish: an abort would end the wait for its
+    // shutdown, not the shutdown itself.
     let provider = live.provider.take().unwrap();
-    provider.abort();
+    if !provider_ends {
+        provider.abort();
+    }
     let _ = bounded("the end of the provider", provider).await;
     drop(live);
     subject.join_stopped().await;
@@ -412,6 +419,7 @@ async fn a_restart_in_the_first_seconds_of_a_call_interrupts_its_program() {
         )
         .await;
         send_control(route, FrameType::Goodbye, json!({})).await;
+        true
     })
     .await;
     assert_eq!(
@@ -429,6 +437,7 @@ async fn a_caller_that_cancels_its_request_cancels_the_program() {
         )
         .await
         .unwrap();
+        false
     })
     .await;
     assert_eq!(stored, ("cancelled".into(), None));
