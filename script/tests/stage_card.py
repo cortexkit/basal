@@ -4,11 +4,15 @@ import json
 from contextlib import closing
 import os
 from pathlib import Path
+import plistlib
 import shlex
+import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
+from zipfile import ZipFile
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "stage.sh"
@@ -102,6 +106,125 @@ nm() { :; }
 ''')
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(contaminated + ' still carries 1 debug-map entries', result.stderr)
+
+
+class StagePackageChecks(unittest.TestCase):
+    APP_PROGRAM = "CortexKit.app/Contents/MacOS/ck-basal"
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        for name in ("packages", "control", "scratch"):
+            (self.root / name).mkdir()
+
+    def package(self, binary, files):
+        archive = self.root / "packages" / f"{binary}-darwin-arm64.zip"
+        with ZipFile(archive, "w") as zipped:
+            for name, path in files.items():
+                zipped.write(path, name)
+        digest = subprocess.check_output(["shasum", "-a", "256", archive.name], cwd=archive.parent)
+        archive.with_suffix(".zip.sha256").write_bytes(digest)
+
+    def text_program(self, binary, text):
+        path = self.root / f"{binary}.built"
+        path.write_text(text)
+        path.chmod(0o755)
+        return path
+
+    def stage_packages(self, sign=False):
+        section = SOURCE.split("# ---------------------------------------------------------------- build\n")[1]
+        section = section.split('[ -z "$(git -C "$ROOT" status --porcelain --untracked-files=all)" ]')[0]
+        if sign:
+            section += SOURCE.split("# ---------------------------------------------------------------- sign\n")[1].split(
+                "# ---------------------------------------------------------------- dev names\n")[0]
+        code = '''set -eu
+ROOT=$1
+PACKAGES=$2/packages
+CONTROL_DIR=$2/control
+SCRATCH=$2/scratch
+SHA=''' + SHA + '''
+PUSHED=fixture
+BINARIES="ck-basal ck-basal-worker"
+. "$ROOT/script/signing.sh"
+say() { printf '%s\\n' "$*"; }
+die() { echo "$*" >&2; exit 1; }
+''' + section
+        return subprocess.run(["/bin/sh", "-c", code, str(SCRIPT), str(SCRIPT.parents[1]), str(self.root)],
+                              text=True, capture_output=True, check=False)
+
+    def test_the_bare_programs_come_out_of_old_and_new_packages(self):
+        basal = self.text_program("ck-basal", f"module {SHA}\n")
+        worker = self.text_program("ck-basal-worker", f"worker {SHA}\n")
+        other = self.text_program("other", "facts\n")
+        self.package("ck-basal-worker", {"ck-basal-worker": worker, "THIRD-PARTY-NOTICES.md": other})
+        for form, files in (
+            ("plain", {"ck-basal": basal, "THIRD-PARTY-NOTICES.md": other}),
+            ("app", {"CortexKit.app/Contents/Info.plist": other, self.APP_PROGRAM: basal,
+                     "CortexKit.app/Contents/Resources/THIRD-PARTY-NOTICES.md": other}),
+        ):
+            with self.subTest(form=form):
+                shutil.rmtree(self.root / "control/packages", ignore_errors=True)
+                self.package("ck-basal", files)
+                result = self.stage_packages()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                built = self.root / "control/packages"
+                self.assertEqual({p.name: p.read_text() for p in built.iterdir()},
+                                 {"ck-basal": basal.read_text(), "ck-basal-worker": worker.read_text()})
+                self.assertTrue(os.access(built / "ck-basal", os.X_OK))
+
+    def test_a_package_without_exactly_one_program_of_this_commit_is_refused(self):
+        basal = self.text_program("ck-basal", f"module {SHA}\n")
+        stale = self.text_program("stale", "module of another commit\n")
+        for files, reason in (
+            ({"Other.app/Contents/MacOS/ck-basal": basal}, "does not hold exactly one ck-basal"),
+            ({"ck-basal": basal, self.APP_PROGRAM: basal}, "does not hold exactly one ck-basal"),
+            ({self.APP_PROGRAM: stale}, "was not built from " + SHA),
+        ):
+            with self.subTest(files=list(files), reason=reason):
+                shutil.rmtree(self.root / "control/packages", ignore_errors=True)
+                self.package("ck-basal", files)
+                result = self.stage_packages()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(reason, result.stderr)
+
+    @unittest.skipUnless(sys.platform == "darwin" and shutil.which("cc"), "needs Apple's codesign and a C compiler")
+    def test_signing_anew_drops_the_apps_info_plist_from_the_signature(self):
+        def details(path):
+            shown = subprocess.run(["codesign", "-d", "--verbose=4", str(path)], text=True, capture_output=True, check=True)
+            return shown.stderr.splitlines()
+
+        def verifies(path):
+            return subprocess.run(["codesign", "--verify", "--strict", str(path)],
+                                  capture_output=True, check=False).returncode == 0
+
+        source = self.root / "program.c"
+        source.write_text(f'#include <stdio.h>\nint main(void) {{ puts("fixture {SHA}"); return 0; }}\n')
+        app = self.root / "CortexKit.app"
+        program = self.root / self.APP_PROGRAM
+        program.parent.mkdir(parents=True)
+        subprocess.run(["cc", str(source), "-o", str(program)], check=True)
+        info = app / "Contents/Info.plist"
+        info.write_bytes(plistlib.dumps({"CFBundleIdentifier": "io.cortexkit.projects", "CFBundleExecutable": "ck-basal",
+                                         "CFBundlePackageType": "APPL"}))
+        worker = self.root / "ck-basal-worker"
+        shutil.copy(program, worker)
+        subprocess.run(["codesign", "--force", "--options", "runtime", "--sign", "-", str(app)],
+                       check=True, capture_output=True)
+        self.assertTrue(verifies(app))
+        self.package("ck-basal", {path.relative_to(self.root).as_posix(): path
+                                  for path in app.rglob("*") if path.is_file()})
+        self.package("ck-basal-worker", {"ck-basal-worker": worker})
+        result = self.stage_packages(sign=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        taken_out = self.root / "control/packages/ck-basal"
+        self.assertIn("Identifier=io.cortexkit.projects", details(taken_out))
+        self.assertFalse(verifies(taken_out), "the program alone kept a valid signature, so this test shows nothing")
+        staged = self.root / "scratch/ck-basal"
+        self.assertTrue(verifies(staged))
+        self.assertLessEqual({"Identifier=ck-basal", "Info.plist=not bound", "Sealed Resources=none"}, set(details(staged)))
+        self.assertEqual(subprocess.check_output([str(staged)], text=True), f"fixture {SHA}\n")
 
 
 class StageSmokeNameChecks(unittest.TestCase):

@@ -19,7 +19,8 @@
 #                 temporary directory for anything but a real stage.
 # --packages      take the binaries from the release packages in <dir>, which
 #                 GitHub built from this commit, instead of building them on
-#                 this Mac. They are signed anew like a local build.
+#                 this Mac. They are signed anew like a local build. A ck-basal
+#                 inside CortexKit.app is taken out of it and staged alone.
 # --basal-marker / --basal-control / --worker-marker / --worker-control
 #                 required when ck-basal already exists at the live destination:
 #                 each marker must read staged >= 1 / live 0, and each control
@@ -190,7 +191,13 @@ if [ -n "$PACKAGES" ]; then
     want=$(awk '{ print $1; exit }' "$PACKAGES/$zip.sha256")
     [ "$(shasum -a 256 "$PACKAGES/$zip" | awk '{ print $1 }')" = "$want" ] \
       || die "$zip does not match its checksum; nothing staged"
-    unzip -q "$PACKAGES/$zip" "$bin" -d "$BUILT" || die "cannot unpack $bin; nothing staged"
+    # A package holds the program at its root or inside CortexKit.app. The app's
+    # signature names the app's Info.plist, so the program taken out alone has no
+    # valid one until sign_hardened below replaces it, Info.plist and all.
+    member=$(unzip -Z1 "$PACKAGES/$zip" \
+      | awk -v bin="$bin" '$0 == bin || $0 == "CortexKit.app/Contents/MacOS/" bin')
+    [ "$(printf '%s\n' "$member" | grep -c .)" = 1 ] || die "$zip does not hold exactly one $bin; nothing staged"
+    unzip -q -j "$PACKAGES/$zip" "$member" -d "$BUILT" || die "cannot unpack $bin; nothing staged"
     count=$(strings -a "$BUILT/$bin" | grep -cF -- "$SHA" || true)
     [ "$count" -ge 1 ] || die "$bin in $PACKAGES was not built from $SHA; nothing staged"
   done
