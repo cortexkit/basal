@@ -3,12 +3,14 @@
 
 use cortexkit_role_tool_provider::{
     CATALOG_DIRECT, CATALOG_TOOLS, CallMode, STOP_SESSION_V1, TOOL_VIEWS_CAPABILITY,
+    call::{SchemaPin, ToolCallRequest, ToolMajorPin, VersionedSchemaPin, check_versioned_call},
     catalog::{
-        CapabilityGuide, CatalogAnswer, CatalogRequest, CatalogTool, SystemTextAnswer, check_modes,
-        check_notice_templates_request, composition_digest, schema_digest, select_direct,
-        select_tools, serves_call_mode, system_text_digest,
+        CapabilityGuide, CatalogAnswer, CatalogRequest, CatalogTool, SystemTextAnswer, ToolVersion,
+        check_modes, check_notice_templates_request, composition_digest, schema_digest,
+        select_direct, select_tools, serves_call_mode, system_text_digest,
     },
     describe::{Major, RoleDescribe},
+    errors,
     ops::{TOOL_STOP_SESSION, TOOL_VIEWS},
 };
 use serde_json::{Value, json};
@@ -55,6 +57,35 @@ pub fn schema() -> Value {
         "run_id":{"type":"string"},
         "offset":{"type":"integer","minimum":0}},
         "additionalProperties":false})
+}
+
+/// The version that the catalog will declare for this definition. It doesn't
+/// yet, but a release that does may be rolled back to this one, and chats that
+/// ran under it then keep sending `tp2` pins of this major.
+pub(crate) const VERSION: ToolVersion = ToolVersion::new(1, 0, 0);
+
+/// Checks the pin of a call to one of basal's own tools. A `tp2` pin is fully
+/// judged here: any definition of the tool's current major may call it, and the
+/// arguments are checked as for every call. A `tp1` pin is returned for the
+/// tool's older rule, which compares it with the definitions once shipped.
+pub(crate) fn check_pin(
+    request: &ToolCallRequest,
+    tool: &CatalogTool,
+    version: ToolVersion,
+) -> Result<Option<SchemaPin>, ErrorBody> {
+    let sent = match check_versioned_call(request)? {
+        None => return Ok(None),
+        Some(VersionedSchemaPin::Tp1(pin)) => return Ok(Some(pin)),
+        Some(VersionedSchemaPin::Tp2(pin)) if pin.major == version.major => return Ok(None),
+        Some(other) => other,
+    };
+    let current = ToolMajorPin::new(&tool.name, &tool.schema_digest, version.major);
+    let encoded = |pin: Result<String, _>| pin.expect("a checked pin can be encoded");
+    Err(errors::tool_major_changed(
+        &tool.name,
+        &encoded(sent.encode()),
+        &encoded(current.encode()),
+    ))
 }
 
 pub fn catalog_tool() -> CatalogTool {
@@ -375,5 +406,45 @@ mod filtered_request_tests {
             filtered_catalog_requests()["last_at_ms"].as_u64(),
             Some(u64::MAX - 1)
         );
+    }
+}
+
+#[cfg(test)]
+mod pin_tests {
+    use super::*;
+
+    #[test]
+    fn published_tool_version_cases_are_judged_as_the_contract_says() {
+        let cases: Value =
+            serde_json::from_str(cortexkit_role_tool_provider::vectors::TOOL_VERSIONS_JSON)
+                .unwrap();
+        let tool: CatalogTool =
+            serde_json::from_value(cases["catalog"]["tools"][0].clone()).unwrap();
+        let version = tool.version.unwrap();
+        for case in cases["admission"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let request: ToolCallRequest = serde_json::from_value(case["request"].clone()).unwrap();
+            let judged = check_pin(&request, &tool, version);
+            match name {
+                // The arguments are checked after the pin, as for every call.
+                "older_minor" | "newer_minor_after_rollback" => assert_eq!(judged, Ok(None)),
+                "different_major" => assert_eq!(
+                    serde_json::to_value(judged.unwrap_err()).unwrap(),
+                    case["refusal"]
+                ),
+                "malformed_pin" => {
+                    let error = judged.unwrap_err();
+                    assert_eq!(error.code, "invalid_request");
+                    assert_eq!(error.detail.as_ref(), Some(&case["detail"]));
+                }
+                "shipped_legacy_pin" => {
+                    let pin = judged
+                        .unwrap()
+                        .expect("a tp1 pin is left to the older rule");
+                    assert_eq!(pin.encode().unwrap(), case["request"]["schema_pin"]);
+                }
+                other => panic!("unknown case {other}"),
+            }
+        }
     }
 }

@@ -308,6 +308,37 @@ async fn shipped_schema_pins_flow() {
         }
         other => panic!("expected flow pin refusal, got {other:?}"),
     }
+
+    let major = |digest: &str, major: u64, arguments: Value| json!({"name":"flow","schema_pin":format!("tp2:flow:{digest}:{major}"),"arguments":arguments});
+    for digest in [current, &unknown] {
+        let reply = response(&route, major(digest, 1, json!({"action":"list"}))).await;
+        assert_eq!(
+            reply["structuredContent"]["flows"][0]["flow_id"],
+            "head-flow"
+        );
+    }
+    for (request, code, detail) in [
+        (
+            major(&unknown, 1, json!({"action":"list","locale":"en"})),
+            "invalid_request",
+            json!({"field":"locale"}),
+        ),
+        (
+            major(current, 2, json!({"action":"list"})),
+            "tool_major_changed",
+            json!({"tool":"flow","expected":format!("tp2:flow:{current}:2"),
+                "current":format!("tp2:flow:{current}:1")}),
+        ),
+    ] {
+        let exchange = route.request(request).await.unwrap();
+        match cortexkit_role_tool_provider_conformance::single_terminal(&exchange).unwrap() {
+            ObservedFrame::Error(error) => {
+                assert_eq!(error.code, code);
+                assert_eq!(error.detail, Some(detail));
+            }
+            other => panic!("expected {code}, got {other:?}"),
+        }
+    }
     drop(live);
     subject.join_stopped().await;
     std::fs::remove_dir_all(root).unwrap();

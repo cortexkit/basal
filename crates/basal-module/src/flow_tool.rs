@@ -5,7 +5,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use cortexkit_role_tool_provider::{
     CallMode,
     call::ToolCallRequest,
-    catalog::{CatalogTool, schema_digest},
+    catalog::{CatalogTool, ToolVersion, schema_digest},
 };
 use rusqlite::OptionalExtension;
 use serde_json::{Map, Value, json};
@@ -68,6 +68,9 @@ pub fn schema() -> Value {
         "module":{"type":"string"}
     },"required":["action"],"additionalProperties":false})
 }
+
+/// The version that the catalog will declare; see [`crate::tool::VERSION`].
+pub(crate) const VERSION: ToolVersion = ToolVersion::new(1, 0, 0);
 
 pub fn catalog_tool() -> CatalogTool {
     let schema = schema();
@@ -200,8 +203,8 @@ impl Module {
         request: &ToolCallRequest,
         queued: &mut std::time::Duration,
     ) -> Result<Value, ErrorBody> {
-        if let Some(pin) = cortexkit_role_tool_provider::call::check_call(request)? {
-            let tool = catalog_tool();
+        let tool = catalog_tool();
+        if let Some(pin) = crate::tool::check_pin(request, &tool, VERSION)? {
             if pin.schema_digest != tool.schema_digest
                 && !crate::schema_history::FLOW.contains(&pin.schema_digest)
             {

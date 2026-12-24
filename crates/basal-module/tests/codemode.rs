@@ -2092,6 +2092,47 @@ fn shipped_schema_pins_codemode() {
 }
 
 #[test]
+fn a_pin_of_the_current_major_runs_and_another_major_is_refused() {
+    let rig = rig("major-pins", false);
+    let current = basal_module::tool::catalog_tool().schema_digest;
+    // A definition this release doesn't know. After a rollback, chats still
+    // pin the later release's.
+    let later = "0".repeat(64);
+    let run = |digest: &str, major: u64, key: &str, arguments: Value| {
+        let mut request = ToolCallRequest::new("codemode", arguments).with_call_key(key);
+        request.schema_pin = Some(format!("tp2:codemode:{digest}:{major}"));
+        rig.fixture
+            .module
+            .handle_tool(&context(), request, Duration::from_secs(180))
+    };
+    for (key, digest) in [("current", &current), ("later", &later)] {
+        let reply = run(digest, 1, key, json!({"code":"return 42;"})).unwrap();
+        assert_eq!(reply["structuredContent"]["status"], "completed");
+        // This caller's definition has `run_id`, so it may read on.
+        let run_id = &reply["structuredContent"]["run_id"];
+        let read = run(digest, 1, &format!("read-{key}"), json!({"run_id":run_id})).unwrap();
+        assert_ne!(read["isError"], true, "{read}");
+    }
+    let error = run(
+        &later,
+        1,
+        "argument",
+        json!({"code":"return 42;","locale":"en"}),
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "invalid_request");
+    let error = run(&current, 2, "major", json!({"code":"return 42;"})).unwrap_err();
+    assert_eq!(error.code, "tool_major_changed");
+    assert_eq!(
+        error.detail,
+        Some(json!({"tool":"codemode",
+            "expected":format!("tp2:codemode:{current}:2"),
+            "current":format!("tp2:codemode:{current}:1")}))
+    );
+    assert_eq!(rig.fixture.module.codemode_pool.handouts().len(), 2);
+}
+
+#[test]
 fn forwarded_bind_identity_is_configuration_not_agent_authority() {
     let rig = rig("bind-identity", false);
     rig.core.release();

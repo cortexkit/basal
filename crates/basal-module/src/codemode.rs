@@ -680,10 +680,11 @@ impl Codemode {
 /// that definition has `run_id`. A call without a pin was made from the
 /// current one.
 fn check_pin(request: &ToolCallRequest) -> Result<bool, ErrorBody> {
-    let Some(pin) = call::check_call(request)? else {
+    let current = crate::tool::catalog_tool();
+    // Pins by major version exist only since the definition has `run_id`.
+    let Some(pin) = crate::tool::check_pin(request, &current, crate::tool::VERSION)? else {
         return Ok(true);
     };
-    let current = crate::tool::catalog_tool();
     let is_current = pin.schema_digest == current.schema_digest;
     if !is_current && !crate::schema_history::CODEMODE.contains(&pin.schema_digest) {
         return Err(ErrorBody::new("tool_schema_changed","codemode input schema changed")

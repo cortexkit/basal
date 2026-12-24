@@ -232,6 +232,13 @@ async fn tool_display_views_and_inline_records() {
                 .unwrap(),
         );
     }
+    // Served from the release that accepts them, so that a display server
+    // which asks again after a rollback still gets them.
+    let majors = ["codemode", "flow"].map(|name| {
+        let (_, rest) = pins[name].split_once(':').unwrap();
+        format!("tp2:{rest}")
+    });
+    wanted.extend(majors.clone());
     wanted.push("not-a-served-pin".into());
     let reply = response(
         &display,
@@ -242,14 +249,14 @@ async fn tool_display_views_and_inline_records() {
     views
         .validate_writer_for(&ViewsRequest::new(wanted.clone()))
         .unwrap();
-    assert_eq!(views.views.len(), 8);
+    assert_eq!(views.views.len(), 10);
     let recorded: Value = serde_json::from_str(include_str!(
         "../../../../test-vectors/basal-tool-views-v1.1/tool-views.json"
     ))
     .unwrap();
     let recorded: ViewsReply = serde_json::from_value(recorded).unwrap();
     assert_eq!(reply["views"]["not-a-served-pin"], "unknown");
-    for pin in wanted.iter().take(7) {
+    for pin in wanted.iter().take(9) {
         let ViewEntry::Manifest(view) = &views.views[pin] else {
             panic!("pin has no view: {pin}")
         };
@@ -325,6 +332,16 @@ async fn tool_display_views_and_inline_records() {
     assert_eq!(flow["body"]["outcome"], "success");
     assert_eq!(flow["body"]["basal_outcome"], "ok");
     assert_eq!(flow["schema_pin"], pins["flow"]);
+
+    response(
+        &route,
+        json!({"name":"flow","schema_pin":majors[1],"call_key":"flow-list-major",
+            "arguments":{"action":"list"}}),
+    )
+    .await;
+    let by_major = peer.wait_for("flow-list-major", "record").await;
+    assert_eq!(by_major["schema_pin"], majors[1]);
+    assert_eq!(by_major["body"]["action"], "list");
 
     let refused = route
         .request(
@@ -433,6 +450,7 @@ async fn tool_display_views_and_inline_records() {
 
     for write in [
         &flow,
+        &by_major,
         &flow_refusal,
         &failed,
         &succeeded,
@@ -449,6 +467,7 @@ async fn tool_display_views_and_inline_records() {
         *peer.received.lock().unwrap(),
         vec![
             flow.clone(),
+            by_major.clone(),
             flow_refusal.clone(),
             failed.clone(),
             succeeded.clone(),
