@@ -174,8 +174,8 @@ fn stat_of_a_missing_path_is_exists_false_only_when_its_parent_is_in_scope() {
     assert_eq!(fs::stat(&t.p("sub"), &roots).expect("stat")["kind"], "dir");
 }
 
-/// Whoever reads "outside the manifest's roots" looks for the mistake in the
-/// manifest, which is right here.
+/// Reading a file or listing a folder without permission is refused with the
+/// system's reason, not as a path outside the manifest's roots.
 #[test]
 #[cfg(unix)]
 fn a_path_without_read_permission_says_so() {

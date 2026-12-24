@@ -561,7 +561,8 @@ mod failing_directory {
         static BEFORE_FAILURE: Cell<Option<usize>> = const { Cell::new(None) };
     }
 
-    /// `readdir`, or its failure.
+    /// `readdir`, which fails with `EIO` once this thread has read as many entries as
+    /// [`BEFORE_FAILURE`] says.
     pub(super) unsafe fn next_entry(dir: *mut libc::DIR) -> *mut libc::dirent {
         let left = BEFORE_FAILURE.get();
         BEFORE_FAILURE.set(left.map(|n| n.saturating_sub(1)));
