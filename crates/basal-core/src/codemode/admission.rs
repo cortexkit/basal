@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Instant;
 
 use basal_host::flow_scope::{FlowScope, RegisteredScope};
 use basal_host::{Host, ScopeStatus};
@@ -19,6 +20,7 @@ use subc_protocol::Principal;
 use super::abilities::{self, AbilityNames};
 use super::catalog::{InputSchema, catalog_digest, compile_input_schema};
 use super::names::{Claim, group_claims, program_name};
+use super::start_times::StartTimes;
 use super::store::{self, Budget, Lookup, NewRun, RunError, RunRecord, Status, Terminal};
 use crate::clock::Clock;
 use crate::error::{CoreError, Result};
@@ -169,6 +171,7 @@ pub struct Start {
     pub(super) abilities: AbilityNames,
     pub limits: Limits,
     pub wall_deadline_ms: i64,
+    pub(super) times: StartTimes,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -249,6 +252,7 @@ pub fn admit(
     _platform: Platform,
     request: &Value,
 ) -> Result<Admission> {
+    let times = StartTimes::since(Instant::now());
     if let Some(run_id) = request.get("run_id").and_then(Value::as_str)
         && let Some(known) = store.read(|conn| known(conn, run_id))?
     {
@@ -350,6 +354,7 @@ pub fn admit(
                 abilities: AbilityNames::default(),
                 limits,
                 wall_deadline_ms,
+                times: times.clone(),
             })
         });
         Ok(Admission::Admitted { run, start })
@@ -921,6 +926,8 @@ pub struct ToolInvocation<'a> {
     /// may offer reading on. Kept with the run, because a late result can be
     /// rendered after a restart.
     pub read_on: bool,
+    /// When the call arrived. Waiting for a free slot counts from here.
+    pub asked_at: Instant,
     /// Checked in the insertion transaction so a cancellation while waiting
     /// for the store does not leave a run or carrier record behind.
     pub cancelled: &'a dyn Fn() -> bool,
@@ -1155,6 +1162,8 @@ pub fn admit_tool(
     if let Err(known) = won {
         return Ok(known);
     }
+    let mut times = StartTimes::since(invocation.asked_at);
+    times.slot = invocation.asked_at.elapsed();
     on_admitted(fields.description);
     // Stored with the tool list in one commit. If Basal dies before it, the
     // next start opens the scope again under the same run id to close it, as it
@@ -1162,7 +1171,10 @@ pub fn admit_tool(
     let mut opened_scope = None;
     let mut on_behalf_of_agent = None;
     let prepared = (|| -> std::result::Result<Start, Value> {
-        let (opened, tool_catalogs) = match run_scope::open_with_catalogs(transport, &open) {
+        let step = Instant::now();
+        let reply = run_scope::open_with_catalogs(transport, &open);
+        times.open = step.elapsed();
+        let (opened, tool_catalogs) = match reply {
             Ok(opened) => opened,
             Err(error) => {
                 if matches!(
@@ -1201,6 +1213,7 @@ pub fn admit_tool(
             );
         }
         let bounds = Some((expires_at_ms, opened.expires_at_ms));
+        let step = Instant::now();
         on_behalf_of_agent = match agent_id {
             Some(_) => attest(host, &selector, &request, bounds).map(|_| None),
             None => attest_worker(
@@ -1213,6 +1226,8 @@ pub fn admit_tool(
             .map(Some),
         }
         .map_err(|e| json!({"code":e.code,"message":e.message}))?;
+        times.confirm = step.elapsed();
+        let step = Instant::now();
         let daemon = transport
             .catalog_snapshot()
             .map_err(|error| super::scope::error_value(TOOL_CATALOG, error))?;
@@ -1264,6 +1279,8 @@ pub fn admit_tool(
             (resolved, list)
         });
         let resolved = resolved.map_err(|error| super::scope::error_value(TOOL_CATALOG, error))?;
+        times.tool_lists = step.elapsed();
+        times.slowest = resolved.slowest_read;
         let gaps = resolved.gaps;
         let presets: BTreeMap<String, String> = match &opened.preset {
             Some(preset) => resolved
@@ -1338,6 +1355,7 @@ pub fn admit_tool(
             abilities,
             limits,
             wall_deadline_ms: started.saturating_add(limits.wall_ms.unwrap_or(run_scope::WALL_MS)),
+            times,
         })
     })();
     let start = match prepared {

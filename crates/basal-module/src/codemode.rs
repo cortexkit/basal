@@ -201,6 +201,7 @@ impl Codemode {
         request: &ToolCallRequest,
         cancelled: impl Fn() -> bool,
     ) -> Result<Invocation, ErrorBody> {
+        let asked_at = std::time::Instant::now();
         let read_on = check_pin(request)?;
         let carrier = crate::tool::principal(&context.principal)?;
         let (scope, caller) = runner(context)?;
@@ -273,6 +274,7 @@ impl Codemode {
                 custodian: &custodian,
                 bind_identity: &context.bind_identity,
                 read_on,
+                asked_at,
                 cancelled: &cancelled_before_insert,
             };
             let mut newly_tracked = None;

@@ -161,6 +161,7 @@ fn tool_scope_open_checks_the_attested_deadline() {
             custodian: "reserved:prefrontal",
             bind_identity: &bind,
             read_on: true,
+            asked_at: std::time::Instant::now(),
             cancelled: &|| false,
         },
         &json!({"code":"return 42;"}),

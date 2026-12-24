@@ -14,6 +14,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use cortexkit_role_llm_runner::tool_routes::ToolRoutes;
 use cortexkit_role_tool_provider::catalog::{
@@ -397,6 +398,8 @@ pub struct ResolvedCatalog {
     pub preset_modules: BTreeSet<String>,
     /// Choices for tools marked `remote: true`, separate from the durable catalog view.
     pub tool_routes: BTreeMap<String, Arc<ToolRoutes>>,
+    /// The provider whose tool list took longest to read, if one was read.
+    pub slowest_read: Option<(String, Duration)>,
 }
 
 /// Whether the provider that gave `answer` serves `preset`: its preset-less
@@ -419,6 +422,9 @@ struct IndexedAnswer {
     tools: BTreeMap<String, usize>,
     invalid: Option<String>,
 }
+
+/// Each module's indexed answer, or why it could not be read.
+type Answers = BTreeMap<String, Result<IndexedAnswer, WireError>>;
 
 #[cfg(test)]
 thread_local! {
@@ -468,7 +474,7 @@ fn codemode_served<'a>(
     module: &crate::catalog_snapshot::Module,
     entry: &CatalogEntry,
     dynamic: bool,
-    answers: &'a BTreeMap<String, Result<IndexedAnswer, WireError>>,
+    answers: &'a Answers,
 ) -> Result<&'a CatalogTool, (RefusalReason, String)> {
     let legacy = module.provides(LEGACY_RUN_SCOPES_CAPABILITY);
     if !opted_in(module) {
@@ -573,14 +579,14 @@ fn modules_to_read<'a>(
 /// The `tool.catalog` answers of `modules`: those `given` with the open reply,
 /// and the others read at the same time, each on a thread of its own, so a slow
 /// provider delays the program's start only by its own time. Every read keeps
-/// its own request limits and its own failure.
+/// its own request limits and its own failure. Also names the slowest read.
 fn read_answers(
     transport: &dyn Transport,
     read: &CatalogRead<'_>,
     modules: &[&str],
     preset: Option<&str>,
     mut given: ToolCatalogs,
-) -> BTreeMap<String, Result<IndexedAnswer, WireError>> {
+) -> (Answers, Option<(String, Duration)>) {
     let mut known = BTreeMap::new();
     let mut modules = modules.to_vec();
     modules.retain(|module| match given.take_answer(module, preset) {
@@ -591,7 +597,9 @@ fn read_answers(
         None => true,
     });
     let read_one = |module: &str| {
-        read_tool_catalog_on_run(transport, read.scope, read.identity, module, preset)
+        let asked_at = Instant::now();
+        let answer = read_tool_catalog_on_run(transport, read.scope, read.identity, module, preset);
+        (answer, asked_at.elapsed())
     };
     let answers: Vec<_> = std::thread::scope(|threads| {
         let started: Vec<_> = modules
@@ -614,12 +622,17 @@ fn read_answers(
             })
             .collect()
     });
-    known.extend(modules.iter().zip(answers).map(|(module, answer)| {
+    let slowest = modules
+        .iter()
+        .zip(&answers)
+        .max_by_key(|(_, (_, took))| *took)
+        .map(|(module, (_, took))| ((*module).to_owned(), *took));
+    known.extend(modules.iter().zip(answers).map(|(module, (answer, _))| {
         let answer =
             answer.map(|(answer, serves_preset)| IndexedAnswer::new(answer, serves_preset));
         ((*module).to_owned(), answer)
     }));
-    known
+    (known, slowest)
 }
 
 /// The daemon's `target_agent_run_unsupported` refusal of a run-scope bind, if
@@ -721,7 +734,7 @@ pub fn catalog_from_snapshot(
     provider_routes: &BTreeMap<String, ToolRoutes>,
     given: ToolCatalogs,
 ) -> Result<ResolvedCatalog, WireError> {
-    let answers = read_answers(
+    let (answers, slowest_read) = read_answers(
         transport,
         read,
         &modules_to_read(daemon, entries),
@@ -880,6 +893,7 @@ pub fn catalog_from_snapshot(
         removed,
         preset_modules,
         tool_routes,
+        slowest_read,
     })
 }
 
@@ -1771,7 +1785,15 @@ mod call_mode_tests {
         let mut without = reply.clone();
         without.as_object_mut().unwrap().remove(TOOL_CATALOGS);
         let read = provider();
-        assert_eq!(resolve_reply(&read, &daemon, without), resolved);
+        let by_reads = resolve_reply(&read, &daemon, without);
+        assert_eq!(resolved.slowest_read.as_ref().unwrap().0, "plexus");
+        assert_eq!(
+            ResolvedCatalog {
+                slowest_read: resolved.slowest_read.clone(),
+                ..by_reads
+            },
+            resolved
+        );
         assert_eq!(read.calls_to("aft"), ["role.describe", "tool.catalog"]);
     }
 
@@ -1785,6 +1807,7 @@ mod call_mode_tests {
         );
         assert_eq!(names(&resolved), ["read"]);
         assert_eq!(resolved.preset_modules, BTreeSet::from(["aft".to_owned()]));
+        assert_eq!(resolved.slowest_read, None);
         assert!(provider.calls.lock().unwrap().is_empty());
     }
 

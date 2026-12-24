@@ -198,6 +198,7 @@ impl Fixture {
             custodian: "reserved:prefrontal",
             bind_identity: &self.bind,
             read_on: true,
+            asked_at: std::time::Instant::now(),
             cancelled: &|| false,
         }
     }
@@ -422,6 +423,7 @@ fn core_refusing_a_worker_run_reaches_the_caller_with_cores_code() {
             custodian: "reserved:prefrontal",
             bind_identity: &f.bind,
             read_on: true,
+            asked_at: std::time::Instant::now(),
             cancelled: &|| false,
         },
         &json!({"code":"return 42;"}),

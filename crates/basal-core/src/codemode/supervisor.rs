@@ -71,8 +71,12 @@ const CONSOLE_SAVE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Everything that can wake a run's driver, in the order it happened.
 enum Event {
-    /// The worker this run asked for, or why there is none.
-    Started(std::result::Result<Box<dyn WorkerChannel>, ChannelError>),
+    /// The worker this run asked for, or why there is none, and how long
+    /// getting it took.
+    Started(
+        std::result::Result<Box<dyn WorkerChannel>, ChannelError>,
+        Duration,
+    ),
     /// A frame from the worker, or the error that ended its channel.
     Worker(std::result::Result<WorkerMessage, ChannelError>),
     /// The worker's receiver panicked on the reader thread.
@@ -262,7 +266,7 @@ impl Drop for StartingWorker {
         };
         drop(sender);
         while let Ok(event) = events.try_recv() {
-            if let Event::Started(Ok(mut worker)) = event {
+            if let Event::Started(Ok(mut worker), _) = event {
                 worker.kill();
             }
         }
@@ -836,6 +840,7 @@ struct Driver {
     /// Whether a thread is already getting the worker, from before this driver
     /// existed.
     worker_asked: bool,
+    worker_took: Duration,
     starter: Option<thread::JoinHandle<()>>,
     entry: Arc<EntryFence>,
     events: mpsc::Receiver<Event>,
@@ -921,6 +926,7 @@ impl Driver {
             start,
             worker: None,
             worker_asked: false,
+            worker_took: Duration::ZERO,
             starter: None,
             entry,
             events,
@@ -1006,6 +1012,7 @@ impl Driver {
         if self.stopping || self.wall()? {
             return Ok(());
         }
+        self.start.times.log(&self.run.run_id, self.worker_took);
         let request = ActivationRequest {
             activation_id: 1,
             profile: Profile::Codemode,
@@ -1071,8 +1078,11 @@ impl Driver {
             // Both loops of `drive` check the wall deadline first.
             None => {}
             Some(Event::ClockMoved) => self.clock_moved.store(false, Ordering::SeqCst),
-            Some(Event::Started(Ok(worker))) => self.worker = Some(worker),
-            Some(Event::Started(Err(error))) => {
+            Some(Event::Started(Ok(worker), took)) => {
+                self.worker = Some(worker);
+                self.worker_took = took;
+            }
+            Some(Event::Started(Err(error), _)) => {
                 self.end(failed("worker_lost", error.to_string()))?;
             }
             Some(Event::Cancel(ack)) => self.cancel(ack)?,
@@ -2900,13 +2910,14 @@ fn starter(
     thread::Builder::new()
         .name(format!("codemode:{id}:starter"))
         .spawn(move || {
+            let asked_at = Instant::now();
             let worker =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| workers.worker()))
                     .unwrap_or_else(|_| {
                         Err(ChannelError::Broken("starting a worker panicked".into()))
                     });
-            if let Err(mpsc::SendError(Event::Started(Ok(mut worker)))) =
-                events.send(Event::Started(worker))
+            if let Err(mpsc::SendError(Event::Started(Ok(mut worker), _))) =
+                events.send(Event::Started(worker, asked_at.elapsed()))
             {
                 worker.kill();
             }
