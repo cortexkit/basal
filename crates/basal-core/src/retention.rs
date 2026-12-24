@@ -78,10 +78,11 @@ impl Runtime {
     }
 
     /// Removes data that finished runs no longer need but older builds kept:
-    /// settled receipts, and the scope rows of pruned codemode runs. It runs
-    /// with each retention pass, and after a full batch again a second later,
-    /// on a timer of its own, so that a long backlog does not repeat the other
-    /// retention queries every second.
+    /// settled receipts, and the scope rows of pruned codemode runs. Also
+    /// removes flow access records that ended and that the daemon no longer
+    /// holds. It runs with each retention pass, and after a full batch again a
+    /// second later, on a timer of its own, so that a long backlog does not
+    /// repeat the other retention queries every second.
     fn trim_backlog(&self, now: i64, retention_due: bool) -> Result<()> {
         let mut next = self
             .shared
@@ -97,7 +98,8 @@ impl Runtime {
             now.saturating_sub(millis(config.payloads)),
         )?;
         let scopes = crate::codemode::retention::sweep_settled_scopes(self.store())?;
-        *next = (receipts || scopes).then(|| {
+        let ended = crate::flow_scope::trim_ended_sessions(self.store(), now)?;
+        *next = (receipts || scopes || ended).then(|| {
             let interval = config.interval.min(Duration::from_secs(1));
             now.saturating_add(millis(interval).max(1))
         });

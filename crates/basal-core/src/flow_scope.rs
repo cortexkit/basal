@@ -11,6 +11,7 @@ mod source;
 #[path = "flow_scope_target.rs"]
 mod target;
 pub(crate) use publisher::ScopeProgress;
+pub(crate) use publisher::trim_ended_sessions;
 pub use publisher::{ScopeIssue, ScopePublisher};
 pub use source::template_required_modules;
 

@@ -485,6 +485,29 @@ fn store_unavailable(error: CoreError) -> ScopeIssue {
     scope_issue("scope_store_unavailable", error.to_string(), None)
 }
 
+const ENDED_SESSION_MS: i64 = 24 * 60 * 60 * 1000;
+pub(crate) const ENDED_SESSION_BATCH: usize = 1_000;
+
+/// Deletes access records a day after they ended, once the daemon knows. Each
+/// daemon connection and each target lease adds one, and a pass looks through
+/// all of them. Nothing reads such a record again: a ref that becomes live
+/// again takes a new epoch, from a counter stored apart from the records.
+/// Returns whether a full batch was deleted, so that more may be left.
+pub(crate) fn trim_ended_sessions(store: &crate::Store, now: i64) -> Result<bool> {
+    let deleted = store.write(|tx| {
+        Ok(tx.execute(
+            "DELETE FROM flow_scope_sessions WHERE (ref,epoch) IN (
+                SELECT ref,epoch FROM flow_scope_sessions
+                WHERE end_sent=1 AND ended_at_ms<=?1 LIMIT ?2)",
+            params![
+                now.saturating_sub(ENDED_SESSION_MS),
+                ENDED_SESSION_BATCH as i64
+            ],
+        )?)
+    })?;
+    Ok(deleted == ENDED_SESSION_BATCH)
+}
+
 type ActiveSession = (String, u64, String, u64, Option<i64>);
 
 fn head_reference(source: &Candidate, scope: &HeadScope) -> String {

@@ -547,6 +547,70 @@ fn scope_publisher_reports_target_expiry_and_unsent_ends_with_unchanged_heads() 
 }
 
 #[test]
+fn ended_access_records_are_deleted_a_day_after_the_daemon_knows() {
+    const HOUR: i64 = 60 * 60 * 1000;
+    let mut fixture = TestRuntime::new();
+    let clock = crate::Clock::manual(0);
+    Arc::make_mut(&mut fixture.rt.config).clock = clock.clone();
+    let rt = &fixture.rt;
+    seed(rt, "stable", "{}", true);
+    let daemon = ScopeDaemon::new(rt);
+    let mut publisher = ScopePublisher::default();
+    let reconnect = |publisher: &mut ScopePublisher| {
+        daemon.connection.fetch_add(1, Ordering::SeqCst);
+        daemon.synced.store(false, Ordering::SeqCst);
+        assert!(!publisher.reconcile(rt, daemon.as_ref()));
+        daemon.sent.lock().unwrap().last().unwrap().records[0].clone()
+    };
+    let first = reconnect(&mut publisher);
+    let second = reconnect(&mut publisher);
+    assert_eq!(first.scope_ref, second.scope_ref);
+    rt.store()
+        .write(|tx| {
+            tx.execute_batch(
+                "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<1500)
+                 INSERT INTO flow_scope_sessions(ref,epoch,flow_id,version,install_id,incarnation,agent_id,expires_at_ms,ended_at_ms,end_sent)
+                   SELECT 'target/'||n,1000+n,'stable',1,'install-stable',0,'ALF',1,1,1 FROM seq;
+                 INSERT INTO flow_scope_sessions(ref,epoch,flow_id,version,install_id,incarnation,agent_id,expires_at_ms,ended_at_ms,end_sent)
+                   VALUES ('target/unsent',1,'stable',1,'install-stable',0,'ALF',1,1,0),
+                          ('target/later',1,'stable',1,'install-stable',0,'ALF',1,2*3600000,1);",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let left = |at: i64| -> i64 {
+        clock.set(at);
+        rt.enforce_deadlines().unwrap();
+        rt.store()
+            .read(
+                |c| Ok(c.query_row("SELECT count(*) FROM flow_scope_sessions", [], |r| r.get(0))?),
+            )
+            .unwrap()
+    };
+    // The live record, its ended predecessor and the 1,502 inserted ones.
+    assert_eq!(left(24 * HOUR - 1), 1504);
+    assert_eq!(left(25 * HOUR), 504, "one batch");
+    assert_eq!(left(25 * HOUR + 1000), 3, "the rest follows a second later");
+    let kept: Vec<String> = rt
+        .store()
+        .read(|c| {
+            Ok(
+                c.prepare("SELECT ref FROM flow_scope_sessions ORDER BY ref")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?,
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        kept,
+        [second.scope_ref.as_str(), "target/later", "target/unsent"]
+    );
+    let third = reconnect(&mut publisher);
+    assert_eq!(third.scope_ref, first.scope_ref);
+    assert!(third.scope_epoch > second.scope_epoch);
+}
+
+#[test]
 fn scope_publisher_ignores_unused_binding_changes() {
     let fixture = TestRuntime::new();
     let rt = &fixture.rt;
