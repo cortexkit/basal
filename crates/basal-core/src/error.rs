@@ -46,6 +46,9 @@ pub enum CoreError {
     Invalid(String),
     /// Core could not answer a status read; retrying the operation is safe.
     Unavailable(String),
+    /// The agent's flows are being moved to another computer, or live there or
+    /// in an archive now, so they can't be changed here.
+    AgentHeld(String),
     /// The run cannot start yet: an earlier run of its flow has not reached
     /// a terminal state and holds the flow's concurrency slot.
     SlotBusy {
@@ -83,6 +86,9 @@ impl fmt::Display for CoreError {
             Self::Worker(e) => write!(f, "worker: {e}"),
             Self::Invalid(e) => write!(f, "invalid request: {e}"),
             Self::Unavailable(e) => write!(f, "core unavailable: {e}"),
+            Self::AgentHeld(agent) => {
+                write!(f, "agent {agent} is moving or no longer lives here")
+            }
             Self::SlotBusy { run_id, holder } => {
                 write!(
                     f,

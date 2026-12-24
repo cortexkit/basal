@@ -946,3 +946,68 @@ fn a_moved_catalog_reminder_whose_code_differs_here_keeps_waiting() {
     assert_eq!(settled(rt), HELD);
     assert_eq!(runs_at(rt, DUE_MS), 0);
 }
+
+/// Ops are admitted before they ask other modules anything, so a move can begin
+/// before they write. Each call here starts where such an op would continue.
+#[test]
+fn a_change_admitted_before_the_freeze_is_refused_when_it_writes() {
+    let f = clocked();
+    let rt = &f.rt;
+    install_reminder(rt, 1);
+    let reminder = remind(rt, 1)["flow_id"].as_str().unwrap().to_owned();
+    let manifest = |id: &str, version: u32| {
+        let mut manifest = json!({"id":id,"version":version,"purpose":"Move test.",
+            "explanation":"Runs every hour.","trigger":{"schedule":{"interval":"1h"}}});
+        if version > 1 {
+            manifest["changes"] = json!("Another version.");
+        }
+        manifest.to_string()
+    };
+    let version = |id: &str, version: u32, author: &str| crate::InstallRequest {
+        script: format!("return {version};"),
+        manifest: manifest(id, version),
+        author: author.into(),
+        loop_override: false,
+    };
+    let own = rt.install_for_owner(&version("own", 1, AGENT)).unwrap();
+    rt.approve("own", 1, &own.code_hash, "card").unwrap();
+    rt.install_for_owner(&version("own", 2, AGENT)).unwrap();
+    rt.register_approved_package_fixture("return 1;", &manifest("pinned", 1))
+        .unwrap();
+    rt.ensure_instance("pinned", 1, AGENT, 1).unwrap();
+
+    rt.store()
+        .write(|tx| {
+            freeze(tx, AGENT, CUT, NOW)?.unwrap();
+            Ok(())
+        })
+        .unwrap();
+    let state = || rt.store().read(|c| fingerprint(c, AGENT)).unwrap();
+    let frozen = state();
+    let agent = crate::Actor::Agent(AGENT.into());
+    let refused = |what: &str, error: String| {
+        assert!(error.contains("AgentHeld"), "{what}: {error}");
+        assert_eq!(state(), frozen, "{what} changed the frozen flows");
+    };
+    macro_rules! refuse {
+        ($($what:literal => $call:expr),+ $(,)?) => {
+            $(refused($what, format!("{:?}", $call.unwrap_err()));)+
+        };
+    }
+    refuse! {
+        "instantiate" => rt.instantiate(REMINDER, 1, AGENT, &json!({"at":"2027-01-15T10:00:00Z"}), "1d"),
+        "end" => rt.end_instance(&reminder),
+        "ensure" => rt.ensure_instance("pinned", 1, AGENT, 2),
+        "remove" => rt.remove_instance_as(PackageReconciler::Core, "pinned", AGENT, 2),
+        "catalog ensure" => ensure(rt, 1),
+        "install" => rt.install_for_owner(&version("new", 1, AGENT)),
+        "operator install" => rt.install(&version("own", 3, "operator")),
+        "card" => rt.begin_install_filing(InstallKind::Flow, "own", 2, PROVIDER, &Value::Null),
+        "disable" => rt.disable_flow("own", &agent, "test"),
+        "enable" => rt.enable_flow_as("own", &agent),
+        "uninstall" => rt.uninstall_flow("own"),
+    }
+
+    rt.store().write(|tx| lift(tx, AGENT, CUT, NOW)).unwrap();
+    assert!(rt.disable_flow("own", &agent, "test").unwrap());
+}

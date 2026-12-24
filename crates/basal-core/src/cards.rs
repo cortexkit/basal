@@ -665,6 +665,10 @@ impl Runtime {
             if !matches!(current, Filing::New) {
                 return Ok(Ok(current));
             }
+            // A move waits for open cards, so none may open once it has begun.
+            if kind == InstallKind::Flow {
+                crate::agent_move::refuse_held_flow(tx, id)?;
+            }
             let old = card_for(tx, kind, id, version)?;
             let mut stored = version_filing(tx, kind, id, version).map_err(|e| CoreError::Corrupt(e.to_string()))?;
             if kind == InstallKind::Flow

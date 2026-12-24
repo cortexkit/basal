@@ -2411,6 +2411,9 @@ impl Runtime {
         let now = self.config().clock.now_ms();
         let mut approved = false;
         let record = |tx: &Transaction<'_>| {
+            // The operator can install a version of a flow that belongs to an agent.
+            crate::agent_move::refuse_held(tx, &request.author)?;
+            crate::agent_move::refuse_held_flow(tx, &manifest.id)?;
             if require_owner {
                 check_install_owner(tx, &manifest.id, &request.author)?;
             }
@@ -2537,7 +2540,10 @@ impl Runtime {
         reason: &str,
     ) -> std::result::Result<bool, InstallError> {
         let now = self.config().clock.now_ms();
-        let changed = decide(self, |tx| disable(tx, flow_id, actor, reason, now))?;
+        let changed = decide(self, |tx| {
+            crate::agent_move::refuse_held_flow(tx, flow_id)?;
+            disable(tx, flow_id, actor, reason, now)
+        })?;
         // Wake activations waiting for outcomes, so their next call is
         // checked against the flow's new state without delay.
         self.shared.signal.bump();
@@ -2564,6 +2570,7 @@ impl Runtime {
         let now = self.config().clock.now_ms();
         let mut removal_targets = Vec::new();
         decide(self, |tx| {
+            crate::agent_move::refuse_held_flow(tx, flow_id)?;
             let package: Option<Option<String>> = tx
                 .query_row(
                     "SELECT package FROM flows WHERE flow_id=?1",
@@ -2637,7 +2644,10 @@ impl Runtime {
         actor: &Actor,
     ) -> std::result::Result<bool, InstallError> {
         let now = self.config().clock.now_ms();
-        decide(self, |tx| enable_as(tx, flow_id, actor, now))
+        decide(self, |tx| {
+            crate::agent_move::refuse_held_flow(tx, flow_id)?;
+            enable_as(tx, flow_id, actor, now)
+        })
     }
 
     pub fn flow(&self, flow_id: &str) -> Result<Option<FlowRecord>> {

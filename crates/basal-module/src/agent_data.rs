@@ -221,6 +221,7 @@ fn store_cause(error: &CoreError) -> &'static str {
         CoreError::Unavailable(_) => "unavailable",
         CoreError::SlotBusy { .. } => "slot_busy",
         CoreError::Timeout { .. } => "timeout",
+        CoreError::AgentHeld(_) => "agent_held",
     }
 }
 

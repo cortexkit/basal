@@ -1339,6 +1339,7 @@ impl crate::Runtime {
             seen,
             |r| version_refused(r.code()),
             |tx, reconfirmed| {
+                crate::agent_move::refuse_held(tx, agent)?;
                 if catalog_name.is_none()
                     && let Some(target) = packages::superseded_by(tx, template)?
                 {
@@ -1547,6 +1548,7 @@ impl crate::Runtime {
             if !is_instance(tx, flow_id)? {
                 return Ok(None);
             }
+            crate::agent_move::refuse_held_flow(tx, flow_id)?;
             let ended = end(tx, flow_id, now)?;
             targets = crate::run_removal::capture(tx, flow_id, now)?;
             Ok(Some(json!({"flow_id":flow_id,"ended":ended})))

@@ -108,6 +108,25 @@ pub fn hold(conn: &Connection, agent: &str) -> Result<Option<Hold>> {
     )
 }
 
+/// Refuses a change to the flows of an agent that is moving or has left. Every
+/// op that changes them repeats this check in the transaction that writes: a
+/// move can begin after the op was admitted, and a change that commits after
+/// the flows were encoded is in neither copy.
+pub(crate) fn refuse_held(conn: &Connection, agent: &str) -> Result<()> {
+    match hold(conn, agent)? {
+        None => Ok(()),
+        Some(_) => Err(CoreError::AgentHeld(agent.to_owned())),
+    }
+}
+
+/// [`refuse_held`] for the agent that `flow_id` belongs to.
+pub(crate) fn refuse_held_flow(conn: &Connection, flow_id: &str) -> Result<()> {
+    match flow_agent(conn, flow_id)? {
+        Some(agent) => refuse_held(conn, &agent),
+        None => Ok(()),
+    }
+}
+
 /// Whether `flow_id` belongs to an agent that holds a freeze or tombstone.
 /// Admission asks this for every trigger, so the common case (no move
 /// anywhere) is one read of an empty table.

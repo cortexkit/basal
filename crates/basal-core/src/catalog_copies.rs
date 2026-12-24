@@ -54,12 +54,7 @@ impl Runtime {
         let known = self.catalog().agent_id(agent);
         let ensure = |tx: &Transaction<'_>, reconfirmed: bool| {
             check_instance_owner(tx, package, caller)?;
-            match agent_move::hold(tx, agent)? {
-                Some(agent_move::Hold::Frozen { .. }) => return Err(refused("agent_moving")),
-                Some(agent_move::Hold::Moved { .. }) => return Err(refused("agent_moved")),
-                Some(agent_move::Hold::Archived { .. }) => return Err(refused("agent_archived")),
-                None => {}
-            }
+            agent_move::refuse_held(tx, agent)?;
             if !reconfirmed {
                 match &known {
                     Ok(id) if id.as_deref() == Some(agent) => {}

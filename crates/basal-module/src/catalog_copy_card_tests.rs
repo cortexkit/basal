@@ -2345,6 +2345,42 @@ fn catalog_copy_never_sent_reservation_is_filed_once_after_restart_and_retries_s
     );
 }
 
+#[test]
+fn a_change_is_refused_in_the_same_words_when_the_move_begins_while_it_runs() {
+    let f = Fixture::new();
+    let mut manifest = manifest(1);
+    manifest["params"] = json!({"count":{"type":"integer","min":1,"max":5}});
+    manifest["template"] = json!({"max_per_agent":4,"max_lifetime":"1h"});
+    f.generation(1, vec![f.version(NAME, "1.0.0", manifest, "return 1;")]);
+    f.apply().unwrap();
+    let freeze =
+        "INSERT INTO agent_move_holds(agent_id,kind,cut_id,at) VALUES (?1,'frozen','fixture',1)";
+    let instantiate = || {
+        f.module.handle(
+            &agent_caller(AGENT),
+            "flow.instantiate",
+            json!({"template":ID,"params":{"count":1},"expires_in":"30m"}),
+        )
+    };
+    let db = f.entorhinal.db.clone();
+    // The op asks for the agent after it was admitted and before it writes.
+    *f.catalog.before_agent.lock().unwrap() = Some(Box::new(move || {
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .execute(freeze, [AGENT])
+            .unwrap();
+    }));
+    let raced = instantiate().unwrap_err();
+    assert_eq!(raced.code, "agent_moving");
+    assert_eq!(raced.detail.as_ref().unwrap()["retryable"], true);
+    let late = instantiate().unwrap_err();
+    assert_eq!(
+        (raced.code, raced.message, raced.detail),
+        (late.code, late.message, late.detail)
+    );
+    assert_eq!(count(&f.module, "template_instances"), 0);
+}
+
 fn agent_caller(id: &str) -> Caller {
     Caller::Agent {
         agent_id: id.into(),

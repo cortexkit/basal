@@ -328,6 +328,57 @@ fn agent_registry_unavailable(error: &basal_host::transport::WireError) -> OpErr
 }
 
 impl InstallFiler {
+    /// Refuses a change to `agent`'s flows while the agent is moving to
+    /// another computer (`agent_moving`, retryable), after it moved
+    /// (`agent_moved`), or while it is archived (`agent_archived`): a flow
+    /// created or enabled here then would be left out of the move, or run
+    /// beside the copy that now runs elsewhere, or change the archived copy
+    /// a restore on this computer reopens.
+    fn refuse_moving(&self, agent: &str) -> Result<(), OpError> {
+        use basal_core::agent_move::{self, Hold};
+
+        let (hold, holder_box) = self
+            .rt
+            .store()
+            .read(|c| {
+                let hold = agent_move::hold(c, agent)?;
+                let holder_box = match &hold {
+                    Some(Hold::Moved { cut_id, .. }) => {
+                        crate::agent_data::released_holder_box(c, cut_id)?
+                    }
+                    _ => None,
+                };
+                Ok((hold, holder_box))
+            })
+            .map_err(|e| self.core_error(e))?;
+        match hold {
+            None => Ok(()),
+            Some(Hold::Frozen { .. }) => Err(agent_moving(agent)),
+            Some(Hold::Moved { .. }) => {
+                let mut detail = json!({"agent_id": agent});
+                let destination = if let Some(holder_box) = holder_box {
+                    let destination = format!(" ({holder_box})");
+                    detail["holder_box"] = json!(holder_box);
+                    destination
+                } else {
+                    String::new()
+                };
+                Err(OpError::new(
+                    "agent_moved",
+                    format!("agent {agent} has moved to another computer{destination}; its flows run there now"),
+                )
+                .with_detail(Some(detail)))
+            }
+            Some(Hold::Archived { archive, .. }) => Err(OpError::new(
+                "agent_archived",
+                format!(
+                    "agent {agent} is archived ({archive}); bring the Fonso back to change its flows"
+                ),
+            )
+            .with_detail(Some(json!({"agent_id": agent, "archive_id": archive})))),
+        }
+    }
+
     /// A core error as an op error. A storage failure also raises the fatal
     /// latch, which ends the process.
     fn core_error(&self, e: CoreError) -> OpError {
@@ -339,6 +390,11 @@ impl InstallFiler {
             CoreError::NoSuchRun(r) => OpError::new("not_found", format!("no run {r}")),
             CoreError::WrongState { .. } => OpError::new("wrong_state", e.to_string()),
             CoreError::Invalid(m) => OpError::new("invalid_params", m),
+            // Without a hold now, the move was given up since: a retry succeeds.
+            CoreError::AgentHeld(agent) => self
+                .refuse_moving(&agent)
+                .err()
+                .unwrap_or_else(|| agent_moving(&agent)),
             CoreError::Unavailable(m) => OpError {
                 code: "core_unavailable".into(),
                 message: m,
@@ -660,61 +716,10 @@ impl Module {
         Err(error.with_detail(Some(json!({"agent_id": agent, "retryable": true}))))
     }
 
-    /// Refuses a change to `agent`'s flows while the agent is moving to
-    /// another computer (`agent_moving`, retryable), after it moved
-    /// (`agent_moved`), or while it is archived (`agent_archived`): a flow
-    /// created or enabled here then would be left out of the move, or run
-    /// beside the copy that now runs elsewhere, or change the archived copy
-    /// a restore on this computer reopens.
+    /// See [`InstallFiler::refuse_moving`]. The write itself repeats the check,
+    /// because a move can begin after this one.
     fn refuse_moving(&self, agent: &str) -> Result<(), OpError> {
-        use basal_core::agent_move::{self, Hold};
-
-        let (hold, holder_box) = self
-            .rt
-            .store()
-            .read(|c| {
-                let hold = agent_move::hold(c, agent)?;
-                let holder_box = match &hold {
-                    Some(Hold::Moved { cut_id, .. }) => {
-                        crate::agent_data::released_holder_box(c, cut_id)?
-                    }
-                    _ => None,
-                };
-                Ok((hold, holder_box))
-            })
-            .map_err(|e| self.core_error(e))?;
-        match hold {
-            None => Ok(()),
-            Some(Hold::Frozen { .. }) => Err(OpError::new(
-                "agent_moving",
-                format!(
-                    "agent {agent} is moving to another computer; retry after the move finishes"
-                ),
-            )
-            .with_detail(Some(json!({"agent_id": agent, "retryable": true})))),
-            Some(Hold::Moved { .. }) => {
-                let mut detail = json!({"agent_id": agent});
-                let destination = if let Some(holder_box) = holder_box {
-                    let destination = format!(" ({holder_box})");
-                    detail["holder_box"] = json!(holder_box);
-                    destination
-                } else {
-                    String::new()
-                };
-                Err(OpError::new(
-                    "agent_moved",
-                    format!("agent {agent} has moved to another computer{destination}; its flows run there now"),
-                )
-                .with_detail(Some(detail)))
-            }
-            Some(Hold::Archived { archive, .. }) => Err(OpError::new(
-                "agent_archived",
-                format!(
-                    "agent {agent} is archived ({archive}); bring the Fonso back to change its flows"
-                ),
-            )
-            .with_detail(Some(json!({"agent_id": agent, "archive_id": archive})))),
-        }
+        self.install_filer.refuse_moving(agent)
     }
 
     /// [`Self::refuse_moving`] for the agent `flow_id` belongs to, decided by
@@ -3227,6 +3232,14 @@ fn trace_refusal<T>(caller: &Caller, method: &str, result: &Result<T, OpError>) 
     if let Err(e) = result {
         tracing::info!(target: "ops", caller = %caller.label(), method, "refused: {e}");
     }
+}
+
+fn agent_moving(agent: &str) -> OpError {
+    OpError::new(
+        "agent_moving",
+        format!("agent {agent} is moving to another computer; retry after the move finishes"),
+    )
+    .with_detail(Some(json!({"agent_id": agent, "retryable": true})))
 }
 
 /// An instance or copy of a package, as a dry run needs it.
