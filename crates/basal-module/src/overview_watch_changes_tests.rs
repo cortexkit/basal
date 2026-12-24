@@ -295,6 +295,8 @@ async fn overview_watch_refuses_changes_it_cannot_serve() {
         (METHOD, json!({"changes":true,"include_removed":true})),
         (METHOD, json!({"changes":"true"})),
         (METHOD, json!({"changes":null})),
+        (METHOD, json!({"only_removed":true})),
+        (METHOD, json!({"only_removed":true,"changes":true})),
         ("flow.overview", json!({"changes":true})),
     ] {
         let corr = request(&mut harness, route, method, params.clone()).await;

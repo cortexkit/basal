@@ -674,11 +674,11 @@ The route must be unscoped and either attested as `reserved:callosum` or `direct
 
 Params (an object with no other keys, or null for defaults):
 ```json
-{"agent_id?":"agent_…","workspace_id?":"string","include_removed?":false,"removed_limit?":50,"removed_cursor?":"string"}
+{"agent_id?":"agent_…","workspace_id?":"string","include_removed?":false,"only_removed?":false,"removed_limit?":50,"removed_cursor?":"string"}
 ```
 
 Reply: `{as_of_ms, flows: [...], removed_count, removed_next_cursor}`. Live
-rows are always sent in full, ordered by `flow_id`. Times in the phone flow
+rows are always sent in full, ordered by `flow_id`, except with `only_removed`. Times in the phone flow
 reads are integer Unix epoch milliseconds, with `*_at_ms` names
 (the snapshot time is `as_of_ms`). Each flow contains:
 
@@ -749,7 +749,9 @@ reads are integer Unix epoch milliseconds, with `*_at_ms` names
 
 Optional filters combine with AND. `include_removed` defaults to false.
 `removed_count` always counts all matching removed flows, regardless of the
-page. Only `include_removed:true` appends a page of removed rows, ordered by
+page. `include_removed:true` appends a page of removed rows to the live ones,
+and `only_removed:true` sends just that page and reads no live row, with or
+without `include_removed`. The page is ordered by
 removal time newest first and by descending `flow_id` for ties. Older rows
 whose removal time was not recorded come last. `removed_limit` is an integer
 from 1 through 200, default 50. To read more, pass the previous reply's opaque

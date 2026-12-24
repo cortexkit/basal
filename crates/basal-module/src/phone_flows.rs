@@ -112,6 +112,8 @@ struct OverviewParams {
     workspace_id: Option<String>,
     #[serde(default)]
     include_removed: bool,
+    #[serde(default)]
+    only_removed: bool,
     removed_limit: Option<u32>,
     removed_cursor: Option<String>,
 }
@@ -121,7 +123,8 @@ fn overview_params(
     params: Value,
 ) -> Result<(OverviewParams, Option<RemovedKey>), OpError> {
     operator(caller, "flow.overview")?;
-    let p: OverviewParams = decode(params)?;
+    let mut p: OverviewParams = decode(params)?;
+    p.include_removed |= p.only_removed;
     if p.agent_id.as_deref().is_some_and(|id| !stable_agent_id(id)) {
         return Err(invalid_params("agent_id must be a stable agent_ id"));
     }
@@ -154,6 +157,11 @@ impl Module {
             Some(Value::Bool(changes)) => changes,
             Some(_) => return Err(invalid_params("changes must be true or false")),
         };
+        if p.only_removed {
+            return Err(invalid_params(
+                "flow.overview_watch doesn't take only_removed; read flow.overview",
+            ));
+        }
         // A page of removed rows moves with every removal.
         if changes && p.include_removed {
             return Err(invalid_params(
@@ -194,7 +202,11 @@ impl Module {
             .store()
             .read(|c| {
                 let reconcile = basal_core::ops::reconcile_flows(c, &candidates)?;
-                let mut rows = entries(c, Rows::Current, &reconcile, now)?;
+                let mut rows = if p.only_removed {
+                    Vec::new()
+                } else {
+                    entries(c, Rows::Current, &reconcile, now)?
+                };
                 if filtered {
                     removed_flows = removed_reach(c)?;
                 } else {
