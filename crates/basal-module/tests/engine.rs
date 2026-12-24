@@ -68,6 +68,83 @@ fn activations_are_bounded_across_flows() {
     }
 }
 
+/// The time limit of one activation bounds a worker, not the run. Scripts whose
+/// calls together take longer go on in the next activation.
+#[test]
+fn a_run_outlives_the_time_limit_of_one_activation() {
+    let f = fixture(
+        "engine-long-run",
+        Options {
+            activation_deadline: Duration::from_secs(1),
+            ..Options::with_worker()
+        },
+    );
+    let flow = install_approved(
+        &f,
+        &agent("SYNAPSE"),
+        "let sum = 0; for (let n = 1; n <= 5; n++) { \
+         await ops.call('mock', 'send', { n, delay_ms: 400 }); sum += n; } return sum;",
+        &events_manifest("flow-long"),
+    );
+    let run = admit(&f, &flow, "l-1");
+    f.module.engine.run_until_idle(50).expect("idle");
+    let done = f.module.rt.run(&run).expect("run");
+    assert_eq!(done.state, RunState::Succeeded, "{done:#?}");
+    assert_eq!(done.result.as_deref(), Some("15"));
+    assert_eq!(done.broken, 0);
+    assert!(f.module.rt.activation_count(&run).unwrap() >= 2);
+    assert_eq!(f.mock.total_sends(), 5, "each call is sent once");
+}
+
+/// A call that is still in flight when an activation reaches its time limit
+/// belongs to the thread that sent it. The next activation waits for its reply.
+#[test]
+fn a_call_in_flight_survives_the_time_limit_of_its_activation() {
+    // `send` honours idempotency keys and could be repeated; `post` does not,
+    // so giving it up would leave its outcome unknown.
+    for op in ["send", "post"] {
+        let f = fixture(
+            "engine-slow-mutation",
+            Options {
+                activation_deadline: Duration::from_secs(1),
+                ..Options::with_worker()
+            },
+        );
+        let mut manifest = events_manifest("flow-slow");
+        manifest["ops"] = json!([{ "module": "mock", "op": op }]);
+        let flow = install_approved(
+            &f,
+            &agent("SYNAPSE"),
+            &format!("await ops.call('mock', '{op}', {{ gate: 'slow' }}); return 'done';"),
+            &manifest,
+        );
+        let rt = &f.module.rt;
+        let limit = Duration::from_secs(60);
+        let run = admit(&f, &flow, "s-1");
+        f.module.engine.spawn_loop();
+        let until = std::time::Instant::now() + limit;
+        let mut second = false;
+        while !second && std::time::Instant::now() < until {
+            second = rt.activation_count(&run).expect("count") >= 2;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let state = rt.run(&run).expect("run").state;
+        // Open the gate before any assertion, so a failure can still shut down.
+        f.mock.open_gate("slow");
+        assert!(second, "{op}: the run ended with its first activation");
+        assert!(!state.is_terminal(), "{op}: {state:?}");
+        assert_eq!(
+            rt.wait_for(&run, limit, RunState::is_terminal),
+            Ok(RunState::Succeeded),
+            "{op}"
+        );
+        assert_eq!(f.mock.total_sends(), 1, "{op}");
+        assert_eq!(f.mock.effects().len(), 1, "{op}");
+        let calls = rt.calls(&run).expect("calls");
+        assert_eq!((calls.len(), calls[0].attempts), (1, 1), "{op}");
+    }
+}
+
 /// A call can hang far past its run's deadline, for example a file read on a
 /// network share that is gone. With room for one activation at a time, the other
 /// flow can run only once the hanging run's activation has ended.

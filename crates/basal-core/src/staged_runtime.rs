@@ -1512,6 +1512,7 @@ impl Runtime {
         lease: Lease,
         worker: &mut dyn WorkerChannel,
     ) -> ActivationEnd {
+        let idle = std::cell::Cell::new(false);
         let result = (|| {
             let live = self
                 .store()
@@ -1581,7 +1582,7 @@ impl Runtime {
                 budgets: self.config.budgets,
                 prefix: vec![],
             };
-            activation.drive(
+            let end = activation.drive(
                 worker,
                 request,
                 Arc::new(Services {
@@ -1591,7 +1592,13 @@ impl Runtime {
                     audit_actor: None,
                 }),
                 self.config.activation_deadline,
-            )
+            );
+            idle.set(
+                activation
+                    .timed_out_idle
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            );
+            end
         })();
         let result = match result {
             Err(error)
@@ -1618,15 +1625,23 @@ impl Runtime {
                 .staged_read(&lease.run_id, |s| s.broken)
                 .is_some_and(|broken| broken >= u64::from(self.config.max_broken_activations))
         {
+            let detail = if idle.get() {
+                format!(
+                    "one call or the script's own work took longer than {:?} several times, so the run got no further",
+                    self.config.activation_deadline
+                )
+            } else {
+                "the worker channel ended during activation".to_owned()
+            };
             self.staged_finish(
                 &lease.run_id,
                 RunState::Failed,
                 Some("worker"),
-                Some("the worker channel ended during activation"),
+                Some(&detail),
             )
             .map(|_| ActivationEnd::Failed {
                 kind: "worker".into(),
-                detail: "the worker channel ended during activation".into(),
+                detail,
             })
         } else {
             result

@@ -1289,6 +1289,89 @@ fn catalog_readiness_intake_refuses_unavailable_provider_with_clear_reason() {
     }
 }
 
+/// An activation that reaches its time limit is followed by another one, which
+/// replays the recorded calls. That must charge nothing twice, and only an
+/// activation that got the run no further counts against it.
+#[test]
+fn activation_time_limits_charge_nothing_twice_and_count_only_idle_ones() {
+    let f = Fixture::new(false);
+    f.install("limited",1,json!({"ops":[{"module":"test","op":"query"},{"module":"test","op":"classify"}],"model_cost_usd":{"per_run":1.0,"usd":100.0,"window":"1d"}}));
+    let mut config = f.rt.config().clone();
+    config.activation_deadline = Duration::from_millis(500);
+    let rt = f.rt.with_config_for_test(config);
+    // This frame never becomes due, so the worker is silent from here on.
+    let silent = || suspended(vec![99]);
+    let activate = |id: &str, messages| {
+        let mut worker = ScriptedWorker::new(messages);
+        (rt.activate(id, &mut worker).unwrap(), worker.killed)
+    };
+
+    let id = f.admit("limited", "first");
+    for (messages, broken) in [
+        (
+            vec![
+                op(0, "classify", json!({"max_cost_usd":1.0})),
+                WorkerMessage::Blocked { awaiting: vec![0] },
+                silent(),
+            ],
+            0,
+        ),
+        (
+            vec![
+                op(1, "query", json!({})),
+                WorkerMessage::Blocked { awaiting: vec![1] },
+                silent(),
+            ],
+            0,
+        ),
+        (vec![silent()], 1),
+    ] {
+        assert_eq!(activate(&id, messages), (ActivationEnd::Requeued, true));
+        assert_eq!(rt.run(&id).unwrap().broken, broken);
+        assert_eq!(rt.run(&id).unwrap().state, RunState::Pending);
+    }
+    let last = vec![
+        op(2, "query", json!({})),
+        WorkerMessage::Blocked { awaiting: vec![2] },
+        finished(),
+    ];
+    assert_eq!(
+        activate(&id, last).0,
+        ActivationEnd::Succeeded { value: "7".into() }
+    );
+    assert_eq!(f.host.sent.lock().unwrap().len(), 3);
+    let (history, dispatches) = rt
+        .store()
+        .read(|c| {
+            Ok((
+                sql::history(c, &id)?.unwrap(),
+                c.query_row(
+                    "SELECT SUM(dispatches) FROM rate_windows WHERE flow_id='limited'",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(dispatches, 3);
+    assert_eq!(history.cost_microusd, 900_000);
+    assert_eq!((history.activation_count, history.broken), (4, 1));
+    assert!(history.script_started);
+
+    let stuck = f.admit("limited", "second");
+    for _ in 0..2 {
+        assert_eq!(
+            activate(&stuck, vec![silent()]),
+            (ActivationEnd::Requeued, true)
+        );
+    }
+    let (ActivationEnd::Failed { kind, detail }, _) = activate(&stuck, vec![silent()]) else {
+        panic!("a stuck script must not run until its deadline")
+    };
+    assert_eq!(kind, "worker");
+    assert!(detail.contains("longer than 500ms"), "{detail}");
+}
+
 #[test]
 fn consecutive_runs_each_keep_their_own_dollar_cap() {
     let f = Fixture::new(false);

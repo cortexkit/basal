@@ -84,7 +84,8 @@ pub struct Config {
     pub owner: String,
     pub budgets: Budgets,
     /// Wall-clock limit for one activation, from the `Activate` frame to the
-    /// worker's ending. Waiting on the host counts.
+    /// worker's ending. Waiting on the host counts. A run that got further in
+    /// it goes on in another activation, up to the run's own deadline.
     pub activation_deadline: Duration,
     /// How many times a transient `Unavailable` is retried inside one call,
     /// when retrying is safe.
@@ -94,7 +95,8 @@ pub struct Config {
     /// These retries replay an activation, rather than retrying a transport send.
     pub deferral_retry: Duration,
     pub deferral_retry_max: Duration,
-    /// After this many activations end with a broken worker, the run fails.
+    /// After this many activations end with a broken worker, or reach their
+    /// time limit without getting the run any further, the run fails.
     pub max_broken_activations: u32,
     /// How long whoever ends a run waits for a call of it that has not
     /// returned. After that the run ends on a thread of its own.
@@ -172,8 +174,9 @@ pub enum ActivationEnd {
     Suspended {
         awaited: Vec<u64>,
     },
-    /// The run is runnable again: something arrived as it suspended, or the
-    /// worker broke and the run will be replayed on another worker.
+    /// The run is runnable again: something arrived as it suspended, the
+    /// activation reached its time limit, or the worker broke. The run will be
+    /// replayed on another worker.
     Requeued,
     NeedsReconcile {
         positions: Vec<u64>,
