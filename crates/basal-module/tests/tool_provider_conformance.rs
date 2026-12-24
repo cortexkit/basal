@@ -28,8 +28,8 @@ use cortexkit_role_harness::{
 };
 use cortexkit_role_tool_provider::{CallMode, scope::ScopeIdentity};
 use cortexkit_role_tool_provider_conformance::{
-    CallModeProbe, CallSpec, Capability, Exchange, InitialToolVersionFixture, MinorVersionProbe,
-    ObservedFrame, RouteFailure, ScopedPrincipals, ToolProviderSubject, ToolRoute,
+    CallModeProbe, CallSpec, Capability, Exchange, MinorVersionProbe, ObservedFrame, RouteFailure,
+    ScopedPrincipals, ToolProviderSubject, ToolRoute, ToolVersionFixture,
 };
 use serde_json::{Value, json};
 use subc_protocol::scope::{ScopeKind, ScopeSelector, ScopeStamp};
@@ -766,24 +766,37 @@ impl ToolProviderSubject for Subject {
             ("codemode".into(), json!({"code":"while (true) {}"})),
         ]
     }
-    fn initial_tool_version_fixture(&self) -> Option<InitialToolVersionFixture> {
-        use cortexkit_role_tool_provider::{call::SchemaPin, catalog::ToolVersion};
+    fn tool_version_fixture(&self) -> Option<ToolVersionFixture> {
+        use cortexkit_role_tool_provider::{
+            call::SchemaPin,
+            catalog::{ToolVersion, schema_digest},
+        };
         let tool = basal_module::tool::catalog_tool();
         let mut input_schema = tool.input_schema.clone();
         input_schema["properties"]["locale"] = json!({"type":"string"});
         let newer = MinorVersionProbe {
-            version: ToolVersion::new(1, 1, 0),
+            version: ToolVersion::new(1, 2, 0),
             input_schema,
             arguments: json!({"code":"return 1;","locale":"en"}),
         };
-        let shipped = SchemaPin::new(&tool.name, &tool.schema_digest, tool.semantics);
-        Some(InitialToolVersionFixture::new(
-            &tool.name,
-            json!({"code":"return 1;"}),
+        // A schema from before the tool declared a version, which counts as 1.0.0.
+        let older = MinorVersionProbe {
+            version: ToolVersion::new(1, 0, 0),
+            input_schema: serde_json::from_str(include_str!(
+                "../src/schema_history/codemode-30a862f9.json"
+            ))
+            .unwrap(),
+            arguments: json!({"code":"return 1;"}),
+        };
+        let digest = schema_digest(&older.input_schema).unwrap();
+        let shipped = SchemaPin::new(&tool.name, &digest, tool.semantics);
+        Some(ToolVersionFixture {
+            shipped_tp1: shipped.encode().unwrap(),
+            tool: tool.name,
+            older,
             newer,
-            Some(shipped.encode().unwrap()),
-            "invalid_request",
-        ))
+            argument_refusal_code: "invalid_request".into(),
+        })
     }
     fn call_mode_probe(&self) -> Option<CallModeProbe> {
         Some(CallModeProbe {
