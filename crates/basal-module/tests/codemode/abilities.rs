@@ -2,7 +2,7 @@ use super::*;
 
 const CODEMODE_REQUEST: &str =
     include_str!("../../../../test-vectors/ability-access-v1/list.codemode.request.json");
-const CODEMODE_REPLY: &str =
+pub(super) const CODEMODE_REPLY: &str =
     include_str!("../../../../test-vectors/ability-access-v1/list.codemode.reply.json");
 const FOREIGN_AGENT: &str =
     include_str!("../../../../test-vectors/ability-access-v1/list.foreign-agent.reply.json");
@@ -52,7 +52,7 @@ impl Provider {
     }
 }
 
-fn rig_with_reply(reply: Value) -> Rig {
+pub(super) fn rig_with_reply(reply: Value) -> Rig {
     let rig = rig("codemode-abilities", false);
     *rig.core.abilities.lock().unwrap() = Some(Provider {
         reply,

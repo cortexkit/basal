@@ -30,9 +30,19 @@ struct Core {
     catalog_reads: std::sync::atomic::AtomicUsize,
     /// Stands for Basal dying while a provider is asked for its tool list.
     dies_at_catalog: bool,
+    /// A recorded open reply to answer with instead, but for the run's own scope
+    /// and expiry.
+    recorded: Mutex<Option<Value>>,
 }
 
 impl Core {
+    /// The recorded reply's tools as their provider lists them.
+    fn recorded_tools(&self) -> Option<Vec<Value>> {
+        let recorded = self.recorded.lock().unwrap();
+        let tools = recorded.as_ref()?["catalog"].as_array().unwrap();
+        Some(tools.iter().map(|entry| entry["op"].clone()).collect())
+    }
+
     fn tool_catalog(&self) -> Value {
         let tools: Vec<_> = self
             .tools
@@ -52,6 +62,16 @@ const PROVIDER: &str = "notes";
 
 impl Transport for Core {
     fn catalog(&self) -> std::result::Result<Value, WireError> {
+        if let Some(tools) = self.recorded_tools() {
+            let tools: Vec<_> = tools
+                .iter()
+                .map(|op| json!({"name":op,"execution_mode":"pure","schema":{"type":"object"}}))
+                .collect();
+            return Ok(json!({"modules":[{"module_id":"kestrel-files",
+                "capabilities":{"provides":[cortexkit_role_tool_provider::CALL_MODES_CAPABILITY]},
+                "roles":[{"role":"tool_provider","tools":tools,"identity_scope":[],
+                    "concurrency":"serial","emits_push":false,"sub_supervises":false}]}]}));
+        }
         let tools = self.tools.lock().unwrap();
         if tools.is_empty() {
             return Ok(json!({"modules":[]}));
@@ -75,7 +95,20 @@ impl Transport for Core {
         name: &str,
         _: Value,
     ) -> std::result::Result<Value, WireError> {
-        assert_eq!(module, PROVIDER);
+        if let Some(tools) = self.recorded_tools()
+            && name == "tool.catalog"
+        {
+            assert_eq!(module, "kestrel-files", "only a tool provider is read");
+            let tools: Vec<_> = tools
+                .iter()
+                .map(|op| {
+                    json!({"name":op,"schema_digest":"0".repeat(64),"semantics":1,
+                        "capabilities":[],"input_schema":{"type":"object"},"modes":["codemode"],
+                        "result_ops":["append"]})
+                })
+                .collect();
+            return Ok(json!({"generation":"1","catalog_digest":"k","tools":tools}));
+        }
         match name {
             "role.describe" => Ok(json!({"majors":[{"version":"tool-provider/v1",
                 "ops":["role.describe","tool.catalog"],"stability":"alpha"}],
@@ -98,6 +131,12 @@ impl Transport for Core {
         match op {
             "codemode.run_scope.open" => {
                 self.opens.lock().unwrap().push(params.clone());
+                if let Some(mut reply) = self.recorded.lock().unwrap().clone() {
+                    reply["scope"] = json!({"epoch":7,
+                        "ref":format!("rs-{}", params["run_id"].as_str().unwrap())});
+                    reply["expires_at_ms"] = params["expires_at_ms"].clone();
+                    return Ok(reply);
+                }
                 let catalog: Vec<_> = self
                     .tools
                     .lock()
@@ -624,3 +663,6 @@ fn a_program_whose_list_cannot_be_stored_never_names_it() {
     // The run still has the empty list it was inserted with, which reads back.
     assert_eq!(catalog_of(&f.store.store, "one"), ("[]".into(), Vec::new()));
 }
+
+#[path = "step_hooks_start_tests.rs"]
+mod step_hooks_start;

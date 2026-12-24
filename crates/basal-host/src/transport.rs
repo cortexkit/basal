@@ -224,6 +224,23 @@ pub trait Transport: Send + Sync {
         let _ = (run, module, name, arguments, options);
         Err(WireError::ScopeCut("run custody route unavailable".into()))
     }
+    /// Asks `module` about one tool call of a program: sends `call`, a
+    /// `transform.hook` request, and returns the answer. The route is the run's
+    /// own for this module and purpose, opened at the first call. Opening it
+    /// and the answer together take at most `options.reply_timeout`. A call
+    /// that can't be sent that way is an error, and is never sent another way.
+    fn hook_for_run(
+        &self,
+        run: &str,
+        module: &str,
+        call: Value,
+        options: &RunToolOptions,
+    ) -> Result<Value, WireError> {
+        let _ = (run, module, call, options);
+        Err(WireError::NeverSent(
+            "run-scoped hook calls unavailable".into(),
+        ))
+    }
     fn catalog(&self) -> Result<Value, WireError>;
     /// Typed acquisition avoids rebuilding a whole JSON registry. The default
     /// adapts legacy test transports; the production transport reads directly.
@@ -384,6 +401,23 @@ pub struct RunToolOptions {
     pub preset: Option<String>,
     /// A target chosen with a routing argument, not the tool's own provider.
     pub routed: bool,
+}
+
+/// What sets one scoped route open apart from the usual one.
+#[derive(Default)]
+struct OpenOptions {
+    /// Bounds the whole attempt, also the wait behind another opener.
+    budget: Option<Duration>,
+    /// Keeps the target's own refusal code and message.
+    preserve_bind_refusal: bool,
+    /// Opens the route that checks of tool calls go over.
+    hooks: bool,
+}
+
+/// The role that a route for checks of tool calls is bound with.
+fn hook_role() -> std::collections::BTreeMap<String, String> {
+    use cortexkit_role_step_transform_provider::{ROLE, VERSION};
+    [(ROLE.to_owned(), VERSION.to_owned())].into()
 }
 
 /// The daemon's answer to a request for a module that is stopping for a
@@ -714,13 +748,15 @@ impl SubcTransport {
         target: &RouteTarget,
         action: &str,
     ) -> Result<Option<subc_client_rs::RouteHandle>, WireError> {
-        self.open_scoped_handle_with_budget(
+        self.open_scoped_handle_with(
             flow,
             target,
             None,
             BindIdentity::new("basal", format!("basal:flow:{flow}")),
-            None,
-            action == crate::catalog::EVENT_BODY_OP,
+            OpenOptions {
+                preserve_bind_refusal: action == crate::catalog::EVENT_BODY_OP,
+                ..Default::default()
+            },
         )
         .map(Some)
     }
@@ -732,26 +768,31 @@ impl SubcTransport {
         identity: Option<&BindIdentity>,
         bind: BindIdentity,
     ) -> Result<subc_client_rs::RouteHandle, WireError> {
-        self.open_scoped_handle_with_budget(flow, target, identity, bind, None, false)
+        self.open_scoped_handle_with(flow, target, identity, bind, OpenOptions::default())
     }
 
-    /// Custody bounds the entire open attempt, including a wait behind another
-    /// opener. Ordinary tool and model opens keep their existing timeout policy.
-    fn open_scoped_handle_with_budget(
+    /// Custody and checks bound the entire open attempt, including a wait behind
+    /// another opener. Ordinary tool and model opens keep their existing timeout
+    /// policy.
+    fn open_scoped_handle_with(
         &self,
         flow: &str,
         target: &RouteTarget,
         identity: Option<&BindIdentity>,
         bind: BindIdentity,
-        budget: Option<Duration>,
-        preserve_bind_refusal: bool,
+        wanted: OpenOptions,
     ) -> Result<subc_client_rs::RouteHandle, WireError> {
+        let OpenOptions {
+            budget,
+            preserve_bind_refusal,
+            hooks,
+        } = wanted;
         let consumer = self.consumer()?;
         self.handle.block_on(async {
             let opening = async {
                 let key = {
                     let routes = self.routes.lock().unwrap_or_else(|p| p.into_inner());
-                    let plan = routes.prepare(flow, target, identity)?;
+                    let plan = routes.prepare_for(flow, target, identity, hooks)?;
                     if let Some(handle) = plan.handle {
                         return Ok(handle);
                     }
@@ -774,7 +815,7 @@ impl SubcTransport {
                     .routes
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .prepare(flow, target, identity)?;
+                    .prepare_for(flow, target, identity, hooks)?;
                 if let Some(handle) = plan.handle {
                     return Ok(handle);
                 }
@@ -782,7 +823,9 @@ impl SubcTransport {
                     timeout: budget.unwrap_or(self.timeout),
                     ..Default::default()
                 };
-                if flow.starts_with("codemode:")
+                if hooks {
+                    options.role_versions = Some(hook_role());
+                } else if flow.starts_with("codemode:")
                     && matches!(target, RouteTarget::ToolProvider { .. })
                 {
                     options = run_tool_route_options(options);
@@ -812,7 +855,7 @@ impl SubcTransport {
             if let Some(budget) = budget {
                 tokio::time::timeout(budget, opening)
                     .await
-                    .map_err(|_| WireError::TimedOut("custody route open timed out".into()))?
+                    .map_err(|_| WireError::TimedOut("the route did not open in time".into()))?
             } else {
                 opening.await
             }
@@ -1673,13 +1716,17 @@ impl Transport for SubcTransport {
         let custody_deadline =
             std::time::Instant::now() + options.reply_timeout.min(Duration::from_secs(2));
         let handle = self
-            .open_scoped_handle_with_budget(
+            .open_scoped_handle_with(
                 run,
                 &target,
                 Some(&options.identity),
                 options.identity.clone(),
-                Some(custody_deadline.saturating_duration_since(std::time::Instant::now())),
-                false,
+                OpenOptions {
+                    budget: Some(
+                        custody_deadline.saturating_duration_since(std::time::Instant::now()),
+                    ),
+                    ..Default::default()
+                },
             )
             .map_err(|error| {
                 if is_remote(module) {
@@ -1716,6 +1763,67 @@ impl Transport for SubcTransport {
         }
         let bytes = reply.map_err(|error| run_reply_error(module, error))?;
         decode_response(&bytes, false)
+    }
+    fn hook_for_run(
+        &self,
+        run: &str,
+        module: &str,
+        call: Value,
+        options: &RunToolOptions,
+    ) -> Result<Value, WireError> {
+        use cortexkit_role_step_transform_provider::{OpRequest, ops::TRANSFORM_HOOK};
+        let target = RouteTarget::ToolProvider {
+            module_id: module.into(),
+        };
+        let body = serde_json::to_vec(&OpRequest::new(TRANSFORM_HOOK, call))
+            .map_err(|e| WireError::NeverSent(e.to_string()))?;
+        let deadline = Instant::now() + options.reply_timeout;
+        let left = || match deadline.saturating_duration_since(Instant::now()) {
+            Duration::ZERO => Err(WireError::TimedOut("the time for the check is over".into())),
+            left => Ok(left),
+        };
+        let consumer = self.consumer()?;
+        let mut reopened = false;
+        loop {
+            let handle = self.open_scoped_handle_with(
+                run,
+                &target,
+                Some(&options.identity),
+                options.identity.clone(),
+                OpenOptions {
+                    budget: Some(left()?),
+                    hooks: true,
+                    ..Default::default()
+                },
+            )?;
+            let reply = self.handle.block_on(consumer.request(
+                &handle,
+                body.clone(),
+                CallOptions {
+                    timeout: left()?,
+                    ..Default::default()
+                },
+            ));
+            // In both cases the module got nothing: the route is one of an
+            // earlier connection, or the module is stopping for a restart.
+            let not_sent = match &reply {
+                Err(CallError::StaleRouteHandle(_)) => true,
+                Err(CallError::Module(body)) => reloading(body).is_some(),
+                _ => false,
+            };
+            if not_sent {
+                self.routes
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .closed(handle, false);
+                if !reopened {
+                    reopened = true;
+                    continue;
+                }
+            }
+            let bytes = reply.map_err(|error| run_reply_error(module, error))?;
+            return decode_response(&bytes, false);
+        }
     }
     fn catalog(&self) -> Result<Value, WireError> {
         let consumer = self.consumer()?;
@@ -2287,6 +2395,10 @@ pub fn tool_body(name: &str, arguments: Value, call_key: &str) -> Result<Value, 
 mod run_scope_wire_tests;
 
 #[cfg(test)]
+#[path = "hook_route_tests.rs"]
+mod hook_route_tests;
+
+#[cfg(test)]
 #[path = "catalog_watch_wire_tests.rs"]
 mod catalog_watch_wire_tests;
 
@@ -2574,7 +2686,9 @@ pub(crate) mod tests {
         );
     }
 
-    fn with_reply_override(
+    /// `answer` can give a request's reply. An empty one means that the module
+    /// never answers.
+    pub(super) fn with_reply_override(
         mut pause: Option<(
             std::sync::mpsc::SyncSender<()>,
             tokio::sync::oneshot::Receiver<()>,
@@ -2646,6 +2760,9 @@ pub(crate) mod tests {
                 let body: Value = serde_json::from_slice(&frame.body).unwrap();
                 recorded_calls.lock().unwrap().push((frame.header.channel,body.clone()));
                 if let Some((ty, bytes)) = answer(&body) {
+                    if bytes.is_empty() {
+                        continue;
+                    }
                     let reply = Frame::build(
                         ty,
                         Flags::new(false, Priority::Passive, false),
@@ -3273,7 +3390,7 @@ pub(crate) mod tests {
 
     /// Registers the run scope `codemode:run` targeting `mock`, and the
     /// options a codemode tool call carries.
-    fn run_scope(transport: &SubcTransport) -> RunToolOptions {
+    pub(super) fn run_scope(transport: &SubcTransport) -> RunToolOptions {
         transport.configure_flow(
             "codemode:run",
             Some(crate::flow_scope::RegisteredScope {

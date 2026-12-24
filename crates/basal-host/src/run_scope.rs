@@ -183,17 +183,59 @@ impl ToolCatalogs {
     }
 }
 
-pub fn open(transport: &dyn Transport, request: &Open) -> Result<Opened, WireError> {
-    open_with_catalogs(transport, request).map(|(opened, _)| opened)
+/// A tool of the session that core left out of the program, for example because
+/// a plugin wants a person to approve its calls. A program that calls it gets
+/// this code and message.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct OmittedTool {
+    pub tool: String,
+    pub module: String,
+    pub code: String,
+    pub message: String,
 }
 
-/// `open`, with the tool lists core sent along for this start.
-pub fn open_with_catalogs(
+/// The optional member of an open reply with those tools.
+const OMITTED_TOOLS: &str = "omitted_tools";
+
+/// The optional member of an open reply with the plugins that check the
+/// session's tool calls.
+const STEP_HOOKS: &str = "step_hooks";
+
+/// What an open reply has only for the start that asked for it. It is kept
+/// apart from `Opened`, which is stored with every run.
+///
+/// It has no `Debug`: the parameters in `step_hooks` belong to the plan and the
+/// plugin, can hold secrets, and must never reach the store or a log.
+#[derive(Default)]
+pub struct ForThisStart {
+    pub tool_catalogs: ToolCatalogs,
+    pub omitted_tools: Vec<OmittedTool>,
+    /// Whom to ask about the program's tool calls, still undecoded. Absent when
+    /// the session has no such plugin.
+    pub step_hooks: Option<Value>,
+}
+
+pub fn open(transport: &dyn Transport, request: &Open) -> Result<Opened, WireError> {
+    open_for_start(transport, request).map(|(opened, _)| opened)
+}
+
+/// `open`, with what core sent along for this start alone.
+pub fn open_for_start(
     transport: &dyn Transport,
     request: &Open,
-) -> Result<(Opened, ToolCatalogs), WireError> {
+) -> Result<(Opened, ForThisStart), WireError> {
     let mut reply: Value = call(transport, "codemode.run_scope.open", request)?;
-    let catalogs = ToolCatalogs::take_from(&mut reply);
+    let tool_catalogs = ToolCatalogs::take_from(&mut reply);
+    let mut take = |member| reply.as_object_mut().and_then(|reply| reply.remove(member));
+    let step_hooks = take(STEP_HOOKS);
+    let omitted_tools = take(OMITTED_TOOLS)
+        .map_or(Ok(Vec::new()), serde_json::from_value)
+        .map_err(|e| WireError::Unreadable(format!("{OMITTED_TOOLS}: {e}")))?;
+    let for_this_start = ForThisStart {
+        tool_catalogs,
+        omitted_tools,
+        step_hooks,
+    };
     let opened: Opened =
         serde_json::from_value(reply).map_err(|e| WireError::Unreadable(e.to_string()))?;
     if !opened.tool_routes.is_empty() {
@@ -210,7 +252,7 @@ pub fn open_with_catalogs(
             }
         }
     }
-    Ok((opened, catalogs))
+    Ok((opened, for_this_start))
 }
 
 pub fn close(transport: &dyn Transport, request: &Close) -> Result<Closed, WireError> {
@@ -410,6 +452,9 @@ pub struct ResolvedCatalog {
     pub preset_modules: BTreeSet<String>,
     /// Choices for tools marked `remote: true`, separate from the durable catalog view.
     pub tool_routes: BTreeMap<String, Arc<ToolRoutes>>,
+    /// What plugins may do to the results of a tool, for the tools that don't
+    /// allow everything (`result_ops` in the tool's own list).
+    pub result_ops: BTreeMap<String, Vec<String>>,
     /// The provider whose tool list took longest to read, if one was read.
     pub slowest_read: Option<(String, Duration)>,
 }
@@ -754,6 +799,7 @@ pub fn catalog_from_snapshot(
         given,
     );
     let mut shared_routes = BTreeMap::new();
+    let mut result_ops = BTreeMap::new();
     // Each usable entry with its provider, so a provider that fails on a later
     // entry can still have its earlier entries removed.
     let mut usable = Vec::new();
@@ -833,6 +879,9 @@ pub fn catalog_from_snapshot(
                 } else {
                     None
                 };
+                if let Some(ops) = &tool.result_ops {
+                    result_ops.insert(entry.tool.clone(), ops.clone());
+                }
                 usable.push((entry.module.as_str(), resolved, routes));
             }
             Err((reason, problem)) if reason.whole_provider() => {
@@ -905,6 +954,7 @@ pub fn catalog_from_snapshot(
         removed,
         preset_modules,
         tool_routes,
+        result_ops,
         slowest_read,
     })
 }
@@ -1685,7 +1735,75 @@ mod call_mode_tests {
             expires_at_ms: 1,
             outer_call_key: None,
         };
-        open_with_catalogs(&OpenReply(reply), &request).expect("the reply opens the scope")
+        let (opened, for_this_start) =
+            open_for_start(&OpenReply(reply), &request).expect("the reply opens the scope");
+        (opened, for_this_start.tool_catalogs)
+    }
+
+    /// The recorded replies of core with plugins that check tool calls.
+    #[test]
+    fn step_hooks_open_reply_vectors_match_prefrontal_bytes() {
+        use sha2::{Digest, Sha256};
+        macro_rules! sample {
+            ($name:literal) => {
+                (
+                    $name,
+                    include_bytes!(concat!(
+                        "../../../test-vectors/codemode-step-hooks-v1/",
+                        $name
+                    ))
+                    .as_slice(),
+                )
+            };
+        }
+        let sums = include_str!("../../../test-vectors/codemode-step-hooks-v1/SHA256SUMS");
+        let samples = [
+            sample!("open-reply-approval.json"),
+            sample!("open-reply-fonso-checked.json"),
+            sample!("open-reply-fonso-unchecked.json"),
+            sample!("open-reply-no-hooks.json"),
+            sample!("open-reply-result-hook-with-grant.json"),
+            sample!("open-reply-two-providers.json"),
+            sample!("open-reply-worker.json"),
+        ];
+        let counted: String = samples
+            .iter()
+            .map(|(name, bytes)| format!("{:x}  {name}\n", Sha256::digest(bytes)))
+            .collect();
+        assert_eq!(counted, sums);
+        let request = Open {
+            agent_id: Some("agent-1".into()),
+            invoking_scope: Scope {
+                reference: "agent:1".into(),
+                epoch: 1,
+            },
+            run_id: "run-1".into(),
+            expires_at_ms: 1,
+            outer_call_key: None,
+        };
+        for (name, bytes) in samples {
+            let reply: Value = serde_json::from_slice(bytes).unwrap();
+            let (opened, start) = open_for_start(&OpenReply(reply.clone()), &request).unwrap();
+            assert_eq!(start.step_hooks.as_ref(), reply.get("step_hooks"), "{name}");
+            let omitted: Vec<_> = start
+                .omitted_tools
+                .iter()
+                .map(|tool| {
+                    json!({"tool":tool.tool,"module":tool.module,"code":tool.code,
+                        "message":tool.message})
+                })
+                .collect();
+            assert_eq!(
+                json!(omitted),
+                reply.get("omitted_tools").cloned().unwrap_or(json!([])),
+                "{name}"
+            );
+            // What is stored with the run has neither, so a plugin's
+            // parameters never reach the store.
+            let stored = serde_json::to_value(opened).unwrap();
+            assert!(stored.get("step_hooks").is_none(), "{name}");
+            assert!(stored.get("omitted_tools").is_none(), "{name}");
+        }
     }
 
     /// Resolves the catalog of an open reply the way a program's start does.

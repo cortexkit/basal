@@ -55,8 +55,19 @@ struct MockCore {
     action_changed: std::sync::Condvar,
     display_peer: Mutex<Option<Arc<display::Peer>>>,
     person_wait: Mutex<Option<Arc<display::PersonWait>>>,
+    /// A plugin of the session hides what the tool answered.
+    results_checked: std::sync::atomic::AtomicBool,
 }
 impl Transport for MockCore {
+    fn hook_for_run(
+        &self,
+        _: &str,
+        module: &str,
+        call: Value,
+        _: &basal_host::transport::RunToolOptions,
+    ) -> Result<Value, WireError> {
+        Ok(display::hide(module, &call))
+    }
     fn flow_read_exact(
         &self,
         scope: &ScopeSelector,
@@ -129,7 +140,16 @@ impl Transport for MockCore {
                             op: "write_marker".into(),
                         }],
                     )
-                    .map(|reply| serde_json::to_value(reply).unwrap())
+                    .map(|reply| {
+                        let mut reply = serde_json::to_value(reply).unwrap();
+                        if self
+                            .results_checked
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            reply["step_hooks"] = display::hiding_plugin();
+                        }
+                        reply
+                    })
             }
             "codemode.run_scope.close" => Ok(serde_json::to_value(
                 self.scopes.close(serde_json::from_value(params).unwrap()),
@@ -199,6 +219,12 @@ impl Transport for MockCore {
                 .wait_timeout_while(gate, HARNESS_WAIT, |gate| *gate == Some(false))
                 .unwrap();
             assert!(!timeout.timed_out(), "tool action was never released");
+        }
+        if self
+            .results_checked
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(json!(display::HIDDEN_TEXT));
         }
         Ok(json!(42))
     }
