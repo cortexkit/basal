@@ -152,3 +152,37 @@ fn plugin_reads_do_not_unwrap_a_daemon_declared_plexus_tool() {
         reply.to_string().as_bytes()
     );
 }
+
+#[test]
+fn a_declared_plexus_tools_refusal_is_data_and_is_not_resent_even_if_retryable() {
+    let (fake, f) = install_plexus_flow(
+        "declared-plexus-refusal",
+        "read",
+        "return await ops.call('plexus','read',{});",
+    );
+    for (index, sample) in [
+        include_str!(
+            "../../../../test-vectors/github-repository-coverage-v1/refused-projects-unavailable.json"
+        ),
+        include_str!(
+            "../../../../test-vectors/github-repository-coverage-v1/refused-needs-fonso.json"
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sample: Value = serde_json::from_str(sample).unwrap();
+        assert_eq!(sample["reply"]["error"]["retryable"], index == 0);
+        fake.enqueue("read", vec![Ok(sample["reply"].clone())]);
+        let run = common::admit(&f, "host-flow", &format!("refusal-{index}"));
+        f.module.engine.run_until_idle(50).unwrap();
+        let ended = f.module.rt.run(&run).unwrap();
+        assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
+        let seen: Value = serde_json::from_str(ended.result.as_deref().unwrap()).unwrap();
+        assert_eq!(seen, sample["reply"]);
+        let calls = f.module.rt.calls(&run).unwrap();
+        let outcome = calls[0].outcome.as_ref().unwrap();
+        assert_eq!(outcome.settlement, Settlement::Fulfilled);
+        assert_eq!(fake.calls("read").len(), index + 1);
+    }
+}

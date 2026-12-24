@@ -2,6 +2,7 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use basal_core::{NoHooks, RunState};
@@ -18,7 +19,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const TEMPLATE: &str = "github-repo-events";
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 const MANIFEST: &str = include_str!("../../../templates/github-repo-events/manifest.json");
 const SCRIPT: &str = include_str!("../../../templates/github-repo-events/flow.js");
 const GLOBAL_MANIFEST: &str = include_str!("../../../flows/github-events/manifest.json");
@@ -33,6 +34,8 @@ const ISSUE_SAMPLE: &str =
     include_str!("../../../test-vectors/github-comment-excerpt-v1/issue-comment.json");
 const PR_SAMPLE: &str =
     include_str!("../../../test-vectors/github-comment-excerpt-v1/pr-comment.json");
+const COVERED: &str =
+    include_str!("../../../test-vectors/github-repository-coverage-v1/covered.json");
 
 fn sha256(bytes: &str) -> String {
     format!("{:x}", Sha256::digest(bytes.as_bytes()))
@@ -42,6 +45,9 @@ struct GithubHost {
     mock: MockHost,
     bodies: Mutex<BTreeMap<String, String>>,
     global: bool,
+    /// What Plexus answers when the template asks about the repository.
+    coverage: HostOutcome,
+    coverage_requests: Mutex<Vec<Value>>,
 }
 
 impl Host for GithubHost {
@@ -70,6 +76,10 @@ impl Host for GithubHost {
                 json!({"result":{"generation":1,"bindings":[{
                     "repository":FLEET_REPO,"agent_id":OWNER,"app_handle_id":"basal-alfonso"
                 }]}})
+            }
+            CallKind::Op { module, op } if module == "plexus" && op == "github_read" => {
+                self.coverage_requests.lock().unwrap().push(args);
+                return Ok(Dispatched::Completed(self.coverage.clone()));
             }
             CallKind::OpFor { module, op }
                 if self.global && module == "plexus" && op == "github_react" =>
@@ -111,20 +121,31 @@ struct Test {
 
 impl Test {
     fn new(repo: &str, global: bool) -> Self {
+        let covered = recorded(sample(COVERED)["reply"].clone());
+        let t = Self::with_coverage(repo, global, covered);
+        assert!(t.writes().is_empty(), "a covered repository needs no word");
+        t
+    }
+
+    /// Creates the instance, lets its creation run ask about the repository
+    /// and get `coverage`, and checks that the run succeeds.
+    fn with_coverage(repo: &str, global: bool, coverage: HostOutcome) -> Self {
         let host = Arc::new(GithubHost {
             mock: MockHost::default(),
             bodies: Mutex::default(),
             global,
+            coverage,
+            coverage_requests: Mutex::default(),
         });
         let catalog = MockCatalog::standard();
         catalog.add_agent(OWNER);
         catalog.set_flow_capable("plexus", true);
-        let mut ops = vec![("events_get", OpKind::Query)];
+        let mut ops = vec![
+            ("events_get", OpKind::Query),
+            ("github_read", OpKind::Query),
+        ];
         if global {
-            ops.extend([
-                ("github_read", OpKind::Query),
-                ("github_react", OpKind::Mutate),
-            ]);
+            ops.push(("github_react", OpKind::Mutate));
             catalog.set_emits_events("plexus", "github_react", Some(false));
         }
         for (op, kind) in ops {
@@ -208,7 +229,15 @@ impl Test {
             assert_eq!(instance["params"], json!({"repo":repo}));
             instance["flow_id"].as_str().unwrap().into()
         };
-        Self { f, host, flow_id }
+        let t = Self { f, host, flow_id };
+        if !global {
+            t.finish_run();
+            assert_eq!(
+                *t.host.coverage_requests.lock().unwrap(),
+                [json!({"action":"github.repository.coverage","repository":repo})]
+            );
+        }
+        t
     }
 
     fn admit(&self, name: &str, repo: &str, body: Value) -> usize {
@@ -237,6 +266,11 @@ impl Test {
 
     fn run(&self, name: &str, repo: &str, body: Value) {
         assert_eq!(self.admit(name, repo, body), 1);
+        self.finish_run();
+        self.f.clock.advance(60_000);
+    }
+
+    fn finish_run(&self) {
         let runs = self.f.module.rt.startable().unwrap();
         assert_eq!(runs.len(), 1, "{runs:?}");
         let run_id = &runs[0].0;
@@ -244,7 +278,6 @@ impl Test {
         let run = self.f.module.rt.run(run_id).unwrap();
         assert_eq!(run.flow_id, self.flow_id);
         assert_eq!(run.state, RunState::Succeeded, "{run:#?}");
-        self.f.clock.advance(60_000);
     }
 
     fn writes(&self) -> Vec<Value> {
@@ -260,6 +293,19 @@ impl Test {
 
 fn sample(fixture: &str) -> Value {
     serde_json::from_str(fixture).unwrap()
+}
+
+fn recorded(reply: Value) -> HostOutcome {
+    HostOutcome::fulfilled(JsonText::new(reply.to_string()).unwrap())
+}
+
+fn coverage_file(file: &str) -> String {
+    std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/github-repository-coverage-v1")
+            .join(file),
+    )
+    .unwrap()
 }
 
 fn opened(fixture: &str) -> Value {
@@ -282,14 +328,15 @@ fn release() -> Value {
 }
 
 #[test]
-fn registers_and_instantiates_with_only_an_event_body_read_grant() {
+fn registers_and_instantiates_with_only_read_grants() {
     let t = Test::new(REPO, false);
     assert!(t.flow_id.starts_with("github-repo-events_"));
     let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
     assert_eq!(
         manifest["ops"],
-        json!([{"module":"plexus","op":"events_get"}])
+        json!([{"module":"plexus","op":"events_get"}, {"module":"plexus","op":"github_read"}])
     );
+    assert_eq!(manifest["trigger"]["on_create"], true);
     assert_eq!(
         manifest["sinks"],
         json!([{"agent":"$self","digest_max":"wake"}])
@@ -304,6 +351,188 @@ fn registers_and_instantiates_with_only_an_event_body_read_grant() {
             "module":"plexus","name":name,"version":2,"match":{"repo":"$params.repo"},
             "max_age":"6h"
         })))
+    );
+}
+
+#[test]
+fn coverage_samples_match_their_checksums() {
+    let sums = coverage_file("SHA256SUMS");
+    assert_eq!(sums.lines().count(), 8);
+    for line in sums.lines() {
+        let (digest, file) = line.split_once("  ").unwrap();
+        assert_eq!(sha256(&coverage_file(file)), digest, "{file}");
+    }
+}
+
+#[test]
+fn creation_wakes_the_agent_once_with_the_reason_no_notices_come() {
+    for (file, title, text) in [
+        (
+            "not-your-project.json",
+            "No notices for example-org/alpha.",
+            "No notices will come for example-org/alpha.. It's in none of your projects, and your GitHub bot isn't connected to it. Check the name. If it's wrong, end this automation and start it with the right one.",
+        ),
+        (
+            "several-projects.json",
+            "No notices for example-org/alpha",
+            "No notices will come for example-org/alpha. It belongs to more than one project on this computer, so no Fonso gets its notices.",
+        ),
+        (
+            "repository-not-readable.json",
+            "No notices for example-org/alpha",
+            "No notices will come for example-org/alpha. The GitHub sign-in on this computer can't read it.",
+        ),
+        (
+            "no-github-sign-in.json",
+            "No notices for example-org/alpha yet",
+            "No notices come for example-org/alpha yet, because this computer has no GitHub sign-in. They start by themselves once there is one, so leave this automation running.",
+        ),
+        (
+            "not-watched-yet.json",
+            "No notices for example-org/beta yet",
+            "No notices come for example-org/beta yet, because Service Connections isn't watching it at the moment. They start by themselves when it does, so leave this automation running.",
+        ),
+    ] {
+        let sample = sample(&coverage_file(file));
+        assert_eq!(sample["request"]["name"], "github_read", "{file}");
+        let arguments = &sample["request"]["arguments"];
+        let repo = arguments["repository"].as_str().unwrap();
+        let t = Test::with_coverage(repo, false, recorded(sample["reply"].clone()));
+        assert_eq!(
+            t.host.coverage_requests.lock().unwrap()[0],
+            *arguments,
+            "{file}"
+        );
+        let writes = t.writes();
+        assert_eq!(writes.len(), 1, "{file}: {writes:?}");
+        assert_eq!(writes[0]["agent"], OWNER, "{file}");
+        assert_eq!(writes[0]["action"], "wake", "{file}");
+        assert_eq!(writes[0]["item"]["title"], title, "{file}");
+        assert_eq!(writes[0]["item"]["body"], text, "{file}");
+
+        // The instance goes on: a notice that does come is delivered, without
+        // asking about the repository again.
+        let mut issue = opened(ISSUE_SAMPLE);
+        issue["repo"] = json!(repo);
+        t.run(ISSUE, repo, issue);
+        assert_eq!(t.writes().len(), 2, "{file}");
+        assert_eq!(t.host.coverage_requests.lock().unwrap().len(), 1, "{file}");
+    }
+}
+
+#[test]
+fn creation_cleans_and_shortens_an_unknown_reason() {
+    let long = "x".repeat(200);
+    let cut = format!("{}...", "x".repeat(125));
+    for (reason, shown) in [
+        (json!("paused_by_owner"), "paused_by_owner"),
+        (json!("<b>\n\"gone\""), "\u{2039}b> 'gone'"),
+        (json!(long), cut.as_str()),
+        (json!(" "), "unknown"),
+        (Value::Null, "unknown"),
+    ] {
+        let reply = json!({"result":{"covered":false,"reason":reason}});
+        let t = Test::with_coverage(REPO, false, recorded(reply));
+        let writes = t.writes();
+        assert_eq!(writes.len(), 1, "{reason}: {writes:?}");
+        assert_eq!(writes[0]["action"], "wake");
+        assert_eq!(writes[0]["item"]["title"], format!("No notices for {REPO}"));
+        assert_eq!(
+            writes[0]["item"]["body"],
+            format!(
+                "No notices will come for {REPO} as things stand: Service Connections doesn't cover it ({shown})."
+            )
+        );
+    }
+}
+
+#[test]
+fn creation_says_nothing_when_the_question_is_refused_or_has_no_clear_answer() {
+    let mut outcomes = vec![HostOutcome::rejected(
+        JsonText::new(json!({"code":"provider_fault","message":"failed"}).to_string()).unwrap(),
+    )];
+    for file in [
+        "refused-projects-unavailable.json",
+        "refused-needs-fonso.json",
+    ] {
+        outcomes.push(recorded(sample(&coverage_file(file))["reply"].clone()));
+    }
+    for reply in [
+        // An older Plexus doesn't know the action.
+        json!({"error":{"code":"invalid_request","message":"unknown action","retryable":false}}),
+        json!({"error":{"code":"internal_error"},"result":{"covered":false}}),
+        json!({"result":{}}),
+        json!({"result":{"covered":"false","reason":"not_your_project"}}),
+        Value::Null,
+    ] {
+        outcomes.push(recorded(reply));
+    }
+    for outcome in outcomes {
+        let shown = format!("{outcome:?}");
+        let t = Test::with_coverage(REPO, false, outcome);
+        assert!(t.writes().is_empty(), "{shown}");
+        t.run(ISSUE, REPO, opened(ISSUE_SAMPLE));
+        assert_eq!(t.writes().len(), 1, "{shown}");
+    }
+}
+
+#[test]
+fn a_notice_that_an_issue_or_pr_was_closed_says_so() {
+    let t = Test::new(REPO, false);
+    let notice = |name, number: u32, action: &str, state: &str| {
+        let mut body = opened(if name == PR { PR_SAMPLE } else { ISSUE_SAMPLE });
+        body["number"] = json!(number);
+        body["action"] = json!(action);
+        body["state"] = json!(state);
+        body["title"] = json!("Lantern");
+        t.run(name, REPO, body);
+        t.writes().last().unwrap()["item"]["body"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let first = |name, number, action, state| {
+        let body = notice(name, number, action, state);
+        let (_, rest) = body.split_once(&format!("#{number} ")).unwrap();
+        rest.split_once(" observed at ").unwrap().0.to_owned()
+    };
+    assert_eq!(first(PR, 20, "updated", "closed"), "update, now closed");
+    assert_eq!(first(ISSUE, 21, "labeled", "closed"), "update, now closed");
+    assert_eq!(first(PR, 22, "updated", "open"), "update");
+    assert_eq!(first(ISSUE, 23, "closed", "closed"), "closed");
+    assert_eq!(first(ISSUE, 24, "created", "closed"), "new comment");
+    assert_eq!(first(ISSUE, 25, "reopened", "closed"), "reopened");
+
+    // Once an item had a notice, its line names times instead of actions.
+    for (number, action, state, closed) in [
+        (30, "updated", "closed", true),
+        (31, "closed", "closed", true),
+        (32, "updated", "open", false),
+        (33, "created", "closed", false),
+        (34, "edited", "closed", false),
+        (35, "reopened", "closed", false),
+    ] {
+        for name in [ISSUE, PR] {
+            let number = if name == PR { number + 10 } else { number };
+            notice(name, number, "opened", "open");
+            let body = notice(name, number, action, state);
+            assert!(body.contains(" updated at "), "{body}");
+            let end = if closed {
+                "Z, now closed: \"Lantern\""
+            } else {
+                "Z: \"Lantern\""
+            };
+            assert!(body.ends_with(end), "{action} {state}: {body}");
+        }
+    }
+
+    let mut release = release();
+    release["state"] = json!("closed");
+    t.run(RELEASE, REPO, release);
+    assert!(
+        !t.writes().last().unwrap()["item"]["body"]
+            .to_string()
+            .contains("now closed")
     );
 }
 
