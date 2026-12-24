@@ -783,6 +783,7 @@ store snapshot and outside any write transaction.
 ## flow.overview_watch
 
 A management query with `watch` delivery, replacing polls of `flow.overview`.
+Like `flow.overview`, it is declared for paired phones.
 It accepts exactly the same params and validates them under the same caller
 admission as `flow.overview`, including the admitted desktop app. Its snapshots
 carry `removed_count` and, by default, omit removed rows. A request can still

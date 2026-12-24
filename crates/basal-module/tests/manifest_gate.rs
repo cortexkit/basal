@@ -74,6 +74,7 @@ fn declares_callosum_phone_operations_and_no_third_party_code() {
         "operation_titles": {
             "flow.details": "See an automation's details",
             "flow.overview": "See automations",
+            "flow.overview_watch": "Follow changes to automations",
             "flow.templates": "See ready-made automations",
             "flow.uninstall": "Remove automations"
         },
@@ -83,6 +84,7 @@ fn declares_callosum_phone_operations_and_no_third_party_code() {
                 "phone_operations": [
                     {"surface": "management", "name": "flow.details", "audience": ["phone"]},
                     {"surface": "management", "name": "flow.overview", "audience": ["phone"]},
+                    {"surface": "management", "name": "flow.overview_watch", "audience": ["phone"]},
                     {"surface": "management", "name": "flow.templates", "audience": ["phone"]},
                     {"surface": "management", "name": "flow.uninstall", "audience": ["phone"]}
                 ]
@@ -110,7 +112,7 @@ fn declares_callosum_phone_operations_and_no_third_party_code() {
     let phone_operations = actual["provider_declarations"]["callosum"]["phone_operations"]
         .as_array()
         .expect("phone_operations is an array");
-    assert_eq!(phone_operations.len(), 4);
+    assert_eq!(phone_operations.len(), 5);
     for operation in phone_operations {
         assert_eq!(operation["surface"], "management");
         assert_eq!(operation["audience"], serde_json::json!(["phone"]));
