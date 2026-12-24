@@ -15,6 +15,19 @@ pub const EVENTS: [&str; 5] = [
 pub const BODY_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 pub const FLOW_VERSION_CHANGED: &str = "flow_version_changed";
 
+const VERSION_BODY: &str = "SELECT body,published_at FROM flow_version_event_outbox
+     WHERE event_key=?1 AND ?2 IS NULL AND ?3='flow_version_changed'";
+const TEMPLATE_BODY: &str = "SELECT body,published_at FROM template_event_outbox
+     WHERE flow_id=?1 AND seq=?2 AND event_name=?3";
+
+/// The flow id and number in an [`OutboxEvent::event_key`] of an instance.
+/// Only the exact spelling counts: `flow:01` is not the key `flow:1`.
+fn split_event_key(event_key: &str) -> Option<(&str, i64)> {
+    let (flow_id, seq) = event_key.rsplit_once(':')?;
+    let number: i64 = seq.parse().ok()?;
+    (number.to_string() == seq).then_some((flow_id, number))
+}
+
 #[derive(Debug, Clone)]
 pub struct OutboxEvent {
     pub flow_id: String,
@@ -339,16 +352,79 @@ impl Runtime {
         event_key: &str,
     ) -> Result<Option<Value>> {
         self.store().read(|c| {
-            let query = if event_name == FLOW_VERSION_CHANGED {
-                "SELECT body,published_at FROM flow_version_event_outbox WHERE event_key=?1 AND ?2='flow_version_changed'"
+            let versions = event_name == FLOW_VERSION_CHANGED;
+            // The two outboxes have different keys; a version key has no number.
+            let (query, key, seq) = if versions {
+                (VERSION_BODY, event_key, None)
             } else {
-                "SELECT body,published_at FROM template_event_outbox WHERE flow_id||':'||seq=?1 AND event_name=?2"
+                let Some((flow_id, seq)) = split_event_key(event_key) else {
+                    return Ok(None);
+                };
+                (TEMPLATE_BODY, flow_id, Some(seq))
             };
-            Ok(c.query_row(query, params![event_key, event_name], |r| {
+            Ok(c.query_row(query, params![key, seq, event_name], |r| {
                 let body: String = r.get(0)?;
                 let digest = format!("{:x}", Sha256::digest(body.as_bytes()));
                 Ok(json!({"body":body,"digest":digest,"event_key":event_key,"event_name":event_name,"published_at":r.get::<_,Option<i64>>(1)?}))
             }).optional()?)
         })
+    }
+}
+
+#[cfg(test)]
+mod body_lookup_tests {
+    use super::*;
+
+    #[test]
+    fn an_event_body_is_found_by_its_key_without_a_scan() {
+        let conn = crate::runtime_authorization_regressions::connection();
+        for query in [TEMPLATE_BODY, VERSION_BODY] {
+            let plan: Vec<String> = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+                .unwrap()
+                .query_map(params!["flow", 1, "flow_instance_ended"], |r| r.get(3))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert!(
+                plan.iter().all(|step| step.starts_with("SEARCH")),
+                "{plan:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_exact_key_finds_a_body() {
+        let f = crate::runtime_authorization_regressions::TestRuntime::new();
+        f.rt.store()
+            .write(|tx| {
+                tx.execute_batch(
+                    "INSERT INTO flows(flow_id,created_at,owner,package,approved_version)
+                       VALUES ('watch:a',0,'agent_a','watch',1);
+                     INSERT INTO template_instances(flow_id,params,grant_guards,expires_at,current_version)
+                       VALUES ('watch:a','{}','[]',10,1);",
+                )?;
+                enqueue(tx, "watch:a", "flow_instance_ended", 1)
+            })
+            .unwrap();
+        let body = |name: &str, key: &str| f.rt.claim_check_event_body(name, key).unwrap();
+        let event = &f.rt.pending_template_events(1).unwrap()[0];
+        assert_eq!(event.event_key(), "watch:a:1");
+        let found = body("flow_instance_ended", "watch:a:1").unwrap();
+        assert_eq!(found["body"], event.body);
+        assert_eq!(found["event_key"], "watch:a:1");
+        for key in [
+            "watch:a:01",
+            "watch:a:+1",
+            "watch:a: 1",
+            "watch:a",
+            "watch",
+            "a:1",
+            "",
+        ] {
+            assert_eq!(body("flow_instance_ended", key), None, "{key:?}");
+        }
+        assert_eq!(body("flow_instance_created", "watch:a:1"), None);
+        assert_eq!(body(FLOW_VERSION_CHANGED, "watch:a:1"), None);
     }
 }
