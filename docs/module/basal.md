@@ -42,16 +42,18 @@ Describe what should happen and when: "Every Monday morning, look for open pull 
 
 ### Approve an automation
 
-The request arrives as a card in the Alfonso app, and on your phone if you paired one. While something waits for you, a colored **Approvals** button stands at the top right of the window. Click it, or press ⇧⌘P on macOS and Ctrl+Shift+P on Windows and Linux. The card says what the automation does, when it runs, what it may read and send, and what the trial did. Your approval covers exactly that version. When the Fonso changes the automation, you get a new card that says what's different. If you decline, that version never runs.
+The request arrives as a card in the Alfonso app, and on your phone if you paired one. While something waits for you, a colored **Approvals** button stands at the top right of the window. Click it, or press ⇧⌘P on macOS and Ctrl+Shift+P on Windows and Linux. On the iPhone, tap the notification, or the bell at the top right.
+
+The card says what the automation does, when it runs, what it may read and send, and what the trial did. Your approval covers exactly that version. When the Fonso changes the automation, you get a new card that says what's different. If you decline, that version never runs.
 
 No card is needed when an automation sends its results only to the Fonso that made it, uses none of your keys and reads no website. You can change that in the [settings](#settings). An automation for all Fonsos, or one that uses a key, always needs your approval.
 
 ### See, pause and remove automations
 
-In the sidebar of the Alfonso app, open **Flows**. Click an automation to see what it may do and how its last runs went.
+In the sidebar of the Alfonso app, open **Flows**. On the iPhone, tap the menu button at the top left, then **Flows**. Pick an automation to see what it may do and how its last runs went.
 
 - **Pause:** ask the Fonso that owns it, "Pause the automation that watches my releases." It stays off until the Fonso turns it on again.
-- **Remove:** press **Uninstall** in its details, and once more to confirm. It stops for good, and its history stays for a while.
+- **Remove:** press **Uninstall** in its details, and once more to confirm. It stops for good, and its history stays for a while. An automation that belongs to a Fonso's persona or to an ability has no **Uninstall** there. It goes when you turn that off.
 
 ## Features
 
