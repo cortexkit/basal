@@ -298,6 +298,32 @@ fn ensure_params_migration_76_preserves_populated_v75_copies() {
     assert_eq!(after, before);
 }
 
+#[test]
+fn flow_reply_migration_77_preserves_a_populated_v76_store() {
+    let conn = crate::sqlite::open_in_memory().unwrap();
+    let (earlier, from_v77) = MIGRATIONS.split_at(MIGRATIONS.partition_point(|m| m.version < 77));
+    assert_eq!(earlier.last().unwrap().version, 76);
+    assert_eq!(from_v77[0].version, 77);
+    for migration in earlier {
+        conn.execute_batch(migration.statements).unwrap();
+    }
+    conn.execute_batch(
+        "INSERT INTO flows(flow_id,owner,created_at) VALUES ('flow','agent',15);
+         INSERT INTO flow_tool_calls(carrier,call_key,agent,result)
+         VALUES ('broca','answered','agent','{\"Ok\":{}}'), ('broca','unanswered','agent',NULL);",
+    )
+    .unwrap();
+    let mut before = store_contents(&conn);
+    before.remove("sqlite_schema");
+    for row in before.get_mut("flow_tool_calls").unwrap() {
+        row.push(rusqlite::types::Value::Integer(0));
+    }
+    conn.execute_batch(from_v77[0].statements).unwrap();
+    let mut after = store_contents(&conn);
+    after.remove("sqlite_schema");
+    assert_eq!(after, before);
+}
+
 fn store_contents(conn: &Connection) -> BTreeMap<String, Vec<Vec<rusqlite::types::Value>>> {
     let names = conn
         .prepare(

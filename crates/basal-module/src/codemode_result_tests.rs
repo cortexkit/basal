@@ -291,6 +291,28 @@ fn content_errors_preserve_the_run_outcome_and_code() {
 }
 
 #[test]
+fn a_provider_code_outside_the_grammar_keeps_the_reply_valid() {
+    let long = "x-".repeat(MAX_RESULT_BYTES);
+    for code in ["Not-Found", "RATE_LIMITED", "mcp.error", "", "a__b", &long] {
+        let mut run = successful_run();
+        run["status"] = "failed".into();
+        run["error"] = json!({"code":code,"message":"echo (call 1) failed: refused"});
+        run.as_object_mut().unwrap().remove("value");
+        let result = render("codemode:example", run);
+        checked_text(&result);
+        assert_eq!(result["isError"], true);
+        if code.len() > MAX_RESULT_BYTES {
+            // No room is left for the code itself, so the short reply stands in.
+            assert_eq!(result["errorCode"], "engine_error");
+            continue;
+        }
+        assert_eq!(result["errorCode"], "provider_error");
+        assert_eq!(result["structuredContent"]["error"]["code"], code);
+        assert!(text(&result).contains(&format!("Error ({code}): echo (call 1) failed: refused")));
+    }
+}
+
+#[test]
 fn content_size_cap_marks_omissions_without_changing_success_or_failure() {
     for error in [None, Some("script")] {
         let mut run = successful_run();

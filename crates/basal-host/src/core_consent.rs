@@ -205,7 +205,7 @@ pub(crate) fn error(e: WireError) -> ConsentError {
         WireError::Refused { code, message } | WireError::RefusedDetails { code, message, .. } => {
             ConsentError::Refused(format!("{code}: {message}"))
         }
-        other => ConsentError::Unavailable(format!("{other:?}")),
+        other => ConsentError::Unavailable(other.to_string()),
     }
 }
 /// Install cards are owned by core and identified by flow, version and attempt.

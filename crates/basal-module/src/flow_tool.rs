@@ -5,7 +5,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use cortexkit_role_tool_provider::{
     CallMode,
     call::ToolCallRequest,
-    catalog::{CatalogTool, schema_digest},
+    catalog::{CatalogTool, ToolVersion, schema_digest},
 };
 use rusqlite::OptionalExtension;
 use serde_json::{Map, Value, json};
@@ -20,6 +20,7 @@ use crate::{caller::Caller, module::Module, ops::FlowListText, tool::Context};
 
 mod text;
 
+/// Any change of this text needs a higher [`VERSION`].
 pub const DESCRIPTION: &str = "Manage your own flows; installs need operator approval before running. Before you write one, read knowhow(id=\"tool-basal-flow-manage-v1\").\ninstall: read script_path and manifest_path from your files and submit the exact bytes for approval, with a capture dry run.\ndry_run: preview flow_id with optional version and window (for example 6h) or a sample trigger; no live effects.\ndisable: stop flow_id, with an optional reason.\nenable: resume flow_id if you disabled it yourself.\nlist: show your flows, optionally filtered by flow_ids, and the templates you can instantiate with their params.\ninstantiate: start a ready-made flow from a template. params needs every param that has no default; expires_in (such as 2d) must reach past the time it waits for. Reminder: template \"cortexkit--flow-remind-at\", params {\"at\":\"2026-11-26T16:30:00Z\",\"note\":\"…\"}. For other templates, see list. version defaults to the newest approved.\nend: end your template instance by flow_id.\nevents: discover declared events, optionally filtered by module.";
 
 const FILE_READ_EXCERPT_BYTES: usize = 200;
@@ -69,6 +70,10 @@ pub fn schema() -> Value {
     },"required":["action"],"additionalProperties":false})
 }
 
+/// The version of this definition. Raise it with every change of
+/// [`DESCRIPTION`] or [`schema`]; [`crate::tool::VERSION`] says which number.
+pub(crate) const VERSION: ToolVersion = ToolVersion::new(1, 0, 0);
+
 pub fn catalog_tool() -> CatalogTool {
     let schema = schema();
     let mut tool = CatalogTool::new(
@@ -79,6 +84,7 @@ pub fn catalog_tool() -> CatalogTool {
     )
     .with_capabilities(vec!["basal:flow.manage/v1".into()])
     .with_modes(vec![CallMode::Classic, CallMode::Codemode]);
+    tool.version = Some(VERSION);
     tool.description = Some(DESCRIPTION.into());
     tool.result_format = Some(cortexkit_role_tool_provider::result::ResultFormat::ToolResultV1);
     tool
@@ -130,11 +136,20 @@ pub(crate) fn wire(error: basal_host::transport::WireError) -> ErrorBody {
             detail,
         } => ErrorBody::new(code, message).with_detail(detail),
         WireError::Typed(refusal) => {
-            let mut body = ErrorBody::new(refusal.reason.as_str(), refusal.message());
+            let message = refusal
+                .message
+                .as_deref()
+                .unwrap_or_else(|| refusal.message());
+            let mut body = ErrorBody::new(refusal.reason.as_str(), message);
             body.detail = refusal.detail;
             body
         }
-        other => ErrorBody::new("flow_read_failed", format!("{other:?}")),
+        other => ErrorBody::new(
+            "flow_read_failed",
+            format!(
+                "Reading the file failed ({other}). Nothing was changed. Try again in a moment."
+            ),
+        ),
     }
 }
 
@@ -191,8 +206,9 @@ impl Module {
         request: &ToolCallRequest,
         queued: &mut std::time::Duration,
     ) -> Result<Value, ErrorBody> {
-        if let Some(pin) = cortexkit_role_tool_provider::call::check_call(request)? {
-            let tool = catalog_tool();
+        let tool = catalog_tool();
+        if let Some(pin) = crate::tool::check_pin(request, &tool, &crate::schema_history::VERSIONS)?
+        {
             if pin.schema_digest != tool.schema_digest
                 && !crate::schema_history::FLOW.contains(&pin.schema_digest)
             {
@@ -249,26 +265,37 @@ impl Module {
         if action == "events" {
             return self.flow_events(&request.arguments);
         }
-        // One carrier's call_key identifies one invocation and its saved reply.
-        // Serialize duplicate calls without keeping a SQLite transaction open
-        // during file reads, dry runs or consent-plane calls.
+        // One carrier's call_key identifies one invocation and its saved reply,
+        // so a duplicate waits here for the first call and gets its reply. No
+        // SQLite transaction stays open meanwhile: the call may read files, run
+        // a preview or file an approval card.
+        //
+        // Different calls need no lock against each other. Installs,
+        // instances with their limits, disables and enables are each decided
+        // in one store transaction, `InstallFiler::serial` keeps two installs
+        // of one version from filing two cards, and every preview has a store
+        // of its own.
         let queue_start = std::time::Instant::now();
-        let _serial = basal_proto::util::lock(&self.flow_tool_serial);
+        let call = request.call_key.as_ref().map(|key| {
+            self.flow_calls
+                .key(format!("{}:{carrier}:{key}", carrier.len()))
+        });
+        let _serial = call.as_ref().map(crate::key_lock::KeyLock::lock);
         *queued = queue_start.elapsed();
         if let Some(key) = &request.call_key {
-            let record: Option<(String, Option<String>)> = self
+            let record: Option<(String, Option<String>, i64)> = self
                 .rt
                 .store()
                 .read(|c| {
                     Ok(c.query_row(
-                        "SELECT agent,result FROM flow_tool_calls WHERE carrier=?1 AND call_key=?2",
+                        "SELECT agent,result,saved_at FROM flow_tool_calls WHERE carrier=?1 AND call_key=?2",
                         rusqlite::params![carrier, key],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional()?)
                 })
                 .map_err(storage)?;
-            if let Some((agent, result)) = record {
+            if let Some((agent, result, saved_at)) = record {
                 if agent != *agent_id {
                     return Err(crate::tool::invalid(
                         "call_key",
@@ -278,6 +305,10 @@ impl Module {
                 return match result {
                     Some(result) => serde_json::from_str::<Result<Value, ErrorBody>>(&result)
                         .map_err(storage)?,
+                    None if saved_at > 0 => Err(ErrorBody::new(
+                        "outcome_unknown",
+                        "This flow call finished earlier, but Basal keeps a reply for 24 hours only. Look at what it did before repeating it.",
+                    )),
                     None => Err(ErrorBody::new(
                         "outcome_unknown",
                         "the earlier flow call may have taken effect; inspect before repeating",
@@ -298,12 +329,13 @@ impl Module {
         let result = self.flow_action(context, &caller, action, &request.arguments);
         if let Some(key) = &request.call_key {
             let encoded = serde_json::to_string(&result).map_err(storage)?;
+            let saved_at = self.rt.config().clock.now_ms().max(1);
             self.rt
                 .store()
                 .write(|tx| {
                     tx.execute(
-                        "UPDATE flow_tool_calls SET result=?3 WHERE carrier=?1 AND call_key=?2",
-                        rusqlite::params![carrier, key, encoded],
+                        "UPDATE flow_tool_calls SET result=?3,saved_at=?4 WHERE carrier=?1 AND call_key=?2",
+                        rusqlite::params![carrier, key, encoded, saved_at],
                     )?;
                     Ok(())
                 })
@@ -456,10 +488,11 @@ mod tests {
     use crate::module::{Hosts, ModuleConfig};
     use crate::pool::{PoolConfig, ProcessSpawner};
     use crate::process::WorkerLaunch;
+    use basal_core::Clock;
     use basal_host::transport::{Transport, WireError};
     use basal_host::{MockCatalog, MockConsent, mock::MockHost};
     use cortexkit_role_tool_provider::CallMode;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::time::Duration;
     use subc_protocol::{
         BindIdentity,
@@ -556,7 +589,11 @@ mod tests {
     }"#;
 
     #[derive(Default)]
-    struct Aft(Mutex<Vec<String>>);
+    struct Aft {
+        reads: Mutex<Vec<String>>,
+        /// Set to make the next read report that it started, then wait.
+        pause: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    }
 
     impl Transport for Aft {
         fn flow_read_exact(
@@ -577,7 +614,12 @@ mod tests {
                 *identity,
                 BindIdentity::new("fixture-harness", "fixture-session")
             );
-            self.0.lock().unwrap().push(path.to_owned());
+            self.reads.lock().unwrap().push(path.to_owned());
+            let pause = self.pause.lock().unwrap().take();
+            if let Some((started, resume)) = pause {
+                started.send(()).unwrap();
+                resume.recv().unwrap();
+            }
             let bytes = match path {
                 "flows/sample.js" => SCRIPT,
                 "flows/sample.json" => MANIFEST,
@@ -602,34 +644,41 @@ mod tests {
         }
     }
 
-    #[test]
-    fn head_scope_read_installs_exact_files_without_a_relay_scope() {
-        let dir = basal_testkit::harness::scratch("flow-head-read");
+    fn start(dir: &std::path::Path, transport: Arc<dyn Transport>, clock: Clock) -> Module {
         let mut pool = PoolConfig::new(dir.join("unused-worker"), WorkerLaunch::Plain);
         pool.warm_spares = 0;
         let spawner = Arc::new(ProcessSpawner::new(&pool));
-        let aft = Arc::new(Aft::default());
         let catalog = MockCatalog::standard();
         catalog.add_named_agent("fixture-agent", "Fixture Agent");
-        let module = Module::start(
+        Module::start(
             ModuleConfig {
                 store_path: dir.join("store.db"),
                 durability: basal_core::Durability::throwaway(),
-                runtime: Default::default(),
+                runtime: basal_core::Config {
+                    clock,
+                    ..Default::default()
+                },
                 pool,
                 engine: Default::default(),
                 dry_run: crate::dryrun::DryRunConfig::new(dir.join("dry-run")),
             },
             Hosts {
                 host: Arc::new(MockHost::new()),
-                transport: aft.clone(),
+                transport,
                 catalog: Arc::new(catalog),
                 consent: Arc::new(MockConsent::new()),
                 hooks: Arc::new(basal_core::NoHooks),
             },
             spawner,
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn head_scope_read_installs_exact_files_without_a_relay_scope() {
+        let dir = basal_testkit::harness::scratch("flow-head-read");
+        let aft = Arc::new(Aft::default());
+        let module = start(&dir, aft.clone(), Clock::system());
         let request = serde_json::from_value(json!({"name":"flow","arguments":{
             "action":"install","script_path":"flows/sample.js","manifest_path":"flows/sample.json"
         }}))
@@ -645,8 +694,97 @@ mod tests {
             basal_core::ids::hex(&basal_core::ids::code_hash(SCRIPT, MANIFEST))
         );
         assert_eq!(
-            *aft.0.lock().unwrap(),
+            *aft.reads.lock().unwrap(),
             ["flows/sample.js", "flows/sample.json"]
+        );
+        drop(module);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_repeat_after_a_day_says_that_the_reply_is_gone_and_does_nothing() {
+        let dir = basal_testkit::harness::scratch("flow-old-reply");
+        let aft = Arc::new(Aft::default());
+        let clock = Clock::manual(1_000);
+        let module = start(&dir, aft.clone(), clock.clone());
+        let install = || {
+            let request = serde_json::from_value(json!({"name":"flow","call_key":"once","arguments":{
+                "action":"install","script_path":"flows/sample.js","manifest_path":"flows/sample.json"
+            }}))
+            .unwrap();
+            module.flow_tool(&head_context(), &request)
+        };
+        let first = install().unwrap();
+        clock.advance(23 * 60 * 60 * 1000);
+        module.rt.enforce_deadlines().unwrap();
+        assert_eq!(install().unwrap(), first);
+        clock.advance(2 * 60 * 60 * 1000);
+        module.rt.enforce_deadlines().unwrap();
+        for _ in 0..2 {
+            let error = install().unwrap_err();
+            assert_eq!(error.code, "outcome_unknown");
+            assert_eq!(
+                error.message,
+                "This flow call finished earlier, but Basal keeps a reply for 24 hours only. Look at what it did before repeating it."
+            );
+        }
+        assert_eq!(
+            aft.reads.lock().unwrap().len(),
+            2,
+            "the files are read once"
+        );
+        drop(module);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_slow_flow_call_holds_up_only_a_repeat_of_itself() {
+        let dir = basal_testkit::harness::scratch("flow-slow-call");
+        let aft = Arc::new(Aft::default());
+        let module = Arc::new(start(&dir, aft.clone(), Clock::system()));
+        let call = |key: Option<&str>, arguments: Value| {
+            let mut request = json!({"name":"flow","arguments":arguments});
+            if let Some(key) = key {
+                request["call_key"] = json!(key);
+            }
+            let request = serde_json::from_value(request).unwrap();
+            let (done, reply) = mpsc::channel();
+            let module = module.clone();
+            std::thread::spawn(move || {
+                let result = module.flow_tool(&head_context(), &request);
+                drop(module);
+                let _ = done.send(result);
+            });
+            reply
+        };
+        let install = json!({
+            "action":"install","script_path":"flows/sample.js","manifest_path":"flows/sample.json"
+        });
+        let (started, reading) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        *aft.pause.lock().unwrap() = Some((started, paused));
+        let wait = Duration::from_secs(60);
+        let slow = call(Some("slow"), install.clone());
+        reading.recv_timeout(wait).unwrap();
+
+        for key in [None, Some("other")] {
+            call(key, json!({"action":"list"}))
+                .recv_timeout(wait)
+                .expect("a list waited for another call's install")
+                .unwrap();
+        }
+        let repeat = call(Some("slow"), install);
+        assert!(
+            repeat.recv_timeout(Duration::from_millis(200)).is_err(),
+            "a repeat answered before the call it repeats"
+        );
+        resume.send(()).unwrap();
+        let first = slow.recv_timeout(wait).unwrap().unwrap();
+        assert_eq!(repeat.recv_timeout(wait).unwrap().unwrap(), first);
+        assert_eq!(
+            aft.reads.lock().unwrap().len(),
+            2,
+            "the files are read once"
         );
         drop(module);
         std::fs::remove_dir_all(dir).unwrap();

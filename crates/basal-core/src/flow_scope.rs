@@ -37,7 +37,7 @@ impl crate::runtime::Runtime {
                 self.catalog().agent_id(author)
             })
             .map_err(|error| {
-                crate::CoreError::Unavailable(format!("flow author lookup: {error:?}"))
+                crate::CoreError::Unavailable(format!("flow author lookup: {error}"))
             })?;
         Ok(Some(basal_host::core_host::FlowIdentity {
             flow_id: candidate.flow,

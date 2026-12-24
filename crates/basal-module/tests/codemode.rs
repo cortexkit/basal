@@ -49,6 +49,8 @@ struct Core {
     opens: Mutex<Vec<Value>>,
     parked_open: Mutex<Option<ParkedOpen>>,
     closes: Mutex<Vec<Value>>,
+    /// Gets a message when a scope close arrives, before `closes` records it.
+    closing: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     state: Mutex<(usize, bool)>,
     changed: Condvar,
     refusal: Mutex<Option<WireError>>,
@@ -74,6 +76,8 @@ struct Core {
     store: Mutex<Option<Arc<basal_core::Store>>>,
     held_provider: AtomicBool,
     tool_result: Mutex<Option<Value>>,
+    /// What a released `echo` call is refused with, instead of its input.
+    tool_refusal: Mutex<Option<WireError>>,
     unreadable_catalog: Mutex<Option<String>>,
     catalog_refusal: Mutex<Option<WireError>>,
     extra_entries: Mutex<Vec<basal_host::run_scope::CatalogEntry>>,
@@ -83,6 +87,8 @@ struct Core {
     onward: Mutex<Option<(String, String, Value)>>,
     late_reads: AtomicUsize,
     late_acks: AtomicUsize,
+    /// The provider can't be reached for acknowledgements.
+    acks_fail: AtomicBool,
     routing: Mutex<Option<tool_routes::Routing>>,
     abilities: Mutex<Option<abilities::Provider>>,
     dynamic_tools: AtomicBool,
@@ -277,6 +283,9 @@ impl Transport for Core {
             }
             "late_results.ack" => {
                 self.late_acks.fetch_add(1, Ordering::SeqCst);
+                if self.acks_fail.load(Ordering::SeqCst) {
+                    return Err(WireError::Unknown("provider went away".into()));
+                }
                 Ok(json!({}))
             }
             _ => panic!("unexpected custody operation {name}"),
@@ -437,6 +446,9 @@ impl Transport for Core {
                 Ok(reply)
             }
             "codemode.run_scope.close" => {
+                if let Some(closing) = self.closing.lock().unwrap().take() {
+                    let _ = closing.send(());
+                }
                 self.closes.lock().unwrap().push(params.clone());
                 Ok(
                     serde_json::to_value(
@@ -689,7 +701,10 @@ impl Transport for Core {
                 .wait_while(self.state.lock().unwrap(), |state| !state.1)
                 .unwrap(),
         );
-        Ok(input)
+        match self.tool_refusal.lock().unwrap().clone() {
+            Some(refusal) => Err(refusal),
+            None => Ok(input),
+        }
     }
 }
 struct Rig {
@@ -1072,6 +1087,99 @@ fn withdraw_by_original_key_cancels_a_running_held_reply() {
 }
 
 #[test]
+fn a_description_is_made_to_fit_and_a_wrong_field_is_named() {
+    let rig = rig("description-label", false);
+    let run = |key: &str, arguments: Value| {
+        rig.fixture.module.handle_tool(
+            &context(),
+            ToolCallRequest::new("codemode", arguments).with_call_key(key),
+            Duration::from_secs(10),
+        )
+    };
+    let long = format!("a{}", "é".repeat(1_000));
+    for (key, given, stored) in [
+        ("lines", "a\nb\r\nc\u{2028}d", "a b c d"),
+        ("long", long.as_str(), &long[..1_023]),
+    ] {
+        let result = run(key, json!({"code":"return 1;","description":given})).unwrap();
+        let fields = &result["structuredContent"];
+        assert_eq!(fields["status"], "completed", "{result}");
+        assert_eq!(fields["description"], stored);
+    }
+    for (key, arguments, field, message) in [
+        (
+            "code",
+            json!({"code":["return 1;"]}),
+            "code",
+            "code must be text: the JavaScript program to run.",
+        ),
+        (
+            "size",
+            json!({"code":" ".repeat(1024 * 1024 + 1)}),
+            "code",
+            "code is longer than 1 MiB.",
+        ),
+        (
+            "description",
+            json!({"code":"return 1;","description":5}),
+            "description",
+            "description must be text.",
+        ),
+    ] {
+        let error = run(key, arguments).unwrap_err();
+        assert_eq!(error.code, "invalid_request");
+        assert_eq!(error.message, message);
+        assert_eq!(error.detail.unwrap()["field"], field);
+    }
+}
+
+#[test]
+fn a_slow_withdrawal_does_not_hold_up_another() {
+    let rig = rig("parallel-withdraw", false);
+    let running = call(
+        &rig,
+        "slow",
+        "return await tools.echo({n:1});",
+        Duration::ZERO,
+    );
+    assert_eq!(running["structuredContent"]["status"], "running");
+    rig.core.wait_sent(1);
+    let withdraw = |key: &str| {
+        rig.fixture
+            .module
+            .handle_tool(
+                &held_context(),
+                ToolCallRequest::new("tool.withdraw", json!({"call_key":key})),
+                Duration::ZERO,
+            )
+            .unwrap()
+    };
+    let wait = Duration::from_secs(60);
+    std::thread::scope(|scope| {
+        let (closing, closed) = std::sync::mpsc::channel();
+        *rig.core.closing.lock().unwrap() = Some(closing);
+        let core = rig.core.closes.lock().unwrap();
+        let (done, slow) = std::sync::mpsc::channel();
+        scope.spawn(move || done.send(withdraw("slow")).unwrap());
+        closed.recv_timeout(wait).unwrap();
+        let (done, other) = std::sync::mpsc::channel();
+        scope.spawn(move || done.send(withdraw("other")).unwrap());
+        assert_eq!(
+            other
+                .recv_timeout(wait)
+                .expect("a withdrawal waited for another call's"),
+            json!({"answer":"unknown_call"})
+        );
+        drop(core);
+        assert_eq!(
+            slow.recv_timeout(wait).unwrap(),
+            json!({"answer":"already_started","outcome":"unknown"})
+        );
+    });
+    rig.core.release();
+}
+
+#[test]
 fn core_scope_shapes_and_stamp_mismatch_prevent_worker_start() {
     let rig = rig("tool-scope-mismatch", false);
     *rig.core.mismatch.lock().unwrap() = true;
@@ -1291,6 +1399,145 @@ fn refused_open_preserves_core_code_and_detail_without_worker() {
         assert!(rig.core.closes.lock().unwrap().is_empty());
         assert_eq!(rig.core.state.lock().unwrap().0, 0);
     }
+}
+
+#[test]
+fn a_program_that_could_not_start_says_so_in_plain_words() {
+    use basal_host::flow_refusal::{FlowRefusal, RefusalReason};
+    let mut ended = FlowRefusal::new(RefusalReason::ScopeEnded, "", "");
+    ended.message = Some("the session's scope ended".into());
+    ended.detail = Some(json!({"scope":"agent-scope"}));
+    for (error, code, message) in [
+        (
+            WireError::Typed(ended),
+            "scope_ended",
+            "the session's scope ended",
+        ),
+        (
+            WireError::NeverSent("request not sent: broken pipe".into()),
+            "codemode_unavailable",
+            "The program did not start, so nothing ran: the connection to Agent Coordination failed. Try again in a moment.",
+        ),
+        (
+            WireError::TimedOut("30s".into()),
+            "codemode_unavailable",
+            "The program did not start, so nothing ran: Agent Coordination did not answer in time. Try again in a moment.",
+        ),
+    ] {
+        let refused = matches!(error, WireError::Typed(_));
+        let rig = rig("plain-start-error", false);
+        *rig.core.refusal.lock().unwrap() = Some(error);
+        let result = call(&rig, "start", "return 1;", Duration::from_secs(10));
+        let fields = &result["structuredContent"];
+        assert_eq!(fields["error"]["code"], code, "{result}");
+        assert_eq!(fields["error"]["message"], message);
+        // A refusal opened nothing. After a lost answer the scope may be open,
+        // so basal opens it again to learn its epoch and close it.
+        let opens = rig.core.opens.lock().unwrap().len();
+        assert_eq!(opens, if refused { 1 } else { 2 }, "{code}");
+        if refused {
+            // No warning says that the scope could not be closed.
+            let warnings = fields["warnings"].as_array().unwrap();
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert_eq!(warnings[0]["code"], "core_refusal_detail");
+            assert_eq!(fields["error"]["detail"], json!({"scope":"agent-scope"}));
+        }
+        let text = result["content"][0]["text"].as_str().unwrap();
+        for debug in ["NeverSent", "TimedOut", "Typed(", "Some("] {
+            assert!(!text.contains(debug), "{text}");
+        }
+    }
+}
+
+#[test]
+fn withdrawing_or_stopping_a_finished_program_reports_it_as_finished() {
+    for stop in [false, true] {
+        let rig = rig("finished-then-withdrawn", false);
+        rig.core.held_provider.store(true, Ordering::SeqCst);
+        rig.core.acks_fail.store(true, Ordering::SeqCst);
+        let running = call(
+            &rig,
+            "finished",
+            "return (await tools.echo({n:1})).n + 41;",
+            Duration::ZERO,
+        );
+        assert_eq!(running["structuredContent"]["status"], "running");
+        rig.core.wait_sent(1);
+        rig.core.release();
+        let until = std::time::Instant::now() + Duration::from_secs(180);
+        while !rig.fixture.module.program_value_held_for_test() {
+            assert!(std::time::Instant::now() < until, "the program never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let request = if stop {
+            cortexkit_role_tool_provider::stop_session::StopSessionArguments::new("stop")
+                .into_request()
+        } else {
+            ToolCallRequest::new("tool.withdraw", json!({"call_key":"finished"}))
+        };
+        let answer = rig
+            .fixture
+            .module
+            .handle_tool(&context(), request, Duration::ZERO)
+            .unwrap();
+        let result = call(&rig, "finished", "", Duration::ZERO);
+        assert_eq!(result["structuredContent"]["status"], "completed");
+        assert_eq!(result["structuredContent"]["value"], 42);
+        if stop {
+            assert_eq!(answer["items"][0]["outcome"], "already_finished");
+        } else {
+            assert_eq!(
+                answer,
+                json!({"answer":"completed","result":result,"result_retained":true})
+            );
+        }
+    }
+}
+
+#[test]
+fn a_provider_code_that_is_not_snake_case_reaches_its_caller_and_no_one_else() {
+    let rig = rig("foreign-code", false);
+    *rig.core.tool_refusal.lock().unwrap() = Some(WireError::Refused {
+        code: "Not-Found".into(),
+        message: "no such record".into(),
+    });
+    let running = call(
+        &rig,
+        "refused",
+        "return await tools.echo({n:1});",
+        Duration::ZERO,
+    );
+    assert_eq!(running["structuredContent"]["status"], "running");
+    rig.core.wait_sent(1);
+    rig.core.release();
+    let result = call(&rig, "refused", "", Duration::from_secs(180));
+    assert_eq!(result["isError"], true);
+    assert_eq!(result["errorCode"], "provider_error");
+    assert_eq!(result["structuredContent"]["error"]["code"], "Not-Found");
+
+    let mut other = context();
+    other.scope.as_mut().unwrap().attributes.agent_id = Some("other-agent".into());
+    let answer = rig
+        .fixture
+        .module
+        .handle_tool(
+            &other,
+            ToolCallRequest::new("codemode", json!({"code":"return 7;"})).with_call_key("other"),
+            Duration::from_secs(180),
+        )
+        .unwrap();
+    assert_eq!(answer["structuredContent"]["value"], 7);
+
+    let late = rig
+        .fixture
+        .module
+        .handle_tool(
+            &context(),
+            ToolCallRequest::new("late_results", json!({})),
+            Duration::ZERO,
+        )
+        .unwrap();
+    assert_eq!(late["entries"][0]["result"], result);
 }
 
 #[test]
@@ -1707,7 +1954,20 @@ fn module_drop_releases_codemode_store_before_a_held_provider_returns() {
     result.expect("shutdown must not retain a store through a provider");
     let store = basal_core::Store::open(dir.join("basal.db"), basal_core::Durability::throwaway());
     core.release();
-    assert!(store.is_ok(), "writer lease retained after drop");
+    let store = store.expect("writer lease retained after drop");
+    let (status, code): (String, String) = store
+        .read(|conn| {
+            Ok(
+                conn.query_row("SELECT status,error_code FROM codemode_runs", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?,
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        (status.as_str(), code.as_str()),
+        ("interrupted", "basal_restarted")
+    );
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -1829,6 +2089,47 @@ fn shipped_schema_pins_codemode() {
         error.detail,
         Some(json!({"tool":"codemode","expected":unknown,"current":current}))
     );
+}
+
+#[test]
+fn a_pin_of_the_current_major_runs_and_another_major_is_refused() {
+    let rig = rig("major-pins", false);
+    let current = basal_module::tool::catalog_tool().schema_digest;
+    // A definition this release doesn't know. After a rollback, chats still
+    // pin the later release's.
+    let later = "0".repeat(64);
+    let run = |digest: &str, major: u64, key: &str, arguments: Value| {
+        let mut request = ToolCallRequest::new("codemode", arguments).with_call_key(key);
+        request.schema_pin = Some(format!("tp2:codemode:{digest}:{major}"));
+        rig.fixture
+            .module
+            .handle_tool(&context(), request, Duration::from_secs(180))
+    };
+    for (key, digest) in [("current", &current), ("later", &later)] {
+        let reply = run(digest, 1, key, json!({"code":"return 42;"})).unwrap();
+        assert_eq!(reply["structuredContent"]["status"], "completed");
+        // This caller's definition has `run_id`, so it may read on.
+        let run_id = &reply["structuredContent"]["run_id"];
+        let read = run(digest, 1, &format!("read-{key}"), json!({"run_id":run_id})).unwrap();
+        assert_ne!(read["isError"], true, "{read}");
+    }
+    let error = run(
+        &later,
+        1,
+        "argument",
+        json!({"code":"return 42;","locale":"en"}),
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "invalid_request");
+    let error = run(&current, 2, "major", json!({"code":"return 42;"})).unwrap_err();
+    assert_eq!(error.code, "tool_major_changed");
+    assert_eq!(
+        error.detail,
+        Some(json!({"tool":"codemode",
+            "expected":format!("tp2:codemode:{current}:2"),
+            "current":format!("tp2:codemode:{current}:1")}))
+    );
+    assert_eq!(rig.fixture.module.codemode_pool.handouts().len(), 2);
 }
 
 #[test]

@@ -48,13 +48,13 @@ pub(crate) fn validate_with_catalog_errors(
             return InstallError::OpCatalogUnavailable {
                 module: module.into(),
                 op: op.into(),
-                reason: format!("cannot read management flow_operations: {error:?}"),
+                reason: format!("cannot read management flow_operations: {error}"),
             };
         }
         refused(
             Surface::Management,
             None,
-            format!("cannot read management flow_operations: {error:?}"),
+            format!("cannot read management flow_operations: {error}"),
         )
     })? && !allowed.iter().any(|allowed| allowed == op)
     {
@@ -71,4 +71,64 @@ pub(crate) fn validate_with_catalog_errors(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use basal_host::catalog::{EventDecl, OpDecl};
+    use basal_host::transport::WireError;
+
+    /// A catalog whose provider can't be asked.
+    struct Unreachable;
+
+    fn lost<T>() -> Result<T, WireError> {
+        Err(WireError::NeverSent("the connection is closed".into()))
+    }
+
+    impl Catalog for Unreachable {
+        fn flow_operations(&self, _: &str) -> Result<Option<Vec<String>>, WireError> {
+            lost()
+        }
+        fn tool_contract(&self, _: &str, _: &str) -> Result<Option<Value>, WireError> {
+            lost()
+        }
+        fn event(&self, _: &str, _: &str, _: u32) -> Option<EventDecl> {
+            None
+        }
+        fn op(&self, _: &str, _: &str) -> Option<OpDecl> {
+            None
+        }
+        fn agent_known(&self, _: &str) -> Result<bool, WireError> {
+            lost()
+        }
+        fn agent_id(&self, _: &str) -> Result<Option<String>, WireError> {
+            lost()
+        }
+        fn resolve_agents(&self, _: &[&str]) -> Result<Vec<Option<String>>, WireError> {
+            lost()
+        }
+    }
+
+    #[test]
+    fn a_provider_that_cannot_be_asked_is_named_in_plain_words() {
+        let manifest = crate::Manifest::parse_stored(
+            r#"{"id":"f","version":1,"state_epoch":1,"purpose":"p","explanation":"Reads the notes every minute, without other effects.","trigger":{"schedule":{"interval":"1m"}}}"#,
+        )
+        .unwrap();
+        let contract = crate::classify_cost::policy_for(&manifest, &Unreachable, "notes", "read");
+        let mut texts = vec![contract.unwrap_err().to_string()];
+        for retry_transient in [false, true] {
+            let refused =
+                validate_with_catalog_errors(&Unreachable, "notes", "read", None, retry_transient);
+            texts.push(refused.unwrap_err().to_string());
+        }
+        for text in texts {
+            assert!(
+                text.contains("not sent: the connection is closed"),
+                "{text}"
+            );
+            assert!(!text.contains("NeverSent"), "{text}");
+        }
+    }
 }

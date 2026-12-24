@@ -49,7 +49,7 @@ pub fn policy_for(
         crate::InstallError::ToolContractUnreadable {
             module: module.into(),
             op: op.into(),
-            reason: format!("{error:?}"),
+            reason: error.to_string(),
         }
     })?;
     crate::flow_ops::validate(catalog, module, op, entry.as_ref())?;

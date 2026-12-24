@@ -926,6 +926,13 @@ impl ModuleHandler for BasalHandler {
         self.routes.forget(handle);
     }
 
+    async fn on_draining_notice(&self, notice: subc_client_rs::DrainNotice) {
+        tracing::info!(reason = ?notice.reason, "the daemon is stopping basal");
+        if let Phase::Ready(module) = &*lock(&self.phase) {
+            module.codemode.expect_restart();
+        }
+    }
+
     async fn on_connection_end(&self, end: ConnectionEnd) {
         self.install_settings.unavailable();
         if !self.drain_on_connection_end {

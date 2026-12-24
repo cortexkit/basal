@@ -30,7 +30,7 @@ mod held;
 mod held_time;
 
 use basal_host::flow_refusal::RefusalReason;
-use basal_host::transport::{Transport, WireError};
+use basal_host::transport::{Transport, WireError, is_remote};
 use basal_proto::{
     ActivationRequest, ActivationResult, BudgetKind, Budgets, CODEMODE_HEAP_BYTES, CallKind,
     Failure, HostCall, JsonText, MAX_VALUE_BYTES, Outcome as Delivery, ParentMessage, PreludeHash,
@@ -64,9 +64,15 @@ const MAX_SLEEP_MS: u64 = 10_000;
 const MAX_SLEEPS: u64 = 10_000;
 // The refusal message in `Driver::sleep` spells this limit out.
 const _: () = assert!(MAX_SLEEPS == 10_000);
+/// How often new console lines alone cause a write. Every write takes the
+/// store's one writer, which flows need too, so a program that logs in a loop
+/// must not make one per line. A crash loses at most the lines of this time.
+const CONSOLE_SAVE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Everything that can wake a run's driver, in the order it happened.
 enum Event {
+    /// The worker this run asked for, or why there is none.
+    Started(std::result::Result<Box<dyn WorkerChannel>, ChannelError>),
     /// A frame from the worker, or the error that ended its channel.
     Worker(std::result::Result<WorkerMessage, ChannelError>),
     /// The worker's receiver panicked on the reader thread.
@@ -88,6 +94,8 @@ enum Event {
     CustodyChanged,
     CatalogChanged,
     Cancel(mpsc::SyncSender<Result<bool>>),
+    /// Basal is stopping. Answers whether this ended the run, if anyone asks.
+    Restart(Option<mpsc::SyncSender<Result<bool>>>),
     Held {
         position: u64,
         held: bool,
@@ -97,6 +105,13 @@ enum Event {
     /// any real time elapsing.
     ClockMoved,
     ScopeEnded(String),
+}
+
+/// Why a run is ended from outside its driver.
+#[derive(Clone, Copy)]
+enum Ending {
+    Cancelled,
+    Restarting,
 }
 
 #[derive(Default)]
@@ -175,6 +190,8 @@ struct Shared {
     clock: Clock,
     prelude_hash: PreludeHash,
     active: Mutex<BTreeMap<String, mpsc::Sender<Event>>>,
+    /// Set once basal is stopping. Every driver ends its run at its next step.
+    restarting: AtomicBool,
     drivers: Mutex<Drivers>,
     dispatch_starts: Arc<DispatchStarts>,
     custody: Arc<held::Custody>,
@@ -183,6 +200,9 @@ struct Shared {
     holds: Mutex<BTreeMap<String, BTreeMap<u64, Hold>>>,
     terminal_changed: (Mutex<u64>, Condvar),
     terminal_hook: Mutex<Option<Arc<TerminalHook>>>,
+    /// Set once a driver holds a finished program's value.
+    #[cfg(any(test, feature = "test-support"))]
+    value_held: AtomicBool,
     #[cfg(test)]
     before_entry: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
@@ -261,6 +281,11 @@ impl Supervisor {
     pub fn test_late_stream(&self, provider: &str, open: bool) -> Option<(u64, bool)> {
         self.0.custody.test_stream_state(provider, open)
     }
+    /// Whether some program has finished, even if its run is still open.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_value_held(&self) -> bool {
+        self.0.value_held.load(Ordering::SeqCst)
+    }
     /// Deliver a provider wake before the bus reader acknowledges its notice.
     pub fn late_result_ready(&self, provider: &str) -> bool {
         self.0.custody.late_result_ready(provider)
@@ -282,12 +307,15 @@ impl Supervisor {
             clock,
             prelude_hash,
             active: Mutex::new(BTreeMap::new()),
+            restarting: AtomicBool::new(false),
             drivers: Mutex::new(Drivers::default()),
             dispatch_starts: Arc::new(DispatchStarts::default()),
             custody: Arc::new(held::Custody::default()),
             holds: Mutex::new(BTreeMap::new()),
             terminal_changed: (Mutex::new(0), Condvar::new()),
             terminal_hook: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            value_held: AtomicBool::new(false),
             #[cfg(test)]
             before_entry: Mutex::new(None),
             #[cfg(test)]
@@ -378,6 +406,7 @@ impl Supervisor {
                     }
                 }
                 shared.active.lock().unwrap().remove(&driver.run.run_id);
+                driver.stop_starter();
                 driver.stop_reader();
                 driver.stop_writer();
                 #[cfg(test)]
@@ -388,16 +417,32 @@ impl Supervisor {
             Ok(handle) => drivers.threads.push(handle),
             Err(error) => {
                 active.remove(&id);
-                terminate(&self.0, &id, None, failed("worker_lost", error.to_string()))?;
+                store_end(&self.0, &id, &failed("worker_lost", error.to_string()))?;
+                drop(active);
+                drop(drivers);
+                release(&self.0, &id);
             }
         }
         Ok(())
     }
 
-    /// Stop admitting drivers, cancel every live run and release all driver
+    /// Ends every run because basal is stopping. Call it before the connection
+    /// closes: from here on no driver hands its program an answer, so the
+    /// failures a closing connection produces never reach one. It doesn't
+    /// wait; [`Self::shutdown`] does.
+    pub fn stop_for_restart(&self) {
+        self.0.restarting.store(true, Ordering::SeqCst);
+        for events in self.0.active.lock().unwrap().values() {
+            let _ = events.send(Event::Restart(None));
+        }
+    }
+
+    /// Stop admitting drivers, end every live run as [`Self::stop_for_restart`]
+    /// does and release all driver
     /// store references before returning. Provider calls already in flight may
     /// finish later, but they retain no store and their answer receiver is gone.
     pub fn shutdown(&self) -> Result<()> {
+        self.stop_for_restart();
         let mut drivers = {
             let mut registered = self.0.drivers.lock().unwrap();
             registered.stopped = true;
@@ -415,16 +460,16 @@ impl Supervisor {
             .cloned()
             .collect::<Vec<_>>();
         let mut error = None;
-        let mut cancellations = Vec::new();
+        let mut endings = Vec::new();
         for id in ids {
             if let Some(sender) = self.0.active.lock().unwrap().get(&id).cloned() {
                 let (ack, done) = mpsc::sync_channel(1);
-                if sender.send(Event::Cancel(ack)).is_ok() {
-                    cancellations.push(done);
+                if sender.send(Event::Restart(Some(ack))).is_ok() {
+                    endings.push(done);
                 }
             }
         }
-        for done in cancellations {
+        for done in endings {
             if let Ok(Err(failure)) = done.recv() {
                 error.get_or_insert(failure);
             }
@@ -435,7 +480,7 @@ impl Supervisor {
             }
         }
         self.0.custody.shutdown();
-        // A dispatch scheduled just before cancellation may still be recording
+        // A dispatch scheduled just before the run's end may still be recording
         // its intent. Wait for that store reference, never for the provider.
         let starts = &self.0.dispatch_starts;
         drop(
@@ -552,14 +597,14 @@ impl Supervisor {
     }
 
     pub fn cancel_with_started(&self, id: &str) -> Result<(Option<Value>, bool)> {
-        self.cancel_inner(id)
+        self.end_run(id, Ending::Cancelled)
             .map(|(result, started, _)| (result, started))
     }
 
     /// Cancel a run and distinguish this cancellation from a run that ended
     /// before the driver handled it.
     pub fn cancel_run(&self, id: &str) -> Result<bool> {
-        let (result, _, cancelled) = self.cancel_inner(id)?;
+        let (result, _, cancelled) = self.end_run(id, Ending::Cancelled)?;
         if result.is_some_and(|value| value["status"] == "running") {
             return Err(CoreError::Invalid(
                 "run is still active after cancel".into(),
@@ -568,24 +613,46 @@ impl Supervisor {
         Ok(cancelled)
     }
 
-    fn cancel_inner(&self, id: &str) -> Result<(Option<Value>, bool, bool)> {
+    /// Ends one run as [`Self::stop_for_restart`] ends all of them, for a
+    /// caller whose request was cut because basal is stopping.
+    pub fn interrupt(&self, id: &str) -> Result<()> {
+        self.end_run(id, Ending::Restarting).map(|_| ())
+    }
+
+    /// The run's result, whether a driver had it, and whether this ended it.
+    fn end_run(&self, id: &str, ending: Ending) -> Result<(Option<Value>, bool, bool)> {
         let active = self.0.active.lock().unwrap();
         let sender = active.get(id).cloned();
         let started = sender.is_some();
-        let mut cancelled = false;
+        let mut ended = false;
         if sender.is_none()
             && let Lookup::Found(run) = self.0.store.read(|conn| store::lookup(conn, id))?
             && run.status == Status::Running
         {
-            terminate(&self.0, id, None, terminal(Status::Cancelled, None, None))?;
-            cancelled = true;
+            let mut terminal = match ending {
+                Ending::Cancelled => terminal(Status::Cancelled, None, None),
+                Ending::Restarting => restarted(),
+            };
+            terminal.output = run.output;
+            terminal.warnings = run.warnings;
+            store_end(&self.0, id, &terminal)?;
+            ended = true;
         }
+        // The stored end keeps `start` from running the program after all.
+        // Closing its scope asks core, and every other run needs this lock.
         drop(active);
+        if ended {
+            release(&self.0, id);
+        }
         if let Some(sender) = sender {
             let (tx, rx) = mpsc::sync_channel(1);
-            if sender.send(Event::Cancel(tx)).is_ok() {
+            let event = match ending {
+                Ending::Cancelled => Event::Cancel(tx),
+                Ending::Restarting => Event::Restart(Some(tx)),
+            };
+            if sender.send(event).is_ok() {
                 match rx.recv() {
-                    Ok(result) => cancelled = result?,
+                    Ok(result) => ended = result?,
                     Err(_) => {
                         if let Some(value) = self.result(id)?
                             && value["status"] != "running"
@@ -597,7 +664,7 @@ impl Supervisor {
                 }
             }
         }
-        self.result(id).map(|result| (result, started, cancelled))
+        self.result(id).map(|result| (result, started, ended))
     }
 
     /// A provider may report that a dispatched call is waiting for a person's
@@ -633,8 +700,7 @@ impl Supervisor {
             let Lookup::Found(run) = self.0.store.read(|conn| store::lookup(conn, &id))? else {
                 continue;
             };
-            let mut terminal =
-                interrupted("basal_restarted", "basal restarted before the run ended");
+            let mut terminal = restarted();
             terminal.output = run.output;
             terminal.warnings = run.warnings;
             terminate(&self.0, &run.run_id, None, terminal)?;
@@ -670,6 +736,9 @@ fn parse(text: &str) -> Result<Value> {
 struct Answer {
     call: HostCall,
     result: std::result::Result<Value, WireError>,
+    /// Whether a refusal comes from the tool's own result rather than from
+    /// sending the call.
+    from_tool: bool,
 }
 
 struct ProviderWait {
@@ -690,6 +759,7 @@ struct Driver {
     run: RunRecord,
     start: Start,
     worker: Option<Box<dyn WorkerChannel>>,
+    starter: Option<thread::JoinHandle<()>>,
     entry: Arc<EntryFence>,
     events: mpsc::Receiver<Event>,
     event_tx: mpsc::Sender<Event>,
@@ -744,10 +814,16 @@ struct Driver {
     last_tick_ms: i64,
     invocations: u64,
     delivery_order: u64,
+    /// The finished program's value, held until a provider has taken the
+    /// acknowledgement of a late result. If something else ends the run
+    /// meanwhile, the run still ends as completed with this value.
     completion: Option<Terminal>,
     stopping: bool,
     parent_owned_kill: bool,
     output_truncated: bool,
+    /// Whether `run.output` holds something the store doesn't have yet.
+    console_unsaved: bool,
+    console_saved_at: Option<Instant>,
     identity: Option<subc_protocol::BindIdentity>,
     scope_lost: bool,
 }
@@ -767,6 +843,7 @@ impl Driver {
             run,
             start,
             worker: None,
+            starter: None,
             entry,
             events,
             event_tx,
@@ -801,6 +878,8 @@ impl Driver {
             stopping: false,
             parent_owned_kill: false,
             output_truncated: false,
+            console_unsaved: false,
+            console_saved_at: None,
             identity: None,
             scope_lost: false,
         }
@@ -836,14 +915,15 @@ impl Driver {
                 let _ = scope_events.send(Event::ScopeEnded(code.into()));
             }),
         );
-        self.worker = match self.shared.workers.worker() {
-            Ok(worker) => Some(worker),
-            Err(error) => {
-                self.end(failed("worker_lost", error.to_string()))?;
-                return Ok(());
+        self.spawn_starter()?;
+        while self.worker.is_none() && !self.stopping {
+            if self.wall()? {
+                break;
             }
-        };
-        if self.wall()? {
+            let event = self.next_event();
+            self.handle(event)?;
+        }
+        if self.stopping || self.wall()? {
             return Ok(());
         }
         let request = ActivationRequest {
@@ -882,6 +962,7 @@ impl Driver {
             if self.wall()? {
                 break;
             }
+            self.save_console(false)?;
             self.wake_sleepers()?;
             self.retry_providers(false)?;
             if self.stopping {
@@ -899,72 +980,84 @@ impl Driver {
                 self.end(terminal)?;
                 break;
             }
-            match self.next_event() {
-                // The loop's first step checks the wall deadline.
-                None => {}
-                Some(Event::ClockMoved) => self.clock_moved.store(false, Ordering::SeqCst),
-                Some(Event::Cancel(ack)) => self.cancel(ack)?,
-                Some(Event::Answer(answer)) => self.answer(answer)?,
-                Some(Event::LateAnswer {
-                    call,
-                    entry,
-                    intake,
-                    ack,
-                }) => {
-                    self.late_answer(call, entry, intake)?;
+            let event = self.next_event();
+            self.handle(event)?;
+        }
+        Ok(())
+    }
+
+    fn handle(&mut self, event: Option<Event>) -> Result<()> {
+        match event {
+            // Both loops of `drive` check the wall deadline first.
+            None => {}
+            Some(Event::ClockMoved) => self.clock_moved.store(false, Ordering::SeqCst),
+            Some(Event::Started(Ok(worker))) => self.worker = Some(worker),
+            Some(Event::Started(Err(error))) => {
+                self.end(failed("worker_lost", error.to_string()))?;
+            }
+            Some(Event::Cancel(ack)) => self.cancel(ack)?,
+            Some(Event::Restart(ack)) => self.restart(ack)?,
+            Some(Event::Answer(answer)) => self.answer(answer)?,
+            Some(Event::LateAnswer {
+                call,
+                entry,
+                intake,
+                ack,
+            }) => {
+                self.late_answer(call, entry, intake)?;
+                let _ = ack.send(());
+            }
+            Some(Event::CustodyChanged) => {}
+            Some(Event::CatalogChanged) => self.retry_providers(true)?,
+            Some(Event::ScopeEnded(code)) => {
+                self.scope_lost = true;
+                if !self.wall()? {
+                    self.end(interrupted(&code, SCOPE_ENDED))?;
+                }
+            }
+            Some(Event::Held {
+                position,
+                held,
+                ack,
+            }) => {
+                if self.wall()? {
                     let _ = ack.send(());
+                    return Ok(());
                 }
-                Some(Event::CustodyChanged) => {}
-                Some(Event::CatalogChanged) => self.retry_providers(true)?,
-                Some(Event::ScopeEnded(code)) => {
-                    self.scope_lost = true;
-                    if !self.wall()? {
-                        self.end(interrupted(&code, SCOPE_ENDED))?;
-                    }
+                self.mark_held(position, held)?;
+                if held {
+                    self.start_intake(position)?;
                 }
-                Some(Event::Held {
-                    position,
-                    held,
-                    ack,
-                }) => {
-                    if self.wall()? {
-                        let _ = ack.send(());
-                        break;
-                    }
-                    self.mark_held(position, held)?;
-                    if held {
-                        self.start_intake(position)?;
-                    }
-                    let _ = ack.send(());
+                let _ = ack.send(());
+            }
+            Some(Event::Worker(Ok(message))) => {
+                if self.wall()? {
+                    return Ok(());
                 }
-                Some(Event::Worker(Ok(message))) => {
-                    if self.wall()? {
-                        break;
-                    }
-                    self.message(message)?;
-                    if let Some(credit) = &self.credit {
-                        let _ = credit.send(());
-                    }
+                self.message(message)?;
+                if let Some(credit) = &self.credit {
+                    let _ = credit.send(());
                 }
-                Some(Event::Worker(Err(error)) | Event::WriteFailed(error)) => {
-                    if !self.parent_owned_kill {
-                        self.end(failed("worker_lost", error.to_string()))?;
-                    }
+            }
+            Some(Event::Worker(Err(error)) | Event::WriteFailed(error)) => {
+                if !self.parent_owned_kill {
+                    self.end(failed("worker_lost", error.to_string()))?;
                 }
-                Some(Event::ReaderPanicked) => {
-                    return Err(CoreError::Invalid("worker receiver panicked".into()));
-                }
-                Some(Event::WriterPanicked) => {
-                    return Err(CoreError::Invalid("worker writer panicked".into()));
-                }
+            }
+            Some(Event::ReaderPanicked) => {
+                return Err(CoreError::Invalid("worker receiver panicked".into()));
+            }
+            Some(Event::WriterPanicked) => {
+                return Err(CoreError::Invalid("worker writer panicked".into()));
             }
         }
         Ok(())
     }
 
     /// Sleeps until an event, the applicable deadline (the injected wall
-    /// deadline, or the person-wait budget while only people are awaited) or
-    /// the earliest program sleep or provider retry falling due. Separate intake
+    /// deadline, or the person-wait budget while only people are awaited),
+    /// the earliest program sleep or provider retry falling due, or the time
+    /// to store new console output. Separate intake
     /// workers poll for final replies to calls already held by a provider.
     fn next_event(&mut self) -> Option<Event> {
         let deadline = if self.person_only() {
@@ -995,6 +1088,10 @@ impl Driver {
         // zero-length receive returns at once without blocking on the events,
         // so the driver needs this floor to keep waiting either way.
         let wait = Duration::from_millis(remaining.max(1) as u64);
+        let wait = match self.console_wait() {
+            Some(console) => wait.min(console.max(Duration::from_millis(1))),
+            None => wait,
+        };
         #[cfg(test)]
         {
             let hook = self.shared.before_wait.lock().unwrap().clone();
@@ -1024,6 +1121,47 @@ impl Driver {
         });
         self.shared.clock.watch(&watcher);
         self.clock_watch = Some(watcher);
+    }
+
+    /// Asks for the worker on a thread of its own. The pool may take minutes
+    /// when all its workers are busy, and meanwhile this run must still answer
+    /// a cancel, a restart and its own deadline.
+    fn spawn_starter(&mut self) -> Result<()> {
+        let workers = self.shared.workers.clone();
+        let events = self.event_tx.clone();
+        match thread::Builder::new()
+            .name(format!("{}:starter", self.key()))
+            .spawn(move || {
+                let worker =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| workers.worker()))
+                        .unwrap_or_else(|_| {
+                            Err(ChannelError::Broken("starting a worker panicked".into()))
+                        });
+                if let Err(mpsc::SendError(Event::Started(Ok(mut worker)))) =
+                    events.send(Event::Started(worker))
+                {
+                    worker.kill();
+                }
+            }) {
+            Ok(handle) => {
+                self.starter = Some(handle);
+                Ok(())
+            }
+            Err(error) => self.end(failed("worker_lost", error.to_string())),
+        }
+    }
+
+    /// Joins the starter, so that a worker it still gets is gone before the
+    /// supervisor counts as shut down. The event channel closes first: a
+    /// cancel must not wait here for an answer, and a worker already handed
+    /// over is dropped with it.
+    fn stop_starter(&mut self) {
+        drop(std::mem::replace(&mut self.events, mpsc::channel().1));
+        if let Some(starter) = self.starter.take()
+            && starter.join().is_err()
+        {
+            tracing::error!("codemode worker starter panicked");
+        }
     }
 
     /// Moves the worker's receive side to a thread of its own, which
@@ -1386,7 +1524,10 @@ impl Driver {
                     self.start_intake(answer.call.position)?;
                     return Ok(());
                 }
-                held::Reply::Final(result) => answer.result = result,
+                held::Reply::Final(result) => {
+                    answer.result = result;
+                    answer.from_tool = true;
+                }
             }
         }
         self.settle_answer(answer, None)
@@ -1414,7 +1555,7 @@ impl Driver {
         let settled_at = i64::try_from(entry.settled_at).unwrap_or(i64::MAX);
         let format = self.result_format(&call);
         match held::map_entry_with(*entry, format.as_ref(), |result| {
-            map_tool_answer(result, Some(tool))
+            map_tool_answer(result, Some(tool), true)
         }) {
             Some(held::Update::Held(held)) => {
                 self.mark_held(call.position, true)?;
@@ -1439,6 +1580,7 @@ impl Driver {
                     Answer {
                         call,
                         result: Ok(Value::Null),
+                        from_tool: true,
                     },
                     Some(mapped),
                 )?;
@@ -1525,7 +1667,8 @@ impl Driver {
             .ok()
             .and_then(|value| value.get("cost_usd"))
             .map(|cost| json!({"cost_usd":cost}));
-        let mapped = mapped.unwrap_or_else(|| map_tool_answer(answer.result, tool.as_ref()));
+        let mapped = mapped
+            .unwrap_or_else(|| map_tool_answer(answer.result, tool.as_ref(), answer.from_tool));
         let cost_value = cost_value.or_else(|| {
             mapped
                 .value
@@ -1541,6 +1684,11 @@ impl Driver {
                 .as_ref()
                 .map(|detail| json!({"detail": detail}))
         });
+        let (cost_value, cost_code) = if mapped.unsent {
+            (None, Some("tool_unavailable"))
+        } else {
+            (cost_value, mapped.code.as_deref())
+        };
         if self.shared.store.write(|tx| {
             crate::classify_cost::settle(
                 tx,
@@ -1548,7 +1696,7 @@ impl Driver {
                 &self.run.run_id,
                 answer.call.position,
                 cost_value.as_ref(),
-                mapped.code.as_deref(),
+                cost_code,
             )?;
             store::record_outcome(
                 tx,
@@ -1579,11 +1727,24 @@ impl Driver {
             let _ = ack.send(Ok(false));
             return Ok(());
         }
+        let finished = self.completion.is_some();
         let result = self.end(terminal(Status::Cancelled, None, None));
         let failed = result.is_err();
-        let _ = ack.send(result.map(|()| true));
+        let _ = ack.send(result.map(|()| !finished));
         if failed {
             return Err(CoreError::Invalid("cancel could not commit".into()));
+        }
+        Ok(())
+    }
+
+    fn restart(&mut self, ack: Option<mpsc::SyncSender<Result<bool>>>) -> Result<()> {
+        let result = self.end_for_restart();
+        let failed = result.is_err();
+        if let Some(ack) = ack {
+            let _ = ack.send(result.map(|()| true));
+        }
+        if failed {
+            return Err(CoreError::Invalid("restart could not commit".into()));
         }
         Ok(())
     }
@@ -1619,6 +1780,10 @@ impl Driver {
     }
 
     fn wall(&mut self) -> Result<bool> {
+        if !self.stopping && self.shared.restarting.load(Ordering::SeqCst) {
+            self.end_for_restart()?;
+            return Ok(true);
+        }
         self.account_time();
         #[cfg(test)]
         if let Some(hook) = self.shared.after_account.lock().unwrap().clone() {
@@ -1734,10 +1899,14 @@ impl Driver {
             }
             WorkerMessage::Console { line } => self.console(line),
             WorkerMessage::HostCall(call) if self.completion.is_none() => self.call(call),
-            WorkerMessage::HostCall(_) => self.end(failed(
-                "engine_error",
-                "worker called after reporting completion",
-            )),
+            WorkerMessage::HostCall(_) => {
+                // Such a worker's value can't be trusted either.
+                self.completion = None;
+                self.end(failed(
+                    "engine_error",
+                    "worker called after reporting completion",
+                ))
+            }
             WorkerMessage::Blocked { .. } => {
                 #[cfg(test)]
                 if let Some(hook) = self.shared.after_block.lock().unwrap().clone() {
@@ -1763,12 +1932,17 @@ impl Driver {
                 let terminal = activation_end(result, &self.rejections, &self.result_shapes);
                 if terminal.status == Status::Completed {
                     self.completion = Some(terminal);
+                    #[cfg(any(test, feature = "test-support"))]
+                    self.shared.value_held.store(true, Ordering::SeqCst);
                     Ok(())
                 } else {
                     self.end(terminal)
                 }
             }
-            _ => self.end(failed("engine_error", "unexpected worker frame")),
+            _ => {
+                self.completion = None;
+                self.end(failed("engine_error", "unexpected worker frame"))
+            }
         }
     }
 
@@ -1800,12 +1974,14 @@ impl Driver {
     }
 
     fn console(&mut self, line: String) -> Result<()> {
-        if !self.output_truncated
-            && self.run.output.len().saturating_add(line.len())
-                <= self.start.limits.output_bytes as usize
+        if self.output_truncated {
+            return Ok(());
+        }
+        if self.run.output.len().saturating_add(line.len())
+            <= self.start.limits.output_bytes as usize
         {
             self.run.output.push_str(&line);
-        } else if !self.output_truncated {
+        } else {
             self.output_truncated = true;
             // Appended, so warnings recorded earlier (such as tools dropped
             // at admission) stay in the result.
@@ -1814,10 +1990,37 @@ impl Driver {
             warnings.push(json!({"code":"output_truncated", "message":"console output exceeded the byte limit"}));
             self.run.warnings = serde_json::to_string(&warnings).unwrap();
         }
+        self.console_unsaved = true;
+        self.save_console(false)
+    }
+
+    /// Stores new console output. Unless `now`, it leaves output that came
+    /// too soon after the last write for the driver's timer; see
+    /// [`CONSOLE_SAVE_INTERVAL`]. The end of the run stores all of it.
+    fn save_console(&mut self, now: bool) -> Result<()> {
+        let Some(wait) = self.console_wait() else {
+            return Ok(());
+        };
+        if !now && !wait.is_zero() {
+            return Ok(());
+        }
         self.shared.store.write(|tx| {
             tx.execute("UPDATE codemode_runs SET output = ?2, warnings = ?3 WHERE run_id = ?1 AND status = 'running'",
                 rusqlite::params![self.run.run_id, self.run.output, self.run.warnings])?;
             Ok(())
+        })?;
+        self.console_unsaved = false;
+        self.console_saved_at = Some(Instant::now());
+        Ok(())
+    }
+
+    /// How long unsaved console output waits before it is stored, or nothing
+    /// when the store has all of it.
+    fn console_wait(&self) -> Option<Duration> {
+        self.console_unsaved.then(|| {
+            self.console_saved_at.map_or(Duration::ZERO, |at| {
+                CONSOLE_SAVE_INTERVAL.saturating_sub(at.elapsed())
+            })
         })
     }
 
@@ -1853,14 +2056,16 @@ impl Driver {
             call.kind = CallKind::Tool {
                 name: super::abilities::TOOL.into(),
             };
-            let Ok(input) = serde_json::from_str::<Value>(call.args.as_str()) else {
-                return self.refuse(
-                    call,
-                    Outcome::Refused,
-                    "invalid_input",
-                    "ability input must be JSON",
-                    true,
-                );
+            let input = match serde_json::from_str::<Value>(call.args.as_str()) {
+                Ok(input) => input,
+                Err(error) => {
+                    let message = if too_deep(&error) {
+                        INPUT_TOO_DEEP
+                    } else {
+                        "ability input must be JSON"
+                    };
+                    return self.refuse(call, Outcome::Refused, "invalid_input", message, true);
+                }
             };
             let Ok(args) = JsonText::new(
                 json!({"ability": ability, "action": action, "input": input}).to_string(),
@@ -1916,8 +2121,13 @@ impl Driver {
         };
         let input: Value = match serde_json::from_str(call.args.as_str()) {
             Ok(value) => value,
-            Err(_) => {
-                let mapped = invalid_input(name, &tool.input_schema, None);
+            Err(error) => {
+                let problem = if too_deep(&error) {
+                    INPUT_TOO_DEEP
+                } else {
+                    "arguments are not valid JSON"
+                };
+                let mapped = invalid_input(name, &tool.input_schema, Err(problem));
                 return self.refuse_input(call, mapped);
             }
         };
@@ -1931,7 +2141,7 @@ impl Driver {
             input["max_cost_usd"] = 0.into();
         }
         if !tool.input_schema.is_valid(&input) {
-            let mapped = invalid_input(name, &tool.input_schema, Some(&input));
+            let mapped = invalid_input(name, &tool.input_schema, Ok(&input));
             return self.refuse_input(call, mapped);
         }
         if self.in_flight >= IN_FLIGHT || !self.queue.is_empty() {
@@ -2088,6 +2298,9 @@ impl Driver {
         if self.wall()? {
             return Ok(());
         }
+        // What the program printed before this call is on record before the
+        // call can have an effect.
+        self.save_console(true)?;
         let CallKind::Tool { name } = &call.kind else {
             unreachable!()
         };
@@ -2108,7 +2321,7 @@ impl Driver {
         // shared catalog copy answers it without a read while it is current.
         // A federated target can be absent from the daemon's local catalog.
         // Let the daemon decide if it can open a route on this run's scope.
-        let declaration = if routed && module.starts_with("fed:") {
+        let declaration = if routed && is_remote(&module) {
             Some(true)
         } else {
             self.shared
@@ -2310,7 +2523,11 @@ impl Driver {
                     Ok(false) => return,
                     Err(error) => Err(WireError::NeverSent(error.to_string())),
                 };
-                let _ = events.send(Event::Answer(Answer { call, result }));
+                let _ = events.send(Event::Answer(Answer {
+                    call,
+                    result,
+                    from_tool: false,
+                }));
             })
         {
             return self.end(failed("worker_lost", error.to_string()));
@@ -2387,9 +2604,9 @@ impl Driver {
                 }
                 rejection["detail"] = detail;
             }
-            let rejection = rejection.to_string();
-            let value =
-                JsonText::new(rejection).map_err(|error| CoreError::Invalid(error.to_string()))?;
+            let value = JsonText::new(rejection.to_string())
+                .or_else(|_| JsonText::new(small_rejection(rejection).to_string()))
+                .map_err(|error| CoreError::Invalid(error.to_string()))?;
             (Settlement::Rejected, value)
         };
         self.delivery_order += 1;
@@ -2403,12 +2620,57 @@ impl Driver {
         Ok(())
     }
 
-    fn end(&mut self, mut terminal: Terminal) -> Result<()> {
+    /// Takes away the run's permission to send, and its part in custody.
+    fn revoke(&mut self) {
         *self.entry.0.lock().unwrap() = None;
         self.shared.custody.end(&self.run.run_id);
         self.shared.holds.lock().unwrap().remove(&self.run.run_id);
         self.account_time();
         self.stopping = true;
+    }
+
+    fn save_accounting(&self) -> Result<()> {
+        self.shared.store.write(|tx| {
+            // Entry is revoked, so a prepared intent with no entry is proven
+            // unsent. Recovery without the live fence remains conservative.
+            tx.execute(
+                "UPDATE codemode_calls SET intent_at=NULL, target_provider=NULL
+                 WHERE run_id=?1 AND outcome='pending' AND entered_at IS NULL AND intent_at IS NOT NULL",
+                [&self.run.run_id],
+            )?;
+            tx.execute(
+                "UPDATE codemode_runs SET person_wait_ms=?2 WHERE run_id=?1 AND status='running'",
+                rusqlite::params![self.run.run_id, self.person_wait_ms],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Ends the run because basal is stopping. The worker dies and the end is
+    /// stored before anything is sent: the connection may be closing, and
+    /// waiting for it would hold up the whole process. Core hears of the end
+    /// last, or from the next start if the connection is gone.
+    fn end_for_restart(&mut self) -> Result<()> {
+        self.revoke();
+        self.provider_waits.clear();
+        self.parent_owned_kill = true;
+        if let Some(worker) = self.worker.as_deref_mut() {
+            worker.kill();
+        }
+        let mut terminal = self.completion.take().unwrap_or_else(restarted);
+        terminal.output = self.run.output.clone();
+        terminal.warnings = self.run.warnings.clone();
+        let accounting = self.save_accounting();
+        let ended = store_end(&self.shared, &self.run.run_id, &terminal);
+        release(&self.shared, &self.run.run_id);
+        ended.and(accounting)
+    }
+
+    /// Ends the run as `terminal` says, or as completed if the program had
+    /// already finished.
+    fn end(&mut self, terminal: Terminal) -> Result<()> {
+        let mut terminal = self.completion.take().unwrap_or(terminal);
+        self.revoke();
         if terminal.status == Status::BudgetExhausted(Budget::Wall) {
             for wait in self.provider_waits.values() {
                 self.shared.store.write(|tx| {
@@ -2438,20 +2700,7 @@ impl Driver {
         self.parent_owned_kill = true;
         terminal.output = self.run.output.clone();
         terminal.warnings = self.run.warnings.clone();
-        let accounting = self.shared.store.write(|tx| {
-            // Entry is revoked, so a prepared intent with no entry is proven
-            // unsent. Recovery without the live fence remains conservative.
-            tx.execute(
-                "UPDATE codemode_calls SET intent_at=NULL, target_provider=NULL
-                 WHERE run_id=?1 AND outcome='pending' AND entered_at IS NULL AND intent_at IS NOT NULL",
-                [&self.run.run_id],
-            )?;
-            tx.execute(
-                "UPDATE codemode_runs SET person_wait_ms=?2 WHERE run_id=?1 AND status='running'",
-                rusqlite::params![self.run.run_id, self.person_wait_ms],
-            )?;
-            Ok(())
-        });
+        let accounting = self.save_accounting();
         self.withdraw_held()?;
         let ended = terminate(
             &self.shared,
@@ -2461,6 +2710,19 @@ impl Driver {
         );
         ended.and(accounting)
     }
+}
+
+/// Makes a rejection that is over the size limit fit, so that the program can
+/// still catch it: its detail is left out and its message cut.
+fn small_rejection(mut rejection: Value) -> Value {
+    if rejection.get("detail").is_some() {
+        rejection["detail"] = json!({"omitted": true});
+    }
+    if let Some(message) = rejection["message"].as_str() {
+        const MESSAGE_BYTES: usize = 16 * 1024;
+        rejection["message"] = basal_proto::utf8_prefix(message, MESSAGE_BYTES).into();
+    }
+    rejection
 }
 
 /// Resolve presence and operation from one snapshot. Catalog::op flattens read
@@ -2510,7 +2772,9 @@ fn terminate(
     if let Err(error) = super::scope::close(&shared.store, shared.transport.as_ref(), id) {
         let mut warnings: Vec<Value> = serde_json::from_str(&terminal.warnings)
             .map_err(|e| CoreError::Corrupt(e.to_string()))?;
-        warnings.push(json!({"code":"scope_close_failed","message":error.to_string()}));
+        tracing::warn!(run_id = %id, %error, "a run's scope could not be closed");
+        warnings.push(json!({"code":"scope_close_failed","message":
+            "Agent Coordination did not confirm that this program's access is closed. It ends by itself, and the program's result is not affected."}));
         terminal.warnings = serde_json::to_string(&warnings).unwrap();
     }
     if let Some(worker) = worker {
@@ -2523,10 +2787,20 @@ fn terminate(
     shared
         .transport
         .configure_flow(&format!("codemode:{id}"), None);
+    store_end(shared, id, &terminal)
+}
+
+/// Stores the end of a run and tells everyone who waits for it. Sends
+/// nothing, so it is safe under a lock and while the connection closes.
+fn store_end(shared: &Shared, id: &str, terminal: &Terminal) -> Result<()> {
+    let at = shared.clock.now_ms();
     shared
         .store
-        .write(|tx| store::commit_terminal(tx, id, &terminal, at))?;
-    let hook_result = if let Some(hook) = shared.terminal_hook.lock().unwrap().clone() {
+        .write(|tx| store::commit_terminal(tx, id, terminal, at))?;
+    // Clone the hook out of its lock before calling it, so no other run waits
+    // for this one's hook.
+    let hook = shared.terminal_hook.lock().unwrap().clone();
+    let hook_result = if let Some(hook) = hook {
         Supervisor::result_for(&shared.store, &shared.clock, id)?
             .map_or(Ok(()), |result| hook(id, result))
     } else {
@@ -2536,6 +2810,17 @@ fn terminate(
     *generation.lock().unwrap() += 1;
     changed.notify_all();
     hook_result
+}
+
+/// Gives up the scope of a run whose end is already stored. A close that
+/// fails is repeated by the next start, until the scope expires.
+fn release(shared: &Shared, id: &str) {
+    shared
+        .transport
+        .configure_flow(&format!("codemode:{id}"), None);
+    if let Err(error) = super::scope::close(&shared.store, shared.transport.as_ref(), id) {
+        tracing::warn!(run_id = %id, %error, "the scope of an ended run is still open");
+    }
 }
 
 /// The body of a run's reader thread. It forwards one frame, then waits for
@@ -2698,19 +2983,26 @@ fn input_error(error: &jsonschema::ValidationError<'_>, schema: &InputSchema) ->
     }
 }
 
-fn invalid_input(name: &str, schema: &InputSchema, input: Option<&Value>) -> Mapped {
+/// `input` is the parsed arguments, or why they could not be parsed.
+fn invalid_input(
+    name: &str,
+    schema: &InputSchema,
+    input: std::result::Result<&Value, &str>,
+) -> Mapped {
     let tool = name;
     let errors: Vec<Value> = match input {
-        Some(input) => schema
+        Ok(input) => schema
             .iter_errors(input)
             .take(INPUT_ERRORS)
             .map(|error| input_error(&error, schema))
             .collect(),
-        None => vec![json!({"path":"", "message":"arguments are not valid JSON"})],
+        Err(problem) => vec![json!({"path":"", "message":problem})],
     };
     let properties = diagnostic_names(&schema.properties);
     let required = diagnostic_names(&schema.required);
-    let message = if input.is_some() {
+    let message = if let Err(problem) = input {
+        format!("{tool}: {problem}")
+    } else {
         let errors = errors
             .iter()
             .map(|error| {
@@ -2743,8 +3035,6 @@ fn invalid_input(name: &str, schema: &InputSchema, input: Option<&Value>) -> Map
             "{tool}: invalid input: {errors}. {tool} takes: {}.",
             names.join(", ")
         )
-    } else {
-        format!("{tool}: arguments are not valid JSON")
     };
     let mut mapped = Mapped::rejected(
         Outcome::Refused,
@@ -2764,6 +3054,9 @@ struct Mapped {
     scope_loss: bool,
     reason: Option<String>,
     detail: Option<Value>,
+    /// The call provably never left basal, so a call to a priced model tool
+    /// is charged nothing, whatever code it failed with.
+    unsent: bool,
 }
 
 impl Mapped {
@@ -2776,16 +3069,24 @@ impl Mapped {
             scope_loss: false,
             reason: None,
             detail: None,
+            unsent: false,
         }
     }
 }
 
+/// What a call's answer means for the program. A scope code ends the run only
+/// if it speaks of the run's own scope: a refusal from this computer of the
+/// call itself does, an error in the tool's own result (`from_tool`) or an
+/// answer from another computer doesn't.
 fn map_tool_answer(
     result: std::result::Result<Value, WireError>,
     tool: Option<&InFlightTool>,
+    from_tool: bool,
 ) -> Mapped {
-    let Some((tool, route)) = tool.and_then(|tool| Some((tool, tool.route.as_ref()?))) else {
-        return map_answer(result);
+    let remote = tool.is_some_and(|tool| is_remote(&tool.provider));
+    let own_scope = !from_tool && !remote;
+    let Some(route) = tool.and_then(|tool| tool.route.as_ref()) else {
+        return map_answer_inner(result, own_scope);
     };
     let answered = match &result {
         Err(
@@ -2793,15 +3094,15 @@ fn map_tool_answer(
         ) => {
             // Federation has not established that these refusals precede
             // forwarding, so the provider may already have run the call.
-            if tool.provider.starts_with("fed:") && code.starts_with("fed_") {
+            if remote && code.starts_with("fed_") {
                 return Mapped::rejected(Outcome::OutcomeUnknown, "outcome_unknown", message);
             }
             true
         }
         _ => false,
     };
-    let mut mapped = map_answer_inner(result, !answered);
-    if answered {
+    let mut mapped = map_answer_inner(result, own_scope);
+    if answered && !mapped.scope_loss {
         if !mapped.message.is_empty() {
             mapped.message.push('\n');
         }
@@ -2816,10 +3117,7 @@ fn map_answer(result: std::result::Result<Value, WireError>) -> Mapped {
     map_answer_inner(result, true)
 }
 
-fn map_answer_inner(
-    result: std::result::Result<Value, WireError>,
-    provider_scope_is_local: bool,
-) -> Mapped {
+fn map_answer_inner(result: std::result::Result<Value, WireError>, own_scope: bool) -> Mapped {
     match result {
         Ok(value) => match JsonText::new(value.to_string()) {
             Ok(value) => Mapped {
@@ -2830,6 +3128,7 @@ fn map_answer_inner(
                 scope_loss: false,
                 reason: None,
                 detail: None,
+                unsent: false,
             },
             Err(_) => Mapped::rejected(
                 Outcome::Error,
@@ -2878,8 +3177,46 @@ fn map_answer_inner(
                 | ProjectFoldersUnavailable
                 | ModuleReloading => (Outcome::ToolUnavailable, "tool_unavailable", false),
             };
-            let mut mapped = Mapped::rejected(outcome, code, refusal.message());
+            // Basal's own words for most reasons speak of a flow's scope, which
+            // a program doesn't have.
+            let message = match refusal.message.as_deref() {
+                _ if refusal.reason == ModuleReloading => refusal.message(),
+                Some(sent) => sent,
+                None if scope_loss => SCOPE_ENDED,
+                None => refusal.message(),
+            };
+            let mut mapped = Mapped::rejected(outcome, code, message);
             mapped.scope_loss = scope_loss;
+            if refusal.reason == ModuleReloading {
+                // Tells the program that trying again later can work.
+                mapped.detail = Some(json!({
+                    "reason": "provider_unavailable",
+                    "module": refusal.provider,
+                    "retryable": true,
+                }));
+            }
+            mapped
+        }
+        Err(WireError::RouteRefused {
+            code,
+            message,
+            detail,
+        }) => {
+            let mut mapped = map_answer_inner(
+                Err(match detail {
+                    Some(detail) => WireError::RefusedDetails {
+                        code,
+                        message,
+                        detail,
+                    },
+                    None => WireError::Refused { code, message },
+                }),
+                own_scope,
+            );
+            if mapped.outcome == Outcome::Error {
+                mapped.outcome = Outcome::ToolUnavailable;
+            }
+            mapped.unsent = true;
             mapped
         }
         Err(WireError::NeverSent(message)) => {
@@ -2896,7 +3233,7 @@ fn map_answer_inner(
         }
         Err(
             WireError::Refused { code, message } | WireError::RefusedDetails { code, message, .. },
-        ) if provider_scope_is_local
+        ) if own_scope
             && matches!(
                 code.as_str(),
                 "scope_ended" | "scope_expired" | "scope_not_synced"
@@ -2916,10 +3253,7 @@ fn map_answer_inner(
             // into basal's flow wording. The whole detail is kept, so a program
             // sees everything the provider said; the run error text still names
             // the payload's own `reason` when it carries one.
-            let mut mapped = map_answer_inner(
-                Err(WireError::Refused { code, message }),
-                provider_scope_is_local,
-            );
+            let mut mapped = map_answer_inner(Err(WireError::Refused { code, message }), own_scope);
             mapped.reason = detail["reason"].as_str().map(str::to_owned);
             mapped.detail = Some(detail);
             mapped
@@ -2976,6 +3310,10 @@ fn interrupted(code: &str, message: impl Into<String>) -> Terminal {
     )
 }
 
+fn restarted() -> Terminal {
+    interrupted("basal_restarted", RESTARTED)
+}
+
 fn exhausted(budget: Budget) -> Terminal {
     let status = Status::BudgetExhausted(budget);
     terminal(
@@ -2988,6 +3326,14 @@ fn exhausted(budget: Budget) -> Terminal {
     )
 }
 
+/// Whether JSON was refused for its depth. The parser has no other way to
+/// tell this from text that isn't JSON.
+fn too_deep(error: &serde_json::Error) -> bool {
+    error.to_string().starts_with("recursion limit exceeded")
+}
+
+const INPUT_TOO_DEEP: &str = "arguments are nested deeper than 127 levels";
+
 fn activation_end(
     result: ActivationResult,
     rejections: &BTreeMap<u64, Rejection>,
@@ -2995,10 +3341,13 @@ fn activation_end(
 ) -> Terminal {
     match result {
         ActivationResult::Completed { value } => {
-            if serde_json::from_str::<Value>(value.as_str()).is_err() {
-                failed("result_not_json", "return value is not JSON")
-            } else {
-                terminal(Status::Completed, Some(value.as_str().into()), None)
+            match serde_json::from_str::<Value>(value.as_str()) {
+                Err(error) if too_deep(&error) => failed(
+                    "result_not_json",
+                    "The program finished and its tool calls ran. Its return value is nested deeper than Basal can keep (127 levels). Return a flatter value.",
+                ),
+                Err(_) => failed("result_not_json", "return value is not JSON"),
+                Ok(_) => terminal(Status::Completed, Some(value.as_str().into()), None),
             }
         }
         ActivationResult::Stalled => failed("stalled", "program awaits an unsettled promise"),
@@ -3056,6 +3405,7 @@ fn activation_end(
 /// Agent Coordination owns every program's scope, and the daemon ends the
 /// scopes of a module that disconnects. So a restart of it is the usual cause,
 /// but not the only one: a worker's scope can also end before its program.
+const RESTARTED: &str = "The program was stopped because Basal restarted. Finished calls stand; a call that was still open may or may not have happened. Check those, then run the rest again.";
 const SCOPE_ENDED: &str = "The program was stopped because its access ended, usually because Agent Coordination restarted. Finished calls stand; a call that was still open may or may not have happened. Check those, then run the rest again.";
 
 const RESULT_SHAPE_BYTES: usize = 600;

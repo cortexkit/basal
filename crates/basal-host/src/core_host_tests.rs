@@ -30,10 +30,19 @@ fn a_keyed_sink_retry_stays_unsent_when_the_catalog_read_fails() {
         idempotency_key: "k3".into(),
         attempt: 2,
     };
-    for error in [
-        WireError::NeverSent("daemon connection is not open".into()),
-        WireError::TimedOut("catalog read timed out".into()),
-        WireError::Unreadable("malformed catalog reply".into()),
+    for (error, detail) in [
+        (
+            WireError::NeverSent("daemon connection is not open".into()),
+            "not sent: daemon connection is not open",
+        ),
+        (
+            WireError::TimedOut("catalog read timed out".into()),
+            "timed out: catalog read timed out",
+        ),
+        (
+            WireError::Unreadable("malformed catalog reply".into()),
+            "unreadable reply: malformed catalog reply",
+        ),
     ] {
         let host = CoreHost::new(Arc::new(SinkTransport(Err(error.clone()))));
         let result = host.dispatch_classified(&request, host.classify(&request.kind));
@@ -41,7 +50,7 @@ fn a_keyed_sink_retry_stays_unsent_when_the_catalog_read_fails() {
             result.unwrap_err(),
             TransportError::Unavailable {
                 sent: Sent::Never,
-                detail: format!("{error:?}"),
+                detail: detail.into(),
             }
         );
     }

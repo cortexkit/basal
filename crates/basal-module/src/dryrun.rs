@@ -675,7 +675,7 @@ impl DryRunner {
                     runs.push(json!({
                         "trigger_id": trigger_id,
                         "trigger": payload,
-                        "admission": format!("{other:?}"),
+                        "admission": other.to_string(),
                     }));
                     continue;
                 }
@@ -792,7 +792,7 @@ impl DryRunner {
             "state": run.state.as_str(),
             "result": run.result.as_deref().map(|r| serde_json::from_str::<Value>(r).unwrap_or(Value::Null)),
             "error": run.error_kind.as_ref().map(|k| json!({"kind": k, "detail": run.error_detail})),
-            "ending": ending.map(|e| format!("{e:?}")),
+            "ending": ending.map(|e| e.to_string()),
             "partial": run_partial,
             "calls": listed,
             "calls_total": calls.len(),

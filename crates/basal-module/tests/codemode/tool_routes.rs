@@ -20,6 +20,7 @@ pub(super) struct Routing {
     attempts: Vec<Attempt>,
     reply: Option<Result<Value, WireError>>,
     late_reply: Option<Value>,
+    late_refusal: Option<WireError>,
     custody_attempts: Vec<(String, String)>,
 }
 
@@ -50,6 +51,9 @@ impl Routing {
 
     pub(super) fn custody(&mut self, provider: &str, op: &str) -> Result<Value, WireError> {
         self.custody_attempts.push((provider.into(), op.into()));
+        if let Some(refusal) = &self.late_refusal {
+            return Err(refusal.clone());
+        }
         Ok(match op {
             "late_results" => {
                 let attempt = self.attempts.last().unwrap();
@@ -83,6 +87,7 @@ fn rig_with_routes(tag: &str, open_routes: bool, marked: bool) -> Rig {
         attempts: Vec::new(),
         reply: None,
         late_reply: None,
+        late_refusal: None,
         custody_attempts: Vec::new(),
     });
     rig
@@ -256,6 +261,54 @@ fn tool_routes_get_held_results_and_attribution_from_the_target_provider() {
             .iter()
             .any(|(_, op)| op == "late_results.ack")
     );
+}
+
+#[test]
+fn tool_routes_a_scope_that_ended_on_the_other_computer_fails_only_its_call() {
+    let refusal = || WireError::Refused {
+        code: "scope_ended".into(),
+        message: "The run's scope ended there.".into(),
+    };
+    let rig = rig_with_routes("routes-remote-scope", true, true);
+    rig.core.routing.lock().unwrap().as_mut().unwrap().reply = Some(Err(refusal()));
+    let result = run(&rig, CATCH_REPLY);
+    assert_eq!(result["status"], "completed", "{result}");
+    assert_eq!(
+        result["value"],
+        json!({"code":"scope_ended",
+            "message":"The run's scope ended there.\nRan on Fixture Desktop."})
+    );
+
+    // The same end while the call is held there.
+    let rig = rig_with_routes("routes-remote-scope-held", true, true);
+    *rig.core.tool_result.lock().unwrap() = Some(json!({}));
+    {
+        let mut routing = rig.core.routing.lock().unwrap();
+        let routing = routing.as_mut().unwrap();
+        routing.late_refusal = Some(refusal());
+        routing.reply = Some(Ok(json!({"content":[{"type":"text","text":"Working"}],
+            "held":{"reason":"running"}})));
+    }
+    let result = run(&rig, CATCH_REPLY);
+    assert_eq!(result["status"], "completed", "{result}");
+    assert_eq!(result["value"]["code"], "connection_lost");
+    assert_eq!(result["calls"][0]["outcome"], "outcome_unknown");
+
+    // A route that can't be opened because the run's own scope ended.
+    let rig = rig_with_routes("routes-own-scope", true, true);
+    rig.core.routing.lock().unwrap().as_mut().unwrap().reply = Some(Err(WireError::Typed(
+        basal_host::flow_refusal::FlowRefusal::new(
+            basal_host::flow_refusal::RefusalReason::ScopeEnded,
+            "",
+            "",
+        ),
+    )));
+    let result = run(&rig, CATCH_REPLY);
+    assert_eq!(result["status"], "interrupted", "{result}");
+    assert_eq!(result["error"]["code"], "scope_ended");
+    // Without words from the daemon, Basal's own don't speak of a flow.
+    let message = result["error"]["message"].as_str().unwrap();
+    assert!(message.starts_with("The program was stopped"), "{message}");
 }
 
 #[test]

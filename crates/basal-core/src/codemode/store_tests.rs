@@ -1001,7 +1001,7 @@ fn open_as_previous_build(path: &std::path::Path) -> cortexkit_store::SqliteStor
         .migrate(crate::schema::NAMESPACE, crate::schema::MIGRATIONS)
         .unwrap()
         .recorded;
-    assert_eq!(recorded, 76, "the shared lists need no new schema version");
+    assert_eq!(recorded, 77, "the shared lists need no new schema version");
     assert_eq!(recorded, crate::schema::program_version());
     // As in a real start, the first fenced write creates the store's own
     // `cortexkit_fence` table.

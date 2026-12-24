@@ -929,14 +929,17 @@ fn the_fake_cerebellum_refuses_envelope_keys_on_role_ops_and_unknown_catalog_mem
 /// A codemode program has no flow scope. It must read a provider's
 /// `flow_scope_required` refusal as sent, whether refused at bind or after.
 #[test]
-fn a_program_reads_a_providers_flow_refusal_as_the_provider_sent_it() {
-    for (module, op, bind_refusal) in [
-        ("cerebellum", "recall", false),
-        ("cerebellum", "recall", true),
+fn a_program_reads_a_providers_refusal_as_the_provider_sent_it() {
+    let (module, op) = ("cerebellum", "recall");
+    for (refused, bind_refusal) in [
+        ("flow_scope_required", false),
+        ("flow_scope_required", true),
+        // A code that basal has no meaning of its own for.
+        ("run_parent_unavailable", true),
     ] {
         with_daemon("linked", |transport, state| {
             let refusal = json!({
-                "code": "flow_scope_required",
+                "code": refused,
                 "message": "this provider needs a daemon-stamped flow scope",
                 "detail": {"provider":module,"call":op},
             });
@@ -972,14 +975,82 @@ fn a_program_reads_a_providers_flow_refusal_as_the_provider_sent_it() {
                     code,
                     message,
                     detail,
-                }) => {
-                    assert_eq!(code, "flow_scope_required");
+                }) if !bind_refusal => {
+                    assert_eq!(code, refused);
                     assert_eq!(message, refusal["message"]);
-                    assert_eq!(detail, refusal["detail"], "bind refusal: {bind_refusal}");
+                    assert_eq!(detail, refusal["detail"]);
+                }
+                Err(WireError::RouteRefused {
+                    code,
+                    message,
+                    detail,
+                }) if bind_refusal => {
+                    assert_eq!(code, refused);
+                    assert_eq!(message, refusal["message"]);
+                    assert_eq!(detail.as_ref(), Some(&refusal["detail"]));
                 }
                 other => panic!("{module}.{op} answered {other:?}, bind refusal: {bind_refusal}"),
             }
         });
+    }
+}
+
+/// A provider on another computer checks the run's scope as that computer
+/// knows it. Its refusal of a sent call stays plain, while a refusal to open the
+/// route here is typed as the end of the run's own scope.
+#[test]
+fn a_remote_scope_refusal_is_told_apart_from_the_end_of_the_local_scope() {
+    use crate::flow_refusal::RefusalReason::{ScopeEnded, ScopeNotLive};
+    const REMOTE: &str = "fed:00000000000000000000000000000001:aft";
+    let local = |code: &str| match code {
+        "scope_not_live" => ScopeNotLive,
+        _ => ScopeEnded,
+    };
+    for code in ["scope_ended", "scope_expired", "scope_not_live"] {
+        for at_bind in [false, true] {
+            with_daemon("linked", |transport, state| {
+                let refusal = json!({"code":code,"message":"the scope ended"});
+                {
+                    let mut daemon = state.lock().unwrap();
+                    if at_bind {
+                        daemon.bind_refusals.insert(REMOTE.into(), refusal);
+                    } else {
+                        for op in ["read", "late_results"] {
+                            daemon.tool_refusals.insert(op.into(), refusal.clone());
+                        }
+                    }
+                }
+                let flow = format!("codemode:{RUN}");
+                transport.configure_flow(
+                    &flow,
+                    Some(crate::flow_scope::RegisteredScope {
+                        selector: crate::flow_scope::FlowScope {
+                            owner: core(),
+                            scope_ref: RUN.into(),
+                            epoch: 19,
+                        },
+                        targets: [REMOTE.to_owned()].into(),
+                    }),
+                );
+                let options = RunToolOptions {
+                    identity: BindIdentity::new("opencode", "head-session"),
+                    reply_timeout: Duration::from_secs(10),
+                    preset: None,
+                    routed: true,
+                };
+                for reply in [
+                    transport.tool_for_run(&flow, REMOTE, "read", json!({}), "bk1", &options),
+                    transport.role_for_run(&flow, REMOTE, "late_results", json!({}), &options),
+                ] {
+                    let as_expected = match &reply {
+                        Err(WireError::Refused { code: sent, .. }) => !at_bind && sent == code,
+                        Err(WireError::Typed(refusal)) => at_bind && refusal.reason == local(code),
+                        _ => false,
+                    };
+                    assert!(as_expected, "{code}, at bind {at_bind}: {reply:?}");
+                }
+            });
+        }
     }
 }
 

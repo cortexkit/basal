@@ -77,12 +77,13 @@ impl Runtime {
         crate::run_retention::prune(self.store(), now_ms, retention_ms)
     }
 
-    /// Removes data that finished runs no longer need but older builds kept:
-    /// settled receipts, and the scope rows of pruned codemode runs. Also
-    /// removes flow access records that ended and that the daemon no longer
-    /// holds. It runs with each retention pass, and after a full batch again a
-    /// second later, on a timer of its own, so that a long backlog does not
-    /// repeat the other retention queries every second.
+    /// Removes data that nothing needs any more: settled receipts, the scope
+    /// rows of pruned codemode runs, old replies of the `flow` tool, and flow
+    /// access records that ended and that the daemon no longer holds. Older
+    /// builds kept all of it, so the first passes can find many. It runs with
+    /// each retention pass, and after a full batch again a second later, on a
+    /// timer of its own, so that a long backlog does not repeat the other
+    /// retention queries every second.
     fn trim_backlog(&self, now: i64, retention_due: bool) -> Result<()> {
         let mut next = self
             .shared
@@ -98,8 +99,12 @@ impl Runtime {
             now.saturating_sub(millis(config.payloads)),
         )?;
         let scopes = crate::codemode::retention::sweep_settled_scopes(self.store())?;
+        let replies = crate::run_retention::clear_flow_replies(
+            self.store(),
+            now.saturating_sub(millis(config.payloads)),
+        )?;
         let ended = crate::flow_scope::trim_ended_sessions(self.store(), now)?;
-        *next = (receipts || scopes || ended).then(|| {
+        *next = (receipts || scopes || replies || ended).then(|| {
             let interval = config.interval.min(Duration::from_secs(1));
             now.saturating_add(millis(interval).max(1))
         });

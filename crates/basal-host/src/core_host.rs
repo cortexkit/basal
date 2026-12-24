@@ -133,8 +133,8 @@ pub(crate) fn outcome(result: Result<Value, WireError>) -> Result<Dispatched, Tr
                 .map_err(unreadable)
         }
         Err(e) => Err(match e.unknown_reason() {
-            Some(reason) => TransportError::maybe_sent(reason, format!("{e:?}")),
-            None => TransportError::unsent(format!("{e:?}")),
+            Some(reason) => TransportError::maybe_sent(reason, e.to_string()),
+            None => TransportError::unsent(e.to_string()),
         }),
     }
 }
@@ -156,7 +156,7 @@ impl CoreHost {
     fn dispatch_capability(&self, capability: &str) -> Result<bool, TransportError> {
         // Even if the catalog request was sent, the requested operation was not.
         core_provides(self.transport.as_ref(), capability)
-            .map_err(|error| TransportError::unsent(format!("{error:?}")))
+            .map_err(|error| TransportError::unsent(error.to_string()))
     }
 }
 

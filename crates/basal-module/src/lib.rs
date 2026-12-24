@@ -35,6 +35,7 @@ pub mod fatal;
 #[cfg(any(test, feature = "test-support"))]
 pub mod harness;
 mod health_summary;
+mod key_lock;
 pub mod manifest;
 pub mod metrics;
 pub mod module;

@@ -39,7 +39,7 @@ pub fn close(store: &Store, transport: &dyn Transport, id: &str) -> crate::error
             let request: Open =
                 serde_json::from_str(&request).map_err(|e| CoreError::Corrupt(e.to_string()))?;
             let opened = run_scope::open(transport, &request)
-                .map_err(|e| CoreError::Invalid(format!("recovering run scope: {e:?}")))?;
+                .map_err(|e| CoreError::Invalid(format!("recovering run scope: {e}")))?;
             store.write(|tx| {
                 tx.execute(
                     "UPDATE codemode_scopes SET opened=?2 WHERE run_id=?1",
@@ -57,7 +57,7 @@ pub fn close(store: &Store, transport: &dyn Transport, id: &str) -> crate::error
             epoch: opened.scope.epoch,
         },
     )
-    .map_err(|e| CoreError::Invalid(format!("closing run scope: {e:?}")))?;
+    .map_err(|e| CoreError::Invalid(format!("closing run scope: {e}")))?;
     if !closed.closed && !closed.already_closed {
         return Err(CoreError::Invalid(
             "core did not confirm that the run scope closed".into(),
@@ -75,7 +75,13 @@ pub fn close(store: &Store, transport: &dyn Transport, id: &str) -> crate::error
 /// ceiling or an availability reason. Keep unfamiliar codes and details as data
 /// for the caller because core defines them; basal must not invent a new policy
 /// meaning or derive authority from them.
-pub fn error_value(error: WireError) -> Value {
+/// Why a program could not start, for the agent that sent it. `from` is what
+/// Basal asked, and no program has started when it could not answer.
+pub fn error_value(from: &str, error: WireError) -> Value {
+    let unavailable = |why: String| {
+        json!({"code":"codemode_unavailable",
+            "message":format!("The program did not start, so nothing ran: {why}")})
+    };
     match error {
         WireError::Refused { code, message } => json!({"code":code,"message":message}),
         WireError::RefusedDetails {
@@ -83,6 +89,40 @@ pub fn error_value(error: WireError) -> Value {
             message,
             detail,
         } => json!({"code":code,"message":message,"detail":detail}),
-        other => json!({"code":"codemode_unavailable","message":format!("{other:?}")}),
+        WireError::RouteRefused {
+            code,
+            message,
+            detail,
+        } => with_detail(&code, &message, detail),
+        WireError::Typed(refusal) => {
+            let message = refusal
+                .message
+                .as_deref()
+                .unwrap_or_else(|| refusal.message());
+            with_detail(refusal.reason.as_str(), message, refusal.detail.clone())
+        }
+        WireError::NeverSent(cause) | WireError::Unknown(cause) | WireError::ScopeCut(cause) => {
+            tracing::warn!(%cause, from, "a program could not start");
+            unavailable(format!(
+                "the connection to {from} failed. Try again in a moment."
+            ))
+        }
+        WireError::TimedOut(cause) => {
+            tracing::warn!(%cause, from, "a program could not start");
+            unavailable(format!(
+                "{from} did not answer in time. Try again in a moment."
+            ))
+        }
+        WireError::Unreadable(cause) => unavailable(format!(
+            "Basal could not read the answer of {from} ({cause}). Trying again won't help until one of them is updated."
+        )),
     }
+}
+
+fn with_detail(code: &str, message: &str, detail: Option<Value>) -> Value {
+    let mut error = json!({"code":code,"message":message});
+    if let Some(detail) = detail {
+        error["detail"] = detail;
+    }
+    error
 }

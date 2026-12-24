@@ -68,7 +68,8 @@ pub struct Module {
     pub codemode_pool: Pool,
     pub(crate) codemode: crate::codemode::Codemode,
     pub(crate) flow_transport: Arc<dyn basal_host::transport::Transport>,
-    pub(crate) flow_tool_serial: Mutex<()>,
+    /// One lock for each keyed `flow` call; see `flow_tool_timed`.
+    pub(crate) flow_calls: crate::key_lock::KeyLocks,
     pub(crate) install_filer: Arc<crate::ops::InstallFiler>,
     catalog_card_worker: Mutex<Option<crate::catalog_card_worker::Worker>>,
     pub(crate) install_settings: Arc<basal_host::install_settings::DaemonInstallSettings>,
@@ -108,11 +109,18 @@ impl Module {
         &self.install_settings
     }
 
-    /// Revoke flow execution before any transport closure or child kill can
-    /// manufacture a failed activation or a rejected provider result.
+    #[cfg(feature = "test-support")]
+    pub fn program_value_held_for_test(&self) -> bool {
+        self.codemode.supervisor().test_value_held()
+    }
+
+    /// Revoke flow execution and end programs before any transport closure or
+    /// child kill can manufacture a failed activation or a rejected provider
+    /// result.
     pub(crate) fn stop_execution(&self) {
         self.engine.stop();
         self.rt.stop_for_recovery();
+        self.codemode.supervisor().stop_for_restart();
     }
 
     /// Handle a tool call on an already bound daemon route. The caller must
@@ -320,7 +328,7 @@ impl Module {
             codemode_pool,
             codemode,
             flow_transport: hosts.transport,
-            flow_tool_serial: Mutex::new(()),
+            flow_calls: Default::default(),
             install_filer,
             catalog_card_worker: Mutex::new(Some(catalog_card_worker)),
             install_settings: Arc::default(),
@@ -600,7 +608,7 @@ impl Module {
             drop(catalog_use_worker);
             drop(catalog_card_worker);
             if let Err(error) = codemode.stop() {
-                // Cancellation still kills workers and joins their drivers
+                // Shutdown still kills workers and joins their drivers
                 // when a simulated process death or storage failure prevents
                 // its terminal commit. Startup marks unfinished runs interrupted.
                 tracing::error!(%error, "codemode shutdown could not commit");

@@ -211,9 +211,18 @@ impl Transport for FakeTransport {
             let Lookup::Found(run) = self.store.read(|c| store::lookup(c, id)).unwrap() else {
                 panic!()
             };
-            assert_eq!(
-                run.status,
-                Status::Running,
+            // A stopping basal stores the end first, because the connection
+            // may already be closing.
+            let restarting = run.status == Status::Interrupted
+                && run
+                    .error
+                    .is_some_and(|error| error.code == "basal_restarted");
+            // Only a run's own driver thread can send its calls. When another
+            // thread ends the run there is none, so its end is stored first
+            // and doesn't wait for core.
+            let by_driver = thread::current().name() == Some(key);
+            assert!(
+                run.status == Status::Running || restarting || !by_driver,
                 "release must precede terminal commit"
             );
             self.events.lock().unwrap().push("release".into());
@@ -1473,7 +1482,7 @@ fn invalid_input_enum_lists_all_action_values_with_discriminated_branches() {
         .collect();
     assert!(kinds.contains(&"enum".to_owned()), "{kinds:?}");
     assert!(kinds.contains(&"oneOf".to_owned()), "{kinds:?}");
-    let mapped = invalid_input("browser_use", &schema, Some(&input));
+    let mapped = invalid_input("browser_use", &schema, Ok(&input));
     let detail = mapped.detail.unwrap();
     let error = detail["errors"]
         .as_array()
@@ -1494,7 +1503,7 @@ fn invalid_input_enum_limits_values_and_reports_remaining_count() {
         .map(|i| format!("action_{i:03}_{}", "x".repeat(15)))
         .collect();
     let schema = compile_input_schema(&json!({"properties":{"action":{"enum":actions}}})).unwrap();
-    let mapped = invalid_input("tool", &schema, Some(&json!({"action":"wrong"})));
+    let mapped = invalid_input("tool", &schema, Ok(&json!({"action":"wrong"})));
     let detail = mapped.detail.unwrap();
     let error = &detail["errors"][0];
     let allowed = error["allowed"].as_array().unwrap();
@@ -1526,7 +1535,7 @@ fn invalid_input_missing_description_and_other_errors() {
         "properties":{"path":{"description":"File to read"}, "count":{"type":"integer"}},
         "required":["path"]}}}))
     .unwrap();
-    let mapped = invalid_input("read", &schema, Some(&json!({"outer":{"count":"bad"}})));
+    let mapped = invalid_input("read", &schema, Ok(&json!({"outer":{"count":"bad"}})));
     let detail = mapped.detail.unwrap();
     let errors = detail["errors"].as_array().unwrap();
     assert!(errors.iter().any(|e| e["message"]
@@ -1554,7 +1563,7 @@ fn invalid_input_detail_and_message_are_bounded_for_many_errors_and_unknown_prop
         .map(|name| (name.clone(), json!("wrong type")))
         .collect();
     for input in [json!(unknown), json!(wrong_types)] {
-        let mapped = invalid_input(&"r".repeat(128), &schema, Some(&input));
+        let mapped = invalid_input(&"r".repeat(128), &schema, Ok(&input));
         let detail = mapped.detail.unwrap();
         assert!(mapped.message.len() <= 1024, "{}", mapped.message.len());
         assert!(
@@ -1574,7 +1583,7 @@ fn invalid_input_detail_and_message_are_bounded_for_many_errors_and_unknown_prop
     let schema =
         compile_input_schema(&json!({"properties":{"path":{}}, "additionalProperties":false}))
             .unwrap();
-    let detail = invalid_input("read", &schema, Some(&json!(unknown)))
+    let detail = invalid_input("read", &schema, Ok(&json!(unknown)))
         .detail
         .unwrap();
     assert!(detail.to_string().len() <= 1024);
@@ -1595,11 +1604,51 @@ fn invalid_input_lists_only_own_top_level_properties_and_required() {
         "properties":{"own":{"properties":{"nested":{}}}}, "required":["own"]
     }))
     .unwrap();
-    let mapped = invalid_input("read", &schema, Some(&json!({})));
+    let mapped = invalid_input("read", &schema, Ok(&json!({})));
     let detail = mapped.detail.unwrap();
     assert_eq!(detail["properties"], json!(["own"]));
     assert_eq!(detail["required"], json!(["own"]));
     assert!(mapped.message.ends_with("read takes: own (required)."));
+}
+
+#[test]
+fn deeply_nested_json_is_refused_for_its_depth() {
+    let nested = |levels: usize| format!("{}{}", "[".repeat(levels), "]".repeat(levels));
+    for (levels, kept) in [(127, true), (128, false)] {
+        let f = Fixture::new();
+        f.standard();
+        f.worker
+            .send(WorkerMessage::HostCall(HostCall {
+                position: 0,
+                kind: CallKind::Tool {
+                    name: "read".into(),
+                },
+                args: JsonText::new(nested(levels)).unwrap(),
+            }))
+            .unwrap();
+        if kept {
+            f.attempt().reply.send(Ok(json!(1))).unwrap();
+            assert_eq!(f.delivery().settlement, Settlement::Fulfilled);
+        } else {
+            let value: Value = serde_json::from_str(f.delivery().value.as_str()).unwrap();
+            assert_eq!(value["code"], "invalid_input");
+            assert_eq!(
+                value["message"],
+                "read: arguments are nested deeper than 127 levels"
+            );
+        }
+        f.finish(&nested(levels));
+        let result = f.terminal();
+        if kept {
+            assert_eq!(result["status"], "completed");
+        } else {
+            assert_eq!(result["error"]["code"], "result_not_json");
+            assert_eq!(
+                result["error"]["message"],
+                "The program finished and its tool calls ran. Its return value is nested deeper than Basal can keep (127 levels). Return a flatter value."
+            );
+        }
+    }
 }
 
 #[test]
@@ -1996,6 +2045,74 @@ fn output_cap_is_inclusive_truncates_whole_lines_once_and_survives_wall_kill() {
     assert_eq!(result["status"], "budget_exhausted:wall");
     drop(held);
     f.assert_order();
+}
+
+#[test]
+fn many_console_lines_are_stored_with_few_writes() {
+    let f = Fixture::new();
+    f.standard();
+    let before = f.host.store.write_transactions_for_test();
+    for n in 0..1_000 {
+        f.worker
+            .send(WorkerMessage::Console {
+                line: format!("line {n}\n"),
+            })
+            .unwrap();
+    }
+    f.finish("null");
+    let result = f.terminal();
+    let writes = f.host.store.write_transactions_for_test() - before;
+    assert_eq!(result["output"].as_str().unwrap().lines().count(), 1_000);
+    // Ending the run takes a handful, and each second of printing one more.
+    assert!(writes < 50, "{writes} write transactions");
+}
+
+#[test]
+fn lines_after_the_output_limit_are_never_written() {
+    let f = Fixture::new();
+    f.standard();
+    for line in ["x".repeat(65_537), "later\n".into()] {
+        f.worker.send(WorkerMessage::Console { line }).unwrap();
+    }
+    f.issue(0, "unknown", json!({}));
+    f.delivery();
+    let before = f.host.store.write_transactions_for_test();
+    for _ in 0..200 {
+        f.worker
+            .send(WorkerMessage::Console {
+                line: "more\n".into(),
+            })
+            .unwrap();
+    }
+    // The refusal of an unknown tool takes two writes of its own.
+    f.issue(1, "unknown", json!({}));
+    f.delivery();
+    assert_eq!(f.host.store.write_transactions_for_test() - before, 2);
+}
+
+#[test]
+fn a_quiet_program_and_one_about_to_call_a_tool_have_their_lines_stored() {
+    let f = Fixture::new();
+    f.standard();
+    let print = |line: &str| {
+        f.worker
+            .send(WorkerMessage::Console { line: line.into() })
+            .unwrap();
+    };
+    let stored = || f.supervisor.result("r").unwrap().unwrap()["output"].clone();
+    print("first\n");
+    print("before the call\n");
+    f.issue(0, "read", json!(null));
+    let held = f.attempt();
+    assert_eq!(stored(), "first\nbefore the call\n");
+    // Nothing follows this line, and the manual clock doesn't move.
+    print("during the wait\n");
+    let until = Instant::now() + TIMEOUT;
+    while stored() != "first\nbefore the call\nduring the wait\n" {
+        assert!(Instant::now() < until, "the last line was not stored");
+        thread::yield_now();
+    }
+    drop(held);
 }
 
 #[test]
@@ -2988,9 +3105,66 @@ fn shutdown_joins_the_worker_reader_of_a_cancelled_run() {
     );
     assert_eq!(
         f.supervisor.result("r").unwrap().unwrap()["status"],
-        "cancelled"
+        "interrupted"
     );
     drop(held);
+}
+
+#[test]
+fn stopping_basal_interrupts_a_program_before_its_calls_can_fail() {
+    let f = Fixture::new();
+    f.standard();
+    save_core_scope(&f);
+    f.worker
+        .send(WorkerMessage::Console {
+            line: "started\n".into(),
+        })
+        .unwrap();
+    f.issue(0, "read", json!({}));
+    f.attempt().reply.send(Ok(json!(1))).unwrap();
+    f.delivery();
+    f.issue(1, "read", json!({}));
+    let open = f.attempt();
+    // The driver is busy with an event when basal stops and the connection
+    // closes, so both reach it at the same time.
+    let (paused, release) = f.pause_deadline_check();
+    f.clock.advance(1);
+    paused.recv_timeout(TIMEOUT).unwrap();
+    f.supervisor.stop_for_restart();
+    open.reply
+        .send(Err(WireError::Unknown("connection closed".into())))
+        .unwrap();
+    release.send(()).unwrap();
+    // Before the shutdown, which would end the program too, but only after the
+    // connection has closed.
+    let result = f.terminal();
+    f.supervisor.shutdown().unwrap();
+
+    assert_eq!(result["status"], "interrupted");
+    assert_eq!(result["error"]["code"], "basal_restarted");
+    assert_eq!(result["output"], "started\n");
+    assert_eq!(result["calls"][0]["outcome"], "ok");
+    assert_eq!(result["calls"][1]["outcome"], "outcome_unknown");
+    assert!(
+        !f.parent
+            .try_iter()
+            .any(|message| matches!(message, ParentMessage::Deliver(_))),
+        "the program saw a failure that only the restart produced"
+    );
+    let events = f.host.events.lock().unwrap();
+    let at = |name: &str| events.iter().position(|event| event == name).unwrap();
+    assert!(at("kill") < at("release"), "{events:?}");
+    assert!(at("release") < at("core_close"), "{events:?}");
+}
+
+#[test]
+fn a_program_started_while_basal_stops_is_interrupted() {
+    let f = Fixture::new();
+    f.supervisor.stop_for_restart();
+    f.start(&[], Limits::default(), 10_000);
+    let result = f.terminal();
+    assert_eq!(result["status"], "interrupted");
+    assert_eq!(result["error"]["code"], "basal_restarted");
 }
 
 fn block_worker(f: &Fixture) {
@@ -3091,6 +3265,83 @@ fn cancel_closes_core_scope_before_worker_kill() {
         "{events:?}"
     );
     assert_eq!(events.iter().filter(|e| *e == "core_close").count(), 1);
+}
+
+#[test]
+fn a_program_still_waiting_for_a_worker_can_be_cancelled_and_runs_out_of_time() {
+    for timed_out in [false, true] {
+        let f = Fixture::new();
+        // Asking for a worker blocks until this is dropped.
+        let busy = f.source.0.lock().unwrap();
+        f.start(&[], Limits::default(), 10_000);
+        // The program registers its scope just before it asks for a worker.
+        let until = Instant::now() + TIMEOUT;
+        while f.host.registrations.lock().unwrap().is_empty() {
+            assert!(Instant::now() < until, "the program did not start");
+            thread::yield_now();
+        }
+        if timed_out {
+            f.clock.set(10_000);
+        } else {
+            let supervisor = f.supervisor.clone();
+            let (done, cancelled) = mpsc::channel();
+            thread::spawn(move || {
+                let _ = done.send(supervisor.cancel_run("r"));
+            });
+            let cancelled = cancelled.recv_timeout(TIMEOUT);
+            assert!(cancelled.expect("the cancel waited for a worker").unwrap());
+        }
+        let status = f.terminal()["status"].clone();
+        assert_eq!(
+            status,
+            if timed_out {
+                "budget_exhausted:wall"
+            } else {
+                "cancelled"
+            }
+        );
+        drop(busy);
+        f.supervisor.shutdown().unwrap();
+        // The worker that came too late is gone, and it was never sent the
+        // program.
+        assert!(f.source.0.lock().unwrap().is_none());
+        assert_eq!(
+            f.parent.recv_timeout(TIMEOUT).unwrap_err(),
+            mpsc::RecvTimeoutError::Disconnected
+        );
+    }
+}
+
+#[test]
+fn a_slow_scope_close_of_an_unstarted_run_holds_up_no_other_run() {
+    let f = Fixture::new();
+    f.host
+        .store
+        .write(|tx| store::insert_run(tx, &new_run("r"), None))
+        .unwrap();
+    save_core_scope(&f);
+    // The fake core records the close here, so the close blocks.
+    let core = f.host.events.lock().unwrap();
+    let cancel = |id: &'static str| {
+        let supervisor = f.supervisor.clone();
+        let (done, cancelled) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = done.send(supervisor.cancel_run(id));
+        });
+        cancelled
+    };
+    let slow = cancel("r");
+    let until = Instant::now() + TIMEOUT;
+    while f.supervisor.result("r").unwrap().unwrap()["status"] != "cancelled" {
+        assert!(Instant::now() < until, "the end waited for core");
+        thread::yield_now();
+    }
+    let other = cancel("other").recv_timeout(TIMEOUT);
+    assert!(!other.expect("another run waited for core").unwrap());
+    assert!(slow.try_recv().is_err());
+    drop(core);
+    assert!(slow.recv_timeout(TIMEOUT).unwrap().unwrap());
+    assert!(f.host.events.lock().unwrap().contains(&"core_close".into()));
 }
 
 #[test]
@@ -3690,16 +3941,21 @@ fn onward_content_results_map_structured_text_and_errors_and_reject_malformed_he
 }
 
 #[test]
-fn tool_result_error_detail_over_one_mib_takes_existing_delivery_failure_path() {
-    for tool_result in [false, true] {
+fn a_refusal_larger_than_one_mib_only_rejects_its_call() {
+    let large = "x".repeat(MAX_VALUE_BYTES);
+    for (tool_result, message) in [
+        (false, "rate limited"),
+        (true, "rate limited"),
+        (false, large.as_str()),
+    ] {
         let f = Fixture::new();
         f.host.content_results.store(tool_result, Ordering::SeqCst);
         f.standard();
         f.issue(0, "read", json!({}));
-        let detail = json!({"padding":"x".repeat(MAX_VALUE_BYTES)});
+        let detail = json!({"padding":large});
         let reply = if tool_result {
             Ok(json!({
-                "content":[{"type":"text","text":"rate limited"}],
+                "content":[{"type":"text","text":message}],
                 "isError":true,
                 "errorCode":"rate_limited",
                 "structuredContent":detail
@@ -3707,24 +3963,59 @@ fn tool_result_error_detail_over_one_mib_takes_existing_delivery_failure_path() 
         } else {
             Err(WireError::RefusedDetails {
                 code: "rate_limited".into(),
-                message: "rate limited".into(),
+                message: message.into(),
                 detail,
             })
         };
         f.attempt().reply.send(reply).unwrap();
-        let result = f.terminal();
-        assert_eq!(result["status"], "failed", "{result}");
-        assert_eq!(result["error"]["code"], "engine_error");
-        assert!(
-            result["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("exceeds the cap of 1048576"),
-            "{result}"
-        );
+        let delivered = f.delivery();
+        assert_eq!(delivered.settlement, Settlement::Rejected);
+        let error: Value = serde_json::from_str(delivered.value.as_str()).unwrap();
+        assert_eq!(error["code"], "rate_limited");
+        assert_eq!(error["message"], message[..message.len().min(16 * 1024)]);
+        assert_eq!(error["detail"], json!({"omitted":true}));
         assert_eq!(f.calls()[0].outcome, Outcome::Error);
         assert_eq!(f.calls()[0].code.as_deref(), Some("rate_limited"));
-        assert!(f.parent.try_recv().is_err());
+        f.finish("42");
+        let result = f.terminal();
+        assert_eq!(result["status"], "completed", "{result}");
+        assert_eq!(result["value"], 42);
+    }
+}
+
+#[test]
+fn a_scope_code_in_a_tools_own_result_only_rejects_the_call() {
+    let reply = json!({
+        "content":[{"type":"text","text":"that session's scope ended"}],
+        "isError":true,
+        "errorCode":"scope_ended"
+    });
+    for late in [false, true] {
+        let f = Fixture::new();
+        if late {
+            let (call, pull) = f.provider_held();
+            pull.reply
+                .send(Ok(late_page(
+                    "i1",
+                    1,
+                    vec![late_entry(&call.key, "e", reply.clone())],
+                )))
+                .unwrap();
+        } else {
+            f.host.content_results.store(true, Ordering::SeqCst);
+            f.standard();
+            f.issue(0, "read", json!({}));
+            f.attempt().reply.send(Ok(reply.clone())).unwrap();
+        }
+        rejection(f.delivery(), "read", "error", "scope_ended");
+        if late {
+            f.custody_attempt("late_results.ack")
+                .reply
+                .send(Ok(json!({})))
+                .unwrap();
+        }
+        f.finish("null");
+        assert_eq!(f.terminal()["status"], "completed", "late: {late}");
     }
 }
 

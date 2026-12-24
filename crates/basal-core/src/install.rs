@@ -212,12 +212,158 @@ pub enum InstallError {
 
 impl std::fmt::Display for InstallError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Authors read this text in the `flow` tool's reply.
         match self {
-            // Authors read this text in the `flow` tool's reply, so show the
-            // manifest rule itself rather than the enum's debug form.
-            Self::Manifest(e) => write!(f, "{e}"),
-            _ => write!(f, "{self:?}"),
+            Self::Manifest(e) => return write!(f, "{e}"),
+            Self::Store(e) => return write!(f, "{e}"),
+            Self::ModelCostCapRequired { module, op } => {
+                write!(f, "{module}.{op} needs model_cost_usd caps in the manifest")?;
+            }
+            Self::ModelToolUntagged { module, op } => write!(
+                f,
+                "{module}.{op} takes max_cost_usd but has no model tool tag that Basal knows"
+            )?,
+            Self::ToolContractUnreadable { module, op, reason } => {
+                write!(
+                    f,
+                    "The declaration of {module}.{op} could not be read: {reason}"
+                )?;
+            }
+            Self::SelfRequiresPackage => {
+                f.write_str("$self is available only in package manifests")?
+            }
+            Self::UnknownWorkspace(id) => write!(f, "There is no workspace {id}")?,
+            Self::WorkspaceRegistryUnavailable(reason) => {
+                write!(f, "The workspaces could not be read: {reason}")?;
+            }
+            Self::AgentRegistryUnavailable(reason) => {
+                write!(f, "The agents could not be read: {reason}")?;
+            }
+            Self::FlowScopeUnsupported { module, op } => {
+                write!(
+                    f,
+                    "{module} takes no calls from flows, so a flow can't use {op}"
+                )?;
+            }
+            Self::FlowOpNotServed {
+                module, op, reason, ..
+            } => write!(f, "{module}.{op} is not served to flows: {reason}")?,
+            Self::ScriptTooLarge { bytes, cap } => {
+                write!(f, "The script has {bytes} bytes; the limit is {cap}")?;
+            }
+            Self::UnknownEvent {
+                module,
+                name,
+                version,
+            } => write!(f, "{module} declares no event {name} v{version}")?,
+            Self::UnknownEventHeader {
+                module,
+                name,
+                version,
+                key,
+            } => write!(
+                f,
+                "The event {module}.{name} v{version} declares no header {key}"
+            )?,
+            Self::ResolveOpNotQuery { module, op } => write!(
+                f,
+                "{module}.{op} would read the event's body, but it is not a query"
+            )?,
+            Self::EventBodyOpNotGranted { module, op } => write!(
+                f,
+                "The manifest's ops must list {module}.{op}, which reads the event's body"
+            )?,
+            Self::UnknownOp { module, op } => write!(f, "{module} has no op {op}")?,
+            Self::PluginNeedsFonso { module, op } => write!(
+                f,
+                "{module}.{op} is a plugin tool, which only a flow of one Fonso can use"
+            )?,
+            Self::OpCatalogUnavailable { module, op, reason } => {
+                write!(f, "{module}.{op} could not be looked up: {reason}")?;
+            }
+            Self::UnmarkedOp { module, op } => write!(
+                f,
+                "{module} doesn't say whether {op} only reads, so a flow can't use it"
+            )?,
+            Self::ShellCapable { module, op } => {
+                write!(f, "{module}.{op} can run a shell, which a flow must not")?;
+            }
+            Self::UnknownAgent { field, agent } => {
+                write!(f, "{field} names {agent}, but there is no such agent")?;
+            }
+            Self::AudienceIdNotStable { written, stable } => write!(
+                f,
+                "audience.id {written} is a name; use the agent's stable id {stable}"
+            )?,
+            Self::ForeignAgentTarget {
+                field,
+                agent,
+                author,
+            } => write!(
+                f,
+                "{field} names agent {agent}; an agent's flow may name only its author {author}"
+            )?,
+            Self::MissingRoot { field, root } => {
+                write!(f, "{field} names the folder {root}, which does not exist")?;
+            }
+            Self::LoopRule { module, op } => write!(
+                f,
+                "{module}.{op} may cause events of {module}, and those start this flow, so it could run in a loop. The tool has to declare emits_events: false, or the operator has to allow it"
+            )?,
+            Self::LoopRuleDeclarationUnreadable { module, op, reason } => write!(
+                f,
+                "{module}'s events start this flow, and whether {module}.{op} causes such events could not be read: {reason}. Try again"
+            )?,
+            Self::FlowIdTaken(id) => write!(f, "{id} is registered as a package or template")?,
+            Self::VersionExists { flow_id, version } => write!(
+                f,
+                "{flow_id} v{version} already exists with other code; raise the version"
+            )?,
+            Self::StaleVersion {
+                flow_id,
+                version,
+                approved,
+            } => write!(
+                f,
+                "{flow_id} v{version} is not newer than the approved v{approved}; raise the version"
+            )?,
+            Self::NoSuchVersion { flow_id, version } => {
+                write!(f, "{flow_id} has no version {version}")?;
+            }
+            Self::HashMismatch { flow_id, version } => write!(
+                f,
+                "The approval is for other code than {flow_id} v{version} has"
+            )?,
+            Self::Revoked { flow_id, version } => write!(
+                f,
+                "{flow_id} v{version} was revoked and can't be approved again; install a new version"
+            )?,
+            Self::NotYourDisable {
+                flow_id,
+                disabled_by,
+            } => write!(
+                f,
+                "{flow_id} was disabled by {disabled_by}, so its agent can't enable it"
+            )?,
+            Self::AgentRetired { flow_id, .. } => {
+                write!(f, "The flow {flow_id} involves a retired agent")?;
+            }
+            Self::IdentityUnavailable => {
+                f.write_str("The agent's identity could not be confirmed; try again")?;
+            }
+            Self::NotOwner { flow_id, agent } => {
+                write!(f, "The flow {flow_id} does not belong to {agent}")?;
+            }
+            Self::NoSuchFlow(id) => write!(f, "There is no flow {id}")?,
+            Self::FlowRemoved(id) => write!(f, "The flow {id} is removed")?,
+            Self::PersonaOff(id) => write!(f, "The persona for flow {id} is off")?,
+            Self::ManagedByCore(id) => write!(f, "The flow {id} is managed by core")?,
+            Self::NoSuchCard(id) => write!(f, "There is no consent card {id}")?,
         }
+        // The rule's name, which docs/ops.md tells callers to look for.
+        let variant = format!("{self:?}");
+        let name = variant.split(|c: char| !c.is_alphanumeric()).next();
+        write!(f, " ({}).", name.unwrap_or_default())
     }
 }
 
@@ -850,7 +996,7 @@ fn op_catalog_unavailable(
         {
             format!("provider {module} is not currently catalogued; retry after it registers")
         }
-        _ => format!("catalog unavailable: {error:?}"),
+        _ => format!("catalog unavailable: {error}"),
     };
     InstallError::OpCatalogUnavailable {
         module: module.into(),
@@ -987,7 +1133,7 @@ pub(crate) fn validate_observed(
                             .map_err(|error| InstallError::OpCatalogUnavailable {
                                 module: e.module.clone(),
                                 op: e.name.clone(),
-                                reason: format!("event catalog unavailable: {error:?}"),
+                                reason: format!("event catalog unavailable: {error}"),
                             })?
                     } else {
                         catalog.event(&e.module, &e.name, e.version)
@@ -1068,7 +1214,7 @@ pub(crate) fn validate_observed(
                             InstallError::ToolContractUnreadable {
                                 module: module.clone(),
                                 op: op.clone(),
-                                reason: format!("{error:?}"),
+                                reason: error.to_string(),
                             }
                         })?;
                         (decl, tool)
@@ -1136,7 +1282,7 @@ pub(crate) fn validate_observed(
                                 Err(e) => InstallError::LoopRuleDeclarationUnreadable {
                                     module,
                                     op,
-                                    reason: format!("{e:?}"),
+                                    reason: e.to_string(),
                                 },
                                 Ok(_) => InstallError::LoopRule { module, op },
                             });
@@ -1188,7 +1334,7 @@ pub(crate) fn validate_observed(
                             agent: agent.to_owned(),
                         });
                     }
-                    Err(e) => return Err(InstallError::AgentRegistryUnavailable(format!("{e:?}"))),
+                    Err(e) => return Err(InstallError::AgentRegistryUnavailable(e.to_string())),
                 };
                 // Refuse a foreign target before checking audience spelling, so a
                 // name cannot hide the violation of the author's self-only rule.
@@ -1215,7 +1361,7 @@ pub(crate) fn validate_observed(
                         });
                     }
                     Err(e) => {
-                        return Err(InstallError::AgentRegistryUnavailable(format!("{e:?}")));
+                        return Err(InstallError::AgentRegistryUnavailable(e.to_string()));
                     }
                 }
             }
@@ -1262,7 +1408,7 @@ fn validate_audience(
         match catalog.workspace_known(id) {
             Ok(true) => {}
             Ok(false) => return Err(InstallError::UnknownWorkspace(id.clone())),
-            Err(e) => return Err(InstallError::WorkspaceRegistryUnavailable(format!("{e:?}"))),
+            Err(e) => return Err(InstallError::WorkspaceRegistryUnavailable(e.to_string())),
         }
     }
     Ok(())

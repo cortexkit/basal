@@ -19,7 +19,8 @@ fn new_late_result_commits_one_wake_per_custodian_and_never_duplicates_it() {
         tx.execute_batch("CREATE TRIGGER refuse_wake BEFORE INSERT ON outbox WHEN NEW.kind='codemode.late_result_ready' BEGIN SELECT RAISE(ABORT,'wake unavailable'); END;")?;
         Ok(())
     }).unwrap();
-    assert!(publish_result(&store, "r", &json!({"status":"completed","value":1}), None).is_err());
+    let completed = Settled::new("r", json!({"status":"completed","value":1}));
+    assert!(publish_result(&store, "r", &completed, None).is_err());
     assert_eq!(
         store
             .read(|c| Ok(c
@@ -44,7 +45,7 @@ fn new_late_result_commits_one_wake_per_custodian_and_never_duplicates_it() {
             Ok(())
         })
         .unwrap();
-    publish_result(&store, "r", &json!({"status":"completed","value":1}), None).unwrap();
+    publish_result(&store, "r", &completed, None).unwrap();
     // Re-enter the producer as after a duplicate completion/recovery pass.
     store
         .write(|tx| {
@@ -52,7 +53,7 @@ fn new_late_result_commits_one_wake_per_custodian_and_never_duplicates_it() {
             Ok(())
         })
         .unwrap();
-    publish_result(&store, "r", &json!({"status":"completed","value":1}), None).unwrap();
+    publish_result(&store, "r", &completed, None).unwrap();
     let rows=store.read(|c| {
         let mut q=c.prepare("SELECT l.event_id,l.custodian,o.recipient,o.body FROM codemode_late_results l JOIN outbox o ON o.kind='codemode.late_result_ready' AND json_extract(o.body,'$.event_id')=l.event_id ORDER BY l.seq")?;
         Ok(q.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -96,6 +97,11 @@ fn late_result_wake_outcomes_match_the_settled_program_reply() {
             json!({"status":"failed","error":{"code":"result_too_large"},"value_head":"partial return"}),
             "ok",
         ),
+        (
+            "foreign",
+            json!({"status":"failed","error":{"code":"Not-Found","message":"gone"}}),
+            "provider_error",
+        ),
         ("unknown", json!({}), "unknown"),
     ] {
         store.write(|tx| {
@@ -105,7 +111,7 @@ fn late_result_wake_outcomes_match_the_settled_program_reply() {
             tx.execute("INSERT INTO codemode_tool_calls(carrier,call_key,run_id,scope,custodian) VALUES('reserved:reader',?1,?1,?2,'reserved:reader')",rusqlite::params![id,scope])?;
             Ok(())
         }).unwrap();
-        publish_result(&store, id, &result, None).unwrap();
+        publish_result(&store, id, &Settled::new(id, result), None).unwrap();
         let (entry, body): (String, String) = store.read(|c| {
             Ok(c.query_row("SELECT l.entry,o.body FROM codemode_late_results l JOIN outbox o ON json_extract(o.body,'$.event_id')=l.event_id WHERE json_extract(l.entry,'$.call_key')=?1", [id], |r| Ok((r.get(0)?,r.get(1)?)))?)
         }).unwrap();
@@ -122,8 +128,10 @@ fn late_result_wake_outcomes_match_the_settled_program_reply() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[test]
-fn restart_publishes_a_held_call_that_finished_while_basal_was_down() {
+/// Starts codemode on a store holding one ended run whose caller was told that
+/// its answer comes later, and returns what is then stored for that caller:
+/// late results, notices, the call's published mark and the late entry.
+fn restart_with(terminal: Terminal) -> ((i64, i64, i64), Value) {
     let root = std::env::temp_dir().join(format!("basal-late-recovery-{}", random_id().unwrap()));
     let store =
         Arc::new(Store::open(root.join("store.db"), basal_core::Durability::throwaway()).unwrap());
@@ -133,7 +141,7 @@ fn restart_publishes_a_held_call_that_finished_while_basal_was_down() {
         tx.execute("INSERT INTO codemode_tool_calls(carrier,call_key,run_id,scope,custodian) VALUES('reserved:broca','held-recovery','recovered',?1,'reserved:broca')",[scope])?;
         // A held answer leaves published=0. Committing before Codemode exists
         // models the run reaching its terminal state while basal was down.
-        store::commit_terminal(tx,"recovered",&Terminal{status:Status::Completed,value:Some("1".into()),value_head:None,error:None,output:String::new(),warnings:"[]".into()},110)?;
+        store::commit_terminal(tx,"recovered",&terminal,110)?;
         Ok(())
     }).unwrap();
 
@@ -159,9 +167,9 @@ fn restart_publishes_a_held_call_that_finished_while_basal_was_down() {
     )
     .unwrap();
 
-    let (results, wakes, published) = store
+    let (counts, entry) = store
         .read(|conn| {
-            Ok((
+            let counts = (
                 conn.query_row("SELECT COUNT(*) FROM codemode_late_results", [], |row| {
                     row.get::<_, i64>(0)
                 })?,
@@ -175,10 +183,48 @@ fn restart_publishes_a_held_call_that_finished_while_basal_was_down() {
                     [],
                     |row| row.get::<_, i64>(0),
                 )?,
-            ))
+            );
+            let entry: String =
+                conn.query_row("SELECT entry FROM codemode_late_results", [], |row| {
+                    row.get(0)
+                })?;
+            Ok((counts, serde_json::from_str(&entry).unwrap()))
         })
         .unwrap();
-    assert_eq!((results, wakes, published), (1, 1, 1));
     drop((codemode, store));
     std::fs::remove_dir_all(root).unwrap();
+    (counts, entry)
+}
+
+#[test]
+fn restart_publishes_a_held_call_that_finished_while_basal_was_down() {
+    let (counts, entry) = restart_with(Terminal {
+        status: Status::Completed,
+        value: Some("1".into()),
+        value_head: None,
+        error: None,
+        output: String::new(),
+        warnings: "[]".into(),
+    });
+    assert_eq!(counts, (1, 1, 1));
+    assert_eq!(entry["result"]["structuredContent"]["value"], 1);
+}
+
+#[test]
+fn restart_publishes_a_stored_failure_whose_provider_code_is_not_snake_case() {
+    let (counts, entry) = restart_with(Terminal {
+        status: Status::Failed,
+        value: None,
+        value_head: None,
+        error: Some(store::RunError {
+            code: "Not-Found".into(),
+            message: "echo (call 1) failed: gone".into(),
+        }),
+        output: String::new(),
+        warnings: "[]".into(),
+    });
+    assert_eq!(counts, (1, 1, 1));
+    let reply = &entry["result"];
+    assert_eq!(reply["errorCode"], "provider_error");
+    assert_eq!(reply["structuredContent"]["error"]["code"], "Not-Found");
 }

@@ -3,6 +3,7 @@
 //! drives its fresh worker and tool calls on a separate blocking thread.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -19,6 +20,7 @@ use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 use subc_protocol::ErrorBody;
 
+use crate::key_lock::KeyLocks;
 use crate::pool::{Binding, Pool};
 
 mod admission_wait;
@@ -81,45 +83,17 @@ impl LateCalls {
         self.published
             .retain(|_, at| now_ms.saturating_sub(*at) < PUBLISHED_MEMORY_MS);
     }
-}
 
-type Admissions = Mutex<BTreeMap<String, Arc<Mutex<()>>>>;
-
-struct AdmissionSlot<'a> {
-    admissions: &'a Admissions,
-    id: &'a str,
-    slot: Option<Arc<Mutex<()>>>,
-}
-
-impl<'a> AdmissionSlot<'a> {
-    fn new(admissions: &'a Admissions, id: &'a str) -> Self {
-        let slot = admissions
-            .lock()
-            .unwrap()
-            .entry(id.to_owned())
-            .or_default()
-            .clone();
-        Self {
-            admissions,
-            id,
-            slot: Some(slot),
-        }
+    fn owes(&self, id: &str) -> bool {
+        self.held.values().any(|run| run == id)
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.slot.as_ref().unwrap().lock().unwrap()
-    }
-}
-
-impl Drop for AdmissionSlot<'_> {
-    fn drop(&mut self) {
-        let mut admissions = self.admissions.lock().unwrap();
-        // Release our reference under the map lock so simultaneous drops
-        // cannot each mistake the other for a caller still using this slot.
-        drop(self.slot.take());
-        if Arc::strong_count(&admissions[self.id]) == 1 {
-            admissions.remove(self.id);
-        }
+    fn records_of(&self, id: &str) -> Vec<CallRecord> {
+        self.held
+            .iter()
+            .filter(|(_, run)| run.as_str() == id)
+            .map(|(record, _)| record.clone())
+            .collect()
     }
 }
 
@@ -130,11 +104,14 @@ pub(crate) struct Codemode {
     host: Arc<dyn Host>,
     clock: Clock,
     transport: Arc<dyn basal_host::transport::Transport>,
-    admissions: Arc<Admissions>,
+    admissions: Arc<KeyLocks>,
     admission_changes: Arc<admission_wait::Changes>,
     sessions: Arc<Mutex<stop_session::Sessions>>,
-    records: Arc<Mutex<()>>,
+    /// One lock for each call being withdrawn.
+    withdrawals: Arc<KeyLocks>,
     late_lock: Arc<Mutex<LateCalls>>,
+    /// Set once the daemon has announced that it stops this process.
+    restart_expected: Arc<AtomicBool>,
     incarnation: String,
 }
 
@@ -169,18 +146,17 @@ impl Codemode {
         supervisor.on_terminal(Arc::new(move |id, result| {
             live_sessions.lock().unwrap().finished(id);
             terminal_changes.signal();
-            if let Some(store) = weak_store.upgrade() {
+            // A caller that still waits gets this result as its reply. One that
+            // was already told "still running" gets it through the late-result
+            // feed, which is written here. A caller that is told so only after
+            // this check writes the feed entry itself.
+            if let Some(store) = weak_store.upgrade()
+                && serial.lock().unwrap().owes(id)
+            {
+                let reply = Settled::new(id, result);
                 let mut late = serial.lock().unwrap();
-                // An inline wait either claims this result or records a held
-                // answer and publishes it. Only the latter owes a feed entry.
-                let records: Vec<_> = late
-                    .held
-                    .iter()
-                    .filter(|(_, run)| run.as_str() == id)
-                    .map(|(record, _)| record.clone())
-                    .collect();
-                for record in records {
-                    publish_result(&store, id, &result, Some(&record))
+                for record in late.records_of(id) {
+                    publish_result(&store, id, &reply, Some(&record))
                         .map_err(|e| CoreError::Invalid(e.message))?;
                     late.mark_published(record, clock.now_ms());
                 }
@@ -196,8 +172,9 @@ impl Codemode {
             admissions: Arc::default(),
             admission_changes,
             sessions,
-            records: Arc::new(Mutex::new(())),
+            withdrawals: Arc::default(),
             late_lock,
+            restart_expected: Arc::default(),
             incarnation: random_id().map_err(|e| CoreError::Invalid(e.message))?,
         };
         codemode
@@ -233,10 +210,10 @@ impl Codemode {
             (None, _) => random_id()?,
         };
         let deadline = self.admission_changes.now() + admission_wait::WINDOW;
-        let slot = AdmissionSlot::new(&self.admissions, &id);
+        let slot = self.admissions.key(&id);
         let _same_run = slot.lock();
         if cancelled() {
-            self.supervisor.cancel(&id).map_err(storage)?;
+            self.abandon(&id)?;
             return Err(ErrorBody::new(
                 "cancelled",
                 "codemode cancelled before admission",
@@ -346,7 +323,7 @@ impl Codemode {
                         self.admission_changes.signal();
                     }
                     if cancelled() {
-                        self.supervisor.cancel(&id).map_err(storage)?;
+                        self.abandon(&id)?;
                     } else if let Some(start) = start {
                         // A session stop waiting for admission will settle the run
                         // without starting a worker if its scope has just opened.
@@ -369,33 +346,32 @@ impl Codemode {
         timeout: Duration,
     ) -> Result<Option<Value>, ErrorBody> {
         let id = &invocation.id;
-        let result = self.supervisor.wait(id, timeout).map_err(storage)?;
-        let mut late = self.late_lock.lock().unwrap();
-        let result = match result {
-            Some(result) => Some(render(id, result)),
-            None => {
-                if let Some(record) = &invocation.record
-                    && !late.published.contains_key(record)
-                    && !late.held.contains_key(record)
-                {
-                    self.store
-                        .write(|tx| {
-                            // Record the held decision before running() can return
-                            // it. A concurrent inline reply does not cancel the late
-                            // result owed to this caller.
-                            tx.execute(
-                                "UPDATE codemode_tool_calls SET published=0 WHERE carrier=?1 AND call_key=?2 AND published=1",
-                                rusqlite::params![record.carrier, record.key],
-                            )?;
-                            Ok(())
-                        })
-                        .map_err(storage)?;
-                    late.held.insert(record.clone(), id.clone());
-                }
-                None
+        let result = self
+            .supervisor
+            .wait(id, timeout)
+            .map_err(storage)?
+            .map(|result| render(id, result));
+        if result.is_none()
+            && let Some(record) = &invocation.record
+        {
+            let mut late = self.late_lock.lock().unwrap();
+            if !late.published.contains_key(record) && !late.held.contains_key(record) {
+                self.store
+                    .write(|tx| {
+                        // Record the held decision before running() can return
+                        // it. A concurrent inline reply does not cancel the late
+                        // result owed to this caller.
+                        tx.execute(
+                            "UPDATE codemode_tool_calls SET published=0 WHERE carrier=?1 AND call_key=?2 AND published=1",
+                            rusqlite::params![record.carrier, record.key],
+                        )?;
+                        Ok(())
+                    })
+                    .map_err(storage)?;
+                late.held.insert(record.clone(), id.clone());
             }
-        };
-        self.publish_held(&mut late)?;
+        }
+        self.publish()?;
         Ok(result)
     }
 
@@ -422,8 +398,26 @@ impl Codemode {
     }
 
     pub(crate) fn cancel(&self, invocation: &Invocation) -> Result<(), ErrorBody> {
-        self.supervisor.cancel(&invocation.id).map_err(storage)?;
+        self.abandon(&invocation.id)?;
         self.publish()
+    }
+
+    /// From here on, a request that is cut counts as cut by the restart.
+    pub(crate) fn expect_restart(&self) {
+        self.restart_expected.store(true, Ordering::Release);
+    }
+
+    /// Ends a program whose request was cut. The SDK reports a caller's cancel
+    /// and the end of the connection the same way, so the daemon's notice that
+    /// it stops this process tells the two apart: without the notice a person
+    /// or the caller stopped the program.
+    fn abandon(&self, id: &str) -> Result<(), ErrorBody> {
+        if self.restart_expected.load(Ordering::Acquire) {
+            self.supervisor.interrupt(id)
+        } else {
+            self.supervisor.cancel(id).map(|_| ())
+        }
+        .map_err(storage)
     }
 
     pub(crate) fn role(
@@ -463,7 +457,10 @@ impl Codemode {
             withdraw::CarrierResolution::Carrier(carrier)
             | withdraw::CarrierResolution::OwnerAsCarrier(carrier) => carrier,
         };
-        let _records = self.records.lock().unwrap();
+        // A repeat waits for the answer the first one saves. Cancelling may ask
+        // core and providers, so withdrawals of other calls don't wait.
+        let withdrawal = self.withdrawals.key(run_id(carrier, &arguments.call_key));
+        let _same_call = withdrawal.lock();
         let record = self
             .store
             .read(|conn| {
@@ -543,25 +540,37 @@ impl Codemode {
         }).map_err(storage)
     }
 
+    /// Publishes every held call whose program has ended. Replies are laid out
+    /// before the lock is taken: every caller's wait and late read needs it.
     fn publish(&self) -> Result<(), ErrorBody> {
-        let mut late = self.late_lock.lock().unwrap();
-        self.publish_held(&mut late)
-    }
-
-    fn publish_held(&self, late: &mut LateCalls) -> Result<(), ErrorBody> {
-        for (record, id) in late.held.clone() {
-            if let Some(result) = self.supervisor.result(&id).map_err(storage)?
-                && result["status"] != "running"
-            {
-                publish_result(&self.store, &id, &result, Some(&record))?;
+        let owed: BTreeSet<String> = {
+            let late = self.late_lock.lock().unwrap();
+            late.held.values().cloned().collect()
+        };
+        for id in owed {
+            let Some(reply) = self.settled(&id)? else {
+                continue;
+            };
+            let mut late = self.late_lock.lock().unwrap();
+            for record in late.records_of(&id) {
+                publish_result(&self.store, &id, &reply, Some(&record))?;
                 late.mark_published(record, self.clock.now_ms());
             }
         }
         Ok(())
     }
 
+    /// The reply of a program that has ended, or nothing while it runs.
+    fn settled(&self, id: &str) -> Result<Option<Settled>, ErrorBody> {
+        Ok(self
+            .supervisor
+            .result(id)
+            .map_err(storage)?
+            .filter(|result| result["status"] != "running")
+            .map(|result| Settled::new(id, result)))
+    }
+
     fn publish_recovered(&self) -> Result<(), ErrorBody> {
-        let _records = self.late_lock.lock().unwrap();
         // A published=0 row left by a stopped process may have answered held,
         // so recovery must publish every terminal one. Rows marked inline by
         // this build are published=1 and do not appear here.
@@ -576,10 +585,9 @@ impl Codemode {
             })
             .map_err(storage)?;
         for id in ids {
-            if let Some(result) = self.supervisor.result(&id).map_err(storage)?
-                && result["status"] != "running"
-            {
-                publish_result(&self.store, &id, &result, None)?;
+            if let Some(reply) = self.settled(&id)? {
+                let _records = self.late_lock.lock().unwrap();
+                publish_result(&self.store, &id, &reply, None)?;
             }
         }
         maintain_late(&self.store, &self.clock)
@@ -595,9 +603,9 @@ impl Codemode {
         let custodian = crate::tool::principal(&context.principal)?;
         let request: late_results::LateResultsRequest = serde_json::from_value(arguments)
             .map_err(|e| crate::tool::invalid("arguments", e.to_string()))?;
+        self.publish()?;
         {
-            let mut late = self.late_lock.lock().unwrap();
-            self.publish_held(&mut late)?;
+            let _records = self.late_lock.lock().unwrap();
             maintain_late(&self.store, &self.clock)?;
         }
         let head = self.head(&custodian)?;
@@ -672,10 +680,12 @@ impl Codemode {
 /// that definition has `run_id`. A call without a pin was made from the
 /// current one.
 fn check_pin(request: &ToolCallRequest) -> Result<bool, ErrorBody> {
-    let Some(pin) = call::check_call(request)? else {
+    let current = crate::tool::catalog_tool();
+    // Pins by major version exist only since the definition has `run_id`.
+    let shipped = &crate::schema_history::VERSIONS;
+    let Some(pin) = crate::tool::check_pin(request, &current, shipped)? else {
         return Ok(true);
     };
-    let current = crate::tool::catalog_tool();
     let is_current = pin.schema_digest == current.schema_digest;
     if !is_current && !crate::schema_history::CODEMODE.contains(&pin.schema_digest) {
         return Err(ErrorBody::new("tool_schema_changed","codemode input schema changed")
@@ -1067,8 +1077,12 @@ fn render(id: &str, mut result: Value) -> Value {
         let code = if let Some(budget) = code.strip_prefix("budget_exhausted:") {
             result["budget"] = budget.into();
             "budget_exhausted".to_owned()
-        } else {
+        } else if valid_error_code(&code) {
             code
+        } else {
+            // Providers choose their codes freely, but this member has a
+            // grammar. structuredContent.error.code keeps the provider's own.
+            "provider_error".to_owned()
         };
         reply = reply.with_error(code);
     }
@@ -1077,6 +1091,12 @@ fn render(id: &str, mut result: Value) -> Value {
     };
     reply.structured_content = Some(fields);
     checked(&reply)
+}
+
+/// Whether the contract accepts `code` as a reply's `errorCode`.
+fn valid_error_code(code: &str) -> bool {
+    use cortexkit_role_tool_provider::result::{ContentPart, ToolResult, validate};
+    validate(&ToolResult::new(vec![ContentPart::text("")]).with_error(code)).is_ok()
 }
 
 /// What the person is asked to do, by the provider's held reason.
@@ -1260,7 +1280,7 @@ fn omit_fields(fields: &mut serde_json::Map<String, Value>) {
         // Keep outcome, identity, error code and budget accounting intact. A
         // successful run may have made writes; size must never turn it into an
         // error that encourages the caller to retry those writes.
-        let (key, bytes) = fields
+        let Some((key, bytes)) = fields
             .iter()
             .filter(|(key, _)| {
                 !matches!(
@@ -1287,7 +1307,9 @@ fn omit_fields(fields: &mut serde_json::Map<String, Value>) {
                     .filter(|(key, _)| !omitted.contains(key)),
             )
             .max_by_key(|(_, bytes)| *bytes)
-            .expect("oversized results have a reducible field");
+        else {
+            return;
+        };
         let marker = json!({"omitted":true,"original_bytes":bytes});
         if let Some(member) = key.strip_prefix("error.") {
             fields.get_mut("error").unwrap()[member] = marker;
@@ -1298,20 +1320,56 @@ fn omit_fields(fields: &mut serde_json::Map<String, Value>) {
     }
 }
 
+/// The reply as sent. One that breaks the contract is replaced by a short error
+/// that doesn't claim the program failed: a panic here would take down every
+/// caller's reply, and at startup the module.
 fn checked(reply: &cortexkit_role_tool_provider::result::ToolResult) -> Value {
     use cortexkit_role_tool_provider::result::{
         MAX_MODEL_VISIBLE_LINES, model_visible_bytes, model_visible_lines, validate,
     };
-    debug_assert!(model_visible_bytes(reply) <= MAX_MODEL_VISIBLE_BYTES);
-    debug_assert!(model_visible_lines(reply) <= MAX_MODEL_VISIBLE_LINES);
-    validate(reply).expect("bounded codemode tool-result/v1 result");
-    serde_json::to_value(reply).expect("JSON result")
+    let problem = match validate(reply) {
+        Err(problem) => problem.to_string(),
+        Ok(())
+            if model_visible_bytes(reply) > MAX_MODEL_VISIBLE_BYTES
+                || model_visible_lines(reply) > MAX_MODEL_VISIBLE_LINES =>
+        {
+            "content: over the model-visible limit".into()
+        }
+        Ok(()) => return serde_json::to_value(reply).expect("JSON result"),
+    };
+    tracing::error!(%problem, "a codemode reply broke the tool-result contract");
+    json!({
+        "content":[{"type":"text","text":"Basal could not build a valid reply for this program. Its tool calls may have run, so look at what they did before repeating it."}],
+        "isError":true,
+        "errorCode":"engine_error",
+    })
+}
+
+/// The final reply of a program that has ended, with the outcome that its
+/// late-result notice names.
+struct Settled {
+    reply: Value,
+    outcome: String,
+}
+
+impl Settled {
+    fn new(id: &str, result: Value) -> Self {
+        let finished = result["status"] == "completed" || cut_return(&result);
+        let reply = render(id, result);
+        let outcome = match reply["isError"].as_bool() {
+            Some(true) => reply["errorCode"].as_str().unwrap_or("unknown"),
+            _ if finished => "ok",
+            _ => "unknown",
+        }
+        .to_owned();
+        Self { reply, outcome }
+    }
 }
 
 fn publish_result(
     store: &Store,
     id: &str,
-    result: &Value,
+    Settled { reply, outcome }: &Settled,
     record: Option<&CallRecord>,
 ) -> Result<(), ErrorBody> {
     let records = store.read(|conn| {
@@ -1340,16 +1398,6 @@ fn publish_result(
             })
             .map_err(storage)?;
         let event_id = run_id(&carrier, &format!("{key}:{id}:terminal"));
-        let rendered = render(id, result.clone());
-        let outcome = match rendered["isError"].as_bool() {
-            Some(true) => rendered["errorCode"]
-                .as_str()
-                .filter(|code| !code.is_empty())
-                .unwrap_or("unknown"),
-            _ if result["status"] == "completed" || cut_return(result) => "ok",
-            _ => "unknown",
-        }
-        .to_owned();
         let entry = late_results::LateEntry::new(
             late_results::kinds::RESULT,
             &scope.owner,
@@ -1360,12 +1408,12 @@ fn publish_result(
             event_id.clone(),
             settled_at.max(0) as u64,
         )
-        .with_result(rendered);
+        .with_result(reply.clone());
         store.write(|tx| {
             let inserted = tx.execute("INSERT OR IGNORE INTO codemode_late_results(custodian,entry,event_id,settled_at) VALUES (?1,?2,?3,?4)",
                 rusqlite::params![custodian,serde_json::to_string(&entry).unwrap(),event_id,settled_at])?;
             if inserted != 0 {
-                basal_core::bus_outbox::enqueue_late_result_wake(tx, &custodian, &key, &outcome, &event_id, settled_at)?;
+                basal_core::bus_outbox::enqueue_late_result_wake(tx, &custodian, &key, outcome, &event_id, settled_at)?;
                 trim_late(tx, &custodian, Some(&scope.owner), Some((&scope.scope_ref, scope.scope_epoch)))?;
             }
             tx.execute("UPDATE codemode_tool_calls SET published=1 WHERE carrier=?1 AND call_key=?2",rusqlite::params![carrier,key])?;
@@ -1474,30 +1522,6 @@ mod late_cursor_tests;
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn overlapping_admissions_share_and_release_a_run_slot() {
-        let admissions = super::Admissions::default();
-        let barrier = std::sync::Barrier::new(2);
-        let first = super::AdmissionSlot::new(&admissions, "run");
-        let second = super::AdmissionSlot::new(&admissions, "run");
-        let barrier = &barrier;
-        assert!(std::sync::Arc::ptr_eq(
-            first.slot.as_ref().unwrap(),
-            second.slot.as_ref().unwrap()
-        ));
-        std::thread::scope(|scope| {
-            scope.spawn(move || {
-                barrier.wait();
-                drop(first);
-            });
-            scope.spawn(move || {
-                barrier.wait();
-                drop(second);
-            });
-        });
-        assert!(admissions.lock().unwrap().is_empty());
-    }
-
     use super::*;
 
     #[test]
