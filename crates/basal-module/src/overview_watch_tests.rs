@@ -23,6 +23,9 @@ mod pool;
 #[path = "overview_watch_changes_tests.rs"]
 mod changes;
 
+#[path = "overview_watch_vector_tests.rs"]
+mod vectors;
+
 const T0: i64 = 1_777_593_600_000;
 const WINDOW: Duration = Duration::from_secs(3);
 const FLOW: &str = "flow-watch-synthetic";

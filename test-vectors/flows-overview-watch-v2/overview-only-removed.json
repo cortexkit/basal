@@ -1,0 +1,33 @@
+{
+  "as_of_ms": 1777593607000,
+  "flows": [
+    {
+      "audience": {
+        "kind": "global"
+      },
+      "disabled": {
+        "by": "operator",
+        "reason": "uninstalled"
+      },
+      "flow_id": "flow-c",
+      "last_run": null,
+      "owner": null,
+      "purpose": "A test flow.",
+      "state": "removed",
+      "title": "Renamed synthetic flow",
+      "trigger": "on plexus pull_request_review",
+      "version": 1,
+      "when": {
+        "events": [
+          {
+            "module": "plexus",
+            "name": "pull_request_review"
+          }
+        ],
+        "repeats": true
+      }
+    }
+  ],
+  "removed_count": 2,
+  "removed_next_cursor": "WzE3Nzc1OTM2MDcwMDAsImZsb3ctYyJd"
+}

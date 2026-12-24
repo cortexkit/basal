@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "watch_limit_reached",
+    "message": "basal already serves 32 overview watches; close one first"
+  }
+}

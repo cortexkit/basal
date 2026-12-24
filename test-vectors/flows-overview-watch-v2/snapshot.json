@@ -1,0 +1,172 @@
+{
+  "body": {
+    "as_of_ms": 1777593600000,
+    "flows": [
+      {
+        "audience": {
+          "kind": "global"
+        },
+        "disabled": null,
+        "flow_id": "flow-a",
+        "last_run": null,
+        "owner": null,
+        "purpose": "A test flow.",
+        "state": "enabled",
+        "title": "Synthetic watch flow",
+        "trigger": "on plexus pull_request_review",
+        "version": 1,
+        "when": {
+          "events": [
+            {
+              "module": "plexus",
+              "name": "pull_request_review"
+            }
+          ],
+          "repeats": true
+        }
+      },
+      {
+        "audience": {
+          "kind": "global"
+        },
+        "disabled": null,
+        "flow_id": "flow-b",
+        "last_run": null,
+        "owner": null,
+        "purpose": "A test flow.",
+        "state": "enabled",
+        "title": "Synthetic watch flow",
+        "trigger": "on plexus pull_request_review",
+        "version": 1,
+        "when": {
+          "events": [
+            {
+              "module": "plexus",
+              "name": "pull_request_review"
+            }
+          ],
+          "repeats": true
+        }
+      },
+      {
+        "audience": {
+          "kind": "global"
+        },
+        "disabled": null,
+        "flow_id": "flow-c",
+        "last_run": null,
+        "owner": null,
+        "purpose": "A test flow.",
+        "state": "enabled",
+        "title": "Synthetic watch flow",
+        "trigger": "on plexus pull_request_review",
+        "version": 1,
+        "when": {
+          "events": [
+            {
+              "module": "plexus",
+              "name": "pull_request_review"
+            }
+          ],
+          "repeats": true
+        }
+      },
+      {
+        "audience": {
+          "kind": "global"
+        },
+        "disabled": null,
+        "flow_id": "flow-watch-synthetic",
+        "last_run": null,
+        "owner": null,
+        "purpose": "A test flow.",
+        "state": "enabled",
+        "title": "Synthetic watch flow",
+        "trigger": "on plexus pull_request_review",
+        "version": 1,
+        "when": {
+          "events": [
+            {
+              "module": "plexus",
+              "name": "pull_request_review"
+            }
+          ],
+          "repeats": true
+        }
+      },
+      {
+        "audience": {
+          "kind": "global"
+        },
+        "disabled": null,
+        "flow_id": "flow-x",
+        "last_run": null,
+        "owner": null,
+        "purpose": "A test flow.",
+        "state": "enabled",
+        "title": "Synthetic watch flow",
+        "trigger": "on plexus pull_request_review",
+        "version": 1,
+        "when": {
+          "events": [
+            {
+              "module": "plexus",
+              "name": "pull_request_review"
+            }
+          ],
+          "repeats": true
+        }
+      },
+      {
+        "audience": {
+          "kind": "global"
+        },
+        "disabled": null,
+        "flow_id": "flow-y",
+        "last_run": null,
+        "owner": null,
+        "purpose": "A test flow.",
+        "state": "enabled",
+        "title": "Synthetic watch flow",
+        "trigger": "on plexus pull_request_review",
+        "version": 1,
+        "when": {
+          "events": [
+            {
+              "module": "plexus",
+              "name": "pull_request_review"
+            }
+          ],
+          "repeats": true
+        }
+      },
+      {
+        "audience": {
+          "kind": "global"
+        },
+        "disabled": null,
+        "flow_id": "flow-z",
+        "last_run": null,
+        "owner": null,
+        "purpose": "A test flow.",
+        "state": "enabled",
+        "title": "Synthetic watch flow",
+        "trigger": "on plexus pull_request_review",
+        "version": 1,
+        "when": {
+          "events": [
+            {
+              "module": "plexus",
+              "name": "pull_request_review"
+            }
+          ],
+          "repeats": true
+        }
+      }
+    ],
+    "removed_count": 0,
+    "removed_next_cursor": null
+  },
+  "digest": "ad99ca6a53cd5f98654b5f6c60d5e235d2b5060a982c0fef4d80c7b6e31e4b41",
+  "frame": "snapshot"
+}
