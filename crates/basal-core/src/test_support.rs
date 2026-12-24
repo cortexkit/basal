@@ -322,6 +322,19 @@ fn create_scratch_dir(
     }
 }
 
+/// Waits until another thread made `done` true, and fails if it never does.
+#[cfg(test)]
+pub(crate) fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !done() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never happened: {what}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{create_scratch_dir, scratch_path};

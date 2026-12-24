@@ -628,6 +628,106 @@ fn a_late_unknown_dispatch_wakes_the_sleeping_engine() {
     cleanup(engine, path);
 }
 
+/// The daemon as the access publisher sees it.
+struct Authority {
+    refuses: bool,
+    synced: std::sync::atomic::AtomicBool,
+}
+
+impl Transport for Authority {
+    fn catalog(&self) -> Result<serde_json::Value, basal_host::transport::WireError> {
+        Ok(serde_json::json!({"modules":[]}))
+    }
+    fn management(
+        &self,
+        _: &str,
+        _: &str,
+        _: serde_json::Value,
+    ) -> Result<serde_json::Value, basal_host::transport::WireError> {
+        unreachable!()
+    }
+    fn tool(
+        &self,
+        _: &str,
+        _: &str,
+        _: serde_json::Value,
+        _: &str,
+    ) -> Result<serde_json::Value, basal_host::transport::WireError> {
+        unreachable!()
+    }
+    fn supports_flow_authority(&self) -> bool {
+        true
+    }
+    fn flow_scope_session(&self) -> Option<basal_host::flow_scope::ScopeSession> {
+        Some(basal_host::flow_scope::ScopeSession {
+            connection: 1,
+            synced: self.synced.load(Ordering::SeqCst),
+        })
+    }
+    fn publish_flow_scopes(
+        &self,
+        _: basal_host::flow_scope::ScopeSession,
+        _: Vec<subc_protocol::scope::ScopeRecord>,
+        _: Vec<subc_protocol::scope::ScopeEnd>,
+    ) -> Result<Vec<subc_protocol::scope::ScopeRecordResult>, basal_host::transport::WireError>
+    {
+        if self.refuses {
+            return Err(basal_host::transport::WireError::NeverSent("busy".into()));
+        }
+        self.synced.store(true, Ordering::SeqCst);
+        Ok(Vec::new())
+    }
+}
+
+/// Both sleeps of the access publisher: after a full pass, and after a failed
+/// one. The engine's own bell ends neither, and a stop ends both at once.
+#[test]
+fn the_access_publisher_sleeps_through_the_engine_bell_and_stops_at_once() {
+    for refuses in [false, true] {
+        let (engine, path) = engine_with_spawner(
+            Arc::new(RefuseOrPanic(false)),
+            EngineConfig {
+                pass_interval: Duration::from_secs(3600),
+                ..EngineConfig::default()
+            },
+        );
+        engine.stage_flow_scope_authority(Arc::new(Authority {
+            refuses,
+            synced: false.into(),
+        }));
+        let _observer = engine.spawn_loop();
+        let rt = engine.inner.rt.clone();
+        let asleep = || {
+            let changes = rt.store().overview_changes();
+            changes.scope_bell().wait_asleep_for_test()
+        };
+        let limit = asleep().limit.unwrap();
+        let expected = if refuses { 30 } else { 3600 };
+        assert!(limit > Duration::from_secs(expected - 5), "{limit:?}");
+        assert_eq!(rt.flow_scope_passes_for_test(), 1);
+        for _ in 0..100 {
+            rt.agent_move_changed();
+        }
+        asleep();
+        assert_eq!(rt.flow_scope_passes_for_test(), 1);
+
+        let (stopped, joined) = std::sync::mpsc::channel();
+        let stopping = thread::spawn({
+            let engine = engine.clone();
+            move || {
+                engine.join_threads();
+                stopped.send(()).unwrap();
+            }
+        });
+        joined
+            .recv_timeout(Duration::from_secs(20))
+            .expect("a stop must end the publisher's sleep");
+        stopping.join().unwrap();
+        drop(rt);
+        cleanup(engine, path);
+    }
+}
+
 fn template(rt: &Runtime, mut request: basal_core::InstallRequest) -> String {
     let mut m: serde_json::Value = serde_json::from_str(&request.manifest).unwrap();
     m["params"] = serde_json::json!({});

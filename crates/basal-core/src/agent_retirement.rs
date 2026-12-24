@@ -210,9 +210,11 @@ impl Runtime {
             AgentIdentity::Merged(target) if !target.is_empty() => ("merged", Some(target)),
             AgentIdentity::Merged(_) => return Ok(()),
         };
-        let (_, revoked) = self
-            .store()
-            .write(|tx| revoke_agent(tx, agent, status, merged_into.as_deref(), now))?;
+        let (_, revoked) = self.store().write(|tx| {
+            // SQLite's update hook doesn't report this table.
+            self.store().overview_changes().scope.mark();
+            revoke_agent(tx, agent, status, merged_into.as_deref(), now)
+        })?;
         self.withdraw_retired_routes(revoked);
         Ok(())
     }

@@ -308,11 +308,21 @@ pub(super) fn eligible_targets(
 ) -> BTreeSet<String> {
     targets
         .into_iter()
-        .filter(|id| {
-            catalog.module(id).is_some_and(|module| {
-                module.provides("flow-scopes/v1") || module.provides("call-modes/v1")
-            })
-        })
+        .filter(|id| catalog.module(id).is_some_and(accepts_scopes))
+        .collect()
+}
+
+fn accepts_scopes(module: &basal_host::catalog_snapshot::Module) -> bool {
+    module.provides("flow-scopes/v1") || module.provides("call-modes/v1")
+}
+
+/// Every module `eligible_targets` lets through: all that an access record
+/// takes from the daemon's catalog.
+pub(super) fn target_providers(catalog: &CatalogSnapshot) -> BTreeSet<String> {
+    catalog
+        .modules()
+        .filter(|(_, module)| accepts_scopes(module))
+        .map(|(id, _)| id.to_owned())
         .collect()
 }
 

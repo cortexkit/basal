@@ -981,14 +981,24 @@ impl Engine {
 
     /// Stops the loop even when no timer or store work is due.
     pub fn stop(&self) {
-        let mut state = self
-            .inner
-            .wake
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        state.1 = true;
-        self.inner.wake.cond.notify_all();
+        {
+            let mut state = self
+                .inner
+                .wake
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            state.1 = true;
+            self.inner.wake.cond.notify_all();
+        }
+        // The access publisher sleeps on the store's bell, and asks
+        // `stopping`, which takes the lock released above, when it wakes.
+        self.inner
+            .rt
+            .store()
+            .overview_changes()
+            .scope_bell()
+            .nudge();
         self.inner.identity_stop.send_replace(true);
     }
 
@@ -1043,26 +1053,15 @@ impl Engine {
     fn run_flow_scope_authority(&self, transport: &dyn Transport) {
         let mut publisher = basal_core::flow_scope::ScopePublisher::default();
         let mut backoff = RetryBackoff::default();
-        let wake = &self.inner.wake;
-        loop {
-            let (seen, stopped) = wake.snapshot();
-            if stopped {
-                return;
-            }
-            let retry = publisher.reconcile(&self.inner.rt, transport);
-            if retry {
-                let next = Instant::now() + backoff.on_failure();
-                while let Some(wait) = next.checked_duration_since(Instant::now()) {
-                    let (seen, stopped) = wake.snapshot();
-                    if stopped {
-                        return;
-                    }
-                    wake.wait(seen, wait);
-                }
+        let rt = &self.inner.rt;
+        while !self.stopping() {
+            let limit = if publisher.reconcile(rt, transport) {
+                backoff.on_failure()
             } else {
                 backoff = RetryBackoff::default();
-                wake.wait(seen, self.inner.config.pass_interval);
-            }
+                self.inner.config.pass_interval
+            };
+            publisher.sleep(rt, transport, limit, || self.stopping());
         }
     }
 

@@ -39,6 +39,9 @@ use std::sync::{
 };
 use subc_protocol::scope::{ScopeEnd, ScopeRecord, ScopeRecordResult};
 
+#[path = "flow_scope_wake_tests.rs"]
+mod wake;
+
 struct Published {
     full: bool,
     records: Vec<ScopeRecord>,
@@ -52,6 +55,10 @@ struct ScopeDaemon {
     catalog_down: AtomicBool,
     hide_plexus: AtomicBool,
     catalog_reads: AtomicU64,
+    /// Whether the catalog is watched, so that the transport shares its copy.
+    watching: AtomicBool,
+    generation: AtomicU64,
+    announce: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     catalog_edit: Mutex<Option<CatalogEdit>>,
     synced: AtomicBool,
     connection: AtomicU64,
@@ -75,6 +82,9 @@ impl ScopeDaemon {
             catalog_down: false.into(),
             hide_plexus: false.into(),
             catalog_reads: 0.into(),
+            watching: false.into(),
+            generation: 0.into(),
+            announce: Default::default(),
             catalog_edit: Default::default(),
             synced: false.into(),
             connection: 1.into(),
@@ -111,12 +121,13 @@ impl Transport for ScopeDaemon {
         if self.catalog_down.load(Ordering::SeqCst) {
             return Err(WireError::NeverSent("catalog unavailable".into()));
         }
+        let generation = self.generation.load(Ordering::SeqCst);
         let plexus = if self.hide_plexus.load(Ordering::SeqCst) {
             Vec::new()
         } else {
             vec!["flow-scopes/v1"]
         };
-        Ok(json!({"modules":[
+        Ok(json!({"generation":generation,"modules":[
             {"module_id":"prefrontal","capabilities":{"provides":["flow-scopes/v1"]}},
             {"module_id":"striatum","capabilities":{"provides":["call-modes/v1"]}},
             {"module_id":"plexus","capabilities":{"provides":plexus}},
@@ -126,6 +137,19 @@ impl Transport for ScopeDaemon {
                        "config_schema":{},"observability":[],"identity_scope":[],"concurrency":"serial"}]},
             {"module_id":"without-flow-support"}
         ]}))
+    }
+
+    fn on_catalog_change(&self, notify: Arc<dyn Fn() + Send + Sync>) {
+        *self.announce.lock().unwrap() = Some(notify);
+    }
+
+    fn cached_catalog_snapshot(
+        &self,
+    ) -> Option<Arc<basal_host::catalog_snapshot::CatalogSnapshot>> {
+        self.watching.load(Ordering::SeqCst).then(|| {
+            basal_host::catalog_snapshot::CatalogSnapshot::from_value(self.catalog().unwrap())
+                .unwrap()
+        })
     }
 
     fn publish_flow_scopes(

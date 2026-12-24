@@ -43,6 +43,7 @@ pub mod attribution;
 pub mod authorize;
 pub mod card_render;
 pub mod cards;
+pub mod change_bell;
 pub mod channel;
 pub mod classify_cost;
 pub mod clock;
