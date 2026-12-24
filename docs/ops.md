@@ -695,11 +695,11 @@ The route must be unscoped and either attested as `reserved:callosum` or `direct
 
 Params (an object with no other keys, or null for defaults):
 ```json
-{"agent_id?":"agent_…","workspace_id?":"string","include_removed?":false,"removed_limit?":50,"removed_cursor?":"string"}
+{"agent_id?":"agent_…","workspace_id?":"string","include_removed?":false,"only_removed?":false,"removed_limit?":50,"removed_cursor?":"string"}
 ```
 
 Reply: `{as_of_ms, flows: [...], removed_count, removed_next_cursor}`. Live
-rows are always sent in full, ordered by `flow_id`. Times in the phone flow
+rows are always sent in full, ordered by `flow_id`, except with `only_removed`. Times in the phone flow
 reads are integer Unix epoch milliseconds, with `*_at_ms` names
 (the snapshot time is `as_of_ms`). Each flow contains:
 
@@ -785,7 +785,9 @@ reads are integer Unix epoch milliseconds, with `*_at_ms` names
 
 Optional filters combine with AND. `include_removed` defaults to false.
 `removed_count` always counts all matching removed flows, regardless of the
-page. Only `include_removed:true` appends a page of removed rows, ordered by
+page. `include_removed:true` appends a page of removed rows to the live ones,
+and `only_removed:true` sends just that page and reads no live row, with or
+without `include_removed`. The page is ordered by
 removal time newest first and by descending `flow_id` for ties. Older rows
 whose removal time was not recorded come last. `removed_limit` is an integer
 from 1 through 200, default 50. To read more, pass the previous reply's opaque
@@ -819,10 +821,17 @@ store snapshot and outside any write transaction.
 ## flow.overview_watch
 
 A management query with `watch` delivery, replacing polls of `flow.overview`.
-It accepts exactly the same params and validates them under the same caller
-admission as `flow.overview`, including the admitted desktop app. Its snapshots
+Like `flow.overview`, it is declared for paired phones.
+It accepts the params of `flow.overview` and `changes`, and validates them under
+the same caller admission, including the admitted desktop app. Its snapshots
 carry `removed_count` and, by default, omit removed rows. A request can still
 opt into a removed page with `include_removed:true`.
+
+With `changes:true`, frames after the first carry only what changed (see
+"Changes" below). An older Automations refuses this param with
+`invalid_params`; an app then opens the watch without it. Together with
+`include_removed:true` it is refused with `invalid_params`, because a page of
+removed rows moves with every removal.
 
 The first StreamData frame contains the current answer. After that, basal
 wakes the watch on relevant committed flow, install, card, package, template
@@ -832,9 +841,13 @@ also wakes when core starts, updates or clears a temporary install hold
 (for example, because [catalog status is stale](#packagecatalog_status)),
 when a live run starts or stops needing operator reconciliation of an
 unknown call outcome, or when an agent is archived or brought back. No timer
-reads the store while nothing changes. Changes
-coalesce into at most one evaluation and snapshot per 3 seconds per watch; a change
-inside the window is retained until its end. Reads of Entorhinal and
+reads the store while nothing changes. Watches with the same params share their
+evaluations: there is at most one per 3 seconds for each distinct set of params,
+however many watches there are, and each watch gets at most one frame per 3
+seconds. A change inside the window is retained until its end. A watch opened
+within 3 seconds of an evaluation starts with that state, and gets any later
+change like the others. A watch whose client reads slowly skips the states in
+between and gets the newest one. Reads of Entorhinal and
 prefrontal happen outside write transactions. A change only in Entorhinal's
 membership or workspace names, or in prefrontal's agent names, appears on
 the next basal change or on reconnect, not through a separate registry watch.
@@ -851,13 +864,38 @@ snapshot time alone is not a content change. An unchanged answer sends no
 frame. If the encoded snapshot exceeds 196,608 bytes, the frame is instead
 `{"frame":"hint","digest":"<sha256>"}` and the app reads `flow.overview`.
 
+### Changes
+
+A watch opened with `changes:true` starts with the same snapshot. Later frames
+turn that state into the current one:
+
+```json
+{"frame":"changes","base":"<sha256>","digest":"<sha256>","as_of_ms":0,"flows":[],"gone":["<flow_id>"],"removed_count":0,"removed_next_cursor":null}
+```
+
+`flows` has every row that is new or differs, in full, ordered by `flow_id`.
+`gone` lists the ids that were in the last state and aren't in this one.
+`base` is the digest of the state that this watch sent last, and `digest` is
+the digest that a snapshot of the current state would carry. An app compares
+`base` with the digest it got last. If they differ, it missed a frame, and it
+opens the watch anew. Reading `flow.overview` alone isn't enough to go on with
+the changes, because that answer carries no digest.
+
+basal sends a snapshot instead when more than half of the current rows are new
+or differ, when the changes wouldn't be smaller than the snapshot, or when
+`workspace_membership` came or went. A snapshot has that member while basal
+can't read an agent's workspaces, and a `changes` frame has no place for it.
+If that snapshot is too large, a hint is sent. A hint carries no rows, so no
+changes follow it, only a snapshot or another hint.
+
 An initial read failure ends with the read's SDK Error frame. Later transient
 read failures retry after 5 seconds without emitting; a refusal ends with the
 read's own Error. Cancellation, route loss or module stop ends with an empty
-SDK StreamEnd, not a JSON end notice. At most eight overview watches are open
-across basal. A ninth receives `watch_limit_reached` with the plain message
-`basal already serves 8 overview watches; close one first`. Cancel or route
-close releases capacity immediately.
+SDK StreamEnd, not a JSON end notice. At most 32 overview watches are open
+across basal. One more receives `watch_limit_reached` with the plain message
+`basal already serves 32 overview watches; close one first`. Cancel or route
+close releases capacity immediately. Open watches never take a place from
+other requests.
 
 ## flow.templates
 

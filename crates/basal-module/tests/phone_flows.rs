@@ -294,6 +294,69 @@ fn overview_counts_removed_flows_without_reading_them() {
 }
 
 #[test]
+fn overview_only_removed_pages_removed_flows_without_reading_live_ones() {
+    let f = setup("phone-only-removed");
+    for id in ["live", "oldest", "older", "newest"] {
+        seed(&f, id, Some(json!({"kind":"agent","id":TARGET})), OWNER);
+    }
+    for (at, id) in [(1, "oldest"), (2, "older"), (3, "newest")] {
+        f.clock.set(T0 + at);
+        op(&f, "flow.uninstall", json!({"flow_id":id}));
+    }
+    let whole = op(
+        &f,
+        "flow.overview",
+        json!({"include_removed":true,"removed_limit":2}),
+    );
+    assert_eq!(ids(&whole), ["live", "newest", "older"]);
+    // A live row that can't be read fails every read that looks into it.
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute("UPDATE installs SET manifest='[]' WHERE flow_id='live'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    f.module
+        .handle(&Caller::Operator, "flow.overview", json!({}))
+        .unwrap_err();
+    for filter in [json!({}), json!({"agent_id":TARGET})] {
+        let page = |more: Value| {
+            let mut params = filter.clone();
+            for (name, value) in more.as_object().unwrap() {
+                params[name] = value.clone();
+            }
+            op(&f, "flow.overview", params)
+        };
+        let first = page(json!({"only_removed":true,"removed_limit":2}));
+        assert_eq!(ids(&first), ["newest", "older"]);
+        for (n, row) in first["flows"].as_array().unwrap().iter().enumerate() {
+            assert_eq!(
+                *row,
+                whole["flows"][n + 1],
+                "the same rows as in a full read"
+            );
+        }
+        assert_eq!(first["removed_count"], 3);
+        assert_eq!(first["removed_next_cursor"], whole["removed_next_cursor"]);
+        for include_removed in [true, false] {
+            assert_eq!(
+                page(json!({
+                    "only_removed":true,"include_removed":include_removed,"removed_limit":2
+                })),
+                first
+            );
+        }
+        let last = page(json!({
+            "only_removed":true,"removed_cursor":first["removed_next_cursor"]
+        }));
+        assert_eq!(ids(&last), ["oldest"]);
+        assert_eq!(last["removed_next_cursor"], Value::Null);
+    }
+}
+
+#[test]
 fn overview_validates_removed_page_parameters() {
     let f = setup("phone-removed-params");
     for limit in [1, 200] {
@@ -309,6 +372,8 @@ fn overview_validates_removed_page_parameters() {
         json!({"removed_limit":-1}),
         json!({"removed_limit":1.5}),
         json!({"removed_cursor":"not a cursor"}),
+        json!({"only_removed":"true"}),
+        json!({"only_removed":true,"removed_limit":0}),
     ] {
         assert_eq!(
             f.module

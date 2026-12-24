@@ -45,7 +45,7 @@ pub const OPERATIONS: &[(&str, ManagementOperationKind, &str)] = &[
     (
         "flow.overview_watch",
         ManagementOperationKind::Query,
-        "Watch the flow overview on change with the same filters and admission as flow.overview.",
+        "Keeps the open list of automations up to date.",
     ),
     (
         "flow.details",
@@ -186,8 +186,9 @@ pub const OPERATIONS: &[(&str, ManagementOperationKind, &str)] = &[
 
 /// Shown to people who choose what a paired phone may do: one title for each
 /// operation declared for phones. The operation's description stands below it.
-const OPERATION_TITLES: [(&str, &str); 6] = [
+const OPERATION_TITLES: [(&str, &str); 7] = [
     ("flow.overview", "See automations"),
+    ("flow.overview_watch", "Follow changes to automations"),
     ("flow.details", "See an automation's details"),
     ("flow.templates", "See ready-made automations"),
     ("flow.disable", "Pause automations"),
@@ -322,7 +323,7 @@ pub fn manifest() -> ModuleManifest {
         )]))
         .flow_operations(Some(vec!["diagnostics.findings".into()]))
         // A phone is granted every operation basal declares for phones.
-        // These six are the phone Flows screens; Callosum owns the entry's
+        // These are the phone Flows screens; Callosum owns the entry's
         // schema, so the block stays opaque to the daemon.
         .provider_declarations(Some(std::collections::BTreeMap::from([(
             "callosum".to_owned(),
@@ -333,6 +334,7 @@ pub fn manifest() -> ModuleManifest {
                     {"surface": "management", "name": "flow.disable", "audience": ["phone"]},
                     {"surface": "management", "name": "flow.enable", "audience": ["phone"]},
                     {"surface": "management", "name": "flow.overview", "audience": ["phone"]},
+                    {"surface": "management", "name": "flow.overview_watch", "audience": ["phone"]},
                     {"surface": "management", "name": "flow.templates", "audience": ["phone"]},
                     {"surface": "management", "name": "flow.uninstall", "audience": ["phone"]}
                 ]

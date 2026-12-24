@@ -757,8 +757,8 @@ fn start(path: PathBuf, machine_id: Option<String>, handler: &BasalHandler) {
 }
 
 #[derive(Deserialize)]
-struct WireRequest {
-    method: String,
+pub(crate) struct WireRequest {
+    pub(crate) method: String,
     #[serde(default)]
     params: Value,
 }
@@ -879,7 +879,7 @@ impl ModuleHandler for BasalHandler {
         };
         let method = request.method;
         let params = request.params;
-        if method == "flow.overview_watch" {
+        if method == crate::overview_watch::METHOD {
             return crate::overview_watch::serve(
                 self.overview_watches.clone(),
                 module,
@@ -919,6 +919,10 @@ impl ModuleHandler for BasalHandler {
     async fn on_bind(&self, request: &RouteBindRequest) -> BindDecision {
         self.routes.bind(request);
         BindDecision::accept()
+    }
+
+    fn request_pools(&self) -> subc_client_rs::RequestPools {
+        crate::overview_watch::request_pools()
     }
 
     async fn on_route_gone(&self, handle: &RouteHandle) {

@@ -106,13 +106,15 @@ impl Reach {
     }
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct OverviewParams {
     agent_id: Option<String>,
     workspace_id: Option<String>,
     #[serde(default)]
     include_removed: bool,
+    #[serde(default)]
+    only_removed: bool,
     removed_limit: Option<u32>,
     removed_cursor: Option<String>,
 }
@@ -122,7 +124,8 @@ fn overview_params(
     params: Value,
 ) -> Result<(OverviewParams, Option<RemovedKey>), OpError> {
     operator(caller, "flow.overview")?;
-    let p: OverviewParams = decode(params)?;
+    let mut p: OverviewParams = decode(params)?;
+    p.include_removed |= p.only_removed;
     if p.agent_id.as_deref().is_some_and(|id| !stable_agent_id(id)) {
         return Err(invalid_params("agent_id must be a stable agent_ id"));
     }
@@ -138,8 +141,35 @@ fn overview_params(
 }
 
 impl Module {
-    pub(crate) fn validate_overview(&self, caller: &Caller, params: Value) -> Result<(), OpError> {
-        overview_params(caller, params).map(|_| ())
+    /// The params with every default filled in, so that two forms of the same
+    /// request come out equal, and whether the watch asks for changes only.
+    /// Only the admission looks at the caller: every admitted caller gets the
+    /// same answer to the same params, which is why overview watches can share
+    /// one read.
+    pub(crate) fn overview_watch_params(
+        &self,
+        caller: &Caller,
+        mut params: Value,
+    ) -> Result<(Value, bool), OpError> {
+        let changes = params.as_object_mut().and_then(|p| p.remove("changes"));
+        let (p, _) = overview_params(caller, params)?;
+        let changes = match changes {
+            None => false,
+            Some(Value::Bool(changes)) => changes,
+            Some(_) => return Err(invalid_params("changes must be true or false")),
+        };
+        if p.only_removed {
+            return Err(invalid_params(
+                "flow.overview_watch doesn't take only_removed; read flow.overview",
+            ));
+        }
+        // A page of removed rows moves with every removal.
+        if changes && p.include_removed {
+            return Err(invalid_params(
+                "changes can't be combined with include_removed",
+            ));
+        }
+        Ok((json!(p), changes))
     }
 
     pub(super) fn op_overview(&self, caller: &Caller, params: Value) -> OpResult {
@@ -173,7 +203,11 @@ impl Module {
             .store()
             .read(|c| {
                 let reconcile = basal_core::ops::reconcile_flows(c, &candidates)?;
-                let mut rows = entries(c, Rows::Current, &reconcile, now)?;
+                let mut rows = if p.only_removed {
+                    Vec::new()
+                } else {
+                    entries(c, Rows::Current, &reconcile, now)?
+                };
                 if filtered {
                     removed_flows = removed_reach(c)?;
                 } else {

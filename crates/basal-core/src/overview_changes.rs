@@ -144,24 +144,33 @@ pub struct OverviewSubscription {
 
 impl OverviewSubscription {
     /// Cover changes already pending before opening the next read snapshot.
-    pub fn acknowledge(&mut self) {
+    /// Returns the generation which that read will cover.
+    pub fn acknowledge(&mut self) -> u64 {
         self.seen = self
             .changes
             .state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .generation;
+        self.seen
+    }
+
+    /// Continue after a read that covered changes up to `generation`, though
+    /// another subscriber started it: only later changes wake this one.
+    pub fn resume_from(&mut self, generation: u64) {
+        self.seen = generation;
     }
 
     /// Generations retained between polls prevent a commit during a read or a
     /// slow emit from being lost. Cancelling this future keeps the subscription.
-    pub async fn changed(&mut self) {
+    /// Returns the generation that a read must cover to include the change.
+    pub async fn changed(&mut self) -> u64 {
         poll_fn(|cx| {
             let mut state = self.changes.state.lock().unwrap_or_else(|p| p.into_inner());
             if self.seen != state.generation {
                 self.seen = state.generation;
                 state.waiting.remove(&self.id);
-                Poll::Ready(())
+                Poll::Ready(self.seen)
             } else {
                 state.waiting.insert(self.id, cx.waker().clone());
                 Poll::Pending
