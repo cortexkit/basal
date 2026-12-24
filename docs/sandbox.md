@@ -35,9 +35,11 @@ In order, before the first read:
    through exec, and other processes, its parent included, cannot ptrace it or
    read its memory through `/proc`.
 4. **Landlock.** An empty ruleset that restricts every filesystem, TCP and
-   scope right of the kernel's Landlock ABI. It is required by default; the
-   module runs workers without it only when the operator configures the
-   optional policy, and even then only when the kernel lacks Landlock.
+   scope right of the kernel's Landlock ABI. It is required: on a kernel
+   without Landlock no worker starts, and `flow.health` shows the worker's own
+   reason. `landlock-unavailable-enosys` means that the kernel is older than
+   5.13 or was built without Landlock, and `landlock-unavailable-eopnotsupp`
+   that Landlock was left out at boot (the `lsm=` boot parameter).
 5. **Descriptors are closed again** after Landlock, so the ruleset's own
    descriptor cannot survive.
 6. **seccomp.** A fixed allowlist of system calls, with argument checks,
@@ -54,7 +56,7 @@ traffic, netlink sockets, or connecting to path-based Unix sockets. The
 seccomp allowlist kills all of those at their entry system call.
 
 The module accepts a Linux worker only if its `Welcome` reports seccomp
-installed and, under the default policy, a Landlock ruleset at the highest ABI
+installed and a Landlock ruleset at the highest ABI
 both the kernel and the worker support. It counts workers killed by SIGSYS in
 `flow.health`, under `worker_confinement`, so a filter violation is visible to
 the operator rather than looking like an ordinary crash.

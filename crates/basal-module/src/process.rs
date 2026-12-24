@@ -36,8 +36,8 @@ use std::time::{Duration, Instant};
 
 use basal_core::channel::{ChannelError, WorkerReceiver, WorkerWriter};
 use basal_proto::{
-    FrameError, PROTOCOL_VERSION, ParentMessage, Welcome, WorkerMessage, encode_parent_frame,
-    read_worker_message,
+    FrameError, PROTOCOL_VERSION, ParentMessage, Refusal, Welcome, WorkerMessage,
+    encode_parent_frame, read_worker_message, utf8_prefix,
 };
 #[cfg(target_os = "macos")]
 use subc_os::privacy_identity::DisclaimedCommand;
@@ -103,6 +103,23 @@ impl fmt::Display for SpawnError {
 }
 
 impl std::error::Error for SpawnError {}
+
+/// The most of a worker's last line that a start error repeats.
+const MAX_LAST_LINE_BYTES: usize = 400;
+/// How long that line may take to arrive once the worker has ended.
+const LAST_LINE_WAIT: Duration = Duration::from_secs(1);
+
+/// Adds what a worker that didn't start wrote last. It names the reason there, for
+/// example that the kernel has no Landlock. The worker has seen no script yet, so
+/// the line can't hold anything of a flow.
+fn with_last_line(problem: String, line: &str) -> String {
+    let line = line.strip_prefix("ck-basal-worker: ").unwrap_or(line);
+    if line.is_empty() {
+        return problem;
+    }
+    let line = line.replace(char::is_control, " ");
+    format!("{problem} (its last message: {line})")
+}
 
 type Incoming = Result<WorkerMessage, ChannelError>;
 
@@ -245,9 +262,19 @@ impl WorkerProcess {
         });
         // The worker writes diagnostics to stderr; they go to the module's
         // log, a line at a time, so a worker cannot fill the pipe and stall.
+        let (last_line_tx, last_line) = mpsc::channel();
         thread::spawn(move || {
             let mut buf = [0u8; 4096];
             let mut pending = Vec::new();
+            let mut last = String::new();
+            let mut log = |line: &[u8]| {
+                let line = String::from_utf8_lossy(line);
+                let line = line.trim_end();
+                tracing::debug!(target: "worker", pid, "{line}");
+                if !line.is_empty() {
+                    last = utf8_prefix(line, MAX_LAST_LINE_BYTES).to_owned();
+                }
+            };
             loop {
                 match stderr.read(&mut buf) {
                     Ok(0) | Err(_) => break,
@@ -255,53 +282,60 @@ impl WorkerProcess {
                         pending.extend_from_slice(&buf[..n]);
                         while let Some(i) = pending.iter().position(|b| *b == b'\n') {
                             let line: Vec<u8> = pending.drain(..=i).collect();
-                            tracing::debug!(
-                                target: "worker",
-                                pid,
-                                "{}",
-                                String::from_utf8_lossy(&line).trim_end()
-                            );
+                            log(&line);
                         }
                         // A line longer than this is logged in pieces.
                         if pending.len() > 16 * 1024 {
-                            tracing::debug!(target: "worker", pid, "{}", String::from_utf8_lossy(&pending));
+                            log(&pending);
                             pending.clear();
                         }
                     }
                 }
             }
+            if !pending.is_empty() {
+                log(&pending);
+            }
+            let _ = last_line_tx.send(last);
         });
 
         // From here on, a failure drops `child`, which is killed by the
         // guard below rather than left running ungreeted.
         let mut guard = KillOnDrop(Some(child));
         let mut stdin = stdin;
-        let hello = encode_parent_frame(&ParentMessage::Hello {
-            protocol_version: PROTOCOL_VERSION,
-        })
-        .map_err(|e| SpawnError::Handshake(e.to_string()))?;
-        stdin
-            .as_mut()
-            .ok_or_else(|| SpawnError::Handshake("no stdin pipe".into()))?
-            .write_all(&hello)
-            .map_err(|e| SpawnError::Handshake(e.to_string()))?;
-        let welcome = match recv_handshake(&incoming, deadline) {
-            Ok(Ok(WorkerMessage::Welcome(w))) => w,
-            Ok(Ok(other)) => {
-                return Err(SpawnError::Handshake(format!(
-                    "expected Welcome, got {}",
-                    message_name(&other)
-                )));
+        let mut greet = || -> Result<Welcome, String> {
+            let hello = encode_parent_frame(&ParentMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+            })
+            .map_err(|e| e.to_string())?;
+            stdin
+                .as_mut()
+                .ok_or("no stdin pipe")?
+                .write_all(&hello)
+                .map_err(|e| e.to_string())?;
+            match recv_handshake(&incoming, deadline) {
+                Ok(Ok(WorkerMessage::Welcome(w))) => Ok(w),
+                Ok(Ok(WorkerMessage::Refused(Refusal::VersionMismatch {
+                    supported,
+                    requested,
+                }))) => Err(format!(
+                    "the worker speaks protocol version {supported} and this ck-basal \
+                     {requested}; install both from the same release"
+                )),
+                Ok(Ok(other)) => Err(format!("expected Welcome, got {}", message_name(&other))),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(RecvTimeoutError::Timeout) => {
+                    Err(format!("no Welcome within {} s", timeout.as_secs()))
+                }
+                Err(RecvTimeoutError::Disconnected) => Err("the worker closed its output".into()),
             }
-            Ok(Err(e)) => return Err(SpawnError::Handshake(e.to_string())),
-            Err(RecvTimeoutError::Timeout) => {
-                return Err(SpawnError::Handshake(format!(
-                    "no Welcome within {} s",
-                    timeout.as_secs()
-                )));
-            }
-            Err(RecvTimeoutError::Disconnected) => {
-                return Err(SpawnError::Handshake("the worker closed its output".into()));
+        };
+        let welcome = match greet() {
+            Ok(welcome) => welcome,
+            Err(problem) => {
+                // Ends the worker, and its stderr with it.
+                drop(guard);
+                let line = last_line.recv_timeout(LAST_LINE_WAIT).unwrap_or_default();
+                return Err(SpawnError::Handshake(with_last_line(problem, &line)));
             }
         };
         let Some(child) = guard.0.take() else {

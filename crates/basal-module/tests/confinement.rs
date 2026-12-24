@@ -75,6 +75,32 @@ fn spawn_refuses_a_stand_in_worker_with_seccomp_false() {
     std::fs::remove_dir_all(dir).expect("remove fixture");
 }
 
+/// Without this, health only says that the worker closed its channel.
+#[test]
+fn a_worker_that_refuses_to_start_names_its_reason() {
+    let dir = common::scratch("refusing-worker");
+    let script = dir.join("ckdev-refusing-worker");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\necho 'ck-basal-worker: refusing to run unconfined: landlock-unavailable-enosys' >&2\nexit 70\n",
+    )
+    .expect("stand-in script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).expect("executable");
+    let config = PoolConfig::new(&script, WorkerLaunch::Plain);
+    let error = match ProcessSpawner::new(&config).spawn() {
+        Err(SpawnError::Handshake(error)) => error,
+        Err(other) => panic!("expected a failed handshake, got {other}"),
+        Ok(_) => panic!("a worker that ended was accepted"),
+    };
+    assert!(
+        error.ends_with(
+            "(its last message: refusing to run unconfined: landlock-unavailable-enosys)"
+        ),
+        "{error}"
+    );
+    std::fs::remove_dir_all(dir).expect("remove fixture");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn production_spawner_requires_landlock_completes_activation_and_shuts_down() {
