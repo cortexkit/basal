@@ -552,44 +552,61 @@ impl RunAdmission {
             return Ok(0);
         }
         self.batch(|tx| {
-            let pending: Vec<(i64, String, String, Option<i64>)> = tx.prepare_cached(
-                "SELECT e.rowid,e.flow_id,e.notice,f.first_approved_at FROM event_receipts e JOIN flows f USING(flow_id) WHERE e.state='backlog' AND f.state='enabled' AND f.flow_id NOT IN (SELECT flow_id FROM agent_move_held_flows) ORDER BY e.received_at,e.rowid LIMIT 128"
-            )?.query_map([], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
             let mut blocked = BTreeSet::new();
             let mut admitted = 0;
-            for (rowid, flow, encoded, first) in pending {
-                if blocked.contains(&flow) { continue; }
-                let outcome = fire(tx, || {
-                    let notice: Notice = serde_json::from_str(&encoded).map_err(|e| CoreError::Corrupt(e.to_string()))?;
-                    if !events::after_first_approval(tx, &flow, &notice, first)? { return Ok(None); }
-                    let approved = install::approved(tx, &flow)?;
-                    let manifest = approved.as_ref().map(|a| events::effective_manifest(tx, &self.store.event_manifests, a, &flow)).transpose()?;
-                    if manifest.as_ref().map(|m| events::matches(m, &notice, &flow)).transpose()? != Some(HeaderMatch::Accepted) {
-                        return Ok(None);
-                    }
-                    if manifest.as_ref().map(|m| events::stale(m, &notice, ctx.now_ms)).transpose()?.unwrap_or(false) {
-                        events::count_stale_drop(tx, &flow)?;
-                        return Ok(None);
-                    }
-                    self.current(tx, &flow, &notice.trigger_id(), notice.trigger()?, "event", ctx).map(Some)
-                });
-                let state = match outcome {
-                    Ok(Some(Admission::Admitted { .. })) => { admitted += 1; "admitted" }
-                    Ok(Some(Admission::Duplicate { .. } | Admission::Tombstoned { .. })) => "admitted",
-                    Ok(Some(_)) => { blocked.insert(flow); continue; }
-                    Ok(None) => "refused",
-                    Err(error) if fire_error(&error) => {
-                        fire_audit(tx, "event.corrupt", &flow, &rowid.to_string(), &error, ctx.now_ms)?;
-                        "refused"
-                    }
-                    Err(error) => return Err(error),
-                };
-                tx.execute("UPDATE event_receipts SET state=?2 WHERE rowid=?1", params![rowid, state])?;
+            let mut settled = 0;
+            // The oldest rows can all belong to flows that take none now. Read
+            // again without the flows found blocked, so that they hold back no
+            // other flow. Both limits keep this transaction short.
+            for _ in 0..DRAIN_ROUNDS {
+                let known = blocked.len();
+                let pending: Vec<(i64, String, String, Option<i64>)> = tx.prepare_cached(
+                    "SELECT e.rowid,e.flow_id,e.notice,f.first_approved_at FROM event_receipts e JOIN flows f USING(flow_id) WHERE e.state='backlog' AND f.state='enabled' AND f.flow_id NOT IN (SELECT flow_id FROM agent_move_held_flows) AND f.flow_id NOT IN (SELECT value FROM json_each(?1)) ORDER BY e.received_at,e.rowid LIMIT ?2"
+                )?.query_map(params![serde_json::json!(blocked).to_string(), crate::store::sqlite_integer(DRAIN_ROWS)?], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
+                let more = pending.len() == DRAIN_ROWS;
+                for (rowid, flow, encoded, first) in pending {
+                    if blocked.contains(&flow) { continue; }
+                    let outcome = fire(tx, || {
+                        let notice: Notice = serde_json::from_str(&encoded).map_err(|e| CoreError::Corrupt(e.to_string()))?;
+                        if !events::after_first_approval(tx, &flow, &notice, first)? { return Ok(None); }
+                        let approved = install::approved(tx, &flow)?;
+                        let manifest = approved.as_ref().map(|a| events::effective_manifest(tx, &self.store.event_manifests, a, &flow)).transpose()?;
+                        if manifest.as_ref().map(|m| events::matches(m, &notice, &flow)).transpose()? != Some(HeaderMatch::Accepted) {
+                            return Ok(None);
+                        }
+                        if manifest.as_ref().map(|m| events::stale(m, &notice, ctx.now_ms)).transpose()?.unwrap_or(false) {
+                            events::count_stale_drop(tx, &flow)?;
+                            return Ok(None);
+                        }
+                        self.current(tx, &flow, &notice.trigger_id(), notice.trigger()?, "event", ctx).map(Some)
+                    });
+                    let state = match outcome {
+                        Ok(Some(Admission::Admitted { .. })) => { admitted += 1; "admitted" }
+                        Ok(Some(Admission::Duplicate { .. } | Admission::Tombstoned { .. })) => "admitted",
+                        Ok(Some(_)) => { blocked.insert(flow); continue; }
+                        Ok(None) => "refused",
+                        Err(error) if fire_error(&error) => {
+                            fire_audit(tx, "event.corrupt", &flow, &rowid.to_string(), &error, ctx.now_ms)?;
+                            "refused"
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    tx.execute("UPDATE event_receipts SET state=?2 WHERE rowid=?1", params![rowid, state])?;
+                    settled += 1;
+                }
+                if !more || blocked.len() == known || settled >= DRAIN_ROWS { break; }
             }
             Ok(admitted)
         })
     }
 }
+
+/// Waiting events read at a time by [`RunAdmission::drain_event_backlog`], and
+/// about the most one pass settles.
+const DRAIN_ROWS: usize = 128;
+/// The most reads one pass makes. Each but the last finds at least one more
+/// blocked flow.
+const DRAIN_ROUNDS: usize = 32;
 
 fn decode(text: &str) -> Result<Value> {
     serde_json::from_str(text).map_err(|e| CoreError::Corrupt(e.to_string()))

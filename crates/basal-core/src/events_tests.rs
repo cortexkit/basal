@@ -1028,6 +1028,39 @@ fn working_off_a_burst_of_events_does_not_pause_the_flow() {
 }
 
 #[test]
+fn blocked_flows_do_not_hold_back_the_events_of_another_flow() {
+    let f = Fixture::new(60);
+    let draining = |on| {
+        f.rt.store()
+            .write(|tx| admission::set_draining(tx, on))
+            .unwrap()
+    };
+    f.approve("a");
+    f.approve("b");
+    draining(true);
+    let older: Vec<_> = (0..120).map(notice).collect();
+    assert_eq!(f.rt.admit_events(&older).unwrap().queued, 240);
+    f.approve("c");
+    assert_eq!(f.rt.admit_events(&[notice(500)]).unwrap().queued, 1);
+    draining(false);
+    // Both older flows use up this minute's runs and still have events that
+    // are older than the one of the third flow.
+    assert_eq!(f.rt.drain_event_backlog().unwrap(), 121);
+    let last: String =
+        f.rt.store()
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT flow_id FROM live_runs ORDER BY admit_seq DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+    assert_eq!(last, "c");
+    assert_eq!(f.rt.drain_event_backlog().unwrap(), 0);
+}
+
+#[test]
 fn receipts_keep_eight_days_and_prune_by_index_with_tombstone_dedup() {
     let f = Fixture::new(60);
     f.approve("flow");
