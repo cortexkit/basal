@@ -19,7 +19,7 @@ const STORE_IN_USE: &str = "Automations' store is in use, so this check skipped 
 const STORE_NEWER: &str = "Automations' store was upgraded by a newer build, so this build can't start on it. Run `ck upgrade` to install the newest release.";
 const WORKER_MISSING: &str =
     "Automations' worker program is missing. Run `ck setup basal` to put back its current release.";
-const STORE_CORRUPT: &str = "Automations' store failed its integrity check. Restore Automations from Backup & Restore in Alfonso Desktop.";
+const STORE_CORRUPT: &str = "Automations' store failed its integrity check. Restore Automations from Backup & Restore in the Alfonso app.";
 
 pub(crate) fn run(args: &[OsString]) -> ExitCode {
     module::run(
