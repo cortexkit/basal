@@ -20,6 +20,7 @@ use cortexkit_role_llm_runner::tool_routes::ToolRoutes;
 use cortexkit_role_tool_provider::catalog::{
     CatalogAnswer, CatalogTool, check_modes, serves_call_mode,
 };
+use cortexkit_role_tool_provider::result::ResultFormat;
 use cortexkit_role_tool_provider::{CALL_MODES_CAPABILITY, CallMode, PLUGIN_NAMESPACE};
 
 #[cfg(test)]
@@ -164,6 +165,17 @@ impl ToolCatalogs {
         };
         // Basal's own read would go on to the preset's list here.
         if answer.tools.is_empty() && serves_preset {
+            return None;
+        }
+        // A provider may name the result format that the asking route
+        // negotiated. Another format than Basal's means that core asked
+        // without Basal's capabilities, so the calls will be answered
+        // differently from what this list says.
+        if answer
+            .tools
+            .iter()
+            .any(|tool| matches!(tool.result_format, Some(ResultFormat::Unknown(_))))
+        {
             return None;
         }
         let answer = IndexedAnswer::new(answer, serves_preset);
@@ -1837,6 +1849,12 @@ mod call_mode_tests {
             json!({"mock":{"preset":null,"answer":usable()}}),
             // Basal's own read would ask again with the preset.
             json!({"mock":{"answer":empty}}),
+            // Read on a route without the result format that Basal negotiates.
+            json!({"mock":{"answer":{
+                let mut other = usable();
+                other["tools"][0]["result_format"] = json!("content/v1");
+                other
+            }}}),
             // Fails the checks every answer has to pass.
             json!({"mock":{"answer":answer(vec![tool("read", Some(json!(["not-a-mode"])))])}}),
         ] {
