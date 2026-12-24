@@ -157,6 +157,49 @@ fn live_resolution_syncs_exact_attempt_once_and_replays_observed_usage() {
 }
 
 #[test]
+fn an_unknown_reason_with_other_text_still_raises_its_card() {
+    for (stored, shown) in [
+        // A completion sink stores its detail after the reason.
+        (
+            "provider_lost_run: provider forgot the run",
+            "provider_lost_run",
+        ),
+        // Earlier builds stored the error text of a failed send.
+        ("store: database is locked", "basal_restarted"),
+    ] {
+        for closed in [false, true] {
+            let f = Fixture::new();
+            f.seed(true, true);
+            f.run()
+                .enter()
+                .unwrap()
+                .finish(|r| {
+                    r.append(
+                        1,
+                        Body::Unknown {
+                            position: 0,
+                            reason: stored.into(),
+                        },
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            if closed {
+                f.close();
+            }
+            let cards = f.hosts.decisions_due(100).unwrap();
+            assert_eq!(cards.len(), 1, "{stored}, closed: {closed}");
+            let basal_host::DecisionContext::Reconcile { unknown_reason, .. } =
+                cards[0].context().unwrap()
+            else {
+                panic!("not a reconcile card")
+            };
+            assert_eq!(unknown_reason.as_str(), shown);
+        }
+    }
+}
+
+#[test]
 fn decisions_due_revalidates_registry_generation_after_its_sqlite_transaction() {
     let f = Fixture::new();
     unknown(&f);

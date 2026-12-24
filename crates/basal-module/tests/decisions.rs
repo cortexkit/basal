@@ -320,6 +320,31 @@ fn body<'a>(request: &'a Value, field: &str) -> &'a Value {
 use basal_proto::util::hex;
 
 #[test]
+fn an_unreadable_card_stops_neither_the_engine_nor_the_other_cards() {
+    let rig = Rig::new("decision-unreadable-card", None);
+    rig.m()
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO flows(flow_id,created_at,state,disabled_by) VALUES('paused',0,'disabled',?1)",
+                [basal_core::install::RUNTIME_ACTOR],
+            )?;
+            tx.execute(
+                "INSERT INTO decision_cards(dedup_key,kind,flow_id,version,instance,card,state,created_at)
+                 VALUES('unreadable','reenable','paused',1,1,'{}','open',0)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let run = rig.lost_post(POST);
+    let card = rig.card(&decisions::reconcile_key(FLOW, &run, 0));
+    assert_eq!(card.raised_revision, Some(card.revision));
+    assert_eq!(rig.card("unreadable").raised_revision, None);
+}
+
+#[test]
 fn a_run_in_needs_reconcile_raises_one_card_per_unknown_call_to_the_operator_only() {
     let rig = Rig::new("decision-reconcile-card", None);
     let run = rig.lost_post(POST);

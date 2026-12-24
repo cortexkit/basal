@@ -93,6 +93,8 @@ struct Service {
     stopped: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     file_log: Mutex<Option<Arc<crate::run_log::RunLog<Record>>>>,
     dispatch_revoked: AtomicBool,
+    /// Returned by the next dispatch in place of a reply.
+    dispatch_error: Mutex<Option<CoreError>>,
     before_release: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     after_release_miss: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     held_dispatches: Mutex<Option<Vec<DispatchJob>>>,
@@ -224,6 +226,9 @@ impl Services for Service {
             );
         }
         self.sent.lock().unwrap().push(intent.clone());
+        if let Some(error) = self.dispatch_error.lock().unwrap().take() {
+            return Err(error);
+        }
         Ok(self
             .replies
             .lock()
@@ -1210,6 +1215,7 @@ impl Fixture {
             stopped: Mutex::new(None),
             file_log: Mutex::new(None),
             dispatch_revoked: AtomicBool::new(false),
+            dispatch_error: Mutex::new(None),
             before_release: Mutex::new(None),
             after_release_miss: Mutex::new(None),
             held_dispatches: Mutex::new(None),
@@ -1257,6 +1263,35 @@ impl Fixture {
     }
     fn terminal(&self, state: RunState) -> Terminal {
         Terminal::new(self.live.clone(), state, 50, budgets(), Arc::new(Effects))
+    }
+}
+
+#[test]
+fn an_error_during_a_send_never_becomes_the_recorded_reason() {
+    for (error, recorded) in [
+        (CoreError::Store("database is locked".into()), None),
+        (
+            CoreError::Corrupt("unreadable reply".into()),
+            Some("reply_unreadable"),
+        ),
+    ] {
+        let f = Fixture::new();
+        let a = f.claim(0);
+        let Issued::Dispatch(dispatch) = a.issue(call(0, "write")).unwrap() else {
+            panic!("not remote")
+        };
+        *f.service.dispatch_error.lock().unwrap() = Some(error.clone());
+        assert_eq!(
+            dispatch.send(),
+            if recorded.is_none() {
+                Err(error)
+            } else {
+                Ok(())
+            }
+        );
+        let call = a.state().unwrap().calls[&0].clone();
+        assert_eq!(call.unknown.as_deref(), recorded);
+        assert!(call.arrival.is_none());
     }
 }
 

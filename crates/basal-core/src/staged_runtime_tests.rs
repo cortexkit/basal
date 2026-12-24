@@ -465,6 +465,52 @@ fn a_trigger_never_runs_twice_before_or_after_its_run_is_pruned() {
 }
 
 #[test]
+fn unreadable_queued_jobs_do_not_stop_the_engine_or_the_jobs_behind_them() {
+    let f = Fixture::new(false);
+    f.rt.store()
+        .write(|tx| {
+            for (kind, body) in [
+                ("refusal_committed", "{}"),
+                ("secret.revoke_flow_grants", "{}"),
+                (
+                    "secret.revoke_flow_grants",
+                    "{\"request\":{\"flow_install_id\":\"i\"},\"retirement\":false,\"version\":1}",
+                ),
+                ("secret.flow_install_status", "{}"),
+            ] {
+                tx.execute(
+                    "INSERT INTO outbox(at,kind,flow_id,body,retry_at) VALUES(0,?1,'flow',?2,0)",
+                    rusqlite::params![kind, body],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    f.rt.flush_refusals().unwrap();
+    f.rt.drain_secret_revocations().unwrap();
+    f.rt.poll_flow_install_keys().unwrap();
+    assert_eq!(f.host.revokes.load(Ordering::SeqCst), 1);
+    let waiting: Vec<(String, i64, i64)> =
+        f.rt.store()
+            .read(|c| {
+                Ok(c.prepare(
+                "SELECT kind,attempts,retry_at FROM outbox WHERE delivered_at IS NULL ORDER BY seq",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap();
+    let retry_at = f.clock.now_ms() + 1_000;
+    assert_eq!(
+        waiting,
+        [
+            ("secret.revoke_flow_grants".to_owned(), 1, retry_at),
+            ("secret.flow_install_status".to_owned(), 1, retry_at),
+        ]
+    );
+}
+
+#[test]
 fn retained_projection_keeps_success_calls_and_one_row_per_activation() {
     let f = Fixture::new(true);
     f.install("retained", 1, json!({}));

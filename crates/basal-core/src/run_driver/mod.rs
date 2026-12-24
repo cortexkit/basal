@@ -1421,8 +1421,23 @@ impl Dispatch {
         } else {
             match self.driver.services.dispatch(&self.live, &self.intent) {
                 Ok(reply) => reply,
-                Err(CoreError::Cut) => return Err(CoreError::Cut),
-                Err(error) => Reply::Unknown(error.to_string()),
+                // The store failed or the runtime is stopping, as in the check
+                // above: record nothing and let recovery decide about this
+                // call from its synced Intent.
+                Err(error @ (CoreError::Cut | CoreError::Store(_) | CoreError::Unavailable(_))) => {
+                    return Err(error);
+                }
+                Err(error) => {
+                    // The record keeps one of the fixed reasons only, since
+                    // the operator's card is written from it.
+                    tracing::warn!(
+                        run_id = %self.live.run_id,
+                        position = self.intent.call.position,
+                        %error,
+                        "a call's reply could not be processed; its outcome is unknown"
+                    );
+                    Reply::Unknown(basal_host::UnknownReason::ReplyUnreadable.as_str().into())
+                }
             }
         };
         let usage_report = match &reply {

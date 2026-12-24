@@ -804,11 +804,20 @@ impl Runtime {
                 .collect::<rusqlite::Result<Vec<_>>>()?)
         })?;
         for (seq, body) in rows {
-            let saved: crate::refusal_receipt::SavedRefusal =
-                serde_json::from_str(&body).map_err(|e| CoreError::Corrupt(e.to_string()))?;
-            self.shared
-                .host
-                .refusal_committed(&saved.request()?, &saved.refusal()?);
+            let decoded = serde_json::from_str::<crate::refusal_receipt::SavedRefusal>(&body)
+                .map_err(|e| CoreError::Corrupt(e.to_string()))
+                .and_then(|saved| Ok((saved.request()?, saved.refusal()?)));
+            match decoded {
+                Ok((request, refusal)) => {
+                    self.shared.host.refusal_committed(&request, &refusal);
+                }
+                // It can never be delivered, and the refusal itself is already
+                // recorded with its run. Every activation and every start
+                // flushes this queue, so failing here would stop all flows.
+                Err(error) => {
+                    tracing::warn!(seq, %error, "dropping an unreadable refusal acknowledgement");
+                }
+            }
             self.write_execution(|tx| {
                 tx.execute(
                     "DELETE FROM outbox WHERE seq=?1 AND kind='refusal_committed'",

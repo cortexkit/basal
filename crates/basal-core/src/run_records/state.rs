@@ -17,6 +17,17 @@ pub(crate) fn parse_unknown_reason(value: &str) -> Option<basal_host::UnknownRea
     basal_host::UnknownReason::parse(value.split_once(": ").map_or(value, |(reason, _)| reason))
 }
 
+/// The reason to show the operator for a stored unknown outcome. A missing
+/// reason, or a text this build cannot read, says only that no reply was saved,
+/// which is also what a restart leaves behind. It must not be an error: the
+/// engine reads every unsettled call on each pass, so one unreadable reason
+/// would stop all flows, again after every restart.
+pub(crate) fn stored_unknown_reason(value: Option<&str>) -> basal_host::UnknownReason {
+    value
+        .and_then(parse_unknown_reason)
+        .unwrap_or(basal_host::UnknownReason::BasalRestarted)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Claim {
     pub first_claim_ms: i64,

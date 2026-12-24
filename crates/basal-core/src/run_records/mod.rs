@@ -10,8 +10,8 @@ mod types;
 
 use std::{collections::BTreeMap, sync::Arc};
 
-pub(crate) use state::parse_unknown_reason;
 pub use state::{CallState, Claim, State};
+pub(crate) use state::{parse_unknown_reason, stored_unknown_reason};
 pub use types::*;
 mod call_state_codec;
 

@@ -321,8 +321,16 @@ impl Runtime {
             .collect::<rusqlite::Result<Vec<_>>>()?)
         })?;
         for (seq, body, attempts) in rows {
-            let mut wait: Wait = serde_json::from_str(&body)
-                .map_err(|error| CoreError::Corrupt(format!("fleet key wait: {error}")))?;
+            let mut wait: Wait = match serde_json::from_str(&body) {
+                Ok(wait) => wait,
+                // Only this install is affected. Its row stays queued, so the
+                // op `diagnostics.findings` reports it as waiting.
+                Err(error) => {
+                    tracing::warn!(target: "consent", seq, %error, "a queued wait for fleet keys cannot be read; trying again later");
+                    self.retry_key_poll(seq, attempts, self.config().clock.now_ms(), None)?;
+                    continue;
+                }
+            };
             let (table, _) = table(wait.kind);
             let current = self.store().read(|c| {
                 Ok(c.query_row(

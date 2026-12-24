@@ -138,6 +138,26 @@ pub(crate) fn retire_approved(tx: &Transaction<'_>, flow: &str, now: i64) -> Res
     Ok(())
 }
 
+/// The queued request and the flow version it belongs to, or `None` when the
+/// stored body lacks what sending it needs.
+fn decode_body(text: &str) -> Option<(Value, u64)> {
+    let body: Value = serde_json::from_str(text).ok()?;
+    let version = body["version"].as_u64()?;
+    if body["retirement"] == true && body["catalog"] == true {
+        body["install_id"].as_str()?;
+    }
+    Some((body, version))
+}
+
+fn postpone(tx: &Transaction<'_>, seq: i64, attempts: u32, now: i64) -> Result<()> {
+    let delay = 1000_i64 * (1_i64 << attempts.min(8));
+    tx.execute(
+        "UPDATE outbox SET attempts=attempts+1,retry_at=?2 WHERE seq=?1",
+        params![seq, now.saturating_add(delay)],
+    )?;
+    Ok(())
+}
+
 impl Runtime {
     /// End an attempt only when local evidence shows it never filed. A send
     /// in flight or one with an unknown outcome can still grant this identity.
@@ -182,12 +202,13 @@ impl Runtime {
                 .collect::<rusqlite::Result<Vec<_>>>()?)
         })?;
         for (seq, flow, body, attempts) in rows {
-            let body: Value = serde_json::from_str(&body).map_err(|_| {
-                CoreError::Corrupt("secret revoke outbox body does not decode".into())
-            })?;
-            let version = body["version"]
-                .as_u64()
-                .ok_or_else(|| CoreError::Corrupt("secret revoke version missing".into()))?;
+            let Some((body, version)) = decode_body(&body) else {
+                // The job stays queued, so the op `diagnostics.findings` reports
+                // it as waiting. It must not hold up the other revocations.
+                tracing::warn!(target: "consent", seq, flow_id = %flow, "a queued secret revocation cannot be read; trying again later");
+                self.store().write(|tx| postpone(tx, seq, attempts, now))?;
+                continue;
+            };
             let mut busy = false;
             if body["retirement"] == true {
                 // RunStore::close_impl drains all dispatch entrants before its
@@ -250,11 +271,7 @@ impl Runtime {
                     // A busy retirement backs off like a failed revoke. A
                     // version can stay busy for days (a run waiting on the
                     // operator), and every retry is a store write.
-                    let delay = 1000_i64 * (1_i64 << attempts.min(8));
-                    tx.execute(
-                        "UPDATE outbox SET attempts=attempts+1,retry_at=?2 WHERE seq=?1",
-                        params![seq, now.saturating_add(delay)],
-                    )?;
+                    postpone(tx, seq, attempts, now)?;
                 }
                 Ok(false)
             })?;

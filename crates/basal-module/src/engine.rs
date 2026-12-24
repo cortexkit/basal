@@ -546,11 +546,20 @@ impl Engine {
                     }
                 },
             };
-            let card = record.to_card(|module| {
+            let card = match record.to_card(|module| {
                 catalog
                     .as_ref()
                     .and_then(|catalog| catalog.module_display_name(module))
-            })?;
+            }) {
+                Ok(card) => card,
+                // One stored card that cannot be read must not keep the other
+                // cards, or the engine, from going on.
+                Err(error @ CoreError::Corrupt(_)) => {
+                    tracing::warn!(target: "consent", key = %record.dedup_key, "skipping an unreadable decision card: {error}");
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             match inner.consent.raise_decision_on(&path, &card) {
                 Ok(elicitation_id) => {
                     inner
