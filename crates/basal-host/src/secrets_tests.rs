@@ -975,6 +975,32 @@ fn provider_approval_refuses_a_mismatched_use_target() {
 }
 
 #[test]
+fn provider_approval_refuses_a_key_for_another_port_and_says_why() {
+    for (vector, selector) in [(LIVE_BINDING, "credential"), (BEFORE_DEPOSIT, "connect")] {
+        let mut vector = ProviderApprovalVector::for_provider(vector, selector);
+        vector.edit_statement(|statement| {
+            statement["use"]["host"] = json!("nas.home.example");
+            statement["use"]["port"] = json!(8443);
+        });
+        match vector.prepare() {
+            Err(crate::ConsentError::Secret {
+                code,
+                retryable: false,
+                vault_message: Some(message),
+                ..
+            }) => {
+                assert_eq!(code, "secret_statement_mismatch");
+                assert_eq!(
+                    message,
+                    "the key may only be sent to nas.home.example:8443, and automations reach websites on port 443 only"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
 fn provider_approval_maps_replaced_binding_to_choice_required() {
     ProviderApprovalVector::new(REPLACED_BINDING).assert_refused("secret_vault_choice_required");
 }

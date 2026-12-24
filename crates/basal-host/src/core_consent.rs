@@ -1424,6 +1424,15 @@ impl Consent for CoreConsent {
         let statement_b64url = statement_b64url.ok_or_else(malformed)?;
         let expires_at_ms = reply["expires_at_ms"].as_i64().ok_or_else(malformed)?;
         let statement = statement.as_ref().ok_or_else(malformed)?;
+        if let Some(reason) = crate::flow_grant::unreachable_port(&statement["use"]) {
+            tracing::warn!(%reason, "vault flow statement names a port");
+            return Err(ConsentError::Secret {
+                code: "secret_statement_mismatch".into(),
+                retryable: false,
+                vault_message: Some(reason),
+                vault_detail: None,
+            });
+        }
         let fleet_entry = fleet_entry_statement(kind);
         let mode_matches = if fleet_entry {
             statement["mode"] == "fleet"

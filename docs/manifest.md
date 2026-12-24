@@ -158,6 +158,11 @@ an IP literal or wildcard. `methods` is required: 1–16 distinct strings, each
 1–16 uppercase ASCII letters. The ordinary `net.fetch` host and method grant
 is independently required; declaring a secret does not grant network access.
 
+A saved key may be allowed only for another port or an IP address in the
+person's network. Automations can't reach those. If the vault answers with such
+a key, the install is refused with `secret_statement_mismatch`, the message
+names the host and port, and no card is filed.
+
 `path` is a raw path prefix of at most 1024 bytes, with no query or fragment.
 It matches a whole segment (`/repos/a` matches itself and `/repos/a/issues`,
 not `/repos/ab`); `/` covers all paths. Repeated separators, dot segments,

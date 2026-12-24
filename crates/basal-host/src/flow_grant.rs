@@ -156,12 +156,26 @@ pub(crate) fn read(reply: &Value, ask: &GrantAsk<'_>) -> Result<CheckedGrant, St
     })
 }
 
+/// Why an automation can't use a key whose rule names a port. The vault leaves
+/// the port out for 443, the only one that `net.fetch` reaches, and a manifest
+/// can't declare another. So the person must not be asked for such a key.
+pub(crate) fn unreachable_port(scope: &Value) -> Option<String> {
+    let port = scope.get("port")?;
+    let host = scope["host"].as_str().unwrap_or("its host");
+    Some(format!(
+        "the key may only be sent to {host}:{port}, and automations reach websites on port 443 only"
+    ))
+}
+
 /// The row's destination must be the one the manifest declares: an API key's
 /// host and path prefix with a location Automations can place the key in, or
 /// a site login's origin.
-fn check_destination(destination: &Value, secret: &Value) -> Result<(), String> {
+pub(crate) fn check_destination(destination: &Value, secret: &Value) -> Result<(), String> {
     let target = &secret["target"];
     let scope = &destination["use"];
+    if let Some(reason) = unreachable_port(scope) {
+        return Err(reason);
+    }
     let matches = if let Some(host) = target["host"].as_str() {
         destination["kind"] == "agent_api_key"
             && scope["host"] == host

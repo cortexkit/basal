@@ -338,6 +338,22 @@ fn each_mismatch_refuses_the_grant() {
     }
 }
 
+/// Without its port the row would look like the manifest's target, and the
+/// person would be asked for a key that no request can carry.
+#[test]
+fn a_row_for_another_port_is_refused() {
+    let secret = json!({"target":{"host":"api.example.test","path":"/v1"}});
+    let mut destination = json!({"kind":"agent_api_key","use":{"host":"api.example.test",
+        "path_prefix":"/v1","methods":["GET"],"location":"header:x-api-key"}});
+    let check = |destination: &Value| crate::flow_grant::check_destination(destination, &secret);
+    assert_eq!(check(&destination), Ok(()));
+    destination["use"]["port"] = json!(8443);
+    assert_eq!(
+        check(&destination),
+        Err("the key may only be sent to api.example.test:8443, and automations reach websites on port 443 only".into())
+    );
+}
+
 #[test]
 fn another_computer_is_refused() {
     let vault = Vault::fleet();
