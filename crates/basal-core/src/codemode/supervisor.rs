@@ -21,7 +21,8 @@
 //! the store's one writer. So the driver keeps what it learns in memory
 //! ([`Unsaved`]) and commits it together: before a call leaves, because a call
 //! may depend on any of it, at the end of the run, and otherwise after
-//! [`SAVE_INTERVAL`].
+//! [`SAVE_INTERVAL`]. The starts of calls that a program makes together go
+//! into one commit as well; see [`Driver::start_ready`].
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
@@ -77,6 +78,10 @@ const _: () = assert!(MAX_SLEEPS == 10_000);
 /// unknown.
 const SAVE_INTERVAL: Duration = Duration::from_secs(1);
 
+/// How long a call that is ready to go waits for others when the program goes
+/// on computing instead of waiting for it.
+const START_DELAY: Duration = Duration::from_millis(5);
+
 /// Everything that can wake a run's driver, in the order it happened.
 enum Event {
     /// The worker this run asked for, or why there is none.
@@ -131,66 +136,16 @@ struct Drivers {
     threads: Vec<thread::JoinHandle<()>>,
 }
 
-#[derive(Default)]
-struct DispatchStarts {
-    pending: Mutex<usize>,
-    changed: Condvar,
-}
-
-/// Serializes provider-entry permission with terminal revocation. The store
-/// writer is acquired first so a wait for it cannot hide an expired deadline.
-struct EntryFence(Mutex<Option<i64>>);
+/// Until when the run may start calls, or nothing once it is ending. The
+/// driver alone starts calls and ends the run, so this needs no lock.
+struct EntryFence(Option<i64>);
 
 impl EntryFence {
-    fn write(
-        &self,
-        store: &Store,
-        clock: &Clock,
-        enter: impl FnOnce(&rusqlite::Transaction<'_>, i64) -> Result<bool>,
-    ) -> Result<bool> {
-        let mut permit = None;
-        store.write(|tx| {
-            let deadline = self.0.lock().unwrap();
-            let now = clock.now_ms();
-            if deadline.is_none_or(|at| now >= at) {
-                return Ok(false);
-            }
-            // Keep permission until the entry record commits, but never hold
-            // it across transport I/O.
-            permit = Some(deadline);
-            enter(tx, now)
-        })
-    }
-}
-
-struct DispatchStore {
-    store: Option<Arc<Store>>,
-    starts: Arc<DispatchStarts>,
-}
-
-impl DispatchStore {
-    fn new(store: Arc<Store>, starts: Arc<DispatchStarts>) -> Self {
-        *starts.pending.lock().unwrap() += 1;
-        Self {
-            store: Some(store),
-            starts,
-        }
-    }
-}
-
-impl std::ops::Deref for DispatchStore {
-    type Target = Store;
-    fn deref(&self) -> &Store {
-        self.store.as_deref().unwrap()
-    }
-}
-
-impl Drop for DispatchStore {
-    fn drop(&mut self) {
-        // Publish completion only after releasing the writer lease reference.
-        self.store.take();
-        *self.starts.pending.lock().unwrap() -= 1;
-        self.starts.changed.notify_all();
+    /// Whether a call may start at `now`. Ask only inside the transaction that
+    /// records the start: waiting for the store's writer can outlast the
+    /// deadline.
+    fn permits(&self, now: i64) -> bool {
+        self.0.is_some_and(|deadline| now < deadline)
     }
 }
 
@@ -204,7 +159,6 @@ struct Shared {
     /// Set once basal is stopping. Every driver ends its run at its next step.
     restarting: AtomicBool,
     drivers: Mutex<Drivers>,
-    dispatch_starts: Arc<DispatchStarts>,
     custody: Arc<held::Custody>,
     /// Calls each live run is awaiting while a person decides, so a reply
     /// sent before the run ends can say what it is waiting on.
@@ -214,8 +168,10 @@ struct Shared {
     /// Set once a driver holds a finished program's value.
     #[cfg(any(test, feature = "test-support"))]
     value_held: AtomicBool,
+    /// Called by a call's own thread after its start is committed and before
+    /// it is sent.
     #[cfg(test)]
-    before_entry: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    before_send: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     before_record: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Called by a driver that has something to commit, before it opens the
@@ -225,6 +181,9 @@ struct Shared {
     /// Replaces [`SAVE_INTERVAL`], so a test can keep the timer from firing.
     #[cfg(test)]
     save_interval: Mutex<Option<Duration>>,
+    /// Replaces [`START_DELAY`] in the same way.
+    #[cfg(test)]
+    start_delay: Mutex<Option<Duration>>,
     #[cfg(test)]
     before_exit: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
@@ -327,7 +286,6 @@ impl Supervisor {
             active: Mutex::new(BTreeMap::new()),
             restarting: AtomicBool::new(false),
             drivers: Mutex::new(Drivers::default()),
-            dispatch_starts: Arc::new(DispatchStarts::default()),
             custody: Arc::new(held::Custody::default()),
             holds: Mutex::new(BTreeMap::new()),
             terminal_changed: (Mutex::new(0), Condvar::new()),
@@ -335,13 +293,15 @@ impl Supervisor {
             #[cfg(any(test, feature = "test-support"))]
             value_held: AtomicBool::new(false),
             #[cfg(test)]
-            before_entry: Mutex::new(None),
+            before_send: Mutex::new(None),
             #[cfg(test)]
             before_record: Mutex::new(None),
             #[cfg(test)]
             before_save: Mutex::new(None),
             #[cfg(test)]
             save_interval: Mutex::new(None),
+            #[cfg(test)]
+            start_delay: Mutex::new(None),
             #[cfg(test)]
             before_exit: Mutex::new(None),
             #[cfg(test)]
@@ -507,15 +467,6 @@ impl Supervisor {
             }
         }
         self.0.custody.shutdown();
-        // A dispatch scheduled just before the run's end may still be recording
-        // its intent. Wait for that store reference, never for the provider.
-        let starts = &self.0.dispatch_starts;
-        drop(
-            starts
-                .changed
-                .wait_while(starts.pending.lock().unwrap(), |n| *n != 0)
-                .unwrap(),
-        );
         match error {
             Some(error) => Err(error),
             None => Ok(()),
@@ -783,7 +734,7 @@ struct Unsaved {
 }
 
 enum UnsavedCall {
-    /// A call that has a row and now an outcome.
+    /// A call whose start is stored and that now has an outcome.
     Settled {
         position: u64,
         outcome: Outcome,
@@ -794,14 +745,32 @@ enum UnsavedCall {
         /// says what it cost, and the code to charge it by.
         cost: Option<(Option<Value>, Option<String>)>,
     },
-    /// A call that was never sent and has no row yet.
+    /// A call that was never sent. It gets its row only now.
     Unsent {
-        position: u64,
-        tool: String,
-        input_bytes: u64,
+        row: CallRow,
         outcome: Outcome,
         code: Option<String>,
     },
+}
+
+/// What the row of a call says before the call is sent or settled.
+struct CallRow {
+    position: u64,
+    tool: String,
+    input_bytes: u64,
+}
+
+impl CallRow {
+    fn of(call: &HostCall) -> Self {
+        let CallKind::Tool { name } = &call.kind else {
+            unreachable!()
+        };
+        Self {
+            position: call.position,
+            tool: name.clone(),
+            input_bytes: call.args.as_str().len() as u64,
+        }
+    }
 }
 
 impl Unsaved {
@@ -848,18 +817,12 @@ impl Unsaved {
                     }
                     store::record_outcome(tx, id, *position, *outcome, code.as_deref(), *at)?;
                 }
-                UnsavedCall::Unsent {
-                    position,
-                    tool,
-                    input_bytes,
-                    outcome,
-                    code,
-                } => {
+                UnsavedCall::Unsent { row, outcome, code } => {
                     let start = CallStart::Settled {
                         outcome: *outcome,
                         code: code.as_deref(),
                     };
-                    store::insert_call(tx, id, *position, tool, *input_bytes, start)?;
+                    store::insert_call(tx, id, row.position, &row.tool, row.input_bytes, start)?;
                 }
             }
         }
@@ -876,13 +839,6 @@ impl Unsaved {
             )?;
         }
         if let Some(person_wait_ms) = self.person_wait_ms {
-            // Entry is revoked, so a prepared intent with no entry is proven
-            // unsent. Recovery without the live fence remains conservative.
-            tx.execute(
-                "UPDATE codemode_calls SET intent_at=NULL, target_provider=NULL
-                 WHERE run_id=?1 AND outcome='pending' AND entered_at IS NULL AND intent_at IS NOT NULL",
-                [id],
-            )?;
             tx.execute(
                 "UPDATE codemode_runs SET person_wait_ms=?2 WHERE run_id=?1 AND status='running'",
                 rusqlite::params![id, person_wait_ms],
@@ -899,6 +855,18 @@ struct ProviderWait {
     recheck_ms: i64,
 }
 
+/// A call that passed every check that needs no store. It takes an in-flight
+/// slot, but nothing is stored or sent yet.
+struct ReadyCall {
+    call: HostCall,
+    module: String,
+    op: String,
+    input: Value,
+    route: Option<ToolRoute>,
+    preset: Option<String>,
+    classify_cost: bool,
+}
+
 struct InFlightTool {
     provider: String,
     call: HostCall,
@@ -911,7 +879,7 @@ struct Driver {
     start: Start,
     worker: Option<Box<dyn WorkerChannel>>,
     starter: Option<thread::JoinHandle<()>>,
-    entry: Arc<EntryFence>,
+    entry: EntryFence,
     events: mpsc::Receiver<Event>,
     event_tx: mpsc::Sender<Event>,
     /// Lets the reader thread read the worker's next frame. One frame at a
@@ -928,14 +896,21 @@ struct Driver {
     /// Set while a clock move is waiting in the event channel, so repeated
     /// moves queue one event rather than one each.
     clock_moved: Arc<AtomicBool>,
+    /// Calls waiting for an in-flight slot. Like all calls that wait here,
+    /// they have no row; if the run ends first, it stores them as cancelled.
     queue: VecDeque<HostCall>,
     queued_bytes: usize,
+    ready: Vec<ReadyCall>,
+    /// When the oldest ready call became ready.
+    ready_since: Option<Instant>,
+    /// The call just taken off `queue` or `provider_waits` and not yet put
+    /// anywhere else, so that an end of the run at that moment stores it too.
+    placing: Option<CallRow>,
     in_flight: usize,
     flight_positions: BTreeSet<u64>,
     held_positions: BTreeSet<u64>,
     /// Calls waiting for a provider to reconnect
-    /// occupy in-flight slots but have no permission-to-send or sent-at
-    /// timestamps. They spend wall time, not person time.
+    /// occupy in-flight slots but have no row. They spend wall time, not person time.
     provider_waits: BTreeMap<u64, ProviderWait>,
     tool_calls: BTreeMap<u64, InFlightTool>,
     /// The tool, provider code and message of each call that rejected, so a
@@ -986,7 +961,7 @@ impl Driver {
         events: mpsc::Receiver<Event>,
     ) -> Self {
         let last_tick_ms = run.admitted_at;
-        let entry = Arc::new(EntryFence(Mutex::new(Some(start.wall_deadline_ms))));
+        let entry = EntryFence(Some(start.wall_deadline_ms));
         Self {
             shared,
             run,
@@ -1004,6 +979,9 @@ impl Driver {
             clock_moved: Arc::new(AtomicBool::new(false)),
             queue: VecDeque::new(),
             queued_bytes: 0,
+            ready: Vec::new(),
+            ready_since: None,
+            placing: None,
             in_flight: 0,
             flight_positions: BTreeSet::new(),
             held_positions: BTreeSet::new(),
@@ -1122,6 +1100,11 @@ impl Driver {
             if self.stopping {
                 break;
             }
+            if self.ready_due() {
+                self.start_ready()?;
+                // A refused call frees its slot for one that waits.
+                continue;
+            }
             if self.in_flight == 0
                 && self.queue.is_empty()
                 && self.shared.custody.is_idle(&self.run.run_id)
@@ -1162,7 +1145,11 @@ impl Driver {
             }
             #[cfg(test)]
             Some(Event::Save(ack)) => {
-                self.save()?;
+                if self.ready.is_empty() {
+                    self.save()?;
+                } else {
+                    self.start_ready()?;
+                }
                 let _ = ack.send(());
             }
             Some(Event::CustodyChanged) => {}
@@ -1215,7 +1202,7 @@ impl Driver {
     /// Sleeps until an event, the applicable deadline (the injected wall
     /// deadline, or the person-wait budget while only people are awaited),
     /// the earliest program sleep or provider retry falling due, or the time
-    /// to store what waits in memory. Separate intake
+    /// to start a ready call or to store what waits in memory. Separate intake
     /// workers poll for final replies to calls already held by a provider.
     fn next_event(&mut self) -> Option<Event> {
         let deadline = if self.person_only() {
@@ -1248,6 +1235,10 @@ impl Driver {
         let wait = Duration::from_millis(remaining.max(1) as u64);
         let wait = match self.save_wait() {
             Some(save) => wait.min(save.max(Duration::from_millis(1))),
+            None => wait,
+        };
+        let wait = match self.ready_wait() {
+            Some(ready) => wait.min(ready.max(Duration::from_millis(1))),
             None => wait,
         };
         #[cfg(test)]
@@ -1455,10 +1446,8 @@ impl Driver {
 
     fn mark_held(&mut self, position: u64, held: bool) -> Result<()> {
         self.account_time();
-        let entered = self.shared.store.read(|conn| Ok(conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM codemode_calls WHERE run_id=?1 AND position=?2 AND entered_at IS NOT NULL AND outcome='pending')",
-            rusqlite::params![self.run.run_id,crate::store::sqlite_integer(position)?],|row| row.get::<_,bool>(0))?))?;
-        if self.flight_positions.contains(&position) && entered {
+        // Only a call that was started and has no answer yet can be held.
+        if self.flight_positions.contains(&position) && self.tool_calls.contains_key(&position) {
             if let Some(tool) = self.tool_calls.get(&position) {
                 self.shared
                     .custody
@@ -1895,8 +1884,8 @@ impl Driver {
         self.update_entry_deadline();
     }
 
-    fn update_entry_deadline(&self) {
-        if let Some(deadline) = self.entry.0.lock().unwrap().as_mut() {
+    fn update_entry_deadline(&mut self) {
+        if let Some(deadline) = self.entry.0.as_mut() {
             *deadline = self
                 .start
                 .wall_deadline_ms
@@ -2273,41 +2262,19 @@ impl Driver {
                     false,
                 );
             }
-            self.insert_queued(&call)?;
             self.queued_bytes += call.args.as_str().len();
             self.queue.push_back(call);
             Ok(())
         } else {
-            self.dispatch(call, false, None)
+            self.dispatch(call, None)
         }
     }
 
-    fn insert_queued(&self, call: &HostCall) -> Result<()> {
-        let CallKind::Tool { name } = &call.kind else {
-            unreachable!()
-        };
-        self.shared.store.write(|tx| {
-            store::insert_call(
-                tx,
-                &self.run.run_id,
-                call.position,
-                name,
-                call.args.as_str().len() as u64,
-                CallStart::Queued,
-            )?;
-            Ok(())
-        })
-    }
-
-    /// Notes the outcome of a call that has no row and is never sent.
+    /// Notes the outcome of a call that is never sent.
     fn never_sent(&mut self, call: &HostCall, mapped: &Mapped) {
-        let CallKind::Tool { name } = &call.kind else {
-            unreachable!()
-        };
+        self.placing = None;
         self.unsaved.call(UnsavedCall::Unsent {
-            position: call.position,
-            tool: name.clone(),
-            input_bytes: call.args.as_str().len() as u64,
+            row: CallRow::of(call),
             outcome: mapped.outcome,
             code: mapped.code.clone(),
         });
@@ -2333,24 +2300,7 @@ impl Driver {
         self.deliver(&call, mapped)
     }
 
-    /// Notes the outcome of a queued call that is not sent after all.
-    fn settle_queued(&mut self, position: u64, mapped: &Mapped) {
-        self.unsaved.call(UnsavedCall::Settled {
-            position,
-            outcome: mapped.outcome,
-            code: mapped.code.clone(),
-            at: self.shared.clock.now_ms(),
-            cost: None,
-        });
-    }
-
-    fn unavailable(
-        &mut self,
-        call: HostCall,
-        queued: bool,
-        module: &str,
-        removed: bool,
-    ) -> Result<()> {
+    fn unavailable(&mut self, call: HostCall, module: &str, removed: bool) -> Result<()> {
         let CallKind::Tool { name } = &call.kind else {
             unreachable!()
         };
@@ -2365,11 +2315,7 @@ impl Driver {
             "module": module,
             "retryable": !removed,
         }));
-        if queued {
-            self.settle_queued(call.position, &mapped);
-        } else {
-            self.never_sent(&call, &mapped);
-        }
+        self.never_sent(&call, &mapped);
         self.deliver(&call, mapped)
     }
 
@@ -2393,7 +2339,7 @@ impl Driver {
             let wait = &self.provider_waits[&position];
             // Keep the original bound even if the catalog disappears again
             // between the notification and the dispatch check.
-            self.dispatch(wait.call.clone(), true, Some(wait.deadline_ms))?;
+            self.dispatch(wait.call.clone(), Some(wait.deadline_ms))?;
         }
         Ok(())
     }
@@ -2405,23 +2351,17 @@ impl Driver {
         }
     }
 
-    fn dispatch(
-        &mut self,
-        call: HostCall,
-        queued: bool,
-        provider_deadline: Option<i64>,
-    ) -> Result<()> {
+    /// Checks everything that decides whether a call may go and that needs no
+    /// store, and makes it ready.
+    fn dispatch(&mut self, call: HostCall, provider_deadline: Option<i64>) -> Result<()> {
         if self.wall()? {
             return Ok(());
         }
-        // What the program printed or was told before this call is on record
-        // before the call can have an effect.
-        self.save()?;
         let CallKind::Tool { name } = &call.kind else {
             unreachable!()
         };
         let tool = &self.start.tools[name];
-        let (module, mut input, tool_route) = tool
+        let (module, input, tool_route) = tool
             .dispatch(serde_json::from_str(call.args.as_str()).expect("validated input"))
             .expect("validated route");
         let routed = tool_route.is_some();
@@ -2431,7 +2371,7 @@ impl Driver {
         let now = self.shared.clock.now_ms();
         if provider_deadline.is_some_and(|deadline| now >= deadline) {
             self.release_provider_wait(call.position);
-            return self.unavailable(call, queued, &module, false);
+            return self.unavailable(call, &module, false);
         }
         // A fresh look at the provider before every call. The transport's
         // shared catalog copy answers it without a read while it is current.
@@ -2451,12 +2391,9 @@ impl Driver {
         }
         if provider_deadline.is_some_and(|deadline| self.shared.clock.now_ms() >= deadline) {
             self.release_provider_wait(call.position);
-            return self.unavailable(call, queued, &module, false);
+            return self.unavailable(call, &module, false);
         }
         if declaration.is_none() {
-            if !queued {
-                self.insert_queued(&call)?;
-            }
             let deadline_ms = provider_deadline
                 .unwrap_or_else(|| now.saturating_add(PROVIDER_HOLD_MS))
                 .min(self.run.deadline_ms);
@@ -2464,6 +2401,7 @@ impl Driver {
                 self.in_flight += 1;
                 self.flight_positions.insert(call.position);
             }
+            self.placing = None;
             self.provider_waits.insert(
                 call.position,
                 ProviderWait {
@@ -2479,24 +2417,18 @@ impl Driver {
             );
             return Ok(());
         }
-        self.release_provider_wait(call.position);
+        if self.provider_waits.contains_key(&call.position) {
+            self.release_provider_wait(call.position);
+            self.placing = Some(CallRow::of(&call));
+        }
         if declaration == Some(false) {
-            return self.unavailable(call, queued, &module, true);
+            return self.unavailable(call, &module, true);
         }
         if let Err(error) = self
             .shared
             .transport
             .provider_ready(&self.key(), &module, &op)
         {
-            if queued {
-                let mapped = Mapped::rejected(
-                    Outcome::ToolUnavailable,
-                    "tool_unavailable",
-                    error.message(),
-                );
-                self.settle_queued(call.position, &mapped);
-                return self.deliver(&call, mapped);
-            }
             return self.refuse(
                 call,
                 Outcome::ToolUnavailable,
@@ -2508,36 +2440,187 @@ impl Driver {
         if self.wall()? {
             return Ok(());
         }
-        if !queued {
-            self.insert_queued(&call)?;
+        self.placing = None;
+        self.in_flight += 1;
+        self.flight_positions.insert(call.position);
+        self.ready_since.get_or_insert_with(Instant::now);
+        self.ready.push(ReadyCall {
+            call,
+            module,
+            op,
+            input,
+            route: tool_route,
+            preset,
+            classify_cost,
+        });
+        Ok(())
+    }
+
+    /// How long the ready calls still wait for others, or nothing without a
+    /// ready call.
+    fn ready_wait(&self) -> Option<Duration> {
+        #[cfg(not(test))]
+        let delay = START_DELAY;
+        #[cfg(test)]
+        let delay = self
+            .shared
+            .start_delay
+            .lock()
+            .unwrap()
+            .unwrap_or(START_DELAY);
+        self.ready_since
+            .map(|since| delay.saturating_sub(since.elapsed()))
+    }
+
+    /// Whether the ready calls go now: the program waits or has finished, so
+    /// no more calls can join them, or they fill all slots, or the oldest has
+    /// waited long enough.
+    fn ready_due(&self) -> bool {
+        self.ready_wait().is_some_and(|wait| {
+            self.blocked
+                || self.completion.is_some()
+                || self.ready.len() >= IN_FLIGHT
+                || wait.is_zero()
+        })
+    }
+
+    /// Commits the start of every ready call, after everything the program
+    /// may have learned before it made them, and then sends them. A start is
+    /// on disk before its request leaves, so a call without one was never
+    /// sent.
+    fn start_ready(&mut self) -> Result<()> {
+        if self.wall()? {
+            return Ok(());
         }
-        if classify_cost {
-            let prepared = self.shared.store.write(|tx| {
-                crate::classify_cost::reserve(
-                    tx,
-                    "program",
-                    &self.run.run_id,
-                    call.position,
-                    None,
-                    self.shared.clock.now_ms(),
-                    self.start.limits.model_cost_usd,
-                    None,
-                    &mut input,
-                )
-            })?;
-            if let Err(error) = prepared {
-                let mapped = map_answer(Err(error));
-                self.settle_queued(call.position, &mapped);
-                return self.deliver(&call, mapped);
+        #[cfg(test)]
+        if let Some(hook) = self.shared.before_save.lock().unwrap().clone() {
+            hook();
+        }
+        let mut ready = std::mem::take(&mut self.ready);
+        // Calls reserve money in the order the program made them, and one that
+        // waited for its provider may have become ready after a later one.
+        ready.sort_by_key(|ready| ready.call.position);
+        let started = self.shared.store.write(|tx| {
+            self.unsaved.write(tx, &self.run)?;
+            let now = self.shared.clock.now_ms();
+            if !self.entry.permits(now) {
+                return Ok(None);
+            }
+            ready
+                .iter()
+                .map(|ready| self.record_start(tx, ready, now))
+                .collect::<Result<Vec<_>>>()
+                .map(Some)
+        });
+        let started = match started {
+            Ok(Some(started)) => started,
+            // The deadline passed while the driver waited for the writer. Its
+            // next step ends the run, or moves the deadline by a person's time.
+            Ok(None) => {
+                self.unsaved = Unsaved::default();
+                self.ready = ready;
+                return Ok(());
+            }
+            Err(error) => {
+                self.ready = ready;
+                return Err(error);
+            }
+        };
+        self.unsaved = Unsaved::default();
+        self.ready_since = None;
+        let mut refused = Vec::new();
+        let mut lost = None;
+        for (ready, started) in ready.into_iter().zip(started) {
+            let position = ready.call.position;
+            match started {
+                Err(mapped) => refused.push((ready.call, mapped)),
+                Ok(input) => {
+                    if lost.is_none() {
+                        lost = self.send(ready, input).err();
+                    }
+                    if lost.is_some() {
+                        self.not_sent_after_start(position);
+                    }
+                }
             }
         }
-        let store = DispatchStore::new(
-            self.shared.store.clone(),
-            self.shared.dispatch_starts.clone(),
-        );
-        let id = self.run.run_id.clone();
-        let clock = self.shared.clock.clone();
-        let entry = self.entry.clone();
+        if let Some(error) = lost {
+            return self.end(failed("worker_lost", error.to_string()));
+        }
+        for (call, mapped) in refused {
+            self.in_flight -= 1;
+            self.flight_positions.remove(&call.position);
+            self.deliver(&call, mapped)?;
+        }
+        Ok(())
+    }
+
+    /// Records one call's start and reserves its money. Answers the arguments
+    /// to send if the reservation changed them. A call that gets no money is
+    /// recorded as refused instead, which doesn't touch the others.
+    fn record_start(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        ready: &ReadyCall,
+        now: i64,
+    ) -> Result<std::result::Result<Option<Value>, Mapped>> {
+        let id = &self.run.run_id;
+        let row = CallRow::of(&ready.call);
+        let mut priced = None;
+        if ready.classify_cost {
+            let mut input = ready.input.clone();
+            if let Err(error) = crate::classify_cost::reserve(
+                tx,
+                "program",
+                id,
+                row.position,
+                None,
+                now,
+                self.start.limits.model_cost_usd,
+                None,
+                &mut input,
+            )? {
+                let mut mapped = map_answer(Err(error));
+                // The store keeps `error` for calls that were sent.
+                mapped.outcome = Outcome::Refused;
+                let start = CallStart::Settled {
+                    outcome: mapped.outcome,
+                    code: mapped.code.as_deref(),
+                };
+                store::insert_call(tx, id, row.position, &row.tool, row.input_bytes, start)?;
+                return Ok(Err(mapped));
+            }
+            priced = Some(input);
+        }
+        let target = ready.route.is_some().then_some(ready.module.as_str());
+        if !store::start_call(
+            tx,
+            id,
+            row.position,
+            &row.tool,
+            row.input_bytes,
+            now,
+            target,
+        )? {
+            return Err(CoreError::Invalid(
+                "the run ended before its call could start".into(),
+            ));
+        }
+        Ok(Ok(priced))
+    }
+
+    /// Sends a call whose start is committed, on a thread of its own.
+    fn send(&mut self, ready: ReadyCall, priced: Option<Value>) -> std::io::Result<()> {
+        let ReadyCall {
+            call,
+            module,
+            op,
+            input,
+            route: tool_route,
+            preset,
+            classify_cost: _,
+        } = ready;
+        let input = priced.unwrap_or(input);
         let key = store::call_key(&self.run.run_id, call.position);
         let route = self.key();
         let transport = self.shared.transport.clone();
@@ -2546,7 +2629,7 @@ impl Driver {
                 subc_protocol::BindIdentity::new("basal", format!("basal:flow:{}", self.key()))
             }),
             preset,
-            routed,
+            routed: tool_route.is_some(),
             // The ck-basal process supervises the separate ck-basal-worker and
             // enforces 30 minutes of wall time, excluding person waits. A person
             // wait means the worker is blocked and every in-flight provider call
@@ -2563,13 +2646,11 @@ impl Driver {
         };
         let events = self.event_tx.clone();
         #[cfg(test)]
-        let before_entry = self.shared.before_entry.lock().unwrap().clone();
-        self.in_flight += 1;
-        self.flight_positions.insert(call.position);
+        let before_send = self.shared.before_send.lock().unwrap().clone();
         self.shared.custody.register(
             &module,
             held::Target {
-                run: id.clone(),
+                run: self.run.run_id.clone(),
                 scope: self.custody_scope(),
                 call: call.clone(),
                 events: events.clone(),
@@ -2585,50 +2666,35 @@ impl Driver {
                 route: tool_route,
             },
         );
-
-        if let Err(error) = thread::Builder::new()
+        thread::Builder::new()
             .name(format!("{route}:tool"))
             .spawn(move || {
-                // Record the permission to send on this dispatch thread, rather
-                // than when the supervisor schedules it. Cancellation settles rows
-                // without that permission as cancelled; the conditional write then
-                // prevents a thread scheduled too late from invoking the provider.
-                let prepared = entry.write(&store, &clock, |tx, now| {
-                    store::prepare_queued(tx, &id, call.position, now, routed.then_some(&module))
-                });
-                let result = match prepared {
-                    Ok(true) => {
-                        #[cfg(test)]
-                        if let Some(hook) = before_entry {
-                            hook();
-                        }
-                        let entered = entry.write(&store, &clock, |tx, now| {
-                            store::enter_call(tx, &id, call.position, now)
-                        });
-                        match entered {
-                            Ok(true) => {
-                                // A blocked provider must not keep the module's
-                                // SQLite writer lease alive after shutdown.
-                                drop(store);
-                                transport.tool_for_run(&route, &module, &op, input, &key, &options)
-                            }
-                            Ok(false) => return,
-                            Err(error) => Err(WireError::NeverSent(error.to_string())),
-                        }
-                    }
-                    Ok(false) => return,
-                    Err(error) => Err(WireError::NeverSent(error.to_string())),
-                };
+                #[cfg(test)]
+                if let Some(hook) = before_send {
+                    hook();
+                }
+                let result = transport.tool_for_run(&route, &module, &op, input, &key, &options);
                 let _ = events.send(Event::Answer(Answer {
                     call,
                     result,
                     from_tool: false,
                 }));
             })
-        {
-            return self.end(failed("worker_lost", error.to_string()));
-        }
-        Ok(())
+            .map(|_| ())
+    }
+
+    /// Notes that a call with a committed start was not sent after all,
+    /// because no thread could be started for it.
+    fn not_sent_after_start(&mut self, position: u64) {
+        self.tool_calls.remove(&position);
+        let code = Some("tool_unavailable".to_owned());
+        self.unsaved.call(UnsavedCall::Settled {
+            position,
+            outcome: Outcome::ToolUnavailable,
+            code: code.clone(),
+            at: self.shared.clock.now_ms(),
+            cost: Some((None, code)),
+        });
     }
 
     fn drain(&mut self) -> Result<()> {
@@ -2638,7 +2704,8 @@ impl Driver {
             }
             let call = self.queue.pop_front().unwrap();
             self.queued_bytes -= call.args.as_str().len();
-            self.dispatch(call, true, None)?;
+            self.placing = Some(CallRow::of(&call));
+            self.dispatch(call, None)?;
         }
         Ok(())
     }
@@ -2718,11 +2785,31 @@ impl Driver {
 
     /// Takes away the run's permission to send, and its part in custody.
     fn revoke(&mut self) {
-        *self.entry.0.lock().unwrap() = None;
+        self.entry.0 = None;
         self.shared.custody.end(&self.run.run_id);
         self.shared.holds.lock().unwrap().remove(&self.run.run_id);
         self.account_time();
         self.stopping = true;
+    }
+
+    /// Notes every call that still waits in memory as cancelled, except those
+    /// that wait for a provider. None of them was sent.
+    fn cancel_unsent(&mut self) {
+        let ready = std::mem::take(&mut self.ready);
+        self.ready_since = None;
+        let rows = self
+            .placing
+            .take()
+            .into_iter()
+            .chain(ready.iter().map(|ready| CallRow::of(&ready.call)))
+            .chain(self.queue.drain(..).map(|call| CallRow::of(&call)));
+        for row in rows {
+            self.unsaved.call(UnsavedCall::Unsent {
+                row,
+                outcome: Outcome::Cancelled,
+                code: None,
+            });
+        }
     }
 
     /// Ends the run because basal is stopping. The worker dies and the end is
@@ -2731,7 +2818,14 @@ impl Driver {
     /// last, or from the next start if the connection is gone.
     fn end_for_restart(&mut self) -> Result<()> {
         self.revoke();
-        self.provider_waits.clear();
+        self.cancel_unsent();
+        for wait in std::mem::take(&mut self.provider_waits).into_values() {
+            self.unsaved.call(UnsavedCall::Unsent {
+                row: CallRow::of(&wait.call),
+                outcome: Outcome::Cancelled,
+                code: None,
+            });
+        }
         self.parent_owned_kill = true;
         if let Some(worker) = self.worker.as_deref_mut() {
             worker.kill();
@@ -2756,29 +2850,30 @@ impl Driver {
     fn end(&mut self, terminal: Terminal) -> Result<()> {
         let mut terminal = self.completion.take().unwrap_or(terminal);
         self.revoke();
-        if terminal.status == Status::BudgetExhausted(Budget::Wall) {
-            for wait in self.provider_waits.values() {
-                self.unsaved.call(UnsavedCall::Settled {
-                    position: wait.call.position,
-                    outcome: Outcome::ToolUnavailable,
-                    code: Some("tool_unavailable".into()),
-                    at: self.shared.clock.now_ms(),
-                    cost: None,
+        self.cancel_unsent();
+        let timed_out = terminal.status == Status::BudgetExhausted(Budget::Wall);
+        for wait in std::mem::take(&mut self.provider_waits).into_values() {
+            let row = CallRow::of(&wait.call);
+            if !timed_out {
+                self.unsaved.call(UnsavedCall::Unsent {
+                    row,
+                    outcome: Outcome::Cancelled,
+                    code: None,
                 });
-                if let Some(error) = terminal.error.as_mut() {
-                    let CallKind::Tool { name } = &wait.call.kind else {
-                        unreachable!()
-                    };
-                    error.message.push_str(&format!(
-                        "; {name} (call {}) was not sent while waiting for {} to reconnect",
-                        self.tool_numbers[&wait.call.position], wait.provider,
-                    ));
-                }
+                continue;
             }
+            if let Some(error) = terminal.error.as_mut() {
+                error.message.push_str(&format!(
+                    "; {} (call {}) was not sent while waiting for {} to reconnect",
+                    row.tool, self.tool_numbers[&row.position], wait.provider,
+                ));
+            }
+            self.unsaved.call(UnsavedCall::Unsent {
+                row,
+                outcome: Outcome::ToolUnavailable,
+                code: Some("tool_unavailable".into()),
+            });
         }
-        // No provider thread exists for these calls. Other terminal paths let
-        // terminate settle their queued rows as cancelled, never as sent.
-        self.provider_waits.clear();
         self.parent_owned_kill = true;
         terminal.output = self.run.output.clone();
         terminal.warnings = self.run.warnings.clone();

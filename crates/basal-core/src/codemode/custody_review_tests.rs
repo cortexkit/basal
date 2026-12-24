@@ -394,8 +394,7 @@ fn mark_held_accounts_the_previous_person_interval_before_changing_state() {
         events,
         receiver,
     );
-    driver.in_flight = 1;
-    driver.flight_positions.insert(0);
+    held_updates::in_flight(&mut driver);
     driver.blocked = true;
     driver.mark_held(0, true).unwrap();
     f.clock.set(1_100);

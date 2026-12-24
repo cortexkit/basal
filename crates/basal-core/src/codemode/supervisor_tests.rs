@@ -769,13 +769,6 @@ impl Fixture {
             thread::yield_now();
         }
     }
-    fn wait_calls(&self, count: usize) {
-        let until = Instant::now() + TIMEOUT;
-        while self.calls().len() < count {
-            assert!(Instant::now() < until, "calls did not reach {count}");
-            thread::yield_now();
-        }
-    }
     fn assert_order(&self) {
         let until = Instant::now() + TIMEOUT;
         while !self.supervisor.0.active.lock().unwrap().is_empty() {
@@ -1028,11 +1021,7 @@ fn provider_restart_catalog_notice_resumes_once() {
     f.host.notes_present.store(false, Ordering::SeqCst);
     f.issue(0, "returning", json!(null));
     f.console_handshake("waiting for provider");
-    let calls = f.calls();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].outcome, Outcome::Pending, "{calls:?}");
-    assert_eq!(calls[0].intent_at, None);
-    assert_eq!(calls[0].entered_at, None);
+    assert!(f.calls().is_empty(), "a waiting call has no row");
     assert!(f.parent.try_recv().is_err());
     assert!(f.attempts.try_recv().is_err());
     f.catalog.set_op(
@@ -1072,7 +1061,7 @@ impl Fixture {
         self.host.notes_present.store(false, Ordering::SeqCst);
         self.issue(0, "read", json!(null));
         self.console_handshake("waiting for provider");
-        assert_eq!(self.calls()[0].outcome, Outcome::Pending);
+        assert!(self.calls().is_empty(), "a waiting call has no row");
         assert!(self.attempts.try_recv().is_err());
     }
 
@@ -1227,7 +1216,7 @@ fn provider_restart_unreadable_catalog_holds_then_recovers() {
     f.host.catalog_error.store(true, Ordering::SeqCst);
     f.issue(0, "read", json!(null));
     f.console_handshake("catalog unavailable");
-    f.assert_never_sent(0, Outcome::Pending);
+    assert!(f.calls().is_empty(), "a waiting call has no row");
     assert!(f.parent.try_recv().is_err());
     f.clock.advance(5_000);
     f.console_handshake("catalog still unavailable");
@@ -1251,12 +1240,13 @@ fn provider_restart_queued_call_rechecks_and_holds_at_dispatch() {
         sent.push(f.attempt());
     }
     f.issue(8, "read", json!(null));
-    f.wait_calls(9);
+    f.console_handshake("queued");
+    assert_eq!(f.calls().len(), 8, "a waiting call has no row");
     f.host.notes_present.store(false, Ordering::SeqCst);
     sent.pop().unwrap().reply.send(Ok(json!(true))).unwrap();
     f.delivery();
     f.console_handshake("queue held at dispatch");
-    f.assert_never_sent(8, Outcome::Pending);
+    assert_eq!(f.calls().len(), 8, "a waiting call has no row");
     assert!(f.attempts.try_recv().is_err());
     f.host.notes_present.store(true, Ordering::SeqCst);
     f.catalog_notice();
@@ -1288,7 +1278,7 @@ fn provider_restart_holds_occupy_all_in_flight_slots() {
         sent.push(f.attempt());
     }
     assert!(f.attempts.try_recv().is_err());
-    f.assert_never_sent(8, Outcome::Pending);
+    assert_eq!(f.calls().len(), 8, "a waiting call has no row");
     sent.pop().unwrap().reply.send(Ok(json!(true))).unwrap();
     f.delivery();
     f.attempt().reply.send(Ok(json!(true))).unwrap();
@@ -1353,7 +1343,7 @@ fn per_call_checks_are_ordered_and_never_write_intent_before_readiness() {
     }
     f.issue(2, "shell", json!(null));
     f.console_handshake("catalog read failed");
-    f.assert_never_sent(2, Outcome::Pending);
+    assert_eq!(f.calls().len(), 2, "a waiting call has no row");
     assert!(
         f.host
             .events
@@ -1749,13 +1739,13 @@ fn eight_in_flight_queue_fifo_and_completion_drains_unawaited_calls() {
     for n in 8..11 {
         f.issue(n, "read", json!(n));
     }
-    f.wait_calls(11);
+    f.console_handshake("queued");
+    assert_eq!(f.calls().len(), 8, "a waiting call has no row");
     assert_eq!(
         f.supervisor.result("r").unwrap().unwrap()["status"],
         "running"
     );
     assert!(f.attempts.try_recv().is_err());
-    assert!(f.calls()[8..].iter().all(|c| c.intent_at.is_none()));
     f.finish("7");
     for n in 8..11 {
         held.pop().unwrap().reply.send(Ok(json!(true))).unwrap();
@@ -1789,14 +1779,17 @@ fn queue_byte_cap_is_inclusive_and_overflow_has_no_row_or_intent() {
     for n in 8..12 {
         f.issue(n, "read", input.clone());
     }
-    f.wait_calls(12);
+    f.console_handshake("queued");
     f.issue(12, "read", json!(0));
     rejection(f.delivery(), "read", "refused", "queue_full");
-    assert_eq!(f.calls().len(), 12);
-    assert!(f.calls()[8..].iter().all(|c| c.intent_at.is_none()));
+    assert_eq!(f.calls().len(), 8);
     assert!(f.attempts.try_recv().is_err());
     let result = f.supervisor.cancel("r").unwrap().unwrap();
     assert_eq!(result["status"], "cancelled");
+    assert_eq!(f.calls().len(), 12);
+    for position in 8..12 {
+        f.assert_never_sent(position, Outcome::Cancelled);
+    }
     drop(held);
 }
 
@@ -2014,7 +2007,8 @@ fn cancel_settles_sent_and_queued_calls_never_sends_queue_or_records_late_answer
         held.push(f.attempt());
     }
     f.issue(8, "read", json!(8));
-    f.wait_calls(9);
+    f.console_handshake("queued");
+    assert_eq!(f.calls().len(), 8, "a waiting call has no row");
     f.clock.advance(19);
     let result = f.supervisor.cancel("r").unwrap().unwrap();
     assert_eq!(result["status"], "cancelled");
@@ -2590,17 +2584,14 @@ fn script_error_lists_the_three_most_recent_delivered_tools() {
 }
 
 #[test]
-fn intent_to_entry_delay_is_not_provider_time_and_unentered_intents_have_no_duration() {
+fn a_call_is_entered_with_its_intent_and_old_unentered_intents_have_no_duration() {
     let f = Fixture::new();
     f.standard();
-    let clock = f.clock.clone();
-    *f.supervisor.0.before_entry.lock().unwrap() = Some(Arc::new(move || {
-        clock.advance(41);
-    }));
+    f.clock.set(141);
     f.issue(0, "read", json!(null));
     let sent = f.attempt();
     let call = &f.calls()[0];
-    assert_eq!(call.intent_at, Some(100));
+    assert_eq!(call.intent_at, Some(141));
     assert_eq!(call.entered_at, Some(141));
     assert_eq!(call.duration_ms, None);
     f.clock.advance(23);
@@ -2609,18 +2600,15 @@ fn intent_to_entry_delay_is_not_provider_time_and_unentered_intents_have_no_dura
     assert_eq!(f.calls()[0].duration_ms, Some(23));
     f.finish("1");
     assert_eq!(f.terminal()["duration_ms"], 64);
+    // Older builds stored the intent first, so one of their crashes can leave
+    // a call that was never entered.
     let f = Fixture::new();
     f.host
         .store
         .write(|tx| {
             store::insert_run(tx, &new_run("r"), None)?;
-            store::insert_call(tx, "r", 0, "read", 4, CallStart::Prepared { at: 100 })?;
-            assert!(store::enter_call(tx, "r", 0, 130)?);
-            assert!(!store::enter_call(tx, "r", 0, 131)?);
+            store::insert_call(tx, "r", 0, "read", 4, CallStart::Intent { at: 130 })?;
             store::insert_call(tx, "r", 1, "read", 4, CallStart::Prepared { at: 100 })?;
-            store::insert_call(tx, "r", 2, "read", 4, CallStart::Queued)?;
-            assert!(store::prepare_queued(tx, "r", 2, 120, None)?);
-            assert!(!store::prepare_queued(tx, "r", 2, 121, None)?);
             Ok(())
         })
         .unwrap();
@@ -2629,15 +2617,6 @@ fn intent_to_entry_delay_is_not_provider_time_and_unentered_intents_have_no_dura
     assert_eq!(f.calls()[0].duration_ms, Some(30));
     assert_eq!(f.calls()[1].outcome, Outcome::OutcomeUnknown);
     assert_eq!(f.calls()[1].duration_ms, None);
-    assert_eq!(f.calls()[2].duration_ms, None);
-    f.host
-        .store
-        .write(|tx| {
-            assert!(!store::enter_call(tx, "r", 1, 170)?);
-            assert!(!store::prepare_queued(tx, "r", 1, 170, None)?);
-            Ok(())
-        })
-        .unwrap();
 }
 
 #[test]
@@ -2855,7 +2834,8 @@ fn queued_readiness_refusal_has_no_intent_and_wall_expiring_during_readiness_nev
         held.push(f.attempt());
     }
     f.issue(8, "read", json!(8));
-    f.wait_calls(9);
+    f.console_handshake("queued");
+    assert_eq!(f.calls().len(), 8, "a waiting call has no row");
     *f.host.readiness.lock().unwrap() = Some(FlowRefusal::new(
         RefusalReason::NoFlowScope,
         "notes",
@@ -4514,48 +4494,24 @@ fn late_final_counts_person_time_only_through_provider_settlement() {
     assert_eq!(result["calls"][0]["waited_on_person"], true);
 }
 
+/// Waiting for the store's writer can take longer than the run has left.
 #[test]
-fn tool_entry_rechecks_wall_after_preparing_intent() {
+fn a_deadline_that_passes_before_the_starts_are_written_keeps_them_unsent() {
     let f = Fixture::new();
-    let (prepared, at_entry) = mpsc::channel();
-    let (enter, may_enter) = mpsc::channel();
-    let may_enter = Mutex::new(may_enter);
-    *f.supervisor.0.before_entry.lock().unwrap() = Some(Arc::new(move || {
-        prepared.send(()).unwrap();
-        let _ = may_enter.lock().unwrap().recv_timeout(TIMEOUT);
-    }));
-    let (parking, parked) = mpsc::channel();
-    let (resume, may_resume) = mpsc::channel();
-    let may_resume = Mutex::new(may_resume);
-    let shared = Arc::downgrade(&f.supervisor.0);
-    *f.supervisor.0.before_wait.lock().unwrap() = Some(Arc::new(move |_| {
-        let starts = &shared.upgrade().unwrap().dispatch_starts;
-        if *starts.pending.lock().unwrap() != 0 {
-            parking.send(()).unwrap();
-            let _ = may_resume.lock().unwrap().recv_timeout(TIMEOUT);
-        }
-    }));
+    f.save_only_when_needed();
     f.standard();
-    f.issue(0, "read", json!(null));
-    at_entry.recv_timeout(TIMEOUT).unwrap();
-    parked.recv_timeout(TIMEOUT).unwrap();
-    f.clock.set(10_000);
-    enter.send(()).unwrap();
-    let starts = &f.supervisor.0.dispatch_starts;
-    let (pending, _) = starts
-        .changed
-        .wait_timeout_while(starts.pending.lock().unwrap(), TIMEOUT, |n| *n != 0)
-        .unwrap();
-    assert_eq!(*pending, 0, "the provider-entry decision did not finish");
-    drop(pending);
-    let call = f.stored_calls().remove(0);
-    resume.send(()).unwrap();
+    f.issue(0, "read", json!(0));
+    f.attempt().reply.send(Ok(json!(1))).unwrap();
+    f.delivery();
+    let clock = f.clock.clone();
+    *f.supervisor.0.before_save.lock().unwrap() = Some(Arc::new(move || clock.set(10_000)));
+    f.issue(1, "read", json!(1));
+    f.issue(2, "read", json!(2));
     assert_eq!(f.terminal()["status"], "budget_exhausted:wall");
-    assert!(
-        call.entered_at.is_none(),
-        "provider entry was recorded after the deadline"
-    );
-    assert_eq!(f.calls()[0].outcome, Outcome::Cancelled);
+    assert_eq!(f.calls()[0].outcome, Outcome::Ok);
+    f.assert_never_sent(1, Outcome::Cancelled);
+    f.assert_never_sent(2, Outcome::Cancelled);
+    assert!(f.attempts.try_recv().is_err());
 }
 
 #[test]
@@ -4638,4 +4594,163 @@ fn a_dynamic_providers_undeclared_tool_stays_callable() {
         super::live_declaration(&dynamic, "absent", "linear_whoami"),
         None
     );
+}
+
+impl Fixture {
+    /// Counts the transactions of `steps`. Only the program's own steps cause
+    /// any: both timers are off.
+    fn writes_of(&self, steps: impl FnOnce()) -> u64 {
+        let before = self.host.store.write_transactions_for_test();
+        steps();
+        self.host.store.write_transactions_for_test() - before
+    }
+
+    /// Reports that the program waits for `awaiting`, and for nothing else.
+    fn blocked(&self, awaiting: &[u64]) {
+        self.worker
+            .send(WorkerMessage::Blocked {
+                awaiting: awaiting.to_vec(),
+            })
+            .unwrap();
+    }
+
+    fn only_the_programs_steps_write(&self) {
+        self.save_only_when_needed();
+        *self.supervisor.0.start_delay.lock().unwrap() = Some(Duration::from_secs(3_600));
+    }
+}
+
+/// What a program costs besides its calls: its last answers, output, status
+/// and value.
+const END_WRITES: u64 = 3;
+
+#[test]
+fn ten_calls_in_a_row_make_one_commit_each() {
+    let f = Fixture::new();
+    f.only_the_programs_steps_write();
+    f.standard();
+    let writes = f.writes_of(|| {
+        for n in 0..10 {
+            f.worker
+                .send(WorkerMessage::Console {
+                    line: format!("{n}\n"),
+                })
+                .unwrap();
+            f.issue(n, "read", json!(n));
+            f.blocked(&[n]);
+            f.attempt().reply.send(Ok(json!(n))).unwrap();
+            assert_eq!(f.delivery().position, n);
+        }
+        f.finish("null");
+        assert_eq!(f.terminal()["status"], "completed");
+    });
+    assert!(writes <= 10 + END_WRITES, "{writes} commits");
+    assert!(f.calls().iter().all(|call| call.outcome == Outcome::Ok));
+}
+
+#[test]
+fn ten_calls_together_make_two_commits() {
+    let f = Fixture::new();
+    f.only_the_programs_steps_write();
+    f.standard();
+    let writes = f.writes_of(|| {
+        for n in 0..10 {
+            f.issue(n, "read", json!(n));
+        }
+        f.blocked(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        let mut held: Vec<_> = (0..8).map(|_| f.attempt()).collect();
+        for sent in held.drain(..2) {
+            sent.reply.send(Ok(json!(true))).unwrap();
+            f.delivery();
+        }
+        assert!(f.attempts.try_recv().is_err(), "sent before its commit");
+        f.blocked(&[2, 3, 4, 5, 6, 7, 8, 9]);
+        held.extend([f.attempt(), f.attempt()]);
+        for sent in held {
+            sent.reply.send(Ok(json!(true))).unwrap();
+            f.delivery();
+            f.blocked(&[]);
+        }
+        f.finish("null");
+        assert_eq!(f.terminal()["status"], "completed");
+    });
+    assert!(writes <= 2 + END_WRITES, "{writes} commits");
+    assert_eq!(f.calls().len(), 10);
+    assert!(f.calls().iter().all(|call| call.outcome == Outcome::Ok));
+}
+
+#[test]
+fn calls_start_when_eight_are_ready_even_if_the_program_goes_on() {
+    let f = Fixture::new();
+    f.only_the_programs_steps_write();
+    f.standard();
+    for n in 0..7 {
+        f.issue(n, "read", json!(n));
+    }
+    // A sleep that is over at once shows that the driver is past the calls.
+    f.sleep(7, "0");
+    assert_eq!(f.delivery().position, 7);
+    assert!(f.attempts.try_recv().is_err());
+    assert!(f.stored_calls().is_empty());
+    f.issue(8, "read", json!(8));
+    for _ in 0..8 {
+        f.attempt();
+    }
+    assert_eq!(f.stored_calls().len(), 8);
+}
+
+#[test]
+fn a_call_starts_soon_although_the_program_goes_on_computing() {
+    let f = Fixture::new();
+    f.save_only_when_needed();
+    f.standard();
+    f.issue(0, "read", json!(null));
+    // No other frame follows, so only the driver's own timer can start it.
+    f.attempt().reply.send(Ok(json!(1))).unwrap();
+    assert_eq!(f.delivery().settlement, Settlement::Fulfilled);
+}
+
+#[test]
+fn a_run_that_ends_while_starts_wait_sends_none_and_stores_them_as_cancelled() {
+    for ending in ["cancel", "restart", "failure", "wall"] {
+        let f = Fixture::new();
+        f.only_the_programs_steps_write();
+        f.standard();
+        f.issue(0, "read", json!(0));
+        f.issue(1, "read", json!(1));
+        f.sleep(2, "0");
+        assert_eq!(f.delivery().position, 2);
+        match ending {
+            "cancel" => drop(f.supervisor.cancel("r").unwrap()),
+            "restart" => f.supervisor.stop_for_restart(),
+            "wall" => f.clock.set(10_000),
+            _ => f
+                .worker
+                .send(WorkerMessage::Finished {
+                    activation_id: 1,
+                    result: ActivationResult::Failed(Failure::Script {
+                        message: "Error: no".into(),
+                    }),
+                })
+                .unwrap(),
+        }
+        let result = f.terminal();
+        assert_eq!(result["call_count"], 2, "{ending}");
+        f.assert_never_sent(0, Outcome::Cancelled);
+        f.assert_never_sent(1, Outcome::Cancelled);
+        assert!(f.attempts.try_recv().is_err(), "{ending} sent a call");
+    }
+}
+
+#[test]
+fn a_finished_program_still_sends_the_calls_it_did_not_wait_for() {
+    let f = Fixture::new();
+    f.only_the_programs_steps_write();
+    f.standard();
+    f.issue(0, "read", json!(0));
+    f.finish("7");
+    f.attempt().reply.send(Ok(json!(1))).unwrap();
+    let result = f.terminal();
+    assert_eq!(result["status"], "completed");
+    assert_eq!(result["calls"][0]["outcome"], "ok");
 }

@@ -220,8 +220,8 @@ fn crash_child() {
         };
         std::process::exit(CRASH_EXIT);
     }
-    if seam == "intent" {
-        *f.supervisor.0.before_entry.lock().unwrap() =
+    if seam == "started" {
+        *f.supervisor.0.before_send.lock().unwrap() =
             Some(Arc::new(|| std::process::exit(CRASH_EXIT)));
     }
     if seam == "answer" {
@@ -251,8 +251,8 @@ fn crash_child() {
             thread::yield_now();
         }
         f.issue(8, "read", json!({}));
-        f.wait_calls(9);
-        assert_eq!(f.calls()[8].intent_at, None);
+        // The driver has taken the ninth call once this line is stored.
+        f.console_handshake("queued");
         std::process::exit(CRASH_EXIT);
     }
     f.issue(0, "read", json!({"query":"one"}));
@@ -308,7 +308,7 @@ fn restart_case(seam: &str, sends: usize, outcomes: &[&str]) {
         assert_eq!(run.status, Status::Running);
         let calls = store.read(|c| store::calls(c, "r")).unwrap();
         assert_eq!(calls.len(), outcomes.len());
-        for (index, call) in calls.iter().enumerate() {
+        for call in &calls {
             assert_eq!(
                 call.outcome,
                 if seam == "recorded" {
@@ -317,11 +317,8 @@ fn restart_case(seam: &str, sends: usize, outcomes: &[&str]) {
                     Outcome::Pending
                 }
             );
-            assert_eq!(call.intent_at.is_some(), !(seam == "queued" && index == 8));
-            assert_eq!(
-                call.entered_at.is_some(),
-                seam != "intent" && !(seam == "queued" && index == 8)
-            );
+            assert!(call.intent_at.is_some());
+            assert_eq!(call.entered_at, call.intent_at);
         }
     }
     let f = Fixture::at_with_provider(
@@ -344,10 +341,7 @@ fn restart_case(seam: &str, sends: usize, outcomes: &[&str]) {
         } else {
             assert!(call.get("code").is_none());
         }
-        assert_eq!(
-            call.get("duration_ms").is_some(),
-            seam != "intent" && *outcome != "cancelled"
-        );
+        assert!(call.get("duration_ms").is_some());
     }
     assert_eq!(
         f.host
@@ -388,8 +382,8 @@ fn crash_after_admission_before_spawn_is_interrupted_at_construction() {
     restart_case("before-spawn", 0, &[]);
 }
 #[test]
-fn crash_after_intent_is_unknown_and_never_sent_on_restart() {
-    restart_case("intent", 0, &["outcome_unknown"]);
+fn crash_after_start_before_send_is_unknown_and_never_sent_on_restart() {
+    restart_case("started", 0, &["outcome_unknown"]);
 }
 #[test]
 fn crash_after_query_send_is_unknown_and_provider_sees_one_attempt() {
@@ -404,22 +398,8 @@ fn crash_after_delivery_before_record_is_unknown_and_nothing_more_was_sent() {
     restart_case("delivered", 1, &["outcome_unknown"]);
 }
 #[test]
-fn crash_after_queue_commit_cancels_only_the_unsent_call() {
-    restart_case(
-        "queued",
-        8,
-        &[
-            "outcome_unknown",
-            "outcome_unknown",
-            "outcome_unknown",
-            "outcome_unknown",
-            "outcome_unknown",
-            "outcome_unknown",
-            "outcome_unknown",
-            "outcome_unknown",
-            "cancelled",
-        ],
-    );
+fn crash_while_a_call_waits_for_a_slot_leaves_no_trace_of_it() {
+    restart_case("queued", 8, &["outcome_unknown"; 8]);
 }
 #[test]
 fn recorded_ok_survives_process_restart_in_result() {
