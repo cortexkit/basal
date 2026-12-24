@@ -1135,7 +1135,7 @@ pub fn admit_tool(
     }
     on_admitted(fields.description);
     let prepared = (|| -> std::result::Result<Start, Value> {
-        let opened = match run_scope::open(transport, &open) {
+        let (opened, tool_catalogs) = match run_scope::open_with_catalogs(transport, &open) {
             Ok(opened) => opened,
             Err(error) => {
                 if matches!(
@@ -1246,6 +1246,7 @@ pub fn admit_tool(
                 &opened.catalog,
                 opened.preset.as_deref(),
                 &opened.tool_routes,
+                tool_catalogs,
             );
             let list = match list {
                 Ok(list) => list

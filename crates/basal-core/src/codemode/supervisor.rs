@@ -3173,6 +3173,42 @@ fn map_tool_answer(
     tool: Option<&InFlightTool>,
     from_tool: bool,
 ) -> Mapped {
+    let refused = match (&result, tool) {
+        (Err(WireError::RouteRefused { code, .. }), Some(tool)) => {
+            program_refused(code, &tool.provider)
+        }
+        _ => None,
+    };
+    let mut mapped = map_provider_answer(result, tool, from_tool);
+    if let Some(text) = refused {
+        if !mapped.message.is_empty() {
+            mapped.message.push('\n');
+        }
+        mapped.message.push_str(&text);
+    }
+    mapped
+}
+
+/// Says who refused a call because of the program itself. When Basal has the
+/// provider's tool list from the open reply, the provider first sees the
+/// program's scope at the first call, so no earlier warning has named it.
+fn program_refused(code: &str, provider: &str) -> Option<String> {
+    match code {
+        basal_host::run_scope::TARGET_AGENT_RUN_UNSUPPORTED => Some(format!(
+            "{provider} does not accept this program, so the call was not sent."
+        )),
+        "run_parent_unavailable" => Some(format!(
+            "{provider} did not accept this program, so the call was not sent. Trying again may succeed."
+        )),
+        _ => None,
+    }
+}
+
+fn map_provider_answer(
+    result: std::result::Result<Value, WireError>,
+    tool: Option<&InFlightTool>,
+    from_tool: bool,
+) -> Mapped {
     let remote = tool.is_some_and(|tool| is_remote(&tool.provider));
     let own_scope = !from_tool && !remote;
     let Some(route) = tool.and_then(|tool| tool.route.as_ref()) else {

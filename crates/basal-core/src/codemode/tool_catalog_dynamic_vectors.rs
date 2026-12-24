@@ -210,6 +210,7 @@ fn admit(reply: &Value, names: &[&str], dynamic: bool) -> (ResolvedCatalog, Cata
         &entries(names),
         None,
         &std::collections::BTreeMap::new(),
+        run_scope::ToolCatalogs::default(),
     )
     .expect("the catalog resolves");
     let calls = replay.calls.lock().unwrap().clone();

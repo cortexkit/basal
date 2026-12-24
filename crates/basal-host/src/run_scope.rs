@@ -115,8 +115,74 @@ pub struct Closed {
     pub already_closed: bool,
 }
 
+/// The optional member of an open reply with the tool lists of its catalog's
+/// modules.
+const TOOL_CATALOGS: &str = "tool_catalogs";
+
+/// The `tool.catalog` answers that core sent along with an open reply, still
+/// undecoded. They save Basal its own reads and nothing depends on them: a
+/// module that is missing here, or whose entry is not usable, is read as if
+/// core had sent nothing.
+///
+/// They are kept apart from `Opened`, which is stored with every run, because
+/// they are far larger than the rest of the reply.
+#[derive(Debug, Default)]
+pub struct ToolCatalogs(BTreeMap<String, Value>);
+
+impl ToolCatalogs {
+    fn take_from(reply: &mut Value) -> Self {
+        let member = reply
+            .as_object_mut()
+            .and_then(|reply| reply.remove(TOOL_CATALOGS));
+        match member {
+            Some(Value::Object(modules)) => Self(modules.into_iter().collect()),
+            _ => Self::default(),
+        }
+    }
+
+    /// `module`'s answer, if it says everything that Basal's own read for a
+    /// run with `preset` would.
+    fn take_answer(&mut self, module: &str, preset: Option<&str>) -> Option<IndexedAnswer> {
+        let mut entry = self.0.remove(module)?;
+        let entry = entry.as_object_mut()?;
+        let answer: CatalogAnswer = serde_json::from_value(entry.remove("answer")?).ok()?;
+        let serves_preset = match entry.get("preset") {
+            // Core names the preset it asked with only if the module serves it.
+            // The answer to such a request never lists presets. A preset other
+            // than the run's says nothing about the run's.
+            Some(asked) => {
+                if preset.is_none() || asked.as_str() != preset {
+                    return None;
+                }
+                true
+            }
+            // Without `preset`, core asked for none. Such an answer leaves out
+            // `presets` exactly when the module serves none, so a missing list
+            // is a complete answer and needs no read.
+            None => preset.is_some_and(|preset| provider_serves_preset(&answer, preset)),
+        };
+        // Basal's own read would go on to the preset's list here.
+        if answer.tools.is_empty() && serves_preset {
+            return None;
+        }
+        let answer = IndexedAnswer::new(answer, serves_preset);
+        answer.invalid.is_none().then_some(answer)
+    }
+}
+
 pub fn open(transport: &dyn Transport, request: &Open) -> Result<Opened, WireError> {
-    let opened: Opened = call(transport, "codemode.run_scope.open", request)?;
+    open_with_catalogs(transport, request).map(|(opened, _)| opened)
+}
+
+/// `open`, with the tool lists core sent along for this start.
+pub fn open_with_catalogs(
+    transport: &dyn Transport,
+    request: &Open,
+) -> Result<(Opened, ToolCatalogs), WireError> {
+    let mut reply: Value = call(transport, "codemode.run_scope.open", request)?;
+    let catalogs = ToolCatalogs::take_from(&mut reply);
+    let opened: Opened =
+        serde_json::from_value(reply).map_err(|e| WireError::Unreadable(e.to_string()))?;
     if !opened.tool_routes.is_empty() {
         if request.agent_id.is_none() {
             return Err(WireError::Unreadable(
@@ -131,7 +197,7 @@ pub fn open(transport: &dyn Transport, request: &Open) -> Result<Opened, WireErr
             }
         }
     }
-    Ok(opened)
+    Ok((opened, catalogs))
 }
 
 pub fn close(transport: &dyn Transport, request: &Close) -> Result<Closed, WireError> {
@@ -346,6 +412,7 @@ pub fn provider_serves_preset(answer: &CatalogAnswer, preset: &str) -> bool {
 }
 
 /// Provider metadata indexed and checked once for the whole admission.
+#[derive(Debug)]
 struct IndexedAnswer {
     answer: CatalogAnswer,
     serves_preset: bool,
@@ -503,15 +570,26 @@ fn modules_to_read<'a>(
     modules
 }
 
-/// Reads the `tool.catalog` answers of `modules` at the same time, each on a
-/// thread of its own, so a slow provider delays the program's start only by
-/// its own time. Every read keeps its own request limits and its own failure.
+/// The `tool.catalog` answers of `modules`: those `given` with the open reply,
+/// and the others read at the same time, each on a thread of its own, so a slow
+/// provider delays the program's start only by its own time. Every read keeps
+/// its own request limits and its own failure.
 fn read_answers(
     transport: &dyn Transport,
     read: &CatalogRead<'_>,
     modules: &[&str],
     preset: Option<&str>,
+    mut given: ToolCatalogs,
 ) -> BTreeMap<String, Result<IndexedAnswer, WireError>> {
+    let mut known = BTreeMap::new();
+    let mut modules = modules.to_vec();
+    modules.retain(|module| match given.take_answer(module, preset) {
+        Some(answer) => {
+            known.insert((*module).to_owned(), Ok(answer));
+            false
+        }
+        None => true,
+    });
     let read_one = |module: &str| {
         read_tool_catalog_on_run(transport, read.scope, read.identity, module, preset)
     };
@@ -526,7 +604,7 @@ fn read_answers(
             .collect();
         started
             .into_iter()
-            .zip(modules)
+            .zip(&modules)
             .map(|(thread, module)| match thread {
                 Ok(thread) => thread
                     .join()
@@ -536,15 +614,12 @@ fn read_answers(
             })
             .collect()
     });
-    modules
-        .iter()
-        .zip(answers)
-        .map(|(module, answer)| {
-            let answer =
-                answer.map(|(answer, serves_preset)| IndexedAnswer::new(answer, serves_preset));
-            ((*module).to_owned(), answer)
-        })
-        .collect()
+    known.extend(modules.iter().zip(answers).map(|(module, answer)| {
+        let answer =
+            answer.map(|(answer, serves_preset)| IndexedAnswer::new(answer, serves_preset));
+        ((*module).to_owned(), answer)
+    }));
+    known
 }
 
 /// The daemon's `target_agent_run_unsupported` refusal of a run-scope bind, if
@@ -630,10 +705,13 @@ pub fn catalog(
         entries,
         preset,
         &BTreeMap::new(),
+        ToolCatalogs::default(),
     )
 }
 
 /// Assemble the run catalog from the request's already decoded daemon list.
+/// `given` holds the answers that came with the open reply. The result is the
+/// same as without them; they only save reads.
 pub fn catalog_from_snapshot(
     transport: &dyn Transport,
     read: &CatalogRead<'_>,
@@ -641,8 +719,15 @@ pub fn catalog_from_snapshot(
     entries: &[CatalogEntry],
     preset: Option<&str>,
     provider_routes: &BTreeMap<String, ToolRoutes>,
+    given: ToolCatalogs,
 ) -> Result<ResolvedCatalog, WireError> {
-    let answers = read_answers(transport, read, &modules_to_read(daemon, entries), preset);
+    let answers = read_answers(
+        transport,
+        read,
+        &modules_to_read(daemon, entries),
+        preset,
+        given,
+    );
     let mut shared_routes = BTreeMap::new();
     // Each usable entry with its provider, so a provider that fails on a later
     // entry can still have its earlier entries removed.
@@ -986,6 +1071,8 @@ mod call_mode_tests {
         holding: Option<&'static str>,
         asked: std::sync::Condvar,
         preset_catalogs: BTreeMap<(String, String), Value>,
+        /// Offers `tool-catalog-removed/v1`.
+        names_removed: Option<&'static str>,
         calls: Mutex<Vec<(String, String, Value)>>,
         identities: Mutex<Vec<BindIdentity>>,
         scopes: Mutex<Vec<ScopeSelector>>,
@@ -1004,6 +1091,7 @@ mod call_mode_tests {
                 holding: None,
                 asked: std::sync::Condvar::new(),
                 preset_catalogs: BTreeMap::new(),
+                names_removed: None,
                 calls: Mutex::new(Vec::new()),
                 identities: Mutex::new(Vec::new()),
                 scopes: Mutex::new(Vec::new()),
@@ -1046,10 +1134,16 @@ mod call_mode_tests {
                 self.wait_for_the_others(module);
             }
             match name {
-                "role.describe" => Ok(
-                    json!({"majors":[{"version":"tool-provider/v1","ops":["role.describe","tool.catalog"],
-                        "stability":"alpha"}],"implementation_version":"1"}),
-                ),
+                "role.describe" => {
+                    let mut describe = json!({"majors":[{"version":"tool-provider/v1",
+                        "ops":["role.describe","tool.catalog"],"stability":"alpha"}],
+                        "implementation_version":"1"});
+                    if self.names_removed == Some(module) {
+                        describe["capabilities"] =
+                            json!([cortexkit_role_tool_provider::CATALOG_REMOVED]);
+                    }
+                    Ok(describe)
+                }
                 "tool.catalog" => {
                     let allowed = [
                         "params",
@@ -1536,6 +1630,245 @@ mod call_mode_tests {
                 "{module} is read once"
             );
         }
+    }
+
+    /// Answers an open with `reply`, and nothing else.
+    struct OpenReply(Value);
+
+    impl Transport for OpenReply {
+        fn catalog(&self) -> Result<Value, WireError> {
+            panic!("an open does not read the daemon catalog")
+        }
+        fn management(&self, module: &str, op: &str, _: Value) -> Result<Value, WireError> {
+            assert_eq!((module, op), (CORE, "codemode.run_scope.open"));
+            Ok(self.0.clone())
+        }
+        fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
+            panic!("an open calls no tool")
+        }
+    }
+
+    fn opened_by(reply: Value) -> (Opened, ToolCatalogs) {
+        let request = Open {
+            agent_id: None,
+            invoking_scope: Scope {
+                reference: "task:1".into(),
+                epoch: 3,
+            },
+            run_id: "run-1".into(),
+            expires_at_ms: 1,
+            outer_call_key: None,
+        };
+        open_with_catalogs(&OpenReply(reply), &request).expect("the reply opens the scope")
+    }
+
+    /// Resolves the catalog of an open reply the way a program's start does.
+    fn resolve_reply(provider: &Provider, daemon: &Value, reply: Value) -> ResolvedCatalog {
+        let (opened, given) = opened_by(reply);
+        let snapshot =
+            crate::catalog_snapshot::CatalogSnapshot::from_value(daemon.clone()).unwrap();
+        let (scope, identity) = (run_selector(), identity());
+        let read = CatalogRead {
+            scope: &scope,
+            identity: &identity,
+        };
+        catalog_from_snapshot(
+            provider,
+            &read,
+            &snapshot,
+            &opened.catalog,
+            opened.preset.as_deref(),
+            &opened.tool_routes,
+            given,
+        )
+        .expect("the catalog resolves")
+    }
+
+    const CATALOG_SUMS: &str =
+        include_str!("../../../test-vectors/codemode-run-scope-catalogs-v1/SHA256SUMS");
+    const HEAD_REPLY: &str =
+        include_str!("../../../test-vectors/codemode-run-scope-catalogs-v1/open-reply-head.json");
+    const WORKER_REPLY: &str =
+        include_str!("../../../test-vectors/codemode-run-scope-catalogs-v1/open-reply-worker.json");
+
+    #[test]
+    fn tool_catalogs_vectors_are_the_pinned_bytes() {
+        use sha2::{Digest, Sha256};
+        assert_eq!(
+            format!("{:x}", Sha256::digest(CATALOG_SUMS)),
+            "1cd6d4439f0a08de97aa69ad9472b76103d9ed6f6691cc8e7a791cbd556ff5d8"
+        );
+        let sums = format!(
+            "{:x}  open-reply-head.json\n{:x}  open-reply-worker.json\n",
+            Sha256::digest(HEAD_REPLY),
+            Sha256::digest(WORKER_REPLY)
+        );
+        assert_eq!(sums, CATALOG_SUMS);
+    }
+
+    /// The recorded reply gives the same tools, notices and presets as
+    /// Basal's own reads of the same modules, and only `plexus`, which the
+    /// member leaves out, is still asked.
+    #[test]
+    fn recorded_tool_catalogs_replace_basals_own_reads() {
+        let reply: Value = serde_json::from_str(HEAD_REPLY).unwrap();
+        let recorded = |module: &str| reply["tool_catalogs"][module]["answer"].clone();
+        // `aft` was asked with a preset. Without one it says that it serves it.
+        let mut aft = recorded("aft");
+        aft["presets"] = json!(["head"]);
+        let provider = || {
+            let mut provider = Provider::answering_each([
+                ("aft", Ok(aft.clone())),
+                ("entorhinal", Ok(recorded("entorhinal"))),
+                ("prefrontal", Ok(recorded("prefrontal"))),
+                (
+                    "plexus",
+                    Ok(answer(vec![tool(
+                        "kestrel_search",
+                        Some(json!(["codemode"])),
+                    )])),
+                ),
+            ]);
+            provider.names_removed = Some("entorhinal");
+            provider
+        };
+        let modules: Vec<_> = [
+            ("aft", vec!["read", "kestrel_count"]),
+            ("entorhinal", vec!["kestrel_find"]),
+            ("plexus", vec!["kestrel_search"]),
+            ("prefrontal", vec!["inbox", "notify"]),
+        ]
+        .iter()
+        .map(|(module, tools)| daemon_with_tools(module, tools)["modules"][0].clone())
+        .collect();
+        let daemon = json!({"modules":modules});
+
+        let given = provider();
+        let resolved = resolve_reply(&given, &daemon, reply.clone());
+        assert_eq!(
+            names(&resolved),
+            [
+                "inbox",
+                "kestrel_count",
+                "kestrel_find",
+                "kestrel_search",
+                "notify",
+                "read"
+            ]
+        );
+        assert!(resolved.gaps.is_empty(), "{:?}", resolved.gaps);
+        assert_eq!(
+            resolved.preset_modules,
+            ["aft", "entorhinal", "prefrontal"].map(String::from).into()
+        );
+        assert_eq!(resolved.removed.len(), 1);
+        assert_eq!(resolved.removed[0].name, "kestrel_sort");
+        for module in ["aft", "entorhinal", "prefrontal"] {
+            assert!(given.calls_to(module).is_empty(), "{module} was read again");
+        }
+        assert_eq!(given.calls_to("plexus"), ["role.describe", "tool.catalog"]);
+
+        let mut without = reply.clone();
+        without.as_object_mut().unwrap().remove(TOOL_CATALOGS);
+        let read = provider();
+        assert_eq!(resolve_reply(&read, &daemon, without), resolved);
+        assert_eq!(read.calls_to("aft"), ["role.describe", "tool.catalog"]);
+    }
+
+    #[test]
+    fn a_recorded_worker_reply_needs_no_read() {
+        let provider = Provider::answering_each([]);
+        let resolved = resolve_reply(
+            &provider,
+            &daemon_with_tools("aft", &["read"]),
+            serde_json::from_str(WORKER_REPLY).unwrap(),
+        );
+        assert_eq!(names(&resolved), ["read"]);
+        assert_eq!(resolved.preset_modules, BTreeSet::from(["aft".to_owned()]));
+        assert!(provider.calls.lock().unwrap().is_empty());
+    }
+
+    /// An open reply for `mock`'s `read` in a run with preset `head`.
+    fn reply_with(tool_catalogs: Value) -> Value {
+        json!({"scope":{"ref":"run:1","epoch":9},"expires_at_ms":1,"preset":"head",
+            "catalog":[{"tool":"mock_read","module":"mock","op":"read"}],
+            "tool_catalogs":tool_catalogs})
+    }
+
+    #[test]
+    fn a_member_that_cannot_stand_for_a_read_is_ignored_and_the_module_read() {
+        let usable = || answer(vec![tool("read", Some(json!(["codemode"])))]);
+        let mut empty = answer(vec![]);
+        empty["presets"] = json!(["head"]);
+        for member in [
+            json!(null),
+            json!([usable()]),
+            json!({}),
+            json!({"other":{"answer":usable()}}),
+            json!({"mock":null}),
+            json!({"mock":{"preset":"head"}}),
+            json!({"mock":{"preset":"head","answer":{"tools":"none"}}}),
+            // Not the run's preset, or none at all.
+            json!({"mock":{"preset":"worker","answer":usable()}}),
+            json!({"mock":{"preset":7,"answer":usable()}}),
+            json!({"mock":{"preset":null,"answer":usable()}}),
+            // Basal's own read would ask again with the preset.
+            json!({"mock":{"answer":empty}}),
+            // Fails the checks every answer has to pass.
+            json!({"mock":{"answer":answer(vec![tool("read", Some(json!(["not-a-mode"])))])}}),
+        ] {
+            let provider = Provider::answering(Ok(answer_listing(&["head"])));
+            let resolved = resolve_reply(
+                &provider,
+                &daemon(&[CALL_MODES_CAPABILITY]),
+                reply_with(member.clone()),
+            );
+            assert_eq!(names(&resolved), ["mock_read"], "{member}");
+            assert!(resolved.gaps.is_empty(), "{member}");
+            assert!(resolved.preset_modules.contains("mock"), "{member}");
+            assert_eq!(
+                provider.calls(),
+                ["role.describe", "tool.catalog"],
+                "{member}"
+            );
+        }
+    }
+
+    /// `presets` is left out of an answer exactly when the module serves none.
+    #[test]
+    fn a_given_answer_without_presets_is_complete_and_its_module_gets_no_preset() {
+        let provider = Provider::answering(Ok(answer_listing(&["head"])));
+        let resolved = resolve_reply(
+            &provider,
+            &daemon(&[CALL_MODES_CAPABILITY]),
+            reply_with(json!({"mock":{"answer":
+                answer(vec![tool("read", Some(json!(["codemode"])))])}})),
+        );
+        assert_eq!(names(&resolved), ["mock_read"]);
+        assert!(resolved.preset_modules.is_empty());
+        assert!(provider.calls().is_empty(), "the module was read");
+    }
+
+    /// Core's list says no more than the provider's own: a module that doesn't
+    /// take part in programs, or a tool that isn't for them, stays out.
+    #[test]
+    fn a_given_answer_does_not_widen_what_a_program_may_call() {
+        let provider = Provider::answering_each([]);
+        let given = |modes: Value| {
+            reply_with(json!({"mock":{"preset":"head","answer":
+                answer(vec![tool("read", Some(modes))])}}))
+        };
+        let classic = resolve_reply(
+            &provider,
+            &daemon(&[CALL_MODES_CAPABILITY]),
+            given(json!(["classic"])),
+        );
+        assert_eq!(gap(&classic).reason, RefusalReason::ModeNotServed);
+        assert!(names(&classic).is_empty());
+        let closed = resolve_reply(&provider, &daemon(&[]), given(json!(["codemode"])));
+        assert_eq!(gap(&closed).reason, RefusalReason::NotOptedIn);
+        assert!(names(&closed).is_empty());
+        assert!(provider.calls.lock().unwrap().is_empty());
     }
 
     #[test]
