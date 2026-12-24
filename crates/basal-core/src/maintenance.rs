@@ -15,12 +15,14 @@ impl Runtime {
     /// including it here would spin while all activation slots are occupied.
     pub fn next_wake_at(&self, pool_next: Option<i64>) -> Result<Option<i64>> {
         let timers = self.live_run_timers()?;
-        // A failed close is retried by retention, not by that run's stale timers.
+        // A failed close is retried by retention, not by that run's stale
+        // timers. A close in progress wakes the engine when it is done; until
+        // then its passed deadline would keep the engine from ever waiting.
         let timers = || {
             timers
                 .iter()
                 .map(|(_, _, timer)| timer)
-                .filter(|timer| !timer.close_failed)
+                .filter(|timer| !timer.close_failed && !timer.closing)
         };
         let deadline = timers().filter_map(|timer| timer.deadline_at).min();
         let retry = timers()

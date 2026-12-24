@@ -401,10 +401,10 @@ impl Driver {
             .registry
             .get(&terminal.live.run_id)
             .ok_or_else(|| CoreError::NoSuchRun(terminal.live.run_id.clone()))?;
-        self.registry
-            .close(&run, &terminal, self.services.as_ref())?;
-        run.closed_hint(terminal.commit_seq());
-        Ok(())
+        let patience = self.services.close_patience();
+        terminal
+            .close_within(&self.registry, &run, None, self.services.clone(), patience)
+            .map(|_| ())
     }
     /// Admission and recovery register the complete accounting contribution
     /// before exposing a run, including runs that have not been activated yet.
@@ -1349,20 +1349,22 @@ impl Activation {
         }
         self.driver
             .at(&self.live.run_id, Boundary::DriverBeforeClose)?;
-        self.driver.registry.close_owned(
+        let services = &self.driver.services;
+        terminal.close_within(
+            &self.driver.registry,
             &self.run,
-            self.generation,
-            &terminal,
-            self.driver.services.as_ref(),
+            Some(self.generation),
+            services.clone(),
+            services.close_patience(),
         )?;
-        // The run's terminal write has committed; other groups need not wait.
+        // The run's terminal write has committed, or waits for a call that may
+        // take long; other groups need not wait for it.
         drop(
             self.completion
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .take(),
         );
-        self.run.closed_hint(terminal.commit_seq());
         Ok(())
     }
 }

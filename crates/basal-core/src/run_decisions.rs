@@ -549,8 +549,10 @@ impl RecoveredHosts {
             self.budgets_for(id)?,
             effects,
         );
-        self.registry()
-            .close(&run, &terminal, close.driver.as_ref())
+        let patience = close.driver.close_patience();
+        terminal
+            .close_within(self.registry(), &run, None, close.driver, patience)
+            .map(|_| ())
     }
 
     #[allow(clippy::too_many_arguments)]

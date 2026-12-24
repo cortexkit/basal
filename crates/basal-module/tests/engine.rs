@@ -68,6 +68,74 @@ fn activations_are_bounded_across_flows() {
     }
 }
 
+/// A call can hang far past its run's deadline, for example a file read on a
+/// network share that is gone. With room for one activation at a time, the other
+/// flow can run only once the hanging run's activation has ended.
+#[test]
+fn a_hanging_call_holds_up_only_its_own_flow() {
+    let f = fixture(
+        "engine-hanging-call",
+        Options {
+            max_concurrent: 1,
+            ..Options::with_worker()
+        },
+    );
+    let hanging = install_approved(
+        &f,
+        &agent("SYNAPSE"),
+        "await ops.call('mock', 'echo', { gate: 'hang' }); return 1;",
+        &events_manifest("flow-hanging"),
+    );
+    let other = install_approved(
+        &f,
+        &agent("SYNAPSE"),
+        "return 2;",
+        &events_manifest("flow-other"),
+    );
+    let rt = &f.module.rt;
+    let limit = Duration::from_secs(60);
+    let first = admit(&f, &hanging, "h-1");
+    f.module.engine.spawn_loop();
+    let until = std::time::Instant::now() + limit;
+    while rt.calls(&first).expect("calls").is_empty() {
+        assert!(std::time::Instant::now() < until, "the call never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    f.clock
+        .advance(rt.config().limits.default_deadline.as_millis() as i64);
+    let second = admit(&f, &other, "o-1");
+    let after_deadline = rt.wait_for(&second, limit, RunState::is_terminal);
+    let hanging_state = rt.run(&first).expect("run").state;
+    // A third run needs another pass of the loop, while the call still hangs.
+    let third = admit(&f, &other, "o-2");
+    let next_pass = rt.wait_for(&third, limit, RunState::is_terminal);
+    // Open the gate before any assertion, so a failure can still shut down.
+    f.mock.open_gate("hang");
+    assert_eq!(after_deadline, Ok(RunState::Succeeded));
+    assert_eq!(next_pass, Ok(RunState::Succeeded));
+    assert!(!hanging_state.is_terminal(), "{hanging_state:?}");
+
+    assert_eq!(
+        rt.wait_for(&first, limit, RunState::is_terminal),
+        Ok(RunState::Failed)
+    );
+    let run = rt.run(&first).expect("run");
+    assert_eq!(run.error_kind.as_deref(), Some("deadline"));
+    let failed_closes: i64 = rt
+        .store()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM audit WHERE action='run.deadline_close_failed'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("audit");
+    assert_eq!(failed_closes, 0);
+    assert!(f.module.fatal.get().is_none());
+}
+
 /// Cuts the store (a storage failure) when a run's second call commits.
 struct CutAtSecondCall;
 

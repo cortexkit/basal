@@ -211,7 +211,7 @@ impl Runtime {
             };
             let mut busy = false;
             if body["retirement"] == true {
-                // RunStore::close_impl drains all dispatch entrants before its
+                // RunStore::close_until drains all dispatch entrants before its
                 // terminal transaction removes live_runs. No entrant outlives
                 // its live row, and only a live dispatch can use a vault
                 // secret, so a closed run's obligations and decision cards do

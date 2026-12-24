@@ -23,8 +23,9 @@ use std::{
     ops::{Deref, DerefMut},
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 /// Records and replay are owned by the records adapter, not the registry.
@@ -64,9 +65,31 @@ pub trait TerminalBuilder<R>: Send + Sync {
 pub trait CloseDriver: Send + Sync {
     /// Signal, then join or kill the activation worker before returning.
     fn stop_worker(&self, run_id: &str) -> Result<()>;
+    /// [`Self::stop_worker`] for a caller that may wait only until `until`.
+    /// False when the worker was still running then.
+    fn stop_worker_by(&self, run_id: &str, _until: Instant) -> Result<bool> {
+        self.stop_worker(run_id).map(|()| true)
+    }
     /// Release the slot, wake the next run, then mark log records reclaimable.
     fn closed(&self, run_id: &str);
+    /// How long a caller waits for a run's worker and calls before the close
+    /// goes on without it.
+    fn close_patience(&self) -> Duration {
+        CLOSE_PATIENCE
+    }
+    /// Run the rest of a close on a thread of its own.
+    fn continue_close(&self, job: Box<dyn FnOnce() + Send>) -> Result<()> {
+        std::thread::spawn(job);
+        Ok(())
+    }
+    /// A close that went on without its caller has failed.
+    fn close_failed(&self, _run_id: &str, _error: CoreError) {}
 }
+
+/// The default for [`CloseDriver::close_patience`]. Most calls return within
+/// it, so their run ends before its caller goes on. A call that hangs costs
+/// the caller no more than this.
+pub(crate) const CLOSE_PATIENCE: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -147,6 +170,17 @@ impl<T> Guard<'_, T> {
         self.order = Some(lock_order::enter(self.rank));
         self
     }
+    fn wait_timeout(mut self, condition: &Condvar, left: Duration) -> Self {
+        self.order.take();
+        self.raw = Some(
+            condition
+                .wait_timeout(self.raw.take().unwrap(), left)
+                .unwrap_or_else(|p| p.into_inner())
+                .0,
+        );
+        self.order = Some(lock_order::enter(self.rank));
+        self
+    }
 }
 
 struct Actor<R> {
@@ -163,7 +197,24 @@ pub struct Run<R> {
     actor: Ordered<Actor<R>>,
     drained: Condvar,
     closer: Mutex<()>,
+    /// Closes in progress, including one that goes on without its caller.
+    closers: AtomicUsize,
     accounting: Arc<Ordered<Accounting>>,
+}
+
+/// Held for as long as a caller, or the thread that took over from it, is
+/// closing the run. See [`Run::close_in_progress`].
+pub(crate) struct CloseMark<R>(Arc<Run<R>>);
+impl<R> CloseMark<R> {
+    pub(crate) fn new(run: &Arc<Run<R>>) -> Self {
+        run.closers.fetch_add(1, Ordering::AcqRel);
+        Self(run.clone())
+    }
+}
+impl<R> Drop for CloseMark<R> {
+    fn drop(&mut self) {
+        self.0.closers.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl<R: RunRecords> Run<R> {
@@ -191,14 +242,16 @@ impl<R: RunRecords> Run<R> {
             },
         )
     }
-    pub(crate) fn close_busy(&self) -> Result<bool> {
-        match self.closer.try_lock() {
-            Ok(_) => Ok(false),
-            Err(std::sync::TryLockError::WouldBlock) => Ok(true),
-            Err(std::sync::TryLockError::Poisoned(_)) => {
-                Err(CoreError::Corrupt("run closer lock poisoned".into()))
-            }
-        }
+    /// Whether a close is under way, possibly waiting for a call to return.
+    /// Whoever finds one has nothing to do for the run and must not wait.
+    pub(crate) fn close_in_progress(&self) -> bool {
+        self.closers.load(Ordering::Acquire) != 0
+    }
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+    pub(crate) fn flow(&self) -> &str {
+        &self.flow
     }
     pub fn routing(&self) -> Routing {
         match self.routing.load(Ordering::Acquire) {
@@ -710,6 +763,7 @@ impl<R: RunRecords> RunStore<R> {
             ),
             drained: Condvar::new(),
             closer: Mutex::new(()),
+            closers: AtomicUsize::new(0),
             accounting: accounting.clone(),
         });
         contribution.runs.insert(id.clone(), reservations);
@@ -784,24 +838,21 @@ impl<R: RunRecords> RunStore<R> {
         builder: &dyn TerminalBuilder<R>,
         driver: &dyn CloseDriver,
     ) -> Result<()> {
-        self.close_impl(run, builder, driver, None)
+        self.close_until(run, builder, driver, None, None)
+            .map(|_| ())
     }
-    pub(crate) fn close_owned(
-        &self,
-        run: &Arc<Run<R>>,
-        generation: u64,
-        builder: &dyn TerminalBuilder<R>,
-        driver: &dyn CloseDriver,
-    ) -> Result<()> {
-        self.close_impl(run, builder, driver, Some(generation))
-    }
-    fn close_impl(
+    /// Closes the run, waiting for its worker and its calls until `until`, or
+    /// for as long as they take. False means they were still busy: the run is
+    /// closing and can send nothing new, but its end is not committed. The
+    /// caller must then see to it that this is called again without a limit.
+    pub(crate) fn close_until(
         &self,
         run: &Arc<Run<R>>,
         builder: &dyn TerminalBuilder<R>,
         driver: &dyn CloseDriver,
         generation: Option<u64>,
-    ) -> Result<()> {
+        until: Option<Instant>,
+    ) -> Result<bool> {
         // Another closer (a deadline, cancel or removal) supersedes the run's
         // owner: an owned close that loses the race has lost the run, which is
         // what the owner must report. A caller closing without ownership may
@@ -810,6 +861,7 @@ impl<R: RunRecords> RunStore<R> {
             Some(generation) => run.owner_lost(generation),
             None => CoreError::Unavailable("another closer is active".into()),
         })?;
+        let _mark = CloseMark::new(run);
         // Tell the committer a terminal write for this flow is on its way, so
         // a group forming for another flow waits for it; an early return
         // below withdraws it.
@@ -827,7 +879,7 @@ impl<R: RunRecords> RunStore<R> {
                 }
             }
             if run.routing() == Routing::Closed {
-                return Ok(());
+                return Ok(true);
             }
             if run.routing() == Routing::Open {
                 if !builder.can_close(&actor.records) {
@@ -841,16 +893,34 @@ impl<R: RunRecords> RunStore<R> {
             }
         }
         lock_order::assert_lock_free();
-        driver.stop_worker(&run.id)?;
+        let stopped = match until {
+            Some(until) => driver.stop_worker_by(&run.id, until)?,
+            None => driver.stop_worker(&run.id).map(|()| true)?,
+        };
+        if !stopped {
+            return Ok(false);
+        }
+        let unreleased = || CoreError::Invalid("success requires every call released".into());
         let mut actor = run.actor.lock();
         while actor.entrants != 0 {
-            actor = actor.wait(&run.drained);
+            let Some(until) = until else {
+                actor = actor.wait(&run.drained);
+                continue;
+            };
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                // A success that cannot be committed must fail while its
+                // activation can still record another end for the run.
+                if builder.is_success() && !actor.records.all_calls_released() {
+                    return Err(unreleased());
+                }
+                return Ok(false);
+            }
+            actor = actor.wait_timeout(&run.drained, left);
         }
         let mut accounting = run.accounting.lock();
         if builder.is_success() && !actor.records.all_calls_released() {
-            return Err(CoreError::Invalid(
-                "success requires every call released".into(),
-            ));
+            return Err(unreleased());
         }
         let reservations = accounting
             .runs
@@ -869,6 +939,6 @@ impl<R: RunRecords> RunStore<R> {
         drop(actor);
         lock_order::assert_lock_free();
         driver.closed(&run.id);
-        Ok(())
+        Ok(true)
     }
 }

@@ -818,7 +818,7 @@ impl Runtime {
         }
         if !removed_runs.is_empty() {
             self.removal_captured(&removed_runs)?;
-            self.resume_run_removals()?;
+            self.settle_run_removals()?;
             self.flush_refusals()?;
         }
         Ok(true)

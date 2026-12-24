@@ -171,9 +171,9 @@ fn deadline_fails_a_stuck_run_and_frees_the_slot() {
         std::thread::spawn(move || done.send(rt.resume(&independent)).unwrap())
     };
     let independent_end = independent_done.recv_timeout(DRIVER_WAIT);
-    // Close drains authorized host calls synchronously. The worker dies at the
-    // deadline, but the run becomes terminal and releases its flow slot only
-    // after the host reply; independent flows must still progress meanwhile.
+    // The worker dies at the deadline and the sweep goes on, but the run becomes
+    // terminal and releases its flow slot only after the host reply, on a thread
+    // of its own; independent flows must still progress meanwhile.
     world.mock.open_gate("stuck");
     wait_until(
         Instant::now() + DRIVER_WAIT,
@@ -184,6 +184,8 @@ fn deadline_fails_a_stuck_run_and_frees_the_slot() {
     let (end, mut worker) = driver.join().expect("driver thread");
     enforcer.join().unwrap().expect("enforce");
     other_driver.join().unwrap();
+    rt.wait_for(&first, DRIVER_WAIT, RunState::is_terminal)
+        .expect("the run must end once the host has replied");
     reaped.expect("deadline must reap the worker before the host replies");
     sealed.expect("deadline must seal the run before the host replies");
     assert!(
@@ -310,6 +312,8 @@ fn deadline_fails_a_suspended_run_and_frees_the_slot() {
         rt.resume(&second).expect("activation"),
         ActivationEnd::Waiting { .. }
     ));
+    // The sweep leaves a run to its call while the dispatch is still leaving.
+    rt.quiesce();
     clock.advance(601_000);
     assert_eq!(
         rt.enforce_deadlines().expect("enforce"),

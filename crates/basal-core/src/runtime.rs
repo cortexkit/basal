@@ -96,6 +96,9 @@ pub struct Config {
     pub deferral_retry_max: Duration,
     /// After this many activations end with a broken worker, the run fails.
     pub max_broken_activations: u32,
+    /// How long whoever ends a run waits for a call of it that has not
+    /// returned. After that the run ends on a thread of its own.
+    pub close_patience: Duration,
     /// A run made runnable by a completion is resumed at once on a worker
     /// from the source.
     pub auto_resume: bool,
@@ -138,6 +141,7 @@ impl Default for Config {
             deferral_retry: Duration::from_secs(1),
             deferral_retry_max: Duration::from_secs(60),
             max_broken_activations: 3,
+            close_patience: crate::run_store::CLOSE_PATIENCE,
             auto_resume: false,
             capture_instance_end: false,
             clock: Clock::system(),
@@ -248,6 +252,9 @@ pub(crate) struct Shared {
     pub(crate) staged_owners: Mutex<HashMap<String, (u64, String)>>,
     pub(crate) staged_workers: Mutex<HashMap<(String, u64), std::thread::ThreadId>>,
     pub(crate) staged_stopped: Condvar,
+    /// A store failure of a close that went on without its caller. The next
+    /// deadline sweep returns it, so it ends the engine like its own failures.
+    close_failure: Mutex<Option<CoreError>>,
     pub(crate) ready: AtomicBool,
     pub(crate) removal_drain: Mutex<()>,
     stopping: AtomicBool,
@@ -504,6 +511,7 @@ impl Runtime {
             staged_owners: Mutex::new(HashMap::new()),
             staged_workers: Mutex::new(HashMap::new()),
             staged_stopped: Condvar::new(),
+            close_failure: Mutex::new(None),
             ready: AtomicBool::new(false),
             removal_drain: Mutex::new(()),
             stopping: AtomicBool::new(false),
@@ -561,6 +569,15 @@ impl Runtime {
     pub fn with_owner(&self, owner: &str) -> Self {
         let mut config = (*self.config).clone();
         config.owner = owner.to_owned();
+        Self {
+            shared: self.shared.clone(),
+            config: Arc::new(config),
+        }
+    }
+
+    /// Another handle on the same process state with other settings.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_config_for_test(&self, config: Config) -> Self {
         Self {
             shared: self.shared.clone(),
             config: Arc::new(config),
@@ -1077,6 +1094,9 @@ impl Runtime {
     /// Fails runs past their deadline, then services durable provider
     /// acknowledgements and retention on the runtime's own cadence.
     pub fn enforce_deadlines(&self) -> Result<Vec<String>> {
+        if let Some(error) = lock(&self.shared.close_failure).take() {
+            return Err(error);
+        }
         self.resume_run_removals()?;
         self.flush_refusals()?;
         let now = self.config.clock.now_ms();
@@ -1088,6 +1108,11 @@ impl Runtime {
             .is_none_or(|at| now >= at);
         let mut expired = Vec::new();
         for (id, flow, timer) in self.live_run_timers()? {
+            // A run that is closing already may be waiting for a call to
+            // return. Every other flow depends on this loop, so it never waits.
+            if timer.closing {
+                continue;
+            }
             if timer.deadline_at.is_some_and(|at| at <= now)
                 && (!timer.close_failed || retention_due)
             {
@@ -1101,12 +1126,15 @@ impl Runtime {
                     self.staged_finish_deadline(&id, &kind, &detail)
                 });
                 match closed {
-                    Ok(()) => {
+                    Ok(true) => {
                         expired.push(id);
                         self.wake_flow(&flow);
                     }
+                    Ok(false) => {}
                     Err(error @ (CoreError::Store(_) | CoreError::Cut)) => return Err(error),
-                    Err(error) => self.record_deadline_close_failure(&id, &flow, now, &error)?,
+                    // Another closer took the run between the check and now.
+                    Err(CoreError::Unavailable(_)) if self.close_in_progress(&id) => {}
+                    Err(error) => self.record_deadline_close_failure(&id, now, &error)?,
                 }
             }
         }
@@ -1116,13 +1144,31 @@ impl Runtime {
         Ok(expired)
     }
 
-    fn record_deadline_close_failure(
-        &self,
-        id: &str,
-        flow: &str,
-        now: i64,
-        error: &CoreError,
-    ) -> Result<()> {
+    pub(crate) fn close_in_progress(&self, id: &str) -> bool {
+        self.shared
+            .staged_hosts
+            .as_ref()
+            .and_then(|hosts| hosts.registry().get(id))
+            .is_some_and(|run| run.close_in_progress())
+    }
+
+    /// Keeps the outcome of a close that failed after its caller went on.
+    pub(crate) fn note_close_failure(&self, id: &str, error: CoreError) {
+        let failure = match error {
+            // Another closer has the run and reports its own result.
+            CoreError::OwnerLost { .. } | CoreError::Unavailable(_) => None,
+            CoreError::Store(_) | CoreError::Cut => Some(error),
+            error => self
+                .record_deadline_close_failure(id, self.config.clock.now_ms(), &error)
+                .err(),
+        };
+        if let Some(error) = failure {
+            *lock(&self.shared.close_failure) = Some(error);
+        }
+        self.shared.signal.bump();
+    }
+
+    fn record_deadline_close_failure(&self, id: &str, now: i64, error: &CoreError) -> Result<()> {
         let hosts = self.shared.staged_hosts.as_ref().expect("staged runtime");
         let Some(actor) = hosts.registry().get(id) else {
             // A concurrent closer already retired this actor.
@@ -1145,7 +1191,7 @@ impl Runtime {
         })?;
         actor.mark_deadline_close_failed();
         if inserted {
-            tracing::warn!(run_id = id, flow_id = flow, %error, "deadline close failed; retrying on retention cadence");
+            tracing::warn!(run_id = id, flow_id = actor.flow(), %error, "deadline close failed; retrying on retention cadence");
         }
         Ok(())
     }

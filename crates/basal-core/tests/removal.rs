@@ -67,17 +67,13 @@ struct Fixture {
     manifest: String,
 }
 impl Fixture {
-    fn new(hooks: Arc<dyn Hooks>) -> Self {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/scratch")
-            .join(format!(
-                "removal-domain-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-        std::fs::create_dir_all(&root).unwrap();
+    fn open(
+        root: &std::path::Path,
+        host: &Arc<Observe>,
+        hooks: Arc<dyn Hooks>,
+        now: i64,
+    ) -> (Arc<Store>, Runtime) {
         let store = Arc::new(Store::open(root.join("store.db"), Durability::throwaway()).unwrap());
-        let host = Arc::new(Observe::default());
         let catalog = Arc::new(MockCatalog::standard());
         catalog.add_named_agent(OWNER, "Owner");
         catalog.set_flow_capable("test", true);
@@ -97,13 +93,26 @@ impl Fixture {
             hooks,
             None,
             Config {
-                clock: Clock::manual(10_000),
+                clock: Clock::manual(now),
                 install_gate: InstallGate::Off,
                 auto_resume: false,
                 ..Config::default()
             },
         )
         .unwrap();
+        (store, rt)
+    }
+    fn new(hooks: Arc<dyn Hooks>) -> Self {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/scratch")
+            .join(format!(
+                "removal-domain-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+        std::fs::create_dir_all(&root).unwrap();
+        let host = Arc::new(Observe::default());
+        let (store, rt) = Self::open(&root, &host, hooks, 10_000);
         let manifest=json!({"id":"watch","version":1,"explanation":"Exercises the declared trigger and grants for a test, without additional effects.","purpose":"Fence removed template runs from replacements","trigger":{"schedule":{"interval":"1h"}},"ops":[{"module":"test","op":"query"}],"sinks":[{"agent":"$self","digest_max":"wake"}],"params":{},"template":{"max_per_agent":2,"max_lifetime":"1d"}}).to_string();
         rt.register_approved_package_fixture("return 7;", &manifest)
             .unwrap();
@@ -419,6 +428,111 @@ fn same_incarnation_failure_still_persists_its_kv_overlay() {
         .fixture_finish(&id, RunState::Failed, None, Some(("bad", "failure")))
         .unwrap();
     assert_eq!(f.kv().as_deref(), Some("7"));
+}
+
+/// The engine's loop resumes removals on every pass, so a removed run whose
+/// call hangs must not keep it there, nor hold back the removals behind it.
+#[test]
+fn the_loop_does_not_wait_for_a_removed_run_whose_call_hangs() {
+    let (hooks, at, resume) = pause(Boundary::DriverSynced { position: 0 });
+    let mut f = Fixture::new(hooks);
+    let id = f.admit("hanging");
+    // Removing the flow waits for its calls only this long.
+    let rt = f.rt.take().unwrap();
+    let mut config = rt.config().clone();
+    config.close_patience = Duration::ZERO;
+    let rt = rt.with_config_for_test(config);
+    let activation = rt.fixture_activation(&id).unwrap();
+    std::thread::scope(|scope| {
+        let send = scope.spawn(|| {
+            let _ = activation.issue(HostCall {
+                position: 0,
+                kind: CallKind::Op {
+                    module: "test".into(),
+                    op: "query".into(),
+                },
+                args: JsonText::new("{}").unwrap(),
+            });
+        });
+        at.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(rt.end_instance(&f.flow).unwrap()["ended"], true);
+        let (done, finished) = mpsc::channel();
+        let engine = &rt;
+        scope.spawn(move || {
+            let _ = done.send((engine.enforce_deadlines(), engine.startable()));
+        });
+        let passed = finished.recv_timeout(Duration::from_secs(5));
+        let state = rt.run(&id).unwrap().state;
+        resume.send(()).unwrap();
+        send.join().unwrap();
+        assert_eq!(
+            passed,
+            Ok((Ok(Vec::new()), Ok(Vec::new()))),
+            "the pass waited for the call"
+        );
+        assert!(!state.is_terminal(), "{state:?}");
+    });
+    wait(|| rt.run(&id).unwrap().state == RunState::Cancelled);
+    // The next pass settles the queued removal.
+    rt.enforce_deadlines().unwrap();
+    let queued: i64 = rt
+        .store()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM outbox WHERE kind='run.removed' AND delivered_at IS NULL",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(queued, 0);
+    f.rt = Some(rt);
+}
+
+/// Only the end of a run is stored, not that it is closing. A process that ends
+/// while a call still hangs leaves an ordinary live run for the next one.
+#[test]
+fn a_restart_ends_a_run_whose_call_hung_past_its_deadline() {
+    let (hooks, at, resume) = pause(Boundary::DriverSynced { position: 0 });
+    let mut f = Fixture::new(hooks);
+    let id = f.admit("hanging");
+    let rt = f.rt.take().unwrap();
+    let activation = rt.fixture_activation(&id).unwrap();
+    let deadline = rt.run(&id).unwrap().deadline_at.unwrap();
+    std::thread::scope(|scope| {
+        let send = scope.spawn(|| {
+            let _ = activation.issue(HostCall {
+                position: 0,
+                kind: CallKind::Op {
+                    module: "test".into(),
+                    op: "query".into(),
+                },
+                args: JsonText::new("{}").unwrap(),
+            });
+        });
+        at.recv_timeout(Duration::from_secs(10)).unwrap();
+        rt.config().clock.set(deadline);
+        let expired = rt.enforce_deadlines();
+        let state = rt.run(&id).unwrap().state;
+        // The process ends here: nothing it still does reaches the store.
+        rt.store().cut();
+        resume.send(()).unwrap();
+        send.join().unwrap();
+        assert_eq!(expired, Ok(Vec::new()));
+        assert!(!state.is_terminal(), "{state:?}");
+    });
+    rt.quiesce();
+    drop((activation, rt, f.store.take()));
+
+    let (store, rt) = Fixture::open(&f.root, &f.host, Arc::new(NoHooks), deadline);
+    rt.recover().unwrap();
+    assert_eq!(rt.enforce_deadlines().unwrap(), [id.as_str()]);
+    let run = rt.run(&id).unwrap();
+    assert_eq!(run.state, RunState::Failed);
+    assert_eq!(run.error_kind.as_deref(), Some("deadline"));
+    assert!(f.host.calls.lock().unwrap().is_empty());
+    f.rt = Some(rt);
+    f.store = Some(store);
 }
 
 #[test]

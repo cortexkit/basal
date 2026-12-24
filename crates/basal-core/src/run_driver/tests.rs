@@ -95,6 +95,7 @@ struct Service {
     dispatch_revoked: AtomicBool,
     /// Returned by the next dispatch in place of a reply.
     dispatch_error: Mutex<Option<CoreError>>,
+    patience: Mutex<Duration>,
     before_release: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     after_release_miss: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     held_dispatches: Mutex<Option<Vec<DispatchJob>>>,
@@ -112,6 +113,9 @@ impl CloseDriver for Service {
     fn closed(&self, _: &str) {
         lock_order::assert_lock_free();
         self.closed.store(true, Ordering::Release);
+    }
+    fn close_patience(&self) -> Duration {
+        *self.patience.lock().unwrap()
     }
 }
 fn call(position: u64, op: &str) -> HostCall {
@@ -1216,6 +1220,7 @@ impl Fixture {
             file_log: Mutex::new(None),
             dispatch_revoked: AtomicBool::new(false),
             dispatch_error: Mutex::new(None),
+            patience: Mutex::new(crate::run_store::CLOSE_PATIENCE),
             before_release: Mutex::new(None),
             after_release_miss: Mutex::new(None),
             held_dispatches: Mutex::new(None),
@@ -1264,6 +1269,52 @@ impl Fixture {
     fn terminal(&self, state: RunState) -> Terminal {
         Terminal::new(self.live.clone(), state, 50, budgets(), Arc::new(Effects))
     }
+}
+
+#[test]
+fn an_activation_leaves_the_end_of_its_run_to_a_call_that_hangs() {
+    let f = Fixture::new();
+    *f.service.patience.lock().unwrap() = Duration::ZERO;
+    let a = f.claim(0);
+    let Issued::Dispatch(hanging) = a.issue(call(0, "write")).unwrap() else {
+        panic!("not remote")
+    };
+    // A success that can never be committed is refused at once, so that the
+    // activation can still record why the run failed.
+    assert_eq!(
+        a.finish(f.terminal(RunState::Succeeded)),
+        Err(CoreError::Invalid(
+            "success requires every call released".into()
+        ))
+    );
+    a.finish(f.terminal(RunState::Failed)).unwrap();
+    let history = || {
+        f.store
+            .read(|c| sql::history(c, &f.live.run_id))
+            .unwrap()
+            .map(|h| h.state)
+    };
+    assert_eq!(history(), None, "the call has not returned");
+    assert!(f.registry.get(&f.live.run_id).unwrap().close_in_progress());
+    assert!(matches!(
+        a.issue(call(1, "write")),
+        Err(CoreError::OwnerLost { .. })
+    ));
+
+    hanging.send().unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while f.registry.get(&f.live.run_id).is_some() {
+        assert!(std::time::Instant::now() < until, "the run never ended");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(history(), Some(RunState::Failed));
+    let call = f
+        .store
+        .read(|c| sql::call(c, &f.live.run_id, 0))
+        .unwrap()
+        .unwrap();
+    assert_eq!(call.outcome, sql::CallOutcome::Fulfilled);
+    assert_eq!(f.service.sent.lock().unwrap().len(), 1);
 }
 
 #[test]
