@@ -133,18 +133,35 @@ fn model_spend_fact_formats_caps_without_rounding_down() {
 }
 
 #[test]
-fn model_spend_fact_is_only_for_flow_install_cards_with_a_declared_cap() {
+fn model_spend_fact_is_on_every_install_card_with_a_declared_cap() {
     let uncapped = r#"{"id":"review-flow","version":1}"#;
     let capped = r#"{"id":"review-flow","version":1,"model_cost_usd":{"per_run":0.05,"usd":1,"window":"1d"}}"#;
     let copy =
         |manifest| catalog_copy(&input(manifest, &[]), &details(), "copy-id", "Agent").unwrap();
     assert!(model_spend_fact(&flow(&input(uncapped, &[]), &details()).unwrap()).is_none());
     assert!(model_spend_fact(&copy(uncapped)).is_none());
+    assert!(model_spend_fact(&package(&input(uncapped, &[])).unwrap()).is_none());
     assert_eq!(
         model_spend_fact(&copy(capped)),
         Some(&json!({"label":"Model spend","value":"up to $0.05 per run"}))
     );
-    assert!(model_spend_fact(&package(&input(capped, &[])).unwrap()).is_none());
+    assert_eq!(
+        model_spend_fact(&package(&input(capped, &[])).unwrap()),
+        Some(&json!({"label":"Model spend","value":"up to $0.05 per run"}))
+    );
+    let review = catalog_install_section(
+        Version {
+            manifest_json: capped,
+            script: SCRIPT,
+        },
+        History::default(),
+        &[],
+    )
+    .unwrap();
+    assert!(
+        review.contains("\nModel spend: up to $0.05 per run\n"),
+        "{review}"
+    );
 }
 
 #[test]
@@ -1194,6 +1211,82 @@ fn install_review_unclassified_operations_use_descriptions_or_readable_words() {
         card["comparison"]["rows"],
         json!([
             {"label":"Can call","change":"added","after":expected}
+        ])
+    );
+}
+
+fn sinks_manifest(version: u32, sinks: Value) -> String {
+    json!({"id":"review-flow","version":version,"sinks":sinks}).to_string()
+}
+
+#[test]
+fn notices_waits_and_mentions_are_said_for_what_they_are() {
+    let manifest = sinks_manifest(
+        1,
+        json!([
+            {"kind":"notice","severity_max":"attention"},
+            {"kind":"wait"},
+            {"kind":"room","room_id":"rm_fleet","mentions":["agent_b","agent_a"]},
+            {"agent":"$self","digest_max":"wake"}
+        ]),
+    );
+    let card = flow(&input(&manifest, &[]), &details()).unwrap();
+    assert_eq!(
+        capability_row(&card, "Notifies"),
+        "This Fonso, waking it\n\
+         You, with notices up to attention\n\
+         The room rm_fleet\n\
+         agent_a, by a mention in the room rm_fleet\n\
+         agent_b, by a mention in the room rm_fleet"
+    );
+    assert_eq!(capability_row(&card, "Can change"), "Resolves board waits");
+    let facts = card["facts"].as_array().unwrap();
+    assert!(facts.contains(&json!({"label":"Can send you","value":"Notices up to attention"})));
+    assert!(facts.contains(&json!({"label":"Sends digests to","value":"This Fonso, may wake it"})));
+
+    let manifest = sinks_manifest(1, json!([{"kind":"notice","severity_max":"info"}]));
+    let card = flow(&input(&manifest, &[]), &details()).unwrap();
+    assert!(!card.to_string().contains("unnamed Fonso"));
+    assert!(
+        card["facts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|fact| fact["label"] != "Sends digests to")
+    );
+}
+
+#[test]
+fn an_update_shows_louder_notices_added_mentions_and_added_waits() {
+    let room = |mentions: &[&str]| json!({"kind":"room","room_id":"rm_fleet","mentions":mentions});
+    let notice = |severity: &str| json!({"kind":"notice","severity_max":severity});
+    let prior = sinks_manifest(1, json!([notice("info"), room(&["agent_a"])]));
+    let changes = |sinks: Value| {
+        let next = sinks_manifest(2, sinks);
+        let mut input = input(&next, &[]);
+        input.history = History {
+            has_earlier_version: true,
+            approved: Some(Version {
+                manifest_json: &prior,
+                script: SCRIPT,
+            }),
+        };
+        flow(&input, &details()).unwrap()["comparison"]["rows"].clone()
+    };
+    assert_eq!(
+        changes(json!([notice("info"), room(&["agent_a"])])),
+        Value::Null
+    );
+    assert_eq!(
+        changes(json!([
+            notice("attention"),
+            room(&["agent_a", "agent_b"]),
+            {"kind":"wait"}
+        ])),
+        json!([
+            {"label":"Can change","change":"added","after":"Resolves board waits"},
+            {"label":"Notifies","change":"removed","before":"You, with notices up to info"},
+            {"label":"Notifies","change":"added","after":"You, with notices up to attention\nagent_b, by a mention in the room rm_fleet"}
         ])
     );
 }

@@ -59,6 +59,22 @@ pub(super) struct Sink {
     pub room: Option<String>,
     pub delivery: Option<String>,
     pub break_through: bool,
+    /// The highest severity of a notice to the person.
+    pub severity: Option<String>,
+}
+
+impl Sink {
+    /// A wait grant resolves the board's waits and notifies nobody.
+    fn is_wait(&self) -> bool {
+        self.kind.as_deref() == Some("wait")
+    }
+}
+
+/// An agent that a room post may mention.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Mention {
+    pub agent: String,
+    pub room: String,
 }
 
 /// Approval facts contain no display text. Catalog declarations determine module-op
@@ -79,6 +95,7 @@ pub(super) struct FlowCardFacts {
     pub secrets: BTreeSet<Secret>,
     pub setup_modules: BTreeMap<String, BTreeSet<String>>,
     pub sinks: BTreeSet<Sink>,
+    pub mentions: BTreeSet<Mention>,
     pub script_hash: Option<String>,
     pub missing_events: BTreeSet<Event>,
 }
@@ -370,12 +387,25 @@ impl FlowCardFacts {
             }
         }
         for sink in manifest["sinks"].as_array().into_iter().flatten() {
+            if let Some(room) = string(sink, "room_id") {
+                facts
+                    .mentions
+                    .extend(
+                        string_set(sink.get("mentions"))
+                            .into_iter()
+                            .map(|agent| Mention {
+                                agent,
+                                room: room.clone(),
+                            }),
+                    );
+            }
             facts.sinks.insert(Sink {
                 kind: string(sink, "kind"),
                 agent: string(sink, "agent"),
                 room: string(sink, "room_id"),
                 delivery: string(sink, "digest_max"),
                 break_through: sink["break_through"].as_bool() == Some(true),
+                severity: string(sink, "severity_max"),
             });
         }
         facts
@@ -452,6 +482,7 @@ enum Member {
     WebChange(Fetch),
     Secret(Secret),
     Sink(Sink),
+    Mention(Mention),
 }
 
 impl Member {
@@ -470,6 +501,7 @@ impl Member {
             Self::WebChange(fetch) => words::web_change(fetch),
             Self::Secret(secret) => words::secret(secret),
             Self::Sink(sink) => words::sink(sink),
+            Self::Mention(mention) => words::mention(mention),
         }]
     }
 }
@@ -506,12 +538,27 @@ impl FlowCardFacts {
                         .chain(self.file_writes.iter().cloned().map(Member::File))
                         .chain(self.git_writes.iter().cloned().map(Member::Git))
                         .chain(self.web_changes.iter().cloned().map(Member::WebChange))
+                        .chain(
+                            self.sinks
+                                .iter()
+                                .filter(|sink| sink.is_wait())
+                                .cloned()
+                                .map(Member::Sink),
+                        )
                         .collect(),
                 ),
             ),
             (
                 Key::Sinks,
-                Content::Set(self.sinks.iter().cloned().map(Member::Sink).collect()),
+                Content::Set(
+                    self.sinks
+                        .iter()
+                        .filter(|sink| !sink.is_wait())
+                        .cloned()
+                        .map(Member::Sink)
+                        .chain(self.mentions.iter().cloned().map(Member::Mention))
+                        .collect(),
+                ),
             ),
             (Key::Script, Content::Script(self.script_hash.clone())),
         ]);

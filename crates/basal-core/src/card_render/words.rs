@@ -4,7 +4,7 @@
 //! says them.
 
 use super::structure::{
-    Event, Fetch, FlowCardFacts, Key, Op, Runs, Schedule, Secret, SecretSelector, Sink,
+    Event, Fetch, FlowCardFacts, Key, Mention, Op, Runs, Schedule, Secret, SecretSelector, Sink,
     catalog_module, dynamic_operation, operation_description,
 };
 use crate::templates::is_placeholder;
@@ -362,7 +362,27 @@ pub(super) fn secret(secret: &Secret) -> String {
     format!("{selector} for {}", secret.host)
 }
 
+/// What a wait grant allows, said as a change to data.
+pub(super) const RESOLVES_WAITS: &str = "Resolves board waits";
+
+/// A notice grant: messages to the person, up to a severity.
+pub(super) fn notices(severity: Option<&str>) -> String {
+    format!("notices up to {}", severity.unwrap_or("attention"))
+}
+
+pub(super) fn mention(mention: &Mention) -> String {
+    format!(
+        "{}, by a mention in the room {}",
+        mention.agent, mention.room
+    )
+}
+
 pub(super) fn sink(sink: &Sink) -> String {
+    match sink.kind.as_deref() {
+        Some("notice") => return format!("You, with {}", notices(sink.severity.as_deref())),
+        Some("wait") => return RESOLVES_WAITS.into(),
+        _ => {}
+    }
     let target = match (&sink.agent, &sink.room) {
         (Some(agent), _) if agent == SELF_AGENT => "This Fonso".to_owned(),
         (Some(agent), _) if agent == AUDIENCE_AGENT => "A Fonso in its audience".to_owned(),
@@ -449,6 +469,7 @@ mod sink_words_tests {
             room: None,
             delivery: Some("wake".into()),
             break_through: false,
+            severity: None,
         }
     }
 

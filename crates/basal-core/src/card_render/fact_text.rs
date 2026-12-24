@@ -77,7 +77,11 @@ pub(super) fn digests(sinks: Option<&Value>) -> Option<String> {
     let lines = sinks?
         .as_array()?
         .iter()
-        .filter(|sink| sink["kind"] != "wait" && sink["kind"] != "room")
+        .filter(|sink| {
+            !["wait", "room", "notice"]
+                .iter()
+                .any(|kind| sink["kind"] == *kind)
+        })
         .map(|sink| {
             let who = agent(sink["agent"].as_str().unwrap_or("an unnamed Fonso"));
             let delivery = match sink["digest_max"].as_str() {

@@ -3,7 +3,7 @@ use serde_json::Value;
 
 use crate::manifest::Audience;
 
-use super::{Author, Fact, FlowDetails, RenderError, fact_text, templates};
+use super::{Author, Fact, FlowDetails, RenderError, fact_text, templates, words};
 
 pub(super) fn manifest_facts(
     raw: &Value,
@@ -98,6 +98,12 @@ pub(super) fn manifest_facts(
         "Sends digests to",
         fact_text::digests(raw.get("sinks")),
     );
+    for sink in raw["sinks"].as_array().into_iter().flatten() {
+        if sink["kind"] == "notice" {
+            let notices = words::notices(sink["severity_max"].as_str());
+            push(&mut facts, "Can send you", words::capitalized(notices));
+        }
+    }
     if raw["sinks"]
         .as_array()
         .into_iter()
@@ -136,13 +142,11 @@ pub(super) fn manifest_facts(
         "Output limit",
         fact_text::output_limit(raw.pointer("/llm/max_output")),
     );
-    if flow.is_some() {
-        push(
-            &mut facts,
-            "Model spend",
-            fact_text::model_spend(raw.pointer("/model_cost_usd/per_run")),
-        );
-    }
+    push(
+        &mut facts,
+        "Model spend",
+        fact_text::model_spend(raw.pointer("/model_cost_usd/per_run")),
+    );
     templates::append_facts(raw, &mut facts)?;
     if let Some(flow) = flow {
         let author = match &flow.author {

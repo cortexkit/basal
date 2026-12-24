@@ -188,11 +188,11 @@ fn change_lines(
                 lines.insert("Room posts".into());
             }
             Some("notice") => {
-                let severity = sink["severity_max"].as_str().unwrap_or("attention");
-                lines.insert(format!("Notices up to {severity}"));
+                let notices = words::notices(sink["severity_max"].as_str());
+                lines.insert(words::capitalized(notices));
             }
             Some("wait") => {
-                lines.insert("Resolves board waits".into());
+                lines.insert(words::RESOLVES_WAITS.into());
             }
             _ => {}
         }

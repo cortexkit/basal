@@ -28,7 +28,7 @@
       "version": 2
     }
   },
-  "card_section": "Flow update\nUpdate “Queue alerts” to version 2?\nAudience: Fonso agent_0123456789abcdef\nActs for at most: 64 Fonsos per run\nPackage: example--queue-alerts\nVersion: 2\nSends digests to: A Fonso in that audience, chosen per write, may wake it, may break through quiet hours\nRuns as: nothing runs until you turn it on for a Fonso\nWhat it does: Report delays in the example queue.\nWhat changed: Wake the recipient for delays and mention them in the example room.\nUpdates version 1, installed on your computers\nNotifies: − A Fonso in its audience, quietly\nNotifies: + A Fonso in its audience, waking it, even during do-not-disturb\nThe room rm_example_queue",
+  "card_section": "Flow update\nUpdate “Queue alerts” to version 2?\nAudience: Fonso agent_0123456789abcdef\nActs for at most: 64 Fonsos per run\nPackage: example--queue-alerts\nVersion: 2\nSends digests to: A Fonso in that audience, chosen per write, may wake it, may break through quiet hours\nRuns as: nothing runs until you turn it on for a Fonso\nWhat it does: Report delays in the example queue.\nWhat changed: Wake the recipient for delays and mention them in the example room.\nUpdates version 1, installed on your computers\nNotifies: − A Fonso in its audience, quietly\nNotifies: + A Fonso in its audience, waking it, even during do-not-disturb\nThe room rm_example_queue\nagent_0123456789abcdef, by a mention in the room rm_example_queue",
   "flows": [
     {
       "flow": {
@@ -67,7 +67,7 @@
               "label": "Notifies"
             },
             {
-              "after": "A Fonso in its audience, waking it, even during do-not-disturb\nThe room rm_example_queue",
+              "after": "A Fonso in its audience, waking it, even during do-not-disturb\nThe room rm_example_queue\nagent_0123456789abcdef, by a mention in the room rm_example_queue",
               "before": null,
               "change": "added",
               "label": "Notifies"
