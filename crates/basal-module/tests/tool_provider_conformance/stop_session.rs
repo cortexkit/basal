@@ -378,7 +378,11 @@ async fn cut_request(name: &str, cut: impl AsyncFnOnce(&Route, u64)) -> (String,
     .expect("the program never ended");
     *live.core.action_gate.lock().unwrap() = Some(true);
     live.core.action_changed.notify_all();
-    live.provider.take().unwrap().abort();
+    // How the provider ends depends on `cut`, so only wait for it: Windows can't
+    // delete the folder while the store in it is open.
+    let provider = live.provider.take().unwrap();
+    provider.abort();
+    let _ = bounded("the end of the provider", provider).await;
     drop(live);
     subject.join_stopped().await;
     std::fs::remove_dir_all(root).unwrap();
