@@ -322,10 +322,10 @@ fn receipt(tx: &Transaction, flow: &str, notice: &Notice, state: &str, now: i64)
     Ok(())
 }
 
-/// Puts a first approval that lies in the future at the start of this batch.
-/// It was stored while the clock ran ahead. The flow is approved, so the true
-/// time has passed, and once the clock reached the wrong one, every event
-/// published before it would count as older than the flow.
+/// Puts a first approval that was stored while the clock ran ahead at the start
+/// of this batch. The flow is approved, so the true time has passed, and once
+/// the clock reached the wrong one, every event published before it would count
+/// as older than the flow.
 pub(crate) fn repair_first_approval(
     tx: &Transaction,
     flows: &[(String, Option<i64>)],
@@ -339,7 +339,7 @@ pub(crate) fn repair_first_approval(
         .min()
         .map_or(now, |published| published.min(now));
     for (flow, first) in flows {
-        if first.is_some_and(|first| first > now) {
+        if first.is_some_and(|first| crate::clock::put_back_since(first, now)) {
             tx.execute(
                 "UPDATE flows SET first_approved_at=?2 WHERE flow_id=?1",
                 params![flow, earliest],
@@ -356,12 +356,13 @@ pub(crate) fn after_first_approval(
     first_approved: Option<i64>,
     now: i64,
 ) -> Result<bool> {
-    // An approval time still to come says nothing about this event. One without
-    // a publishing time stays refused, as for any other flow.
+    // An approval time from before the clock was put back says nothing about
+    // this event. One without a publishing time stays refused, as for any other
+    // flow.
     let undated = notice.published_at_ms == 0;
-    if first_approved
-        .is_some_and(|first| notice.published_at_ms >= first || (first > now && !undated))
-    {
+    if first_approved.is_some_and(|first| {
+        notice.published_at_ms >= first || (crate::clock::put_back_since(first, now) && !undated)
+    }) {
         return Ok(true);
     }
     tx.execute("INSERT INTO event_flow_health(flow_id,skipped_before_install) VALUES (?1,1) ON CONFLICT(flow_id) DO UPDATE SET skipped_before_install=skipped_before_install+1", [flow])?;

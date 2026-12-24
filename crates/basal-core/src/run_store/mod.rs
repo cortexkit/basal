@@ -199,7 +199,18 @@ pub struct Run<R> {
     closer: Mutex<()>,
     /// Closes in progress, including one that goes on without its caller.
     closers: AtomicUsize,
+    /// See [`Run::time_limit_reached`].
+    stretch: Mutex<Stretch>,
     accounting: Arc<Ordered<Accounting>>,
+}
+
+/// How far a run had got when an activation last reached its time limit.
+#[derive(Default)]
+struct Stretch {
+    /// Its recorded calls and their arrived outcomes.
+    reached: (usize, u64),
+    /// How many activations in a row have left it there.
+    idle: u32,
 }
 
 /// Held for as long as a caller, or the thread that took over from it, is
@@ -246,6 +257,20 @@ impl<R: RunRecords> Run<R> {
     /// Whoever finds one has nothing to do for the run and must not wait.
     pub(crate) fn close_in_progress(&self) -> bool {
         self.closers.load(Ordering::Acquire) != 0
+    }
+    /// Notes that an activation has reached its time limit, and returns how many
+    /// have now done so in a row without the run getting any further. What a run
+    /// records only grows, so it is enough to compare it with the last time. An
+    /// outcome that arrives between two activations counts as well. This is kept
+    /// in memory only, so the count begins again after a restart.
+    pub(crate) fn time_limit_reached(&self, reached: (usize, u64)) -> u32 {
+        let mut stretch = self.stretch.lock().unwrap_or_else(|p| p.into_inner());
+        if stretch.reached == reached {
+            stretch.idle = stretch.idle.saturating_add(1);
+        } else {
+            *stretch = Stretch { reached, idle: 0 };
+        }
+        stretch.idle
     }
     pub(crate) fn id(&self) -> &str {
         &self.id
@@ -764,6 +789,7 @@ impl<R: RunRecords> RunStore<R> {
             drained: Condvar::new(),
             closer: Mutex::new(()),
             closers: AtomicUsize::new(0),
+            stretch: Mutex::default(),
             accounting: accounting.clone(),
         });
         contribution.runs.insert(id.clone(), reservations);

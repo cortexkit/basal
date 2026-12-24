@@ -886,6 +886,45 @@ fn schedules_go_on_after_the_clock_was_put_back() {
     assert_eq!(runs, 3);
 }
 
+/// A tick reads the time before it waits for the store. A schedule written in
+/// between is some milliseconds ahead of it, although nobody touched the clock.
+#[test]
+fn a_schedule_written_during_a_tick_stays_as_it_is() {
+    let logs = basal_host::test_support::logs::CapturedLogs::new();
+    let f = Fixture::new("written-during-tick");
+    f.scheduled("due");
+    f.rt.config.clock.set(90_003);
+    f.scheduled("fresh");
+    f.schema();
+    let fresh = || -> (i64, i64, i64) {
+        f.rt.store()
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT anchor_ms,next_due_ms,updated_at FROM schedules WHERE flow_id='fresh'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?)
+            })
+            .unwrap()
+    };
+    let written = (90_000, 150_000, 90_003);
+    assert_eq!(fresh(), written);
+    let path = f.path(Arc::new(NoHooks));
+    // The other schedule is due, so this tick goes through all of its steps.
+    assert_eq!(tick(&path, 89_998).unwrap().new_runs().len(), 1);
+    assert_eq!(fresh(), written);
+    // Nothing is due now, so the quick check must find nothing to do.
+    let writes = f.store.write_transactions_for_test();
+    tick(&path, 89_999).unwrap();
+    assert_eq!(f.store.write_transactions_for_test(), writes);
+    let logs = logs.0.lock().unwrap();
+    assert!(
+        logs.iter()
+            .all(|(_, fields)| !fields.contains("clock was put back")),
+        "{logs:?}"
+    );
+}
+
 #[test]
 fn admission_epoch_fence_failure_never_acknowledges() {
     let f = Fixture::new("fence");

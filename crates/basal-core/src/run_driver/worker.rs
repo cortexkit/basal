@@ -509,7 +509,6 @@ impl Activation {
             crate::model::json(self.live.params_input.to_string(), "params input")?;
         request.prefix = prefix;
         self.script_started()?;
-        let began = self.with_state(progress)?;
         let until = Instant::now() + timeout;
         if io
             .start(wake.clone(), woken)
@@ -568,9 +567,9 @@ impl Activation {
                 // flight stays with the thread that sent it: the next one waits
                 // for its reply and neither sends it again nor gives it up.
                 io.kill();
-                let stuck = self.with_state(progress)? == began;
-                self.timed_out_idle.store(stuck, Ordering::Relaxed);
-                self.requeue(stuck)?;
+                let idle = self.run.time_limit_reached(self.with_state(progress)?);
+                self.idle_in_a_row.store(idle, Ordering::Relaxed);
+                self.requeue(false)?;
                 return Ok(ActivationEnd::Requeued);
             }
             if !awaiting.is_empty() {

@@ -35,6 +35,8 @@ pub struct RecoveredHosts {
     pub(crate) watermark: Arc<dyn AdmissionLog>,
     pub(crate) log: Arc<dyn RecordLog>,
     pub(crate) decisions: std::sync::Mutex<Option<crate::run_decisions::CloseServices>>,
+    /// Stored decision cards already logged as unreadable by this process.
+    pub(crate) unreadable_cards: std::sync::Mutex<std::collections::BTreeSet<i64>>,
 }
 
 fn budgets_for(store: &Store, id: &str, defaults: &Budgets) -> Result<Budgets> {
@@ -143,6 +145,7 @@ impl RecoveredHosts {
             watermark,
             log,
             decisions: std::sync::Mutex::new(None),
+            unreadable_cards: Default::default(),
         };
         // Before any host attaches or card is raised, so neither sees a row
         // that an older build left without an end.

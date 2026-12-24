@@ -37,6 +37,17 @@ impl Drop for WriteTime {
     }
 }
 
+/// How far ahead of the present a stored time must lie to show that the clock
+/// was put back since it was stored. A little ahead is normal while nobody
+/// touches the clock: a caller reads the time first and may then wait for the
+/// store while someone else writes to it with a later time.
+pub(crate) const PUT_BACK_MS: i64 = 60_000;
+
+/// Whether the clock was put back since `stored` was the present.
+pub(crate) fn put_back_since(stored: i64, now: i64) -> bool {
+    stored > now.saturating_add(PUT_BACK_MS)
+}
+
 /// Called after a manual clock moves.
 pub type Watcher = Arc<dyn Fn() + Send + Sync>;
 

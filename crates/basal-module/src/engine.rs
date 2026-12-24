@@ -101,7 +101,8 @@ struct CardRetries {
     providers: BTreeMap<DecisionPath, CardRetry>,
     /// No provider could be chosen for a new card.
     choosing: Option<CardRetry>,
-    /// Cards their provider answered with a refusal, with the refused revision.
+    /// Cards their provider refused and cards that cannot be read, each with the
+    /// revision this happened to.
     refused: BTreeMap<i64, (u64, CardRetry)>,
 }
 
@@ -699,8 +700,10 @@ impl Engine {
             }) {
                 Ok(card) => card,
                 // One stored card that cannot be read must not keep the other
-                // cards, or the engine, from going on.
+                // cards, or the engine, from going on. It waits like a refused
+                // one, or every round would log it again.
                 Err(error @ CoreError::Corrupt(_)) => {
+                    retries.card_refused(record.seq, record.revision);
                     tracing::warn!(target: "consent", key = %record.dedup_key, "skipping an unreadable decision card: {error}");
                     continue;
                 }

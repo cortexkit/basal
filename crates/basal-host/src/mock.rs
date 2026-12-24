@@ -121,6 +121,8 @@ struct Rendezvous {
 struct Controls {
     faults: HashMap<(String, String), Vec<Fault>>,
     open_gates: HashSet<String>,
+    /// Gates at which a call has arrived.
+    reached_gates: HashSet<String>,
     rendezvous: HashMap<String, Rendezvous>,
     /// What core answers about each flow version; `None` is no answer (core
     /// unreachable). A version the test never set is unreachable too.
@@ -327,6 +329,12 @@ impl MockHost {
             .count()
     }
 
+    /// Whether a call has arrived at the gate. A recorded call may not have
+    /// reached the host yet.
+    pub fn gate_reached(&self, gate: &str) -> bool {
+        lock(&self.shared.controls).reached_gates.contains(gate)
+    }
+
     pub fn total_sends(&self) -> usize {
         lock(&self.shared.state).sends.len()
     }
@@ -422,6 +430,7 @@ impl MockHost {
 
     fn wait_gate(&self, gate: &str) {
         let mut controls = lock(&self.shared.controls);
+        controls.reached_gates.insert(gate.to_owned());
         while !controls.open_gates.contains(gate) {
             controls = self
                 .shared

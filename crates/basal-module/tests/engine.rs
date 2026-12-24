@@ -103,6 +103,37 @@ fn a_run_outlives_the_time_limit_of_one_activation() {
     assert_eq!(f.mock.total_sends(), 5, "each call is sent once");
 }
 
+/// Each call here takes longer than an activation may, so each one leaves at
+/// least one activation without anything to do. There are more calls than such
+/// activations are allowed in a row, but the run gets on after every call.
+#[test]
+fn slow_calls_do_not_add_up_against_a_run() {
+    let f = fixture(
+        "engine-slow-calls",
+        Options {
+            activation_deadline: Duration::from_millis(400),
+            ..Options::with_worker()
+        },
+    );
+    let flow = install_approved(
+        &f,
+        &agent("SYNAPSE"),
+        "let sum = 0; for (let n = 1; n <= 5; n++) { \
+         await ops.call('mock', 'send', { n, delay_ms: 1000 }); sum += n; } return sum;",
+        &events_manifest("flow-slow-calls"),
+    );
+    let run = admit(&f, &flow, "s-1");
+    f.module.engine.spawn_loop();
+    let end = f
+        .module
+        .rt
+        .wait_for(&run, Duration::from_secs(60), RunState::is_terminal);
+    let done = f.module.rt.run(&run).expect("run");
+    assert_eq!(end, Ok(RunState::Succeeded), "{done:#?}");
+    assert_eq!(done.result.as_deref(), Some("15"));
+    assert_eq!(f.mock.total_sends(), 5, "each call is sent once");
+}
+
 /// A call that is still in flight when an activation reaches its time limit
 /// belongs to the thread that sent it. The next activation waits for its reply.
 #[test]
@@ -299,7 +330,9 @@ fn a_hanging_call_holds_up_only_its_own_flow() {
     let first = admit(&f, &hanging, "h-1");
     f.module.engine.spawn_loop();
     let until = std::time::Instant::now() + limit;
-    while rt.calls(&first).expect("calls").is_empty() {
+    // A call that has not reached the host when the deadline passes is never
+    // sent, and its run ends at once.
+    while !f.mock.gate_reached("hang") {
         assert!(std::time::Instant::now() < until, "the call never started");
         std::thread::sleep(Duration::from_millis(5));
     }

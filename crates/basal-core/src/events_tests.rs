@@ -1081,6 +1081,30 @@ fn an_approval_time_in_the_future_loses_no_events() {
     assert_eq!((report.admitted, report.skipped_before_install), (1, 1));
 }
 
+/// The time of a batch is read before it waits for the store. A flow approved in
+/// between is some milliseconds ahead of it, although nobody touched the clock.
+#[test]
+fn an_approval_during_a_batch_keeps_its_time() {
+    let f = Fixture::new(60);
+    f.rt.config.clock.set(2_005);
+    f.approve("flow");
+    f.rt.config.clock.set(2_000);
+    // Published before the approval.
+    let report = f.rt.admit_events(&[notice(0)]).unwrap();
+    assert_eq!((report.admitted, report.skipped_before_install), (0, 1));
+    let first: i64 =
+        f.rt.store()
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT first_approved_at FROM flows WHERE flow_id='flow'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+    assert_eq!(first, 2_005);
+}
+
 #[test]
 fn receipts_keep_eight_days_and_prune_by_index_with_tombstone_dedup() {
     let f = Fixture::new(60);
