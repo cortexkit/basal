@@ -176,6 +176,13 @@ fn an_abilitys_text_reaches_the_program_that_calls_it_by_name() {
     let said: Vec<_> = warnings
         .iter()
         .filter(|warning| warning["code"] == "step_hook")
+        .map(|warning| warning["message"].as_str().unwrap())
         .collect();
-    assert_eq!(said.len(), 1, "once per tool: {warnings:?}");
+    assert_eq!(
+        said,
+        ["contacts.contacts_list", "ability_use"].map(|name| format!(
+            "`{name}` gave its text only, because a check on it doesn't read data."
+        )),
+        "each by the name that the program used"
+    );
 }

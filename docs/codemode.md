@@ -112,7 +112,7 @@ A program can catch these errors:
 | --- | --- | --- |
 | `pre_tool_denied` | A plugin refused the call. `error.message` is the plugin's text. | No |
 | `pre_tool_unavailable` | A plugin that must agree gave no usable answer. | No |
-| `invalid_input` | The message says that a check changed the input into one that the tool doesn't take. | No |
+| `invalid_input` | A plugin changed the input into one that the tool doesn't take. `error.message` names the plugin and says that the call was not sent. The program's own input was fine. | No |
 | `post_tool_unavailable` | The call was carried out, but a plugin that must see the result gave no usable answer, so the result is withheld. `error.detail` is `{"call": "completed"}`. Calling again would repeat the call. | Yes |
 | `step_hook_approval` | A plugin wants a person to approve this tool's calls, which a program can't wait for. | No |
 
@@ -122,8 +122,9 @@ the program's report says so.
 **What no plugin has seen, the program doesn't get either:**
 
 - If a plugin reads only the text of a tool's results, or didn't answer, the program
-  gets the text as one string instead of the data. An error then has no
-  `error.detail`. `error.code` always stays.
+  gets the text as one string instead of the data. An ability called by its own name,
+  such as `tools.contacts.contacts_list()`, then returns that string in place of its
+  usual value. An error then has no `error.detail`. `error.code` always stays.
 - A plugin can be sent 1 MiB of text and data. Longer text is cut there, and data
   that doesn't fit beside the text is left out.
 - What a plugin replaced or removed is in no result, report, log or stored record.
@@ -131,7 +132,8 @@ the program's report says so.
   checked as one text. If no plugin changed it, the program gets the JSON as usual,
   otherwise the changed text as a string.
 
-The report lists, once per tool and cause and at most 20 lines, which tools gave
+The report lists, once per tool and cause and at most 20 lines, which tools (an
+ability by the name the program called it by) gave
 their text only, which text was cut, which plugins didn't answer, and what plugins
 added to results (up to 1 KiB of each).
 

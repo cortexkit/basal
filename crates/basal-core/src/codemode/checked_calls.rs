@@ -287,7 +287,7 @@ impl Driver {
         } = done;
         if let Some(answered) = self.checking.after.remove(&position) {
             self.account_time();
-            self.report(tool_name(&answered.call), remarks);
+            self.report(&answered.call, remarks);
             let mut mapped = settled(&answered, verdict);
             if self.tool_aliases.contains_key(&position) {
                 mapped.value = mapped.value.map(ability_text);
@@ -303,7 +303,7 @@ impl Driver {
             return Ok(());
         };
         self.queued_bytes -= counted;
-        self.report(tool_name(&ready.call), remarks);
+        self.report(&ready.call, remarks);
         let Verdict::Before(before) = verdict else {
             return self.not_checked(ready.call, None);
         };
@@ -524,9 +524,17 @@ impl Driver {
     }
 
     /// Adds to the run's report what its reader should know about the checks,
-    /// each thing once.
-    fn report(&mut self, tool: &str, remarks: Vec<Remark>) {
-        let tool = tool.to_owned();
+    /// each thing once. An ability has the name there that the program called it
+    /// by.
+    fn report(&mut self, call: &HostCall, remarks: Vec<Remark>) {
+        if remarks.is_empty() {
+            return;
+        }
+        let tool = self
+            .tool_aliases
+            .get(&call.position)
+            .map_or_else(|| tool_name(call), String::as_str)
+            .to_owned();
         for remark in remarks {
             if self.checking.reported.len() >= MAX_REMARKS
                 || !self.checking.reported.insert(remark.key(&tool))
