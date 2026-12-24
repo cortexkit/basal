@@ -883,7 +883,8 @@ the changes, because that answer carries no digest.
 
 basal sends a snapshot instead when more than half of the current rows are new
 or differ, when the changes wouldn't be smaller than the snapshot, or when
-something changed that this frame has no place for (`workspace_membership`).
+`workspace_membership` came or went. A snapshot has that member while basal
+can't read an agent's workspaces, and a `changes` frame has no place for it.
 If that snapshot is too large, a hint is sent. A hint carries no rows, so no
 changes follow it, only a snapshot or another hint.
 
