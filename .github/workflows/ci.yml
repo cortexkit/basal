@@ -232,6 +232,27 @@ jobs:
             --env BASAL_REQUIRE_VISIBLE_PROC=1 --env BASAL_REQUIRE_HUGE_PAGE_ADVICE=1 \
             ubuntu:26.04 bash script/worker-tests-in-container.sh
 
+  # The oldest macOS that CortexKit supports. The macOS leg above runs on
+  # whatever GitHub calls the latest. A sandbox profile can name rules that an
+  # older system doesn't know, so the worker's own tests and programs that go
+  # through a real worker run here as well.
+  worker-oldest-macos:
+    if: github.event_name != 'schedule'
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - *install-nats
+      - name: Install stable Rust
+        run: |
+          sw_vers
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Test the worker and the built-ins
+        run: cargo test --locked -p basal-worker -p basal-host
+      - name: Test flows and programs with a real worker
+        run: cargo test --locked -p basal-module --test confinement --test codemode --test e2e
+
   minimum-rust:
     if: github.event_name != 'schedule'
     # Builds every workspace target at the declared minimum Rust version. It
