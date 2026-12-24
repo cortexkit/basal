@@ -978,12 +978,107 @@ fn backlog_is_bounded_overflow_is_reported_and_oldest_runs_first() {
             })
             .unwrap();
     assert_eq!(trigger, notice(1).trigger_id());
+    // A real flood fills the queue again every minute.
+    let flood = |from: u64| {
+        let report =
+            f.rt.admit_events(&[notice(from), notice(from + 1)])
+                .unwrap();
+        assert_eq!((report.queued, report.overflow), (1, 1));
+        f.rt.flow("flow").unwrap().unwrap().enabled
+    };
+    assert!(flood(200), "two saturated windows are not enough");
     f.rt.config.clock.set(121_000);
-    f.rt.drain_event_backlog().unwrap();
-    assert!(
-        !f.rt.flow("flow").unwrap().unwrap().enabled,
-        "three saturated windows auto-disable"
+    assert_eq!(f.rt.drain_event_backlog().unwrap(), 1);
+    assert!(!flood(300), "three saturated windows auto-disable");
+}
+
+/// A laptop that was off for some days gets all its events at once.
+#[test]
+fn working_off_a_burst_of_events_does_not_pause_the_flow() {
+    let f = Fixture::new(60);
+    f.approve("flow");
+    let burst: Vec<_> = (0..180).map(notice).collect();
+    let report = f.rt.admit_events(&burst).unwrap();
+    assert_eq!(
+        (report.admitted, report.queued, report.overflow),
+        (60, 120, 0)
     );
+    let mut extra = Some(notice(180));
+    for (minute, admitted) in [(1, 60), (2, 60), (3, 1)] {
+        f.rt.config.clock.set(minute * 60_000 + 1_000);
+        assert_eq!(f.rt.drain_event_backlog().unwrap(), admitted);
+        assert_eq!(f.rt.drain_event_backlog().unwrap(), 0);
+        // One more event arrives while others still wait.
+        if let Some(notice) = extra.take() {
+            assert_eq!(f.rt.admit_events(&[notice]).unwrap().queued, 1);
+        }
+    }
+    assert!(f.rt.flow("flow").unwrap().unwrap().enabled);
+    let (runs, saturated): (i64, i64) =
+        f.rt.store()
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT (SELECT COUNT(*) FROM live_runs),(SELECT COUNT(*) FROM rate_windows WHERE saturated=1)",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .unwrap();
+    assert_eq!((runs, saturated), (181, 0));
+}
+
+#[test]
+fn blocked_flows_do_not_hold_back_the_events_of_another_flow() {
+    let f = Fixture::new(60);
+    let draining = |on| {
+        f.rt.store()
+            .write(|tx| admission::set_draining(tx, on))
+            .unwrap()
+    };
+    f.approve("a");
+    f.approve("b");
+    draining(true);
+    let older: Vec<_> = (0..120).map(notice).collect();
+    assert_eq!(f.rt.admit_events(&older).unwrap().queued, 240);
+    f.approve("c");
+    assert_eq!(f.rt.admit_events(&[notice(500)]).unwrap().queued, 1);
+    draining(false);
+    // Both older flows use up this minute's runs and still have events that
+    // are older than the one of the third flow.
+    assert_eq!(f.rt.drain_event_backlog().unwrap(), 121);
+    let last: String =
+        f.rt.store()
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT flow_id FROM live_runs ORDER BY admit_seq DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+    assert_eq!(last, "c");
+    assert_eq!(f.rt.drain_event_backlog().unwrap(), 0);
+}
+
+#[test]
+fn an_approval_time_in_the_future_loses_no_events() {
+    const DAY: i64 = 24 * 3_600_000;
+    let f = Fixture::new(60);
+    // The clock is a day ahead while the flow is approved, then it is put back.
+    f.rt.config.clock.set(1_000 + DAY);
+    f.approve("flow");
+    f.rt.config.clock.set(1_000);
+    let mut undated = notice(9);
+    undated.published_at_ms = 0;
+    let report = f.rt.admit_events(&[notice(0), undated]).unwrap();
+    assert_eq!((report.admitted, report.skipped_before_install), (1, 1));
+    // When the clock has passed the time it showed during the approval, an
+    // event from before that time still counts.
+    f.rt.config.clock.set(1_000 + 2 * DAY);
+    let mut older = notice(2);
+    older.published_at_ms = 999;
+    let report = f.rt.admit_events(&[notice(1), older]).unwrap();
+    assert_eq!((report.admitted, report.skipped_before_install), (1, 1));
 }
 
 #[test]

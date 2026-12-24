@@ -263,6 +263,77 @@ fn missing_empty_or_unmatched_catalog_events_are_refused() {
 }
 
 #[test]
+fn an_event_run_waits_for_its_module_to_return_to_the_catalog() {
+    use sha2::Digest;
+    let capabilities = Arc::new(DaemonCapabilities::default());
+    acknowledge(&capabilities, &[CAP_CATALOG_EVENTS_V1]);
+    let mut entry = entry();
+    entry["events"][0]["version"] = json!(2);
+    let wire = wire::Fake::new();
+    let listed = json!({"modules":[entry]});
+    *wire.catalog.lock().unwrap() = listed.clone();
+    let catalog = Arc::new(SubcCatalog::new(wire.clone()).with_daemon_capabilities(capabilities));
+    let f = common::fixture(
+        "event-module-absent",
+        Options {
+            hosts: Some(Hosts {
+                transport: wire.clone(),
+                host: Arc::new(basal_host::routing::ModuleOpsHost::new(
+                    wire.clone(),
+                    catalog.clone(),
+                )),
+                catalog,
+                consent: Arc::new(MockConsent::new()),
+                hooks: Arc::new(basal_core::NoHooks),
+            }),
+            ..Options::with_worker()
+        },
+    );
+    let rt = &f.module.rt;
+    let installed = rt
+        .install(&basal_core::InstallRequest {
+            script: "return trigger.event.body.verified;".into(),
+            manifest: manifest("github_pr_changed", 2).to_string(),
+            author: "operator".into(),
+            loop_override: false,
+        })
+        .unwrap();
+    rt.approve("catalog-event-flow", 1, &installed.code_hash, "test")
+        .unwrap();
+
+    *wire.catalog.lock().unwrap() = json!({"modules":[]});
+    let body = "{\"verified\":true}";
+    let digest = format!("{:x}", sha2::Sha256::digest(body.as_bytes()));
+    let key = "0".repeat(64);
+    rt.admit_events(&[basal_core::events::Notice {
+        published_at_ms: common::T0,
+        subject: "ck.account.event.plexus.github_pr_changed.v2".into(),
+        event_key: key.clone(),
+        digest: digest.clone(),
+        headers: Default::default(),
+    }])
+    .unwrap();
+    let (id, _) = rt.startable().unwrap().remove(0);
+    f.module.engine.run_until_idle(50).unwrap();
+    assert_eq!(rt.run(&id).unwrap().state, basal_core::RunState::Pending);
+    assert!(wire.calls("events_get").is_empty());
+
+    *wire.catalog.lock().unwrap() = listed;
+    wire.enqueue(
+        "events_get",
+        vec![Ok(json!({
+            "body":body,"digest":digest,"event_key":key,"event_name":"github_pr_changed"
+        }))],
+    );
+    f.clock.advance(1_000);
+    f.module.engine.run_until_idle(50).unwrap();
+    let run = rt.run(&id).unwrap();
+    assert_eq!(run.state, basal_core::RunState::Succeeded, "{run:?}");
+    assert_eq!(run.result.as_deref(), Some("true"));
+    assert_eq!(wire.calls("events_get").len(), 1);
+}
+
+#[test]
 fn recorded_live_plexus_catalog_accepts_github_pr_changed_v1() {
     // Event declarations and daemon capabilities trimmed from the live catalog
     // recorded by ck 0.20.79 from daemon 34336c0e and plexus 2cb37682. Retain only

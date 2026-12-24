@@ -222,27 +222,15 @@ struct Fixture {
 }
 // Healthy scoped calls keep the production activation budget under host load.
 const ACTIVATION_WAIT: Duration = Duration::from_secs(60);
-// Only the fixture with a deliberately withheld provider reply uses this limit.
-const STALLED_ACTIVATION_WAIT: Duration = Duration::from_secs(3);
 
 impl Fixture {
     fn new(tag: &str, script: &str, registered: bool, owned: bool) -> Self {
-        Self::with_activation_deadline(tag, script, registered, owned, ACTIVATION_WAIT)
-    }
-
-    fn with_activation_deadline(
-        tag: &str,
-        script: &str,
-        registered: bool,
-        owned: bool,
-        activation_deadline: Duration,
-    ) -> Self {
         Self::with_hooks(
             tag,
             script,
             registered,
             owned,
-            activation_deadline,
+            ACTIVATION_WAIT,
             Arc::new(NoHooks),
         )
     }
@@ -1176,12 +1164,11 @@ fn carrier_core_payload_and_route_remain_unchanged() {
 #[test]
 fn a_stalled_scope_activation_deadline_reaps_its_worker() {
     for route_timeout in [false, true] {
-        let f = Fixture::with_activation_deadline(
+        let f = Fixture::new(
             "scope-activation-wait",
             "await ops.call('mock','send',{n:7}); return await ops.call('mock','send',{n:8});",
             true,
             true,
-            STALLED_ACTIVATION_WAIT,
         );
         let run = f.admit("one");
         let mut worker = f.world.source.spawn().expect("worker");
@@ -1205,6 +1192,16 @@ fn a_stalled_scope_activation_deadline_reaps_its_worker() {
             })
         };
         let started = beginning.recv_timeout(ACTIVATION_WAIT).unwrap();
+        // The run passes its own deadline while the provider holds the reply.
+        // An activation's time limit alone would only start another one. A call
+        // that has not reached the provider by then would be refused unsent.
+        let sending = wait_until(
+            started + ACTIVATION_WAIT,
+            "the call to reach the provider",
+            || f.sends() == 1,
+        );
+        f.clock
+            .advance(i64::try_from(f.rt.config().limits.default_deadline.as_millis()).unwrap());
         let killed = wait_until(
             started + ACTIVATION_WAIT,
             "deadline to reap the worker",
@@ -1264,6 +1261,7 @@ fn a_stalled_scope_activation_deadline_reaps_its_worker() {
         let reaped = worker.exited(ACTIVATION_WAIT);
         worker.kill();
         f.rt.quiesce();
+        sending.expect("the provider call never started");
         killed.expect("deadline did not reap its worker");
         closing.expect("deadline did not seal the run");
         assert!(

@@ -118,6 +118,14 @@ Automations has no commands of its own. To check it, run `ck doctor` in a termin
 - the repository belongs to one of the Fonso's projects or to its GitHub bot;
 - what you're waiting for happened after you set up the automation. Earlier events don't count.
 
+**`ck doctor` says that the record of unfinished runs is damaged.** Automations then doesn't start, because that record is the only proof of what an interrupted automation had already changed. `ck doctor` names the folder. In a terminal:
+
+1. Run `ck module stop basal`.
+2. Move the folder `run-log` to another place, and keep it.
+3. Run `ck module start basal`.
+
+An automation that was in the middle of a run doesn't run again by itself. Check what it had already changed. Then uninstall it under **Flows** and ask the Fonso to set it up again. If it has no **Uninstall**, turn it off where you turned it on, and on again.
+
 **Automations itself has a problem.** `ck doctor` and the list of modules in the Alfonso app show one of these lines:
 
 | What it says | What it means |

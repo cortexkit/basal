@@ -200,7 +200,14 @@ impl RunAdmission {
                     .prepare_cached("SELECT EXISTS(SELECT 1 FROM live_runs WHERE flow_id=?1)")?
                     .query_row([flow], |r| r.get(0))?)
             },
-            || crate::rate::take_staged(tx, flow, crate::rate::Kind::Run, ctx.now_ms, &ctx.rate),
+            || {
+                // An event refused here keeps waiting in the flow's queue. A
+                // retry of a finished run has no queue to wait in.
+                if kind == "event" && retry.is_none() {
+                    return crate::rate::take_queued(tx, flow, ctx.now_ms, &ctx.rate);
+                }
+                crate::rate::take_staged(tx, flow, crate::rate::Kind::Run, ctx.now_ms, &ctx.rate)
+            },
         )? {
             Ok(grant) => grant,
             Err(refused) => return Ok(refused),
@@ -344,6 +351,7 @@ impl RunAdmission {
             let flows: Vec<(String, Option<i64>)> = tx.prepare_cached(
                 "SELECT flow_id,first_approved_at FROM flows WHERE state='enabled' AND removed=0 ORDER BY flow_id"
             )?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+            events::repair_first_approval(tx, &flows, notices, ctx.now_ms)?;
             let mut report = events::Report::default();
             for notice in notices {
                 notice.target_flow()?;
@@ -401,7 +409,7 @@ impl RunAdmission {
             }
             HeaderMatch::Accepted => {}
         }
-        if !events::after_first_approval(tx, flow, notice, first)? {
+        if !events::after_first_approval(tx, flow, notice, first, ctx.now_ms)? {
             report.skipped_before_install += 1;
             return Ok(());
         }
@@ -432,6 +440,7 @@ impl RunAdmission {
         let (due, waiting) = self.store.read(|c| {
             let due: bool = c.query_row(
                 "SELECT EXISTS(SELECT 1 FROM schedules WHERE state='active' AND next_due_ms<=?1 AND flow_id NOT IN (SELECT flow_id FROM agent_move_held_flows))
+                 OR EXISTS(SELECT 1 FROM schedules WHERE state='active' AND updated_at>?1 AND flow_id NOT IN (SELECT flow_id FROM agent_move_held_flows))
                  OR EXISTS(SELECT 1 FROM template_instances t JOIN flows f USING(flow_id) WHERE t.expires_at<=?1 AND t.expiry_notified=0 AND f.removed=0)
                  OR EXISTS(SELECT 1 FROM schedules s JOIN template_instances t USING(flow_id) WHERE t.expires_at<=?1 AND s.state<>'disabled')
                   OR EXISTS(SELECT 1 FROM template_event_outbox WHERE published_at IS NOT NULL AND published_at<?2)
@@ -469,21 +478,16 @@ impl RunAdmission {
             crate::templates::expire_schedules(tx, ctx.now_ms)?;
             let mut report = TickReport::default();
             self.admit_planned(tx, &ctx, &mut report)?;
+            for flow in schedule::tick::flows_from_the_future(tx, now)? {
+                self.schedule_step(tx, &flow, &ctx, || {
+                    schedule::table::resume_from(tx, &flow, now)
+                })?;
+            }
             for flow in schedule::tick::due_flows(tx, now)? {
-                match fire(tx, || {
+                let planned = self.schedule_step(tx, &flow, &ctx, || {
                     schedule::tick::plan_flow_staged(tx, &flow, now, config)
-                }) {
-                    Ok(Some(planned)) => report.planned.push(planned),
-                    Ok(None) => {}
-                    Err(error) if fire_error(&error) => {
-                        tx.execute(
-                            "UPDATE schedules SET state='disabled',updated_at=?2 WHERE flow_id=?1",
-                            params![flow, ctx.now_ms],
-                        )?;
-                        fire_audit(tx, "schedule.corrupt", &flow, "", &error, ctx.now_ms)?;
-                    }
-                    Err(error) => return Err(error),
-                }
+                })?;
+                report.planned.extend(planned.flatten());
             }
             self.admit_planned(tx, &ctx, &mut report)?;
             report.waiting = schedule::tick::planned_count(tx)?;
@@ -493,6 +497,29 @@ impl RunAdmission {
             tracing::info!(flow_id = %fire.flow_id, due = %fire.due, "schedule fire coalesced");
         }
         Ok(report)
+    }
+
+    /// One change to one schedule. A stored schedule this build cannot use is
+    /// switched off and recorded, so that it stops none of the others.
+    fn schedule_step<T>(
+        &self,
+        tx: &Transaction<'_>,
+        flow: &str,
+        ctx: &AdmitContext,
+        step: impl FnOnce() -> Result<T>,
+    ) -> Result<Option<T>> {
+        match fire(tx, step) {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if fire_error(&error) => {
+                tx.execute(
+                    "UPDATE schedules SET state='disabled',updated_at=?2 WHERE flow_id=?1",
+                    params![flow, ctx.now_ms],
+                )?;
+                fire_audit(tx, "schedule.corrupt", flow, "", &error, ctx.now_ms)?;
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn admit_planned(
@@ -545,44 +572,61 @@ impl RunAdmission {
             return Ok(0);
         }
         self.batch(|tx| {
-            let pending: Vec<(i64, String, String, Option<i64>)> = tx.prepare_cached(
-                "SELECT e.rowid,e.flow_id,e.notice,f.first_approved_at FROM event_receipts e JOIN flows f USING(flow_id) WHERE e.state='backlog' AND f.state='enabled' AND f.flow_id NOT IN (SELECT flow_id FROM agent_move_held_flows) ORDER BY e.received_at,e.rowid LIMIT 128"
-            )?.query_map([], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
             let mut blocked = BTreeSet::new();
             let mut admitted = 0;
-            for (rowid, flow, encoded, first) in pending {
-                if blocked.contains(&flow) { continue; }
-                let outcome = fire(tx, || {
-                    let notice: Notice = serde_json::from_str(&encoded).map_err(|e| CoreError::Corrupt(e.to_string()))?;
-                    if !events::after_first_approval(tx, &flow, &notice, first)? { return Ok(None); }
-                    let approved = install::approved(tx, &flow)?;
-                    let manifest = approved.as_ref().map(|a| events::effective_manifest(tx, &self.store.event_manifests, a, &flow)).transpose()?;
-                    if manifest.as_ref().map(|m| events::matches(m, &notice, &flow)).transpose()? != Some(HeaderMatch::Accepted) {
-                        return Ok(None);
-                    }
-                    if manifest.as_ref().map(|m| events::stale(m, &notice, ctx.now_ms)).transpose()?.unwrap_or(false) {
-                        events::count_stale_drop(tx, &flow)?;
-                        return Ok(None);
-                    }
-                    self.current(tx, &flow, &notice.trigger_id(), notice.trigger()?, "event", ctx).map(Some)
-                });
-                let state = match outcome {
-                    Ok(Some(Admission::Admitted { .. })) => { admitted += 1; "admitted" }
-                    Ok(Some(Admission::Duplicate { .. } | Admission::Tombstoned { .. })) => "admitted",
-                    Ok(Some(_)) => { blocked.insert(flow); continue; }
-                    Ok(None) => "refused",
-                    Err(error) if fire_error(&error) => {
-                        fire_audit(tx, "event.corrupt", &flow, &rowid.to_string(), &error, ctx.now_ms)?;
-                        "refused"
-                    }
-                    Err(error) => return Err(error),
-                };
-                tx.execute("UPDATE event_receipts SET state=?2 WHERE rowid=?1", params![rowid, state])?;
+            let mut settled = 0;
+            // The oldest rows can all belong to flows that take none now. Read
+            // again without the flows found blocked, so that they hold back no
+            // other flow. Both limits keep this transaction short.
+            for _ in 0..DRAIN_ROUNDS {
+                let known = blocked.len();
+                let pending: Vec<(i64, String, String, Option<i64>)> = tx.prepare_cached(
+                    "SELECT e.rowid,e.flow_id,e.notice,f.first_approved_at FROM event_receipts e JOIN flows f USING(flow_id) WHERE e.state='backlog' AND f.state='enabled' AND f.flow_id NOT IN (SELECT flow_id FROM agent_move_held_flows) AND f.flow_id NOT IN (SELECT value FROM json_each(?1)) ORDER BY e.received_at,e.rowid LIMIT ?2"
+                )?.query_map(params![serde_json::json!(blocked).to_string(), crate::store::sqlite_integer(DRAIN_ROWS)?], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
+                let more = pending.len() == DRAIN_ROWS;
+                for (rowid, flow, encoded, first) in pending {
+                    if blocked.contains(&flow) { continue; }
+                    let outcome = fire(tx, || {
+                        let notice: Notice = serde_json::from_str(&encoded).map_err(|e| CoreError::Corrupt(e.to_string()))?;
+                        if !events::after_first_approval(tx, &flow, &notice, first, ctx.now_ms)? { return Ok(None); }
+                        let approved = install::approved(tx, &flow)?;
+                        let manifest = approved.as_ref().map(|a| events::effective_manifest(tx, &self.store.event_manifests, a, &flow)).transpose()?;
+                        if manifest.as_ref().map(|m| events::matches(m, &notice, &flow)).transpose()? != Some(HeaderMatch::Accepted) {
+                            return Ok(None);
+                        }
+                        if manifest.as_ref().map(|m| events::stale(m, &notice, ctx.now_ms)).transpose()?.unwrap_or(false) {
+                            events::count_stale_drop(tx, &flow)?;
+                            return Ok(None);
+                        }
+                        self.current(tx, &flow, &notice.trigger_id(), notice.trigger()?, "event", ctx).map(Some)
+                    });
+                    let state = match outcome {
+                        Ok(Some(Admission::Admitted { .. })) => { admitted += 1; "admitted" }
+                        Ok(Some(Admission::Duplicate { .. } | Admission::Tombstoned { .. })) => "admitted",
+                        Ok(Some(_)) => { blocked.insert(flow); continue; }
+                        Ok(None) => "refused",
+                        Err(error) if fire_error(&error) => {
+                            fire_audit(tx, "event.corrupt", &flow, &rowid.to_string(), &error, ctx.now_ms)?;
+                            "refused"
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    tx.execute("UPDATE event_receipts SET state=?2 WHERE rowid=?1", params![rowid, state])?;
+                    settled += 1;
+                }
+                if !more || blocked.len() == known || settled >= DRAIN_ROWS { break; }
             }
             Ok(admitted)
         })
     }
 }
+
+/// Waiting events read at a time by [`RunAdmission::drain_event_backlog`], and
+/// about the most one pass settles.
+const DRAIN_ROWS: usize = 128;
+/// The most reads one pass makes. Each but the last finds at least one more
+/// blocked flow.
+const DRAIN_ROUNDS: usize = 32;
 
 fn decode(text: &str) -> Result<Value> {
     serde_json::from_str(text).map_err(|e| CoreError::Corrupt(e.to_string()))

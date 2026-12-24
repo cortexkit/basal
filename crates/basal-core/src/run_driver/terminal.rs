@@ -4,6 +4,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use rusqlite::{Transaction, params};
@@ -14,7 +15,9 @@ use crate::{
     CoreError, Result,
     model::{RunState, StoredClass},
     run_records::{Records, State},
-    run_store::{Reservation, TerminalBuilder, TerminalWrite},
+    run_store::{
+        CloseDriver, CloseMark, Reservation, Run, RunStore, TerminalBuilder, TerminalWrite,
+    },
     run_store_sql::{self as sql, LiveRun, RunHistory},
 };
 
@@ -86,6 +89,44 @@ impl Terminal {
     }
     pub(crate) fn commit_seq(&self) -> u64 {
         self.receipt.load(Ordering::Acquire)
+    }
+
+    /// Ends the run for a caller that other flows depend on, such as the
+    /// engine's loop or an activation. A call may hang for hours, so this waits
+    /// at most `patience` for the run's worker and its calls. If they are still
+    /// busy, it returns false, and a thread of its own commits this end when
+    /// they are done. Until then the run keeps its flow's slot and can send
+    /// nothing new.
+    pub(crate) fn close_within(
+        self,
+        registry: &Arc<RunStore<Records>>,
+        run: &Arc<Run<Records>>,
+        generation: Option<u64>,
+        driver: Arc<dyn CloseDriver>,
+        patience: Duration,
+    ) -> Result<bool> {
+        let mark = CloseMark::new(run);
+        let until = Instant::now() + patience;
+        if registry.close_until(run, &self, driver.as_ref(), generation, Some(until))? {
+            run.closed_hint(self.commit_seq());
+            return Ok(true);
+        }
+        tracing::info!(
+            run_id = run.id(),
+            flow_id = run.flow(),
+            "the run is over, but a call of it has not returned; it ends when the call does"
+        );
+        let (registry, run, rest) = (registry.clone(), run.clone(), driver.clone());
+        driver.continue_close(Box::new(move || {
+            let closed = registry.close_until(&run, &self, rest.as_ref(), generation, None);
+            // Release the mark first: the failure is recorded for a later try.
+            drop(mark);
+            match closed {
+                Ok(_) => run.closed_hint(self.commit_seq()),
+                Err(error) => rest.close_failed(run.id(), error),
+            }
+        }))?;
+        Ok(false)
     }
 }
 
@@ -347,17 +388,27 @@ impl Projection {
         // that moved to another computer returns to this one, the histories of
         // its flows here are deleted without writing tombstones. Without this
         // one, reclaim would then stop at the run's segment forever.
-        tx.execute("INSERT OR IGNORE INTO tombstones(kind,key,run_id,pruned_at) VALUES('trigger',?1,?2,?3)", params![crate::admission::trigger_key(&history.flow_id,&history.trigger_id),id,history.ended_at])?;
+        let named = crate::run_retention::tombstone_trigger(
+            tx,
+            &history.flow_id,
+            &history.trigger_id,
+            id,
+            history.ended_at,
+        )?;
         let mut obligations = Vec::new();
         let mut unobserved = Vec::new();
         for call in self.state.calls.values() {
-            if matches!(
-                call.identity.class,
-                StoredClass::Mutation | StoredClass::KeyedMutation
-            ) && let Some(key) = call
-                .intent
-                .as_ref()
-                .and_then(|i| i.idempotency_key.as_ref())
+            // Nothing looks a write key up. Only a retried run, which the
+            // trigger's record does not name, needs them to prove its end.
+            if !named
+                && matches!(
+                    call.identity.class,
+                    StoredClass::Mutation | StoredClass::KeyedMutation
+                )
+                && let Some(key) = call
+                    .intent
+                    .as_ref()
+                    .and_then(|i| i.idempotency_key.as_ref())
             {
                 tx.execute("INSERT OR IGNORE INTO tombstones(kind,key,run_id,pruned_at) VALUES('idempotency_key',?1,?2,?3)", params![key,id,history.ended_at])?;
             }

@@ -417,6 +417,21 @@ fn staged_deadline_service_prunes_history_on_its_retention_cadence() {
 }
 
 #[test]
+fn cleanup_goes_on_after_the_clock_was_put_back() {
+    let f = Fixture::new(false);
+    let start = f.clock.now_ms();
+    let next = || f.rt.shared.retention_next.lock().unwrap().unwrap();
+    f.clock.set(start + 365 * 24 * 3_600_000);
+    f.rt.enforce_deadlines().unwrap();
+    f.clock.set(start);
+    f.rt.enforce_deadlines().unwrap();
+    assert_eq!(next(), start + 3_600_000);
+    f.clock.advance(1_000);
+    f.rt.enforce_deadlines().unwrap();
+    assert_eq!(next(), start + 3_600_000, "it is not due every pass");
+}
+
+#[test]
 fn a_trigger_never_runs_twice_before_or_after_its_run_is_pruned() {
     let mut f = Fixture::new(false);
     f.install("retained", 1, json!({}));
@@ -462,6 +477,52 @@ fn a_trigger_never_runs_twice_before_or_after_its_run_is_pruned() {
         f = f.restart();
         assert_eq!(again(&f.rt), refused, "after {days} days and a restart");
     }
+}
+
+#[test]
+fn unreadable_queued_jobs_do_not_stop_the_engine_or_the_jobs_behind_them() {
+    let f = Fixture::new(false);
+    f.rt.store()
+        .write(|tx| {
+            for (kind, body) in [
+                ("refusal_committed", "{}"),
+                ("secret.revoke_flow_grants", "{}"),
+                (
+                    "secret.revoke_flow_grants",
+                    "{\"request\":{\"flow_install_id\":\"i\"},\"retirement\":false,\"version\":1}",
+                ),
+                ("secret.flow_install_status", "{}"),
+            ] {
+                tx.execute(
+                    "INSERT INTO outbox(at,kind,flow_id,body,retry_at) VALUES(0,?1,'flow',?2,0)",
+                    rusqlite::params![kind, body],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    f.rt.flush_refusals().unwrap();
+    f.rt.drain_secret_revocations().unwrap();
+    f.rt.poll_flow_install_keys().unwrap();
+    assert_eq!(f.host.revokes.load(Ordering::SeqCst), 1);
+    let waiting: Vec<(String, i64, i64)> =
+        f.rt.store()
+            .read(|c| {
+                Ok(c.prepare(
+                "SELECT kind,attempts,retry_at FROM outbox WHERE delivered_at IS NULL ORDER BY seq",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap();
+    let retry_at = f.clock.now_ms() + 1_000;
+    assert_eq!(
+        waiting,
+        [
+            ("secret.revoke_flow_grants".to_owned(), 1, retry_at),
+            ("secret.flow_install_status".to_owned(), 1, retry_at),
+        ]
+    );
 }
 
 #[test]
@@ -1241,6 +1302,89 @@ fn catalog_readiness_intake_refuses_unavailable_provider_with_clear_reason() {
         assert_eq!(op, "query");
         assert!(reason.contains(expected), "{reason}");
     }
+}
+
+/// An activation that reaches its time limit is followed by another one, which
+/// replays the recorded calls. That must charge nothing twice, and only an
+/// activation that got the run no further counts against it.
+#[test]
+fn activation_time_limits_charge_nothing_twice_and_count_only_idle_ones() {
+    let f = Fixture::new(false);
+    f.install("limited",1,json!({"ops":[{"module":"test","op":"query"},{"module":"test","op":"classify"}],"model_cost_usd":{"per_run":1.0,"usd":100.0,"window":"1d"}}));
+    let mut config = f.rt.config().clone();
+    config.activation_deadline = Duration::from_millis(500);
+    let rt = f.rt.with_config_for_test(config);
+    // This frame never becomes due, so the worker is silent from here on.
+    let silent = || suspended(vec![99]);
+    let activate = |id: &str, messages| {
+        let mut worker = ScriptedWorker::new(messages);
+        (rt.activate(id, &mut worker).unwrap(), worker.killed)
+    };
+
+    let id = f.admit("limited", "first");
+    for (messages, broken) in [
+        (
+            vec![
+                op(0, "classify", json!({"max_cost_usd":1.0})),
+                WorkerMessage::Blocked { awaiting: vec![0] },
+                silent(),
+            ],
+            0,
+        ),
+        (
+            vec![
+                op(1, "query", json!({})),
+                WorkerMessage::Blocked { awaiting: vec![1] },
+                silent(),
+            ],
+            0,
+        ),
+        (vec![silent()], 1),
+    ] {
+        assert_eq!(activate(&id, messages), (ActivationEnd::Requeued, true));
+        assert_eq!(rt.run(&id).unwrap().broken, broken);
+        assert_eq!(rt.run(&id).unwrap().state, RunState::Pending);
+    }
+    let last = vec![
+        op(2, "query", json!({})),
+        WorkerMessage::Blocked { awaiting: vec![2] },
+        finished(),
+    ];
+    assert_eq!(
+        activate(&id, last).0,
+        ActivationEnd::Succeeded { value: "7".into() }
+    );
+    assert_eq!(f.host.sent.lock().unwrap().len(), 3);
+    let (history, dispatches) = rt
+        .store()
+        .read(|c| {
+            Ok((
+                sql::history(c, &id)?.unwrap(),
+                c.query_row(
+                    "SELECT SUM(dispatches) FROM rate_windows WHERE flow_id='limited'",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(dispatches, 3);
+    assert_eq!(history.cost_microusd, 900_000);
+    assert_eq!((history.activation_count, history.broken), (4, 1));
+    assert!(history.script_started);
+
+    let stuck = f.admit("limited", "second");
+    for _ in 0..2 {
+        assert_eq!(
+            activate(&stuck, vec![silent()]),
+            (ActivationEnd::Requeued, true)
+        );
+    }
+    let (ActivationEnd::Failed { kind, detail }, _) = activate(&stuck, vec![silent()]) else {
+        panic!("a stuck script must not run until its deadline")
+    };
+    assert_eq!(kind, "worker");
+    assert!(detail.contains("longer than 500ms"), "{detail}");
 }
 
 #[test]

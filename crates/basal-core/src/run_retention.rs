@@ -139,10 +139,42 @@ pub(crate) fn trim_receipts(store: &Store, cutoff: i64) -> Result<bool> {
     Ok(runs.len() == BATCH)
 }
 
+/// Records the run's trigger for good, so that it can never start a run again.
+/// Returns whether the record names this run. After a retry it names the first
+/// run of the trigger, and the retried run needs another record. The cleanup of
+/// the run log deletes a file only once every run in it has provably ended, and
+/// when a run's history is gone, a record with its id is the only proof.
+pub(crate) fn tombstone_trigger(
+    tx: &Transaction<'_>,
+    flow_id: &str,
+    trigger_id: &str,
+    run_id: &str,
+    at: i64,
+) -> Result<bool> {
+    let key = trigger_key(flow_id, trigger_id);
+    tx.execute(
+        "INSERT OR IGNORE INTO tombstones(kind,key,run_id,pruned_at) VALUES('trigger',?1,?2,?3)",
+        params![key, run_id, at],
+    )?;
+    Ok(tx.query_row(
+        "SELECT run_id=?2 FROM tombstones WHERE kind='trigger' AND key=?1",
+        params![key, run_id],
+        |r| r.get(0),
+    )?)
+}
+
+// A snapshot belongs to one flow, so only that flow's runs can still use it.
+// Reading them oldest first finds the remaining runs of an old version at once;
+// only pruning the last one reads on through the flow's runs. Names the index
+// so that the planner can never fall back to reading the whole history.
+const DELETE_UNUSED_SNAPSHOT: &str = "DELETE FROM run_snapshots WHERE snapshot_id=?1
+    AND NOT EXISTS(SELECT 1 FROM live_runs WHERE flow_id=?2 AND snapshot_id=?1)
+    AND (SELECT 1 FROM run_history INDEXED BY run_history_flow_order
+         WHERE flow_id=?2 AND snapshot_id=?1 ORDER BY admit_seq,run_id LIMIT 1) IS NULL";
+
 fn tombstone_calls(tx: &Transaction<'_>, run_id: &str, now: i64) -> Result<()> {
-    // Terminal commit already reserves every write key, including successful
-    // calls that have no detail row. Preserve those tombstones and backfill from
-    // retained call detail before its history cascade removes it.
+    // The end of the run already recorded its write keys if it needed them.
+    // Backfill from retained call detail before its history cascade removes it.
     tx.execute(
         "INSERT OR IGNORE INTO tombstones(kind,key,run_id,pruned_at) \
          SELECT 'idempotency_key',json_extract(detail,'$.intent.idempotency_key'),run_id,?2 \
@@ -170,11 +202,9 @@ fn prune_in(tx: &Transaction<'_>, cutoff: i64, now: i64, run_id: &str) -> Result
             ..PruneReport::default()
         });
     }
-    tx.execute(
-        "INSERT OR IGNORE INTO tombstones(kind,key,run_id,pruned_at) VALUES('trigger',?1,?2,?3)",
-        params![trigger_key(&flow, &trigger), run_id, now],
-    )?;
-    tombstone_calls(tx, run_id, now)?;
+    if !tombstone_trigger(tx, &flow, &trigger, run_id, now)? {
+        tombstone_calls(tx, run_id, now)?;
+    }
     // Only acknowledged Broca snapshots pass the pruning check. Deleting their
     // broca_calls rows fires a trigger that removes waits and wakes before the
     // run identity is deleted.
@@ -182,7 +212,7 @@ fn prune_in(tx: &Transaction<'_>, cutoff: i64, now: i64, run_id: &str) -> Result
     tx.execute("DELETE FROM trigger_inbox WHERE run_id=?1", [run_id])?;
     tx.execute("DELETE FROM catalog_run_installs WHERE run_id=?1", [run_id])?;
     crate::run_store_sql::prune_history(tx, run_id)?;
-    tx.execute("DELETE FROM run_snapshots WHERE snapshot_id=?1 AND NOT EXISTS(SELECT 1 FROM run_identities WHERE snapshot_id=?1)", [snapshot])?;
+    tx.execute(DELETE_UNUSED_SNAPSHOT, params![snapshot, flow])?;
     Ok(PruneReport {
         pruned: vec![run_id.into()],
         ..PruneReport::default()

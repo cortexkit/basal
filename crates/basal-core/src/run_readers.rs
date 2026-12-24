@@ -68,10 +68,18 @@ pub(crate) struct RunTimer {
     pub(crate) deferral_retry_at: Option<i64>,
     pub(crate) body_retry_at: Option<i64>,
     pub(crate) close_failed: bool,
+    /// The run is being closed, perhaps waiting for a call to return. None of
+    /// its timers matters any more.
+    pub(crate) closing: bool,
 }
 
 impl RunTimer {
-    pub(crate) fn of(state: &State, owner_generation: Option<u64>, close_failed: bool) -> Self {
+    pub(crate) fn of(
+        state: &State,
+        owner_generation: Option<u64>,
+        close_failed: bool,
+        closing: bool,
+    ) -> Self {
         let lifecycle = lifecycle(state, owner_generation == Some(state.generation));
         let deferral_retry_at = if lifecycle == RunState::Suspended {
             state
@@ -102,6 +110,7 @@ impl RunTimer {
             deferral_retry_at,
             body_retry_at,
             close_failed,
+            closing,
         }
     }
 }
@@ -420,7 +429,8 @@ impl crate::Runtime {
             .get(id)
             .map(|(generation, _)| *generation);
         let actor = self.shared.staged_hosts.as_ref()?.registry().get(id)?;
-        Some(actor.read_state(|state| RunTimer::of(state, owner, actor.deadline_close_failed())))
+        let (failed, closing) = (actor.deadline_close_failed(), actor.close_in_progress());
+        Some(actor.read_state(|state| RunTimer::of(state, owner, failed, closing)))
     }
     pub fn classify_cost_spent(&self, id: &str) -> Result<f64> {
         {}

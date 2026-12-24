@@ -1556,7 +1556,7 @@ impl crate::Runtime {
         self.shared.signal.bump();
         if result.is_some() {
             self.removal_captured(&targets)?;
-            self.resume_run_removals()?;
+            self.settle_run_removals()?;
             self.flush_refusals()?;
         }
         result.ok_or_else(|| refused("package_not_template", Value::Null))

@@ -10,17 +10,49 @@ const NEXT_SCHEDULE: &str = "SELECT MIN(next_due_ms) FROM schedules WHERE state=
     AND flow_id NOT IN (SELECT flow_id FROM agent_move_held_flows)";
 
 impl Runtime {
+    /// The earlier of [`Self::next_flow_wake_at`] and
+    /// [`Self::next_contact_at`], for a caller that does both kinds of work on
+    /// one thread.
+    pub fn next_wake_at(&self, pool_next: Option<i64>) -> Result<Option<i64>> {
+        Ok(
+            [self.next_flow_wake_at(pool_next)?, self.next_contact_at()?]
+                .into_iter()
+                .flatten()
+                .min(),
+        )
+    }
+
+    /// When work that waits for another module's answer is next due: a check of
+    /// a lost permission, a vault revocation or a wait for fleet keys. The
+    /// engine does this apart from its flows, whose timers must not include it:
+    /// while a module does not answer, the work stays due.
+    pub fn next_contact_at(&self) -> Result<Option<i64>> {
+        let grant: Option<i64> = self.store().read(|c| {
+            Ok(c.query_row("SELECT MIN(next_poll_at) FROM flow_grant_losses WHERE state='polling' AND echoable=1", [], |r| r.get(0))?)
+        })?;
+        Ok([
+            grant,
+            self.secret_revocation_next_wake()?,
+            self.secret_install_wait_next_wake()?,
+        ]
+        .into_iter()
+        .flatten()
+        .min())
+    }
+
     /// Earliest durable timer, retention pass, install-gate retry, or pool
     /// timer, on the runtime clock. Pending work is signalled separately:
     /// including it here would spin while all activation slots are occupied.
-    pub fn next_wake_at(&self, pool_next: Option<i64>) -> Result<Option<i64>> {
+    pub fn next_flow_wake_at(&self, pool_next: Option<i64>) -> Result<Option<i64>> {
         let timers = self.live_run_timers()?;
-        // A failed close is retried by retention, not by that run's stale timers.
+        // A failed close is retried by retention, not by that run's stale
+        // timers. A close in progress wakes the engine when it is done; until
+        // then its passed deadline would keep the engine from ever waiting.
         let timers = || {
             timers
                 .iter()
                 .map(|(_, _, timer)| timer)
-                .filter(|timer| !timer.close_failed)
+                .filter(|timer| !timer.close_failed && !timer.closing)
         };
         let deadline = timers().filter_map(|timer| timer.deadline_at).min();
         let retry = timers()
@@ -31,9 +63,8 @@ impl Runtime {
             let schedule: Option<i64> = c.query_row(NEXT_SCHEDULE, [], |r| r.get(0))?;
             let expiry: Option<i64> = c.query_row("SELECT MIN(expires_at) FROM template_instances t JOIN flows f USING(flow_id) WHERE f.removed=0 AND t.expiry_notified=0", [], |r| r.get(0))?;
             let codemode = crate::codemode::retention::next_sweep_at(c)?;
-            let grant: Option<i64> = c.query_row("SELECT MIN(next_poll_at) FROM flow_grant_losses WHERE state='polling' AND echoable=1", [], |r| r.get(0))?;
             let moved = crate::agent_move::next_check_at(c)?;
-            Ok([schedule, deadline, retry, codemode, grant, expiry, moved]
+            Ok([schedule, deadline, retry, codemode, expiry, moved]
                 .into_iter()
                 .flatten()
                 .min())
@@ -58,18 +89,10 @@ impl Runtime {
             .map(|b| b.retry_at_ms)
             .filter(|at| *at > now)
             .min();
-        Ok([
-            durable,
-            retention.or(Some(now)),
-            trim,
-            gate,
-            pool_next,
-            self.secret_revocation_next_wake()?,
-            self.secret_install_wait_next_wake()?,
-        ]
-        .into_iter()
-        .flatten()
-        .min())
+        Ok([durable, retention.or(Some(now)), trim, gate, pool_next]
+            .into_iter()
+            .flatten()
+            .min())
     }
 
     /// Whether basal has any operator decision card still waiting for an

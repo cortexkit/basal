@@ -828,6 +828,64 @@ fn draining_and_busy_flows_keep_planned_fires_without_blocking_other_flows() {
     assert_eq!(f.count("state_resets"), 1);
 }
 
+/// The clock of a virtual machine or a dual-boot computer can run ahead until
+/// the next time sync.
+#[test]
+fn schedules_go_on_after_the_clock_was_put_back() {
+    const HOUR: i64 = 3_600_000;
+    const DAY: i64 = 24 * HOUR;
+    let f = Fixture::new("clock-put-back");
+    f.approve("before", 1, 1, json!({"schedule":{"interval":"1h"}}));
+    f.rt.config.clock.set(DAY);
+    f.approve("during", 1, 1, json!({"schedule":{"interval":"1h"}}));
+    f.schema();
+    let path = f.path(Arc::new(NoHooks));
+    // Live runs count towards a cap, so take them out as if they had ended.
+    let end_runs = || {
+        f.rt.store()
+            .write(|tx| Ok(tx.execute("DELETE FROM live_runs", [])?))
+            .unwrap()
+    };
+    tick(&path, DAY + 1_000).unwrap();
+    assert_eq!(end_runs(), 2, "one catch-up and one on-time run");
+
+    assert!(tick(&path, 2_000).unwrap().new_runs().is_empty());
+    let due: Vec<(String, i64)> =
+        f.rt.store()
+            .read(|c| {
+                Ok(
+                    c.prepare("SELECT flow_id,next_due_ms FROM schedules ORDER BY flow_id")?
+                        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                        .collect::<rusqlite::Result<_>>()?,
+                )
+            })
+            .unwrap();
+    assert_eq!(
+        due,
+        [
+            ("before".to_owned(), HOUR + 1_000),
+            ("during".to_owned(), HOUR + 2_000)
+        ]
+    );
+    assert_eq!(tick(&path, HOUR + 2_000).unwrap().new_runs().len(), 2);
+    end_runs();
+
+    // The time that the wrong clock showed comes again. What fired then has
+    // had its run.
+    tick(&path, DAY + 1_000).unwrap();
+    let runs: i64 =
+        f.rt.store()
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM trigger_inbox WHERE flow_id='before'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+    assert_eq!(runs, 3);
+}
+
 #[test]
 fn admission_epoch_fence_failure_never_acknowledges() {
     let f = Fixture::new("fence");

@@ -136,6 +136,22 @@ fn verification_matrix_restore_and_recovery_outcomes() {
                     .unwrap();
             }
         }
+        // The doctor's read-only look must agree with what a start does.
+        let found = f
+            .store
+            .read(|c| {
+                let root = f.config(Arc::new(NoHooks)).directory;
+                inspect::find_damage_in::<RunFact>(c, &root)
+            })
+            .unwrap();
+        assert_eq!(
+            found.map(|damage| damage.problem),
+            match expected {
+                Expected::OperatorDiagnostic(problem) => Some(problem),
+                _ => None,
+            },
+            "{case:?}"
+        );
         match expected {
             Expected::ReinitializeOnce => restore_once(&f),
             Expected::RecoverNormally => {

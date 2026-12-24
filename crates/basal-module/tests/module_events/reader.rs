@@ -198,6 +198,7 @@ struct BlockingTransport {
     panic_once: AtomicBool,
     pause_restart: AtomicBool,
     unreadable: AtomicBool,
+    unlisted: AtomicBool,
     catalog_calls: AtomicUsize,
     installing: AtomicBool,
     reader_tool_calls: AtomicUsize,
@@ -225,6 +226,9 @@ impl Transport for BlockingTransport {
         self.handle.block_on(async {
             if self.unreadable.load(Ordering::SeqCst) {
                 return Err(WireError::Unreadable("catalog unavailable".into()));
+            }
+            if self.unlisted.load(Ordering::SeqCst) {
+                return Ok(json!({"modules":[]}));
             }
             Ok(json!({"modules":[{"module_id":"plexus", "capabilities":{"provides":["flow-scopes/v1"]}, "events":[
                 {"name":"pull_request_review", "version":2, "headers":[]}
@@ -306,6 +310,7 @@ async fn fixture(server: &Server) -> (Runtime, Arc<BlockingTransport>) {
         panic_once: AtomicBool::new(false),
         pause_restart: AtomicBool::new(false),
         unreadable: AtomicBool::new(false),
+        unlisted: AtomicBool::new(false),
         catalog_calls: AtomicUsize::new(0),
         installing: AtomicBool::new(true),
         reader_tool_calls: AtomicUsize::new(0),
@@ -791,7 +796,7 @@ async fn reader_foreign_malformed_notice_is_debug_and_counts_malformed() {
     let server = Server::start().await;
     let (rt, transport) = fixture(&server).await;
     let reader = Reader::start(rt, transport.clone());
-    let subject = "ck.account.event.subc.activity.v3";
+    let subject = "ck.account.event.plexus.activity.v3";
     let key = format!("{:064x}", 41);
     super::v2::publish(&server, subject, &format!("{key}.v3"), Some(&key)).await;
 
@@ -861,19 +866,38 @@ async fn reader_warns_once_for_repeated_malformed_notices() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn reader_refuses_undeclared_or_unreadable_versions() {
+async fn reader_refuses_a_version_a_listed_module_does_not_declare() {
     let server = Server::start().await;
     let (rt, transport) = fixture(&server).await;
     let reader = Reader::start(rt.clone(), transport.clone());
     publish(&server, 1, 3).await;
-    wait_health(&reader, |h| h.malformed == 1).await;
-    transport.unreadable.store(true, Ordering::SeqCst);
-    publish(&server, 2, 2).await;
-    let health = wait_health(&reader, |h| h.malformed == 2).await;
+    let health = wait_health(&reader, |h| h.malformed == 1).await;
     assert_eq!(health.admitted, 0);
     assert_eq!(run_count(&rt), 0);
     assert!(health.connected);
     assert!(health.error.is_none());
+    drop(reader);
+    transport.assert_no_reader_provider_calls();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reader_admits_versioned_notices_while_the_catalog_cannot_name_their_module() {
+    let server = Server::start().await;
+    let (rt, transport) = fixture(&server).await;
+    let reader = Reader::start(rt.clone(), transport.clone());
+    transport.unlisted.store(true, Ordering::SeqCst);
+    publish(&server, 1, 2).await;
+    wait_health(&reader, |h| h.admitted + h.malformed == 1).await;
+    transport.unreadable.store(true, Ordering::SeqCst);
+    publish(&server, 2, 2).await;
+    // No flow subscribes to version 3, so its notice is acknowledged unused.
+    publish(&server, 3, 3).await;
+    let own = fixture_publications(&rt);
+    let health = wait_health(&reader, |h| h.notices == 3 + own).await;
+    assert_eq!((health.admitted, health.malformed), (2, 0));
+    assert_eq!(run_count(&rt), 2);
+    let mut consumer = bind(&server.bus, STREAM).await.unwrap();
+    assert_eq!(consumer.info().await.unwrap().num_ack_pending, 0);
     drop(reader);
     transport.assert_no_reader_provider_calls();
 }

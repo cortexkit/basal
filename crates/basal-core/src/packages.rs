@@ -925,7 +925,7 @@ impl Runtime {
         })?;
         if !removed_runs.is_empty() {
             self.removal_captured(&removed_runs)?;
-            self.resume_run_removals()?;
+            self.settle_run_removals()?;
             self.flush_refusals()?;
         }
         Ok(result)
@@ -1314,7 +1314,7 @@ impl Runtime {
         .and_then(|reply| {
             self.removal_captured(&targets)
                 .map_err(PackageError::Store)?;
-            self.resume_run_removals().map_err(PackageError::Store)?;
+            self.settle_run_removals().map_err(PackageError::Store)?;
             self.flush_refusals().map_err(PackageError::Store)?;
             if changed_liveness {
                 self.release_unused_flow_routes_for(&instance_id(package, agent))

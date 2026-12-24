@@ -342,6 +342,8 @@ fn owner_failure_streak_uses_history_and_its_deadline_exemption_flag() {
         f.rt.activate(&id, &mut waiting).unwrap(),
         ActivationEnd::Suspended { awaited: vec![0] }
     );
+    // The sweep leaves a run to its call while the dispatch is still leaving.
+    f.rt.quiesce();
     f.clock.advance(600_001);
     assert_eq!(f.rt.enforce_deadlines().unwrap(), vec![id.clone()]);
     assert_eq!(

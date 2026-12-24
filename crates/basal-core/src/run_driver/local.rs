@@ -1,6 +1,5 @@
-use std::collections::BTreeMap;
-
 use basal_proto::{CallKind, Primitive};
+use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 
 use super::*;
@@ -35,20 +34,38 @@ pub(super) fn prepare(
     if key.len() > limits.max_key_bytes {
         return Ok(refused("kv_limit", "kv key is too large"));
     }
+    let setting = matches!(call.kind, CallKind::Primitive(Primitive::KvSet));
+    let own = view.overlay.get(key);
     // Read the revocation fence and values together, so a call cannot see
     // values from a snapshot newer than the one that authorized it.
-    let mut values = match store.read(|conn| {
+    let (stored, mut others) = match store.read(|conn| {
         if let Some(reason) = crate::install::revocation(conn, &live.flow_id, live.flow_version)? {
             return Ok(Err(reason));
         }
-        let mut stmt = conn.prepare("SELECT key,value FROM kv WHERE flow_id=?1")?;
-        Ok(Ok(stmt
-            .query_map([&live.flow_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?
-            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?))
+        let mut stored = None;
+        let mut others = 0usize;
+        if setting {
+            // SQLite takes the size from the row's header, so large values are
+            // not read. This run's own writes replace what is stored.
+            let mut stmt =
+                conn.prepare_cached("SELECT key,octet_length(value) FROM kv WHERE flow_id=?1")?;
+            let mut rows = stmt.query([&live.flow_id])?;
+            while let Some(row) = rows.next()? {
+                let other: String = row.get(0)?;
+                if other != key && !view.overlay.contains_key(&other) {
+                    let bytes: usize = crate::store::read_unsigned(row, 1)?;
+                    others = others.saturating_add(other.len()).saturating_add(bytes);
+                }
+            }
+        } else if own.is_none() {
+            stored = conn
+                .prepare_cached("SELECT value FROM kv WHERE flow_id=?1 AND key=?2")?
+                .query_row([live.flow_id.as_str(), key], |r| r.get::<_, String>(0))
+                .optional()?;
+        }
+        Ok(Ok((stored, others)))
     })? {
-        Ok(values) => values,
+        Ok(read) => read,
         Err(reason) => {
             return Ok(Prepared::Revoked {
                 class: StoredClass::Local,
@@ -56,16 +73,10 @@ pub(super) fn prepare(
             });
         }
     };
-    for (key, value) in &view.overlay {
-        if let Some(value) = value {
-            values.insert(key.clone(), value.clone());
-        } else {
-            values.remove(key);
-        }
-    }
+    let current = own.cloned().unwrap_or(stored);
     let (value, effect) = match call.kind {
         CallKind::Primitive(Primitive::KvGet) => (
-            JsonText::new(values.get(key).cloned().unwrap_or_else(|| "null".into()))
+            JsonText::new(current.unwrap_or_else(|| "null".into()))
                 .map_err(|e| CoreError::Corrupt(e.to_string()))?,
             None,
         ),
@@ -78,11 +89,15 @@ pub(super) fn prepare(
             if value.len() > limits.max_value_bytes {
                 return Ok(refused("kv_limit", "kv value is too large"));
             }
-            values.insert(key.into(), value.clone());
-            let bytes = values.iter().try_fold(0usize, |n, (k, v)| {
-                n.checked_add(k.len()).and_then(|n| n.checked_add(v.len()))
-            });
-            if bytes.is_none_or(|n| n > limits.max_flow_bytes) {
+            for (other, pending) in &view.overlay {
+                if let Some(pending) = pending.as_ref().filter(|_| other != key) {
+                    others = others
+                        .saturating_add(other.len())
+                        .saturating_add(pending.len());
+                }
+            }
+            let bytes = others.saturating_add(key.len()).saturating_add(value.len());
+            if bytes > limits.max_flow_bytes {
                 return Ok(refused("kv_limit", "flow kv is too large"));
             }
             (
@@ -94,7 +109,7 @@ pub(super) fn prepare(
             )
         }
         CallKind::Primitive(Primitive::KvDelete) => (
-            JsonText::new(json!(values.contains_key(key)).to_string()).expect("boolean JSON"),
+            JsonText::new(json!(current.is_some()).to_string()).expect("boolean JSON"),
             Some(KvEffect::Delete { key: key.into() }),
         ),
         _ => {

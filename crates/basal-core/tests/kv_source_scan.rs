@@ -1095,9 +1095,10 @@ fn production_kv_reads_are_run_local() {
         scan.sql_reads, 0,
         "the retired eager kv SQL reader returned"
     );
+    // One reads the key of a `get` or `delete`, the other the sizes for a `set`.
     assert_eq!(
-        scan.run_local_reads, 1,
-        "the audited run-local kv read changed"
+        scan.run_local_reads, 2,
+        "the audited run-local kv reads changed"
     );
     assert_eq!(
         scan.terminal_overlay_writes, 3,

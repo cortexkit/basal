@@ -1,6 +1,7 @@
 //! Durable removal work captured with the control-plane removal transaction.
 use crate::{Boundary, CoreError, Result, Runtime, Step, run_store_sql as sql};
 use rusqlite::{Connection, Transaction, params};
+use std::time::{Duration, Instant};
 
 pub(crate) const KIND: &str = "run.removed";
 
@@ -108,33 +109,51 @@ impl Runtime {
     /// removal decision. A later re-instantiation cannot redirect it to new runs.
     /// RunStore closes/drains the old actors; terminal incarnation
     /// fences protect a replacement's values and lifecycle effects.
+    ///
+    /// The engine's loop calls this, so it never waits for a run: one with a
+    /// call that has not returned ends on a thread of its own, and its row is
+    /// settled by a later pass.
     pub(crate) fn resume_run_removals(&self) -> Result<()> {
-        self.drain_run_removals(None)
+        self.drain_run_removals(None, Duration::ZERO)
+    }
+
+    /// [`Self::resume_run_removals`] for the request that removed the flow: it
+    /// waits a moment, so the runs have usually ended when it answers.
+    pub(crate) fn settle_run_removals(&self) -> Result<()> {
+        self.drain_run_removals(None, self.config.close_patience)
     }
 
     /// Drain the removals covered by this acknowledgement. The engine may
     /// already own the drain, so check the durable rows even if it is busy.
     pub fn drain_catalog_removals(&self, generation: i64) -> Result<bool> {
-        self.drain_run_removals(Some(generation))?;
+        self.drain_run_removals(Some(generation), self.config.close_patience)?;
         self.store().read(|c| Ok(!c.query_row("SELECT EXISTS(SELECT 1 FROM outbox
             WHERE kind='run.removed' AND delivered_at IS NULL AND json_extract(body,'$.install_generation')<=?1)",
             [generation], |r| r.get::<_, bool>(0))?))
     }
 
-    fn drain_run_removals(&self, generation: Option<i64>) -> Result<()> {
+    /// `patience` bounds the wait for the calls of all runs together.
+    fn drain_run_removals(&self, generation: Option<i64>, patience: Duration) -> Result<()> {
         let _drain = match self.shared.removal_drain.try_lock() {
             Ok(guard) => guard,
             Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
             Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
         };
+        let until = Instant::now() + patience;
+        // A row stays queued while its run is still closing. Go on behind it,
+        // so that such rows cannot hold back the others.
+        let mut after = 0;
         loop {
             let pending=self.store().read(|c|Ok(c.prepare("SELECT seq,json_extract(body,'$.run_id') FROM outbox WHERE kind='run.removed' AND delivered_at IS NULL AND bus_published_at IS NULL
-                AND (?1 IS NULL OR json_extract(body,'$.install_generation')<=?1) ORDER BY seq LIMIT 64")?.query_map([generation],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?))?;
+                AND (?1 IS NULL OR json_extract(body,'$.install_generation')<=?1) AND seq>?2 ORDER BY seq LIMIT 64")?.query_map(params![generation,after],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?))?;
             if pending.is_empty() {
                 return Ok(());
             }
-            let mut deferred = false;
             for (seq, id) in pending {
+                after = seq;
+                if self.close_in_progress(&id) {
+                    continue;
+                }
                 let live = self
                     .store()
                     .read(|c| Ok((sql::live(c, &id)?, sql::history_lost(c, &id)?)))?;
@@ -146,41 +165,24 @@ impl Runtime {
                             .expect("recovered registry")
                             .cancel_history_lost(&id, "removal", self.config.clock.now_ms())?;
                     } else {
-                        match self.staged_finish(
-                            &id,
-                            crate::RunState::Cancelled,
-                            Some("removed"),
-                            Some("the flow instance was removed"),
-                        ) {
-                            Ok(()) => {}
+                        let left = until.saturating_duration_since(Instant::now());
+                        match self.staged_finish_removed(&id, left) {
+                            Ok(true) => {}
+                            Ok(false) => continue,
                             Err(error) => {
+                                // Another closer may have the run, or may have
+                                // ended it just now.
+                                if self.close_in_progress(&id) {
+                                    continue;
+                                }
                                 if self.store().read(|c| sql::history(c, &id))?.is_none() {
-                                    let busy = self
-                                        .shared
-                                        .staged_hosts
-                                        .as_ref()
-                                        .expect("recovered registry")
-                                        .registry()
-                                        .get(&id)
-                                        .map(|r| r.close_busy())
-                                        .transpose()?
-                                        .unwrap_or(false);
-                                    if busy {
-                                        deferred = true;
-                                        continue;
-                                    }
-                                    if self.store().read(|c| sql::history(c, &id))?.is_none() {
-                                        return Err(error);
-                                    }
+                                    return Err(error);
                                 }
                             }
                         }
                     }
                 }
                 self.store().write(|tx|{tx.execute("UPDATE outbox SET delivered_at=?2 WHERE seq=?1 AND kind=?3 AND delivered_at IS NULL",params![seq,self.config.clock.now_ms(),KIND])?;Ok(())})?;
-            }
-            if deferred {
-                return Ok(());
             }
         }
     }

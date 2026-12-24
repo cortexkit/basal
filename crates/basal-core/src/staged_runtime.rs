@@ -173,17 +173,52 @@ impl Services {
     }
 }
 
-impl CloseDriver for Services {
-    fn stop_worker(&self, id: &str) -> Result<()> {
+impl Services {
+    /// Waits until no activation thread but the caller's drives the run, or
+    /// until `until`. False when one still did.
+    fn wait_for_worker(&self, id: &str, until: Option<std::time::Instant>) -> Result<bool> {
         let rt = self.runtime()?;
         let mut workers = rt.shared.staged_workers.lock().unwrap();
         while workers
             .iter()
             .any(|((run, _), thread)| run == id && *thread != std::thread::current().id())
         {
-            workers = rt.shared.staged_stopped.wait(workers).unwrap();
+            let stopped = &rt.shared.staged_stopped;
+            workers = match until {
+                None => stopped.wait(workers).unwrap(),
+                Some(until) => {
+                    let left = until.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
+                        return Ok(false);
+                    }
+                    stopped.wait_timeout(workers, left).unwrap().0
+                }
+            };
         }
+        Ok(true)
+    }
+}
+
+impl CloseDriver for Services {
+    fn stop_worker(&self, id: &str) -> Result<()> {
+        self.wait_for_worker(id, None).map(|_| ())
+    }
+    fn stop_worker_by(&self, id: &str, until: std::time::Instant) -> Result<bool> {
+        self.wait_for_worker(id, Some(until))
+    }
+    fn close_patience(&self) -> std::time::Duration {
+        self.config.close_patience
+    }
+    fn continue_close(&self, job: Box<dyn FnOnce() + Send>) -> Result<()> {
+        self.runtime()?.spawn(job);
         Ok(())
+    }
+    fn close_failed(&self, id: &str, error: CoreError) {
+        if let Ok(rt) = self.runtime()
+            && !rt.is_stopping()
+        {
+            rt.note_close_failure(id, error);
+        }
     }
     fn closed(&self, id: &str) {
         if let Ok(rt) = self.runtime() {
@@ -1477,6 +1512,7 @@ impl Runtime {
         lease: Lease,
         worker: &mut dyn WorkerChannel,
     ) -> ActivationEnd {
+        let idle = std::cell::Cell::new(false);
         let result = (|| {
             let live = self
                 .store()
@@ -1546,7 +1582,7 @@ impl Runtime {
                 budgets: self.config.budgets,
                 prefix: vec![],
             };
-            activation.drive(
+            let end = activation.drive(
                 worker,
                 request,
                 Arc::new(Services {
@@ -1556,7 +1592,13 @@ impl Runtime {
                     audit_actor: None,
                 }),
                 self.config.activation_deadline,
-            )
+            );
+            idle.set(
+                activation
+                    .timed_out_idle
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            );
+            end
         })();
         let result = match result {
             Err(error)
@@ -1583,15 +1625,23 @@ impl Runtime {
                 .staged_read(&lease.run_id, |s| s.broken)
                 .is_some_and(|broken| broken >= u64::from(self.config.max_broken_activations))
         {
+            let detail = if idle.get() {
+                format!(
+                    "one call or the script's own work took longer than {:?} several times, so the run got no further",
+                    self.config.activation_deadline
+                )
+            } else {
+                "the worker channel ended during activation".to_owned()
+            };
             self.staged_finish(
                 &lease.run_id,
                 RunState::Failed,
                 Some("worker"),
-                Some("the worker channel ended during activation"),
+                Some(&detail),
             )
             .map(|_| ActivationEnd::Failed {
                 kind: "worker".into(),
-                detail: "the worker channel ended during activation".into(),
+                detail,
             })
         } else {
             result
@@ -1727,6 +1777,8 @@ impl Runtime {
         }
     }
 
+    /// Ends the run. Its worker or a call may still be busy after the
+    /// configured wait; the run then ends on a thread of its own.
     pub(crate) fn staged_finish(
         &self,
         id: &str,
@@ -1734,11 +1786,46 @@ impl Runtime {
         kind: Option<&str>,
         detail: Option<&str>,
     ) -> Result<()> {
-        self.staged_finish_with_audit(id, state, kind, detail, None, false)
+        let patience = self.config.close_patience;
+        self.staged_finish_with_audit(id, state, kind, detail, None, false, patience)
+            .map(|_| ())
     }
 
-    pub(crate) fn staged_finish_deadline(&self, id: &str, kind: &str, detail: &str) -> Result<()> {
-        self.staged_finish_with_audit(id, RunState::Failed, Some(kind), Some(detail), None, true)
+    /// Fails a run past its deadline for the engine's loop, which must not wait
+    /// for the run. False when the run ends later, on a thread of its own.
+    pub(crate) fn staged_finish_deadline(
+        &self,
+        id: &str,
+        kind: &str,
+        detail: &str,
+    ) -> Result<bool> {
+        let now = std::time::Duration::ZERO;
+        self.staged_finish_with_audit(
+            id,
+            RunState::Failed,
+            Some(kind),
+            Some(detail),
+            None,
+            true,
+            now,
+        )
+    }
+
+    /// Cancels a run whose flow was removed. False when it ends later.
+    pub(crate) fn staged_finish_removed(
+        &self,
+        id: &str,
+        patience: std::time::Duration,
+    ) -> Result<bool> {
+        self.staged_finish_with_audit(
+            id,
+            RunState::Cancelled,
+            Some("removed"),
+            Some("the flow instance was removed"),
+            None,
+            false,
+            patience,
+        )
     }
 
     pub(crate) fn staged_cancel(&self, id: &str, actor: &str) -> Result<()> {
@@ -1757,9 +1844,12 @@ impl Runtime {
             Some(&format!("cancelled by {actor}")),
             Some(actor),
             false,
+            self.config.close_patience,
         )
+        .map(|_| ())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn staged_finish_with_audit(
         &self,
         id: &str,
@@ -1768,7 +1858,8 @@ impl Runtime {
         detail: Option<&str>,
         audit_actor: Option<&str>,
         isolate_constraint_errors: bool,
-    ) -> Result<()> {
+        patience: std::time::Duration,
+    ) -> Result<bool> {
         let hosts = self.shared.staged_hosts.as_ref().expect("staged runtime");
         let live = self
             .store()
@@ -1793,12 +1884,12 @@ impl Runtime {
         terminal.error_kind = kind.map(str::to_owned);
         terminal.error_detail = detail.map(str::to_owned);
         terminal.isolate_constraint_errors = isolate_constraint_errors;
-        hosts
-            .registry()
-            .close(&actor, &terminal, services.as_ref())?;
-        actor.closed_hint(terminal.commit_seq());
+        if !terminal.close_within(hosts.registry(), &actor, None, services, patience)? {
+            return Ok(false);
+        }
         self.shared.signal.bump();
-        self.flush_refusals()
+        self.flush_refusals()?;
+        Ok(true)
     }
 
     pub(crate) fn staged_startable(&self) -> Result<Vec<(String, String)>> {

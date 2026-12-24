@@ -223,6 +223,9 @@ pub struct Activation {
     /// committer keeps other flows' groups open for it instead of committing
     /// them alone. Released once the run's own terminal write has committed.
     completion: std::sync::Mutex<Option<crate::run_store::Expected>>,
+    /// Whether this activation reached its time limit without getting the run
+    /// any further.
+    pub(crate) timed_out_idle: std::sync::atomic::AtomicBool,
 }
 
 pub enum Claim {
@@ -355,6 +358,7 @@ impl Driver {
             live,
             generation,
             completion,
+            timed_out_idle: Default::default(),
         })
     }
     /// Timers and the host integration call this after making an awaited call
@@ -401,10 +405,10 @@ impl Driver {
             .registry
             .get(&terminal.live.run_id)
             .ok_or_else(|| CoreError::NoSuchRun(terminal.live.run_id.clone()))?;
-        self.registry
-            .close(&run, &terminal, self.services.as_ref())?;
-        run.closed_hint(terminal.commit_seq());
-        Ok(())
+        let patience = self.services.close_patience();
+        terminal
+            .close_within(&self.registry, &run, None, self.services.clone(), patience)
+            .map(|_| ())
     }
     /// Admission and recovery register the complete accounting contribution
     /// before exposing a run, including runs that have not been activated yet.
@@ -533,6 +537,7 @@ impl Driver {
             live,
             generation,
             completion,
+            timed_out_idle: Default::default(),
         })))
     }
 }
@@ -1349,20 +1354,22 @@ impl Activation {
         }
         self.driver
             .at(&self.live.run_id, Boundary::DriverBeforeClose)?;
-        self.driver.registry.close_owned(
+        let services = &self.driver.services;
+        terminal.close_within(
+            &self.driver.registry,
             &self.run,
-            self.generation,
-            &terminal,
-            self.driver.services.as_ref(),
+            Some(self.generation),
+            services.clone(),
+            services.close_patience(),
         )?;
-        // The run's terminal write has committed; other groups need not wait.
+        // The run's terminal write has committed, or waits for a call that may
+        // take long; other groups need not wait for it.
         drop(
             self.completion
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .take(),
         );
-        self.run.closed_hint(terminal.commit_seq());
         Ok(())
     }
 }
@@ -1421,8 +1428,23 @@ impl Dispatch {
         } else {
             match self.driver.services.dispatch(&self.live, &self.intent) {
                 Ok(reply) => reply,
-                Err(CoreError::Cut) => return Err(CoreError::Cut),
-                Err(error) => Reply::Unknown(error.to_string()),
+                // The store failed or the runtime is stopping, as in the check
+                // above: record nothing and let recovery decide about this
+                // call from its synced Intent.
+                Err(error @ (CoreError::Cut | CoreError::Store(_) | CoreError::Unavailable(_))) => {
+                    return Err(error);
+                }
+                Err(error) => {
+                    // The record keeps one of the fixed reasons only, since
+                    // the operator's card is written from it.
+                    tracing::warn!(
+                        run_id = %self.live.run_id,
+                        position = self.intent.call.position,
+                        %error,
+                        "a call's reply could not be processed; its outcome is unknown"
+                    );
+                    Reply::Unknown(basal_host::UnknownReason::ReplyUnreadable.as_str().into())
+                }
             }
         };
         let usage_report = match &reply {

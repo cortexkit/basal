@@ -319,6 +319,13 @@ fn reusable_end(result: &Result<ActivationEnd>) -> bool {
     )
 }
 
+/// What a run has recorded so far: its calls and their arrived outcomes.
+/// Replay adds to neither, so an activation that leaves both unchanged has got
+/// the run no further.
+fn progress(state: &crate::run_records::State) -> (usize, u64) {
+    (state.calls.len(), state.next_arrival_seq)
+}
+
 /// Calls whose possible send is unresolved and still need reconciliation.
 fn unresolved_positions(state: &crate::run_records::State) -> Vec<u64> {
     state
@@ -502,6 +509,7 @@ impl Activation {
             crate::model::json(self.live.params_input.to_string(), "params input")?;
         request.prefix = prefix;
         self.script_started()?;
+        let began = self.with_state(progress)?;
         let until = Instant::now() + timeout;
         if io
             .start(wake.clone(), woken)
@@ -545,13 +553,25 @@ impl Activation {
                 io.kill();
                 return self.fail(kind, detail, effects);
             }
-            if self.deadline_passed()? || Instant::now() >= until {
+            if self.deadline_passed()? {
                 io.kill();
                 return self.fail(
                     "deadline",
                     "the run passed its wall-clock deadline".into(),
                     effects,
                 );
+            }
+            if Instant::now() >= until {
+                // One activation has a time limit so that no run keeps a worker
+                // for long, but the run itself has until its own deadline. The
+                // next activation replays the recorded calls. A call still in
+                // flight stays with the thread that sent it: the next one waits
+                // for its reply and neither sends it again nor gives it up.
+                io.kill();
+                let stuck = self.with_state(progress)? == began;
+                self.timed_out_idle.store(stuck, Ordering::Relaxed);
+                self.requeue(stuck)?;
+                return Ok(ActivationEnd::Requeued);
             }
             if !awaiting.is_empty() {
                 #[cfg(test)]

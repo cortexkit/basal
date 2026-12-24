@@ -322,13 +322,46 @@ fn receipt(tx: &Transaction, flow: &str, notice: &Notice, state: &str, now: i64)
     Ok(())
 }
 
+/// Puts a first approval that lies in the future at the start of this batch.
+/// It was stored while the clock ran ahead. The flow is approved, so the true
+/// time has passed, and once the clock reached the wrong one, every event
+/// published before it would count as older than the flow.
+pub(crate) fn repair_first_approval(
+    tx: &Transaction,
+    flows: &[(String, Option<i64>)],
+    notices: &[Notice],
+    now: i64,
+) -> Result<()> {
+    let earliest = notices
+        .iter()
+        .map(|notice| notice.published_at_ms)
+        .filter(|published| *published > 0)
+        .min()
+        .map_or(now, |published| published.min(now));
+    for (flow, first) in flows {
+        if first.is_some_and(|first| first > now) {
+            tx.execute(
+                "UPDATE flows SET first_approved_at=?2 WHERE flow_id=?1",
+                params![flow, earliest],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn after_first_approval(
     tx: &Transaction,
     flow: &str,
     notice: &Notice,
     first_approved: Option<i64>,
+    now: i64,
 ) -> Result<bool> {
-    if first_approved.is_some_and(|first| notice.published_at_ms >= first) {
+    // An approval time still to come says nothing about this event. One without
+    // a publishing time stays refused, as for any other flow.
+    let undated = notice.published_at_ms == 0;
+    if first_approved
+        .is_some_and(|first| notice.published_at_ms >= first || (first > now && !undated))
+    {
         return Ok(true);
     }
     tx.execute("INSERT INTO event_flow_health(flow_id,skipped_before_install) VALUES (?1,1) ON CONFLICT(flow_id) DO UPDATE SET skipped_before_install=skipped_before_install+1", [flow])?;
@@ -360,9 +393,12 @@ pub(crate) fn offer_with(
     let outcome = if queued == 0 {
         admit(notice.trigger()?)?
     } else {
-        // Still check saturation when a queue is full: a sustained flood must
-        // trip the same auto-disable policy as any other admission source.
-        crate::rate::check(tx, flow, crate::rate::Kind::Run, ctx.now_ms, &ctx.rate)?;
+        // A sustained flood keeps the queue full. Only then does an arrival
+        // count towards the auto-disable policy: while the queue still takes
+        // it, it is part of a burst that basal is working off.
+        if queued >= BACKLOG_BOUND {
+            crate::rate::check(tx, flow, crate::rate::Kind::Run, ctx.now_ms, &ctx.rate)?;
+        }
         Admission::RateLimited
     };
     match outcome {

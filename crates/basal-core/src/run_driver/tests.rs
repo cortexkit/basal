@@ -93,6 +93,9 @@ struct Service {
     stopped: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     file_log: Mutex<Option<Arc<crate::run_log::RunLog<Record>>>>,
     dispatch_revoked: AtomicBool,
+    /// Returned by the next dispatch in place of a reply.
+    dispatch_error: Mutex<Option<CoreError>>,
+    patience: Mutex<Duration>,
     before_release: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     after_release_miss: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     held_dispatches: Mutex<Option<Vec<DispatchJob>>>,
@@ -110,6 +113,9 @@ impl CloseDriver for Service {
     fn closed(&self, _: &str) {
         lock_order::assert_lock_free();
         self.closed.store(true, Ordering::Release);
+    }
+    fn close_patience(&self) -> Duration {
+        *self.patience.lock().unwrap()
     }
 }
 fn call(position: u64, op: &str) -> HostCall {
@@ -224,6 +230,9 @@ impl Services for Service {
             );
         }
         self.sent.lock().unwrap().push(intent.clone());
+        if let Some(error) = self.dispatch_error.lock().unwrap().take() {
+            return Err(error);
+        }
         Ok(self
             .replies
             .lock()
@@ -1210,6 +1219,8 @@ impl Fixture {
             stopped: Mutex::new(None),
             file_log: Mutex::new(None),
             dispatch_revoked: AtomicBool::new(false),
+            dispatch_error: Mutex::new(None),
+            patience: Mutex::new(crate::run_store::CLOSE_PATIENCE),
             before_release: Mutex::new(None),
             after_release_miss: Mutex::new(None),
             held_dispatches: Mutex::new(None),
@@ -1257,6 +1268,81 @@ impl Fixture {
     }
     fn terminal(&self, state: RunState) -> Terminal {
         Terminal::new(self.live.clone(), state, 50, budgets(), Arc::new(Effects))
+    }
+}
+
+#[test]
+fn an_activation_leaves_the_end_of_its_run_to_a_call_that_hangs() {
+    let f = Fixture::new();
+    *f.service.patience.lock().unwrap() = Duration::ZERO;
+    let a = f.claim(0);
+    let Issued::Dispatch(hanging) = a.issue(call(0, "write")).unwrap() else {
+        panic!("not remote")
+    };
+    // A success that can never be committed is refused at once, so that the
+    // activation can still record why the run failed.
+    assert_eq!(
+        a.finish(f.terminal(RunState::Succeeded)),
+        Err(CoreError::Invalid(
+            "success requires every call released".into()
+        ))
+    );
+    a.finish(f.terminal(RunState::Failed)).unwrap();
+    let history = || {
+        f.store
+            .read(|c| sql::history(c, &f.live.run_id))
+            .unwrap()
+            .map(|h| h.state)
+    };
+    assert_eq!(history(), None, "the call has not returned");
+    assert!(f.registry.get(&f.live.run_id).unwrap().close_in_progress());
+    assert!(matches!(
+        a.issue(call(1, "write")),
+        Err(CoreError::OwnerLost { .. })
+    ));
+
+    hanging.send().unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while f.registry.get(&f.live.run_id).is_some() {
+        assert!(std::time::Instant::now() < until, "the run never ended");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(history(), Some(RunState::Failed));
+    let call = f
+        .store
+        .read(|c| sql::call(c, &f.live.run_id, 0))
+        .unwrap()
+        .unwrap();
+    assert_eq!(call.outcome, sql::CallOutcome::Fulfilled);
+    assert_eq!(f.service.sent.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn an_error_during_a_send_never_becomes_the_recorded_reason() {
+    for (error, recorded) in [
+        (CoreError::Store("database is locked".into()), None),
+        (
+            CoreError::Corrupt("unreadable reply".into()),
+            Some("reply_unreadable"),
+        ),
+    ] {
+        let f = Fixture::new();
+        let a = f.claim(0);
+        let Issued::Dispatch(dispatch) = a.issue(call(0, "write")).unwrap() else {
+            panic!("not remote")
+        };
+        *f.service.dispatch_error.lock().unwrap() = Some(error.clone());
+        assert_eq!(
+            dispatch.send(),
+            if recorded.is_none() {
+                Err(error)
+            } else {
+                Ok(())
+            }
+        );
+        let call = a.state().unwrap().calls[&0].clone();
+        assert_eq!(call.unknown.as_deref(), recorded);
+        assert!(call.arrival.is_none());
     }
 }
 
@@ -1500,6 +1586,90 @@ fn park_wake_does_not_lose_arrival_racing_suspension() {
 }
 
 #[test]
+fn a_kv_call_reads_only_what_it_needs() {
+    let f = Fixture::new();
+    let a = f.claim(0);
+    f.store
+        .write(|tx| {
+            // A blob cannot be read as text, so a call that reads this value
+            // without needing it fails.
+            tx.execute(
+                "INSERT INTO kv(flow_id,key,value,bytes,revision) VALUES
+                 ('flow','other',zeroblob(100),105,1),('flow','mine','1',5,1),('flow','gone','22',6,1)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let mut state = a.state().unwrap();
+    state.overlay.insert("gone".into(), None);
+    state.overlay.insert("new".into(), Some("333".into()));
+    let prepare = |kind: Primitive, args: serde_json::Value, max_flow_bytes: usize| {
+        let call = HostCall {
+            position: 9,
+            kind: CallKind::Primitive(kind),
+            args: JsonText::new(args.to_string()).unwrap(),
+        };
+        let limits = crate::kv::KvLimits {
+            max_flow_bytes,
+            ..Default::default()
+        };
+        let view = PrepareView::of(&state, &call);
+        match local::prepare(&f.store, &f.live, &view, &call, limits).unwrap() {
+            Prepared::Local { value, .. } => value.as_str().to_owned(),
+            Prepared::Refused { value, .. } => {
+                assert!(value.as_str().contains("flow kv is too large"));
+                "refused".into()
+            }
+            _ => panic!("not a kv answer"),
+        }
+    };
+    let limit = crate::kv::KvLimits::default().max_flow_bytes;
+    for (key, value) in [
+        ("mine", "1"),
+        ("new", "333"),
+        ("gone", "null"),
+        ("none", "null"),
+    ] {
+        assert_eq!(
+            prepare(Primitive::KvGet, json!({ "key": key }), limit),
+            value
+        );
+    }
+    for (key, existed) in [
+        ("mine", "true"),
+        ("new", "true"),
+        ("gone", "false"),
+        ("none", "false"),
+    ] {
+        assert_eq!(
+            prepare(Primitive::KvDelete, json!({ "key": key }), limit),
+            existed
+        );
+    }
+    // Keys and values together: `other` has 105 bytes and `new` has 6. The
+    // value that is replaced and the one this run deleted don't count.
+    for (key, value, total) in [
+        ("mine", 7, 105 + 6 + 5),
+        ("new", 7, 105 + 5 + 4),
+        ("gone", 7, 105 + 6 + 5 + 5),
+        ("other", 7, 6 + 5 + 6),
+    ] {
+        let args = json!({ "key": key, "value": value });
+        assert_eq!(
+            prepare(Primitive::KvSet, args.clone(), total),
+            "true",
+            "{key}"
+        );
+        assert_eq!(
+            prepare(Primitive::KvSet, args, total - 1),
+            "refused",
+            "{key}"
+        );
+    }
+}
+
+#[test]
 fn terminal_effect_failure_rolls_back_summary_overlay_counts_and_tombstones() {
     struct Fail;
     impl TerminalEffects for Fail {
@@ -1683,7 +1853,7 @@ fn local_overlay_sync_order_and_non_success_terminal_detail() {
                 assert_eq!(kv, "7");
                 let tombstones: i64 =
                     conn.query_row("SELECT COUNT(*) FROM tombstones", [], |r| r.get(0))?;
-                assert_eq!(tombstones, 2);
+                assert_eq!(tombstones, 1, "the trigger's record names this run");
                 assert_eq!(
                     sql::obligation(conn, &f.live.run_id, 4)?.unwrap().state,
                     sql::ObligationState::Settled

@@ -360,6 +360,38 @@ pub fn enable(tx: &Transaction, flow_id: &str, now: Timestamp) -> Result<bool> {
     Ok(true)
 }
 
+/// Chooses an active schedule's next due time again, as the first after `now`,
+/// because the clock was put back since it was last written. A due time that
+/// already fired can come up again, but its trigger id admits no second run. An
+/// interval counted from a time still to come counts from `now` instead.
+pub(crate) fn resume_from(tx: &Transaction, flow_id: &str, now: Timestamp) -> Result<()> {
+    let Some(row) = load(tx, flow_id)? else {
+        return Ok(());
+    };
+    let anchor = if row.anchor > now {
+        anchor_at(now)?
+    } else {
+        row.anchor
+    };
+    let next_due = row
+        .compiled()?
+        .next_due_after(anchor, now)
+        .map_err(|e| due_error(flow_id, e))?;
+    tx.execute(
+        "UPDATE schedules SET anchor_ms = ?2, next_due_ms = ?3, updated_at = ?4 WHERE flow_id = ?1",
+        params![flow_id, to_ms(anchor), next_due.map(to_ms), to_ms(now)],
+    )?;
+    if next_due != row.next_due {
+        crate::template_events::enqueue_rescheduled(tx, flow_id, to_ms(now))?;
+    }
+    tracing::warn!(
+        flow_id,
+        next_due = next_due.map(|due| due.to_string()),
+        "the computer's clock was put back; the schedule goes on from the time it shows now"
+    );
+    Ok(())
+}
+
 /// Deletes a flow's schedule and any fires planned but not yet admitted.
 /// Used when a flow is removed, or when a newer approved version has no
 /// schedule trigger. Returns whether the flow had a schedule.

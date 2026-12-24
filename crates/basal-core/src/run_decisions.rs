@@ -166,8 +166,16 @@ impl RecoveredHosts {
                 {
                     due.push(card);
                 }
-            } else if self.store.read(|c| decisions::stands(c, &card))? {
-                due.push(card);
+            } else {
+                match self.store.read(|c| decisions::stands(c, &card)) {
+                    Ok(true) => due.push(card),
+                    Ok(false) => {}
+                    // One unreadable card must not hold back the others.
+                    Err(error @ CoreError::Corrupt(_)) => {
+                        tracing::warn!(key = %card.dedup_key, "skipping an unreadable decision card: {error}");
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         }
         Ok(due)
@@ -541,8 +549,10 @@ impl RecoveredHosts {
             self.budgets_for(id)?,
             effects,
         );
-        self.registry()
-            .close(&run, &terminal, close.driver.as_ref())
+        let patience = close.driver.close_patience();
+        terminal
+            .close_within(self.registry(), &run, None, close.driver, patience)
+            .map(|_| ())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -727,16 +737,14 @@ fn refresh(tx: &Connection, snapshot: &Snapshot, now: i64, apply: bool) -> Resul
         let Some(intent) = &call.intent else {
             continue;
         };
-        let reason = basal_host::UnknownReason::parse(call.unknown.as_deref().unwrap())
-            .ok_or_else(|| CoreError::Corrupt("invalid unknown reason".into()))?;
+        let reason = crate::run_records::stored_unknown_reason(call.unknown.as_deref());
         let context = DecisionContext::Reconcile {
             run_id: snapshot.id.clone(),
             run_admitted_at_ms: live.admitted_at,
             step: None,
             call_key: intent.idempotency_key.clone().unwrap_or_default(),
             op: basal_host::op_label(&call.identity.kind),
-            attempts: u32::try_from(intent.attempts)
-                .map_err(|_| CoreError::Corrupt("attempt count overflow".into()))?,
+            attempts: u32::try_from(intent.attempts).unwrap_or(u32::MAX),
             unknown_reason: reason,
         };
         let mut body = decisions::context_json(&context);
@@ -779,19 +787,19 @@ fn refresh_closed(tx: &Connection, now: i64, apply: bool) -> Result<bool> {
         let Some(intent) = &call.intent else {
             continue;
         };
-        let history = sql::history(tx, &id)?
-            .ok_or_else(|| CoreError::Corrupt("obligation without history".into()))?;
-        let reason =
-            basal_host::UnknownReason::parse(call.unknown.as_deref().unwrap_or("basal_restarted"))
-                .ok_or_else(|| CoreError::Corrupt("invalid unknown reason".into()))?;
+        // Without its history a run has no flow or version to name on a card.
+        // Other runs' cards must still be raised.
+        let Some(history) = sql::history(tx, &id)? else {
+            continue;
+        };
+        let reason = crate::run_records::stored_unknown_reason(call.unknown.as_deref());
         let context = DecisionContext::Reconcile {
             run_id: id.clone(),
             run_admitted_at_ms: history.admitted_at,
             step: None,
             call_key: intent.idempotency_key.clone().unwrap_or_default(),
             op: basal_host::op_label(&call.identity.kind),
-            attempts: u32::try_from(intent.attempts)
-                .map_err(|_| CoreError::Corrupt("attempt count overflow".into()))?,
+            attempts: u32::try_from(intent.attempts).unwrap_or(u32::MAX),
             unknown_reason: reason,
         };
         changed |= upsert(

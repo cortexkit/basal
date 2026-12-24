@@ -2764,7 +2764,7 @@ impl Runtime {
         .and_then(|removed| {
             self.removal_captured(&removal_targets)
                 .map_err(InstallError::Store)?;
-            self.resume_run_removals().map_err(InstallError::Store)?;
+            self.settle_run_removals().map_err(InstallError::Store)?;
             self.flush_refusals().map_err(InstallError::Store)?;
             if removed {
                 self.release_unused_flow_routes_for(flow_id)

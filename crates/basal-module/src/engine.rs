@@ -2,15 +2,19 @@
 //! runs on pool workers.
 //!
 //! All decisions about time read the runtime's clock, which a test sets; the
-//! production loop waits for a timer or a coalesced work signal. Each
-//! pass:
+//! production loops wait for a timer or a coalesced work signal. Each
+//! pass of the flow loop:
 //! 1. ticks the scheduler, which plans due fires and admits them as runs;
 //! 2. fails runs past their wall-clock deadline;
 //! 3. lets the pool retire idle workers and top up its spares;
-//! 4. withdraws queued approval cards and raises unfiled operator decisions;
-//! 5. starts an activation, each on its own thread, for every run that can
+//! 4. starts an activation, each on its own thread, for every run that can
 //!    start now (at most one per flow, since a flow's runs hold its slot one
 //!    at a time), up to the configured number of activations at once.
+//!
+//! Work that waits for another module's answer has a loop and a thread of its
+//! own, because such an answer can take as long as a call may take. It checks
+//! lost permissions, asks the vault about fleet keys and revocations, withdraws
+//! queued approval cards and raises unfiled operator decisions.
 //!
 //! A run resumed by a completion, or requeued after its worker was killed,
 //! is simply pending again and is picked up by the next pass.
@@ -38,19 +42,99 @@ fn final_withdrawal_refusal(code: &str) -> bool {
     )
 }
 
-struct RetryBackoff(Duration);
+struct RetryBackoff {
+    next: Duration,
+    max: Duration,
+}
 
 impl Default for RetryBackoff {
     fn default() -> Self {
-        Self(Duration::from_secs(30))
+        Self {
+            next: Duration::from_secs(30),
+            max: Duration::from_secs(15 * 60),
+        }
     }
 }
 
 impl RetryBackoff {
     fn on_failure(&mut self) -> Duration {
-        let wait = self.0;
-        self.0 = (wait * 2).min(Duration::from_secs(15 * 60));
+        let wait = self.next;
+        self.next = (wait * 2).min(self.max);
         wait
+    }
+}
+
+/// When something a consent provider did not take may be sent again.
+struct CardRetry {
+    due: Instant,
+    backoff: RetryBackoff,
+}
+
+impl CardRetry {
+    fn waiting(&self) -> bool {
+        self.due > Instant::now()
+    }
+    fn failed(&mut self) {
+        self.due = Instant::now() + self.backoff.on_failure();
+    }
+}
+
+impl Default for CardRetry {
+    fn default() -> Self {
+        Self {
+            due: Instant::now(),
+            // An operator waits for these, so they are tried more often than
+            // the other retries here.
+            backoff: RetryBackoff {
+                next: Duration::from_secs(1),
+                max: Duration::from_secs(60),
+            },
+        }
+    }
+}
+
+/// What failed in earlier rounds of [`Engine::raise_decisions`]. One call to a
+/// provider that hangs can take half a minute, so a provider that did not
+/// answer is left alone until its retry is due, whatever waits for it.
+#[derive(Default)]
+struct CardRetries {
+    providers: BTreeMap<DecisionPath, CardRetry>,
+    /// No provider could be chosen for a new card.
+    choosing: Option<CardRetry>,
+    /// Cards their provider answered with a refusal, with the refused revision.
+    refused: BTreeMap<i64, (u64, CardRetry)>,
+}
+
+impl CardRetries {
+    fn provider_waits(&self, path: &DecisionPath) -> bool {
+        self.providers.get(path).is_some_and(CardRetry::waiting)
+    }
+    fn card_waits(&self, seq: i64, revision: u64) -> bool {
+        self.refused
+            .get(&seq)
+            .is_some_and(|(refused, retry)| *refused == revision && retry.waiting())
+    }
+    fn card_refused(&mut self, seq: i64, revision: u64) {
+        let entry = self.refused.entry(seq).or_default();
+        if entry.0 != revision {
+            *entry = (revision, CardRetry::default());
+        }
+        entry.1.failed();
+    }
+    /// Forgets what this round, begun at `began`, did not see fail again. It
+    /// tried everything that was due, so the rest succeeded or is gone.
+    fn settle(&mut self, began: Instant) {
+        self.providers.retain(|_, retry| retry.due > began);
+        self.refused.retain(|_, (_, retry)| retry.due > began);
+        self.choosing.take_if(|retry| retry.due <= began);
+    }
+    fn next_due(&self) -> Option<Instant> {
+        self.providers
+            .values()
+            .chain(self.refused.values().map(|(_, retry)| retry))
+            .chain(&self.choosing)
+            .map(|retry| retry.due)
+            .min()
     }
 }
 
@@ -377,43 +461,88 @@ impl Engine {
         self.active().runs.len()
     }
 
-    /// One pass. A storage error raises the fatal latch and is returned.
+    /// One pass of all the engine's work on the caller's thread, for tests and
+    /// the harness. Production does the two parts on threads of their own (see
+    /// [`Self::spawn_loop`]). A storage error raises the fatal latch and is
+    /// returned.
     pub fn pass(&self) -> Result<PassReport, String> {
-        let inner = &self.inner;
-        if let Some(why) = inner.fatal.get() {
-            return Err(why);
+        self.check_alive()?;
+        self.ask_modules()?;
+        let mut report = self.advance_flows()?;
+        self.raise_decisions(&mut CardRetries::default())
+            .map_err(|e| self.fail(e))?;
+        report.started = self.start_runs()?;
+        Ok(report)
+    }
+
+    /// One pass of the flow loop. Every flow depends on it, so nothing here
+    /// waits for another module or for a run's call.
+    fn flow_pass(&self) -> Result<PassReport, String> {
+        self.check_alive()?;
+        let mut report = self.advance_flows()?;
+        report.started = self.start_runs()?;
+        Ok(report)
+    }
+
+    /// One pass of the loop that waits for other modules. Nothing in the flow
+    /// loop needs its results: whatever it changes signals the engine.
+    fn contact_pass(&self, retries: &mut CardRetries) -> Result<(), String> {
+        self.check_alive()?;
+        self.raise_decisions(retries).map_err(|e| self.fail(e))?;
+        self.ask_modules()
+    }
+
+    fn check_alive(&self) -> Result<(), String> {
+        self.inner.fatal.get().map_or(Ok(()), Err)
+    }
+
+    fn fail(&self, e: CoreError) -> String {
+        let why = e.to_string();
+        // These calls take no input but the store's own contents, so an
+        // error means the store failed or holds something this build
+        // cannot read. Serving on cannot fix either; a restart runs
+        // recovery.
+        if !(matches!(e, CoreError::Unavailable(_)) && self.stopping()) {
+            self.inner.fatal.raise(why.clone());
         }
-        let fatal = |e: CoreError| {
-            if matches!(e, CoreError::Unavailable(_)) && inner.wake.snapshot().1 {
-                return e.to_string();
-            }
-            // These calls take no input but the store's own contents, so an
-            // error means the store failed or holds something this build
-            // cannot read. Serving on cannot fix either; a restart runs
-            // recovery.
-            let why = e.to_string();
-            inner.fatal.raise(why.clone());
-            why
-        };
-        inner.rt.poll_lost_grants().map_err(fatal)?;
+        why
+    }
+
+    fn stopping(&self) -> bool {
+        self.inner.wake.snapshot().1
+    }
+
+    fn ask_modules(&self) -> Result<(), String> {
+        let rt = &self.inner.rt;
+        rt.poll_lost_grants()
+            .and_then(|_| rt.poll_flow_install_keys())
+            .and_then(|()| rt.drain_secret_revocations())
+            .map_err(|e| self.fail(e))
+    }
+
+    fn advance_flows(&self) -> Result<PassReport, String> {
+        let inner = &self.inner;
+        let fatal = |e: CoreError| self.fail(e);
         // Moved flows waiting for local approval.
         inner.rt.check_due_moved_flows().map_err(fatal)?;
-        inner.rt.poll_flow_install_keys().map_err(fatal)?;
-        inner.rt.drain_secret_revocations().map_err(fatal)?;
         inner.rt.drain_event_backlog().map_err(fatal)?;
         let tick = inner.scheduler.tick().map_err(fatal)?;
         let admitted: Vec<String> = tick.new_runs().into_iter().map(str::to_owned).collect();
         let expired = inner.rt.enforce_deadlines().map_err(fatal)?;
         inner.pool.maintain();
-        self.raise_decisions().map_err(fatal)?;
+        Ok(PassReport {
+            admitted,
+            expired,
+            started: Vec::new(),
+        })
+    }
+
+    fn start_runs(&self) -> Result<Vec<String>, String> {
+        let inner = &self.inner;
         let mut started = Vec::new();
         let mut threads = inner.threads.lock().unwrap_or_else(|p| p.into_inner());
         let Some(threads) = threads.as_mut() else {
-            return Ok(PassReport {
-                admitted,
-                expired,
-                started,
-            });
+            return Ok(started);
         };
         for index in (0..threads.len()).rev() {
             if threads[index].is_finished() {
@@ -423,7 +552,7 @@ impl Engine {
                     .expect("engine thread failed outside its panic boundary");
             }
         }
-        for (run_id, flow_id) in inner.rt.startable().map_err(fatal)? {
+        for (run_id, flow_id) in inner.rt.startable().map_err(|e| self.fail(e))? {
             {
                 let mut active = self.active();
                 if active.runs.len() >= inner.config.max_concurrent_activations {
@@ -448,19 +577,22 @@ impl Engine {
             );
         }
         inner.cond.notify_all();
-        Ok(PassReport {
-            admitted,
-            expired,
-            started,
-        })
+        Ok(started)
     }
 
     /// Withdraws queued cards and raises decision revisions not yet accepted.
     /// Both are recorded before the call, so a crash or an unreachable consent
-    /// provider only delays the work until the next pass on the recorded path.
-    fn raise_decisions(&self) -> Result<(), CoreError> {
+    /// provider only delays the work until a later round on the recorded path.
+    fn raise_decisions(&self, retries: &mut CardRetries) -> Result<(), CoreError> {
         let inner = &self.inner;
+        let began = Instant::now();
         for (path, id) in inner.rt.decision_withdrawals_on()? {
+            if self.stopping() {
+                return Ok(());
+            }
+            if retries.provider_waits(&path) {
+                continue;
+            }
             let key = (path.clone(), id.clone());
             let now = inner.rt.config().clock.now_ms();
             {
@@ -507,6 +639,9 @@ impl Engine {
                     tracing::info!(target: "consent", elicitation_id=%id, code=%code, "dropping withdrawal for a final refusal");
                 }
                 Err(e) => {
+                    if matches!(e, ConsentError::Unavailable(_)) {
+                        retries.providers.entry(path.clone()).or_default().failed();
+                    }
                     let first_failure = inner
                         .warned_withdrawals
                         .lock()
@@ -527,8 +662,15 @@ impl Engine {
             inner.rt.catalog().request_snapshot()
         };
         for mut record in records {
+            if self.stopping() {
+                return Ok(());
+            }
+            if retries.card_waits(record.seq, record.revision) {
+                continue;
+            }
             let path = match &record.consent_path {
                 Some(path) => path.clone(),
+                None if retries.choosing.as_ref().is_some_and(CardRetry::waiting) => continue,
                 None => match inner.consent.decision_path() {
                     Ok(path) => {
                         let basal_host::DecisionPath::Consent(provider) = &path;
@@ -541,16 +683,29 @@ impl Engine {
                         path
                     }
                     Err(e) => {
+                        retries.choosing.get_or_insert_default().failed();
                         tracing::warn!(target: "consent", key = %record.dedup_key, "selecting a decision provider: {e}");
                         continue;
                     }
                 },
             };
-            let card = record.to_card(|module| {
+            if retries.provider_waits(&path) {
+                continue;
+            }
+            let card = match record.to_card(|module| {
                 catalog
                     .as_ref()
                     .and_then(|catalog| catalog.module_display_name(module))
-            })?;
+            }) {
+                Ok(card) => card,
+                // One stored card that cannot be read must not keep the other
+                // cards, or the engine, from going on.
+                Err(error @ CoreError::Corrupt(_)) => {
+                    tracing::warn!(target: "consent", key = %record.dedup_key, "skipping an unreadable decision card: {error}");
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             match inner.consent.raise_decision_on(&path, &card) {
                 Ok(elicitation_id) => {
                     inner
@@ -558,10 +713,16 @@ impl Engine {
                         .decision_raised(record.seq, record.revision, &elicitation_id)?;
                 }
                 Err(e) => {
+                    if matches!(e, ConsentError::Unavailable(_)) {
+                        retries.providers.entry(path).or_default().failed();
+                    } else {
+                        retries.card_refused(record.seq, record.revision);
+                    }
                     tracing::warn!(target: "consent", key = %record.dedup_key, "raising a decision card: {e}");
                 }
             }
         }
+        retries.settle(began);
         Ok(())
     }
 
@@ -995,23 +1156,38 @@ impl Engine {
         }
     }
 
+    /// The wait for [`Self::pass`], which does both loops' work.
+    #[cfg(test)]
     fn next_wait(&self) -> Result<Duration, CoreError> {
-        let next = self
-            .inner
-            .rt
-            .next_wake_at(self.inner.pool.next_maintenance_at())?;
-        // Querying can wait behind a writer; do not add that wait to the
-        // remaining time of a deadline that was already armed.
-        let now = self.inner.rt.config().clock.now_ms();
-        Ok(next.map_or(self.inner.config.pass_interval, |at| {
-            Duration::from_millis(at.saturating_sub(now).max(0) as u64)
-                .min(self.inner.config.pass_interval)
+        let pool = self.inner.pool.next_maintenance_at();
+        Ok(self.until(self.inner.rt.next_wake_at(pool)?))
+    }
+
+    fn next_flow_wait(&self) -> Result<Duration, CoreError> {
+        let pool = self.inner.pool.next_maintenance_at();
+        Ok(self.until(self.inner.rt.next_flow_wake_at(pool)?))
+    }
+
+    fn next_contact_wait(&self, retries: &CardRetries) -> Result<Duration, CoreError> {
+        let work = self.until(self.inner.rt.next_contact_at()?);
+        Ok(retries.next_due().map_or(work, |due| {
+            work.min(due.saturating_duration_since(Instant::now()))
         }))
     }
 
-    /// The production loop: work signals and the earliest timer, with a slow
-    /// fallback. Capture the epoch before the pass so a commit between the
-    /// scan and the wait cannot be lost.
+    /// How long to wait for `next` on the runtime clock, at most a fallback.
+    fn until(&self, next: Option<i64>) -> Duration {
+        // Querying can wait behind a writer; do not add that wait to the
+        // remaining time of a deadline that was already armed.
+        let now = self.inner.rt.config().clock.now_ms();
+        next.map_or(self.inner.config.pass_interval, |at| {
+            Duration::from_millis(at.saturating_sub(now).max(0) as u64)
+                .min(self.inner.config.pass_interval)
+        })
+    }
+
+    /// The production loops: work signals and the earliest timer, with a slow
+    /// fallback. The observer watches the flow loop.
     pub fn spawn_loop(&self) -> EngineLoop {
         let mut threads = self.inner.threads.lock().unwrap_or_else(|p| p.into_inner());
         let threads = threads.as_mut().expect("cannot start a stopped engine");
@@ -1036,37 +1212,67 @@ impl Engine {
                 .0,
             );
         }
+        let (contact, _) = self.spawn_task(|engine| {
+            let mut retries = CardRetries::default();
+            engine.repeat(
+                || {
+                    engine.contact_pass(&mut retries)?;
+                    engine
+                        .next_contact_wait(&retries)
+                        .map_err(|e| engine.fail(e))
+                },
+                |seen, wait| engine.inner.wake.wait(seen, wait),
+            );
+        });
+        threads.push(contact);
         let (handle, observer) = self.spawn_task(|engine| {
-            engine.run_loop(|seen, wait| engine.inner.wake.wait(seen, wait));
+            engine.repeat(
+                || {
+                    engine.flow_pass()?;
+                    engine.next_flow_wait().map_err(|e| engine.fail(e))
+                },
+                |seen, wait| engine.inner.wake.wait(seen, wait),
+            );
         });
         threads.push(handle);
         observer
     }
 
-    fn run_loop(&self, mut wait: impl FnMut(u64, Duration)) {
-        let engine = self;
+    /// Both loops' work on one thread, with the wait in the test's hands.
+    #[cfg(test)]
+    fn run_loop(&self, wait: impl FnMut(u64, Duration)) {
+        self.repeat(
+            || {
+                self.pass()?;
+                self.next_wait().map_err(|e| self.fail(e))
+            },
+            wait,
+        );
+    }
+
+    /// Repeats `pass`, which returns how long to wait, until the engine stops.
+    /// Capture the epoch before the pass so a commit between the scan and the
+    /// wait cannot be lost.
+    fn repeat(
+        &self,
+        mut pass: impl FnMut() -> Result<Duration, String>,
+        mut wait: impl FnMut(u64, Duration),
+    ) {
         loop {
-            let (seen, stopped) = engine.inner.wake.snapshot();
+            let (seen, stopped) = self.inner.wake.snapshot();
             if stopped {
                 return;
             }
-            if let Err(why) = engine.pass() {
-                // Shutdown stops the runtime under a running pass, which then
-                // fails; that is the planned stop, not a fault.
-                if engine.inner.wake.snapshot().1 {
-                    tracing::info!(target: "engine", "the engine stopped for shutdown: {why}");
-                } else {
-                    tracing::error!(target: "engine", "the engine stopped: {why}");
-                }
-                return;
-            }
-            match engine.next_wait() {
+            match pass() {
                 Ok(timeout) => wait(seen, timeout),
-                Err(e) => {
-                    engine
-                        .inner
-                        .fatal
-                        .raise(format!("reading the next engine wake: {e}"));
+                Err(why) => {
+                    // Shutdown stops the runtime under a running pass, which
+                    // then fails; that is the planned stop, not a fault.
+                    if self.stopping() {
+                        tracing::info!(target: "engine", "the engine stopped for shutdown: {why}");
+                    } else {
+                        tracing::error!(target: "engine", "the engine stopped: {why}");
+                    }
                     return;
                 }
             }

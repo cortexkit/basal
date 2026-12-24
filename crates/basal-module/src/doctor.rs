@@ -20,6 +20,7 @@ const STORE_NEWER: &str = "Automations' store was upgraded by a newer build, so 
 const WORKER_MISSING: &str =
     "Automations' worker program is missing. Run `ck setup basal` to put back its current release.";
 const STORE_CORRUPT: &str = "Automations' store failed its integrity check. Restore Automations from Backup & Restore in the Alfonso app.";
+const RUN_LOG_DAMAGED: &str = "Automations can't start: its record of unfinished runs is damaged. Run `ck module stop basal`, move the folder `run-log` out of its data folder, then run `ck module start basal`.";
 
 pub(crate) fn run(args: &[OsString]) -> ExitCode {
     module::run(
@@ -114,14 +115,9 @@ fn store_path() -> Result<Option<PathBuf>, CheckError> {
 
 fn check_store(path: &Path, mode: Mode, findings: &mut Vec<Finding>) -> Result<(), CheckError> {
     let header = header_version(path);
-    for suffix in ["-wal", "-shm"] {
-        let mut sidecar = path.as_os_str().to_os_string();
-        sidecar.push(suffix);
-        if present(fs::symlink_metadata(sidecar))?.is_some() {
-            // Even a read-only WAL connection can write read marks to the shm file.
-            findings.push(finding("store.in_use", Severity::Info, STORE_IN_USE, [])?);
-            return Ok(());
-        }
+    if in_use(path)? {
+        findings.push(finding("store.in_use", Severity::Info, STORE_IN_USE, [])?);
+        return Ok(());
     }
     // SQLite reserves user_version for clients, but Basal's startup reads the
     // migration ledger instead. A header value cannot tell which schema Basal uses.
@@ -161,8 +157,55 @@ fn check_store(path: &Path, mode: Mode, findings: &mut Vec<Finding>) -> Result<(
                 STORE_CORRUPT,
                 [("problems", EvidenceValue::Count(problems))],
             )?);
+            return Ok(());
         }
     }
+    // A newer build may write its log differently.
+    if recorded.is_some_and(|v| v <= program) {
+        check_run_log(path, &conn, findings)?;
+    }
+    Ok(())
+}
+
+/// SQLite keeps these files beside the store for as long as it is open. Even a
+/// read-only WAL connection can write read marks to the shm file.
+fn in_use(path: &Path) -> Result<bool, CheckError> {
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        if present(fs::symlink_metadata(sidecar))?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn check_run_log(
+    store: &Path,
+    conn: &Connection,
+    findings: &mut Vec<Finding>,
+) -> Result<(), CheckError> {
+    let root = store.with_file_name("run-log");
+    // A store that cannot answer is damaged itself, which a full check reports.
+    let Ok(Some(damage)) = basal_core::run_log::find_damage(conn, &root) else {
+        return Ok(());
+    };
+    // Automations opens its store before its log, and may have started since the
+    // first look. A log that is being written can look damaged.
+    if in_use(store)? {
+        findings.push(finding("store.in_use", Severity::Info, STORE_IN_USE, [])?);
+        return Ok(());
+    }
+    let path = |path: &Path| EvidenceValue::Path {
+        category: PathCategory::Data,
+        path: path.to_string_lossy().into_owned(),
+    };
+    findings.push(finding(
+        "run_log.damaged",
+        Severity::Error,
+        RUN_LOG_DAMAGED,
+        [("folder", path(&root)), ("file", path(&damage.path))],
+    )?);
     Ok(())
 }
 

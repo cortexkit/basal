@@ -226,6 +226,8 @@ fn pending_grant_revocations_settle_unsent_with_vault_code_at_deadline() {
     assert!(deferred.proven_unsent && deferred.refund_dispatch);
     assert_eq!(deferred.retry_not_before, deadline);
 
+    // The sweep leaves a run to its call while the dispatch is still leaving.
+    f.rt.quiesce();
     f.rt.config().clock.set(deadline + 1);
     assert_eq!(
         f.rt.enforce_deadlines().unwrap().as_slice(),
