@@ -682,8 +682,7 @@ impl Codemode {
 fn check_pin(request: &ToolCallRequest) -> Result<bool, ErrorBody> {
     let current = crate::tool::catalog_tool();
     // Pins by major version exist only since the definition has `run_id`.
-    let shipped = &crate::schema_history::VERSIONS;
-    let Some(pin) = crate::tool::check_pin(request, &current, shipped)? else {
+    let Some(pin) = crate::tool::check_pin(request, &current, crate::tool::VERSION)? else {
         return Ok(true);
     };
     let is_current = pin.schema_digest == current.schema_digest;

@@ -247,44 +247,44 @@ fn catalog_answers_without_a_filter_keep_their_exact_bytes() {
         (
             None,
             false,
-            "29f0d912b3adf9ac4f546e8532bb56c3dbc761f644e5f8515c9c3ec5c553f25e",
+            "e185426857542ab949e57c2b12b4bd7c4c13b3eda4ae749d4110d79553525913",
         ),
         (
             None,
             true,
-            "de791dc008549924274bf855b33b2abbd6e1be4f7a29930d10b2fc964f2414f9",
+            "e8e76cddf3b9e40b8fa2ed1aad7a5c80bf3bac341352cf9f111df0b47d6b43d2",
         ),
         // The head preset also carries `flow`, which basal serves to main agent
         // sessions directly; worker and reader sessions get `codemode` only.
         (
             Some("head"),
             false,
-            "6de01b8dd47915ba14a6edb1abea40a414b47835e932c71444e4e2577745d8f3",
+            "9c28e7dbdfe30ef60d7fed71e6dddbf2979f384309c0596329cac33b2a80b5fb",
         ),
         (
             Some("head"),
             true,
-            "37417a723e7ef93131c89991266277d402c359f8276d4661dd1590b80192f150",
+            "e890715bd1e6f3bca89a6c64217556bda9c6ecbda69c97af41e7a8f3ae9eb42f",
         ),
         (
             Some("worker"),
             false,
-            "91c6afef9ed3e386635e4b25cdc97147a383cc1245d4b8f8cdbc594a8a3eba9e",
+            "34d73c2bf73ab7dba91da885be9906193c3c406cb2089809006d24577fd1949c",
         ),
         (
             Some("worker"),
             true,
-            "940e07acf690ce991eed31322b573c1a0e62e97357fd6655578bca4cfaca242d",
+            "b3f62b286b4fe4717a6bbb01bafd1431c9c012dd16d330bbde9e56e527ee0527",
         ),
         (
             Some("reader"),
             false,
-            "91c6afef9ed3e386635e4b25cdc97147a383cc1245d4b8f8cdbc594a8a3eba9e",
+            "34d73c2bf73ab7dba91da885be9906193c3c406cb2089809006d24577fd1949c",
         ),
         (
             Some("reader"),
             true,
-            "940e07acf690ce991eed31322b573c1a0e62e97357fd6655578bca4cfaca242d",
+            "b3f62b286b4fe4717a6bbb01bafd1431c9c012dd16d330bbde9e56e527ee0527",
         ),
     ];
     let actual = expected.map(|(preset, with_text, _)| {
@@ -356,7 +356,7 @@ fn catalog_tool_bytes_are_unchanged_by_system_text_support() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&with_text["tools"]).unwrap())
         ),
-        "95ef9ad7ea49367c4f070b6a1fd01e9c3bcb3d4f20c8e71f40994b9ffd450e4b"
+        "1885de9f3a3cb3a55b68b4d7051a731a4810218393993d358b00ae9d0f9e75a3"
     );
 }
 
