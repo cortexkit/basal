@@ -20,6 +20,7 @@ use crate::{caller::Caller, module::Module, ops::FlowListText, tool::Context};
 
 mod text;
 
+/// Any change of this text needs a higher [`VERSION`].
 pub const DESCRIPTION: &str = "Manage your own flows; installs need operator approval before running. Before you write one, read knowhow(id=\"tool-basal-flow-manage-v1\").\ninstall: read script_path and manifest_path from your files and submit the exact bytes for approval, with a capture dry run.\ndry_run: preview flow_id with optional version and window (for example 6h) or a sample trigger; no live effects.\ndisable: stop flow_id, with an optional reason.\nenable: resume flow_id if you disabled it yourself.\nlist: show your flows, optionally filtered by flow_ids, and the templates you can instantiate with their params.\ninstantiate: start a ready-made flow from a template. params needs every param that has no default; expires_in (such as 2d) must reach past the time it waits for. Reminder: template \"cortexkit--flow-remind-at\", params {\"at\":\"2026-11-26T16:30:00Z\",\"note\":\"…\"}. For other templates, see list. version defaults to the newest approved.\nend: end your template instance by flow_id.\nevents: discover declared events, optionally filtered by module.";
 
 const FILE_READ_EXCERPT_BYTES: usize = 200;
@@ -69,7 +70,8 @@ pub fn schema() -> Value {
     },"required":["action"],"additionalProperties":false})
 }
 
-/// The version that the catalog will declare; see [`crate::tool::VERSION`].
+/// The version of this definition. Raise it with every change of
+/// [`DESCRIPTION`] or [`schema`]; [`crate::tool::VERSION`] says which number.
 pub(crate) const VERSION: ToolVersion = ToolVersion::new(1, 0, 0);
 
 pub fn catalog_tool() -> CatalogTool {
@@ -82,6 +84,7 @@ pub fn catalog_tool() -> CatalogTool {
     )
     .with_capabilities(vec!["basal:flow.manage/v1".into()])
     .with_modes(vec![CallMode::Classic, CallMode::Codemode]);
+    tool.version = Some(VERSION);
     tool.description = Some(DESCRIPTION.into());
     tool.result_format = Some(cortexkit_role_tool_provider::result::ResultFormat::ToolResultV1);
     tool
@@ -204,7 +207,8 @@ impl Module {
         queued: &mut std::time::Duration,
     ) -> Result<Value, ErrorBody> {
         let tool = catalog_tool();
-        if let Some(pin) = crate::tool::check_pin(request, &tool, VERSION)? {
+        if let Some(pin) = crate::tool::check_pin(request, &tool, &crate::schema_history::VERSIONS)?
+        {
             if pin.schema_digest != tool.schema_digest
                 && !crate::schema_history::FLOW.contains(&pin.schema_digest)
             {

@@ -13,6 +13,7 @@ use cortexkit_role_tool_display::{
     schema::{validate_code, validate_id},
 };
 use cortexkit_role_tool_provider::call::ToolCallRequest;
+use cortexkit_role_tool_provider::catalog::ToolVersion;
 use cortexkit_role_tool_provider::views::{
     Summary, SummaryCase, SummaryWhat, SummaryWhen, ViewEntry, ViewManifest, ViewTool, ViewsReply,
     ViewsRequest,
@@ -89,7 +90,6 @@ static VIEWS: LazyLock<BTreeMap<String, ViewManifest>> = LazyLock::new(|| {
     let definitions = [
         (
             crate::tool::catalog_tool(),
-            crate::tool::VERSION,
             crate::schema_history::CODEMODE_SCHEMAS.as_slice(),
             RecordSchema::new(
                 "basal.codemode",
@@ -107,7 +107,6 @@ static VIEWS: LazyLock<BTreeMap<String, ViewManifest>> = LazyLock::new(|| {
         ),
         (
             crate::flow_tool::catalog_tool(),
-            crate::flow_tool::VERSION,
             crate::schema_history::FLOW_SCHEMAS.as_slice(),
             RecordSchema::new(
                 "basal.flow",
@@ -124,23 +123,24 @@ static VIEWS: LazyLock<BTreeMap<String, ViewManifest>> = LazyLock::new(|| {
             FLOW_REVISION,
         ),
     ];
-    for (current, version, history, record, summary, revision) in definitions {
+    for (current, history, record, summary, revision) in definitions {
         record.validate().expect("static record schema");
         // The contract forbids serving a view whose words fail this check.
         summary.validate_for(&record).expect("static summary words");
-        // Runners pin the current definition by its semantics or by its major,
-        // depending on their age. Both tools shipped the older schemas before
-        // they had a version, under semantics 1.
-        let historical = history.iter().map(|schema| {
-            let schema = serde_json::from_str(schema).expect("shipped input schema");
-            ViewTool::new(&current.name, schema, 1)
+        // Older runners pin a definition by its semantics. Newer ones pin it by
+        // its major version once the catalog has declared one.
+        let tools = |schema: Value, version: Option<ToolVersion>| {
+            let name = &current.name;
+            version
+                .map(|version| ViewTool::new_versioned(name, schema.clone(), version))
+                .into_iter()
+                .chain([ViewTool::new(name, schema, current.semantics)])
+        };
+        let historical = history.iter().flat_map(|shipped| {
+            let schema = serde_json::from_str(shipped.schema).expect("shipped input schema");
+            tools(schema, shipped.version)
         });
-        let schema = || current.input_schema.clone();
-        let current = [
-            ViewTool::new(&current.name, schema(), current.semantics),
-            ViewTool::new_versioned(&current.name, schema(), version),
-        ];
-        for tool in current.into_iter().chain(historical) {
+        for tool in tools(current.input_schema.clone(), current.version).chain(historical) {
             let pin = tool.schema_pin().expect("shipped tool definition");
             // An empty template keeps the default tool chip; the app can still join records.
             let view = ViewManifest::new(record.clone(), vec![], json!({}))
