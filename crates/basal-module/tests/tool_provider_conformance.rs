@@ -28,8 +28,8 @@ use cortexkit_role_harness::{
 };
 use cortexkit_role_tool_provider::{CallMode, scope::ScopeIdentity};
 use cortexkit_role_tool_provider_conformance::{
-    CallModeProbe, CallSpec, Capability, Exchange, ObservedFrame, RouteFailure, ScopedPrincipals,
-    ToolProviderSubject, ToolRoute,
+    CallModeProbe, CallSpec, Capability, Exchange, InitialToolVersionFixture, MinorVersionProbe,
+    ObservedFrame, RouteFailure, ScopedPrincipals, ToolProviderSubject, ToolRoute,
 };
 use serde_json::{Value, json};
 use subc_protocol::scope::{ScopeKind, ScopeSelector, ScopeStamp};
@@ -766,6 +766,25 @@ impl ToolProviderSubject for Subject {
             ("codemode".into(), json!({"code":"while (true) {}"})),
         ]
     }
+    fn initial_tool_version_fixture(&self) -> Option<InitialToolVersionFixture> {
+        use cortexkit_role_tool_provider::{call::SchemaPin, catalog::ToolVersion};
+        let tool = basal_module::tool::catalog_tool();
+        let mut input_schema = tool.input_schema.clone();
+        input_schema["properties"]["locale"] = json!({"type":"string"});
+        let newer = MinorVersionProbe {
+            version: ToolVersion::new(1, 1, 0),
+            input_schema,
+            arguments: json!({"code":"return 1;","locale":"en"}),
+        };
+        let shipped = SchemaPin::new(&tool.name, &tool.schema_digest, tool.semantics);
+        Some(InitialToolVersionFixture::new(
+            &tool.name,
+            json!({"code":"return 1;"}),
+            newer,
+            Some(shipped.encode().unwrap()),
+            "invalid_request",
+        ))
+    }
     fn call_mode_probe(&self) -> Option<CallModeProbe> {
         Some(CallModeProbe {
             call: ("codemode".into(), json!({"code":"return 1;"})),
@@ -929,12 +948,6 @@ async fn basal_tool_provider_conforms_for_declared_capabilities() {
             // (the suite's SystemTextFacts capability, added in 0.15.9).
             "system_text_facts_accepted",
             "system_text_facts_malformed_refused",
-            // Basal does not declare the suite's tool_versions capability.
-            "tool_versions_older_minor_accepted",
-            "tool_versions_newer_minor_argument_refused",
-            "tool_versions_different_major_refused",
-            "tool_versions_malformed_pin_refused",
-            "tool_versions_shipped_tp1_admitted",
         ]
         .into_iter()
         .collect()
