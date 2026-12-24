@@ -67,6 +67,12 @@ fn millis(duration: Duration) -> i64 {
     i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
 }
 
+/// Whether a timer has come, given the longest it was ever set ahead. One that
+/// lies further ahead was set before the clock was put back.
+fn timer_due(at: i64, now: i64, longest: Duration) -> bool {
+    now >= at || at.saturating_sub(now) > millis(longest).max(1)
+}
+
 impl Runtime {
     /// Successful runs retain summaries only; no payload-pruning pass is needed.
     pub fn prune_payloads(&self, _now_ms: i64, _retention_ms: i64) -> Result<usize> {
@@ -88,20 +94,27 @@ impl Runtime {
             .trim_next
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if !retention_due && next.is_none_or(|at| now < at) {
+        let config = &self.config.retention;
+        let interval = config.interval.min(Duration::from_secs(1));
+        if !retention_due && !next.is_some_and(|at| timer_due(at, now, interval)) {
             return Ok(());
         }
-        let config = &self.config.retention;
         let receipts = crate::run_retention::trim_receipts(
             self.store(),
             now.saturating_sub(millis(config.payloads)),
         )?;
         let scopes = crate::codemode::retention::sweep_settled_scopes(self.store())?;
-        *next = (receipts || scopes).then(|| {
-            let interval = config.interval.min(Duration::from_secs(1));
-            now.saturating_add(millis(interval).max(1))
-        });
+        *next = (receipts || scopes).then(|| now.saturating_add(millis(interval).max(1)));
         Ok(())
+    }
+
+    /// Whether the hourly retention pass is due.
+    pub(crate) fn retention_timer_due(&self, now: i64) -> bool {
+        self.shared
+            .retention_next
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_none_or(|at| timer_due(at, now, self.config.retention.interval))
     }
 
     pub(crate) fn retention_due(&self, now: i64) -> Result<()> {
@@ -110,12 +123,12 @@ impl Runtime {
         // retention interval: their 24-hour horizon is part of the codemode
         // contract, and `next_wake_at` wakes the engine for it.
         crate::codemode::retention::sweep(self.store(), now)?;
+        let due = self.retention_timer_due(now);
         let mut next = self
             .shared
             .retention_next
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let due = next.is_none_or(|at| now >= at);
         self.trim_backlog(now, due)?;
         if !due {
             return Ok(());

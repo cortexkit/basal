@@ -417,6 +417,21 @@ fn staged_deadline_service_prunes_history_on_its_retention_cadence() {
 }
 
 #[test]
+fn cleanup_goes_on_after_the_clock_was_put_back() {
+    let f = Fixture::new(false);
+    let start = f.clock.now_ms();
+    let next = || f.rt.shared.retention_next.lock().unwrap().unwrap();
+    f.clock.set(start + 365 * 24 * 3_600_000);
+    f.rt.enforce_deadlines().unwrap();
+    f.clock.set(start);
+    f.rt.enforce_deadlines().unwrap();
+    assert_eq!(next(), start + 3_600_000);
+    f.clock.advance(1_000);
+    f.rt.enforce_deadlines().unwrap();
+    assert_eq!(next(), start + 3_600_000, "it is not due every pass");
+}
+
+#[test]
 fn a_trigger_never_runs_twice_before_or_after_its_run_is_pruned() {
     let mut f = Fixture::new(false);
     f.install("retained", 1, json!({}));

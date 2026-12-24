@@ -351,6 +351,7 @@ impl RunAdmission {
             let flows: Vec<(String, Option<i64>)> = tx.prepare_cached(
                 "SELECT flow_id,first_approved_at FROM flows WHERE state='enabled' AND removed=0 ORDER BY flow_id"
             )?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+            events::repair_first_approval(tx, &flows, notices, ctx.now_ms)?;
             let mut report = events::Report::default();
             for notice in notices {
                 notice.target_flow()?;
@@ -408,7 +409,7 @@ impl RunAdmission {
             }
             HeaderMatch::Accepted => {}
         }
-        if !events::after_first_approval(tx, flow, notice, first)? {
+        if !events::after_first_approval(tx, flow, notice, first, ctx.now_ms)? {
             report.skipped_before_install += 1;
             return Ok(());
         }
@@ -439,6 +440,7 @@ impl RunAdmission {
         let (due, waiting) = self.store.read(|c| {
             let due: bool = c.query_row(
                 "SELECT EXISTS(SELECT 1 FROM schedules WHERE state='active' AND next_due_ms<=?1 AND flow_id NOT IN (SELECT flow_id FROM agent_move_held_flows))
+                 OR EXISTS(SELECT 1 FROM schedules WHERE state='active' AND updated_at>?1 AND flow_id NOT IN (SELECT flow_id FROM agent_move_held_flows))
                  OR EXISTS(SELECT 1 FROM template_instances t JOIN flows f USING(flow_id) WHERE t.expires_at<=?1 AND t.expiry_notified=0 AND f.removed=0)
                  OR EXISTS(SELECT 1 FROM schedules s JOIN template_instances t USING(flow_id) WHERE t.expires_at<=?1 AND s.state<>'disabled')
                   OR EXISTS(SELECT 1 FROM template_event_outbox WHERE published_at IS NOT NULL AND published_at<?2)
@@ -476,21 +478,16 @@ impl RunAdmission {
             crate::templates::expire_schedules(tx, ctx.now_ms)?;
             let mut report = TickReport::default();
             self.admit_planned(tx, &ctx, &mut report)?;
+            for flow in schedule::tick::flows_from_the_future(tx, now)? {
+                self.schedule_step(tx, &flow, &ctx, || {
+                    schedule::table::resume_from(tx, &flow, now)
+                })?;
+            }
             for flow in schedule::tick::due_flows(tx, now)? {
-                match fire(tx, || {
+                let planned = self.schedule_step(tx, &flow, &ctx, || {
                     schedule::tick::plan_flow_staged(tx, &flow, now, config)
-                }) {
-                    Ok(Some(planned)) => report.planned.push(planned),
-                    Ok(None) => {}
-                    Err(error) if fire_error(&error) => {
-                        tx.execute(
-                            "UPDATE schedules SET state='disabled',updated_at=?2 WHERE flow_id=?1",
-                            params![flow, ctx.now_ms],
-                        )?;
-                        fire_audit(tx, "schedule.corrupt", &flow, "", &error, ctx.now_ms)?;
-                    }
-                    Err(error) => return Err(error),
-                }
+                })?;
+                report.planned.extend(planned.flatten());
             }
             self.admit_planned(tx, &ctx, &mut report)?;
             report.waiting = schedule::tick::planned_count(tx)?;
@@ -500,6 +497,29 @@ impl RunAdmission {
             tracing::info!(flow_id = %fire.flow_id, due = %fire.due, "schedule fire coalesced");
         }
         Ok(report)
+    }
+
+    /// One change to one schedule. A stored schedule this build cannot use is
+    /// switched off and recorded, so that it stops none of the others.
+    fn schedule_step<T>(
+        &self,
+        tx: &Transaction<'_>,
+        flow: &str,
+        ctx: &AdmitContext,
+        step: impl FnOnce() -> Result<T>,
+    ) -> Result<Option<T>> {
+        match fire(tx, step) {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if fire_error(&error) => {
+                tx.execute(
+                    "UPDATE schedules SET state='disabled',updated_at=?2 WHERE flow_id=?1",
+                    params![flow, ctx.now_ms],
+                )?;
+                fire_audit(tx, "schedule.corrupt", flow, "", &error, ctx.now_ms)?;
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn admit_planned(
@@ -568,7 +588,7 @@ impl RunAdmission {
                     if blocked.contains(&flow) { continue; }
                     let outcome = fire(tx, || {
                         let notice: Notice = serde_json::from_str(&encoded).map_err(|e| CoreError::Corrupt(e.to_string()))?;
-                        if !events::after_first_approval(tx, &flow, &notice, first)? { return Ok(None); }
+                        if !events::after_first_approval(tx, &flow, &notice, first, ctx.now_ms)? { return Ok(None); }
                         let approved = install::approved(tx, &flow)?;
                         let manifest = approved.as_ref().map(|a| events::effective_manifest(tx, &self.store.event_manifests, a, &flow)).transpose()?;
                         if manifest.as_ref().map(|m| events::matches(m, &notice, &flow)).transpose()? != Some(HeaderMatch::Accepted) {

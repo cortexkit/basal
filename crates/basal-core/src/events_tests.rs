@@ -1061,6 +1061,27 @@ fn blocked_flows_do_not_hold_back_the_events_of_another_flow() {
 }
 
 #[test]
+fn an_approval_time_in_the_future_loses_no_events() {
+    const DAY: i64 = 24 * 3_600_000;
+    let f = Fixture::new(60);
+    // The clock is a day ahead while the flow is approved, then it is put back.
+    f.rt.config.clock.set(1_000 + DAY);
+    f.approve("flow");
+    f.rt.config.clock.set(1_000);
+    let mut undated = notice(9);
+    undated.published_at_ms = 0;
+    let report = f.rt.admit_events(&[notice(0), undated]).unwrap();
+    assert_eq!((report.admitted, report.skipped_before_install), (1, 1));
+    // When the clock has passed the time it showed during the approval, an
+    // event from before that time still counts.
+    f.rt.config.clock.set(1_000 + 2 * DAY);
+    let mut older = notice(2);
+    older.published_at_ms = 999;
+    let report = f.rt.admit_events(&[notice(1), older]).unwrap();
+    assert_eq!((report.admitted, report.skipped_before_install), (1, 1));
+}
+
+#[test]
 fn receipts_keep_eight_days_and_prune_by_index_with_tombstone_dedup() {
     let f = Fixture::new(60);
     f.approve("flow");

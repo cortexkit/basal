@@ -1103,12 +1103,7 @@ impl Runtime {
         self.resume_run_removals()?;
         self.flush_refusals()?;
         let now = self.config.clock.now_ms();
-        let retention_due = self
-            .shared
-            .retention_next
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .is_none_or(|at| now >= at);
+        let retention_due = self.retention_timer_due(now);
         let mut expired = Vec::new();
         for (id, flow, timer) in self.live_run_timers()? {
             // A run that is closing already may be waiting for a call to
