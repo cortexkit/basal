@@ -500,11 +500,22 @@ fn scan_dir(fd: RawFd, mut visit: impl FnMut(OsString, u8) -> bool) -> std::io::
         unsafe { libc::close(dup) };
         return Err(e);
     }
-    loop {
-        // SAFETY: `dir` is the open stream from fdopendir above.
-        let entry = unsafe { libc::readdir(dir) };
+    let scanned = loop {
+        // readdir answers null at the end and also when reading fails, and only
+        // then sets errno. A part of a directory must not pass for all of it.
+        // SAFETY: errno belongs to this thread; `dir` is the open stream from
+        // fdopendir above.
+        let entry = unsafe {
+            *errno() = 0;
+            next_entry(dir)
+        };
         if entry.is_null() {
-            break;
+            let e = std::io::Error::last_os_error();
+            break if e.raw_os_error() == Some(0) {
+                Ok(())
+            } else {
+                Err(e)
+            };
         }
         // SAFETY: readdir returned a valid entry whose name is
         // NUL-terminated; both are read before the next readdir call.
@@ -519,13 +530,72 @@ fn scan_dir(fd: RawFd, mut visit: impl FnMut(OsString, u8) -> bool) -> std::io::
             continue;
         }
         if !visit(name, d_type) {
-            break;
+            break Ok(());
         }
-    }
+    };
     // SAFETY: `dir` is open and is closed exactly once, here; closing it
     // also closes `dup`.
     unsafe { libc::closedir(dir) };
-    Ok(())
+    scanned
+}
+
+#[cfg(all(unix, test))]
+use failing_directory::next_entry;
+#[cfg(all(unix, not(test)))]
+use libc::readdir as next_entry;
+
+#[cfg(target_os = "linux")]
+use libc::__errno_location as errno;
+#[cfg(all(unix, not(target_os = "linux")))]
+use libc::__error as errno;
+
+#[cfg(all(unix, test))]
+mod failing_directory {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// How many entries this thread still reads before reading fails.
+        static BEFORE_FAILURE: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    /// `readdir`, or its failure.
+    pub(super) unsafe fn next_entry(dir: *mut libc::DIR) -> *mut libc::dirent {
+        let left = BEFORE_FAILURE.get();
+        BEFORE_FAILURE.set(left.map(|n| n.saturating_sub(1)));
+        // SAFETY: errno belongs to this thread, and the caller passes an open
+        // stream.
+        unsafe {
+            if left == Some(0) {
+                *errno() = libc::EIO;
+                return std::ptr::null_mut();
+            }
+            libc::readdir(dir)
+        }
+    }
+
+    #[test]
+    fn a_listing_that_fails_part_way_is_refused_and_not_shortened() {
+        let dir = std::env::temp_dir().join(format!(
+            "basal-fs-listing-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a", "b", "c", "d"] {
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+        let path = dir.to_str().unwrap().to_owned();
+        let roots = [path.clone()];
+        // `.`, `..` and at least one name come before the failure.
+        BEFORE_FAILURE.set(Some(4));
+        let partial = list(&path, &roots);
+        BEFORE_FAILURE.set(None);
+        let whole = list(&path, &roots);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(partial.unwrap_err().code, codes::IO);
+        assert_eq!(whole.unwrap().as_array().unwrap().len(), 4);
+    }
 }
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
