@@ -891,6 +891,36 @@ fn windows_external_diff_positive_control_and_builtin_suppression() {
 }
 
 #[test]
+fn windows_submodule_external_diff_positive_control_and_builtin_suppression() {
+    let tree = Tree::new();
+    let repo = repository(&tree);
+    let sub = repo.join("sub");
+    // A repository inside another one is recorded like a submodule.
+    let inner = Tree::new();
+    std::fs::rename(repository(&inner), &sub).unwrap();
+    let identity = ["-c", "user.name=Test", "-c", "user.email=test@example.test"];
+    for commit in ["HEAD~", "HEAD@{1}"] {
+        setup_git(&sub, &["checkout", "-q", "--detach", commit]);
+        setup_git(&repo, &["add", "sub"]);
+        setup_git(&repo, &[&identity[..], &["commit", "-qm", "sub"]].concat());
+    }
+    let (script, marker) = marker_script(&tree, "submodule-diff");
+    setup_git(&repo, &["config", "diff.submodule", "diff"]);
+    setup_git(&sub, &["config", "diff.external", &helper_value(&script)]);
+    let plain = ["diff", "--no-ext-diff", "HEAD~", "HEAD"];
+    positive_marker(&repo, &plain, &marker);
+    let path = repo.to_str().unwrap().to_owned();
+    let op = super::super::Op::Diff {
+        from: "HEAD~".into(),
+        to: "HEAD".into(),
+        path: None,
+    };
+    let diff = super::super::run(&path, std::slice::from_ref(&path), &op).unwrap();
+    assert!(diff.as_str().unwrap().contains("Subproject commit"));
+    assert!(!marker.exists(), "the submodule's diff program ran");
+}
+
+#[test]
 fn windows_textconv_positive_control_and_builtin_suppression() {
     let tree = Tree::new();
     let repo = repository(&tree);

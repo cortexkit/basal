@@ -329,7 +329,8 @@ pub fn hardened_command(repo: &Path) -> Result<HardenedCommand, Denial> {
         )
         .env("LC_ALL", "C")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_NO_LAZY_FETCH", "1");
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "none");
     if let Some(parent) = repo.parent() {
         command.env("GIT_CEILING_DIRECTORIES", parent);
     }
@@ -343,18 +344,9 @@ pub fn hardened_command(repo: &Path) -> Result<HardenedCommand, Denial> {
             "--no-pager",
             "--literal-pathspecs",
             "-c",
-            "core.fsmonitor=false",
-            "-c",
         ])
         .arg(hooks)
-        .args([
-            "-c",
-            "core.pager=cat",
-            "-c",
-            "log.showSignature=false",
-            "-c",
-            "protocol.allow=never",
-        ]);
+        .args(super::OVERRIDES.iter().flat_map(|setting| ["-c", setting]));
     Ok(HardenedCommand {
         command,
         _isolation: isolation,

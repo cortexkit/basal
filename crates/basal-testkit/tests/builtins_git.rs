@@ -307,3 +307,120 @@ fn a_repository_config_cannot_make_a_built_in_run_a_program() {
     let ran = std::fs::read_to_string(&marker).unwrap_or_default();
     assert_eq!(ran, "", "a planted program ran");
 }
+
+/// Runs plain git, which shows that a planted program works, and forgets that it
+/// ran.
+#[cfg(unix)]
+fn plain_git_runs_the_plant(dir: &Path, args: &[&str], marker: &Path) {
+    git_command()
+        .current_dir(dir)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("plain git");
+    std::fs::remove_file(marker).expect("plain git did not run the planted program");
+}
+
+/// With `diff.submodule = diff`, git compares a submodule's commits with another
+/// git command inside it, which follows the submodule's own configuration.
+#[test]
+#[cfg(unix)]
+fn a_submodules_config_cannot_make_a_diff_run_a_program() {
+    let repo = Repo::new("git-submodule");
+    let marker = repo.base.join("marker");
+    let program = plant(&repo.base, "extdiff", &marker);
+    let inner = Repo::new("git-submodule-inner");
+    let sub = repo.dir.join("sub");
+    // A repository inside another one is recorded like a submodule.
+    std::fs::rename(&inner.dir, &sub).expect("submodule");
+    for tag in ["v1.0.0", "v1.1.0"] {
+        setup_git(&sub, &["checkout", "-q", "--detach", tag], "@0 +0000");
+        setup_git(&repo.dir, &["add", "sub"], "@0 +0000");
+        setup_git(&repo.dir, &["commit", "-q", "-m", tag], "@0 +0000");
+    }
+    let set = |dir: &Path, key: &str, value: &str| {
+        setup_git(dir, &["config", key, value], "@0 +0000");
+    };
+    set(&repo.dir, "diff.submodule", "diff");
+    set(&sub, "diff.external", &program.display().to_string());
+    let plain = ["diff", "--no-ext-diff", "HEAD~", "HEAD"];
+    plain_git_runs_the_plant(&repo.dir, &plain, &marker);
+
+    let args = json!({ "from": "HEAD~", "to": "HEAD" });
+    let diff = run(&repo, Primitive::GitDiff, args).expect("diff");
+    assert!(!marker.exists(), "the submodule's diff program ran");
+    let diff = diff.as_str().expect("text");
+    assert!(diff.contains("+Subproject commit"), "{diff}");
+}
+
+/// `^@` names a commit's parents, and the first commit has none. Git would take the
+/// one revision left as a request to compare it with the work tree, and send the
+/// changed files there through the repository's filter programs.
+#[test]
+#[cfg(unix)]
+fn a_diff_never_reads_the_work_tree() {
+    let repo = Repo::new("git-work-tree");
+    let marker = repo.base.join("marker");
+    let filter = plant(&repo.base, "filter", &marker);
+    let command = filter.display().to_string();
+    setup_git(
+        &repo.dir,
+        &["config", "filter.x.clean", &command],
+        "@0 +0000",
+    );
+    std::fs::write(repo.dir.join(".gitattributes"), "*.md filter=x\n").expect("attributes");
+    std::fs::write(repo.dir.join("notes.md"), "not committed\n").expect("change");
+    let plain = ["diff", "HEAD", "v1.0.0^@", "--"];
+    plain_git_runs_the_plant(&repo.dir, &plain, &marker);
+
+    let args = json!({ "from": "HEAD", "to": "v1.0.0^@" });
+    let refused = run(&repo, Primitive::GitDiff, args);
+    assert!(!marker.exists(), "the filter program ran");
+    assert!(refused.is_err(), "{refused:?}");
+}
+
+/// A partial clone fetches a missing object through a remote helper. A git that
+/// doesn't know `GIT_NO_LAZY_FETCH` must not start one either, whatever the
+/// repository's configuration allows.
+#[test]
+#[cfg(unix)]
+fn a_missing_object_never_starts_a_remote_helper() {
+    let repo = Repo::new("git-lazy-fetch");
+    let marker = repo.base.join("marker");
+    let helper = plant(&repo.base, "helper", &marker);
+    let blob = git_command()
+        .current_dir(&repo.dir)
+        .args(["rev-parse", "HEAD:other.txt"])
+        .output()
+        .expect("blob id");
+    let blob = String::from_utf8(blob.stdout).expect("text");
+    let (dir, file) = blob.trim().split_at(2);
+    let object = repo.dir.join(".git/objects").join(dir).join(file);
+    std::fs::remove_file(object).expect("loose object");
+    for (key, value) in [
+        ("core.repositoryFormatVersion", "1"),
+        ("extensions.partialClone", "origin"),
+        ("remote.origin.promisor", "true"),
+        ("protocol.ext.allow", "always"),
+        ("alias.remote-none", &format!("!{}", helper.display())),
+    ] {
+        setup_git(&repo.dir, &["config", key, value], "@0 +0000");
+    }
+    let show = ["cat-file", "blob", "HEAD:other.txt"];
+    let program = format!("ext::{} x", helper.display());
+    for (key, value) in [("url", program.as_str()), ("vcs", "none")] {
+        if key == "vcs" {
+            setup_git(&repo.dir, &["config", "remote.origin.url", "x"], "@0 +0000");
+        }
+        let key = format!("remote.origin.{key}");
+        setup_git(&repo.dir, &["config", &key, value], "@0 +0000");
+        plain_git_runs_the_plant(&repo.dir, &show, &marker);
+
+        let pinned = git::repo(&repo.path(), &repo.repos()).expect("pin repository");
+        let mut command = hardened_command(&pinned);
+        command.env_remove("GIT_NO_LAZY_FETCH").args(show);
+        let ran = run_command(command).expect("ran");
+        assert!(!ran.success);
+        assert!(!marker.exists(), "{key} started a program: {}", ran.stderr);
+    }
+}

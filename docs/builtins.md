@@ -100,11 +100,13 @@ Before a Unix git read, basal checks `.git` indirection (`gitdir:`), linked-work
 
 basal runs the `git` program rather than an in-process reader such as gix. git gives exactly git's own answers for revision syntax, `describe`, pathspecs and diffs, and the parent gains no large dependency tree. The cost is that a repository's own `.git/config` can make git run a program, and whoever controls that file is not necessarily the operator who approved the flow. So every git command runs:
 
-- with the environment cleared except `PATH` and `HOME`, plus `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_TERMINAL_PROMPT=0` and `GIT_NO_LAZY_FETCH=1`, and with a null stdin;
-- with `--no-optional-locks --no-pager --literal-pathspecs -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.pager=cat -c log.showSignature=false -c protocol.allow=never`;
+- with the environment cleared except `PATH` and `HOME`, plus `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_TERMINAL_PROMPT=0`, `GIT_NO_LAZY_FETCH=1` and `GIT_ALLOW_PROTOCOL=none`, and with a null stdin;
+- with `--no-optional-locks --no-pager --literal-pathspecs -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.pager=cat -c log.showSignature=false -c diff.external= -c diff.submodule=short -c protocol.allow=never -c alias.remote-none=`;
 - with `--no-ext-diff --no-textconv` wherever git would otherwise run a diff driver or text filter.
 
-A test plants a repository whose config names an fsmonitor program, an external diff, a pager and a hooks directory, each writing a marker file. It shows that plain git runs the planted fsmonitor and that no built-in runs any of them.
+`git.diff` shows a changed submodule as its old and new commit, whatever the repository's `diff.submodule` says, because git would otherwise start another git that follows the submodule's own configuration. It compares two committed states and never reads the work tree, since git sends changed files there through the filter programs of the repository's configuration.
+
+Tests plant repositories whose configuration, or a submodule's, names an fsmonitor program, an external diff, a pager, a hooks directory, a filter and a remote helper, each writing a marker file. They show that plain git runs such a program and that no built-in does.
 
 ### Network
 

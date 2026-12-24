@@ -513,6 +513,24 @@ pub(crate) fn repo(
     Err(refused())
 }
 
+/// The settings a repository's own configuration, or a submodule's, could start a
+/// program with, each set on the command line of every git command instead. Git
+/// hands these on to the commands it starts itself.
+const OVERRIDES: [&str; 7] = [
+    "core.fsmonitor=false",
+    "core.pager=cat",
+    // Showing a signature runs gpg.
+    "log.showSignature=false",
+    "diff.external=",
+    // `diff` starts another git in the submodule, which runs the diff programs of
+    // the submodule's configuration.
+    "diff.submodule=short",
+    // Fetching a partial clone's missing object runs ssh or a remote helper.
+    "protocol.allow=never",
+    // The only helper that `GIT_ALLOW_PROTOCOL` admits must not be an alias.
+    "alias.remote-none=",
+];
+
 /// The only way the built-ins run git: a `git -C .` command in the held
 /// repository directory that can read the repository and run nothing else.
 ///
@@ -523,11 +541,16 @@ pub(crate) fn repo(
 ///   `GIT_CONFIG_GLOBAL=/dev/null`); the repository's own `.git/config` is
 ///   still read, so everything in it that can start a program is
 ///   overridden on the command line, which takes precedence:
-///   `core.fsmonitor`, `core.hooksPath`, `core.pager`, `log.showSignature`
-///   (which would run gpg) and `protocol.allow` (a partial clone's lazy
-///   fetch would run ssh or a remote helper; `GIT_NO_LAZY_FETCH` stops it
-///   too). The commands that could run an external diff or a text
-///   conversion filter pass `--no-ext-diff --no-textconv` themselves.
+///   `core.hooksPath` and [`OVERRIDES`]. The commands that could run an
+///   external diff or a text conversion filter pass
+///   `--no-ext-diff --no-textconv` themselves, because a file's attributes
+///   can name such a program under any name.
+/// - `GIT_NO_LAZY_FETCH` keeps a partial clone from fetching. A git older than
+///   2.45 may not know it, and there `protocol.<name>.allow` in the
+///   repository's configuration would beat `protocol.allow`.
+///   `GIT_ALLOW_PROTOCOL` beats both; no protocol is called `none`.
+/// - No command may read the work tree: comparing with it runs the filter
+///   programs that the configuration names.
 /// - `--no-optional-locks` keeps reads from writing the index;
 ///   `--literal-pathspecs` keeps a path from being read as pathspec magic;
 ///   `GIT_TERMINAL_PROMPT=0` and a null stdin keep git from asking anyone
@@ -550,7 +573,8 @@ pub fn hardened_command(repo: &Repository) -> Command {
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("LC_ALL", "C")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_NO_LAZY_FETCH", "1");
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "none");
     if let Some(parent) = repo.path.parent() {
         command.env("GIT_CEILING_DIRECTORIES", parent);
     }
@@ -562,16 +586,9 @@ pub fn hardened_command(repo: &Repository) -> Command {
             "--no-pager",
             "--literal-pathspecs",
             "-c",
-            "core.fsmonitor=false",
-            "-c",
             "core.hooksPath=/dev/null",
-            "-c",
-            "core.pager=cat",
-            "-c",
-            "log.showSignature=false",
-            "-c",
-            "protocol.allow=never",
         ])
+        .args(OVERRIDES.iter().flat_map(|setting| ["-c", setting]))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1025,10 +1042,16 @@ pub(super) fn run_in(dir: &Repository, op: &Op) -> Result<Value, Denial> {
             Ok(Value::String(utf8(ran.stdout, "the blob")?))
         }
         Op::Diff { from, to, path } => {
+            // Each side must name one tree. A revision may also name nothing, as
+            // `^@` of the first commit does, and with one side left git would
+            // compare it with the work tree.
+            let from = format!("{from}^{{tree}}");
+            let to = format!("{to}^{{tree}}");
             let mut args = vec![
                 "diff",
                 "--no-ext-diff",
                 "--no-textconv",
+                "--submodule=short",
                 "--no-color",
                 "--end-of-options",
                 from.as_str(),
