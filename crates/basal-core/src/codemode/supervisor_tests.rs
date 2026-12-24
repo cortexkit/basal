@@ -4714,13 +4714,15 @@ impl Fixture {
     /// Returns when the driver knows it, because a tool's answer comes on
     /// another way and could overtake the report.
     fn blocked(&self, awaiting: &[u64]) {
+        let reports = || self.supervisor.0.waiting_reports.load(Ordering::SeqCst);
+        let before = reports();
         self.worker
             .send(WorkerMessage::Blocked {
                 awaiting: awaiting.to_vec(),
             })
             .unwrap();
         let deadline = Instant::now() + TIMEOUT;
-        while !self.supervisor.0.worker_blocked.load(Ordering::SeqCst) {
+        while reports() == before {
             assert!(Instant::now() < deadline, "blocked frame was not processed");
             thread::yield_now();
         }

@@ -207,8 +207,9 @@ struct Shared {
     /// How many times a driver has returned from its wait for an event.
     #[cfg(test)]
     wakes: std::sync::atomic::AtomicUsize,
+    /// How often drivers have heard that their program waits.
     #[cfg(test)]
-    worker_blocked: AtomicBool,
+    waiting_reports: std::sync::atomic::AtomicUsize,
     /// Frames queued for a writer thread and not yet through its write, so
     /// a test can wait until every queued delivery has reached the worker.
     #[cfg(test)]
@@ -355,7 +356,7 @@ impl Supervisor {
             #[cfg(test)]
             wakes: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
-            worker_blocked: AtomicBool::new(false),
+            waiting_reports: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             unwritten: std::sync::atomic::AtomicUsize::new(0),
         }));
@@ -2053,8 +2054,6 @@ impl Driver {
             }
             self.sleeps.pop_first();
             self.blocked = false;
-            #[cfg(test)]
-            self.shared.worker_blocked.store(false, Ordering::SeqCst);
             self.delivery_order += 1;
             let delivery_order = self.delivery_order;
             self.write(ParentMessage::Deliver(Delivery {
@@ -2070,9 +2069,9 @@ impl Driver {
     fn message(&mut self, message: WorkerMessage) -> Result<()> {
         self.blocked = matches!(message, WorkerMessage::Blocked { .. });
         #[cfg(test)]
-        self.shared
-            .worker_blocked
-            .store(self.blocked, Ordering::SeqCst);
+        if self.blocked {
+            self.shared.waiting_reports.fetch_add(1, Ordering::SeqCst);
+        }
         match message {
             WorkerMessage::Warning { message } => {
                 let mut warnings: Vec<Value> = serde_json::from_str(&self.run.warnings)
@@ -2788,8 +2787,6 @@ impl Driver {
 
     fn deliver(&mut self, call: &HostCall, mapped: Mapped) -> Result<()> {
         self.blocked = false;
-        #[cfg(test)]
-        self.shared.worker_blocked.store(false, Ordering::SeqCst);
         let CallKind::Tool { name } = &call.kind else {
             unreachable!()
         };
