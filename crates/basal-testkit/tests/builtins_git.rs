@@ -162,6 +162,39 @@ fn git_reads_answer_log_rev_parse_tags_show_and_diff() {
 }
 
 #[test]
+fn a_revision_or_path_that_does_not_exist_is_not_found() {
+    let repo = Repo::new("git-missing");
+    let unknown = "deadbeef".repeat(5);
+    for revision in ["nope", "HEAD~9", &unknown] {
+        for (primitive, args) in [
+            (
+                Primitive::GitLog,
+                json!({ "options": { "ref": revision } }),
+            ),
+            (Primitive::GitRevParse, json!({ "ref": revision })),
+            (
+                Primitive::GitShow,
+                json!({ "rev": revision, "path": "notes.md" }),
+            ),
+            (
+                Primitive::GitDiff,
+                json!({ "from": revision, "to": "HEAD" }),
+            ),
+            (
+                Primitive::GitDiff,
+                json!({ "from": "HEAD", "to": revision }),
+            ),
+        ] {
+            let refused = run(&repo, primitive, args.clone()).expect_err("missing");
+            assert_eq!(refused.code, codes::NOT_FOUND, "{args}: {refused:?}");
+        }
+    }
+    let path = json!({ "rev": "HEAD", "path": "nope.txt" });
+    let refused = run(&repo, Primitive::GitShow, path).expect_err("missing");
+    assert_eq!(refused.code, codes::NOT_FOUND);
+}
+
+#[test]
 fn git_reads_only_approved_repositories() {
     let approved = Repo::new("git-approved");
     let other = Repo::new("git-other");

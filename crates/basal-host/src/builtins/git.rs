@@ -882,7 +882,35 @@ fn run_tags_command(command: Command) -> Result<Ran, Denial> {
 use windows::run_tags_command;
 
 fn failed(ran: &Ran) -> Denial {
-    Denial::new(codes::GIT, ran.stderr.trim().to_owned())
+    let code = if names_nothing(&ran.stderr) {
+        codes::NOT_FOUND
+    } else {
+        codes::GIT
+    };
+    Denial::new(code, ran.stderr.trim())
+}
+
+/// Whether git failed because a revision or path doesn't exist. `LC_ALL=C` fixes its
+/// texts.
+fn names_nothing(stderr: &str) -> bool {
+    const MISSING: [&str; 5] = [
+        "bad revision '",
+        "invalid object name '",
+        "Not a valid object name",
+        "' does not exist in '",
+        "' exists on disk, but not in '",
+    ];
+    // An object that can't be read looks like a missing one in the last line, but
+    // git reports the error itself before that.
+    if stderr.lines().any(|line| line.starts_with("error:")) {
+        return false;
+    }
+    // A full id of no object. With a name instead of an id, the repository has lost
+    // the object that the name stands for.
+    let unknown_id = stderr
+        .split_once("bad object ")
+        .is_some_and(|(_, id)| id.trim_end().bytes().all(|b| b.is_ascii_hexdigit()));
+    unknown_id || MISSING.iter().any(|text| stderr.contains(text))
 }
 
 fn utf8(bytes: Vec<u8>, what: &str) -> Result<String, Denial> {
@@ -908,19 +936,6 @@ fn parse_log(text: &str) -> Result<Vec<Value>, Denial> {
             Ok(json!({"sha":sha, "subject":subject, "author_ms":author_ms}))
         })
         .collect()
-}
-
-fn show_failure(ran: &Ran) -> Denial {
-    // LC_ALL=C fixes git's diagnostic vocabulary. Only recognized missing
-    // objects/paths are not_found; ownership, permissions and corruption fail.
-    if ran.stderr.contains("Not a valid object name")
-        || ran.stderr.contains("does not exist in")
-        || ran.stderr.contains("exists on disk, but not in")
-    {
-        Denial::new(codes::NOT_FOUND, ran.stderr.trim())
-    } else {
-        failed(ran)
-    }
 }
 
 /// Runs one git read in an approved repository.
@@ -1037,7 +1052,7 @@ pub(super) fn run_in(dir: &Repository, op: &Op) -> Result<Value, Denial> {
             let spec = format!("{rev}:{path}");
             let ran = git(dir, &["cat-file", "blob", &spec])?;
             if !ran.success {
-                return Err(show_failure(&ran));
+                return Err(failed(&ran));
             }
             Ok(Value::String(utf8(ran.stdout, "the blob")?))
         }

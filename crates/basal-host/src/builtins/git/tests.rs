@@ -43,14 +43,31 @@ fn overflowing_or_malformed_log_timestamps_are_refused_not_dropped() {
 }
 
 #[test]
-fn show_distinguishes_missing_blob_from_broken_repository() {
-    let ran = Ran {
-        success: false,
-        code: Some(128),
-        stdout: vec![],
-        stderr: "fatal: detected dubious ownership in repository".into(),
+fn a_missing_revision_is_told_from_a_broken_repository() {
+    let code = |stderr: &str| {
+        let ran = Ran {
+            success: false,
+            code: Some(128),
+            stdout: vec![],
+            stderr: stderr.into(),
+        };
+        failed(&ran).code
     };
-    assert_eq!(show_failure(&ran).code, codes::GIT);
+    for missing in [
+        "fatal: bad revision 'nope'\n",
+        "fatal: invalid object name 'nope'.\n",
+        "fatal: path 'nope' does not exist in 'HEAD'\n",
+        "fatal: bad object deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n",
+    ] {
+        assert_eq!(code(missing), codes::NOT_FOUND, "{missing}");
+    }
+    for broken in [
+        "fatal: detected dubious ownership in repository",
+        "fatal: bad object HEAD\n",
+        "error: Could not read 0123abcd\nfatal: bad revision 'HEAD^{tree}'\n",
+    ] {
+        assert_eq!(code(broken), codes::GIT, "{broken}");
+    }
 }
 
 #[test]
