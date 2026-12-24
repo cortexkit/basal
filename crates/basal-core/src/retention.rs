@@ -77,8 +77,9 @@ impl Runtime {
         crate::run_retention::prune(self.store(), now_ms, retention_ms)
     }
 
-    /// Removes data that finished runs no longer need but older builds kept:
-    /// settled receipts, and the scope rows of pruned codemode runs. It runs
+    /// Removes data that nothing needs any more: settled receipts, the scope
+    /// rows of pruned codemode runs, and old replies of the `flow` tool. Older
+    /// builds kept all three, so the first passes can find many. It runs
     /// with each retention pass, and after a full batch again a second later,
     /// on a timer of its own, so that a long backlog does not repeat the other
     /// retention queries every second.
@@ -97,7 +98,11 @@ impl Runtime {
             now.saturating_sub(millis(config.payloads)),
         )?;
         let scopes = crate::codemode::retention::sweep_settled_scopes(self.store())?;
-        *next = (receipts || scopes).then(|| {
+        let replies = crate::run_retention::clear_flow_replies(
+            self.store(),
+            now.saturating_sub(millis(config.payloads)),
+        )?;
+        *next = (receipts || scopes || replies).then(|| {
             let interval = config.interval.min(Duration::from_secs(1));
             now.saturating_add(millis(interval).max(1))
         });

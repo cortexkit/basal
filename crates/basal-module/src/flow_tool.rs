@@ -265,19 +265,19 @@ impl Module {
         let _serial = basal_proto::util::lock(&self.flow_tool_serial);
         *queued = queue_start.elapsed();
         if let Some(key) = &request.call_key {
-            let record: Option<(String, Option<String>)> = self
+            let record: Option<(String, Option<String>, i64)> = self
                 .rt
                 .store()
                 .read(|c| {
                     Ok(c.query_row(
-                        "SELECT agent,result FROM flow_tool_calls WHERE carrier=?1 AND call_key=?2",
+                        "SELECT agent,result,saved_at FROM flow_tool_calls WHERE carrier=?1 AND call_key=?2",
                         rusqlite::params![carrier, key],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional()?)
                 })
                 .map_err(storage)?;
-            if let Some((agent, result)) = record {
+            if let Some((agent, result, saved_at)) = record {
                 if agent != *agent_id {
                     return Err(crate::tool::invalid(
                         "call_key",
@@ -287,6 +287,10 @@ impl Module {
                 return match result {
                     Some(result) => serde_json::from_str::<Result<Value, ErrorBody>>(&result)
                         .map_err(storage)?,
+                    None if saved_at > 0 => Err(ErrorBody::new(
+                        "outcome_unknown",
+                        "This flow call finished earlier, but Basal keeps a reply for 24 hours only. Look at what it did before repeating it.",
+                    )),
                     None => Err(ErrorBody::new(
                         "outcome_unknown",
                         "the earlier flow call may have taken effect; inspect before repeating",
@@ -307,12 +311,13 @@ impl Module {
         let result = self.flow_action(context, &caller, action, &request.arguments);
         if let Some(key) = &request.call_key {
             let encoded = serde_json::to_string(&result).map_err(storage)?;
+            let saved_at = self.rt.config().clock.now_ms().max(1);
             self.rt
                 .store()
                 .write(|tx| {
                     tx.execute(
-                        "UPDATE flow_tool_calls SET result=?3 WHERE carrier=?1 AND call_key=?2",
-                        rusqlite::params![carrier, key, encoded],
+                        "UPDATE flow_tool_calls SET result=?3,saved_at=?4 WHERE carrier=?1 AND call_key=?2",
+                        rusqlite::params![carrier, key, encoded, saved_at],
                     )?;
                     Ok(())
                 })
@@ -465,6 +470,7 @@ mod tests {
     use crate::module::{Hosts, ModuleConfig};
     use crate::pool::{PoolConfig, ProcessSpawner};
     use crate::process::WorkerLaunch;
+    use basal_core::Clock;
     use basal_host::transport::{Transport, WireError};
     use basal_host::{MockCatalog, MockConsent, mock::MockHost};
     use cortexkit_role_tool_provider::CallMode;
@@ -611,34 +617,41 @@ mod tests {
         }
     }
 
-    #[test]
-    fn head_scope_read_installs_exact_files_without_a_relay_scope() {
-        let dir = basal_testkit::harness::scratch("flow-head-read");
+    fn start(dir: &std::path::Path, transport: Arc<dyn Transport>, clock: Clock) -> Module {
         let mut pool = PoolConfig::new(dir.join("unused-worker"), WorkerLaunch::Plain);
         pool.warm_spares = 0;
         let spawner = Arc::new(ProcessSpawner::new(&pool));
-        let aft = Arc::new(Aft::default());
         let catalog = MockCatalog::standard();
         catalog.add_named_agent("fixture-agent", "Fixture Agent");
-        let module = Module::start(
+        Module::start(
             ModuleConfig {
                 store_path: dir.join("store.db"),
                 durability: basal_core::Durability::throwaway(),
-                runtime: Default::default(),
+                runtime: basal_core::Config {
+                    clock,
+                    ..Default::default()
+                },
                 pool,
                 engine: Default::default(),
                 dry_run: crate::dryrun::DryRunConfig::new(dir.join("dry-run")),
             },
             Hosts {
                 host: Arc::new(MockHost::new()),
-                transport: aft.clone(),
+                transport,
                 catalog: Arc::new(catalog),
                 consent: Arc::new(MockConsent::new()),
                 hooks: Arc::new(basal_core::NoHooks),
             },
             spawner,
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn head_scope_read_installs_exact_files_without_a_relay_scope() {
+        let dir = basal_testkit::harness::scratch("flow-head-read");
+        let aft = Arc::new(Aft::default());
+        let module = start(&dir, aft.clone(), Clock::system());
         let request = serde_json::from_value(json!({"name":"flow","arguments":{
             "action":"install","script_path":"flows/sample.js","manifest_path":"flows/sample.json"
         }}))
@@ -657,6 +670,38 @@ mod tests {
             *aft.0.lock().unwrap(),
             ["flows/sample.js", "flows/sample.json"]
         );
+        drop(module);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_repeat_after_a_day_says_that_the_reply_is_gone_and_does_nothing() {
+        let dir = basal_testkit::harness::scratch("flow-old-reply");
+        let aft = Arc::new(Aft::default());
+        let clock = Clock::manual(1_000);
+        let module = start(&dir, aft.clone(), clock.clone());
+        let install = || {
+            let request = serde_json::from_value(json!({"name":"flow","call_key":"once","arguments":{
+                "action":"install","script_path":"flows/sample.js","manifest_path":"flows/sample.json"
+            }}))
+            .unwrap();
+            module.flow_tool(&head_context(), &request)
+        };
+        let first = install().unwrap();
+        clock.advance(23 * 60 * 60 * 1000);
+        module.rt.enforce_deadlines().unwrap();
+        assert_eq!(install().unwrap(), first);
+        clock.advance(2 * 60 * 60 * 1000);
+        module.rt.enforce_deadlines().unwrap();
+        for _ in 0..2 {
+            let error = install().unwrap_err();
+            assert_eq!(error.code, "outcome_unknown");
+            assert_eq!(
+                error.message,
+                "This flow call finished earlier, but Basal keeps a reply for 24 hours only. Look at what it did before repeating it."
+            );
+        }
+        assert_eq!(aft.0.lock().unwrap().len(), 2, "the files are read once");
         drop(module);
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -542,6 +542,15 @@ INSERT OR IGNORE INTO package_tool_policies(package,version,module,op,policy)
         statements: "ALTER TABLE catalog_copies ADD COLUMN params TEXT;
                      ALTER TABLE flows ADD COLUMN params TEXT;",
     },
+    Migration {
+        version: 77,
+        // When a `flow` call's reply was saved, so that it can be cleared
+        // after a day. Replies saved before this column count as old. The
+        // index holds only rows that still have a reply.
+        statements: "ALTER TABLE flow_tool_calls ADD COLUMN saved_at INTEGER NOT NULL DEFAULT 0;
+                     CREATE INDEX flow_tool_calls_saved ON flow_tool_calls(saved_at)
+                         WHERE result IS NOT NULL;",
+    },
 ];
 
 /// Each different codemode tool list, stored once under its `catalog_digest`,

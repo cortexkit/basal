@@ -475,6 +475,63 @@ fn receipts_are_trimmed_in_batches_and_an_idle_pass_writes_nothing() {
 }
 
 #[test]
+fn old_flow_replies_are_cleared_in_batches_and_keep_their_keys() {
+    let f = Fixture::new();
+    let calls = BATCH + 5;
+    let add =
+        |tx: &Transaction<'_>, key: &str, result: Option<&str>, saved_at: i64| -> Result<()> {
+            tx.execute(
+                "INSERT INTO flow_tool_calls(carrier,call_key,agent,result,saved_at)
+             VALUES ('broca',?1,'agent',?2,?3)",
+                params![key, result, saved_at],
+            )?;
+            Ok(())
+        };
+    f.store
+        .write(|tx| {
+            // Replies saved before their time was recorded have time zero.
+            for n in 0..calls {
+                add(tx, &format!("old-{n:03}"), Some("{}"), 0)?;
+            }
+            add(tx, "yesterday", Some("{}"), 150)?;
+            add(tx, "young", Some("{}"), 200)?;
+            add(tx, "unanswered", None, 0)
+        })
+        .unwrap();
+    let left = "flow_tool_calls WHERE result IS NOT NULL";
+    let writes = f.store.write_transactions_for_test();
+    assert!(clear_flow_replies(&f.store, 200).unwrap(), "a full batch");
+    assert_eq!(f.count(left), 5 + 2);
+    assert_eq!(
+        f.store.write_transactions_for_test() - writes,
+        BATCH.div_ceil(FLOW_REPLY_CHUNK) as u64
+    );
+    assert!(!clear_flow_replies(&f.store, 200).unwrap());
+    assert_eq!(f.count(left), 1);
+    assert_eq!(f.count("flow_tool_calls"), calls as i64 + 3);
+    let time = |key: &str| {
+        f.store
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT saved_at FROM flow_tool_calls WHERE call_key=?1",
+                    [key],
+                    |r| r.get::<_, i64>(0),
+                )?)
+            })
+            .unwrap()
+    };
+    // A finished call stays apart from one whose reply was never saved.
+    assert_eq!(
+        (time("old-000"), time("yesterday"), time("unanswered")),
+        (1, 150, 0)
+    );
+
+    let writes = f.store.write_transactions_for_test();
+    assert!(!clear_flow_replies(&f.store, 200).unwrap());
+    assert_eq!(f.store.write_transactions_for_test(), writes);
+}
+
+#[test]
 fn a_run_with_anything_unsettled_keeps_its_receipts() {
     let f = Fixture::new();
     f.store

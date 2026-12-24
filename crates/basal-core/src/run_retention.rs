@@ -75,6 +75,38 @@ const RECEIPT_CANDIDATES: &str =
     "SELECT r.ended_at,r.run_id FROM run_history r INDEXED BY run_history_retention
     WHERE (r.ended_at,r.run_id)>(?1,?2) AND r.ended_at<=?3 ORDER BY r.ended_at,r.run_id";
 
+/// Replies of the `flow` tool cleared in one transaction. A preview's reply can
+/// hold several MB.
+const FLOW_REPLY_CHUNK: usize = 16;
+
+/// Clears the replies of `flow` calls that were saved before `cutoff` and keeps
+/// their keys, so that a late repeat is still recognised and never acts again.
+/// `saved_at` stays above zero, which tells such a call from one whose reply
+/// was never saved. Returns whether more may be left.
+pub(crate) fn clear_flow_replies(store: &Store, cutoff: i64) -> Result<bool> {
+    const OLD: &str = "SELECT rowid FROM flow_tool_calls INDEXED BY flow_tool_calls_saved
+         WHERE result IS NOT NULL AND saved_at < ?1";
+    for _ in 0..BATCH / FLOW_REPLY_CHUNK {
+        let due: bool = store.read(|conn| {
+            Ok(conn.query_row(&format!("SELECT EXISTS({OLD})"), [cutoff], |r| r.get(0))?)
+        })?;
+        if !due {
+            return Ok(false);
+        }
+        store.write(|tx| {
+            tx.execute(
+                &format!(
+                    "UPDATE flow_tool_calls SET result=NULL, saved_at=max(saved_at,1)
+                     WHERE rowid IN ({OLD} LIMIT {FLOW_REPLY_CHUNK})"
+                ),
+                [cutoff],
+            )?;
+            Ok(())
+        })?;
+    }
+    Ok(true)
+}
+
 /// Replaces the receipts of runs that ended at or before `cutoff` with an empty
 /// object, one batch per call, oldest run first. Returns whether a full batch
 /// was read, so more may wait.
