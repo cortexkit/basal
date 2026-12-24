@@ -162,6 +162,14 @@ fn git_reads_answer_log_rev_parse_tags_show_and_diff() {
 }
 
 #[test]
+fn tags_stay_separate_if_the_repository_asks_for_columns() {
+    let repo = Repo::new("git-columns");
+    setup_git(&repo.dir, &["config", "column.ui", "always"], "@0 +0000");
+    let tags = run(&repo, Primitive::GitDescribeTags, json!({})).expect("tags");
+    assert_eq!(tags["tags"], json!(["v1.1.0", "v1.0.0"]));
+}
+
+#[test]
 fn every_name_git_allows_can_be_read() {
     let repo = Repo::new("git-names");
     let head = run(&repo, Primitive::GitRevParse, json!({ "ref": "HEAD" })).expect("head");

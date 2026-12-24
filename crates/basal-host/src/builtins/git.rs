@@ -1032,7 +1032,8 @@ pub(super) fn run_in(dir: &Repository, op: &Op) -> Result<Value, Denial> {
             } else {
                 return Err(failed(&ran));
             };
-            let mut list = vec!["tag", "--list", "--sort=-creatordate"];
+            // The repository's configuration can ask for several tags on a line.
+            let mut list = vec!["tag", "--list", "--no-column", "--sort=-creatordate"];
             if let Some(p) = pattern {
                 list.push(p);
             }
