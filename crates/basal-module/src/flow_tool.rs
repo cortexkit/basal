@@ -396,7 +396,19 @@ impl Module {
         let reply = self
             .flow_transport
             .flow_read_exact(&scope, &context.bind_identity, path)
-            .map_err(wire)?;
+            .map_err(|error| {
+                let mut refusal = wire(error);
+                // AFT serves this read only inside the project, although its other
+                // tools may let the agent read more. Without the reason an agent
+                // that wrote the files to a temporary folder can't correct itself.
+                if refusal.code == "file_read_exact_access_denied" {
+                    refusal.message = format!(
+                        "{} Both files must be inside your project's folder.",
+                        refusal.message
+                    );
+                }
+                refusal
+            })?;
         let malformed = || malformed_file_read_reply(&reply);
         let size = reply["size"].as_u64().ok_or_else(malformed)?;
         if size > max as u64 {

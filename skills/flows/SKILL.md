@@ -21,7 +21,7 @@ instantiating an approved template needs no approval card.
 
 | Action | Arguments | What it does |
 |---|---|---|
-| `install` | `script_path`, `manifest_path` | Submits a new version. Use paths readable from your agent's file-read scope. Re-installing identical files reuses the recorded version. |
+| `install` | `script_path`, `manifest_path` | Submits a new version. Both files must be inside your project's folder; a temporary folder is refused, even if you can read it yourself. Re-installing identical files reuses the recorded version. |
 | `dry_run` | `flow_id`, `version?`, `window?` (e.g. `"6h"`) or `trigger` | Previews an installed version in capture mode. External calls are recorded but not sent; the script can stop when it needs a captured reply. Schedule replay covers 24 hours by default, up to 7 days and 10 fires. |
 | `list` | `flow_ids?` | Lists your flows and their state, approved and pending versions, and last run. |
 | `disable` | `flow_id`, `reason?` | Stops a flow. |

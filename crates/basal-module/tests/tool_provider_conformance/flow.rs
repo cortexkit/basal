@@ -699,7 +699,7 @@ async fn install_malformed_reply_includes_a_bounded_excerpt() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn install_passes_all_aft_refusals_through_unchanged() {
+async fn install_passes_all_aft_refusals_through_and_names_the_project_rule() {
     let root = common::scratch("flow-aft-errors");
     let subject = Subject::default();
     let live = subject.spawn(&root).await.unwrap();
@@ -738,6 +738,11 @@ async fn install_passes_all_aft_refusals_through_unchanged() {
             );
             let error = refusal(&route, install()).await;
             assert_eq!(error.code, code);
+            let message = if code == "file_read_exact_access_denied" {
+                format!("{message} Both files must be inside your project's folder.")
+            } else {
+                message
+            };
             assert_eq!(error.message, message);
             assert_eq!(error.detail, Some(detail));
         }
