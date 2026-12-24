@@ -861,7 +861,7 @@ Frames follow `app-read-watch-v1`:
 `body` is the unmodified current `flow.overview` answer, and `digest` is the
 SHA-256 of its encoded bytes. Change detection ignores only `as_of_ms`, since
 snapshot time alone is not a content change. An unchanged answer sends no
-frame. If the encoded snapshot exceeds 196,608 bytes, the frame is instead
+frame, except after a hint (see below). If the encoded snapshot exceeds 196,608 bytes, the frame is instead
 `{"frame":"hint","digest":"<sha256>"}` and the app reads `flow.overview`.
 
 ### Changes
@@ -886,7 +886,9 @@ or differ, when the changes wouldn't be smaller than the snapshot, or when
 `workspace_membership` came or went. A snapshot has that member while basal
 can't read an agent's workspaces, and a `changes` frame has no place for it.
 If that snapshot is too large, a hint is sent. A hint carries no rows, so no
-changes follow it, only a snapshot or another hint.
+changes follow it, only a snapshot or another hint. After a hint, a change that
+was undone within the interval sends another hint with the same content: the
+app's own read of `flow.overview` may have fallen between the two.
 
 An initial read failure ends with the read's SDK Error frame. Later transient
 read failures retry after 5 seconds without emitting; a refusal ends with the

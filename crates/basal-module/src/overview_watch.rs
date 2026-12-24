@@ -528,9 +528,12 @@ pub(crate) async fn serve(
             Err(refusal) => return error(refusal),
         };
         retry = false;
+        // After a hint the client reads by itself, and that read may show a
+        // change that was undone since. So it gets another hint even when the
+        // content is the same as before.
         if sent
             .as_ref()
-            .is_some_and(|sent| sent.state.content == state.content)
+            .is_some_and(|sent| sent.held && sent.state.content == state.content)
         {
             continue;
         }

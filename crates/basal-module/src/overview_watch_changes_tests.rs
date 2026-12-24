@@ -223,6 +223,11 @@ async fn overview_watch_changes_follow_a_hint_only_after_a_snapshot() {
     retitle(&f, "Still a hint");
     tokio::time::advance(WINDOW).await;
     assert_eq!(frame_of(&mut harness, corr).await["frame"], "hint");
+    // The app's own read may fall between a change and its undoing.
+    retitle(&f, "For a moment");
+    retitle(&f, "Still a hint");
+    tokio::time::advance(WINDOW).await;
+    assert_eq!(frame_of(&mut harness, corr).await["frame"], "hint");
     pad(&f, "flow-x", 1);
     tokio::time::advance(WINDOW).await;
     let mut app = App::opened(&snapshot(&mut harness, corr).await);
