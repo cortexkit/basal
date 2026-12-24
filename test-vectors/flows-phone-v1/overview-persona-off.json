@@ -2,6 +2,7 @@
   "as_of_ms": 1777593600000,
   "flows": [
     {
+      "allowed_actions": [],
       "audience": null,
       "disabled": {
         "by": "owner",
@@ -43,6 +44,7 @@
       }
     },
     {
+      "allowed_actions": [],
       "audience": null,
       "disabled": {
         "by": "persona",

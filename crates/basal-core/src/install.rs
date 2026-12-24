@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 
 use crate::authorize::ShellDenylist;
 use crate::error::{CoreError, Result};
+use crate::flow_actions::FlowFacts;
 use crate::ids::code_hash;
 use crate::manifest::{Audience, Manifest, ManifestError, OpRef, TargetAuthority};
 use crate::runtime::Runtime;
@@ -2299,7 +2300,7 @@ pub const OPERATOR_ACTOR_PREFIX: &str = "operator:";
 /// Whether a stored actor label names the operator. A disable always carries
 /// the prefix (`operator:operator`, or `operator:local-direct` for the desktop
 /// app); a removal by the operator itself is stored as plain `operator`.
-fn is_operator(label: &str) -> bool {
+pub(crate) fn is_operator(label: &str) -> bool {
     label == "operator" || label.starts_with(OPERATOR_ACTOR_PREFIX)
 }
 
@@ -2390,6 +2391,9 @@ pub fn disable(
         if taken == 0 {
             return Ok(false);
         }
+    }
+    if matches!(actor, Actor::Operator(_)) {
+        crate::decisions::close_stale_reenable(tx, flow_id, now_ms)?;
     }
     Ok(true)
 }
@@ -2719,29 +2723,17 @@ impl Runtime {
         let mut removal_targets = Vec::new();
         decide(self, |tx| {
             crate::agent_move::refuse_held_flow(tx, flow_id)?;
-            let package: Option<Option<String>> = tx
-                .query_row(
-                    "SELECT package FROM flows WHERE flow_id=?1",
-                    [flow_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let Some(package) = package else {
+            let Some(facts) = FlowFacts::load(tx, flow_id)? else {
                 return Err(InstallError::NoSuchFlow(flow_id.to_owned()));
             };
-            let template: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM template_instances WHERE flow_id=?1)",
-                [flow_id],
-                |r| r.get(0),
-            )?;
-            if package.is_some() && !template {
+            if facts.managed_by_core() {
                 return Err(InstallError::ManagedByCore(flow_id.to_owned()));
             }
-            if crate::packages::removed(tx, flow_id)? {
+            if facts.removed {
                 return Ok(false);
             }
             disable(tx, flow_id, actor, "uninstalled", now)?;
-            if template {
+            if facts.is_instance() {
                 crate::templates::end(tx, flow_id, now)?;
             }
             // The operator's own removal is audited as `operator`; any other
@@ -2826,21 +2818,15 @@ impl Runtime {
     }
 }
 
-const RETIREMENT: &str = "SELECT COALESCE(agent_retirement,CASE WHEN disabled_reason='agent_retired' THEN '{}' END) FROM flows WHERE flow_id=?1";
-
 /// Whether the operator removed this flow and no approval has brought it back.
 /// Only an approval on a card does that: neither an enable nor an install
-/// policy may. Core removal and owner-ended templates don't count; they keep
-/// an independent enable switch.
+/// policy may.
 pub fn uninstalled(conn: &Connection, flow_id: &str) -> Result<bool> {
-    let removed_by: Option<Option<String>> = conn
-        .query_row(
-            "SELECT removed_by FROM flows WHERE flow_id=?1 AND removed=1",
-            [flow_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(removed_by.flatten().as_deref().is_some_and(is_operator))
+    Ok(FlowFacts::load(conn, flow_id)?.is_some_and(|facts| facts.removed_by_operator()))
+}
+
+fn facts(conn: &Connection, flow_id: &str) -> std::result::Result<FlowFacts, InstallError> {
+    FlowFacts::load(conn, flow_id)?.ok_or_else(|| InstallError::NoSuchFlow(flow_id.to_owned()))
 }
 
 /// Enables a disabled flow for `actor`, unless retirement still stands. An agent
@@ -2859,19 +2845,8 @@ pub fn enable_as(
     let Some(record) = flow(tx, flow_id)? else {
         return Err(InstallError::NoSuchFlow(flow_id.to_owned()));
     };
-    if crate::persona_off::instance_is_off(tx, flow_id)? {
-        return Err(InstallError::PersonaOff(flow_id.to_owned()));
-    }
-    if uninstalled(tx, flow_id)? {
-        return Err(InstallError::FlowRemoved(flow_id.to_owned()));
-    }
-    if let Some(retirement) =
-        tx.query_row(RETIREMENT, [flow_id], |r| r.get::<_, Option<String>>(0))?
-    {
-        return Err(InstallError::AgentRetired {
-            flow_id: flow_id.to_owned(),
-            retirement,
-        });
+    if let Some(refusal) = facts(tx, flow_id)?.enable_refusal() {
+        return Err(refusal.install(flow_id));
     }
     match actor {
         Actor::Operator(_) => {}
@@ -2920,18 +2895,8 @@ pub fn enable(
     flow_id: &str,
     now_ms: i64,
 ) -> std::result::Result<bool, InstallError> {
-    if flow(tx, flow_id)?.is_none() {
-        return Err(InstallError::NoSuchFlow(flow_id.to_owned()));
-    }
-    if uninstalled(tx, flow_id)? {
-        return Err(InstallError::FlowRemoved(flow_id.to_owned()));
-    }
-    let retirement: Option<String> = tx.query_row(RETIREMENT, [flow_id], |r| r.get(0))?;
-    if let Some(retirement) = retirement {
-        return Err(InstallError::AgentRetired {
-            flow_id: flow_id.to_owned(),
-            retirement,
-        });
+    if let Some(refusal) = facts(tx, flow_id)?.standing_refusal() {
+        return Err(refusal.install(flow_id));
     }
     if crate::persona_off::keeps_stopped(tx, flow_id, now_ms)? {
         return Ok(false);
@@ -2951,6 +2916,7 @@ pub(crate) fn resume_disabled(tx: &Transaction, flow_id: &str, now_ms: i64) -> R
     let changed = restore_enable_flag(tx, flow_id)?;
     if changed {
         crate::grant_loss::clear(tx, flow_id, now_ms)?;
+        crate::decisions::close_stale_reenable(tx, flow_id, now_ms)?;
         tx.execute(
             "UPDATE rate_windows SET saturated = 0 WHERE flow_id = ?1",
             [flow_id],

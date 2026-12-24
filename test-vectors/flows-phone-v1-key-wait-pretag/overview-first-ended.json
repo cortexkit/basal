@@ -10,6 +10,7 @@
       "as_of_ms": 20000,
       "flows": [
         {
+          "allowed_actions": [],
           "audience": {
             "id": "agent_0123456789abcdef",
             "kind": "agent"

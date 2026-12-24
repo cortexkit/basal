@@ -2,6 +2,10 @@
   "as_of_ms": 1777593600000,
   "flows": [
     {
+      "allowed_actions": [
+        "pause",
+        "uninstall"
+      ],
       "audience": {
         "id": "agent_phone_owner",
         "kind": "agent"

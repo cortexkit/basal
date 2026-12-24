@@ -1,4 +1,8 @@
 {
+  "allowed_actions": [
+    "pause",
+    "uninstall"
+  ],
   "audience": null,
   "disabled": null,
   "expires_at_ms": 1820000,

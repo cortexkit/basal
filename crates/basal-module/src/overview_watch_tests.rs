@@ -370,6 +370,134 @@ async fn overview_watch_run_disable_uninstall_each_emit_once() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn overview_watch_follows_a_pause_and_a_resume_from_the_app() {
+    let f = Fixture::new();
+    let mut harness = f.harness().await;
+    let route = route(&mut harness, 1, Principal::Direct, "ckdesk", true).await;
+    let corr = request(&mut harness, route, "flow.overview_watch", Value::Null).await;
+    let opened = snapshot(&mut harness, corr).await;
+    assert_eq!(
+        opened["body"]["flows"][0]["allowed_actions"],
+        json!(["pause", "uninstall"])
+    );
+    for (method, state, allowed) in [
+        ("flow.disable", "disabled", json!(["resume", "uninstall"])),
+        ("flow.enable", "enabled", json!(["pause", "uninstall"])),
+    ] {
+        f.module
+            .handle(&Caller::OperatorApp, method, json!({"flow_id":FLOW}))
+            .unwrap();
+        tokio::time::advance(WINDOW).await;
+        let changed = snapshot(&mut harness, corr).await;
+        let row = &changed["body"]["flows"][0];
+        assert_eq!(row["state"], state, "{method}");
+        assert_eq!(row["allowed_actions"], allowed, "{method}");
+    }
+    cancel(&mut harness, route, corr).await;
+    harness.shutdown().await;
+}
+
+/// The rows differ in `allowed_actions` and in nothing else.
+fn assert_only_actions_changed(before: &Value, after: &Value, from: Value, to: Value) {
+    let (mut before, mut after) = (before.clone(), after.clone());
+    for (row, actions) in [(&mut before, from), (&mut after, to)] {
+        let row = row["body"]["flows"][0].as_object_mut().unwrap();
+        assert_eq!(row.remove("allowed_actions"), Some(actions));
+    }
+    assert_eq!(before["body"]["flows"], after["body"]["flows"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn overview_watch_sends_a_persona_switch_that_changes_only_the_actions() {
+    let f = Fixture::new();
+    // A paused copy that names no persona, of a version with two. The switch
+    // holds it only once both are off, and its row shows neither of them.
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute_batch(&format!(
+                r#"INSERT INTO package_versions(package,version,code_hash,manifest,script,registered_at)
+                     SELECT 'watch-package',1,code_hash,manifest,script,1 FROM installs;
+                   INSERT INTO package_approvals(package,version,code_hash,state,install_id)
+                     SELECT 'watch-package',1,code_hash,'approved','watch-install' FROM installs;
+                   INSERT INTO package_personas(package,version,persona_id,digest,source)
+                     VALUES ('watch-package',1,'first','d','{{"kind":"person"}}'),
+                            ('watch-package',1,'second','d','{{"kind":"person"}}');
+                   INSERT INTO persona_off(package,persona_id,off_by,off_at)
+                     VALUES ('watch-package','first','operator',1);
+                   UPDATE flows SET owner='agent_watch',package='watch-package',state='disabled',
+                     disabled_by='agent:agent_watch',disabled_reason='pause',disabled_at=1
+                     WHERE flow_id='{FLOW}';"#
+            ))?;
+            Ok(())
+        })
+        .unwrap();
+    let mut harness = f.harness().await;
+    let route = route(&mut harness, 1, Principal::Direct, "ckdesk", true).await;
+    let corr = request(&mut harness, route, "flow.overview_watch", Value::Null).await;
+    let opened = snapshot(&mut harness, corr).await;
+    f.module
+        .rt
+        .switch_persona("watch-package", "second", false, "operator")
+        .unwrap();
+    tokio::time::advance(WINDOW).await;
+    let changed = snapshot(&mut harness, corr).await;
+    assert_only_actions_changed(&opened, &changed, json!(["resume"]), json!([]));
+    cancel(&mut harness, route, corr).await;
+    harness.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn overview_watch_sends_an_archived_agent_but_not_an_aborted_move() {
+    use basal_core::agent_move;
+    const AGENT: &str = "agent_watch";
+    let f = Fixture::new();
+    let rt = &f.module.rt;
+    rt.store()
+        .write(|tx| Ok(tx.execute("UPDATE flows SET owner=?1", [AGENT])?))
+        .unwrap();
+    let mut harness = f.harness().await;
+    let route = route(&mut harness, 1, Principal::Direct, "ckdesk", true).await;
+    let corr = request(&mut harness, route, "flow.overview_watch", Value::Null).await;
+    let opened = snapshot(&mut harness, corr).await;
+    f.registry.parked.notified().await;
+
+    rt.store()
+        .write(|tx| agent_move::freeze(tx, AGENT, "cut-watch", T0))
+        .unwrap()
+        .unwrap();
+    rt.store()
+        .write(|tx| agent_move::lift(tx, AGENT, "cut-watch", T0))
+        .unwrap();
+    rt.agent_move_changed();
+    f.registry.woken.notified().await;
+    tokio::time::advance(WINDOW).await;
+    f.evaluated(2).await;
+    f.registry.parked.notified().await;
+
+    // Had the aborted move sent a snapshot, it would arrive here instead.
+    rt.archive_agent(AGENT, "cut-archive", "synthetic.alfonso", |_, _| Ok(()))
+        .unwrap();
+    tokio::time::advance(WINDOW).await;
+    let archived = snapshot(&mut harness, corr).await;
+    let actions = json!(["pause", "uninstall"]);
+    assert_only_actions_changed(&opened, &archived, actions.clone(), json!([]));
+
+    assert!(
+        rt.store()
+            .write(|tx| agent_move::reopen(tx, AGENT, "cut-archive", T0))
+            .unwrap()
+    );
+    rt.agent_move_changed();
+    tokio::time::advance(WINDOW).await;
+    let reopened = snapshot(&mut harness, corr).await;
+    assert_only_actions_changed(&archived, &reopened, json!([]), actions);
+    cancel(&mut harness, route, corr).await;
+    harness.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn overview_watch_coalesces_three_changes_and_suppresses_identical_content() {
     let f = Fixture::new();
     let mut harness = f.harness().await;

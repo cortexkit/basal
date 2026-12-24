@@ -789,7 +789,7 @@ pub fn mark_raised(tx: &Transaction, seq: i64, revision: u64, elicitation_id: &s
          raised_revision = MAX(COALESCE(raised_revision, 0), ?2) WHERE seq = ?1",
         params![seq, revision, elicitation_id],
     )?;
-    tx.execute("INSERT OR IGNORE INTO decision_withdrawals SELECT consent_path, ?2 FROM decision_cards WHERE seq=?1 AND kind='grant_lost' AND state='stale' AND consent_path IS NOT NULL", params![seq,elicitation_id])?;
+    tx.execute("INSERT OR IGNORE INTO decision_withdrawals SELECT consent_path, ?2 FROM decision_cards WHERE seq=?1 AND kind IN ('grant_lost','reenable') AND state='stale' AND consent_path IS NOT NULL", params![seq,elicitation_id])?;
     Ok(())
 }
 
@@ -920,6 +920,19 @@ pub fn answer_on(
         .map(|o| o.id.as_str())
         .unwrap_or_default();
     let woke = None;
+    let settle = |state: CardState| {
+        tx.execute(
+            "UPDATE decision_cards SET state = ?2, choice = ?3, answered_at = ?4, \
+             elicitation_id = ?5 WHERE seq = ?1 AND state = 'open'",
+            params![
+                card.seq,
+                state.as_str(),
+                answer.choice,
+                now_ms,
+                answer.elicitation_id
+            ],
+        )
+    };
     let state = match answer.choice.as_deref() {
         None => {
             audit("decision.expired", &card.dedup_key)?;
@@ -972,6 +985,9 @@ pub fn answer_on(
                     ));
                 }
                 _ => {
+                    // Enabling closes the flow's open re-enable card as stale.
+                    // This one was answered, so record that first.
+                    settle(CardState::Applied)?;
                     install::enable(tx, &card.flow_id, now_ms).map_err(|e| match e {
                         install::InstallError::Store(e) => e,
                         other => CoreError::Invalid(other.to_string()),
@@ -982,17 +998,7 @@ pub fn answer_on(
             CardState::Applied
         }
     };
-    tx.execute(
-        "UPDATE decision_cards SET state = ?2, choice = ?3, answered_at = ?4, \
-         elicitation_id = ?5 WHERE seq = ?1 AND state = 'open'",
-        params![
-            card.seq,
-            state.as_str(),
-            answer.choice,
-            now_ms,
-            answer.elicitation_id
-        ],
-    )?;
+    settle(state)?;
     Ok((Answered::Now(state), woke))
 }
 
@@ -1275,13 +1281,26 @@ pub(crate) fn record_grant_loss(
 }
 
 /// Close grant-loss cards whose loss no longer stands, so an old choice
-/// cannot change the current flow. Store the original endpoint and card id in
-/// decision_withdrawals so retraction survives restarts and provider outages.
+/// cannot change the current flow.
 pub(crate) fn close_stale_grants(tx: &Transaction, flow_id: &str, now_ms: i64) -> Result<()> {
+    close_stale(tx, DecisionKind::GrantLost, flow_id, now_ms)
+}
+
+/// Close the question whether to turn an automatically stopped flow on again,
+/// once the flow runs again or the operator paused or uninstalled it. The
+/// owner's own pause leaves the automatic stop, and so the card, in place.
+pub(crate) fn close_stale_reenable(tx: &Transaction, flow_id: &str, now_ms: i64) -> Result<()> {
+    close_stale(tx, DecisionKind::Reenable, flow_id, now_ms)
+}
+
+/// Close the flow's open cards of one kind that no longer stand. Store the
+/// original endpoint and card id in decision_withdrawals so retraction survives
+/// restarts and provider outages.
+fn close_stale(tx: &Transaction, kind: DecisionKind, flow_id: &str, now_ms: i64) -> Result<()> {
     for card in select(
         tx,
-        "WHERE kind='grant_lost' AND flow_id=?1 AND state='open'",
-        [flow_id],
+        "WHERE kind=?1 AND flow_id=?2 AND state='open'",
+        params![kind.as_str(), flow_id],
     )? {
         if stands(tx, &card)? {
             continue;

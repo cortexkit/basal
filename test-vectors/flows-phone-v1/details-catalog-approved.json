@@ -1,4 +1,7 @@
 {
+  "allowed_actions": [
+    "pause"
+  ],
   "approval": {
     "card_id": "card:example--flow-watch_fa0c99df808d3088:v1:692f562745b87e95:a1",
     "kind": "flow_install"

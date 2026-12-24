@@ -7,6 +7,9 @@
   },
   "response": {
     "result": {
+      "allowed_actions": [
+        "pause"
+      ],
       "approval": {
         "card_id": "card:example--flow-watch_fa0c99df808d3088:v1:559010a7826c6efb:a1",
         "kind": "flow_install"

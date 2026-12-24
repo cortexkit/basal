@@ -186,10 +186,12 @@ pub const OPERATIONS: &[(&str, ManagementOperationKind, &str)] = &[
 
 /// Shown to people who choose what a paired phone may do: one title for each
 /// operation declared for phones. The operation's description stands below it.
-const OPERATION_TITLES: [(&str, &str); 4] = [
+const OPERATION_TITLES: [(&str, &str); 6] = [
     ("flow.overview", "See automations"),
     ("flow.details", "See an automation's details"),
     ("flow.templates", "See ready-made automations"),
+    ("flow.disable", "Pause automations"),
+    ("flow.enable", "Resume automations"),
     ("flow.uninstall", "Remove automations"),
 ];
 
@@ -320,7 +322,7 @@ pub fn manifest() -> ModuleManifest {
         )]))
         .flow_operations(Some(vec!["diagnostics.findings".into()]))
         // A phone is granted every operation basal declares for phones.
-        // These four are the phone Flows screens; Callosum owns the entry's
+        // These six are the phone Flows screens; Callosum owns the entry's
         // schema, so the block stays opaque to the daemon.
         .provider_declarations(Some(std::collections::BTreeMap::from([(
             "callosum".to_owned(),
@@ -328,6 +330,8 @@ pub fn manifest() -> ModuleManifest {
                 "version": 1,
                 "phone_operations": [
                     {"surface": "management", "name": "flow.details", "audience": ["phone"]},
+                    {"surface": "management", "name": "flow.disable", "audience": ["phone"]},
+                    {"surface": "management", "name": "flow.enable", "audience": ["phone"]},
                     {"surface": "management", "name": "flow.overview", "audience": ["phone"]},
                     {"surface": "management", "name": "flow.templates", "audience": ["phone"]},
                     {"surface": "management", "name": "flow.uninstall", "audience": ["phone"]}

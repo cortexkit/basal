@@ -1,4 +1,5 @@
 {
+  "allowed_actions": [],
   "audience": null,
   "disabled": {
     "by": "persona",

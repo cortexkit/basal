@@ -2,6 +2,10 @@
   "as_of_ms": 1777593600000,
   "flows": [
     {
+      "allowed_actions": [
+        "pause",
+        "uninstall"
+      ],
       "audience": {
         "kind": "global"
       },
@@ -25,6 +29,10 @@
       }
     },
     {
+      "allowed_actions": [
+        "pause",
+        "uninstall"
+      ],
       "audience": {
         "id": "agent_phone_other",
         "kind": "agent"
@@ -49,6 +57,10 @@
       }
     },
     {
+      "allowed_actions": [
+        "pause",
+        "uninstall"
+      ],
       "audience": null,
       "disabled": null,
       "flow_id": "flow-phone-owned",
@@ -73,6 +85,10 @@
       }
     },
     {
+      "allowed_actions": [
+        "pause",
+        "uninstall"
+      ],
       "audience": {
         "id": "workspace_phone_synthetic",
         "kind": "workspace",

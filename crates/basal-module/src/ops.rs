@@ -12,8 +12,8 @@
 //! | `flow.audience` | no | no | no | no | no (only attested `reserved:plexus`) |
 //! | `flow.reconcile` | yes | no | no | no | no |
 //! | `flow.drain` | yes | no | no | no | no |
-//! | `flow.disable` | yes | no | yes | no | no |
-//! | `flow.enable` | yes | no | only to undo a disable it made itself | no | no |
+//! | `flow.disable` | yes (including a stamped operator app) | no | yes | no | no |
+//! | `flow.enable` | yes (including a stamped operator app) | no | only to undo a disable it made itself | no | no |
 //! | `flow.instantiate` | yes, with `agent_id` | no | for itself only | for itself only | yes, with `agent_id` |
 //! | `flow.instance.end` | any template instance | no | own template instances | no | any template instance |
 //! | `package.register`, `package.supersede` | yes | no | no | no | yes |
@@ -31,7 +31,9 @@
 //! still requires approval; the local caller does not authorize the version.
 //! Everything else the operator alone may do refuses it with
 //! `operator_attestation_required`, so it can tell that it reached an
-//! operator action without the daemon's attestation.
+//! operator action without the daemon's attestation. The actions of the apps'
+//! Flows screens, `flow.disable` and `flow.enable` among them, refuse it with
+//! `operator_carrier_required` instead.
 //!
 //! The owning agent is the author of the flow's approved version (before any
 //! version is approved, the author of its installed versions). An owner
@@ -3173,6 +3175,19 @@ impl Module {
 
     // ---- flow.disable and flow.enable ----------------------------------
 
+    /// Who disables or enables a flow: its owning agent, or a caller that may
+    /// also uninstall it. The core checks ownership again in the transaction
+    /// that writes, and decides there whether an owner may undo the flow's
+    /// current disable.
+    fn switch_actor(&self, caller: &Caller, method: &str, flow_id: &str) -> Result<Actor, OpError> {
+        match caller {
+            Caller::Agent { agent_id, .. } if self.owns(agent_id, flow_id)? => {
+                Ok(Actor::Agent(agent_id.clone()))
+            }
+            _ => phone_flows::operator_actor(caller, method),
+        }
+    }
+
     fn op_disable(&self, caller: &Caller, params: Value) -> OpResult {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -3182,14 +3197,7 @@ impl Module {
             reason: Option<String>,
         }
         let p: Params = serde_json::from_value(params).map_err(invalid_params)?;
-        let actor = match caller {
-            Caller::Operator => Actor::Operator("operator".into()),
-            // The core checks ownership again in the disabling transaction.
-            Caller::Agent {
-                agent_id: agent, ..
-            } if self.owns(agent, &p.flow_id)? => Actor::Agent(agent.clone()),
-            _ => return Err(OpError::not_permitted("flow.disable", caller)),
-        };
+        let actor = self.switch_actor(caller, "flow.disable", &p.flow_id)?;
         self.refuse_moving_flow(&p.flow_id)?;
         let reason = p.reason.unwrap_or_else(|| "disabled by request".into());
         let changed = self
@@ -3206,16 +3214,7 @@ impl Module {
             flow_id: String,
         }
         let p: Params = serde_json::from_value(params).map_err(invalid_params)?;
-        let actor = match caller {
-            Caller::Operator => Actor::Operator("operator".into()),
-            // Whether the owner may undo the flow's current disable (only
-            // one it made itself) is decided by the core, in the same
-            // transaction that enables the flow.
-            Caller::Agent {
-                agent_id: agent, ..
-            } if self.owns(agent, &p.flow_id)? => Actor::Agent(agent.to_owned()),
-            _ => return Err(OpError::not_permitted("flow.enable", caller)),
-        };
+        let actor = self.switch_actor(caller, "flow.enable", &p.flow_id)?;
         self.refuse_moving_flow(&p.flow_id)?;
         let changed = self
             .rt

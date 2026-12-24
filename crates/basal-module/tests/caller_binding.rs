@@ -351,24 +351,31 @@ fn a_route_without_a_scope_is_never_an_agent() {
         &events_manifest(FLOW),
     );
     // Neither the stamped app nor the unstamped local caller is the flow's
-    // owner: dry-running, disabling and enabling the flow are refused as
-    // needing the attested operator.
+    // owner: dry-running it needs the attested operator.
     for caller in [&admitted, &local] {
-        for (method, params) in [
-            (
-                "flow.dry_run",
-                json!({ "flow_id": FLOW, "trigger": { "kind": "synthetic" } }),
-            ),
-            ("flow.disable", json!({ "flow_id": FLOW })),
-            ("flow.enable", json!({ "flow_id": FLOW })),
-        ] {
-            let r = call(&f, caller, method, params);
-            assert!(
-                matches!(&r, Err(e) if e.starts_with("operator_attestation_required")),
-                "{method} as {}: {r:?}",
-                caller.label()
-            );
-        }
+        let r = call(
+            &f,
+            caller,
+            "flow.dry_run",
+            json!({ "flow_id": FLOW, "trigger": { "kind": "synthetic" } }),
+        );
+        assert!(
+            matches!(&r, Err(e) if e.starts_with("operator_attestation_required")),
+            "{}: {r:?}",
+            caller.label()
+        );
+    }
+    // The stamped app may disable and enable any flow. The unstamped local
+    // caller gets the refusal of the Flows screens.
+    for method in ["flow.disable", "flow.enable"] {
+        let params = json!({ "flow_id": FLOW });
+        let r = call(&f, &local, method, params.clone());
+        assert!(
+            matches!(&r, Err(e) if e.starts_with("operator_carrier_required")),
+            "{method}: {r:?}"
+        );
+        let r = call(&f, &admitted, method, params).expect(method);
+        assert_eq!(r["changed"], true, "{method}");
     }
     for caller in &others {
         assert!(

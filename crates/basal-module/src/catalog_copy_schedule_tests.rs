@@ -98,6 +98,31 @@ fn reensure_preserves_operator_pause() {
 }
 
 #[test]
+fn a_new_catalog_version_preserves_operator_pause() {
+    let (f, flow) = scheduled_v5();
+    let details = || {
+        f.module
+            .handle(
+                &Caller::OperatorApp,
+                "flow.details",
+                json!({"flow_id":flow}),
+            )
+            .unwrap()
+    };
+    assert_eq!(details()["allowed_actions"], json!(["pause"]));
+    operator_disable(&f, &flow);
+    let mut next = super::super::manifest(6);
+    next["changes"] = json!("The catalog fixture has a new version.");
+    f.generation(2, vec![f.version(NAME, "6.0.0", next, "return 6;")]);
+    f.apply().unwrap();
+    assert_operator_paused(&f, &flow);
+    let row = details();
+    assert_eq!(row["version"], 6);
+    assert_eq!(row["disabled"]["by"], "operator");
+    assert_eq!(row["allowed_actions"], json!(["resume"]));
+}
+
+#[test]
 fn startup_repairs_disabled_schedule_before_first_tick() {
     let (f, flow) = scheduled_v5();
     let before = schedule(&f, &flow);
