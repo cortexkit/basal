@@ -21,12 +21,15 @@ fn core() -> Principal {
 #[derive(Default)]
 struct Core {
     opens: Mutex<Vec<Value>>,
+    closes: Mutex<Vec<Value>>,
     /// The tools of provider `notes` that every run gets.
     tools: Mutex<Vec<&'static str>>,
     /// Send the provider's tool list along with the open reply.
     sends_catalogs: bool,
     /// How often the provider itself was asked for its tool list.
     catalog_reads: std::sync::atomic::AtomicUsize,
+    /// Stands for Basal dying while a provider is asked for its tool list.
+    dies_at_catalog: bool,
 }
 
 impl Core {
@@ -78,6 +81,7 @@ impl Transport for Core {
                 "ops":["role.describe","tool.catalog"],"stability":"alpha"}],
                 "implementation_version":"1"})),
             "tool.catalog" => {
+                assert!(!self.dies_at_catalog, "Basal died");
                 self.catalog_reads
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok(self.tool_catalog())
@@ -108,7 +112,10 @@ impl Transport for Core {
                 }
                 Ok(reply)
             }
-            "codemode.run_scope.close" => Ok(json!({"closed":true,"already_closed":false})),
+            "codemode.run_scope.close" => {
+                self.closes.lock().unwrap().push(params);
+                Ok(json!({"closed":true,"already_closed":false}))
+            }
             other => panic!("unexpected management op {other}"),
         }
     }
@@ -345,6 +352,15 @@ fn a_worker_run_scope_must_be_a_worker_runs_shape() {
         let f = Fixture::new();
         describe(&f.host, "w", attributes.clone(), parent);
         failed(f.admit("w", RunCaller::Worker, "task:1"), "scope_mismatch");
+        assert_eq!(
+            f.core.opens.lock().unwrap().len(),
+            1,
+            "closing asked for the scope again"
+        );
+        assert_eq!(
+            *f.core.closes.lock().unwrap(),
+            [json!({"run_id":"w","epoch":7})]
+        );
         assert_eq!(f.recorded("w").1, None, "{attributes} {parent:?}");
     }
 }
@@ -522,6 +538,38 @@ fn programs_with_the_same_tools_share_one_stored_list() {
         ("[]".into(), vec!["read".to_owned()])
     );
     assert_eq!(catalog_of(&f.store.store, "one").1, both);
+}
+
+/// The scope is stored with the tool list, so a Basal that dies in between
+/// knows only that it asked for one. It opens the scope again to close it.
+#[test]
+fn a_start_cut_before_its_one_commit_leaves_a_scope_that_can_be_closed() {
+    let mut f = Fixture::new();
+    f.core.dies_at_catalog = true;
+    *f.core.tools.lock().unwrap() = vec!["read"];
+    worker_stamp(&f.host, "one", "w1");
+    let cut = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        f.admit("one", RunCaller::Worker, "w1")
+    }));
+    assert!(cut.is_err());
+    let opened: Option<String> = f
+        .store
+        .store
+        .read(
+            |conn| Ok(conn.query_row("SELECT opened FROM codemode_scopes", [], |row| row.get(0))?),
+        )
+        .unwrap();
+    assert_eq!(opened, None, "the start made a commit of its own for it");
+    assert_eq!(f.recorded("one").1, None);
+
+    super::super::scope::close(&f.store.store, &f.core, "one").unwrap();
+    let opens = f.core.opens.lock().unwrap();
+    assert_eq!(opens.len(), 2);
+    assert_eq!(opens[0], opens[1]);
+    assert_eq!(
+        *f.core.closes.lock().unwrap(),
+        [json!({"run_id":"one","epoch":7})]
+    );
 }
 
 #[test]
