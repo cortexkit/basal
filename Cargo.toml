@@ -109,7 +109,7 @@ tracing-subscriber = "0.3"
 # against the bundled Mozilla roots, and against the computer's own list only
 # when those don't know the issuer.
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12"] }
-cortexkit-tls = "0.1.0"
+cortexkit-tls = "0.1.1"
 httparse = "1.10"
 # Tests only: certificates for the local HTTPS server the net.fetch tests
 # talk to.
