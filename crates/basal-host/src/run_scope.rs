@@ -1835,6 +1835,8 @@ mod call_mode_tests {
         let usable = || answer(vec![tool("read", Some(json!(["codemode"])))]);
         let mut empty = answer(vec![]);
         empty["presets"] = json!(["head"]);
+        let mut other_format = usable();
+        other_format["tools"][0]["result_format"] = json!("content/v1");
         for member in [
             json!(null),
             json!([usable()]),
@@ -1850,11 +1852,7 @@ mod call_mode_tests {
             // Basal's own read would ask again with the preset.
             json!({"mock":{"answer":empty}}),
             // Read on a route without the result format that Basal negotiates.
-            json!({"mock":{"answer":{
-                let mut other = usable();
-                other["tools"][0]["result_format"] = json!("content/v1");
-                other
-            }}}),
+            json!({"mock":{"answer":other_format}}),
             // Fails the checks every answer has to pass.
             json!({"mock":{"answer":answer(vec![tool("read", Some(json!(["not-a-mode"])))])}}),
         ] {
