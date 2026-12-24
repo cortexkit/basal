@@ -1,11 +1,17 @@
 //! The overview's watch uses the read's admission and projection. StreamData
 //! carries app-read-watch-v1 envelopes; the SDK sends an empty StreamEnd when
 //! the task returns Streamed, or its ordinary Error frame on a refusal.
+//!
+//! Watches with the same params share their reads: [`Shared`] runs one at a
+//! time and keeps only the newest outcome. Each watch still has its own task,
+//! which remembers what it sent last and compares the newest outcome with that.
+//! So a slow client delays nobody else, and skips states instead of queueing them.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use basal_core::overview_changes::OverviewSubscription;
 use basal_proto::util::lock;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -20,7 +26,7 @@ use crate::ops::OpError;
 const MIN_INTERVAL: Duration = Duration::from_secs(3);
 const RETRY_AFTER: Duration = Duration::from_secs(5);
 const NOTICE_BOUND: usize = 196_608;
-const MAX_WATCHES: usize = 8;
+const MAX_WATCHES: usize = 32;
 
 #[derive(Default)]
 pub(crate) struct Registry {
@@ -37,6 +43,13 @@ pub(crate) struct Registry {
     pub(crate) starts: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     pub(crate) window: Mutex<Option<(Instant, Instant)>>,
+    /// The next evaluation stops here after its read, says so in `held`, and
+    /// waits until the test drops the sender. The wait is bounded, because the
+    /// paused clock stands still meanwhile and no test deadline would pass.
+    #[cfg(test)]
+    pub(crate) hold: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    #[cfg(test)]
+    pub(crate) held: tokio::sync::Notify,
 }
 
 #[derive(Default)]
@@ -44,6 +57,15 @@ struct RegistryState {
     next: u64,
     stopping: bool,
     open: BTreeMap<u64, (RouteHandle, watch::Sender<bool>)>,
+    /// By params. The watches and a running evaluation keep an entry alive.
+    shared: BTreeMap<String, Weak<Shared>>,
+}
+
+fn limit_reached() -> HandlerOutcome {
+    HandlerOutcome::Error {
+        code: "watch_limit_reached".into(),
+        message: format!("basal already serves {MAX_WATCHES} overview watches; close one first"),
+    }
 }
 
 impl Registry {
@@ -53,10 +75,7 @@ impl Registry {
             return Ok(None);
         }
         if state.open.len() >= MAX_WATCHES {
-            return Err(HandlerOutcome::Error {
-                code: "watch_limit_reached".into(),
-                message: "basal already serves 8 overview watches; close one first".into(),
-            });
+            return Err(limit_reached());
         }
         let id = state.next;
         state.next += 1;
@@ -67,6 +86,33 @@ impl Registry {
             id,
             ended,
         }))
+    }
+
+    /// The evaluations for `params`, together with every open watch that has
+    /// the same ones. `caller` isn't part of the key, because it decides only
+    /// the admission, which each watch has passed by itself.
+    fn share(self: &Arc<Self>, module: Arc<Module>, caller: Caller, params: Value) -> Arc<Shared> {
+        let mut state = lock(&self.state);
+        state.shared.retain(|_, shared| shared.strong_count() > 0);
+        let key = params.to_string();
+        if let Some(shared) = state.shared.get(&key).and_then(Weak::upgrade) {
+            return shared;
+        }
+        let shared = Arc::new(Shared {
+            evaluations: Mutex::new(Evaluations {
+                changes: module.rt.store().overview_changes().subscribe(),
+                running: false,
+                newest: None,
+            }),
+            module,
+            caller,
+            params,
+            finished: watch::Sender::new(0),
+            #[cfg(test)]
+            registry: self.clone(),
+        });
+        state.shared.insert(key, Arc::downgrade(&shared));
+        shared
     }
 
     pub(crate) fn end_route(&self, route: &RouteHandle) {
@@ -111,6 +157,169 @@ impl Slot {
     }
 }
 
+/// One answer of `flow.overview`, with the frame that carries all of it.
+struct State {
+    /// The answer without `as_of_ms`. Snapshot time isn't content: otherwise
+    /// every wake would look different even when the flows and registry
+    /// decorations are unchanged.
+    content: Value,
+    frame: Vec<u8>,
+}
+
+impl State {
+    fn new(answer: Value) -> Self {
+        let frame = frame(answer.clone());
+        let mut content = answer;
+        content
+            .as_object_mut()
+            .expect("overview object")
+            .remove("as_of_ms");
+        Self { content, frame }
+    }
+}
+
+#[derive(Clone)]
+struct Outcome {
+    /// Counts this group's evaluations from 1.
+    number: u64,
+    /// The generation of changes that the read includes.
+    covers: u64,
+    finished_at: Instant,
+    result: Result<Arc<State>, OpError>,
+}
+
+impl Outcome {
+    fn in_window(&self) -> bool {
+        Instant::now() < self.finished_at + MIN_INTERVAL
+    }
+}
+
+struct Evaluations {
+    /// Changes are counted only while someone subscribes. This subscription
+    /// keeps the count going for as long as `newest` can be handed out.
+    changes: OverviewSubscription,
+    running: bool,
+    newest: Option<Outcome>,
+}
+
+/// The evaluations that all watches with the same params share. An evaluation
+/// starts only when a watch asks for one, so a group of parked or stuck
+/// watches reads nothing.
+struct Shared {
+    module: Arc<Module>,
+    caller: Caller,
+    params: Value,
+    evaluations: Mutex<Evaluations>,
+    /// The number of the last finished evaluation.
+    finished: watch::Sender<u64>,
+    #[cfg(test)]
+    registry: Arc<Registry>,
+}
+
+impl Shared {
+    /// The number after which an outcome may be a new watch's first. An answer
+    /// less than one interval old is good enough to open with, because the
+    /// watch then follows every change since.
+    fn opening(&self) -> u64 {
+        lock(&self.evaluations)
+            .newest
+            .as_ref()
+            .map_or(0, |newest| newest.number - u64::from(newest.in_window()))
+    }
+
+    /// The newest outcome after number `handled` that covers the changes up to
+    /// `wanted`. Without one, waits for the running evaluation or starts the
+    /// next, but never within [`MIN_INTERVAL`] of the last. Dropping this
+    /// future never ends an evaluation that others may be waiting for.
+    async fn outcome(self: &Arc<Self>, mut handled: u64, wanted: u64) -> Outcome {
+        // Subscribed before the first look, so that an evaluation which ends
+        // between the look and the wait still wakes this watch.
+        let mut finished = self.finished.subscribe();
+        // A read that failed before this watch asked isn't its own failure.
+        if let Some(newest) = &lock(&self.evaluations).newest
+            && newest.result.is_err()
+        {
+            handled = handled.max(newest.number);
+        }
+        loop {
+            let not_before = {
+                let mut evaluations = lock(&self.evaluations);
+                match &evaluations.newest {
+                    Some(newest) if newest.number > handled && newest.covers >= wanted => {
+                        return newest.clone();
+                    }
+                    _ if evaluations.running => None,
+                    Some(newest) if newest.in_window() => Some(newest.finished_at + MIN_INTERVAL),
+                    _ => {
+                        evaluations.running = true;
+                        // Before the read opens its snapshot: a change during
+                        // the read stays pending for the next evaluation.
+                        let covers = evaluations.changes.acknowledge();
+                        tokio::spawn(self.clone().evaluate(covers));
+                        None
+                    }
+                }
+            };
+            tokio::select! {
+                _ = finished.changed() => {},
+                _ = tokio::time::sleep_until(not_before.unwrap_or_else(Instant::now)),
+                    if not_before.is_some() => {},
+            }
+        }
+    }
+
+    async fn evaluate(self: Arc<Self>, covers: u64) {
+        #[cfg(test)]
+        self.registry
+            .starts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let shared = self.clone();
+        let result = tokio::task::spawn_blocking(move || shared.read())
+            .await
+            .unwrap_or_else(|e| {
+                Err(OpError::new(
+                    "internal",
+                    format!("overview read thread ended: {e}"),
+                ))
+            });
+        let number = {
+            let mut evaluations = lock(&self.evaluations);
+            let number = evaluations.newest.as_ref().map_or(1, |o| o.number + 1);
+            evaluations.running = false;
+            evaluations.newest = Some(Outcome {
+                number,
+                covers,
+                finished_at: Instant::now(),
+                result: result.map(Arc::new),
+            });
+            number
+        };
+        #[cfg(test)]
+        {
+            self.registry
+                .evaluations
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.registry.evaluated.notify_one();
+        }
+        self.finished.send_replace(number);
+    }
+
+    fn read(&self) -> Result<State, OpError> {
+        let answer = self
+            .module
+            .handle(&self.caller, "flow.overview", self.params.clone());
+        #[cfg(test)]
+        {
+            let hold = lock(&self.registry.hold).take();
+            if let Some(hold) = hold {
+                self.registry.held.notify_one();
+                let _ = hold.recv_timeout(Duration::from_secs(30));
+            }
+        }
+        answer.map(State::new)
+    }
+}
+
 fn error(error: OpError) -> HandlerOutcome {
     super::serve::op_error_outcome(error)
 }
@@ -120,16 +329,6 @@ fn transient(code: &str) -> bool {
         code,
         "store_error" | "storage_unavailable" | "agent_registry_unavailable" | "internal"
     )
-}
-
-fn comparison(mut answer: Value) -> Vec<u8> {
-    // Snapshot time is not content: otherwise every wake would look different
-    // even when the flows and registry decorations are unchanged.
-    answer
-        .as_object_mut()
-        .expect("overview object")
-        .remove("as_of_ms");
-    serde_json::to_vec(&answer).expect("JSON value")
 }
 
 fn frame(answer: Value) -> Vec<u8> {
@@ -151,9 +350,10 @@ pub(crate) async fn serve(
     params: Value,
     ctx: RequestCtx,
 ) -> HandlerOutcome {
-    if let Err(refusal) = module.validate_overview(&caller, params.clone()) {
-        return error(refusal);
-    }
+    let params = match module.overview_watch_params(&caller, params) {
+        Ok(params) => params,
+        Err(refusal) => return error(refusal),
+    };
     let slot = match registry.open(ctx.route_handle()) {
         Ok(Some(slot)) => slot,
         Ok(None) => return HandlerOutcome::Streamed,
@@ -162,18 +362,22 @@ pub(crate) async fn serve(
     // Subscribe before the first read. Commits during a read or a parked emit
     // retain their generation and will be covered by the next evaluation.
     let mut changes = module.rt.store().overview_changes().subscribe();
-    let mut baseline: Option<Vec<u8>> = None;
+    let shared = registry.share(module, caller, params);
+    let mut handled = shared.opening();
+    let mut wanted = 0;
+    let mut sent: Option<Arc<State>> = None;
     let mut due = Instant::now();
     let mut retry = false;
     loop {
-        if baseline.is_some() {
+        if sent.is_some() {
             if !retry {
                 #[cfg(test)]
                 registry.parked.notify_one();
                 tokio::select! {
                     biased;
                     _ = slot.stopped(&ctx) => return HandlerOutcome::Streamed,
-                    _ = changes.changed() => {
+                    generation = changes.changed() => {
+                        wanted = generation;
                         #[cfg(test)]
                         registry.woken.notify_one();
                     },
@@ -185,33 +389,19 @@ pub(crate) async fn serve(
                 _ = tokio::time::sleep_until(due) => {},
             }
         }
-        changes.acknowledge();
-        #[cfg(test)]
-        registry
-            .starts
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let read = {
-            let module = module.clone();
-            let caller = caller.clone();
-            let params = params.clone();
-            tokio::task::spawn_blocking(move || module.handle(&caller, "flow.overview", params))
-        };
-        let answer = tokio::select! {
+        let outcome = tokio::select! {
             biased;
             _ = slot.stopped(&ctx) => return HandlerOutcome::Streamed,
-            result = read => result.unwrap_or_else(|e| Err(OpError::new("internal", format!("overview read thread ended: {e}")))),
+            outcome = shared.outcome(handled, wanted) => outcome,
         };
-        #[cfg(test)]
-        {
-            registry
-                .evaluations
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            registry.evaluated.notify_one();
-        }
+        handled = outcome.number;
+        // Another watch may have started this evaluation before the newest
+        // change. Counting on from what it covers wakes this watch for the rest.
+        changes.resume_from(outcome.covers);
         due = Instant::now() + MIN_INTERVAL;
-        let answer = match answer {
-            Ok(answer) => answer,
-            Err(refusal) if baseline.is_some() && transient(&refusal.code) => {
+        let state = match outcome.result {
+            Ok(state) => state,
+            Err(refusal) if sent.is_some() && transient(&refusal.code) => {
                 retry = true;
                 due = Instant::now() + RETRY_AFTER;
                 continue;
@@ -219,19 +409,21 @@ pub(crate) async fn serve(
             Err(refusal) => return error(refusal),
         };
         retry = false;
-        let key = comparison(answer.clone());
-        if baseline.as_ref() == Some(&key) {
+        if sent
+            .as_ref()
+            .is_some_and(|sent| sent.content == state.content)
+        {
             continue;
         }
         let emitted = tokio::select! {
             biased;
             _ = slot.stopped(&ctx) => return HandlerOutcome::Streamed,
-            emitted = ctx.emit(frame(answer)) => emitted,
+            emitted = ctx.emit(state.frame.clone()) => emitted,
         };
         if emitted.is_err() {
             return HandlerOutcome::Streamed;
         }
-        baseline = Some(key);
+        sent = Some(state);
         // A slow consumer must not get back-to-back snapshots when changes
         // accumulated while its previous frame waited for transport capacity.
         let sent_at = Instant::now();

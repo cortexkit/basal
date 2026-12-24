@@ -105,7 +105,7 @@ impl Reach {
     }
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct OverviewParams {
     agent_id: Option<String>,
@@ -137,8 +137,17 @@ fn overview_params(
 }
 
 impl Module {
-    pub(crate) fn validate_overview(&self, caller: &Caller, params: Value) -> Result<(), OpError> {
-        overview_params(caller, params).map(|_| ())
+    /// The params with every default filled in, so that two forms of the same
+    /// request come out equal. Only the admission looks at the caller: every
+    /// admitted caller gets the same answer to the same params, which is why
+    /// overview watches can share one read.
+    pub(crate) fn overview_watch_params(
+        &self,
+        caller: &Caller,
+        params: Value,
+    ) -> Result<Value, OpError> {
+        let (p, _) = overview_params(caller, params)?;
+        Ok(json!(p))
     }
 
     pub(super) fn op_overview(&self, caller: &Caller, params: Value) -> OpResult {

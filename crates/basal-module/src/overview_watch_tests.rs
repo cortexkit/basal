@@ -14,6 +14,9 @@ use subc_protocol::peer::{OPERATOR_APP_CAPABILITY, OperatorApp, RouteBindPeer};
 #[path = "overview_watch_scale.rs"]
 mod scale;
 
+#[path = "overview_watch_shared_tests.rs"]
+mod shared;
+
 const T0: i64 = 1_777_593_600_000;
 const WINDOW: Duration = Duration::from_secs(3);
 const FLOW: &str = "flow-watch-synthetic";
@@ -485,13 +488,13 @@ async fn overview_watch_idle_does_not_recompute() {
 }
 
 #[tokio::test]
-async fn overview_watch_ninth_refused_cancel_and_route_close_free_slots() {
+async fn overview_watch_past_the_limit_is_refused_and_cancel_and_route_close_free_slots() {
     let f = Fixture::new();
     let mut harness = f.harness().await;
     let first = route(&mut harness, 1, Principal::Direct, "ckdesk", true).await;
     let second = route(&mut harness, 2, Principal::Direct, "ckdesk", true).await;
     let mut correlations = Vec::new();
-    for _ in 0..8 {
+    for _ in 0..MAX_WATCHES {
         let corr = request(&mut harness, first, "flow.overview_watch", json!({})).await;
         snapshot(&mut harness, corr).await;
         correlations.push(corr);
@@ -504,7 +507,7 @@ async fn overview_watch_ninth_refused_cancel_and_route_close_free_slots() {
     assert_eq!(error["code"], "watch_limit_reached");
     assert_eq!(
         error["message"],
-        "basal already serves 8 overview watches; close one first"
+        "basal already serves 32 overview watches; close one first"
     );
     cancel(&mut harness, first, correlations.remove(0)).await;
     let corr = request(&mut harness, second, "flow.overview_watch", json!({})).await;

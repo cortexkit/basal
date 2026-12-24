@@ -796,9 +796,13 @@ change a copy's name or icon without changing its running version. The watch
 also wakes when core starts, updates or clears a temporary install hold
 (for example, because [catalog status is stale](#packagecatalog_status)),
 or when a live run starts or stops needing operator reconciliation of an
-unknown call outcome. No timer reads the store while nothing changes. Changes
-coalesce into at most one evaluation and snapshot per 3 seconds per watch; a change
-inside the window is retained until its end. Reads of Entorhinal and
+unknown call outcome. No timer reads the store while nothing changes. Watches
+with the same params share their evaluations: there is at most one per 3 seconds
+for each distinct set of params, however many watches there are, and each watch
+gets at most one frame per 3 seconds. A change inside the window is retained
+until its end. A watch opened within 3 seconds of an evaluation starts with that
+state, and gets any later change like the others. A watch whose client reads
+slowly skips the states in between and gets the newest one. Reads of Entorhinal and
 prefrontal happen outside write transactions. A change only in Entorhinal's
 membership or workspace names, or in prefrontal's agent names, appears on
 the next basal change or on reconnect, not through a separate registry watch.
@@ -818,9 +822,9 @@ frame. If the encoded snapshot exceeds 196,608 bytes, the frame is instead
 An initial read failure ends with the read's SDK Error frame. Later transient
 read failures retry after 5 seconds without emitting; a refusal ends with the
 read's own Error. Cancellation, route loss or module stop ends with an empty
-SDK StreamEnd, not a JSON end notice. At most eight overview watches are open
-across basal. A ninth receives `watch_limit_reached` with the plain message
-`basal already serves 8 overview watches; close one first`. Cancel or route
+SDK StreamEnd, not a JSON end notice. At most 32 overview watches are open
+across basal. One more receives `watch_limit_reached` with the plain message
+`basal already serves 32 overview watches; close one first`. Cancel or route
 close releases capacity immediately.
 
 ## flow.templates
