@@ -234,6 +234,9 @@ fn crash_child() {
         f.catalog.op("notes", "read").unwrap().kind,
         Some(OpKind::Query)
     );
+    if seam == "delivered" {
+        f.save_only_when_needed();
+    }
     f.standard();
     if seam == "queued" {
         for position in 0..8 {
@@ -259,6 +262,15 @@ fn crash_child() {
         assert_eq!(f.calls()[0].outcome, Outcome::Ok);
         std::process::exit(CRASH_EXIT);
     }
+    if seam == "delivered" {
+        // The program has the answer, which only memory holds. What it does
+        // next needs a write, and the process dies before that write.
+        assert_eq!(f.delivery().settlement, Settlement::Fulfilled);
+        assert_eq!(f.stored_calls()[0].outcome, Outcome::Pending);
+        *f.supervisor.0.before_save.lock().unwrap() =
+            Some(Arc::new(|| std::process::exit(CRASH_EXIT)));
+        f.issue(1, "read", json!({"query":"two"}));
+    }
     // If the crash hook does not terminate the subprocess, fail instead of
     // waiting forever.
     let _ = f.parent.recv_timeout(TIMEOUT);
@@ -271,7 +283,7 @@ fn restart_case(seam: &str, sends: usize, outcomes: &[&str]) {
         std::process::id(),
         NEXT.fetch_add(1, Ordering::SeqCst)
     ));
-    let provider = ProviderServer::new(matches!(seam, "answer" | "recorded"));
+    let provider = ProviderServer::new(matches!(seam, "answer" | "delivered" | "recorded"));
     let output = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", CHILD, "--nocapture"])
         .env("BASAL_RESTART_SEAM", seam)
@@ -386,6 +398,10 @@ fn crash_after_query_send_is_unknown_and_provider_sees_one_attempt() {
 #[test]
 fn crash_after_answer_before_record_is_unknown_without_resend() {
     restart_case("answer", 1, &["outcome_unknown"]);
+}
+#[test]
+fn crash_after_delivery_before_record_is_unknown_and_nothing_more_was_sent() {
+    restart_case("delivered", 1, &["outcome_unknown"]);
 }
 #[test]
 fn crash_after_queue_commit_cancels_only_the_unsent_call() {

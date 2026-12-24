@@ -16,6 +16,12 @@
 //! Calls held by a provider schedule bounded reads for their final replies.
 //! Calls awaiting a restarting provider use the same event wait with a bounded
 //! retry timer.
+//!
+//! Every commit waits for a full disk sync, and all programs and flows share
+//! the store's one writer. So the driver keeps what it learns in memory
+//! ([`Unsaved`]) and commits it together: before a call leaves, because a call
+//! may depend on any of it, at the end of the run, and otherwise after
+//! [`SAVE_INTERVAL`].
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
@@ -64,10 +70,12 @@ const MAX_SLEEP_MS: u64 = 10_000;
 const MAX_SLEEPS: u64 = 10_000;
 // The refusal message in `Driver::sleep` spells this limit out.
 const _: () = assert!(MAX_SLEEPS == 10_000);
-/// How often new console lines alone cause a write. Every write takes the
-/// store's one writer, which flows need too, so a program that logs in a loop
-/// must not make one per line. A crash loses at most the lines of this time.
-const CONSOLE_SAVE_INTERVAL: Duration = Duration::from_secs(1);
+/// How long an answer or a console line may wait in memory when nothing else
+/// causes a write. Every write takes the store's one writer, which flows need
+/// too, so a program that logs in a loop must not make one per line. A crash
+/// loses at most the lines of this time, and calls answered in it read as
+/// unknown.
+const SAVE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Everything that can wake a run's driver, in the order it happened.
 enum Event {
@@ -105,6 +113,9 @@ enum Event {
     /// any real time elapsing.
     ClockMoved,
     ScopeEnded(String),
+    /// Commit what waits in memory now, so a test can read it in the store.
+    #[cfg(test)]
+    Save(mpsc::SyncSender<()>),
 }
 
 /// Why a run is ended from outside its driver.
@@ -207,6 +218,13 @@ struct Shared {
     before_entry: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     before_record: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Called by a driver that has something to commit, before it opens the
+    /// transaction.
+    #[cfg(test)]
+    before_save: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Replaces [`SAVE_INTERVAL`], so a test can keep the timer from firing.
+    #[cfg(test)]
+    save_interval: Mutex<Option<Duration>>,
     #[cfg(test)]
     before_exit: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
@@ -321,6 +339,10 @@ impl Supervisor {
             #[cfg(test)]
             before_record: Mutex::new(None),
             #[cfg(test)]
+            before_save: Mutex::new(None),
+            #[cfg(test)]
+            save_interval: Mutex::new(None),
+            #[cfg(test)]
             before_exit: Mutex::new(None),
             #[cfg(test)]
             before_reader_exit: Mutex::new(None),
@@ -417,7 +439,12 @@ impl Supervisor {
             Ok(handle) => drivers.threads.push(handle),
             Err(error) => {
                 active.remove(&id);
-                store_end(&self.0, &id, &failed("worker_lost", error.to_string()))?;
+                store_end(
+                    &self.0,
+                    &id,
+                    &failed("worker_lost", error.to_string()),
+                    None,
+                )?;
                 drop(active);
                 drop(drivers);
                 release(&self.0, &id);
@@ -635,7 +662,7 @@ impl Supervisor {
             };
             terminal.output = run.output;
             terminal.warnings = run.warnings;
-            store_end(&self.0, id, &terminal)?;
+            store_end(&self.0, id, &terminal, None)?;
             ended = true;
         }
         // The stored end keeps `start` from running the program after all.
@@ -703,7 +730,7 @@ impl Supervisor {
             let mut terminal = restarted();
             terminal.output = run.output;
             terminal.warnings = run.warnings;
-            terminate(&self.0, &run.run_id, None, terminal)?;
+            terminate(&self.0, &run.run_id, None, terminal, None)?;
         }
         // A scope past its fixed expiry has already ended in core, so there is
         // nothing left to close. Skipping it also stops a scope whose close
@@ -739,6 +766,130 @@ struct Answer {
     /// Whether a refusal comes from the tool's own result rather than from
     /// sending the call.
     from_tool: bool,
+}
+
+/// What the driver knows about its run and the store doesn't yet.
+#[derive(Default)]
+struct Unsaved {
+    calls: Vec<UnsavedCall>,
+    /// Whether console output or warnings changed.
+    output: bool,
+    /// How many tool calls the program has made, if that changed.
+    count: Option<u64>,
+    /// The run's final person wait, once the run is ending.
+    person_wait_ms: Option<i64>,
+    /// When the oldest part came in.
+    since: Option<Instant>,
+}
+
+enum UnsavedCall {
+    /// A call that has a row and now an outcome.
+    Settled {
+        position: u64,
+        outcome: Outcome,
+        code: Option<String>,
+        /// When the outcome was known, which is before it is written.
+        at: i64,
+        /// Set for a call to a priced model tool: the part of its reply that
+        /// says what it cost, and the code to charge it by.
+        cost: Option<(Option<Value>, Option<String>)>,
+    },
+    /// A call that was never sent and has no row yet.
+    Unsent {
+        position: u64,
+        tool: String,
+        input_bytes: u64,
+        outcome: Outcome,
+        code: Option<String>,
+    },
+}
+
+impl Unsaved {
+    fn is_empty(&self) -> bool {
+        self.calls.is_empty()
+            && !self.output
+            && self.count.is_none()
+            && self.person_wait_ms.is_none()
+    }
+
+    /// Starts the clock of [`SAVE_INTERVAL`] unless it runs already.
+    fn touch(&mut self) {
+        self.since.get_or_insert_with(Instant::now);
+    }
+
+    fn call(&mut self, call: UnsavedCall) {
+        self.calls.push(call);
+        self.touch();
+    }
+
+    /// Writes all of it into `tx`. The store's own conditions stay a second
+    /// guard: an outcome never replaces a recorded one, and nothing is added
+    /// to a run that has ended.
+    fn write(&self, tx: &rusqlite::Transaction<'_>, run: &RunRecord) -> Result<()> {
+        let id = &run.run_id;
+        for call in &self.calls {
+            match call {
+                UnsavedCall::Settled {
+                    position,
+                    outcome,
+                    code,
+                    at,
+                    cost,
+                } => {
+                    if let Some((value, code)) = cost {
+                        crate::classify_cost::settle(
+                            tx,
+                            "program",
+                            id,
+                            *position,
+                            value.as_ref(),
+                            code.as_deref(),
+                        )?;
+                    }
+                    store::record_outcome(tx, id, *position, *outcome, code.as_deref(), *at)?;
+                }
+                UnsavedCall::Unsent {
+                    position,
+                    tool,
+                    input_bytes,
+                    outcome,
+                    code,
+                } => {
+                    let start = CallStart::Settled {
+                        outcome: *outcome,
+                        code: code.as_deref(),
+                    };
+                    store::insert_call(tx, id, *position, tool, *input_bytes, start)?;
+                }
+            }
+        }
+        if self.output {
+            tx.execute(
+                "UPDATE codemode_runs SET output = ?2, warnings = ?3 WHERE run_id = ?1 AND status = 'running'",
+                rusqlite::params![id, run.output, run.warnings],
+            )?;
+        }
+        if let Some(count) = self.count {
+            tx.execute(
+                "UPDATE codemode_runs SET tool_call_count=?2 WHERE run_id=?1 AND status='running'",
+                rusqlite::params![id, crate::store::sqlite_integer(count)?],
+            )?;
+        }
+        if let Some(person_wait_ms) = self.person_wait_ms {
+            // Entry is revoked, so a prepared intent with no entry is proven
+            // unsent. Recovery without the live fence remains conservative.
+            tx.execute(
+                "UPDATE codemode_calls SET intent_at=NULL, target_provider=NULL
+                 WHERE run_id=?1 AND outcome='pending' AND entered_at IS NULL AND intent_at IS NOT NULL",
+                [id],
+            )?;
+            tx.execute(
+                "UPDATE codemode_runs SET person_wait_ms=?2 WHERE run_id=?1 AND status='running'",
+                rusqlite::params![id, person_wait_ms],
+            )?;
+        }
+        Ok(())
+    }
 }
 
 struct ProviderWait {
@@ -821,9 +972,7 @@ struct Driver {
     stopping: bool,
     parent_owned_kill: bool,
     output_truncated: bool,
-    /// Whether `run.output` holds something the store doesn't have yet.
-    console_unsaved: bool,
-    console_saved_at: Option<Instant>,
+    unsaved: Unsaved,
     identity: Option<subc_protocol::BindIdentity>,
     scope_lost: bool,
 }
@@ -878,8 +1027,7 @@ impl Driver {
             stopping: false,
             parent_owned_kill: false,
             output_truncated: false,
-            console_unsaved: false,
-            console_saved_at: None,
+            unsaved: Unsaved::default(),
             identity: None,
             scope_lost: false,
         }
@@ -962,7 +1110,9 @@ impl Driver {
             if self.wall()? {
                 break;
             }
-            self.save_console(false)?;
+            if self.save_wait().is_some_and(|wait| wait.is_zero()) {
+                self.save()?;
+            }
             self.wake_sleepers()?;
             self.retry_providers(false)?;
             if self.stopping {
@@ -1005,6 +1155,14 @@ impl Driver {
                 ack,
             }) => {
                 self.late_answer(call, entry, intake)?;
+                // Once this result is acknowledged, the provider may discard it,
+                // so it must be on disk first.
+                self.save()?;
+                let _ = ack.send(());
+            }
+            #[cfg(test)]
+            Some(Event::Save(ack)) => {
+                self.save()?;
                 let _ = ack.send(());
             }
             Some(Event::CustodyChanged) => {}
@@ -1057,7 +1215,7 @@ impl Driver {
     /// Sleeps until an event, the applicable deadline (the injected wall
     /// deadline, or the person-wait budget while only people are awaited),
     /// the earliest program sleep or provider retry falling due, or the time
-    /// to store new console output. Separate intake
+    /// to store what waits in memory. Separate intake
     /// workers poll for final replies to calls already held by a provider.
     fn next_event(&mut self) -> Option<Event> {
         let deadline = if self.person_only() {
@@ -1088,8 +1246,8 @@ impl Driver {
         // zero-length receive returns at once without blocking on the events,
         // so the driver needs this floor to keep waiting either way.
         let wait = Duration::from_millis(remaining.max(1) as u64);
-        let wait = match self.console_wait() {
-            Some(console) => wait.min(console.max(Duration::from_millis(1))),
+        let wait = match self.save_wait() {
+            Some(save) => wait.min(save.max(Duration::from_millis(1))),
             None => wait,
         };
         #[cfg(test)]
@@ -1630,13 +1788,7 @@ impl Driver {
         if warnings.len() < 256 && self.run.warnings.len() < 65_536 {
             warnings.push(json!({"code":"reply_unreadable","message":format!("skipped malformed late entry: {}", diagnostic_text(message, 1024))}));
             self.run.warnings = serde_json::to_string(&warnings).unwrap();
-            self.shared.store.write(|tx| {
-                tx.execute(
-                    "UPDATE codemode_runs SET warnings=?2 WHERE run_id=?1 AND status='running'",
-                    rusqlite::params![self.run.run_id, self.run.warnings],
-                )?;
-                Ok(())
-            })?;
+            self.output_changed();
         }
         Ok(())
     }
@@ -1661,7 +1813,9 @@ impl Driver {
                 .custody
                 .remove(&tool.provider, &self.run.run_id, answer.call.position);
         }
-        let cost_value = answer
+        let priced = matches!(&answer.call.kind, CallKind::Tool { name }
+            if self.start.tools.get(name).is_some_and(|tool| tool.classify_cost));
+        let reported = answer
             .result
             .as_ref()
             .ok()
@@ -1669,57 +1823,28 @@ impl Driver {
             .map(|cost| json!({"cost_usd":cost}));
         let mapped = mapped
             .unwrap_or_else(|| map_tool_answer(answer.result, tool.as_ref(), answer.from_tool));
-        let cost_value = cost_value.or_else(|| {
-            mapped
-                .value
-                .as_ref()
-                .and_then(|value| serde_json::from_str::<Value>(value.as_str()).ok())
+        // The program gets the answer below, before it is on disk: it can act
+        // on it only through another call, and that call's start is never
+        // committed before this outcome. If basal dies in between, the call
+        // reads as unknown.
+        self.unsaved.call(UnsavedCall::Settled {
+            position: answer.call.position,
+            outcome: mapped.outcome,
+            code: mapped.code.clone(),
+            at: self.shared.clock.now_ms(),
+            cost: priced.then(|| cost_of(&mapped, reported)),
         });
-        // A provider refusal's spend marker lives in the detail layer that
-        // `deliver` adds later, so settle reads it from there rather than from
-        // a reply value that has none.
-        let cost_value = cost_value.or_else(|| {
-            mapped
-                .detail
-                .as_ref()
-                .map(|detail| json!({"detail": detail}))
-        });
-        let (cost_value, cost_code) = if mapped.unsent {
-            (None, Some("tool_unavailable"))
-        } else {
-            (cost_value, mapped.code.as_deref())
-        };
-        if self.shared.store.write(|tx| {
-            crate::classify_cost::settle(
-                tx,
-                "program",
-                &self.run.run_id,
-                answer.call.position,
-                cost_value.as_ref(),
-                cost_code,
-            )?;
-            store::record_outcome(
-                tx,
-                &self.run.run_id,
-                answer.call.position,
-                mapped.outcome,
-                mapped.code.as_deref(),
-                self.shared.clock.now_ms(),
-            )
-        })? {
-            if mapped.scope_loss {
-                self.scope_lost = true;
-                return self.end(interrupted(
-                    mapped.code.as_deref().unwrap(),
-                    &mapped.message,
-                ));
-            }
-            if self.wall()? {
-                return Ok(());
-            }
-            self.deliver(&answer.call, mapped)?;
+        if mapped.scope_loss {
+            self.scope_lost = true;
+            return self.end(interrupted(
+                mapped.code.as_deref().unwrap(),
+                &mapped.message,
+            ));
         }
-        Ok(())
+        if self.wall()? {
+            return Ok(());
+        }
+        self.deliver(&answer.call, mapped)
     }
 
     fn cancel(&mut self, ack: mpsc::SyncSender<Result<bool>>) -> Result<()> {
@@ -1890,10 +2015,7 @@ impl Driver {
                 if warnings.len() < 256 && self.run.warnings.len() < 65_536 {
                     warnings.push(json!({"code":"unhandled_rejection","message":message}));
                     self.run.warnings = serde_json::to_string(&warnings).unwrap();
-                    self.shared.store.write(|tx| {
-                        tx.execute("UPDATE codemode_runs SET warnings=?2 WHERE run_id=?1 AND status='running'",rusqlite::params![self.run.run_id,self.run.warnings])?;
-                        Ok(())
-                    })?;
+                    self.output_changed();
                 }
                 Ok(())
             }
@@ -1990,38 +2112,46 @@ impl Driver {
             warnings.push(json!({"code":"output_truncated", "message":"console output exceeded the byte limit"}));
             self.run.warnings = serde_json::to_string(&warnings).unwrap();
         }
-        self.console_unsaved = true;
-        self.save_console(false)
-    }
-
-    /// Stores new console output. Unless `now`, it leaves output that came
-    /// too soon after the last write for the driver's timer; see
-    /// [`CONSOLE_SAVE_INTERVAL`]. The end of the run stores all of it.
-    fn save_console(&mut self, now: bool) -> Result<()> {
-        let Some(wait) = self.console_wait() else {
-            return Ok(());
-        };
-        if !now && !wait.is_zero() {
-            return Ok(());
-        }
-        self.shared.store.write(|tx| {
-            tx.execute("UPDATE codemode_runs SET output = ?2, warnings = ?3 WHERE run_id = ?1 AND status = 'running'",
-                rusqlite::params![self.run.run_id, self.run.output, self.run.warnings])?;
-            Ok(())
-        })?;
-        self.console_unsaved = false;
-        self.console_saved_at = Some(Instant::now());
+        self.output_changed();
         Ok(())
     }
 
-    /// How long unsaved console output waits before it is stored, or nothing
-    /// when the store has all of it.
-    fn console_wait(&self) -> Option<Duration> {
-        self.console_unsaved.then(|| {
-            self.console_saved_at.map_or(Duration::ZERO, |at| {
-                CONSOLE_SAVE_INTERVAL.saturating_sub(at.elapsed())
-            })
-        })
+    fn output_changed(&mut self) {
+        self.unsaved.output = true;
+        self.unsaved.touch();
+    }
+
+    /// Commits what waits in memory, if anything does.
+    fn save(&mut self) -> Result<()> {
+        if self.unsaved.is_empty() {
+            return Ok(());
+        }
+        #[cfg(test)]
+        if let Some(hook) = self.shared.before_save.lock().unwrap().clone() {
+            hook();
+        }
+        self.shared
+            .store
+            .write(|tx| self.unsaved.write(tx, &self.run))?;
+        self.unsaved = Unsaved::default();
+        Ok(())
+    }
+
+    /// How long what waits in memory may stay there, or nothing when the store
+    /// has all of it.
+    fn save_wait(&self) -> Option<Duration> {
+        #[cfg(not(test))]
+        let interval = SAVE_INTERVAL;
+        #[cfg(test)]
+        let interval = self
+            .shared
+            .save_interval
+            .lock()
+            .unwrap()
+            .unwrap_or(SAVE_INTERVAL);
+        self.unsaved
+            .since
+            .map(|since| interval.saturating_sub(since.elapsed()))
     }
 
     fn call(&mut self, mut call: HostCall) -> Result<()> {
@@ -2034,18 +2164,19 @@ impl Driver {
                 "codemode accepts only tool calls",
             ));
         };
+        // A position names the call's row, which may be written only later, so
+        // a worker's bad one has to be found here.
+        crate::store::sqlite_integer(call.position)?;
+        if self.tool_numbers.contains_key(&call.position) {
+            return Err(CoreError::Invalid(format!(
+                "the worker used call position {} twice",
+                call.position
+            )));
+        }
         self.invocations += 1;
         self.tool_numbers.insert(call.position, self.invocations);
-        self.shared.store.write(|tx| {
-            tx.execute(
-                "UPDATE codemode_runs SET tool_call_count=?2 WHERE run_id=?1 AND status='running'",
-                rusqlite::params![
-                    self.run.run_id,
-                    crate::store::sqlite_integer(self.invocations)?
-                ],
-            )?;
-            Ok(())
-        })?;
+        self.unsaved.count = Some(self.invocations);
+        self.unsaved.touch();
         if self.invocations > self.start.limits.tool_calls {
             return self.end(exhausted(Budget::ToolCalls));
         }
@@ -2091,13 +2222,7 @@ impl Driver {
                 let mut mapped =
                     Mapped::rejected(Outcome::Refused, &refusal.code, &refusal.message);
                 mapped.detail = Some(json!({"module":dropped.module}));
-                self.insert(
-                    &call,
-                    CallStart::Settled {
-                        outcome: Outcome::Refused,
-                        code: Some(&refusal.code),
-                    },
-                )?;
+                self.never_sent(&call, &mapped);
                 return self.deliver(&call, mapped);
             }
             let mut mapped = Mapped::rejected(
@@ -2106,13 +2231,7 @@ impl Driver {
                 &dropped.message,
             );
             mapped.detail = Some(json!({"reason":dropped.reason,"module":dropped.module}));
-            self.insert(
-                &call,
-                CallStart::Settled {
-                    outcome: Outcome::ToolUnavailable,
-                    code: Some("tool_unavailable"),
-                },
-            )?;
+            self.never_sent(&call, &mapped);
             return self.deliver(&call, mapped);
         }
         let Some(tool) = self.start.tools.get(name) else {
@@ -2154,7 +2273,7 @@ impl Driver {
                     false,
                 );
             }
-            self.insert(&call, CallStart::Queued)?;
+            self.insert_queued(&call)?;
             self.queued_bytes += call.args.as_str().len();
             self.queue.push_back(call);
             Ok(())
@@ -2163,7 +2282,7 @@ impl Driver {
         }
     }
 
-    fn insert(&self, call: &HostCall, start: CallStart<'_>) -> Result<()> {
+    fn insert_queued(&self, call: &HostCall) -> Result<()> {
         let CallKind::Tool { name } = &call.kind else {
             unreachable!()
         };
@@ -2174,10 +2293,24 @@ impl Driver {
                 call.position,
                 name,
                 call.args.as_str().len() as u64,
-                start,
+                CallStart::Queued,
             )?;
             Ok(())
         })
+    }
+
+    /// Notes the outcome of a call that has no row and is never sent.
+    fn never_sent(&mut self, call: &HostCall, mapped: &Mapped) {
+        let CallKind::Tool { name } = &call.kind else {
+            unreachable!()
+        };
+        self.unsaved.call(UnsavedCall::Unsent {
+            position: call.position,
+            tool: name.clone(),
+            input_bytes: call.args.as_str().len() as u64,
+            outcome: mapped.outcome,
+            code: mapped.code.clone(),
+        });
     }
 
     fn refuse(
@@ -2188,27 +2321,27 @@ impl Driver {
         message: &str,
         row: bool,
     ) -> Result<()> {
+        let mapped = Mapped::rejected(outcome, code, message);
         if row {
-            self.insert(
-                &call,
-                CallStart::Settled {
-                    outcome,
-                    code: Some(code),
-                },
-            )?;
+            self.never_sent(&call, &mapped);
         }
-        self.deliver(&call, Mapped::rejected(outcome, code, message))
+        self.deliver(&call, mapped)
     }
 
     fn refuse_input(&mut self, call: HostCall, mapped: Mapped) -> Result<()> {
-        self.insert(
-            &call,
-            CallStart::Settled {
-                outcome: Outcome::Refused,
-                code: Some("invalid_input"),
-            },
-        )?;
+        self.never_sent(&call, &mapped);
         self.deliver(&call, mapped)
+    }
+
+    /// Notes the outcome of a queued call that is not sent after all.
+    fn settle_queued(&mut self, position: u64, mapped: &Mapped) {
+        self.unsaved.call(UnsavedCall::Settled {
+            position,
+            outcome: mapped.outcome,
+            code: mapped.code.clone(),
+            at: self.shared.clock.now_ms(),
+            cost: None,
+        });
     }
 
     fn unavailable(
@@ -2233,26 +2366,9 @@ impl Driver {
             "retryable": !removed,
         }));
         if queued {
-            if !self.shared.store.write(|tx| {
-                store::record_outcome(
-                    tx,
-                    &self.run.run_id,
-                    call.position,
-                    mapped.outcome,
-                    mapped.code.as_deref(),
-                    self.shared.clock.now_ms(),
-                )
-            })? {
-                return Ok(());
-            }
+            self.settle_queued(call.position, &mapped);
         } else {
-            self.insert(
-                &call,
-                CallStart::Settled {
-                    outcome: mapped.outcome,
-                    code: mapped.code.as_deref(),
-                },
-            )?;
+            self.never_sent(&call, &mapped);
         }
         self.deliver(&call, mapped)
     }
@@ -2298,9 +2414,9 @@ impl Driver {
         if self.wall()? {
             return Ok(());
         }
-        // What the program printed before this call is on record before the
-        // call can have an effect.
-        self.save_console(true)?;
+        // What the program printed or was told before this call is on record
+        // before the call can have an effect.
+        self.save()?;
         let CallKind::Tool { name } = &call.kind else {
             unreachable!()
         };
@@ -2339,7 +2455,7 @@ impl Driver {
         }
         if declaration.is_none() {
             if !queued {
-                self.insert(&call, CallStart::Queued)?;
+                self.insert_queued(&call)?;
             }
             let deadline_ms = provider_deadline
                 .unwrap_or_else(|| now.saturating_add(PROVIDER_HOLD_MS))
@@ -2373,24 +2489,13 @@ impl Driver {
             .provider_ready(&self.key(), &module, &op)
         {
             if queued {
-                self.shared.store.write(|tx| {
-                    store::record_outcome(
-                        tx,
-                        &self.run.run_id,
-                        call.position,
-                        Outcome::ToolUnavailable,
-                        Some("tool_unavailable"),
-                        self.shared.clock.now_ms(),
-                    )
-                })?;
-                return self.deliver(
-                    &call,
-                    Mapped::rejected(
-                        Outcome::ToolUnavailable,
-                        "tool_unavailable",
-                        error.message(),
-                    ),
+                let mapped = Mapped::rejected(
+                    Outcome::ToolUnavailable,
+                    "tool_unavailable",
+                    error.message(),
                 );
+                self.settle_queued(call.position, &mapped);
+                return self.deliver(&call, mapped);
             }
             return self.refuse(
                 call,
@@ -2404,7 +2509,7 @@ impl Driver {
             return Ok(());
         }
         if !queued {
-            self.insert(&call, CallStart::Queued)?;
+            self.insert_queued(&call)?;
         }
         if classify_cost {
             let prepared = self.shared.store.write(|tx| {
@@ -2422,16 +2527,7 @@ impl Driver {
             })?;
             if let Err(error) = prepared {
                 let mapped = map_answer(Err(error));
-                self.shared.store.write(|tx| {
-                    store::record_outcome(
-                        tx,
-                        &self.run.run_id,
-                        call.position,
-                        mapped.outcome,
-                        mapped.code.as_deref(),
-                        self.shared.clock.now_ms(),
-                    )
-                })?;
+                self.settle_queued(call.position, &mapped);
                 return self.deliver(&call, mapped);
             }
         }
@@ -2629,23 +2725,6 @@ impl Driver {
         self.stopping = true;
     }
 
-    fn save_accounting(&self) -> Result<()> {
-        self.shared.store.write(|tx| {
-            // Entry is revoked, so a prepared intent with no entry is proven
-            // unsent. Recovery without the live fence remains conservative.
-            tx.execute(
-                "UPDATE codemode_calls SET intent_at=NULL, target_provider=NULL
-                 WHERE run_id=?1 AND outcome='pending' AND entered_at IS NULL AND intent_at IS NOT NULL",
-                [&self.run.run_id],
-            )?;
-            tx.execute(
-                "UPDATE codemode_runs SET person_wait_ms=?2 WHERE run_id=?1 AND status='running'",
-                rusqlite::params![self.run.run_id, self.person_wait_ms],
-            )?;
-            Ok(())
-        })
-    }
-
     /// Ends the run because basal is stopping. The worker dies and the end is
     /// stored before anything is sent: the connection may be closing, and
     /// waiting for it would hold up the whole process. Core hears of the end
@@ -2660,10 +2739,16 @@ impl Driver {
         let mut terminal = self.completion.take().unwrap_or_else(restarted);
         terminal.output = self.run.output.clone();
         terminal.warnings = self.run.warnings.clone();
-        let accounting = self.save_accounting();
-        let ended = store_end(&self.shared, &self.run.run_id, &terminal);
+        self.unsaved.person_wait_ms = Some(self.person_wait_ms);
+        let ended = store_end(
+            &self.shared,
+            &self.run.run_id,
+            &terminal,
+            Some(&|tx| self.unsaved.write(tx, &self.run)),
+        );
+        self.unsaved = Unsaved::default();
         release(&self.shared, &self.run.run_id);
-        ended.and(accounting)
+        ended
     }
 
     /// Ends the run as `terminal` says, or as completed if the program had
@@ -2673,16 +2758,13 @@ impl Driver {
         self.revoke();
         if terminal.status == Status::BudgetExhausted(Budget::Wall) {
             for wait in self.provider_waits.values() {
-                self.shared.store.write(|tx| {
-                    store::record_outcome(
-                        tx,
-                        &self.run.run_id,
-                        wait.call.position,
-                        Outcome::ToolUnavailable,
-                        Some("tool_unavailable"),
-                        self.shared.clock.now_ms(),
-                    )
-                })?;
+                self.unsaved.call(UnsavedCall::Settled {
+                    position: wait.call.position,
+                    outcome: Outcome::ToolUnavailable,
+                    code: Some("tool_unavailable".into()),
+                    at: self.shared.clock.now_ms(),
+                    cost: None,
+                });
                 if let Some(error) = terminal.error.as_mut() {
                     let CallKind::Tool { name } = &wait.call.kind else {
                         unreachable!()
@@ -2700,15 +2782,19 @@ impl Driver {
         self.parent_owned_kill = true;
         terminal.output = self.run.output.clone();
         terminal.warnings = self.run.warnings.clone();
-        let accounting = self.save_accounting();
+        // Closing the scope can take long, so what is known goes to disk first.
+        self.unsaved.person_wait_ms = Some(self.person_wait_ms);
+        let saved = self.save();
         self.withdraw_held()?;
         let ended = terminate(
             &self.shared,
             &self.run.run_id,
             self.worker.as_deref_mut(),
             terminal,
+            Some(&|tx| self.unsaved.write(tx, &self.run)),
         );
-        ended.and(accounting)
+        self.unsaved = Unsaved::default();
+        ended.and(saved)
     }
 }
 
@@ -2764,6 +2850,7 @@ fn terminate(
     id: &str,
     worker: Option<&mut (dyn WorkerChannel + 'static)>,
     mut terminal: Terminal,
+    unsaved: Option<WriteUnsaved<'_>>,
 ) -> Result<()> {
     // The driver has stopped accepting calls and marked the worker kill as
     // parent-initiated. Cancel calls not yet sent, mark unanswered attempts as
@@ -2787,16 +2874,39 @@ fn terminate(
     shared
         .transport
         .configure_flow(&format!("codemode:{id}"), None);
-    store_end(shared, id, &terminal)
+    store_end(shared, id, &terminal, unsaved)
 }
 
-/// Stores the end of a run and tells everyone who waits for it. Sends
-/// nothing, so it is safe under a lock and while the connection closes.
-fn store_end(shared: &Shared, id: &str, terminal: &Terminal) -> Result<()> {
+/// Writes what a driver still holds in memory, see [`Unsaved::write`].
+type WriteUnsaved<'a> = &'a dyn Fn(&rusqlite::Transaction<'_>) -> Result<()>;
+
+/// Stores the end of a run, with what its driver still holds in memory, and
+/// tells everyone who waits for it. Sends nothing, so it is safe under a lock
+/// and while the connection closes.
+fn store_end(
+    shared: &Shared,
+    id: &str,
+    terminal: &Terminal,
+    unsaved: Option<WriteUnsaved<'_>>,
+) -> Result<()> {
     let at = shared.clock.now_ms();
-    shared
-        .store
-        .write(|tx| store::commit_terminal(tx, id, terminal, at))?;
+    let end = |unsaved: Option<WriteUnsaved<'_>>| {
+        shared.store.write(|tx| {
+            if let Some(write) = unsaved {
+                write(tx)?;
+            }
+            store::commit_terminal(tx, id, terminal, at)
+        })
+    };
+    if let Err(error) = end(unsaved) {
+        if unsaved.is_none() {
+            return Err(error);
+        }
+        // A run must end even if its last calls can't be recorded: it holds a
+        // slot, and those calls then read as unknown.
+        tracing::error!(run_id = %id, %error, "a program's last calls could not be recorded");
+        end(None)?;
+    }
     // Clone the hook out of its lock before calling it, so no other run waits
     // for this one's hook.
     let hook = shared.terminal_hook.lock().unwrap().clone();
@@ -3044,6 +3154,31 @@ fn invalid_input(
     mapped.detail =
         Some(json!({"tool":tool, "errors":errors, "properties":properties, "required":required}));
     mapped
+}
+
+/// The part of a priced call's answer that says what it cost, and the code to
+/// charge it by. `reported` is the cost at the top level of the reply.
+fn cost_of(mapped: &Mapped, reported: Option<Value>) -> (Option<Value>, Option<String>) {
+    if mapped.unsent {
+        return (None, Some("tool_unavailable".into()));
+    }
+    let value = reported
+        .or_else(|| {
+            mapped
+                .value
+                .as_ref()
+                .and_then(|value| serde_json::from_str::<Value>(value.as_str()).ok())
+        })
+        // A provider refusal's spend marker lives in the detail layer that
+        // `deliver` adds later, so settle reads it from there rather than from
+        // a reply value that has none.
+        .or_else(|| {
+            mapped
+                .detail
+                .as_ref()
+                .map(|detail| json!({"detail": detail}))
+        });
+    (value, mapped.code.clone())
 }
 
 struct Mapped {

@@ -723,8 +723,30 @@ impl Fixture {
     fn attempt(&self) -> Attempt {
         self.attempts.recv_timeout(TIMEOUT).unwrap()
     }
-    fn calls(&self) -> Vec<store::CallRecord> {
+    /// Makes a live driver commit what it holds in memory.
+    fn save(&self) {
+        let sender = self.supervisor.0.active.lock().unwrap().get("r").cloned();
+        if let Some(sender) = sender {
+            let (ack, saved) = mpsc::sync_channel(1);
+            if sender.send(Event::Save(ack)).is_ok() {
+                let saved = saved.recv_timeout(TIMEOUT);
+                assert_ne!(saved, Err(mpsc::RecvTimeoutError::Timeout), "no save");
+            }
+        }
+    }
+    /// Keeps the timer from writing during this test, so only the program's
+    /// own steps do.
+    fn save_only_when_needed(&self) {
+        *self.supervisor.0.save_interval.lock().unwrap() = Some(Duration::from_secs(3_600));
+    }
+    /// The run's calls as the store has them now.
+    fn stored_calls(&self) -> Vec<store::CallRecord> {
         self.host.store.read(|c| store::calls(c, "r")).unwrap()
+    }
+    /// The run's calls, with those the driver has not committed yet.
+    fn calls(&self) -> Vec<store::CallRecord> {
+        self.save();
+        self.stored_calls()
     }
     fn finish(&self, value: &str) {
         self.worker
@@ -2076,6 +2098,8 @@ fn lines_after_the_output_limit_are_never_written() {
     }
     f.issue(0, "unknown", json!({}));
     f.delivery();
+    f.save_only_when_needed();
+    f.save();
     let before = f.host.store.write_transactions_for_test();
     for _ in 0..200 {
         f.worker
@@ -2084,10 +2108,100 @@ fn lines_after_the_output_limit_are_never_written() {
             })
             .unwrap();
     }
-    // The refusal of an unknown tool takes two writes of its own.
+    f.save();
+    assert_eq!(f.host.store.write_transactions_for_test(), before);
     f.issue(1, "unknown", json!({}));
     f.delivery();
-    assert_eq!(f.host.store.write_transactions_for_test() - before, 2);
+    f.save();
+    assert_eq!(f.host.store.write_transactions_for_test() - before, 1);
+}
+
+#[test]
+fn an_answer_reaches_the_program_before_it_is_stored_and_is_stored_before_the_next_call() {
+    let f = Fixture::new();
+    f.save_only_when_needed();
+    f.standard();
+    f.issue(0, "read", json!(null));
+    f.attempt().reply.send(Ok(json!(1))).unwrap();
+    assert_eq!(f.delivery().settlement, Settlement::Fulfilled);
+    f.issue(1, "unknown", json!(null));
+    rejection(f.delivery(), "unknown", "refused", "unknown_tool");
+    f.worker
+        .send(WorkerMessage::Console {
+            line: "seen\n".into(),
+        })
+        .unwrap();
+    f.worker
+        .send(WorkerMessage::Warning {
+            message: "careful".into(),
+        })
+        .unwrap();
+    assert_eq!(f.stored_calls()[0].outcome, Outcome::Pending);
+    let before = f.supervisor.result("r").unwrap().unwrap();
+    assert_eq!(before["output"], "");
+    f.clock.advance(7);
+    f.issue(2, "read", json!(null));
+    let held = f.attempt();
+    // Call 2 has reached its provider, so all it may depend on is on disk.
+    let after = f.supervisor.result("r").unwrap().unwrap();
+    assert_eq!(after["calls"][0]["outcome"], "ok");
+    assert_eq!(
+        after["calls"][0]["duration_ms"], 0,
+        "a call ends when its answer comes, not when it is stored"
+    );
+    assert_eq!(after["calls"][1]["code"], "unknown_tool");
+    assert_eq!(after["output"], "seen\n");
+    assert_eq!(after["warnings"][0]["message"], "careful");
+    assert_eq!(after["call_count"], 3);
+    drop(held);
+}
+
+#[test]
+fn a_quiet_program_has_its_last_answer_stored() {
+    let f = Fixture::new();
+    f.standard();
+    f.issue(0, "read", json!(null));
+    f.attempt().reply.send(Ok(json!(1))).unwrap();
+    f.delivery();
+    let until = Instant::now() + TIMEOUT;
+    while f.stored_calls()[0].outcome != Outcome::Ok {
+        assert!(Instant::now() < until, "the answer was not stored");
+        thread::yield_now();
+    }
+}
+
+#[test]
+fn a_late_result_is_acknowledged_only_after_it_is_stored() {
+    let f = Fixture::new();
+    f.save_only_when_needed();
+    let (call, pull) = f.provider_held();
+    let reply = json!({"content":[{"type":"text","text":"done"}]});
+    pull.reply
+        .send(Ok(late_page(
+            "i1",
+            1,
+            vec![late_entry(&call.key, "e", reply)],
+        )))
+        .unwrap();
+    let ack = f.custody_attempt("late_results.ack");
+    assert_eq!(f.stored_calls()[0].outcome, Outcome::Ok);
+    ack.reply.send(Ok(json!({}))).unwrap();
+    assert_eq!(f.delivery().settlement, Settlement::Fulfilled);
+}
+
+#[test]
+fn a_worker_that_repeats_a_call_position_ends_the_run_and_keeps_the_first_answer() {
+    let f = Fixture::new();
+    f.save_only_when_needed();
+    f.standard();
+    f.issue(0, "read", json!(null));
+    f.attempt().reply.send(Ok(json!(1))).unwrap();
+    f.delivery();
+    f.issue(0, "read", json!(null));
+    assert_eq!(f.terminal()["error"]["code"], "engine_error");
+    assert_eq!(f.calls().len(), 1);
+    assert_eq!(f.calls()[0].outcome, Outcome::Ok);
+    assert!(f.attempts.try_recv().is_err());
 }
 
 #[test]
@@ -2886,10 +3000,12 @@ impl Fixture {
             .send(WorkerMessage::Console { line: line.into() })
             .unwrap();
         let until = Instant::now() + TIMEOUT;
-        while !self.supervisor.result("r").unwrap().unwrap()["output"]
-            .as_str()
-            .is_some_and(|output| output.ends_with(line))
-        {
+        while {
+            self.save();
+            !self.supervisor.result("r").unwrap().unwrap()["output"]
+                .as_str()
+                .is_some_and(|output| output.ends_with(line))
+        } {
             assert!(Instant::now() < until, "the console line was not stored");
             thread::yield_now();
         }
@@ -4160,12 +4276,14 @@ impl Fixture {
             .send(WorkerMessage::Console { line: line.clone() })
             .unwrap();
         let until = Instant::now() + TIMEOUT;
-        while !self.supervisor.result("r").unwrap().unwrap()["output"]
-            .as_str()
-            .unwrap()
-            .ends_with(&line)
-            || self.supervisor.0.unwritten.load(Ordering::SeqCst) != 0
-        {
+        while {
+            self.save();
+            !self.supervisor.result("r").unwrap().unwrap()["output"]
+                .as_str()
+                .unwrap()
+                .ends_with(&line)
+                || self.supervisor.0.unwritten.load(Ordering::SeqCst) != 0
+        } {
             assert!(Instant::now() < until, "{marker} was not stored");
             thread::yield_now();
         }
@@ -4430,7 +4548,7 @@ fn tool_entry_rechecks_wall_after_preparing_intent() {
         .unwrap();
     assert_eq!(*pending, 0, "the provider-entry decision did not finish");
     drop(pending);
-    let call = f.calls().remove(0);
+    let call = f.stored_calls().remove(0);
     resume.send(()).unwrap();
     assert_eq!(f.terminal()["status"], "budget_exhausted:wall");
     assert!(

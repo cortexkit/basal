@@ -46,6 +46,7 @@ fn input() -> Value {
 }
 
 fn spent(f: &Fixture) -> f64 {
+    f.save();
     f.host
         .store
         .read(|c| crate::classify_cost::spent(c, "program", "r"))
