@@ -3374,18 +3374,13 @@ fn a_program_started_while_basal_stops_is_interrupted() {
 }
 
 fn block_worker(f: &Fixture) {
-    let awaiting = f
+    let awaiting: Vec<_> = f
         .calls()
         .iter()
         .filter(|call| call.outcome == Outcome::Pending)
         .map(|call| call.position)
         .collect();
-    f.worker.send(WorkerMessage::Blocked { awaiting }).unwrap();
-    let deadline = Instant::now() + TIMEOUT;
-    while !f.supervisor.0.worker_blocked.load(Ordering::SeqCst) {
-        assert!(Instant::now() < deadline, "blocked frame was not processed");
-        thread::yield_now();
-    }
+    f.blocked(&awaiting);
 }
 
 fn save_core_scope(f: &Fixture) {
@@ -4716,12 +4711,19 @@ impl Fixture {
     }
 
     /// Reports that the program waits for `awaiting`, and for nothing else.
+    /// Returns when the driver knows it, because a tool's answer comes on
+    /// another way and could overtake the report.
     fn blocked(&self, awaiting: &[u64]) {
         self.worker
             .send(WorkerMessage::Blocked {
                 awaiting: awaiting.to_vec(),
             })
             .unwrap();
+        let deadline = Instant::now() + TIMEOUT;
+        while !self.supervisor.0.worker_blocked.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "blocked frame was not processed");
+            thread::yield_now();
+        }
     }
 
     fn only_the_programs_steps_write(&self) {
