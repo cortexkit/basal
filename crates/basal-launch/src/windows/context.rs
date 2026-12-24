@@ -1,6 +1,7 @@
 //! The start-up context a worker gets: a private desktop in a shared window
 //! station, a private TEMP directory, a minimal environment and a working directory.
 
+use super::leftovers::WORKER_TEMP;
 use super::native::{Result, check, groups, last, sid_string, token_buffer, wide};
 use super::profile::{Library, PackageSid};
 use std::ffi::c_void;
@@ -228,6 +229,8 @@ pub(crate) struct Context {
     pub(crate) environment: Vec<u16>,
     /// The private TEMP directory.
     pub(crate) temp: PathBuf,
+    /// Open for as long as the directory is in use (see [`WORKER_TEMP`]).
+    held: Option<std::fs::File>,
 }
 
 // The desktop and module handles may be closed from any thread.
@@ -241,6 +244,7 @@ impl Drop for Context {
                 (self.close_desktop)(self.desktop);
             }
         }
+        self.held.take();
         let _ = std::fs::remove_dir_all(&self.temp);
     }
 }
@@ -380,6 +384,7 @@ pub(crate) fn create(image: &Path, parent_token: HANDLE, package: &PackageSid) -
             cwd: Vec::new(),
             environment: Vec::new(),
             temp: PathBuf::new(),
+            held: None,
         };
         {
             let _switch = STATION_SWITCH
@@ -433,6 +438,7 @@ pub(crate) fn create(image: &Path, parent_token: HANDLE, package: &PackageSid) -
             ),
             "SetFileSecurityW(worker TEMP)",
         )?;
+        context.held = WORKER_TEMP.hold(&context.temp);
         context.environment = environment_block(&system_root()?, &temp_text);
         Ok(context)
     }
@@ -456,7 +462,7 @@ pub(crate) fn context_name() -> Result<String> {
         return Err(format!("BCryptGenRandom: NTSTATUS {status:#x}"));
     }
     let hex: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-    Ok(format!("cortexkit_basal_{hex}"))
+    Ok(format!("{}{hex}", WORKER_TEMP.prefix))
 }
 
 /// The long form of an existing path, without the `\\?\` prefix that
@@ -548,6 +554,12 @@ mod tests {
             })
             .collect();
         println!("concurrent worker contexts: {names:?}");
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        super::super::remove_leftovers(&std::env::temp_dir(), &WORKER_TEMP, later);
+        for context in &contexts {
+            assert!(context.held.is_some());
+            assert!(context.temp.is_dir(), "a directory in use was removed");
+        }
         assert!(!names[0].0.is_empty());
         assert_eq!(names[0].0, names[1].0, "one station per process");
         assert_ne!(names[0].1, names[1].1, "a private desktop per worker");

@@ -241,6 +241,24 @@ fn windows_private_isolation_is_fresh_exclusive_and_pinned() {
     );
 }
 
+#[test]
+fn windows_an_isolation_is_cleaned_up_only_once_its_process_is_gone() {
+    let tree = Tree::new();
+    let later = std::time::SystemTime::now() + Duration::from_secs(3600);
+    let clean = || basal_launch::remove_leftovers(&tree.0, &PRIVATE_FOLDER, later);
+    let live = Isolation::in_base(&tree.0).unwrap();
+    let mut killed = Isolation::in_base(&tree.0).unwrap();
+    assert_eq!(clean(), 0, "both are in use");
+    // What the system does when it ends the process: no destructor runs.
+    killed.config.take();
+    killed.pins.clear();
+    let directory = killed.directory.clone();
+    std::mem::forget(killed);
+    assert_eq!(clean(), 1);
+    assert!(!directory.exists());
+    assert!(live.directory.join("global.config").exists());
+}
+
 fn private_dacl(path: &Path) -> String {
     use windows_sys::Win32::Security::{
         Authorization::{
@@ -888,6 +906,36 @@ fn windows_external_diff_positive_control_and_builtin_suppression() {
     };
     super::super::run(&path, std::slice::from_ref(&path), &op).unwrap();
     assert!(!marker.exists(), "external diff ran through builtin diff");
+}
+
+#[test]
+fn windows_submodule_external_diff_positive_control_and_builtin_suppression() {
+    let tree = Tree::new();
+    let repo = repository(&tree);
+    let sub = repo.join("sub");
+    // A repository inside another one is recorded like a submodule.
+    let inner = Tree::new();
+    std::fs::rename(repository(&inner), &sub).unwrap();
+    let identity = ["-c", "user.name=Test", "-c", "user.email=test@example.test"];
+    for commit in ["HEAD~", "HEAD@{1}"] {
+        setup_git(&sub, &["checkout", "-q", "--detach", commit]);
+        setup_git(&repo, &["add", "sub"]);
+        setup_git(&repo, &[&identity[..], &["commit", "-qm", "sub"]].concat());
+    }
+    let (script, marker) = marker_script(&tree, "submodule-diff");
+    setup_git(&repo, &["config", "diff.submodule", "diff"]);
+    setup_git(&sub, &["config", "diff.external", &helper_value(&script)]);
+    let plain = ["diff", "--no-ext-diff", "HEAD~", "HEAD"];
+    positive_marker(&repo, &plain, &marker);
+    let path = repo.to_str().unwrap().to_owned();
+    let op = super::super::Op::Diff {
+        from: "HEAD~".into(),
+        to: "HEAD".into(),
+        path: None,
+    };
+    let diff = super::super::run(&path, std::slice::from_ref(&path), &op).unwrap();
+    assert!(diff.as_str().unwrap().contains("Subproject commit"));
+    assert!(!marker.exists(), "the submodule's diff program ran");
 }
 
 #[test]

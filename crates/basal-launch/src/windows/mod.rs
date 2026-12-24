@@ -5,6 +5,7 @@ mod deviation;
 mod error;
 mod job;
 mod launch;
+mod leftovers;
 mod native;
 mod plain;
 mod process;
@@ -21,6 +22,7 @@ pub use launch::{
     MITIGATION_PREFER_SYSTEM32_IMAGES, MITIGATION_PROHIBIT_DYNAMIC_CODE,
     MITIGATION_STRICT_HANDLE_CHECKS, MITIGATION_WIN32K_SYSTEM_CALL_DISABLE, launch,
 };
+pub use leftovers::{PrivateFolder, WORKER_TEMP, remove_leftovers};
 pub use plain::{PlainCommand, PlainStdio, spawn_plain};
 pub use process::{ConfinedProcess, KILL_EXIT_CODE, OwnedProcess};
 pub use profile::{

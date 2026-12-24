@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use basal_host::{
-    builtins::{TemplateRoot, resolved_path},
+    builtins::{TemplateRoot, expand_home, resolved_path_soon},
     project_folders::ProjectFolders,
     transport::WireError,
 };
@@ -142,7 +142,9 @@ pub(crate) fn narrow(
         let literal: Vec<PathBuf> = under
             .iter()
             .filter(|root| *root != PROJECTS)
-            .filter_map(|root| resolved_path(root))
+            // The spelling has to do if the drive doesn't answer. The access
+            // that follows resolves the root again.
+            .filter_map(|root| resolved_path_soon(root).unwrap_or_else(|| expand_home(root)))
             .collect();
         guard.under.retain(|folder| {
             literal.iter().any(|root| root == Path::new(folder)) || folders.still_has(folder)
@@ -165,14 +167,14 @@ pub(crate) fn lost_access(
     args: &serde_json::Value,
 ) -> Option<crate::authorize::Refusal> {
     let asked = args["path"].as_str().or_else(|| args["repo"].as_str())?;
-    let resolved = resolved_path(asked);
+    let resolved = resolved_path_soon(asked).flatten();
     lost.iter()
         .find(|guard| {
             // The spelling decides when the path no longer resolves at all.
             Path::new(asked).starts_with(&guard.root)
                 || resolved
                     .as_ref()
-                    .zip(resolved_path(&guard.root))
+                    .zip(resolved_path_soon(&guard.root).flatten())
                     .is_some_and(|(asked, root)| asked.starts_with(root))
         })
         .map(|guard| {

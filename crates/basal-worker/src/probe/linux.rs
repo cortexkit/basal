@@ -88,6 +88,8 @@ fn parse(args: &[String]) -> Result<Parsed, ()> {
                 "mmap-exec",
                 "mprotect-exec",
                 "mmap-shared",
+                "madvise-hugepage",
+                "madvise-random",
                 "io-uring",
                 "userfaultfd",
                 "panic",
@@ -227,7 +229,7 @@ fn attempt(call: &str, parsed: &Parsed) -> u8 {
             *dst = *src as _;
         }
     }
-    // Connect and send controls need a socket, and mprotect needs a writable page.
+    // Connect and send controls need a socket; mprotect and madvise need a writable page.
     // Do that setup before readiness so an unrelated setup death cannot count as denial.
     let fd = if ["connect", "udp-send", "unix-connect"].contains(&call) {
         let domain = if call == "unix-connect" {
@@ -249,7 +251,7 @@ fn attempt(call: &str, parsed: &Parsed) -> u8 {
     } else {
         -1
     };
-    let page = if call == "mprotect-exec" {
+    let page = if ["mprotect-exec", "madvise-hugepage", "madvise-random"].contains(&call) {
         let page = unsafe {
             libc::syscall(
                 libc::SYS_mmap,
@@ -283,6 +285,7 @@ fn attempt(call: &str, parsed: &Parsed) -> u8 {
         "process-vm-readv" => "process_vm_readv",
         "mmap-exec" | "mmap-shared" => "mmap",
         "mprotect-exec" => "mprotect",
+        "madvise-hugepage" | "madvise-random" => "madvise",
         "io-uring" => "io_uring_setup",
         other => other,
     };
@@ -435,6 +438,16 @@ fn attempt(call: &str, parsed: &Parsed) -> u8 {
                 page,
                 buffer.len(),
                 libc::PROT_READ | libc::PROT_EXEC,
+            ),
+            "madvise-hugepage" | "madvise-random" => libc::syscall(
+                libc::SYS_madvise,
+                page,
+                buffer.len(),
+                if call == "madvise-hugepage" {
+                    libc::MADV_HUGEPAGE
+                } else {
+                    libc::MADV_RANDOM
+                },
             ),
             "io-uring" => libc::syscall(libc::SYS_io_uring_setup, 1, ring_params.as_mut_ptr()),
             "userfaultfd" => {

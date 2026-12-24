@@ -156,6 +156,26 @@ production_probe!(production_mmap_shared_dies_with_sigsys, "mmap-shared");
 production_probe!(production_io_uring_dies_with_sigsys, "io-uring");
 production_probe!(production_userfaultfd_dies_with_sigsys, "userfaultfd");
 
+/// A refused advice is an error the caller can handle, never a death: a C library
+/// may start to give advice that the filter doesn't know yet.
+#[test]
+fn advice_is_admitted_or_refused_with_an_error_but_never_fatal() {
+    let fixture = Fixture::new();
+    let probe = |call: &str, extra: &[&str]| {
+        let out = fixture.probe(call, extra);
+        readiness(&out, call);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        result(&out)
+    };
+    // A kernel built without huge pages refuses this advice by itself.
+    assert_eq!(
+        probe("madvise-hugepage", &[]),
+        probe("madvise-hugepage", &["--no-sandbox"])
+    );
+    assert_eq!(probe("madvise-random", &["--no-sandbox"]).0, 0);
+    assert_eq!(probe("madvise-random", &[]), (-1, libc::EINVAL));
+}
+
 macro_rules! positive_control {
     ($name:ident, $call:literal) => {
         #[test]

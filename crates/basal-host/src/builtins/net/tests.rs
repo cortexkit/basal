@@ -621,6 +621,14 @@ fn redirect_headers_require_the_same_https_origin() {
 }
 
 #[test]
+fn a_lookup_has_time_for_a_second_name_server() {
+    // What Linux waits for the first server if `resolv.conf` sets nothing else.
+    let first_server = Duration::from_secs(5);
+    assert!(SystemResolver::default().timeout >= 2 * first_server);
+    assert!(SystemResolver::default().timeout < NetConfig::default().total_timeout);
+}
+
+#[test]
 fn dns_receives_the_fetch_deadline() {
     struct Resolver(Mutex<Option<Instant>>);
     use std::sync::Mutex;

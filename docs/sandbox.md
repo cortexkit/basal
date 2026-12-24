@@ -35,14 +35,19 @@ In order, before the first read:
    through exec, and other processes, its parent included, cannot ptrace it or
    read its memory through `/proc`.
 4. **Landlock.** An empty ruleset that restricts every filesystem, TCP and
-   scope right of the kernel's Landlock ABI. It is required by default; the
-   module runs workers without it only when the operator configures the
-   optional policy, and even then only when the kernel lacks Landlock.
+   scope right of the kernel's Landlock ABI. It is required: on a kernel
+   without Landlock no worker starts, and `flow.health` shows the worker's own
+   reason. `landlock-unavailable-enosys` means that the kernel is older than
+   5.13 or was built without Landlock, and `landlock-unavailable-eopnotsupp`
+   that Landlock was left out at boot (the `lsm=` boot parameter).
 5. **Descriptors are closed again** after Landlock, so the ruleset's own
    descriptor cannot survive.
 6. **seccomp.** A fixed allowlist of system calls, with argument checks,
    installed on all threads. Any other call, or an admitted call with a refused
    argument, kills the whole process with SIGSYS. The handler cannot catch it.
+   The one exception is `madvise`: advice other than releasing pages or asking
+   for huge pages fails with an error, because the C library's allocator gives
+   such hints by itself and may start to give new ones.
 
 **seccomp is the Linux boundary.** Landlock is a second layer, and no system
 call is admitted because Landlock would stop it. Landlock alone leaves gaps:
@@ -51,7 +56,7 @@ traffic, netlink sockets, or connecting to path-based Unix sockets. The
 seccomp allowlist kills all of those at their entry system call.
 
 The module accepts a Linux worker only if its `Welcome` reports seccomp
-installed and, under the default policy, a Landlock ruleset at the highest ABI
+installed and a Landlock ruleset at the highest ABI
 both the kernel and the worker support. It counts workers killed by SIGSYS in
 `flow.health`, under `worker_confinement`, so a filter violation is visible to
 the operator rather than looking like an ordinary crash.
@@ -63,7 +68,8 @@ The allowlist and its review are in
 with native traces of the release worker. In short, the worker can:
 
 - read stdin and write stdout and stderr, the descriptors it was started with;
-- allocate, resize and release private, non-executable memory;
+- allocate, resize and release private, non-executable memory, and ask the
+  kernel to back it with huge pages;
 - read the realtime, monotonic and own-thread CPU clocks, and sleep;
 - read random bytes from the kernel;
 - wait on and wake private futexes, handle its own signals, and signal itself
@@ -114,7 +120,7 @@ published yet.
 | Second layer | Landlock | none | startup token, mitigation and handle attestation |
 | Threads | blocked by seccomp | not blocked | allowed inside the worker |
 | Ptrace and memory reads | blocked by non-dumpable | blocked by the hardened runtime | worker cannot open another process for query or memory reads |
-| Privacy grants | not applicable | launched detached from the module's privacy grants | no capabilities; environment cleared except SystemRoot |
+| Privacy grants | not applicable | launched detached from the module's privacy grants | no capabilities; environment holds only seven variables that basal sets |
 | Health counter | SIGSYS deaths | none | `fatal_status_deaths` for invalid-handle and access-violation exits |
 | Host fs mounts and links | mounts traversed; in-root links allowed | mounts traversed; in-root links allowed | mounts and in-root links not traversed; every reparse point refused, including stat |
 | Strict-handle misuse | not applicable | not applicable | fatal `0xc0000008`, not a returned error |
@@ -158,8 +164,11 @@ Less Privileged AppContainer (LPAC) primary token for the fixed profile
 `cortexkit.basal.worker`, zero capabilities, no privileges, NULL-only
 restricting SIDs, and every access group deny-only. The primary is Low at birth
 so the loader can initialize. A matching Low impersonation token on the initial
-thread is used only during startup. The environment is cleared except
-`SystemRoot`; an explicit handle list passes only the three stdio pipes.
+thread is used only during startup. Nothing of the user's environment is passed
+on: the worker gets `SYSTEMROOT`, `windir`, `SYSTEMDRIVE` and `PATH` with the
+system's own folders, and `TEMP`, `TMP` and `LOCALAPPDATA`, which name a private
+folder that it can't write to. An explicit handle list passes only the three
+stdio pipes.
 
 Before resume, the parent checks the actual suspended primary and initial
 thread tokens, the owned job's limits and the child's membership in that job.

@@ -40,17 +40,17 @@ use std::os::unix::ffi::OsStrExt;
 #[cfg(all(unix, not(target_os = "linux")))]
 use std::os::unix::fs::OpenOptionsExt;
 #[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::path::Component;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
-#[cfg(unix)]
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-#[cfg(unix)]
 use serde_json::{Value, json};
 
 #[cfg(unix)]
 use super::expand_home;
+use super::limit::{HELPERS, Place, Step, short_limit};
 use super::{Denial, codes};
 
 #[cfg(target_os = "linux")]
@@ -61,9 +61,10 @@ pub use linux::{
 
 pub mod windows;
 #[cfg(windows)]
+use windows::remove_temp_step;
+#[cfg(windows)]
 pub use windows::{
-    Target, list, open_checked, read, remove_legacy_temps, remove_temp, resolve, stat, write,
-    write_call,
+    Target, list, open_checked, read, remove_legacy_temps, resolve, stat, write_step,
 };
 
 /// `fs.read`'s default cap.
@@ -501,11 +502,22 @@ fn scan_dir(fd: RawFd, mut visit: impl FnMut(OsString, u8) -> bool) -> std::io::
         unsafe { libc::close(dup) };
         return Err(e);
     }
-    loop {
-        // SAFETY: `dir` is the open stream from fdopendir above.
-        let entry = unsafe { libc::readdir(dir) };
+    let scanned = loop {
+        // readdir answers null at the end and also when reading fails, and only
+        // then sets errno. A part of a directory must not pass for all of it.
+        // SAFETY: errno belongs to this thread; `dir` is the open stream from
+        // fdopendir above.
+        let entry = unsafe {
+            *errno() = 0;
+            next_entry(dir)
+        };
         if entry.is_null() {
-            break;
+            let e = std::io::Error::last_os_error();
+            break if e.raw_os_error() == Some(0) {
+                Ok(())
+            } else {
+                Err(e)
+            };
         }
         // SAFETY: readdir returned a valid entry whose name is
         // NUL-terminated; both are read before the next readdir call.
@@ -520,13 +532,72 @@ fn scan_dir(fd: RawFd, mut visit: impl FnMut(OsString, u8) -> bool) -> std::io::
             continue;
         }
         if !visit(name, d_type) {
-            break;
+            break Ok(());
         }
-    }
+    };
     // SAFETY: `dir` is open and is closed exactly once, here; closing it
     // also closes `dup`.
     unsafe { libc::closedir(dir) };
-    Ok(())
+    scanned
+}
+
+#[cfg(all(unix, test))]
+use failing_directory::next_entry;
+#[cfg(all(unix, not(test)))]
+use libc::readdir as next_entry;
+
+#[cfg(target_os = "linux")]
+use libc::__errno_location as errno;
+#[cfg(all(unix, not(target_os = "linux")))]
+use libc::__error as errno;
+
+#[cfg(all(unix, test))]
+mod failing_directory {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// How many entries this thread still reads before reading fails.
+        static BEFORE_FAILURE: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    /// `readdir`, or its failure.
+    pub(super) unsafe fn next_entry(dir: *mut libc::DIR) -> *mut libc::dirent {
+        let left = BEFORE_FAILURE.get();
+        BEFORE_FAILURE.set(left.map(|n| n.saturating_sub(1)));
+        // SAFETY: errno belongs to this thread, and the caller passes an open
+        // stream.
+        unsafe {
+            if left == Some(0) {
+                *errno() = libc::EIO;
+                return std::ptr::null_mut();
+            }
+            libc::readdir(dir)
+        }
+    }
+
+    #[test]
+    fn a_listing_that_fails_part_way_is_refused_and_not_shortened() {
+        let dir = std::env::temp_dir().join(format!(
+            "basal-fs-listing-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a", "b", "c", "d"] {
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+        let path = dir.to_str().unwrap().to_owned();
+        let roots = [path.clone()];
+        // `.`, `..` and at least one name come before the failure.
+        BEFORE_FAILURE.set(Some(4));
+        let partial = list(&path, &roots);
+        BEFORE_FAILURE.set(None);
+        let whole = list(&path, &roots);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(partial.unwrap_err().code, codes::IO);
+        assert_eq!(whole.unwrap().as_array().unwrap().len(), 4);
+    }
 }
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -672,15 +743,39 @@ pub(super) fn check_write_size(bytes: usize) -> Result<(), Denial> {
     }
 }
 
-/// `fs.write` outside a journaled call, under a key of its own.
-#[cfg(unix)]
-pub fn write(path: &str, roots: &[String], text: &str) -> Result<Value, Denial> {
-    let key = format!(
+/// The key of a write outside a journaled call.
+pub(super) fn local_key() -> String {
+    format!(
         "local-{}-{}",
         std::process::id(),
         TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
-    );
-    write_call(path, roots, text, &key, None)
+    )
+}
+
+/// What `fs.write` answers.
+pub(super) fn written(bytes: usize) -> Value {
+    json!({ "bytes": bytes })
+}
+
+/// `fs.write` outside a journaled call, under a key of its own.
+pub fn write(path: &str, roots: &[String], text: &str) -> Result<Value, Denial> {
+    write_call(path, roots, text, &local_key(), None)
+}
+
+/// [`write_step`] for a caller that waits until the write ends.
+pub fn write_call(
+    path: &str,
+    roots: &[String],
+    text: &str,
+    call_key: &str,
+    ledger: Option<&dyn TempLedger>,
+) -> Result<Value, Denial> {
+    write_step(path, roots, text, call_key, ledger, &Step::default())
+}
+
+/// The refusal of work whose caller left.
+fn given_up() -> Denial {
+    Denial::new(codes::TIMEOUT, "the caller stopped waiting")
 }
 
 /// Resolves `path` for a write and opens its parent directory, checked
@@ -740,6 +835,89 @@ fn create_temp(dir: RawFd, name: &OsStr, c: &CString, mode: libc::mode_t) -> std
     }
 }
 
+/// Gives a new file the permissions `mode` of the one it replaces. The process's
+/// umask may have taken some away when the file was created.
+#[cfg(unix)]
+fn keep_permissions(file: &File, mode: libc::mode_t) -> std::io::Result<()> {
+    let wanted = libc::c_uint::from(mode);
+    if file.metadata()?.permissions().mode() & 0o777 == wanted {
+        return Ok(());
+    }
+    where_supported(file.set_permissions(std::fs::Permissions::from_mode(wanted)))
+}
+
+/// `set`, but not a failure if the file system just doesn't keep Unix permissions,
+/// as on FAT drives and some network shares. The file then stays as it was
+/// created, which never gives anyone more access than `mode` does.
+#[cfg(unix)]
+fn where_supported(set: std::io::Result<()>) -> std::io::Result<()> {
+    match set.as_ref().err().and_then(std::io::Error::raw_os_error) {
+        Some(libc::EPERM | libc::ENOTSUP | libc::EINVAL) => Ok(()),
+        _ => set,
+    }
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn only_a_file_system_without_permissions_may_refuse_to_set_them() {
+    let failed = |code| Err(std::io::Error::from_raw_os_error(code));
+    for unsupported in [libc::EPERM, libc::ENOTSUP, libc::EINVAL] {
+        assert!(where_supported(failed(unsupported)).is_ok());
+    }
+    for real in [libc::EIO, libc::EROFS, libc::EACCES] {
+        let error = where_supported(failed(real)).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(real));
+    }
+    assert!(where_supported(Ok(())).is_ok());
+}
+
+/// Makes the contents of `file` durable. On macOS, `sync_all` asks the drive itself
+/// to write out its cache (`F_FULLFSYNC`), which network shares refuse. There, a
+/// plain `fsync` is all the system offers.
+#[cfg(unix)]
+fn sync_contents(file: &File) -> std::io::Result<()> {
+    let synced = file.sync_all();
+    if cfg!(target_os = "macos") {
+        or_plain_fsync(synced, || {
+            // SAFETY: the descriptor is open for as long as `file` is borrowed.
+            match unsafe { libc::fsync(file.as_raw_fd()) } {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        })
+    } else {
+        synced
+    }
+}
+
+/// `fsync` instead of `synced` if that failed only because the file system doesn't
+/// know the request.
+#[cfg(unix)]
+fn or_plain_fsync(
+    synced: std::io::Result<()>,
+    fsync: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    match synced.as_ref().err().and_then(std::io::Error::raw_os_error) {
+        Some(libc::ENOTSUP | libc::EINVAL) => fsync(),
+        _ => synced,
+    }
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn only_an_unknown_full_sync_falls_back_to_a_plain_one() {
+    let failed = |code| Err(std::io::Error::from_raw_os_error(code));
+    for unknown in [libc::ENOTSUP, libc::EINVAL] {
+        assert!(or_plain_fsync(failed(unknown), || Ok(())).is_ok());
+        // The plain one can fail too, and then the write must.
+        let error = or_plain_fsync(failed(unknown), || failed(libc::ENOSPC)).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+    }
+    let error = or_plain_fsync(failed(libc::EIO), || panic!("a real failure")).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::EIO));
+    assert!(or_plain_fsync(Ok(()), || panic!("already synced")).is_ok());
+}
+
 /// `fs.write`: replaces the whole file with `text`, atomically. The text
 /// goes to a new temporary file in the same directory, which is flushed to
 /// disk and then renamed over the target, so a reader sees the old file or
@@ -750,13 +928,17 @@ fn create_temp(dir: RawFd, name: &OsStr, c: &CString, mode: libc::mode_t) -> std
 /// `ledger`, the file is recorded there before it is created and the record
 /// is cleared only once the file is gone and that is durable, so however
 /// the call ends, crash included, a file it left behind is on record.
+///
+/// The rename is the write's [`Step`]: it doesn't happen once the caller has
+/// stopped waiting.
 #[cfg(unix)]
-pub fn write_call(
+pub fn write_step(
     path: &str,
     roots: &[String],
     text: &str,
     call_key: &str,
     ledger: Option<&dyn TempLedger>,
+    step: &Step,
 ) -> Result<Value, Denial> {
     // Public callers may bypass the argument parser, so enforce the shared
     // write limit here as well as before authorization.
@@ -764,7 +946,7 @@ pub fn write_call(
     let temp_name = temp_name(call_key)?;
     let (parent, name, dir) = open_write_parent(path, roots)?;
     let dirfd = dir.as_raw_fd();
-    let mode = match stat_at(dirfd, &name)? {
+    let replaced = match stat_at(dirfd, &name)? {
         Some(st) if st.st_mode & libc::S_IFMT == libc::S_IFLNK => {
             return Err(Denial::denied(format!(
                 "{} is a symlink; fs.write does not replace symlinks",
@@ -778,8 +960,8 @@ pub fn write_call(
             )));
         }
         // Preserve access permissions, never privilege bits on a new inode.
-        Some(st) => replacement_mode(st.st_mode),
-        None => 0o644,
+        Some(st) => Some(replacement_mode(st.st_mode)),
+        None => None,
     };
     let temp = c_name(&temp_name)?;
     let target = c_name(&name)?;
@@ -811,15 +993,22 @@ pub fn write_call(
     };
     // On a failed create the record stays: a file an earlier send left
     // under this name may still be there, and cleanup checks for it.
-    let mut file = create_temp(dirfd, &temp_name, &temp, mode)
+    let mut file = create_temp(dirfd, &temp_name, &temp, replaced.unwrap_or(0o644))
         .map_err(|e| io_denial(&parent.join(&temp_name), &e))?;
     if let Some(ledger) = ledger {
         ledger.created(&lease);
     }
-    let written = file
-        .write_all(text.as_bytes())
-        .and_then(|()| file.sync_all());
+    let written = replaced
+        .map_or(Ok(()), |mode| keep_permissions(&file, mode))
+        .and_then(|()| file.write_all(text.as_bytes()))
+        .and_then(|()| sync_contents(&file));
     drop(file);
+    if written.is_ok() && !step.begin() {
+        if unlink_regular(dirfd, &temp_name).is_ok() {
+            clear(hold);
+        }
+        return Err(given_up());
+    }
     let renamed = written.and_then(|()| {
         // SAFETY: both names are NUL-terminated and relative to the same
         // verified directory descriptor.
@@ -838,13 +1027,14 @@ pub fn write_call(
         }
         return Err(io_denial(&parent.join(&name), &e));
     }
+    step.done();
     // Make the rename itself durable; a failure here leaves the new file
     // in place, so it is not an error. The record is cleared only after
     // this: until the rename is on disk, a power loss could bring the
     // temporary name back.
     let _ = dir.sync_all();
     clear(hold);
-    Ok(json!({ "bytes": text.len() }))
+    Ok(self::written(text.len()))
 }
 
 /// What [`remove_temp`] did with a recorded temporary file.
@@ -863,14 +1053,34 @@ pub enum TempRemoval {
 
 /// Removes the temporary file `lease` records, only if it is still a
 /// regular file with exactly the recorded name, in exactly the recorded
-/// directory, inside one of the lease's roots. The directory is reached the
-/// way [`write_call`] reached it (beneath the root with `openat2` on Linux,
-/// checked with `F_GETPATH` on macOS), the name is examined without
-/// following a symlink, and nothing else is ever removed. Removing a file
-/// that is already gone is not an error, so this may run any number of
-/// times. `Err` is a failure that may pass: keep the record and try again.
-#[cfg(unix)]
+/// directory, inside one of the lease's roots. If the system doesn't answer soon,
+/// it gives up and the file stays for the next try: the caller holds up new
+/// writes and other upkeep meanwhile.
 pub fn remove_temp(lease: &TempLease) -> Result<TempRemoval, Denial> {
+    let place = Place::new(&lease.dir.to_string_lossy(), &lease.roots);
+    if !HELPERS.answers(&place) {
+        return Err(place.late(""));
+    }
+    let lease = lease.clone();
+    let job = HELPERS.start(&place, move |step| remove_temp_step(&lease, step))?;
+    HELPERS
+        .wait(&job, &place, short_limit())
+        .unwrap_or_else(|| {
+            // A later write of the same call uses the same name, so a removal
+            // that comes back late must leave the file alone.
+            job.step.cancel();
+            Err(place.late(""))
+        })
+}
+
+/// [`remove_temp`]'s work. The directory is reached the way [`write_step`]
+/// reached it (beneath the root with `openat2` on Linux, checked with
+/// `F_GETPATH` on macOS), the name is examined without following a symlink,
+/// and nothing else is ever removed. Removing a file that is already gone is
+/// not an error, so this may run any number of times. `Err` is a failure that
+/// may pass: keep the record and try again.
+#[cfg(unix)]
+fn remove_temp_step(lease: &TempLease, step: &Step) -> Result<TempRemoval, Denial> {
     if !is_temp_name(&lease.temp) && !is_legacy_temp_name(&lease.temp) {
         return Ok(TempRemoval::Refused(Denial::invalid(
             "the record does not name a temporary file",
@@ -894,6 +1104,9 @@ pub fn remove_temp(lease: &TempLease) -> Result<TempRemoval, Denial> {
             joined.display(),
             parent.join(&name).display()
         ))));
+    }
+    if !step.begin() {
+        return Err(given_up());
     }
     Ok(match unlink_regular(dir.as_raw_fd(), &lease.temp)? {
         Unlinked::Removed => TempRemoval::Removed,
@@ -1157,6 +1370,16 @@ mod linux {
         walk(dir, path, directory)
     }
 
+    /// The refusal for a path that was found inside its root and then couldn't be
+    /// opened. The system's reason is given, except for the errors that mean that
+    /// the path isn't there any more: it may lie outside the root by now.
+    fn unopened(path: &Path, e: &std::io::Error) -> Denial {
+        match e.raw_os_error() {
+            None | Some(libc::ENOENT | libc::ENOTDIR | libc::EXDEV | libc::ELOOP) => outside(path),
+            Some(_) => io_denial(path, e),
+        }
+    }
+
     fn acquire_root(
         resolved: &ResolvedPath,
         roots: &[String],
@@ -1167,7 +1390,7 @@ mod linux {
             return Err(outside(&resolved.path));
         }
         let file = open_path(libc::AT_FDCWD, &root.path, root.directory, capability)
-            .map_err(|_| outside(&resolved.path))?;
+            .map_err(|e| unopened(&resolved.path, &e))?;
         root.identity.check(&file, &resolved.path)?;
         Ok(file)
     }
@@ -1204,7 +1427,7 @@ mod linux {
             root
         } else {
             open_path(root.as_raw_fd(), parent, true, capability)
-                .map_err(|_| outside(&resolved.path))?
+                .map_err(|e| unopened(&resolved.path, &e))?
         };
         let name = relative
             .file_name()
@@ -1216,7 +1439,7 @@ mod linux {
                     resolved.display()
                 ))
             } else {
-                outside(&resolved.path)
+                unopened(&resolved.path, &e)
             }
         })
     }
@@ -1237,14 +1460,14 @@ mod linux {
                 return Ok(root);
             }
             open_path(root.as_raw_fd(), relative, true, capability)
-                .map_err(|_| outside(&parent.path))
+                .map_err(|e| unopened(&parent.path, &e))
         } else {
             // Acquiring the parent grants no authority over its other names.
             if parent.path.join(name) != parent.root.path {
                 return Err(outside(&parent.path));
             }
             let dir = open_path(libc::AT_FDCWD, &parent.path, true, capability)
-                .map_err(|_| outside(&parent.path))?;
+                .map_err(|e| unopened(&parent.path, &e))?;
             parent
                 .root
                 .parent_identity
