@@ -280,16 +280,11 @@ fn load_with(
         manifest,
         code_hash: identity.code_hash,
         fingerprint: state.fingerprint.clone(),
-        state: history.as_ref().map_or_else(
-            || {
-                if history_lost {
-                    RunState::NeedsReconcile
-                } else {
-                    state.lifecycle
-                }
-            },
-            |h| h.state,
-        ),
+        state: match &history {
+            Some(history) => history.state,
+            None if history_lost => RunState::NeedsReconcile,
+            None => state.lifecycle,
+        },
         owner: (history.is_none() && active).then(|| owner.into()),
         generation: state.generation,
         readiness: state.readiness,
