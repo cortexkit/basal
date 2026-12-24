@@ -1,0 +1,89 @@
+{
+  "card_facts": {
+    "@example/ticket-triage": {
+      "basal_id": "example--ticket-triage",
+      "code_hash": "cd2564131a1ade645be465a11472c12493af25950a2132e735e1f9baa7cf4456",
+      "update": {
+        "clears_values": false,
+        "growth": [
+          {
+            "item": "global",
+            "kind": "audience_wider"
+          },
+          {
+            "item": "mock.get",
+            "kind": "delegate_added"
+          },
+          {
+            "item": "mock.echo",
+            "kind": "op_added"
+          },
+          {
+            "item": "mock.get",
+            "kind": "op_model_spend"
+          },
+          {
+            "item": "model_cost_usd",
+            "kind": "op_model_spend"
+          },
+          {
+            "item": "mock.get",
+            "kind": "op_mutate"
+          }
+        ],
+        "wider": true
+      },
+      "version": 2
+    }
+  },
+  "card_section": "Flow update\nUpdate “Ticket triage” to version 2?\nAudience: every Fonso in every workspace (global); only with your explicit approval\nCan act as each Fonso in the audience for: mock get\nActs for at most: 64 Fonsos per run\nPackage: example--ticket-triage\nVersion: 2\nModel spend: up to $0.25 per run\nRuns as: nothing runs until you turn it on for a Fonso\nWhat it does: Classify tickets and route follow-ups.\nWhat changed: Classify tickets with a model and let the flow act for its audience.\nUpdates version 1, installed on your computers\nCan call: + mock: echo",
+  "flows": [
+    {
+      "flow": {
+        "can_change": [],
+        "can_read": [],
+        "explanation": "Classify tickets and route follow-ups.",
+        "extra": [
+          {
+            "label": "Model spend",
+            "value": "up to $0.25 per run"
+          },
+          {
+            "label": "Runs as",
+            "value": "Every Fonso in every workspace (global); at most 64 Fonsos per run"
+          },
+          {
+            "label": "Can call",
+            "value": "mock: echo; mock: get"
+          }
+        ],
+        "purpose": "Classify tickets and route follow-ups.",
+        "runs": "Every minute",
+        "source": {
+          "bytes": 12,
+          "language": "javascript",
+          "member": "src/main.js",
+          "sha256": "4ad2292cb6c5c2d31325739acfa4452421493ab7819e55fbaef0c55ac99bab33"
+        },
+        "title": "Ticket triage",
+        "update": {
+          "changes": "Classify tickets with a model and let the flow act for its audience.",
+          "from_version": 1,
+          "rows": [
+            {
+              "after": "mock: echo",
+              "before": null,
+              "change": "added",
+              "label": "Can call"
+            }
+          ]
+        },
+        "warnings": []
+      },
+      "name": "@example/ticket-triage",
+      "status": "added",
+      "version": "2.0.0"
+    }
+  ],
+  "ok": true
+}

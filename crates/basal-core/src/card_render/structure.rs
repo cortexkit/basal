@@ -101,7 +101,7 @@ pub(super) struct FlowCardFacts {
 }
 
 const ROW_LABEL_MAX_BYTES: usize = 64;
-const ROW_TEXT_MAX_BYTES: usize = 1200;
+pub(super) const ROW_TEXT_MAX_BYTES: usize = 1200;
 const WARNING_MAX_BYTES: usize = 300;
 const COMPARISON_AGAINST_MAX_BYTES: usize = 120;
 const MAX_ROWS: usize = 24;
@@ -138,6 +138,20 @@ pub(super) fn catalog_module<'a>(catalog: &'a [Value], module: &str) -> Option<&
                 .is_some_and(|id| canonical_module(id) == canonical_module(module))
         })
     })
+}
+
+pub(super) fn catalog_event<'a>(
+    catalog: &'a [Value],
+    module: &str,
+    event: &Event,
+) -> Option<&'a Value> {
+    catalog_module(catalog, module)?["events"]
+        .as_array()?
+        .iter()
+        .find(|declaration| {
+            declaration["name"].as_str() == Some(&event.name)
+                && declaration["version"].as_i64() == Some(event.version)
+        })
 }
 
 fn canonical_module(id: &str) -> &str {
@@ -288,15 +302,7 @@ impl FlowCardFacts {
                 version: event["version"].as_i64().unwrap_or_default(),
             };
             for module in facts.module_choices(manifest, &event.module) {
-                let declared = catalog_module(catalog, &module)
-                    .and_then(|entry| entry["events"].as_array())
-                    .is_some_and(|events| {
-                        events.iter().any(|declaration| {
-                            declaration["name"].as_str() == Some(&event.name)
-                                && declaration["version"].as_i64() == Some(event.version)
-                        })
-                    });
-                if !declared {
+                if catalog_event(catalog, &module, &event).is_none() {
                     facts.missing_events.insert(Event {
                         module,
                         ..event.clone()
@@ -464,9 +470,9 @@ enum Scalar {
 }
 
 impl Scalar {
-    fn words(&self) -> Vec<String> {
+    fn words(&self, facts: &FlowCardFacts, catalog: &[Value]) -> Vec<String> {
         match self {
-            Self::Runs(runs) => words::runs(runs),
+            Self::Runs(runs) => words::runs(runs, facts, catalog, None),
             Self::Modules(modules) => modules.iter().cloned().collect(),
         }
     }
@@ -596,7 +602,7 @@ impl FlowCardFacts {
     }
 }
 
-fn clean(text: &str, newline: bool) -> String {
+pub(super) fn clean(text: &str, newline: bool) -> String {
     text.chars()
         .map(|c| {
             if c.is_control() && !(newline && c == '\n') {
@@ -669,6 +675,8 @@ fn compare(
 ) -> Vec<ComparisonRow> {
     let before_words = |member: &Member| member.words(prior, catalog);
     let after_words = |member: &Member| member.words(current, catalog);
+    let before_scalar = |scalar: &Scalar| scalar.words(prior, catalog);
+    let after_scalar = |scalar: &Scalar| scalar.words(current, catalog);
     let prior = prior.content();
     let current = current.content();
     let keys: BTreeSet<_> = prior.keys().chain(current.keys()).collect();
@@ -679,15 +687,15 @@ fn compare(
                 rows.push(row(
                     key,
                     "changed",
-                    Some(before.words()),
-                    Some(after.words()),
+                    Some(before_scalar(before)),
+                    Some(after_scalar(after)),
                 ));
             }
             (None, Some(Content::Scalar(after))) => {
-                rows.push(row(key, "added", None, Some(after.words())))
+                rows.push(row(key, "added", None, Some(after_scalar(after))))
             }
             (Some(Content::Scalar(before)), None) => {
-                rows.push(row(key, "removed", Some(before.words()), None))
+                rows.push(row(key, "removed", Some(before_scalar(before)), None))
             }
             (None, Some(Content::Set(after))) => rows.push(row(
                 key,
@@ -795,7 +803,7 @@ pub(super) fn attach(
             .into_iter()
             .filter_map(|(key, content)| {
                 let items = match content {
-                    Content::Scalar(value) => value.words(),
+                    Content::Scalar(value) => value.words(&facts, catalog),
                     Content::Set(items) => items
                         .iter()
                         .flat_map(|member| member.words(&facts, catalog))

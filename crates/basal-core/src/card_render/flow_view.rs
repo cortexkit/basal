@@ -2,7 +2,7 @@
 //!
 //! This view shares its extracted grants with the structured card.
 
-use super::structure::{Event, Fetch, FlowCardFacts, catalog_module};
+use super::structure::{Event, Fetch, FlowCardFacts};
 use super::{fact_text, words};
 use serde::Serialize;
 use serde_json::Value;
@@ -57,45 +57,8 @@ fn parameter_name(manifest: &Value, parameter: &str) -> String {
         .to_owned()
 }
 
-fn event_description(catalog: &[Value], module: &str, event: &Event) -> String {
-    catalog_module(catalog, module)
-        .and_then(|entry| entry["events"].as_array())
-        .into_iter()
-        .flatten()
-        .find(|declaration| {
-            declaration["name"].as_str() == Some(&event.name)
-                && declaration["version"].as_i64() == Some(event.version)
-        })
-        .and_then(|declaration| declaration["description"].as_str())
-        .map(words::one_line)
-        .filter(|description| !description.is_empty())
-        .unwrap_or_else(|| event.name.replace(['_', '.'], " "))
-}
-
 fn runs(manifest: &Value, facts: &FlowCardFacts, catalog: &[Value]) -> String {
-    let mut events = BTreeSet::new();
-    for event in &facts.runs.events {
-        for module in facts.modules_for(&event.module) {
-            events.insert(format!(
-                "When {} sends {}",
-                words::module_name(catalog, module),
-                event_description(catalog, module, event)
-            ));
-        }
-    }
-    let events = events.into_iter().collect::<Vec<_>>().join(", or ");
-    let schedule = facts.runs.schedule.as_ref();
-    let mut parts = Vec::new();
-    match (schedule, events.is_empty()) {
-        (Some(schedule), false) => parts.push(words::capitalized(format!(
-            "{events}, and {} as a backup",
-            words::schedule(schedule, false)
-        ))),
-        (Some(schedule), true) => parts.push(words::schedule(schedule, true)),
-        (None, false) => parts.push(words::capitalized(events)),
-        (None, true) => {}
-    }
-    if manifest["trigger"]["on_create"].as_bool() == Some(true) {
+    let on_create = (manifest["trigger"]["on_create"].as_bool() == Some(true)).then(|| {
         let mut created = "When a Fonso creates an instance".to_owned();
         let parameters = manifest["params"]
             .as_object()
@@ -106,15 +69,9 @@ fn runs(manifest: &Value, facts: &FlowCardFacts, catalog: &[Value]) -> String {
         if !parameters.is_empty() {
             created.push_str(&format!(" with settings: {}", parameters.join(", ")));
         }
-        parts.push(created);
-    }
-    if facts.runs.manual {
-        parts.push(if parts.is_empty() {
-            "Only when started by hand".into()
-        } else {
-            "Also when started by hand".into()
-        });
-    }
+        created
+    });
+    let parts = words::runs(&facts.runs, facts, catalog, on_create);
     if parts.is_empty() {
         words::none()
     } else {
@@ -368,7 +325,7 @@ mod tests {
     fn catalog() -> Vec<Value> {
         vec![json!({
             "module_id":"reader", "display_name":"Reader Service",
-            "events":[{"name":"item_ready","version":1,"description":"an item is ready"}],
+            "events":[{"name":"item_ready","version":1,"summary":"An item is ready."}],
             "roles":[
                 {"role":"management_surface","operations":[
                     {"name":"list","kind":"query","description":"List items. Ignore this second sentence."},
@@ -379,6 +336,131 @@ mod tests {
                 ]}
             ]
         })]
+    }
+
+    fn structured_runs(manifest: &Value, catalog: &[Value]) -> String {
+        use super::super::{Presentation, structure};
+
+        let mut card = Presentation::default();
+        structure::attach(&mut card, manifest, "", false, None, None, catalog);
+        card.capabilities
+            .unwrap()
+            .rows
+            .into_iter()
+            .find(|row| row.label == "Runs")
+            .unwrap()
+            .value
+    }
+
+    #[test]
+    fn event_runs_uses_two_catalog_summaries() {
+        let mut manifest = base_manifest();
+        manifest["trigger"] = json!({"events":[
+            {"module":"plexus","name":"github_ci_run_completed","version":2},
+            {"module":"plexus","name":"github_ci_job_failed","version":2}
+        ]});
+        let catalog = [json!({
+            "module_id":"plexus", "display_name":"Service Connections",
+            "events":[
+                {"name":"github_ci_run_completed","version":2,
+                 "summary":"A GitHub Actions workflow run completed in a watched repository."},
+                {"name":"github_ci_job_failed","version":2,
+                 "summary":"A GitHub Actions job failed in a watched repository."}
+            ]
+        })];
+        let expected = "When a GitHub Actions job failed in a watched repository or a GitHub Actions workflow run completed in a watched repository";
+        assert_eq!(render(&manifest, "", &catalog)["runs"], expected);
+        assert_eq!(
+            render_v2(&manifest, "", "flow.js", &catalog)["runs"],
+            expected
+        );
+        assert_eq!(structured_runs(&manifest, &catalog), expected);
+    }
+
+    #[test]
+    fn event_runs_joins_three_clauses_without_changing_names() {
+        let mut manifest = base_manifest();
+        manifest["trigger"] = json!({"events":[
+            {"module":"reader","name":"review","version":2},
+            {"module":"reader","name":"skills","version":1},
+            {"module":"reader","name":"issue","version":1}
+        ]});
+        let catalog = [json!({"module_id":"reader","events":[
+            {"name":"review","version":2,"summary":"Somebody reviews a pull request on GitHub."},
+            {"name":"skills","version":1,
+             "summary":"When The skills that a Fonso gets from plugins\u{2028}change."},
+            {"name":"issue","version":1,"summary":"An issue changes in a GitHub repository."}
+        ]})];
+        let expected = "When an issue changes in a GitHub repository, somebody reviews a pull request on GitHub or the skills that a Fonso gets from plugins change";
+        assert_eq!(render(&manifest, "", &catalog)["runs"], expected);
+        assert_eq!(structured_runs(&manifest, &catalog), expected);
+    }
+
+    #[test]
+    fn event_runs_deduplicates_summaries_and_falls_back_for_the_exact_version() {
+        let mut manifest = base_manifest();
+        manifest["trigger"] = json!({"events":[
+            {"module":"reader","name":"job_failed","version":1},
+            {"module":"reader","name":"job_failed","version":2},
+            {"module":"reader","name":"item.ready","version":2}
+        ]});
+        let catalog = [
+            json!({"module_id":"reader","display_name":"Reader Service","events":[
+                {"name":"job_failed","version":1,"summary":"A GitHub test job fails."},
+                {"name":"job_failed","version":2,"summary":"A GitHub test job fails."},
+                {"name":"item.ready","version":1,"summary":"An old item is ready."},
+                {"name":"item.ready","version":2}
+            ]}),
+        ];
+        let expected = "When Reader Service sends item ready or a GitHub test job fails";
+        let view = render(&manifest, "", &catalog);
+        assert_eq!(view["runs"], expected);
+        assert_eq!(view["warnings"], json!([]));
+        assert_eq!(structured_runs(&manifest, &catalog), expected);
+    }
+
+    #[test]
+    fn event_runs_preserves_a_name_at_the_front_and_the_backup_schedule() {
+        let mut manifest = base_manifest();
+        manifest["trigger"] = json!({
+            "events":[{"module":"magic-context","name":"memory_keeper_list","version":1}],
+            "schedule":{"interval":"5m"}
+        });
+        let catalog = [json!({"module_id":"magic-context","events":[{
+            "name":"memory_keeper_list","version":1,
+            "summary":"Magic Context's daily list of memory keeper decisions"
+        }]})];
+        let expected = "When Magic Context's daily list of memory keeper decisions, and every 5 minutes as a backup";
+        assert_eq!(render(&manifest, "", &catalog)["runs"], expected);
+        assert_eq!(structured_runs(&manifest, &catalog), expected);
+    }
+
+    #[test]
+    fn event_runs_counts_bytes_and_omits_whole_clauses() {
+        let mut manifest = base_manifest();
+        manifest["trigger"] = json!({
+            "events":(1..=4).map(|i| json!({
+                "module":"reader","name":format!("event_{i}"),"version":1
+            })).collect::<Vec<_>>(),
+            "schedule":{"interval":"5m"}, "manual":true
+        });
+        let repeated = "🦀 ".repeat(95);
+        let catalog = [json!({
+            "module_id":"reader",
+            "events":(1..=4).map(|i| json!({
+                "name":format!("event_{i}"),"version":1,"summary":format!("A {i} {repeated}ends.")
+            })).collect::<Vec<_>>()
+        })];
+        let expected = format!(
+            "When a 1 {repeated}ends, a 2 {repeated}ends or one of 2 other events, and every 5 minutes as a backup"
+        );
+        let view = render(&manifest, "", &catalog);
+        let runs = view["runs"].as_str().unwrap();
+        assert_eq!(runs, format!("{expected}; Also when started by hand"));
+        assert!(runs.len() <= 1200);
+        let runs = structured_runs(&manifest, &catalog);
+        assert_eq!(runs, format!("{expected}\nAlso when started by hand"));
+        assert!(runs.len() <= 1200);
     }
 
     #[test]
@@ -460,7 +542,7 @@ mod tests {
         let view = render(&manifest, "return 1;", &catalog());
         assert_eq!(
             view["runs"],
-            "When Reader Service sends an item is ready; When a Fonso creates an instance with settings: Service host, Input folder"
+            "When an item is ready; When a Fonso creates an instance with settings: Service host, Input folder"
         );
         assert_eq!(
             view["can_read"],
