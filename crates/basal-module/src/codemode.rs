@@ -81,6 +81,18 @@ impl LateCalls {
         self.published
             .retain(|_, at| now_ms.saturating_sub(*at) < PUBLISHED_MEMORY_MS);
     }
+
+    fn owes(&self, id: &str) -> bool {
+        self.held.values().any(|run| run == id)
+    }
+
+    fn records_of(&self, id: &str) -> Vec<CallRecord> {
+        self.held
+            .iter()
+            .filter(|(_, run)| run.as_str() == id)
+            .map(|(record, _)| record.clone())
+            .collect()
+    }
 }
 
 type Admissions = Mutex<BTreeMap<String, Arc<Mutex<()>>>>;
@@ -169,18 +181,17 @@ impl Codemode {
         supervisor.on_terminal(Arc::new(move |id, result| {
             live_sessions.lock().unwrap().finished(id);
             terminal_changes.signal();
-            if let Some(store) = weak_store.upgrade() {
+            // A caller that still waits gets this result as its reply. One that
+            // was already told "still running" gets it through the late-result
+            // feed, which is written here. A caller that is told so only after
+            // this check writes the feed entry itself.
+            if let Some(store) = weak_store.upgrade()
+                && serial.lock().unwrap().owes(id)
+            {
+                let reply = Settled::new(id, result);
                 let mut late = serial.lock().unwrap();
-                // An inline wait either claims this result or records a held
-                // answer and publishes it. Only the latter owes a feed entry.
-                let records: Vec<_> = late
-                    .held
-                    .iter()
-                    .filter(|(_, run)| run.as_str() == id)
-                    .map(|(record, _)| record.clone())
-                    .collect();
-                for record in records {
-                    publish_result(&store, id, &result, Some(&record))
+                for record in late.records_of(id) {
+                    publish_result(&store, id, &reply, Some(&record))
                         .map_err(|e| CoreError::Invalid(e.message))?;
                     late.mark_published(record, clock.now_ms());
                 }
@@ -369,33 +380,32 @@ impl Codemode {
         timeout: Duration,
     ) -> Result<Option<Value>, ErrorBody> {
         let id = &invocation.id;
-        let result = self.supervisor.wait(id, timeout).map_err(storage)?;
-        let mut late = self.late_lock.lock().unwrap();
-        let result = match result {
-            Some(result) => Some(render(id, result)),
-            None => {
-                if let Some(record) = &invocation.record
-                    && !late.published.contains_key(record)
-                    && !late.held.contains_key(record)
-                {
-                    self.store
-                        .write(|tx| {
-                            // Record the held decision before running() can return
-                            // it. A concurrent inline reply does not cancel the late
-                            // result owed to this caller.
-                            tx.execute(
-                                "UPDATE codemode_tool_calls SET published=0 WHERE carrier=?1 AND call_key=?2 AND published=1",
-                                rusqlite::params![record.carrier, record.key],
-                            )?;
-                            Ok(())
-                        })
-                        .map_err(storage)?;
-                    late.held.insert(record.clone(), id.clone());
-                }
-                None
+        let result = self
+            .supervisor
+            .wait(id, timeout)
+            .map_err(storage)?
+            .map(|result| render(id, result));
+        if result.is_none()
+            && let Some(record) = &invocation.record
+        {
+            let mut late = self.late_lock.lock().unwrap();
+            if !late.published.contains_key(record) && !late.held.contains_key(record) {
+                self.store
+                    .write(|tx| {
+                        // Record the held decision before running() can return
+                        // it. A concurrent inline reply does not cancel the late
+                        // result owed to this caller.
+                        tx.execute(
+                            "UPDATE codemode_tool_calls SET published=0 WHERE carrier=?1 AND call_key=?2 AND published=1",
+                            rusqlite::params![record.carrier, record.key],
+                        )?;
+                        Ok(())
+                    })
+                    .map_err(storage)?;
+                late.held.insert(record.clone(), id.clone());
             }
-        };
-        self.publish_held(&mut late)?;
+        }
+        self.publish()?;
         Ok(result)
     }
 
@@ -543,25 +553,37 @@ impl Codemode {
         }).map_err(storage)
     }
 
+    /// Publishes every held call whose program has ended. Replies are laid out
+    /// before the lock is taken: every caller's wait and late read needs it.
     fn publish(&self) -> Result<(), ErrorBody> {
-        let mut late = self.late_lock.lock().unwrap();
-        self.publish_held(&mut late)
-    }
-
-    fn publish_held(&self, late: &mut LateCalls) -> Result<(), ErrorBody> {
-        for (record, id) in late.held.clone() {
-            if let Some(result) = self.supervisor.result(&id).map_err(storage)?
-                && result["status"] != "running"
-            {
-                publish_result(&self.store, &id, &result, Some(&record))?;
+        let owed: BTreeSet<String> = {
+            let late = self.late_lock.lock().unwrap();
+            late.held.values().cloned().collect()
+        };
+        for id in owed {
+            let Some(reply) = self.settled(&id)? else {
+                continue;
+            };
+            let mut late = self.late_lock.lock().unwrap();
+            for record in late.records_of(&id) {
+                publish_result(&self.store, &id, &reply, Some(&record))?;
                 late.mark_published(record, self.clock.now_ms());
             }
         }
         Ok(())
     }
 
+    /// The reply of a program that has ended, or nothing while it runs.
+    fn settled(&self, id: &str) -> Result<Option<Settled>, ErrorBody> {
+        Ok(self
+            .supervisor
+            .result(id)
+            .map_err(storage)?
+            .filter(|result| result["status"] != "running")
+            .map(|result| Settled::new(id, result)))
+    }
+
     fn publish_recovered(&self) -> Result<(), ErrorBody> {
-        let _records = self.late_lock.lock().unwrap();
         // A published=0 row left by a stopped process may have answered held,
         // so recovery must publish every terminal one. Rows marked inline by
         // this build are published=1 and do not appear here.
@@ -576,10 +598,9 @@ impl Codemode {
             })
             .map_err(storage)?;
         for id in ids {
-            if let Some(result) = self.supervisor.result(&id).map_err(storage)?
-                && result["status"] != "running"
-            {
-                publish_result(&self.store, &id, &result, None)?;
+            if let Some(reply) = self.settled(&id)? {
+                let _records = self.late_lock.lock().unwrap();
+                publish_result(&self.store, &id, &reply, None)?;
             }
         }
         maintain_late(&self.store, &self.clock)
@@ -595,9 +616,9 @@ impl Codemode {
         let custodian = crate::tool::principal(&context.principal)?;
         let request: late_results::LateResultsRequest = serde_json::from_value(arguments)
             .map_err(|e| crate::tool::invalid("arguments", e.to_string()))?;
+        self.publish()?;
         {
-            let mut late = self.late_lock.lock().unwrap();
-            self.publish_held(&mut late)?;
+            let _records = self.late_lock.lock().unwrap();
             maintain_late(&self.store, &self.clock)?;
         }
         let head = self.head(&custodian)?;
@@ -1067,8 +1088,12 @@ fn render(id: &str, mut result: Value) -> Value {
         let code = if let Some(budget) = code.strip_prefix("budget_exhausted:") {
             result["budget"] = budget.into();
             "budget_exhausted".to_owned()
-        } else {
+        } else if valid_error_code(&code) {
             code
+        } else {
+            // Providers choose their codes freely, but this member has a
+            // grammar. structuredContent.error.code keeps the provider's own.
+            "provider_error".to_owned()
         };
         reply = reply.with_error(code);
     }
@@ -1077,6 +1102,12 @@ fn render(id: &str, mut result: Value) -> Value {
     };
     reply.structured_content = Some(fields);
     checked(&reply)
+}
+
+/// Whether the contract accepts `code` as a reply's `errorCode`.
+fn valid_error_code(code: &str) -> bool {
+    use cortexkit_role_tool_provider::result::{ContentPart, ToolResult, validate};
+    validate(&ToolResult::new(vec![ContentPart::text("")]).with_error(code)).is_ok()
 }
 
 /// What the person is asked to do, by the provider's held reason.
@@ -1260,7 +1291,7 @@ fn omit_fields(fields: &mut serde_json::Map<String, Value>) {
         // Keep outcome, identity, error code and budget accounting intact. A
         // successful run may have made writes; size must never turn it into an
         // error that encourages the caller to retry those writes.
-        let (key, bytes) = fields
+        let Some((key, bytes)) = fields
             .iter()
             .filter(|(key, _)| {
                 !matches!(
@@ -1287,7 +1318,9 @@ fn omit_fields(fields: &mut serde_json::Map<String, Value>) {
                     .filter(|(key, _)| !omitted.contains(key)),
             )
             .max_by_key(|(_, bytes)| *bytes)
-            .expect("oversized results have a reducible field");
+        else {
+            return;
+        };
         let marker = json!({"omitted":true,"original_bytes":bytes});
         if let Some(member) = key.strip_prefix("error.") {
             fields.get_mut("error").unwrap()[member] = marker;
@@ -1298,20 +1331,56 @@ fn omit_fields(fields: &mut serde_json::Map<String, Value>) {
     }
 }
 
+/// The reply as sent. One that breaks the contract is replaced by a short error
+/// that doesn't claim the program failed: a panic here would take down every
+/// caller's reply, and at startup the module.
 fn checked(reply: &cortexkit_role_tool_provider::result::ToolResult) -> Value {
     use cortexkit_role_tool_provider::result::{
         MAX_MODEL_VISIBLE_LINES, model_visible_bytes, model_visible_lines, validate,
     };
-    debug_assert!(model_visible_bytes(reply) <= MAX_MODEL_VISIBLE_BYTES);
-    debug_assert!(model_visible_lines(reply) <= MAX_MODEL_VISIBLE_LINES);
-    validate(reply).expect("bounded codemode tool-result/v1 result");
-    serde_json::to_value(reply).expect("JSON result")
+    let problem = match validate(reply) {
+        Err(problem) => problem.to_string(),
+        Ok(())
+            if model_visible_bytes(reply) > MAX_MODEL_VISIBLE_BYTES
+                || model_visible_lines(reply) > MAX_MODEL_VISIBLE_LINES =>
+        {
+            "content: over the model-visible limit".into()
+        }
+        Ok(()) => return serde_json::to_value(reply).expect("JSON result"),
+    };
+    tracing::error!(%problem, "a codemode reply broke the tool-result contract");
+    json!({
+        "content":[{"type":"text","text":"Basal could not build a valid reply for this program. Its tool calls may have run, so look at what they did before repeating it."}],
+        "isError":true,
+        "errorCode":"engine_error",
+    })
+}
+
+/// The final reply of a program that has ended, with the outcome that its
+/// late-result notice names.
+struct Settled {
+    reply: Value,
+    outcome: String,
+}
+
+impl Settled {
+    fn new(id: &str, result: Value) -> Self {
+        let finished = result["status"] == "completed" || cut_return(&result);
+        let reply = render(id, result);
+        let outcome = match reply["isError"].as_bool() {
+            Some(true) => reply["errorCode"].as_str().unwrap_or("unknown"),
+            _ if finished => "ok",
+            _ => "unknown",
+        }
+        .to_owned();
+        Self { reply, outcome }
+    }
 }
 
 fn publish_result(
     store: &Store,
     id: &str,
-    result: &Value,
+    Settled { reply, outcome }: &Settled,
     record: Option<&CallRecord>,
 ) -> Result<(), ErrorBody> {
     let records = store.read(|conn| {
@@ -1340,16 +1409,6 @@ fn publish_result(
             })
             .map_err(storage)?;
         let event_id = run_id(&carrier, &format!("{key}:{id}:terminal"));
-        let rendered = render(id, result.clone());
-        let outcome = match rendered["isError"].as_bool() {
-            Some(true) => rendered["errorCode"]
-                .as_str()
-                .filter(|code| !code.is_empty())
-                .unwrap_or("unknown"),
-            _ if result["status"] == "completed" || cut_return(result) => "ok",
-            _ => "unknown",
-        }
-        .to_owned();
         let entry = late_results::LateEntry::new(
             late_results::kinds::RESULT,
             &scope.owner,
@@ -1360,12 +1419,12 @@ fn publish_result(
             event_id.clone(),
             settled_at.max(0) as u64,
         )
-        .with_result(rendered);
+        .with_result(reply.clone());
         store.write(|tx| {
             let inserted = tx.execute("INSERT OR IGNORE INTO codemode_late_results(custodian,entry,event_id,settled_at) VALUES (?1,?2,?3,?4)",
                 rusqlite::params![custodian,serde_json::to_string(&entry).unwrap(),event_id,settled_at])?;
             if inserted != 0 {
-                basal_core::bus_outbox::enqueue_late_result_wake(tx, &custodian, &key, &outcome, &event_id, settled_at)?;
+                basal_core::bus_outbox::enqueue_late_result_wake(tx, &custodian, &key, outcome, &event_id, settled_at)?;
                 trim_late(tx, &custodian, Some(&scope.owner), Some((&scope.scope_ref, scope.scope_epoch)))?;
             }
             tx.execute("UPDATE codemode_tool_calls SET published=1 WHERE carrier=?1 AND call_key=?2",rusqlite::params![carrier,key])?;

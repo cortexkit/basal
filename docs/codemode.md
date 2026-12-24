@@ -308,8 +308,10 @@ Budget stops map the existing `budget_exhausted:<budget>` code to
 `errorCode: "budget_exhausted"`, since tool-result/v1 requires a snake_case code.
 The original code remains in `structuredContent.error.code`, the status stays
 unchanged, and `structuredContent.budget` identifies the specific limit (for
-example `"js_cpu"` or `"tool_calls"`) without requiring string parsing. Other
-terminal error codes are unchanged. A success has neither `isError` nor
+example `"js_cpu"` or `"tool_calls"`) without requiring string parsing. A
+provider's code that isn't snake_case maps to `errorCode: "provider_error"`, and
+`structuredContent.error.code` keeps the provider's own. Other terminal error
+codes are unchanged. A success has neither `isError` nor
 `errorCode`.
 
 ## Large results

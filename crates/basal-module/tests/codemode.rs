@@ -74,6 +74,8 @@ struct Core {
     store: Mutex<Option<Arc<basal_core::Store>>>,
     held_provider: AtomicBool,
     tool_result: Mutex<Option<Value>>,
+    /// What a released `echo` call is refused with, instead of its input.
+    tool_refusal: Mutex<Option<WireError>>,
     unreadable_catalog: Mutex<Option<String>>,
     catalog_refusal: Mutex<Option<WireError>>,
     extra_entries: Mutex<Vec<basal_host::run_scope::CatalogEntry>>,
@@ -689,7 +691,10 @@ impl Transport for Core {
                 .wait_while(self.state.lock().unwrap(), |state| !state.1)
                 .unwrap(),
         );
-        Ok(input)
+        match self.tool_refusal.lock().unwrap().clone() {
+            Some(refusal) => Err(refusal),
+            None => Ok(input),
+        }
     }
 }
 struct Rig {
@@ -1291,6 +1296,52 @@ fn refused_open_preserves_core_code_and_detail_without_worker() {
         assert!(rig.core.closes.lock().unwrap().is_empty());
         assert_eq!(rig.core.state.lock().unwrap().0, 0);
     }
+}
+
+#[test]
+fn a_provider_code_that_is_not_snake_case_reaches_its_caller_and_no_one_else() {
+    let rig = rig("foreign-code", false);
+    *rig.core.tool_refusal.lock().unwrap() = Some(WireError::Refused {
+        code: "Not-Found".into(),
+        message: "no such record".into(),
+    });
+    let running = call(
+        &rig,
+        "refused",
+        "return await tools.echo({n:1});",
+        Duration::ZERO,
+    );
+    assert_eq!(running["structuredContent"]["status"], "running");
+    rig.core.wait_sent(1);
+    rig.core.release();
+    let result = call(&rig, "refused", "", Duration::from_secs(180));
+    assert_eq!(result["isError"], true);
+    assert_eq!(result["errorCode"], "provider_error");
+    assert_eq!(result["structuredContent"]["error"]["code"], "Not-Found");
+
+    let mut other = context();
+    other.scope.as_mut().unwrap().attributes.agent_id = Some("other-agent".into());
+    let answer = rig
+        .fixture
+        .module
+        .handle_tool(
+            &other,
+            ToolCallRequest::new("codemode", json!({"code":"return 7;"})).with_call_key("other"),
+            Duration::from_secs(180),
+        )
+        .unwrap();
+    assert_eq!(answer["structuredContent"]["value"], 7);
+
+    let late = rig
+        .fixture
+        .module
+        .handle_tool(
+            &context(),
+            ToolCallRequest::new("late_results", json!({})),
+            Duration::ZERO,
+        )
+        .unwrap();
+    assert_eq!(late["entries"][0]["result"], result);
 }
 
 #[test]

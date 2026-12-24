@@ -2526,7 +2526,10 @@ fn terminate(
     shared
         .store
         .write(|tx| store::commit_terminal(tx, id, &terminal, at))?;
-    let hook_result = if let Some(hook) = shared.terminal_hook.lock().unwrap().clone() {
+    // Clone the hook out of its lock before calling it, so no other run waits
+    // for this one's hook.
+    let hook = shared.terminal_hook.lock().unwrap().clone();
+    let hook_result = if let Some(hook) = hook {
         Supervisor::result_for(&shared.store, &shared.clock, id)?
             .map_or(Ok(()), |result| hook(id, result))
     } else {
