@@ -300,6 +300,46 @@ fn secrets_manifest() -> Value {
 }
 
 #[test]
+fn filed_install_requests_name_a_verified_agent_by_id() {
+    let wire = Arc::new(Wire::default());
+    let f = fixture(&wire, Some(AGENT_NAME));
+    let agent = common::agent(AGENT_ID);
+    // Only a local caller's flow must name where its digests go; the other two
+    // cards carry the same sink so that they differ in the author alone.
+    let vectors = [
+        (
+            "agent.json",
+            &agent,
+            json!({"scope":"scope-of-ag_vector_sample","agent_id":AGENT_ID}),
+            "Sample Agent (verified)",
+        ),
+        (
+            "operator.json",
+            &Caller::Operator,
+            json!({"operator":true}),
+            "You",
+        ),
+        (
+            "local.json",
+            &Caller::Local,
+            json!({"local":true}),
+            "unverified local caller",
+        ),
+    ]
+    .map(|(name, caller, author, shown)| {
+        let id = name.replace(".json", "-queue");
+        let mut flow = manifest(&id, "Review the queue", "Checks the queue once an hour.");
+        flow["sinks"] = json!([{"agent":AGENT_ID,"digest_max":"piggyback"}]);
+        install(&f, caller, &flow, SCRIPT);
+        let request = wire.take_request();
+        assert_eq!(request["params"]["flow_install"]["author"], author);
+        assert_eq!(author_fact(&request), shown);
+        (name, request)
+    });
+    compare_vectors("basal-flow-install-cards-v1.10", vectors);
+}
+
+#[test]
 fn filed_install_requests_show_built_in_grants() {
     let wire = Arc::new(Wire::default());
     let f = fixture(&wire, Some(AGENT_NAME));
@@ -349,17 +389,24 @@ fn filed_install_requests_show_built_in_grants() {
     compare_vectors_with_additional(
         "basal-flow-install-cards-v1.8",
         [
-            ("net.json", net_new),
-            ("net-update-v2.json", net_update),
-            ("fs-read-write.json", files),
-            ("git-read.json", git),
-            ("secret.json", secrets),
+            ("net.json", before_agent_ids(net_new)),
+            ("net-update-v2.json", before_agent_ids(net_update)),
+            ("fs-read-write.json", before_agent_ids(files)),
+            ("git-read.json", before_agent_ids(git)),
+            ("secret.json", before_agent_ids(secrets)),
         ],
         &[
             "catalog-preview-provider-secret.json",
             "catalog-preview-provider-batch.json",
         ],
     );
+}
+
+/// Peers pin the sample files under a Git tag, so files captured before cards
+/// named the agent by id never change. Agent cards are compared with them
+/// without that one member, which also shows that nothing else changed.
+fn before_agent_ids(request: Value) -> Value {
+    common::without_author_agent_id(request, "/params/flow_install/author", AGENT_ID)
 }
 
 fn check_install_vectors(wire: Wire, directory: &str, presence: bool) -> Value {
@@ -448,10 +495,10 @@ fn check_install_vectors(wire: Wire, directory: &str, presence: bool) -> Value {
     assert_eq!(longest["params"]["explanation"]["text"], explanation);
 
     let vectors = [
-        ("agent-new.json", new_flow),
-        ("agent-update-v2.json", update),
+        ("agent-new.json", before_agent_ids(new_flow)),
+        ("agent-update-v2.json", before_agent_ids(update)),
         ("flow-secrets.json", secret_flow),
-        ("max-explanation.json", longest),
+        ("max-explanation.json", before_agent_ids(longest)),
         ("operator-install.json", operator),
         ("package-register.json", package.clone()),
     ];

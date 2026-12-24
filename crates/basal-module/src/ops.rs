@@ -1638,6 +1638,8 @@ impl InstallFiler {
                 catalog: self.catalog.as_ref(),
                 dry_run,
             });
+            // The request format for prefrontal, which reads this record, takes
+            // only `scope` for an agent, so the agent's id is left out here.
             fields["wire_author"] = author.wire();
             if !policy_facts.is_empty() {
                 fields["policy_facts"] = json!(policy_facts);
@@ -3194,14 +3196,14 @@ impl Module {
 /// agent's name, to keep it from being mistaken for one.
 pub const LOCAL_AUTHOR: &str = "local:unverified";
 
-/// The install card's author as core takes it. The one place a caller
-/// becomes a card author:
+/// The install card's author. The one place a caller becomes a card author:
 ///
 /// - `{"operator": true}` only for the attested operator (callosum);
-/// - `{"scope": <scope_ref>}` for an agent, the ref the daemon stamped on
-///   the route it installs from. Core looks the scope up in its own records
-///   and takes the agent id and its session from there, so it trusts
-///   nothing basal says about either;
+/// - `{"scope": <scope_ref>, "agent_id": <agent id>}` for an agent, both from
+///   the scope the daemon stamped on the route it installs from. Core looks
+///   the scope up in its own records and takes the agent id and its session
+///   from there, so it trusts nothing basal says about either. The
+///   `agent_id` only lets an app place and name the card;
 /// - `{"local": true}` for a local caller: core shows the card as from an
 ///   unverified local caller, through the first digest sink's agent.
 ///
@@ -3219,6 +3221,7 @@ fn card_author<'a>(
             ..
         } => Ok(card_render::Author::Scope {
             reference: scope_ref,
+            agent_id,
             verified_name: verified_name.unwrap_or(agent_id),
         }),
         Caller::Local | Caller::OperatorApp => Ok(card_render::Author::Local),

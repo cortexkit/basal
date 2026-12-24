@@ -1122,7 +1122,8 @@ async fn local_install(rig: &Rig, flow: &Flow) -> Case {
     case
 }
 
-/// Basal names an agent author by the scope the daemon stamped on its route.
+/// Basal names an agent author by the scope and agent id the daemon stamped on
+/// its route.
 async fn check_agent_author(rig: &Rig, case: &mut Case, card: &Value, agent: &Agent) {
     let author = &card["flowInstall"]["author"];
     let expected = rig
@@ -1130,7 +1131,7 @@ async fn check_agent_author(rig: &Rig, case: &mut Case, card: &Value, agent: &Ag
         .check_head_author(&agent.id, author.clone())
         .await;
     case.check(
-        "the card's author contains only the head route's scope reference",
+        "the card's author contains only the head route's scope reference and agent id",
         expected.as_ref() == Ok(&Value::Bool(true)),
         json!({"author":author,"matches_runner_scope":evidence(&expected)}),
     );

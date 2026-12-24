@@ -559,8 +559,11 @@ fn install_card_is_byte_exact_and_scope_comes_from_the_route_stamp() {
     assert_eq!(sent["flow_install"]["code_hash"], hash);
     assert_eq!(sent["flow_install"]["manifest_json"], m);
     assert_eq!(sent["flow_install"]["script"], script);
-    // The author is the scope ref the daemon stamped, not a session supplied by the installer.
-    assert_eq!(sent["flow_install"]["author"], json!({ "scope": stamped }));
+    // The author is the scope ref and agent id the daemon stamped, not a session supplied by the installer.
+    assert_eq!(
+        sent["flow_install"]["author"],
+        json!({ "scope": stamped, "agent_id": "ag_synapse" })
+    );
     assert!(sent.get("session_ref").is_none(), "{sent:#}");
     assert!(
         sent["facts"]
@@ -858,11 +861,11 @@ fn cingulate_refusal_is_a_clear_install_error_and_retry_uses_the_new_author_scop
     assert_eq!(calls.len(), 2);
     assert_eq!(
         calls[0]["flow_install"]["author"],
-        json!({"scope":"scope-first"})
+        json!({"scope":"scope-first","agent_id":"ag_synapse"})
     );
     assert_eq!(
         calls[1]["flow_install"]["author"],
-        json!({"scope":"scope-live"})
+        json!({"scope":"scope-live","agent_id":"ag_synapse"})
     );
     assert_ne!(calls[0]["dedup_key"], calls[1]["dedup_key"]);
     assert!(fake.calls("flow.install_request").is_empty());

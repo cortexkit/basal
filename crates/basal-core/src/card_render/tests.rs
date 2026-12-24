@@ -46,18 +46,24 @@ fn details() -> FlowDetails<'static> {
 }
 
 #[test]
-fn approval_wording_addresses_operator_as_you() {
+fn approval_card_names_its_author_in_words_and_by_verified_agent_id() {
     let manifest = r#"{"id":"review-flow","version":1,"audience":{"kind":"global"}}"#;
     let input = input(manifest, &[]);
-    for (author, expected) in [
-        (Author::Operator, "You"),
-        (Author::Local, "unverified local caller"),
+    for (author, expected, member) in [
+        (Author::Operator, "You", json!({"operator":true})),
+        (
+            Author::Local,
+            "unverified local caller",
+            json!({"local":true}),
+        ),
         (
             Author::Scope {
                 reference: "scope-ref",
+                agent_id: "agent_sample",
                 verified_name: "Scoped Agent",
             },
             "Scoped Agent (verified)",
+            json!({"scope":"scope-ref","agent_id":"agent_sample"}),
         ),
     ] {
         let rendered = flow(
@@ -70,6 +76,7 @@ fn approval_wording_addresses_operator_as_you() {
         .unwrap();
         let facts = rendered["facts"].as_array().unwrap();
         assert!(facts.contains(&json!({"label":"Author","value":expected})));
+        assert_eq!(rendered["flow_install"]["author"], member);
         assert!(facts.contains(&json!({
             "label":"Audience",
             "value":"every Fonso in every workspace (global); only with your explicit approval"
