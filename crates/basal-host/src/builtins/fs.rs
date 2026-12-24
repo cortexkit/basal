@@ -835,6 +835,42 @@ fn create_temp(dir: RawFd, name: &OsStr, c: &CString, mode: libc::mode_t) -> std
     }
 }
 
+/// Gives a new file the permissions `mode` of the one it replaces. The process's
+/// umask may have taken some away when the file was created.
+#[cfg(unix)]
+fn keep_permissions(file: &File, mode: libc::mode_t) -> std::io::Result<()> {
+    let wanted = libc::c_uint::from(mode);
+    if file.metadata()?.permissions().mode() & 0o777 == wanted {
+        return Ok(());
+    }
+    where_supported(file.set_permissions(std::fs::Permissions::from_mode(wanted)))
+}
+
+/// `set`, but not a failure if the file system just doesn't keep Unix permissions,
+/// as on FAT drives and some network shares. The file then stays as it was
+/// created, which never gives anyone more access than `mode` does.
+#[cfg(unix)]
+fn where_supported(set: std::io::Result<()>) -> std::io::Result<()> {
+    match set.as_ref().err().and_then(std::io::Error::raw_os_error) {
+        Some(libc::EPERM | libc::ENOTSUP | libc::EINVAL) => Ok(()),
+        _ => set,
+    }
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn only_a_file_system_without_permissions_may_refuse_to_set_them() {
+    let failed = |code| Err(std::io::Error::from_raw_os_error(code));
+    for unsupported in [libc::EPERM, libc::ENOTSUP, libc::EINVAL] {
+        assert!(where_supported(failed(unsupported)).is_ok());
+    }
+    for real in [libc::EIO, libc::EROFS, libc::EACCES] {
+        let error = where_supported(failed(real)).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(real));
+    }
+    assert!(where_supported(Ok(())).is_ok());
+}
+
 /// Makes the contents of `file` durable. On macOS, `sync_all` asks the drive itself
 /// to write out its cache (`F_FULLFSYNC`), which network shares refuse. There, a
 /// plain `fsync` is all the system offers.
@@ -962,12 +998,8 @@ pub fn write_step(
     if let Some(ledger) = ledger {
         ledger.created(&lease);
     }
-    // The process's umask may have taken permissions away when the file was
-    // created. That is right for a new file, but one that is replaced keeps its own.
-    let kept = replaced.map_or(Ok(()), |mode| {
-        file.set_permissions(std::fs::Permissions::from_mode(mode.into()))
-    });
-    let written = kept
+    let written = replaced
+        .map_or(Ok(()), |mode| keep_permissions(&file, mode))
         .and_then(|()| file.write_all(text.as_bytes()))
         .and_then(|()| sync_contents(&file));
     drop(file);
