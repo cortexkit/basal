@@ -11,7 +11,7 @@ use cortexkit_role_tool_provider::stop_session::{
 use serde_json::Value;
 use subc_protocol::ErrorBody;
 
-use super::{AdmissionSlot, Codemode};
+use super::Codemode;
 use crate::tool::Context;
 
 const REQUEST_MEMORY: Duration = Duration::from_secs(10 * 60);
@@ -252,7 +252,7 @@ impl Codemode {
     fn stop_program(&self, id: &str, work: &Arc<Work>) -> Result<bool, ()> {
         // Let admission finish opening the original scope before doing cleanup.
         // The confirmation window also bounds the wait for this slot.
-        let slot = AdmissionSlot::new(&self.admissions, id);
+        let slot = self.admissions.key(id);
         let _same_run = slot.lock();
         if !self
             .sessions

@@ -258,11 +258,22 @@ impl Module {
         if action == "events" {
             return self.flow_events(&request.arguments);
         }
-        // One carrier's call_key identifies one invocation and its saved reply.
-        // Serialize duplicate calls without keeping a SQLite transaction open
-        // during file reads, dry runs or consent-plane calls.
+        // One carrier's call_key identifies one invocation and its saved reply,
+        // so a duplicate waits here for the first call and gets its reply. No
+        // SQLite transaction stays open meanwhile: the call may read files, run
+        // a preview or file an approval card.
+        //
+        // Different calls need no lock against each other. Installs,
+        // instances with their limits, disables and enables are each decided
+        // in one store transaction, `InstallFiler::serial` keeps two installs
+        // of one version from filing two cards, and every preview has a store
+        // of its own.
         let queue_start = std::time::Instant::now();
-        let _serial = basal_proto::util::lock(&self.flow_tool_serial);
+        let call = request.call_key.as_ref().map(|key| {
+            self.flow_calls
+                .key(format!("{}:{carrier}:{key}", carrier.len()))
+        });
+        let _serial = call.as_ref().map(crate::key_lock::KeyLock::lock);
         *queued = queue_start.elapsed();
         if let Some(key) = &request.call_key {
             let record: Option<(String, Option<String>, i64)> = self
@@ -474,7 +485,7 @@ mod tests {
     use basal_host::transport::{Transport, WireError};
     use basal_host::{MockCatalog, MockConsent, mock::MockHost};
     use cortexkit_role_tool_provider::CallMode;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::time::Duration;
     use subc_protocol::{
         BindIdentity,
@@ -571,7 +582,11 @@ mod tests {
     }"#;
 
     #[derive(Default)]
-    struct Aft(Mutex<Vec<String>>);
+    struct Aft {
+        reads: Mutex<Vec<String>>,
+        /// Set to make the next read report that it started, then wait.
+        pause: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    }
 
     impl Transport for Aft {
         fn flow_read_exact(
@@ -592,7 +607,12 @@ mod tests {
                 *identity,
                 BindIdentity::new("fixture-harness", "fixture-session")
             );
-            self.0.lock().unwrap().push(path.to_owned());
+            self.reads.lock().unwrap().push(path.to_owned());
+            let pause = self.pause.lock().unwrap().take();
+            if let Some((started, resume)) = pause {
+                started.send(()).unwrap();
+                resume.recv().unwrap();
+            }
             let bytes = match path {
                 "flows/sample.js" => SCRIPT,
                 "flows/sample.json" => MANIFEST,
@@ -667,7 +687,7 @@ mod tests {
             basal_core::ids::hex(&basal_core::ids::code_hash(SCRIPT, MANIFEST))
         );
         assert_eq!(
-            *aft.0.lock().unwrap(),
+            *aft.reads.lock().unwrap(),
             ["flows/sample.js", "flows/sample.json"]
         );
         drop(module);
@@ -701,7 +721,64 @@ mod tests {
                 "This flow call finished earlier, but Basal keeps a reply for 24 hours only. Look at what it did before repeating it."
             );
         }
-        assert_eq!(aft.0.lock().unwrap().len(), 2, "the files are read once");
+        assert_eq!(
+            aft.reads.lock().unwrap().len(),
+            2,
+            "the files are read once"
+        );
+        drop(module);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_slow_flow_call_holds_up_only_a_repeat_of_itself() {
+        let dir = basal_testkit::harness::scratch("flow-slow-call");
+        let aft = Arc::new(Aft::default());
+        let module = Arc::new(start(&dir, aft.clone(), Clock::system()));
+        let call = |key: Option<&str>, arguments: Value| {
+            let mut request = json!({"name":"flow","arguments":arguments});
+            if let Some(key) = key {
+                request["call_key"] = json!(key);
+            }
+            let request = serde_json::from_value(request).unwrap();
+            let (done, reply) = mpsc::channel();
+            let module = module.clone();
+            std::thread::spawn(move || {
+                let result = module.flow_tool(&head_context(), &request);
+                drop(module);
+                let _ = done.send(result);
+            });
+            reply
+        };
+        let install = json!({
+            "action":"install","script_path":"flows/sample.js","manifest_path":"flows/sample.json"
+        });
+        let (started, reading) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        *aft.pause.lock().unwrap() = Some((started, paused));
+        let wait = Duration::from_secs(60);
+        let slow = call(Some("slow"), install.clone());
+        reading.recv_timeout(wait).unwrap();
+
+        for key in [None, Some("other")] {
+            call(key, json!({"action":"list"}))
+                .recv_timeout(wait)
+                .expect("a list waited for another call's install")
+                .unwrap();
+        }
+        let repeat = call(Some("slow"), install);
+        assert!(
+            repeat.recv_timeout(Duration::from_millis(200)).is_err(),
+            "a repeat answered before the call it repeats"
+        );
+        resume.send(()).unwrap();
+        let first = slow.recv_timeout(wait).unwrap().unwrap();
+        assert_eq!(repeat.recv_timeout(wait).unwrap().unwrap(), first);
+        assert_eq!(
+            aft.reads.lock().unwrap().len(),
+            2,
+            "the files are read once"
+        );
         drop(module);
         std::fs::remove_dir_all(dir).unwrap();
     }

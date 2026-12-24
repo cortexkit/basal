@@ -20,6 +20,7 @@ use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 use subc_protocol::ErrorBody;
 
+use crate::key_lock::KeyLocks;
 use crate::pool::{Binding, Pool};
 
 mod admission_wait;
@@ -96,46 +97,6 @@ impl LateCalls {
     }
 }
 
-type Admissions = Mutex<BTreeMap<String, Arc<Mutex<()>>>>;
-
-struct AdmissionSlot<'a> {
-    admissions: &'a Admissions,
-    id: &'a str,
-    slot: Option<Arc<Mutex<()>>>,
-}
-
-impl<'a> AdmissionSlot<'a> {
-    fn new(admissions: &'a Admissions, id: &'a str) -> Self {
-        let slot = admissions
-            .lock()
-            .unwrap()
-            .entry(id.to_owned())
-            .or_default()
-            .clone();
-        Self {
-            admissions,
-            id,
-            slot: Some(slot),
-        }
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.slot.as_ref().unwrap().lock().unwrap()
-    }
-}
-
-impl Drop for AdmissionSlot<'_> {
-    fn drop(&mut self) {
-        let mut admissions = self.admissions.lock().unwrap();
-        // Release our reference under the map lock so simultaneous drops
-        // cannot each mistake the other for a caller still using this slot.
-        drop(self.slot.take());
-        if Arc::strong_count(&admissions[self.id]) == 1 {
-            admissions.remove(self.id);
-        }
-    }
-}
-
 #[derive(Clone)]
 pub(crate) struct Codemode {
     supervisor: Supervisor,
@@ -143,7 +104,7 @@ pub(crate) struct Codemode {
     host: Arc<dyn Host>,
     clock: Clock,
     transport: Arc<dyn basal_host::transport::Transport>,
-    admissions: Arc<Admissions>,
+    admissions: Arc<KeyLocks>,
     admission_changes: Arc<admission_wait::Changes>,
     sessions: Arc<Mutex<stop_session::Sessions>>,
     records: Arc<Mutex<()>>,
@@ -248,7 +209,7 @@ impl Codemode {
             (None, _) => random_id()?,
         };
         let deadline = self.admission_changes.now() + admission_wait::WINDOW;
-        let slot = AdmissionSlot::new(&self.admissions, &id);
+        let slot = self.admissions.key(&id);
         let _same_run = slot.lock();
         if cancelled() {
             self.abandon(&id)?;
@@ -1555,30 +1516,6 @@ mod late_cursor_tests;
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn overlapping_admissions_share_and_release_a_run_slot() {
-        let admissions = super::Admissions::default();
-        let barrier = std::sync::Barrier::new(2);
-        let first = super::AdmissionSlot::new(&admissions, "run");
-        let second = super::AdmissionSlot::new(&admissions, "run");
-        let barrier = &barrier;
-        assert!(std::sync::Arc::ptr_eq(
-            first.slot.as_ref().unwrap(),
-            second.slot.as_ref().unwrap()
-        ));
-        std::thread::scope(|scope| {
-            scope.spawn(move || {
-                barrier.wait();
-                drop(first);
-            });
-            scope.spawn(move || {
-                barrier.wait();
-                drop(second);
-            });
-        });
-        assert!(admissions.lock().unwrap().is_empty());
-    }
-
     use super::*;
 
     #[test]

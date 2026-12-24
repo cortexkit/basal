@@ -68,7 +68,8 @@ pub struct Module {
     pub codemode_pool: Pool,
     pub(crate) codemode: crate::codemode::Codemode,
     pub(crate) flow_transport: Arc<dyn basal_host::transport::Transport>,
-    pub(crate) flow_tool_serial: Mutex<()>,
+    /// One lock for each keyed `flow` call; see `flow_tool_timed`.
+    pub(crate) flow_calls: crate::key_lock::KeyLocks,
     pub(crate) install_filer: Arc<crate::ops::InstallFiler>,
     catalog_card_worker: Mutex<Option<crate::catalog_card_worker::Worker>>,
     pub(crate) install_settings: Arc<basal_host::install_settings::DaemonInstallSettings>,
@@ -327,7 +328,7 @@ impl Module {
             codemode_pool,
             codemode,
             flow_transport: hosts.transport,
-            flow_tool_serial: Mutex::new(()),
+            flow_calls: Default::default(),
             install_filer,
             catalog_card_worker: Mutex::new(Some(catalog_card_worker)),
             install_settings: Arc::default(),
