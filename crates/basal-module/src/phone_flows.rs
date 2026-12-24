@@ -138,16 +138,29 @@ fn overview_params(
 
 impl Module {
     /// The params with every default filled in, so that two forms of the same
-    /// request come out equal. Only the admission looks at the caller: every
-    /// admitted caller gets the same answer to the same params, which is why
-    /// overview watches can share one read.
+    /// request come out equal, and whether the watch asks for changes only.
+    /// Only the admission looks at the caller: every admitted caller gets the
+    /// same answer to the same params, which is why overview watches can share
+    /// one read.
     pub(crate) fn overview_watch_params(
         &self,
         caller: &Caller,
-        params: Value,
-    ) -> Result<Value, OpError> {
+        mut params: Value,
+    ) -> Result<(Value, bool), OpError> {
+        let changes = params.as_object_mut().and_then(|p| p.remove("changes"));
         let (p, _) = overview_params(caller, params)?;
-        Ok(json!(p))
+        let changes = match changes {
+            None => false,
+            Some(Value::Bool(changes)) => changes,
+            Some(_) => return Err(invalid_params("changes must be true or false")),
+        };
+        // A page of removed rows moves with every removal.
+        if changes && p.include_removed {
+            return Err(invalid_params(
+                "changes can't be combined with include_removed",
+            ));
+        }
+        Ok((json!(p), changes))
     }
 
     pub(super) fn op_overview(&self, caller: &Caller, params: Value) -> OpResult {

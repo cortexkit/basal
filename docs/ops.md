@@ -784,10 +784,16 @@ store snapshot and outside any write transaction.
 
 A management query with `watch` delivery, replacing polls of `flow.overview`.
 Like `flow.overview`, it is declared for paired phones.
-It accepts exactly the same params and validates them under the same caller
-admission as `flow.overview`, including the admitted desktop app. Its snapshots
+It accepts the params of `flow.overview` and `changes`, and validates them under
+the same caller admission, including the admitted desktop app. Its snapshots
 carry `removed_count` and, by default, omit removed rows. A request can still
 opt into a removed page with `include_removed:true`.
+
+With `changes:true`, frames after the first carry only what changed (see
+"Changes" below). An older Automations refuses this param with
+`invalid_params`; an app then opens the watch without it. Together with
+`include_removed:true` it is refused with `invalid_params`, because a page of
+removed rows moves with every removal.
 
 The first StreamData frame contains the current answer. After that, basal
 wakes the watch on relevant committed flow, install, card, package, template
@@ -818,6 +824,29 @@ SHA-256 of its encoded bytes. Change detection ignores only `as_of_ms`, since
 snapshot time alone is not a content change. An unchanged answer sends no
 frame. If the encoded snapshot exceeds 196,608 bytes, the frame is instead
 `{"frame":"hint","digest":"<sha256>"}` and the app reads `flow.overview`.
+
+### Changes
+
+A watch opened with `changes:true` starts with the same snapshot. Later frames
+turn that state into the current one:
+
+```json
+{"frame":"changes","base":"<sha256>","digest":"<sha256>","as_of_ms":0,"flows":[],"gone":["<flow_id>"],"removed_count":0,"removed_next_cursor":null}
+```
+
+`flows` has every row that is new or differs, in full, ordered by `flow_id`.
+`gone` lists the ids that were in the last state and aren't in this one.
+`base` is the digest of the state that this watch sent last, and `digest` is
+the digest that a snapshot of the current state would carry. An app compares
+`base` with the digest it got last. If they differ, it missed a frame, and it
+opens the watch anew. Reading `flow.overview` alone isn't enough to go on with
+the changes, because that answer carries no digest.
+
+basal sends a snapshot instead when more than half of the current rows are new
+or differ, when the changes wouldn't be smaller than the snapshot, or when
+something changed that this frame has no place for (`workspace_membership`).
+If that snapshot is too large, a hint is sent. A hint carries no rows, so no
+changes follow it, only a snapshot or another hint.
 
 An initial read failure ends with the read's SDK Error frame. Later transient
 read failures retry after 5 seconds without emitting; a refusal ends with the

@@ -3,11 +3,11 @@ use super::*;
 
 /// Returns once every task waits for something other than time: the paused
 /// clock moves by itself only then, and not during a blocking read either.
-async fn settled() {
+pub(super) async fn settled() {
     tokio::time::sleep(Duration::from_millis(1)).await;
 }
 
-fn retitle(f: &Fixture, title: &str) {
+pub(super) fn retitle(f: &Fixture, title: &str) {
     f.module
         .rt
         .store()
@@ -22,7 +22,7 @@ fn retitle(f: &Fixture, title: &str) {
 }
 
 /// Makes a flow's row `bytes` long. Its title couldn't be longer than 80.
-fn pad(f: &Fixture, flow: &str, bytes: usize) {
+pub(super) fn pad(f: &Fixture, flow: &str, bytes: usize) {
     f.module
         .rt
         .store()
@@ -289,6 +289,15 @@ async fn overview_watch_failures_stay_each_watchs_own() {
     harness.shutdown().await;
 }
 
+/// Fills the connection's queue of 64 frames with replies that nobody reads.
+/// The overview must be padded so far that two replies don't fit in the pipe.
+pub(super) async fn clog(harness: &mut ModuleHarness, route: RouteHandle) {
+    for _ in 0..80 {
+        request(harness, route, "flow.overview", json!({})).await;
+    }
+    settled().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn overview_watch_stuck_client_skips_states_and_delays_nobody() {
     let f = Fixture::new();
@@ -302,11 +311,7 @@ async fn overview_watch_stuck_client_skips_states_and_delays_nobody() {
     snapshot(&mut quick, quick_watch).await;
     let stuck_watch = watch(&mut stuck, stuck_route, json!({})).await;
     snapshot(&mut stuck, stuck_watch).await;
-    // Replies that nobody reads fill the stuck connection's queue of 64.
-    for _ in 0..80 {
-        request(&mut stuck, stuck_route, "flow.overview", json!({})).await;
-    }
-    settled().await;
+    clog(&mut stuck, stuck_route).await;
 
     for (n, text) in ["First", "Second", "Third"].into_iter().enumerate() {
         retitle(&f, text);

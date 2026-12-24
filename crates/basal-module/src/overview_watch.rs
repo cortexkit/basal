@@ -207,19 +207,106 @@ struct State {
     /// every wake would look different even when the flows and registry
     /// decorations are unchanged.
     content: Value,
+    as_of_ms: Value,
+    /// Of the answer's encoded bytes, `as_of_ms` included.
+    digest: String,
+    /// A snapshot, or a hint when the snapshot is too large to send.
     frame: Vec<u8>,
+    snapshot_len: usize,
 }
 
 impl State {
-    fn new(answer: Value) -> Self {
-        let frame = frame(answer.clone());
-        let mut content = answer;
-        content
+    fn new(mut answer: Value) -> Self {
+        let bytes = serde_json::to_vec(&answer).expect("JSON value");
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        let snapshot =
+            serde_json::to_vec(&json!({"frame":"snapshot","digest":digest,"body":answer}))
+                .expect("JSON value");
+        let snapshot_len = snapshot.len();
+        let frame = if snapshot_len <= NOTICE_BOUND {
+            snapshot
+        } else {
+            serde_json::to_vec(&json!({"frame":"hint","digest":digest})).expect("JSON value")
+        };
+        let as_of_ms = answer
             .as_object_mut()
             .expect("overview object")
-            .remove("as_of_ms");
-        Self { content, frame }
+            .remove("as_of_ms")
+            .unwrap_or_default();
+        Self {
+            content: answer,
+            as_of_ms,
+            digest,
+            frame,
+            snapshot_len,
+        }
     }
+
+    fn rows(&self) -> BTreeMap<&str, &Value> {
+        self.content["flows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|row| (row["flow_id"].as_str().expect("flow id"), row))
+            .collect()
+    }
+
+    /// The members of the answer that a `changes` frame has no place for.
+    fn uncarried(&self) -> impl Iterator<Item = (&String, &Value)> {
+        self.content
+            .as_object()
+            .expect("overview object")
+            .iter()
+            .filter(|(name, _)| {
+                !matches!(
+                    name.as_str(),
+                    "flows" | "removed_count" | "removed_next_cursor"
+                )
+            })
+    }
+
+    /// The frame that turns `held`, the state a client has, into this one.
+    /// None when the whole state serves the client better, or when the frame
+    /// couldn't tell it everything that changed.
+    fn changes_since(&self, held: &State) -> Option<Vec<u8>> {
+        if !self.uncarried().eq(held.uncarried()) {
+            return None;
+        }
+        let (before, after) = (held.rows(), self.rows());
+        let flows: Vec<_> = after
+            .iter()
+            .filter(|(id, row)| before.get(*id) != Some(*row))
+            .map(|(_, row)| row)
+            .collect();
+        if flows.len() * 2 > after.len() {
+            return None;
+        }
+        let gone: Vec<_> = before
+            .keys()
+            .filter(|id| !after.contains_key(*id))
+            .collect();
+        let changes = serde_json::to_vec(&json!({
+            "frame": "changes",
+            "base": held.digest,
+            "digest": self.digest,
+            "as_of_ms": self.as_of_ms,
+            "flows": flows,
+            "gone": gone,
+            "removed_count": self.content["removed_count"],
+            "removed_next_cursor": self.content["removed_next_cursor"],
+        }))
+        .expect("JSON value");
+        (changes.len() < self.snapshot_len && changes.len() <= NOTICE_BOUND).then_some(changes)
+    }
+}
+
+/// What a watch sent last.
+struct Sent {
+    state: Arc<State>,
+    /// Whether the client has the rows of `state`. After a hint it reads them
+    /// by itself, at some other moment. A row that came and went around that
+    /// read would then be missing from `gone`, and stay in its list for good.
+    held: bool,
 }
 
 #[derive(Clone)]
@@ -375,18 +462,6 @@ fn transient(code: &str) -> bool {
     )
 }
 
-fn frame(answer: Value) -> Vec<u8> {
-    let bytes = serde_json::to_vec(&answer).expect("JSON value");
-    let digest = format!("{:x}", Sha256::digest(bytes));
-    let snapshot = serde_json::to_vec(&json!({"frame":"snapshot","digest":digest,"body":answer}))
-        .expect("JSON value");
-    if snapshot.len() <= NOTICE_BOUND {
-        snapshot
-    } else {
-        serde_json::to_vec(&json!({"frame":"hint","digest":digest})).expect("JSON value")
-    }
-}
-
 pub(crate) async fn serve(
     registry: Arc<Registry>,
     module: Arc<Module>,
@@ -394,7 +469,7 @@ pub(crate) async fn serve(
     params: Value,
     ctx: RequestCtx,
 ) -> HandlerOutcome {
-    let params = match module.overview_watch_params(&caller, params) {
+    let (params, only_changes) = match module.overview_watch_params(&caller, params) {
         Ok(params) => params,
         Err(refusal) => return error(refusal),
     };
@@ -409,7 +484,7 @@ pub(crate) async fn serve(
     let shared = registry.share(module, caller, params);
     let mut handled = shared.opening();
     let mut wanted = 0;
-    let mut sent: Option<Arc<State>> = None;
+    let mut sent: Option<Sent> = None;
     let mut due = Instant::now();
     let mut retry = false;
     loop {
@@ -455,19 +530,24 @@ pub(crate) async fn serve(
         retry = false;
         if sent
             .as_ref()
-            .is_some_and(|sent| sent.content == state.content)
+            .is_some_and(|sent| sent.state.content == state.content)
         {
             continue;
         }
+        let difference = sent
+            .as_ref()
+            .filter(|sent| only_changes && sent.held)
+            .and_then(|sent| state.changes_since(&sent.state));
+        let held = difference.is_some() || state.snapshot_len <= NOTICE_BOUND;
         let emitted = tokio::select! {
             biased;
             _ = slot.stopped(&ctx) => return HandlerOutcome::Streamed,
-            emitted = ctx.emit(state.frame.clone()) => emitted,
+            emitted = ctx.emit(difference.unwrap_or_else(|| state.frame.clone())) => emitted,
         };
         if emitted.is_err() {
             return HandlerOutcome::Streamed;
         }
-        sent = Some(state);
+        sent = Some(Sent { state, held });
         // A slow consumer must not get back-to-back snapshots when changes
         // accumulated while its previous frame waited for transport capacity.
         let sent_at = Instant::now();

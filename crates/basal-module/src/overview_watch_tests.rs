@@ -20,6 +20,9 @@ mod shared;
 #[path = "overview_watch_pool_tests.rs"]
 mod pool;
 
+#[path = "overview_watch_changes_tests.rs"]
+mod changes;
+
 const T0: i64 = 1_777_593_600_000;
 const WINDOW: Duration = Duration::from_secs(3);
 const FLOW: &str = "flow-watch-synthetic";
@@ -539,7 +542,7 @@ async fn overview_watch_past_the_limit_is_refused_and_cancel_and_route_close_fre
 fn overview_watch_large_answer_uses_hint_digest() {
     let answer = json!({"as_of_ms":T0,"flows":[{"title":"x".repeat(NOTICE_BOUND)}]});
     let expected = format!("{:x}", Sha256::digest(serde_json::to_vec(&answer).unwrap()));
-    let encoded = frame(answer);
+    let encoded = State::new(answer).frame;
     assert!(encoded.len() <= NOTICE_BOUND);
     assert_eq!(
         serde_json::from_slice::<Value>(&encoded).unwrap(),
