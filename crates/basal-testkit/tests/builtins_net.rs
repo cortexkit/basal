@@ -96,6 +96,11 @@ fn routes(_server_port: u16) -> BTreeMap<String, Reply> {
         "/bad-length".into(),
         Reply::raw(b"HTTP/1.1 200 OK\r\nContent-Length: lots\r\n\r\nbody"),
     );
+    let long = format!(
+        "HTTP/1.1 200 OK\r\nX-Long: {}\r\n\r\n",
+        "x".repeat(70 * 1024)
+    );
+    r.insert("/long-head".into(), Reply::raw(long.as_bytes()));
     r
 }
 
@@ -522,7 +527,7 @@ fn a_post_whose_body_is_refused_still_answers_with_status_and_headers() {
 }
 
 /// Once a `POST` has reached the server, an answer basal cannot read at all
-/// (no HTTP head, a malformed Content-Length) leaves the outcome unknown,
+/// (no HTTP head, one over its cap, a malformed Content-Length) leaves the outcome unknown,
 /// so it is a transport failure that may have been sent, for reconcile, not
 /// a refusal. A `GET` that changed nothing is still refused.
 #[test]
@@ -530,7 +535,7 @@ fn a_post_whose_answer_is_unreadable_has_an_unknown_outcome() {
     let server = server();
     let client = client(&server);
     let rules = rules(&[("api.test", &["GET", "POST"])]);
-    for path in ["/garbage", "/bad-length"] {
+    for path in ["/garbage", "/bad-length", "/long-head"] {
         match fetch(
             &client,
             &rules,

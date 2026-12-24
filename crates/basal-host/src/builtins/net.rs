@@ -1255,11 +1255,10 @@ impl Client {
 
         let mut reader = BufReader::new(Deadlined { stream });
         let (status, headers) = loop {
-            // A head over its cap reads as invalid data. Either way the
-            // outcome is already unknown for a query; for a mutation, the
-            // more precise reason is that the answer could not be read.
+            // Invalid data (a head over its cap, a TLS alert) is an answer, only
+            // one basal can't use. Asking again would give the same one.
             let raw = read_head(&mut reader).map_err(|e| {
-                if effect_possible && e.kind() == std::io::ErrorKind::InvalidData {
+                if e.kind() == std::io::ErrorKind::InvalidData {
                     unreadable(effect_possible, e.to_string())
                 } else {
                     lost(e)

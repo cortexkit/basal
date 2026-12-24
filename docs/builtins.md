@@ -80,7 +80,8 @@ What happens when basal can't use the answer depends on whether the server may a
 | `too_large` | Over a cap: file size, listing length, output or response body. |
 | `not_utf8` | The file or response is not UTF-8 text. |
 | `timeout` | A file call or a git command didn't finish in time. |
-| `io_error`, `git_failed`, `tls_failed`, `net_failed` | The operation itself failed. |
+| `unavailable` | `net.fetch` got no answer: the host's name didn't resolve, the connection failed or was lost, or the time ran out. The error's message is "host unavailable", and `data.detail` names the cause. basal has already tried several times. A call with a method other than `GET` or `HEAD` gets this code only if its request provably never left. |
+| `io_error`, `git_failed`, `tls_failed`, `net_failed` | The operation itself failed. For `net.fetch`, `net_failed` means that an answer came and basal can't use it. |
 
 ## Scope and safety rules
 
