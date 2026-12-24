@@ -1,6 +1,7 @@
 //! Persist the authority set before changing the daemon, then install only current replies.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use basal_host::{
     flow_scope::{HeadScope, ScopeSession, registered},
@@ -15,6 +16,9 @@ use crate::{CoreError, Result, Runtime};
 const BASELINE_ATTEMPTS: u8 = 3;
 // Surface sustained contention, not a single pass interrupted by normal store writes.
 const BUSY_ISSUE_THRESHOLD: u8 = 3;
+// The wait before another try when there is no full result yet, though nothing
+// failed: the inputs kept changing, or an announced catalog isn't readable yet.
+const SHORT_RETRY: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ScopeIssue {
@@ -39,6 +43,26 @@ pub struct ScopePublisher {
     connection: Option<u64>,
     published: BTreeMap<String, Published>,
     busy_passes: u8,
+    /// When the earliest record of the last read ends by itself.
+    next_expiry: Option<i64>,
+    /// What the last pass took from the daemon; `None` if it got none.
+    daemon: Option<DaemonInputs>,
+}
+
+struct DaemonInputs {
+    connection: u64,
+    generation: u64,
+    /// The modules a record may name as a target.
+    modules: BTreeSet<String>,
+}
+
+/// How an announcement of the daemon compares with the last pass.
+enum Announced {
+    Changed,
+    Unchanged,
+    /// The transport announces a catalog before it shares its copy, so the
+    /// copy may still be the one the last pass used.
+    NotYetReadable,
 }
 
 struct Published {
@@ -142,6 +166,17 @@ impl Runtime {
         }));
     }
 
+    /// Asks the access publisher for a full pass, for example because a run was
+    /// refused for want of a record. After a failed pass it does nothing: the
+    /// publisher tries again by itself, and a waiting run must not make it try
+    /// more often.
+    pub(crate) fn request_flow_scope_pass(&self) {
+        let backing_off = &self.shared.flow_scope_backing_off;
+        if !backing_off.load(std::sync::atomic::Ordering::Acquire) {
+            self.store().overview_changes().scope.ring();
+        }
+    }
+
     fn set_scope_issues(&self, issues: Vec<ScopeIssue>) {
         self.shared
             .flow_scope_progress
@@ -185,8 +220,104 @@ impl Runtime {
 }
 
 impl ScopePublisher {
-    /// Returns whether to use the long retry interval before the next pass.
+    /// Makes one full pass. Returns whether to use the long retry interval
+    /// before the next one.
     pub fn reconcile(&mut self, rt: &Runtime, transport: &dyn Transport) -> bool {
+        // Forget what rang before the first read. Changes from here on ring
+        // again, and the next sleep ends at once.
+        rt.store().overview_changes().scope.take();
+        #[cfg(any(test, feature = "test-support"))]
+        rt.shared
+            .flow_scope_passes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // A pass that fails before its reads has only its retry to wait for.
+        self.daemon = None;
+        self.next_expiry = None;
+        let retry = self.settled_pass(rt, transport);
+        rt.shared
+            .flow_scope_backing_off
+            .store(retry, std::sync::atomic::Ordering::Release);
+        retry
+    }
+
+    /// Sleeps until another full pass is needed: an input changed, the
+    /// earliest expiry came, somebody asked, or `limit` ran out. Returns
+    /// early when `stopped` is true; `ChangeBell::nudge` makes it look.
+    pub fn sleep(
+        &mut self,
+        rt: &Runtime,
+        transport: &dyn Transport,
+        limit: Duration,
+        stopped: impl Fn() -> bool,
+    ) {
+        let bell = &rt.store().overview_changes().scope;
+        let limit = if self.busy_passes > 0 {
+            limit.min(SHORT_RETRY)
+        } else {
+            limit
+        };
+        let until = Instant::now() + limit;
+        let mut recheck: Option<Instant> = None;
+        loop {
+            let expiry = self.next_expiry;
+            let left = || {
+                let mut left = until.saturating_duration_since(Instant::now());
+                if let Some(at) = expiry {
+                    let ms = at.saturating_sub(rt.config.clock.now_ms()).max(0);
+                    left = left.min(Duration::from_millis(ms as u64));
+                }
+                left
+            };
+            let rung = bell.sleep(
+                || {
+                    let left = left();
+                    Some(recheck.map_or(left, |at| {
+                        left.min(at.saturating_duration_since(Instant::now()))
+                    }))
+                },
+                &stopped,
+            );
+            if rung.changed || stopped() || left().is_zero() {
+                return;
+            }
+            match self.compare(transport) {
+                Announced::Changed => return,
+                Announced::Unchanged => recheck = None,
+                // Look once more. If the copy is the same then, the
+                // announcement was about this copy.
+                Announced::NotYetReadable => {
+                    recheck = rung.daemon.then(|| Instant::now() + SHORT_RETRY);
+                }
+            }
+        }
+    }
+
+    /// Compares the daemon's connection and catalog with those of the last
+    /// pass, without reading the store or asking another module.
+    fn compare(&mut self, transport: &dyn Transport) -> Announced {
+        let Some(seen) = &mut self.daemon else {
+            return Announced::Changed;
+        };
+        if !transport
+            .flow_scope_session()
+            .is_some_and(|session| session.synced && session.connection == seen.connection)
+        {
+            return Announced::Changed;
+        }
+        let Some(catalog) = transport.cached_catalog_snapshot() else {
+            return Announced::Changed;
+        };
+        if source::target_providers(&catalog) != seen.modules {
+            return Announced::Changed;
+        }
+        if catalog.generation == seen.generation {
+            return Announced::NotYetReadable;
+        }
+        seen.generation = catalog.generation;
+        Announced::Unchanged
+    }
+
+    fn settled_pass(&mut self, rt: &Runtime, transport: &dyn Transport) -> bool {
         match self.pass(rt, transport) {
             Ok(issues) => {
                 self.busy_passes = 0;
@@ -256,7 +387,7 @@ impl ScopePublisher {
         })?;
         let now = rt.config.clock.now_ms();
         let new_session = self.connection != Some(session.connection);
-        let (stored, stamp) = rt
+        let (stored, stamp, next_expiry) = rt
             .store()
             .read(|conn| {
                 let stamp = if session.synced && !new_session {
@@ -264,9 +395,10 @@ impl ScopePublisher {
                 } else {
                     None
                 };
-                Ok((source::all(conn, now)?, stamp))
+                Ok((source::all(conn, now)?, stamp, next_expiry(conn, now)?))
             })
             .map_err(store_unavailable)?;
+        self.next_expiry = next_expiry;
         let catalog_error = |error| publication_error(error, "scope_catalog_unavailable");
         let catalog = transport.catalog_snapshot().map_err(catalog_error)?;
         let catalog = if session.synced {
@@ -278,6 +410,11 @@ impl ScopePublisher {
                 .map_err(catalog_error)?
                 .unwrap_or(catalog)
         };
+        self.daemon = Some(DaemonInputs {
+            connection: session.connection,
+            generation: catalog.generation,
+            modules: source::target_providers(&catalog),
+        });
         // An author is not treated as an agent unless the registry resolves
         // it. Workspace and global scopes never inherit the author's authority.
         let authors = stored
@@ -492,7 +629,8 @@ pub(crate) const ENDED_SESSION_BATCH: usize = 1_000;
 /// daemon connection and each target lease adds one, and a pass looks through
 /// all of them. Nothing reads such a record again: a ref that becomes live
 /// again takes a new epoch, from a counter stored apart from the records.
-/// Returns whether a full batch was deleted, so that more may be left.
+/// Returns whether a full batch was deleted, so that more may be left. The
+/// publisher isn't told: a pass doesn't read the records deleted here.
 pub(crate) fn trim_ended_sessions(store: &crate::Store, now: i64) -> Result<bool> {
     let deleted = store.write(|tx| {
         Ok(tx.execute(
@@ -506,6 +644,20 @@ pub(crate) fn trim_ended_sessions(store: &crate::Store, now: i64) -> Result<bool
         )?)
     })?;
     Ok(deleted == ENDED_SESSION_BATCH)
+}
+
+/// When the next instance or target lease ends by itself. A lease that starts
+/// later rings the publisher's bell.
+fn next_expiry(conn: &Connection, now: i64) -> Result<Option<i64>> {
+    Ok(conn.query_row(
+        "SELECT MIN(at) FROM (
+            SELECT MIN(t.expires_at) AS at FROM template_instances t JOIN flows f USING(flow_id)
+                WHERE f.removed=0 AND t.expires_at>?1
+            UNION ALL SELECT MIN(expires_at_ms) FROM flow_scope_sessions
+                WHERE ended_at_ms IS NULL AND expires_at_ms>?1)",
+        [now],
+        |row| row.get(0),
+    )?)
 }
 
 type ActiveSession = (String, u64, String, u64, Option<i64>);
@@ -694,6 +846,15 @@ impl ScopePublisher {
             if current {
                 let route = head.source.route_key();
                 rt.configure_route_locked(&route, Some(registered(&head.record)));
+                // The same record again brings a waiting run nothing new. Such
+                // a run was refused for another reason and keeps its timer.
+                let new = self
+                    .published
+                    .get(&result.scope_ref)
+                    .is_none_or(|held| held.record != head.record);
+                if new {
+                    rt.release_runs_waiting_for(&route);
+                }
                 self.published.insert(
                     result.scope_ref,
                     Published {
@@ -703,6 +864,8 @@ impl ScopePublisher {
                 );
             }
         }
+        // Runs may wait for these records. This wakes the engine's loops only;
+        // the publisher sleeps on a bell of its own.
         rt.shared.signal.bump();
         Ok(())
     }

@@ -182,6 +182,8 @@ impl Runtime {
             if let Some(lease) = publisher::reusable_target(tx, &candidate, call, checked_at, pin)? {
                 return Ok(Some(lease));
             }
+            // The publisher ends this lease when it expires.
+            self.store().overview_changes().scope.mark();
             let epoch = publisher::epoch(tx)?;
             let reference: String = tx.query_row("SELECT 'target/'||lower(hex(randomblob(16)))", [], |row| row.get(0))?;
             tx.execute("INSERT INTO flow_scope_sessions(ref,epoch,flow_id,version,install_id,incarnation,agent_id,expires_at_ms)
@@ -243,12 +245,15 @@ impl Runtime {
                 }
             }),
             retire: Box::new(move || {
+                // The publisher then tells the daemon that the lease ended.
                 retire_rt.store().write(|tx| {
-                    tx.execute("UPDATE flow_scope_sessions SET ended_at_ms=?3 WHERE ref=?1 AND epoch=?2 AND ended_at_ms IS NULL",
+                    let ended = tx.execute("UPDATE flow_scope_sessions SET ended_at_ms=?3 WHERE ref=?1 AND epoch=?2 AND ended_at_ms IS NULL",
                         params![retire_ref, crate::store::sqlite_integer(epoch)?, retire_rt.config.clock.now_ms()])?;
+                    if ended != 0 {
+                        retire_rt.store().overview_changes().scope.mark();
+                    }
                     Ok(())
                 }).map_err(store_error)?;
-                retire_rt.shared.signal.bump();
                 Ok(())
             }),
         })

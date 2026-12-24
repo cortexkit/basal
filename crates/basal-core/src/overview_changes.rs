@@ -1,11 +1,32 @@
-//! In-process invalidations for the operator's flow overview. SQLite callbacks
-//! only mark a flag; successful commits wake readers after releasing the writer.
+//! In-process invalidations for the operator's flow overview, and for the
+//! background threads that sleep until the store changes under them. SQLite
+//! callbacks only mark a flag; successful commits wake readers after releasing
+//! the writer.
 
 use std::collections::BTreeMap;
 use std::future::poll_fn;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
+
+use rusqlite::hooks::Action;
+
+use crate::change_bell::ChangeBell;
+
+/// The tables that decide which version of a flow is approved and under what
+/// settings. SQLite's update hook reports all of them, except for a `DELETE`
+/// without a `WHERE`, which nothing here uses.
+pub(crate) const APPROVAL_TABLES: &[&str] = &[
+    "flows",
+    "installs",
+    "template_instances",
+    "instance_install_ids",
+    "package_versions",
+    "package_approvals",
+    "catalog_copies",
+    "catalog_installs",
+    "instance_revocations",
+];
 
 #[derive(Default)]
 pub struct OverviewChanges {
@@ -14,6 +35,22 @@ pub struct OverviewChanges {
     outbox: Mutex<(bool, Option<Waker>)>,
     subscribers: AtomicUsize,
     state: Mutex<State>,
+    /// Rings for the access publisher (`flow_scope_publisher.rs`): the tables
+    /// that decide which access records exist and what is in them.
+    ///
+    /// Two of those tables have no rowid, so SQLite's update hook is silent
+    /// for them and their writers call `mark`: `retired_agent_confirmations`,
+    /// and `flow_scope_sessions` for a target lease that starts or ends.
+    ///
+    /// Runs and their obligations also decide how long a replaced version
+    /// keeps its record. They don't ring: a run starts under the approved
+    /// version, so they can only delay the end of an old record, and the
+    /// publisher's slow fallback pass finds those.
+    pub(crate) scope: ChangeBell,
+    /// Rings for the sender of catalog uses (`catalog_use.rs`).
+    pub(crate) catalog_use: ChangeBell,
+    /// Moves with every write to `APPROVAL_TABLES`, committed or not.
+    approvals: Arc<AtomicU64>,
 }
 
 #[derive(Default)]
@@ -36,7 +73,27 @@ impl OverviewChanges {
     pub(crate) fn install(&self, connection: &mut rusqlite::Connection) -> rusqlite::Result<()> {
         let dirty = self.dirty.clone();
         let outbox_dirty = self.outbox_dirty.clone();
-        connection.update_hook(Some(move |_, database: &str, table: &str, _| {
+        let scope = self.scope.dirty_flag();
+        let catalog_use = self.catalog_use.dirty_flag();
+        let approvals = self.approvals.clone();
+        connection.update_hook(Some(move |action, database: &str, table: &str, _| {
+            if database == "main" {
+                let approval = APPROVAL_TABLES.contains(&table);
+                if approval {
+                    approvals.fetch_add(1, Ordering::Relaxed);
+                }
+                if approval || table == "revoked_install_ids" {
+                    scope.store(true, Ordering::Relaxed);
+                }
+                // A sent call is deleted; only a new one is work. The hook
+                // can't tell which column of `catalog_generation` changed, so
+                // the sender may wake once for nothing and read `use_dirty`.
+                if (table == "catalog_use_calls" && action == Action::SQLITE_INSERT)
+                    || table == "catalog_generation"
+                {
+                    catalog_use.store(true, Ordering::Relaxed);
+                }
+            }
             if database == "main"
                 && matches!(
                     table,
@@ -75,6 +132,23 @@ impl OverviewChanges {
 
     pub(crate) fn take_outbox_dirty(&self) -> bool {
         self.outbox_dirty.swap(false, Ordering::Relaxed)
+    }
+
+    /// Changes whenever `APPROVAL_TABLES` may have changed. Read it on the
+    /// store's connection, so that no writer can move it meanwhile.
+    pub(crate) fn approvals_revision(&self) -> u64 {
+        self.approvals.load(Ordering::Relaxed)
+    }
+
+    /// A transaction that is rolled back takes its rows back without calling
+    /// the hook. What was read inside it must not stay valid.
+    pub(crate) fn approvals_rolled_back(&self) {
+        self.approvals.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The access publisher's bell.
+    pub fn scope_bell(&self) -> &ChangeBell {
+        &self.scope
     }
 
     pub(crate) fn publish_outbox(&self) {

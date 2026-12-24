@@ -229,7 +229,7 @@ fn next_wake_includes_the_install_gate_retry() {
     )
     .unwrap();
     *rt.shared.retention_next.lock().unwrap() = Some(i64::MAX);
-    rt.back_off("waiting").unwrap();
+    rt.back_off("waiting", None).unwrap();
     let at = rt.shared.gate_backoff.lock().unwrap()["waiting"].retry_at_ms;
     assert_eq!(rt.next_wake_at(None).unwrap(), Some(at));
 }
@@ -254,7 +254,7 @@ fn new_gate_backoffs_reap_terminal_and_pruned_runs() {
             crate::run_records::State::new(1),
         )
         .unwrap();
-        rt.back_off(id).unwrap();
+        rt.back_off(id, None).unwrap();
     }
     for id in ["done", "gone"] {
         rt.fixture_finish(id, crate::RunState::Cancelled, None, None)
@@ -266,7 +266,7 @@ fn new_gate_backoffs_reap_terminal_and_pruned_runs() {
             Ok(())
         })
         .unwrap();
-    rt.back_off("waiting").unwrap();
+    rt.back_off("waiting", None).unwrap();
     let table = rt.shared.gate_backoff.lock().unwrap();
     assert_eq!(table.len(), 1);
     assert_eq!(table["waiting"].failures, 2);

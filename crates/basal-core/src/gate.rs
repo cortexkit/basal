@@ -75,12 +75,15 @@ struct PersonaPin {
 pub(crate) type HeadSlots = Mutex<HashSet<String>>;
 
 /// A deferred run and when its gate may be checked again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Backoff {
     /// On the runtime's clock (`Config::clock`), which tests set by hand.
     pub(crate) retry_at_ms: i64,
     /// Consecutive checks that deferred the run.
     failures: u32,
+    /// The route whose missing access record was the only thing that held the
+    /// run back, so that its acceptance ends the wait.
+    record: Option<String>,
 }
 
 fn millis(d: Duration) -> i64 {
@@ -101,15 +104,26 @@ impl Runtime {
         if let Some(pin) = pin {
             gate = self.check_persona_ops(live, &pin)?;
         }
-        if matches!(gate, Gate::Open)
-            && self.config.install_gate != InstallGate::Off
-            && !self.execution_route_ready(live)?
-        {
-            gate = Gate::Deferred;
+        let mut record = None;
+        if matches!(gate, Gate::Open) && self.config.install_gate != InstallGate::Off {
+            let route = self.run_route(&live.flow_id, Some(live.flow_version), &live.run_id)?;
+            if !self.execution_route_ready(&route) {
+                gate = Gate::Deferred;
+                record = Some(route);
+            }
         }
         match &gate {
             Gate::Deferred => {
-                self.back_off(&live.run_id)?;
+                self.back_off(&live.run_id, record.clone())?;
+                if let Some(route) = record {
+                    // The record may have come since the check above, before
+                    // this run was listed as waiting for it.
+                    if self.execution_route_ready(&route) {
+                        self.release_runs_waiting_for(&route);
+                    } else {
+                        self.request_flow_scope_pass();
+                    }
+                }
             }
             Gate::Revoked {
                 cause: RevokeCause::HashMismatch { .. },
@@ -130,15 +144,31 @@ impl Runtime {
         Ok(gate)
     }
 
-    fn execution_route_ready(&self, live: &LiveRun) -> Result<bool> {
-        let route = self.run_route(&live.flow_id, Some(live.flow_version), &live.run_id)?;
+    fn execution_route_ready(&self, route: &str) -> bool {
         let configured = self
             .shared
             .flow_head_slots
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .contains(&route);
-        Ok(configured && self.shared.host.flow_head_configured(&route))
+            .contains(route);
+        configured && self.shared.host.flow_head_configured(route)
+    }
+
+    /// Ends the wait of the runs held back only by the missing access record
+    /// of `route`. They keep their count of refusals, so one that is refused
+    /// again for another reason waits as long as it would have.
+    pub(crate) fn release_runs_waiting_for(&self, route: &str) {
+        let now = self.config.clock.now_ms();
+        for backoff in self
+            .shared
+            .gate_backoff
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values_mut()
+            .filter(|backoff| backoff.record.as_deref() == Some(route))
+        {
+            backoff.retry_at_ms = backoff.retry_at_ms.min(now);
+        }
     }
 
     fn check_persona_ops(&self, live: &LiveRun, pin: &PersonaPin) -> Result<Gate> {
@@ -197,21 +227,22 @@ impl Runtime {
     /// if it waits at all.
     pub(crate) fn gate_wait(&self, run_id: &str) -> Option<Duration> {
         let now = self.config.clock.now_ms();
-        let backoff = self
+        let retry_at_ms = self
             .shared
             .gate_backoff
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .get(run_id)
-            .copied()?;
-        let left = backoff.retry_at_ms.saturating_sub(now);
+            .get(run_id)?
+            .retry_at_ms;
+        let left = retry_at_ms.saturating_sub(now);
         (left > 0).then(|| Duration::from_millis(u64::try_from(left).unwrap_or(0)))
     }
 
     /// Records one more deferred check and returns how long the run now
     /// waits: `install_gate_retry`, doubled for each earlier deferred
-    /// check in a row, at most `install_gate_retry_max`.
-    pub(crate) fn back_off(&self, run_id: &str) -> Result<Duration> {
+    /// check in a row, at most `install_gate_retry_max`. `record` is the
+    /// route whose missing access record is all the run waits for.
+    pub(crate) fn back_off(&self, run_id: &str, record: Option<String>) -> Result<Duration> {
         let now = self.config.clock.now_ms();
         let live = self.store().read(|conn| {
             let mut stmt = conn.prepare("SELECT run_id FROM live_runs")?;
@@ -242,6 +273,7 @@ impl Runtime {
             Backoff {
                 retry_at_ms: now.saturating_add(millis(wait)),
                 failures,
+                record,
             },
         );
         Ok(wait)

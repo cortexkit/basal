@@ -1,4 +1,5 @@
 use super::{test_support::Call, *};
+use crate::test_support::wait_until;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -948,4 +949,136 @@ fn startup_worker_runs_sync_off_thread_and_enforces_single_sender() {
     drop(worker);
     assert_order(&index, &[(COMPUTER, 0, "sync")]);
     assert!(!store.catalog_use_sender.load(Ordering::Acquire));
+}
+
+/// The sender on its own thread, with a time that the test moves.
+struct Sending {
+    store: Arc<Store>,
+    index: Arc<Index>,
+    skipped_ms: Arc<std::sync::atomic::AtomicU64>,
+    _worker: Worker,
+}
+
+impl Sending {
+    fn start(store: &Arc<Store>, index: Index) -> Self {
+        let index = Arc::new(index);
+        let stop = Arc::new(AtomicBool::new(false));
+        let skipped_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let thread = thread::spawn({
+            let (store, index) = (store.clone(), index.clone());
+            let (stop, skipped_ms) = (stop.clone(), skipped_ms.clone());
+            move || {
+                let now =
+                    || Instant::now() + Duration::from_millis(skipped_ms.load(Ordering::SeqCst));
+                run(
+                    Registration(store),
+                    index.as_ref(),
+                    COMPUTER,
+                    &stop,
+                    [0; 16],
+                    now,
+                );
+            }
+        });
+        Self {
+            store: store.clone(),
+            index,
+            skipped_ms,
+            _worker: Worker {
+                changes: store.overview_changes().clone(),
+                stopped: stop,
+                thread: Some(thread),
+            },
+        }
+    }
+
+    fn asleep(&self) -> crate::change_bell::Sleeps {
+        let changes = self.store.overview_changes();
+        changes.catalog_use.wait_asleep_for_test()
+    }
+
+    fn pass(&self, time: Duration) {
+        self.skipped_ms
+            .fetch_add(time.as_millis() as u64, Ordering::SeqCst);
+        self.store.overview_changes().catalog_use.nudge();
+    }
+}
+
+#[test]
+fn an_idle_sender_reads_nothing_and_a_commit_wakes_it() {
+    let f = Fixture::new("idle");
+    let store = f.open();
+    install(&store);
+    let sending = Sending::start(&store, local_index());
+    let sleep = sending.asleep();
+    assert_order(&sending.index, &[(COMPUTER, 0, "sync")]);
+    assert!(sleep.limit.unwrap() <= REPAIR_DELAY, "one repair is owed");
+    sending.pass(REPAIR_DELAY);
+    wait_until("a sleep without a timer", || {
+        sending.asleep().limit.is_none()
+    });
+    assert_order(&sending.index, &[(COMPUTER, 0, "sync")]);
+
+    let reads = || {
+        (
+            store.burst_reads_for_test().0,
+            store.write_transactions_for_test(),
+        )
+    };
+    let before = reads();
+    for _ in 0..600 {
+        sending.pass(Duration::from_secs(1));
+        assert_eq!(sending.asleep().limit, None, "nothing is due any more");
+    }
+    assert_eq!(reads(), before);
+
+    use_change(&store, "alice", Change::Set);
+    assert_eq!(sending.asleep().limit, None);
+    assert_order(&sending.index, &[(COMPUTER, 1, "set")]);
+    assert!(sending.index.contains(ITEM, "alice"));
+
+    // An import only asks for a new inventory.
+    store.write(request_sync).unwrap();
+    sending.asleep();
+    assert_order(&sending.index, &[(COMPUTER, 2, "sync")]);
+}
+
+#[test]
+fn a_use_committed_while_the_sender_works_is_sent_without_a_timer() {
+    let f = Fixture::new("during");
+    let store = f.open();
+    install(&store);
+    let index = local_index();
+    let during = store.clone();
+    index.before(move |_| {
+        use_change(&during, "alice", Change::Set);
+        Ok(())
+    });
+    let sending = Sending::start(&store, index);
+    sending.asleep();
+    let calls = sending.index.take_calls();
+    assert_eq!(calls.first().map(identity), Some((COMPUTER, 0, "sync")));
+    assert!(calls.len() > 1, "the new use must not wait: {calls:?}");
+    assert!(sending.index.contains(ITEM, "alice"));
+}
+
+#[test]
+fn dropping_the_worker_ends_an_unlimited_sleep() {
+    let f = Fixture::new("stop");
+    let store = f.open();
+    let sending = Sending::start(&store, Index::default());
+    sending.asleep();
+    sending.pass(REPAIR_DELAY);
+    wait_until("a sleep without a timer", || {
+        sending.asleep().limit.is_none()
+    });
+    let (done, joined) = mpsc::channel();
+    let dropping = thread::spawn(move || {
+        drop(sending);
+        done.send(()).unwrap();
+    });
+    joined
+        .recv_timeout(Duration::from_secs(30))
+        .expect("nothing but the stop can end this sleep");
+    dropping.join().unwrap();
 }

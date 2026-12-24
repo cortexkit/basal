@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Core's refusal of a scope author whose scope it does not own, or that
 /// carries no agent.
@@ -846,35 +846,85 @@ struct State {
     retries: Mutex<BTreeSet<DecisionPath>>,
     settled_paths: Mutex<BTreeSet<DecisionPath>>,
     poll_lock: Mutex<()>,
+    #[cfg(test)]
+    waiting: Mutex<polling_tests::Waiting>,
 }
 
-const POLL_MIN: Duration = Duration::from_millis(250);
-const POLL_MAX: Duration = Duration::from_secs(5);
+const RETRY_MIN: Duration = Duration::from_millis(250);
+const RETRY_MAX: Duration = Duration::from_secs(5);
+const OPEN_MIN: Duration = Duration::from_secs(5);
+const OPEN_MAX: Duration = Duration::from_secs(60);
 const POLL_BACKSTOP: Duration = Duration::from_secs(10 * 60);
 
-fn next_poll_delay(delay: Duration, raised: bool) -> Duration {
-    if raised {
-        POLL_MIN
-    } else {
-        delay.saturating_mul(2).min(POLL_MAX)
+/// How long the poller waits before it reads the answers again, if neither a
+/// new card nor a notice wakes it.
+struct PollDelays {
+    /// After a failed read, or while a path still owes one.
+    retry: Duration,
+    /// After a read that left cards open.
+    open: Duration,
+}
+
+impl Default for PollDelays {
+    fn default() -> Self {
+        Self {
+            retry: RETRY_MIN,
+            open: OPEN_MIN,
+        }
+    }
+}
+
+impl PollDelays {
+    /// `notices` says whether this process has seen the notice that a card was
+    /// answered. Until then nothing shows that the provider sends one, or that
+    /// it reaches basal, so an old card costs a read now and then. A failed
+    /// read has nothing to do with notices and is tried again soon, so that a
+    /// restart of the provider can't hold answers back until the next notice.
+    fn next(&mut self, read: bool, notices: bool) -> Duration {
+        if !read {
+            let delay = self.retry;
+            self.retry = (delay * 2).min(RETRY_MAX);
+            return delay;
+        }
+        self.retry = RETRY_MIN;
+        if notices {
+            return POLL_BACKSTOP;
+        }
+        let delay = self.open;
+        self.open = (delay * 2).min(OPEN_MAX);
+        delay
     }
 }
 
 impl State {
-    fn poll_delay(&self, delay: Duration, last_poll_ok: bool) -> Duration {
-        // Pointers announce new answers, not a failed read's retry. A failed
-        // page or a path still owed a retry keeps the short backoff, so a
-        // Cingulate restart can't stall answers until the next settlement.
-        let retry_owed = !self
-            .retries
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .is_empty();
-        if self.card_settled_seen.load(Ordering::Acquire) && last_poll_ok && !retry_owed {
-            POLL_BACKSTOP
-        } else {
-            delay
+    /// Waits for a new card, an announced answer or the stop, at most `limit`.
+    /// Returns whether something woke it.
+    fn wait(&self, seen: u64, limit: Duration) -> bool {
+        let mut wake = self.wake.lock().unwrap_or_else(|p| p.into_inner());
+        let until = self.now() + limit;
+        while wake.0 == seen && !wake.1 {
+            let left = until.saturating_duration_since(self.now());
+            if left.is_zero() {
+                break;
+            }
+            #[cfg(test)]
+            self.waiting.lock().unwrap().left.replace(left);
+            wake = self
+                .cond
+                .wait_timeout(wake, left)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
         }
+        #[cfg(test)]
+        self.waiting.lock().unwrap().left.take();
+        wake.0 != seen
+    }
+
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        return Instant::now() + self.waiting.lock().unwrap().skipped;
+        #[cfg(not(test))]
+        Instant::now()
     }
 
     fn raised(&self) {
@@ -911,6 +961,8 @@ impl CoreConsent {
                 retries: Mutex::new(BTreeSet::new()),
                 settled_paths: Mutex::new(BTreeSet::new()),
                 poll_lock: Mutex::new(()),
+                #[cfg(test)]
+                waiting: Mutex::default(),
             }),
             polling: false,
         }
@@ -947,7 +999,7 @@ impl CoreConsent {
     /// Also exposed for deterministic tests, which drive pages without sleeping.
     #[cfg(any(test, feature = "test-support"))]
     pub fn poll_once(&self) -> Result<(), ConsentError> {
-        poll(&self.state)
+        poll(&self.state, &decision_paths(&self.state)?)
     }
 }
 
@@ -960,41 +1012,43 @@ fn attached_sink(state: &State) -> Result<Arc<dyn DecisionSink>, ConsentError> {
         .ok_or_else(|| ConsentError::Unavailable("decision sink is not attached".into()))
 }
 
-/// With no open card, retained-card pointer or owed retry, the poller sends nothing.
-fn poll_allowed(state: &State) -> Result<bool, ConsentError> {
-    let sink = attached_sink(state)?;
-    if !state
-        .settled_paths
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .is_empty()
-    {
-        return Ok(true);
-    }
-    if !state
-        .retries
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .is_empty()
-    {
-        return Ok(true);
-    }
-    for path in sink.decision_paths().map_err(sink_error)? {
-        if sink.has_open_cards_on(&path).map_err(sink_error)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+fn decision_paths(state: &State) -> Result<Vec<DecisionPath>, ConsentError> {
+    attached_sink(state)?.decision_paths().map_err(sink_error)
 }
 
-fn poll(state: &State) -> Result<(), ConsentError> {
+/// The `paths` that still have an open card.
+fn open_paths(state: &State, paths: &[DecisionPath]) -> Result<Vec<DecisionPath>, ConsentError> {
+    let sink = attached_sink(state)?;
+    let mut open = Vec::new();
+    for path in paths {
+        if sink.has_open_cards_on(path).map_err(sink_error)? {
+            open.push(path.clone());
+        }
+    }
+    Ok(open)
+}
+
+/// Whether a path must be read even if none of its cards is open here: its
+/// provider announced an answer to a card that basal had already closed but
+/// may still have to clean up after, or an earlier read of it failed.
+fn page_owed(state: &State) -> bool {
+    [&state.settled_paths, &state.retries]
+        .into_iter()
+        .any(|paths| !paths.lock().unwrap_or_else(|p| p.into_inner()).is_empty())
+}
+
+/// Whether the poller has anything to ask. With no open card and no page owed,
+/// it sends nothing.
+fn poll_allowed(state: &State, paths: &[DecisionPath]) -> Result<bool, ConsentError> {
+    Ok(page_owed(state) || !open_paths(state, paths)?.is_empty())
+}
+
+/// Reads the answers of every path in `paths` that has an open card, and of
+/// those that owe a page.
+fn poll(state: &State, paths: &[DecisionPath]) -> Result<(), ConsentError> {
     let _guard = state.poll_lock.lock().unwrap_or_else(|p| p.into_inner());
     let sink = attached_sink(state)?;
-    let mut paths: BTreeSet<_> = sink
-        .decision_paths()
-        .map_err(sink_error)?
-        .into_iter()
-        .collect();
+    let mut paths: BTreeSet<_> = paths.iter().cloned().collect();
     // Take the pointers before reading any pages. A pointer arriving during
     // the read must survive that read, even when it names the same provider.
     let settled = std::mem::take(
@@ -1576,14 +1630,17 @@ impl Consent for CoreConsent {
         // With no open card nothing is started: no thread, no timer and no
         // page read. The first raised card starts the poller. A store error
         // starts it too, so the inventory is read again later.
-        if !matches!(poll_allowed(&self.state), Ok(false)) {
+        let idle = decision_paths(&self.state)
+            .and_then(|paths| poll_allowed(&self.state, &paths))
+            .is_ok_and(|allowed| !allowed);
+        if !idle {
             self.start_polling();
         }
         self.state.raised();
     }
 
     fn card_settled(&self) {
-        // Keep legacy polling until this process has evidence that the
+        // Keep asking on a timer until this process has evidence that the
         // publisher sends pointers. Signals received before the poller's next
         // pass share that reread through its existing wake counter.
         self.state.card_settled_seen.store(true, Ordering::Release);
@@ -1616,37 +1673,47 @@ impl CoreConsent {
         }
         let state = self.state.clone();
         std::thread::spawn(move || {
-            let mut delay = POLL_MIN;
+            let mut delays = PollDelays::default();
             loop {
                 let (seen, stopped) = *state.wake.lock().unwrap_or_else(|p| p.into_inner());
                 if stopped {
                     break;
                 }
-                let allowed = poll_allowed(&state);
-                if matches!(allowed, Ok(false)) {
+                // One read of the paths serves the whole round. A card on a new
+                // path starts another round, because raising it wakes this one.
+                let paths = decision_paths(&state);
+                let nothing_open = paths
+                    .as_ref()
+                    .is_ok_and(|paths| matches!(poll_allowed(&state, paths), Ok(false)));
+                if nothing_open {
                     // No timer and no page read while no card is open. A card
                     // raised between the inventory read and this wait changes
                     // the epoch.
                     let wake = state.wake.lock().unwrap_or_else(|p| p.into_inner());
                     drop(state.cond.wait_while(wake, |w| w.0 == seen && !w.1));
-                    delay = POLL_MIN;
+                    delays = PollDelays::default();
                     continue;
                 }
-                let polled = poll(&state);
-                if let Err(error) = &polled {
-                    tracing::warn!(%error, "consent polling failed; retrying without acknowledging answers");
+                let polled = paths.and_then(|paths| {
+                    poll(&state, &paths)?;
+                    open_paths(&state, &paths)
+                });
+                let read = match polled {
+                    Ok(open) if open.is_empty() && !page_owed(&state) => continue,
+                    Ok(_) => state
+                        .retries
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .is_empty(),
+                    Err(error) => {
+                        tracing::warn!(%error, "consent polling failed; retrying without acknowledging answers");
+                        false
+                    }
+                };
+                let notices = state.card_settled_seen.load(Ordering::Acquire);
+                if state.wait(seen, delays.next(read, notices)) {
+                    delays = PollDelays::default();
                 }
-                if matches!(poll_allowed(&state), Ok(false)) {
-                    continue;
-                }
-                let wake = state.wake.lock().unwrap_or_else(|p| p.into_inner());
-                let (wake, _) = state
-                    .cond
-                    .wait_timeout_while(wake, state.poll_delay(delay, polled.is_ok()), |w| {
-                        w.0 == seen && !w.1
-                    })
-                    .unwrap_or_else(|p| p.into_inner());
-                delay = next_poll_delay(delay, wake.0 != seen);
             }
         });
     }

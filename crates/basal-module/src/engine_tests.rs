@@ -628,6 +628,169 @@ fn a_late_unknown_dispatch_wakes_the_sleeping_engine() {
     cleanup(engine, path);
 }
 
+#[test]
+fn a_reply_to_a_running_activation_does_not_wake_the_engine() {
+    use basal_core::{Boundary, Step};
+    use basal_testkit::harness::FnHooks;
+
+    let wake = Arc::new(std::sync::OnceLock::<Arc<Wake>>::new());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let hooks = Arc::new(FnHooks({
+        let (wake, seen) = (wake.clone(), seen.clone());
+        move |_: &str, boundary: &Boundary| {
+            // The script makes each call only after it got the last reply.
+            if let Boundary::DriverDispatched { position } = boundary {
+                let rings = wake.get().unwrap().snapshot().0;
+                seen.lock().unwrap().push((*position, rings));
+            }
+            Step::Continue
+        }
+    }));
+    let pool = PoolConfig::new(basal_testkit::channel::worker_binary(), WorkerLaunch::Plain);
+    let spawner = Arc::new(crate::pool::ProcessSpawner::new(&pool));
+    let (engine, path) = engine_with_host(
+        pool,
+        spawner,
+        EngineConfig::default(),
+        Arc::new(MockHost::new()),
+        hooks,
+        Config {
+            clock: basal_core::Clock::manual(0),
+            install_gate: basal_core::InstallGate::Off,
+            ..Config::default()
+        },
+    );
+    assert!(wake.set(engine.inner.wake.clone()).is_ok());
+    let rt = &engine.inner.rt;
+    let mut install = request("three-calls");
+    install.script = "for (let i = 0; i < 3; i++) await ops.call('mock','post',{i});".into();
+    let mut manifest: serde_json::Value = serde_json::from_str(&install.manifest).unwrap();
+    manifest["ops"] = serde_json::json!([{"module":"mock","op":"post"}]);
+    install.manifest = manifest.to_string();
+    let installed = rt.install(&install).unwrap();
+    rt.approve("three-calls", 1, &installed.code_hash, "operator")
+        .unwrap();
+    let run = rt
+        .admit_trigger("three-calls", "event", basal_proto::JsonText::null())
+        .unwrap()
+        .run_id()
+        .unwrap()
+        .to_owned();
+    engine.pass().unwrap();
+    engine.wait_quiet();
+    assert_eq!(rt.run(&run).unwrap().state, basal_core::RunState::Succeeded);
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(
+        seen.iter().map(|(at, _)| *at).collect::<Vec<_>>(),
+        [0, 1, 2]
+    );
+    assert!(
+        seen.iter().all(|(_, rings)| *rings == seen[0].1),
+        "the run goes on by itself: {seen:?}"
+    );
+    cleanup(engine, path);
+}
+
+/// The daemon as the access publisher sees it.
+struct Authority {
+    refuses: bool,
+    synced: std::sync::atomic::AtomicBool,
+}
+
+impl Transport for Authority {
+    fn catalog(&self) -> Result<serde_json::Value, basal_host::transport::WireError> {
+        Ok(serde_json::json!({"modules":[]}))
+    }
+    fn management(
+        &self,
+        _: &str,
+        _: &str,
+        _: serde_json::Value,
+    ) -> Result<serde_json::Value, basal_host::transport::WireError> {
+        unreachable!()
+    }
+    fn tool(
+        &self,
+        _: &str,
+        _: &str,
+        _: serde_json::Value,
+        _: &str,
+    ) -> Result<serde_json::Value, basal_host::transport::WireError> {
+        unreachable!()
+    }
+    fn supports_flow_authority(&self) -> bool {
+        true
+    }
+    fn flow_scope_session(&self) -> Option<basal_host::flow_scope::ScopeSession> {
+        Some(basal_host::flow_scope::ScopeSession {
+            connection: 1,
+            synced: self.synced.load(Ordering::SeqCst),
+        })
+    }
+    fn publish_flow_scopes(
+        &self,
+        _: basal_host::flow_scope::ScopeSession,
+        _: Vec<subc_protocol::scope::ScopeRecord>,
+        _: Vec<subc_protocol::scope::ScopeEnd>,
+    ) -> Result<Vec<subc_protocol::scope::ScopeRecordResult>, basal_host::transport::WireError>
+    {
+        if self.refuses {
+            return Err(basal_host::transport::WireError::NeverSent("busy".into()));
+        }
+        self.synced.store(true, Ordering::SeqCst);
+        Ok(Vec::new())
+    }
+}
+
+/// Both sleeps of the access publisher: after a full pass, and after a failed
+/// one. The engine's own bell ends neither, and a stop ends both at once.
+#[test]
+fn the_access_publisher_sleeps_through_the_engine_bell_and_stops_at_once() {
+    for refuses in [false, true] {
+        let (engine, path) = engine_with_spawner(
+            Arc::new(RefuseOrPanic(false)),
+            EngineConfig {
+                pass_interval: Duration::from_secs(3600),
+                ..EngineConfig::default()
+            },
+        );
+        engine.stage_flow_scope_authority(Arc::new(Authority {
+            refuses,
+            synced: false.into(),
+        }));
+        let _observer = engine.spawn_loop();
+        let rt = engine.inner.rt.clone();
+        let asleep = || {
+            let changes = rt.store().overview_changes();
+            changes.scope_bell().wait_asleep_for_test()
+        };
+        let limit = asleep().limit.unwrap();
+        let expected = if refuses { 30 } else { 3600 };
+        assert!(limit > Duration::from_secs(expected - 5), "{limit:?}");
+        assert_eq!(rt.flow_scope_passes_for_test(), 1);
+        for _ in 0..100 {
+            rt.agent_move_changed();
+        }
+        asleep();
+        assert_eq!(rt.flow_scope_passes_for_test(), 1);
+
+        let (stopped, joined) = std::sync::mpsc::channel();
+        let stopping = thread::spawn({
+            let engine = engine.clone();
+            move || {
+                engine.join_threads();
+                stopped.send(()).unwrap();
+            }
+        });
+        joined
+            .recv_timeout(Duration::from_secs(20))
+            .expect("a stop must end the publisher's sleep");
+        stopping.join().unwrap();
+        drop(rt);
+        cleanup(engine, path);
+    }
+}
+
 fn template(rt: &Runtime, mut request: basal_core::InstallRequest) -> String {
     let mut m: serde_json::Value = serde_json::from_str(&request.manifest).unwrap();
     m["params"] = serde_json::json!({});

@@ -199,6 +199,7 @@ pub fn append(
 /// Owns the sole use-index sender for a store. Dropping it stops the sender
 /// once any in-flight call finishes.
 pub struct Worker {
+    changes: Arc<crate::overview_changes::OverviewChanges>,
     stopped: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -218,16 +219,27 @@ impl Worker {
                 "catalog use sender is already running".into(),
             ));
         }
+        let changes = store.overview_changes().clone();
         let registration = Registration(store);
         let stopped = Arc::new(AtomicBool::new(false));
         let stop = stopped.clone();
         let thread = thread::Builder::new()
             .name("catalog-use".into())
-            .spawn(move || run(registration, client.as_ref(), &computer_id, &stop, nonce))
+            .spawn(move || {
+                run(
+                    registration,
+                    client.as_ref(),
+                    &computer_id,
+                    &stop,
+                    nonce,
+                    Instant::now,
+                )
+            })
             .map_err(|error| {
                 CoreError::Unavailable(format!("starting catalog use sender: {error}"))
             })?;
         Ok(Self {
+            changes,
             stopped,
             thread: Some(thread),
         })
@@ -238,7 +250,7 @@ impl Drop for Worker {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
-            thread.thread().unpark();
+            self.changes.catalog_use.nudge();
             let _ = thread.join();
         }
     }
@@ -258,25 +270,36 @@ fn run(
     computer_id: &str,
     stop: &AtomicBool,
     nonce: [u8; 16],
+    now: impl Fn() -> Instant,
 ) {
     let mut sender = Sender::new(&registration.0, client, computer_id);
     sender.nonce = nonce;
     // The previous process may have exited after its immediate repair but
     // before its delayed repair. Repeat the inventory once after startup.
-    sender.startup_repair = Some(Instant::now() + REPAIR_DELAY);
-    let idle = Duration::from_millis(250);
-    let mut delay = idle;
-    while !stop.load(Ordering::Acquire) {
-        match sender.step() {
-            Ok(did_work) => {
-                delay = idle;
-                if !did_work {
-                    thread::park_timeout(idle);
-                }
+    sender.startup_repair = Some(now() + REPAIR_DELAY);
+    let bell = &registration.0.overview_changes().catalog_use;
+    let stopped = || stop.load(Ordering::Acquire);
+    let first_retry = Duration::from_millis(250);
+    let mut delay = first_retry;
+    while !stopped() {
+        // A change committed after this rings again, and is either seen by
+        // this step or ends the sleep after it.
+        bell.take();
+        match sender.step_at(now()) {
+            Ok(true) => delay = first_retry,
+            // Nothing is queued: only a commit or a due repair brings work.
+            Ok(false) => {
+                delay = first_retry;
+                let repair = sender.next_repair();
+                bell.sleep(
+                    || repair.map(|at| at.saturating_duration_since(now())),
+                    stopped,
+                );
             }
             Err(error) => {
                 tracing::debug!(target: "catalog_use", %error, ?delay, "retrying catalog use reconciliation");
-                thread::park_timeout(delay);
+                let until = now() + delay;
+                bell.sleep_out(|| Some(until.saturating_duration_since(now())), stopped);
                 delay = (delay * 2).min(Duration::from_secs(30));
             }
         }
@@ -321,8 +344,17 @@ impl<'a> Sender<'a> {
         }
     }
 
+    #[cfg(test)]
     fn step(&mut self) -> crate::Result<bool> {
         self.step_at(Instant::now())
+    }
+
+    fn next_repair(&self) -> Option<Instant> {
+        self.repairs
+            .values()
+            .map(|(at, _)| *at)
+            .chain(self.startup_repair)
+            .min()
     }
 
     fn step_at(&mut self, now: Instant) -> crate::Result<bool> {
@@ -355,7 +387,7 @@ impl<'a> Sender<'a> {
                     if error.unknown_reason().is_some() {
                         self.repairs.insert(
                             request.report.package.package,
-                            (Instant::now() + REPAIR_DELAY, request.use_rev),
+                            (now + REPAIR_DELAY, request.use_rev),
                         );
                     }
                     tracing::debug!(target: "catalog_use", ?error, use_rev = request.use_rev, "reconciling unanswered catalog use mutation")

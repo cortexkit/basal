@@ -1,6 +1,14 @@
 use super::*;
 use std::sync::mpsc;
 
+/// The poller's sleep, on a time that a test moves.
+#[derive(Default)]
+pub(super) struct Waiting {
+    pub skipped: Duration,
+    /// What is left of the present sleep.
+    pub left: Option<Duration>,
+}
+
 #[derive(Default)]
 struct Wire {
     calls: Arc<Mutex<Vec<&'static str>>>,
@@ -35,6 +43,7 @@ impl Transport for Wire {
 }
 
 struct Sink {
+    path_reads: std::sync::atomic::AtomicUsize,
     open: AtomicBool,
     saved_cursors: std::sync::atomic::AtomicUsize,
     calls: Arc<Mutex<Vec<&'static str>>>,
@@ -52,6 +61,7 @@ impl DecisionSink for Sink {
     }
 
     fn decision_paths(&self) -> Result<Vec<DecisionPath>, crate::SinkError> {
+        self.path_reads.fetch_add(1, Ordering::AcqRel);
         Ok(vec![cingulate()])
     }
     fn has_open_cards_on(&self, path: &DecisionPath) -> Result<bool, crate::SinkError> {
@@ -81,6 +91,7 @@ fn setup(open: bool, answered: bool) -> (Arc<Wire>, Arc<Sink>, mpsc::Receiver<()
     };
     let (tx, rx) = mpsc::channel();
     let sink = Arc::new(Sink {
+        path_reads: Default::default(),
         open: AtomicBool::new(open),
         saved_cursors: std::sync::atomic::AtomicUsize::new(0),
         calls: wire.calls.clone(),
@@ -90,44 +101,103 @@ fn setup(open: bool, answered: bool) -> (Arc<Wire>, Arc<Sink>, mpsc::Receiver<()
 }
 
 #[test]
-fn card_settled_switches_open_card_interval_to_ten_minute_backstop() {
+fn the_wait_grows_to_a_minute_and_a_failed_read_is_retried_soon() {
+    let mut delays = PollDelays::default();
+    let mut next = |read, notices| delays.next(read, notices).as_millis();
+    let open: Vec<_> = (0..6).map(|_| next(true, false)).collect();
+    assert_eq!(open, [5_000, 10_000, 20_000, 40_000, 60_000, 60_000]);
+    let failed: Vec<_> = (0..7).map(|_| next(false, true)).collect();
+    assert_eq!(failed, [250, 500, 1_000, 2_000, 4_000, 5_000, 5_000]);
+    assert_eq!(next(true, true), 600_000);
+    assert_eq!(next(false, true), 250, "a full read ends the retries");
+    assert_eq!(next(true, false), 60_000);
+}
+
+/// A poller started like after a restart, with a card that is still open.
+fn restarted() -> (CoreConsent, Arc<Wire>, Arc<Sink>) {
     let (wire, sink, _) = setup(true, false);
-    let consent = CoreConsent::new(wire);
-    consent.attach(sink);
-    let mut delay = POLL_MIN;
-    for _ in 0..8 {
-        delay = next_poll_delay(delay, false);
+    let consent = CoreConsent::new(wire.clone()).with_polling();
+    consent.attach(sink.clone());
+    (consent, wire, sink)
+}
+
+fn questions(wire: &Wire) -> usize {
+    let calls = wire.calls.lock().unwrap();
+    calls.iter().filter(|call| **call == "answers").count()
+}
+
+/// What is left of the poller's sleep once it has asked `asked` times.
+fn left_after(consent: &CoreConsent, wire: &Wire, asked: usize) -> Duration {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        // The poller holds this lock from its last check until it sleeps.
+        let wake = consent.state.wake.lock().unwrap();
+        let left = consent.state.waiting.lock().unwrap().left;
+        if questions(wire) >= asked
+            && let Some(left) = left
+        {
+            assert_eq!(questions(wire), asked, "one question too many");
+            return left;
+        }
+        assert!(Instant::now() < deadline, "the poller never slept");
+        drop(wake);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn skip(consent: &CoreConsent, time: Duration) {
+    let _wake = consent.state.wake.lock().unwrap();
+    let mut waiting = consent.state.waiting.lock().unwrap();
+    waiting.skipped += time;
+    waiting.left = None;
+    consent.state.cond.notify_all();
+}
+
+/// Checks that the poller, which has asked `asked` times, sleeps for `wait`:
+/// it still sleeps a little before that, and asks once more after it.
+fn asks_after(consent: &CoreConsent, wire: &Wire, asked: usize, wait: Duration) {
+    // Real time passes as well, so leave it half of the shortest wait.
+    let nearly = wait - Duration::from_millis(2_500);
+    skip(consent, nearly);
+    let left = left_after(consent, wire, asked);
+    assert!(left <= wait - nearly, "{left:?} left of {wait:?}");
+    skip(consent, wait - nearly);
+    left_after(consent, wire, asked + 1);
+}
+
+#[test]
+fn an_old_open_card_is_asked_for_ever_less_often_until_the_first_notice() {
+    let (consent, wire, sink) = restarted();
+    left_after(&consent, &wire, 1);
+    for (asked, seconds) in (1..).zip([5, 10, 20, 40, 60, 60]) {
+        asks_after(&consent, &wire, asked, Duration::from_secs(seconds));
     }
     assert_eq!(
-        consent.state.poll_delay(delay, true),
-        Duration::from_secs(5)
+        sink.path_reads.load(Ordering::Acquire),
+        1 + 7,
+        "once at the start, and once for each question"
     );
-    let seen = consent.raised_epoch();
+
     consent.card_settled();
-    assert_ne!(consent.raised_epoch(), seen);
-    assert_eq!(
-        consent.state.poll_delay(delay, true),
-        Duration::from_secs(600)
-    );
+    left_after(&consent, &wire, 8);
+    asks_after(&consent, &wire, 8, POLL_BACKSTOP);
+    asks_after(&consent, &wire, 9, POLL_BACKSTOP);
+
+    // A new card is asked for once right away; its answer is announced.
     consent.raised();
-    assert_eq!(
-        consent.state.poll_delay(POLL_MIN, true),
-        Duration::from_secs(600)
-    );
-    // A failed page, or a path still owed a retry, keeps the short backoff.
-    assert_eq!(consent.state.poll_delay(delay, false), delay);
-    consent
-        .state
-        .retries
-        .lock()
-        .unwrap()
-        .insert(DecisionPath::Consent("cingulate".into()));
-    assert_eq!(consent.state.poll_delay(delay, true), delay);
-    let restarted = CoreConsent::new(Arc::new(Wire::default()));
-    assert_eq!(
-        restarted.state.poll_delay(delay, true),
-        Duration::from_secs(5)
-    );
+    left_after(&consent, &wire, 11);
+    asks_after(&consent, &wire, 11, POLL_BACKSTOP);
+}
+
+#[test]
+fn a_new_card_before_the_first_notice_starts_the_short_waits_again() {
+    let (consent, wire, _) = restarted();
+    left_after(&consent, &wire, 1);
+    asks_after(&consent, &wire, 1, OPEN_MIN);
+    asks_after(&consent, &wire, 2, OPEN_MIN * 2);
+    consent.raised();
+    left_after(&consent, &wire, 4);
+    asks_after(&consent, &wire, 4, OPEN_MIN);
 }
 
 #[test]
@@ -196,15 +266,7 @@ fn failed_ack_is_retried_after_the_last_card_closes() {
 }
 
 #[test]
-fn open_cards_back_off_to_five_seconds_and_a_raise_resets_fast_polling() {
-    let mut delay = POLL_MIN;
-    let mut delays = vec![delay.as_millis()];
-    for _ in 0..6 {
-        delay = next_poll_delay(delay, false);
-        delays.push(delay.as_millis());
-    }
-    assert_eq!(delays, [250, 500, 1000, 2000, 4000, 5000, 5000]);
-    assert_eq!(next_poll_delay(delay, true), POLL_MIN);
+fn an_empty_page_is_acknowledged_and_a_raise_wakes_the_poller() {
     let (wire, sink, _) = setup(true, false);
     let consent = CoreConsent::new(wire.clone());
     consent.attach(sink);

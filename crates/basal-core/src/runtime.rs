@@ -302,6 +302,11 @@ pub(crate) struct Shared {
     pub(crate) flow_head_slots: crate::gate::HeadSlots,
     pub(crate) flow_scope_enabled: AtomicBool,
     pub(crate) flow_scope_progress: Mutex<crate::flow_scope::ScopeProgress>,
+    /// The access publisher's last pass failed, and it waits before it tries
+    /// again.
+    pub(crate) flow_scope_backing_off: AtomicBool,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) flow_scope_passes: std::sync::atomic::AtomicU64,
     /// Deferred runs and when they may be checked again. In memory: a restart
     /// checks every run at once.
     pub(crate) gate_backoff: Mutex<HashMap<String, crate::gate::Backoff>>,
@@ -559,6 +564,9 @@ impl Runtime {
             flow_head_slots: Default::default(),
             flow_scope_enabled: AtomicBool::new(false),
             flow_scope_progress: Default::default(),
+            flow_scope_backing_off: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-support"))]
+            flow_scope_passes: Default::default(),
             gate_backoff: Mutex::new(HashMap::new()),
             event_scope_warnings: Mutex::new(EventScopeWarnings::default()),
             warned_missing_flow_scopes: Mutex::new(HashSet::new()),
@@ -579,7 +587,10 @@ impl Runtime {
         let work = Arc::downgrade(&shared);
         shared.host.on_catalog_change(Arc::new(move || {
             if let Some(shared) = work.upgrade() {
-                shared.signal.bump();
+                // Only the access records depend on the daemon's connection
+                // and catalog. Every other wait that ends when a module is
+                // back has a timer of its own, which a wake-up can't shorten.
+                shared.store.overview_changes().scope.ring_daemon();
             }
         }));
         let rt = Self { shared, config };
@@ -669,6 +680,12 @@ impl Runtime {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// How many full passes the access publisher made.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn flow_scope_passes_for_test(&self) -> u64 {
+        self.shared.flow_scope_passes.load(Ordering::SeqCst)
     }
 
     /// Attaches the engine's coalescing wake signal. The callback must not
@@ -1003,6 +1020,7 @@ impl Runtime {
         action: &str,
         event_name: Option<&str>,
     ) {
+        self.request_flow_scope_pass();
         if lock(&self.shared.warned_missing_flow_scopes).insert(flow.to_owned()) {
             tracing::warn!(
                 flow_id = %flow,

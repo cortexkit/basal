@@ -346,16 +346,27 @@ impl RunAdmission {
                 return Ok(events::Report::default());
             }
             // A removed flow keeps its row, and ended reminders keep state
-            // 'enabled' as well. They can never run again, so only the flows
-            // still in place cost a lookup for each event.
+            // 'enabled' as well. They can never run again.
             let flows: Vec<(String, Option<i64>)> = tx.prepare_cached(
                 "SELECT flow_id,first_approved_at FROM flows WHERE state='enabled' AND removed=0 ORDER BY flow_id"
             )?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
             events::repair_first_approval(tx, &flows, notices, ctx.now_ms)?;
             let mut report = events::Report::default();
+            // Only the flows an event can concern cost a lookup of their
+            // approval; most events concern none.
+            let subscribers = self
+                .store
+                .event_subscriptions
+                .subscribers(&self.store, tx)?;
             for notice in notices {
                 notice.target_flow()?;
-                for (flow, first) in &flows {
+                let concerned = subscribers.of(notice);
+                for (flow, first) in concerned.iter().filter_map(|id| {
+                    let at = flows
+                        .binary_search_by(|(flow, _)| flow.as_str().cmp(id))
+                        .ok()?;
+                    flows.get(at)
+                }) {
                     let before = report.clone();
                     if let Err(error) = fire(tx, || {
                         self.offer_event(tx, flow, *first, notice, ctx, &mut report)
@@ -390,6 +401,8 @@ impl RunAdmission {
         ctx: &AdmitContext,
         report: &mut events::Report,
     ) -> Result<()> {
+        #[cfg(test)]
+        self.store.event_subscriptions.count_offer();
         let Some(approved) = install::approved(tx, flow)? else {
             return Ok(());
         };
