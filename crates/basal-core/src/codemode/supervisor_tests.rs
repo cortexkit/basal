@@ -217,8 +217,12 @@ impl Transport for FakeTransport {
                 && run
                     .error
                     .is_some_and(|error| error.code == "basal_restarted");
+            // Only a run's own driver thread can send its calls. When another
+            // thread ends the run there is none, so its end is stored first
+            // and doesn't wait for core.
+            let by_driver = thread::current().name() == Some(key);
             assert!(
-                run.status == Status::Running || restarting,
+                run.status == Status::Running || restarting || !by_driver,
                 "release must precede terminal commit"
             );
             self.events.lock().unwrap().push("release".into());
@@ -3261,6 +3265,83 @@ fn cancel_closes_core_scope_before_worker_kill() {
         "{events:?}"
     );
     assert_eq!(events.iter().filter(|e| *e == "core_close").count(), 1);
+}
+
+#[test]
+fn a_program_still_waiting_for_a_worker_can_be_cancelled_and_runs_out_of_time() {
+    for timed_out in [false, true] {
+        let f = Fixture::new();
+        // Asking for a worker blocks until this is dropped.
+        let busy = f.source.0.lock().unwrap();
+        f.start(&[], Limits::default(), 10_000);
+        // The program registers its scope just before it asks for a worker.
+        let until = Instant::now() + TIMEOUT;
+        while f.host.registrations.lock().unwrap().is_empty() {
+            assert!(Instant::now() < until, "the program did not start");
+            thread::yield_now();
+        }
+        if timed_out {
+            f.clock.set(10_000);
+        } else {
+            let supervisor = f.supervisor.clone();
+            let (done, cancelled) = mpsc::channel();
+            thread::spawn(move || {
+                let _ = done.send(supervisor.cancel_run("r"));
+            });
+            let cancelled = cancelled.recv_timeout(TIMEOUT);
+            assert!(cancelled.expect("the cancel waited for a worker").unwrap());
+        }
+        let status = f.terminal()["status"].clone();
+        assert_eq!(
+            status,
+            if timed_out {
+                "budget_exhausted:wall"
+            } else {
+                "cancelled"
+            }
+        );
+        drop(busy);
+        f.supervisor.shutdown().unwrap();
+        // The worker that came too late is gone, and it was never sent the
+        // program.
+        assert!(f.source.0.lock().unwrap().is_none());
+        assert_eq!(
+            f.parent.recv_timeout(TIMEOUT).unwrap_err(),
+            mpsc::RecvTimeoutError::Disconnected
+        );
+    }
+}
+
+#[test]
+fn a_slow_scope_close_of_an_unstarted_run_holds_up_no_other_run() {
+    let f = Fixture::new();
+    f.host
+        .store
+        .write(|tx| store::insert_run(tx, &new_run("r"), None))
+        .unwrap();
+    save_core_scope(&f);
+    // The fake core records the close here, so the close blocks.
+    let core = f.host.events.lock().unwrap();
+    let cancel = |id: &'static str| {
+        let supervisor = f.supervisor.clone();
+        let (done, cancelled) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = done.send(supervisor.cancel_run(id));
+        });
+        cancelled
+    };
+    let slow = cancel("r");
+    let until = Instant::now() + TIMEOUT;
+    while f.supervisor.result("r").unwrap().unwrap()["status"] != "cancelled" {
+        assert!(Instant::now() < until, "the end waited for core");
+        thread::yield_now();
+    }
+    let other = cancel("other").recv_timeout(TIMEOUT);
+    assert!(!other.expect("another run waited for core").unwrap());
+    assert!(slow.try_recv().is_err());
+    drop(core);
+    assert!(slow.recv_timeout(TIMEOUT).unwrap().unwrap());
+    assert!(f.host.events.lock().unwrap().contains(&"core_close".into()));
 }
 
 #[test]

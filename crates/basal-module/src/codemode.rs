@@ -107,7 +107,8 @@ pub(crate) struct Codemode {
     admissions: Arc<KeyLocks>,
     admission_changes: Arc<admission_wait::Changes>,
     sessions: Arc<Mutex<stop_session::Sessions>>,
-    records: Arc<Mutex<()>>,
+    /// One lock for each call being withdrawn.
+    withdrawals: Arc<KeyLocks>,
     late_lock: Arc<Mutex<LateCalls>>,
     /// Set once the daemon has announced that it stops this process.
     restart_expected: Arc<AtomicBool>,
@@ -171,7 +172,7 @@ impl Codemode {
             admissions: Arc::default(),
             admission_changes,
             sessions,
-            records: Arc::new(Mutex::new(())),
+            withdrawals: Arc::default(),
             late_lock,
             restart_expected: Arc::default(),
             incarnation: random_id().map_err(|e| CoreError::Invalid(e.message))?,
@@ -456,7 +457,10 @@ impl Codemode {
             withdraw::CarrierResolution::Carrier(carrier)
             | withdraw::CarrierResolution::OwnerAsCarrier(carrier) => carrier,
         };
-        let _records = self.records.lock().unwrap();
+        // A repeat waits for the answer the first one saves. Cancelling may ask
+        // core and providers, so withdrawals of other calls don't wait.
+        let withdrawal = self.withdrawals.key(run_id(carrier, &arguments.call_key));
+        let _same_call = withdrawal.lock();
         let record = self
             .store
             .read(|conn| {

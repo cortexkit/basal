@@ -49,6 +49,8 @@ struct Core {
     opens: Mutex<Vec<Value>>,
     parked_open: Mutex<Option<ParkedOpen>>,
     closes: Mutex<Vec<Value>>,
+    /// Gets a message when a scope close arrives, before `closes` records it.
+    closing: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     state: Mutex<(usize, bool)>,
     changed: Condvar,
     refusal: Mutex<Option<WireError>>,
@@ -444,6 +446,9 @@ impl Transport for Core {
                 Ok(reply)
             }
             "codemode.run_scope.close" => {
+                if let Some(closing) = self.closing.lock().unwrap().take() {
+                    let _ = closing.send(());
+                }
                 self.closes.lock().unwrap().push(params.clone());
                 Ok(
                     serde_json::to_value(
@@ -1078,6 +1083,52 @@ fn withdraw_by_original_key_cancels_a_running_held_reply() {
         .unwrap();
     assert_eq!(final_reply["structuredContent"]["status"], "cancelled");
     assert!(final_reply.get("held").is_none());
+    rig.core.release();
+}
+
+#[test]
+fn a_slow_withdrawal_does_not_hold_up_another() {
+    let rig = rig("parallel-withdraw", false);
+    let running = call(
+        &rig,
+        "slow",
+        "return await tools.echo({n:1});",
+        Duration::ZERO,
+    );
+    assert_eq!(running["structuredContent"]["status"], "running");
+    rig.core.wait_sent(1);
+    let withdraw = |key: &str| {
+        rig.fixture
+            .module
+            .handle_tool(
+                &held_context(),
+                ToolCallRequest::new("tool.withdraw", json!({"call_key":key})),
+                Duration::ZERO,
+            )
+            .unwrap()
+    };
+    let wait = Duration::from_secs(60);
+    std::thread::scope(|scope| {
+        let (closing, closed) = std::sync::mpsc::channel();
+        *rig.core.closing.lock().unwrap() = Some(closing);
+        let core = rig.core.closes.lock().unwrap();
+        let (done, slow) = std::sync::mpsc::channel();
+        scope.spawn(move || done.send(withdraw("slow")).unwrap());
+        closed.recv_timeout(wait).unwrap();
+        let (done, other) = std::sync::mpsc::channel();
+        scope.spawn(move || done.send(withdraw("other")).unwrap());
+        assert_eq!(
+            other
+                .recv_timeout(wait)
+                .expect("a withdrawal waited for another call's"),
+            json!({"answer":"unknown_call"})
+        );
+        drop(core);
+        assert_eq!(
+            slow.recv_timeout(wait).unwrap(),
+            json!({"answer":"already_started","outcome":"unknown"})
+        );
+    });
     rig.core.release();
 }
 

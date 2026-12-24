@@ -71,6 +71,8 @@ const CONSOLE_SAVE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Everything that can wake a run's driver, in the order it happened.
 enum Event {
+    /// The worker this run asked for, or why there is none.
+    Started(std::result::Result<Box<dyn WorkerChannel>, ChannelError>),
     /// A frame from the worker, or the error that ended its channel.
     Worker(std::result::Result<WorkerMessage, ChannelError>),
     /// The worker's receiver panicked on the reader thread.
@@ -404,6 +406,7 @@ impl Supervisor {
                     }
                 }
                 shared.active.lock().unwrap().remove(&driver.run.run_id);
+                driver.stop_starter();
                 driver.stop_reader();
                 driver.stop_writer();
                 #[cfg(test)]
@@ -414,7 +417,10 @@ impl Supervisor {
             Ok(handle) => drivers.threads.push(handle),
             Err(error) => {
                 active.remove(&id);
-                terminate(&self.0, &id, None, failed("worker_lost", error.to_string()))?;
+                store_end(&self.0, &id, &failed("worker_lost", error.to_string()))?;
+                drop(active);
+                drop(drivers);
+                release(&self.0, &id);
             }
         }
         Ok(())
@@ -619,27 +625,23 @@ impl Supervisor {
         let sender = active.get(id).cloned();
         let started = sender.is_some();
         let mut ended = false;
-        let mut owes_release = false;
         if sender.is_none()
             && let Lookup::Found(run) = self.0.store.read(|conn| store::lookup(conn, id))?
             && run.status == Status::Running
         {
-            match ending {
-                Ending::Cancelled => {
-                    terminate(&self.0, id, None, terminal(Status::Cancelled, None, None))?;
-                }
-                Ending::Restarting => {
-                    let mut terminal = restarted();
-                    terminal.output = run.output;
-                    terminal.warnings = run.warnings;
-                    store_end(&self.0, id, &terminal)?;
-                    owes_release = true;
-                }
-            }
+            let mut terminal = match ending {
+                Ending::Cancelled => terminal(Status::Cancelled, None, None),
+                Ending::Restarting => restarted(),
+            };
+            terminal.output = run.output;
+            terminal.warnings = run.warnings;
+            store_end(&self.0, id, &terminal)?;
             ended = true;
         }
+        // The stored end keeps `start` from running the program after all.
+        // Closing its scope asks core, and every other run needs this lock.
         drop(active);
-        if owes_release {
+        if ended {
             release(&self.0, id);
         }
         if let Some(sender) = sender {
@@ -757,6 +759,7 @@ struct Driver {
     run: RunRecord,
     start: Start,
     worker: Option<Box<dyn WorkerChannel>>,
+    starter: Option<thread::JoinHandle<()>>,
     entry: Arc<EntryFence>,
     events: mpsc::Receiver<Event>,
     event_tx: mpsc::Sender<Event>,
@@ -840,6 +843,7 @@ impl Driver {
             run,
             start,
             worker: None,
+            starter: None,
             entry,
             events,
             event_tx,
@@ -911,14 +915,15 @@ impl Driver {
                 let _ = scope_events.send(Event::ScopeEnded(code.into()));
             }),
         );
-        self.worker = match self.shared.workers.worker() {
-            Ok(worker) => Some(worker),
-            Err(error) => {
-                self.end(failed("worker_lost", error.to_string()))?;
-                return Ok(());
+        self.spawn_starter()?;
+        while self.worker.is_none() && !self.stopping {
+            if self.wall()? {
+                break;
             }
-        };
-        if self.wall()? {
+            let event = self.next_event();
+            self.handle(event)?;
+        }
+        if self.stopping || self.wall()? {
             return Ok(());
         }
         let request = ActivationRequest {
@@ -975,65 +980,75 @@ impl Driver {
                 self.end(terminal)?;
                 break;
             }
-            match self.next_event() {
-                // The loop's first step checks the wall deadline.
-                None => {}
-                Some(Event::ClockMoved) => self.clock_moved.store(false, Ordering::SeqCst),
-                Some(Event::Cancel(ack)) => self.cancel(ack)?,
-                Some(Event::Restart(ack)) => self.restart(ack)?,
-                Some(Event::Answer(answer)) => self.answer(answer)?,
-                Some(Event::LateAnswer {
-                    call,
-                    entry,
-                    intake,
-                    ack,
-                }) => {
-                    self.late_answer(call, entry, intake)?;
+            let event = self.next_event();
+            self.handle(event)?;
+        }
+        Ok(())
+    }
+
+    fn handle(&mut self, event: Option<Event>) -> Result<()> {
+        match event {
+            // Both loops of `drive` check the wall deadline first.
+            None => {}
+            Some(Event::ClockMoved) => self.clock_moved.store(false, Ordering::SeqCst),
+            Some(Event::Started(Ok(worker))) => self.worker = Some(worker),
+            Some(Event::Started(Err(error))) => {
+                self.end(failed("worker_lost", error.to_string()))?;
+            }
+            Some(Event::Cancel(ack)) => self.cancel(ack)?,
+            Some(Event::Restart(ack)) => self.restart(ack)?,
+            Some(Event::Answer(answer)) => self.answer(answer)?,
+            Some(Event::LateAnswer {
+                call,
+                entry,
+                intake,
+                ack,
+            }) => {
+                self.late_answer(call, entry, intake)?;
+                let _ = ack.send(());
+            }
+            Some(Event::CustodyChanged) => {}
+            Some(Event::CatalogChanged) => self.retry_providers(true)?,
+            Some(Event::ScopeEnded(code)) => {
+                self.scope_lost = true;
+                if !self.wall()? {
+                    self.end(interrupted(&code, SCOPE_ENDED))?;
+                }
+            }
+            Some(Event::Held {
+                position,
+                held,
+                ack,
+            }) => {
+                if self.wall()? {
                     let _ = ack.send(());
+                    return Ok(());
                 }
-                Some(Event::CustodyChanged) => {}
-                Some(Event::CatalogChanged) => self.retry_providers(true)?,
-                Some(Event::ScopeEnded(code)) => {
-                    self.scope_lost = true;
-                    if !self.wall()? {
-                        self.end(interrupted(&code, SCOPE_ENDED))?;
-                    }
+                self.mark_held(position, held)?;
+                if held {
+                    self.start_intake(position)?;
                 }
-                Some(Event::Held {
-                    position,
-                    held,
-                    ack,
-                }) => {
-                    if self.wall()? {
-                        let _ = ack.send(());
-                        break;
-                    }
-                    self.mark_held(position, held)?;
-                    if held {
-                        self.start_intake(position)?;
-                    }
-                    let _ = ack.send(());
+                let _ = ack.send(());
+            }
+            Some(Event::Worker(Ok(message))) => {
+                if self.wall()? {
+                    return Ok(());
                 }
-                Some(Event::Worker(Ok(message))) => {
-                    if self.wall()? {
-                        break;
-                    }
-                    self.message(message)?;
-                    if let Some(credit) = &self.credit {
-                        let _ = credit.send(());
-                    }
+                self.message(message)?;
+                if let Some(credit) = &self.credit {
+                    let _ = credit.send(());
                 }
-                Some(Event::Worker(Err(error)) | Event::WriteFailed(error)) => {
-                    if !self.parent_owned_kill {
-                        self.end(failed("worker_lost", error.to_string()))?;
-                    }
+            }
+            Some(Event::Worker(Err(error)) | Event::WriteFailed(error)) => {
+                if !self.parent_owned_kill {
+                    self.end(failed("worker_lost", error.to_string()))?;
                 }
-                Some(Event::ReaderPanicked) => {
-                    return Err(CoreError::Invalid("worker receiver panicked".into()));
-                }
-                Some(Event::WriterPanicked) => {
-                    return Err(CoreError::Invalid("worker writer panicked".into()));
-                }
+            }
+            Some(Event::ReaderPanicked) => {
+                return Err(CoreError::Invalid("worker receiver panicked".into()));
+            }
+            Some(Event::WriterPanicked) => {
+                return Err(CoreError::Invalid("worker writer panicked".into()));
             }
         }
         Ok(())
@@ -1106,6 +1121,47 @@ impl Driver {
         });
         self.shared.clock.watch(&watcher);
         self.clock_watch = Some(watcher);
+    }
+
+    /// Asks for the worker on a thread of its own. The pool may take minutes
+    /// when all its workers are busy, and meanwhile this run must still answer
+    /// a cancel, a restart and its own deadline.
+    fn spawn_starter(&mut self) -> Result<()> {
+        let workers = self.shared.workers.clone();
+        let events = self.event_tx.clone();
+        match thread::Builder::new()
+            .name(format!("{}:starter", self.key()))
+            .spawn(move || {
+                let worker =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| workers.worker()))
+                        .unwrap_or_else(|_| {
+                            Err(ChannelError::Broken("starting a worker panicked".into()))
+                        });
+                if let Err(mpsc::SendError(Event::Started(Ok(mut worker)))) =
+                    events.send(Event::Started(worker))
+                {
+                    worker.kill();
+                }
+            }) {
+            Ok(handle) => {
+                self.starter = Some(handle);
+                Ok(())
+            }
+            Err(error) => self.end(failed("worker_lost", error.to_string())),
+        }
+    }
+
+    /// Joins the starter, so that a worker it still gets is gone before the
+    /// supervisor counts as shut down. The event channel closes first: a
+    /// cancel must not wait here for an answer, and a worker already handed
+    /// over is dropped with it.
+    fn stop_starter(&mut self) {
+        drop(std::mem::replace(&mut self.events, mpsc::channel().1));
+        if let Some(starter) = self.starter.take()
+            && starter.join().is_err()
+        {
+            tracing::error!("codemode worker starter panicked");
+        }
     }
 
     /// Moves the worker's receive side to a thread of its own, which
