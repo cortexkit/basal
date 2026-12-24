@@ -7,15 +7,19 @@
 //! which remembers what it sent last and compares the newest outcome with that.
 //! So a slow client delays nobody else, and skips states instead of queueing them.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use basal_core::overview_changes::OverviewSubscription;
 use basal_proto::util::lock;
+use serde::Deserialize;
+use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use subc_client_rs::{HandlerOutcome, RequestCtx, RouteHandle};
+use subc_client_rs::{HandlerOutcome, RequestClass, RequestCtx, RequestPools, RouteHandle};
+use subc_protocol::ErrorBody;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
@@ -27,6 +31,14 @@ const MIN_INTERVAL: Duration = Duration::from_secs(3);
 const RETRY_AFTER: Duration = Duration::from_secs(5);
 const NOTICE_BOUND: usize = 196_608;
 const MAX_WATCHES: usize = 32;
+/// Handler slots for watches, twice as many as watches may be open. The SDK
+/// frees a slot only some time after the watch's last frame, but its place in
+/// the [`Registry`] is free at once: with 32 slots, a watch opened right after
+/// another's end could be refused. And when 32 are open, the next request must
+/// still reach `serve`, which first answers a caller that isn't admitted or
+/// has wrong params, and only then says that the limit is reached.
+const SLOTS: usize = 2 * MAX_WATCHES;
+pub(crate) const METHOD: &str = "flow.overview_watch";
 
 #[derive(Default)]
 pub(crate) struct Registry {
@@ -61,11 +73,42 @@ struct RegistryState {
     shared: BTreeMap<String, Weak<Shared>>,
 }
 
-fn limit_reached() -> HandlerOutcome {
-    HandlerOutcome::Error {
-        code: "watch_limit_reached".into(),
-        message: format!("basal already serves {MAX_WATCHES} overview watches; close one first"),
+fn limit_reached() -> ErrorBody {
+    ErrorBody::new(
+        "watch_limit_reached",
+        format!("basal already serves {MAX_WATCHES} overview watches; close one first"),
+    )
+}
+
+/// An open watch holds a handler slot until it ends. Watches get a pool of
+/// their own, so that every other request keeps the SDK's 64 shared slots and
+/// never waits behind one.
+pub(crate) fn request_pools() -> RequestPools {
+    RequestPools::new()
+        .with_long_held(SLOTS, |body| {
+            if is_watch(body) {
+                RequestClass::long_held().with_op(METHOD)
+            } else {
+                RequestClass::default_pool()
+            }
+        })
+        // Refuse instead of queueing: a queued watch would get no answer at all.
+        .with_long_held_wait_limit(0, |_| limit_reached())
+}
+
+/// Reads the same top-level `method` by which the handler picks the operation,
+/// and skips the params without building them. A tool call has no such member.
+/// The shape must stay that of the handler's `WireRequest`, or a watch could
+/// end up in the shared pool.
+fn is_watch(body: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Request<'a> {
+        #[serde(borrow)]
+        method: Cow<'a, str>,
+        #[serde(default, rename = "params")]
+        _params: IgnoredAny,
     }
+    serde_json::from_slice::<Request>(body).is_ok_and(|request| request.method == METHOD)
 }
 
 impl Registry {
@@ -75,7 +118,8 @@ impl Registry {
             return Ok(None);
         }
         if state.open.len() >= MAX_WATCHES {
-            return Err(limit_reached());
+            let ErrorBody { code, message, .. } = limit_reached();
+            return Err(HandlerOutcome::Error { code, message });
         }
         let id = state.next;
         state.next += 1;

@@ -17,6 +17,9 @@ mod scale;
 #[path = "overview_watch_shared_tests.rs"]
 mod shared;
 
+#[path = "overview_watch_pool_tests.rs"]
+mod pool;
+
 const T0: i64 = 1_777_593_600_000;
 const WINDOW: Duration = Duration::from_secs(3);
 const FLOW: &str = "flow-watch-synthetic";

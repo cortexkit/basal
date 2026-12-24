@@ -825,7 +825,8 @@ read's own Error. Cancellation, route loss or module stop ends with an empty
 SDK StreamEnd, not a JSON end notice. At most 32 overview watches are open
 across basal. One more receives `watch_limit_reached` with the plain message
 `basal already serves 32 overview watches; close one first`. Cancel or route
-close releases capacity immediately.
+close releases capacity immediately. Open watches never take a place from
+other requests.
 
 ## flow.templates
 
