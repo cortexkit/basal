@@ -3,6 +3,10 @@
     "as_of_ms": 1777593600000,
     "flows": [
       {
+        "allowed_actions": [
+          "pause",
+          "uninstall"
+        ],
         "audience": {
           "kind": "global"
         },
@@ -26,6 +30,10 @@
         }
       },
       {
+        "allowed_actions": [
+          "pause",
+          "uninstall"
+        ],
         "audience": {
           "kind": "global"
         },
@@ -49,6 +57,10 @@
         }
       },
       {
+        "allowed_actions": [
+          "pause",
+          "uninstall"
+        ],
         "audience": {
           "kind": "global"
         },
@@ -72,6 +84,10 @@
         }
       },
       {
+        "allowed_actions": [
+          "pause",
+          "uninstall"
+        ],
         "audience": {
           "kind": "global"
         },
@@ -95,6 +111,10 @@
         }
       },
       {
+        "allowed_actions": [
+          "pause",
+          "uninstall"
+        ],
         "audience": {
           "kind": "global"
         },
@@ -118,6 +138,10 @@
         }
       },
       {
+        "allowed_actions": [
+          "pause",
+          "uninstall"
+        ],
         "audience": {
           "kind": "global"
         },
@@ -141,6 +165,10 @@
         }
       },
       {
+        "allowed_actions": [
+          "pause",
+          "uninstall"
+        ],
         "audience": {
           "kind": "global"
         },
@@ -167,6 +195,6 @@
     "removed_count": 0,
     "removed_next_cursor": null
   },
-  "digest": "ad99ca6a53cd5f98654b5f6c60d5e235d2b5060a982c0fef4d80c7b6e31e4b41",
+  "digest": "170d25315febeb58b640ad2cab8dc3f47e6fb8b6fd75dfa74292eab0901de97a",
   "frame": "snapshot"
 }

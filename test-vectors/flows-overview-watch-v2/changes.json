@@ -1,9 +1,13 @@
 {
   "as_of_ms": 1777593603000,
-  "base": "ad99ca6a53cd5f98654b5f6c60d5e235d2b5060a982c0fef4d80c7b6e31e4b41",
-  "digest": "c0adb74aa4f5d4b911ad9b22791404710535f8a0ce467b593cd32a782ede70bd",
+  "base": "170d25315febeb58b640ad2cab8dc3f47e6fb8b6fd75dfa74292eab0901de97a",
+  "digest": "6d287b906e1d54aeaa5a6002f62a672328eca80ddde2c9b3d0f6505424b96f74",
   "flows": [
     {
+      "allowed_actions": [
+        "pause",
+        "uninstall"
+      ],
       "audience": {
         "kind": "global"
       },
@@ -27,6 +31,10 @@
       }
     },
     {
+      "allowed_actions": [
+        "pause",
+        "uninstall"
+      ],
       "audience": {
         "kind": "global"
       },
