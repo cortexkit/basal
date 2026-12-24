@@ -1370,6 +1370,16 @@ mod linux {
         walk(dir, path, directory)
     }
 
+    /// The refusal for a path that was found inside its root and then couldn't be
+    /// opened. The system's reason is given, except for the errors that mean that
+    /// the path isn't there any more: it may lie outside the root by now.
+    fn unopened(path: &Path, e: &std::io::Error) -> Denial {
+        match e.raw_os_error() {
+            None | Some(libc::ENOENT | libc::ENOTDIR | libc::EXDEV | libc::ELOOP) => outside(path),
+            Some(_) => io_denial(path, e),
+        }
+    }
+
     fn acquire_root(
         resolved: &ResolvedPath,
         roots: &[String],
@@ -1380,7 +1390,7 @@ mod linux {
             return Err(outside(&resolved.path));
         }
         let file = open_path(libc::AT_FDCWD, &root.path, root.directory, capability)
-            .map_err(|_| outside(&resolved.path))?;
+            .map_err(|e| unopened(&resolved.path, &e))?;
         root.identity.check(&file, &resolved.path)?;
         Ok(file)
     }
@@ -1417,7 +1427,7 @@ mod linux {
             root
         } else {
             open_path(root.as_raw_fd(), parent, true, capability)
-                .map_err(|_| outside(&resolved.path))?
+                .map_err(|e| unopened(&resolved.path, &e))?
         };
         let name = relative
             .file_name()
@@ -1429,7 +1439,7 @@ mod linux {
                     resolved.display()
                 ))
             } else {
-                outside(&resolved.path)
+                unopened(&resolved.path, &e)
             }
         })
     }
@@ -1450,14 +1460,14 @@ mod linux {
                 return Ok(root);
             }
             open_path(root.as_raw_fd(), relative, true, capability)
-                .map_err(|_| outside(&parent.path))
+                .map_err(|e| unopened(&parent.path, &e))
         } else {
             // Acquiring the parent grants no authority over its other names.
             if parent.path.join(name) != parent.root.path {
                 return Err(outside(&parent.path));
             }
             let dir = open_path(libc::AT_FDCWD, &parent.path, true, capability)
-                .map_err(|_| outside(&parent.path))?;
+                .map_err(|e| unopened(&parent.path, &e))?;
             parent
                 .root
                 .parent_identity

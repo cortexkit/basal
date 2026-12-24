@@ -174,6 +174,41 @@ fn stat_of_a_missing_path_is_exists_false_only_when_its_parent_is_in_scope() {
     assert_eq!(fs::stat(&t.p("sub"), &roots).expect("stat")["kind"], "dir");
 }
 
+/// Whoever reads "outside the manifest's roots" looks for the mistake in the
+/// manifest, which is right here.
+#[test]
+#[cfg(unix)]
+fn a_path_without_read_permission_says_so() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = Tree::new("fs-unreadable");
+    let set = |path: &str, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    };
+    let (file, dir) = (t.p("a.txt"), t.p("sub"));
+    set(&file, 0o000);
+    set(&dir, 0o300);
+    // The superuser may read everything, so there is nothing to refuse.
+    let superuser = std::fs::File::open(&file).is_ok();
+    let results = [
+        fs::read(&file, &t.roots(), 1024),
+        fs::list(&dir, &t.roots()),
+        fs::list(&dir, std::slice::from_ref(&dir)),
+    ];
+    set(&dir, 0o700);
+    for result in results {
+        if superuser {
+            result.expect("the superuser reads everything");
+        } else {
+            let refused = result.expect_err("no permission");
+            assert_eq!(refused.code, codes::IO, "{refused:?}");
+            assert!(
+                refused.message.contains("Permission denied"),
+                "{refused:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn list_names_entries_and_their_kinds() {
     let t = Tree::new("fs-list");
