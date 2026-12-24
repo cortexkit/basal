@@ -2,83 +2,151 @@
 
 ## Intro
 
-Automations runs small scripts for your Fonsos, the AI partners you work with in CortexKit. An automation wakes on a schedule, at a set time, or when something happens in another module, does a bounded piece of work, and sends what it found to a Fonso. Automations also runs code programs: short JavaScript programs a Fonso or one of its workers writes to call several of its own tools in one step. Every script runs in a locked-down worker process and can only do what you approved.
+With Automations, your Fonsos can keep an eye on things and remember dates while you do something else. A Fonso is an AI partner that you work with in CortexKit. You tell it in the chat what you want, for example "Remind me on Friday at nine to check the release" or "Tell me when this pull request is merged". The Fonso sets up an automation for it, and you see all of them under **Flows** in the Alfonso app.
 
 ## What it does
 
-**Automations.** An automation is a script plus a manifest. The manifest says when the script runs and what it may touch. A script can run:
+An automation is a small script that runs by itself on your computer. It does one bounded piece of work and sends what it found to a Fonso. It can run:
 
-- on a schedule: a five-field cron expression, or an interval of at least 60 seconds;
-- once at a set time, through the reminder template;
-- when another module publishes an event, such as a pull request changing on GitHub.
+- regularly, for example every weekday at nine or every five minutes;
+- once at a set time, as a reminder;
+- when something happens, such as a new comment on GitHub.
 
-The script sends its output to Fonsos as short messages. The manifest caps how intrusive a message may be: it can wake the Fonso, or wait until the Fonso picks it up later. If a scheduled run is missed while the computer is off, one catch-up run happens by default.
+Each automation states when it runs, what it may read and change, and whom it may write to. It can't do anything beyond that. If your computer was off when a regular run was due, the automation runs once after the computer is back on, however many times it missed.
 
-**Code programs.** A Fonso passes a short JavaScript program to the `codemode` tool. The program calls the Fonso's own tools with `await tools.<name>(...)` and returns one result, which saves many round trips. Each tool still allows, asks or denies each call as it would a direct call. A program gets 30 minutes of wall time, 10 seconds of CPU time, 200 tool calls and a $0.50 model budget. A result over 50 KB is cut, and the Fonso can read the rest in further calls.
-
-Automations works with these modules:
-
-- **Agent Coordination** confirms which Fonso is calling, opens the scope a code program runs in, and passes owner notices to Fonsos.
-- **Approvals** shows approval and decision cards.
-- **Credential Vault** releases keys for authenticated web requests.
-- **Service Connections** publishes the GitHub events many automations listen to.
-- **Agents and Projects** confirms which project and workspace a Fonso leads, and knows the folders of your projects.
-- **Message Bus** carries events and notices.
-- **Model Runner** serves the model tools a code program can call.
+Your Fonsos also use Automations to do many steps of a task in one go. You don't need to set anything up for that. A Fonso may do no more this way than otherwise, and it asks you in the same cases.
 
 ## How to use it
 
-### Create an automation
+### Ask for a reminder or a watch
 
-A Fonso writes a script file and a manifest file, then calls the `flow` tool:
+Say it in the chat with your Fonso. These come ready-made. Name the project or the repository if the Fonso can't know which one you mean.
 
-```json
-{ "action": "install", "script_path": "flows/digest.js", "manifest_path": "flows/digest.json" }
-```
-
-Automations reads the exact bytes of both files, runs a dry run with captured calls, and asks for approval. The `flow` tool's actions are:
-
-| Action | What it does |
+| What you want | What to say, for example |
 | --- | --- |
-| `install` | Submit a script and manifest for approval. |
-| `dry_run` | Preview an automation over a window, such as `6h`, or with a sample trigger. Nothing live happens. |
-| `disable` | Pause one of the Fonso's automations. |
-| `enable` | Resume an automation the Fonso paused itself. |
-| `list` | Show the Fonso's automations, and the templates with their settings. |
-| `instantiate` | Create or extend a watch from an approved template. |
-| `end` | End one of the Fonso's template watches. |
-| `events` | Discover the events you can name in a flow trigger, optionally filtered by exact `module` ID. |
+| A reminder at a set time | "Remind me on Friday at nine to check the release." |
+| Word when a file in one of your projects exists or contains some text | "Tell me when `report.csv` shows up in the project Garden." |
+| Word when a branch, tag or commit appears in a project's Git repository | "Tell me when the tag for version 2 is there in the project Garden." |
+| Word when a pull request or issue on GitHub changes, or a release comes out | "Tell me when this pull request is merged." |
+| Regular news from one GitHub repository | "Keep me up to date on what happens in this repository." |
+| Review comments on a repository's pull requests | "Look at new review comments as they come in." |
+| Failed checks on GitHub | "Tell me when a check on this repository fails." |
 
-Call `{"action":"events"}` to list event names, versions, summaries when provided, and filter headers from the modules on this computer. For events with a declared body schema, the text lists required top-level members with their types and enum values; `structuredContent.modules[].events[]` includes the full JSON Schema as `body_schema`. In your [manifest trigger](../manifest.md#trigger), add an entry to `trigger.events` with `module`, `name`, and `version`; use the listed headers as keys in the optional `match` object. Body schemas help you write [dry-run samples](../script.md#module-event-triggers). This lists declarations only: access to event bodies is still checked by the publisher at fetch time (`events_get`).
+You approve each of these once. After that, every Fonso can use it for itself without asking again. It ends by itself when its job is done or its time is up, after a year at the latest. A new version of one needs your approval again.
+
+The ones for GitHub need a GitHub key under **Sign-ins & keys**. The repository must belong to one of the Fonso's projects, or to its GitHub bot. It works better with a GitHub bot: without one, the Fonso writes on GitHub under your name, and the automation also reports its own comments to it.
+
+### Ask for something of your own
+
+Describe what should happen and when: "Every Monday morning, look for open pull requests without a review and send me a list." The Fonso writes the automation and tries it out without changing anything. If it needs your approval, you get a card.
 
 ### Approve an automation
 
-A new automation, or a new version of one, needs approval before it runs. Automations sends an approval card to Approvals, and you answer it on your phone or desktop. The card says what the automation does, when it runs, what it may read and send, and what the dry run did. Approval covers those exact bytes. A changed script or manifest is a new version, and its card says what changed. If you decline, the Fonso can only ask again with a new version.
+The request arrives as a card in the Alfonso app, and on your phone if you paired one. While something waits for you, a colored **Approvals** button stands at the top right of the window. Click it, or press ⇧⌘P on macOS and Ctrl+Shift+P on Windows and Linux. The card says what the automation does, when it runs, what it may read and send, and what the trial did. Your approval covers exactly that version. When the Fonso changes the automation, you get a new card that says what's different. If you decline, that version never runs.
 
-No card is needed when your settings allow it. With the default settings, a Fonso can install an automation for itself without a card when:
+No card is needed when an automation sends its results only to the Fonso that made it, uses none of your keys and reads no website. You can change that in the [settings](#settings). An automation for all Fonsos, or one that uses a key, always needs your approval.
 
-- it sends only to that Fonso;
-- it declares no secrets;
-- every web host it fetches from is on your allowed list, which starts empty.
+### See, pause and remove automations
 
-An automation for a workspace needs a card unless you change `/flow_install/workspace`. An automation for everyone, one with fixed recipients, or one that uses a secret always needs a card.
+In the sidebar of the Alfonso app, open **Flows**. Click an automation to see what it may do and how its last runs went.
 
-### Use a ready-made template
+- **Pause:** ask the Fonso that owns it, "Pause the automation that watches my releases." It stays off until the Fonso turns it on again.
+- **Remove:** press **Uninstall** in its details, and once more to confirm. It stops for good, and its history stays for a while.
 
-You approve each template version once. After that, any Fonso creates its own watches from it without a card. A watch sends only to the Fonso that created it and expires after at most 365 days.
+## Features
 
-| Template | What it does |
+- **It runs while you're away.** An automation needs neither an open chat nor the Alfonso app, only your computer.
+- **It wakes a Fonso only when there's something to say.** Each automation states whether its messages may wake the Fonso or wait until it's active again.
+- **It survives a restart.** After a crash or a restart, an interrupted run goes on where it stopped, and it doesn't make a change twice.
+- **It has limits.** Each run has a time limit, 10 minutes unless the automation states another, and limits for processor time and memory. An automation that uses AI models also has a spending limit for each run, and the card shows it.
+
+## Security
+
+**What an automation can reach.** Only what it states, and what its card shows when it needs your approval: certain folders, websites and actions. Automations checks each step. The script itself has no way to your files, the network or other programs, and your operating system enforces that. Websites are read over encrypted connections only, and addresses in your home or office network are refused.
+
+**Your keys.** An automation never sees a key. When it reads a website with one of your keys, Automations adds the key to that one request and forgets it. If the website sends the key back, Automations takes it out before the automation sees the answer.
+
+**What stays on your computer.** Your automations, your approvals and short records of the runs. Records of runs are deleted after 90 days, and those of a Fonso's own programs after 24 hours.
+
+**When it isn't clear whether something happened.** If the connection breaks while an automation changes something, Automations doesn't simply try again, because it could happen twice. You get a card and decide.
+
+## Settings
+
+These settings decide which automations need no card from you. In the Alfonso app, open **Settings**, then **Automations**. They stand under **Automation approvals**, with the names in bold below. The headings are their names in the settings file. Changes apply at once.
+
+### `/flow_install/self`
+
+**Own automations.** Whether a Fonso asks you before it installs an automation that writes only to itself. Values: `allow` (Don't ask) or `ask` (Ask me first). Default: `allow`. Choose "Ask me first" to look at every automation yourself.
+
+### `/flow_install/workspace`
+
+**Workspace automations.** Whether a Fonso that leads a project asks you before it installs an automation for the project's whole workspace. Values: `allow` (Don't ask) or `ask` (Ask me first). Default: `ask`. If Automations can't confirm that the Fonso leads a project there, it asks in any case.
+
+### `/flow_install/persona`
+
+**Persona automations.** A persona sets a Fonso's instructions and tools, and it can bring automations along. This setting decides whether you're asked before they start. Values: `allow` (Don't ask) or `ask` (Ask me first). Default: `allow`. Even then you're asked about one that may do more than the [limit for personas](https://github.com/cortexkit/basal/blob/main/docs/packages.md#persona-approval) allows. What you approved before stays approved.
+
+### `/flow_install/net_hosts`
+
+**Websites reachable without approval.** Exact names of websites, such as `api.example.com`. An automation that reads only these websites can do without a card, if the settings above allow it. Default: none, so every automation that reads a website needs a card. `example.com` doesn't include `sub.example.com`. Add only websites that you trust.
+
+## Commands
+
+Automations has no commands of its own. To check it, run `ck doctor` in a terminal on the computer where CortexKit runs.
+
+## Troubleshooting
+
+**An automation is waiting for approval.** Press **Approvals** at the top right of the Alfonso app and look for its card. If the card has expired, tell the Fonso: "Please set up that automation again."
+
+**An automation keeps failing.** After three failed runs in a row, its Fonso gets a message, and another one when it works again. Open the automation under **Flows** to see what went wrong, or ask the Fonso to look into it.
+
+**An automation was paused without you.** That happens to one that runs far too often. Its Fonso gets a message, and you get a card to turn it on again. Find out first why it ran so often.
+
+**A card asks whether something happened.** The connection broke while the automation changed something. Look at the place in question first, for example on GitHub. Then choose:
+
+- **Send the call again,** only when you're sure that it didn't happen;
+- **Continue as applied,** when it did happen;
+- **Cancel the run,** to end this one run;
+- **Leave it unresolved,** to decide later. The run waits until then.
+
+**An automation doesn't react to GitHub.** Check that:
+
+- it isn't paused;
+- there's a GitHub key under **Sign-ins & keys**;
+- the repository belongs to one of the Fonso's projects or to its GitHub bot;
+- what you're waiting for happened after you set up the automation. Earlier events don't count.
+
+**Automations itself has a problem.** `ck doctor` and the list of modules in the Alfonso app show one of these lines:
+
+| What it says | What it means |
 | --- | --- |
-| `cortexkit--flow-remind-at` | Wakes the Fonso once at a set time. |
-| `cortexkit--flow-watch-file` | Checks a file in one of your projects on this computer for existing, containing some text, or lacking it. |
-| `cortexkit--flow-watch-git` | Checks a git repository in one of your projects on this computer for a branch or tag, or a new commit whose subject matches some text. |
-| `cortexkit--flow-watch-github` | Wakes the Fonso when a GitHub pull request or issue is merged, closed or changed, or a release is published. |
-| `cortexkit--flow-github-repo-events` | Keeps a running digest of one GitHub repository's activity. |
-| `cortexkit--flow-review-findings` | Wakes the Fonso for review comments on one repository's pull requests. |
-| `cortexkit--flow-github-ci-watch` | Reports failed CI jobs and finished runs. |
+| Starting up: opening its store | It has just started. This passes by itself. |
+| Could not open its store; restarting | It can't read its database, and it starts again to retry. If this stays, run `ck doctor`. |
+| Shutting down | It's stopping. |
+| Store error; restarting to recover | It couldn't read or write its database, and it starts again. Check that the disk isn't full. |
+| Cannot start automation workers, so automations may not run | The part that runs the scripts doesn't start. Run `ck doctor`. |
+| This computer's service refuses the permissions of 2 automations, so they cannot act | CortexKit itself is too old for this version. Run `ck upgrade`. |
+| Event reader stopped and is retrying; event-triggered automations may be delayed | Automations that wait for an event may run late. It retries by itself. |
+| Message bus unreachable for 5 minutes | Automations can't reach the part of CortexKit that carries events. If this stays, run `ck doctor`. |
 
-Older names without `cortexkit--flow-`, such as `remind-at`, still work; the
-reply names the current one. For example, a Fonso sets a reminder like this:
+## For developers
+
+**Writing an automation.** An automation is a JavaScript file and a manifest in JSON, which states when it runs and what it may use. [The manifest](https://github.com/cortexkit/basal/blob/main/docs/manifest.md) and [what a script can call](https://github.com/cortexkit/basal/blob/main/docs/script.md) are described in the repository. A schedule is an interval of at least 60 seconds or a five-field cron expression.
+
+**The `flow` tool.** Fonsos manage automations with it:
+
+| Action | What it does |
+| --- | --- |
+| `install` | Submits a script and its manifest. |
+| `dry_run` | Tries an automation over a time window, such as `6h`, or with a sample event. Nothing is changed. |
+| `disable` | Pauses one of the Fonso's automations. |
+| `enable` | Resumes one that the Fonso paused itself. |
+| `list` | Lists the Fonso's automations, and the ready-made ones with their settings. |
+| `instantiate` | Starts or extends a ready-made one. |
+| `end` | Ends one that the Fonso started. |
+| `events` | Lists the events of this computer's modules that an automation can wait for, with their filters and, where declared, the form of their content. |
+
+**Ready-made automations.** Their names begin with `cortexkit--flow-`: `remind-at`, `watch-file`, `watch-git`, `watch-github`, `github-repo-events`, `review-findings` and `github-ci-watch`. A reminder is started like this:
 
 ```json
 {
@@ -89,104 +157,14 @@ reply names the current one. For example, a Fonso sets a reminder like this:
 }
 ```
 
-The GitHub templates need a GitHub key under Sign-ins & keys. The repository must belong to one of the Fonso's projects, or to its GitHub bot. A Fonso with a GitHub bot is better off: without one it writes on GitHub under your name, and its own comments wake it, too.
+**The `codemode` tool.** A Fonso sends a short JavaScript program that calls the Fonso's own tools with `await tools.<name>(...)` and returns one result. A program has 30 minutes, of which 10 seconds may be processor time, 200 tool calls and $0.50 for model calls. The first 50 KB of a result are shown at once, and the rest can be read afterwards.
 
-### See, pause, resume and remove automations
-
-Open the Automations screen in the app. It lists your automations. Open one to see its manifest, approvals and recent runs. You can:
-
-- **Pause** an automation. It does not run until you resume it.
-- **Resume** a paused automation.
-- **Remove** an automation. Its history is kept. To bring it back, the Fonso installs a new version.
-
-A Fonso can pause its own automations, but it can only resume one it paused itself.
-
-## Features
-
-Every script runs in a separate worker process. The worker can only exchange messages with Automations; every effect on the outside world is a request that Automations checks and carries out. Before a worker sees any code, Automations checks that it reports the confinement your system requires, and stops it if not.
-
-| System | Worker confinement |
-| --- | --- |
-| Linux | A seccomp allowlist of system calls, plus a Landlock ruleset that grants nothing. A call outside the allowlist ends the worker. |
-| macOS | A deny-by-default Seatbelt profile that blocks files, network and process launch. The worker is signed with the hardened runtime. A refused call fails, and the worker keeps running. |
-| Windows | An AppContainer token with no capabilities, lowered to untrusted integrity before any code runs, inside a single-process job. File opens, network access and child processes are denied. |
-
-Each run also has a deadline, 10 minutes by default, and CPU and memory budgets.
-
-## Security
-
-**What scripts can reach.** A script has no files, network or other modules of its own. Every call goes through the parent process and is checked against the manifest you approved. File reads, git reads and web requests work only for the paths, repositories and hosts the manifest names. Web requests use HTTPS, and private or local network addresses are refused. Calls to other modules work only for the operations the manifest names.
-
-**What it stores.** Automations keeps a store (a SQLite database) and a run log in its data folder, `<data_home>/cortexkit/basal/`. The store holds automations, their approvals and run summaries. The run log records each call a run makes, so a run can recover after a crash without repeating its calls. Run summaries are kept for 90 days, and code program runs for 24 hours.
-
-**What needs approval.** New automations and new versions need a card unless your settings allow them. Each template version needs its own card. Anything that uses a secret always needs a card.
-
-**Secrets.** A manifest can name a secret for authenticated web requests. When the request is sent, Automations fetches the key from the Credential Vault, adds it to the request header, and clears its own copy afterwards. The key is never stored or shown to the script. The run log keeps a placeholder, and a key echoed back in a response is replaced before the script sees it.
-
-**Known limits.** When Automations cannot confirm whether a call took effect, it never resends it on its own. The run waits until you settle the call. On macOS and Windows, a subverted script engine could start extra threads inside its worker; they end when the worker ends.
-
-## Settings
-
-These settings decide when a new automation can skip the approval card. Changes apply at once. Stored together, the defaults look like this:
+**Settings in the file.** These are the defaults:
 
 ```json
 { "flow_install": { "self": "allow", "workspace": "ask", "persona": "allow", "net_hosts": [] } }
 ```
 
-### `/flow_install/self`
+**How scripts are kept apart.** Each script runs in a separate process without files, network or child processes: under seccomp and Landlock on Linux, a Seatbelt profile on macOS, and an AppContainer with an untrusted token on Windows. [The sandbox](https://github.com/cortexkit/basal/blob/main/docs/sandbox.md) describes each system, with its known limits.
 
-**Own automations.** Whether a Fonso asks you (with a card) before it installs an automation that sends only to itself. Values: `allow` (Don't ask) or `ask` (Ask me first). Default: `allow`. Set it to `ask` to review every automation a Fonso makes for itself.
-
-### `/flow_install/workspace`
-
-**Workspace automations.** Whether a Fonso that leads a project asks you (with a card) before it installs an automation for that project's workspace. Values: `allow` (Don't ask) or `ask` (Ask me first). Default: `ask`. Set it to `allow` if you trust your project leads with shared automations. If Automations cannot confirm the Fonso leads a project there, it still asks.
-
-### `/flow_install/persona`
-
-**Persona automations.** Whether you're asked before automations named by the persona of a Fonso start. Values: `allow` (Don't ask) or `ask` (Ask me first). Default: `allow`, which skips the card only for versions within the [persona approval limit](../packages.md#persona-approval). Set it to `ask` to review new versions instead. Previously approved versions stay approved.
-
-### `/flow_install/net_hosts`
-
-**Websites reachable without approval.** Exact host names, such as `api.example.com`. An automation that fetches only from listed hosts can still skip the card under the `self` or `workspace` setting. Default: empty, so any automation that fetches from the web needs a card. `example.com` does not cover `sub.example.com`. Add hosts your Fonsos use often and you trust.
-
-## Commands
-
-Automations has no `ck` commands of its own.
-
-## Troubleshooting
-
-`ck doctor` looks for three problems of Automations: a store that a newer build has upgraded, a missing worker program, and, with a full check, a damaged store. For each it says what to do. When Automations is unhealthy, its health shows one of these summaries:
-
-| Summary | Meaning |
-| --- | --- |
-| Starting up: opening its store | It just started. This clears by itself. |
-| Could not open its store; restarting | The store failed to open, so the module restarts. |
-| Shutting down | The module is stopping. |
-| Store error; restarting to recover | A storage error occurred, so the module restarts to recover. |
-| Cannot start automation workers, so automations may not run | No worker process could start, so no script runs. |
-| This computer's service refuses the permissions of 2 automations, so they cannot act | The CortexKit service doesn't give Automations its rights. Run `ck upgrade` to install the newest one. |
-| Event reader stopped and is retrying; event-triggered automations may be delayed | Events are not arriving for now. It retries by itself. |
-| Message bus unreachable for 5 minutes | Automations cannot reach the Message Bus. The time grows until it is back. |
-
-**An automation is waiting for approval.** Look for its card in Approvals. If the card expired or Approvals was unavailable, the Fonso installs again to raise a new card.
-
-**An automation keeps failing.** After three failed runs in a row, the Fonso that owns it gets a notice, and another when a run succeeds again. The automation stays on. Open it in the Automations screen to see the failed runs.
-
-**An automation was paused on its own.** An automation that keeps hitting its rate limits is paused. Its owner gets a notice, and you get a card to turn it back on. Find out why it runs so often before you resume it.
-
-**A call's outcome is unknown.** If a call that changes something loses its reply, Automations does not know whether it took effect. The run stops and you get a card with four choices:
-
-- leave it unresolved for now;
-- it was not applied: send it again;
-- it was applied: continue, telling the script the result is lost;
-- cancel the run.
-
-Check the other system first. Choose "not applied" only if you are sure the call did not happen.
-
-**An automation does not trigger on events.** Check that:
-
-- the automation is not paused or removed;
-- the health summary does not report a stopped event reader or an unreachable Message Bus;
-- the event came after the automation was first approved, because earlier events never trigger it;
-- the event matches the automation's filters, such as the repository name;
-- for GitHub events, there is a GitHub key under Sign-ins & keys, and the repository belongs to one of the Fonso's projects or to its GitHub bot.
+**Data.** The database and the log of running automations are in `<data_home>/cortexkit/basal/`.
