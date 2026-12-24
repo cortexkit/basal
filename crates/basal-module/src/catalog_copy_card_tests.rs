@@ -48,6 +48,7 @@ struct CardPeer {
     ends: Mutex<Vec<ScopeEnd>>,
     synced: AtomicBool,
     never_sent: AtomicUsize,
+    lose_reply: AtomicUsize,
     refuse_card: AtomicUsize,
     refuse: bool,
     refuse_version: Option<u32>,
@@ -79,6 +80,7 @@ impl CardPeer {
             ends: Mutex::default(),
             synced: AtomicBool::default(),
             never_sent: 0.into(),
+            lose_reply: 0.into(),
             refuse_card: 0.into(),
             refuse: false,
             refuse_version: None,
@@ -332,6 +334,9 @@ impl Transport for CardPeer {
                     return Err(WireError::NeverSent(
                         "transport did not send the card".into(),
                     ));
+                }
+                if consume(&self.lose_reply) {
+                    return Err(WireError::TimedOut("no reply to the card".into()));
                 }
                 if consume(&self.refuse_card) {
                     return Err(WireError::Refused {
@@ -2337,6 +2342,81 @@ fn catalog_copy_never_sent_reservation_is_filed_once_after_restart_and_retries_s
     assert_eq!(
         requests[1]["flow_install"]["flow_identity"]["install_id"],
         old.1
+    );
+}
+
+#[test]
+fn catalog_copy_card_cut_off_while_being_sent_is_sent_again_unchanged() {
+    for restart in [false, true] {
+        let f = Fixture::new();
+        install_with_stored_secret(&f);
+        let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
+        peer.lose_reply
+            .store(if restart { 0 } else { 2 }, Ordering::Release);
+        let consent = Arc::new(CoreConsent::new(peer.clone()));
+        let mut f = reopen(f, consent.clone(), Arc::new(MockHost::new()), false);
+        let pending = ensure(&f.module, ensure_params(1)).unwrap();
+        let card = filed(&f.module, &pending);
+        if restart {
+            // What a stop between marking the send and its reply leaves.
+            f.module
+                .rt
+                .store()
+                .write(|tx| {
+                    tx.execute(
+                        "UPDATE catalog_copy_cards SET sending=1,send_result=NULL,request_id=NULL",
+                        [],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            f = reopen(f, consent.clone(), Arc::new(MockHost::new()), false);
+            assert_eq!(filed(&f.module, &pending), card);
+        }
+        assert_eq!(count(&f.module, "catalog_copy_cards"), 1);
+        assert_eq!(peer.vault.lock().unwrap().len(), 1);
+        {
+            let requests = peer.requests.lock().unwrap();
+            assert_eq!(requests.len(), if restart { 2 } else { 3 });
+            assert!(requests.iter().all(|request| *request == requests[0]));
+        }
+        // The answer to the card that did arrive still counts.
+        let sent = peer.requests.lock().unwrap().len();
+        peer.answer(sent, Some("approve"));
+        consent.poll_once().unwrap();
+        assert_eq!(read_state(&f.module, card).0, "approved");
+    }
+}
+
+#[test]
+fn catalog_copy_card_never_confirmed_before_its_statements_expire_starts_a_new_attempt() {
+    let f = Fixture::new();
+    install_with_stored_secret(&f);
+    let host = Arc::new(RevokeHost::default());
+    let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
+    peer.lose_reply.store(usize::MAX, Ordering::Release);
+    let consent = Arc::new(CoreConsent::new(peer.clone()));
+    let f = reopen(f, consent, host.clone(), false);
+    let pending = ensure(&f.module, ensure_params(1)).unwrap();
+    let card = pending["card_id"].as_str().unwrap();
+    let old = read_state(&f.module, card).1;
+    wait_for(|| !peer.requests.lock().unwrap().is_empty());
+    assert_eq!(count(&f.module, "catalog_copy_cards"), 1);
+
+    f.module.rt.config().clock.set(120_000);
+    wait_for(|| read_state(&f.module, card).0 == "withdrawn");
+    peer.lose_reply.store(0, Ordering::Release);
+    only_revokes(&f.module, &host, &[&old]);
+    // The new card is sent only after an ensure has returned its id.
+    let next = ensure(&f.module, ensure_params(2)).unwrap();
+    let new = filed(&f.module, &next);
+    assert_ne!(new, card);
+    assert_ne!(read_state(&f.module, new).1, old);
+    assert_eq!(count(&f.module, "catalog_copy_cards"), 2);
+    let requests = peer.requests.lock().unwrap();
+    assert_ne!(
+        requests[0]["dedup_key"],
+        requests.last().unwrap()["dedup_key"]
     );
 }
 

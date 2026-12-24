@@ -83,7 +83,9 @@ impl Runtime {
         })
     }
 
-    /// Only the module's filing worker consumes these rows. If startup replaces
+    /// Only the module's filing worker consumes these rows. An attempt whose
+    /// send was cut off is listed again: its stored request carries the same
+    /// key, so a card that did arrive is not raised twice. If startup replaces
     /// an interrupted first-use attempt, wait for an ensure to return the
     /// replacement's card id before filing it.
     pub fn catalog_cards_to_file(&self) -> Result<Vec<(String, u32, String)>> {
@@ -91,12 +93,44 @@ impl Runtime {
             Ok(conn.prepare(&format!("SELECT a.flow_id,a.version,a.card_id {CURRENT}
                 AND (a.origin<>'ensure' OR a.ensure_generation IS NOT NULL)
                 AND (a.request IS NOT NULL OR a.statements_requested=0)
-                AND a.sending=0 AND (a.send_result IS NULL OR a.send_result='never_sent')
+                AND a.send_result IS NOT 'filed'
                 AND NOT EXISTS (SELECT 1 FROM retired_agent_confirmations r WHERE r.agent_id=c.agent_id)
                 ORDER BY a.created_at,a.card_id"))?
                 .query_map([], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?
                 .collect::<rusqlite::Result<_>>()?)
         })
+    }
+
+    /// The vault honours a prepared statement only until its expiry, so a
+    /// request that has not reached Approvals by then can no longer be
+    /// approved. End such attempts and reserve new ones in their place.
+    pub fn replace_expired_catalog_attempts(&self) -> Result<()> {
+        const EXPIRED: &str = "SELECT card_id FROM catalog_copy_cards
+             WHERE state='pending' AND request IS NOT NULL AND send_result IS NOT 'filed'
+               AND statements_expires_at_ms<=?1";
+        let now = self.config().clock.now_ms();
+        let any = self.store().read(|conn| {
+            Ok(
+                conn.query_row(&format!("SELECT EXISTS({EXPIRED})"), [now], |r| {
+                    r.get::<_, bool>(0)
+                })?,
+            )
+        })?;
+        if !any {
+            return Ok(());
+        }
+        self.store().write(|tx| {
+            let ids = tx
+                .prepare(EXPIRED)?
+                .query_map([now], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for id in ids {
+                replace_attempt(tx, &id, now)?;
+            }
+            Ok(())
+        })?;
+        self.shared.signal.bump();
+        Ok(())
     }
 
     /// Claim vault preparation in a committed write before the first request.
@@ -181,17 +215,12 @@ impl Runtime {
 }
 
 pub(crate) fn filing(conn: &Connection, card: CardRecord) -> Result<Filing> {
-    let (provider, request, started, sending, sent, claimed): (Option<String>, Option<String>, bool, bool, Option<String>, bool) = conn.query_row(
-        "SELECT provider,request,statements_requested,sending,send_result,origin<>'ensure' OR ensure_generation IS NOT NULL
+    let (provider, request, started, sent, claimed): (Option<String>, Option<String>, bool, Option<String>, bool) = conn.query_row(
+        "SELECT provider,request,statements_requested,send_result,origin<>'ensure' OR ensure_generation IS NOT NULL
          FROM catalog_copy_cards WHERE card_id=?1", [&card.card_id],
-        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)),
+        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
     )?;
-    if !claimed
-        || (started && request.is_none())
-        || sending
-        || sent.as_deref() == Some("unknown")
-        || !current(conn, &card.card_id)?
-    {
+    if !claimed || (started && request.is_none()) || !current(conn, &card.card_id)? {
         return Ok(Filing::Idle);
     }
     let attempt = FilingAttempt {
@@ -316,45 +345,58 @@ pub(crate) fn expire_retained(
 }
 
 pub(crate) fn recover(tx: &Transaction<'_>, now: i64) -> Result<()> {
-    let rows = tx
+    let ids = tx
         .prepare(
-            "SELECT card_id,intent_seq,origin,ensure_generation FROM catalog_copy_cards
+            "SELECT card_id FROM catalog_copy_cards
         WHERE state='pending' AND statements_requested=1 AND request IS NULL",
         )?
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Option<i64>>(3)?,
-            ))
-        })?
+        .query_map([], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (id, intent_seq, origin, generation) in rows {
-        let card = cards::catalog_card(tx, &id)?
-            .ok_or_else(|| CoreError::Corrupt("catalog recovery card missing".into()))?;
-        let retry = current(tx, &id)? && identity::for_agent(tx, &card.author)?.is_none();
-        tx.execute(
-            "UPDATE catalog_copy_cards SET had_statements=1 WHERE card_id=?1",
-            [&id],
+    for id in ids {
+        replace_attempt(tx, &id, now)?;
+    }
+    Ok(())
+}
+
+/// End an attempt that can no longer reach an approval, revoke what the vault
+/// may have prepared for it, and reserve the next attempt while the copy still
+/// wants this version. A first-use attempt is filed only after an ensure has
+/// returned its new card id.
+fn replace_attempt(tx: &Transaction<'_>, id: &str, now: i64) -> Result<()> {
+    let (intent_seq, origin, generation) = tx.query_row(
+        "SELECT intent_seq,origin,ensure_generation FROM catalog_copy_cards WHERE card_id=?1",
+        [id],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+            ))
+        },
+    )?;
+    let card = cards::catalog_card(tx, id)?
+        .ok_or_else(|| CoreError::Corrupt("catalog recovery card missing".into()))?;
+    let retry = current(tx, id)? && identity::for_agent(tx, &card.author)?.is_none();
+    tx.execute(
+        "UPDATE catalog_copy_cards SET had_statements=1 WHERE card_id=?1",
+        [id],
+    )?;
+    finish(tx, &card, "withdrawn", None, now)?;
+    if retry {
+        debug_assert!(origin != "ensure" || generation.is_some());
+        reserve(
+            tx,
+            Reservation {
+                flow_id: &card.flow_id,
+                agent: &card.author,
+                version: card.version,
+                hash: &card.code_hash,
+                intent_seq,
+                origin: &origin,
+                ensure_generation: None,
+                now,
+            },
         )?;
-        finish(tx, &card, "withdrawn", None, now)?;
-        if retry {
-            debug_assert!(origin != "ensure" || generation.is_some());
-            reserve(
-                tx,
-                Reservation {
-                    flow_id: &card.flow_id,
-                    agent: &card.author,
-                    version: card.version,
-                    hash: &card.code_hash,
-                    intent_seq,
-                    origin: &origin,
-                    ensure_generation: None,
-                    now,
-                },
-            )?;
-        }
     }
     Ok(())
 }

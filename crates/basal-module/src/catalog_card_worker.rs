@@ -31,6 +31,9 @@ impl Worker {
         let thread = thread::spawn(move || {
             let mut scheduled = BTreeMap::<String, (Instant, Duration)>::new();
             while !stopped.load(Ordering::Acquire) {
+                if let Err(error) = filer.rt.replace_expired_catalog_attempts() {
+                    tracing::warn!(%error, "replacing catalog cards whose vault statements expired");
+                }
                 let retry = match filer.rt.catalog_cards_to_file() {
                     Ok(cards) => {
                         for (id, version, card) in cards {
