@@ -228,7 +228,7 @@ fn frame(kind: FrameType, channel: u16, corr: u64, body: Value) -> Frame {
         channel,
         if channel == 0 { 0 } else { 1 },
         corr,
-        if kind == FrameType::Cancel {
+        if matches!(kind, FrameType::Cancel | FrameType::Goodbye) {
             vec![]
         } else {
             serde_json::to_vec(&body).unwrap()

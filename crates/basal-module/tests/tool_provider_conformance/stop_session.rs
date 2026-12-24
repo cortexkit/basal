@@ -334,3 +334,98 @@ async fn stop_session_refuses_unbound_routes_and_call_keys() {
     subject.join_stopped().await;
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// Runs a program that waits for a tool, cuts its request with `cut`, and
+/// returns the run's stored status and error code.
+async fn cut_request(name: &str, cut: impl AsyncFnOnce(&Route, u64)) -> (String, Option<String>) {
+    let root = common::scratch(name);
+    let subject = Subject {
+        foreground: Some(Duration::from_secs(25)),
+        ..Default::default()
+    };
+    let mut live = subject.spawn(&root).await.unwrap();
+    let route = content_route(&subject, &live, principals().stamp("reserved:broca")).await;
+    *live.core.action_gate.lock().unwrap() = Some(false);
+    let code = format!(
+        "return await tools.write_marker({{path:{}}});",
+        json!(root.join("cut.marker"))
+    );
+    let (corr, mut reply) = route
+        .wire
+        .send(route.channel, program("cut", None, &code))
+        .await;
+    bounded("tool action entry", live.core.action_entered.notified()).await;
+    cut(&route, corr).await;
+    // Either the answer to the cut request or the end of the connection.
+    bounded("the end of the request", reply.recv()).await;
+    let read = || {
+        read_db(&live)
+            .query_row("SELECT status,error_code FROM codemode_runs", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap()
+    };
+    let stored = tokio::time::timeout(HARNESS_WAIT, async {
+        loop {
+            let stored: (String, Option<String>) = read();
+            if stored.0 != "running" {
+                return stored;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the program never ended");
+    *live.core.action_gate.lock().unwrap() = Some(true);
+    live.core.action_changed.notify_all();
+    live.provider.take().unwrap().abort();
+    drop(live);
+    subject.join_stopped().await;
+    std::fs::remove_dir_all(root).unwrap();
+    stored
+}
+
+async fn send_control(route: &Route, kind: FrameType, body: Value) {
+    write_frame(
+        &mut *route.wire.writer.lock().await,
+        &frame(kind, 0, 0, body),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_in_the_first_seconds_of_a_call_interrupts_its_program() {
+    let stored = cut_request("cut-by-restart", async |route, _| {
+        let notice = subc_protocol::session::ModuleControlCommand::Draining {
+            reason: subc_protocol::RouteCloseReason::Restart,
+            deadline_ms: 0,
+        };
+        send_control(
+            route,
+            FrameType::Push,
+            serde_json::to_value(notice).unwrap(),
+        )
+        .await;
+        send_control(route, FrameType::Goodbye, json!({})).await;
+    })
+    .await;
+    assert_eq!(
+        stored,
+        ("interrupted".into(), Some("basal_restarted".into()))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_caller_that_cancels_its_request_cancels_the_program() {
+    let stored = cut_request("cut-by-caller", async |route, corr| {
+        write_frame(
+            &mut *route.wire.writer.lock().await,
+            &frame(FrameType::Cancel, route.channel, corr, json!({})),
+        )
+        .await
+        .unwrap();
+    })
+    .await;
+    assert_eq!(stored, ("cancelled".into(), None));
+}

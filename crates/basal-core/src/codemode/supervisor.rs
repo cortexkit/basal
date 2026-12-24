@@ -92,6 +92,8 @@ enum Event {
     CustodyChanged,
     CatalogChanged,
     Cancel(mpsc::SyncSender<Result<bool>>),
+    /// Basal is stopping. Answers whether this ended the run, if anyone asks.
+    Restart(Option<mpsc::SyncSender<Result<bool>>>),
     Held {
         position: u64,
         held: bool,
@@ -101,6 +103,13 @@ enum Event {
     /// any real time elapsing.
     ClockMoved,
     ScopeEnded(String),
+}
+
+/// Why a run is ended from outside its driver.
+#[derive(Clone, Copy)]
+enum Ending {
+    Cancelled,
+    Restarting,
 }
 
 #[derive(Default)]
@@ -179,6 +188,8 @@ struct Shared {
     clock: Clock,
     prelude_hash: PreludeHash,
     active: Mutex<BTreeMap<String, mpsc::Sender<Event>>>,
+    /// Set once basal is stopping. Every driver ends its run at its next step.
+    restarting: AtomicBool,
     drivers: Mutex<Drivers>,
     dispatch_starts: Arc<DispatchStarts>,
     custody: Arc<held::Custody>,
@@ -286,6 +297,7 @@ impl Supervisor {
             clock,
             prelude_hash,
             active: Mutex::new(BTreeMap::new()),
+            restarting: AtomicBool::new(false),
             drivers: Mutex::new(Drivers::default()),
             dispatch_starts: Arc::new(DispatchStarts::default()),
             custody: Arc::new(held::Custody::default()),
@@ -398,10 +410,23 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Stop admitting drivers, cancel every live run and release all driver
+    /// Ends every run because basal is stopping. Call it before the connection
+    /// closes: from here on no driver hands its program an answer, so the
+    /// failures a closing connection produces never reach one. It doesn't
+    /// wait; [`Self::shutdown`] does.
+    pub fn stop_for_restart(&self) {
+        self.0.restarting.store(true, Ordering::SeqCst);
+        for events in self.0.active.lock().unwrap().values() {
+            let _ = events.send(Event::Restart(None));
+        }
+    }
+
+    /// Stop admitting drivers, end every live run as [`Self::stop_for_restart`]
+    /// does and release all driver
     /// store references before returning. Provider calls already in flight may
     /// finish later, but they retain no store and their answer receiver is gone.
     pub fn shutdown(&self) -> Result<()> {
+        self.stop_for_restart();
         let mut drivers = {
             let mut registered = self.0.drivers.lock().unwrap();
             registered.stopped = true;
@@ -419,16 +444,16 @@ impl Supervisor {
             .cloned()
             .collect::<Vec<_>>();
         let mut error = None;
-        let mut cancellations = Vec::new();
+        let mut endings = Vec::new();
         for id in ids {
             if let Some(sender) = self.0.active.lock().unwrap().get(&id).cloned() {
                 let (ack, done) = mpsc::sync_channel(1);
-                if sender.send(Event::Cancel(ack)).is_ok() {
-                    cancellations.push(done);
+                if sender.send(Event::Restart(Some(ack))).is_ok() {
+                    endings.push(done);
                 }
             }
         }
-        for done in cancellations {
+        for done in endings {
             if let Ok(Err(failure)) = done.recv() {
                 error.get_or_insert(failure);
             }
@@ -439,7 +464,7 @@ impl Supervisor {
             }
         }
         self.0.custody.shutdown();
-        // A dispatch scheduled just before cancellation may still be recording
+        // A dispatch scheduled just before the run's end may still be recording
         // its intent. Wait for that store reference, never for the provider.
         let starts = &self.0.dispatch_starts;
         drop(
@@ -556,14 +581,14 @@ impl Supervisor {
     }
 
     pub fn cancel_with_started(&self, id: &str) -> Result<(Option<Value>, bool)> {
-        self.cancel_inner(id)
+        self.end_run(id, Ending::Cancelled)
             .map(|(result, started, _)| (result, started))
     }
 
     /// Cancel a run and distinguish this cancellation from a run that ended
     /// before the driver handled it.
     pub fn cancel_run(&self, id: &str) -> Result<bool> {
-        let (result, _, cancelled) = self.cancel_inner(id)?;
+        let (result, _, cancelled) = self.end_run(id, Ending::Cancelled)?;
         if result.is_some_and(|value| value["status"] == "running") {
             return Err(CoreError::Invalid(
                 "run is still active after cancel".into(),
@@ -572,24 +597,50 @@ impl Supervisor {
         Ok(cancelled)
     }
 
-    fn cancel_inner(&self, id: &str) -> Result<(Option<Value>, bool, bool)> {
+    /// Ends one run as [`Self::stop_for_restart`] ends all of them, for a
+    /// caller whose request was cut because basal is stopping.
+    pub fn interrupt(&self, id: &str) -> Result<()> {
+        self.end_run(id, Ending::Restarting).map(|_| ())
+    }
+
+    /// The run's result, whether a driver had it, and whether this ended it.
+    fn end_run(&self, id: &str, ending: Ending) -> Result<(Option<Value>, bool, bool)> {
         let active = self.0.active.lock().unwrap();
         let sender = active.get(id).cloned();
         let started = sender.is_some();
-        let mut cancelled = false;
+        let mut ended = false;
+        let mut owes_release = false;
         if sender.is_none()
             && let Lookup::Found(run) = self.0.store.read(|conn| store::lookup(conn, id))?
             && run.status == Status::Running
         {
-            terminate(&self.0, id, None, terminal(Status::Cancelled, None, None))?;
-            cancelled = true;
+            match ending {
+                Ending::Cancelled => {
+                    terminate(&self.0, id, None, terminal(Status::Cancelled, None, None))?;
+                }
+                Ending::Restarting => {
+                    let mut terminal = restarted();
+                    terminal.output = run.output;
+                    terminal.warnings = run.warnings;
+                    store_end(&self.0, id, &terminal)?;
+                    owes_release = true;
+                }
+            }
+            ended = true;
         }
         drop(active);
+        if owes_release {
+            release(&self.0, id);
+        }
         if let Some(sender) = sender {
             let (tx, rx) = mpsc::sync_channel(1);
-            if sender.send(Event::Cancel(tx)).is_ok() {
+            let event = match ending {
+                Ending::Cancelled => Event::Cancel(tx),
+                Ending::Restarting => Event::Restart(Some(tx)),
+            };
+            if sender.send(event).is_ok() {
                 match rx.recv() {
-                    Ok(result) => cancelled = result?,
+                    Ok(result) => ended = result?,
                     Err(_) => {
                         if let Some(value) = self.result(id)?
                             && value["status"] != "running"
@@ -601,7 +652,7 @@ impl Supervisor {
                 }
             }
         }
-        self.result(id).map(|result| (result, started, cancelled))
+        self.result(id).map(|result| (result, started, ended))
     }
 
     /// A provider may report that a dispatched call is waiting for a person's
@@ -637,8 +688,7 @@ impl Supervisor {
             let Lookup::Found(run) = self.0.store.read(|conn| store::lookup(conn, &id))? else {
                 continue;
             };
-            let mut terminal =
-                interrupted("basal_restarted", "basal restarted before the run ended");
+            let mut terminal = restarted();
             terminal.output = run.output;
             terminal.warnings = run.warnings;
             terminate(&self.0, &run.run_id, None, terminal)?;
@@ -914,6 +964,7 @@ impl Driver {
                 None => {}
                 Some(Event::ClockMoved) => self.clock_moved.store(false, Ordering::SeqCst),
                 Some(Event::Cancel(ack)) => self.cancel(ack)?,
+                Some(Event::Restart(ack)) => self.restart(ack)?,
                 Some(Event::Answer(answer)) => self.answer(answer)?,
                 Some(Event::LateAnswer {
                     call,
@@ -1603,6 +1654,18 @@ impl Driver {
         Ok(())
     }
 
+    fn restart(&mut self, ack: Option<mpsc::SyncSender<Result<bool>>>) -> Result<()> {
+        let result = self.end_for_restart();
+        let failed = result.is_err();
+        if let Some(ack) = ack {
+            let _ = ack.send(result.map(|()| true));
+        }
+        if failed {
+            return Err(CoreError::Invalid("restart could not commit".into()));
+        }
+        Ok(())
+    }
+
     fn account_time(&mut self) {
         let now = self.shared.clock.now_ms();
         if !self.stopping && self.blocked && self.sleeps.is_empty() && self.in_flight > 0 {
@@ -1634,6 +1697,10 @@ impl Driver {
     }
 
     fn wall(&mut self) -> Result<bool> {
+        if !self.stopping && self.shared.restarting.load(Ordering::SeqCst) {
+            self.end_for_restart()?;
+            return Ok(true);
+        }
         self.account_time();
         #[cfg(test)]
         if let Some(hook) = self.shared.after_account.lock().unwrap().clone() {
@@ -2450,12 +2517,54 @@ impl Driver {
         Ok(())
     }
 
-    fn end(&mut self, mut terminal: Terminal) -> Result<()> {
+    /// Takes away the run's permission to send, and its part in custody.
+    fn revoke(&mut self) {
         *self.entry.0.lock().unwrap() = None;
         self.shared.custody.end(&self.run.run_id);
         self.shared.holds.lock().unwrap().remove(&self.run.run_id);
         self.account_time();
         self.stopping = true;
+    }
+
+    fn save_accounting(&self) -> Result<()> {
+        self.shared.store.write(|tx| {
+            // Entry is revoked, so a prepared intent with no entry is proven
+            // unsent. Recovery without the live fence remains conservative.
+            tx.execute(
+                "UPDATE codemode_calls SET intent_at=NULL, target_provider=NULL
+                 WHERE run_id=?1 AND outcome='pending' AND entered_at IS NULL AND intent_at IS NOT NULL",
+                [&self.run.run_id],
+            )?;
+            tx.execute(
+                "UPDATE codemode_runs SET person_wait_ms=?2 WHERE run_id=?1 AND status='running'",
+                rusqlite::params![self.run.run_id, self.person_wait_ms],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Ends the run because basal is stopping. The worker dies and the end is
+    /// stored before anything is sent: the connection may be closing, and
+    /// waiting for it would hold up the whole process. Core hears of the end
+    /// last, or from the next start if the connection is gone.
+    fn end_for_restart(&mut self) -> Result<()> {
+        self.revoke();
+        self.provider_waits.clear();
+        self.parent_owned_kill = true;
+        if let Some(worker) = self.worker.as_deref_mut() {
+            worker.kill();
+        }
+        let mut terminal = restarted();
+        terminal.output = self.run.output.clone();
+        terminal.warnings = self.run.warnings.clone();
+        let accounting = self.save_accounting();
+        let ended = store_end(&self.shared, &self.run.run_id, &terminal);
+        release(&self.shared, &self.run.run_id);
+        ended.and(accounting)
+    }
+
+    fn end(&mut self, mut terminal: Terminal) -> Result<()> {
+        self.revoke();
         if terminal.status == Status::BudgetExhausted(Budget::Wall) {
             for wait in self.provider_waits.values() {
                 self.shared.store.write(|tx| {
@@ -2485,20 +2594,7 @@ impl Driver {
         self.parent_owned_kill = true;
         terminal.output = self.run.output.clone();
         terminal.warnings = self.run.warnings.clone();
-        let accounting = self.shared.store.write(|tx| {
-            // Entry is revoked, so a prepared intent with no entry is proven
-            // unsent. Recovery without the live fence remains conservative.
-            tx.execute(
-                "UPDATE codemode_calls SET intent_at=NULL, target_provider=NULL
-                 WHERE run_id=?1 AND outcome='pending' AND entered_at IS NULL AND intent_at IS NOT NULL",
-                [&self.run.run_id],
-            )?;
-            tx.execute(
-                "UPDATE codemode_runs SET person_wait_ms=?2 WHERE run_id=?1 AND status='running'",
-                rusqlite::params![self.run.run_id, self.person_wait_ms],
-            )?;
-            Ok(())
-        });
+        let accounting = self.save_accounting();
         self.withdraw_held()?;
         let ended = terminate(
             &self.shared,
@@ -2570,9 +2666,16 @@ fn terminate(
     shared
         .transport
         .configure_flow(&format!("codemode:{id}"), None);
+    store_end(shared, id, &terminal)
+}
+
+/// Stores the end of a run and tells everyone who waits for it. Sends
+/// nothing, so it is safe under a lock and while the connection closes.
+fn store_end(shared: &Shared, id: &str, terminal: &Terminal) -> Result<()> {
+    let at = shared.clock.now_ms();
     shared
         .store
-        .write(|tx| store::commit_terminal(tx, id, &terminal, at))?;
+        .write(|tx| store::commit_terminal(tx, id, terminal, at))?;
     // Clone the hook out of its lock before calling it, so no other run waits
     // for this one's hook.
     let hook = shared.terminal_hook.lock().unwrap().clone();
@@ -2586,6 +2689,17 @@ fn terminate(
     *generation.lock().unwrap() += 1;
     changed.notify_all();
     hook_result
+}
+
+/// Gives up the scope of a run whose end is already stored. A close that
+/// fails is repeated by the next start, until the scope expires.
+fn release(shared: &Shared, id: &str) {
+    shared
+        .transport
+        .configure_flow(&format!("codemode:{id}"), None);
+    if let Err(error) = super::scope::close(&shared.store, shared.transport.as_ref(), id) {
+        tracing::warn!(run_id = %id, %error, "the scope of an ended run is still open");
+    }
 }
 
 /// The body of a run's reader thread. It forwards one frame, then waits for
@@ -3026,6 +3140,10 @@ fn interrupted(code: &str, message: impl Into<String>) -> Terminal {
     )
 }
 
+fn restarted() -> Terminal {
+    interrupted("basal_restarted", RESTARTED)
+}
+
 fn exhausted(budget: Budget) -> Terminal {
     let status = Status::BudgetExhausted(budget);
     terminal(
@@ -3106,6 +3224,7 @@ fn activation_end(
 /// Agent Coordination owns every program's scope, and the daemon ends the
 /// scopes of a module that disconnects. So a restart of it is the usual cause,
 /// but not the only one: a worker's scope can also end before its program.
+const RESTARTED: &str = "The program was stopped because Basal restarted. Finished calls stand; a call that was still open may or may not have happened. Check those, then run the rest again.";
 const SCOPE_ENDED: &str = "The program was stopped because its access ended, usually because Agent Coordination restarted. Finished calls stand; a call that was still open may or may not have happened. Check those, then run the rest again.";
 
 const RESULT_SHAPE_BYTES: usize = 600;

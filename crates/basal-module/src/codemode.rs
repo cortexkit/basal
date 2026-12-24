@@ -3,6 +3,7 @@
 //! drives its fresh worker and tool calls on a separate blocking thread.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -147,6 +148,8 @@ pub(crate) struct Codemode {
     sessions: Arc<Mutex<stop_session::Sessions>>,
     records: Arc<Mutex<()>>,
     late_lock: Arc<Mutex<LateCalls>>,
+    /// Set once the daemon has announced that it stops this process.
+    restart_expected: Arc<AtomicBool>,
     incarnation: String,
 }
 
@@ -209,6 +212,7 @@ impl Codemode {
             sessions,
             records: Arc::new(Mutex::new(())),
             late_lock,
+            restart_expected: Arc::default(),
             incarnation: random_id().map_err(|e| CoreError::Invalid(e.message))?,
         };
         codemode
@@ -247,7 +251,7 @@ impl Codemode {
         let slot = AdmissionSlot::new(&self.admissions, &id);
         let _same_run = slot.lock();
         if cancelled() {
-            self.supervisor.cancel(&id).map_err(storage)?;
+            self.abandon(&id)?;
             return Err(ErrorBody::new(
                 "cancelled",
                 "codemode cancelled before admission",
@@ -357,7 +361,7 @@ impl Codemode {
                         self.admission_changes.signal();
                     }
                     if cancelled() {
-                        self.supervisor.cancel(&id).map_err(storage)?;
+                        self.abandon(&id)?;
                     } else if let Some(start) = start {
                         // A session stop waiting for admission will settle the run
                         // without starting a worker if its scope has just opened.
@@ -432,8 +436,26 @@ impl Codemode {
     }
 
     pub(crate) fn cancel(&self, invocation: &Invocation) -> Result<(), ErrorBody> {
-        self.supervisor.cancel(&invocation.id).map_err(storage)?;
+        self.abandon(&invocation.id)?;
         self.publish()
+    }
+
+    /// From here on, a request that is cut counts as cut by the restart.
+    pub(crate) fn expect_restart(&self) {
+        self.restart_expected.store(true, Ordering::Release);
+    }
+
+    /// Ends a program whose request was cut. The SDK reports a caller's cancel
+    /// and the end of the connection the same way, so the daemon's notice that
+    /// it stops this process tells the two apart: without the notice a person
+    /// or the caller stopped the program.
+    fn abandon(&self, id: &str) -> Result<(), ErrorBody> {
+        if self.restart_expected.load(Ordering::Acquire) {
+            self.supervisor.interrupt(id)
+        } else {
+            self.supervisor.cancel(id).map(|_| ())
+        }
+        .map_err(storage)
     }
 
     pub(crate) fn role(

@@ -211,9 +211,14 @@ impl Transport for FakeTransport {
             let Lookup::Found(run) = self.store.read(|c| store::lookup(c, id)).unwrap() else {
                 panic!()
             };
-            assert_eq!(
-                run.status,
-                Status::Running,
+            // A stopping basal stores the end first, because the connection
+            // may already be closing.
+            let restarting = run.status == Status::Interrupted
+                && run
+                    .error
+                    .is_some_and(|error| error.code == "basal_restarted");
+            assert!(
+                run.status == Status::Running || restarting,
                 "release must precede terminal commit"
             );
             self.events.lock().unwrap().push("release".into());
@@ -3056,9 +3061,66 @@ fn shutdown_joins_the_worker_reader_of_a_cancelled_run() {
     );
     assert_eq!(
         f.supervisor.result("r").unwrap().unwrap()["status"],
-        "cancelled"
+        "interrupted"
     );
     drop(held);
+}
+
+#[test]
+fn stopping_basal_interrupts_a_program_before_its_calls_can_fail() {
+    let f = Fixture::new();
+    f.standard();
+    save_core_scope(&f);
+    f.worker
+        .send(WorkerMessage::Console {
+            line: "started\n".into(),
+        })
+        .unwrap();
+    f.issue(0, "read", json!({}));
+    f.attempt().reply.send(Ok(json!(1))).unwrap();
+    f.delivery();
+    f.issue(1, "read", json!({}));
+    let open = f.attempt();
+    // The driver is busy with an event when basal stops and the connection
+    // closes, so both reach it at the same time.
+    let (paused, release) = f.pause_deadline_check();
+    f.clock.advance(1);
+    paused.recv_timeout(TIMEOUT).unwrap();
+    f.supervisor.stop_for_restart();
+    open.reply
+        .send(Err(WireError::Unknown("connection closed".into())))
+        .unwrap();
+    release.send(()).unwrap();
+    // Before the shutdown, which would end the program too, but only after the
+    // connection has closed.
+    let result = f.terminal();
+    f.supervisor.shutdown().unwrap();
+
+    assert_eq!(result["status"], "interrupted");
+    assert_eq!(result["error"]["code"], "basal_restarted");
+    assert_eq!(result["output"], "started\n");
+    assert_eq!(result["calls"][0]["outcome"], "ok");
+    assert_eq!(result["calls"][1]["outcome"], "outcome_unknown");
+    assert!(
+        !f.parent
+            .try_iter()
+            .any(|message| matches!(message, ParentMessage::Deliver(_))),
+        "the program saw a failure that only the restart produced"
+    );
+    let events = f.host.events.lock().unwrap();
+    let at = |name: &str| events.iter().position(|event| event == name).unwrap();
+    assert!(at("kill") < at("release"), "{events:?}");
+    assert!(at("release") < at("core_close"), "{events:?}");
+}
+
+#[test]
+fn a_program_started_while_basal_stops_is_interrupted() {
+    let f = Fixture::new();
+    f.supervisor.stop_for_restart();
+    f.start(&[], Limits::default(), 10_000);
+    let result = f.terminal();
+    assert_eq!(result["status"], "interrupted");
+    assert_eq!(result["error"]["code"], "basal_restarted");
 }
 
 fn block_worker(f: &Fixture) {

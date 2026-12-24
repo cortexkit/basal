@@ -355,12 +355,24 @@ fn cancellation_withdraws_held_calls_in_parallel_and_shutdown_releases_drivers_l
     f.attempt().reply.send(Ok(held_reply())).unwrap();
     f.supervisor.held("r", 1, true).unwrap();
     let supervisor = f.supervisor.clone();
-    let shutdown = spawn_bounded(move || supervisor.shutdown().unwrap());
+    let cancel = spawn_bounded(move || supervisor.cancel("r").unwrap());
     let first = f.custody_attempt("tool.withdraw");
-    assert!(
-        f.supervisor.0.drivers.try_lock().is_ok(),
-        "shutdown must not lock drivers across withdrawal"
-    );
+    let supervisor = f.supervisor.clone();
+    let shutdown = spawn_bounded(move || supervisor.shutdown().unwrap());
+    let until = Instant::now() + TIMEOUT;
+    while !f
+        .supervisor
+        .0
+        .drivers
+        .try_lock()
+        .is_ok_and(|drivers| drivers.stopped)
+    {
+        assert!(
+            Instant::now() < until,
+            "shutdown must not lock drivers across withdrawal"
+        );
+        thread::yield_now();
+    }
     let second = f.custody_attempt("tool.withdraw");
     first.reply.send(Ok(json!({"answer":"withdrawn"}))).unwrap();
     second
@@ -368,7 +380,13 @@ fn cancellation_withdraws_held_calls_in_parallel_and_shutdown_releases_drivers_l
         .send(Ok(json!({"answer":"withdrawn"})))
         .unwrap();
     drop(pull);
+    cancel.join("the cancel that withdrew both held calls");
     shutdown.join("shutdown after both held calls were withdrawn");
+    // Basal stopped while the person's stop was still being carried out.
+    assert_eq!(
+        f.supervisor.result("r").unwrap().unwrap()["status"],
+        "cancelled"
+    );
     assert!(
         f.calls()
             .iter()

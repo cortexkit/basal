@@ -1758,7 +1758,20 @@ fn module_drop_releases_codemode_store_before_a_held_provider_returns() {
     result.expect("shutdown must not retain a store through a provider");
     let store = basal_core::Store::open(dir.join("basal.db"), basal_core::Durability::throwaway());
     core.release();
-    assert!(store.is_ok(), "writer lease retained after drop");
+    let store = store.expect("writer lease retained after drop");
+    let (status, code): (String, String) = store
+        .read(|conn| {
+            Ok(
+                conn.query_row("SELECT status,error_code FROM codemode_runs", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?,
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        (status.as_str(), code.as_str()),
+        ("interrupted", "basal_restarted")
+    );
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }

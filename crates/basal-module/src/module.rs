@@ -108,11 +108,13 @@ impl Module {
         &self.install_settings
     }
 
-    /// Revoke flow execution before any transport closure or child kill can
-    /// manufacture a failed activation or a rejected provider result.
+    /// Revoke flow execution and end programs before any transport closure or
+    /// child kill can manufacture a failed activation or a rejected provider
+    /// result.
     pub(crate) fn stop_execution(&self) {
         self.engine.stop();
         self.rt.stop_for_recovery();
+        self.codemode.supervisor().stop_for_restart();
     }
 
     /// Handle a tool call on an already bound daemon route. The caller must
@@ -600,7 +602,7 @@ impl Module {
             drop(catalog_use_worker);
             drop(catalog_card_worker);
             if let Err(error) = codemode.stop() {
-                // Cancellation still kills workers and joins their drivers
+                // Shutdown still kills workers and joins their drivers
                 // when a simulated process death or storage failure prevents
                 // its terminal commit. Startup marks unfinished runs interrupted.
                 tracing::error!(%error, "codemode shutdown could not commit");
