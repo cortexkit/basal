@@ -25,6 +25,9 @@ use crate::error::{CoreError, Result};
 use crate::store::Store;
 
 pub const MAX_DESCRIPTION_BYTES: usize = 1_024;
+const LINE_BREAKS: [char; 4] = ['\n', '\r', '\u{2028}', '\u{2029}'];
+// The refusal of a longer program names this limit.
+const _: () = assert!(MAX_SCRIPT_BYTES == 1024 * 1024);
 pub const MAX_AGENT_RUNS: u64 = 2;
 pub const MAX_BASAL_RUNS: u64 = 16;
 
@@ -539,6 +542,14 @@ struct Fields<'a> {
     description: Option<&'a str>,
 }
 
+/// An agent's description as it is stored: one line of at most
+/// [`MAX_DESCRIPTION_BYTES`]. It only labels the program, so one that breaks
+/// these rules is no reason to refuse the call.
+fn label(description: &str) -> String {
+    let line = description.replace("\r\n", " ").replace(LINE_BREAKS, " ");
+    basal_proto::utf8_prefix(&line, MAX_DESCRIPTION_BYTES).to_owned()
+}
+
 fn request_fields(request: &Value) -> Checked<Fields<'_>> {
     let invalid = || Refusal::new("invalid_request", "invalid codemode request fields");
     let run_id = request
@@ -559,9 +570,7 @@ fn request_fields(request: &Value) -> Checked<Fields<'_>> {
         .map(|v| v.as_str().ok_or_else(invalid))
         .transpose()?;
     if program.len() > MAX_SCRIPT_BYTES
-        || description.is_some_and(|s| {
-            s.len() > MAX_DESCRIPTION_BYTES || s.contains(['\n', '\r', '\u{2028}', '\u{2029}'])
-        })
+        || description.is_some_and(|s| s.len() > MAX_DESCRIPTION_BYTES || s.contains(LINE_BREAKS))
     {
         return Err(invalid());
     }
@@ -1033,6 +1042,23 @@ pub fn admit_tool(
             )
         }));
     }
+    let wrong = |field, message| {
+        Ok(Admission::Refused(Refusal {
+            field: Some(field),
+            ..Refusal::new("invalid_request", message)
+        }))
+    };
+    let Some(program) = arguments["code"].as_str() else {
+        return wrong("code", "code must be text: the JavaScript program to run.");
+    };
+    if program.len() > MAX_SCRIPT_BYTES {
+        return wrong("code", "code is longer than 1 MiB.");
+    }
+    let description = match arguments.get("description") {
+        None => None,
+        Some(Value::String(text)) => Some(label(text)),
+        Some(_) => return wrong("description", "description must be text."),
+    };
     let started = clock.now_ms();
     let expires_at_ms = started.saturating_add(run_scope::SCOPE_LIFETIME_MS);
     let agent_id = match invocation.caller {
@@ -1040,12 +1066,12 @@ pub fn admit_tool(
         RunCaller::Worker => None,
     };
     let mut request = json!({"run_id":invocation.run_id,
-        "program":arguments["code"],"catalog":[],"deadline_ms":expires_at_ms});
+        "program":program,"catalog":[],"deadline_ms":expires_at_ms});
     if let Some(agent_id) = agent_id {
         request["agent_id"] = agent_id.into();
     }
-    if let Some(description) = arguments.get("description") {
-        request["description"] = description.clone();
+    if let Some(description) = description {
+        request["description"] = description.into();
     }
     let fields = match request_fields(&request) {
         Ok(fields) => fields,

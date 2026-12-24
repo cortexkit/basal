@@ -1087,6 +1087,53 @@ fn withdraw_by_original_key_cancels_a_running_held_reply() {
 }
 
 #[test]
+fn a_description_is_made_to_fit_and_a_wrong_field_is_named() {
+    let rig = rig("description-label", false);
+    let run = |key: &str, arguments: Value| {
+        rig.fixture.module.handle_tool(
+            &context(),
+            ToolCallRequest::new("codemode", arguments).with_call_key(key),
+            Duration::from_secs(10),
+        )
+    };
+    let long = format!("a{}", "é".repeat(1_000));
+    for (key, given, stored) in [
+        ("lines", "a\nb\r\nc\u{2028}d", "a b c d"),
+        ("long", long.as_str(), &long[..1_023]),
+    ] {
+        let result = run(key, json!({"code":"return 1;","description":given})).unwrap();
+        let fields = &result["structuredContent"];
+        assert_eq!(fields["status"], "completed", "{result}");
+        assert_eq!(fields["description"], stored);
+    }
+    for (key, arguments, field, message) in [
+        (
+            "code",
+            json!({"code":["return 1;"]}),
+            "code",
+            "code must be text: the JavaScript program to run.",
+        ),
+        (
+            "size",
+            json!({"code":" ".repeat(1024 * 1024 + 1)}),
+            "code",
+            "code is longer than 1 MiB.",
+        ),
+        (
+            "description",
+            json!({"code":"return 1;","description":5}),
+            "description",
+            "description must be text.",
+        ),
+    ] {
+        let error = run(key, arguments).unwrap_err();
+        assert_eq!(error.code, "invalid_request");
+        assert_eq!(error.message, message);
+        assert_eq!(error.detail.unwrap()["field"], field);
+    }
+}
+
+#[test]
 fn a_slow_withdrawal_does_not_hold_up_another() {
     let rig = rig("parallel-withdraw", false);
     let running = call(
