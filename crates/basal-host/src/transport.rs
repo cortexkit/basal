@@ -449,7 +449,12 @@ fn bind_error(open: WireError, codemode: bool) -> WireError {
             message,
             detail,
         } => run_scope_refusal(subc_protocol::ErrorBody::new(code, message).with_detail(detail)),
-        WireError::Typed(typed) if typed.reason.as_str().starts_with("scope_") => {
+        // A module that is still restarting got no request, which the
+        // supervisor reads from the typed reason.
+        WireError::Typed(typed)
+            if typed.reason.as_str().starts_with("scope_")
+                || typed.reason == crate::flow_refusal::RefusalReason::ModuleReloading =>
+        {
             WireError::Typed(typed)
         }
         // The daemon's bind refusal is decoded before this route is opened, so
@@ -1577,6 +1582,14 @@ impl Transport for SubcTransport {
                 }
             },
         )
+        .map_err(|mut error| {
+            if let WireError::Typed(refusal) = &mut error
+                && refusal.reason == crate::flow_refusal::RefusalReason::ModuleReloading
+            {
+                refusal.provider = module.into();
+            }
+            error
+        })
         .and_then(|bytes| decode_response(&bytes, false))
     }
     fn role_for_run(
@@ -2002,7 +2015,7 @@ fn routed_bind_error(error: WireError) -> WireError {
 /// Sends one codemode tool request, opening (or reusing) its route with `open`
 /// and sending with `send`. When the request provably never left basal, the
 /// route is opened again and the request sent once more; a second such failure
-/// is returned. Two failures qualify:
+/// is returned. Three failures qualify:
 /// - the daemon refused the bind `scope_changed` or `scope_not_synced` (the
 ///   client has already retried these until its own deadline). Either means
 ///   no route was bound, so no request was sent; `scope_changed` means the run
@@ -2011,7 +2024,9 @@ fn routed_bind_error(error: WireError) -> WireError {
 /// - the request was refused `StaleRouteHandle`, which the client returns
 ///   before writing a request frame: the cached route belongs to a closed
 ///   route or to a connection that has since been restored. `evict` drops it
-///   so the next open binds a fresh route.
+///   so the next open binds a fresh route;
+/// - the daemon refused the request because the module is stopping for a
+///   restart; see [`reloading`]. The next open waits for the module.
 ///
 /// Every other failure, including a `scope_changed` error frame the provider
 /// sent after receiving the request, is returned without a resend: that
@@ -2042,16 +2057,20 @@ fn send_run_request<H: Copy>(
             }
             Err(error) => return Err(map_open_error(error)),
         };
-        match send(handle) {
-            Err(error @ CallError::StaleRouteHandle(_)) => {
-                evict(handle);
-                if reopened {
-                    return Err(run_scope_error(error));
-                }
-                reopened = true;
-            }
-            result => return result.map_err(run_scope_error),
+        let error = match send(handle) {
+            Ok(bytes) => return Ok(bytes),
+            Err(error @ CallError::StaleRouteHandle(_)) => run_scope_error(error),
+            Err(CallError::Module(body)) => match reloading(&body) {
+                Some(refusal) => WireError::Typed(refusal),
+                None => return Err(run_scope_refusal(body)),
+            },
+            Err(error) => return Err(run_scope_error(error)),
+        };
+        evict(handle);
+        if reopened {
+            return Err(error);
         }
+        reopened = true;
     }
 }
 
@@ -3240,6 +3259,39 @@ pub(crate) mod tests {
                 assert_eq!((opened, sent), (2, 1), "{reason:?}");
             }
         }
+    }
+
+    #[test]
+    fn run_tool_waits_for_a_restarting_module_and_sends_the_request_again() {
+        use crate::flow_refusal::RefusalReason::ModuleReloading;
+        let reloading = || {
+            Err(CallError::Module(subc_protocol::ErrorBody::new(
+                subc_protocol::error_codes::MODULE_RELOADING,
+                "mock is restarting",
+            )))
+        };
+        let (result, opened, sent) =
+            reopen_trace(vec![Ok(1), Ok(2)], vec![reloading(), Ok(b"{}".to_vec())]);
+        assert_eq!(result, Ok(b"{}".to_vec()));
+        assert_eq!((opened, sent), (2, 2));
+
+        let still_restarting = |result: &Result<Vec<u8>, WireError>| {
+            matches!(result, Err(WireError::Typed(refusal))
+                if refusal.reason == ModuleReloading
+                    && refusal.message.as_deref() == Some("mock is restarting"))
+        };
+        let (result, opened, sent) =
+            reopen_trace(vec![Ok(1), Ok(2)], vec![reloading(), reloading()]);
+        assert!(still_restarting(&result), "{result:?}");
+        assert_eq!((opened, sent), (2, 2));
+
+        // The route can't be opened again either.
+        let mut bind = crate::flow_refusal::FlowRefusal::new(ModuleReloading, "", "");
+        bind.message = Some("mock is restarting".into());
+        let bind = bind_error(WireError::Typed(bind), true);
+        let (result, opened, sent) = reopen_trace(vec![Ok(1), Err(bind)], vec![reloading()]);
+        assert!(still_restarting(&result), "{result:?}");
+        assert_eq!((opened, sent), (2, 1));
     }
 
     #[test]

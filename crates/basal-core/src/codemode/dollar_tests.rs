@@ -79,6 +79,30 @@ fn program_classify_clamps_and_supplies_remaining_dollars() {
 }
 
 #[test]
+fn a_call_that_a_restarting_module_never_got_is_free_and_retryable() {
+    let f = fixture(0.30, true);
+    f.issue(0, "llm_classify", input());
+    let refusal = FlowRefusal::new(RefusalReason::ModuleReloading, "provider", "classify_alias");
+    f.attempt()
+        .reply
+        .send(Err(WireError::Typed(refusal)))
+        .unwrap();
+    let value = parse(f.delivery().value.as_str()).unwrap();
+    assert_eq!(value["outcome"], "tool_unavailable");
+    assert_eq!(value["code"], "tool_unavailable");
+    assert_eq!(
+        value["message"],
+        "the module is restarting; the call was not sent"
+    );
+    assert_eq!(
+        value["detail"],
+        json!({"reason":"provider_unavailable","module":"provider","retryable":true})
+    );
+    assert_eq!(spent(&f), 0.0);
+    f.cleanup(true);
+}
+
+#[test]
 fn program_classify_exhausted_dollars_never_send() {
     let f = fixture(0.0, true);
     f.issue(0, "llm_classify", input());

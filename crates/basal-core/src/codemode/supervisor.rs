@@ -3056,6 +3056,14 @@ fn map_answer_inner(
             };
             let mut mapped = Mapped::rejected(outcome, code, refusal.message());
             mapped.scope_loss = scope_loss;
+            if refusal.reason == ModuleReloading {
+                // Tells the program that trying again later can work.
+                mapped.detail = Some(json!({
+                    "reason": "provider_unavailable",
+                    "module": refusal.provider,
+                    "retryable": true,
+                }));
+            }
             mapped
         }
         Err(WireError::NeverSent(message)) => {

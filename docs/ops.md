@@ -1257,6 +1257,10 @@ If the provider returns with the operation still declared, basal dispatches
 the call normally. If the hold expires first, the call rejects with outcome
 and code `tool_unavailable`, an explanatory message naming the module, and
 detail `{"reason":"provider_unavailable","module":"<id>","retryable":true}`.
+A provider that is still listed but stopping for a restart
+or an update refuses the call before it receives it. Basal then opens the route
+again, which waits for the provider, and sends the call once more; if the
+provider still isn't back, the call rejects in the same way.
 The run's wall budget can end the hold sooner; the run retains its normal
 wall-budget outcome and the unsent call is recorded as `tool_unavailable`.
 The fixed run deadline also bounds the hold. A module that is present but no
