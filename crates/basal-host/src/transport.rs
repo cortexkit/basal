@@ -427,13 +427,16 @@ fn hook_role() -> std::collections::BTreeMap<String, String> {
 /// the call carries that guarantee; the same code inside a provider's reply
 /// body does not, and is never read here.
 fn reloading(body: &subc_protocol::ErrorBody) -> Option<crate::flow_refusal::FlowRefusal> {
+    (body.code == subc_protocol::error_codes::MODULE_RELOADING).then(|| module_reloading(body))
+}
+
+/// The refusal that makes a flow run wait and send the same call again.
+fn module_reloading(body: &subc_protocol::ErrorBody) -> crate::flow_refusal::FlowRefusal {
     use crate::flow_refusal::{FlowRefusal, RefusalReason};
-    (body.code == subc_protocol::error_codes::MODULE_RELOADING).then(|| {
-        let mut refusal = FlowRefusal::new(RefusalReason::ModuleReloading, "", "");
-        refusal.message = Some(body.message.as_str().into());
-        refusal.detail.clone_from(&body.detail);
-        refusal
-    })
+    let mut refusal = FlowRefusal::new(RefusalReason::ModuleReloading, "", "");
+    refusal.message = Some(body.message.as_str().into());
+    refusal.detail.clone_from(&body.detail);
+    refusal
 }
 
 /// Maps the client's typed send disposition without guessing from prose.
@@ -566,9 +569,28 @@ fn bind_error(open: WireError, codemode: bool) -> WireError {
     }
 }
 
+/// Whether a flow's call to `module` should wait after this `route.open`
+/// refusal, because the module is stopped for now. The daemon says so with
+/// `expected_back: true`. Prefrontal counts as coming back whenever it is
+/// stopped, also when the daemon doesn't expect it: a placement script turns a
+/// module off to replace it, and a message given up meanwhile is lost for good.
+fn stopped_for_now(body: &subc_protocol::ErrorBody, module: &str) -> bool {
+    let detail = |name| body.detail.as_ref().and_then(|detail| detail.get(name));
+    body.code == subc_protocol::error_codes::TARGET_UNAVAILABLE
+        && detail("state").is_some()
+        && (detail("expected_back").and_then(Value::as_bool) == Some(true)
+            || module == crate::core_identity::CORE_MODULE)
+}
+
 /// A failed route open on a flow's or a program's scope; see [`bind_error`].
-fn route_open_error(error: CallError, codemode: bool) -> WireError {
+fn route_open_error(error: CallError, module: &str, codemode: bool) -> WireError {
     let refused = error.route_open_refusal().cloned();
+    if !codemode
+        && let Some(body) = &refused
+        && stopped_for_now(body, module)
+    {
+        return WireError::Typed(module_reloading(body));
+    }
     match (map_error(error), refused) {
         // A code that flows have no use for. A program still reads it.
         (WireError::NeverSent(_), Some(body)) if codemode => provider_refusal(body),
@@ -840,7 +862,12 @@ impl SubcTransport {
                         if preserve_bind_refusal && let Some(body) = e.route_open_refusal() {
                             return refusal(body.clone());
                         }
-                        route_open_error(e, flow.starts_with("codemode:"))
+                        let module = match target {
+                            RouteTarget::ManagementSurface { module_id }
+                            | RouteTarget::ToolProvider { module_id } => module_id,
+                            _ => "",
+                        };
+                        route_open_error(e, module, flow.starts_with("codemode:"))
                     })?;
                 let result = self
                     .routes
@@ -3895,6 +3922,80 @@ pub(crate) mod tests {
                     .any(|(_, body)| { body["method"] == crate::catalog::EVENT_BODY_OP })
             );
         });
+    }
+
+    /// A flow's call waits for a module that is stopped for now, and always for
+    /// Prefrontal. A module that a person turned off gets no such wait.
+    #[test]
+    fn a_flow_call_waits_for_a_module_that_is_stopped_for_now() {
+        use crate::flow_refusal::RefusalReason::ModuleReloading;
+        for (module, detail, waits) in [
+            (
+                "broca",
+                json!({"state":"disabled","expected_back":true}),
+                true,
+            ),
+            (
+                "broca",
+                json!({"state":"disabled","expected_back":false}),
+                false,
+            ),
+            (
+                "prefrontal",
+                json!({"state":"disabled","expected_back":false}),
+                true,
+            ),
+            (
+                "prefrontal",
+                json!({"reason":"role_not_provided","expected_back":false}),
+                false,
+            ),
+        ] {
+            let sent = detail.clone();
+            with_reply_override(
+                None,
+                Duration::from_secs(10),
+                |_, _| {},
+                move |body| {
+                    (body["op"] == "route.open" && body["scope"].is_object()).then(|| {
+                        (
+                            subc_protocol::FrameType::Error,
+                            serde_json::to_vec(&json!({"code":"target_unavailable",
+                                "message":"supervised but not available","detail":sent}))
+                            .unwrap(),
+                        )
+                    })
+                },
+                |transport, _, calls, _| {
+                    let mut scope = registered();
+                    scope.targets.insert(module.into());
+                    transport.configure_flow("flow-a", Some(scope));
+                    let error = transport
+                        .management_for_flow("flow-a", module, "sink.digest", json!({}))
+                        .unwrap_err();
+                    let case = format!("{module} {detail}");
+                    if waits {
+                        let WireError::Typed(refusal) = error else {
+                            panic!("{case}: {error:?}")
+                        };
+                        assert_eq!(refusal.reason, ModuleReloading, "{case}");
+                        assert_eq!(refusal.provider, module);
+                        assert_eq!(refusal.detail, Some(detail));
+                    } else {
+                        assert!(
+                            matches!(error, WireError::NeverSent(_)),
+                            "{case}: {error:?}"
+                        );
+                    }
+                    let calls = calls.lock().unwrap();
+                    assert!(
+                        !calls
+                            .iter()
+                            .any(|(_, body)| body["method"] == "sink.digest")
+                    );
+                },
+            );
+        }
     }
 
     #[test]
