@@ -42,7 +42,7 @@ esac
 # in first and keep Windows' static CRT flag explicitly below. On Linux and macOS,
 # -ffile-prefix-map is appended to CFLAGS/CXXFLAGS so C __FILE__ strings remap too;
 # on Windows CFLAGS/CXXFLAGS are left alone and release.yml points CARGO_HOME at
-# C:\cargo so C crate sources carry no user folder.
+# C:\ckhome so C crate sources carry no user folder.
 unit_separator=$(printf '\037')
 tab=$(printf '\t')
 encoded_rustflags="${CARGO_ENCODED_RUSTFLAGS:-}"
