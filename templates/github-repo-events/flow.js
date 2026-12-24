@@ -183,8 +183,8 @@ async function checkCoverage() {
   if (answer?.error || answer?.result?.covered !== false) return;
   const repo = sanitize(params.repo);
   const reason = short(sanitize(answer.result.reason).trim() || 'unknown', MAX_REASON_BYTES);
-  const never = `No notices will come for ${repo}`;
-  const notYet = `No notices come for ${repo} yet`;
+  const never = `No notices will come for "${repo}"`;
+  const notYet = `No notices come for "${repo}" yet`;
   const texts = new Map([
     ['not_your_project', `${never}. It's in none of your projects, and your GitHub bot isn't connected to it. Check the name. If it's wrong, end this automation and start it with the right one.`],
     ['several_projects', `${never}. It belongs to more than one project on this computer, so no Fonso gets its notices.`],

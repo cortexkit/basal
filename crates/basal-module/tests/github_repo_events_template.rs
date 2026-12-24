@@ -370,27 +370,27 @@ fn creation_wakes_the_agent_once_with_the_reason_no_notices_come() {
         (
             "not-your-project.json",
             "No notices for example-org/alpha.",
-            "No notices will come for example-org/alpha.. It's in none of your projects, and your GitHub bot isn't connected to it. Check the name. If it's wrong, end this automation and start it with the right one.",
+            "No notices will come for \"example-org/alpha.\". It's in none of your projects, and your GitHub bot isn't connected to it. Check the name. If it's wrong, end this automation and start it with the right one.",
         ),
         (
             "several-projects.json",
             "No notices for example-org/alpha",
-            "No notices will come for example-org/alpha. It belongs to more than one project on this computer, so no Fonso gets its notices.",
+            "No notices will come for \"example-org/alpha\". It belongs to more than one project on this computer, so no Fonso gets its notices.",
         ),
         (
             "repository-not-readable.json",
             "No notices for example-org/alpha",
-            "No notices will come for example-org/alpha. The GitHub sign-in on this computer can't read it.",
+            "No notices will come for \"example-org/alpha\". The GitHub sign-in on this computer can't read it.",
         ),
         (
             "no-github-sign-in.json",
             "No notices for example-org/alpha yet",
-            "No notices come for example-org/alpha yet, because this computer has no GitHub sign-in. They start by themselves once there is one, so leave this automation running.",
+            "No notices come for \"example-org/alpha\" yet, because this computer has no GitHub sign-in. They start by themselves once there is one, so leave this automation running.",
         ),
         (
             "not-watched-yet.json",
             "No notices for example-org/beta yet",
-            "No notices come for example-org/beta yet, because Service Connections isn't watching it at the moment. They start by themselves when it does, so leave this automation running.",
+            "No notices come for \"example-org/beta\" yet, because Service Connections isn't watching it at the moment. They start by themselves when it does, so leave this automation running.",
         ),
     ] {
         let sample = sample(&coverage_file(file));
@@ -440,7 +440,7 @@ fn creation_cleans_and_shortens_an_unknown_reason() {
         assert_eq!(
             writes[0]["item"]["body"],
             format!(
-                "No notices will come for {REPO} as things stand: Service Connections doesn't cover it ({shown})."
+                "No notices will come for \"{REPO}\" as things stand: Service Connections doesn't cover it ({shown})."
             )
         );
     }
