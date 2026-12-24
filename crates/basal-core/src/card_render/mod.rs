@@ -99,17 +99,33 @@ pub enum Author<'a> {
     Local,
     Scope {
         reference: &'a str,
+        /// The agent the daemon stamped on the caller's route, never an id
+        /// taken from the request.
+        agent_id: &'a str,
         verified_name: &'a str,
     },
 }
 
 impl Author<'_> {
+    /// The author without the agent's id, as the local card record keeps it.
     pub fn wire(self) -> Value {
         match self {
             Self::Operator => json!({"operator":true}),
             Self::Local => json!({"local":true}),
             Self::Scope { reference, .. } => json!({"scope":reference}),
         }
+    }
+
+    /// The author as `flow_install.author` carries it. An app uses
+    /// `agent_id` to place the card in that agent's chat and show its name and
+    /// picture, because two agents can share a name. The id decides nothing:
+    /// no approval, grant or ownership check may rest on it.
+    fn on_card(self) -> Value {
+        let mut author = self.wire();
+        if let Self::Scope { agent_id, .. } = self {
+            author["agent_id"] = json!(agent_id);
+        }
+        author
     }
 }
 
@@ -539,7 +555,7 @@ fn render(
     let (kind, target, dedup_key, approve, decline) = if let Some(flow) = flow {
         binding["flow_id"] = json!(id);
         card["flow_id"] = json!(id);
-        card["author"] = flow.author.wire();
+        card["author"] = flow.author.on_card();
         card["placement"] = raw["placement"].clone();
         if let Some(nanos) = fact_text::model_cost_nanousd(raw.pointer("/model_cost_usd/per_run")) {
             card["model_cost_nanousd"] = json!(nanos);

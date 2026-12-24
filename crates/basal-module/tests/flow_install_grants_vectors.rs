@@ -347,6 +347,8 @@ fn replay_filing(
         assert_eq!(entry[carried], rehashed[carried], "entry {index}");
         entry[carried] = call.reply[carried].clone();
     }
+    // Approvals captured its samples before cards named the agent by id.
+    let filed = common::without_author_agent_id(filed, "/flow_install/author", AGENT_ID);
     (reply, as_synthetic(&filed, &real))
 }
 

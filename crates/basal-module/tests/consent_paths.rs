@@ -1276,6 +1276,66 @@ fn first_install_never_sent_cleans_vault_but_timeout_keeps_exact_attempt() {
     );
 }
 
+/// Approvals treats a request with other content as a new card that replaces
+/// the open one, so a request stored before Basal sent `author.agent_id` must
+/// go out again without it, even when the agent retries from another scope.
+#[test]
+fn card_stored_without_the_agent_id_is_sent_again_unchanged_after_restart() {
+    let mut rig = Rig::with_install(true);
+    let manifest = json!({"id":"queue","version":1,"purpose":"Review the queue","explanation":"Checks the queue.","trigger":{"schedule":{"interval":"1h"}}}).to_string();
+    let install = |rig: &Rig, scope: &str| {
+        rig.m().handle(
+            &Caller::Agent {
+                agent_id: "SYNAPSE".into(),
+                scope_ref: scope.into(),
+                scope_kind: subc_protocol::scope::ScopeKind::Head,
+            },
+            "flow.install",
+            json!({"script":"return 1;","manifest":manifest}),
+        )
+    };
+    rig.wire.0.lock().unwrap().fail_install = Some(WireError::TimedOut("reply lost".into()));
+    assert_eq!(
+        install(&rig, "scope-first").unwrap_err().code,
+        "consent_unavailable"
+    );
+    let mut stored = rig.wire.calls("consent.request")[0].1.clone();
+    assert_eq!(
+        stored["flow_install"]["author"],
+        json!({"scope":"scope-first","agent_id":"SYNAPSE"})
+    );
+
+    // What the previous version stored: the same request without the member.
+    stored["flow_install"]["author"] = json!({"scope":"scope-first"});
+    rig.m()
+        .rt
+        .store()
+        .write(|tx| {
+            assert_eq!(
+                tx.execute(
+                    "UPDATE install_cards SET request=?1 WHERE flow_id='queue' AND request IS NOT NULL",
+                    [stored.to_string()],
+                )?,
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
+    rig.restart();
+
+    let reply = install(&rig, "scope-second").unwrap();
+    assert_eq!(reply["outcome"], "card_raised");
+    assert_eq!(reply["attempt"], 1);
+    let requests = rig.wire.calls("consent.request");
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].1.to_string(), stored.to_string());
+
+    // The card is open now, so another install returns it without sending.
+    let repeated = install(&rig, "scope-third").unwrap();
+    assert_eq!(repeated["card_id"], reply["card_id"]);
+    assert_eq!(rig.wire.calls("consent.request").len(), 2);
+}
+
 #[test]
 fn different_vault_install_identity_refuses_without_filing() {
     let rig = Rig::with_install(true);

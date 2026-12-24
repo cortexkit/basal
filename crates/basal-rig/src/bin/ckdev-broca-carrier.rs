@@ -346,7 +346,11 @@ impl Carrier {
                 }
                 HeadCall::CheckAuthor { author } => {
                     return result(json!(
-                        *author == json!({"scope":head.route.selector.scope_ref})
+                        *author
+                            == json!({
+                                "scope":head.route.selector.scope_ref,
+                                "agent_id":request.agent_id,
+                            })
                     ));
                 }
                 _ => head.route.clone(),

@@ -294,6 +294,18 @@ pub fn agent(name: &str) -> Caller {
     }
 }
 
+/// Checks that the card author at `path` names `agent_id`, then returns the
+/// request without that member, for comparison with samples captured before
+/// cards carried it.
+pub fn without_author_agent_id(mut request: Value, path: &str, agent_id: &str) -> Value {
+    let author = request.pointer_mut(path).expect("card has an author");
+    let named = author
+        .as_object_mut()
+        .and_then(|author| author.remove("agent_id"));
+    assert_eq!(named, Some(json!(agent_id)));
+    request
+}
+
 /// Creates a synthetic intake copy without changing the deployed source bytes.
 /// Existing purpose text describes the fixture; preserve every other byte so
 /// install-request tests can keep checking the exact submitted bytes and hash.

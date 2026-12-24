@@ -1,0 +1,130 @@
+{
+  "method": "consent.request",
+  "params": {
+    "args_digest": "b4afba0504bf9ff236808ccb922ade8f5bb7b28d70050d1ee093a52faa6b2145",
+    "binding": {
+      "attempt": 1,
+      "code_hash": "b4afba0504bf9ff236808ccb922ade8f5bb7b28d70050d1ee093a52faa6b2145",
+      "flow_id": "local-queue",
+      "version": 1
+    },
+    "capabilities": {
+      "rows": [
+        {
+          "label": "Runs",
+          "value": "Every hour"
+        },
+        {
+          "label": "Can read",
+          "value": "Nothing"
+        },
+        {
+          "label": "Can change",
+          "value": "Nothing"
+        },
+        {
+          "label": "Notifies",
+          "value": "ag_vector_sample"
+        }
+      ]
+    },
+    "dedup_key": "flow_install:local-queue:1:1:b4afba0504bf9ff236808ccb922ade8f5bb7b28d70050d1ee093a52faa6b2145",
+    "default": "decline",
+    "dry_run_text": {
+      "problems": [],
+      "summary": "In the last 24 hours it would have run 24 times, every hour; the dry run tried the newest 0.",
+      "would": []
+    },
+    "explanation": {
+      "label": "What it does",
+      "text": "Checks the queue once an hour."
+    },
+    "facts": [
+      {
+        "label": "Code hash",
+        "value": "b4afba0504bf9ff236808ccb922ade8f5bb7b28d70050d1ee093a52faa6b2145"
+      },
+      {
+        "label": "Flow",
+        "value": "local-queue"
+      },
+      {
+        "label": "Version",
+        "value": "1"
+      },
+      {
+        "label": "Sends digests to",
+        "value": "ag_vector_sample, delivered with its next turn"
+      },
+      {
+        "label": "Author",
+        "value": "unverified local caller"
+      }
+    ],
+    "flow_install": {
+      "author": {
+        "local": true
+      },
+      "code_hash": "b4afba0504bf9ff236808ccb922ade8f5bb7b28d70050d1ee093a52faa6b2145",
+      "dry_run_summary": {
+        "mode": "capture",
+        "partial": false,
+        "runs": [],
+        "warnings": [],
+        "window": {
+          "capped": true,
+          "covered": null,
+          "due_times_in_window": 24,
+          "due_times_is_lower_bound": false,
+          "kind": "schedule",
+          "replayed": 0,
+          "requested": {
+            "from": "2026-04-30T00:00:00Z",
+            "to": "2026-05-01T00:00:00Z"
+          }
+        }
+      },
+      "flow_id": "local-queue",
+      "manifest_json": "{\"explanation\":\"Checks the queue once an hour.\",\"id\":\"local-queue\",\"purpose\":\"Review the queue\",\"sinks\":[{\"agent\":\"ag_vector_sample\",\"digest_max\":\"piggyback\"}],\"trigger\":{\"schedule\":{\"interval\":\"1h\"}},\"version\":1}",
+      "placement": null,
+      "script": "return 1;",
+      "token_usage": {
+        "cache_read": 0,
+        "cache_write": 0,
+        "fresh_input": 0,
+        "output": 0,
+        "window": "1d"
+      },
+      "version": 1,
+      "warnings": []
+    },
+    "kind": "flow_install",
+    "late_execution": "notify_only",
+    "material_damage": false,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "approve",
+        "label": "Approve"
+      },
+      {
+        "effect": "decline",
+        "id": "decline",
+        "label": "Decline"
+      }
+    ],
+    "prompt": "Install local queue?",
+    "source": {
+      "language": "javascript",
+      "text": "return 1;"
+    },
+    "target": {
+      "kind": "flow",
+      "label": "local-queue v1"
+    },
+    "title": "New flow",
+    "urgency": "normal"
+  },
+  "provider": "cingulate"
+}

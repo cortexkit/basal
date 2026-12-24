@@ -368,6 +368,21 @@ uninstall does not restore it or raise a fresh card: restoration requires a new
 version with a fresh install id. Approving a still-pending version after
 uninstall is a fresh approval decision, not revival of an old grant.
 
+The card's `flowInstall.author` says who asked for the install, in one of three
+forms:
+- `{"scope":"string","agent_id":"string"}`: an agent. Both values come from the
+  scope the daemon stamped on the agent's route, never from the request. Cards
+  filed by Basal versions that did not send `agent_id` yet have only `scope`,
+  and stay that way when Basal sends them again.
+- `{"operator":true}`: you, the operator, including for a Fonso's copy of a
+  Catalog package.
+- `{"local":true}`: a local caller that nobody verified.
+
+Use `agent_id` only to place the card, for example in that agent's chat, and to
+show the agent's name and picture. It decides nothing: approval binds to the
+exact code and version, not to this member. Package and template cards have no
+`author`.
+
 When the consent provider advertises card text, the `flowInstall` body includes
 `dry_run_text`, a plain-language summary of the capture. The shape is:
 ```json
