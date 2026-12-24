@@ -295,7 +295,7 @@ Params:
 
 Reply:
 ```json
-{"flow_id":"string","version":"integer","code_hash":"string","card_id":"string|null","attempt":"integer|null","state":"pending|approved|declined","outcome":"card_raised|approved|declined","new":"boolean","warnings":"any","dry_run":"any","install_id?":"string","approval?":{"kind":"card|policy|import|unknown","rule?":"string"}}
+{"flow_id":"string","version":"integer","code_hash":"string","card_id":"string|null","attempt":"integer|null","state":"pending|approved|declined","outcome":"card_raised|approved|declined","new":"boolean","warnings":"any","dry_run":"any","install_id?":"string","note?":"string","approval?":{"kind":"card|policy|import|unknown","rule?":"string"}}
 ```
 `warnings` is an array of warning objects or null if unavailable. `dry_run` is the
 capture summary described under `flow.dry_run`, `{error: string}` if the capture
@@ -308,6 +308,13 @@ another card. `declined` is final for those bytes; a new version can ask again.
 Repeating an approved install, including a superseded version that was never
 revoked, returns `new: false`. A revoked version cannot be reinstalled, and a
 never-approved version older than the approved version cannot raise a card.
+
+`note` is present when the operator removed this flow before and its card is
+waiting: "The operator removed this automation before, so it runs again only if
+they approve this card. Don't install it under another id." The `flow` tool's
+text repeats it. The card itself then carries the fact `Removed before` after the
+version; see the [wire sample](../test-vectors/basal-flow-install-cards-v1.11/).
+A card filed before the removal stays as it was sent.
 
 When the daemon's catalog advertises Cingulate's `card-presence/v1`, new Basal
 flow install, package, template and flow decision cards ask the person to
@@ -400,7 +407,9 @@ an install requested under the route identity of an agent's main session (its
 head scope) for that agent, or for a workspace that contains a project it
 currently leads. The policy checks the allowed network hosts. A global
 audience, fixed recipients or secrets always require a
-card grant. Policy approval commits with the version at intake and includes
+card grant. So does a flow that the operator removed with `flow.uninstall`,
+whatever the settings say, until its card is approved. Policy approval commits
+with the version at intake and includes
 `approval: {kind: "policy", rule}`. Neither path reads an approval from prefrontal.
 
 A manifest carrying `params` or `template` is refused with `params_require_package`, naming the field. Those fields belong to [templates](templates.md), registered as packages, rather than ordinary installs. A manifest containing `$self` in any agent field is refused with `self_requires_package`: `$self` is available only in [package manifests](packages.md).
@@ -932,7 +941,8 @@ queued event receipts so they cannot replay even after a reinstall. New
 notices are not admitted. `flow.enable` returns `flow_removed` for an
 operator-uninstalled flow. Core-removed packages and owner-ended templates
 retain their existing independent enable switch; enabling them never reopens
-their removed instance. A new installed version remains removed until normal approval commits;
+their removed instance. A new installed version remains removed until its card is
+approved, and no install policy can approve it instead;
 approval clears removal and the uninstall's disable, but not a pre-existing
 operator pause whose reason was preserved. Like an operator disable, uninstall
 takes over owner/runtime pauses. Reapproving or reinstalling the

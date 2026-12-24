@@ -395,9 +395,12 @@ pub(super) fn summary(action: &str, result: &Value, list_text: &FlowListText) ->
                 }
                 None => "No approval card is available.".into(),
             };
+            let note = result["note"]
+                .as_str()
+                .map_or_else(String::new, |note| format!(" {note}"));
             let mut lines = vec![
                 format!(
-                    "Install requested for {id} v{}. {approval}",
+                    "Install requested for {id} v{}. {approval}{note}",
                     version(&result["version"])
                 ),
                 format!("Code hash (full): {}.", field(result, "code_hash")),

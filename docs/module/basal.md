@@ -53,7 +53,7 @@ No card is needed when an automation sends its results only to the Fonso that ma
 In the sidebar of the Alfonso app, open **Flows**. On the iPhone, tap the menu button at the top left, then **Flows**. Pick an automation to see what it may do and how its last runs went.
 
 - **Pause:** ask the Fonso that owns it, "Pause the automation that watches my releases." It stays off until the Fonso turns it on again.
-- **Remove:** press **Uninstall** in its details, and once more to confirm. It stops for good, and its history stays for a while. An automation that belongs to a Fonso's persona or to an ability has no **Uninstall** there. It goes when you turn that off.
+- **Remove:** press **Uninstall** in its details, and once more to confirm. It stops for good, and its history stays for a while. A Fonso can bring it back only with your approval. An automation that belongs to a Fonso's persona or to an ability has no **Uninstall** there. It goes when you turn that off.
 
 ## Features
 
@@ -74,7 +74,7 @@ In the sidebar of the Alfonso app, open **Flows**. On the iPhone, tap the menu b
 
 ## Settings
 
-These settings decide which automations need no card from you. In the Alfonso app, open **Settings**, then **Automations**. They stand under **Automation approvals**, with the names in bold below. The headings are their names in the settings file. Changes apply at once.
+These settings decide which automations need no card from you. In the Alfonso app, open **Settings**, then **Automations**. They stand under **Automation approvals**, with the names in bold below. The headings are their names in the settings file. Changes apply at once. Whatever you choose here, an automation that you removed comes back only with your approval.
 
 ### `/flow_install/self`
 

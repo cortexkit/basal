@@ -140,6 +140,8 @@ pub struct SecretStatement<'a> {
 
 pub struct FlowDetails<'a> {
     pub author: Author<'a>,
+    /// The operator removed this flow, and approving the card undoes that.
+    pub removed_before: bool,
     pub session_ref: Option<&'a str>,
     pub audience_name: Option<&'a str>,
     pub workspace_name_error: Option<&'a str>,

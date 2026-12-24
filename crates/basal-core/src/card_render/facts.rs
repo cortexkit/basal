@@ -72,6 +72,13 @@ pub(super) fn manifest_facts(
         fact_text::scalar(raw.get("id")),
     );
     push(&mut facts, "Version", fact_text::scalar(raw.get("version")));
+    if flow.is_some_and(|details| details.removed_before) {
+        push(
+            &mut facts,
+            "Removed before",
+            "You removed this automation. Approving it lets it run again.".to_owned(),
+        );
+    }
     if let Some(providers) = raw["private_content_providers"]
         .as_array()
         .and_then(|entries| {

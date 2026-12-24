@@ -182,6 +182,19 @@ fn install_failure_and_policy_approval_have_plain_text() {
 }
 
 #[test]
+fn install_of_a_removed_flow_says_why_the_card_was_filed() {
+    let mut result = install(json!({"error":"worker unavailable"}));
+    result["note"] = json!(crate::ops::REMOVED_BEFORE_NOTE);
+    assert_eq!(
+        summary("install", &result).lines().next().unwrap(),
+        format!(
+            "Install requested for board-hygiene v15. The approval card is on the operator's phone (card:board-hygiene:v15:{HASH}). \
+             The operator removed this automation before, so it runs again only if they approve this card. Don't install it under another id."
+        )
+    );
+}
+
+#[test]
 fn remaining_actions_have_plain_text_instead_of_json() {
     for (action, result, expected) in [
         (

@@ -315,6 +315,19 @@ fn local_policy_workspace_requires_live_placed_head_before_writer() {
     );
     assert_eq!(wire.1.load(std::sync::atomic::Ordering::Relaxed), 6);
     assert_eq!(consent.cards().len(), 5);
+
+    *wire.0.lock().unwrap() = Some(live);
+    f.module
+        .handle(
+            &Caller::Operator,
+            "flow.uninstall",
+            json!({"flow_id":"workspace-live"}),
+        )
+        .unwrap();
+    let mut again = workspace("workspace-live", "served-workspace");
+    again["version"] = json!(2);
+    again["changes"] = json!("Brings the removed flow back.");
+    assert_eq!(install(&head, again)["outcome"], "card_raised");
 }
 
 fn manifest(id: &str, version: u32) -> String {
@@ -913,6 +926,158 @@ fn policy_approval_uses_card_version_schedule_and_core_disable_rules() {
     assert!(!f.module.rt.flow(FLOW).unwrap().unwrap().enabled);
     assert_eq!(fake.install_requests().len(), 1);
     assert!(fake.calls("flow.install_status").is_empty());
+}
+
+#[test]
+fn an_operator_removed_flow_comes_back_only_by_card_whatever_the_policy() {
+    for (tag, remover, removed_by) in [
+        ("policy-removed", Caller::Operator, "operator"),
+        (
+            "policy-removed-app",
+            Caller::OperatorApp,
+            "operator:local-direct",
+        ),
+    ] {
+        let (fake, consent, f) = wire_fixture(tag);
+        f.module
+            .install_settings_for_test()
+            .apply(InstallSettings::default());
+        let install = |version| install_audience(&f, &head(), &self_version(version)).unwrap();
+        let flow = || f.module.rt.flow(FLOW).unwrap().unwrap();
+        assert_eq!(install(1)["outcome"], "approved");
+        f.module
+            .handle(&remover, "flow.uninstall", json!({"flow_id":FLOW}))
+            .unwrap();
+        let stored: String = f
+            .module
+            .rt
+            .store()
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT removed_by FROM flows WHERE flow_id=?1",
+                    [FLOW],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(stored, removed_by);
+
+        let reply = install(2);
+        assert_eq!(reply["outcome"], "card_raised");
+        assert_eq!(reply["state"], "pending");
+        assert!(reply["card_id"].is_string());
+        assert_eq!(
+            reply["note"],
+            "The operator removed this automation before, so it runs again only if they approve this card. Don't install it under another id."
+        );
+        assert_eq!(flow().approved_version, Some(1));
+        assert!(!flow().enabled);
+        let requests = fake.install_requests();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0]["facts"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({"label":"Removed before",
+                "value":"You removed this automation. Approving it lets it run again."}))
+        );
+
+        fake.settle_install(FLOW, 2, Some("approve"));
+        consent.poll_once().unwrap();
+        assert_eq!(flow().approved_version, Some(2));
+        assert!(flow().enabled);
+        let next = install(3);
+        assert_eq!(next["approval"], json!({"kind":"policy","rule":"self"}));
+        assert!(next.get("note").is_none());
+        assert!(flow().enabled);
+        assert_eq!(fake.install_requests().len(), 1);
+    }
+}
+
+#[test]
+fn a_version_pending_when_its_flow_is_removed_cannot_be_approved_by_policy() {
+    let (fake, _, f) = wire_fixture("policy-removed-pending");
+    // Without readable settings the version is stored, but no policy decides it.
+    f.module.install_settings_for_test().unavailable();
+    fake.enqueue(
+        "consent.request",
+        vec![Err(WireError::NeverSent("no card yet".into()))],
+    );
+    assert_eq!(
+        install_audience(&f, &head(), &self_version(1))
+            .unwrap_err()
+            .code,
+        "consent_unavailable"
+    );
+    f.module
+        .handle(&Caller::Operator, "flow.uninstall", json!({"flow_id":FLOW}))
+        .unwrap();
+    f.module
+        .install_settings_for_test()
+        .apply(InstallSettings::default());
+
+    let hash = basal_core::ids::code_hash(SCRIPT, &self_version(1));
+    let refused = f
+        .module
+        .rt
+        .store()
+        .write(|tx| {
+            Ok(install::approve(
+                tx,
+                FLOW,
+                1,
+                &hash,
+                ("policy", install::ApprovalProvenance::Policy("self")),
+                install::ApprovalProof::Other,
+                common::T0,
+                &Default::default(),
+            )
+            .map(|_| ()))
+        })
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("a flow that the operator removed requires a card approval"),
+        "{refused}"
+    );
+
+    let reply = install_audience(&f, &head(), &self_version(1)).unwrap();
+    assert_eq!(reply["outcome"], "card_raised");
+    assert_eq!(reply["new"], false);
+    assert!(reply["note"].is_string());
+    assert_eq!(
+        f.module.rt.flow(FLOW).unwrap().unwrap().approved_version,
+        None
+    );
+    let sent = fake.install_requests().pop().unwrap();
+    assert!(
+        sent["facts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|fact| fact["label"] == "Removed before")
+    );
+}
+
+#[test]
+fn a_flow_removed_by_someone_other_than_the_operator_still_follows_the_policy() {
+    let (fake, f) = policy_upgrade_fixture("policy-removed-core");
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE flows SET removed=1,removed_by=NULL,removed_at=?2 WHERE flow_id=?1",
+                params![FLOW, common::T0],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let reply = install_audience(&f, &head(), &self_version(2)).unwrap();
+    assert_eq!(reply["approval"], json!({"kind":"policy","rule":"self"}));
+    assert_eq!(fake.install_requests().len(), 1);
 }
 
 #[test]

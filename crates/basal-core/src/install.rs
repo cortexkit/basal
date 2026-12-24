@@ -1762,6 +1762,8 @@ pub(crate) fn approve_with_resolved_agents(
             Some("global audience requires a card approval")
         } else if fixed_recipients(&parsed) {
             Some("fixed recipients require a card approval")
+        } else if uninstalled(tx, flow_id)? {
+            Some("a flow that the operator removed requires a card approval")
         } else if provenance.1 == ApprovalProvenance::Card {
             Some("card provenance requires card proof")
         } else {
@@ -2826,9 +2828,11 @@ impl Runtime {
 
 const RETIREMENT: &str = "SELECT COALESCE(agent_retirement,CASE WHEN disabled_reason='agent_retired' THEN '{}' END) FROM flows WHERE flow_id=?1";
 
-// Core removal and owner-ended templates retain an independent enable switch.
-// Only operator uninstall requires fresh approval instead of a simple enable.
-fn uninstalled(conn: &Connection, flow_id: &str) -> Result<bool> {
+/// Whether the operator removed this flow and no approval has brought it back.
+/// Only an approval on a card does that: neither an enable nor an install
+/// policy may. Core removal and owner-ended templates don't count; they keep
+/// an independent enable switch.
+pub fn uninstalled(conn: &Connection, flow_id: &str) -> Result<bool> {
     let removed_by: Option<Option<String>> = conn
         .query_row(
             "SELECT removed_by FROM flows WHERE flow_id=?1 AND removed=1",

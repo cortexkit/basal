@@ -240,6 +240,10 @@ fn consent_refusal(error: ConsentError) -> OpError {
     }
 }
 
+/// Tells the installing agent why a flow that a setting could have approved
+/// waits for a card, so that it doesn't try again under another id.
+pub(crate) const REMOVED_BEFORE_NOTE: &str = "The operator removed this automation before, so it runs again only if they approve this card. Don't install it under another id.";
+
 struct CardVersions {
     manifest: String,
     script: String,
@@ -1840,6 +1844,8 @@ impl InstallFiler {
         let dry_run_text = basal_core::dry_run_text::render(manifest, &fields["dry_run_summary"]);
         let details = card_render::FlowDetails {
             author,
+            removed_before: attempt.kind == InstallKind::Flow
+                && self.removed_by_operator(&attempt.card.flow_id)?,
             session_ref: None,
             audience_name: audience_name.as_deref(),
             workspace_name_error,
@@ -2073,6 +2079,13 @@ impl InstallFiler {
         self.install_error(error)
     }
 
+    fn removed_by_operator(&self, flow_id: &str) -> Result<bool, OpError> {
+        self.rt
+            .store()
+            .read(|conn| basal_core::install::uninstalled(conn, flow_id))
+            .map_err(|e| self.core_error(e))
+    }
+
     fn card_versions(
         &self,
         kind: InstallKind,
@@ -2238,6 +2251,11 @@ impl InstallFiler {
         if let Some(card) = card.as_ref() {
             if card.waiting_on_keys() {
                 reply["waiting_on"] = json!("keys");
+            } else if outcome == "card_raised"
+                && kind == InstallKind::Flow
+                && self.removed_by_operator(id)?
+            {
+                reply["note"] = json!(REMOVED_BEFORE_NOTE);
             }
             if state == "declined"
                 && let Some(reason) = card

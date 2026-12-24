@@ -181,7 +181,12 @@ impl PolicyIntake {
             }
             _ => None,
         };
-        if decision.facts.is_empty() && !install::fixed_recipients(manifest) {
+        // Settings waive the card for flows the operator has not judged. One
+        // that the operator removed comes back only with their own approval.
+        if decision.facts.is_empty()
+            && !install::fixed_recipients(manifest)
+            && !install::uninstalled(conn, &manifest.id)?
+        {
             decision.rule = rule;
         }
         Ok(decision)
