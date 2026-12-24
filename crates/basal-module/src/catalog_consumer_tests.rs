@@ -2006,6 +2006,60 @@ fn module_off(package: &str, module: &str) -> Value {
     json!({"package":package,"version":"1.0.0","code":"module_off","module":module})
 }
 
+/// Entorhinal repeats a check for as long as a module that a flow needs can't be
+/// reached, so a repeated check must not read the archives again.
+#[test]
+fn catalog_consumer_repeated_checks_read_each_archive_once() {
+    let f = Fixture::new();
+    let packages = [
+        f.version(NAME, "1.0.0", plexus_ops_manifest(), "return 1;"),
+        f.version(SECOND, "1.0.0", card_manifest(1), "return 2;"),
+    ];
+    f.catalog
+        .unreachable
+        .lock()
+        .unwrap()
+        .insert("plexus".into());
+    // An archive that couldn't be read is asked for again.
+    f.entorhinal.blob_failures.store(1, Ordering::SeqCst);
+    for _ in 0..3 {
+        let refused = check_with_skips(&f, &packages, None).unwrap_err();
+        assert_eq!(refused.code, "catalog_unavailable");
+    }
+    assert_eq!(
+        f.count("catalog.read_blob"),
+        2,
+        "one lost read and one of the first flow"
+    );
+
+    f.catalog.unreachable.lock().unwrap().clear();
+    let first = check_with_skips(&f, &packages, None).unwrap();
+    assert_eq!(first["ok"], true, "{first}");
+    assert_eq!(check_with_skips(&f, &packages, None).unwrap(), first);
+    assert_eq!(f.count("catalog.read_blob"), 3);
+}
+
+#[test]
+fn catalog_archives_keep_the_latest_ones_within_their_limit() {
+    let archives = Archives::default();
+    let half = Arc::new(vec![0; MAX_KEPT_ARCHIVE_BYTES / 2]);
+    let kept = || {
+        lock(&archives.0)
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect::<Vec<_>>()
+    };
+    archives.keep("a", half.clone());
+    archives.keep("b", half.clone());
+    archives.keep("a", half.clone());
+    assert_eq!(kept(), ["b", "a"]);
+    archives.keep("c", half);
+    assert_eq!(kept(), ["a", "c"], "the one used least recently goes first");
+    archives.keep("d", Arc::new(vec![0; MAX_KEPT_ARCHIVE_BYTES + 1]));
+    assert_eq!(kept(), ["a", "c"], "one that is too large empties nothing");
+    assert!(archives.take("b").is_none());
+}
+
 #[test]
 fn catalog_consumer_check_skips_a_flow_whose_module_is_turned_off_and_reviews_the_rest() {
     let f = Fixture::new();

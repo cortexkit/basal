@@ -83,6 +83,7 @@ pub struct Module {
     pub(crate) catalog_worker: Mutex<Option<crate::catalog_consumer::Worker>>,
     pub(crate) catalog_use_worker: Mutex<Option<basal_core::catalog_use::Worker>>,
     pub(crate) catalog_findings: Arc<Mutex<crate::catalog_consumer::Findings>>,
+    pub(crate) catalog_archives: crate::catalog_consumer::Archives,
     /// The `agent-data/v1` participant Entorhinal moves agents through.
     pub agent_data: crate::agent_data::AgentData,
     decisions: Arc<DecisionApplier>,
@@ -342,6 +343,7 @@ impl Module {
             catalog_worker: Mutex::new(None),
             catalog_use_worker: Mutex::new(None),
             catalog_findings: Arc::default(),
+            catalog_archives: Default::default(),
             agent_data,
             decisions,
             shutdown_grace: SHUTDOWN_GRACE,

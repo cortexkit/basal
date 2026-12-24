@@ -8,12 +8,13 @@ use basal_core::catalog_consumer::{
 use basal_core::{Clock, Runtime, card_render, clock::Watcher};
 use basal_host::catalog_consumer::{self as wire, BlobError, StatusNotice};
 use basal_host::transport::{Transport, WireError};
+use basal_proto::util::lock;
 use cortexkit_bus_trait::{
     BusError, BusResult, RegisterEntry, RegisterUpdate, RegisterWatch, WatchEvent,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,8 @@ use crate::module::Module;
 use crate::ops::{OpError, OpResult};
 
 const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
+/// How many bytes of archives stay in memory between two checks.
+const MAX_KEPT_ARCHIVE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_FLOW_VIEW_BYTES: usize = 16 * 1024;
 const STARTUP_OMISSION_HOLD_MS: i64 = 120_000;
 pub(crate) const INSTALL_MARKER_KEY: &str = "catalog.install";
@@ -74,6 +77,47 @@ fn core_failure(package: &str, error: CoreError) -> Failure {
     }
 }
 
+/// The archives that checks have read lately, by checksum, least recently used
+/// first. Entorhinal repeats a check for as long as it can't finish an install
+/// review, and an archive can't change under its checksum, so only the first of
+/// those checks reads it over the wire.
+#[derive(Default)]
+pub(crate) struct Archives(Mutex<VecDeque<(String, Arc<Vec<u8>>)>>);
+
+impl Archives {
+    fn read(&self, transport: &dyn Transport, sha256: &str) -> Result<Arc<Vec<u8>>, BlobError> {
+        if let Some(kept) = self.take(sha256) {
+            self.keep(sha256, kept.clone());
+            return Ok(kept);
+        }
+        let read = Arc::new(wire::read_blob(transport, sha256, MAX_ARCHIVE_BYTES)?);
+        self.keep(sha256, read.clone());
+        Ok(read)
+    }
+
+    fn take(&self, sha256: &str) -> Option<Arc<Vec<u8>>> {
+        let mut kept = lock(&self.0);
+        let at = kept.iter().position(|(name, _)| name == sha256)?;
+        kept.remove(at).map(|(_, archive)| archive)
+    }
+
+    fn keep(&self, sha256: &str, archive: Arc<Vec<u8>>) {
+        if archive.len() > MAX_KEPT_ARCHIVE_BYTES {
+            return;
+        }
+        let mut kept = lock(&self.0);
+        // Two checks at once may both have read it.
+        kept.retain(|(name, _)| name != sha256);
+        kept.push_back((sha256.to_owned(), archive));
+        let mut bytes: usize = kept.iter().map(|(_, archive)| archive.len()).sum();
+        while bytes > MAX_KEPT_ARCHIVE_BYTES
+            && let Some((_, oldest)) = kept.pop_front()
+        {
+            bytes -= oldest.len();
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct Package {
     name: String,
@@ -93,7 +137,7 @@ impl Package {
 
     fn fetch(
         &self,
-        transport: &dyn Transport,
+        read: impl FnOnce(&str) -> Result<Arc<Vec<u8>>, BlobError>,
         incarnation: String,
     ) -> Result<(Root, String), Failure> {
         #[derive(Deserialize)]
@@ -114,12 +158,10 @@ impl Package {
         let invalid = |field, reason| content(&self.name, field, reason);
         let package =
             wire::map_name(&self.name).ok_or_else(|| invalid("id", "invalid catalog name"))?;
-        let blob = wire::read_blob(transport, &self.archive_sha256, MAX_ARCHIVE_BYTES).map_err(
-            |error| match error {
-                BlobError::Read(error) => Failure::Read(error),
-                BlobError::Invalid(reason) => invalid("archive_sha256", reason),
-            },
-        )?;
+        let blob = read(&self.archive_sha256).map_err(|error| match error {
+            BlobError::Read(error) => Failure::Read(error),
+            BlobError::Invalid(reason) => invalid("archive_sha256", reason),
+        })?;
         let members = wire::ustar::members(&blob).map_err(|rule| invalid("archive", rule))?;
         let ck_json = members["ck.json"];
         if wire::sha256(ck_json) != self.manifest_sha256 {
@@ -291,8 +333,13 @@ impl Module {
         for value in packages.into_iter().filter(|value| value["kind"] == "flow") {
             let present = value["status"] == "present";
             let package = Package::decode(value)?;
-            let (root, script_member) =
-                package.fetch(self.flow_transport.as_ref(), String::new())?;
+            let (root, script_member) = package.fetch(
+                |sha256| {
+                    self.catalog_archives
+                        .read(self.flow_transport.as_ref(), sha256)
+                },
+                String::new(),
+            )?;
             if !prefetch
                 && !present
                 && skip_module_off
@@ -737,7 +784,10 @@ fn prepare_generation(
                 )
             })?
         };
-        let (root, _) = package.fetch(transport, incarnation.to_owned())?;
+        let (root, _) = package.fetch(
+            |sha256| wire::read_blob(transport, sha256, MAX_ARCHIVE_BYTES).map(Arc::new),
+            incarnation.to_owned(),
+        )?;
         roots.push(
             rt.prepare_catalog_root(root)
                 .map_err(|error| core_failure(&package.name, error))?
