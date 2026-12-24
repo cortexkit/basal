@@ -108,6 +108,11 @@ impl Module {
         &self.install_settings
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn program_value_held_for_test(&self) -> bool {
+        self.codemode.supervisor().test_value_held()
+    }
+
     /// Revoke flow execution and end programs before any transport closure or
     /// child kill can manufacture a failed activation or a rejected provider
     /// result.

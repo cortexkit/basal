@@ -198,6 +198,9 @@ struct Shared {
     holds: Mutex<BTreeMap<String, BTreeMap<u64, Hold>>>,
     terminal_changed: (Mutex<u64>, Condvar),
     terminal_hook: Mutex<Option<Arc<TerminalHook>>>,
+    /// Set once a driver holds a finished program's value.
+    #[cfg(any(test, feature = "test-support"))]
+    value_held: AtomicBool,
     #[cfg(test)]
     before_entry: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
@@ -276,6 +279,11 @@ impl Supervisor {
     pub fn test_late_stream(&self, provider: &str, open: bool) -> Option<(u64, bool)> {
         self.0.custody.test_stream_state(provider, open)
     }
+    /// Whether some program has finished, even if its run is still open.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_value_held(&self) -> bool {
+        self.0.value_held.load(Ordering::SeqCst)
+    }
     /// Deliver a provider wake before the bus reader acknowledges its notice.
     pub fn late_result_ready(&self, provider: &str) -> bool {
         self.0.custody.late_result_ready(provider)
@@ -304,6 +312,8 @@ impl Supervisor {
             holds: Mutex::new(BTreeMap::new()),
             terminal_changed: (Mutex::new(0), Condvar::new()),
             terminal_hook: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            value_held: AtomicBool::new(false),
             #[cfg(test)]
             before_entry: Mutex::new(None),
             #[cfg(test)]
@@ -798,6 +808,9 @@ struct Driver {
     last_tick_ms: i64,
     invocations: u64,
     delivery_order: u64,
+    /// The finished program's value, held until a provider has taken the
+    /// acknowledgement of a late result. If something else ends the run
+    /// meanwhile, the run still ends as completed with this value.
     completion: Option<Terminal>,
     stopping: bool,
     parent_owned_kill: bool,
@@ -1645,9 +1658,10 @@ impl Driver {
             let _ = ack.send(Ok(false));
             return Ok(());
         }
+        let finished = self.completion.is_some();
         let result = self.end(terminal(Status::Cancelled, None, None));
         let failed = result.is_err();
-        let _ = ack.send(result.map(|()| true));
+        let _ = ack.send(result.map(|()| !finished));
         if failed {
             return Err(CoreError::Invalid("cancel could not commit".into()));
         }
@@ -1816,10 +1830,14 @@ impl Driver {
             }
             WorkerMessage::Console { line } => self.console(line),
             WorkerMessage::HostCall(call) if self.completion.is_none() => self.call(call),
-            WorkerMessage::HostCall(_) => self.end(failed(
-                "engine_error",
-                "worker called after reporting completion",
-            )),
+            WorkerMessage::HostCall(_) => {
+                // Such a worker's value can't be trusted either.
+                self.completion = None;
+                self.end(failed(
+                    "engine_error",
+                    "worker called after reporting completion",
+                ))
+            }
             WorkerMessage::Blocked { .. } => {
                 #[cfg(test)]
                 if let Some(hook) = self.shared.after_block.lock().unwrap().clone() {
@@ -1845,12 +1863,17 @@ impl Driver {
                 let terminal = activation_end(result, &self.rejections, &self.result_shapes);
                 if terminal.status == Status::Completed {
                     self.completion = Some(terminal);
+                    #[cfg(any(test, feature = "test-support"))]
+                    self.shared.value_held.store(true, Ordering::SeqCst);
                     Ok(())
                 } else {
                     self.end(terminal)
                 }
             }
-            _ => self.end(failed("engine_error", "unexpected worker frame")),
+            _ => {
+                self.completion = None;
+                self.end(failed("engine_error", "unexpected worker frame"))
+            }
         }
     }
 
@@ -2561,7 +2584,7 @@ impl Driver {
         if let Some(worker) = self.worker.as_deref_mut() {
             worker.kill();
         }
-        let mut terminal = restarted();
+        let mut terminal = self.completion.take().unwrap_or_else(restarted);
         terminal.output = self.run.output.clone();
         terminal.warnings = self.run.warnings.clone();
         let accounting = self.save_accounting();
@@ -2570,7 +2593,10 @@ impl Driver {
         ended.and(accounting)
     }
 
-    fn end(&mut self, mut terminal: Terminal) -> Result<()> {
+    /// Ends the run as `terminal` says, or as completed if the program had
+    /// already finished.
+    fn end(&mut self, terminal: Terminal) -> Result<()> {
+        let mut terminal = self.completion.take().unwrap_or(terminal);
         self.revoke();
         if terminal.status == Status::BudgetExhausted(Budget::Wall) {
             for wait in self.provider_waits.values() {

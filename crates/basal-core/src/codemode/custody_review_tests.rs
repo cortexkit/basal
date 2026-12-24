@@ -106,6 +106,71 @@ fn transient_pull_failure_keeps_the_run_live_and_withdrawable() {
     drop(retry);
 }
 
+/// Runs a program to its value while the provider can't be reached for the
+/// acknowledgement of a late result, so the run is still open.
+fn finished_but_unacknowledged() -> Fixture {
+    let f = Fixture::new();
+    let parked = f.parked();
+    let (call, pull) = f.provider_held();
+    pull.reply
+        .send(Ok(late_page(
+            "i1",
+            1,
+            vec![late_entry(
+                &call.key,
+                "e",
+                json!({"content":[{"type":"text","text":"done"}],"structuredContent":{"n":1}}),
+            )],
+        )))
+        .unwrap();
+    f.delivery();
+    f.custody_attempt("late_results.ack")
+        .reply
+        .send(Err(WireError::Unknown("provider went away".into())))
+        .unwrap();
+    f.finish("42");
+    while !parked
+        .recv_timeout(TIMEOUT)
+        .expect("the driver did not hold the program's value")
+        .completion_pending
+    {}
+    assert_eq!(
+        f.supervisor.result("r").unwrap().unwrap()["status"],
+        "running"
+    );
+    f
+}
+
+#[test]
+fn a_finished_program_keeps_its_value_whatever_ends_the_wait_for_the_ack() {
+    type End = fn(&Fixture);
+    let endings: [(&str, End); 5] = [
+        ("wall limit", |f| f.clock.set(i64::MAX / 2)),
+        ("scope end", |f| {
+            f.host.scope_end.lock().unwrap().as_ref().unwrap()("scope_ended")
+        }),
+        ("worker exit", |f| {
+            f.worker_exit.store(true, Ordering::SeqCst)
+        }),
+        ("restart", |f| f.supervisor.stop_for_restart()),
+        ("cancel", |f| {
+            assert!(
+                !f.supervisor.cancel_run("r").unwrap(),
+                "a finished program was reported as cancelled"
+            )
+        }),
+    ];
+    for (name, end) in endings {
+        let f = finished_but_unacknowledged();
+        end(&f);
+        let result = f.terminal();
+        assert_eq!(result["status"], "completed", "{name}: {result}");
+        assert_eq!(result["value"], 42, "{name}");
+        assert!(result.get("error").is_none(), "{name}: {result}");
+        assert_eq!(f.calls()[0].outcome, Outcome::Ok, "{name}");
+    }
+}
+
 #[test]
 fn final_run_completion_waits_for_a_successful_late_ack() {
     let f = Fixture::new();

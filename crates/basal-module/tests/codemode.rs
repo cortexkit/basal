@@ -85,6 +85,8 @@ struct Core {
     onward: Mutex<Option<(String, String, Value)>>,
     late_reads: AtomicUsize,
     late_acks: AtomicUsize,
+    /// The provider can't be reached for acknowledgements.
+    acks_fail: AtomicBool,
     routing: Mutex<Option<tool_routes::Routing>>,
     abilities: Mutex<Option<abilities::Provider>>,
     dynamic_tools: AtomicBool,
@@ -279,6 +281,9 @@ impl Transport for Core {
             }
             "late_results.ack" => {
                 self.late_acks.fetch_add(1, Ordering::SeqCst);
+                if self.acks_fail.load(Ordering::SeqCst) {
+                    return Err(WireError::Unknown("provider went away".into()));
+                }
                 Ok(json!({}))
             }
             _ => panic!("unexpected custody operation {name}"),
@@ -1295,6 +1300,51 @@ fn refused_open_preserves_core_code_and_detail_without_worker() {
         assert_eq!(result["structuredContent"].get("detail"), detail.as_ref());
         assert!(rig.core.closes.lock().unwrap().is_empty());
         assert_eq!(rig.core.state.lock().unwrap().0, 0);
+    }
+}
+
+#[test]
+fn withdrawing_or_stopping_a_finished_program_reports_it_as_finished() {
+    for stop in [false, true] {
+        let rig = rig("finished-then-withdrawn", false);
+        rig.core.held_provider.store(true, Ordering::SeqCst);
+        rig.core.acks_fail.store(true, Ordering::SeqCst);
+        let running = call(
+            &rig,
+            "finished",
+            "return (await tools.echo({n:1})).n + 41;",
+            Duration::ZERO,
+        );
+        assert_eq!(running["structuredContent"]["status"], "running");
+        rig.core.wait_sent(1);
+        rig.core.release();
+        let until = std::time::Instant::now() + Duration::from_secs(180);
+        while !rig.fixture.module.program_value_held_for_test() {
+            assert!(std::time::Instant::now() < until, "the program never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let request = if stop {
+            cortexkit_role_tool_provider::stop_session::StopSessionArguments::new("stop")
+                .into_request()
+        } else {
+            ToolCallRequest::new("tool.withdraw", json!({"call_key":"finished"}))
+        };
+        let answer = rig
+            .fixture
+            .module
+            .handle_tool(&context(), request, Duration::ZERO)
+            .unwrap();
+        let result = call(&rig, "finished", "", Duration::ZERO);
+        assert_eq!(result["structuredContent"]["status"], "completed");
+        assert_eq!(result["structuredContent"]["value"], 42);
+        if stop {
+            assert_eq!(answer["items"][0]["outcome"], "already_finished");
+        } else {
+            assert_eq!(
+                answer,
+                json!({"answer":"completed","result":result,"result_retained":true})
+            );
+        }
     }
 }
 
