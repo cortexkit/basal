@@ -152,7 +152,7 @@ fn core_dispatch_does_not_fall_back_to_prefrontal_core() {
     let request = request(CORE, "board.read");
     let class = host.classify(&request.kind);
     let error = host.dispatch_classified(&request, class).unwrap_err();
-    assert!(format!("{error:?}").contains("ProviderNotCatalogued"));
+    assert!(format!("{error:?}").contains("provider_not_catalogued"));
     assert!(wire.modules.lock().unwrap().is_empty());
     assert_eq!(*wire.calls.lock().unwrap(), ["catalog", "catalog"]);
 }

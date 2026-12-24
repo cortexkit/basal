@@ -409,7 +409,7 @@ fn loop_install_rule_says_when_the_emits_events_declaration_was_unreadable() {
     match install(&rt, &reacting(1), false) {
         Err(InstallError::LoopRuleDeclarationUnreadable { module, op, reason }) => {
             assert_eq!((module, op), react_pair());
-            assert!(reason.contains("TimedOut"), "{reason}");
+            assert_eq!(reason, "timed out: tool.catalog");
         }
         other => panic!("an unreadable declaration must refuse as unreadable: {other:?}"),
     }
