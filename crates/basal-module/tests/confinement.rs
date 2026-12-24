@@ -5,6 +5,7 @@
 mod common;
 
 use std::os::unix::fs::PermissionsExt;
+use std::sync::{Mutex, MutexGuard};
 #[cfg(target_os = "linux")]
 use std::time::Duration;
 
@@ -15,8 +16,17 @@ use basal_proto::{
     encode_worker_frame,
 };
 
+/// Lets the tests here run one at a time. A child that one test starts briefly
+/// inherits every open file, also the stand-in worker that another test is just
+/// writing, and Linux refuses to run a file that is open for writing.
+fn one_at_a_time() -> MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(|failed| failed.into_inner())
+}
+
 #[test]
 fn spawn_refuses_a_stand_in_worker_with_seccomp_false() {
+    let _turn = one_at_a_time();
     let dir = common::scratch("bad-welcome");
     let script = dir.join("ckdev-bad-worker");
     let pid_file = dir.join("pid");
@@ -78,6 +88,7 @@ fn spawn_refuses_a_stand_in_worker_with_seccomp_false() {
 /// Without this, health only says that the worker closed its channel.
 #[test]
 fn a_worker_that_refuses_to_start_names_its_reason() {
+    let _turn = one_at_a_time();
     let dir = common::scratch("refusing-worker");
     let script = dir.join("ckdev-refusing-worker");
     std::fs::write(
@@ -110,6 +121,7 @@ fn production_spawner_requires_landlock_completes_activation_and_shuts_down() {
     };
     use std::time::Instant;
 
+    let _turn = one_at_a_time();
     let production = PoolConfig::beside_current_exe().expect("production config");
     assert!(matches!(production.worker_launch, WorkerLaunch::Plain));
     assert_eq!(production.landlock, LandlockPolicy::Required);
