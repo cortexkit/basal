@@ -201,10 +201,7 @@ fn a_path_without_read_permission_says_so() {
         } else {
             let refused = result.expect_err("no permission");
             assert_eq!(refused.code, codes::IO, "{refused:?}");
-            assert!(
-                refused.message.contains("Permission denied"),
-                "{refused:?}"
-            );
+            assert!(refused.message.contains("Permission denied"), "{refused:?}");
         }
     }
 }

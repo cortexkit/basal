@@ -79,10 +79,7 @@ pub fn validate_raw_spelling(path: &str) -> Result<(), Denial> {
     }
 
     let bytes = path.as_bytes();
-    if bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && path.contains('/')
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && path.contains('/')
     {
         return Err(Denial::invalid(format!(
             "{path:?} has forward slashes; write {:?}",
@@ -980,10 +977,11 @@ fn same_spelling(path: &str, root: &str) -> bool {
 /// ([`same_spelling`]). A volume root (`X:\`, the only root spelling that ends
 /// in a separator) covers every path on its drive.
 fn path_under(path: &str, root: &str) -> bool {
-    path.split_at_checked(root.len()).is_some_and(|(start, rest)| {
-        same_spelling(start, root)
-            && (rest.is_empty() || root.ends_with('\\') || rest.starts_with('\\'))
-    })
+    path.split_at_checked(root.len())
+        .is_some_and(|(start, rest)| {
+            same_spelling(start, root)
+                && (rest.is_empty() || root.ends_with('\\') || rest.starts_with('\\'))
+        })
 }
 
 /// The components of `path` below `root`, which it must lie under

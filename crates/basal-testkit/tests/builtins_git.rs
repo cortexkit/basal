@@ -174,7 +174,13 @@ fn every_name_git_allows_can_be_read() {
     let repo = Repo::new("git-names");
     let head = run(&repo, Primitive::GitRevParse, json!({ "ref": "HEAD" })).expect("head");
     // Left out are quotes and `<>|`, which Windows can't have in a file name.
-    let names = ["fix#12", "pkg@1.0", "a{b", "a!$%&(),;='`]c", "gr\u{f6}\u{df}e/\u{65e5}"];
+    let names = [
+        "fix#12",
+        "pkg@1.0",
+        "a{b",
+        "a!$%&(),;='`]c",
+        "gr\u{f6}\u{df}e/\u{65e5}",
+    ];
     for name in names {
         setup_git(&repo.dir, &["tag", name], "@0 +0000");
         for (primitive, args) in [
@@ -192,12 +198,22 @@ fn every_name_git_allows_can_be_read() {
             }
         }
     }
-    for (pattern, found) in [("pkg@*", names[1]), ("fix#[0-9]?", names[0]), ("gr\u{f6}*", names[4])] {
+    for (pattern, found) in [
+        ("pkg@*", names[1]),
+        ("fix#[0-9]?", names[0]),
+        ("gr\u{f6}*", names[4]),
+    ] {
         let args = json!({ "options": { "pattern": pattern } });
         let tags = run(&repo, Primitive::GitDescribeTags, args).expect("tags");
-        assert_eq!(tags, json!({ "nearest": found, "tags": [found] }), "{pattern}");
+        assert_eq!(
+            tags,
+            json!({ "nearest": found, "tags": [found] }),
+            "{pattern}"
+        );
     }
-    for name in ["-a", "a b", "a:b", "a?", "a*", "a[b", "a\\b", "a\nb", "a\u{7f}", ""] {
+    for name in [
+        "-a", "a b", "a:b", "a?", "a*", "a[b", "a\\b", "a\nb", "a\u{7f}", "",
+    ] {
         let refused = git::parse(Primitive::GitRevParse, &json!({ "ref": name }));
         assert_eq!(
             refused.expect_err(name).code,
@@ -213,10 +229,7 @@ fn a_revision_or_path_that_does_not_exist_is_not_found() {
     let unknown = "deadbeef".repeat(5);
     for revision in ["nope", "HEAD~9", &unknown] {
         for (primitive, args) in [
-            (
-                Primitive::GitLog,
-                json!({ "options": { "ref": revision } }),
-            ),
+            (Primitive::GitLog, json!({ "options": { "ref": revision } })),
             (Primitive::GitRevParse, json!({ "ref": revision })),
             (
                 Primitive::GitShow,
