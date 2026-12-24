@@ -42,17 +42,30 @@ fn overflowing_or_malformed_log_timestamps_are_refused_not_dropped() {
     );
 }
 
+fn failure(stderr: &str) -> Denial {
+    failed(&Ran {
+        success: false,
+        code: Some(128),
+        stdout: vec![],
+        stderr: stderr.into(),
+    })
+}
+
+#[test]
+fn a_repository_of_another_user_is_not_answered_with_advice_that_basal_ignores() {
+    let refused = failure(
+        "fatal: detected dubious ownership in repository at '/srv/repo'\n\
+         To add an exception for this directory, call:\n\n\
+         \tgit config --global --add safe.directory /srv/repo\n",
+    );
+    assert_eq!(refused.code, codes::GIT);
+    assert!(refused.message.contains("belongs to another user"));
+    assert!(!refused.message.contains("git config"), "{refused:?}");
+}
+
 #[test]
 fn a_missing_revision_is_told_from_a_broken_repository() {
-    let code = |stderr: &str| {
-        let ran = Ran {
-            success: false,
-            code: Some(128),
-            stdout: vec![],
-            stderr: stderr.into(),
-        };
-        failed(&ran).code
-    };
+    let code = |stderr: &str| failure(stderr).code;
     for missing in [
         "fatal: bad revision 'nope'\n",
         "fatal: invalid object name 'nope'.\n",
@@ -62,7 +75,6 @@ fn a_missing_revision_is_told_from_a_broken_repository() {
         assert_eq!(code(missing), codes::NOT_FOUND, "{missing}");
     }
     for broken in [
-        "fatal: detected dubious ownership in repository",
         "fatal: bad object HEAD\n",
         "error: Could not read 0123abcd\nfatal: bad revision 'HEAD^{tree}'\n",
     ] {

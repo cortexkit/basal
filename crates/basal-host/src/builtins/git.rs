@@ -887,6 +887,14 @@ fn run_tags_command(command: Command) -> Result<Ran, Denial> {
 use windows::run_tags_command;
 
 fn failed(ran: &Ran) -> Denial {
+    // Git's own text advises a `safe.directory` setting, which basal ignores.
+    if ran.stderr.contains("detected dubious ownership") {
+        return Denial::new(
+            codes::GIT,
+            "the repository's folder belongs to another user, and basal reads only repositories \
+             that belong to the user it runs as. Git's safe.directory setting doesn't change that.",
+        );
+    }
     let code = if names_nothing(&ran.stderr) {
         codes::NOT_FOUND
     } else {
