@@ -97,6 +97,15 @@ impl ChangeBell {
         self.sleep_while(left, stopped, |rung| *rung == Rung::default())
     }
 
+    /// Sleeps until `left` runs out or `stopped` is true, whatever rings.
+    pub(crate) fn sleep_out(
+        &self,
+        left: impl Fn() -> Option<Duration>,
+        stopped: impl Fn() -> bool,
+    ) {
+        self.sleep_while(left, stopped, |_| true);
+    }
+
     fn sleep_while(
         &self,
         left: impl Fn() -> Option<Duration>,

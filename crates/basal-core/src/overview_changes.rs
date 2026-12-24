@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
 
+use rusqlite::hooks::Action;
+
 use crate::change_bell::ChangeBell;
 
 /// The tables that decide which version of a flow is approved and under what
@@ -45,6 +47,8 @@ pub struct OverviewChanges {
     /// version, so they can only delay the end of an old record, and the
     /// publisher's slow fallback pass finds those.
     pub(crate) scope: ChangeBell,
+    /// Rings for the sender of catalog uses (`catalog_use.rs`).
+    pub(crate) catalog_use: ChangeBell,
 }
 
 #[derive(Default)]
@@ -68,10 +72,19 @@ impl OverviewChanges {
         let dirty = self.dirty.clone();
         let outbox_dirty = self.outbox_dirty.clone();
         let scope = self.scope.dirty_flag();
-        connection.update_hook(Some(move |_, database: &str, table: &str, _| {
+        let catalog_use = self.catalog_use.dirty_flag();
+        connection.update_hook(Some(move |action, database: &str, table: &str, _| {
             if database == "main" {
                 if APPROVAL_TABLES.contains(&table) || table == "revoked_install_ids" {
                     scope.store(true, Ordering::Relaxed);
+                }
+                // A sent call is deleted; only a new one is work. The hook
+                // can't tell which column of `catalog_generation` changed, so
+                // the sender may wake once for nothing and read `use_dirty`.
+                if (table == "catalog_use_calls" && action == Action::SQLITE_INSERT)
+                    || table == "catalog_generation"
+                {
+                    catalog_use.store(true, Ordering::Relaxed);
                 }
             }
             if database == "main"

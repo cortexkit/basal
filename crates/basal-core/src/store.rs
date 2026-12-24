@@ -452,8 +452,9 @@ impl Store {
             let dirty = self.overview_changes.take_dirty();
             let outbox_dirty = self.overview_changes.take_outbox_dirty();
             let scope_dirty = self.overview_changes.scope.take_dirty();
+            let use_dirty = self.overview_changes.catalog_use.take_dirty();
             match result {
-                Ok(v) => Ok((v, dirty, outbox_dirty, scope_dirty)),
+                Ok(v) => Ok((v, dirty, outbox_dirty, scope_dirty, use_dirty)),
                 Err(e) => {
                     // `with_conn_fenced` rolls the transaction back when the
                     // closure returns an SQLite error, so save the closure's
@@ -468,7 +469,7 @@ impl Store {
         if let Some(e) = failure {
             return Err(e);
         }
-        let (value, dirty, outbox_dirty, scope_dirty) = out.map_err(backend)?;
+        let (value, dirty, outbox_dirty, scope_dirty, use_dirty) = out.map_err(backend)?;
         // A cut that landed while the transaction ran happened "after" the
         // commit: the caller must not act on it, exactly as a process that
         // died right after committing would not.
@@ -482,6 +483,9 @@ impl Store {
         }
         if scope_dirty {
             self.overview_changes.scope.ring();
+        }
+        if use_dirty {
+            self.overview_changes.catalog_use.ring();
         }
         Ok(value)
     }
