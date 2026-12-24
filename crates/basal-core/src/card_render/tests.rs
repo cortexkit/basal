@@ -32,6 +32,7 @@ fn input<'a>(manifest_json: &'a str, catalog: &'a [Value]) -> CardInput<'a> {
 fn details() -> FlowDetails<'static> {
     FlowDetails {
         author: Author::Operator,
+        removed_before: false,
         session_ref: None,
         audience_name: None,
         workspace_name_error: None,

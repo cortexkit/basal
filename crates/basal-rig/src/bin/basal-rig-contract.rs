@@ -606,6 +606,7 @@ fn render_manifest_card(flow: &Flow) -> Result<Value, String> {
         },
         &FlowDetails {
             author: Author::Local,
+            removed_before: false,
             session_ref: None,
             audience_name: None,
             workspace_name_error: None,

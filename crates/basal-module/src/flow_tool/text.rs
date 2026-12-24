@@ -377,7 +377,11 @@ pub(super) fn summary(action: &str, result: &Value, list_text: &FlowListText) ->
     let id = field(result, "flow_id");
     let mut lines = match action {
         "install" => {
+            let note = result["note"].as_str();
             let approval = match result["card_id"].as_str() {
+                // An approved version of a removed flow doesn't run, so the
+                // note stands instead of the usual word on its approval.
+                _ if result["state"] == "approved" && note.is_some() => String::new(),
                 _ if result["waiting_on"] == "keys" => {
                     "Approved by the operator; waiting for the vault to confirm its keys.".into()
                 }
@@ -394,6 +398,11 @@ pub(super) fn summary(action: &str, result: &Value, list_text: &FlowListText) ->
                 }
                 None => "No approval card is available.".into(),
             };
+            let approval = [approval.as_str(), note.unwrap_or_default()]
+                .into_iter()
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
             let mut lines = vec![
                 format!(
                     "Install requested for {id} v{}. {approval}",

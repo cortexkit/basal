@@ -340,6 +340,56 @@ fn filed_install_requests_name_a_verified_agent_by_id() {
 }
 
 #[test]
+fn filed_install_request_of_a_removed_flow_says_so() {
+    let wire = Arc::new(Wire::default());
+    let f = fixture(&wire, Some(AGENT_NAME));
+    let agent = common::agent(AGENT_ID);
+    let mut flow = manifest(
+        "removed-queue",
+        "Review the queue",
+        "Checks the queue once an hour.",
+    );
+    let v1 = install(&f, &agent, &flow, SCRIPT);
+    wire.take_request();
+    let hash = basal_core::ids::code_hash(SCRIPT, &flow.to_string());
+    f.module
+        .rt
+        .approve("removed-queue", 1, &hash, v1["card_id"].as_str().unwrap())
+        .unwrap();
+    common::call(
+        &f,
+        &Caller::Operator,
+        "flow.uninstall",
+        json!({"flow_id":"removed-queue"}),
+    )
+    .unwrap();
+
+    flow["version"] = json!(2);
+    flow["explanation"] = json!("Checks the queue every half hour.");
+    flow["changes"] = json!("Checks twice as often so the queue stays short.");
+    flow["trigger"]["schedule"]["interval"] = json!("30m");
+    install(&f, &agent, &flow, SCRIPT);
+    let request = wire.take_request();
+    let facts = request["params"]["facts"].as_array().unwrap();
+    let labels: Vec<_> = facts
+        .iter()
+        .map(|fact| fact["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        labels,
+        ["Code hash", "Flow", "Version", "Removed before", "Author"]
+    );
+    assert_eq!(
+        facts[3]["value"],
+        "You removed this automation. Approving it lets it run again."
+    );
+    compare_vectors(
+        "basal-flow-install-cards-v1.11",
+        [("removed.json", request)],
+    );
+}
+
+#[test]
 fn filed_install_requests_show_built_in_grants() {
     let wire = Arc::new(Wire::default());
     let f = fixture(&wire, Some(AGENT_NAME));
