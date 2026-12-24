@@ -107,6 +107,15 @@ pub(crate) fn trim_receipts(store: &Store, cutoff: i64) -> Result<bool> {
     Ok(runs.len() == BATCH)
 }
 
+// A snapshot belongs to one flow, so only that flow's runs can still use it.
+// Reading them oldest first finds the remaining runs of an old version at once;
+// only pruning the last one reads on through the flow's runs. Names the index
+// so that the planner can never fall back to reading the whole history.
+const DELETE_UNUSED_SNAPSHOT: &str = "DELETE FROM run_snapshots WHERE snapshot_id=?1
+    AND NOT EXISTS(SELECT 1 FROM live_runs WHERE flow_id=?2 AND snapshot_id=?1)
+    AND (SELECT 1 FROM run_history INDEXED BY run_history_flow_order
+         WHERE flow_id=?2 AND snapshot_id=?1 ORDER BY admit_seq,run_id LIMIT 1) IS NULL";
+
 fn tombstone_calls(tx: &Transaction<'_>, run_id: &str, now: i64) -> Result<()> {
     // Terminal commit already reserves every write key, including successful
     // calls that have no detail row. Preserve those tombstones and backfill from
@@ -150,7 +159,7 @@ fn prune_in(tx: &Transaction<'_>, cutoff: i64, now: i64, run_id: &str) -> Result
     tx.execute("DELETE FROM trigger_inbox WHERE run_id=?1", [run_id])?;
     tx.execute("DELETE FROM catalog_run_installs WHERE run_id=?1", [run_id])?;
     crate::run_store_sql::prune_history(tx, run_id)?;
-    tx.execute("DELETE FROM run_snapshots WHERE snapshot_id=?1 AND NOT EXISTS(SELECT 1 FROM run_identities WHERE snapshot_id=?1)", [snapshot])?;
+    tx.execute(DELETE_UNUSED_SNAPSHOT, params![snapshot, flow])?;
     Ok(PruneReport {
         pruned: vec![run_id.into()],
         ..PruneReport::default()

@@ -201,6 +201,46 @@ fn receipts_calls_tombstones_and_last_snapshot_follow_history_lifetime() {
 }
 
 #[test]
+fn a_snapshot_goes_with_its_last_run_and_only_its_flow_is_read() {
+    let f = Fixture::new();
+    let plan: Vec<String> = f
+        .store
+        .read(|c| {
+            Ok(
+                c.prepare(&format!("EXPLAIN QUERY PLAN {DELETE_UNUSED_SNAPSHOT}"))?
+                    .query_map(params![1, "flow"], |r| r.get(3))?
+                    .collect::<rusqlite::Result<_>>()?,
+            )
+        })
+        .unwrap();
+    assert!(
+        plan.iter()
+            .all(|step| !step.starts_with("SCAN") && !step.contains("TEMP B-TREE")),
+        "{plan:?}"
+    );
+    for index in ["live_runs_flow_order", "run_history_flow_order"] {
+        assert!(
+            plan.iter()
+                .any(|step| step.starts_with("SEARCH") && step.contains(index)),
+            "{index}: {plan:?}"
+        );
+    }
+
+    for (id, ended) in [("old-1", 100), ("old-2", 200), ("new", 300)] {
+        f.add(id, ended);
+    }
+    f.store.write(|tx| {
+        tx.execute("INSERT INTO run_snapshots(snapshot_id,flow_id,flow_version,code_hash,script,manifest) VALUES(2,'flow',2,zeroblob(32),'return 2','{}')", [])?;
+        tx.execute("UPDATE run_history SET flow_version=2,snapshot_id=2 WHERE run_id='new'", [])?;
+        Ok(())
+    }).unwrap();
+    for (now, pruned, left) in [(200, "old-1", 2), (300, "old-2", 1), (400, "new", 0)] {
+        assert_eq!(prune(&f.store, now, 100).unwrap().pruned, [pruned]);
+        assert_eq!(f.count("run_snapshots"), left, "after {pruned}");
+    }
+}
+
+#[test]
 fn live_identity_keeps_the_last_shared_code_snapshot() {
     let f = Fixture::new();
     f.add("closed", 100);
