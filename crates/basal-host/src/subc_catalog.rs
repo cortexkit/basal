@@ -780,6 +780,20 @@ impl Catalog for SubcCatalog {
             .and_then(|module| module.events.as_ref())
             .and_then(|events| declared_event(events, name, version)))
     }
+    fn event_undeclared(&self, module: &str, name: &str, version: u32) -> bool {
+        // Without the capability the daemon relays no declarations at all, so a
+        // missing one proves nothing.
+        self.daemon_capabilities.supports_catalog_events()
+            && self.snapshot_for(module).is_ok_and(|catalog| {
+                catalog.module(module).is_some_and(|entry| {
+                    entry
+                        .events
+                        .as_ref()
+                        .and_then(|events| declared_event(events, name, version))
+                        .is_none()
+                })
+            })
+    }
     fn event_body_schema(&self, module: &str, name: &str, version: u32) -> Option<Value> {
         if !self.daemon_capabilities.supports_catalog_events() {
             return None;

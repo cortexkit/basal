@@ -170,6 +170,14 @@ pub trait Catalog: Send + Sync {
     ) -> Result<Option<EventDecl>, crate::transport::WireError> {
         Ok(self.event(module, name, version))
     }
+    /// Whether the module is listed now and does not declare this event version.
+    /// False when the catalog cannot be read or does not list the module: a
+    /// restarting module leaves the catalog for a while, so its absence says
+    /// nothing about the events it publishes. A static catalog lists every module
+    /// it knows, so a missing declaration there is final.
+    fn event_undeclared(&self, module: &str, name: &str, version: u32) -> bool {
+        self.event(module, name, version).is_none()
+    }
     /// Publisher schema for a dry run's sample body. Live delivery does not use it.
     fn event_body_schema(
         &self,

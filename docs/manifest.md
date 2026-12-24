@@ -424,9 +424,11 @@ There is no catch-up opt-in yet.
 To receive Plexus's v2 envelope, declare the same event name with `"version": 2`
 in `trigger.events`, provided the source's `catalog-events/v1` declaration lists
 that version. Notices on `ck.<acct>.event.plexus.<event_name>.v2` match only v2
-triggers; `.v1` matches only v1. A missing version suffix is malformed. Other
-version suffixes must be canonical and declared by the catalog, or the notice
-is malformed.
+triggers; `.v1` matches only v1. A missing version suffix is malformed, and so
+is any other suffix that isn't canonical, or that a module in the catalog does
+not declare. While the module is missing from the catalog, or the catalog can't
+be read, the version is unknown: the notice is admitted for the flows that
+subscribe to it, and their runs wait for the module before they start.
 The same event key on v1 and v2 subjects represents two distinct deliveries;
 deduplication within each subject is unchanged. The v2 `event_key` header,
 transport id, explicit fetch version and always-present body fields are

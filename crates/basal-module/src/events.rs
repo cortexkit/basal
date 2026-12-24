@@ -588,7 +588,12 @@ fn decode_metadata(
     let (module, name, version) = notice
         .identity()
         .map_err(|e| DecodeError::new("invalid_event_key", e.to_string()))?;
-    if version != 1 && catalog.event(module, name, version).is_none() {
+    // Only a listed module that leaves this version out makes the notice
+    // malformed. A malformed notice is acknowledged and never sent again, so a
+    // publisher that is still starting, or a catalog that cannot be read, must
+    // not decide here. Admission matches the exact version, and a run waits for
+    // a module that is not back yet when it fetches the body.
+    if version != 1 && catalog.event_undeclared(module, name, version) {
         return Err(DecodeError::new(
             "undeclared_version",
             "undeclared event version",
