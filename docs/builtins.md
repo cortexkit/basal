@@ -87,6 +87,8 @@ What happens when basal can't use the answer depends on whether the server may a
 
 ### Paths
 
+- A path is absolute, or starts with `~/` for the home folder of the user basal runs as. `~/notes/a.txt` works on every system, with forward slashes.
+- On Windows, an absolute path names its drive and has backslashes: `C:\code\a.txt`, which a script writes as `"C:\\code\\a.txt"`. The letters A to Z match an approved root in either case. Everything else is refused with `invalid_arguments`: forward slashes after a drive, network paths (`\\server\share`), `\\?\` and device paths, `.` and `..`, `:` in a name, a name that ends in a dot or a space, and reserved names such as `CON`.
 - Every path is resolved with `realpath`, which follows symlinks and removes `..`. The resolved path must lie under an approved root of the call's kind (`fs.read` for reads, `fs.write` for writes), itself resolved the same way. A `..` escape and a symlink that points outside a root are both refused.
 - Paths outside the roots and paths whose parent cannot be resolved receive one `denied` refusal, without revealing the resolved path or whether an outside path exists.
 - For `fs.write`, and for `fs.stat` of a path that does not exist, basal resolves the parent directory instead and keeps the last name as given. The parent must lie inside a root.

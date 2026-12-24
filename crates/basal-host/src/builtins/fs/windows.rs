@@ -79,6 +79,16 @@ pub fn validate_raw_spelling(path: &str) -> Result<(), Denial> {
     }
 
     let bytes = path.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && path.contains('/')
+    {
+        return Err(Denial::invalid(format!(
+            "{path:?} has forward slashes; write {:?}",
+            path.replace('/', "\\")
+        )));
+    }
     // Must start with X:\ where X is ASCII alphabetic
     if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
         if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
@@ -87,19 +97,13 @@ pub fn validate_raw_spelling(path: &str) -> Result<(), Denial> {
             )));
         }
         return Err(Denial::invalid(format!(
-            "{path:?} is not an absolute drive path (must start with X:\\)"
+            "{path:?} is not an absolute path (start it with a drive such as C:\\, or with ~/)"
         )));
     }
 
     let remainder = &path[3..];
     if remainder.is_empty() {
         return Ok(());
-    }
-
-    if remainder.contains('/') {
-        return Err(Denial::invalid(format!(
-            "{path:?} contains forward slashes"
-        )));
     }
 
     for comp in remainder.split('\\') {
@@ -964,14 +968,22 @@ fn filetime_to_mtime_ms(ft: i64) -> i64 {
     }
 }
 
-/// Whether `path` is `root` or lies beneath it, by spelling. A volume root
-/// (`X:\`, the only root spelling that ends in a separator) covers every
-/// path on its drive.
+/// Whether both spell the same path. Windows ignores letter case in names, and so
+/// does this for the letters A to Z. That can't lead outside a root: whatever is
+/// opened below a root is reached through the root's own spelling
+/// ([`walk_from_volume_root`]) and the rest of the path ([`components_below`]).
+fn same_spelling(path: &str, root: &str) -> bool {
+    path.eq_ignore_ascii_case(root)
+}
+
+/// Whether `path` is `root` or lies beneath it, by spelling
+/// ([`same_spelling`]). A volume root (`X:\`, the only root spelling that ends
+/// in a separator) covers every path on its drive.
 fn path_under(path: &str, root: &str) -> bool {
-    path == root
-        || path
-            .strip_prefix(root)
-            .is_some_and(|rest| root.ends_with('\\') || rest.starts_with('\\'))
+    path.split_at_checked(root.len()).is_some_and(|(start, rest)| {
+        same_spelling(start, root)
+            && (rest.is_empty() || root.ends_with('\\') || rest.starts_with('\\'))
+    })
 }
 
 /// The components of `path` below `root`, which it must lie under
@@ -1006,6 +1018,8 @@ fn process_profile_directory() -> Result<String, Denial> {
     basal_launch::process_profile_directory().map_err(|error| Denial::new(codes::IO, error))
 }
 
+/// A manifest's or a script's path with a leading `~` written out. Below `~`, a
+/// path has forward slashes on every system.
 #[cfg(windows)]
 pub(crate) fn expand_root(root: &str) -> Result<std::borrow::Cow<'_, str>, Denial> {
     let suffix = if root == "~" {
@@ -1045,7 +1059,7 @@ fn select_root(path: &str, roots: &[String], share: u32) -> Result<VerifiedRoot,
             continue;
         }
         match walk_from_volume_root(&r, share) {
-            Ok(vr) if vr.is_directory || path == vr.manifest => return Ok(vr),
+            Ok(vr) if vr.is_directory || same_spelling(path, &vr.manifest) => return Ok(vr),
             Ok(_) => {}
             Err(d) => {
                 if failure
@@ -1079,12 +1093,13 @@ fn intermediate_denial(e: OpenError, path: &Path) -> Denial {
 
 #[cfg(windows)]
 pub fn resolve(path: &str, roots: &[String], purpose: Purpose) -> Result<Target, Denial> {
+    let path = &*expand_root(path)?;
     validate_raw_spelling(path)?;
     let vr = select_root(path, roots, SHARE_ALL)?;
     let p = Path::new(path);
 
     if purpose == Purpose::Read {
-        if path == vr.manifest {
+        if same_spelling(path, &vr.manifest) {
             return Ok(Target::Existing(PathBuf::from(path)));
         }
         let components = components_below(path, &vr.manifest);
@@ -1121,10 +1136,10 @@ pub fn resolve(path: &str, roots: &[String], purpose: Purpose) -> Result<Target,
     if vr.is_directory {
         // The directory root itself is not an entry a write can replace.
         let parent_str = parent.to_str().ok_or_else(|| outside(p))?;
-        if path == vr.manifest || !path_under(parent_str, &vr.manifest) {
+        if same_spelling(path, &vr.manifest) || !path_under(parent_str, &vr.manifest) {
             return Err(outside(p));
         }
-    } else if path != vr.manifest {
+    } else if !same_spelling(path, &vr.manifest) {
         return Err(outside(p));
     }
 
@@ -1168,7 +1183,7 @@ pub fn open_checked(
         Open::existing(ffi::FILE_GENERIC_READ)
     };
 
-    let opened = if path_str == vr.manifest {
+    let opened = if same_spelling(path_str, &vr.manifest) {
         if directory && !vr.is_directory {
             return Err(outside(resolved));
         }
@@ -1285,11 +1300,12 @@ fn stat_value(handle: &OwnedHandle, path: &Path) -> Result<Value, Denial> {
 
 #[cfg(windows)]
 pub fn stat(path: &str, roots: &[String]) -> Result<Value, Denial> {
+    let path = &*expand_root(path)?;
     validate_raw_spelling(path)?;
     let vr = select_root(path, roots, SHARE_ALL)?;
     let p = Path::new(path);
 
-    if path == vr.manifest {
+    if same_spelling(path, &vr.manifest) {
         return stat_value(&vr.handle, p);
     }
 
@@ -1663,6 +1679,7 @@ impl WriteParent {
 /// all from being moved until it drops the value.
 #[cfg(windows)]
 fn open_write_parent(path: &str, roots: &[String], share: u32) -> Result<WriteParent, Denial> {
+    let path = &*expand_root(path)?;
     validate_raw_spelling(path)?;
     let p = Path::new(path);
     let (Some(parent), Some(leaf)) = (p.parent(), p.file_name().and_then(OsStr::to_str)) else {
@@ -1672,7 +1689,7 @@ fn open_write_parent(path: &str, roots: &[String], share: u32) -> Result<WritePa
     let root = select_root(path, roots, share)?;
     let below = if root.is_directory {
         // The directory root itself is not an entry a write can replace.
-        if path == root.manifest || !path_under(parent_str, &root.manifest) {
+        if same_spelling(path, &root.manifest) || !path_under(parent_str, &root.manifest) {
             return Err(outside(p));
         }
         let components = components_below(parent_str, &root.manifest);
@@ -1708,7 +1725,6 @@ pub fn write_step(
     step: &Step,
 ) -> Result<Value, Denial> {
     check_write_size(text.len())?;
-    validate_raw_spelling(path)?;
     let temp_name_os = temp_name(call_key)?;
     let temp_str = temp_name_os
         .to_str()
@@ -2118,9 +2134,15 @@ mod tests {
     }
 
     #[test]
-    fn spelling_refuses_forward_slashes() {
-        assert!(validate_raw_spelling("C:/dir/file").is_err());
-        assert!(validate_raw_spelling(r"C:\dir/file").is_err());
+    fn spelling_refuses_forward_slashes_and_says_what_to_write() {
+        for path in ["C:/dir/file", r"C:\dir/file"] {
+            let refused = validate_raw_spelling(path).unwrap_err();
+            // Escaped, as a script or manifest has to write it.
+            assert!(
+                refused.message.ends_with(r#"write "C:\\dir\\file""#),
+                "{refused:?}"
+            );
+        }
     }
 
     #[test]
@@ -2171,6 +2193,19 @@ mod tests {
         assert!(path_under(r"C:\x", r"C:\"));
         assert!(path_under(r"C:\x\y.txt", r"C:\"));
         assert!(!path_under(r"D:\x", r"C:\"));
+    }
+
+    #[test]
+    fn a_path_matches_its_root_in_any_letter_case() {
+        assert!(path_under(r"c:\code\a.txt", r"C:\Code"));
+        assert!(path_under(r"c:\CODE", r"C:\Code"));
+        assert!(!path_under(r"c:\codex\a.txt", r"C:\Code"));
+        assert!(!path_under(r"c:\co", r"C:\Code"));
+        // What is opened below the root keeps the script's spelling.
+        assert_eq!(components_below(r"c:\code\A.txt", r"C:\Code"), ["A.txt"]);
+        // Only A to Z are compared this way, and no name is cut inside a character.
+        assert!(!path_under("C:\\\u{e9}t\u{e9}\\a", "C:\\\u{c9}t\u{e9}"));
+        assert!(!path_under("C:\\\u{20ac}", "C:\\ab"));
     }
 
     #[test]
@@ -2306,6 +2341,18 @@ mod tests {
                 read(&tree.p("sub\\b.txt"), &roots, 100).unwrap()["text"],
                 "nested"
             );
+            // The script may write the same path, on every system alike.
+            let script = format!("~/{name}/root/sub/b.txt");
+            assert_eq!(read(&script, &roots, 100).unwrap()["text"], "nested");
+            assert_eq!(stat(&script, &roots).unwrap()["kind"], "file");
+            let listed = list(&format!("~/{name}/root/sub"), &roots).unwrap();
+            assert_eq!(listed, json!([{ "name": "b.txt", "kind": "file" }]));
+            write(&format!("~/{name}/root/sub/new.txt"), &roots, "new").unwrap();
+            assert_eq!(
+                std::fs::read_to_string(tree.p("sub\\new.txt")).unwrap(),
+                "new"
+            );
+            assert!(read(&format!("~/{name}/root/../root/a.txt"), &roots, 100).is_err());
             for root in [
                 format!("~/{name}/root/.."),
                 format!("~/{name}//root"),
@@ -2800,6 +2847,17 @@ mod tests {
             let case_alias_inside = t.root.join("SUB\\B.TXT").display().to_string();
             let val = read(&case_alias_inside, &roots, 1024).expect("read case alias inside");
             assert_eq!(val["text"], "nested");
+
+            // The root itself may be spelled in another letter case too.
+            let upper = t.root.display().to_string().to_ascii_uppercase();
+            let val = read(&format!("{upper}\\sub\\b.txt"), &roots, 1024).expect("read");
+            assert_eq!(val["text"], "nested");
+            write(&format!("{upper}\\sub\\case.txt"), &roots, "case").expect("write");
+            assert_eq!(
+                std::fs::read_to_string(t.root.join("sub\\case.txt")).unwrap(),
+                "case"
+            );
+            assert_eq!(stat(&upper, &roots).expect("stat")["kind"], "dir");
 
             // Outside the root: refused because the path's spelling does not
             // lie under the root's, before anything is opened.
