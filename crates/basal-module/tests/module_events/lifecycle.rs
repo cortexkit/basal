@@ -678,8 +678,7 @@ mod version_events {
                 future::Future,
                 task::{Context, Waker},
             };
-            Box::pin(rt.store().overview_changes().outbox_changed())
-                .as_mut()
+            std::pin::pin!(rt.store().overview_changes().outbox_changed())
                 .poll(&mut Context::from_waker(Waker::noop()))
                 .is_ready()
         };

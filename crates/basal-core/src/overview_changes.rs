@@ -206,33 +206,24 @@ mod outbox_tests {
         changes.publish_outbox();
         let mut cx = Context::from_waker(Waker::noop());
         assert!(
-            Box::pin(changes.outbox_changed())
-                .as_mut()
+            std::pin::pin!(changes.outbox_changed())
                 .poll(&mut cx)
                 .is_ready()
         );
         assert!(
-            Box::pin(changes.outbox_changed())
-                .as_mut()
+            std::pin::pin!(changes.outbox_changed())
                 .poll(&mut cx)
                 .is_pending()
         );
         assert!(
-            Box::pin(overview.changed())
-                .as_mut()
+            std::pin::pin!(overview.changed())
                 .poll(&mut cx)
                 .is_pending()
         );
         changes.publish();
+        assert!(std::pin::pin!(overview.changed()).poll(&mut cx).is_ready());
         assert!(
-            Box::pin(overview.changed())
-                .as_mut()
-                .poll(&mut cx)
-                .is_ready()
-        );
-        assert!(
-            Box::pin(changes.outbox_changed())
-                .as_mut()
+            std::pin::pin!(changes.outbox_changed())
                 .poll(&mut cx)
                 .is_pending()
         );
@@ -244,8 +235,7 @@ mod outbox_tests {
         let store =
             crate::Store::open(dir.join("store.db"), crate::Durability::throwaway()).unwrap();
         let ready = || {
-            Box::pin(store.overview_changes().outbox_changed())
-                .as_mut()
+            std::pin::pin!(store.overview_changes().outbox_changed())
                 .poll(&mut Context::from_waker(Waker::noop()))
                 .is_ready()
         };
