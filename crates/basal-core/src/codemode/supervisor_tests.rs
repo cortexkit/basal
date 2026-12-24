@@ -90,6 +90,8 @@ struct Attempt {
 
 type Provider = dyn Fn(&str, Value, &str) -> std::result::Result<Value, WireError> + Send + Sync;
 
+type CoreClose = dyn Fn() -> std::result::Result<(), WireError> + Send + Sync;
+
 struct CustodyAttempt {
     name: String,
     input: Value,
@@ -111,6 +113,9 @@ struct FakeTransport {
     store: Arc<Store>,
     provider: Mutex<Option<Arc<Provider>>>,
     scope_end: Mutex<Option<Arc<basal_host::transport::RunScopeEnded>>>,
+    /// Called when core is asked to close the run's scope. An error is core's
+    /// answer.
+    core_close: Mutex<Option<Arc<CoreClose>>>,
     custody_controlled: AtomicBool,
     custody_attempts: mpsc::Sender<CustodyAttempt>,
     custody_count: AtomicUsize,
@@ -221,8 +226,14 @@ impl Transport for FakeTransport {
             // thread ends the run there is none, so its end is stored first
             // and doesn't wait for core.
             let by_driver = thread::current().name() == Some(key);
+            // A completed program's caller doesn't wait for core either,
+            // unless one of its calls was still under way.
+            let done = run.status == Status::Completed
+                && calls
+                    .iter()
+                    .all(|c| c.code.as_deref() != Some(store::NO_OUTCOME));
             assert!(
-                run.status == Status::Running || restarting || !by_driver,
+                run.status == Status::Running || restarting || done || !by_driver,
                 "release must precede terminal commit"
             );
             self.events.lock().unwrap().push("release".into());
@@ -254,6 +265,10 @@ impl Transport for FakeTransport {
         assert_eq!(op, "codemode.run_scope.close");
         assert_eq!(params, json!({"run_id":"r","epoch":7}));
         self.events.lock().unwrap().push("core_close".into());
+        let hook = self.core_close.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook()?;
+        }
         Ok(json!({"closed":true,"already_closed":false}))
     }
     fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> std::result::Result<Value, WireError> {
@@ -568,6 +583,7 @@ impl Fixture {
             store: store.clone(),
             provider: Mutex::new(provider),
             scope_end: Mutex::new(None),
+            core_close: Mutex::new(None),
             custody_controlled: AtomicBool::new(false),
             custody_attempts: custody_tx,
             custody_count: AtomicUsize::new(0),
@@ -758,11 +774,13 @@ impl Fixture {
             })
             .unwrap();
     }
+    /// The run's result, once its driver is done with it too. A completed
+    /// program has its result before its scope is closed.
     fn terminal(&self) -> Value {
         let until = Instant::now() + TIMEOUT;
         loop {
             let value = self.supervisor.result("r").unwrap().unwrap();
-            if value["status"] != "running" {
+            if value["status"] != "running" && self.supervisor.0.active.lock().unwrap().is_empty() {
                 return value;
             }
             assert!(Instant::now() < until, "run did not terminate: {value}");
@@ -4620,15 +4638,16 @@ impl Fixture {
     }
 }
 
-/// What a program costs besides its calls: its last answers, output, status
-/// and value.
-const END_WRITES: u64 = 3;
+/// What a program costs besides its calls: one commit for its end, with the
+/// last answers and output, and one that notes that its scope is closed.
+const END_WRITES: u64 = 2;
 
 #[test]
 fn ten_calls_in_a_row_make_one_commit_each() {
     let f = Fixture::new();
     f.only_the_programs_steps_write();
     f.standard();
+    save_core_scope(&f);
     let writes = f.writes_of(|| {
         for n in 0..10 {
             f.worker
@@ -4653,6 +4672,7 @@ fn ten_calls_together_make_two_commits() {
     let f = Fixture::new();
     f.only_the_programs_steps_write();
     f.standard();
+    save_core_scope(&f);
     let writes = f.writes_of(|| {
         for n in 0..10 {
             f.issue(n, "read", json!(n));
@@ -4753,4 +4773,106 @@ fn a_finished_program_still_sends_the_calls_it_did_not_wait_for() {
     let result = f.terminal();
     assert_eq!(result["status"], "completed");
     assert_eq!(result["calls"][0]["outcome"], "ok");
+}
+
+/// Whether core has confirmed the close of the run's scope, as the store has
+/// it.
+fn scope_closed(store: &Store) -> bool {
+    store
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT closed FROM codemode_scopes WHERE run_id='r'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap()
+}
+
+#[test]
+fn a_completed_program_is_answered_before_its_scope_is_closed() {
+    let f = Fixture::new();
+    f.only_the_programs_steps_write();
+    f.standard();
+    save_core_scope(&f);
+    f.issue(0, "read", json!(null));
+    f.blocked(&[0]);
+    f.attempt().reply.send(Ok(json!(1))).unwrap();
+    f.delivery();
+    let (closing, asked) = mpsc::channel();
+    let (go_on, may_close) = mpsc::channel::<()>();
+    let may_close = Mutex::new(may_close);
+    *f.host.core_close.lock().unwrap() = Some(Arc::new(move || {
+        closing.send(()).unwrap();
+        let _ = may_close.lock().unwrap().recv_timeout(TIMEOUT);
+        Ok(())
+    }));
+    let writes = f.writes_of(|| {
+        f.finish("42");
+        asked.recv_timeout(TIMEOUT).unwrap();
+    });
+    assert_eq!(writes, 1, "the whole end is one commit");
+    // Core has not answered yet.
+    let result = f.supervisor.wait("r", TIMEOUT).unwrap().unwrap();
+    assert_eq!(result["status"], "completed");
+    assert_eq!(result["value"], 42);
+    assert_eq!(result["calls"][0]["outcome"], "ok");
+    assert!(!scope_closed(&f.host.store));
+    go_on.send(()).unwrap();
+    f.terminal();
+    assert!(scope_closed(&f.host.store));
+    let events = f.host.events.lock().unwrap();
+    let at = |name: &str| events.iter().position(|event| event == name).unwrap();
+    assert!(at("kill") < at("core_close"), "{events:?}");
+}
+
+#[test]
+fn a_scope_that_fails_to_close_doesnt_change_a_completed_result() {
+    let f = Fixture::new();
+    f.standard();
+    save_core_scope(&f);
+    *f.host.core_close.lock().unwrap() =
+        Some(Arc::new(|| Err(WireError::NeverSent("offline".into()))));
+    f.finish("42");
+    let result = f.terminal();
+    assert_eq!(result["status"], "completed");
+    assert_eq!(result["warnings"], json!([]));
+    assert!(!scope_closed(&f.host.store));
+    *f.host.core_close.lock().unwrap() = None;
+    f.supervisor.recover().unwrap();
+    assert!(scope_closed(&f.host.store), "the next start repeats it");
+}
+
+/// Closing the scope stops calls at their providers, so an ending with a call
+/// under way still closes it before the run counts as over.
+#[test]
+fn other_endings_close_the_scope_before_the_run_is_over() {
+    for finished in [false, true] {
+        let f = Fixture::new();
+        f.standard();
+        save_core_scope(&f);
+        f.issue(0, "read", json!(null));
+        let open = f.attempt();
+        if finished {
+            f.finish("42");
+            f.console_handshake("finished");
+        }
+        let (closing, seen) = mpsc::channel();
+        let store = Arc::downgrade(&f.host.store);
+        *f.host.core_close.lock().unwrap() = Some(Arc::new(move || {
+            let store = store.upgrade().unwrap();
+            let Lookup::Found(run) = store.read(|c| store::lookup(c, "r")).unwrap() else {
+                panic!()
+            };
+            closing.send(run.status).unwrap();
+            Ok(())
+        }));
+        f.supervisor.cancel("r").unwrap();
+        assert_eq!(seen.recv_timeout(TIMEOUT).unwrap(), Status::Running);
+        let result = f.terminal();
+        let status = if finished { "completed" } else { "cancelled" };
+        assert_eq!(result["status"], status);
+        assert_eq!(result["calls"][0]["outcome"], "outcome_unknown");
+        drop(open);
+    }
 }

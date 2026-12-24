@@ -256,6 +256,12 @@ fn crash_child() {
         std::process::exit(CRASH_EXIT);
     }
     f.issue(0, "read", json!({"query":"one"}));
+    if seam == "completed" {
+        save_core_scope(&f);
+        *f.host.core_close.lock().unwrap() = Some(Arc::new(|| std::process::exit(CRASH_EXIT)));
+        assert_eq!(f.delivery().settlement, Settlement::Fulfilled);
+        f.finish("42");
+    }
     if seam == "recorded" {
         let delivery = f.delivery();
         assert_eq!(delivery.settlement, Settlement::Fulfilled);
@@ -273,17 +279,18 @@ fn crash_child() {
     }
     // If the crash hook does not terminate the subprocess, fail instead of
     // waiting forever.
-    let _ = f.parent.recv_timeout(TIMEOUT);
+    while f.parent.recv_timeout(TIMEOUT).is_ok() {}
     panic!("crash seam {seam} did not exit");
 }
 
-fn restart_case(seam: &str, sends: usize, outcomes: &[&str]) {
+/// Runs a program in a process of its own that dies at `seam`, and returns
+/// the store it left behind.
+fn crash(seam: &str, provider: &ProviderServer) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "basal-restart-{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::SeqCst)
     ));
-    let provider = ProviderServer::new(matches!(seam, "answer" | "delivered" | "recorded"));
     let output = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", CHILD, "--nocapture"])
         .env("BASAL_RESTART_SEAM", seam)
@@ -298,6 +305,12 @@ fn restart_case(seam: &str, sends: usize, outcomes: &[&str]) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    dir
+}
+
+fn restart_case(seam: &str, sends: usize, outcomes: &[&str]) {
+    let provider = ProviderServer::new(matches!(seam, "answer" | "delivered" | "recorded"));
+    let dir = crash(seam, &provider);
     // These assertions observe the committed state before any recovery code
     // runs, so a crash hook accidentally placed after recording cannot pass.
     {
@@ -404,4 +417,25 @@ fn crash_while_a_call_waits_for_a_slot_leaves_no_trace_of_it() {
 #[test]
 fn recorded_ok_survives_process_restart_in_result() {
     restart_case("recorded", 1, &["ok"]);
+}
+#[test]
+fn crash_between_a_completed_end_and_its_scope_close_keeps_the_result_and_closes_the_scope() {
+    let provider = ProviderServer::new(true);
+    let dir = crash("completed", &provider);
+    {
+        let store = Store::open(dir.join("core.db"), Durability::throwaway()).unwrap();
+        let Lookup::Found(run) = store.read(|c| store::lookup(c, "r")).unwrap() else {
+            panic!()
+        };
+        assert_eq!(run.status, Status::Completed);
+        assert!(!scope_closed(&store));
+    }
+    let f = Fixture::at_with_provider(dir, None);
+    let result = f.supervisor.result("r").unwrap().unwrap();
+    assert_eq!(result["status"], "completed");
+    assert_eq!(result["value"], 42);
+    assert_eq!(result["calls"][0]["outcome"], "ok");
+    assert_eq!(*f.host.events.lock().unwrap(), ["core_close"]);
+    assert!(scope_closed(&f.host.store));
+    assert_eq!(provider.seen.lock().unwrap().len(), 1);
 }

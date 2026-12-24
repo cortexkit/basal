@@ -2792,17 +2792,19 @@ impl Driver {
         self.stopping = true;
     }
 
-    /// Notes every call that still waits in memory as cancelled, except those
-    /// that wait for a provider. None of them was sent.
+    /// Notes every call that still waits in memory as cancelled. None of them
+    /// was sent.
     fn cancel_unsent(&mut self) {
         let ready = std::mem::take(&mut self.ready);
         self.ready_since = None;
+        let waits = std::mem::take(&mut self.provider_waits);
         let rows = self
             .placing
             .take()
             .into_iter()
             .chain(ready.iter().map(|ready| CallRow::of(&ready.call)))
-            .chain(self.queue.drain(..).map(|call| CallRow::of(&call)));
+            .chain(self.queue.drain(..).map(|call| CallRow::of(&call)))
+            .chain(waits.values().map(|wait| CallRow::of(&wait.call)));
         for row in rows {
             self.unsaved.call(UnsavedCall::Unsent {
                 row,
@@ -2812,25 +2814,24 @@ impl Driver {
         }
     }
 
-    /// Ends the run because basal is stopping. The worker dies and the end is
-    /// stored before anything is sent: the connection may be closing, and
-    /// waiting for it would hold up the whole process. Core hears of the end
-    /// last, or from the next start if the connection is gone.
+    /// Ends the run because basal is stopping. The connection may be closing,
+    /// and waiting for it would hold up the whole process, so the end is
+    /// stored before anything is sent.
     fn end_for_restart(&mut self) -> Result<()> {
         self.revoke();
         self.cancel_unsent();
-        for wait in std::mem::take(&mut self.provider_waits).into_values() {
-            self.unsaved.call(UnsavedCall::Unsent {
-                row: CallRow::of(&wait.call),
-                outcome: Outcome::Cancelled,
-                code: None,
-            });
-        }
+        let terminal = self.completion.take().unwrap_or_else(restarted);
+        self.end_before_release(terminal)
+    }
+
+    /// Kills the worker, stores the end with everything still in memory in one
+    /// commit, and answers whoever waits for the run. Only then is its scope
+    /// closed. If that fails, the next start repeats it.
+    fn end_before_release(&mut self, mut terminal: Terminal) -> Result<()> {
         self.parent_owned_kill = true;
         if let Some(worker) = self.worker.as_deref_mut() {
             worker.kill();
         }
-        let mut terminal = self.completion.take().unwrap_or_else(restarted);
         terminal.output = self.run.output.clone();
         terminal.warnings = self.run.warnings.clone();
         self.unsaved.person_wait_ms = Some(self.person_wait_ms);
@@ -2850,29 +2851,27 @@ impl Driver {
     fn end(&mut self, terminal: Terminal) -> Result<()> {
         let mut terminal = self.completion.take().unwrap_or(terminal);
         self.revoke();
-        self.cancel_unsent();
-        let timed_out = terminal.status == Status::BudgetExhausted(Budget::Wall);
-        for wait in std::mem::take(&mut self.provider_waits).into_values() {
-            let row = CallRow::of(&wait.call);
-            if !timed_out {
+        if terminal.status == Status::BudgetExhausted(Budget::Wall) {
+            for wait in std::mem::take(&mut self.provider_waits).into_values() {
+                let row = CallRow::of(&wait.call);
+                if let Some(error) = terminal.error.as_mut() {
+                    error.message.push_str(&format!(
+                        "; {} (call {}) was not sent while waiting for {} to reconnect",
+                        row.tool, self.tool_numbers[&row.position], wait.provider,
+                    ));
+                }
                 self.unsaved.call(UnsavedCall::Unsent {
                     row,
-                    outcome: Outcome::Cancelled,
-                    code: None,
+                    outcome: Outcome::ToolUnavailable,
+                    code: Some("tool_unavailable".into()),
                 });
-                continue;
             }
-            if let Some(error) = terminal.error.as_mut() {
-                error.message.push_str(&format!(
-                    "; {} (call {}) was not sent while waiting for {} to reconnect",
-                    row.tool, self.tool_numbers[&row.position], wait.provider,
-                ));
-            }
-            self.unsaved.call(UnsavedCall::Unsent {
-                row,
-                outcome: Outcome::ToolUnavailable,
-                code: Some("tool_unavailable".into()),
-            });
+        }
+        self.cancel_unsent();
+        if terminal.status == Status::Completed && self.tool_calls.is_empty() {
+            // No call is under way that closing the scope would have to stop,
+            // so the caller need not wait for it.
+            return self.end_before_release(terminal);
         }
         self.parent_owned_kill = true;
         terminal.output = self.run.output.clone();
