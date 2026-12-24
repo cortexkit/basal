@@ -795,8 +795,22 @@ fn what_a_check_takes_out_is_nowhere_afterwards() {
     let mut stored = Vec::new();
     for file in std::fs::read_dir(&dir).unwrap() {
         let path = file.unwrap().path();
-        if path.is_file() {
-            stored.extend(std::fs::read(path).unwrap());
+        if !path.is_file() {
+            continue;
+        }
+        match std::fs::read(&path) {
+            Ok(bytes) => stored.extend(bytes),
+            // Windows refuses to read a file that is locked in part
+            // (ERROR_LOCK_VIOLATION), as SQLite's shared index and the lease
+            // are while the store is open. Neither holds any content of a run.
+            Err(error) if error.raw_os_error() == Some(33) => {
+                let name = path.file_name().unwrap().to_string_lossy();
+                assert!(
+                    name.ends_with("-shm") || name.ends_with(".lease"),
+                    "{name}: {error}"
+                );
+            }
+            Err(error) => panic!("{}: {error}", path.display()),
         }
     }
     for (place, bytes) in [

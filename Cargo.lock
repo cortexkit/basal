@@ -297,7 +297,7 @@ dependencies = [
  "basal-host",
  "basal-proto",
  "blake3",
- "cortexkit-bus-naming 0.4.6",
+ "cortexkit-bus-naming",
  "cortexkit-llm-tools",
  "cortexkit-role-llm-runner",
  "cortexkit-role-step-transform-provider",
@@ -373,7 +373,7 @@ dependencies = [
  "basal-testkit",
  "base64",
  "blake3",
- "cortexkit-bus-naming 0.4.6",
+ "cortexkit-bus-naming",
  "cortexkit-bus-nats",
  "cortexkit-bus-trait",
  "cortexkit-doctor",
@@ -746,11 +746,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "86e6375d0a75f121ae3af801b1377880e89291ea840ae1cce57aa1d38dd27fa5"
 
 [[package]]
-name = "cortexkit-bus-naming"
-version = "0.5.33"
-source = "git+https://github.com/cortexkit/commons?rev=9a99693bff6095dfcec7ed5d6c67d22863342ad2#9a99693bff6095dfcec7ed5d6c67d22863342ad2"
-
-[[package]]
 name = "cortexkit-bus-nats"
 version = "0.5.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -759,7 +754,7 @@ dependencies = [
  "async-nats",
  "async-trait",
  "bytes",
- "cortexkit-bus-naming 0.4.6",
+ "cortexkit-bus-naming",
  "cortexkit-bus-trait",
  "futures-util",
  "tokio",
@@ -893,7 +888,8 @@ dependencies = [
 [[package]]
 name = "cortexkit-rich-ui-syntax"
 version = "0.4.2"
-source = "git+https://github.com/cortexkit/commons?rev=9a99693bff6095dfcec7ed5d6c67d22863342ad2#9a99693bff6095dfcec7ed5d6c67d22863342ad2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ad1ccbf025027cb7c2e8dbe02518ec6918c104a792026d4ae9422e346264747d"
 dependencies = [
  "pulldown-cmark",
 ]
@@ -911,7 +907,8 @@ dependencies = [
 [[package]]
 name = "cortexkit-role-budget"
 version = "0.1.11"
-source = "git+https://github.com/cortexkit/commons?rev=9a99693bff6095dfcec7ed5d6c67d22863342ad2#9a99693bff6095dfcec7ed5d6c67d22863342ad2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "48da1a6622dce4d287004e820507935beedcf7e6125e480b9787a489a74b319b"
 dependencies = [
  "serde",
  "serde_json",
@@ -954,7 +951,8 @@ dependencies = [
 [[package]]
 name = "cortexkit-role-llm-runner"
 version = "0.10.72"
-source = "git+https://github.com/cortexkit/commons?rev=9a99693bff6095dfcec7ed5d6c67d22863342ad2#9a99693bff6095dfcec7ed5d6c67d22863342ad2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef98865b7142f91eadf36ce84a003a0bc614bf03193c5c868a966d3b5ff8d3b6"
 dependencies = [
  "base64",
  "cortexkit-rich-ui-syntax",
@@ -992,7 +990,8 @@ dependencies = [
 [[package]]
 name = "cortexkit-role-step-transform-provider"
 version = "0.6.0"
-source = "git+https://github.com/cortexkit/commons?rev=9a99693bff6095dfcec7ed5d6c67d22863342ad2#9a99693bff6095dfcec7ed5d6c67d22863342ad2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "19f84f6808dbb488ba6d20e6140acb51678aa2d8800ee49dbf718c4288c362e3"
 dependencies = [
  "cortexkit-role-llm-runner",
  "serde",
@@ -1002,7 +1001,8 @@ dependencies = [
 [[package]]
 name = "cortexkit-role-tool-display"
 version = "0.1.19"
-source = "git+https://github.com/cortexkit/commons?rev=9a99693bff6095dfcec7ed5d6c67d22863342ad2#9a99693bff6095dfcec7ed5d6c67d22863342ad2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03f1774077c4c419b0b188d78d31d34b4ff734f9125c14dfeb39550e9267a1c2"
 dependencies = [
  "serde",
  "serde_jcs",
@@ -1014,9 +1014,10 @@ dependencies = [
 [[package]]
 name = "cortexkit-role-tool-provider"
 version = "0.15.42"
-source = "git+https://github.com/cortexkit/commons?rev=9a99693bff6095dfcec7ed5d6c67d22863342ad2#9a99693bff6095dfcec7ed5d6c67d22863342ad2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95697562caed8893a0e691def68f1768640107e623554032d75adecb83fa8354"
 dependencies = [
- "cortexkit-bus-naming 0.5.33",
+ "cortexkit-bus-naming",
  "cortexkit-role-tool-display",
  "serde",
  "serde_jcs",
@@ -1076,9 +1077,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-tls"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "051ade93e0e86daa8024925aca726cf191cfc1b51889e5f94b7d2da3eea05828"
+checksum = "086701ef9d9603f858eaf49668b7a34c83025b6274795ed4159e8313f6ba31b7"
 dependencies = [
  "base64",
  "percent-encoding",

@@ -112,21 +112,11 @@ tracing-subscriber = "0.3"
 # against the bundled Mozilla roots, and against the computer's own list only
 # when those don't know the issuer.
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12"] }
-cortexkit-tls = "0.1.1"
+cortexkit-tls = "0.1.2"
 httparse = "1.10"
 # Tests only: certificates for the local HTTPS server the net.fetch tests
 # talk to.
 rcgen = "0.13"
-
-# These versions aren't on crates.io yet, so they come from the commit that has
-# them. The runner's crate shares types with the other two, so all of them have
-# to come from one place. Once they are published, remove this section and run
-# `cargo update` for the four names.
-[patch.crates-io]
-cortexkit-role-llm-runner = { git = "https://github.com/cortexkit/commons", rev = "9a99693bff6095dfcec7ed5d6c67d22863342ad2" }
-cortexkit-role-step-transform-provider = { git = "https://github.com/cortexkit/commons", rev = "9a99693bff6095dfcec7ed5d6c67d22863342ad2" }
-cortexkit-role-tool-display = { git = "https://github.com/cortexkit/commons", rev = "9a99693bff6095dfcec7ed5d6c67d22863342ad2" }
-cortexkit-role-tool-provider = { git = "https://github.com/cortexkit/commons", rev = "9a99693bff6095dfcec7ed5d6c67d22863342ad2" }
 
 [profile.release]
 opt-level = 3
