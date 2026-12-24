@@ -65,7 +65,9 @@ const MAX_CHUNK_LINE_BYTES: u64 = 1024;
 const MAX_TRAILER_LINE_BYTES: u64 = 8 * 1024;
 const MAX_DNS_NAME_BYTES: usize = 253;
 const MAX_DNS_LABEL_BYTES: usize = 63;
-const DNS_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long one name lookup may take. Linux gives an unreachable name server 5
+/// seconds before it asks the next one, so this leaves time for a second server.
+const DNS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Headers a script may not set: the ones that frame the request (basal
 /// writes those itself) and the ones that carry cookies or credentials.
@@ -365,11 +367,17 @@ fn in_v6(ip: u128, base: u128, bits: u32) -> bool {
 
 fn is_public_v6(ip: Ipv6Addr) -> bool {
     let v = u128::from(ip);
+    // A network without IPv4 reaches an IPv4 server through this prefix (NAT64,
+    // RFC 6052). The last 32 bits are the server's own address.
+    if in_v6(v, (0x0064 << 112) | (0xff9b << 96), 96) {
+        let [.., a, b, c, d] = ip.octets();
+        return is_public_v4(Ipv4Addr::new(a, b, c, d));
+    }
     // Only global unicast (2000::/3) is public, less the parts of it that
     // are not: IETF protocol assignments, documentation, and 6to4, whose
     // addresses carry an IPv4 address that may be private. Everything
     // outside 2000::/3 (loopback, unspecified, unique-local, link-local,
-    // multicast, NAT64 and IPv4-compatible forms) is refused.
+    // multicast, other NAT64 prefixes and IPv4-compatible forms) is refused.
     in_v6(v, 0x2000 << 112, 3)
         && !in_v6(v, 0x2001 << 112, 23)
         && !in_v6(v, (0x2001 << 112) | (0x0db8 << 96), 32)

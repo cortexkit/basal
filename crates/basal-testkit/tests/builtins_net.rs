@@ -397,6 +397,11 @@ fn private_and_reserved_addresses_are_not_public() {
         "::ffff:10.0.0.1",
         "::ffff:169.254.169.254",
         "64:ff9b::a00:1",
+        "64:ff9b::127.0.0.1",
+        "64:ff9b::169.254.169.254",
+        // A prefix for translation inside one network, and one bit off the public one.
+        "64:ff9b:1::8.8.8.8",
+        "64:ff9b::1:808:808",
         "2002:a00:1::1",
     ] {
         let ip: IpAddr = text.parse().expect("ip");
@@ -407,6 +412,7 @@ fn private_and_reserved_addresses_are_not_public() {
         "1.1.1.1",
         "2606:4700:4700::1111",
         "::ffff:8.8.8.8",
+        "64:ff9b::8.8.8.8",
     ] {
         let ip: IpAddr = text.parse().expect("ip");
         assert!(net::is_public(ip), "{text} counted as private");
