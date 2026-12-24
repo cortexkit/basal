@@ -44,6 +44,25 @@ fn live_admissions(conn: &Connection) -> crate::Result<BTreeMap<String, EpochLsn
     rows.map(|r| r.map_err(CoreError::from)).collect()
 }
 
+/// What the store knows of the segments of its current log.
+pub(super) fn snapshot_of(conn: &Connection, meta: &sql::Meta) -> crate::Result<RegistrySnapshot> {
+    Ok(RegistrySnapshot {
+        segments: sql::segments(conn, meta.log_epoch)?
+            .into_iter()
+            .map(|s| (s.seq, s.state))
+            .collect(),
+        first_retained: meta.gc_floor.first_retained,
+        predecessor: meta.gc_floor.predecessor,
+        log_hwm: meta.log_hwm.lsn,
+        floor_synced: meta.gc_floor.synced_lsn,
+        admit_lsns: live_admissions(conn)?
+            .into_values()
+            .filter(|lsn| lsn.log_epoch == meta.log_epoch)
+            .map(|lsn| lsn.lsn)
+            .collect(),
+    })
+}
+
 impl SqliteRegistry {
     pub fn new(store: Arc<Store>, log_epoch: u64) -> Self {
         Self {
@@ -118,24 +137,7 @@ impl SegmentRegistry for SqliteRegistry {
     fn snapshot(&self) -> Result<RegistrySnapshot> {
         crate::run_store::lock_order::assert_registry_allowed();
         self.store
-            .read(|conn| {
-                let meta = self.metadata(conn)?;
-                Ok(RegistrySnapshot {
-                    segments: sql::segments(conn, self.epoch)?
-                        .into_iter()
-                        .map(|s| (s.seq, s.state))
-                        .collect(),
-                    first_retained: meta.gc_floor.first_retained,
-                    predecessor: meta.gc_floor.predecessor,
-                    log_hwm: meta.log_hwm.lsn,
-                    floor_synced: meta.gc_floor.synced_lsn,
-                    admit_lsns: live_admissions(conn)?
-                        .into_values()
-                        .filter(|lsn| lsn.log_epoch == self.epoch)
-                        .map(|lsn| lsn.lsn)
-                        .collect(),
-                })
-            })
+            .read(|conn| snapshot_of(conn, &self.metadata(conn)?))
             .map_err(error)
     }
 

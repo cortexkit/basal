@@ -1,7 +1,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use basal_core::schema::{MIGRATIONS, NAMESPACE};
+use basal_core::{Config, CoreError, Durability, NoHooks, Runtime, Store};
+use basal_host::MockCatalog;
+use basal_host::mock::MockHost;
 use basal_testkit::dev_binary;
 use cortexkit_doctor::runner::{self, Options};
 use cortexkit_doctor::{
@@ -226,6 +230,99 @@ fn doctor_store_in_use_for_either_sidecar_without_changing_files() {
         }
         fs::remove_file(sidecar).unwrap();
     }
+}
+
+/// A log that basal refuses must be reported with a remedy that works, and the
+/// doctor must only read it.
+#[test]
+fn doctor_run_log_damaged() {
+    let f = Fixture::new();
+    let path = store(&f.data());
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let start = || {
+        let runtime = Runtime::new(
+            Arc::new(Store::open(path.clone(), Durability::throwaway())?),
+            Arc::new(MockHost::new()),
+            Arc::new(MockCatalog::standard()),
+            Arc::new(NoHooks),
+            None,
+            Config::default(),
+        )?;
+        runtime.quiesce();
+        Ok::<_, CoreError>(())
+    };
+    let damage = |mode| {
+        let output = f.check(mode);
+        let found: Vec<_> = output
+            .findings()
+            .iter()
+            .filter(|f| f.id().as_str() != "worker.missing")
+            .cloned()
+            .collect();
+        found
+    };
+    start().unwrap();
+    for mode in [Mode::Quick, Mode::Full] {
+        assert_eq!(damage(mode), [], "a log that starts");
+    }
+
+    let root = path.with_file_name("run-log");
+    let epoch = fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.is_dir())
+        .unwrap();
+    let segments = || {
+        let mut files: Vec<_> = fs::read_dir(&epoch)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .map(|path| (path.clone(), fs::read(path).unwrap()))
+            .collect();
+        files.sort();
+        files
+    };
+    let (first, mut bytes) = segments().remove(0);
+    bytes[0] ^= 1;
+    fs::write(&first, bytes).unwrap();
+    assert!(start().is_err(), "the damage must stop a start");
+
+    let before = segments();
+    for mode in [Mode::Quick, Mode::Full] {
+        let output = f.check(mode);
+        let found = finding(&output, "run_log.damaged", Severity::Error);
+        let evidence: Vec<_> = found
+            .evidence()
+            .iter()
+            .map(|e| (e.name().to_owned(), e.value().clone()))
+            .collect();
+        // The doctor resolves links on the way to the store.
+        let shown = |path: &Path| EvidenceValue::Path {
+            category: PathCategory::Data,
+            path: fs::canonicalize(path)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        };
+        assert_eq!(
+            evidence,
+            [
+                ("folder".to_owned(), shown(&root)),
+                ("file".to_owned(), shown(&first))
+            ]
+        );
+        assert_eq!(segments(), before);
+    }
+
+    let sidecar = path.with_file_name("store.db-wal");
+    fs::write(&sidecar, b"in use").unwrap();
+    let found = damage(Mode::Full);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id().as_str(), "store.in_use");
+    fs::remove_file(sidecar).unwrap();
+
+    fs::rename(&root, path.with_file_name("run-log-damaged")).unwrap();
+    start().expect("the remedy must work");
+    assert_eq!(damage(Mode::Full), []);
 }
 
 #[test]

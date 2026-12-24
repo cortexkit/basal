@@ -1638,7 +1638,10 @@ restore can leave the log missing, foreign, older or newer than the store. Basal
 then reinitializes the log once and marks previously live runs `history_lost`.
 A repeated boot must not advance the epoch again. A corrupt retained segment or
 broken link chain is a startup failure, not permission to discard evidence:
-preserve the files and investigate the operator diagnostic.
+preserve the files and investigate the operator diagnostic. `ck doctor` reports
+it as `run_log.damaged` and names the folder and the file. With basal stopped
+(`ck module stop basal`), move `run-log/` aside and keep it; the next start
+treats the log as missing.
 
 ### Resolving history_lost
 

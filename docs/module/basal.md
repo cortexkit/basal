@@ -155,7 +155,7 @@ Automations has no `ck` commands of its own.
 
 ## Troubleshooting
 
-`ck doctor` looks for three problems of Automations: a store that a newer build has upgraded, a missing worker program, and, with a full check, a damaged store. For each it says what to do. When Automations is unhealthy, its health shows one of these summaries:
+`ck doctor` looks for four problems of Automations: a store that a newer build has upgraded, a missing worker program, a damaged record of unfinished runs, and, with a full check, a damaged store. For each it says what to do. When Automations is unhealthy, its health shows one of these summaries:
 
 | Summary | Meaning |
 | --- | --- |
@@ -167,6 +167,8 @@ Automations has no `ck` commands of its own.
 | This computer's service refuses the permissions of 2 automations, so they cannot act | The CortexKit service doesn't give Automations its rights. Run `ck upgrade` to install the newest one. |
 | Event reader stopped and is retrying; event-triggered automations may be delayed | Events are not arriving for now. It retries by itself. |
 | Message bus unreachable for 5 minutes | Automations cannot reach the Message Bus. The time grows until it is back. |
+
+**The record of unfinished runs is damaged.** Automations keeps every unfinished run in the folder `run-log` in its data folder, and does not start when a file in it is damaged. `ck doctor` names the folder. Run `ck module stop basal`, move the folder somewhere else, and run `ck module start basal`. Keep the moved folder: it is the only record of what those runs had done. Automations starts with a new folder. An automation that had an unfinished run does not run again until that run is cancelled or started anew, as described in [Resolving history_lost](../ops.md#resolving-history_lost). Before you start one anew, check what it had already changed.
 
 **An automation is waiting for approval.** Look for its card in Approvals. If the card expired or Approvals was unavailable, the Fonso installs again to raise a new card.
 

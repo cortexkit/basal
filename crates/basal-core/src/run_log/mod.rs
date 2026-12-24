@@ -21,12 +21,14 @@ macro_rules! observe_io {
 
 mod format;
 mod gc;
+mod inspect;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod measurement;
 mod platform;
 mod recovery;
 mod registry;
 mod restore;
+pub use inspect::{Damage, find_damage};
 pub use registry::SqliteRegistry;
 #[cfg(test)]
 pub(crate) mod tests;
