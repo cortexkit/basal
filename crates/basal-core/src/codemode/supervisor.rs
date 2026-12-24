@@ -71,8 +71,12 @@ const CONSOLE_SAVE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Everything that can wake a run's driver, in the order it happened.
 enum Event {
-    /// The worker this run asked for, or why there is none.
-    Started(std::result::Result<Box<dyn WorkerChannel>, ChannelError>),
+    /// The worker this run asked for, or why there is none, and how long
+    /// getting it took.
+    Started(
+        std::result::Result<Box<dyn WorkerChannel>, ChannelError>,
+        Duration,
+    ),
     /// A frame from the worker, or the error that ended its channel.
     Worker(std::result::Result<WorkerMessage, ChannelError>),
     /// The worker's receiver panicked on the reader thread.
@@ -234,6 +238,42 @@ struct Shared {
     unwritten: std::sync::atomic::AtomicUsize,
 }
 
+/// A program's worker, asked for while its run scope is still being opened,
+/// so that most of the worker's start costs the program no time. It has the
+/// event channel its driver will read, where the worker arrives. Dropping it,
+/// because the scope did not open or the program was stopped before it
+/// started, ends the worker, even one that is only just starting.
+pub struct StartingWorker {
+    events: Option<(mpsc::Sender<Event>, mpsc::Receiver<Event>)>,
+    /// Whether some thread is getting the worker. The driver asks for one
+    /// itself if not.
+    asked: bool,
+}
+
+impl StartingWorker {
+    fn not_asked() -> Self {
+        Self {
+            events: Some(mpsc::channel()),
+            asked: false,
+        }
+    }
+}
+
+impl Drop for StartingWorker {
+    fn drop(&mut self) {
+        let Some((sender, events)) = self.events.take() else {
+            return;
+        };
+        drop(sender);
+        while let Ok(event) = events.try_recv() {
+            if let Event::Started(Ok(mut worker), _) = event {
+                worker.kill();
+            }
+        }
+        // Dropping the receiver makes the starter end a worker it gets later.
+    }
+}
+
 /// Owns codemode supervisors only. Supply a fresh-worker source, never a flow
 /// pool, and the parent's codemode prelude hash, never the worker's claim.
 #[derive(Clone)]
@@ -349,9 +389,8 @@ impl Supervisor {
         Ok(supervisor)
     }
 
-    /// Consumes the admission winner's token. No worker is acquired on the
-    /// caller's thread; even worker startup is performed off the event loop.
-    pub fn start(&self, run: RunRecord, start: Start) -> Result<()> {
+    /// Lets go of the threads that have ended since the last program started.
+    fn reap(&self) {
         let finished: Vec<_> = self
             .0
             .drivers
@@ -365,11 +404,47 @@ impl Supervisor {
                 tracing::error!("codemode driver panicked");
             }
         }
+    }
+
+    /// Asks for the worker of an admitted run whose scope is not open yet. The
+    /// worker gets no program and no authority before [`Self::start_with`].
+    /// Call it only for a run that has its row: that row holds one of the
+    /// slots which keep the number of workers within the pool's limit.
+    pub fn start_worker(&self, id: &str) -> StartingWorker {
+        self.reap();
+        let mut starting = StartingWorker::not_asked();
+        let (events, _) = starting.events.as_ref().expect("a new channel");
+        let mut drivers = self.0.drivers.lock().unwrap();
+        // The thread is registered like a driver's, because shutdown must wait
+        // for it whether or not its run ever starts.
+        if !drivers.stopped
+            && let Ok(thread) = starter(&self.0, id, events.clone())
+        {
+            drivers.threads.push(thread);
+            starting.asked = true;
+        }
+        drop(drivers);
+        starting
+    }
+
+    /// [`Self::start_with`] for a run whose worker nobody has asked for yet.
+    pub fn start(&self, run: RunRecord, start: Start) -> Result<()> {
+        self.start_with(run, start, StartingWorker::not_asked())
+    }
+
+    /// Consumes the admission winner's token. No worker is acquired on the
+    /// caller's thread; even worker startup is performed off the event loop.
+    pub fn start_with(
+        &self,
+        run: RunRecord,
+        start: Start,
+        mut starting: StartingWorker,
+    ) -> Result<()> {
+        self.reap();
         let mut drivers = self.0.drivers.lock().unwrap();
         if drivers.stopped {
             return Err(CoreError::Invalid("codemode supervisor is stopped".into()));
         }
-        let (events, rx) = mpsc::channel();
         let mut active = self.0.active.lock().unwrap();
         if run.status == Status::Running
             && let Lookup::Found(current) =
@@ -382,12 +457,15 @@ impl Supervisor {
             return Err(CoreError::Invalid("run cannot be started twice".into()));
         }
         let id = run.run_id.clone();
+        let (events, rx) = starting.events.take().expect("a channel taken once");
+        let worker_asked = starting.asked;
         active.insert(id.clone(), events.clone());
         let shared = self.0.clone();
         match thread::Builder::new()
             .name(format!("codemode:{id}"))
             .spawn(move || {
                 let mut driver = Driver::new(shared.clone(), run, start, events, rx);
+                driver.worker_asked = worker_asked;
                 let result =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| driver.drive()))
                         .unwrap_or_else(|_| Err(CoreError::Invalid("supervisor panicked".into())));
@@ -759,6 +837,10 @@ struct Driver {
     run: RunRecord,
     start: Start,
     worker: Option<Box<dyn WorkerChannel>>,
+    /// Whether a thread is already getting the worker, from before this driver
+    /// existed.
+    worker_asked: bool,
+    worker_took: Duration,
     starter: Option<thread::JoinHandle<()>>,
     entry: Arc<EntryFence>,
     events: mpsc::Receiver<Event>,
@@ -843,6 +925,8 @@ impl Driver {
             run,
             start,
             worker: None,
+            worker_asked: false,
+            worker_took: Duration::ZERO,
             starter: None,
             entry,
             events,
@@ -915,7 +999,9 @@ impl Driver {
                 let _ = scope_events.send(Event::ScopeEnded(code.into()));
             }),
         );
-        self.spawn_starter()?;
+        if !self.worker_asked {
+            self.spawn_starter()?;
+        }
         while self.worker.is_none() && !self.stopping {
             if self.wall()? {
                 break;
@@ -926,6 +1012,7 @@ impl Driver {
         if self.stopping || self.wall()? {
             return Ok(());
         }
+        self.start.times.log(&self.run.run_id, self.worker_took);
         let request = ActivationRequest {
             activation_id: 1,
             profile: Profile::Codemode,
@@ -991,8 +1078,11 @@ impl Driver {
             // Both loops of `drive` check the wall deadline first.
             None => {}
             Some(Event::ClockMoved) => self.clock_moved.store(false, Ordering::SeqCst),
-            Some(Event::Started(Ok(worker))) => self.worker = Some(worker),
-            Some(Event::Started(Err(error))) => {
+            Some(Event::Started(Ok(worker), took)) => {
+                self.worker = Some(worker);
+                self.worker_took = took;
+            }
+            Some(Event::Started(Err(error), _)) => {
                 self.end(failed("worker_lost", error.to_string()))?;
             }
             Some(Event::Cancel(ack)) => self.cancel(ack)?,
@@ -1127,22 +1217,7 @@ impl Driver {
     /// when all its workers are busy, and meanwhile this run must still answer
     /// a cancel, a restart and its own deadline.
     fn spawn_starter(&mut self) -> Result<()> {
-        let workers = self.shared.workers.clone();
-        let events = self.event_tx.clone();
-        match thread::Builder::new()
-            .name(format!("{}:starter", self.key()))
-            .spawn(move || {
-                let worker =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| workers.worker()))
-                        .unwrap_or_else(|_| {
-                            Err(ChannelError::Broken("starting a worker panicked".into()))
-                        });
-                if let Err(mpsc::SendError(Event::Started(Ok(mut worker)))) =
-                    events.send(Event::Started(worker))
-                {
-                    worker.kill();
-                }
-            }) {
+        match starter(&self.shared, &self.run.run_id, self.event_tx.clone()) {
             Ok(handle) => {
                 self.starter = Some(handle);
                 Ok(())
@@ -1154,7 +1229,8 @@ impl Driver {
     /// Joins the starter, so that a worker it still gets is gone before the
     /// supervisor counts as shut down. The event channel closes first: a
     /// cancel must not wait here for an answer, and a worker already handed
-    /// over is dropped with it.
+    /// over is dropped with it. A starter from before this driver isn't joined
+    /// here, but by the supervisor's shutdown.
     fn stop_starter(&mut self) {
         drop(std::mem::replace(&mut self.events, mpsc::channel().1));
         if let Some(starter) = self.starter.take()
@@ -2823,6 +2899,31 @@ fn release(shared: &Shared, id: &str) {
     }
 }
 
+/// Starts the thread that gets run `id`'s worker and hands it over on
+/// `events`, or ends it if nobody listens there any more.
+fn starter(
+    shared: &Shared,
+    id: &str,
+    events: mpsc::Sender<Event>,
+) -> std::io::Result<thread::JoinHandle<()>> {
+    let workers = shared.workers.clone();
+    thread::Builder::new()
+        .name(format!("codemode:{id}:starter"))
+        .spawn(move || {
+            let asked_at = Instant::now();
+            let worker =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| workers.worker()))
+                    .unwrap_or_else(|_| {
+                        Err(ChannelError::Broken("starting a worker panicked".into()))
+                    });
+            if let Err(mpsc::SendError(Event::Started(Ok(mut worker), _))) =
+                events.send(Event::Started(worker, asked_at.elapsed()))
+            {
+                worker.kill();
+            }
+        })
+}
+
 /// The body of a run's reader thread. It forwards one frame, then waits for
 /// the driver's credit before reading the next. It stops at the first channel
 /// error, which every kill produces, or once the driver is gone.
@@ -3079,6 +3180,42 @@ impl Mapped {
 /// call itself does, an error in the tool's own result (`from_tool`) or an
 /// answer from another computer doesn't.
 fn map_tool_answer(
+    result: std::result::Result<Value, WireError>,
+    tool: Option<&InFlightTool>,
+    from_tool: bool,
+) -> Mapped {
+    let refused = match (&result, tool) {
+        (Err(WireError::RouteRefused { code, .. }), Some(tool)) => {
+            program_refused(code, &tool.provider)
+        }
+        _ => None,
+    };
+    let mut mapped = map_provider_answer(result, tool, from_tool);
+    if let Some(text) = refused {
+        if !mapped.message.is_empty() {
+            mapped.message.push('\n');
+        }
+        mapped.message.push_str(&text);
+    }
+    mapped
+}
+
+/// Says who refused a call because of the program itself. When Basal has the
+/// provider's tool list from the open reply, the provider first sees the
+/// program's scope at the first call, so no earlier warning has named it.
+fn program_refused(code: &str, provider: &str) -> Option<String> {
+    match code {
+        basal_host::run_scope::TARGET_AGENT_RUN_UNSUPPORTED => Some(format!(
+            "{provider} does not accept this program, so the call was not sent."
+        )),
+        "run_parent_unavailable" => Some(format!(
+            "{provider} did not accept this program, so the call was not sent. Trying again may succeed."
+        )),
+        _ => None,
+    }
+}
+
+fn map_provider_answer(
     result: std::result::Result<Value, WireError>,
     tool: Option<&InFlightTool>,
     from_tool: bool,

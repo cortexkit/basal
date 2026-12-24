@@ -252,6 +252,13 @@ doesn't declare `worker-runs/v1`), the warning's reason is that code, and a call
 to any of that provider's tools rejects with outcome `refused`, the daemon's own
 code and message, and `detail: {"module": "<provider>"}`.
 
+Prefrontal can send providers' tool catalogs along with the opened run scope.
+Admission doesn't ask those providers itself, so one that refuses the program as
+such (`target_agent_run_unsupported`, `run_parent_unavailable`) does so at the
+first call instead. That call was not sent. It rejects with outcome
+`tool_unavailable`, the refusal's own code and message, and a second line naming
+the provider.
+
 An invalid individual catalog entry also does not refuse the run. Admission
 drops entries with malformed fields, invalid names or uncompileable input
 schemas and records a `tool_entry_invalid` warning for each, with the readable

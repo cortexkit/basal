@@ -36,6 +36,7 @@ fn accounting_driver(f: &Fixture) -> Driver {
             abilities: Default::default(),
             limits: Limits::default(),
             wall_deadline_ms: FAR_DEADLINE,
+            times: StartTimes::since(Instant::now()),
         },
         events,
         receiver,

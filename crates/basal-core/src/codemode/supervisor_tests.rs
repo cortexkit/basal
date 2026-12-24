@@ -10,6 +10,7 @@ use basal_proto::{Confinement, PROTOCOL_VERSION, Primitive, Welcome};
 
 use super::super::admission::{Limits, Tool, Unavailable};
 use super::super::catalog::compile_input_schema;
+use super::super::start_times::StartTimes;
 use super::super::store::tests::{DIGEST, new_run};
 use crate::store::Durability;
 
@@ -682,6 +683,7 @@ impl Fixture {
                     abilities: Default::default(),
                     limits,
                     wall_deadline_ms: deadline,
+                    times: StartTimes::since(Instant::now()),
                 },
             )
             .unwrap();
@@ -857,13 +859,102 @@ fn shutdown_refuses_to_start_a_new_driver() {
             targets: Default::default(),
         },
         presets: Default::default(),
-         tools: Default::default(), unavailable: Default::default(), removed: Default::default(), abilities: Default::default(), limits: Limits::default(), wall_deadline_ms: 10000,
+         tools: Default::default(), unavailable: Default::default(), removed: Default::default(), abilities: Default::default(), limits: Limits::default(), wall_deadline_ms: 10000, times: StartTimes::since(Instant::now()),
     }).unwrap_err();
     assert_eq!(
         error.to_string(),
         CoreError::Invalid("codemode supervisor is stopped".into()).to_string()
     );
 }
+
+/// Drives a whole run on the test's own thread, where its log is captured.
+#[test]
+fn a_started_program_logs_its_start_once() {
+    use basal_host::test_support::logs::CapturedLogs;
+    let f = Fixture::new();
+    f.host
+        .store
+        .write(|tx| store::insert_run(tx, &new_run("r"), None))
+        .unwrap();
+    let Lookup::Found(run) = f.host.store.read(|c| store::lookup(c, "r")).unwrap() else {
+        panic!("missing run")
+    };
+    let (events, receiver) = mpsc::channel();
+    let start = Start {
+        scope: RegisteredScope {
+            selector: serde_json::from_value(
+                json!({"owner":{"kind":"reserved","module_id":"core"},"ref":"r","epoch":7}),
+            )
+            .unwrap(),
+            targets: Default::default(),
+        },
+        presets: Default::default(),
+        tools: Default::default(),
+        unavailable: Default::default(),
+        removed: Default::default(),
+        abilities: Default::default(),
+        limits: Limits::default(),
+        wall_deadline_ms: 10_000,
+        times: StartTimes::since(Instant::now()),
+    };
+    let mut driver = Driver::new(f.supervisor.0.clone(), *run, start, events, receiver);
+    f.finish("1");
+    let logs = CapturedLogs::new();
+    driver.drive().unwrap();
+    driver.stop_starter();
+    driver.stop_reader();
+    driver.stop_writer();
+    let lines = logs.0.lock().unwrap();
+    let starts: Vec<_> = lines
+        .iter()
+        .filter(|(_, line)| line.contains("program start"))
+        .collect();
+    assert_eq!(starts.len(), 1, "{lines:?}");
+    assert!(starts[0].1.contains("run_id=\"r\""), "{}", starts[0].1);
+}
+
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let until = Instant::now() + TIMEOUT;
+    while !done() {
+        assert!(Instant::now() < until, "{what}");
+        thread::yield_now();
+    }
+}
+
+/// The scope of a run can fail to open before or after its worker is ready.
+/// The worker must be ended in both cases.
+#[test]
+fn a_worker_whose_run_never_starts_is_ended() {
+    let killed = |f: &Fixture| *f.host.events.lock().unwrap() == ["kill"];
+
+    let ready = Fixture::new();
+    let starting = ready.supervisor.start_worker("r");
+    wait_until("the starter did not finish", || {
+        ready.supervisor.0.drivers.lock().unwrap().threads[0].is_finished()
+    });
+    assert!(ready.source.0.lock().unwrap().is_none(), "no worker taken");
+    drop(starting);
+    assert!(killed(&ready), "a ready worker outlived its run");
+
+    let late = Fixture::new();
+    // Holding the source keeps the starter waiting for its worker.
+    let source = late.source.0.lock().unwrap();
+    drop(late.supervisor.start_worker("r"));
+    drop(source);
+    // Shutdown returns only once the starter has handed over or ended it.
+    late.supervisor.shutdown().unwrap();
+    assert!(killed(&late), "a late worker outlived its run");
+}
+
+#[test]
+fn a_stopped_supervisor_asks_for_no_worker() {
+    let f = Fixture::new();
+    f.supervisor.shutdown().unwrap();
+    drop(f.supervisor.start_worker("r"));
+    assert!(f.supervisor.0.drivers.lock().unwrap().threads.is_empty());
+    assert!(f.source.0.lock().unwrap().is_some());
+}
+
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.cleanup(false);
@@ -2837,6 +2928,7 @@ fn panicking_driver_terminates_and_start_rejects_duplicate_or_terminal_runs() {
         abilities: Default::default(),
         limits: Limits::default(),
         wall_deadline_ms: 10_000,
+        times: StartTimes::since(Instant::now()),
     };
     let Lookup::Found(run) = f.host.store.read(|c| store::lookup(c, "r")).unwrap() else {
         panic!()

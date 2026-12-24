@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Instant;
 
 use basal_host::flow_scope::{FlowScope, RegisteredScope};
 use basal_host::{Host, ScopeStatus};
@@ -19,6 +20,7 @@ use subc_protocol::Principal;
 use super::abilities::{self, AbilityNames};
 use super::catalog::{InputSchema, catalog_digest, compile_input_schema};
 use super::names::{Claim, group_claims, program_name};
+use super::start_times::StartTimes;
 use super::store::{self, Budget, Lookup, NewRun, RunError, RunRecord, Status, Terminal};
 use crate::clock::Clock;
 use crate::error::{CoreError, Result};
@@ -169,6 +171,7 @@ pub struct Start {
     pub(super) abilities: AbilityNames,
     pub limits: Limits,
     pub wall_deadline_ms: i64,
+    pub(super) times: StartTimes,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -249,6 +252,7 @@ pub fn admit(
     _platform: Platform,
     request: &Value,
 ) -> Result<Admission> {
+    let times = StartTimes::since(Instant::now());
     if let Some(run_id) = request.get("run_id").and_then(Value::as_str)
         && let Some(known) = store.read(|conn| known(conn, run_id))?
     {
@@ -350,6 +354,7 @@ pub fn admit(
                 abilities: AbilityNames::default(),
                 limits,
                 wall_deadline_ms,
+                times: times.clone(),
             })
         });
         Ok(Admission::Admitted { run, start })
@@ -921,6 +926,8 @@ pub struct ToolInvocation<'a> {
     /// may offer reading on. Kept with the run, because a late result can be
     /// rendered after a restart.
     pub read_on: bool,
+    /// When the call arrived. Waiting for a free slot counts from here.
+    pub asked_at: Instant,
     /// Checked in the insertion transaction so a cancellation while waiting
     /// for the store does not leave a run or carrier record behind.
     pub cancelled: &'a dyn Fn() -> bool,
@@ -975,6 +982,28 @@ fn attach_carrier(tx: &rusqlite::Transaction<'_>, invocation: &ToolInvocation<'_
                 invocation.record_scope,
                 invocation.custodian
             ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Stores the scope core opened for a run and, for a worker run, the agent on
+/// whose behalf it works. That agent is recorded for display and audit only,
+/// and is never the run's identity.
+fn record_scope(
+    tx: &rusqlite::Transaction<'_>,
+    run_id: &str,
+    opened: &basal_host::run_scope::Opened,
+    on_behalf_of_agent: Option<&str>,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE codemode_scopes SET opened=?2 WHERE run_id=?1",
+        rusqlite::params![run_id, serde_json::to_string(opened).unwrap()],
+    )?;
+    if let Some(head) = on_behalf_of_agent {
+        tx.execute(
+            "UPDATE codemode_runs SET on_behalf_of_agent=?2 WHERE run_id=?1 AND status='running'",
+            rusqlite::params![run_id, head],
         )?;
     }
     Ok(())
@@ -1133,9 +1162,19 @@ pub fn admit_tool(
     if let Err(known) = won {
         return Ok(known);
     }
+    let mut times = StartTimes::since(invocation.asked_at);
+    times.slot = invocation.asked_at.elapsed();
     on_admitted(fields.description);
+    // Stored with the tool list in one commit. If Basal dies before it, the
+    // next start opens the scope again under the same run id to close it, as it
+    // does for a lost answer.
+    let mut opened_scope = None;
+    let mut on_behalf_of_agent = None;
     let prepared = (|| -> std::result::Result<Start, Value> {
-        let opened = match run_scope::open(transport, &open) {
+        let step = Instant::now();
+        let reply = run_scope::open_with_catalogs(transport, &open);
+        times.open = step.elapsed();
+        let (opened, tool_catalogs) = match reply {
             Ok(opened) => opened,
             Err(error) => {
                 if matches!(
@@ -1160,20 +1199,12 @@ pub fn admit_tool(
                 return Err(super::scope::error_value("Agent Coordination", error));
             }
         };
-        store
-            .write(|tx| {
-                tx.execute(
-                    "UPDATE codemode_scopes SET opened=?2 WHERE run_id=?1",
-                    rusqlite::params![invocation.run_id, serde_json::to_string(&opened).unwrap()],
-                )?;
-                Ok(())
-            })
-            .map_err(|e| json!({"code":"storage_unavailable","message":e.to_string()}))?;
+        let opened = &*opened_scope.insert(opened);
         let selector = FlowScope {
             owner: Principal::Reserved {
                 module_id: basal_host::core_identity::CORE_MODULE.into(),
             },
-            scope_ref: opened.scope.reference,
+            scope_ref: opened.scope.reference.clone(),
             epoch: opened.scope.epoch,
         };
         if opened.expires_at_ms != expires_at_ms {
@@ -1182,9 +1213,8 @@ pub fn admit_tool(
             );
         }
         let bounds = Some((expires_at_ms, opened.expires_at_ms));
-        // For a worker run, the head it works for: recorded for display and
-        // audit, never used as the run's identity.
-        let on_behalf_of_agent = match agent_id {
+        let step = Instant::now();
+        on_behalf_of_agent = match agent_id {
             Some(_) => attest(host, &selector, &request, bounds).map(|_| None),
             None => attest_worker(
                 host,
@@ -1196,17 +1226,8 @@ pub fn admit_tool(
             .map(Some),
         }
         .map_err(|e| json!({"code":e.code,"message":e.message}))?;
-        if let Some(head) = &on_behalf_of_agent {
-            store
-                .write(|tx| {
-                    tx.execute(
-                        "UPDATE codemode_runs SET on_behalf_of_agent=?2 WHERE run_id=?1 AND status='running'",
-                        rusqlite::params![invocation.run_id, head],
-                    )?;
-                    Ok(())
-                })
-                .map_err(|e| json!({"code":"storage_unavailable","message":e.to_string()}))?;
-        }
+        times.confirm = step.elapsed();
+        let step = Instant::now();
         let daemon = transport
             .catalog_snapshot()
             .map_err(|error| super::scope::error_value(TOOL_CATALOG, error))?;
@@ -1224,15 +1245,42 @@ pub fn admit_tool(
             scope: &run_scope_selector,
             identity: &read_identity,
         };
-        let resolved = run_scope::catalog_from_snapshot(
-            transport,
-            &read,
-            &daemon,
-            &opened.catalog,
-            opened.preset.as_deref(),
-            &opened.tool_routes,
-        )
-        .map_err(|error| super::scope::error_value(TOOL_CATALOG, error))?;
+        let is_abilities =
+            |module: &str, op: &str| module == abilities::PROVIDER && op == abilities::TOOL;
+        // Worker runs act for no agent of their own, so they get no abilities.
+        let abilities_of = agent_id.filter(|_| {
+            opened.catalog.iter().any(|entry| {
+                program_name(&entry.tool) == abilities::TOOL
+                    && is_abilities(&entry.module, &entry.op)
+            })
+        });
+        let (resolved, ability_list) = std::thread::scope(|threads| {
+            let read_abilities =
+                || abilities_of.map(|agent_id| abilities::read(transport, &read, agent_id));
+            let list = std::thread::Builder::new()
+                .name("codemode:abilities".into())
+                .spawn_scoped(threads, read_abilities);
+            let resolved = run_scope::catalog_from_snapshot(
+                transport,
+                &read,
+                &daemon,
+                &opened.catalog,
+                opened.preset.as_deref(),
+                &opened.tool_routes,
+                tool_catalogs,
+            );
+            let list = match list {
+                Ok(list) => list
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                // The system has no thread left; the read itself can still work.
+                Err(_) => read_abilities(),
+            };
+            (resolved, list)
+        });
+        let resolved = resolved.map_err(|error| super::scope::error_value(TOOL_CATALOG, error))?;
+        times.tool_lists = step.elapsed();
+        times.slowest = resolved.slowest_read;
         let gaps = resolved.gaps;
         let presets: BTreeMap<String, String> = match &opened.preset {
             Some(preset) => resolved
@@ -1273,26 +1321,18 @@ pub fn admit_tool(
                 "detail":{"code":provider.code}})
         }));
         warnings.extend(catalog.warnings);
-        let abilities = match (agent_id, catalog.tools.get(abilities::TOOL)) {
-            (Some(agent_id), Some(tool))
-                if tool.module == abilities::PROVIDER && tool.op == abilities::TOOL =>
-            {
-                abilities::discover(
-                    transport,
-                    &read,
-                    agent_id,
-                    |name| {
-                        catalog.tools.contains_key(name) || catalog.unavailable.contains_key(name)
-                    },
-                    &mut warnings,
-                )
-            }
+        let abilities = match (ability_list, catalog.tools.get(abilities::TOOL)) {
+            (Some(list), Some(tool)) if is_abilities(&tool.module, &tool.op) => list.names(
+                |name| catalog.tools.contains_key(name) || catalog.unavailable.contains_key(name),
+                &mut warnings,
+            ),
             _ => AbilityNames::default(),
         };
         // The digest covers only the tools the program can call; dropped
         // tools are reported in the warnings instead.
         let digest = catalog_digest(&catalog.callable).unwrap();
         store.write(|tx| {
+            record_scope(tx, invocation.run_id, opened, on_behalf_of_agent.as_deref())?;
             store::set_catalog(tx, invocation.run_id, &catalog.callable.to_string(), &digest)?;
             tx.execute("UPDATE codemode_runs SET scope=?2,warnings=?3 WHERE run_id=?1 AND status='running'",
                 rusqlite::params![invocation.run_id,serde_json::to_string(&selector).unwrap(),serde_json::to_string(&warnings).unwrap()])?;
@@ -1315,12 +1355,22 @@ pub fn admit_tool(
             abilities,
             limits,
             wall_deadline_ms: started.saturating_add(limits.wall_ms.unwrap_or(run_scope::WALL_MS)),
+            times,
         })
     })();
     let start = match prepared {
         Ok(start) => Some(Box::new(start)),
         Err(error) => {
             let mut warnings = Vec::new();
+            // Closing needs the scope's epoch. Without this record it would ask
+            // core for the scope a second time.
+            if let Some(opened) = &opened_scope
+                && let Err(error) = store.write(|tx| {
+                    record_scope(tx, invocation.run_id, opened, on_behalf_of_agent.as_deref())
+                })
+            {
+                tracing::warn!(run_id = %invocation.run_id, %error, "an opened run scope could not be recorded");
+            }
             if let Err(e) = super::scope::close(store, transport, invocation.run_id) {
                 warnings.push(json!({"code":"scope_close_failed","message":e.to_string()}));
             }

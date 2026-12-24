@@ -105,21 +105,38 @@ fn a_call_that_a_restarting_module_never_got_is_free_and_retryable() {
 #[test]
 fn a_refused_route_costs_nothing_and_keeps_the_refusal() {
     let f = fixture(0.30, true);
-    f.issue(0, "llm_classify", input());
     let detail = json!({"waiting_for":["provider"]});
-    f.attempt()
-        .reply
-        .send(Err(WireError::RouteRefused {
-            code: "run_parent_unavailable".into(),
-            message: "the parent scope is not here yet".into(),
-            detail: Some(detail.clone()),
-        }))
-        .unwrap();
-    let value = parse(f.delivery().value.as_str()).unwrap();
-    assert_eq!(value["outcome"], "tool_unavailable");
-    assert_eq!(value["code"], "run_parent_unavailable");
-    assert_eq!(value["message"], "the parent scope is not here yet");
-    assert_eq!(value["detail"], detail);
+    // The provider's words stay. If it refused the program as such, the message
+    // also says so and names the provider, because no warning did before.
+    for (position, (code, message)) in [
+        ("route_table_full", "no"),
+        (
+            "run_parent_unavailable",
+            "no\nprovider did not accept this program, so the call was not sent. Trying again may succeed.",
+        ),
+        (
+            "target_agent_run_unsupported",
+            "no\nprovider does not accept this program, so the call was not sent.",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        f.issue(position as u64, "llm_classify", input());
+        f.attempt()
+            .reply
+            .send(Err(WireError::RouteRefused {
+                code: code.into(),
+                message: "no".into(),
+                detail: Some(detail.clone()),
+            }))
+            .unwrap();
+        let value = parse(f.delivery().value.as_str()).unwrap();
+        assert_eq!(value["outcome"], "tool_unavailable");
+        assert_eq!(value["code"], code);
+        assert_eq!(value["message"], message);
+        assert_eq!(value["detail"], detail);
+    }
     assert_eq!(spent(&f), 0.0);
     f.cleanup(true);
 }

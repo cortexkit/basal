@@ -201,6 +201,7 @@ impl Codemode {
         request: &ToolCallRequest,
         cancelled: impl Fn() -> bool,
     ) -> Result<Invocation, ErrorBody> {
+        let asked_at = std::time::Instant::now();
         let read_on = check_pin(request)?;
         let carrier = crate::tool::principal(&context.principal)?;
         let (scope, caller) = runner(context)?;
@@ -273,9 +274,11 @@ impl Codemode {
                 custodian: &custodian,
                 bind_identity: &context.bind_identity,
                 read_on,
+                asked_at,
                 cancelled: &cancelled_before_insert,
             };
             let mut newly_tracked = None;
+            let mut worker = None;
             let admission = admission::admit_tool(
                 &self.store,
                 self.host.as_ref(),
@@ -284,6 +287,10 @@ impl Codemode {
                 &attempt,
                 &request.arguments,
                 |description| {
+                    // The run has its row and slot now. Its worker starts while
+                    // core opens the scope. If the program then can't start,
+                    // dropping `worker` ends the process.
+                    worker = Some(self.supervisor.start_worker(&id));
                     if tracked.is_none() {
                         newly_tracked = register(description);
                     }
@@ -326,9 +333,13 @@ impl Codemode {
                         self.abandon(&id)?;
                     } else if let Some(start) = start {
                         // A session stop waiting for admission will settle the run
-                        // without starting a worker if its scope has just opened.
+                        // without running the program if its scope has just opened.
                         if !tracked.as_ref().is_some_and(|run| run.stop_requested()) {
-                            self.supervisor.start(*run, *start).map_err(storage)?;
+                            match worker {
+                                Some(worker) => self.supervisor.start_with(*run, *start, worker),
+                                None => self.supervisor.start(*run, *start),
+                            }
+                            .map_err(storage)?;
                         }
                         if let Some(tracked) = tracked {
                             tracked.hand_off();

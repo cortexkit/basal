@@ -1,0 +1,175 @@
+{
+  "catalog": [
+    {
+      "module": "prefrontal",
+      "op": "inbox",
+      "tool": "inbox"
+    },
+    {
+      "module": "aft",
+      "op": "kestrel_count",
+      "tool": "kestrel_count"
+    },
+    {
+      "module": "entorhinal",
+      "op": "kestrel_find",
+      "tool": "kestrel_find"
+    },
+    {
+      "module": "plexus",
+      "op": "kestrel_search",
+      "tool": "kestrel_search"
+    },
+    {
+      "module": "prefrontal",
+      "op": "notify",
+      "tool": "notify"
+    },
+    {
+      "module": "aft",
+      "op": "read",
+      "tool": "read"
+    }
+  ],
+  "expires_at_ms": 101000,
+  "preset": "head",
+  "scope": {
+    "epoch": 1,
+    "ref": "run:test-run"
+  },
+  "tool_catalogs": {
+    "aft": {
+      "answer": {
+        "catalog_digest": "aft-digest",
+        "generation": "kestrel-1",
+        "tools": [
+          {
+            "capabilities": [],
+            "description": "Read one nest record.",
+            "input_schema": {
+              "properties": {
+                "nest": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "modes": [
+              "classic",
+              "codemode"
+            ],
+            "name": "read",
+            "schema_digest": "digest-read",
+            "semantics": 1
+          },
+          {
+            "capabilities": [],
+            "description": "Count the nests on a ridge.",
+            "input_schema": {
+              "properties": {
+                "nest": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "modes": [
+              "classic",
+              "codemode"
+            ],
+            "name": "kestrel_count",
+            "schema_digest": "digest-kestrel_count",
+            "semantics": 1
+          }
+        ]
+      },
+      "preset": "head"
+    },
+    "entorhinal": {
+      "answer": {
+        "catalog_digest": "entorhinal-digest",
+        "generation": "kestrel-1",
+        "presets": [
+          "head"
+        ],
+        "removed": [
+          {
+            "message": "Mira switched Kestrel sorting off on 3 May.",
+            "name": "kestrel_sort"
+          }
+        ],
+        "tools": [
+          {
+            "capabilities": [],
+            "description": "Find a nest by its ridge.",
+            "input_schema": {
+              "properties": {
+                "nest": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "modes": [
+              "classic",
+              "codemode"
+            ],
+            "name": "kestrel_find",
+            "schema_digest": "digest-kestrel_find",
+            "semantics": 1
+          }
+        ]
+      }
+    },
+    "prefrontal": {
+      "answer": {
+        "catalog_digest": "prefrontal-digest",
+        "generation": "kestrel-1",
+        "presets": [
+          "head",
+          "worker",
+          "reader",
+          "sidekick"
+        ],
+        "tools": [
+          {
+            "capabilities": [
+              "prefrontal:inbox/v1"
+            ],
+            "description": "Trimmed.",
+            "input_schema": {
+              "type": "object"
+            },
+            "modes": [
+              "classic",
+              "codemode"
+            ],
+            "name": "inbox",
+            "result_format": "tool-result/v1",
+            "schema_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+            "semantics": 1,
+            "version": "1.2.0"
+          },
+          {
+            "capabilities": [
+              "prefrontal:notify/v1"
+            ],
+            "description": "Trimmed.",
+            "input_schema": {
+              "type": "object"
+            },
+            "modes": [
+              "classic",
+              "codemode"
+            ],
+            "name": "notify",
+            "result_format": "tool-result/v1",
+            "schema_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+            "semantics": 1,
+            "version": "1.0.0"
+          }
+        ]
+      }
+    }
+  }
+}

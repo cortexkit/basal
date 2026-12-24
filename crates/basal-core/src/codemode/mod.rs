@@ -26,6 +26,7 @@ pub mod catalog;
 mod names;
 pub mod retention;
 pub mod scope;
+mod start_times;
 pub mod store;
 pub mod supervisor;
 
