@@ -440,12 +440,16 @@ impl RunAdmission {
         let (due, waiting) = self.store.read(|c| {
             let due: bool = c.query_row(
                 "SELECT EXISTS(SELECT 1 FROM schedules WHERE state='active' AND next_due_ms<=?1 AND flow_id NOT IN (SELECT flow_id FROM agent_move_held_flows))
-                 OR EXISTS(SELECT 1 FROM schedules WHERE state='active' AND updated_at>?1 AND flow_id NOT IN (SELECT flow_id FROM agent_move_held_flows))
+                 OR EXISTS(SELECT 1 FROM schedules WHERE state='active' AND updated_at>?3 AND flow_id NOT IN (SELECT flow_id FROM agent_move_held_flows))
                  OR EXISTS(SELECT 1 FROM template_instances t JOIN flows f USING(flow_id) WHERE t.expires_at<=?1 AND t.expiry_notified=0 AND f.removed=0)
                  OR EXISTS(SELECT 1 FROM schedules s JOIN template_instances t USING(flow_id) WHERE t.expires_at<=?1 AND s.state<>'disabled')
                   OR EXISTS(SELECT 1 FROM template_event_outbox WHERE published_at IS NOT NULL AND published_at<?2)
                   OR EXISTS(SELECT 1 FROM flow_version_event_outbox WHERE published_at IS NOT NULL AND published_at<?2)",
-                params![ctx.now_ms, ctx.now_ms.saturating_sub(crate::template_events::BODY_RETENTION_MS)],
+                params![
+                    ctx.now_ms,
+                    ctx.now_ms.saturating_sub(crate::template_events::BODY_RETENTION_MS),
+                    ctx.now_ms.saturating_add(crate::clock::PUT_BACK_MS)
+                ],
                 |r| r.get::<_, bool>(0),
             )?;
             if due {

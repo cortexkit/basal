@@ -257,20 +257,23 @@ pub fn due_flows(c: &rusqlite::Connection, now: Timestamp) -> Result<Vec<String>
     Ok(ids)
 }
 
-/// Active schedules last written at a time still to come, not yet due: the
-/// clock ran ahead then and has been put back since. Their next due time was
-/// chosen after the wrong time, so they would stay silent until it is reached.
+/// Active schedules that are not yet due and were last written before the clock
+/// was put back. Their next due time was chosen after the wrong time, so they
+/// would stay silent until it is reached.
 pub(crate) fn flows_from_the_future(
     c: &rusqlite::Connection,
     now: Timestamp,
 ) -> Result<Vec<String>> {
     let mut stmt = c.prepare(&format!(
-        "SELECT flow_id FROM schedules WHERE state = 'active' AND updated_at > ?1 \
+        "SELECT flow_id FROM schedules WHERE state = 'active' AND updated_at > ?2 \
          AND (next_due_ms IS NULL OR next_due_ms > ?1) AND {} ORDER BY flow_id",
         crate::agent_move::NOT_HELD
     ))?;
+    let now = to_ms(now);
     let ids = stmt
-        .query_map([to_ms(now)], |r| r.get::<_, String>(0))?
+        .query_map([now, now.saturating_add(crate::clock::PUT_BACK_MS)], |r| {
+            r.get::<_, String>(0)
+        })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(ids)
 }
