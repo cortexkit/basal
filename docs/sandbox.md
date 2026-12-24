@@ -43,6 +43,9 @@ In order, before the first read:
 6. **seccomp.** A fixed allowlist of system calls, with argument checks,
    installed on all threads. Any other call, or an admitted call with a refused
    argument, kills the whole process with SIGSYS. The handler cannot catch it.
+   The one exception is `madvise`: advice other than releasing pages or asking
+   for huge pages fails with an error, because the C library's allocator gives
+   such hints by itself and may start to give new ones.
 
 **seccomp is the Linux boundary.** Landlock is a second layer, and no system
 call is admitted because Landlock would stop it. Landlock alone leaves gaps:
@@ -63,7 +66,8 @@ The allowlist and its review are in
 with native traces of the release worker. In short, the worker can:
 
 - read stdin and write stdout and stderr, the descriptors it was started with;
-- allocate, resize and release private, non-executable memory;
+- allocate, resize and release private, non-executable memory, and ask the
+  kernel to back it with huge pages;
 - read the realtime, monotonic and own-thread CPU clocks, and sleep;
 - read random bytes from the kernel;
 - wait on and wake private futexes, handle its own signals, and signal itself

@@ -20,6 +20,9 @@ The executable-mapping probes never require a writable-executable page:
 `mmap` requests read-execute, and `mprotect` adds execute to a read-write page.
 The writable page is prepared before readiness, so a setup failure is not a pass.
 Shared mmap, io_uring_setup and userfaultfd are also denied at entry.
+Memory advice is the one refusal that isn't a death: `madvise` with `MADV_RANDOM`
+must return EINVAL and exit normally, while `MADV_HUGEPAGE` must give the same
+result as without confinement.
 
 The unconfined controls use the same files and live listeners with
 `--no-sandbox`, never a single layer removed. They prove open/create, TCP, UDP,
@@ -46,9 +49,9 @@ Unix sockets and are subject to Landlock scope rights on newer ABIs.
 ## Attestation
 
 `tests/linux_startup.rs` holds a production engine child before its first stdin
-read. Without sending stdin, the supervisor waits for the child's seccomp-filter
-count to exceed the supervisor's inherited count. This identifies the worker's
-own filter even on a runner that already applies seccomp. The supervisor then
+read. Without sending stdin, the supervisor waits until the child's seccomp-filter
+count is exactly two above the supervisor's inherited count. This identifies the
+worker's own two filters even on a runner that already applies seccomp. The supervisor then
 checks Seccomp=2, NoNewPrivs=1 and Threads=1. A separate
 dumpable test attempts PTRACE_ATTACH and opening proc mem on that blocked engine:
 they must return EPERM and EACCES. An unconfined probe held on stdin provides the

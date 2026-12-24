@@ -1,4 +1,5 @@
-//! Exact native syscall tables. Argument failures have the same fatal action as unknown calls.
+//! Exact native syscall tables. Argument failures have the same fatal action as unknown calls,
+//! with one exception: `madvise` advice, which [`build_advice`] refuses with an error.
 use std::collections::BTreeMap;
 
 use seccompiler::{
@@ -7,6 +8,13 @@ use seccompiler::{
 };
 
 pub const DEFAULT_ACTION: SeccompAction = SeccompAction::KillProcess;
+
+/// The advice the kernel may act on. Both concern only the worker's own private
+/// memory: giving pages back, and backing them with huge pages. The C library's
+/// allocator gives both by itself; since glibc 2.43 it asks for huge pages on
+/// 64-bit Arm whenever its heap grows by 2 MiB and the system leaves the choice
+/// to programs.
+pub const ADMITTED_ADVICE: [i32; 2] = [libc::MADV_DONTNEED, libc::MADV_HUGEPAGE];
 
 // Numbers are from Linux's x86_64 and asm-generic (aarch64) syscall tables.
 // A missing architecture entry is not an invitation to admit another call.
@@ -76,7 +84,10 @@ fn rules(name: &str, pid: u32, tid: u32) -> Vec<SeccompRule> {
             .expect("nonempty rule"),
         ],
         "mremap" => choices(3, &[0, libc::MREMAP_MAYMOVE as u64]),
-        "madvise" => choices(2, &[libc::MADV_DONTNEED as u64]),
+        // The filter from `build_advice` decides about the advice. The strictest
+        // answer of all installed filters counts, so a kill here would leave no
+        // room for the error that one returns.
+        "madvise" => vec![],
         "futex" => choices(
             1,
             &[
@@ -98,6 +109,41 @@ fn rules(name: &str, pid: u32, tid: u32) -> Vec<SeccompRule> {
         ],
         _ => vec![],
     }
+}
+
+/// The filter that answers advice outside [`ADMITTED_ADVICE`] with `EINVAL`, as a
+/// kernel without that advice does, and admits everything else. It only narrows the
+/// filter from [`build`] and is no boundary by itself.
+///
+/// Advice is a hint, so every caller has to cope with a refusal. Killing the
+/// process instead would end every worker on a system whose C library starts to
+/// give an advice that this table doesn't know yet.
+pub fn build_advice(arch: TargetArch) -> Result<BpfProgram, String> {
+    let &(_, x86, arm) = TABLE
+        .iter()
+        .find(|row| row.0 == "madvise")
+        .expect("madvise is in the table");
+    let number = match arch {
+        TargetArch::x86_64 => x86,
+        TargetArch::aarch64 => arm,
+        _ => return Err("unsupported architecture".into()),
+    };
+    let refused = SeccompRule::new(
+        ADMITTED_ADVICE
+            .iter()
+            .map(|&advice| condition(2, SeccompCmpOp::Ne, advice as u64))
+            .collect(),
+    )
+    .expect("nonempty rule");
+    SeccompFilter::new(
+        BTreeMap::from([(number, vec![refused])]),
+        SeccompAction::Allow,
+        SeccompAction::Errno(libc::EINVAL as u32),
+        arch,
+    )
+    .map_err(|e| e.to_string())?
+    .try_into()
+    .map_err(|e: seccompiler::BackendError| e.to_string())
 }
 
 pub fn build(arch: TargetArch, pid: u32, tid: u32) -> Result<BpfProgram, String> {
@@ -192,37 +238,51 @@ mod tests {
             (TargetArch::x86_64, 0xc000003e, false),
             (TargetArch::aarch64, 0xc00000b7, true),
         ] {
-            let program = build(arch, 123, 124).unwrap();
+            let main = build(arch, 123, 124).unwrap();
+            let advice = build_advice(arch).unwrap();
+            // The kernel runs every installed filter and takes the strictest answer.
+            let decide = |audit, number, args| {
+                let answers = [&main, &advice].map(|program| run(program, audit, number, args));
+                [
+                    libc::SECCOMP_RET_KILL_PROCESS,
+                    libc::SECCOMP_RET_ERRNO,
+                    libc::SECCOMP_RET_ALLOW,
+                ]
+                .into_iter()
+                .find_map(|action| {
+                    answers
+                        .into_iter()
+                        .find(|answer| answer & libc::SECCOMP_RET_ACTION_FULL == action)
+                })
+                .expect("both filters use only these three actions")
+            };
             let nr = |name| {
                 let row = TABLE.iter().find(|row| row.0 == name).unwrap();
                 (if arm { row.2 } else { row.1 }) as u32
             };
             let allow = |name, args| {
                 assert_eq!(
-                    run(&program, audit, nr(name), args),
+                    decide(audit, nr(name), args),
                     libc::SECCOMP_RET_ALLOW,
                     "{name}"
                 )
             };
             let deny = |name, args| {
                 assert_eq!(
-                    run(&program, audit, nr(name), args),
+                    decide(audit, nr(name), args),
                     libc::SECCOMP_RET_KILL_PROCESS,
                     "{name}"
                 )
             };
             assert_eq!(
-                run(&program, 0, nr("read"), [0; 6]),
+                decide(0, nr("read"), [0; 6]),
                 libc::SECCOMP_RET_KILL_PROCESS
             );
             assert_eq!(
-                run(&program, audit, 0x40000000 | nr("read"), [0; 6]),
+                decide(audit, 0x40000000 | nr("read"), [0; 6]),
                 libc::SECCOMP_RET_KILL_PROCESS
             );
-            assert_eq!(
-                run(&program, audit, 9999, [0; 6]),
-                libc::SECCOMP_RET_KILL_PROCESS
-            );
+            assert_eq!(decide(audit, 9999, [0; 6]), libc::SECCOMP_RET_KILL_PROCESS);
             allow("read", [0; 6]);
             deny("read", [1, 0, 0, 0, 0, 0]);
             for fd in [1, 2] {
@@ -243,8 +303,25 @@ mod tests {
             for flags in [2, 3, 4] {
                 deny("mremap", [0, 0, 0, flags, 0, 0]);
             }
-            allow("madvise", [0, 0, 4, 0, 0, 0]);
-            deny("madvise", [0; 6]);
+            for advice in 0..=u64::from(u8::MAX) {
+                let args = [0, 0, advice, 0, 0, 0];
+                // 4 releases pages and 14 asks for huge ones; the numbers are the
+                // kernel's, so a wrong constant in the filter can't pass here.
+                if [4, 14].contains(&advice) {
+                    allow("madvise", args);
+                } else {
+                    assert_eq!(
+                        decide(audit, nr("madvise"), args),
+                        libc::SECCOMP_RET_ERRNO | libc::EINVAL as u32,
+                        "advice {advice}"
+                    );
+                }
+            }
+            assert_eq!(
+                decide(audit, nr("madvise"), [0, 0, 0x1_0000_0004, 0, 0, 0]),
+                libc::SECCOMP_RET_ERRNO | libc::EINVAL as u32,
+                "high bits in the advice register"
+            );
             for op in [128, 129] {
                 allow("futex", [0, op, 0, 0, 0, 0]);
             }

@@ -458,9 +458,10 @@ fn confined_engine_before_first_read() -> HeldChild {
             .parse::<usize>()
             .unwrap()
     };
-    let before = count(&inherited);
+    // One filter refuses advice, the other is the boundary and comes last.
+    let expected = count(&inherited) + 2;
     let mut child = HeldChild(command(&["--landlock=required"]).spawn().unwrap());
-    // The additional filter is installed last, so its count is a readiness condition
+    // The worker's filters are installed last, so their count is a readiness condition
     // even when the test runner already inherited a seccomp policy.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
@@ -469,7 +470,8 @@ fn confined_engine_before_first_read() -> HeldChild {
             "worker died before first read"
         );
         let status = std::fs::read_to_string(format!("/proc/{}/status", child.id())).unwrap();
-        if count(&status) > before {
+        if count(&status) >= expected {
+            assert_eq!(count(&status), expected, "{status}");
             assert!(status.lines().any(|l| l == "NoNewPrivs:\t1"), "{status}");
             assert!(status.lines().any(|l| l == "Seccomp:\t2"), "{status}");
             assert!(status.lines().any(|l| l == "Threads:\t1"), "{status}");

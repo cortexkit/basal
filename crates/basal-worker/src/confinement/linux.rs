@@ -396,14 +396,11 @@ pub fn enter(options: &Options) -> Result<Entered, ConfinementError> {
     // set_tid_address and rseq are deliberately absent from the post-startup filter.
     let pid = unsafe { libc::getpid() } as u32;
     let tid = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
-    let program = filter::build(
-        std::env::consts::ARCH
-            .try_into()
-            .map_err(|_| refuse("seccomp-install-failed"))?,
-        pid,
-        tid,
-    )
-    .map_err(|_| refuse("seccomp-install-failed"))?;
+    let arch = std::env::consts::ARCH
+        .try_into()
+        .map_err(|_| refuse("seccomp-install-failed"))?;
+    let advice = filter::build_advice(arch).map_err(|_| refuse("seccomp-install-failed"))?;
+    let program = filter::build(arch, pid, tid).map_err(|_| refuse("seccomp-install-failed"))?;
     let landlock = apply_landlock(options.landlock)?;
     if close_range {
         check(
@@ -426,8 +423,11 @@ pub fn enter(options: &Options) -> Result<Entered, ConfinementError> {
         eprintln!("descriptor-sweep: EBADF 3..1023");
     }
     if !options.landlock_only {
-        seccompiler::apply_filter_all_threads(&program)
-            .map_err(|_| refuse("seccomp-install-failed"))?;
+        // The main filter forbids installing another one, so it comes last.
+        for filter in [&advice, &program] {
+            seccompiler::apply_filter_all_threads(filter)
+                .map_err(|_| refuse("seccomp-install-failed"))?;
+        }
     }
     Ok(Entered {
         confinement: Confinement::Linux {

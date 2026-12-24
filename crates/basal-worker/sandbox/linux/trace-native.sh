@@ -29,7 +29,7 @@ trap 'rm -rf "$scratch"' EXIT
 strace -ff -s 256 -v -o "$scratch/activation" \
     cargo test --locked -p basal-worker --test budgets --test ipc --test replay --test clock -- --test-threads=1 \
     > "$out/scenarios.txt" 2>&1
-# Keep only traces containing the successful worker TSYNC installation. Parent,
+# Keep only traces containing a successful worker TSYNC installation. Parent,
 # cargo and build traces are not evidence for the worker's filter.
 python3 - "$scratch" "$out" <<'PY'
 import pathlib, re, sys
@@ -71,7 +71,8 @@ out = pathlib.Path(sys.argv[1])
 observed = collections.Counter()
 for path in sorted(out.glob('*.strace')):
     lines = path.read_text().splitlines()
-    installation = next(i for i, line in enumerate(lines) if 'seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC,' in line and line.endswith('= 0'))
+    # The worker installs two filters; calls are confined only after the second.
+    installation = max(i for i, line in enumerate(lines) if 'seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC,' in line and line.endswith('= 0'))
     body = lines[installation + 1:]
     clocks = [i for i, line in enumerate(body) if line.startswith('clock_gettime(CLOCK_THREAD_CPUTIME_ID,')]
     retained = set(clocks[:8] + clocks[-8:])

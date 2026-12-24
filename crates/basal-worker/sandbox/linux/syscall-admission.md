@@ -2,7 +2,7 @@
 
 The seccomp boundary admits only the calls below, with exact native numbers in
 `src/confinement/linux/filter.rs`. Every unmatched call or rejected argument kills
-the whole process. The native audit architecture is checked; x32 calls cannot
+the whole process, except `madvise` advice (see below). The native audit architecture is checked; x32 calls cannot
 match an x86_64 entry. TSYNC installation checks negative errors and positive
 offending-thread returns. Landlock is a second, empty-ruleset boundary, not the
 reason for admitting any syscall.
@@ -22,7 +22,7 @@ was observed. aarch64 has no `time` syscall. Loader calls (`arch_prctl`,
 | munmap | yes | yes | releases this process's mappings |
 | brk | yes | yes | adjusts this process's private heap |
 | mremap | yes | yes | flags 0 or MAYMOVE; no FIXED or DONTUNMAP |
-| madvise | yes | yes | DONTNEED only, allocator page release |
+| madvise | yes | yes | DONTNEED and HUGEPAGE act on private memory; any other advice fails with EINVAL |
 | futex | yes | yes | WAIT_PRIVATE or WAKE_PRIVATE only; no cross-process futex |
 | clock_gettime | yes | yes | REALTIME, MONOTONIC, THREAD_CPUTIME_ID only |
 | clock_nanosleep | yes | yes | REALTIME, MONOTONIC, THREAD_CPUTIME_ID only |
@@ -43,6 +43,24 @@ was observed. aarch64 has no `time` syscall. Loader calls (`arch_prctl`,
 | gettid | yes | yes | own thread identity |
 | kill | yes | yes | positive pid exactly the worker's pid, baked into filter |
 | tgkill | yes | yes | tgid and tid exactly the worker's pid/tid, baked into filter |
+
+## Memory advice
+
+The worker installs two filters, and the kernel applies the strictest answer of
+all installed ones. The small first filter only answers `madvise` advice other
+than `MADV_DONTNEED` and `MADV_HUGEPAGE` with `EINVAL`, as a kernel without that
+advice does. The second filter is the boundary: it kills every call that isn't in
+the table, whatever the first one says. It admits `madvise` without looking at the
+advice, because a kill there would override the error. If either installation
+fails, the worker refuses to start.
+
+Advice is a hint, so a caller has to cope with a refusal. The worker runs with the C
+library of the user's system, and the allocator there gives advice on its own.
+Since glibc 2.43 it asks for huge pages (`MADV_HUGEPAGE`) on 64-bit Arm each time
+the heap grows by 2 MiB, if `/sys/kernel/mm/transparent_hugepage/enabled` is
+`madvise`. `tests/linux_allocator.rs` makes the same calls on every architecture
+through a glibc setting, and CI's `worker-newest-glibc-arm` job runs the worker's
+tests on glibc 2.43 or newer.
 
 ## Evidence
 
@@ -106,7 +124,10 @@ or other-process authority, so no call was removed from the worker and the
 aarch64 column is unchanged. Workers the test parent kills appear as
 `killed by SIGKILL`; no trace shows SIGSYS.
 
+Both trace sets were recorded before the filter for memory advice existed. They
+show one filter installation, and no `madvise` call after it.
+
 The intentionally admitted vDSO fallbacks need not appear on every machine.
 Private allocator and signal plumbing convey no filesystem, network, executable
-memory, process creation or other-process control authority. Unknown allocator
-advice or futex operations stay fatal, even if a future glibc trace uses them.
+memory, process creation or other-process control authority. Unknown futex
+operations stay fatal, even if a future glibc trace uses them.
