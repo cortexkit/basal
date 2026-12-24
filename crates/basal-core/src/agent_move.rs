@@ -2045,9 +2045,12 @@ impl crate::Runtime {
     }
 
     /// Wakes the engine after a freeze lifts or moved flows arrive, so
-    /// waiting fires and queued events are admitted without delay.
+    /// waiting fires and queued events are admitted without delay. The
+    /// overview's watches read again too, because reopening an archived agent
+    /// gives its flows their actions back.
     pub fn agent_move_changed(&self) {
         self.shared.signal.bump();
+        self.store().overview_changes().publish();
     }
 
     /// Archives the agent's flows under `archive` (see [`archive`]). The
@@ -2067,6 +2070,9 @@ impl crate::Runtime {
             on_commit(tx, &archived)?;
             Ok(archived)
         })?;
+        // Only the hold changes, and SQLite's update hook, which wakes the
+        // overview's watches, doesn't report a table without row ids.
+        self.store().overview_changes().publish();
         tracing::info!(
             target: "agent_move",
             agent,

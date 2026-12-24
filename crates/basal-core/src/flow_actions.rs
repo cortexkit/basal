@@ -1,0 +1,153 @@
+//! What a person may do with a flow: pause, resume or uninstall it.
+//!
+//! `flow.enable` and `flow.uninstall` refuse by the rules here, and the apps'
+//! `allowed_actions` list is made from the same rules and the same stored
+//! facts, so a list can't offer what the operation would refuse.
+
+use rusqlite::{Connection, OptionalExtension, Row};
+
+use crate::install::{InstallError, is_operator};
+use crate::{Result, agent_move, persona_off};
+
+pub const PAUSE: &str = "pause";
+pub const RESUME: &str = "resume";
+pub const UNINSTALL: &str = "uninstall";
+
+/// The stored facts that decide about a flow's actions.
+pub struct FlowFacts {
+    enabled: bool,
+    approved: bool,
+    pub(crate) removed: bool,
+    removed_by: Option<String>,
+    /// JSON evidence of the agent's retirement, while that still stands.
+    retirement: Option<String>,
+    disabled_by: Option<String>,
+    is_copy: bool,
+    /// When a template instance ends; `None` for any other flow.
+    expires_at: Option<i64>,
+    persona_off: bool,
+    /// The flow's agent is archived or lives on another computer.
+    away: bool,
+}
+
+/// Why nobody, not even the operator, can enable a flow now.
+pub(crate) enum EnableRefusal {
+    PersonaOff,
+    Uninstalled,
+    AgentRetired(String),
+}
+
+impl EnableRefusal {
+    pub(crate) fn install(self, flow_id: &str) -> InstallError {
+        let flow_id = flow_id.to_owned();
+        match self {
+            Self::PersonaOff => InstallError::PersonaOff(flow_id),
+            Self::Uninstalled => InstallError::FlowRemoved(flow_id),
+            Self::AgentRetired(retirement) => InstallError::AgentRetired {
+                flow_id,
+                retirement,
+            },
+        }
+    }
+}
+
+/// The columns [`FlowFacts::read`] takes, for a query whose `f` has the
+/// columns of `flows`. They are part of that query, so reading many flows
+/// takes no query per flow.
+pub fn columns() -> String {
+    // Hardly any computer has an agent that left, and finding such an agent's
+    // flows reads them all, so look first whether there is one.
+    let away = "EXISTS(SELECT 1 FROM agent_move_holds WHERE kind<>'frozen')
+         AND f.flow_id IN (SELECT flow_id FROM agent_move_held_flows WHERE kind<>'frozen')";
+    format!(
+        "f.state='enabled',f.approved_version IS NOT NULL,f.removed,f.removed_by,
+         COALESCE(f.agent_retirement,CASE WHEN f.disabled_reason='agent_retired' THEN '{{}}' END),
+         f.disabled_by,f.package IS NOT NULL,
+         (SELECT i.expires_at FROM template_instances i WHERE i.flow_id=f.flow_id),
+         {},{away}",
+        persona_off::instance_is_off_sql()
+    )
+}
+
+impl FlowFacts {
+    /// Reads [`columns`], the first of which is the row's column `first`.
+    pub fn read(row: &Row<'_>, first: usize) -> rusqlite::Result<Self> {
+        Ok(Self {
+            enabled: row.get(first)?,
+            approved: row.get(first + 1)?,
+            removed: row.get(first + 2)?,
+            removed_by: row.get(first + 3)?,
+            retirement: row.get(first + 4)?,
+            disabled_by: row.get(first + 5)?,
+            is_copy: row.get(first + 6)?,
+            expires_at: row.get(first + 7)?,
+            persona_off: row.get(first + 8)?,
+            away: row.get(first + 9)?,
+        })
+    }
+
+    pub(crate) fn load(conn: &Connection, flow_id: &str) -> Result<Option<Self>> {
+        Ok(conn
+            .query_row(
+                &format!("SELECT {} FROM flows f WHERE f.flow_id=?1", columns()),
+                [flow_id],
+                |row| Self::read(row, 0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn is_instance(&self) -> bool {
+        self.expires_at.is_some()
+    }
+
+    /// Prefrontal keeps this copy in place, so only it can remove the copy.
+    pub(crate) fn managed_by_core(&self) -> bool {
+        self.is_copy && !self.is_instance()
+    }
+
+    /// Refusals that only another event ends: a fresh approval after the
+    /// operator's uninstall, or a new owner after a retirement. A copy that
+    /// core removed and a template instance its owner ended keep their own
+    /// enable switch, so they aren't refused here.
+    pub(crate) fn standing_refusal(&self) -> Option<EnableRefusal> {
+        if self.removed && self.removed_by.as_deref().is_some_and(is_operator) {
+            return Some(EnableRefusal::Uninstalled);
+        }
+        self.retirement.clone().map(EnableRefusal::AgentRetired)
+    }
+
+    pub(crate) fn enable_refusal(&self) -> Option<EnableRefusal> {
+        if self.persona_off {
+            return Some(EnableRefusal::PersonaOff);
+        }
+        self.standing_refusal()
+    }
+
+    /// The actions an app may offer the operator at `now_ms`, for
+    /// `allowed_actions`. Each one is accepted by its operation. The list
+    /// leaves out what an operation accepts without any use for a person, such
+    /// as enabling an ended copy, and a copy that moved here from another
+    /// computer and still waits for approval. An agent frozen while it moves
+    /// doesn't count, because that refusal ends by itself within the move.
+    pub fn allowed(&self, now_ms: i64) -> Vec<&'static str> {
+        let mut actions = Vec::new();
+        if self.removed || self.away {
+            return actions;
+        }
+        let can_run = self.approved && self.expires_at.is_none_or(|at| at > now_ms);
+        if can_run && self.enabled {
+            actions.push(PAUSE);
+        }
+        if can_run
+            && !self.enabled
+            && self.disabled_by.as_deref() != Some(agent_move::MOVE_ACTOR)
+            && self.enable_refusal().is_none()
+        {
+            actions.push(RESUME);
+        }
+        if !self.managed_by_core() {
+            actions.push(UNINSTALL);
+        }
+        actions
+    }
+}

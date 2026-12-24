@@ -710,6 +710,21 @@ reads are integer Unix epoch milliseconds, with `*_at_ms` names
   `auto`, `core`, and `persona`. `persona` means the persona switch disabled
   the flow; the owning agent's own disable remains `owner` while the pair is
   off. A disable can coexist with `removed`.
+- `allowed_actions`: what an app may offer for the row, any of `pause`,
+  `resume` and `uninstall`, in that order. Always present, `[]` when there is
+  nothing to offer. Ignore a word you don't know. A row without the member comes
+  from an older version: offer neither pause nor resume for it. The list
+  describes the row at `as_of_ms`, and the operation still decides:
+
+  | Action | Operation | Listed when |
+  |---|---|---|
+  | `pause` | `flow.disable` | The flow is enabled, has an approved version, and is neither removed, ended nor expired. |
+  | `resume` | `flow.enable` | The flow is disabled, has an approved version, is neither removed, ended nor expired, and the operator's `flow.enable` would enable it: the persona switch doesn't hold it and its agent isn't retired. A copy that moved here from another computer and still waits for approval isn't resumed either. |
+  | `uninstall` | `flow.uninstall` | The flow isn't removed, and it isn't a package copy that another module keeps in place (`managed_by_core`). |
+
+  The list is empty for an archived agent's flows, whose changes are all
+  refused with `agent_archived`. A move in progress doesn't shorten the list:
+  the operations then refuse with the retryable `agent_moving`.
 - `trigger`: one plain line. Intervals render as `every 5 minutes`, cron as
   `cron */5 * * * *, Europe/Madrid` (UTC when no zone is given), one-shot
   template times as `at 2026-10-24 09:00:00 UTC`, and events as
@@ -801,8 +816,9 @@ and finished-run changes. Approving a new package or template version can
 change a copy's name or icon without changing its running version. The watch
 also wakes when core starts, updates or clears a temporary install hold
 (for example, because [catalog status is stale](#packagecatalog_status)),
-or when a live run starts or stops needing operator reconciliation of an
-unknown call outcome. No timer reads the store while nothing changes. Changes
+when a live run starts or stops needing operator reconciliation of an
+unknown call outcome, or when an agent is archived or brought back. No timer
+reads the store while nothing changes. Changes
 coalesce into at most one evaluation and snapshot per 3 seconds per watch; a change
 inside the window is retained until its end. Reads of Entorhinal and
 prefrontal happen outside write transactions. A change only in Entorhinal's

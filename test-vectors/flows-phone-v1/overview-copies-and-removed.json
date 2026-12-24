@@ -2,6 +2,9 @@
   "as_of_ms": 1777593600002,
   "flows": [
     {
+      "allowed_actions": [
+        "pause"
+      ],
       "audience": null,
       "disabled": null,
       "flow_id": "phone-persona_44946cad107a11de",
@@ -40,6 +43,10 @@
       }
     },
     {
+      "allowed_actions": [
+        "pause",
+        "uninstall"
+      ],
       "audience": null,
       "disabled": null,
       "expires_at_ms": 1777597200000,
@@ -80,6 +87,10 @@
       }
     },
     {
+      "allowed_actions": [
+        "pause",
+        "uninstall"
+      ],
       "audience": null,
       "disabled": null,
       "expires_at_ms": 1777597200000,
@@ -124,6 +135,7 @@
       }
     },
     {
+      "allowed_actions": [],
       "audience": null,
       "disabled": {
         "by": "operator",

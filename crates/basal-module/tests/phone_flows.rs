@@ -917,6 +917,568 @@ fn phone_pause_and_resume_admit_the_callers_that_uninstall_admits() {
     }
 }
 
+/// One flow in one state: what the apps may offer for it, and what each
+/// operation does with it when an app calls it anyway. `changed` and
+/// `unchanged` are the reply's `changed`; anything else is a refusal's code.
+struct ActionState {
+    name: &'static str,
+    flow_id: String,
+    allowed: Vec<&'static str>,
+    /// Pause, resume and uninstall.
+    outcomes: [&'static str; 3],
+}
+
+/// A flow in every state an app can meet.
+fn action_states(f: &Fixture) -> Vec<ActionState> {
+    use basal_core::{Actor, install};
+    const MANAGED: &str = "managed_by_core";
+    let sql = |statement: &str, id: &str| {
+        f.module
+            .rt
+            .store()
+            .write(|tx| Ok(tx.execute(statement, [id])?))
+            .unwrap()
+    };
+    let pause = |caller: &Caller, id: &str| {
+        f.module
+            .handle(caller, "flow.disable", json!({"flow_id":id}))
+            .unwrap();
+    };
+    let disable = |actor: Actor, id: &str, reason: &str| {
+        assert!(f.module.rt.disable_flow(id, &actor, reason).unwrap());
+    };
+    let mut states = Vec::new();
+    let mut state = |name, flow_id: String, allowed: &[&'static str], outcomes| {
+        states.push(ActionState {
+            name,
+            flow_id,
+            allowed: allowed.to_vec(),
+            outcomes,
+        });
+    };
+    let flow = |id: &str| {
+        seed(f, id, None, OWNER);
+        id.to_owned()
+    };
+    let running = &["pause", "uninstall"];
+    let paused = &["resume", "uninstall"];
+
+    state(
+        "enabled",
+        flow("s-enabled"),
+        running,
+        ["changed", "unchanged", "changed"],
+    );
+    let id = flow("s-running");
+    seed_run(f, &id, "run-s1", 1, "pending", None, Value::Null, None);
+    state("running", id, running, ["changed", "unchanged", "changed"]);
+    let id = flow("s-reconcile");
+    seed_run(
+        f,
+        &id,
+        "run-s2",
+        2,
+        "needs_reconcile",
+        None,
+        Value::Null,
+        None,
+    );
+    state(
+        "needs_reconcile",
+        id,
+        running,
+        ["changed", "unchanged", "changed"],
+    );
+    let id = flow("s-pending");
+    sql(
+        "UPDATE installs SET state='validated',approval_ref=NULL,approved_at=NULL WHERE flow_id=?1",
+        &id,
+    );
+    sql(
+        "UPDATE flows SET approved_version=NULL WHERE flow_id=?1",
+        &id,
+    );
+    state(
+        "pending approval",
+        id,
+        &["uninstall"],
+        ["changed", "unchanged", "changed"],
+    );
+
+    let id = flow("s-by-phone");
+    pause(&Caller::Operator, &id);
+    state(
+        "paused from the phone",
+        id,
+        paused,
+        ["unchanged", "changed", "changed"],
+    );
+    let id = flow("s-by-desktop");
+    pause(&Caller::OperatorApp, &id);
+    state(
+        "paused from the desktop app",
+        id,
+        paused,
+        ["unchanged", "changed", "changed"],
+    );
+    let id = flow("s-by-owner");
+    pause(&agent(OWNER), &id);
+    state(
+        "paused by its owner",
+        id,
+        paused,
+        ["changed", "changed", "changed"],
+    );
+    let id = flow("s-by-auto");
+    disable(Actor::Runtime, &id, "run_limit_saturated");
+    state(
+        "stopped for running too often",
+        id,
+        paused,
+        ["changed", "changed", "changed"],
+    );
+    let id = flow("s-grant-lost");
+    disable(Actor::Core, &id, "grant_lost");
+    state(
+        "stopped for a lost permission",
+        id,
+        paused,
+        ["changed", "changed", "changed"],
+    );
+    let id = flow("s-revoked");
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE installs SET install_id='install-s-revoked' WHERE flow_id=?1",
+                [&id],
+            )?;
+            install::revoke(tx, &id, 1, "synthetic", T0)
+        })
+        .unwrap();
+    state(
+        "version revoked",
+        id,
+        &["uninstall"],
+        ["changed", "changed", "changed"],
+    );
+
+    // An agent that retired: its version is withdrawn with it. An older store
+    // can also hold a retired flow that still has its approved version.
+    let retired = "agent_phone_retired";
+    seed(f, "s-retired", None, retired);
+    f.module
+        .rt
+        .observe_agent_identity(retired, basal_host::identity_watch::AgentIdentity::Retired)
+        .unwrap();
+    state(
+        "retired agent",
+        "s-retired".into(),
+        &["uninstall"],
+        ["changed", "agent_retired", "changed"],
+    );
+    let id = flow("s-retired-old");
+    disable(Actor::Core, &id, "agent_retired");
+    state(
+        "retired agent, version kept",
+        id,
+        &["uninstall"],
+        ["changed", "agent_retired", "changed"],
+    );
+
+    let id = flow("s-removed");
+    op(f, "flow.uninstall", json!({"flow_id":id}));
+    state(
+        "removed by the operator",
+        id,
+        &[],
+        ["unchanged", "flow_removed", "unchanged"],
+    );
+
+    // Package copies that prefrontal or another module keeps in place.
+    let copies = Caller::Core;
+    let copy = |package: &str| {
+        let m = managed_copy_manifest(package, "Synthetic copy");
+        register_copy_package(f, &copies, &m, None);
+        ensure_copy(f, &copies, &m, None)["flow_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    state(
+        "managed copy",
+        copy("s-managed"),
+        &["pause"],
+        ["changed", "unchanged", MANAGED],
+    );
+    let id = copy("s-managed-paused");
+    pause(&Caller::OperatorApp, &id);
+    state(
+        "managed copy, paused",
+        id,
+        &["resume"],
+        ["unchanged", "changed", MANAGED],
+    );
+    let id = copy("s-managed-removed");
+    f.module
+        .handle(
+            &copies,
+            "flow.instance.remove",
+            json!({"package":"s-managed-removed","agent_id":OWNER,"generation":2}),
+        )
+        .unwrap();
+    state(
+        "managed copy, removed by prefrontal",
+        id,
+        &[],
+        ["changed", "unchanged", MANAGED],
+    );
+    let persona = register_persona(f, None);
+    let (switched, own_pause) = (persona(OWNER), persona(OTHER));
+    pause(&agent(OTHER), &own_pause);
+    op(
+        f,
+        "flow.persona.switch",
+        json!({"package":"phone-persona","persona_id":"docs","on":false}),
+    );
+    state(
+        "stopped by the persona switch",
+        switched,
+        &[],
+        ["changed", "persona_off", MANAGED],
+    );
+    state(
+        "paused by its owner while the persona is off",
+        own_pause,
+        &[],
+        ["changed", "persona_off", MANAGED],
+    );
+
+    // Copies of a template that agents made for themselves.
+    register_template(f, 1);
+    let mut limit = 0;
+    let mut own = || {
+        limit += 1;
+        instantiate(f, &agent(OWNER), 1, limit)["flow_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    state(
+        "own template copy",
+        own(),
+        running,
+        ["changed", "unchanged", "changed"],
+    );
+    let id = own();
+    pause(&Caller::OperatorApp, &id);
+    op(f, "flow.instance.end", json!({"flow_id":id}));
+    state(
+        "own template copy, ended while paused",
+        id,
+        &[],
+        ["unchanged", "changed", "unchanged"],
+    );
+    let expire = "UPDATE template_instances SET expires_at=1 WHERE flow_id=?1";
+    let id = own();
+    sql(expire, &id);
+    state(
+        "own template copy, expired",
+        id,
+        &["uninstall"],
+        ["changed", "unchanged", "changed"],
+    );
+    let id = own();
+    pause(&Caller::OperatorApp, &id);
+    sql(expire, &id);
+    state(
+        "own template copy, expired while paused",
+        id,
+        &["uninstall"],
+        ["unchanged", "changed", "changed"],
+    );
+    let bound = docs_proposals_manifest();
+    register_copy_package(f, &Caller::Core, &bound, Some(&alfonso_persona(None)));
+    let id = own_copy(f, &bound, json!({"limit":2}))["flow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    op(
+        f,
+        "flow.persona.switch",
+        json!({"package":bound["id"],"persona_id":"alfonso","on":false}),
+    );
+    state(
+        "own template copy, stopped by the persona switch",
+        id,
+        &["uninstall"],
+        ["changed", "persona_off", "changed"],
+    );
+
+    // Moved here from another computer and not approved on this one yet. A
+    // copy keeps the version it had there; an ordinary flow has none.
+    let moved = "UPDATE flows SET state='disabled',disabled_by='move',
+        disabled_reason='moved_pending_approval' WHERE flow_id=?1";
+    let other_template = "s-moved-template";
+    let mut m: Value = serde_json::from_str(&template_manifest(1)).unwrap();
+    m["id"] = json!(other_template);
+    register_copy_package(f, &Caller::Operator, &m, None);
+    let id = own_copy(f, &m, json!({"limit":1,"tone":"short"}))["flow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    sql(moved, &id);
+    state(
+        "template copy that moved in",
+        id,
+        &["uninstall"],
+        ["changed", "changed", "changed"],
+    );
+    let id = flow("s-moved");
+    sql(moved, &id);
+    sql(
+        "UPDATE flows SET approved_version=NULL WHERE flow_id=?1",
+        &id,
+    );
+    state(
+        "flow that moved in",
+        id,
+        &["uninstall"],
+        ["changed", "changed", "changed"],
+    );
+
+    // Agents that aren't here any more.
+    let archived = "agent_phone_archived";
+    seed(f, "s-archived", None, archived);
+    sql(
+        "INSERT INTO agent_move_holds(agent_id,kind,cut_id,holder,at)
+         VALUES (?1,'archived','cut-archived','synthetic.alfonso',1)",
+        archived,
+    );
+    state(
+        "archived agent",
+        "s-archived".into(),
+        &[],
+        ["agent_archived"; 3],
+    );
+    let gone = "agent_phone_gone";
+    seed(f, "s-gone", None, gone);
+    f.module
+        .rt
+        .release_agent(gone, "cut-gone", "box-synthetic", |_, _| Ok(()))
+        .unwrap();
+    state(
+        "agent that moved away",
+        "s-gone".into(),
+        &[],
+        ["agent_moved"; 3],
+    );
+    states
+}
+
+#[test]
+fn allowed_actions_match_what_each_operation_does_in_every_state() {
+    for (index, (action, method)) in [
+        ("pause", "flow.disable"),
+        ("resume", "flow.enable"),
+        ("uninstall", "flow.uninstall"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let f = setup("phone-allowed-actions");
+        let states = action_states(&f);
+        let overview = op(
+            &f,
+            "flow.overview",
+            json!({"include_removed":true,"removed_limit":200}),
+        );
+        let rows = overview["flows"].as_array().unwrap();
+        assert_eq!(rows.len(), states.len(), "every flow has one state");
+        for ActionState {
+            name,
+            flow_id,
+            allowed,
+            outcomes,
+        } in states
+        {
+            let params = json!({"flow_id":flow_id});
+            let row = rows.iter().find(|row| row["flow_id"] == flow_id.as_str());
+            let detail = op(&f, "flow.details", params.clone());
+            assert_eq!(row.unwrap()["allowed_actions"], json!(allowed), "{name}");
+            assert_eq!(detail["allowed_actions"], json!(allowed), "{name}");
+            let outcome = match f.module.handle(&Caller::OperatorApp, method, params) {
+                Ok(reply) if reply["changed"] == true => "changed".into(),
+                Ok(_) => "unchanged".into(),
+                Err(error) => error.code,
+            };
+            assert_eq!(outcome, outcomes[index], "{action}: {name}");
+            if allowed.contains(&action) {
+                assert_eq!(outcome, "changed", "offers a useless {action}: {name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_move_in_progress_keeps_the_actions_it_refuses_for_now() {
+    let f = setup("phone-allowed-frozen");
+    seed(&f, "flow-frozen", None, OWNER);
+    f.module
+        .rt
+        .store()
+        .write(|tx| basal_core::agent_move::freeze(tx, OWNER, "cut-frozen", T0))
+        .unwrap()
+        .unwrap();
+    let params = json!({"flow_id":"flow-frozen"});
+    assert_eq!(
+        op(&f, "flow.details", params.clone())["allowed_actions"],
+        json!(["pause", "uninstall"])
+    );
+    let refused = f
+        .module
+        .handle(&Caller::OperatorApp, "flow.disable", params);
+    assert_eq!(refused.unwrap_err().code, "agent_moving");
+}
+
+/// The next version of a manifest, with the reason its card needs.
+fn next_version(m: &Value) -> Value {
+    let mut m = m.clone();
+    m["version"] = json!(m["version"].as_u64().unwrap() + 1);
+    m["changes"] = json!("A later version, approved while the flow is paused.");
+    m
+}
+
+#[test]
+fn a_persons_pause_outlasts_the_approval_of_a_new_version() {
+    let f = setup("phone-pause-versions");
+    let every = json!({"schedule":{"interval":"5m"}});
+    // One flow already runs on a schedule. The other gets its first schedule
+    // from the version that is approved while it is paused.
+    let mut flows = Vec::new();
+    for (id, trigger) in [
+        ("flow-pause-scheduled", Some(&every)),
+        ("flow-pause-events", None),
+    ] {
+        let mut m = manifest(id, None);
+        m["sinks"][0]["agent"] = json!(OWNER);
+        if let Some(trigger) = trigger {
+            m["trigger"] = trigger.clone();
+        }
+        install_approved(&f, &agent(OWNER), "return 1;", &m);
+        flows.push((id.to_owned(), m, json!(["resume", "uninstall"])));
+    }
+    let mut package = managed_copy_manifest("phone-pause-package", "Synthetic copy");
+    package["trigger"] = every.clone();
+    register_copy_package(&f, &Caller::Core, &package, None);
+    let copy = ensure_copy(&f, &Caller::Core, &package, None)["flow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    flows.push((copy, package, json!(["resume"])));
+
+    for (id, m, allowed) in &flows {
+        let params = json!({"flow_id":id});
+        f.module
+            .handle(&Caller::OperatorApp, "flow.disable", params.clone())
+            .unwrap();
+        let mut next = next_version(m);
+        next["trigger"] = every.clone();
+        if m["id"] == id.as_str() {
+            install_approved(&f, &agent(OWNER), "return 2;", &next);
+        } else {
+            register_copy_package(&f, &Caller::Core, &next, None);
+            f.module
+                .handle(
+                    &Caller::Core,
+                    "flow.instance.ensure",
+                    json!({"package":m["id"],"version":2,"agent_id":OWNER,"generation":2}),
+                )
+                .unwrap();
+        }
+        let row = op(&f, "flow.details", params);
+        assert_eq!(row["version"], 2, "{id}");
+        assert_eq!(row["state"], "disabled", "{id}");
+        assert_eq!(row["disabled"]["by"], "operator", "{id}");
+        assert_eq!(row["allowed_actions"], *allowed, "{id}");
+    }
+
+    let scheduler = f.module.rt.scheduler().unwrap();
+    f.clock.set(T0 + 3_600_000 + 60_000);
+    assert!(scheduler.tick().unwrap().new_runs().is_empty());
+    for (id, _, _) in &flows {
+        f.module
+            .handle(&Caller::OperatorApp, "flow.enable", json!({"flow_id":id}))
+            .unwrap();
+    }
+    assert!(
+        scheduler.tick().unwrap().new_runs().is_empty(),
+        "nothing from the time before the resume is made up for"
+    );
+    f.clock.set(T0 + 3_600_000 + 300_000);
+    assert_eq!(scheduler.tick().unwrap().new_runs().len(), flows.len());
+}
+
+#[test]
+fn a_resume_makes_up_for_neither_missed_times_nor_missed_events() {
+    let f = setup("phone-resume-missed");
+    let mut m = manifest("flow-missed", None);
+    m["sinks"][0]["agent"] = json!(OWNER);
+    // The policy that would catch up on each missed time after a sleep.
+    m["trigger"]["schedule"] = json!({"interval":"5m","missed":"each","each_cap":10});
+    install_approved(&f, &agent(OWNER), "return 1;", &m);
+    let params = json!({"flow_id":"flow-missed"});
+    let app = |method: &str| {
+        f.module
+            .handle(&Caller::OperatorApp, method, params.clone())
+            .unwrap()
+    };
+    let event = |n: u8, at: i64| basal_core::events::Notice {
+        subject: "ck.synthetic.event.plexus.pull_request_review.v1".into(),
+        event_key: format!("{n:064}"),
+        digest: "b".repeat(64),
+        headers: BTreeMap::new(),
+        published_at_ms: at,
+    };
+    let runs = || {
+        op(&f, "flow.details", params.clone())["runs"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    let scheduler = f.module.rt.scheduler().unwrap();
+    app("flow.disable");
+
+    // Twenty minutes pass, one event among them. The engine keeps looking at
+    // the schedule, as it does while the computer is awake.
+    for minute in 1..=22 {
+        f.clock.set(T0 + minute * 60_000);
+        assert!(scheduler.tick().unwrap().planned.is_empty());
+    }
+    let missed = event(1, T0 + 10 * 60_000);
+    assert_eq!(
+        f.module
+            .rt
+            .admit_events(std::slice::from_ref(&missed))
+            .unwrap()
+            .matched,
+        0
+    );
+
+    app("flow.enable");
+    assert_eq!(f.module.rt.drain_event_backlog().unwrap(), 0);
+    assert!(scheduler.tick().unwrap().planned.is_empty());
+    assert_eq!(runs(), 0);
+
+    // It goes on with the next event and the next due time.
+    let next = event(2, T0 + 23 * 60_000);
+    assert_eq!(f.module.rt.admit_events(&[next]).unwrap().admitted, 1);
+    f.clock.set(T0 + 25 * 60_000);
+    assert_eq!(scheduler.tick().unwrap().new_runs().len(), 1);
+    assert_eq!(runs(), 2);
+}
+
 #[test]
 fn phone_templates_admits_core_with_operator_reply() {
     let f = setup("phone-templates-core");

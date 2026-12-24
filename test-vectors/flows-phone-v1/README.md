@@ -49,6 +49,22 @@ are the same for both.
 | `refusal-resume-agent-retired.json` | The flow's agent is retired: `agent_retired`, with the evidence in `detail`. |
 | `refusal-pause-operator-carrier-required.json`, `refusal-resume-operator-carrier-required.json` | A local caller without the daemon's stamp. |
 
+## Allowed actions
+
+Every row of `flow.overview` and its watch, and `flow.details`, has
+`allowed_actions`: any of `pause`, `resume` and `uninstall`, or `[]`. A row
+without it comes from an older version. Examples:
+
+| File | `allowed_actions` |
+| --- | --- |
+| `details.json` | `["pause", "uninstall"]`: an enabled flow. |
+| `details-paused-phone.json` | `["resume", "uninstall"]`: a paused flow. |
+| `overview-managed-by-persona.json` | `["pause"]`: a copy that a module keeps in place, so it can't be uninstalled here. |
+| `details-persona-switch-disabled.json` | `[]`: such a copy while its persona is off. |
+| `overview-copies-and-removed.json` | `[]` for the removed flow. |
+
+Every overview, details and watch sample from before gained only this member.
+
 ## Persona switch
 
 `overview-persona-off.json` is the result of `flow.overview {}` after an
