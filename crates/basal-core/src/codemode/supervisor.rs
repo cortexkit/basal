@@ -30,7 +30,7 @@ mod held;
 mod held_time;
 
 use basal_host::flow_refusal::RefusalReason;
-use basal_host::transport::{Transport, WireError};
+use basal_host::transport::{Transport, WireError, is_remote};
 use basal_proto::{
     ActivationRequest, ActivationResult, BudgetKind, Budgets, CODEMODE_HEAP_BYTES, CallKind,
     Failure, HostCall, JsonText, MAX_VALUE_BYTES, Outcome as Delivery, ParentMessage, PreludeHash,
@@ -734,6 +734,9 @@ fn parse(text: &str) -> Result<Value> {
 struct Answer {
     call: HostCall,
     result: std::result::Result<Value, WireError>,
+    /// Whether a refusal comes from the tool's own result rather than from
+    /// sending the call.
+    from_tool: bool,
 }
 
 struct ProviderWait {
@@ -1465,7 +1468,10 @@ impl Driver {
                     self.start_intake(answer.call.position)?;
                     return Ok(());
                 }
-                held::Reply::Final(result) => answer.result = result,
+                held::Reply::Final(result) => {
+                    answer.result = result;
+                    answer.from_tool = true;
+                }
             }
         }
         self.settle_answer(answer, None)
@@ -1493,7 +1499,7 @@ impl Driver {
         let settled_at = i64::try_from(entry.settled_at).unwrap_or(i64::MAX);
         let format = self.result_format(&call);
         match held::map_entry_with(*entry, format.as_ref(), |result| {
-            map_tool_answer(result, Some(tool))
+            map_tool_answer(result, Some(tool), true)
         }) {
             Some(held::Update::Held(held)) => {
                 self.mark_held(call.position, true)?;
@@ -1518,6 +1524,7 @@ impl Driver {
                     Answer {
                         call,
                         result: Ok(Value::Null),
+                        from_tool: true,
                     },
                     Some(mapped),
                 )?;
@@ -1604,7 +1611,8 @@ impl Driver {
             .ok()
             .and_then(|value| value.get("cost_usd"))
             .map(|cost| json!({"cost_usd":cost}));
-        let mapped = mapped.unwrap_or_else(|| map_tool_answer(answer.result, tool.as_ref()));
+        let mapped = mapped
+            .unwrap_or_else(|| map_tool_answer(answer.result, tool.as_ref(), answer.from_tool));
         let cost_value = cost_value.or_else(|| {
             mapped
                 .value
@@ -2252,7 +2260,7 @@ impl Driver {
         // shared catalog copy answers it without a read while it is current.
         // A federated target can be absent from the daemon's local catalog.
         // Let the daemon decide if it can open a route on this run's scope.
-        let declaration = if routed && module.starts_with("fed:") {
+        let declaration = if routed && is_remote(&module) {
             Some(true)
         } else {
             self.shared
@@ -2454,7 +2462,11 @@ impl Driver {
                     Ok(false) => return,
                     Err(error) => Err(WireError::NeverSent(error.to_string())),
                 };
-                let _ = events.send(Event::Answer(Answer { call, result }));
+                let _ = events.send(Event::Answer(Answer {
+                    call,
+                    result,
+                    from_tool: false,
+                }));
             })
         {
             return self.end(failed("worker_lost", error.to_string()));
@@ -2982,12 +2994,19 @@ impl Mapped {
     }
 }
 
+/// What a call's answer means for the program. A scope code ends the run only
+/// if it speaks of the run's own scope: a refusal from this computer of the
+/// call itself does, an error in the tool's own result (`from_tool`) or an
+/// answer from another computer doesn't.
 fn map_tool_answer(
     result: std::result::Result<Value, WireError>,
     tool: Option<&InFlightTool>,
+    from_tool: bool,
 ) -> Mapped {
-    let Some((tool, route)) = tool.and_then(|tool| Some((tool, tool.route.as_ref()?))) else {
-        return map_answer(result);
+    let remote = tool.is_some_and(|tool| is_remote(&tool.provider));
+    let own_scope = !from_tool && !remote;
+    let Some(route) = tool.and_then(|tool| tool.route.as_ref()) else {
+        return map_answer_inner(result, own_scope);
     };
     let answered = match &result {
         Err(
@@ -2995,15 +3014,15 @@ fn map_tool_answer(
         ) => {
             // Federation has not established that these refusals precede
             // forwarding, so the provider may already have run the call.
-            if tool.provider.starts_with("fed:") && code.starts_with("fed_") {
+            if remote && code.starts_with("fed_") {
                 return Mapped::rejected(Outcome::OutcomeUnknown, "outcome_unknown", message);
             }
             true
         }
         _ => false,
     };
-    let mut mapped = map_answer_inner(result, !answered);
-    if answered {
+    let mut mapped = map_answer_inner(result, own_scope);
+    if answered && !mapped.scope_loss {
         if !mapped.message.is_empty() {
             mapped.message.push('\n');
         }
@@ -3018,10 +3037,7 @@ fn map_answer(result: std::result::Result<Value, WireError>) -> Mapped {
     map_answer_inner(result, true)
 }
 
-fn map_answer_inner(
-    result: std::result::Result<Value, WireError>,
-    provider_scope_is_local: bool,
-) -> Mapped {
+fn map_answer_inner(result: std::result::Result<Value, WireError>, own_scope: bool) -> Mapped {
     match result {
         Ok(value) => match JsonText::new(value.to_string()) {
             Ok(value) => Mapped {
@@ -3106,7 +3122,7 @@ fn map_answer_inner(
         }
         Err(
             WireError::Refused { code, message } | WireError::RefusedDetails { code, message, .. },
-        ) if provider_scope_is_local
+        ) if own_scope
             && matches!(
                 code.as_str(),
                 "scope_ended" | "scope_expired" | "scope_not_synced"
@@ -3126,10 +3142,7 @@ fn map_answer_inner(
             // into basal's flow wording. The whole detail is kept, so a program
             // sees everything the provider said; the run error text still names
             // the payload's own `reason` when it carries one.
-            let mut mapped = map_answer_inner(
-                Err(WireError::Refused { code, message }),
-                provider_scope_is_local,
-            );
+            let mut mapped = map_answer_inner(Err(WireError::Refused { code, message }), own_scope);
             mapped.reason = detail["reason"].as_str().map(str::to_owned);
             mapped.detail = Some(detail);
             mapped

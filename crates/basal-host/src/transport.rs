@@ -432,6 +432,21 @@ fn run_scope_refusal(body: subc_protocol::ErrorBody) -> WireError {
     }
 }
 
+/// A program's request that `module` refused after it was sent. A provider on
+/// another computer checks the run's scope as that computer knows it, so its
+/// scope codes say nothing about the scope here and stay plain refusals.
+fn run_reply_error(module: &str, error: CallError) -> WireError {
+    match error {
+        CallError::Module(body) if is_remote(module) => provider_refusal(body),
+        error => run_scope_error(error),
+    }
+}
+
+/// Whether a provider's module id names one on another computer.
+pub fn is_remote(module: &str) -> bool {
+    module.starts_with("fed:")
+}
+
 /// A failed route open as the caller that opens it should read it. A codemode
 /// run's route belongs to a program with no flow scope, so a refusal there
 /// keeps the provider's own code and message; a flow route keeps `map_error`'s
@@ -1573,6 +1588,7 @@ impl Transport for SubcTransport {
                     .unwrap_or_else(|p| p.into_inner())
                     .closed(handle, false);
             },
+            |error| run_reply_error(module, error),
             |error| {
                 if options.routed {
                     // This is a bind failure, not a reply to the tool request.
@@ -1605,14 +1621,22 @@ impl Transport for SubcTransport {
         };
         let custody_deadline =
             std::time::Instant::now() + options.reply_timeout.min(Duration::from_secs(2));
-        let handle = self.open_scoped_handle_with_budget(
-            run,
-            &target,
-            Some(&options.identity),
-            options.identity.clone(),
-            Some(custody_deadline.saturating_duration_since(std::time::Instant::now())),
-            false,
-        )?;
+        let handle = self
+            .open_scoped_handle_with_budget(
+                run,
+                &target,
+                Some(&options.identity),
+                options.identity.clone(),
+                Some(custody_deadline.saturating_duration_since(std::time::Instant::now())),
+                false,
+            )
+            .map_err(|error| {
+                if is_remote(module) {
+                    own_scope_end(error).map_or_else(|error| error, WireError::Typed)
+                } else {
+                    error
+                }
+            })?;
         // Custody requests carry no preset: the tool-provider role gives it
         // no meaning on these ops.
         let body = serde_json::to_vec(&subc_protocol::tool_call::ToolCallRequest::new(
@@ -1639,7 +1663,7 @@ impl Transport for SubcTransport {
                 .unwrap_or_else(|p| p.into_inner())
                 .closed(handle, false);
         }
-        let bytes = reply.map_err(run_scope_error)?;
+        let bytes = reply.map_err(|error| run_reply_error(module, error))?;
         decode_response(&bytes, false)
     }
     fn catalog(&self) -> Result<Value, WireError> {
@@ -1997,7 +2021,38 @@ fn run_tool_route_options(options: CallOptions) -> CallOptions {
         .expect("static capability")
 }
 
+/// The end of the run's own scope, if that is why a route could not be opened.
+/// It is always typed here, because a plain refusal with the same code is the
+/// answer of a provider on another computer.
+fn own_scope_end(error: WireError) -> Result<crate::flow_refusal::FlowRefusal, WireError> {
+    use crate::flow_refusal::{FlowRefusal, RefusalReason};
+    match error {
+        WireError::Typed(refusal)
+            if matches!(
+                refusal.reason,
+                RefusalReason::ScopeEnded
+                    | RefusalReason::ScopeNotLive
+                    | RefusalReason::ScopeNotSynced
+            ) =>
+        {
+            Ok(refusal)
+        }
+        WireError::Refused { code, message } | WireError::RefusedDetails { code, message, .. }
+            if code == "scope_expired" =>
+        {
+            let mut refusal = FlowRefusal::new(RefusalReason::ScopeEnded, "", "");
+            refusal.message = Some(message.into());
+            Ok(refusal)
+        }
+        error => Err(error),
+    }
+}
+
 fn routed_bind_error(error: WireError) -> WireError {
+    let error = match own_scope_end(error) {
+        Ok(refusal) => return WireError::Typed(refusal),
+        Err(error) => error,
+    };
     let message = match error {
         WireError::Typed(refusal) => refusal.message().to_owned(),
         WireError::NeverSent(message)
@@ -2032,13 +2087,14 @@ fn routed_bind_error(error: WireError) -> WireError {
 /// sent after receiving the request, is returned without a resend: that
 /// request may have reached the provider.
 ///
-/// A refusal of the sent request is returned as [`run_scope_error`] maps it,
+/// A refusal of the sent request is returned as `map_error` maps it,
 /// so the program reads the provider's own code and message; a refused bind is
 /// mapped by [`bind_error`] where the route is opened.
 fn send_run_request<H: Copy>(
     mut open: impl FnMut() -> Result<H, WireError>,
     mut send: impl FnMut(H) -> Result<Vec<u8>, CallError>,
     mut evict: impl FnMut(H),
+    map_error: impl Fn(CallError) -> WireError,
     map_open_error: impl Fn(WireError) -> WireError,
 ) -> Result<Vec<u8>, WireError> {
     let mut reopened = false;
@@ -2059,12 +2115,12 @@ fn send_run_request<H: Copy>(
         };
         let error = match send(handle) {
             Ok(bytes) => return Ok(bytes),
-            Err(error @ CallError::StaleRouteHandle(_)) => run_scope_error(error),
+            Err(error @ CallError::StaleRouteHandle(_)) => map_error(error),
             Err(CallError::Module(body)) => match reloading(&body) {
                 Some(refusal) => WireError::Typed(refusal),
-                None => return Err(run_scope_refusal(body)),
+                None => return Err(map_error(CallError::Module(body))),
             },
-            Err(error) => return Err(run_scope_error(error)),
+            Err(error) => return Err(map_error(error)),
         };
         evict(handle);
         if reopened {
@@ -3210,6 +3266,7 @@ pub(crate) mod tests {
                 sends.pop().expect("no more sends expected")
             },
             |_| {},
+            run_scope_error,
             |error| error,
         );
         (result, opened, sent)
@@ -3232,6 +3289,7 @@ pub(crate) mod tests {
             },
             |_| panic!("a refused bind must not send"),
             |_| {},
+            run_scope_error,
             routed_bind_error,
         );
         assert_eq!(

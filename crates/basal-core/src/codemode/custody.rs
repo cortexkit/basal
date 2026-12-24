@@ -200,6 +200,43 @@ impl Custody {
             stream.notify();
         }
     }
+    /// Gives up a run's held calls on a provider of another computer that no
+    /// longer lets the run in. Their results can't be read any more, but the
+    /// run and its other calls go on.
+    fn lose(&self, module: &str, stream: &Stream, target: &Target) {
+        {
+            let mut position = stream.position.lock().unwrap();
+            if let Some(pending) = &mut position.pending {
+                pending.routes.retain(|route| route.run != target.run);
+                if pending.routes.is_empty() {
+                    position.pending = None;
+                }
+            }
+        }
+        let lost: Vec<_> = {
+            let mut state = self.state.lock().unwrap();
+            state.busy.remove(&(module.into(), target.run.clone()));
+            let keys: Vec<_> = state
+                .calls
+                .iter()
+                .filter(|((provider, _), call)| {
+                    provider == module && call.run == target.run && call.is_held()
+                })
+                .map(|(key, _)| key.clone())
+                .collect();
+            keys.iter()
+                .filter_map(|key| state.calls.remove(key))
+                .collect()
+        };
+        for call in lost {
+            let _ = call.events.send(Event::Answer(Answer {
+                call: call.call,
+                result: Err(WireError::Unknown(REMOTE_ACCESS_ENDED.into())),
+                from_tool: false,
+            }));
+        }
+        let _ = target.events.send(Event::CustodyChanged);
+    }
     pub(in crate::codemode::supervisor) fn is_idle(&self, run: &str) -> bool {
         !self
             .state
@@ -320,7 +357,13 @@ impl Custody {
                     backoff = (backoff * 2).min(stream.backoff_cap());
                 }
                 Err(error) => {
-                    if definitive_scope_end(&error) {
+                    let answered = matches!(
+                        error,
+                        WireError::Refused { .. } | WireError::RefusedDetails { .. }
+                    );
+                    if definitive_scope_end(&error) && is_remote(&module) && answered {
+                        custody.lose(&module, &stream, &target);
+                    } else if definitive_scope_end(&error) {
                         custody.end(&target.run);
                         let _ = target
                             .events
@@ -569,6 +612,8 @@ impl Drop for Custody {
         }
     }
 }
+
+const REMOTE_ACCESS_ENDED: &str = "The other computer ended this program's access, so its answer to this call can't be read. The call may have happened.";
 
 pub(in crate::codemode::supervisor) fn definitive_scope_end(error: &WireError) -> bool {
     use basal_host::flow_refusal::RefusalReason;

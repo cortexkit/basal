@@ -3899,6 +3899,42 @@ fn tool_result_error_detail_over_one_mib_takes_existing_delivery_failure_path() 
 }
 
 #[test]
+fn a_scope_code_in_a_tools_own_result_only_rejects_the_call() {
+    let reply = json!({
+        "content":[{"type":"text","text":"that session's scope ended"}],
+        "isError":true,
+        "errorCode":"scope_ended"
+    });
+    for late in [false, true] {
+        let f = Fixture::new();
+        if late {
+            let (call, pull) = f.provider_held();
+            pull.reply
+                .send(Ok(late_page(
+                    "i1",
+                    1,
+                    vec![late_entry(&call.key, "e", reply.clone())],
+                )))
+                .unwrap();
+        } else {
+            f.host.content_results.store(true, Ordering::SeqCst);
+            f.standard();
+            f.issue(0, "read", json!({}));
+            f.attempt().reply.send(Ok(reply.clone())).unwrap();
+        }
+        rejection(f.delivery(), "read", "error", "scope_ended");
+        if late {
+            f.custody_attempt("late_results.ack")
+                .reply
+                .send(Ok(json!({})))
+                .unwrap();
+        }
+        f.finish("null");
+        assert_eq!(f.terminal()["status"], "completed", "late: {late}");
+    }
+}
+
+#[test]
 fn late_tool_result_errors_keep_structured_content_as_refusal_detail() {
     for detail in [
         Some(json!({"code":"rate_limited","message":"slow down","retry_after_ms":1500})),

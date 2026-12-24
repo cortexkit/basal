@@ -983,6 +983,65 @@ fn a_program_reads_a_providers_flow_refusal_as_the_provider_sent_it() {
     }
 }
 
+/// A provider on another computer checks the run's scope as that computer
+/// knows it. Its refusal of a sent call stays plain, while a refusal to open the
+/// route here is typed as the end of the run's own scope.
+#[test]
+fn a_remote_scope_refusal_is_told_apart_from_the_end_of_the_local_scope() {
+    use crate::flow_refusal::RefusalReason::{ScopeEnded, ScopeNotLive};
+    const REMOTE: &str = "fed:00000000000000000000000000000001:aft";
+    let local = |code: &str| match code {
+        "scope_not_live" => ScopeNotLive,
+        _ => ScopeEnded,
+    };
+    for code in ["scope_ended", "scope_expired", "scope_not_live"] {
+        for at_bind in [false, true] {
+            with_daemon("linked", |transport, state| {
+                let refusal = json!({"code":code,"message":"the scope ended"});
+                {
+                    let mut daemon = state.lock().unwrap();
+                    if at_bind {
+                        daemon.bind_refusals.insert(REMOTE.into(), refusal);
+                    } else {
+                        for op in ["read", "late_results"] {
+                            daemon.tool_refusals.insert(op.into(), refusal.clone());
+                        }
+                    }
+                }
+                let flow = format!("codemode:{RUN}");
+                transport.configure_flow(
+                    &flow,
+                    Some(crate::flow_scope::RegisteredScope {
+                        selector: crate::flow_scope::FlowScope {
+                            owner: core(),
+                            scope_ref: RUN.into(),
+                            epoch: 19,
+                        },
+                        targets: [REMOTE.to_owned()].into(),
+                    }),
+                );
+                let options = RunToolOptions {
+                    identity: BindIdentity::new("opencode", "head-session"),
+                    reply_timeout: Duration::from_secs(10),
+                    preset: None,
+                    routed: true,
+                };
+                for reply in [
+                    transport.tool_for_run(&flow, REMOTE, "read", json!({}), "bk1", &options),
+                    transport.role_for_run(&flow, REMOTE, "late_results", json!({}), &options),
+                ] {
+                    let as_expected = match &reply {
+                        Err(WireError::Refused { code: sent, .. }) => !at_bind && sent == code,
+                        Err(WireError::Typed(refusal)) => at_bind && refusal.reason == local(code),
+                        _ => false,
+                    };
+                    assert!(as_expected, "{code}, at bind {at_bind}: {reply:?}");
+                }
+            });
+        }
+    }
+}
+
 /// The same refusal on a role request the run makes on its own scope, which
 /// Broca answers for the binds the program will use.
 #[test]
