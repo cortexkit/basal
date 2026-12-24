@@ -114,7 +114,8 @@ impl Runtime {
             now.saturating_sub(millis(config.payloads)),
         )?;
         let ended = crate::flow_scope::trim_ended_sessions(self.store(), now)?;
-        *next = (receipts || scopes || replies || ended).then(|| now.saturating_add(millis(interval).max(1)));
+        *next = (receipts || scopes || replies || ended)
+            .then(|| now.saturating_add(millis(interval).max(1)));
         Ok(())
     }
 
