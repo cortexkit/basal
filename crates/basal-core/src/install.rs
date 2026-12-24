@@ -2753,6 +2753,8 @@ pub fn enable_as(
 /// is cleared, so windows from before the disable cannot count towards
 /// disabling it again. Its schedule, if it has one, starts again in the same
 /// commit, first due after `now_ms`: time spent disabled is not missed.
+/// While the flow's persona is switched off, the flow stays stopped by that
+/// switch and this returns false.
 pub fn enable(
     tx: &Transaction,
     flow_id: &str,
@@ -2770,6 +2772,9 @@ pub fn enable(
             flow_id: flow_id.to_owned(),
             retirement,
         });
+    }
+    if crate::persona_off::keeps_stopped(tx, flow_id, now_ms)? {
+        return Ok(false);
     }
     Ok(resume_disabled(tx, flow_id, now_ms)?)
 }

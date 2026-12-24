@@ -52,6 +52,21 @@ fn pause_instance(tx: &Transaction, flow_id: &str, now: i64) -> Result<bool> {
     install::disable_enabled(tx, flow_id, DISABLED_BY, DISABLED_REASON, now)
 }
 
+/// While the persona is off, the end of another stop must not start the flow.
+/// The switch's own stop replaces it instead, so switching the persona on
+/// resumes the flow. Returns whether the persona is off.
+pub(crate) fn keeps_stopped(tx: &Transaction, flow_id: &str, now: i64) -> Result<bool> {
+    if !instance_is_off(tx, flow_id)? {
+        return Ok(false);
+    }
+    tx.execute(
+        "UPDATE flows SET disabled_by=?2,disabled_reason=?3,disabled_at=?4
+         WHERE flow_id=?1 AND state='disabled' AND disabled_by IS NOT ?2",
+        params![flow_id, DISABLED_BY, DISABLED_REASON, now],
+    )?;
+    Ok(true)
+}
+
 /// Reconcile an instance after saving its new version and schedule.
 pub(crate) fn reconcile_instance(tx: &Transaction, flow_id: &str, now: i64) -> Result<()> {
     if instance_is_off(tx, flow_id)? {

@@ -1971,6 +1971,10 @@ impl crate::Runtime {
                         catalog_use::request_sync(tx)?;
                     }
                     lift_move(tx, &p.flow_id, now)?;
+                    if p.package.is_some() {
+                        // The persona that names the flow may be off here.
+                        crate::persona_off::reconcile_instance(tx, &p.flow_id, now)?;
+                    }
                     report.approved.push(p.flow_id);
                 } else {
                     tx.execute(

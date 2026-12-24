@@ -371,6 +371,114 @@ fn restored_grant_reenables_only_its_own_disable() {
 }
 
 #[test]
+fn a_flow_stays_off_with_its_persona_when_another_stop_ends() {
+    const PERSONA: &str = "test.persona";
+    for by_card in [false, true] {
+        let f = Fixture::new("old-agent");
+        let package = json!({"id":"kept-off","version":1,"purpose":"restoration test",
+            "explanation":"A scheduled package used by one persona.",
+            "trigger":{"schedule":{"interval":"1h"}}});
+        f.rt.register_approved_package_fixture("return 1", &package.to_string())
+            .unwrap();
+        let id = f.rt.ensure_instance("kept-off", 1, "old-agent", 1).unwrap()["flow_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        *lock(&f.host.configured) = None;
+        f.host.configure_flow(
+            &basal_host::flow_scope::flow_route_key(&id, 1),
+            Some(RegisteredScope {
+                selector: serde_json::from_value::<FlowScope>(json!({"owner":{"kind":"reserved","module_id":"basal"},"ref":"instance-scope","epoch":1})).unwrap(),
+                targets: ["plexus".into()].into_iter().collect(),
+            }),
+        );
+        f.rt.store()
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO package_personas(package,version,persona_id,digest,source) VALUES ('kept-off',1,?1,'digest','{}')",
+                    [PERSONA],
+                )?;
+                if by_card {
+                    crate::install::disable(tx, &id, &crate::install::Actor::Runtime, "rate", 0).unwrap();
+                    crate::decisions::record_auto_disable(
+                        tx,
+                        &id,
+                        &basal_host::DecisionContext::Reenable {
+                            disabled_at_ms: 0,
+                            disabled_reason: basal_host::DisabledReason::RunLimitSaturated,
+                            limit: 1,
+                            window_ms: 60_000,
+                            saturated_windows: 1,
+                        },
+                        0,
+                    )?;
+                    tx.execute("UPDATE decision_cards SET consent_path='consent:cingulate',elicitation_id='card'", [])?;
+                } else {
+                    tx.execute(
+                        "INSERT INTO flow_grant_losses(flow_id,provider,grant_key,grant_label,echoable,run_id,version,state,next_poll_at,lost_at)
+                         VALUES (?1,'plexus','g1','Read access',1,'run',1,'polling',0,0)",
+                        [&id],
+                    )?;
+                    crate::install::disable(tx, &id, &crate::install::Actor::Core, "grant_lost", 0).unwrap();
+                }
+                Ok(())
+            })
+            .unwrap();
+        let switch = |on| {
+            f.rt.switch_persona("kept-off", PERSONA, on, "operator")
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(switch(false), (true, 0), "the flow is stopped already");
+
+        if by_card {
+            let answer = basal_host::DecisionAnswer {
+                elicitation_id: "card".into(),
+                choice: Some(crate::decisions::REENABLE.into()),
+                presence_verified: true,
+                dedup_key: None,
+                flow_id: id.clone(),
+                version: 1,
+                decision: basal_host::DecisionKind::Reenable,
+                run_id: None,
+                call_key: None,
+                grant_context: None,
+            };
+            let path = basal_host::DecisionPath::Consent("cingulate".into());
+            assert_eq!(
+                f.rt.answer_decision_on(&path, &answer).unwrap(),
+                crate::decisions::Answered::Now(crate::decisions::CardState::Applied)
+            );
+        } else {
+            f.host.yes.store(true, Ordering::SeqCst);
+            assert_eq!(f.rt.poll_lost_grants().unwrap(), 1);
+            assert_eq!(f.rt.grant_losses().unwrap()[0].state, "restored");
+        }
+        let stopped = f.rt.flow(&id).unwrap().unwrap();
+        assert_eq!(
+            (stopped.enabled, stopped.disabled_by.as_deref()),
+            (false, Some("persona-off"))
+        );
+        assert!(
+            f.rt.scheduler()
+                .unwrap()
+                .tick()
+                .unwrap()
+                .new_runs()
+                .is_empty()
+        );
+
+        assert_eq!(switch(true), (true, 1));
+        assert!(f.rt.flow(&id).unwrap().unwrap().enabled);
+        f.rt.config.clock.set(3_600_000);
+        assert_eq!(
+            f.rt.scheduler().unwrap().tick().unwrap().new_runs().len(),
+            1
+        );
+    }
+}
+
+#[test]
 fn keeping_disabled_stops_polling_until_explicit_owner_enable() {
     let f = Fixture::new("old-agent");
     f.lose("run", absence(json!("g1.opaque")), json!({}));
