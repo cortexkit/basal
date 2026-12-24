@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::future::poll_fn;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
 
@@ -49,6 +49,8 @@ pub struct OverviewChanges {
     pub(crate) scope: ChangeBell,
     /// Rings for the sender of catalog uses (`catalog_use.rs`).
     pub(crate) catalog_use: ChangeBell,
+    /// Moves with every write to `APPROVAL_TABLES`, committed or not.
+    approvals: Arc<AtomicU64>,
 }
 
 #[derive(Default)]
@@ -73,9 +75,14 @@ impl OverviewChanges {
         let outbox_dirty = self.outbox_dirty.clone();
         let scope = self.scope.dirty_flag();
         let catalog_use = self.catalog_use.dirty_flag();
+        let approvals = self.approvals.clone();
         connection.update_hook(Some(move |action, database: &str, table: &str, _| {
             if database == "main" {
-                if APPROVAL_TABLES.contains(&table) || table == "revoked_install_ids" {
+                let approval = APPROVAL_TABLES.contains(&table);
+                if approval {
+                    approvals.fetch_add(1, Ordering::Relaxed);
+                }
+                if approval || table == "revoked_install_ids" {
                     scope.store(true, Ordering::Relaxed);
                 }
                 // A sent call is deleted; only a new one is work. The hook
@@ -125,6 +132,18 @@ impl OverviewChanges {
 
     pub(crate) fn take_outbox_dirty(&self) -> bool {
         self.outbox_dirty.swap(false, Ordering::Relaxed)
+    }
+
+    /// Changes whenever `APPROVAL_TABLES` may have changed. Read it on the
+    /// store's connection, so that no writer can move it meanwhile.
+    pub(crate) fn approvals_revision(&self) -> u64 {
+        self.approvals.load(Ordering::Relaxed)
+    }
+
+    /// A transaction that is rolled back takes its rows back without calling
+    /// the hook. What was read inside it must not stay valid.
+    pub(crate) fn approvals_rolled_back(&self) {
+        self.approvals.fetch_add(1, Ordering::Relaxed);
     }
 
     /// The access publisher's bell.

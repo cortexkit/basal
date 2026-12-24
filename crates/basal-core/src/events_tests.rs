@@ -9,7 +9,7 @@ use basal_proto::{CallKind, Settlement};
 use serde_json::json;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -278,6 +278,124 @@ fn events_do_not_look_up_removed_flows() {
     f.approve("here");
     assert_eq!(f.rt.admit_events(&[notice(2)]).unwrap().admitted, 1);
     assert_eq!(parses(), 1);
+}
+
+#[test]
+fn notices_nobody_waits_for_look_up_no_flow() {
+    let f = Fixture::new(1_000);
+    for n in 0..20 {
+        f.approve(&format!("flow-{n:02}"));
+    }
+    let rang = Arc::new(AtomicU64::new(0));
+    f.rt.on_work(Arc::new({
+        let rang = rang.clone();
+        move || {
+            rang.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    let counts = || f.rt.store().event_subscriptions.reads_and_offers();
+    let reads = || f.rt.store().burst_reads_for_test().0;
+    let unwanted = |n: u64| {
+        let mut notice = notice(n);
+        notice.subject = "ck.account.event.subc.activity.v1".into();
+        notice
+    };
+    let before = reads();
+    for n in 0..100 {
+        assert_eq!(
+            f.rt.admit_events(&[unwanted(n)]).unwrap(),
+            Report::default()
+        );
+    }
+    assert_eq!(
+        counts(),
+        (1, 0),
+        "one read of the approvals for all of them"
+    );
+    assert_eq!(reads(), before + 100, "each batch looks for admitted runs");
+    assert_eq!(
+        rang.load(Ordering::SeqCst),
+        0,
+        "the engine has nothing to do"
+    );
+
+    // A version nobody declared, and a notice for one reader.
+    let mut newer = notice(1);
+    newer.subject = "ck.account.event.plexus.github_pr_changed.v2".into();
+    let mut addressed = notice(2);
+    addressed.subject.push_str(".basal");
+    f.rt.admit_events(&[newer, addressed]).unwrap();
+    assert_eq!(counts(), (1, 0));
+
+    let report = f.rt.admit_events(&[unwanted(1), notice(1)]).unwrap();
+    assert_eq!((report.matched, report.admitted), (20, 20));
+    assert_eq!(counts(), (1, 20));
+}
+
+/// Every way a flow starts or stops waiting for an event is seen by the next
+/// notice.
+#[test]
+fn the_subscriber_index_follows_every_approval_change() {
+    let f = Fixture::new(1_000);
+    let next = AtomicU64::new(0);
+    let matched = || {
+        let n = next.fetch_add(1, Ordering::SeqCst);
+        f.rt.admit_events(&[notice(n)]).unwrap().matched
+    };
+    assert_eq!(matched(), 0);
+    f.approve("flow");
+    assert_eq!(matched(), 1);
+    f.rt.disable_flow("flow", &install::Actor::Operator("operator".into()), "test")
+        .unwrap();
+    assert_eq!(matched(), 0);
+    f.rt.enable_flow("flow").unwrap();
+    assert_eq!(matched(), 1);
+
+    let store = f.rt.store();
+    // A transaction reads its own changes. Once it is rolled back, what it
+    // read must be forgotten.
+    let rolled_back: crate::Result<()> = store.write(|tx| {
+        tx.execute("UPDATE flows SET removed=1 WHERE flow_id='flow'", [])?;
+        let seen = store.event_subscriptions.subscribers(store, tx)?;
+        assert!(seen.of(&notice(0)).is_empty());
+        Err(CoreError::Invalid("rolled back".into()))
+    });
+    assert!(rolled_back.is_err());
+    assert_eq!(matched(), 1);
+    for (sql, expected) in [
+        ("UPDATE installs SET state='superseded'", 0),
+        ("UPDATE installs SET state='approved'", 1),
+        ("UPDATE flows SET removed=1", 0),
+    ] {
+        store
+            .write(|tx| {
+                tx.execute(sql, [])?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(matched(), expected, "{sql}");
+    }
+}
+
+/// A flow whose parameters can't be read records each event, also those it
+/// doesn't declare, because nothing can tell what it waits for.
+#[test]
+fn an_unreadable_flow_still_records_every_event() {
+    let f = Fixture::new(60);
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&f.request("watch").manifest).unwrap();
+    manifest["params"] = json!({"repo":{"type":"string","max_bytes":4096}});
+    manifest["template"] = json!({"max_per_agent":10,"max_lifetime":"1d"});
+    manifest["trigger"]["events"][0]["match"] = json!({"repo":"$params.repo"});
+    template_without_values(&f, manifest, json!({"repo":"owner/repo"}));
+    f.approve("flow");
+    let mut unwanted = notice(1);
+    unwanted.subject = "ck.account.event.subc.activity.v1".into();
+    assert_eq!(
+        f.rt.admit_events(&[unwanted, notice(2)]).unwrap().admitted,
+        1
+    );
+    assert_eq!(corrupt_audits(&f), 2);
 }
 
 /// Instantiate a registered template for an agent, then delete its stored

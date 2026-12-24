@@ -455,44 +455,17 @@ impl Runtime {
         module: &str,
         name: &str,
     ) -> Result<bool> {
-        let flows: Vec<String> = conn
-            .prepare_cached(
-                "SELECT flow_id FROM flows WHERE state='enabled' AND removed=0 ORDER BY flow_id",
-            )?
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        for flow in flows {
-            // Like admission, one flow whose approval or manifest cannot be
-            // read is skipped instead of failing the lookup. Otherwise every
-            // unsubscribed inline event would look relevant and warn.
-            let manifest = install::approved(conn, &flow).and_then(|approved| {
-                approved
-                    .map(|approved| {
-                        event_manifest(conn, &self.store().event_manifests, &approved, &flow)
-                    })
-                    .transpose()
-            });
-            let manifest = match manifest {
-                Ok(manifest) => manifest.flatten(),
-                Err(error @ (CoreError::Corrupt(_) | CoreError::Invalid(_))) => {
-                    if self.store().event_subscriptions.first_skip(&flow) {
-                        tracing::warn!(target: "events", flow_id = %flow, %error, "skipping flow whose event subscriptions cannot be read");
-                    }
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            let Some(manifest) = manifest else {
-                continue;
-            };
-            if manifest
-                .trigger
-                .events
-                .iter()
-                .flatten()
-                .any(|event| event.module == module && event.name == name)
-            {
-                return Ok(true);
+        let store = self.store();
+        let subscribers = store.event_subscriptions.subscribers(store, conn)?;
+        if subscribers.has(module, name) {
+            return Ok(true);
+        }
+        // Like admission, one flow whose approval or manifest cannot be read
+        // is skipped instead of failing the lookup. Otherwise every
+        // unsubscribed inline event would look relevant and warn.
+        for (flow, error) in &subscribers.unreadable {
+            if store.event_subscriptions.first_skip(flow) {
+                tracing::warn!(target: "events", flow_id = %flow, %error, "skipping flow whose event subscriptions cannot be read");
             }
         }
         Ok(false)

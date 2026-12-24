@@ -448,6 +448,7 @@ impl Store {
                     hook();
                 }
             }
+            let approvals = self.overview_changes.approvals_revision();
             let result = f(tx);
             let dirty = self.overview_changes.take_dirty();
             let outbox_dirty = self.overview_changes.take_outbox_dirty();
@@ -456,6 +457,9 @@ impl Store {
             match result {
                 Ok(v) => Ok((v, dirty, outbox_dirty, scope_dirty, use_dirty)),
                 Err(e) => {
+                    if self.overview_changes.approvals_revision() != approvals {
+                        self.overview_changes.approvals_rolled_back();
+                    }
                     // `with_conn_fenced` rolls the transaction back when the
                     // closure returns an SQLite error, so save the closure's
                     // own error, return a placeholder SQLite error to trigger
@@ -469,7 +473,11 @@ impl Store {
         if let Some(e) = failure {
             return Err(e);
         }
-        let (value, dirty, outbox_dirty, scope_dirty, use_dirty) = out.map_err(backend)?;
+        let (value, dirty, outbox_dirty, scope_dirty, use_dirty) = out.map_err(|error| {
+            // The commit itself failed.
+            self.overview_changes.approvals_rolled_back();
+            backend(error)
+        })?;
         // A cut that landed while the transaction ran happened "after" the
         // commit: the caller must not act on it, exactly as a process that
         // died right after committing would not.

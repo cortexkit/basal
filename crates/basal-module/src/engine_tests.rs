@@ -628,6 +628,69 @@ fn a_late_unknown_dispatch_wakes_the_sleeping_engine() {
     cleanup(engine, path);
 }
 
+#[test]
+fn a_reply_to_a_running_activation_does_not_wake_the_engine() {
+    use basal_core::{Boundary, Step};
+    use basal_testkit::harness::FnHooks;
+
+    let wake = Arc::new(std::sync::OnceLock::<Arc<Wake>>::new());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let hooks = Arc::new(FnHooks({
+        let (wake, seen) = (wake.clone(), seen.clone());
+        move |_: &str, boundary: &Boundary| {
+            // The script makes each call only after it got the last reply.
+            if let Boundary::DriverDispatched { position } = boundary {
+                let rings = wake.get().unwrap().snapshot().0;
+                seen.lock().unwrap().push((*position, rings));
+            }
+            Step::Continue
+        }
+    }));
+    let pool = PoolConfig::new(basal_testkit::channel::worker_binary(), WorkerLaunch::Plain);
+    let spawner = Arc::new(crate::pool::ProcessSpawner::new(&pool));
+    let (engine, path) = engine_with_host(
+        pool,
+        spawner,
+        EngineConfig::default(),
+        Arc::new(MockHost::new()),
+        hooks,
+        Config {
+            clock: basal_core::Clock::manual(0),
+            install_gate: basal_core::InstallGate::Off,
+            ..Config::default()
+        },
+    );
+    assert!(wake.set(engine.inner.wake.clone()).is_ok());
+    let rt = &engine.inner.rt;
+    let mut install = request("three-calls");
+    install.script = "for (let i = 0; i < 3; i++) await ops.call('mock','post',{i});".into();
+    let mut manifest: serde_json::Value = serde_json::from_str(&install.manifest).unwrap();
+    manifest["ops"] = serde_json::json!([{"module":"mock","op":"post"}]);
+    install.manifest = manifest.to_string();
+    let installed = rt.install(&install).unwrap();
+    rt.approve("three-calls", 1, &installed.code_hash, "operator")
+        .unwrap();
+    let run = rt
+        .admit_trigger("three-calls", "event", basal_proto::JsonText::null())
+        .unwrap()
+        .run_id()
+        .unwrap()
+        .to_owned();
+    engine.pass().unwrap();
+    engine.wait_quiet();
+    assert_eq!(rt.run(&run).unwrap().state, basal_core::RunState::Succeeded);
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(
+        seen.iter().map(|(at, _)| *at).collect::<Vec<_>>(),
+        [0, 1, 2]
+    );
+    assert!(
+        seen.iter().all(|(_, rings)| *rings == seen[0].1),
+        "the run goes on by itself: {seen:?}"
+    );
+    cleanup(engine, path);
+}
+
 /// The daemon as the access publisher sees it.
 struct Authority {
     refuses: bool,

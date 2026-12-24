@@ -1048,7 +1048,9 @@ impl run_driver::Services for Services {
             if let Some(request) = request {
                 rt.shared.host.dispatch_committed(&request);
             }
-            rt.shared.signal.bump();
+            // The engine isn't woken here. While the activation runs, its own
+            // driver takes the reply; once it has ended, the dispatch thread
+            // calls `wake_after_dispatch`.
         }
     }
     fn refusal_committed(&self, live: &LiveRun, position: u64) {
