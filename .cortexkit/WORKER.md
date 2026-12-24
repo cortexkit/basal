@@ -5,6 +5,7 @@ Standing rules for workers. Follow them without asking. Ask only about what the 
 ## Building and testing
 
 - Never compile, test or format Rust on the Mac. Use `runon: "linux"` (`linux,4c` for a build that needs it) for every cargo command, and `runon: "windows"` for Windows-only code.
+- The build servers are shared by every CortexKit project and are the scarcest thing we have. Ask for `linux,4c,8gb` unless a build has failed for lack of memory. Run `cargo check -p <package>` first when you expect errors. Run each filtered test once: no repeat of a green run, and no second run of a red one without a change. Use your checkout's own target folder. Stop a build with bash_kill when you no longer need its result.
 - Run only filtered tests: the tests for the files and behaviour you changed, by name or module filter (`cargo test -p <pkg> --test <file> <filter>`). Never run a whole package suite, the workspace, or `script/gate.sh`; the supervising agent runs the full suites once in its push gate. A filtered run longer than about 15 minutes means the filter is too broad.
 - A failure that looks unrelated to your change: rerun that one test by name on the base commit, never the suite.
 - macOS-only tests (Seatbelt, process attribution) can't run inside a worker shell, because macOS refuses a nested sandbox. When the change touches macOS code, run the affected tests by name on a fresh macOS machine with `runon: "macos"`. Otherwise leave them to CI and say so.
