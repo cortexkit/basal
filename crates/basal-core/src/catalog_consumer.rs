@@ -652,6 +652,8 @@ impl Runtime {
                         tx, &root.package, now, &self.config().schedule,
                     )?;
                 }
+                // Instances that moved here may wait for exactly this version.
+                crate::agent_move::recheck(tx, None, Some(&root.package), now)?;
             }
             // With no flows in either the new or previous install set, nothing
             // needs an acknowledgement. Still advance the local sequence so an

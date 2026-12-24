@@ -110,15 +110,22 @@ fn snapshot(
         Some(manifest) => manifest.fire_is_due(),
         None => {
             // Revocation clears run approval but not the materialized version.
-            let text: String = c.query_row(
-                "SELECT manifest FROM package_versions WHERE package=?1 AND version=?2
-                 UNION ALL SELECT manifest FROM catalog_installs WHERE package=?1 AND version=?2",
-                params![package, version],
-                |r| r.get(0),
-            )?;
-            crate::manifest::Manifest::parse_stored(&text)
-                .map_err(|e| crate::CoreError::Corrupt(e.to_string()))?
-                .fire_is_due()
+            let text: Option<String> = c
+                .query_row(
+                    "SELECT manifest FROM package_versions WHERE package=?1 AND version=?2
+                     UNION ALL SELECT manifest FROM catalog_installs WHERE package=?1 AND version=?2",
+                    params![package, version],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match text {
+                Some(text) => crate::manifest::Manifest::parse_stored(&text)
+                    .map_err(|e| crate::CoreError::Corrupt(e.to_string()))?
+                    .fire_is_due(),
+                // An instance that moved here can wait for a template this
+                // computer never got. It must still be listed, end and expire.
+                None => false,
+            }
         }
     };
     Ok(

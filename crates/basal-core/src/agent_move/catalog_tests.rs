@@ -719,3 +719,230 @@ fn ending_a_hold_does_not_refile_a_declined_update_but_reserves_a_missed_one() {
         1
     );
 }
+
+const REMINDER: &str = "moving-reminder";
+const NOW: i64 = 1_800_000_000_000;
+const DUE: &str = "2027-01-15T09:00:00Z";
+const DUE_MS: i64 = NOW + 3_600_000;
+
+fn clocked() -> TestRuntime {
+    let mut f = runtime();
+    std::sync::Arc::make_mut(&mut f.rt.config).clock = crate::Clock::manual(NOW);
+    f
+}
+
+/// Installs one version of a one-shot reminder template from the catalog.
+fn install_reminder(rt: &Runtime, version: u32) {
+    let prepared = rt
+        .prepare_catalog_root(Root {
+            item_id: "@example/moving-reminder".into(),
+            incarnation: "fixture".into(),
+            catalog_semver: format!("{version}.0.0"),
+            archive_sha256: "00".repeat(32),
+            package: REMINDER.into(),
+            version,
+            script: format!("return {version};"),
+            manifest: json!({
+                "id":REMINDER,"version":version,"purpose":"Remind once.",
+                "explanation":"Runs once at the requested time.","changes":"Another version.",
+                "trigger":{"schedule":{"at":"$params.at"}},
+                "params":{"at":{"type":"timestamp","max_ahead":"365d"}},
+                "template":{"max_per_agent":10,"max_lifetime":"30d"}
+            })
+            .to_string(),
+        })
+        .unwrap();
+    let committed = rt.catalog_progress().unwrap().committed;
+    assert!(matches!(
+        rt.commit_catalog_generation(
+            committed,
+            &format!("reminder-{version}-{committed}"),
+            &[prepared],
+            &[]
+        )
+        .unwrap(),
+        Commit::Applied { .. }
+    ));
+}
+
+fn remind(rt: &Runtime, version: u32) -> Value {
+    rt.instantiate(REMINDER, version, AGENT, &json!({"at":DUE}), "1d")
+        .unwrap()
+}
+
+/// A reminder set on one computer, cut for its move to another.
+fn moving_reminder() -> (TestRuntime, String, Staged) {
+    let source = clocked();
+    install_reminder(&source.rt, 1);
+    let id = remind(&source.rt, 1)["flow_id"].as_str().unwrap().into();
+    let staged = cut(&source.rt, CUT);
+    (source, id, staged)
+}
+
+/// The flow's enable state and its schedule's state, after the check the
+/// engine makes of the moved flows that are due for one.
+fn settled(rt: &Runtime) -> String {
+    rt.check_due_moved_flows().unwrap();
+    text(
+        rt,
+        "SELECT f.state||':'||COALESCE(f.disabled_reason,'-')||':'||s.state
+         FROM flows f JOIN schedules s USING(flow_id)",
+    )
+    .remove(0)
+}
+
+const HELD: &str = "disabled:moved_pending_approval:disabled";
+const LIVE: &str = "enabled:-:active";
+
+fn runs_at(rt: &Runtime, now: i64) -> usize {
+    rt.config().clock.set(now);
+    let runs = rt.scheduler().unwrap().tick().unwrap().new_runs().len();
+    assert_eq!(count(rt, "SELECT count(*) FROM schedule_dropped"), 0);
+    runs
+}
+
+#[test]
+fn a_catalog_reminder_runs_after_its_move_when_the_template_is_already_installed() {
+    let (_source, id, staged) = moving_reminder();
+    // A sender of an earlier build names no code hash for a catalog template.
+    let mut unnamed = staged.clone();
+    for record in &mut unnamed.records {
+        if record["kind"] == "flow" {
+            assert!(
+                record["package_code_hash"].is_string(),
+                "the sender names the catalog template's code"
+            );
+            record.insert("package_code_hash".into(), Value::Null);
+        }
+    }
+    for staged in [staged, unnamed] {
+        let destination = clocked();
+        let rt = &destination.rt;
+        install_reminder(rt, 1);
+        receive(rt, &staged);
+        assert_eq!(settled(rt), LIVE);
+        assert_eq!(count(rt, "SELECT count(*) FROM agent_move_pending"), 0);
+        assert_eq!(count(rt, "SELECT use_dirty FROM catalog_generation"), 1);
+        assert_eq!(text(rt, "SELECT flow_id FROM flows"), [id.as_str()]);
+        assert_eq!(runs_at(rt, DUE_MS - 1), 0);
+        assert_eq!(runs_at(rt, DUE_MS), 1);
+        assert_eq!(runs_at(rt, DUE_MS + 1), 0);
+    }
+}
+
+#[test]
+fn a_moved_catalog_reminder_waits_for_its_template_and_then_catches_up_once() {
+    let (_source, id, staged) = moving_reminder();
+    let destination = clocked();
+    let rt = &destination.rt;
+    receive(rt, &staged);
+    assert_eq!(settled(rt), HELD);
+    // Its time passes before the template arrives.
+    assert_eq!(runs_at(rt, DUE_MS + 60_000), 0);
+    install_reminder(rt, 1);
+    assert_eq!(settled(rt), LIVE);
+    assert!(
+        rt.store()
+            .read(|conn| crate::packages::approved(conn, &id))
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(runs_at(rt, DUE_MS + 120_000), 1);
+    assert_eq!(runs_at(rt, DUE_MS + 180_000), 0);
+}
+
+#[test]
+fn a_moved_catalog_reminder_stays_on_its_own_version_until_it_is_set_again() {
+    let (_source, id, staged) = moving_reminder();
+    let destination = clocked();
+    let rt = &destination.rt;
+    install_reminder(rt, 2);
+    receive(rt, &staged);
+    assert_eq!(settled(rt), HELD);
+    install_reminder(rt, 3);
+    assert_eq!(
+        settled(rt),
+        HELD,
+        "no newer version replaces the one it waits for"
+    );
+    let again = remind(rt, 3);
+    assert_eq!(
+        (&again["flow_id"], &again["new"]),
+        (&json!(id), &json!(false))
+    );
+    assert_eq!(settled(rt), LIVE);
+    assert_eq!(runs_at(rt, DUE_MS), 1);
+
+    // The exact version counts even when a newer one has replaced it here.
+    let destination = clocked();
+    let rt = &destination.rt;
+    install_reminder(rt, 1);
+    install_reminder(rt, 2);
+    receive(rt, &staged);
+    assert_eq!(settled(rt), LIVE);
+    assert_eq!(runs_at(rt, DUE_MS), 1);
+}
+
+#[test]
+fn an_ended_catalog_reminder_neither_waits_nor_comes_back_after_a_move() {
+    let source = clocked();
+    install_reminder(&source.rt, 1);
+    let id = remind(&source.rt, 1)["flow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    source.rt.end_instance(&id).unwrap();
+    let staged = cut(&source.rt, CUT);
+    let destination = clocked();
+    let rt = &destination.rt;
+    receive(rt, &staged);
+    assert_eq!(count(rt, "SELECT count(*) FROM agent_move_pending"), 0);
+    install_reminder(rt, 1);
+    assert_eq!(runs_at(rt, DUE_MS), 0);
+
+    // Ending it while it waits here has the same result.
+    let (_source, id, staged) = moving_reminder();
+    let destination = clocked();
+    let rt = &destination.rt;
+    receive(rt, &staged);
+    assert_eq!(settled(rt), HELD);
+    let live = rt.live_instances().unwrap();
+    assert_eq!(live["instances"][0]["flow_id"], id.as_str());
+    rt.end_instance(&id).unwrap();
+    install_reminder(rt, 1);
+    settled(rt);
+    assert_eq!(text(rt, "SELECT state FROM schedules"), ["disabled"]);
+    assert_eq!(runs_at(rt, DUE_MS), 0);
+}
+
+#[test]
+fn a_moved_catalog_reminder_expires_even_if_its_template_never_arrives() {
+    let (_source, _, staged) = moving_reminder();
+    let destination = clocked();
+    let rt = &destination.rt;
+    receive(rt, &staged);
+    assert_eq!(runs_at(rt, NOW + 25 * 3_600_000), 0);
+    assert_eq!(
+        text(rt, "SELECT event_name FROM template_event_outbox"),
+        ["flow_instance_expired"]
+    );
+    install_reminder(rt, 1);
+    settled(rt);
+    assert_eq!(runs_at(rt, NOW + 26 * 3_600_000), 0);
+}
+
+#[test]
+fn a_moved_catalog_reminder_whose_code_differs_here_keeps_waiting() {
+    let (_source, _, mut staged) = moving_reminder();
+    for record in &mut staged.records {
+        if record["kind"] == "flow" {
+            record.insert("package_code_hash".into(), json!("ab".repeat(32)));
+        }
+    }
+    let destination = clocked();
+    let rt = &destination.rt;
+    install_reminder(rt, 1);
+    receive(rt, &staged);
+    assert_eq!(settled(rt), HELD);
+    assert_eq!(runs_at(rt, DUE_MS), 0);
+}

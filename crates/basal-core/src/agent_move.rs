@@ -17,7 +17,8 @@
 //!   staging and writes nothing here. `activate` writes it in one
 //!   transaction ([`activate`]), disabled with `disabled_by = 'move'` where
 //!   the flow was approved on the source; each such flow waits in
-//!   `agent_move_pending` until the same code is approved locally, and is
+//!   `agent_move_pending` until the same code is approved locally (for a
+//!   catalog template, until the catalog has installed it here), and is
 //!   then put back in the source's own enable state ([`lift_move`]). An
 //!   instance also stops waiting when it is ensured or instantiated again
 //!   here at any version this computer approved ([`lift_reissued`]), because
@@ -49,6 +50,11 @@ const MOVED_PREFIX: &str = "moved:";
 /// without carrying it: the flow is gone, but not because the agent moved
 /// away.
 pub const REPLACED: &str = "moved:replaced";
+
+/// What `agent_move_pending.code_hash` holds for a template instance whose
+/// sender named no code hash. Earlier builds sent none for a template from the
+/// catalog, because they looked only among registered packages.
+const UNKNOWN_HASH: [u8; 32] = [0; 32];
 
 /// A SQL condition on `flow_id`: the flow's agent holds no freeze or
 /// tombstone.
@@ -866,7 +872,9 @@ fn write_flow_frames(
     )?;
     let package_hash: Option<Vec<u8>> = conn
             .query_row(
-                "SELECT p.code_hash FROM flows f JOIN package_versions p ON p.package=f.package AND p.version=f.approved_version WHERE f.flow_id=?1",
+                "SELECT p.code_hash FROM flows f JOIN package_versions p ON p.package=f.package AND p.version=f.approved_version WHERE f.flow_id=?1
+                 UNION ALL
+                 SELECT i.code_hash FROM flows f JOIN catalog_installs i ON i.package=f.package AND i.version=f.approved_version WHERE f.flow_id=?1",
                 [id],
                 |r| r.get(0),
             )
@@ -928,7 +936,9 @@ fn write_flow_frames(
     let package_hash = match (&waiting, flow["package"].is_string()) {
         // The code the instance waits to see approved, whether or not
         // this computer has its template yet.
-        (Some((_, _, waited)), true) => Some(waited.clone()),
+        (Some((_, _, waited)), true) => {
+            Some(waited.clone()).filter(|hash| hash.as_slice() != UNKNOWN_HASH.as_slice())
+        }
         _ => package_hash,
     };
     flow.insert(
@@ -1348,6 +1358,15 @@ fn write_staged(
             Err(error) => return Ok(Err(sql_error(error))),
         }
     }
+    let instance_ends: BTreeMap<&str, i64> = staged
+        .of_kind("instance")
+        .filter_map(|instance| {
+            Some((
+                instance["flow_id"].as_str()?,
+                instance["expires_at"].as_i64()?,
+            ))
+        })
+        .collect();
     for flow in staged.of_kind("flow") {
         let id = flow["flow_id"].as_str().unwrap_or_default();
         let source_state = json!({
@@ -1358,12 +1377,22 @@ fn write_staged(
         });
         let approved = flow["approved_version"].as_i64();
         let package = flow["package"].as_str();
+        let instance_ends_at = instance_ends.get(id).copied();
         // The version and hash the source approved must be approved locally
-        // before the flow runs here.
+        // before the flow runs here. A template instance that already ended
+        // has nothing left to run, so it waits for nothing.
         let waits: Option<(i64, String)> = match (approved, package) {
+            (Some(_), Some(_))
+                if instance_ends_at
+                    .is_some_and(|at| at <= now_ms || flow["removed"].as_i64() == Some(1)) =>
+            {
+                None
+            }
             (Some(v), Some(_)) => flow["package_code_hash"]
                 .as_str()
-                .map(|h| (v, h.to_owned())),
+                .map(str::to_owned)
+                .or_else(|| instance_ends_at.map(|_| stream::hex(&UNKNOWN_HASH)))
+                .map(|h| (v, h)),
             (Some(v), None) => flow["versions"]
                 .as_array()
                 .into_iter()
@@ -1705,6 +1734,32 @@ pub fn pending(conn: &Connection, flow_id: Option<&str>) -> Result<Vec<Pending>>
         .collect()
 }
 
+/// Whether this computer's catalog serves the exact template version that a
+/// moved instance waits for. As for an instance created here, the version may
+/// have been replaced by a newer one, while some version is still installed.
+fn catalog_version_serves(
+    conn: &Connection,
+    flow_id: &str,
+    version: u32,
+    code_hash: &[u8; 32],
+) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM flows f JOIN template_instances t USING(flow_id)
+           JOIN catalog_installs i ON i.package=f.package AND i.version=f.approved_version
+           WHERE f.flow_id=?1 AND f.approved_version=?2 AND (?4 OR i.code_hash=?3)
+             AND i.revoked_at IS NULL AND json_type(i.manifest,'$.params')='object'
+             AND EXISTS(SELECT 1 FROM catalog_installs active WHERE active.package=i.package AND active.installed=1)
+             AND NOT EXISTS(SELECT 1 FROM instance_revocations r WHERE r.flow_id=f.flow_id AND r.version=i.version))",
+        params![
+            flow_id,
+            version,
+            code_hash.as_slice(),
+            *code_hash == UNKNOWN_HASH
+        ],
+        |r| r.get(0),
+    )?)
+}
+
 /// Makes pending moved flows due for a check now: all of them (`None`), one
 /// flow, or every instance of one template or package.
 pub fn recheck(
@@ -1760,8 +1815,10 @@ pub fn lift_move(tx: &Transaction, flow_id: &str, now_ms: i64) -> Result<bool> {
             "UPDATE flows SET state='enabled',disabled_by=NULL,disabled_reason=NULL,disabled_at=NULL WHERE flow_id=?1",
             [flow_id],
         )?;
+        // An instance that ended while it waited keeps its schedule stopped.
         tx.execute(
-            "UPDATE schedules SET state='active',updated_at=?2 WHERE flow_id=?1",
+            "UPDATE schedules SET state='active',updated_at=?2 WHERE flow_id=?1
+               AND NOT EXISTS(SELECT 1 FROM flows WHERE flow_id=?1 AND removed=1)",
             params![flow_id, now_ms],
         )?;
     } else {
@@ -1883,7 +1940,11 @@ impl crate::Runtime {
                 // ensure or instantiate here. Those calls now end the wait
                 // themselves, but earlier builds left such rows waiting for a
                 // version the instance no longer runs.
+                // A template from the catalog is approved by its installation.
+                let from_catalog = p.package.is_some()
+                    && catalog_version_serves(tx, &p.flow_id, p.version, &p.code_hash)?;
                 let (version, approved) = match &p.package {
+                    Some(_) if from_catalog => (p.version, true),
                     Some(package) => tx.query_row(
                         "SELECT f.approved_version,EXISTS(SELECT 1 FROM package_approvals a JOIN package_versions v USING(package,version)
                            WHERE a.package=?1 AND a.version=f.approved_version AND a.state='approved'
@@ -1904,6 +1965,10 @@ impl crate::Runtime {
                 if approved {
                     if p.package.is_some() {
                         crate::packages::materialize_version(tx, &p.flow_id, version, now)?;
+                    }
+                    if from_catalog {
+                        // The catalog's use index counts the instance here now.
+                        catalog_use::request_sync(tx)?;
                     }
                     lift_move(tx, &p.flow_id, now)?;
                     report.approved.push(p.flow_id);
