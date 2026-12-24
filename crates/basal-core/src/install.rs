@@ -2390,6 +2390,9 @@ pub fn disable(
             return Ok(false);
         }
     }
+    if matches!(actor, Actor::Operator(_)) {
+        crate::decisions::close_stale_reenable(tx, flow_id, now_ms)?;
+    }
     Ok(true)
 }
 
@@ -2904,6 +2907,7 @@ pub(crate) fn resume_disabled(tx: &Transaction, flow_id: &str, now_ms: i64) -> R
     let changed = restore_enable_flag(tx, flow_id)?;
     if changed {
         crate::grant_loss::clear(tx, flow_id, now_ms)?;
+        crate::decisions::close_stale_reenable(tx, flow_id, now_ms)?;
         tx.execute(
             "UPDATE rate_windows SET saturated = 0 WHERE flow_id = ?1",
             [flow_id],

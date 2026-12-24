@@ -986,6 +986,9 @@ Basal enqueues `failing` once when that streak reaches three, then `recovered`
 on the first succeeded run after that alert was enqueued. Recovery re-arms the
 latch; successes before three produce no notice. The independent rate breaker
 enqueues `auto_disabled` and still raises its operator re-enable decision card.
+When the flow is enabled another way, uninstalled, or paused by the operator,
+basal closes that card as `stale` and withdraws it. The owner's own pause doesn't
+replace an automatic stop, so the card then stays open.
 The run finish (or rate disable), episode latch and notice enqueue commit in
 one transaction. Episodes use a persistent, per-flow increasing integer;
 auto-disable gets its own episode without clearing an outstanding failing latch.
