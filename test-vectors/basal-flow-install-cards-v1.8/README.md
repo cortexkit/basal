@@ -22,14 +22,15 @@ Built-in-bearing captures superseded by v1.8 in `basal-flow-install-cards-v1`,
 `basal-flow-install-cards-v1.1`, `flow-install-card-v1`, and `catalog-card-v1`
 are checksum-only and remain unchanged.
 
-Regenerate from the repository root in this order, because the direct-install
-test writes the shared checksum file after reading the two catalog captures:
+These files are pinned under the `basal-flow-install-cards-v1.8` tag and are
+never rewritten. Check them from the repository root with:
 
 ```sh
-BASAL_WRITE_VECTORS=1 RUST_TEST_THREADS=1 cargo test --locked -p basal-module --test packages catalog_card::vectors::catalog_card_vectors_match_real_dispatch_and_sha256sums -- --exact
-BASAL_WRITE_VECTORS=1 cargo test --locked -p basal-module --test install_card_vectors filed_install_requests_show_built_in_grants -- --exact
+cargo test --locked -p basal-module --test install_card_vectors filed_install_requests_show_built_in_grants -- --exact
 ```
 
-Run the same commands without `BASAL_WRITE_VECTORS` to check every JSON file
-byte for byte and verify `SHA256SUMS`. The checksum file covers all seven JSON
+The first five files predate `author.agent_id` and still carry
+`flow_install.token_usage`, which current cards omit, so the test compares them
+with those members removed. The two `catalog-preview` files are checksum-only.
+`SHA256SUMS` is checked against the unchanged files, which cover all seven JSON
 files, each pretty-printed with a final newline.

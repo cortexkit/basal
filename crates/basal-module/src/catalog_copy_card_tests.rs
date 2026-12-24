@@ -2209,10 +2209,16 @@ fn catalog_copy_records_real_first_use_card_and_runs_catalog_bytes() {
             .unwrap()
             .contains(&json!({"label":"Runs as","value":"Catalog Alfonso"}))
     );
-    vector(
-        "first-use-card-request.json",
-        &json!({"request":{"method":"consent.request","params":request}}),
-    );
+    // `catalog-flows-v1` is pinned under its Git tag, so its capture keeps its
+    // original bytes; compare today's filing with it without `token_usage`.
+    vector_checksum("catalog-flows-v1", "first-use-card-request.json");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/catalog-flows-v1/first-use-card-request.json");
+    let pinned: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let current = json!({"request":{"method":"consent.request","params":request}});
+    let (pinned, current) =
+        super::pinned_cards::without_token_usage(pinned, current, "/request/params/flow_install");
+    assert_eq!(pinned, current, "first-use-card-request.json");
     assert_eq!(count(&f.module, "flows"), 0);
     let answer = peer.answer(1, Some("approve"));
     consent.poll_once().unwrap();

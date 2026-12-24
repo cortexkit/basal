@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 pub mod attribution;
+pub mod pinned_cards;
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};

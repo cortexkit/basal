@@ -1336,6 +1336,78 @@ fn card_stored_without_the_agent_id_is_sent_again_unchanged_after_restart() {
     assert_eq!(rig.wire.calls("consent.request").len(), 2);
 }
 
+/// Approvals treats a request with other content as a new card that replaces
+/// the open one, so an open card filed when Basal still sent `token_usage` and
+/// stored `token_cap` and `token_window` in the card's fields must go out again
+/// with exactly the request it was filed with, even when the agent retries
+/// from another scope.
+#[test]
+fn card_stored_with_token_members_is_sent_again_unchanged_after_restart() {
+    let mut rig = Rig::with_install(true);
+    let manifest = json!({"id":"queue","version":1,"purpose":"Review the queue","explanation":"Checks the queue.","trigger":{"schedule":{"interval":"1h"}}}).to_string();
+    let install = |rig: &Rig, scope: &str| {
+        rig.m().handle(
+            &Caller::Agent {
+                agent_id: "SYNAPSE".into(),
+                scope_ref: scope.into(),
+                scope_kind: subc_protocol::scope::ScopeKind::Head,
+            },
+            "flow.install",
+            json!({"script":"return 1;","manifest":manifest}),
+        )
+    };
+    rig.wire.0.lock().unwrap().fail_install = Some(WireError::TimedOut("reply lost".into()));
+    assert_eq!(
+        install(&rig, "scope-first").unwrap_err().code,
+        "consent_unavailable"
+    );
+    let mut stored = rig.wire.calls("consent.request")[0].1.clone();
+    assert!(stored["flow_install"].get("token_usage").is_none());
+
+    // What the previous version stored: `token_usage` on the outbound request
+    // and `token_cap` and `token_window` in the card's local fields.
+    stored["flow_install"]["token_usage"] = json!({
+        "window":"1d","fresh_input":0,"cache_write":0,"output":0,"cache_read":0
+    });
+    rig.m()
+        .rt
+        .store()
+        .write(|tx| {
+            let stored_fields: String = tx.query_row(
+                "SELECT card FROM install_cards WHERE flow_id='queue'",
+                [],
+                |row| row.get(0),
+            )?;
+            let mut fields: Value = serde_json::from_str(&stored_fields).unwrap();
+            assert!(fields.get("token_cap").is_none());
+            assert!(fields.get("token_window").is_none());
+            fields["token_cap"] = Value::Null;
+            fields["token_window"] = Value::Null;
+            assert_eq!(
+                tx.execute(
+                    "UPDATE install_cards SET request=?1, card=?2 WHERE flow_id='queue' AND request IS NOT NULL",
+                    rusqlite::params![stored.to_string(), fields.to_string()],
+                )?,
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
+    rig.restart();
+
+    let reply = install(&rig, "scope-second").unwrap();
+    assert_eq!(reply["outcome"], "card_raised");
+    assert_eq!(reply["attempt"], 1);
+    let requests = rig.wire.calls("consent.request");
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].1.to_string(), stored.to_string());
+
+    // The card is open now, so another install returns it without sending.
+    let repeated = install(&rig, "scope-third").unwrap();
+    assert_eq!(repeated["card_id"], reply["card_id"]);
+    assert_eq!(rig.wire.calls("consent.request").len(), 2);
+}
+
 #[test]
 fn different_vault_install_identity_refuses_without_filing() {
     let rig = Rig::with_install(true);

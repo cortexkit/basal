@@ -20,16 +20,16 @@ IDs. Its transport stand-in advertises `consent/v1`, `consent-card-explanations/
 `consent-card-text/v1` and `consent-no-expiry/v1` for Cingulate. It does not call
 live modules or execute the scripts' scheduled fires.
 
-Regenerate the current-renderer captures from the repository root:
+These files are pinned under the `basal-flow-install-cards-v1` tag and are never
+rewritten. Run this from the repository root to check them:
 
 ```sh
-BASAL_WRITE_VECTORS=1 cargo test --locked -p basal-module --test install_card_vectors
+cargo test --locked -p basal-module --test install_card_vectors
 ```
 
-Regeneration does not rewrite `flow-secrets.json`; the test checks it only
-against `SHA256SUMS`, not against the current renderer. Its replacement is
+Current filings omit `flow_install.token_usage` and `author.agent_id`, which
+these captures predate, so the test compares them with those members removed
+and verifies `SHA256SUMS` against the unchanged files. `flow-secrets.json` is
+checksum-only and is not compared with the current renderer; its replacement is
 `secret.json` in
 [`basal-flow-install-cards-v1.8`](../basal-flow-install-cards-v1.8/README.md).
-
-Run the same command without `BASAL_WRITE_VECTORS` to check the current-renderer
-files byte for byte and verify all recorded checksums.

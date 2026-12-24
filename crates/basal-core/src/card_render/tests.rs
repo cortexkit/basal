@@ -39,7 +39,6 @@ fn details() -> FlowDetails<'static> {
         deferred_digest_agents: &[],
         warnings: &Value::Null,
         dry_run_summary: &Value::Null,
-        token_usage: &Value::Null,
         dry_run_text: None,
         secrets: &[],
     }
@@ -77,30 +76,12 @@ fn approval_card_names_its_author_in_words_and_by_verified_agent_id() {
         let facts = rendered["facts"].as_array().unwrap();
         assert!(facts.contains(&json!({"label":"Author","value":expected})));
         assert_eq!(rendered["flow_install"]["author"], member);
+        assert!(rendered["flow_install"].get("token_usage").is_none());
         assert!(facts.contains(&json!({
             "label":"Audience",
             "value":"every Fonso in every workspace (global); only with your explicit approval"
         })));
     }
-}
-
-#[test]
-fn approval_wording_omits_dry_run_token_fact() {
-    let manifest = r#"{"id":"review-flow","version":1}"#;
-    let token_usage = json!({"cache_read":0,"cache_write":0,"fresh_input":0,"output":0});
-    let details = FlowDetails {
-        token_usage: &token_usage,
-        ..details()
-    };
-    let rendered = flow(&input(manifest, &[]), &details).unwrap();
-    assert!(
-        rendered["facts"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|fact| fact["label"] != "Dry run tokens")
-    );
-    assert_eq!(rendered["flow_install"]["token_usage"], token_usage);
 }
 
 fn model_spend_fact(card: &Value) -> Option<&Value> {
@@ -635,7 +616,6 @@ fn flow_requests_match_handler_captures_with_updated_facts() {
     };
     let summary = json!({"stopped":"not_executed"});
     let warnings = Value::Null;
-    let token_usage = Value::Null;
     for (name, manifest, script, is_update, has_card_text, capture) in [
         (
             "new with text",
@@ -738,11 +718,6 @@ fn flow_requests_match_handler_captures_with_updated_facts() {
             } else {
                 &summary
             },
-            token_usage: if is_secret {
-                &original["token_usage"]
-            } else {
-                &token_usage
-            },
             dry_run_text: Some(&dry),
             secrets: if is_secret { &secret } else { &[] },
             ..details()
@@ -763,14 +738,18 @@ fn flow_requests_match_handler_captures_with_updated_facts() {
             r#"{"label":"Author","value":"You"}"#,
             1,
         );
-        assert_eq!(
-            rendered,
-            serde_json::from_str::<Value>(&expected).unwrap(),
-            "{name}"
-        );
+        // Downstream apps pin these capture files unchanged, so compare with
+        // the `token_usage` they captured removed.
+        let mut expected: Value = serde_json::from_str(&expected).unwrap();
+        expected["flow_install"]
+            .as_object_mut()
+            .unwrap()
+            .remove("token_usage")
+            .expect("capture carries token_usage");
+        assert_eq!(rendered, expected, "{name}");
         assert_eq!(
             serde_json::to_string(&rendered).unwrap(),
-            expected,
+            serde_json::to_string(&expected).unwrap(),
             "{name}"
         );
     }
