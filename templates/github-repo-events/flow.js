@@ -190,11 +190,12 @@ async function checkCoverage() {
     ['several_projects', `${never}. It belongs to more than one project on this computer, so no Fonso gets its notices.`],
     ['repository_not_readable', `${never}. The GitHub sign-in on this computer can't read it.`],
     ['no_github_sign_in', `${notYet}, because this computer has no GitHub sign-in. They start by themselves once there is one, so leave this automation running.`],
+    ['repository_not_chosen', `${notYet}, because CortexKit's GitHub app may not see it. They start by themselves once the person chooses this repository for the app on GitHub, so tell them and leave this automation running.`],
     ['not_watched_yet', `${notYet}, because Service Connections isn't watching it at the moment. They start by themselves when it does, so leave this automation running.`],
   ]);
   const text = texts.get(reason) ??
     `${never} as things stand: Service Connections doesn't cover it (${reason}).`;
-  const waiting = reason === 'no_github_sign_in' || reason === 'not_watched_yet';
+  const waiting = ['no_github_sign_in', 'repository_not_chosen', 'not_watched_yet'].includes(reason);
   const title = `No notices for ${repo}${waiting ? ' yet' : ''}`;
   await sink.digest(self.agent_id, boundedDigest(title, text, { repo, reason }, {}, []), 'wake');
 }

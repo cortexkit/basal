@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const TEMPLATE: &str = "github-repo-events";
-const VERSION: u32 = 6;
+const VERSION: u32 = 7;
 const MANIFEST: &str = include_str!("../../../templates/github-repo-events/manifest.json");
 const SCRIPT: &str = include_str!("../../../templates/github-repo-events/flow.js");
 const GLOBAL_MANIFEST: &str = include_str!("../../../flows/github-events/manifest.json");
@@ -357,7 +357,7 @@ fn registers_and_instantiates_with_only_read_grants() {
 #[test]
 fn coverage_samples_match_their_checksums() {
     let sums = coverage_file("SHA256SUMS");
-    assert_eq!(sums.lines().count(), 8);
+    assert_eq!(sums.lines().count(), 9);
     for line in sums.lines() {
         let (digest, file) = line.split_once("  ").unwrap();
         assert_eq!(sha256(&coverage_file(file)), digest, "{file}");
@@ -386,6 +386,11 @@ fn creation_wakes_the_agent_once_with_the_reason_no_notices_come() {
             "no-github-sign-in.json",
             "No notices for example-org/alpha yet",
             "No notices come for \"example-org/alpha\" yet, because this computer has no GitHub sign-in. They start by themselves once there is one, so leave this automation running.",
+        ),
+        (
+            "repository-not-chosen.json",
+            "No notices for example-org/alpha yet",
+            "No notices come for \"example-org/alpha\" yet, because CortexKit's GitHub app may not see it. They start by themselves once the person chooses this repository for the app on GitHub, so tell them and leave this automation running.",
         ),
         (
             "not-watched-yet.json",

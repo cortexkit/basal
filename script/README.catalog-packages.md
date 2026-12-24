@@ -27,11 +27,11 @@ Take only `flow-watch-file` from the first directory and only `flow-watch-git`
 from the second. Both need an Automations that declares
 `cap-basal-projects/v1`; older computers skip them.
 
-`github-repo-events` at flow version 6 is released as minor version 5.1.0, for
+`github-repo-events` at flow version 7 is released as minor version 5.2.0, for
 the same reason. Take only `flow-github-repo-events` from its output:
 
 ```sh
-script/catalog-packages.sh <out-dir> --package-version github-repo-events=5.1.0
+script/catalog-packages.sh <out-dir> --package-version github-repo-events=5.2.0
 ```
 
 When signing later, use the integer flow version as the record's `flow_version`.
@@ -49,7 +49,7 @@ cargo test -p basal-core --test catalog_packages --locked catalog_packages_match
 | `cortexkit--flow-watch-git` | 7 | `31070d0eed12c54e45d9e0d5b1c973bc71785e33d7cc2b04918ee2ee431a0702` |
 | `cortexkit--flow-watch-github` | 8 | `9b75072259f2156aa37cb99a37d0883937f71ce6a5a11b06d2f98370fe7e657b` |
 | `cortexkit--flow-review-findings` | 4 | `9da6f0ae3f701165787c8a202e19dc83c3e0d9a9d2f3882599ac3908c27f49fb` |
-| `cortexkit--flow-github-repo-events` | 6 | `b9966f2c29e70bcfe62e51a99b37dfb390c98fa4a67073e0de16786d6b425fb1` |
+| `cortexkit--flow-github-repo-events` | 7 | `30d266ee2d2b355947b2b66a823d02b6ed1f938833d6e3a0213ae5791c7fff97` |
 | `cortexkit--flow-github-ci-watch` | 4 | `7e474ad337c40751e327d0a1f64e7b09e527e5e345fac5c5ecbbb5d7cf16a6d5` |
 | `cortexkit--flow-board-tidy` | 13 | `1266af7a5868b12a12685be78f96458944d7687af55eb85bd7fefebdbe3a1b62` |
 | `cortexkit--flow-daily-check-in` | 3 | `006e6ea82741910fd9204f1442c457114746859788c62e7501258c248515cbdb` |
