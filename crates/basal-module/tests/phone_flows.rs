@@ -2166,6 +2166,32 @@ fn phone_operator_app_is_admitted_to_all_three_ops() {
 }
 
 #[test]
+fn phone_operator_app_removal_ends_when_a_new_version_is_approved() {
+    let f = setup("phone-dev-reinstall");
+    let mut m = manifest("flow-desktop", None);
+    install_approved(&f, &Caller::Operator, "return 1;", &m);
+    f.module
+        .handle(
+            &Caller::OperatorApp,
+            "flow.uninstall",
+            json!({"flow_id":"flow-desktop"}),
+        )
+        .unwrap();
+    m["version"] = json!(2);
+    m["changes"] = json!("Runs again after the desktop app removed it.");
+    let pending = install(&f, &Caller::Operator, "return 2;", &m);
+    assert!(f.consent.decide(
+        pending["card_id"].as_str().unwrap(),
+        basal_host::CardDecision::Approve,
+        "operator"
+    ));
+    let detail = op(&f, "flow.details", json!({"flow_id":"flow-desktop"}));
+    assert_eq!(detail["state"], "enabled");
+    assert_eq!(detail["version"], 2);
+    common::admit(&f, "flow-desktop", "after-reinstall");
+}
+
+#[test]
 fn phone_operator_app_is_refused_other_operator_only_ops() {
     let f = setup("phone-dev-refuse");
     seed(&f, "flow-refuse", None, OWNER);

@@ -1673,7 +1673,7 @@ pub(crate) fn approve_with_resolved_agents(
     }
     if was_removed
         && flow(tx, flow_id)?.is_some_and(|f| {
-            f.disabled_by.as_deref() == Some("operator:operator")
+            f.disabled_by.as_deref().is_some_and(is_operator)
                 && f.disabled_reason.as_deref() == Some("uninstalled")
         })
     {
@@ -2147,6 +2147,13 @@ pub fn basal_disable(by: &str) -> bool {
 /// How every operator disable begins in `flows.disabled_by`
 /// (`operator:<who>`).
 pub const OPERATOR_ACTOR_PREFIX: &str = "operator:";
+
+/// Whether a stored actor label names the operator. A disable always carries
+/// the prefix (`operator:operator`, or `operator:local-direct` for the desktop
+/// app); a removal by the operator itself is stored as plain `operator`.
+fn is_operator(label: &str) -> bool {
+    label == "operator" || label.starts_with(OPERATOR_ACTOR_PREFIX)
+}
 
 /// Who disables a flow.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2665,17 +2672,15 @@ const RETIREMENT: &str = "SELECT COALESCE(agent_retirement,CASE WHEN disabled_re
 
 // Core removal and owner-ended templates retain an independent enable switch.
 // Only operator uninstall requires fresh approval instead of a simple enable.
-// The desktop app's `operator:local-direct` removal counts as an operator
-// uninstall too.
 fn uninstalled(conn: &Connection, flow_id: &str) -> Result<bool> {
-    Ok(conn
+    let removed_by: Option<Option<String>> = conn
         .query_row(
-            "SELECT removed=1 AND COALESCE(removed_by='operator' OR removed_by='operator:local-direct',0) FROM flows WHERE flow_id=?1",
+            "SELECT removed_by FROM flows WHERE flow_id=?1 AND removed=1",
             [flow_id],
             |r| r.get(0),
         )
-        .optional()?
-        .unwrap_or(false))
+        .optional()?;
+    Ok(removed_by.flatten().as_deref().is_some_and(is_operator))
 }
 
 /// Enables a disabled flow for `actor`, unless retirement still stands. An agent
