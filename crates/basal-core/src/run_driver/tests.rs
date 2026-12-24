@@ -1586,6 +1586,90 @@ fn park_wake_does_not_lose_arrival_racing_suspension() {
 }
 
 #[test]
+fn a_kv_call_reads_only_what_it_needs() {
+    let f = Fixture::new();
+    let a = f.claim(0);
+    f.store
+        .write(|tx| {
+            // A blob cannot be read as text, so a call that reads this value
+            // without needing it fails.
+            tx.execute(
+                "INSERT INTO kv(flow_id,key,value,bytes,revision) VALUES
+                 ('flow','other',zeroblob(100),105,1),('flow','mine','1',5,1),('flow','gone','22',6,1)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let mut state = a.state().unwrap();
+    state.overlay.insert("gone".into(), None);
+    state.overlay.insert("new".into(), Some("333".into()));
+    let prepare = |kind: Primitive, args: serde_json::Value, max_flow_bytes: usize| {
+        let call = HostCall {
+            position: 9,
+            kind: CallKind::Primitive(kind),
+            args: JsonText::new(args.to_string()).unwrap(),
+        };
+        let limits = crate::kv::KvLimits {
+            max_flow_bytes,
+            ..Default::default()
+        };
+        let view = PrepareView::of(&state, &call);
+        match local::prepare(&f.store, &f.live, &view, &call, limits).unwrap() {
+            Prepared::Local { value, .. } => value.as_str().to_owned(),
+            Prepared::Refused { value, .. } => {
+                assert!(value.as_str().contains("flow kv is too large"));
+                "refused".into()
+            }
+            _ => panic!("not a kv answer"),
+        }
+    };
+    let limit = crate::kv::KvLimits::default().max_flow_bytes;
+    for (key, value) in [
+        ("mine", "1"),
+        ("new", "333"),
+        ("gone", "null"),
+        ("none", "null"),
+    ] {
+        assert_eq!(
+            prepare(Primitive::KvGet, json!({ "key": key }), limit),
+            value
+        );
+    }
+    for (key, existed) in [
+        ("mine", "true"),
+        ("new", "true"),
+        ("gone", "false"),
+        ("none", "false"),
+    ] {
+        assert_eq!(
+            prepare(Primitive::KvDelete, json!({ "key": key }), limit),
+            existed
+        );
+    }
+    // Keys and values together: `other` has 105 bytes and `new` has 6. The
+    // value that is replaced and the one this run deleted don't count.
+    for (key, value, total) in [
+        ("mine", 7, 105 + 6 + 5),
+        ("new", 7, 105 + 5 + 4),
+        ("gone", 7, 105 + 6 + 5 + 5),
+        ("other", 7, 6 + 5 + 6),
+    ] {
+        let args = json!({ "key": key, "value": value });
+        assert_eq!(
+            prepare(Primitive::KvSet, args.clone(), total),
+            "true",
+            "{key}"
+        );
+        assert_eq!(
+            prepare(Primitive::KvSet, args, total - 1),
+            "refused",
+            "{key}"
+        );
+    }
+}
+
+#[test]
 fn terminal_effect_failure_rolls_back_summary_overlay_counts_and_tombstones() {
     struct Fail;
     impl TerminalEffects for Fail {
