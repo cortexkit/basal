@@ -1999,6 +1999,74 @@ fn output_cap_is_inclusive_truncates_whole_lines_once_and_survives_wall_kill() {
 }
 
 #[test]
+fn many_console_lines_are_stored_with_few_writes() {
+    let f = Fixture::new();
+    f.standard();
+    let before = f.host.store.write_transactions_for_test();
+    for n in 0..1_000 {
+        f.worker
+            .send(WorkerMessage::Console {
+                line: format!("line {n}\n"),
+            })
+            .unwrap();
+    }
+    f.finish("null");
+    let result = f.terminal();
+    let writes = f.host.store.write_transactions_for_test() - before;
+    assert_eq!(result["output"].as_str().unwrap().lines().count(), 1_000);
+    // Ending the run takes a handful, and each second of printing one more.
+    assert!(writes < 50, "{writes} write transactions");
+}
+
+#[test]
+fn lines_after_the_output_limit_are_never_written() {
+    let f = Fixture::new();
+    f.standard();
+    for line in ["x".repeat(65_537), "later\n".into()] {
+        f.worker.send(WorkerMessage::Console { line }).unwrap();
+    }
+    f.issue(0, "unknown", json!({}));
+    f.delivery();
+    let before = f.host.store.write_transactions_for_test();
+    for _ in 0..200 {
+        f.worker
+            .send(WorkerMessage::Console {
+                line: "more\n".into(),
+            })
+            .unwrap();
+    }
+    // The refusal of an unknown tool takes two writes of its own.
+    f.issue(1, "unknown", json!({}));
+    f.delivery();
+    assert_eq!(f.host.store.write_transactions_for_test() - before, 2);
+}
+
+#[test]
+fn a_quiet_program_and_one_about_to_call_a_tool_have_their_lines_stored() {
+    let f = Fixture::new();
+    f.standard();
+    let print = |line: &str| {
+        f.worker
+            .send(WorkerMessage::Console { line: line.into() })
+            .unwrap();
+    };
+    let stored = || f.supervisor.result("r").unwrap().unwrap()["output"].clone();
+    print("first\n");
+    print("before the call\n");
+    f.issue(0, "read", json!(null));
+    let held = f.attempt();
+    assert_eq!(stored(), "first\nbefore the call\n");
+    // Nothing follows this line, and the manual clock doesn't move.
+    print("during the wait\n");
+    let until = Instant::now() + TIMEOUT;
+    while stored() != "first\nbefore the call\nduring the wait\n" {
+        assert!(Instant::now() < until, "the last line was not stored");
+        thread::yield_now();
+    }
+    drop(held);
+}
+
+#[test]
 fn manual_clock_fires_omitted_wall_at_deadline_and_wall_one_at_admission_plus_one() {
     for deadline in [1_000, 101] {
         let f = Fixture::new();

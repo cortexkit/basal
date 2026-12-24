@@ -64,6 +64,10 @@ const MAX_SLEEP_MS: u64 = 10_000;
 const MAX_SLEEPS: u64 = 10_000;
 // The refusal message in `Driver::sleep` spells this limit out.
 const _: () = assert!(MAX_SLEEPS == 10_000);
+/// How often new console lines alone cause a write. Every write takes the
+/// store's one writer, which flows need too, so a program that logs in a loop
+/// must not make one per line. A crash loses at most the lines of this time.
+const CONSOLE_SAVE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Everything that can wake a run's driver, in the order it happened.
 enum Event {
@@ -748,6 +752,9 @@ struct Driver {
     stopping: bool,
     parent_owned_kill: bool,
     output_truncated: bool,
+    /// Whether `run.output` holds something the store doesn't have yet.
+    console_unsaved: bool,
+    console_saved_at: Option<Instant>,
     identity: Option<subc_protocol::BindIdentity>,
     scope_lost: bool,
 }
@@ -801,6 +808,8 @@ impl Driver {
             stopping: false,
             parent_owned_kill: false,
             output_truncated: false,
+            console_unsaved: false,
+            console_saved_at: None,
             identity: None,
             scope_lost: false,
         }
@@ -882,6 +891,7 @@ impl Driver {
             if self.wall()? {
                 break;
             }
+            self.save_console(false)?;
             self.wake_sleepers()?;
             self.retry_providers(false)?;
             if self.stopping {
@@ -963,8 +973,9 @@ impl Driver {
     }
 
     /// Sleeps until an event, the applicable deadline (the injected wall
-    /// deadline, or the person-wait budget while only people are awaited) or
-    /// the earliest program sleep or provider retry falling due. Separate intake
+    /// deadline, or the person-wait budget while only people are awaited),
+    /// the earliest program sleep or provider retry falling due, or the time
+    /// to store new console output. Separate intake
     /// workers poll for final replies to calls already held by a provider.
     fn next_event(&mut self) -> Option<Event> {
         let deadline = if self.person_only() {
@@ -995,6 +1006,10 @@ impl Driver {
         // zero-length receive returns at once without blocking on the events,
         // so the driver needs this floor to keep waiting either way.
         let wait = Duration::from_millis(remaining.max(1) as u64);
+        let wait = match self.console_wait() {
+            Some(console) => wait.min(console.max(Duration::from_millis(1))),
+            None => wait,
+        };
         #[cfg(test)]
         {
             let hook = self.shared.before_wait.lock().unwrap().clone();
@@ -1800,12 +1815,14 @@ impl Driver {
     }
 
     fn console(&mut self, line: String) -> Result<()> {
-        if !self.output_truncated
-            && self.run.output.len().saturating_add(line.len())
-                <= self.start.limits.output_bytes as usize
+        if self.output_truncated {
+            return Ok(());
+        }
+        if self.run.output.len().saturating_add(line.len())
+            <= self.start.limits.output_bytes as usize
         {
             self.run.output.push_str(&line);
-        } else if !self.output_truncated {
+        } else {
             self.output_truncated = true;
             // Appended, so warnings recorded earlier (such as tools dropped
             // at admission) stay in the result.
@@ -1814,10 +1831,37 @@ impl Driver {
             warnings.push(json!({"code":"output_truncated", "message":"console output exceeded the byte limit"}));
             self.run.warnings = serde_json::to_string(&warnings).unwrap();
         }
+        self.console_unsaved = true;
+        self.save_console(false)
+    }
+
+    /// Stores new console output. Unless `now`, it leaves output that came
+    /// too soon after the last write for the driver's timer; see
+    /// [`CONSOLE_SAVE_INTERVAL`]. The end of the run stores all of it.
+    fn save_console(&mut self, now: bool) -> Result<()> {
+        let Some(wait) = self.console_wait() else {
+            return Ok(());
+        };
+        if !now && !wait.is_zero() {
+            return Ok(());
+        }
         self.shared.store.write(|tx| {
             tx.execute("UPDATE codemode_runs SET output = ?2, warnings = ?3 WHERE run_id = ?1 AND status = 'running'",
                 rusqlite::params![self.run.run_id, self.run.output, self.run.warnings])?;
             Ok(())
+        })?;
+        self.console_unsaved = false;
+        self.console_saved_at = Some(Instant::now());
+        Ok(())
+    }
+
+    /// How long unsaved console output waits before it is stored, or nothing
+    /// when the store has all of it.
+    fn console_wait(&self) -> Option<Duration> {
+        self.console_unsaved.then(|| {
+            self.console_saved_at.map_or(Duration::ZERO, |at| {
+                CONSOLE_SAVE_INTERVAL.saturating_sub(at.elapsed())
+            })
         })
     }
 
@@ -2088,6 +2132,9 @@ impl Driver {
         if self.wall()? {
             return Ok(());
         }
+        // What the program printed before this call is on record before the
+        // call can have an effect.
+        self.save_console(true)?;
         let CallKind::Tool { name } = &call.kind else {
             unreachable!()
         };
