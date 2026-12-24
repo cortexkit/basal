@@ -20,7 +20,8 @@ use super::{Denial, codes, expand_home};
 
 /// How long a call waits for the file system.
 const LIMIT: Duration = Duration::from_secs(30);
-/// How long to wait where another way follows, or another try later.
+/// The limit for work that doesn't fail a call when it gets no answer: checking the
+/// registered project folders, and removing temporary files, which is tried again.
 const SHORT_LIMIT: Duration = Duration::from_secs(2);
 
 /// How many helpers nobody waits for any more one approved folder may have. Beyond
