@@ -354,6 +354,7 @@ impl Runtime {
                 .flow_install_key_status(&wait.identity)
                 .ok();
             let now = self.config().clock.now_ms();
+            let answered = status.is_some();
             let (result, retry_by) = match status.as_ref() {
                 Some(status)
                     if wait
@@ -395,6 +396,11 @@ impl Runtime {
                 }
             } else {
                 self.retry_key_poll(seq, attempts, now, retry_by)?;
+            }
+            // As for revocations: a vault that does not answer must not keep
+            // the caller here for every waiting install.
+            if !answered {
+                break;
             }
         }
         Ok(())

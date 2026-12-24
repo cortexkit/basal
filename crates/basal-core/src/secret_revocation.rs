@@ -278,6 +278,11 @@ impl Runtime {
             if warned {
                 tracing::warn!(target:"consent", seq, "vault permanently refused secret cleanup; obligation marked failed");
             }
+            // The vault did not answer, which can take as long as a call may
+            // take. The other rows are tried after the caller's other work.
+            if !busy && !success && permanent.is_none() {
+                break;
+            }
         }
         Ok(())
     }

@@ -4,11 +4,17 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use basal_core::{Boundary, Clock, Config, Durability, Hooks, NoHooks, RunState, Step};
-use basal_host::{MockCatalog, MockConsent};
+use basal_core::{
+    Boundary, Clock, Config, Durability, Hooks, InstallRequest, NoHooks, RunState, Step,
+};
+use basal_host::mock::MockHost;
+use basal_host::{
+    Consent, ConsentError, DecisionCard, DecisionPath, DecisionSink, MockCatalog, MockConsent,
+};
 use basal_module::caller::Caller;
 use basal_module::dryrun::DryRunConfig;
 use basal_module::engine::EngineConfig;
@@ -16,7 +22,8 @@ use basal_module::module::{Hosts, Module, ModuleConfig};
 use basal_module::pool::ProcessSpawner;
 use basal_module::unconfigured::UnconfiguredHost;
 use common::{
-    Options, T0, admit, agent, events_manifest, fixture, install_approved, pool_config, scratch,
+    Options, T0, admit, agent, events_manifest, fixture, install_approved, pool_config,
+    schedule_manifest, scratch,
 };
 use serde_json::json;
 
@@ -143,6 +150,124 @@ fn a_call_in_flight_survives_the_time_limit_of_its_activation() {
         let calls = rt.calls(&run).expect("calls");
         assert_eq!((calls.len(), calls[0].attempts), (1, 1), "{op}");
     }
+}
+
+/// Takes decision cards for as long as the test lets it.
+#[derive(Default)]
+struct HangingConsent {
+    asked: Mutex<usize>,
+    changed: Condvar,
+    answers: AtomicBool,
+}
+
+impl HangingConsent {
+    fn wait_asked(&self, limit: Duration) -> usize {
+        let asked = self.asked.lock().unwrap();
+        *self
+            .changed
+            .wait_timeout_while(asked, limit, |asked| *asked == 0)
+            .unwrap()
+            .0
+    }
+    fn answer(&self) {
+        self.answers.store(true, Ordering::SeqCst);
+        self.changed.notify_all();
+    }
+}
+
+impl Consent for HangingConsent {
+    fn decision_path(&self) -> Result<DecisionPath, ConsentError> {
+        Ok(DecisionPath::Consent("approvals".into()))
+    }
+    fn raise_decision_on(
+        &self,
+        _: &DecisionPath,
+        card: &DecisionCard,
+    ) -> Result<String, ConsentError> {
+        let mut asked = self.asked.lock().unwrap();
+        *asked += 1;
+        self.changed.notify_all();
+        while !self.answers.load(Ordering::SeqCst) {
+            // The answer's signal can come between the check and the wait.
+            let poll = Duration::from_millis(20);
+            asked = self.changed.wait_timeout(asked, poll).unwrap().0;
+        }
+        Ok(format!("card-of-{}", card.flow_id))
+    }
+    fn attach(&self, _: Arc<dyn DecisionSink>) {}
+}
+
+/// Approvals can take half a minute for each card when it hangs.
+#[test]
+fn a_consent_provider_that_hangs_delays_no_schedule_and_no_run() {
+    let consent = Arc::new(HangingConsent::default());
+    let f = fixture(
+        "engine-hanging-consent",
+        Options {
+            hosts: Some(Hosts {
+                transport: Arc::new(basal_module::unconfigured::NoWaitingTransport),
+                host: Arc::new(MockHost::new()),
+                catalog: Arc::new(MockCatalog::standard()),
+                consent: consent.clone(),
+                hooks: Arc::new(NoHooks),
+            }),
+            ..Options::with_worker()
+        },
+    );
+    let rt = &f.module.rt;
+    rt.store()
+        .write(|tx| {
+            // Two flows that were switched off wait for the operator's answer.
+            for flow in ["paused-a", "paused-b"] {
+                tx.execute(
+                    "INSERT INTO flows(flow_id,created_at,state,disabled_by) VALUES(?1,0,'disabled',?2)",
+                    [flow, basal_core::install::RUNTIME_ACTOR],
+                )?;
+                let card = json!({"disabled_at_ms":0,"disabled_reason":"run_limit_saturated",
+                    "limit":1,"window_ms":60_000,"saturated_windows":3});
+                tx.execute(
+                    "INSERT INTO decision_cards(dedup_key,kind,flow_id,version,instance,card,state,created_at)
+                     VALUES(?1,'reenable',?1,1,1,?2,'open',0)",
+                    [flow, &card.to_string()],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let installed = rt
+        .install(&InstallRequest {
+            script: "return 1;".into(),
+            manifest: schedule_manifest("flow-timed", json!({ "interval": "1m" })).to_string(),
+            author: "operator".into(),
+            loop_override: false,
+        })
+        .expect("install");
+    rt.approve("flow-timed", 1, &installed.code_hash, "test")
+        .expect("approve");
+    let limit = Duration::from_secs(60);
+    f.clock.advance(60_000);
+    f.module.engine.spawn_loop();
+    let asked = consent.wait_asked(limit);
+    let until = std::time::Instant::now() + limit;
+    let mut finished = false;
+    while !finished && std::time::Instant::now() < until {
+        finished = rt
+            .runs_for_flow("flow-timed")
+            .expect("runs")
+            .iter()
+            .any(|run| run.state == RunState::Succeeded);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Stop while the call is in flight. It returns, but the second card must
+    // not be sent any more, and the stop is no failure.
+    f.module.engine.stop();
+    consent.answer();
+    assert!(finished, "the schedule waited for the consent provider");
+    assert_eq!(asked, 1);
+    let fatal = f.module.fatal.clone();
+    drop(f);
+    assert_eq!(*consent.asked.lock().unwrap(), 1);
+    assert_eq!(fatal.get(), None);
 }
 
 /// A call can hang far past its run's deadline, for example a file read on a

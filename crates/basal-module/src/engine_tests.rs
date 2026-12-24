@@ -35,12 +35,32 @@ fn engine_with_spawner(
 }
 
 fn engine_with_host(
+    pool_config: PoolConfig,
+    spawner: Arc<dyn Spawn>,
+    engine_config: EngineConfig,
+    host: Arc<MockHost>,
+    hooks: Arc<dyn basal_core::Hooks>,
+    config: Config,
+) -> (Engine, std::path::PathBuf) {
+    engine_with_consent(
+        pool_config,
+        spawner,
+        engine_config,
+        host,
+        hooks,
+        config,
+        Arc::new(MockConsent::new()),
+    )
+}
+
+fn engine_with_consent(
     mut pool_config: PoolConfig,
     spawner: Arc<dyn Spawn>,
     engine_config: EngineConfig,
     host: Arc<MockHost>,
     hooks: Arc<dyn basal_core::Hooks>,
     config: Config,
+    consent: Arc<dyn Consent>,
 ) -> (Engine, std::path::PathBuf) {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
@@ -64,15 +84,7 @@ fn engine_with_host(
     pool_config.warm_spares = 0;
     let pool = Pool::new(pool_config, spawner, clock, metrics.clone());
     (
-        Engine::new(
-            rt,
-            pool,
-            Arc::new(MockConsent::new()),
-            engine_config,
-            metrics,
-            Fatal::new(),
-        )
-        .unwrap(),
+        Engine::new(rt, pool, consent, engine_config, metrics, Fatal::new()).unwrap(),
         path,
     )
 }
@@ -234,6 +246,124 @@ fn closed_obligations_and_open_cards_do_not_spin_idle_passes() {
         assert!(rt.next_wake_at(None).unwrap().unwrap() > rt.config().clock.now_ms());
         assert!(engine.next_wait().unwrap() > Duration::ZERO);
     }
+    cleanup(engine, path);
+}
+
+/// Refuses every card of the flow `refused` and does not answer while down.
+#[derive(Default)]
+struct FlakyConsent {
+    asked: Mutex<Vec<String>>,
+    down: std::sync::atomic::AtomicBool,
+}
+impl Consent for FlakyConsent {
+    fn decision_path(&self) -> Result<DecisionPath, ConsentError> {
+        Ok(DecisionPath::Consent("approvals".into()))
+    }
+    fn raise_decision_on(
+        &self,
+        _: &DecisionPath,
+        card: &basal_host::DecisionCard,
+    ) -> Result<String, ConsentError> {
+        self.asked.lock().unwrap().push(card.flow_id.clone());
+        if self.down.load(Ordering::SeqCst) {
+            Err(ConsentError::Unavailable("starting".into()))
+        } else if card.flow_id == "refused" {
+            Err(ConsentError::Refused("no".into()))
+        } else {
+            Ok(format!("card-of-{}", card.flow_id))
+        }
+    }
+    fn attach(&self, _: Arc<dyn basal_host::DecisionSink>) {}
+}
+
+#[test]
+fn cards_wait_out_a_backoff_and_an_idle_contact_loop_only_falls_back() {
+    let consent = Arc::new(FlakyConsent::default());
+    let (engine, path) = engine_with_consent(
+        PoolConfig::new("missing", WorkerLaunch::Plain),
+        Arc::new(RefuseOrPanic(false)),
+        EngineConfig::default(),
+        Arc::new(MockHost::new()),
+        Arc::new(NoHooks),
+        Config {
+            clock: basal_core::Clock::manual(0),
+            ..Config::default()
+        },
+        consent.clone(),
+    );
+    let round = |retries: &mut CardRetries| {
+        engine.contact_pass(retries).unwrap();
+        std::mem::take(&mut *consent.asked.lock().unwrap())
+    };
+    let mut retries = CardRetries::default();
+    let idle = EngineConfig::default().pass_interval;
+    let store = engine.inner.rt.store();
+    let writes = store.write_transactions_for_test();
+    let seen = engine.inner.wake.snapshot();
+    assert!(round(&mut retries).is_empty());
+    assert_eq!(engine.next_contact_wait(&retries).unwrap(), idle);
+    assert_eq!(store.write_transactions_for_test(), writes);
+    assert_eq!(engine.inner.wake.snapshot(), seen);
+
+    store
+        .write(|tx| {
+            for flow in ["first", "refused", "last"] {
+                tx.execute(
+                    "INSERT INTO flows(flow_id,created_at,state,disabled_by) VALUES(?1,0,'disabled',?2)",
+                    [flow, basal_core::install::RUNTIME_ACTOR],
+                )?;
+                let card = serde_json::json!({"disabled_at_ms":0,"disabled_reason":"run_limit_saturated",
+                    "limit":1,"window_ms":60_000,"saturated_windows":3});
+                tx.execute(
+                    "INSERT INTO decision_cards(dedup_key,kind,flow_id,version,instance,card,state,created_at)
+                     VALUES(?1,'reenable',?1,1,1,?2,'open',0)",
+                    [flow, &card.to_string()],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let due = |retries: &mut CardRetries| {
+        for retry in retries.providers.values_mut() {
+            retry.due = Instant::now();
+        }
+        for (_, retry) in retries.refused.values_mut() {
+            retry.due = Instant::now();
+        }
+    };
+    consent.down.store(true, Ordering::SeqCst);
+    for wait in [1, 2, 4] {
+        // One card finds out that the provider is down; the others don't try,
+        // and neither does a round that begins before the retry is due.
+        assert_eq!(round(&mut retries), ["first"]);
+        assert!(round(&mut retries).is_empty());
+        let next = engine.next_contact_wait(&retries).unwrap();
+        let wait = Duration::from_secs(wait);
+        assert!(next <= wait && next > wait / 2, "{next:?}");
+        due(&mut retries);
+    }
+    consent.down.store(false, Ordering::SeqCst);
+    // One refused card waits by itself.
+    assert_eq!(round(&mut retries), ["first", "refused", "last"]);
+    assert!(round(&mut retries).is_empty());
+    due(&mut retries);
+    assert_eq!(round(&mut retries), ["refused"]);
+    store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE decision_cards SET state='stale',answered_at=1 WHERE state='open'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    due(&mut retries);
+    assert!(round(&mut retries).is_empty());
+    assert_eq!(
+        engine.next_contact_wait(&retries).unwrap(),
+        idle,
+        "a card that is gone must not keep the loop awake"
+    );
     cleanup(engine, path);
 }
 
