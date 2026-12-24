@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 const MANIFEST: &str = include_str!("../../../templates/board-tidy/manifest.json");
 const SCRIPT: &str = include_str!("../../../templates/board-tidy/flow.js");
-const VERSION: u32 = 12;
+const VERSION: u32 = 13;
 const V1_MANIFEST: &str = include_str!("fixtures/board-tidy-v1/manifest.json");
 const V1_SCRIPT: &str = include_str!("fixtures/board-tidy-v1/flow.js");
 const V10_MANIFEST: &str = include_str!("fixtures/board-tidy-v10/manifest.json");
@@ -939,7 +939,7 @@ fn a_new_overdue_dependency_does_not_repeat_recent_entries() {
 }
 
 #[test]
-fn v12_upgrade_keeps_reminder_clocks_written_by_v10() {
+fn upgrade_keeps_reminder_clocks_written_by_v10() {
     let boards = vec![board(
         OWNER,
         vec![lane(
@@ -1312,6 +1312,44 @@ fn waits_on_me_upgrade_rewords_a_missing_item_without_another_wake() {
     assert_eq!(after["data"]["entries"][0]["rule"], "missing_wait_item");
     assert!(!after["body"].as_str().unwrap().contains("decline"));
     assert!(t.run(9002).is_empty());
+}
+
+#[test]
+fn an_unreadable_board_keeps_its_reminders_and_calls_nothing_missing() {
+    let mut late = item("late", "active", 9000);
+    late["eta_ms"] = json!(9000);
+    let waited_on = item("e21c1804", "pending", 9000);
+    let readable = board(OWNER, vec![lane("work", vec![late, waited_on])]);
+    let mut t = Test::new(vec![readable.clone()]);
+    *t.host.waits.lock().unwrap() = vec![parse(waits_vector!("item-wait.json"))["reply"].clone()];
+    let writes = t.run(9000);
+    assert_eq!(writes.len(), 1, "{writes:#?}");
+    assert_eq!(item_ids(digest(&writes, "eta_passed")), ["late"]);
+
+    // Core leaves out a board that doesn't fit in one reply. What it says about
+    // deliveries still counts.
+    let mut oversized = parse(include_str!(
+        "../../../test-vectors/board-read-v1/oversized-entry.json"
+    ))["boards"][0]
+        .clone();
+    oversized["agent_id"] = json!(OWNER);
+    *t.host.boards.lock().unwrap() = vec![oversized];
+    *t.host.unsettled.lock().unwrap() = vec![json!({"items":[review_delivery("delivery", 0)]})];
+    let writes = t.run(9000 + 3 * HOUR);
+    assert_eq!(writes.len(), 1, "{writes:#?}");
+    assert_eq!(
+        item_ids(digest(&writes, "unreviewed_delivery")),
+        ["delivery"]
+    );
+    assert_eq!(t.result["boards_scanned"], 0);
+    assert_eq!(
+        t.result["refusals"][0]["message"],
+        "board too large to read"
+    );
+
+    *t.host.boards.lock().unwrap() = vec![readable];
+    let writes = t.run(9000 + 3 * HOUR + 5 * MIN);
+    assert!(writes.is_empty(), "nothing changed: {writes:#?}");
 }
 
 #[test]

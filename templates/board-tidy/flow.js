@@ -1,5 +1,7 @@
 const MINUTE = 60 * 1000;
 const HOUR = 60 * MINUTE;
+// Rules that need no board: the deliveries come from the work.unsettled op.
+const DELIVERY_RULES = ['unreviewed_delivery', 'unsettled_merged'];
 const RULES = ['wait_ended', 'eta_passed', 'stale_wait', 'stale_pending', 'idle_pending', 'stale_active',
   'lane_done', 'unreviewed_delivery', 'unsettled_merged', 'pushed_back', 'item_wait_overdue', 'stale_lane'];
 // Entry rules within the shared ETA digest, not separate lists.
@@ -645,6 +647,9 @@ async function run() {
   if (own?.board == null && own?.error != null) {
     log('board too large to read', {agent, code: own.error.code, size_bytes: own.error.size_bytes});
   }
+  // An unreadable board says nothing about its items: none of them ended, and
+  // none that a peer waits on is missing.
+  const boardUnread = own != null && own.board == null;
   const skipped = {lane_blocks: 0, lane_items: 0};
   const lanes = own?.board == null ? [] : boardLanes(own.board, skipped);
   const groups = new Map();
@@ -854,7 +859,7 @@ async function run() {
   const ownItemPrefix = `item:${agent}/`;
   let waitsError = null;
   try {
-    for (const peer of await readWaitsOnMe()) {
+    for (const peer of boardUnread ? [] : await readWaitsOnMe()) {
       if (typeof peer?.agent_id !== 'string' || !peer.agent_id || peer.agent_id === agent ||
           typeof peer.item_id !== 'string' || !peer.item_id ||
           typeof peer.lane_title !== 'string' || typeof peer.text !== 'string' ||
@@ -1032,8 +1037,9 @@ async function run() {
   // Leave lists backed by an incomplete read alone: missing pages do not
   // show that previous members were resolved. Other rules can still run.
   for (const rule of RULES) {
+    if (boardUnread && !DELIVERY_RULES.includes(rule)) continue;
     if (rule === 'stale_lane' && statusSeen === null) continue;
-    if (works === null && (rule === 'unsettled_merged' || rule === 'unreviewed_delivery')) continue;
+    if (works === null && DELIVERY_RULES.includes(rule)) continue;
     if (waitsError !== null && (rule === 'eta_passed' || rule === 'item_wait_overdue')) continue;
     const key = `nudge:${rule}`;
     const entries = groups.get(rule);

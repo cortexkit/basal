@@ -169,7 +169,7 @@ fn catalog_packages_match_basal_intake() {
         let version = u32::try_from(original["version"].as_u64().unwrap()).unwrap();
         assert_eq!(ck["version"], format!("{version}.0.0"));
         let semver = if flow_name == "board-tidy" {
-            assert_eq!(version, 12);
+            assert_eq!(version, 13);
             "9.0.2".to_owned()
         } else {
             format!("{version}.0.0")

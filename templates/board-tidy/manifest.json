@@ -1,11 +1,11 @@
 {
   "format": 1,
   "id": "board-tidy",
-  "version": 12,
+  "version": 13,
   "title": "Board reminders",
   "purpose": "Keep this Fonso's forgotten work and dependencies visible without changing its board.",
   "explanation": "Reminds this Fonso about overdue and inactive work, ended waits, completed lanes, and deliveries that need review. A lane gets a reminder after three days without a status change, then at most once a day. This also applies when every item is waiting. The Fonso gets a reminder every two hours after a wait ends. A question the Fonso cannot open counts as an ended wait. An open question for you keeps its own timing, even when another Fonso is waiting on the answer. Planned work without a due date gets a reminder after six hours without a text change, then daily. If another Fonso depends on an undated item, its owner gets a reminder after six hours, then every two hours. Both Fonsos get a reminder about a late or undated dependency at most once a day. A dependency that waits on running work, an automation or an open question needs no date. After three date extensions, a daily reminder asks the owner to finish the item, name what it needs, or remove it. Only this Fonso receives the reminders. The flow does not change any board.",
-  "changes": "A shorter name. The reminders themselves don't change.",
+  "changes": "When a board is too large to read, its reminders now stay as they are instead of being withdrawn or calling its items missing.",
   "display": {
     "icon": "list-checks",
     "name": ["Board reminders for {agent}"]

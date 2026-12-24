@@ -83,12 +83,12 @@ const BOARD_TIDY_V10: (&str, u32, &str, &str) = (
 );
 
 #[test]
-fn board_tidy_v12_update_needs_no_new_access() {
+fn board_tidy_v13_update_needs_no_new_access() {
     check_board_tidy_update(
         BOARD_TIDY_V10,
         (
-            "9.0.2",
-            12,
+            "9.0.3",
+            13,
             include_str!("../../../templates/board-tidy/manifest.json"),
             include_str!("../../../templates/board-tidy/flow.js"),
         ),
