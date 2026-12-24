@@ -40,6 +40,8 @@ use std::os::unix::ffi::OsStrExt;
 #[cfg(all(unix, not(target_os = "linux")))]
 use std::os::unix::fs::OpenOptionsExt;
 #[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::path::Component;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -908,7 +910,7 @@ pub fn write_step(
     let temp_name = temp_name(call_key)?;
     let (parent, name, dir) = open_write_parent(path, roots)?;
     let dirfd = dir.as_raw_fd();
-    let mode = match stat_at(dirfd, &name)? {
+    let replaced = match stat_at(dirfd, &name)? {
         Some(st) if st.st_mode & libc::S_IFMT == libc::S_IFLNK => {
             return Err(Denial::denied(format!(
                 "{} is a symlink; fs.write does not replace symlinks",
@@ -922,8 +924,8 @@ pub fn write_step(
             )));
         }
         // Preserve access permissions, never privilege bits on a new inode.
-        Some(st) => replacement_mode(st.st_mode),
-        None => 0o644,
+        Some(st) => Some(replacement_mode(st.st_mode)),
+        None => None,
     };
     let temp = c_name(&temp_name)?;
     let target = c_name(&name)?;
@@ -955,13 +957,18 @@ pub fn write_step(
     };
     // On a failed create the record stays: a file an earlier send left
     // under this name may still be there, and cleanup checks for it.
-    let mut file = create_temp(dirfd, &temp_name, &temp, mode)
+    let mut file = create_temp(dirfd, &temp_name, &temp, replaced.unwrap_or(0o644))
         .map_err(|e| io_denial(&parent.join(&temp_name), &e))?;
     if let Some(ledger) = ledger {
         ledger.created(&lease);
     }
-    let written = file
-        .write_all(text.as_bytes())
+    // The process's umask may have taken permissions away when the file was
+    // created. That is right for a new file, but one that is replaced keeps its own.
+    let kept = replaced.map_or(Ok(()), |mode| {
+        file.set_permissions(std::fs::Permissions::from_mode(mode.into()))
+    });
+    let written = kept
+        .and_then(|()| file.write_all(text.as_bytes()))
         .and_then(|()| sync_contents(&file));
     drop(file);
     if written.is_ok() && !step.begin() {

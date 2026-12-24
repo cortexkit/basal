@@ -156,6 +156,21 @@ fn atomic_write_drops_special_permission_bits() {
     );
 }
 
+/// The usual umask takes write access for others away from new files.
+#[test]
+#[cfg(unix)]
+fn atomic_write_keeps_permissions_that_the_umask_would_remove() {
+    let tree = Tree::new();
+    let path = tree.0.join("root").join("shared");
+    std::fs::write(&path, "old").unwrap();
+    for mode in [0o666, 0o777, 0o600] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        fs::write(path.to_str().unwrap(), &tree.roots(), "new").unwrap();
+        let kept = std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(kept, mode, "{kept:o} instead of {mode:o}");
+    }
+}
+
 #[test]
 fn atomic_write_accepts_a_maximum_length_basename() {
     let tree = Tree::new();
