@@ -74,7 +74,7 @@ pub mod hooks;
 pub mod ids;
 pub mod install;
 pub mod install_policy;
-mod install_status;
+pub mod install_status;
 pub mod kv;
 pub mod maintenance;
 pub mod manifest;

@@ -54,7 +54,7 @@ struct Entry {
     family_title: Option<String>,
     raw_manifest: Value,
     catalog_approved_card: Option<String>,
-    removal: Option<RemovedKey>,
+    removed: bool,
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -72,6 +72,36 @@ impl RemovedKey {
 
     fn encode(&self) -> String {
         URL_SAFE_NO_PAD.encode(serde_json::to_vec(self).expect("removal key serializes"))
+    }
+}
+
+/// Which rows [`entries`] reads.
+enum Rows<'a> {
+    /// Flows that aren't removed, and first-use copies without a flow row yet.
+    Current,
+    Flows(&'a [String]),
+}
+
+/// Whom a removed flow belonged to and reached, for the overview's filters.
+struct RemovedFlow {
+    key: RemovedKey,
+    owner: Option<String>,
+    reach: Arc<Reach>,
+}
+
+#[derive(Default)]
+struct Reach {
+    audience: Option<Audience>,
+    /// The agents its digests name, as the manifest writes them.
+    digests: Vec<String>,
+}
+
+impl Reach {
+    fn of(manifest: Option<&Manifest>) -> Self {
+        manifest.map_or_else(Self::default, |m| Self {
+            audience: m.audience.clone(),
+            digests: m.digest_sinks().map(|sink| sink.agent.clone()).collect(),
+        })
     }
 }
 
@@ -129,16 +159,34 @@ impl Module {
         let now = self.rt.config().clock.now_ms();
         // Reconcile candidates are an in-memory snapshot, counted only in the total.
         let candidates = self.rt.reconcile_candidates();
+        let removed_limit = p.removed_limit.unwrap_or(50) as usize;
+        let filtered = p.agent_id.is_some() || p.workspace_id.is_some();
         let entries_start = Instant::now();
-        let entries = self
+        // Ended reminders stay stored as removed flows, so their number keeps
+        // growing. Read in full only the ones this reply shows.
+        let mut removed_count = 0;
+        let mut removed_page = Vec::new();
+        let mut removed_flows = Vec::new();
+        let mut entries = self
             .rt
             .store()
             .read(|c| {
                 let reconcile = basal_core::ops::reconcile_flows(c, &candidates)?;
-                entries(c, None, &reconcile, now)
+                let mut rows = entries(c, Rows::Current, &reconcile, now)?;
+                if filtered {
+                    removed_flows = removed_reach(c)?;
+                } else {
+                    removed_count = count_removed(c)?;
+                    if p.include_removed {
+                        removed_page = newest_removed(c, cursor.as_ref(), removed_limit + 1)?;
+                        let shown = page_ids(&removed_page, removed_limit);
+                        rows.extend(entries(c, Rows::Flows(&shown), &reconcile, now)?);
+                    }
+                }
+                Ok(rows)
             })
             .map_err(|e| self.core_error(e))?;
-        let entries_ms = entries_start.elapsed().as_millis() as u64;
+        let mut entries_ms = entries_start.elapsed().as_millis() as u64;
         // The same scan supplies copy-owner names and resolves digest-sink
         // agent names for flows without an explicit audience.
         // Most requests do not need either, and none of these calls hold SQLite.
@@ -154,63 +202,49 @@ impl Module {
         let mut workspace_names = BTreeMap::new();
         let mut workspaces_ms: u64 = 0;
         let mut agent_names = BTreeMap::new();
-        let mut flows = Vec::new();
-        let mut removed_count = 0;
-        let mut removed_in_page = 0;
-        let removed_limit = p.removed_limit.unwrap_or(50);
-        let mut last_removed_key = None;
-        let mut more_removed = false;
-        for mut entry in entries {
-            let audience = entry.manifest.as_ref().and_then(|m| m.audience.as_ref());
-            if let Some(workspace) = &p.workspace_id
-                && !matches!(audience, Some(Audience::Workspace { id }) if id == workspace)
-            {
-                continue;
-            }
-            if let Some(agent) = &p.agent_id {
-                let owned = entry.value["owner"].as_str() == Some(agent);
-                let reached = match audience {
-                    Some(Audience::Global {}) => true,
-                    Some(Audience::Workspace { id }) => workspaces.contains(id),
-                    Some(Audience::Agent { id }) => id == agent,
-                    None => {
-                        let targets: Vec<_> = entry
-                            .manifest
-                            .as_ref()
-                            .map(|m| m.digest_sinks().map(|s| s.agent.as_str()).collect())
-                            .unwrap_or_default();
-                        if targets.contains(&agent.as_str()) {
-                            true
-                        } else if targets.is_empty() {
-                            false
-                        } else {
-                            match directory() {
-                                Some(agents) => agents.resolve(&targets),
-                                None => self.catalog.resolve_agents(&targets),
-                            }
-                            .map_err(|e| agent_registry_unavailable(&e))?
-                            .iter()
-                            .flatten()
-                            .any(|id| id == agent)
-                        }
-                    }
-                };
-                if !owned && !reached {
-                    continue;
+        if filtered {
+            let mut kept = Vec::new();
+            for entry in entries {
+                let reach = Reach::of(entry.manifest.as_ref());
+                let owner = entry.value["owner"].as_str();
+                if self.overview_matches(&p, &workspaces, owner, &reach, &mut directory)? {
+                    kept.push(entry);
                 }
             }
-            if let Some(key) = entry.removal.take() {
+            entries = kept;
+            for flow in removed_flows {
+                let owner = flow.owner.as_deref();
+                if !self.overview_matches(&p, &workspaces, owner, &flow.reach, &mut directory)? {
+                    continue;
+                }
                 removed_count += 1;
-                if !p.include_removed || cursor.as_ref().is_some_and(|cursor| key >= *cursor) {
-                    continue;
+                if p.include_removed
+                    && removed_page.len() <= removed_limit
+                    && cursor.as_ref().is_none_or(|cursor| flow.key < *cursor)
+                {
+                    removed_page.push(flow.key);
                 }
-                if removed_in_page == removed_limit {
-                    more_removed = true;
-                    continue;
-                }
-                removed_in_page += 1;
-                last_removed_key = Some(key);
             }
+            let shown = page_ids(&removed_page, removed_limit);
+            if !shown.is_empty() {
+                let removed_start = Instant::now();
+                let removed = self
+                    .rt
+                    .store()
+                    .read(|c| {
+                        let reconcile = basal_core::ops::reconcile_flows(c, &candidates)?;
+                        self::entries(c, Rows::Flows(&shown), &reconcile, now)
+                    })
+                    .map_err(|e| self.core_error(e))?;
+                // A flow installed again since the first read is no longer removed.
+                entries.extend(removed.into_iter().filter(|entry| entry.removed));
+                entries_ms += removed_start.elapsed().as_millis() as u64;
+            }
+        }
+        let removed_next_cursor =
+            (removed_page.len() > removed_limit).then(|| removed_page[removed_limit - 1].encode());
+        let mut flows = Vec::new();
+        for mut entry in entries {
             self.decorate(
                 &mut entry,
                 &mut workspace_names,
@@ -223,9 +257,6 @@ impl Module {
             );
             flows.push(entry.value);
         }
-        let removed_next_cursor = last_removed_key
-            .filter(|_| more_removed)
-            .map(|key| key.encode());
         // Filtering may need the live catalog. Look up history only after it
         // has picked the visible rows, with no catalog I/O in the store read.
         let last_runs_start = Instant::now();
@@ -252,6 +283,46 @@ impl Module {
             reply["workspace_membership"] = json!("unavailable");
         }
         Ok(reply)
+    }
+
+    /// Whether a flow belongs in an overview limited to one workspace or agent.
+    fn overview_matches<'a>(
+        &self,
+        p: &OverviewParams,
+        workspaces: &[String],
+        owner: Option<&str>,
+        reach: &Reach,
+        directory: &mut impl FnMut() -> Option<&'a basal_host::catalog::AgentDirectory>,
+    ) -> Result<bool, OpError> {
+        if let Some(workspace) = &p.workspace_id
+            && !matches!(&reach.audience, Some(Audience::Workspace { id }) if id == workspace)
+        {
+            return Ok(false);
+        }
+        let Some(agent) = &p.agent_id else {
+            return Ok(true);
+        };
+        if owner == Some(agent) {
+            return Ok(true);
+        }
+        Ok(match &reach.audience {
+            Some(Audience::Global {}) => true,
+            Some(Audience::Workspace { id }) => workspaces.contains(id),
+            Some(Audience::Agent { id }) => id == agent,
+            None if reach.digests.contains(agent) => true,
+            None if reach.digests.is_empty() => false,
+            None => {
+                let targets: Vec<_> = reach.digests.iter().map(String::as_str).collect();
+                match directory() {
+                    Some(agents) => agents.resolve(&targets),
+                    None => self.catalog.resolve_agents(&targets),
+                }
+                .map_err(|e| agent_registry_unavailable(&e))?
+                .iter()
+                .flatten()
+                .any(|id| id == agent)
+            }
+        })
     }
 
     pub(super) fn op_templates(&self, caller: &Caller, params: Value) -> OpResult {
@@ -306,7 +377,8 @@ impl Module {
             .store()
             .read(|c| {
                 let reconcile = basal_core::ops::reconcile_flows(c, &candidates)?;
-                let Some(mut entry) = entries(c, Some(&p.flow_id), &reconcile, now)?.pop() else {
+                let flow = std::slice::from_ref(&p.flow_id);
+                let Some(mut entry) = entries(c, Rows::Flows(flow), &reconcile, now)?.pop() else {
                     return Ok(None);
                 };
                 last_runs(c, std::slice::from_mut(&mut entry.value))?;
@@ -717,12 +789,118 @@ fn templates(c: &rusqlite::Connection, now: i64) -> basal_core::Result<Vec<Value
     Ok(templates)
 }
 
+/// Removed flows the overview counts. Copies from the catalog are left out,
+/// because a copy that is turned off isn't listed as removed.
+const REMOVED: &str = "f.removed=1 AND NOT EXISTS (SELECT 1 FROM catalog_copies cc
+    WHERE cc.flow_id=f.flow_id AND cc.package=f.package AND cc.agent_id=f.owner)";
+const NEWEST_REMOVED: &str = "ORDER BY f.removed_at DESC,f.flow_id DESC";
+
+fn count_removed(c: &rusqlite::Connection) -> basal_core::Result<u64> {
+    let count: i64 = c.query_row(
+        &format!("SELECT COUNT(*) FROM flows f WHERE {REMOVED}"),
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(count.unsigned_abs())
+}
+
+/// The newest removed flows that come after `cursor`.
+fn newest_removed(
+    c: &rusqlite::Connection,
+    cursor: Option<&RemovedKey>,
+    limit: usize,
+) -> basal_core::Result<Vec<RemovedKey>> {
+    // Rows without a removal time come last, as in RemovedKey's own order.
+    let mut statement = c.prepare(&format!(
+        "SELECT f.removed_at,f.flow_id FROM flows f WHERE {REMOVED}
+         AND (?2 IS NULL OR f.removed_at<?1 OR (f.removed_at IS NULL AND ?1 IS NOT NULL)
+              OR (f.removed_at IS ?1 AND f.flow_id<?2))
+         {NEWEST_REMOVED} LIMIT ?3"
+    ))?;
+    Ok(statement
+        .query_map(
+            rusqlite::params![
+                cursor.and_then(|key| key.0),
+                cursor.map(|key| &key.1),
+                limit as i64
+            ],
+            |r| Ok(RemovedKey(r.get(0)?, r.get(1)?)),
+        )?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn page_ids(keys: &[RemovedKey], limit: usize) -> Vec<String> {
+    keys.iter().take(limit).map(|key| key.1.clone()).collect()
+}
+
+/// Every removed flow with its reach, newest first. Instances of one template
+/// version share its manifest, so each version is read only once.
+fn removed_reach(c: &rusqlite::Connection) -> basal_core::Result<Vec<RemovedFlow>> {
+    type Version = (Option<String>, Option<u32>, Option<u32>);
+    let mut statement = c.prepare(&format!(
+        "SELECT f.removed_at,f.flow_id,COALESCE(i.author,f.owner),i.version,
+                f.package,f.approved_version,t.current_version
+         FROM flows f
+         LEFT JOIN installs i ON i.flow_id=f.flow_id AND i.version={DEFAULT_DISPLAY_VERSION}
+         LEFT JOIN template_instances t ON t.flow_id=f.flow_id
+         WHERE {REMOVED} {NEWEST_REMOVED}"
+    ))?;
+    let mut own = c.prepare("SELECT manifest FROM installs WHERE flow_id=?1 AND version=?2")?;
+    let mut shared = c.prepare(
+        "SELECT COALESCE((SELECT manifest FROM package_versions WHERE package=?1 AND version=?2),
+            (SELECT manifest FROM catalog_installs WHERE package=?1 AND version=?3
+                AND json_type(manifest,'$.params')='object'))",
+    )?;
+    let reach = |text: Option<String>| {
+        let manifest = text
+            .as_deref()
+            .map(Manifest::parse_stored)
+            .transpose()
+            .map_err(|e| CoreError::Corrupt(e.to_string()))?;
+        Ok::<_, CoreError>(Arc::new(Reach::of(manifest.as_ref())))
+    };
+    let mut versions = BTreeMap::<Version, Arc<Reach>>::new();
+    let mut removed = Vec::new();
+    let mut rows = statement.query([])?;
+    while let Some(r) = rows.next()? {
+        let key = RemovedKey(r.get(0)?, r.get(1)?);
+        let reach = if let Some(version) = r.get::<_, Option<u32>>(3)? {
+            reach(own.query_row(rusqlite::params![key.1, version], |r| r.get(0))?)?
+        } else {
+            let version: Version = (r.get(4)?, r.get(5)?, r.get(6)?);
+            match versions.get(&version) {
+                Some(known) => known.clone(),
+                None => {
+                    let params = rusqlite::params![version.0, version.1, version.2];
+                    let read = reach(shared.query_row(params, |r| r.get(0))?)?;
+                    versions.insert(version, read.clone());
+                    read
+                }
+            }
+        };
+        removed.push(RemovedFlow {
+            key,
+            owner: r.get(2)?,
+            reach,
+        });
+    }
+    Ok(removed)
+}
+
 fn entries(
     c: &rusqlite::Connection,
-    flow_id: Option<&str>,
+    rows: Rows<'_>,
     log_reconcile: &std::collections::BTreeSet<String>,
     now: i64,
 ) -> basal_core::Result<Vec<Entry>> {
+    let (scope, flows) = match rows {
+        Rows::Current => ("removed=0", None),
+        Rows::Flows([]) => return Ok(Vec::new()),
+        Rows::Flows(ids) => (
+            "flow_id IN (SELECT value FROM json_each(?1))",
+            Some(json!(ids).to_string()),
+        ),
+    };
     let reconcile_sql = { "0" };
     // An agent can also instantiate its own copies of the package. Only the
     // flow id in the current ensure reply identifies the reconciled copy.
@@ -740,6 +918,7 @@ fn entries(
                    (a.state='declined' AND a.rejected_reason IN ('keys_ended','keys_deadline_elapsed')))
          ), flow_rows AS (
             SELECT flow_id,approved_version,state,removed,owner,disabled_by,disabled_reason,package,made_by,removed_at,persona_id FROM flows
+            WHERE {scope}
             UNION ALL SELECT flow_id,NULL,'enabled',0,agent_id,NULL,NULL,package,
                 json_object('kind','module','module',?3),NULL,NULL FROM first_use
          )
@@ -789,11 +968,10 @@ fn entries(
          LEFT JOIN instance_generations g ON g.package=f.package AND g.agent_id=f.owner
             AND g.operation='ensure' AND json_extract(g.reply,'$.flow_id')=f.flow_id
          LEFT JOIN package_owners pkg_owner ON pkg_owner.package=g.package
-           WHERE (?1 IS NULL OR f.flow_id=?1)
-              AND (cc.flow_id IS NULL OR fu.flow_id IS NOT NULL OR (cc.intent='on' AND cc.version=f.approved_version AND f.removed=0))
+           WHERE (cc.flow_id IS NULL OR fu.flow_id IS NOT NULL OR (cc.intent='on' AND cc.version=f.approved_version AND f.removed=0))
           ORDER BY f.removed, CASE WHEN f.removed=1 THEN f.removed_at END DESC,
                    CASE WHEN f.removed=1 THEN f.flow_id END DESC, f.flow_id"))?;
-    let rows = statement.query_map(rusqlite::params![flow_id, basal_core::cards::WAITING_ON_KEYS, CORE_MODULE], |r| {
+    let rows = statement.query_map(rusqlite::params![flows, basal_core::cards::WAITING_ON_KEYS, CORE_MODULE], |r| {
         let flow_id: String = r.get(0)?;
         let approved: Option<u32> = r.get(1)?;
         let state: String = r.get(2)?;
@@ -869,8 +1047,7 @@ fn entries(
         } else {
             None
         };
-        let removal = if removed { Some(RemovedKey(r.get(21)?, flow_id)) } else { None };
-        Ok((value, r.get::<_,Option<String>>(7)?, package, r.get::<_,Option<String>>(11)?, r.get::<_,Option<i64>>(12)?,r.get::<_,Option<String>>(14)?,approved.is_some(),r.get::<_,Option<String>>(20)?,manager,r.get::<_,Option<String>>(26)?,removal,waiting_attempt,r.get::<_,bool>(43)?))
+        Ok((value, r.get::<_,Option<String>>(7)?, package, r.get::<_,Option<String>>(11)?, r.get::<_,Option<i64>>(12)?,r.get::<_,Option<String>>(14)?,approved.is_some(),r.get::<_,Option<String>>(20)?,manager,r.get::<_,Option<String>>(26)?,removed,waiting_attempt,r.get::<_,bool>(43)?))
     })?.collect::<rusqlite::Result<Vec<_>>>()?;
     let mut entries = Vec::new();
     let mut display_cache = copy_display::ApprovedDisplays::default();
@@ -886,13 +1063,13 @@ fn entries(
         maker,
         manager,
         catalog_approved_card,
-        removal,
+        removed,
         waiting_attempt,
         registered,
     ) in rows
     {
         let flow_id = value["flow_id"].as_str().expect("flow id").to_owned();
-        if removal.is_none()
+        if !removed
             && let Some((card_id, install_id, update)) = waiting_attempt
             && let Some(needed) =
                 basal_core::cards::connect_needed(c, &flow_id, &card_id, &install_id, now)?
@@ -986,7 +1163,7 @@ fn entries(
             family_title,
             raw_manifest,
             catalog_approved_card,
-            removal,
+            removed,
         });
     }
     Ok(entries)

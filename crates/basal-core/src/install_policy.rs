@@ -5,6 +5,7 @@ use basal_host::install_settings::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 use crate::manifest::{Audience, Manifest, TargetAuthority};
 use crate::persona::Persona;
@@ -191,7 +192,7 @@ pub fn approval(conn: &Connection, flow_id: &str, version: Option<u32>) -> Resul
     let Some(version) = version else {
         return Ok(None);
     };
-    let (kind, rule): (Option<String>, Option<String>) = conn
+    let (kind, rule) = conn
         .query_row(
             "SELECT approval_kind, approval_rule FROM installs WHERE flow_id=?1 AND version=?2",
             params![flow_id, version],
@@ -199,16 +200,41 @@ pub fn approval(conn: &Connection, flow_id: &str, version: Option<u32>) -> Resul
         )
         .optional()?
         .unwrap_or_default();
-    Ok(Some(match kind.as_deref() {
+    Ok(Some(approval_view(kind, rule)))
+}
+
+/// An approved version's stored approval as replies show it.
+pub fn approval_view(kind: Option<String>, rule: Option<String>) -> Value {
+    match kind.as_deref() {
         Some("policy") => json!({"kind":"policy", "rule":rule}),
         Some("card") => json!({"kind":"card"}),
         Some("import") => json!({"kind":"import"}),
         _ => json!({"kind":"unknown"}),
-    }))
+    }
 }
 
 pub fn check_errors(conn: &Connection, flow_id: &str) -> Result<Vec<Value>> {
-    Ok(conn.prepare("SELECT version, install_check_error FROM installs WHERE flow_id=?1 AND install_check_error IS NOT NULL ORDER BY version")?
-        .query_map([flow_id], |r| Ok(json!({"version":r.get::<_, u32>(0)?, "error":r.get::<_, String>(1)?})))?
-        .collect::<rusqlite::Result<_>>()?)
+    let flows = json!([flow_id]).to_string();
+    Ok(check_errors_of(conn, &flows)?
+        .remove(flow_id)
+        .unwrap_or_default())
+}
+
+/// The check errors of each flow in a JSON array of flow ids. A flow without
+/// any is left out.
+pub fn check_errors_of(conn: &Connection, flows: &str) -> Result<BTreeMap<String, Vec<Value>>> {
+    let mut errors = BTreeMap::<_, Vec<_>>::new();
+    let mut statement = conn.prepare(
+        "SELECT flow_id,version,install_check_error FROM installs
+         WHERE flow_id IN (SELECT value FROM json_each(?1)) AND install_check_error IS NOT NULL
+         ORDER BY flow_id,version",
+    )?;
+    let mut rows = statement.query([flows])?;
+    while let Some(r) = rows.next()? {
+        errors
+            .entry(r.get(0)?)
+            .or_default()
+            .push(json!({"version":r.get::<_, u32>(1)?, "error":r.get::<_, String>(2)?}));
+    }
+    Ok(errors)
 }

@@ -1,5 +1,7 @@
 //! Installation status is read from the local version and card records.
 
+use std::collections::BTreeMap;
+
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Value, json};
 
@@ -197,29 +199,113 @@ impl Runtime {
 
     pub fn install_hold(&self, flow: &str, version: u32) -> Option<InstallHold> {
         self.store()
-            .read(|conn| {
-                let Some(status) = status(conn, flow, Some(version))? else {
-                    return Ok(None);
-                };
-                if status["state"] == "held" {
-                    return Ok(Some(InstallHold {
-                        reason: status["catalog"]["code"]
-                            .as_str()
-                            .unwrap_or("catalog_status_stale")
-                            .to_owned(),
-                        since_ms: status["catalog"]["stale_since_ms"].as_i64(),
-                    }));
-                }
-                Ok(None)
-            })
+            .read(|conn| hold(conn, flow, version))
             .ok()
             .flatten()
     }
 }
 
+fn hold(conn: &Connection, flow: &str, version: u32) -> Result<Option<InstallHold>> {
+    let status = status(conn, flow, Some(version))?;
+    Ok(status
+        .filter(|status| status["state"] == "held")
+        .map(|status| catalog_hold(&status["catalog"])))
+}
+
+fn catalog_hold(catalog: &Value) -> InstallHold {
+    InstallHold {
+        reason: catalog["code"]
+            .as_str()
+            .unwrap_or("catalog_status_stale")
+            .to_owned(),
+        since_ms: catalog["stale_since_ms"].as_i64(),
+    }
+}
+
+/// The holds on the approved versions of the flows in a JSON array of flow
+/// ids, as [`Runtime::install_hold`] gives them. Only an instance of a package
+/// version that the catalog holds has one; other flows are left out.
+pub fn holds(conn: &Connection, flows: &str) -> Result<BTreeMap<String, InstallHold>> {
+    let mut statement = conn.prepare(
+        "SELECT f.flow_id,a.catalog FROM flows f
+         JOIN instance_install_ids i ON i.flow_id=f.flow_id AND i.version=f.approved_version
+         JOIN package_approvals a ON a.package=f.package AND a.version=f.approved_version
+         LEFT JOIN instance_revocations r ON r.flow_id=f.flow_id AND r.version=f.approved_version
+         WHERE a.catalog_held AND a.state='approved' AND r.version IS NULL
+           AND f.flow_id IN (SELECT value FROM json_each(?1))",
+    )?;
+    let mut holds = BTreeMap::new();
+    let mut rows = statement.query([flows])?;
+    while let Some(row) = rows.next()? {
+        let catalog = match row.get::<_, Option<String>>(1)? {
+            // As for a single flow, an unreadable status shows no hold.
+            Some(text) => match parse_catalog(&text) {
+                Ok(catalog) => catalog,
+                Err(_) => continue,
+            },
+            None => Value::Null,
+        };
+        holds.insert(row.get(0)?, catalog_hold(&catalog));
+    }
+    Ok(holds)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn holds_of_many_flows_match_the_hold_of_each() {
+        let fixture = crate::runtime_authorization_regressions::TestRuntime::new();
+        let rt = &fixture.rt;
+        rt.store().write(|tx| {
+            for (package, held, state, catalog) in [
+                ("held", true, "approved", Some(r#"{"code":"catalog_unreachable","stale_since_ms":5}"#)),
+                ("bare", true, "approved", None),
+                ("fresh", false, "approved", Some("{}")),
+                ("revoked", true, "revoked", Some("{}")),
+            ] {
+                tx.execute("INSERT INTO package_versions(package,version,code_hash,manifest,script,registered_at)
+                    VALUES (?1,1,zeroblob(32),'{}','return 1',0)", [package])?;
+                tx.execute("INSERT INTO package_approvals(package,version,code_hash,state,catalog_held,catalog)
+                    VALUES (?1,1,zeroblob(32),?3,?2,?4)", params![package, held, state, catalog])?;
+                // The last two instances have a revoked version and no install id.
+                for (n, install, revoked) in [(1, true, false), (2, true, true), (3, false, false)] {
+                    let flow = format!("{package}-{n}");
+                    tx.execute("INSERT INTO flows(flow_id,created_at,approved_version,package) VALUES (?1,0,1,?2)", [&flow, package])?;
+                    if install {
+                        tx.execute("INSERT INTO instance_install_ids(flow_id,version,install_id) VALUES (?1,1,?1)", [&flow])?;
+                    }
+                    if revoked {
+                        tx.execute("INSERT INTO instance_revocations(flow_id,version,reason,revoked_at) VALUES (?1,1,'test',0)", [&flow])?;
+                    }
+                }
+            }
+            tx.execute("INSERT INTO flows(flow_id,created_at,approved_version) VALUES ('own',0,1)", [])?;
+            Ok(())
+        }).unwrap();
+        let flows: Vec<String> = rt
+            .store()
+            .read(|c| {
+                Ok(c.prepare("SELECT flow_id FROM flows")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap();
+        assert_eq!(flows.len(), 13);
+        let each: BTreeMap<_, _> = flows
+            .iter()
+            .filter_map(|flow| Some((flow.clone(), rt.install_hold(flow, 1)?)))
+            .collect();
+        assert_eq!(each.keys().collect::<Vec<_>>(), ["bare-1", "held-1"]);
+        let batch = |flows: &[String]| {
+            rt.store()
+                .read(|c| holds(c, &json!(flows).to_string()))
+                .unwrap()
+        };
+        assert_eq!(json!(batch(&flows)), json!(each));
+        assert!(batch(&["held-2".into(), "bare-3".into()]).is_empty());
+    }
 
     #[test]
     fn local_flow_status_selects_approved_then_highest_stored_and_maps_cards() {

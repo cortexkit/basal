@@ -194,6 +194,105 @@ fn overview_pages_removed_flows_across_a_concurrent_removal() {
     );
 }
 
+/// Ends an instance the way the store keeps one: no version of its own, and the
+/// manifest of its package.
+fn seed_ended_instance(f: &Fixture, id: &str, package: &str, owner: &str, removed_at: i64) {
+    f.module.rt.store().write(|tx| {
+        tx.execute("INSERT INTO flows(flow_id,owner,state,approved_version,created_at,package,removed,removed_at)
+            VALUES (?1,?2,'enabled',1,?3,?4,1,?5)", params![id, owner, T0, package, removed_at])?;
+        tx.execute("INSERT INTO template_instances(flow_id,params,grant_guards,expires_at) VALUES (?1,'{}','[]',?2)", params![id, T0])?;
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn overview_filters_count_and_page_removed_flows() {
+    let f = setup("phone-removed-filters");
+    let agent = |id: &str| Some(json!({"kind":"agent","id":id}));
+    seed(&f, "live", agent(TARGET), "operator");
+    for (at, id, audience, author) in [
+        (1, "owned", agent(OTHER), TARGET),
+        (2, "unrelated", agent(OTHER), OTHER),
+        (
+            3,
+            "workspace",
+            Some(json!({"kind":"workspace","id":WORKSPACE})),
+            "operator",
+        ),
+        (4, "digest", None, "operator"),
+    ] {
+        seed(&f, id, audience, author);
+        f.clock.set(T0 + at);
+        op(&f, "flow.uninstall", json!({"flow_id":id}));
+    }
+    f.module.rt.store().write(|tx| {
+        for (package, audience) in [("shared", json!({"kind":"global"})), ("private", json!({"kind":"agent","id":"$self"}))] {
+            tx.execute("INSERT INTO package_versions(package,version,code_hash,manifest,script,registered_at)
+                VALUES (?1,1,zeroblob(32),?2,'return 1;',?3)", params![package, manifest(package, Some(audience)).to_string(), T0])?;
+        }
+        Ok(())
+    }).unwrap();
+    seed_ended_instance(&f, "reaches-all", "shared", OTHER, T0 + 5);
+    seed_ended_instance(&f, "own-instance", "private", TARGET, T0 + 5);
+    seed_ended_instance(&f, "their-instance", "private", OTHER, T0 + 6);
+
+    let read = |params: Value| op(&f, "flow.overview", params);
+    assert_eq!(read(json!({}))["removed_count"], 7);
+    let target = read(json!({"agent_id":TARGET}));
+    assert_eq!(ids(&target), ["live"]);
+    assert_eq!(target["removed_count"], 5);
+    let mut params = json!({"agent_id":TARGET,"include_removed":true,"removed_limit":2});
+    let first = read(params.clone());
+    assert_eq!(ids(&first), ["live", "reaches-all", "own-instance"]);
+    assert_eq!(first["flows"][2]["state"], "removed");
+    assert_eq!(first["flows"][2]["audience"]["id"], TARGET);
+    params["removed_cursor"] = first["removed_next_cursor"].clone();
+    let second = read(params.clone());
+    assert_eq!(ids(&second), ["live", "digest", "workspace"]);
+    params["removed_cursor"] = second["removed_next_cursor"].clone();
+    let last = read(params);
+    assert_eq!(ids(&last), ["live", "owned"]);
+    assert_eq!(last["removed_count"], 5);
+    assert_eq!(last["removed_next_cursor"], Value::Null);
+    let workspace = read(json!({"workspace_id":WORKSPACE,"include_removed":true}));
+    assert_eq!(ids(&workspace), ["workspace"]);
+    assert_eq!(workspace["removed_count"], 1);
+}
+
+#[test]
+fn overview_counts_removed_flows_without_reading_them() {
+    let f = setup("phone-removed-unread");
+    for id in ["live", "older", "newer"] {
+        seed(&f, id, None, OWNER);
+    }
+    for (at, id) in [(1, "older"), (2, "newer")] {
+        f.clock.set(T0 + at);
+        op(&f, "flow.uninstall", json!({"flow_id":id}));
+    }
+    // A manifest that can't be read shows which rows a reply looks into.
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE installs SET manifest='[]' WHERE flow_id='older'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let reply = op(&f, "flow.overview", json!({}));
+    assert_eq!(ids(&reply), ["live"]);
+    assert_eq!(reply["removed_count"], 2);
+    let reply = op(
+        &f,
+        "flow.overview",
+        json!({"include_removed":true,"removed_limit":1}),
+    );
+    assert_eq!(ids(&reply), ["live", "newer"]);
+    assert!(reply["removed_next_cursor"].is_string());
+}
+
 #[test]
 fn overview_validates_removed_page_parameters() {
     let f = setup("phone-removed-params");

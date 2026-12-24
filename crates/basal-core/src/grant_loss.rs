@@ -325,10 +325,28 @@ fn record_version(
 }
 
 pub fn losses(conn: &Connection, flow_id: Option<&str>) -> Result<Vec<GrantLoss>> {
-    let mut stmt = conn.prepare_cached("SELECT flow_id,provider,grant_key,grant_label,echoable,run_id,version,revision,state,failures,next_poll_at,lost_at \
-        FROM flow_grant_losses WHERE (?1 IS NULL OR flow_id=?1) ORDER BY flow_id,provider,grant_key")?;
+    read_losses(conn, "?1 IS NULL OR flow_id=?1", flow_id)
+}
+
+/// The losses that still stop a flow, for each flow in a JSON array of flow
+/// ids. A flow without any is left out.
+pub fn open_losses_of(
+    conn: &Connection,
+    flows: &str,
+) -> Result<std::collections::BTreeMap<String, Vec<GrantLoss>>> {
+    let mut open = std::collections::BTreeMap::<_, Vec<_>>::new();
+    let filter = "state IN ('polling','stopped') AND flow_id IN (SELECT value FROM json_each(?1))";
+    for loss in read_losses(conn, filter, Some(flows))? {
+        open.entry(loss.flow_id.clone()).or_default().push(loss);
+    }
+    Ok(open)
+}
+
+fn read_losses(conn: &Connection, filter: &str, value: Option<&str>) -> Result<Vec<GrantLoss>> {
+    let mut stmt = conn.prepare_cached(&format!("SELECT flow_id,provider,grant_key,grant_label,echoable,run_id,version,revision,state,failures,next_poll_at,lost_at \
+        FROM flow_grant_losses WHERE ({filter}) ORDER BY flow_id,provider,grant_key"))?;
     Ok(stmt
-        .query_map([flow_id], |r| {
+        .query_map([value], |r| {
             Ok(GrantLoss {
                 flow_id: r.get(0)?,
                 provider: r.get(1)?,

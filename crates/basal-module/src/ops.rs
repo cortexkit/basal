@@ -2715,35 +2715,29 @@ impl Module {
         }
         let p: Params = serde_json::from_value(params).map_err(invalid_params)?;
         let as_of = self.rt.config().clock.now_ms();
-        // List keeps a small row projection. Copy log-backed reconciliation
-        // status before opening SQLite; the runtime reads each run under its
-        // mutex, which must be acquired before the database connection.
+        // Copy the live runs' state before opening SQLite: it is read under each
+        // run's mutex, which must be acquired before the database connection.
+        let candidates = self.rt.reconcile_candidates();
         let show_templates =
             tool_text && p.flow_ids.is_none() && matches!(caller, Caller::Agent { .. });
         let ids = p.flow_ids.map(|ids| serde_json::json!(ids).to_string());
-        let log_reconcile = {
-            Some(
-                self.rt
-                    .flow_health()
-                    .map_err(|e| self.core_error(e))?
-                    .into_iter()
-                    .filter(|f| !f.needs_reconcile.is_empty())
-                    .map(|f| f.flow_id)
-                    .collect::<std::collections::BTreeSet<_>>(),
-            )
-        };
-        let (mut entries, hidden, displays) = self.rt.store().read(|c| {
+        let (entries, hidden, displays) = self.rt.store().read(|c| {
+            let reconcile = basal_core::ops::reconcile_flows(c, &candidates)?;
             let mut stmt = c.prepare(
                 { "SELECT f.flow_id,f.approved_version,f.state='enabled',f.disabled_by,f.disabled_reason,f.disabled_at,
                     (SELECT MAX(i.version) FROM installs i WHERE i.flow_id=f.flow_id AND i.state='validated' AND NOT EXISTS(SELECT 1 FROM install_cards c WHERE c.flow_id=i.flow_id AND c.version=i.version AND c.state<>'pending')),
-                    r.run_id,r.state,r.ended_at,0,f.agent_retirement,f.state_epoch,r.error_kind,r.error_detail,f.removed
+                    r.run_id,r.state,r.ended_at,f.agent_retirement,f.state_epoch,r.error_kind,r.error_detail,f.removed,
+                    f.package,t.params,t.expires_at,EXISTS(SELECT 1 FROM instance_revocations v WHERE v.flow_id=t.flow_id),f.owner,
+                    a.approval_kind,a.approval_rule
                     FROM flows f LEFT JOIN run_history r ON r.run_id=(SELECT run_id FROM run_history WHERE flow_id=f.flow_id ORDER BY admit_seq DESC,run_id DESC LIMIT 1)
+                    LEFT JOIN template_instances t ON t.flow_id=f.flow_id
+                    LEFT JOIN installs a ON a.flow_id=f.flow_id AND a.version=f.approved_version
                     WHERE (?1 IS NULL OR f.flow_id IN (SELECT value FROM json_each(?1)))
                     AND (?2 IS NULL OR f.owner=?2 OR (f.owner IS NULL AND EXISTS(SELECT 1 FROM installs WHERE flow_id=f.flow_id AND author=?2) AND NOT EXISTS(SELECT 1 FROM installs WHERE flow_id=f.flow_id AND author<>?2))) ORDER BY f.flow_id" })?;
             let mut hidden = HashSet::new();
-            let mut rows = stmt.query_map(rusqlite::params![ids, owner], |r| {
+            let rows = stmt.query_map(rusqlite::params![ids, owner], |r| {
                 let flow_id: String = r.get(0)?;
-                if r.get::<_, bool>(15)? {
+                if r.get::<_, bool>(14)? {
                     hidden.insert(flow_id.clone());
                 }
                 let approved: Option<u32> = r.get(1)?;
@@ -2758,12 +2752,12 @@ impl Module {
                 // reports both fields as null.
                 if last_run["state"].is_string() {
                     let failed = last_run["state"] != "succeeded";
-                    let kind = r.get::<_, Option<String>>(13)?.filter(|_| failed);
-                    let detail = r.get::<_, Option<String>>(14)?.filter(|_| failed);
+                    let kind = r.get::<_, Option<String>>(12)?.filter(|_| failed);
+                    let detail = r.get::<_, Option<String>>(13)?.filter(|_| failed);
                     last_run["error_kind"] = json!(kind);
                     last_run["error"] = json!(detail.map(|d| phone_flows::failure_line(&d)));
                 }
-                Ok(json!({
+                let row = json!({
                     "flow_id": flow_id,
                     "state": flow_state(approved, r.get(2)?),
                     "approved_version": approved,
@@ -2773,56 +2767,61 @@ impl Module {
                         None => Value::Null,
                     },
                     "last_run": last_run,
-                    "needs_reconcile": r.get::<_, bool>(10)?,
-                    "agent_retirement": r.get::<_, Option<String>>(11)?,
-                    "state_epoch": r.get::<_, u32>(12)?,
-                }))
+                    "needs_reconcile": reconcile.contains(&flow_id),
+                    "agent_retirement": r.get::<_, Option<String>>(10)?,
+                    "state_epoch": r.get::<_, u32>(11)?,
+                });
+                let instance = r.get::<_, Option<String>>(15)?.map(|package| Ok::<_, rusqlite::Error>((
+                    package,r.get::<_,Option<String>>(16)?,r.get::<_,Option<i64>>(17)?,r.get::<_,bool>(18)?,r.get::<_,Option<String>>(19)?,
+                ))).transpose()?;
+                let approval = approved.map(|_| Ok::<_, rusqlite::Error>(
+                    basal_core::install_policy::approval_view(r.get(20)?, r.get(21)?),
+                )).transpose()?;
+                Ok((row, instance, approval))
             })?.collect::<rusqlite::Result<Vec<_>>>()?;
+            // One read for all listed flows, not one for each: ended template
+            // instances stay listed, so their number keeps growing.
+            let listed = json!(rows.iter().map(|(row, ..)| &row["flow_id"]).collect::<Vec<_>>()).to_string();
+            let mut losses = basal_core::grant_loss::open_losses_of(c, &listed)?;
+            let mut install_checks = basal_core::install_policy::check_errors_of(c, &listed)?;
+            let mut install_cards = install_cards_of(c, &listed)?;
+            let holds = basal_core::install_status::holds(c, &listed)?;
             let mut display_cache = copy_display::ApprovedDisplays::default();
             let mut displays = BTreeMap::new();
-            for row in &mut rows {
-                if let Some(flows) = &log_reconcile { row["needs_reconcile"] = json!(flows.contains(row["flow_id"].as_str().expect("flow id"))); }
-                let flow_id = row["flow_id"].as_str().expect("flow id from store");
-                let losses = basal_core::grant_loss::losses(c, Some(flow_id))?
-                    .into_iter().filter(|g| matches!(g.state.as_str(), "polling" | "stopped")).collect::<Vec<_>>();
-                let approval = basal_core::install_policy::approval(c, flow_id, row["approved_version"].as_u64().map(|v| v as u32))?;
-                let install_checks = basal_core::install_policy::check_errors(c, flow_id)?;
-                let install_cards = basal_core::cards::for_flow(c, flow_id)?.iter().map(|card| json!({"version":card.version,"attempt":card.attempt,"state":card.state.as_str(),"rejected_reason":card.rejected_reason,"disposition":card.disposition})).collect::<Vec<_>>();
-                let instance = c.query_row(
-                    "SELECT f.package,f.approved_version,t.params,t.expires_at,
-                        EXISTS(SELECT 1 FROM instance_revocations r WHERE r.flow_id=t.flow_id),f.owner
-                     FROM flows f LEFT JOIN template_instances t USING(flow_id)
-                     WHERE flow_id=?1 AND f.package IS NOT NULL",
-                    [flow_id],
-                    |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<u32>>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<i64>>(3)?,r.get::<_,bool>(4)?,r.get::<_,Option<String>>(5)?)),
-                ).optional()?;
-                if let Some((package, version, params, expires_at, revoked, owner)) = instance {
+            let mut entries = Vec::with_capacity(rows.len());
+            for (mut row, instance, approval) in rows {
+                let flow_id = row["flow_id"].as_str().expect("flow id from store").to_owned();
+                if let Some((package, params, expires_at, revoked, owner)) = instance {
                     // A revocation of an older version does not stop a replacement.
-                    if params.is_some() && (expires_at.is_some_and(|at| at <= as_of) || (version.is_none() && revoked)) {
-                        hidden.insert(flow_id.to_owned());
+                    if params.is_some() && (expires_at.is_some_and(|at| at <= as_of) || (approval.is_none() && revoked)) {
+                        hidden.insert(flow_id.clone());
                     }
-                    if tool_text && !hidden.contains(flow_id)
+                    if tool_text && !hidden.contains(&flow_id)
                         && let Some(manifest) = display_cache.get(c, &package)?
                     {
-                        displays.insert(flow_id.to_owned(), (manifest, owner));
+                        displays.insert(flow_id.clone(), (manifest, owner));
                     }
                     if let Some(params) = params {
                         row["template"] = json!(package);
-                        row["version"] = json!(version);
+                        row["version"] = row["approved_version"].clone();
                         row["params"] = serde_json::from_str(&params).map_err(|e|CoreError::Corrupt(e.to_string()))?;
                         row["expires_at"] = json!(expires_at);
                     }
                 }
-                row["grant_losses"] = json!(losses);
+                row["grant_losses"] = json!(losses.remove(&flow_id).unwrap_or_default());
                 row["approval"] = json!(approval);
-                row["install_checks"] = json!(install_checks);
-                row["install_cards"] = json!(install_cards);
+                row["install_checks"] = json!(install_checks.remove(&flow_id).unwrap_or_default());
+                row["install_cards"] = json!(install_cards.remove(&flow_id).unwrap_or_default());
                 if let Some(body) = row["agent_retirement"].as_str() {
                     row["agent_retirement"] = serde_json::from_str(body)
                         .map_err(|e| CoreError::Corrupt(e.to_string()))?;
                 }
+                if let Some(hold) = holds.get(&flow_id) {
+                    row["install_hold"] = json!(hold);
+                }
+                entries.push(row);
             }
-            Ok((rows, hidden, displays))
+            Ok((entries, hidden, displays))
         }).map_err(|e| self.core_error(e))?;
         let mut text = FlowListText {
             hidden,
@@ -2836,7 +2835,7 @@ impl Module {
                 .map_err(|e| self.core_error(e))?;
         }
         let mut agent_names = BTreeMap::new();
-        for entry in &mut entries {
+        for entry in &entries {
             let flow_id = entry["flow_id"].as_str().expect("flow id from store");
             if let Some((manifest, owner)) = displays.get(flow_id)
                 && let Some(name) = copy_display::copy_name(
@@ -2848,13 +2847,6 @@ impl Module {
                 )
             {
                 text.names.insert(flow_id.to_owned(), name.text);
-            }
-            if let (Some(flow), Some(version)) = (
-                entry["flow_id"].as_str(),
-                entry["approved_version"].as_u64(),
-            ) && let Some(hold) = self.rt.install_hold(flow, version as u32)
-            {
-                entry["install_hold"] = json!(hold);
             }
         }
         Ok((json!({"as_of": as_of, "flows": entries}), text))
@@ -3229,6 +3221,28 @@ fn trace_refusal<T>(caller: &Caller, method: &str, result: &Result<T, OpError>) 
     if let Err(e) = result {
         tracing::info!(target: "ops", caller = %caller.label(), method, "refused: {e}");
     }
+}
+
+/// The install cards of each flow in a JSON array of flow ids, oldest version
+/// first, as `flow.list` shows them. A flow without any is left out.
+fn install_cards_of(
+    c: &rusqlite::Connection,
+    flows: &str,
+) -> basal_core::Result<BTreeMap<String, Vec<Value>>> {
+    let mut cards = BTreeMap::<_, Vec<_>>::new();
+    let mut statement = c.prepare(
+        "SELECT flow_id,version,attempt,state,rejected_reason,disposition FROM install_cards
+         WHERE flow_id IN (SELECT value FROM json_each(?1)) ORDER BY flow_id,version",
+    )?;
+    let mut rows = statement.query([flows])?;
+    while let Some(r) = rows.next()? {
+        cards.entry(r.get(0)?).or_default().push(json!({
+            "version":r.get::<_, u32>(1)?,"attempt":r.get::<_, Option<i64>>(2)?,
+            "state":r.get::<_, String>(3)?,"rejected_reason":r.get::<_, Option<String>>(4)?,
+            "disposition":r.get::<_, Option<String>>(5)?,
+        }));
+    }
+    Ok(cards)
 }
 
 /// Approval takes precedence over the enablement switch: an unapproved flow cannot run.

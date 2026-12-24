@@ -1,6 +1,9 @@
 use super::*;
 use std::time::Instant;
 
+/// Ended reminders and watches, which stay stored.
+const ENDED: i64 = 10_000;
+
 fn seed(f: &Fixture) {
     let store = f.module.rt.store();
     store.write(|tx| {
@@ -40,6 +43,27 @@ fn seed(f: &Fixture) {
             tx.execute("INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,state,installed_at,approved_at,approval_ref,approval_kind) VALUES (?1,1,zeroblob(32),?2,'return 1;',?3,'approved',?4,?4,'synthetic','card')",
                 rusqlite::params![id, manifest.to_string(), owner, T0])?;
         }
+        for n in 0..ENDED {
+            let id = format!("ended-{n:05}");
+            let owner = if n % 2 == 0 { "agent_watch" } else { "agent_scale_1" };
+            tx.execute("INSERT INTO flows(flow_id,owner,state,approved_version,created_at,removed,removed_at,package) VALUES (?1,?2,'enabled',1,?3,1,?4,?5)",
+                rusqlite::params![id, owner, T0, T0 - 1_000 - n, package])?;
+            tx.execute("INSERT INTO template_instances(flow_id,params,grant_guards,expires_at) VALUES (?1,'{}','[]',?2)", rusqlite::params![id, T0])?;
+        }
+        // Give flow.list something to report in each of its fields.
+        tx.execute_batch(
+            r#"UPDATE installs SET install_check_error='synthetic check' WHERE flow_id LIKE '%3';
+             INSERT INTO install_cards(card_id,flow_id,version,code_hash,author,card,state,decided_by,created_at,decided_at,attempt)
+               SELECT 'card-'||flow_id,flow_id,1,code_hash,author,'{}','approved','operator',1,2,1 FROM installs WHERE flow_id LIKE '%5';
+             INSERT INTO flow_grant_losses(flow_id,provider,grant_key,grant_label,echoable,run_id,version,state,next_poll_at,lost_at)
+               SELECT flow_id,'plexus','grant-'||s.column1,'Read',1,'run',1,s.column2,0,0
+               FROM installs, (VALUES (1,'polling'),(2,'stopped'),(3,'cleared')) s WHERE flow_id LIKE '%7';
+             INSERT INTO instance_install_ids(flow_id,version,install_id)
+               SELECT flow_id,1,'install-'||flow_id FROM flows WHERE package IS NOT NULL;
+             INSERT INTO instance_revocations(flow_id,version,reason,revoked_at)
+               SELECT flow_id,1,'synthetic',1 FROM flows WHERE package IS NOT NULL AND flow_id LIKE '%4';
+             UPDATE package_approvals SET catalog_held=1,catalog='{"code":"catalog_unreachable","stale_since_ms":5}';"#,
+        )?;
         // The three heaviest flows have 49,419, 20,000, and 16,000 runs.
         // The deadline streaks exercise health's scan past a single recent run.
         tx.execute_batch(
@@ -88,7 +112,7 @@ async fn overview_production_scale() {
             .unwrap_or_else(|| panic!("{answer}"));
         if count != 0 {
             assert_eq!(flows.len(), count);
-            assert_eq!(reply["removed_count"], 369);
+            assert_eq!(reply["removed_count"], 369 + ENDED);
         }
         assert!(flows.iter().any(|flow| flow["state"] == "needs_reconcile"));
         eprintln!(
@@ -97,6 +121,30 @@ async fn overview_production_scale() {
             Sha256::digest(frame.body)
         );
     }
+    let start = Instant::now();
+    let reply = f
+        .module
+        .handle(&crate::caller::Caller::Operator, "flow.list", json!({}))
+        .unwrap();
+    let elapsed = start.elapsed();
+    let bytes = reply.to_string();
+    let flows = reply["flows"].as_array().unwrap();
+    assert_eq!(flows.len() as i64, 552 + ENDED);
+    for field in [
+        "install_hold",
+        "grant_losses",
+        "install_checks",
+        "install_cards",
+    ] {
+        let shown = |flow: &Value| !matches!(&flow[field], Value::Null) && flow[field] != json!([]);
+        assert!(flows.iter().any(shown), "no flow shows {field}");
+    }
+    eprintln!(
+        "list: {elapsed:.3?} ({} rows, {} bytes, sha256 {:x})",
+        flows.len(),
+        bytes.len(),
+        Sha256::digest(&bytes)
+    );
     let start = Instant::now();
     let watch = request(&mut harness, route, "flow.overview_watch", Value::Null).await;
     let initial = snapshot(&mut harness, watch).await;
@@ -124,7 +172,7 @@ async fn overview_production_scale() {
     }
     cancel(&mut harness, route, watch).await;
     let start = Instant::now();
-    assert_eq!(f.module.rt.flow_health().unwrap().len(), 552);
+    assert_eq!(f.module.rt.flow_health().unwrap().len() as i64, 552 + ENDED);
     eprintln!("flow.health runtime: {:.3?}", start.elapsed());
     harness.shutdown().await;
 }
