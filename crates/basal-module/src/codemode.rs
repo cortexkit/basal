@@ -1252,38 +1252,6 @@ impl std::io::Write for BoundedText {
     }
 }
 
-#[cfg(test)]
-mod producer_tests {
-    use super::*;
-
-    #[test]
-    fn model_text_never_builds_the_omitted_output_start() {
-        let result = json!({"status":"completed","duration_ms":1,"person_wait_ms":0,"output":"x".repeat(16*1024*1024),"calls":[],"warnings":[]});
-        let largest = producer_alloc::largest(|| {
-            let mut section = BoundedText::new(MAX_MODEL_VISIBLE_BYTES);
-            section.push_str(result["output"].as_str().unwrap());
-            section.json(&result, true);
-            assert!(section.full);
-            assert_eq!(section.text.len(), MAX_MODEL_VISIBLE_BYTES);
-        });
-        assert!(
-            largest <= 128 * 1024,
-            "omitted model text allocated {largest} bytes"
-        );
-    }
-
-    #[test]
-    fn a_streamed_cut_keeps_a_valid_prefix_of_split_characters() {
-        let input = "é\u{0000}\"\\\n".repeat(400);
-        for limit in 0..32 {
-            let mut writer = BoundedText::new(limit);
-            writer.push_str(&input);
-            assert_eq!(writer.text, basal_proto::utf8_prefix(&input, limit));
-            assert!(writer.full);
-        }
-    }
-}
-
 /// Replaces the largest reducible fields with markers until the rest fits.
 fn omit_fields(fields: &mut serde_json::Map<String, Value>) {
     let mut omitted = std::collections::BTreeSet::new();
@@ -1732,5 +1700,37 @@ pub(crate) mod producer_alloc {
         MAX.with(|max| max.set(Some(0)));
         f();
         MAX.with(|max| max.replace(None).unwrap())
+    }
+}
+
+#[cfg(test)]
+mod producer_tests {
+    use super::*;
+
+    #[test]
+    fn model_text_never_builds_the_omitted_output_start() {
+        let result = json!({"status":"completed","duration_ms":1,"person_wait_ms":0,"output":"x".repeat(16*1024*1024),"calls":[],"warnings":[]});
+        let largest = producer_alloc::largest(|| {
+            let mut section = BoundedText::new(MAX_MODEL_VISIBLE_BYTES);
+            section.push_str(result["output"].as_str().unwrap());
+            section.json(&result, true);
+            assert!(section.full);
+            assert_eq!(section.text.len(), MAX_MODEL_VISIBLE_BYTES);
+        });
+        assert!(
+            largest <= 128 * 1024,
+            "omitted model text allocated {largest} bytes"
+        );
+    }
+
+    #[test]
+    fn a_streamed_cut_keeps_a_valid_prefix_of_split_characters() {
+        let input = "é\u{0000}\"\\\n".repeat(400);
+        for limit in 0..32 {
+            let mut writer = BoundedText::new(limit);
+            writer.push_str(&input);
+            assert_eq!(writer.text, basal_proto::utf8_prefix(&input, limit));
+            assert!(writer.full);
+        }
     }
 }

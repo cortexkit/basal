@@ -1679,127 +1679,6 @@ mod health_tests;
 mod consent_tests;
 
 #[cfg(test)]
-mod version_event_migration_tests {
-    use super::MIGRATIONS;
-    use rusqlite::{Connection, types::Value};
-
-    #[test]
-    fn v60_preserves_every_row_of_populated_v59() {
-        let mut db = crate::sqlite::open_in_memory().unwrap();
-        db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
-        let v60 = MIGRATIONS.iter().position(|m| m.version == 60).unwrap();
-        let (previous, from_v60) = MIGRATIONS.split_at(v60);
-        let v60 = &from_v60[0];
-        assert_eq!(previous.last().unwrap().version, 59);
-        for version in previous {
-            db.execute_batch(version.statements).unwrap();
-        }
-        db.execute_batch(
-            "INSERT INTO flows(flow_id,created_at) VALUES ('plain',1),('instance',2);
-             INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,loop_override,state,installed_at,install_id)
-             VALUES ('plain',1,zeroblob(32),'{}','return 1','operator',0,'validated',1,'flow-id');
-             INSERT INTO package_versions(package,version,code_hash,manifest,script,registered_at)
-             VALUES ('pack',1,zeroblob(32),'{}','return 1',1);
-             INSERT INTO package_approvals(package,version,code_hash,state,install_id)
-             VALUES ('pack',1,zeroblob(32),'pending','parent-id');
-             UPDATE flows SET package='pack' WHERE flow_id='instance';
-             INSERT INTO instance_install_ids(flow_id,version,install_id) VALUES('instance',1,'instance-id');
-             INSERT INTO instance_revocations(flow_id,version,reason,revoked_at) VALUES('instance',1,'operator',12);
-             INSERT INTO revoked_install_ids(install_id) VALUES('instance-id');
-             INSERT INTO template_instances(flow_id,params,grant_guards,expires_at,seq)
-             VALUES('instance','{}','[]',100,2);
-             INSERT INTO template_event_outbox(flow_id,seq,event_name,body,published_at,retry_at,attempts)
-             VALUES('instance',1,'flow_instance_created','{}',4,3,0),
-                   ('instance',2,'flow_instance_ended','{}',NULL,12,1);
-             INSERT INTO outbox(at,kind,flow_id,body) VALUES(12,'flow.owner_notice','plain','{}');",
-        ).unwrap();
-        let names: Vec<String> = db
-            .prepare("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name")
-            .unwrap()
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        let snapshot = |db: &Connection| {
-            names
-                .iter()
-                .map(|name| {
-                    let mut stmt = db.prepare(&format!("SELECT * FROM \"{name}\"")).unwrap();
-                    let columns = stmt.column_count();
-                    stmt.query_map([], |r| -> rusqlite::Result<Vec<Value>> {
-                        (0..columns).map(|i| r.get(i)).collect()
-                    })
-                    .unwrap()
-                    .collect::<Result<Vec<_>, _>>()
-                    .unwrap()
-                })
-                .collect::<Vec<_>>()
-        };
-        let before = snapshot(&db);
-        let tx = db.transaction().unwrap();
-        tx.execute_batch(v60.statements).unwrap();
-        tx.commit().unwrap();
-        assert_eq!(snapshot(&db), before);
-        let version_rows: i64 = db
-            .query_row("SELECT count(*) FROM flow_version_event_outbox", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
-        assert_eq!(version_rows, 0, "migration must not publish history");
-        assert!(
-            !db.prepare("PRAGMA foreign_key_check")
-                .unwrap()
-                .exists([])
-                .unwrap()
-        );
-    }
-
-    #[test]
-    fn v61_preserves_and_backfills_template_instances() {
-        let mut db = crate::sqlite::open_in_memory().unwrap();
-        db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
-        let v61 = MIGRATIONS.iter().position(|m| m.version == 61).unwrap();
-        for migration in &MIGRATIONS[..v61] {
-            db.execute_batch(migration.statements).unwrap();
-        }
-        db.execute_batch(
-            "INSERT INTO flows(flow_id,created_at,package,approved_version)
-             VALUES ('approved',1,'watch',1),('revoked',2,'watch',NULL),('missing',3,'watch',NULL);
-             INSERT INTO instance_install_ids(flow_id,version,install_id) VALUES
-                 ('approved',1,'approved-one'),('approved',2,'approved-two'),
-                 ('revoked',1,'revoked-one'),('revoked',2,'revoked-two');
-             INSERT INTO instance_revocations(flow_id,version,reason,revoked_at)
-                 VALUES ('revoked',2,'operator',10);
-             INSERT INTO template_instances(flow_id,params,grant_guards,expires_at,seq)
-                 VALUES ('approved','{\"note\":\"a\"}','[]',400,3),('revoked','{}','[]',200,2),
-                     ('missing','{}','[]',100,1);",
-        )
-        .unwrap();
-        let tx = db.transaction().unwrap();
-        tx.execute_batch(MIGRATIONS[v61].statements).unwrap();
-        tx.commit().unwrap();
-        let actual: Vec<String> = db.prepare(
-            "SELECT json_array(flow_id,json(params),json(grant_guards),expires_at,seq,incarnation,current_version)
-             FROM template_instances ORDER BY flow_id",
-        ).unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
-        assert_eq!(
-            actual,
-            [
-                r#"["approved",{"note":"a"},[],400,3,1,1]"#,
-                r#"["missing",{},[],100,1,1,null]"#,
-                r#"["revoked",{},[],200,2,1,2]"#
-            ]
-        );
-        assert!(
-            !db.prepare("PRAGMA foreign_key_check")
-                .unwrap()
-                .exists([])
-                .unwrap()
-        );
-    }
-}
-
-#[cfg(test)]
 #[path = "../schema_retention_tests.rs"]
 mod retention_tests;
 
@@ -2027,3 +1906,124 @@ mod template_event_tests;
 #[cfg(test)]
 #[path = "../schema_bus_outbox_tests.rs"]
 mod bus_outbox_tests;
+
+#[cfg(test)]
+mod version_event_migration_tests {
+    use super::MIGRATIONS;
+    use rusqlite::{Connection, types::Value};
+
+    #[test]
+    fn v60_preserves_every_row_of_populated_v59() {
+        let mut db = crate::sqlite::open_in_memory().unwrap();
+        db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+        let v60 = MIGRATIONS.iter().position(|m| m.version == 60).unwrap();
+        let (previous, from_v60) = MIGRATIONS.split_at(v60);
+        let v60 = &from_v60[0];
+        assert_eq!(previous.last().unwrap().version, 59);
+        for version in previous {
+            db.execute_batch(version.statements).unwrap();
+        }
+        db.execute_batch(
+            "INSERT INTO flows(flow_id,created_at) VALUES ('plain',1),('instance',2);
+             INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,loop_override,state,installed_at,install_id)
+             VALUES ('plain',1,zeroblob(32),'{}','return 1','operator',0,'validated',1,'flow-id');
+             INSERT INTO package_versions(package,version,code_hash,manifest,script,registered_at)
+             VALUES ('pack',1,zeroblob(32),'{}','return 1',1);
+             INSERT INTO package_approvals(package,version,code_hash,state,install_id)
+             VALUES ('pack',1,zeroblob(32),'pending','parent-id');
+             UPDATE flows SET package='pack' WHERE flow_id='instance';
+             INSERT INTO instance_install_ids(flow_id,version,install_id) VALUES('instance',1,'instance-id');
+             INSERT INTO instance_revocations(flow_id,version,reason,revoked_at) VALUES('instance',1,'operator',12);
+             INSERT INTO revoked_install_ids(install_id) VALUES('instance-id');
+             INSERT INTO template_instances(flow_id,params,grant_guards,expires_at,seq)
+             VALUES('instance','{}','[]',100,2);
+             INSERT INTO template_event_outbox(flow_id,seq,event_name,body,published_at,retry_at,attempts)
+             VALUES('instance',1,'flow_instance_created','{}',4,3,0),
+                   ('instance',2,'flow_instance_ended','{}',NULL,12,1);
+             INSERT INTO outbox(at,kind,flow_id,body) VALUES(12,'flow.owner_notice','plain','{}');",
+        ).unwrap();
+        let names: Vec<String> = db
+            .prepare("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let snapshot = |db: &Connection| {
+            names
+                .iter()
+                .map(|name| {
+                    let mut stmt = db.prepare(&format!("SELECT * FROM \"{name}\"")).unwrap();
+                    let columns = stmt.column_count();
+                    stmt.query_map([], |r| -> rusqlite::Result<Vec<Value>> {
+                        (0..columns).map(|i| r.get(i)).collect()
+                    })
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = snapshot(&db);
+        let tx = db.transaction().unwrap();
+        tx.execute_batch(v60.statements).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(snapshot(&db), before);
+        let version_rows: i64 = db
+            .query_row("SELECT count(*) FROM flow_version_event_outbox", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(version_rows, 0, "migration must not publish history");
+        assert!(
+            !db.prepare("PRAGMA foreign_key_check")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn v61_preserves_and_backfills_template_instances() {
+        let mut db = crate::sqlite::open_in_memory().unwrap();
+        db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+        let v61 = MIGRATIONS.iter().position(|m| m.version == 61).unwrap();
+        for migration in &MIGRATIONS[..v61] {
+            db.execute_batch(migration.statements).unwrap();
+        }
+        db.execute_batch(
+            "INSERT INTO flows(flow_id,created_at,package,approved_version)
+             VALUES ('approved',1,'watch',1),('revoked',2,'watch',NULL),('missing',3,'watch',NULL);
+             INSERT INTO instance_install_ids(flow_id,version,install_id) VALUES
+                 ('approved',1,'approved-one'),('approved',2,'approved-two'),
+                 ('revoked',1,'revoked-one'),('revoked',2,'revoked-two');
+             INSERT INTO instance_revocations(flow_id,version,reason,revoked_at)
+                 VALUES ('revoked',2,'operator',10);
+             INSERT INTO template_instances(flow_id,params,grant_guards,expires_at,seq)
+                 VALUES ('approved','{\"note\":\"a\"}','[]',400,3),('revoked','{}','[]',200,2),
+                     ('missing','{}','[]',100,1);",
+        )
+        .unwrap();
+        let tx = db.transaction().unwrap();
+        tx.execute_batch(MIGRATIONS[v61].statements).unwrap();
+        tx.commit().unwrap();
+        let actual: Vec<String> = db.prepare(
+            "SELECT json_array(flow_id,json(params),json(grant_guards),expires_at,seq,incarnation,current_version)
+             FROM template_instances ORDER BY flow_id",
+        ).unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+        assert_eq!(
+            actual,
+            [
+                r#"["approved",{"note":"a"},[],400,3,1,1]"#,
+                r#"["missing",{},[],100,1,1,null]"#,
+                r#"["revoked",{},[],200,2,1,2]"#
+            ]
+        );
+        assert!(
+            !db.prepare("PRAGMA foreign_key_check")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+    }
+}

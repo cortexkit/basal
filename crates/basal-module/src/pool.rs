@@ -144,40 +144,6 @@ fn split_exe_suffix(name: &std::ffi::OsStr) -> (&std::ffi::OsStr, bool) {
     )
 }
 
-#[cfg(test)]
-mod names {
-    use super::*;
-
-    #[test]
-    fn worker_file_name_follows_parent_in_production_and_development() {
-        assert_eq!(
-            sibling_worker(Path::new("/placed/ck-basal")).unwrap(),
-            Path::new("/placed/ck-basal-worker")
-        );
-        assert_eq!(
-            sibling_worker(Path::new("/scratch/ckdev-basal")).unwrap(),
-            Path::new("/scratch/ckdev-basal-worker")
-        );
-        assert_eq!(
-            sibling_worker(Path::new("/placed/ck-basal.exe")).unwrap(),
-            Path::new("/placed/ck-basal-worker.exe")
-        );
-        assert_eq!(
-            sibling_worker(Path::new("/scratch/ckdev-basal.EXE")).unwrap(),
-            Path::new("/scratch/ckdev-basal-worker.exe")
-        );
-        // Only a whole trailing `.exe` is an extension to keep at the end.
-        assert_eq!(
-            sibling_worker(Path::new("/placed/ck-basal.exe.old")).unwrap(),
-            Path::new("/placed/ck-basal.exe.old-worker")
-        );
-        assert_eq!(
-            sibling_worker(Path::new("/placed/exe")).unwrap(),
-            Path::new("/placed/exe-worker")
-        );
-    }
-}
-
 /// Starts greeted workers. The pool's only way to make a process, so tests
 /// can hold a spawn at a gate.
 pub trait Spawn: Send + Sync {
@@ -1210,3 +1176,37 @@ mod bookkeeping_tests;
 #[cfg(test)]
 #[path = "acceptance_tests.rs"]
 mod acceptance_tests;
+
+#[cfg(test)]
+mod names {
+    use super::*;
+
+    #[test]
+    fn worker_file_name_follows_parent_in_production_and_development() {
+        assert_eq!(
+            sibling_worker(Path::new("/placed/ck-basal")).unwrap(),
+            Path::new("/placed/ck-basal-worker")
+        );
+        assert_eq!(
+            sibling_worker(Path::new("/scratch/ckdev-basal")).unwrap(),
+            Path::new("/scratch/ckdev-basal-worker")
+        );
+        assert_eq!(
+            sibling_worker(Path::new("/placed/ck-basal.exe")).unwrap(),
+            Path::new("/placed/ck-basal-worker.exe")
+        );
+        assert_eq!(
+            sibling_worker(Path::new("/scratch/ckdev-basal.EXE")).unwrap(),
+            Path::new("/scratch/ckdev-basal-worker.exe")
+        );
+        // Only a whole trailing `.exe` is an extension to keep at the end.
+        assert_eq!(
+            sibling_worker(Path::new("/placed/ck-basal.exe.old")).unwrap(),
+            Path::new("/placed/ck-basal.exe.old-worker")
+        );
+        assert_eq!(
+            sibling_worker(Path::new("/placed/exe")).unwrap(),
+            Path::new("/placed/exe-worker")
+        );
+    }
+}

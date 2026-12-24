@@ -1113,182 +1113,6 @@ pub(crate) fn ready_health(
     }
 }
 
-#[cfg(test)]
-mod startup_tests {
-    use super::*;
-    use basal_host::transport::{Transport, WireError};
-
-    struct InstallTargetPeer {
-        reads: tokio::sync::mpsc::UnboundedSender<()>,
-        syncs: tokio::sync::mpsc::UnboundedSender<Value>,
-    }
-
-    impl Transport for InstallTargetPeer {
-        fn catalog(&self) -> Result<Value, WireError> {
-            Ok(json!({"modules":[]}))
-        }
-
-        fn management(&self, module: &str, method: &str, _: Value) -> Result<Value, WireError> {
-            if (module, method) == ("entorhinal", "catalog.install_generation") {
-                let _ = self.reads.send(());
-                return Ok(json!({"generation":0,"ready":[],"active":null,"locked":[]}));
-            }
-            Err(WireError::NeverSent(format!(
-                "no stand-in for {module}.{method}"
-            )))
-        }
-
-        fn management_with_timeout(
-            &self,
-            module: &str,
-            method: &str,
-            params: Value,
-            _: Duration,
-        ) -> Result<Value, WireError> {
-            match (module, method) {
-                ("prefrontal", "agent.list") => Ok(json!({"agents":[{
-                    "agent_id":"agent_0000000000000042",
-                    "residence":{"machine_id":"local"},
-                    "residence_state":"live"
-                }]})),
-                ("entorhinal", "catalog.use_sync") => {
-                    let _ = self.syncs.send(params);
-                    Ok(json!({"generation":0,"incarnation":"fixture","noop":true}))
-                }
-                _ => Err(WireError::NeverSent(format!(
-                    "no stand-in for {module}.{method}"
-                ))),
-            }
-        }
-
-        fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
-            unreachable!()
-        }
-    }
-
-    #[tokio::test]
-    async fn serve_starts_catalog_consumer_and_reads_install_target() {
-        let dir = basal_testkit::harness::scratch("serve-catalog-consumer");
-        let (reads, mut read) = tokio::sync::mpsc::unbounded_channel();
-        let (syncs, mut sync) = tokio::sync::mpsc::unbounded_channel();
-        let transport = Arc::new(InstallTargetPeer { reads, syncs });
-        let hosts_transport = transport.clone();
-        let handler = BasalHandler::new(
-            Box::new(|path| {
-                let mut pool =
-                    crate::pool::PoolConfig::new("unused", crate::process::WorkerLaunch::Plain);
-                pool.warm_spares = 0;
-                ModuleConfig {
-                    dry_run: crate::dryrun::DryRunConfig::new(path.with_extension("dry")),
-                    store_path: path,
-                    durability: basal_core::Durability::throwaway(),
-                    runtime: basal_core::Config::default(),
-                    pool,
-                    engine: Default::default(),
-                }
-            }),
-            Box::new(move || Hosts {
-                host: Arc::new(basal_host::mock::MockHost::new()),
-                transport: hosts_transport.clone(),
-                catalog: Arc::new(basal_host::MockCatalog::standard()),
-                consent: Arc::new(basal_host::MockConsent::new()),
-                hooks: Arc::new(basal_core::NoHooks),
-            }),
-        )
-        .with_event_reader(transport);
-        start(dir.join("store.db"), Some("local".into()), &handler);
-        let first = tokio::time::timeout(Duration::from_secs(5), read.recv()).await;
-        let first_sync = tokio::time::timeout(Duration::from_secs(5), sync.recv()).await;
-        handler.shutdown().await;
-        std::fs::remove_dir_all(dir).unwrap();
-        assert_eq!(
-            first.expect("consumer must request the install target"),
-            Some(())
-        );
-        assert_eq!(
-            first_sync
-                .expect("catalog use worker must sync after startup")
-                .unwrap()["users"],
-            json!([{"kind":"agent","id":"agent_0000000000000042"}])
-        );
-    }
-}
-
-#[cfg(test)]
-mod shutdown_tests {
-    use super::*;
-    use basal_host::transport::{Transport, WireError};
-
-    struct ClosingTransport {
-        runtime: basal_core::Runtime,
-        closed: std::sync::atomic::AtomicBool,
-    }
-    impl Transport for ClosingTransport {
-        fn shutdown(&self) {
-            assert!(
-                matches!(
-                    self.runtime
-                        .admit_trigger("unused", "shutdown", basal_proto::JsonText::null()),
-                    Err(basal_core::CoreError::Unavailable(_))
-                ),
-                "execution must stop before transport closure can produce a rejected result"
-            );
-            self.closed
-                .store(true, std::sync::atomic::Ordering::Release);
-        }
-        fn catalog(&self) -> Result<Value, WireError> {
-            unreachable!()
-        }
-        fn management(&self, _: &str, _: &str, _: Value) -> Result<Value, WireError> {
-            unreachable!()
-        }
-        fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
-            unreachable!()
-        }
-    }
-
-    #[tokio::test]
-    async fn connection_shutdown_stops_execution_before_closing_the_event_transport() {
-        let dir = basal_testkit::harness::scratch("stop-before-close");
-        let mut pool = crate::pool::PoolConfig::new("unused", crate::process::WorkerLaunch::Plain);
-        pool.warm_spares = 0;
-        let module = Module::start(
-            ModuleConfig {
-                store_path: dir.join("store.db"),
-                durability: basal_core::Durability::throwaway(),
-                runtime: basal_core::Config {
-                    install_gate: basal_core::InstallGate::Off,
-                    ..Default::default()
-                },
-                pool: pool.clone(),
-                engine: Default::default(),
-                dry_run: crate::dryrun::DryRunConfig::new(dir.join("dry")),
-            },
-            Hosts {
-                host: Arc::new(basal_host::mock::MockHost::new()),
-                transport: Arc::new(crate::unconfigured::UnconfiguredTransport),
-                catalog: Arc::new(basal_host::MockCatalog::standard()),
-                consent: Arc::new(basal_host::MockConsent::new()),
-                hooks: Arc::new(basal_core::NoHooks),
-            },
-            Arc::new(ProcessSpawner::new(&pool)),
-        )
-        .unwrap();
-        let transport = Arc::new(ClosingTransport {
-            runtime: module.rt.clone(),
-            closed: std::sync::atomic::AtomicBool::new(false),
-        });
-        let handler = BasalHandler::new(Box::new(|_| unreachable!()), Box::new(|| unreachable!()))
-            .with_event_reader(transport.clone());
-        *lock(&handler.phase) = Phase::Ready(Arc::new(module));
-        handler.shutdown().await;
-        assert!(transport.closed.load(std::sync::atomic::Ordering::Acquire));
-        drop(handler);
-        drop(transport);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-}
-
 fn tool_error(error: subc_protocol::ErrorBody) -> HandlerOutcome {
     match error.detail {
         Some(detail) => HandlerOutcome::ErrorWithDetail {
@@ -1654,6 +1478,182 @@ mod reader_health_tests {
         }
         *lock(&handler.phase) = Phase::Starting;
         drop(module);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+    use basal_host::transport::{Transport, WireError};
+
+    struct InstallTargetPeer {
+        reads: tokio::sync::mpsc::UnboundedSender<()>,
+        syncs: tokio::sync::mpsc::UnboundedSender<Value>,
+    }
+
+    impl Transport for InstallTargetPeer {
+        fn catalog(&self) -> Result<Value, WireError> {
+            Ok(json!({"modules":[]}))
+        }
+
+        fn management(&self, module: &str, method: &str, _: Value) -> Result<Value, WireError> {
+            if (module, method) == ("entorhinal", "catalog.install_generation") {
+                let _ = self.reads.send(());
+                return Ok(json!({"generation":0,"ready":[],"active":null,"locked":[]}));
+            }
+            Err(WireError::NeverSent(format!(
+                "no stand-in for {module}.{method}"
+            )))
+        }
+
+        fn management_with_timeout(
+            &self,
+            module: &str,
+            method: &str,
+            params: Value,
+            _: Duration,
+        ) -> Result<Value, WireError> {
+            match (module, method) {
+                ("prefrontal", "agent.list") => Ok(json!({"agents":[{
+                    "agent_id":"agent_0000000000000042",
+                    "residence":{"machine_id":"local"},
+                    "residence_state":"live"
+                }]})),
+                ("entorhinal", "catalog.use_sync") => {
+                    let _ = self.syncs.send(params);
+                    Ok(json!({"generation":0,"incarnation":"fixture","noop":true}))
+                }
+                _ => Err(WireError::NeverSent(format!(
+                    "no stand-in for {module}.{method}"
+                ))),
+            }
+        }
+
+        fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_starts_catalog_consumer_and_reads_install_target() {
+        let dir = basal_testkit::harness::scratch("serve-catalog-consumer");
+        let (reads, mut read) = tokio::sync::mpsc::unbounded_channel();
+        let (syncs, mut sync) = tokio::sync::mpsc::unbounded_channel();
+        let transport = Arc::new(InstallTargetPeer { reads, syncs });
+        let hosts_transport = transport.clone();
+        let handler = BasalHandler::new(
+            Box::new(|path| {
+                let mut pool =
+                    crate::pool::PoolConfig::new("unused", crate::process::WorkerLaunch::Plain);
+                pool.warm_spares = 0;
+                ModuleConfig {
+                    dry_run: crate::dryrun::DryRunConfig::new(path.with_extension("dry")),
+                    store_path: path,
+                    durability: basal_core::Durability::throwaway(),
+                    runtime: basal_core::Config::default(),
+                    pool,
+                    engine: Default::default(),
+                }
+            }),
+            Box::new(move || Hosts {
+                host: Arc::new(basal_host::mock::MockHost::new()),
+                transport: hosts_transport.clone(),
+                catalog: Arc::new(basal_host::MockCatalog::standard()),
+                consent: Arc::new(basal_host::MockConsent::new()),
+                hooks: Arc::new(basal_core::NoHooks),
+            }),
+        )
+        .with_event_reader(transport);
+        start(dir.join("store.db"), Some("local".into()), &handler);
+        let first = tokio::time::timeout(Duration::from_secs(5), read.recv()).await;
+        let first_sync = tokio::time::timeout(Duration::from_secs(5), sync.recv()).await;
+        handler.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(
+            first.expect("consumer must request the install target"),
+            Some(())
+        );
+        assert_eq!(
+            first_sync
+                .expect("catalog use worker must sync after startup")
+                .unwrap()["users"],
+            json!([{"kind":"agent","id":"agent_0000000000000042"}])
+        );
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    use basal_host::transport::{Transport, WireError};
+
+    struct ClosingTransport {
+        runtime: basal_core::Runtime,
+        closed: std::sync::atomic::AtomicBool,
+    }
+    impl Transport for ClosingTransport {
+        fn shutdown(&self) {
+            assert!(
+                matches!(
+                    self.runtime
+                        .admit_trigger("unused", "shutdown", basal_proto::JsonText::null()),
+                    Err(basal_core::CoreError::Unavailable(_))
+                ),
+                "execution must stop before transport closure can produce a rejected result"
+            );
+            self.closed
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        fn catalog(&self) -> Result<Value, WireError> {
+            unreachable!()
+        }
+        fn management(&self, _: &str, _: &str, _: Value) -> Result<Value, WireError> {
+            unreachable!()
+        }
+        fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn connection_shutdown_stops_execution_before_closing_the_event_transport() {
+        let dir = basal_testkit::harness::scratch("stop-before-close");
+        let mut pool = crate::pool::PoolConfig::new("unused", crate::process::WorkerLaunch::Plain);
+        pool.warm_spares = 0;
+        let module = Module::start(
+            ModuleConfig {
+                store_path: dir.join("store.db"),
+                durability: basal_core::Durability::throwaway(),
+                runtime: basal_core::Config {
+                    install_gate: basal_core::InstallGate::Off,
+                    ..Default::default()
+                },
+                pool: pool.clone(),
+                engine: Default::default(),
+                dry_run: crate::dryrun::DryRunConfig::new(dir.join("dry")),
+            },
+            Hosts {
+                host: Arc::new(basal_host::mock::MockHost::new()),
+                transport: Arc::new(crate::unconfigured::UnconfiguredTransport),
+                catalog: Arc::new(basal_host::MockCatalog::standard()),
+                consent: Arc::new(basal_host::MockConsent::new()),
+                hooks: Arc::new(basal_core::NoHooks),
+            },
+            Arc::new(ProcessSpawner::new(&pool)),
+        )
+        .unwrap();
+        let transport = Arc::new(ClosingTransport {
+            runtime: module.rt.clone(),
+            closed: std::sync::atomic::AtomicBool::new(false),
+        });
+        let handler = BasalHandler::new(Box::new(|_| unreachable!()), Box::new(|| unreachable!()))
+            .with_event_reader(transport.clone());
+        *lock(&handler.phase) = Phase::Ready(Arc::new(module));
+        handler.shutdown().await;
+        assert!(transport.closed.load(std::sync::atomic::Ordering::Acquire));
+        drop(handler);
+        drop(transport);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

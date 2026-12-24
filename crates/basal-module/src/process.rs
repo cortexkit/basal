@@ -581,26 +581,6 @@ fn codemode_address_space(command: &mut Command, codemode: bool) {
     let _ = (command, codemode);
 }
 
-#[cfg(all(test, target_os = "macos"))]
-mod codemode_limits {
-    use super::*;
-
-    #[test]
-    fn macos_codemode_leaves_address_space_limit_inherited() {
-        fn limit(codemode: bool) -> Vec<u8> {
-            let mut command = Command::new("/bin/sh");
-            command.args(["-c", "ulimit -v"]);
-            codemode_address_space(&mut command, codemode);
-            let output = command.output().unwrap();
-            assert!(output.status.success());
-            output.stdout
-        }
-        // macOS workers inherit the same limit as ordinary launches. The
-        // Linux-only cap must not leak into the privacy-identity trampoline.
-        assert_eq!(limit(true), limit(false));
-    }
-}
-
 #[derive(Clone)]
 pub(crate) struct WorkerKiller(Arc<Mutex<Child>>);
 
@@ -709,5 +689,25 @@ mod buffer_tests {
             recv_handshake(&incoming, Instant::now()),
             Err(RecvTimeoutError::Timeout)
         ));
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod codemode_limits {
+    use super::*;
+
+    #[test]
+    fn macos_codemode_leaves_address_space_limit_inherited() {
+        fn limit(codemode: bool) -> Vec<u8> {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", "ulimit -v"]);
+            codemode_address_space(&mut command, codemode);
+            let output = command.output().unwrap();
+            assert!(output.status.success());
+            output.stdout
+        }
+        // macOS workers inherit the same limit as ordinary launches. The
+        // Linux-only cap must not leak into the privacy-identity trampoline.
+        assert_eq!(limit(true), limit(false));
     }
 }

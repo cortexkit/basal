@@ -692,242 +692,6 @@ mod core_identity_tests;
 #[path = "plugin_flow_reads_tests.rs"]
 mod plugin_flow_reads_tests;
 
-#[cfg(test)]
-mod agentless_audience_warning_tests {
-    use super::*;
-
-    fn op_ref(module: &str, op: &str, for_target: Option<TargetAuthority>) -> OpRef {
-        OpRef {
-            module: module.to_owned(),
-            op: op.to_owned(),
-            for_target,
-        }
-    }
-
-    #[test]
-    fn unmarked_ops_count_but_queries_delegates_and_core_carriers_do_not_warn() {
-        assert_eq!(
-            agentless_audience_op_warning(Some("global"), &op_ref("plexus", "write", None), None,),
-            Some(Warning::AgentlessAudienceOp {
-                module: "plexus".into(),
-                op: "write".into(),
-                audience: "global".into(),
-            }),
-        );
-        assert_eq!(
-            agentless_audience_op_warning(
-                Some("workspace"),
-                &op_ref("plexus", "read", None),
-                Some(OpKind::Query),
-            ),
-            None,
-        );
-        assert_eq!(
-            agentless_audience_op_warning(
-                Some("global"),
-                &op_ref("plexus", "write", Some(TargetAuthority::Delegate)),
-                Some(OpKind::Mutate),
-            ),
-            None,
-        );
-        assert_eq!(
-            agentless_audience_op_warning(
-                Some("global"),
-                &op_ref("prefrontal", "board.read", None),
-                Some(OpKind::Mutate),
-            ),
-            None,
-        );
-    }
-}
-
-#[cfg(test)]
-mod protected_root_warning_tests {
-    use super::*;
-    use serde_json::{Value, json};
-
-    fn manifest(
-        fs_read: &[&str],
-        fs_write: &[&str],
-        git_read: &[&str],
-        params: Option<Value>,
-    ) -> Manifest {
-        let mut value = json!({
-            "id": "protected-root-test",
-            "version": 1,
-            "explanation":"Exercises the declared trigger and grants for a test, without additional effects.","purpose": "Check protected-root warnings",
-            "trigger": {"events": []},
-            "fs": {"read": fs_read, "write": fs_write},
-            "git": {"read": git_read},
-        });
-        if let Some(params) = params {
-            value["params"] = params;
-        }
-        serde_json::from_value(value).expect("manifest decodes")
-    }
-
-    fn macos(folder: &str) -> Protection {
-        Protection {
-            os: ProtectingOs::Macos,
-            folder: folder.into(),
-        }
-    }
-
-    fn windows(folder: &str) -> Protection {
-        Protection {
-            os: ProtectingOs::Windows,
-            folder: folder.into(),
-        }
-    }
-
-    fn warning(field: &str, path: &str, protections: Vec<Protection>) -> Warning {
-        Warning::ProtectedRoot {
-            field: field.into(),
-            path: path.into(),
-            protections,
-        }
-    }
-
-    #[test]
-    fn macos_protected_folders_warn_with_their_manifest_field() {
-        let manifest = manifest(
-            &["~/Desktop/project", "~/Downloads/archive"],
-            &["/Volumes/backup/repo", "/Volumes"],
-            &["~/Documents/notes"],
-            None,
-        );
-
-        assert_eq!(
-            protected_root_warnings(&manifest),
-            vec![
-                warning("fs.read", "~/Desktop/project", vec![macos("~/Desktop")]),
-                warning("fs.read", "~/Downloads/archive", vec![macos("~/Downloads")]),
-                warning(
-                    "fs.write",
-                    "/Volumes/backup/repo",
-                    vec![macos("/Volumes/backup")]
-                ),
-                warning("fs.write", "/Volumes", vec![macos("/Volumes/*")]),
-                // Documents is protected on both systems: one entry per OS.
-                warning(
-                    "git.read",
-                    "~/Documents/notes",
-                    vec![macos("~/Documents"), windows("~/Documents")]
-                ),
-            ],
-        );
-    }
-
-    #[test]
-    fn windows_controlled_folders_warn_in_any_case() {
-        let manifest = manifest(
-            &[],
-            &[
-                "~/Pictures/export",
-                "~/music/library",
-                "~/FAVORITES",
-                "~/Videos/clips",
-                "~/documents/notes",
-            ],
-            &[],
-            None,
-        );
-
-        assert_eq!(
-            protected_root_warnings(&manifest),
-            vec![
-                warning("fs.write", "~/Pictures/export", vec![windows("~/Pictures")]),
-                warning("fs.write", "~/music/library", vec![windows("~/Music")]),
-                warning("fs.write", "~/FAVORITES", vec![windows("~/Favorites")]),
-                warning("fs.write", "~/Videos/clips", vec![windows("~/Videos")]),
-                // macOS folder names match with exact case, so only Windows
-                // claims a lower-case documents folder.
-                warning(
-                    "fs.write",
-                    "~/documents/notes",
-                    vec![windows("~/Documents")]
-                ),
-            ],
-        );
-    }
-
-    #[test]
-    fn work_temp_and_desktop_sibling_roots_do_not_warn() {
-        let manifest = manifest(
-            &[
-                "~/Work/project",
-                "/tmp/work",
-                "~/DesktopX/project",
-                "~/PicturesX",
-                "~",
-                "/VolumesX/backup",
-            ],
-            &[],
-            &[],
-            None,
-        );
-
-        assert!(protected_root_warnings(&manifest).is_empty());
-    }
-
-    #[test]
-    fn absolute_home_paths_match_without_checking_for_existence() {
-        let home = basal_host::builtins::expand_home("~").expect("home is available");
-        let downloads = home
-            .join("Downloads")
-            .join("not-created-yet")
-            .to_string_lossy()
-            .into_owned();
-        let pictures = home
-            .join("Pictures")
-            .join("not-created-yet")
-            .to_string_lossy()
-            .into_owned();
-        let manifest = manifest(&[&downloads], &[&pictures], &[], None);
-
-        assert_eq!(
-            protected_root_warnings(&manifest),
-            vec![
-                warning("fs.read", &downloads, vec![macos("~/Downloads")]),
-                warning("fs.write", &pictures, vec![windows("~/Pictures")]),
-            ],
-        );
-    }
-
-    #[test]
-    fn template_under_roots_warn_with_their_parameter_field() {
-        let manifest = manifest(
-            &[],
-            &[],
-            &[],
-            Some(json!({
-                "repository": {"type": "repo", "under": ["~/Desktop/template-repo"]}
-            })),
-        );
-
-        assert_eq!(
-            protected_root_warnings(&manifest),
-            vec![warning(
-                "params.repository.under",
-                "~/Desktop/template-repo",
-                vec![macos("~/Desktop")]
-            )],
-        );
-    }
-
-    #[test]
-    fn each_protection_reads_as_one_sentence_naming_its_os() {
-        assert_eq!(
-            macos("~/Desktop").text(),
-            "On macOS, the first access to ~/Desktop asks the operator for permission."
-        );
-        assert_eq!(
-            windows("~/Documents").text(),
-            "On Windows, writes under ~/Documents are blocked while Controlled Folder Access is on."
-        );
-    }
-}
-
 /// A recorded version.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Installed {
@@ -2926,4 +2690,240 @@ pub(crate) fn resume_disabled(tx: &Transaction, flow_id: &str, now_ms: i64) -> R
         schedule::table::enable(tx, flow_id, timestamp(now_ms)?)?;
     }
     Ok(changed)
+}
+
+#[cfg(test)]
+mod agentless_audience_warning_tests {
+    use super::*;
+
+    fn op_ref(module: &str, op: &str, for_target: Option<TargetAuthority>) -> OpRef {
+        OpRef {
+            module: module.to_owned(),
+            op: op.to_owned(),
+            for_target,
+        }
+    }
+
+    #[test]
+    fn unmarked_ops_count_but_queries_delegates_and_core_carriers_do_not_warn() {
+        assert_eq!(
+            agentless_audience_op_warning(Some("global"), &op_ref("plexus", "write", None), None,),
+            Some(Warning::AgentlessAudienceOp {
+                module: "plexus".into(),
+                op: "write".into(),
+                audience: "global".into(),
+            }),
+        );
+        assert_eq!(
+            agentless_audience_op_warning(
+                Some("workspace"),
+                &op_ref("plexus", "read", None),
+                Some(OpKind::Query),
+            ),
+            None,
+        );
+        assert_eq!(
+            agentless_audience_op_warning(
+                Some("global"),
+                &op_ref("plexus", "write", Some(TargetAuthority::Delegate)),
+                Some(OpKind::Mutate),
+            ),
+            None,
+        );
+        assert_eq!(
+            agentless_audience_op_warning(
+                Some("global"),
+                &op_ref("prefrontal", "board.read", None),
+                Some(OpKind::Mutate),
+            ),
+            None,
+        );
+    }
+}
+
+#[cfg(test)]
+mod protected_root_warning_tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn manifest(
+        fs_read: &[&str],
+        fs_write: &[&str],
+        git_read: &[&str],
+        params: Option<Value>,
+    ) -> Manifest {
+        let mut value = json!({
+            "id": "protected-root-test",
+            "version": 1,
+            "explanation":"Exercises the declared trigger and grants for a test, without additional effects.","purpose": "Check protected-root warnings",
+            "trigger": {"events": []},
+            "fs": {"read": fs_read, "write": fs_write},
+            "git": {"read": git_read},
+        });
+        if let Some(params) = params {
+            value["params"] = params;
+        }
+        serde_json::from_value(value).expect("manifest decodes")
+    }
+
+    fn macos(folder: &str) -> Protection {
+        Protection {
+            os: ProtectingOs::Macos,
+            folder: folder.into(),
+        }
+    }
+
+    fn windows(folder: &str) -> Protection {
+        Protection {
+            os: ProtectingOs::Windows,
+            folder: folder.into(),
+        }
+    }
+
+    fn warning(field: &str, path: &str, protections: Vec<Protection>) -> Warning {
+        Warning::ProtectedRoot {
+            field: field.into(),
+            path: path.into(),
+            protections,
+        }
+    }
+
+    #[test]
+    fn macos_protected_folders_warn_with_their_manifest_field() {
+        let manifest = manifest(
+            &["~/Desktop/project", "~/Downloads/archive"],
+            &["/Volumes/backup/repo", "/Volumes"],
+            &["~/Documents/notes"],
+            None,
+        );
+
+        assert_eq!(
+            protected_root_warnings(&manifest),
+            vec![
+                warning("fs.read", "~/Desktop/project", vec![macos("~/Desktop")]),
+                warning("fs.read", "~/Downloads/archive", vec![macos("~/Downloads")]),
+                warning(
+                    "fs.write",
+                    "/Volumes/backup/repo",
+                    vec![macos("/Volumes/backup")]
+                ),
+                warning("fs.write", "/Volumes", vec![macos("/Volumes/*")]),
+                // Documents is protected on both systems: one entry per OS.
+                warning(
+                    "git.read",
+                    "~/Documents/notes",
+                    vec![macos("~/Documents"), windows("~/Documents")]
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn windows_controlled_folders_warn_in_any_case() {
+        let manifest = manifest(
+            &[],
+            &[
+                "~/Pictures/export",
+                "~/music/library",
+                "~/FAVORITES",
+                "~/Videos/clips",
+                "~/documents/notes",
+            ],
+            &[],
+            None,
+        );
+
+        assert_eq!(
+            protected_root_warnings(&manifest),
+            vec![
+                warning("fs.write", "~/Pictures/export", vec![windows("~/Pictures")]),
+                warning("fs.write", "~/music/library", vec![windows("~/Music")]),
+                warning("fs.write", "~/FAVORITES", vec![windows("~/Favorites")]),
+                warning("fs.write", "~/Videos/clips", vec![windows("~/Videos")]),
+                // macOS folder names match with exact case, so only Windows
+                // claims a lower-case documents folder.
+                warning(
+                    "fs.write",
+                    "~/documents/notes",
+                    vec![windows("~/Documents")]
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn work_temp_and_desktop_sibling_roots_do_not_warn() {
+        let manifest = manifest(
+            &[
+                "~/Work/project",
+                "/tmp/work",
+                "~/DesktopX/project",
+                "~/PicturesX",
+                "~",
+                "/VolumesX/backup",
+            ],
+            &[],
+            &[],
+            None,
+        );
+
+        assert!(protected_root_warnings(&manifest).is_empty());
+    }
+
+    #[test]
+    fn absolute_home_paths_match_without_checking_for_existence() {
+        let home = basal_host::builtins::expand_home("~").expect("home is available");
+        let downloads = home
+            .join("Downloads")
+            .join("not-created-yet")
+            .to_string_lossy()
+            .into_owned();
+        let pictures = home
+            .join("Pictures")
+            .join("not-created-yet")
+            .to_string_lossy()
+            .into_owned();
+        let manifest = manifest(&[&downloads], &[&pictures], &[], None);
+
+        assert_eq!(
+            protected_root_warnings(&manifest),
+            vec![
+                warning("fs.read", &downloads, vec![macos("~/Downloads")]),
+                warning("fs.write", &pictures, vec![windows("~/Pictures")]),
+            ],
+        );
+    }
+
+    #[test]
+    fn template_under_roots_warn_with_their_parameter_field() {
+        let manifest = manifest(
+            &[],
+            &[],
+            &[],
+            Some(json!({
+                "repository": {"type": "repo", "under": ["~/Desktop/template-repo"]}
+            })),
+        );
+
+        assert_eq!(
+            protected_root_warnings(&manifest),
+            vec![warning(
+                "params.repository.under",
+                "~/Desktop/template-repo",
+                vec![macos("~/Desktop")]
+            )],
+        );
+    }
+
+    #[test]
+    fn each_protection_reads_as_one_sentence_naming_its_os() {
+        assert_eq!(
+            macos("~/Desktop").text(),
+            "On macOS, the first access to ~/Desktop asks the operator for permission."
+        );
+        assert_eq!(
+            windows("~/Documents").text(),
+            "On Windows, writes under ~/Documents are blocked while Controlled Folder Access is on."
+        );
+    }
 }

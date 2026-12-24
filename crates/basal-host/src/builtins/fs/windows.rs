@@ -1206,23 +1206,6 @@ pub fn open_checked(
     Ok(opened.into_file())
 }
 
-/// Test-only hooks. They are per thread, so a test that sets one affects
-/// only the calls it makes itself, never a test running beside it.
-#[cfg(all(test, windows))]
-mod hooks {
-    use std::cell::{Cell, RefCell};
-
-    thread_local! {
-        /// Runs in `read` between resolving the path and opening it.
-        pub(super) static BEFORE_READ_OPEN: RefCell<Option<Box<dyn Fn()>>> =
-            const { RefCell::new(None) };
-        /// Makes `write_call` treat the rename as refused by the volume.
-        pub(super) static REFUSE_POSIX_RENAME: Cell<bool> = const { Cell::new(false) };
-        /// Makes `write_call` treat flushing its temporary file as failed.
-        pub(super) static FAIL_TEMP_FLUSH: Cell<bool> = const { Cell::new(false) };
-    }
-}
-
 #[cfg(windows)]
 pub fn read(path: &str, roots: &[String], max_bytes: u64) -> Result<Value, Denial> {
     let max_bytes = max_bytes.min(MAX_READ_BYTES);
@@ -3332,5 +3315,22 @@ mod tests {
             write(&t.p("v.txt"), &roots, "volume").expect("write under a volume root");
             assert_eq!(std::fs::read_to_string(t.p("v.txt")).unwrap(), "volume");
         }
+    }
+}
+
+/// Test-only hooks. They are per thread, so a test that sets one affects
+/// only the calls it makes itself, never a test running beside it.
+#[cfg(all(test, windows))]
+mod hooks {
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        /// Runs in `read` between resolving the path and opening it.
+        pub(super) static BEFORE_READ_OPEN: RefCell<Option<Box<dyn Fn()>>> =
+            const { RefCell::new(None) };
+        /// Makes `write_call` treat the rename as refused by the volume.
+        pub(super) static REFUSE_POSIX_RENAME: Cell<bool> = const { Cell::new(false) };
+        /// Makes `write_call` treat flushing its temporary file as failed.
+        pub(super) static FAIL_TEMP_FLUSH: Cell<bool> = const { Cell::new(false) };
     }
 }
