@@ -10,6 +10,7 @@ const FOREIGN_AGENT: &str =
 pub(super) struct Provider {
     reply: Value,
     reads: usize,
+    listed: Option<mpsc::Sender<()>>,
     calls: Vec<(String, Value)>,
 }
 
@@ -20,6 +21,9 @@ impl Provider {
             serde_json::from_str::<Value>(CODEMODE_REQUEST).unwrap()
         );
         self.reads += 1;
+        if let Some(listed) = self.listed.take() {
+            listed.send(()).unwrap();
+        }
         self.reply
             .get("result")
             .cloned()
@@ -53,6 +57,7 @@ fn rig_with_reply(reply: Value) -> Rig {
     *rig.core.abilities.lock().unwrap() = Some(Provider {
         reply,
         reads: 0,
+        listed: None,
         calls: Vec::new(),
     });
     rig
@@ -148,6 +153,12 @@ fn codemode_ability_list_supplies_names_and_routes_calls_without_shadowing_tools
     let provider = rig.core.abilities.lock().unwrap();
     let provider = provider.as_ref().unwrap();
     assert_eq!(provider.reads, 1);
+    let scopes = rig.core.catalog_scopes.lock().unwrap();
+    assert_eq!(
+        scopes.len(),
+        2,
+        "role.describe and tool.catalog: {scopes:?}"
+    );
     assert_eq!(
         provider.calls,
         [
@@ -161,6 +172,27 @@ fn codemode_ability_list_supplies_names_and_routes_calls_without_shadowing_tools
             ),
             ("browser_use".to_owned(), json!({"page":"sample"})),
         ]
+    );
+}
+
+/// The provider answers with its tool list only after the ability list was
+/// asked for, so this ends only if neither read waits for the other.
+#[test]
+fn the_ability_list_is_read_alongside_the_tool_lists() {
+    let rig = rig_with_reply(serde_json::from_str(CODEMODE_REPLY).unwrap());
+    let (listed, held) = mpsc::channel();
+    rig.core.abilities.lock().unwrap().as_mut().unwrap().listed = Some(listed);
+    *rig.core.hold_catalog.lock().unwrap() = Some(held);
+    let reply = call(
+        &rig,
+        "abilities-alongside",
+        "return Object.keys(tools);",
+        Duration::from_secs(30),
+    );
+    assert_eq!(
+        reply["structuredContent"]["value"],
+        json!(["ability_use", "browser_use", "contacts", "reminders"]),
+        "{reply}"
     );
 }
 

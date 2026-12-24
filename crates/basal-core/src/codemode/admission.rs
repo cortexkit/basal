@@ -1224,15 +1224,39 @@ pub fn admit_tool(
             scope: &run_scope_selector,
             identity: &read_identity,
         };
-        let resolved = run_scope::catalog_from_snapshot(
-            transport,
-            &read,
-            &daemon,
-            &opened.catalog,
-            opened.preset.as_deref(),
-            &opened.tool_routes,
-        )
-        .map_err(|error| super::scope::error_value(TOOL_CATALOG, error))?;
+        let is_abilities =
+            |module: &str, op: &str| module == abilities::PROVIDER && op == abilities::TOOL;
+        // Worker runs act for no agent of their own, so they get no abilities.
+        let abilities_of = agent_id.filter(|_| {
+            opened.catalog.iter().any(|entry| {
+                program_name(&entry.tool) == abilities::TOOL
+                    && is_abilities(&entry.module, &entry.op)
+            })
+        });
+        let (resolved, ability_list) = std::thread::scope(|threads| {
+            let read_abilities =
+                || abilities_of.map(|agent_id| abilities::read(transport, &read, agent_id));
+            let list = std::thread::Builder::new()
+                .name("codemode:abilities".into())
+                .spawn_scoped(threads, read_abilities);
+            let resolved = run_scope::catalog_from_snapshot(
+                transport,
+                &read,
+                &daemon,
+                &opened.catalog,
+                opened.preset.as_deref(),
+                &opened.tool_routes,
+            );
+            let list = match list {
+                Ok(list) => list
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                // The system has no thread left; the read itself can still work.
+                Err(_) => read_abilities(),
+            };
+            (resolved, list)
+        });
+        let resolved = resolved.map_err(|error| super::scope::error_value(TOOL_CATALOG, error))?;
         let gaps = resolved.gaps;
         let presets: BTreeMap<String, String> = match &opened.preset {
             Some(preset) => resolved
@@ -1273,20 +1297,11 @@ pub fn admit_tool(
                 "detail":{"code":provider.code}})
         }));
         warnings.extend(catalog.warnings);
-        let abilities = match (agent_id, catalog.tools.get(abilities::TOOL)) {
-            (Some(agent_id), Some(tool))
-                if tool.module == abilities::PROVIDER && tool.op == abilities::TOOL =>
-            {
-                abilities::discover(
-                    transport,
-                    &read,
-                    agent_id,
-                    |name| {
-                        catalog.tools.contains_key(name) || catalog.unavailable.contains_key(name)
-                    },
-                    &mut warnings,
-                )
-            }
+        let abilities = match (ability_list, catalog.tools.get(abilities::TOOL)) {
+            (Some(list), Some(tool)) if is_abilities(&tool.module, &tool.op) => list.names(
+                |name| catalog.tools.contains_key(name) || catalog.unavailable.contains_key(name),
+                &mut warnings,
+            ),
             _ => AbilityNames::default(),
         };
         // The digest covers only the tools the program can call; dropped

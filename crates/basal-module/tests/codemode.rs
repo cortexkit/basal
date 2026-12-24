@@ -91,6 +91,8 @@ struct Core {
     acks_fail: AtomicBool,
     routing: Mutex<Option<tool_routes::Routing>>,
     abilities: Mutex<Option<abilities::Provider>>,
+    /// Holds back the next `tool.catalog` answer until a message arrives.
+    hold_catalog: Mutex<Option<mpsc::Receiver<()>>>,
     dynamic_tools: AtomicBool,
     removal_catalog: Mutex<Option<provider_names::RemovalCatalog>>,
 }
@@ -485,10 +487,10 @@ impl Transport for Core {
             *identity,
             basal_host::run_scope::catalog_read_identity(&scope.scope_ref)
         );
-        assert_eq!(
-            &*self.catalog_scopes.lock().unwrap(),
-            &[scope.clone(), scope.clone()]
-        );
+        // The provider's tool list may be read before, after or meanwhile.
+        for seen in &*self.catalog_scopes.lock().unwrap() {
+            assert_eq!(seen, scope);
+        }
         let stamps = self.run_stamps.lock().unwrap();
         let (stamp, _) = &stamps[&scope.scope_ref];
         assert_eq!(scope.owner, stamp.owner);
@@ -579,6 +581,12 @@ impl Transport for Core {
                 code: "principal_denied".into(),
                 message: "provider catalog refused".into(),
             });
+        }
+        if name == "tool.catalog"
+            && let Some(held) = self.hold_catalog.lock().unwrap().take()
+        {
+            held.recv_timeout(Duration::from_secs(20))
+                .expect("something else was to happen before this answer");
         }
         match name {
             "role.describe" => {

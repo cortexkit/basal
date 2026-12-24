@@ -59,13 +59,13 @@ struct Ability {
     operations: Vec<String>,
 }
 
-pub(super) fn discover(
-    transport: &dyn Transport,
-    read: &CatalogRead<'_>,
-    agent_id: &str,
-    real_tool: impl Fn(&str) -> bool,
-    warnings: &mut Vec<Value>,
-) -> AbilityNames {
+/// The provider's ability list as read for one run. `None` means it could not
+/// be read, and the program then gets no ability names.
+pub(super) struct List(Option<Listed>);
+
+/// Reads the list without needing the run's tools, so that this can happen
+/// while the providers are still answering with theirs.
+pub(super) fn read(transport: &dyn Transport, read: &CatalogRead<'_>, agent_id: &str) -> List {
     let reply = transport.management_on_run_scope(
         read.scope,
         read.identity,
@@ -73,24 +73,34 @@ pub(super) fn discover(
         "ability_access.list",
         json!({"agent_id": agent_id}),
     );
-    let listed = match reply {
-        Ok(value) => match serde_json::from_value::<Listed>(value) {
-            Ok(listed) => listed,
-            Err(error) => {
+    List(match reply {
+        Ok(value) => serde_json::from_value::<Listed>(value)
+            .inspect_err(|error| {
                 tracing::debug!(%error, "could not decode the codemode ability list");
-                return AbilityNames::default();
-            }
-        },
+            })
+            .ok(),
         Err(error) => {
             tracing::debug!(
                 refusal = ?error.refusal_code(),
                 transport = ?error.unknown_reason(),
                 "could not read the codemode ability list"
             );
-            return AbilityNames::default();
+            None
         }
-    };
-    build(listed, real_tool, warnings)
+    })
+}
+
+impl List {
+    /// The names a program may use, given which names its real tools have.
+    pub(super) fn names(
+        self,
+        real_tool: impl Fn(&str) -> bool,
+        warnings: &mut Vec<Value>,
+    ) -> AbilityNames {
+        self.0.map_or_else(AbilityNames::default, |listed| {
+            build(listed, real_tool, warnings)
+        })
+    }
 }
 
 fn build(

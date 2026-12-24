@@ -555,10 +555,17 @@ fn admission_reads_and_run_calls_reach_each_provider_as_codemode() {
             .role_for_run(&flow, "cerebellum", "late_results", json!({}), &options)
             .expect("late results read");
         let received = received(&state);
-        let seen: Vec<_> = received
+        let mut seen: Vec<_> = received
             .iter()
             .map(|r| (r.module.as_str(), r.name.as_str(), r.call_key))
             .collect();
+        // The catalog reads of different providers run at the same time. Their
+        // order among each other is open, but each provider's own is not.
+        seen[..6].sort_by_key(|(module, ..)| {
+            ["cerebellum", "aft", "entorhinal"]
+                .iter()
+                .position(|known| known == module)
+        });
         assert_eq!(
             seen,
             [

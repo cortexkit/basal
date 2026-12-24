@@ -388,8 +388,9 @@ impl IndexedAnswer {
 /// Whether the provider serves `entry` in codemode, as it declares it. A
 /// provider declaring the legacy capability serves every tool. A provider
 /// declaring `call-modes/v1` serves the tools whose `modes`, in its own
-/// `tool.catalog` answer, include `codemode`. `answers` holds each module's
-/// indexed answer, so catalog lookup and validation happen once per provider.
+/// `tool.catalog` answer, include `codemode`. `answers` holds the
+/// indexed answer of every module from `modules_to_read`, so catalog lookup
+/// and validation happen once per provider.
 ///
 /// `dynamic` marks an entry its provider's daemon manifest doesn't declare,
 /// from a provider declaring `tool-catalog-dynamic/v1`. Such an entry is
@@ -397,17 +398,13 @@ impl IndexedAnswer {
 /// with `codemode` in its `modes`, even from a provider declaring the legacy
 /// capability.
 fn codemode_served<'a>(
-    transport: &dyn Transport,
-    read: &CatalogRead<'_>,
     module: &crate::catalog_snapshot::Module,
     entry: &CatalogEntry,
     dynamic: bool,
-    preset: Option<&str>,
-    answers: &'a mut BTreeMap<String, Result<IndexedAnswer, WireError>>,
+    answers: &'a BTreeMap<String, Result<IndexedAnswer, WireError>>,
 ) -> Result<&'a CatalogTool, (RefusalReason, String)> {
-    let provides = |token: &str| module.provides(token);
-    let legacy = provides(LEGACY_RUN_SCOPES_CAPABILITY);
-    if !legacy && !provides(CALL_MODES_CAPABILITY) {
+    let legacy = module.provides(LEGACY_RUN_SCOPES_CAPABILITY);
+    if !opted_in(module) {
         return Err((
             RefusalReason::NotOptedIn,
             format!(
@@ -415,11 +412,7 @@ fn codemode_served<'a>(
             ),
         ));
     }
-    let answer = answers.entry(entry.module.clone()).or_insert_with(|| {
-        read_tool_catalog_on_run(transport, read.scope, read.identity, &entry.module, preset)
-            .map(|(answer, serves_preset)| IndexedAnswer::new(answer, serves_preset))
-    });
-    let answer = answer.as_ref().map_err(|error| {
+    let answer = answers[&entry.module].as_ref().map_err(|error| {
         if run_refusal(error).is_some() {
             return (
                 RefusalReason::RunUnsupported,
@@ -471,6 +464,87 @@ fn codemode_served<'a>(
         ));
     }
     Ok(tool)
+}
+
+/// Whether the provider serves codemode programs at all.
+fn opted_in(module: &crate::catalog_snapshot::Module) -> bool {
+    module.provides(LEGACY_RUN_SCOPES_CAPABILITY) || module.provides(CALL_MODES_CAPABILITY)
+}
+
+fn recursive(entry: &CatalogEntry) -> bool {
+    entry.tool == "codemode" || (entry.module == "basal" && entry.op == "codemode")
+}
+
+/// The providers whose own `tool.catalog` decides about some entry, in entry
+/// order. The list ends at an entry that fails the whole catalog, because
+/// `catalog_from_snapshot` goes no further than that entry either.
+fn modules_to_read<'a>(
+    daemon: &crate::catalog_snapshot::CatalogSnapshot,
+    entries: &'a [CatalogEntry],
+) -> Vec<&'a str> {
+    let mut modules: Vec<&str> = Vec::new();
+    for entry in entries {
+        if recursive(entry) {
+            break;
+        }
+        let Some(module) = daemon.module(&entry.module) else {
+            continue;
+        };
+        let Ok(schema) = module.tool_schema(&entry.op) else {
+            break;
+        };
+        if (schema.is_some() || module.provides(TOOL_CATALOG_DYNAMIC_CAPABILITY))
+            && opted_in(module)
+            && !modules.contains(&entry.module.as_str())
+        {
+            modules.push(&entry.module);
+        }
+    }
+    modules
+}
+
+/// Reads the `tool.catalog` answers of `modules` at the same time, each on a
+/// thread of its own, so a slow provider delays the program's start only by
+/// its own time. Every read keeps its own request limits and its own failure.
+fn read_answers(
+    transport: &dyn Transport,
+    read: &CatalogRead<'_>,
+    modules: &[&str],
+    preset: Option<&str>,
+) -> BTreeMap<String, Result<IndexedAnswer, WireError>> {
+    let read_one = |module: &str| {
+        read_tool_catalog_on_run(transport, read.scope, read.identity, module, preset)
+    };
+    let answers: Vec<_> = std::thread::scope(|threads| {
+        let started: Vec<_> = modules
+            .iter()
+            .map(|module| {
+                std::thread::Builder::new()
+                    .name("codemode:tool-list".into())
+                    .spawn_scoped(threads, move || read_one(module))
+            })
+            .collect();
+        started
+            .into_iter()
+            .zip(modules)
+            .map(|(thread, module)| match thread {
+                Ok(thread) => thread
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                // The system has no thread left; the read itself can still work.
+                Err(_) => read_one(module),
+            })
+            .collect()
+    });
+    modules
+        .iter()
+        .zip(answers)
+        .map(|(module, answer)| {
+            let answer =
+                answer.map(|(answer, serves_preset)| IndexedAnswer::new(answer, serves_preset));
+            ((*module).to_owned(), answer)
+        })
+        .collect()
 }
 
 /// The daemon's `target_agent_run_unsupported` refusal of a run-scope bind, if
@@ -532,9 +606,10 @@ fn add_gap(
 /// providers whose capability admits codemode without per-tool mode opt-in.
 ///
 /// The reads go over the run's own scope and bind with the identity in `read`
-/// (see `CatalogRead`). Each module is read once, with requests bounded by
-/// the transport timeout; callers must not hold a store lock across this
-/// function.
+/// (see `CatalogRead`). Each module is read once and all of them at the same
+/// time, with requests bounded by the transport timeout. The result depends
+/// only on the order of `entries`, never on which provider answers first.
+/// Callers must not hold a store lock across this function.
 ///
 /// `preset` is core's preset for the run, when it chose one. Basal reads that
 /// preset's catalog only if the first answer is empty and lists it. A provider
@@ -567,7 +642,7 @@ pub fn catalog_from_snapshot(
     preset: Option<&str>,
     provider_routes: &BTreeMap<String, ToolRoutes>,
 ) -> Result<ResolvedCatalog, WireError> {
-    let mut answers = BTreeMap::new();
+    let answers = read_answers(transport, read, &modules_to_read(daemon, entries), preset);
     let mut shared_routes = BTreeMap::new();
     // Each usable entry with its provider, so a provider that fails on a later
     // entry can still have its earlier entries removed.
@@ -576,7 +651,7 @@ pub fn catalog_from_snapshot(
     // Providers whose whole answer is unusable, in the order first seen.
     let mut failed: Vec<(&str, RefusalReason, String)> = Vec::new();
     for (index, entry) in entries.iter().enumerate() {
-        if entry.tool == "codemode" || (entry.module == "basal" && entry.op == "codemode") {
+        if recursive(entry) {
             return Err(WireError::Unreadable(
                 "recursive codemode catalog entry".into(),
             ));
@@ -613,15 +688,7 @@ pub fn catalog_from_snapshot(
         if failed.iter().any(|(module, ..)| *module == entry.module) {
             continue;
         }
-        match codemode_served(
-            transport,
-            read,
-            module,
-            entry,
-            dynamic,
-            preset,
-            &mut answers,
-        ) {
+        match codemode_served(module, entry, dynamic, &answers) {
             Ok(tool) => {
                 // A plugin tool has no manifest schema; the provider's own
                 // answer, read for this run, is the only declaration of it.
@@ -915,6 +982,9 @@ mod call_mode_tests {
     /// carrying a member the role does not define.
     struct Provider {
         catalogs: BTreeMap<String, Result<Value, WireError>>,
+        /// Answers `tool.catalog` only once every other provider was asked too.
+        holding: Option<&'static str>,
+        asked: std::sync::Condvar,
         preset_catalogs: BTreeMap<(String, String), Value>,
         calls: Mutex<Vec<(String, String, Value)>>,
         identities: Mutex<Vec<BindIdentity>>,
@@ -931,6 +1001,8 @@ mod call_mode_tests {
                     .into_iter()
                     .map(|(module, catalog)| (module.to_owned(), catalog))
                     .collect(),
+                holding: None,
+                asked: std::sync::Condvar::new(),
                 preset_catalogs: BTreeMap::new(),
                 calls: Mutex::new(Vec::new()),
                 identities: Mutex::new(Vec::new()),
@@ -969,6 +1041,10 @@ mod call_mode_tests {
                 .lock()
                 .unwrap()
                 .push((module.into(), name.into(), arguments.clone()));
+            self.asked.notify_all();
+            if self.holding == Some(module) && name == "tool.catalog" {
+                self.wait_for_the_others(module);
+            }
             match name {
                 "role.describe" => Ok(
                     json!({"majors":[{"version":"tool-provider/v1","ops":["role.describe","tool.catalog"],
@@ -1011,6 +1087,32 @@ mod call_mode_tests {
                 }
                 other => panic!("unexpected role op {other}"),
             }
+        }
+    }
+
+    impl Provider {
+        fn wait_for_the_others(&self, holding: &str) {
+            let missing = |calls: &mut Vec<(String, String, Value)>| {
+                self.catalogs.keys().any(|module| {
+                    module != holding
+                        && !calls
+                            .iter()
+                            .any(|(asked, name, _)| asked == module && name == "tool.catalog")
+                })
+            };
+            let (calls, waited) = self
+                .asked
+                .wait_timeout_while(
+                    self.calls.lock().unwrap(),
+                    std::time::Duration::from_secs(20),
+                    missing,
+                )
+                .unwrap();
+            drop(calls);
+            assert!(
+                !waited.timed_out(),
+                "{holding} was awaited before the other providers were asked"
+            );
         }
     }
 
@@ -1382,6 +1484,58 @@ mod call_mode_tests {
         assert_eq!(missing.tools, ["mock_write"]);
         assert_eq!(missing.problem, "its tool.catalog does not list write");
         assert_eq!(provider.catalog_arguments("mock"), [json!({"params":{}})]);
+    }
+
+    /// The first provider answers only after every other one was asked, so
+    /// this ends only if none of them waits for an earlier one's answer.
+    /// Names and gaps still come out in the order of the entries.
+    #[test]
+    fn every_provider_is_asked_before_the_first_one_answers() {
+        let usable = |op| Ok(answer(vec![tool(op, Some(json!(["codemode"])))]));
+        let refused = |code: &str| {
+            Err(WireError::Refused {
+                code: code.into(),
+                message: "no".into(),
+            })
+        };
+        let mut provider = Provider::answering_each([
+            ("zeta", usable("read")),
+            ("mu", refused("principal_denied")),
+            ("beta", usable("write")),
+            ("alpha", refused("module_reloading")),
+        ]);
+        provider.holding = Some("zeta");
+        let modules: Vec<_> = ["alpha", "beta", "mu", "zeta"]
+            .iter()
+            .map(|module| provider_module(module, &[CALL_MODES_CAPABILITY]))
+            .collect();
+        let resolved = resolve(
+            &provider,
+            &json!({"modules":modules}),
+            &[
+                module_entry("zeta", "read"),
+                module_entry("mu", "read"),
+                module_entry("beta", "write"),
+                module_entry("alpha", "read"),
+                module_entry("mu", "write"),
+            ],
+        );
+        assert_eq!(names(&resolved), ["zeta_read", "beta_write"]);
+        let messages: Vec<_> = resolved.gaps.iter().map(CatalogGap::message).collect();
+        assert_eq!(
+            messages,
+            [
+                "codemode can't use mu_read, mu_write from provider mu: its tool.catalog could not be read for this run: refused (principal_denied): no",
+                "codemode can't use alpha_read from provider alpha: its tool.catalog could not be read for this run: refused (module_reloading): no; retrying the run may succeed",
+            ]
+        );
+        for module in ["alpha", "beta", "mu", "zeta"] {
+            assert_eq!(
+                provider.calls_to(module),
+                ["role.describe", "tool.catalog"],
+                "{module} is read once"
+            );
+        }
     }
 
     #[test]
