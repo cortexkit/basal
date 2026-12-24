@@ -316,6 +316,11 @@ text repeats it. The card itself then carries the fact `Removed before` after th
 version; see the [wire sample](../test-vectors/basal-flow-install-cards-v1.11/).
 A card filed before the removal stays as it was sent.
 
+Installing a version that was already approved before the removal, by a card or
+a policy, still replies `approved` and does not bring the flow back; `note` then
+says "The operator removed this automation, and this version stays removed.
+Install a new version to ask them for it again."
+
 When the daemon's catalog advertises Cingulate's `card-presence/v1`, new Basal
 flow install, package, template and flow decision cards ask the person to
 "Verify it's you" on approval (Face ID, Touch ID, Windows Hello or a system

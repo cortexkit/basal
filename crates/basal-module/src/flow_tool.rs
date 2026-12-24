@@ -702,6 +702,62 @@ mod tests {
     }
 
     #[test]
+    fn installing_the_approved_version_of_a_removed_flow_says_that_it_stays_removed() {
+        const NOTE: &str = "The operator removed this automation, and this version stays removed. Install a new version to ask them for it again.";
+        for approved_by in ["card", "policy"] {
+            let dir = basal_testkit::harness::scratch(&format!("flow-stays-removed-{approved_by}"));
+            let module = start(&dir, Arc::new(Aft::default()), Clock::system());
+            let install = || {
+                let request = serde_json::from_value(json!({"name":"flow","arguments":{
+                    "action":"install","script_path":"flows/sample.js","manifest_path":"flows/sample.json"
+                }}))
+                .unwrap();
+                module.flow_tool(&head_context(), &request).unwrap()
+            };
+            install();
+            let hash = basal_core::ids::code_hash(SCRIPT, MANIFEST);
+            module
+                .rt
+                .approve("head-read-fixture", 1, &hash, "fixture-approval")
+                .unwrap();
+            if approved_by == "policy" {
+                module
+                    .rt
+                    .store()
+                    .write(|tx| {
+                        tx.execute_batch(
+                            "UPDATE installs SET approval_kind='policy',approval_rule='self';
+                             DELETE FROM install_cards;",
+                        )?;
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            let first_line = |reply: &Value| {
+                let text = reply["content"][0]["text"].as_str().unwrap();
+                text.lines().next().unwrap().to_owned()
+            };
+            let before = install();
+            assert!(before["structuredContent"].get("note").is_none());
+            assert!(!first_line(&before).contains("removed"));
+
+            module.rt.uninstall_flow("head-read-fixture").unwrap();
+            let reply = install();
+            let result = &reply["structuredContent"];
+            assert_eq!(result["state"], "approved");
+            assert_eq!(result["outcome"], "approved");
+            assert_eq!(result["approval"]["kind"], approved_by);
+            assert_eq!(result["note"], NOTE);
+            assert_eq!(
+                first_line(&reply),
+                format!("Install requested for head-read-fixture v1. {NOTE}")
+            );
+            drop(module);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn a_repeat_after_a_day_says_that_the_reply_is_gone_and_does_nothing() {
         let dir = basal_testkit::harness::scratch("flow-old-reply");
         let aft = Arc::new(Aft::default());

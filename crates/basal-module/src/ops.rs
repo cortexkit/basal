@@ -244,6 +244,10 @@ fn consent_refusal(error: ConsentError) -> OpError {
 /// waits for a card, so that it doesn't try again under another id.
 pub(crate) const REMOVED_BEFORE_NOTE: &str = "The operator removed this automation before, so it runs again only if they approve this card. Don't install it under another id.";
 
+/// Tells the installing agent that a version approved before the operator
+/// removed its flow doesn't run, although the reply calls it approved.
+pub(crate) const STAYS_REMOVED_NOTE: &str = "The operator removed this automation, and this version stays removed. Install a new version to ask them for it again.";
+
 struct CardVersions {
     manifest: String,
     script: String,
@@ -2247,6 +2251,9 @@ impl InstallFiler {
         });
         if let Some(approval) = approval {
             reply["approval"] = approval;
+            if kind == InstallKind::Flow && self.removed_by_operator(id)? {
+                reply["note"] = json!(STAYS_REMOVED_NOTE);
+            }
         }
         if let Some(card) = card.as_ref() {
             if card.waiting_on_keys() {
