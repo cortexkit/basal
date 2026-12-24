@@ -120,7 +120,7 @@ published yet.
 | Second layer | Landlock | none | startup token, mitigation and handle attestation |
 | Threads | blocked by seccomp | not blocked | allowed inside the worker |
 | Ptrace and memory reads | blocked by non-dumpable | blocked by the hardened runtime | worker cannot open another process for query or memory reads |
-| Privacy grants | not applicable | launched detached from the module's privacy grants | no capabilities; environment cleared except SystemRoot |
+| Privacy grants | not applicable | launched detached from the module's privacy grants | no capabilities; environment holds only seven variables that basal sets |
 | Health counter | SIGSYS deaths | none | `fatal_status_deaths` for invalid-handle and access-violation exits |
 | Host fs mounts and links | mounts traversed; in-root links allowed | mounts traversed; in-root links allowed | mounts and in-root links not traversed; every reparse point refused, including stat |
 | Strict-handle misuse | not applicable | not applicable | fatal `0xc0000008`, not a returned error |
@@ -164,8 +164,11 @@ Less Privileged AppContainer (LPAC) primary token for the fixed profile
 `cortexkit.basal.worker`, zero capabilities, no privileges, NULL-only
 restricting SIDs, and every access group deny-only. The primary is Low at birth
 so the loader can initialize. A matching Low impersonation token on the initial
-thread is used only during startup. The environment is cleared except
-`SystemRoot`; an explicit handle list passes only the three stdio pipes.
+thread is used only during startup. Nothing of the user's environment is passed
+on: the worker gets `SYSTEMROOT`, `windir`, `SYSTEMDRIVE` and `PATH` with the
+system's own folders, and `TEMP`, `TMP` and `LOCALAPPDATA`, which name a private
+folder that it can't write to. An explicit handle list passes only the three
+stdio pipes.
 
 Before resume, the parent checks the actual suspended primary and initial
 thread tokens, the owned job's limits and the child's membership in that job.
