@@ -191,13 +191,54 @@ fn receipts_calls_tombstones_and_last_snapshot_follow_history_lifetime() {
         keys,
         vec![
             ("idempotency_key".into(), "success-key".into()),
-            ("idempotency_key".into(), "write-key".into()),
             ("trigger".into(), trigger_key("flow", "first"))
-        ]
+        ],
+        "existing records stay, but the trigger's record is enough for this run"
     );
     assert_eq!(prune(&f.store, 300, 100).unwrap().pruned, ["last"]);
     assert_eq!(f.count("run_snapshots"), 0);
-    assert_eq!(f.count("tombstones"), 4);
+    assert_eq!(f.count("tombstones"), 3);
+}
+
+/// Run-log reclaim finds a pruned run by the run id of any of its records.
+#[test]
+fn a_retried_run_keeps_a_record_that_names_it() {
+    let f = Fixture::new();
+    f.add("first", 100);
+    f.add("retry", 100);
+    f.store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE run_history SET trigger_id='first' WHERE run_id='retry'",
+                [],
+            )?;
+            for id in ["first", "retry"] {
+                tx.execute("INSERT INTO run_calls(run_id,position,kind,class,module,op,args_digest,outcome,issued_at,detail) VALUES(?1,0,0,'mutation','test','write',zeroblob(32),'fulfilled',50,json_object('intent',json_object('idempotency_key',?1||'-key')))", [id])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        prune(&f.store, 200, 100).unwrap().pruned,
+        ["first", "retry"]
+    );
+    let records: Vec<(String, String)> = f
+        .store
+        .read(|c| {
+            Ok(
+                c.prepare("SELECT kind,run_id FROM tombstones ORDER BY kind")?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?,
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        records,
+        [
+            ("idempotency_key".into(), "retry".into()),
+            ("trigger".into(), "first".into())
+        ]
+    );
 }
 
 #[test]

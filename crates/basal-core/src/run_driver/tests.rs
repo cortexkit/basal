@@ -1769,7 +1769,7 @@ fn local_overlay_sync_order_and_non_success_terminal_detail() {
                 assert_eq!(kv, "7");
                 let tombstones: i64 =
                     conn.query_row("SELECT COUNT(*) FROM tombstones", [], |r| r.get(0))?;
-                assert_eq!(tombstones, 2);
+                assert_eq!(tombstones, 1, "the trigger's record names this run");
                 assert_eq!(
                     sql::obligation(conn, &f.live.run_id, 4)?.unwrap().state,
                     sql::ObligationState::Settled

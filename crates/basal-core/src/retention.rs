@@ -11,8 +11,11 @@
 //! windows are removed only outside the current saturation streak and any
 //! window a live call could refund. Closed decision cards retain the latest
 //! re-enable episode per flow forever, because its number allocates the next episode.
-//! Trigger and idempotency tombstones stay forever: no source redelivery
-//! horizon is established, so deleting one could permit a second effect.
+//! Trigger tombstones stay forever: a source may deliver a trigger again after
+//! any length of time, and without its tombstone it would run twice. Earlier
+//! builds also kept one for each call that changed something. Those stay too,
+//! but only a retried run still adds them (see
+//! `run_retention::tombstone_trigger`).
 //! Full batches schedule another bounded pass after one second rather than
 //! limiting cleanup throughput to one batch per normal maintenance interval.
 //!
