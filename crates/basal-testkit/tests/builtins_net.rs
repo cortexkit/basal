@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use basal_host::builtins::net::{self, Client, HostRule, NetConfig, Resolve, StaticResolver};
+use basal_host::builtins::net::{
+    self, Client, HostRule, NetConfig, NoProxy, Resolve, StaticResolver,
+};
 use basal_host::builtins::{Failure, codes};
 use basal_host::{Sent, TransportError, UnknownReason};
 use basal_testkit::https::{Reply, ResolverSpy, TEST_HOSTS, TestServer};
@@ -123,6 +125,7 @@ fn client(server: &TestServer) -> Client {
         private_hosts: TEST_HOSTS.iter().map(|h| (*h).to_owned()).collect(),
         connect_timeout: Duration::from_secs(2),
         total_timeout: Duration::from_secs(10),
+        proxies: Arc::new(NoProxy),
         ..NetConfig::default()
     })
 }
@@ -227,6 +230,7 @@ fn a_host_or_method_not_approved_is_refused_before_connecting() {
         resolver: resolver.clone(),
         trust_anchors: Some(vec![server.trust_der()]),
         private_hosts: TEST_HOSTS.iter().map(|h| (*h).to_owned()).collect(),
+        proxies: Arc::new(NoProxy),
         ..NetConfig::default()
     });
     let rules = rules(&[("api.test", GET_HEAD), ("other.test", &["POST"])]);
@@ -362,6 +366,7 @@ fn a_host_resolving_to_loopback_is_refused_before_connecting() {
         trust_anchors: Some(vec![server.trust_der()]),
         // No exemption: production's rule.
         private_hosts: BTreeSet::new(),
+        proxies: Arc::new(NoProxy),
         ..NetConfig::default()
     });
     let rules = rules(&[("api.test", GET_HEAD)]);
@@ -465,6 +470,7 @@ fn the_connection_goes_to_the_address_that_was_checked() {
         private_hosts: ["api.test".to_owned()].into_iter().collect(),
         connect_timeout: Duration::from_secs(1),
         total_timeout: Duration::from_secs(5),
+        proxies: Arc::new(NoProxy),
         ..NetConfig::default()
     });
     let rules = rules(&[("api.test", GET_HEAD)]);
@@ -575,6 +581,7 @@ fn a_certificate_not_trusted_is_refused() {
     let client = Client::new(NetConfig {
         resolver: Arc::new(StaticResolver(table)),
         private_hosts: ["api.test".to_owned()].into_iter().collect(),
+        proxies: Arc::new(NoProxy),
         ..NetConfig::default()
     });
     let rules = rules(&[("api.test", GET_HEAD)]);

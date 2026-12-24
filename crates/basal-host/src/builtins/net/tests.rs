@@ -52,6 +52,7 @@ fn fetch_accepts_an_issuer_that_only_the_computers_list_knows() {
                 "api.test".into(),
                 vec![address],
             )]))),
+            proxies: Arc::new(NoProxy),
             private_hosts: BTreeSet::from(["api.test".into()]),
             ..NetConfig::default()
         })
@@ -150,6 +151,7 @@ fn shutdown_interrupts_a_fetch_waiting_for_its_http_response() {
             vec![address],
         )]))),
         trust_anchors: Some(vec![certificate.to_vec()]),
+        proxies: Arc::new(NoProxy),
         private_hosts: BTreeSet::from(["api.test".into()]),
         total_timeout: Duration::from_secs(30),
         ..NetConfig::default()
@@ -233,6 +235,7 @@ fn polling_timeouts_preserve_partial_tls_records() {
             vec![address],
         )]))),
         trust_anchors: Some(vec![certificate]),
+        proxies: Arc::new(NoProxy),
         private_hosts: BTreeSet::from(["api.test".into()]),
         total_timeout: Duration::from_secs(5),
         ..NetConfig::default()
@@ -835,4 +838,32 @@ fn simultaneous_lookups_queue_for_a_resolver_worker() {
             vec![SocketAddr::from(([127, 0, 0, 1], 443 + i as u16))]
         );
     }
+}
+
+#[test]
+fn a_host_without_an_answer_is_remembered_for_five_minutes_among_at_most_256() {
+    use proxy::{MAX_UNANSWERED, UNANSWERED_FOR, Unanswered};
+
+    let start = Instant::now();
+    let second = Duration::from_secs(1);
+    let mut hosts = Unanswered::default();
+    hosts.remember("api.test", start);
+    assert!(hosts.contains("api.test", start + UNANSWERED_FOR - second));
+    assert!(!hosts.contains("api.test", start + UNANSWERED_FOR));
+    assert!(!hosts.contains("other.test", start));
+
+    // Remembered again, it is the newest and not a second entry.
+    hosts.remember("other.test", start);
+    let again = start + UNANSWERED_FOR;
+    hosts.remember("api.test", again);
+    assert!(hosts.contains("api.test", again + second));
+    for i in 0..MAX_UNANSWERED - 1 {
+        assert!(hosts.contains("api.test", again), "{i} newer hosts");
+        hosts.remember(&format!("host{i}.test"), again);
+    }
+    assert!(!hosts.contains("other.test", start), "the oldest stayed");
+    assert!(hosts.contains("api.test", again));
+    hosts.remember("one-more.test", again);
+    assert!(!hosts.contains("api.test", again));
+    assert!(hosts.contains("host0.test", again));
 }

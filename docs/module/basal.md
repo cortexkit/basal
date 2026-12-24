@@ -65,7 +65,7 @@ In the sidebar of the Alfonso app, open **Flows**. On the iPhone, tap the menu b
 
 ## Security
 
-**What an automation can reach.** Only what it states, and what its card shows when it needs your approval: certain folders, websites and actions. Automations checks each step. The script itself has no way to your files, the network or other programs, and your operating system enforces that. Websites are read over encrypted connections only, and addresses in your home or office network are refused.
+**What an automation can reach.** Only what it states, and what its card shows when it needs your approval: certain folders, websites and actions. Automations checks each step. The script itself has no way to your files, the network or other programs, and your operating system enforces that. Websites are read over encrypted connections only, and addresses in your home or office network are refused. If this computer's network settings name a proxy, as in many company networks, websites are read through it. The proxy then looks up the website's address, and Automations can't always check it. It still sends nothing before the website has proved its name.
 
 **Your keys.** An automation never sees a key. When it reads a website with one of your keys, Automations adds the key to that one request and forgets it. If the website sends the key back, Automations takes it out before the automation sees the answer.
 
