@@ -322,7 +322,7 @@ fn invalid_params(e: impl std::fmt::Display) -> OpError {
 fn agent_registry_unavailable(error: &basal_host::transport::WireError) -> OpError {
     OpError::new(
         basal_host::catalog::AGENT_REGISTRY_UNAVAILABLE,
-        format!("core's agent registry could not be read: {error:?}"),
+        format!("core's agent registry could not be read: {error}"),
     )
     .with_detail(Some(json!({"retryable": true})))
 }
@@ -549,14 +549,14 @@ impl InstallFiler {
             // than absent or true, so the operator knows a retry may succeed.
             InstallError::LoopRuleDeclarationUnreadable {
                 ref module, ref op, ..
-            } => OpError::new("install_refused", format!("{e:?}")).with_detail(Some(json!({
+            } => OpError::new("install_refused", e.to_string()).with_detail(Some(json!({
                 "module": module,
                 "op": op,
                 "emits_events": "unreadable",
                 "retryable": true,
             }))),
             InstallError::Store(inner) => self.core_error(inner),
-            other => OpError::new("install_refused", format!("{other:?}")),
+            other => OpError::new("install_refused", other.to_string()),
         }
     }
 }

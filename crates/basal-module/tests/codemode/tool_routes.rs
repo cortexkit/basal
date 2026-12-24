@@ -306,6 +306,9 @@ fn tool_routes_a_scope_that_ended_on_the_other_computer_fails_only_its_call() {
     let result = run(&rig, CATCH_REPLY);
     assert_eq!(result["status"], "interrupted", "{result}");
     assert_eq!(result["error"]["code"], "scope_ended");
+    // Without words from the daemon, Basal's own don't speak of a flow.
+    let message = result["error"]["message"].as_str().unwrap();
+    assert!(message.starts_with("The program was stopped"), "{message}");
 }
 
 #[test]

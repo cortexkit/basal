@@ -130,11 +130,20 @@ pub(crate) fn wire(error: basal_host::transport::WireError) -> ErrorBody {
             detail,
         } => ErrorBody::new(code, message).with_detail(detail),
         WireError::Typed(refusal) => {
-            let mut body = ErrorBody::new(refusal.reason.as_str(), refusal.message());
+            let message = refusal
+                .message
+                .as_deref()
+                .unwrap_or_else(|| refusal.message());
+            let mut body = ErrorBody::new(refusal.reason.as_str(), message);
             body.detail = refusal.detail;
             body
         }
-        other => ErrorBody::new("flow_read_failed", format!("{other:?}")),
+        other => ErrorBody::new(
+            "flow_read_failed",
+            format!(
+                "Reading the file failed ({other}). Nothing was changed. Try again in a moment."
+            ),
+        ),
     }
 }
 

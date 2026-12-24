@@ -1628,6 +1628,11 @@ impl Driver {
                 .as_ref()
                 .map(|detail| json!({"detail": detail}))
         });
+        let (cost_value, cost_code) = if mapped.unsent {
+            (None, Some("tool_unavailable"))
+        } else {
+            (cost_value, mapped.code.as_deref())
+        };
         if self.shared.store.write(|tx| {
             crate::classify_cost::settle(
                 tx,
@@ -1635,7 +1640,7 @@ impl Driver {
                 &self.run.run_id,
                 answer.call.position,
                 cost_value.as_ref(),
-                mapped.code.as_deref(),
+                cost_code,
             )?;
             store::record_outcome(
                 tx,
@@ -2698,7 +2703,9 @@ fn terminate(
     if let Err(error) = super::scope::close(&shared.store, shared.transport.as_ref(), id) {
         let mut warnings: Vec<Value> = serde_json::from_str(&terminal.warnings)
             .map_err(|e| CoreError::Corrupt(e.to_string()))?;
-        warnings.push(json!({"code":"scope_close_failed","message":error.to_string()}));
+        tracing::warn!(run_id = %id, %error, "a run's scope could not be closed");
+        warnings.push(json!({"code":"scope_close_failed","message":
+            "Agent Coordination did not confirm that this program's access is closed. It ends by itself, and the program's result is not affected."}));
         terminal.warnings = serde_json::to_string(&warnings).unwrap();
     }
     if let Some(worker) = worker {
@@ -2978,6 +2985,9 @@ struct Mapped {
     scope_loss: bool,
     reason: Option<String>,
     detail: Option<Value>,
+    /// The call provably never left basal, so a call to a priced model tool
+    /// is charged nothing, whatever code it failed with.
+    unsent: bool,
 }
 
 impl Mapped {
@@ -2990,6 +3000,7 @@ impl Mapped {
             scope_loss: false,
             reason: None,
             detail: None,
+            unsent: false,
         }
     }
 }
@@ -3048,6 +3059,7 @@ fn map_answer_inner(result: std::result::Result<Value, WireError>, own_scope: bo
                 scope_loss: false,
                 reason: None,
                 detail: None,
+                unsent: false,
             },
             Err(_) => Mapped::rejected(
                 Outcome::Error,
@@ -3096,7 +3108,15 @@ fn map_answer_inner(result: std::result::Result<Value, WireError>, own_scope: bo
                 | ProjectFoldersUnavailable
                 | ModuleReloading => (Outcome::ToolUnavailable, "tool_unavailable", false),
             };
-            let mut mapped = Mapped::rejected(outcome, code, refusal.message());
+            // Basal's own words for most reasons speak of a flow's scope, which
+            // a program doesn't have.
+            let message = match refusal.message.as_deref() {
+                _ if refusal.reason == ModuleReloading => refusal.message(),
+                Some(sent) => sent,
+                None if scope_loss => SCOPE_ENDED,
+                None => refusal.message(),
+            };
+            let mut mapped = Mapped::rejected(outcome, code, message);
             mapped.scope_loss = scope_loss;
             if refusal.reason == ModuleReloading {
                 // Tells the program that trying again later can work.
@@ -3106,6 +3126,28 @@ fn map_answer_inner(result: std::result::Result<Value, WireError>, own_scope: bo
                     "retryable": true,
                 }));
             }
+            mapped
+        }
+        Err(WireError::RouteRefused {
+            code,
+            message,
+            detail,
+        }) => {
+            let mut mapped = map_answer_inner(
+                Err(match detail {
+                    Some(detail) => WireError::RefusedDetails {
+                        code,
+                        message,
+                        detail,
+                    },
+                    None => WireError::Refused { code, message },
+                }),
+                own_scope,
+            );
+            if mapped.outcome == Outcome::Error {
+                mapped.outcome = Outcome::ToolUnavailable;
+            }
+            mapped.unsent = true;
             mapped
         }
         Err(WireError::NeverSent(message)) => {

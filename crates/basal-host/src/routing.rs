@@ -130,7 +130,7 @@ impl ModuleOpsHost {
         }
         let result = (|| {
             let (decl, flow_capable) = self.catalog.resolve_flow_call(module, op).map_err(|e| {
-                WireError::NeverSent(format!("catalog lookup before dispatch: {e:?}"))
+                WireError::NeverSent(format!("catalog lookup before dispatch: {e}"))
             })?;
             let carrier =
                 is_core_carrier_op(module, op) && matches!(request.kind, CallKind::Op { .. });
@@ -285,7 +285,7 @@ impl Host for ModuleOpsHost {
             .grant_would_ask(flow_id, version, agent_id, provider, grant)
             .map_err(|e| match e {
                 WireError::Typed(refusal) => TransportError::Refused(refusal),
-                other => TransportError::unsent(format!("grant diagnostic: {other:?}")),
+                other => TransportError::unsent(format!("grant diagnostic: {other}")),
             })
     }
     fn provider_ready(

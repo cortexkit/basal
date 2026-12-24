@@ -929,14 +929,17 @@ fn the_fake_cerebellum_refuses_envelope_keys_on_role_ops_and_unknown_catalog_mem
 /// A codemode program has no flow scope. It must read a provider's
 /// `flow_scope_required` refusal as sent, whether refused at bind or after.
 #[test]
-fn a_program_reads_a_providers_flow_refusal_as_the_provider_sent_it() {
-    for (module, op, bind_refusal) in [
-        ("cerebellum", "recall", false),
-        ("cerebellum", "recall", true),
+fn a_program_reads_a_providers_refusal_as_the_provider_sent_it() {
+    let (module, op) = ("cerebellum", "recall");
+    for (refused, bind_refusal) in [
+        ("flow_scope_required", false),
+        ("flow_scope_required", true),
+        // A code that basal has no meaning of its own for.
+        ("run_parent_unavailable", true),
     ] {
         with_daemon("linked", |transport, state| {
             let refusal = json!({
-                "code": "flow_scope_required",
+                "code": refused,
                 "message": "this provider needs a daemon-stamped flow scope",
                 "detail": {"provider":module,"call":op},
             });
@@ -972,10 +975,19 @@ fn a_program_reads_a_providers_flow_refusal_as_the_provider_sent_it() {
                     code,
                     message,
                     detail,
-                }) => {
-                    assert_eq!(code, "flow_scope_required");
+                }) if !bind_refusal => {
+                    assert_eq!(code, refused);
                     assert_eq!(message, refusal["message"]);
-                    assert_eq!(detail, refusal["detail"], "bind refusal: {bind_refusal}");
+                    assert_eq!(detail, refusal["detail"]);
+                }
+                Err(WireError::RouteRefused {
+                    code,
+                    message,
+                    detail,
+                }) if bind_refusal => {
+                    assert_eq!(code, refused);
+                    assert_eq!(message, refusal["message"]);
+                    assert_eq!(detail.as_ref(), Some(&refusal["detail"]));
                 }
                 other => panic!("{module}.{op} answered {other:?}, bind refusal: {bind_refusal}"),
             }

@@ -236,7 +236,7 @@ fn checked_op(
             }
             _ => (
                 RefusalReason::CatalogUnavailable,
-                format!("cannot read the catalog for op ({module}, {op}): {error:?}"),
+                format!("cannot read the catalog for op ({module}, {op}): {error}"),
             ),
         };
         let mut refusal = Refusal::new(reason.as_str(), message);

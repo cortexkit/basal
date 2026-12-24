@@ -1304,6 +1304,54 @@ fn refused_open_preserves_core_code_and_detail_without_worker() {
 }
 
 #[test]
+fn a_program_that_could_not_start_says_so_in_plain_words() {
+    use basal_host::flow_refusal::{FlowRefusal, RefusalReason};
+    let mut ended = FlowRefusal::new(RefusalReason::ScopeEnded, "", "");
+    ended.message = Some("the session's scope ended".into());
+    ended.detail = Some(json!({"scope":"agent-scope"}));
+    for (error, code, message) in [
+        (
+            WireError::Typed(ended),
+            "scope_ended",
+            "the session's scope ended",
+        ),
+        (
+            WireError::NeverSent("request not sent: broken pipe".into()),
+            "codemode_unavailable",
+            "The program did not start, so nothing ran: the connection to Agent Coordination failed. Try again in a moment.",
+        ),
+        (
+            WireError::TimedOut("30s".into()),
+            "codemode_unavailable",
+            "The program did not start, so nothing ran: Agent Coordination did not answer in time. Try again in a moment.",
+        ),
+    ] {
+        let refused = matches!(error, WireError::Typed(_));
+        let rig = rig("plain-start-error", false);
+        *rig.core.refusal.lock().unwrap() = Some(error);
+        let result = call(&rig, "start", "return 1;", Duration::from_secs(10));
+        let fields = &result["structuredContent"];
+        assert_eq!(fields["error"]["code"], code, "{result}");
+        assert_eq!(fields["error"]["message"], message);
+        // A refusal opened nothing. After a lost answer the scope may be open,
+        // so basal opens it again to learn its epoch and close it.
+        let opens = rig.core.opens.lock().unwrap().len();
+        assert_eq!(opens, if refused { 1 } else { 2 }, "{code}");
+        if refused {
+            // No warning says that the scope could not be closed.
+            let warnings = fields["warnings"].as_array().unwrap();
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert_eq!(warnings[0]["code"], "core_refusal_detail");
+            assert_eq!(fields["error"]["detail"], json!({"scope":"agent-scope"}));
+        }
+        let text = result["content"][0]["text"].as_str().unwrap();
+        for debug in ["NeverSent", "TimedOut", "Typed(", "Some("] {
+            assert!(!text.contains(debug), "{text}");
+        }
+    }
+}
+
+#[test]
 fn withdrawing_or_stopping_a_finished_program_reports_it_as_finished() {
     for stop in [false, true] {
         let rig = rig("finished-then-withdrawn", false);

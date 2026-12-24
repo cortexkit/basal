@@ -345,26 +345,6 @@ pub fn provider_serves_preset(answer: &CatalogAnswer, preset: &str) -> bool {
     answer.lists_preset(preset)
 }
 
-fn catalog_read_error(error: &WireError) -> String {
-    match error {
-        WireError::Refused { code, message } | WireError::RefusedDetails { code, message, .. } => {
-            format!("refused ({code}): {message}")
-        }
-        WireError::Typed(refusal) => {
-            format!(
-                "refused ({}): {}",
-                refusal.reason.as_str(),
-                refusal.message()
-            )
-        }
-        WireError::NeverSent(message) => format!("not sent: {message}"),
-        WireError::Unknown(message) => format!("outcome unknown: {message}"),
-        WireError::ScopeCut(message) => format!("scope closed: {message}"),
-        WireError::TimedOut(message) => format!("timed out: {message}"),
-        WireError::Unreadable(message) => format!("unreadable reply: {message}"),
-    }
-}
-
 /// Provider metadata indexed and checked once for the whole admission.
 struct IndexedAnswer {
     answer: CatalogAnswer,
@@ -443,7 +423,7 @@ fn codemode_served<'a>(
         if run_refusal(error).is_some() {
             return (
                 RefusalReason::RunUnsupported,
-                format!("it does not accept this run: {}", catalog_read_error(error)),
+                format!("it does not accept this run: {error}"),
             );
         }
         let hint = if catalog_read_may_recover(error) {
@@ -462,10 +442,7 @@ fn codemode_served<'a>(
         };
         (
             RefusalReason::CatalogUnreadable,
-            format!(
-                "its tool.catalog could not be read for this run: {}{hint}{reason}",
-                catalog_read_error(error)
-            ),
+            format!("its tool.catalog could not be read for this run: {error}{hint}{reason}"),
         )
     })?;
     if let Some(problem) = &answer.invalid {

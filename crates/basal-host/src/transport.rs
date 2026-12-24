@@ -38,13 +38,48 @@ pub enum WireError {
         message: String,
         detail: Value,
     },
+    /// The daemon or the module refused to open the route for a program's
+    /// call, so the call was never sent.
+    RouteRefused {
+        code: String,
+        message: String,
+        detail: Option<Value>,
+    },
+}
+
+/// Plain words for people and agents. A refusal is given with its code; the
+/// callers that can carry the code and detail separately read the fields.
+impl std::fmt::Display for WireError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused { code, message }
+            | Self::RefusedDetails { code, message, .. }
+            | Self::RouteRefused { code, message, .. } => write!(f, "refused ({code}): {message}"),
+            Self::Typed(refusal) => write!(
+                f,
+                "refused ({}): {}",
+                refusal.reason.as_str(),
+                refusal
+                    .message
+                    .as_deref()
+                    .unwrap_or_else(|| refusal.message())
+            ),
+            Self::NeverSent(message) => write!(f, "not sent: {message}"),
+            Self::Unknown(message) => write!(f, "outcome unknown: {message}"),
+            Self::ScopeCut(message) => write!(f, "scope closed: {message}"),
+            Self::TimedOut(message) => write!(f, "timed out: {message}"),
+            Self::Unreadable(message) => write!(f, "unreadable reply: {message}"),
+        }
+    }
 }
 
 impl WireError {
     /// The refusal's machine-readable code, without inspecting its message.
     pub fn refusal_code(&self) -> Option<&str> {
         match self {
-            Self::Refused { code, .. } | Self::RefusedDetails { code, .. } => Some(code),
+            Self::Refused { code, .. }
+            | Self::RefusedDetails { code, .. }
+            | Self::RouteRefused { code, .. } => Some(code),
             Self::Typed(refusal) => Some(refusal.reason.as_str()),
             _ => None,
         }
@@ -58,6 +93,7 @@ impl WireError {
             Self::NeverSent(_)
             | Self::Refused { .. }
             | Self::RefusedDetails { .. }
+            | Self::RouteRefused { .. }
             | Self::Typed(_) => None,
             Self::Unknown(_) | Self::ScopeCut(_) => Some(UnknownReason::ConnectionLost),
             Self::TimedOut(_) => Some(UnknownReason::ReplyTimeout),
@@ -374,11 +410,16 @@ pub fn map_error(error: CallError) -> WireError {
         }
         return match crate::flow_refusal::FlowRefusal::decode(body) {
             Ok(Some(decoded)) => WireError::Typed(decoded),
-            Ok(None) if !body.code.starts_with("scope_") => WireError::NeverSent(format!(
-                "{}: {} (detail: {:?})",
-                body.code, body.message, body.detail
+            Ok(None) if !body.code.starts_with("scope_") => {
+                WireError::NeverSent(match &body.detail {
+                    Some(detail) => format!("{}: {} (detail: {detail})", body.code, body.message),
+                    None => format!("{}: {}", body.code, body.message),
+                })
+            }
+            _ => WireError::Unreadable(format!(
+                "unrecognised scoped route refusal: {}: {}",
+                body.code, body.message
             )),
-            _ => WireError::Unreadable(format!("unrecognised scoped route refusal: {body:?}")),
         };
     }
     // Read before the match moves the error apart; `None` for every variant
@@ -488,6 +529,16 @@ fn bind_error(open: WireError, codemode: bool) -> WireError {
             }
         }
         error => error,
+    }
+}
+
+/// A failed route open on a flow's or a program's scope; see [`bind_error`].
+fn route_open_error(error: CallError, codemode: bool) -> WireError {
+    let refused = error.route_open_refusal().cloned();
+    match (map_error(error), refused) {
+        // A code that flows have no use for. A program still reads it.
+        (WireError::NeverSent(_), Some(body)) if codemode => provider_refusal(body),
+        (mapped, _) => bind_error(mapped, codemode),
     }
 }
 
@@ -746,7 +797,7 @@ impl SubcTransport {
                         if preserve_bind_refusal && let Some(body) = e.route_open_refusal() {
                             return refusal(body.clone());
                         }
-                        bind_error(map_error(e), flow.starts_with("codemode:"))
+                        route_open_error(e, flow.starts_with("codemode:"))
                     })?;
                 let result = self
                     .routes
@@ -1594,7 +1645,7 @@ impl Transport for SubcTransport {
                     // This is a bind failure, not a reply to the tool request.
                     routed_bind_error(error)
                 } else {
-                    error
+                    route_refused(error)
                 }
             },
         )
@@ -2048,6 +2099,30 @@ fn own_scope_end(error: WireError) -> Result<crate::flow_refusal::FlowRefusal, W
     }
 }
 
+/// Marks the refusal of a route as one of a call that was never sent. The end
+/// of the run's own scope stays as it is, because it ends the run.
+fn route_refused(error: WireError) -> WireError {
+    match error {
+        WireError::Refused { code, message } if code != "scope_expired" => {
+            WireError::RouteRefused {
+                code,
+                message,
+                detail: None,
+            }
+        }
+        WireError::RefusedDetails {
+            code,
+            message,
+            detail,
+        } if code != "scope_expired" => WireError::RouteRefused {
+            code,
+            message,
+            detail: Some(detail),
+        },
+        error => error,
+    }
+}
+
 fn routed_bind_error(error: WireError) -> WireError {
     let error = match own_scope_end(error) {
         Ok(refusal) => return WireError::Typed(refusal),
@@ -2060,7 +2135,9 @@ fn routed_bind_error(error: WireError) -> WireError {
         | WireError::ScopeCut(message)
         | WireError::TimedOut(message)
         | WireError::Unreadable(message) => message,
-        WireError::Refused { code, message } | WireError::RefusedDetails { code, message, .. } => {
+        WireError::Refused { code, message }
+        | WireError::RefusedDetails { code, message, .. }
+        | WireError::RouteRefused { code, message, .. } => {
             format!("{code}: {message}")
         }
     };

@@ -28,6 +28,7 @@ pub const MAX_DESCRIPTION_BYTES: usize = 1_024;
 pub const MAX_AGENT_RUNS: u64 = 2;
 pub const MAX_BASAL_RUNS: u64 = 16;
 
+const TOOL_CATALOG: &str = "the daemon's tool catalog";
 const MIN_INTEGER_LIMIT: i64 = 1;
 const MAX_WALL_MS: i64 = basal_host::run_scope::WALL_MS;
 const MAX_TOOL_CALLS: i64 = 200;
@@ -1115,6 +1116,8 @@ pub fn admit_tool(
                     error,
                     basal_host::transport::WireError::Refused { .. }
                         | basal_host::transport::WireError::RefusedDetails { .. }
+                        | basal_host::transport::WireError::RouteRefused { .. }
+                        | basal_host::transport::WireError::Typed(_)
                 ) {
                     store
                         .write(|tx| {
@@ -1128,7 +1131,7 @@ pub fn admit_tool(
                             |e| json!({"code":"storage_unavailable","message":e.to_string()}),
                         )?;
                 }
-                return Err(super::scope::error_value(error));
+                return Err(super::scope::error_value("Agent Coordination", error));
             }
         };
         store
@@ -1180,7 +1183,7 @@ pub fn admit_tool(
         }
         let daemon = transport
             .catalog_snapshot()
-            .map_err(super::scope::error_value)?;
+            .map_err(|error| super::scope::error_value(TOOL_CATALOG, error))?;
         // Reading each opted-in provider's own tool catalog makes live calls,
         // so it runs here, outside every store write. The reads go over the
         // run's own scope, which core registered before answering the open:
@@ -1203,7 +1206,7 @@ pub fn admit_tool(
             opened.preset.as_deref(),
             &opened.tool_routes,
         )
-        .map_err(super::scope::error_value)?;
+        .map_err(|error| super::scope::error_value(TOOL_CATALOG, error))?;
         let gaps = resolved.gaps;
         let presets: BTreeMap<String, String> = match &opened.preset {
             Some(preset) => resolved

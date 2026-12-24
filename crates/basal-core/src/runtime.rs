@@ -207,6 +207,36 @@ pub enum ActivationEnd {
     },
 }
 
+impl std::fmt::Display for ActivationEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let calls = |positions: &[u64]| {
+            positions
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        match self {
+            Self::Succeeded { .. } => f.write_str("succeeded"),
+            Self::Failed { kind, detail } => write!(f, "failed ({kind}): {detail}"),
+            Self::Suspended { awaited } => write!(f, "waiting for calls {}", calls(awaited)),
+            Self::Requeued => f.write_str("queued again"),
+            Self::NeedsReconcile { positions } => {
+                write!(f, "the outcome of calls {} is unknown", calls(positions))
+            }
+            Self::EngineMismatch { detail } => write!(f, "not run: {detail}"),
+            Self::OwnerLost => f.write_str("stopped: the run was cancelled or taken over"),
+            Self::Crashed => f.write_str("crashed"),
+            Self::NotRunnable { state } => write!(f, "not started: the run is {}", state.as_str()),
+            Self::Waiting { holder } => write!(f, "waiting for run {holder} of the same flow"),
+            Self::Deferred { detail, .. } => write!(f, "deferred: {detail}"),
+            Self::Revoked {
+                version, detail, ..
+            } => write!(f, "version {version} was revoked: {detail}"),
+        }
+    }
+}
+
 /// A wake-up counter: bumped whenever anything a blocked activation might
 /// wait for is committed.
 pub(crate) struct Signal {

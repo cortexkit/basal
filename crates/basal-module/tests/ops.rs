@@ -679,10 +679,9 @@ fn install_refusal_says_when_a_tools_emits_events_declaration_was_unreadable() {
     // An absent declaration gets the plain LoopRule refusal, with no detail.
     let absent = install(&f).expect_err("an absent declaration is refused");
     assert_eq!(absent.code, "install_refused");
-    assert!(
-        absent.message.starts_with("LoopRule {"),
-        "{}",
-        absent.message
+    assert_eq!(
+        absent.message,
+        "plexus.react may cause events of plexus, and those start this flow, so it could run in a loop. The tool has to declare emits_events: false, or the operator has to allow it (LoopRule)."
     );
     assert_eq!(absent.detail, None);
     f.catalog.fail_emits_events(

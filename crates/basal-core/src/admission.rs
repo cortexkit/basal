@@ -65,6 +65,27 @@ pub enum Admission {
     Frozen,
 }
 
+impl std::fmt::Display for Admission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Admitted { run_id } => write!(f, "run {run_id} started"),
+            Self::Duplicate { run_id } => {
+                write!(f, "this trigger has already started run {run_id}")
+            }
+            Self::Tombstoned { run_id } => write!(
+                f,
+                "this trigger has already started run {run_id}, which is no longer kept"
+            ),
+            Self::Draining => f.write_str("Basal is being drained and starts no runs"),
+            Self::NotApproved => f.write_str("this is not the flow's approved version"),
+            Self::Disabled => f.write_str("the flow is disabled"),
+            Self::RateLimited => f.write_str("the flow's run rate limit is reached"),
+            Self::StateBusy => f.write_str("the flow's earlier runs must finish first"),
+            Self::Frozen => f.write_str("the flow's agent is moving to another computer"),
+        }
+    }
+}
+
 impl Admission {
     pub fn run_id(&self) -> Option<&str> {
         match self {
