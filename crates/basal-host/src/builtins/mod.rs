@@ -23,17 +23,21 @@
 
 pub mod fs;
 pub mod git;
+pub(crate) mod limit;
 pub mod net;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use basal_proto::{CallKind, JsonText, Primitive};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::{CallClass, CallRequest, Dispatched, Host, HostOutcome, TransportError};
+use crate::{CallClass, CallRequest, Dispatched, Host, HostOutcome, TransportError, UnknownReason};
 
+#[cfg(any(test, feature = "test-support"))]
+pub use limit::test_support as limit_test_support;
 #[cfg(any(test, feature = "test-support"))]
 pub use net::StaticResolver;
 pub use net::{HostRule, NetConfig, Resolve, SystemResolver};
@@ -287,6 +291,26 @@ pub fn resolved_path(text: &str) -> Option<PathBuf> {
     plain_spelling(resolved)
 }
 
+/// [`resolved_path`], or `None` if the file system doesn't answer soon.
+pub fn resolved_path_soon(text: &str) -> Option<Option<PathBuf>> {
+    soon(text, resolved_path)
+}
+
+/// [`canonical_root`], or `None` if the file system doesn't answer soon.
+pub(crate) fn canonical_root_soon(text: &str) -> Option<Option<PathBuf>> {
+    soon(text, canonical_root)
+}
+
+fn soon(text: &str, resolve: fn(&str) -> Option<PathBuf>) -> Option<Option<PathBuf>> {
+    let place = limit::Place::new(text, &[]);
+    if !limit::HELPERS.answers(&place) {
+        return None;
+    }
+    let path = text.to_owned();
+    let job = limit::HELPERS.start(&place, move |_| resolve(&path)).ok()?;
+    limit::HELPERS.wait(&job, &place, limit::short_limit())
+}
+
 /// An existing root with `~` expanded and every symlink resolved, spelled as
 /// the `fs` and `git` built-ins accept a root ([`plain_spelling`]). `None`
 /// when it is not absolute or cannot be resolved.
@@ -479,7 +503,30 @@ pub fn parse(primitive: Primitive, args: &Value) -> Result<Call, Denial> {
 /// for paths, resolution and the root check; for git, the repository; for
 /// `net.fetch`, the URL, its host and the method. The parent runs this
 /// before it journals a call, and the host runs it again before it acts.
+/// Resolving a path is file work, so it has the same time limit ([`limit`]).
 pub fn authorize(call: &Call, grant: &Grant) -> Result<(), Denial> {
+    let path = match call {
+        Call::NetFetch(request) => return authorize_fetch(request, grant),
+        Call::FsRead { path, .. }
+        | Call::FsList { path }
+        | Call::FsStat { path }
+        | Call::FsWrite { path, .. } => path,
+        Call::Git { repo, .. } => repo,
+    };
+    let place = limit::Place::new(path, &grant.roots);
+    let call = match call {
+        // The check doesn't need the text, which can be large.
+        Call::FsWrite { path, .. } => Call::FsWrite {
+            path: path.clone(),
+            text: String::new(),
+        },
+        other => other.clone(),
+    };
+    let grant = grant.clone();
+    limit::run(&place, move || authorize_path(&call, &grant))
+}
+
+fn authorize_path(call: &Call, grant: &Grant) -> Result<(), Denial> {
     let roots = grant.checked_roots()?;
     match call {
         Call::FsStat { path } if grant.missing_stat(path).is_some() => Ok(()),
@@ -488,31 +535,33 @@ pub fn authorize(call: &Call, grant: &Grant) -> Result<(), Denial> {
         }
         Call::FsWrite { path, .. } => fs::resolve(path, &roots, fs::Purpose::Write).map(|_| ()),
         Call::Git { repo, .. } => git::repo(repo, &roots).map(|_| ()),
-        Call::NetFetch(request) => {
-            let url = net::parse_url(&request.url)?;
-            net::allowed_url(&grant.hosts, &url, &request.method)?;
-            if let Some(name) = &request.secret {
-                net::authorize_secret_request(request)?;
-                let secret = grant
-                    .secrets
-                    .iter()
-                    .find(|s| s.key() == name)
-                    .ok_or_else(|| {
-                        Denial::new(
-                            "secret_not_declared",
-                            "the manifest does not declare this secret",
-                        )
-                    })?;
-                if !secret.permits(&url, &request.method) {
-                    return Err(Denial::new(
-                        "secret_out_of_scope",
-                        "the secret does not permit this target and method",
-                    ));
-                }
-            }
-            Ok(())
+        Call::NetFetch(request) => authorize_fetch(request, grant),
+    }
+}
+
+fn authorize_fetch(request: &net::Request, grant: &Grant) -> Result<(), Denial> {
+    let url = net::parse_url(&request.url)?;
+    net::allowed_url(&grant.hosts, &url, &request.method)?;
+    if let Some(name) = &request.secret {
+        net::authorize_secret_request(request)?;
+        let secret = grant
+            .secrets
+            .iter()
+            .find(|s| s.key() == name)
+            .ok_or_else(|| {
+                Denial::new(
+                    "secret_not_declared",
+                    "the manifest does not declare this secret",
+                )
+            })?;
+        if !secret.permits(&url, &request.method) {
+            return Err(Denial::new(
+                "secret_out_of_scope",
+                "the secret does not permit this target and method",
+            ));
         }
     }
+    Ok(())
 }
 
 /// Settings of the built-ins.
@@ -534,6 +583,24 @@ pub struct BuiltinHost {
     /// Where `fs.write` records its temporary files, once a runtime has
     /// bound one ([`Host::bind_fs_temps`]).
     temps: std::sync::RwLock<Option<Arc<dyn fs::TempLedger>>>,
+    writes: Writes,
+}
+
+type WriteJob = Arc<limit::Job<Result<Value, Denial>>>;
+
+/// The `fs.write` calls whose work is still going on, by call key.
+type Writes = Arc<Mutex<HashMap<String, WriteJob>>>;
+
+/// Takes a write off the list when its work ends, however it ends.
+struct Listed {
+    writes: Writes,
+    key: String,
+}
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        basal_proto::util::lock(&self.writes).remove(&self.key);
+    }
 }
 
 impl Default for BuiltinHost {
@@ -620,6 +687,7 @@ impl BuiltinHost {
             secret_host: None,
             vault_provides: Box::new(|_| false),
             temps: std::sync::RwLock::new(None),
+            writes: Writes::default(),
         }
     }
 
@@ -653,30 +721,43 @@ impl BuiltinHost {
         call_key: Option<&str>,
     ) -> Result<Value, Failure> {
         let args = envelope.get("args").unwrap_or(&Value::Null);
-        let mut grant: Grant =
+        let grant: Grant =
             serde_json::from_value(envelope.get("grant").cloned().unwrap_or(Value::Null))
                 .map_err(|e| Denial::invalid(format!("the call's grant does not decode: {e}")))?;
         let call = parse(primitive, args)?;
-        grant.roots = grant.checked_roots()?;
         // Each implementation checks its grant at the descriptor or connection
         // it acts on; resolving it here as well doubles filesystem traversal.
         match call {
-            Call::FsRead { path, max_bytes } => Ok(fs::read(&path, &grant.roots, max_bytes)?),
-            Call::FsList { path } => Ok(fs::list(&path, &grant.roots)?),
-            Call::FsStat { path } => {
-                if let Some(missing) = grant.missing_stat(&path) {
-                    return Ok(missing);
-                }
-                Ok(fs::stat(&path, &grant.roots)?)
+            Call::FsRead { path, max_bytes } => {
+                let place = limit::Place::new(&path, &grant.roots);
+                Ok(limit::run(&place, move || {
+                    fs::read(&path, &grant.checked_roots()?, max_bytes)
+                })?)
             }
-            Call::FsWrite { path, text } => Ok(match call_key {
-                Some(key) => {
-                    let ledger = self.temps.read().unwrap_or_else(|p| p.into_inner()).clone();
-                    fs::write_call(&path, &grant.roots, &text, key, ledger.as_deref())?
-                }
-                None => fs::write(&path, &grant.roots, &text)?,
-            }),
-            Call::Git { repo, op } => Ok(git::run(&repo, &grant.roots, &op)?),
+            Call::FsList { path } => {
+                let place = limit::Place::new(&path, &grant.roots);
+                Ok(limit::run(&place, move || {
+                    fs::list(&path, &grant.checked_roots()?)
+                })?)
+            }
+            Call::FsStat { path } => {
+                let place = limit::Place::new(&path, &grant.roots);
+                Ok(limit::run(&place, move || {
+                    let roots = grant.checked_roots()?;
+                    match grant.missing_stat(&path) {
+                        Some(missing) => Ok(missing),
+                        None => fs::stat(&path, &roots),
+                    }
+                })?)
+            }
+            Call::FsWrite { path, text } => self.write(path, text, grant, call_key),
+            Call::Git { repo, op } => {
+                // git itself runs with a time limit of its own.
+                let place = limit::Place::new(&repo, &grant.roots);
+                let repository =
+                    limit::run(&place, move || git::repo(&repo, &grant.checked_roots()?))?;
+                Ok(git::run_in(&repository, &op)?)
+            }
             Call::NetFetch(request) => {
                 if request.secret.is_some() {
                     return Err(Denial::new(
@@ -687,6 +768,70 @@ impl BuiltinHost {
                 }
                 self.net.fetch(&request, &grant.hosts)
             }
+        }
+    }
+
+    /// `fs.write` with the time limit. A write that isn't finished in time is
+    /// given up: the script learns that the file is unchanged, and the work that
+    /// is still going on can't replace the file any more. Only while the system is
+    /// already replacing it can nobody say how that ends; the outcome is unknown
+    /// then, and the call is sent again under its key.
+    fn write(
+        &self,
+        path: String,
+        text: String,
+        grant: Grant,
+        call_key: Option<&str>,
+    ) -> Result<Value, Failure> {
+        let bytes = text.len();
+        let place = limit::Place::new(&path, &grant.roots);
+        let key = call_key.map_or_else(fs::local_key, str::to_owned);
+        let job = {
+            let mut writes = basal_proto::util::lock(&self.writes);
+            match writes.get(&key) {
+                // An earlier send of this same call is still at work under the
+                // same temporary file name. Wait for it instead of competing.
+                Some(job) => job.clone(),
+                None => {
+                    let ledger =
+                        call_key.and(self.temps.read().unwrap_or_else(|p| p.into_inner()).clone());
+                    let (list, listed_key) = (self.writes.clone(), key.clone());
+                    let job = limit::HELPERS.start(&place, move |step| {
+                        // Made here and not outside: work that is refused before it
+                        // starts is dropped while the list is locked. Declared
+                        // first, so it is dropped after all file work.
+                        let listed = Listed {
+                            writes: list,
+                            key: listed_key,
+                        };
+                        let roots = grant.checked_roots()?;
+                        fs::write_step(&path, &roots, &text, &listed.key, ledger.as_deref(), step)
+                    })?;
+                    writes.insert(key, job.clone());
+                    job
+                }
+            }
+        };
+        let given_up =
+            || place.late("The file was not changed, and this call won't change it any more. ");
+        if let Some(written) = limit::HELPERS.wait(&job, &place, limit::limit()) {
+            // An earlier send of this call may have been given up.
+            return written.map_err(|denial| {
+                if job.step.is_cancelled() {
+                    given_up().into()
+                } else {
+                    denial.into()
+                }
+            });
+        }
+        match job.step.cancel() {
+            // The file is replaced; only making that durable takes long.
+            limit::Phase::Done => Ok(fs::written(bytes)),
+            limit::Phase::Begun => Err(Failure::Transport(TransportError::maybe_sent(
+                UnknownReason::ReplyTimeout,
+                "the system is still replacing the file",
+            ))),
+            limit::Phase::Ahead | limit::Phase::Cancelled => Err(given_up().into()),
         }
     }
 

@@ -56,6 +56,10 @@ use super::{Denial, codes, expand_home, options, string_arg};
 
 /// How long one git command may run.
 pub const TIMEOUT: Duration = Duration::from_secs(20);
+/// How long to wait for a killed git to end. The system can keep it for as long as
+/// the drive it reads from doesn't answer.
+#[cfg(not(windows))]
+const REAP_GRACE: Duration = Duration::from_secs(2);
 pub(crate) const STDERR_BYTES: usize = 4096;
 /// The most output one git command may produce: a log, a blob or a diff.
 pub const MAX_OUTPUT_BYTES: usize = super::MAX_TEXT_RESULT_BYTES;
@@ -93,20 +97,30 @@ pub enum Op {
     },
 }
 
-/// A revision: letters, digits and `._/-~^@{}+`, not starting with `-`, so
-/// it can never be read as an option.
+/// The characters that can't be in the name of a branch or tag, apart from `~` and
+/// `^`, which have a meaning in a revision.
+const NEVER_IN_A_NAME: [char; 6] = [' ', ':', '?', '*', '[', '\\'];
+
+/// Whether git can be given `text` as an argument: it isn't read as an option, and
+/// it has only characters that a branch or tag name, or `also`, allows.
+fn plain_argument(text: &str, also: &[char]) -> bool {
+    !text.is_empty()
+        && text.len() <= MAX_ARG_BYTES
+        && !text.starts_with('-')
+        && !text
+            .chars()
+            .any(|c| c.is_control() || NEVER_IN_A_NAME.contains(&c) && !also.contains(&c))
+}
+
+/// A revision: a name git allows, with `~`, `^` and `@{...}` as git reads them.
+/// Without a colon it can't name a file, and `git.show` can add its path.
 fn check_rev(field: &str, rev: &str) -> Result<(), Denial> {
-    let ok = !rev.is_empty()
-        && rev.len() <= MAX_ARG_BYTES
-        && !rev.starts_with('-')
-        && rev
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._/-~^@{}+".contains(&b));
-    if ok {
+    if plain_argument(rev, &[]) {
         Ok(())
     } else {
         Err(Denial::invalid(format!(
-            "{field} {rev:?} is not a revision basal accepts"
+            "{field} {rev:?} is not a revision: it is 1 to {MAX_ARG_BYTES} bytes, doesn't start \
+             with - and has no space, control character or any of : ? * [ \\"
         )))
     }
 }
@@ -128,19 +142,14 @@ fn check_repo_path(path: &str) -> Result<(), Denial> {
     }
 }
 
-/// A tag pattern (a shell glob), not starting with `-`.
+/// A tag pattern: a tag name in which `*`, `?` and `[...]` stand for other text.
 fn check_pattern(pattern: &str) -> Result<(), Denial> {
-    let ok = !pattern.is_empty()
-        && pattern.len() <= MAX_ARG_BYTES
-        && !pattern.starts_with('-')
-        && pattern
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._/-*?[]+".contains(&b));
-    if ok {
+    if plain_argument(pattern, &['*', '?', '[']) {
         Ok(())
     } else {
         Err(Denial::invalid(format!(
-            "pattern {pattern:?} is not a tag pattern basal accepts"
+            "pattern {pattern:?} is not a tag pattern: it is 1 to {MAX_ARG_BYTES} bytes, doesn't \
+             start with - and has no space, control character, : or \\"
         )))
     }
 }
@@ -509,6 +518,24 @@ pub(crate) fn repo(
     Err(refused())
 }
 
+/// The settings a repository's own configuration, or a submodule's, could start a
+/// program with, each set on the command line of every git command instead. Git
+/// hands these on to the commands it starts itself.
+const OVERRIDES: [&str; 7] = [
+    "core.fsmonitor=false",
+    "core.pager=cat",
+    // Showing a signature runs gpg.
+    "log.showSignature=false",
+    "diff.external=",
+    // `diff` starts another git in the submodule, which runs the diff programs of
+    // the submodule's configuration.
+    "diff.submodule=short",
+    // Fetching a partial clone's missing object runs ssh or a remote helper.
+    "protocol.allow=never",
+    // The only helper that `GIT_ALLOW_PROTOCOL` admits must not be an alias.
+    "alias.remote-none=",
+];
+
 /// The only way the built-ins run git: a `git -C .` command in the held
 /// repository directory that can read the repository and run nothing else.
 ///
@@ -519,11 +546,16 @@ pub(crate) fn repo(
 ///   `GIT_CONFIG_GLOBAL=/dev/null`); the repository's own `.git/config` is
 ///   still read, so everything in it that can start a program is
 ///   overridden on the command line, which takes precedence:
-///   `core.fsmonitor`, `core.hooksPath`, `core.pager`, `log.showSignature`
-///   (which would run gpg) and `protocol.allow` (a partial clone's lazy
-///   fetch would run ssh or a remote helper; `GIT_NO_LAZY_FETCH` stops it
-///   too). The commands that could run an external diff or a text
-///   conversion filter pass `--no-ext-diff --no-textconv` themselves.
+///   `core.hooksPath` and [`OVERRIDES`]. The commands that could run an
+///   external diff or a text conversion filter pass
+///   `--no-ext-diff --no-textconv` themselves, because a file's attributes
+///   can name such a program under any name.
+/// - `GIT_NO_LAZY_FETCH` keeps a partial clone from fetching. A git older than
+///   2.45 may not know it, and there `protocol.<name>.allow` in the
+///   repository's configuration would beat `protocol.allow`.
+///   `GIT_ALLOW_PROTOCOL` beats both; no protocol is called `none`.
+/// - No command may read the work tree: comparing with it runs the filter
+///   programs that the configuration names.
 /// - `--no-optional-locks` keeps reads from writing the index;
 ///   `--literal-pathspecs` keeps a path from being read as pathspec magic;
 ///   `GIT_TERMINAL_PROMPT=0` and a null stdin keep git from asking anyone
@@ -546,7 +578,8 @@ pub fn hardened_command(repo: &Repository) -> Command {
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("LC_ALL", "C")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_NO_LAZY_FETCH", "1");
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "none");
     if let Some(parent) = repo.path.parent() {
         command.env("GIT_CEILING_DIRECTORIES", parent);
     }
@@ -558,16 +591,9 @@ pub fn hardened_command(repo: &Repository) -> Command {
             "--no-pager",
             "--literal-pathspecs",
             "-c",
-            "core.fsmonitor=false",
-            "-c",
             "core.hooksPath=/dev/null",
-            "-c",
-            "core.pager=cat",
-            "-c",
-            "log.showSignature=false",
-            "-c",
-            "protocol.allow=never",
         ])
+        .args(OVERRIDES.iter().flat_map(|setting| ["-c", setting]))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -587,7 +613,7 @@ pub fn hardened_command(repo: &Repository) -> Command {
 }
 
 #[cfg(windows)]
-pub use windows::hardened_command;
+pub use windows::{PRIVATE_FOLDER, hardened_command};
 
 /// How a git command ended.
 pub struct Ran {
@@ -750,7 +776,14 @@ impl Drop for ProcessGroup {
             let _ = child.wait();
         }
         if let Some(waiter) = self.waiter.take() {
-            let _ = waiter.join();
+            let until = Instant::now() + REAP_GRACE;
+            while !waiter.is_finished() && Instant::now() < until {
+                thread::sleep(Duration::from_millis(2));
+            }
+            // Otherwise the waiter is left to collect the process later.
+            if waiter.is_finished() {
+                let _ = waiter.join();
+            }
         }
     }
 }
@@ -854,7 +887,43 @@ fn run_tags_command(command: Command) -> Result<Ran, Denial> {
 use windows::run_tags_command;
 
 fn failed(ran: &Ran) -> Denial {
-    Denial::new(codes::GIT, ran.stderr.trim().to_owned())
+    // Git's own text advises a `safe.directory` setting, which basal ignores.
+    if ran.stderr.contains("detected dubious ownership") {
+        return Denial::new(
+            codes::GIT,
+            "the repository's folder belongs to another user, and basal reads only repositories \
+             that belong to the user it runs as. Git's safe.directory setting doesn't change that.",
+        );
+    }
+    let code = if names_nothing(&ran.stderr) {
+        codes::NOT_FOUND
+    } else {
+        codes::GIT
+    };
+    Denial::new(code, ran.stderr.trim())
+}
+
+/// Whether git failed because a revision or path doesn't exist. `LC_ALL=C` fixes its
+/// texts.
+fn names_nothing(stderr: &str) -> bool {
+    const MISSING: [&str; 5] = [
+        "bad revision '",
+        "invalid object name '",
+        "Not a valid object name",
+        "' does not exist in '",
+        "' exists on disk, but not in '",
+    ];
+    // An object that can't be read looks like a missing one in the last line, but
+    // git reports the error itself before that.
+    if stderr.lines().any(|line| line.starts_with("error:")) {
+        return false;
+    }
+    // A full id of no object. With a name instead of an id, the repository has lost
+    // the object that the name stands for.
+    let unknown_id = stderr
+        .split_once("bad object ")
+        .is_some_and(|(_, id)| id.trim_end().bytes().all(|b| b.is_ascii_hexdigit()));
+    unknown_id || MISSING.iter().any(|text| stderr.contains(text))
 }
 
 fn utf8(bytes: Vec<u8>, what: &str) -> Result<String, Denial> {
@@ -882,22 +951,13 @@ fn parse_log(text: &str) -> Result<Vec<Value>, Denial> {
         .collect()
 }
 
-fn show_failure(ran: &Ran) -> Denial {
-    // LC_ALL=C fixes git's diagnostic vocabulary. Only recognized missing
-    // objects/paths are not_found; ownership, permissions and corruption fail.
-    if ran.stderr.contains("Not a valid object name")
-        || ran.stderr.contains("does not exist in")
-        || ran.stderr.contains("exists on disk, but not in")
-    {
-        Denial::new(codes::NOT_FOUND, ran.stderr.trim())
-    } else {
-        failed(ran)
-    }
-}
-
 /// Runs one git read in an approved repository.
 pub fn run(repo_arg: &str, repos: &[String], op: &Op) -> Result<Value, Denial> {
-    let dir = repo(repo_arg, repos)?;
+    run_in(&repo(repo_arg, repos)?, op)
+}
+
+/// Runs one git read in a repository that [`repo`] opened.
+pub(super) fn run_in(dir: &Repository, op: &Op) -> Result<Value, Denial> {
     #[cfg(all(test, unix))]
     tests::before_exec();
     match op {
@@ -927,7 +987,7 @@ pub fn run(repo_arg: &str, repos: &[String], op: &Op) -> Result<Value, Denial> {
             if let Some(p) = path {
                 args.push(p);
             }
-            let ran = git(&dir, &args)?;
+            let ran = git(dir, &args)?;
             if !ran.success {
                 return Err(failed(&ran));
             }
@@ -938,7 +998,7 @@ pub fn run(repo_arg: &str, repos: &[String], op: &Op) -> Result<Value, Denial> {
         Op::RevParse { reference } => {
             let peeled = format!("{reference}^{{commit}}");
             let ran = git(
-                &dir,
+                dir,
                 &[
                     "rev-parse",
                     "--verify",
@@ -969,7 +1029,7 @@ pub fn run(repo_arg: &str, repos: &[String], op: &Op) -> Result<Value, Denial> {
             }
             // No tag reachable from HEAD (or no commit at all) is an answer,
             // not a failure: there is no nearest tag.
-            let ran = git(&dir, &describe)?;
+            let ran = git(dir, &describe)?;
             let nearest = if ran.success {
                 Some(utf8(ran.stdout, "the tag")?.trim().to_owned())
             } else if ran.stderr.contains("No names found")
@@ -980,14 +1040,15 @@ pub fn run(repo_arg: &str, repos: &[String], op: &Op) -> Result<Value, Denial> {
             } else {
                 return Err(failed(&ran));
             };
-            let mut list = vec!["tag", "--list", "--sort=-creatordate"];
+            // The repository's configuration can ask for several tags on a line.
+            let mut list = vec!["tag", "--list", "--no-column", "--sort=-creatordate"];
             if let Some(p) = pattern {
                 list.push(p);
             }
             #[cfg(not(windows))]
-            let mut command = hardened_command(&dir);
+            let mut command = hardened_command(dir);
             #[cfg(windows)]
-            let mut command = hardened_command(&dir)?;
+            let mut command = hardened_command(dir)?;
             command.args(&list);
             let ran = run_tags_command(command)?;
             if !ran.success {
@@ -1003,17 +1064,23 @@ pub fn run(repo_arg: &str, repos: &[String], op: &Op) -> Result<Value, Denial> {
         }
         Op::Show { rev, path } => {
             let spec = format!("{rev}:{path}");
-            let ran = git(&dir, &["cat-file", "blob", &spec])?;
+            let ran = git(dir, &["cat-file", "blob", &spec])?;
             if !ran.success {
-                return Err(show_failure(&ran));
+                return Err(failed(&ran));
             }
             Ok(Value::String(utf8(ran.stdout, "the blob")?))
         }
         Op::Diff { from, to, path } => {
+            // Each side must name one tree. A revision may also name nothing, as
+            // `^@` of the first commit does, and with one side left git would
+            // compare it with the work tree.
+            let from = format!("{from}^{{tree}}");
+            let to = format!("{to}^{{tree}}");
             let mut args = vec![
                 "diff",
                 "--no-ext-diff",
                 "--no-textconv",
+                "--submodule=short",
                 "--no-color",
                 "--end-of-options",
                 from.as_str(),
@@ -1023,7 +1090,7 @@ pub fn run(repo_arg: &str, repos: &[String], op: &Op) -> Result<Value, Denial> {
             if let Some(p) = path {
                 args.push(p);
             }
-            let ran = git(&dir, &args)?;
+            let ran = git(dir, &args)?;
             if !ran.success {
                 return Err(failed(&ran));
             }

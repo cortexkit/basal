@@ -192,6 +192,13 @@ impl Drop for SecurityDescriptor {
     }
 }
 
+/// The folder of an [`Isolation`]. Its `config` handle is what holds the file.
+pub const PRIVATE_FOLDER: basal_launch::PrivateFolder = basal_launch::PrivateFolder {
+    prefix: "basal-git-",
+    held_file: "global.config",
+    folders: &["hooks"],
+};
+
 /// Guards precede cleanup: the directory cannot be replaced and the zero-byte
 /// file cannot be written/deleted while git reads it. Each call gets a new DACL
 /// protected directory, created exclusively using a cryptographically random name.
@@ -238,7 +245,9 @@ impl Isolation {
             ));
         }
         let name: String = random.iter().map(|b| format!("{b:02x}")).collect();
-        let directory = base_pin.path().join(format!("basal-git-{name}"));
+        let directory = base_pin
+            .path()
+            .join(format!("{}{name}", PRIVATE_FOLDER.prefix));
         let path = wide(&directory)?;
         // SAFETY: path and private security descriptor live through the call.
         // CreateDirectory refuses an existing name; no existing contents are trusted.
@@ -329,7 +338,8 @@ pub fn hardened_command(repo: &Path) -> Result<HardenedCommand, Denial> {
         )
         .env("LC_ALL", "C")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_NO_LAZY_FETCH", "1");
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "none");
     if let Some(parent) = repo.parent() {
         command.env("GIT_CEILING_DIRECTORIES", parent);
     }
@@ -343,18 +353,9 @@ pub fn hardened_command(repo: &Path) -> Result<HardenedCommand, Denial> {
             "--no-pager",
             "--literal-pathspecs",
             "-c",
-            "core.fsmonitor=false",
-            "-c",
         ])
         .arg(hooks)
-        .args([
-            "-c",
-            "core.pager=cat",
-            "-c",
-            "log.showSignature=false",
-            "-c",
-            "protocol.allow=never",
-        ]);
+        .args(super::OVERRIDES.iter().flat_map(|setting| ["-c", setting]));
     Ok(HardenedCommand {
         command,
         _isolation: isolation,

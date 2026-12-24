@@ -208,6 +208,22 @@ fn serve() -> ExitCode {
     let configured_store = store_path_cell.clone();
     let initialized_store_path = store_path_cell.clone();
     tracing::info!("basal module starting");
+    // A basal that was killed leaves its private temporary folders behind.
+    #[cfg(windows)]
+    {
+        let started = std::time::SystemTime::now();
+        std::thread::spawn(move || {
+            let temp = std::env::temp_dir();
+            let git = basal_host::builtins::git::PRIVATE_FOLDER;
+            let removed: usize = [basal_launch::WORKER_TEMP, git]
+                .iter()
+                .map(|kind| basal_launch::remove_leftovers(&temp, kind, started))
+                .sum();
+            if removed > 0 {
+                tracing::info!(removed, "removed temporary folders of an earlier process");
+            }
+        });
+    }
     let daemon_capabilities = Arc::new(basal_host::subc_catalog::DaemonCapabilities::default());
     let catalog_capabilities = daemon_capabilities.clone();
     let install_settings_file =

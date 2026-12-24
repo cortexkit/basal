@@ -51,7 +51,15 @@ Every built-in is an async function that returns a promise. A refusal or a failu
 - **`git.show(repo, rev, path)`** returns the text of `path` at `rev`.
 - **`git.diff(repo, from, to, {path?})`** returns the unified diff text from `from` to `to`.
 
-A ref, revision or pattern cannot start with `-`, and a path inside a repository must be relative with no `..`. Git output is capped at 106 KiB (with room for JSON escaping), and a git command including its output pipes may run for at most 20 seconds. The repository must belong to basal's uid: global `safe.directory` exceptions are deliberately ignored.
+A ref or revision is a name that git allows, or a form such as `HEAD~2`, `v1.0^` or `@{1}`. It cannot start with `-` or contain a space, a control character or any of `:`, `?`, `*`, `[` and `\`. The same goes for a pattern, except that `*`, `?` and `[...]` match other text there. A path inside a repository must be relative with no `..`. Git output is capped at 106 KiB (with room for JSON escaping), and a git command including its output pipes may run for at most 20 seconds. The repository must belong to basal's uid: global `safe.directory` exceptions are deliberately ignored.
+
+### Time limits for files
+
+A file call, and opening a repository for a git built-in, may take at most 30 seconds. The same limit applies to resolving the path before the call is journaled. After that the call is refused with `timeout`, because the system may never answer: the server of a network share is gone, or macOS still shows its question about access to a folder and nobody has answered it.
+
+basal can't cancel such a call, so it leaves it to the system. A write that was given up this way never replaces the file later, even if the system finishes the call hours afterwards. The one exception is a time limit that passes while the system is replacing the file: then the outcome is unknown, and basal sends the write again under the same key.
+
+At most 4 such calls per approved folder and 64 altogether may be left waiting. Beyond that, further file calls are refused at once with `io_error` until one of the earlier calls ends.
 
 ### Network
 
@@ -71,12 +79,16 @@ What happens when basal can't use the answer depends on whether the server may a
 | `not_found` | The file, repository or revision does not exist. |
 | `too_large` | Over a cap: file size, listing length, output or response body. |
 | `not_utf8` | The file or response is not UTF-8 text. |
-| `io_error`, `git_failed`, `tls_failed`, `net_failed`, `timeout` | The operation itself failed. |
+| `timeout` | A file call or a git command didn't finish in time. |
+| `unavailable` | `net.fetch` got no answer: the host's name didn't resolve, the connection failed or was lost, or the time ran out. The error's message is "host unavailable", and `data.detail` names the cause. basal has already tried several times. A call with a method other than `GET` or `HEAD` gets this code only if its request provably never left. |
+| `io_error`, `git_failed`, `tls_failed`, `net_failed` | The operation itself failed. For `net.fetch`, `net_failed` means that an answer came and basal can't use it. |
 
 ## Scope and safety rules
 
 ### Paths
 
+- A path is absolute, or starts with `~/` for the home folder of the user basal runs as. `~/notes/a.txt` works on every system, with forward slashes.
+- On Windows, an absolute path names its drive and has backslashes: `C:\code\a.txt`, which a script writes as `"C:\\code\\a.txt"`. The letters A to Z match an approved root in either case. Everything else is refused with `invalid_arguments`: forward slashes after a drive, network paths (`\\server\share`), `\\?\` and device paths, `.` and `..`, `:` in a name, a name that ends in a dot or a space, and reserved names such as `CON`.
 - Every path is resolved with `realpath`, which follows symlinks and removes `..`. The resolved path must lie under an approved root of the call's kind (`fs.read` for reads, `fs.write` for writes), itself resolved the same way. A `..` escape and a symlink that points outside a root are both refused.
 - Paths outside the roots and paths whose parent cannot be resolved receive one `denied` refusal, without revealing the resolved path or whether an outside path exists.
 - For `fs.write`, and for `fs.stat` of a path that does not exist, basal resolves the parent directory instead and keeps the last name as given. The parent must lie inside a root.
@@ -91,19 +103,21 @@ Before a Unix git read, basal checks `.git` indirection (`gitdir:`), linked-work
 
 basal runs the `git` program rather than an in-process reader such as gix. git gives exactly git's own answers for revision syntax, `describe`, pathspecs and diffs, and the parent gains no large dependency tree. The cost is that a repository's own `.git/config` can make git run a program, and whoever controls that file is not necessarily the operator who approved the flow. So every git command runs:
 
-- with the environment cleared except `PATH` and `HOME`, plus `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_TERMINAL_PROMPT=0` and `GIT_NO_LAZY_FETCH=1`, and with a null stdin;
-- with `--no-optional-locks --no-pager --literal-pathspecs -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.pager=cat -c log.showSignature=false -c protocol.allow=never`;
+- with the environment cleared except `PATH` and `HOME`, plus `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_TERMINAL_PROMPT=0`, `GIT_NO_LAZY_FETCH=1` and `GIT_ALLOW_PROTOCOL=none`, and with a null stdin;
+- with `--no-optional-locks --no-pager --literal-pathspecs -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.pager=cat -c log.showSignature=false -c diff.external= -c diff.submodule=short -c protocol.allow=never -c alias.remote-none=`;
 - with `--no-ext-diff --no-textconv` wherever git would otherwise run a diff driver or text filter.
 
-A test plants a repository whose config names an fsmonitor program, an external diff, a pager and a hooks directory, each writing a marker file. It shows that plain git runs the planted fsmonitor and that no built-in runs any of them.
+`git.diff` shows a changed submodule as its old and new commit, whatever the repository's `diff.submodule` says, because git would otherwise start another git that follows the submodule's own configuration. It compares two committed states and never reads the work tree, since git sends changed files there through the filter programs of the repository's configuration.
+
+Tests plant repositories whose configuration, or a submodule's, names an fsmonitor program, an external diff, a pager, a hooks directory, a filter and a remote helper, each writing a marker file. They show that plain git runs such a program and that no built-in does.
 
 ### Network
 
 - HTTPS on port 443 only. The host must be approved, and the method allowed for that host. Other ports are refused before DNS or connecting.
 - Redirects are followed by hand, at most 5. Every hop is checked again from the top: scheme, host, port, method and address. A script's own headers go only to its original HTTPS origin (scheme, host and port).
 - A redirect that may not be followed refuses the call only while nothing has changed. Once a request with a method other than `GET` or `HEAD` has reached a server, the server may already have acted on it. If basal then stops following redirects (for example, because the next host is not approved), the call ends with the 3xx response basal did not follow (`{status, headers, body}`) as its answer, not with a refusal. The rules above for a refused body apply to that response too.
-- Before connecting, basal resolves the host once. If any address it resolves to is private, loopback, link-local, multicast, unspecified or otherwise reserved, the fetch is refused. An IPv4-mapped IPv6 address is judged by the IPv4 address it carries. The connection then goes to an address from that same checked answer, so a second DNS answer cannot swap in another. TLS still verifies the certificate against the host name, using the bundled web roots and never the system store.
-- Connecting times out after 10 seconds, and a whole fetch, DNS and redirects included, after 30 seconds. The response head is capped at 64 KiB and the body at 106 KiB. A connection-framed body requires authenticated TLS close_notify: a missing close signal cannot silently truncate a fulfilled response.
+- Before connecting, basal resolves the host once. If any address it resolves to is private, loopback, link-local, multicast, unspecified or otherwise reserved, the fetch is refused. An IPv4-mapped IPv6 address is judged by the IPv4 address it carries, and so is one in `64:ff9b::/96`, through which a network without IPv4 reaches IPv4 servers. Every other range of translated addresses is refused. The connection then goes to an address from that same checked answer, so a second DNS answer cannot swap in another. TLS still verifies the certificate against the host name, using the bundled web roots and never the system store.
+- Looking up a host's name and connecting may each take 10 seconds, and a whole fetch, DNS and redirects included, 30 seconds. The response head is capped at 64 KiB and the body at 106 KiB. A connection-framed body requires authenticated TLS close_notify: a missing close signal cannot silently truncate a fulfilled response.
 - No cookies are sent or kept, and no credentials or proxy settings are read from anywhere. A script may not set `Authorization`, `Proxy-Authorization`, `Cookie`, `Host`, method-override headers, `Accept-Encoding`, `User-Agent` or the headers that frame the request.
 
 ### Authorization

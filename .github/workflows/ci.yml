@@ -208,6 +208,30 @@ jobs:
           path: crates/basal-worker/sandbox/linux/traces/aarch64
           if-no-files-found: error
 
+  # The release worker uses the C library of the machine it runs on, and the
+  # sandbox kills it for a system call it doesn't admit. A new glibc can start to
+  # make other calls: since 2.43 its allocator asks for huge pages on 64-bit Arm
+  # when the system leaves that choice to programs. The other Arm jobs run on glibc
+  # 2.39, so this one runs the worker's tests on Ubuntu 26.04.
+  worker-newest-glibc-arm:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      # The container shares the runner's kernel, so the mode is set here.
+      - name: Leave huge pages to programs
+        run: echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
+      # Docker's own system call filter refuses some calls that the tests make on
+      # purpose, such as changing the personality.
+      - name: Run the worker's tests on Ubuntu 26.04
+        run: |
+          docker run --rm \
+            --security-opt seccomp=unconfined \
+            --volume "$GITHUB_WORKSPACE:/basal" --workdir /basal \
+            --env CARGO_TERM_COLOR --env CARGO_PROFILE_DEV_DEBUG --env CARGO_INCREMENTAL \
+            --env BASAL_REQUIRE_VISIBLE_PROC=1 --env BASAL_REQUIRE_HUGE_PAGE_ADVICE=1 \
+            ubuntu:26.04 bash script/worker-tests-in-container.sh
+
   minimum-rust:
     if: github.event_name != 'schedule'
     # Builds every workspace target at the declared minimum Rust version. It
