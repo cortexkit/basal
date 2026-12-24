@@ -375,7 +375,6 @@ pub(super) fn unknown_event_module(module: &str, groups: &[EventGroup<'_>]) -> S
 
 pub(super) fn summary(action: &str, result: &Value, list_text: &FlowListText) -> String {
     let id = field(result, "flow_id");
-    let mut hidden_instances = 0;
     let mut lines = match action {
         "install" => {
             let approval = match result["card_id"].as_str() {
@@ -426,15 +425,6 @@ pub(super) fn summary(action: &str, result: &Value, list_text: &FlowListText) ->
         }
         "list" => items(&result["flows"])
             .iter()
-            .filter(|flow| {
-                let hidden = flow["flow_id"]
-                    .as_str()
-                    .is_some_and(|id| list_text.hidden.contains(id));
-                if hidden && flow["template"].is_string() {
-                    hidden_instances += 1;
-                }
-                !hidden
-            })
             .map(|flow| {
                 let run = &flow["last_run"];
                 let last = if run.is_object() {
@@ -452,6 +442,9 @@ pub(super) fn summary(action: &str, result: &Value, list_text: &FlowListText) ->
                     "none".into()
                 };
                 let state = match flow["install_hold"]["reason"].as_str() {
+                    _ if flow["over"].is_string() => {
+                        format!("over ({})", field(flow, "over"))
+                    }
                     Some(reason) => format!(
                         "{}; held: {}",
                         field(flow, "state"),
@@ -517,9 +510,10 @@ pub(super) fn summary(action: &str, result: &Value, list_text: &FlowListText) ->
         )],
         _ => vec!["Flow action completed.".into()],
     };
-    if hidden_instances > 0 {
+    if list_text.over_instances > 0 {
         lines.push(format!(
-            "{hidden_instances} ended template instances not shown."
+            "{} ended template instances not shown.",
+            list_text.over_instances
         ));
     }
     if lines.is_empty() {

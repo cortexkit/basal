@@ -42,7 +42,7 @@
 //! request field.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -84,7 +84,8 @@ mod phone_flows;
 
 #[derive(Default)]
 pub(crate) struct FlowListText {
-    pub(crate) hidden: HashSet<String>,
+    /// Template instances that the reply leaves out because they are over.
+    pub(crate) over_instances: usize,
     pub(crate) names: BTreeMap<String, String>,
     pub(crate) templates: Vec<String>,
 }
@@ -2733,26 +2734,25 @@ impl Module {
         let candidates = self.rt.reconcile_candidates();
         let show_templates =
             tool_text && p.flow_ids.is_none() && matches!(caller, Caller::Agent { .. });
+        // Flows that are over stay in the store for their history. The tool leaves
+        // them out unless it is asked for them by id, so an agent sees what runs.
+        let leave_out_over = tool_text && p.flow_ids.is_none();
         let ids = p.flow_ids.map(|ids| serde_json::json!(ids).to_string());
-        let (entries, hidden, displays) = self.rt.store().read(|c| {
+        let (entries, over_instances, displays) = self.rt.store().read(|c| {
             let reconcile = basal_core::ops::reconcile_flows(c, &candidates)?;
             let mut stmt = c.prepare(
                 { "SELECT f.flow_id,f.approved_version,f.state='enabled',f.disabled_by,f.disabled_reason,f.disabled_at,
                     (SELECT MAX(i.version) FROM installs i WHERE i.flow_id=f.flow_id AND i.state='validated' AND NOT EXISTS(SELECT 1 FROM install_cards c WHERE c.flow_id=i.flow_id AND c.version=i.version AND c.state<>'pending')),
                     r.run_id,r.state,r.ended_at,f.agent_retirement,f.state_epoch,r.error_kind,r.error_detail,f.removed,
                     f.package,t.params,t.expires_at,EXISTS(SELECT 1 FROM instance_revocations v WHERE v.flow_id=t.flow_id),f.owner,
-                    a.approval_kind,a.approval_rule
+                    a.approval_kind,a.approval_rule,f.removed_by
                     FROM flows f LEFT JOIN run_history r ON r.run_id=(SELECT run_id FROM run_history WHERE flow_id=f.flow_id ORDER BY admit_seq DESC,run_id DESC LIMIT 1)
                     LEFT JOIN template_instances t ON t.flow_id=f.flow_id
                     LEFT JOIN installs a ON a.flow_id=f.flow_id AND a.version=f.approved_version
                     WHERE (?1 IS NULL OR f.flow_id IN (SELECT value FROM json_each(?1)))
                     AND (?2 IS NULL OR f.owner=?2 OR (f.owner IS NULL AND EXISTS(SELECT 1 FROM installs WHERE flow_id=f.flow_id AND author=?2) AND NOT EXISTS(SELECT 1 FROM installs WHERE flow_id=f.flow_id AND author<>?2))) ORDER BY f.flow_id" })?;
-            let mut hidden = HashSet::new();
             let rows = stmt.query_map(rusqlite::params![ids, owner], |r| {
                 let flow_id: String = r.get(0)?;
-                if r.get::<_, bool>(14)? {
-                    hidden.insert(flow_id.clone());
-                }
                 let approved: Option<u32> = r.get(1)?;
                 let disabled_by: Option<String> = r.get(3)?;
                 let run_id: Option<String> = r.get(7)?;
@@ -2783,14 +2783,16 @@ impl Module {
                     "needs_reconcile": reconcile.contains(&flow_id),
                     "agent_retirement": r.get::<_, Option<String>>(10)?,
                     "state_epoch": r.get::<_, u32>(11)?,
+                    "over": null,
                 });
+                let removed = r.get::<_, bool>(14)?.then(|| r.get::<_, Option<String>>(22)).transpose()?;
                 let instance = r.get::<_, Option<String>>(15)?.map(|package| Ok::<_, rusqlite::Error>((
                     package,r.get::<_,Option<String>>(16)?,r.get::<_,Option<i64>>(17)?,r.get::<_,bool>(18)?,r.get::<_,Option<String>>(19)?,
                 ))).transpose()?;
                 let approval = approved.map(|_| Ok::<_, rusqlite::Error>(
                     basal_core::install_policy::approval_view(r.get(20)?, r.get(21)?),
                 )).transpose()?;
-                Ok((row, instance, approval))
+                Ok((row, instance, approval, removed))
             })?.collect::<rusqlite::Result<Vec<_>>>()?;
             // One read for all listed flows, not one for each: ended template
             // instances stay listed, so their number keeps growing.
@@ -2802,14 +2804,25 @@ impl Module {
             let mut display_cache = copy_display::ApprovedDisplays::default();
             let mut displays = BTreeMap::new();
             let mut entries = Vec::with_capacity(rows.len());
-            for (mut row, instance, approval) in rows {
+            let mut over_instances = 0;
+            for (mut row, instance, approval, removed) in rows {
                 let flow_id = row["flow_id"].as_str().expect("flow id from store").to_owned();
-                if let Some((package, params, expires_at, revoked, owner)) = instance {
+                let template_instance = instance.as_ref().is_some_and(|(_, params, ..)| params.is_some());
+                let over = match (&removed, &instance) {
+                    (Some(None), _) if template_instance => Some("ended"),
+                    (Some(_), _) => Some("removed"),
                     // A revocation of an older version does not stop a replacement.
-                    if params.is_some() && (expires_at.is_some_and(|at| at <= as_of) || (approval.is_none() && revoked)) {
-                        hidden.insert(flow_id.clone());
-                    }
-                    if tool_text && !hidden.contains(&flow_id)
+                    (None, Some((_, Some(_), _, true, _))) if approval.is_none() => Some("revoked"),
+                    (None, Some((_, Some(_), Some(at), ..))) if *at <= as_of => Some("expired"),
+                    _ => None,
+                };
+                if over.is_some() && leave_out_over {
+                    over_instances += usize::from(template_instance);
+                    continue;
+                }
+                row["over"] = json!(over);
+                if let Some((package, params, expires_at, _, owner)) = instance {
+                    if tool_text
                         && let Some(manifest) = display_cache.get(c, &package)?
                     {
                         displays.insert(flow_id.clone(), (manifest, owner));
@@ -2834,10 +2847,10 @@ impl Module {
                 }
                 entries.push(row);
             }
-            Ok((entries, hidden, displays))
+            Ok((entries, over_instances, displays))
         }).map_err(|e| self.core_error(e))?;
         let mut text = FlowListText {
-            hidden,
+            over_instances,
             ..FlowListText::default()
         };
         if show_templates {
