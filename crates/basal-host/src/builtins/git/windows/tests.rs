@@ -241,6 +241,24 @@ fn windows_private_isolation_is_fresh_exclusive_and_pinned() {
     );
 }
 
+#[test]
+fn windows_an_isolation_is_cleaned_up_only_once_its_process_is_gone() {
+    let tree = Tree::new();
+    let later = std::time::SystemTime::now() + Duration::from_secs(3600);
+    let clean = || basal_launch::remove_leftovers(&tree.0, &PRIVATE_FOLDER, later);
+    let live = Isolation::in_base(&tree.0).unwrap();
+    let mut killed = Isolation::in_base(&tree.0).unwrap();
+    assert_eq!(clean(), 0, "both are in use");
+    // What the system does when it ends the process: no destructor runs.
+    killed.config.take();
+    killed.pins.clear();
+    let directory = killed.directory.clone();
+    std::mem::forget(killed);
+    assert_eq!(clean(), 1);
+    assert!(!directory.exists());
+    assert!(live.directory.join("global.config").exists());
+}
+
 fn private_dacl(path: &Path) -> String {
     use windows_sys::Win32::Security::{
         Authorization::{

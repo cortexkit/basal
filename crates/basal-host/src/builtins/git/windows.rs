@@ -192,6 +192,13 @@ impl Drop for SecurityDescriptor {
     }
 }
 
+/// The folder of an [`Isolation`]. Its `config` handle is what holds the file.
+pub const PRIVATE_FOLDER: basal_launch::PrivateFolder = basal_launch::PrivateFolder {
+    prefix: "basal-git-",
+    held_file: "global.config",
+    folders: &["hooks"],
+};
+
 /// Guards precede cleanup: the directory cannot be replaced and the zero-byte
 /// file cannot be written/deleted while git reads it. Each call gets a new DACL
 /// protected directory, created exclusively using a cryptographically random name.
@@ -238,7 +245,9 @@ impl Isolation {
             ));
         }
         let name: String = random.iter().map(|b| format!("{b:02x}")).collect();
-        let directory = base_pin.path().join(format!("basal-git-{name}"));
+        let directory = base_pin
+            .path()
+            .join(format!("{}{name}", PRIVATE_FOLDER.prefix));
         let path = wide(&directory)?;
         // SAFETY: path and private security descriptor live through the call.
         // CreateDirectory refuses an existing name; no existing contents are trusted.

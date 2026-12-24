@@ -613,7 +613,7 @@ pub fn hardened_command(repo: &Repository) -> Command {
 }
 
 #[cfg(windows)]
-pub use windows::hardened_command;
+pub use windows::{PRIVATE_FOLDER, hardened_command};
 
 /// How a git command ended.
 pub struct Ran {
