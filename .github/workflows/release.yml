@@ -113,12 +113,12 @@ jobs:
             runner: ubuntu-latest
             rust_target: x86_64-unknown-linux-gnu
             zig_sha256: 02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239
-            zigbuild_sha256: c636e4f72b6f40a40ddf0414c8c6056f78b87eea3be0edf01f08d65fa028a373
+            zigbuild_sha256: 58b40e7992d49d967f0f024577d608524ef10dc125ea6edc5aa9ab5828c80ecd
           - target: linux-arm64
             runner: ubuntu-24.04-arm
             rust_target: aarch64-unknown-linux-gnu
             zig_sha256: 958ed7d1e00d0ea76590d27666efbf7a932281b3d7ba0c6b01b0ff26498f667f
-            zigbuild_sha256: 5917d5416884cba0f23c2653016f7f2df2ec04e74eb6b259598fecc066f8c429
+            zigbuild_sha256: 87ebabb438bd71cc31c1a8602dd9e1d7c227f84aa120f85d57b3477d3bab9c38
           - target: windows-x64
             runner: windows-latest
             rust_target: x86_64-pc-windows-msvc
@@ -153,7 +153,7 @@ jobs:
         if: runner.os == 'Linux'
         env:
           ZIG_VERSION: '0.15.2'
-          CARGO_ZIGBUILD_VERSION: '0.23.0'
+          CARGO_ZIGBUILD_VERSION: '0.25.1'
           ZIG_SHA256: ${{ matrix.zig_sha256 }}
           CARGO_ZIGBUILD_SHA256: ${{ matrix.zigbuild_sha256 }}
         run: |
