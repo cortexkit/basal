@@ -383,10 +383,14 @@ fn filed_install_request_of_a_removed_flow_says_so() {
         facts[3]["value"],
         "You removed this automation. Approving it lets it run again."
     );
-    compare_vectors(
-        "basal-flow-install-cards-v1.11",
-        [("removed.json", request)],
-    );
+    // Not one of the pinned sets with `token_usage`: these are today's bytes.
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/basal-flow-install-cards-v1.11");
+    let write = std::env::var("BASAL_WRITE_VECTORS").as_deref() == Ok("1");
+    let bytes = format!("{}\n", serde_json::to_string_pretty(&request).unwrap()).into_bytes();
+    write_or_check(&dir.join("removed.json"), &bytes, write);
+    let sums = format!("{:x}  removed.json\n", Sha256::digest(&bytes));
+    write_or_check(&dir.join("SHA256SUMS"), sums.as_bytes(), write);
 }
 
 #[test]

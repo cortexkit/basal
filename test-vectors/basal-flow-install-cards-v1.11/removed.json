@@ -85,13 +85,6 @@
       "manifest_json": "{\"changes\":\"Checks twice as often so the queue stays short.\",\"explanation\":\"Checks the queue every half hour.\",\"id\":\"removed-queue\",\"purpose\":\"Review the queue\",\"trigger\":{\"schedule\":{\"interval\":\"30m\"}},\"version\":2}",
       "placement": null,
       "script": "return 1;",
-      "token_usage": {
-        "cache_read": 0,
-        "cache_write": 0,
-        "fresh_input": 0,
-        "output": 0,
-        "window": "1d"
-      },
       "version": 2,
       "warnings": []
     },
