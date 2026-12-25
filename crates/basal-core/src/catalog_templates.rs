@@ -47,9 +47,7 @@ pub(crate) fn select(
         return Ok(Err(Refusal {
             code: "not_found",
             detail: serde_json::Value::Null,
-            message: Some(format!(
-                "no installed catalog template for {name:?} (tried Basal id {package:?})"
-            )),
+            message: Some(not_installed(name)),
         }));
     }
     if let Some((active, revoked, template)) = active
@@ -93,11 +91,35 @@ fn unavailable(package: &str, version: Option<u32>, code: &'static str, reason: 
     Refusal {
         code,
         detail,
-        message: Some(format!(
-            "catalog template {package}: {}",
-            reason.replace('_', " ")
-        )),
+        message: Some(match (reason, version) {
+            ("not_installed", Some(version)) => {
+                format!("Version {version} of {package:?} isn't installed on this computer.")
+            }
+            ("revoked", _) => {
+                format!("{package:?} was withdrawn, so it can't be started any more.")
+            }
+            _ => not_installed(package),
+        }),
     }
+}
+
+/// What a Fonso can do about a template that this computer doesn't have. It
+/// can't install a package itself, so the sentence names the one to ask for. A
+/// long package name is cut and hashed in its id (`map_name`), which leaves an
+/// underscore, and can't be told from it.
+pub(crate) fn not_installed(template: &str) -> String {
+    let source = match template.split_once("--") {
+        _ if template.starts_with('@') => {
+            " A person can install it from the CortexKit Catalog.".to_owned()
+        }
+        Some((scope, item)) if !item.contains('_') => format!(
+            " It comes with the package @{scope}/{item}, which a person can install from the CortexKit Catalog."
+        ),
+        _ => String::new(),
+    };
+    format!(
+        "{template:?} isn't installed on this computer.{source} The flow tool's list action shows the templates that are here."
+    )
 }
 
 pub(crate) fn get(conn: &Connection, package: &str, version: u32) -> Result<Option<Approved>> {

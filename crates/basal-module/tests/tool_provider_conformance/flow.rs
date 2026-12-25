@@ -1243,9 +1243,25 @@ async fn instantiate_without_version_refuses_when_no_local_approval_exists() {
     let live = subject.spawn(&root).await.unwrap();
     let route = content_route(&subject, &live, &stamp()).await;
     let args = json!({"action":"instantiate","template":"unknown","params":{},"expires_in":"1h"});
-    assert_eq!(
-        refusal(&route, args.clone()).await.code,
-        "version_not_approved"
+    let unknown = refusal(&route, args.clone()).await;
+    assert_eq!(unknown.code, "version_not_approved");
+    assert!(
+        unknown
+            .message
+            .contains("\"unknown\" isn't installed on this computer."),
+        "{}",
+        unknown.message
+    );
+    let mut catalog = args.clone();
+    catalog["template"] = json!("cortexkit--flow-watch-file");
+    let missing = refusal(&route, catalog).await;
+    assert_eq!(missing.code, "version_not_approved");
+    assert!(
+        missing
+            .message
+            .contains("comes with the package @cortexkit/flow-watch-file"),
+        "{}",
+        missing.message
     );
     let mut operator = stamp();
     operator.scope = None;
@@ -1259,7 +1275,13 @@ async fn instantiate_without_version_refuses_when_no_local_approval_exists() {
     assert_eq!(registered["result"]["outcome"], "card_raised");
     let mut known = args;
     known["template"] = json!("known-unapproved");
-    assert_eq!(refusal(&route, known).await.code, "version_not_approved");
+    let unapproved = refusal(&route, known).await;
+    assert_eq!(unapproved.code, "version_not_approved");
+    assert!(
+        unapproved.message.contains("is approved on this computer"),
+        "{}",
+        unapproved.message
+    );
     drop(live);
     subject.join_stopped().await;
     std::fs::remove_dir_all(root).unwrap();

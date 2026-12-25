@@ -206,8 +206,13 @@ fn catalog_template_name_refuses_when_not_installed() {
     let f = Fixture::new();
     let error = start(&f, ITEM, 1).unwrap_err();
     assert_eq!(error.code, "not_found");
-    assert!(error.message.contains(ITEM), "{}", error.message);
-    assert!(error.message.contains(TEMPLATE), "{}", error.message);
+    assert!(
+        error
+            .message
+            .starts_with(&format!("{ITEM:?} isn't installed on this computer.")),
+        "{}",
+        error.message
+    );
 
     f.module
         .rt
@@ -219,7 +224,7 @@ fn catalog_template_name_refuses_when_not_installed() {
     )
     .unwrap_err();
     assert_eq!(error.code, "not_found");
-    assert!(error.message.contains(TEMPLATE), "{}", error.message);
+    assert!(error.message.contains(ITEM), "{}", error.message);
     assert_eq!(start(&f, TEMPLATE, 1).unwrap()["new"], true);
 }
 
@@ -750,7 +755,7 @@ fn catalog_templates_refuse_removed_without_fallback() {
     let alias_error = start(&f, ITEM, 1).unwrap_err();
     assert_eq!(alias_error.code, "not_found");
     assert!(
-        alias_error.message.contains(TEMPLATE),
+        alias_error.message.contains(ITEM),
         "{}",
         alias_error.message
     );

@@ -1157,6 +1157,35 @@ fn version_refused(code: &'static str) -> TemplateError {
     refused(code, detail)
 }
 
+/// No version of `template` may run. A template that this computer has never
+/// had needs another answer than one whose approval is missing.
+fn none_approved(conn: &rusqlite::Connection, template: &str) -> crate::Result<TemplateError> {
+    let known: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM package_versions WHERE package=?1)",
+        [template],
+        |row| row.get(0),
+    )?;
+    let (reason, message) = if known {
+        (
+            "not_approved",
+            format!(
+                "No version of {template:?} is approved on this computer. A person approves it on its card."
+            ),
+        )
+    } else {
+        (
+            "not_installed",
+            crate::catalog_templates::not_installed(template),
+        )
+    };
+    Ok(Refusal {
+        code: "version_not_approved",
+        message: Some(message),
+        detail: json!({"template": template, "reason": reason}),
+    }
+    .into())
+}
+
 fn creation_refused(
     tx: &rusqlite::Transaction<'_>,
     flow: &str,
@@ -1261,7 +1290,7 @@ impl crate::Runtime {
                 Some(version) => version,
                 None => match packages::newest_approved(conn, template)? {
                     Some(version) => version,
-                    None => return Ok(Err(version_refused("version_not_approved"))),
+                    None => return Ok(Err(none_approved(conn, template)?)),
                 },
             };
             if let Some(code) = packages::version_refusal(conn, template, version, explicit)? {
