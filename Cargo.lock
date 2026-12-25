@@ -387,6 +387,7 @@ dependencies = [
  "cortexkit-role-tool-provider-conformance",
  "cortexkit-store-types",
  "cortexkit-test-support",
+ "cortexkit-windows-program-info",
  "futures-util",
  "getrandom 0.3.4",
  "jiff",
@@ -472,6 +473,7 @@ dependencies = [
  "basal-proto",
  "basal-testkit",
  "cortexkit-test-support",
+ "cortexkit-windows-program-info",
  "landlock",
  "libc",
  "rquickjs",
@@ -1091,6 +1093,12 @@ dependencies = [
  "webpki-roots 1.0.12",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "cortexkit-windows-program-info"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "18a5d44ed91a5fe8bfbc1f879af600488ae4149d3f3461e0dd0eea0d7526c8c5"
 
 [[package]]
 name = "cpufeatures"

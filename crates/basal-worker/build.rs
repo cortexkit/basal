@@ -18,10 +18,19 @@
 //! commit limit does not count it. `tests/windows_image.rs` checks the
 //! reserve in the built image.
 
+use cortexkit_windows_program_info::{Program, embed};
+
 /// The worker's main-thread stack reserve on Windows, in bytes.
 const WINDOWS_STACK_RESERVE: u64 = 8 * 1024 * 1024;
 
 fn main() {
+    // What Windows shows a person in Task Manager, the firewall's question and
+    // the file's properties. Nothing happens for other systems.
+    embed(&Program {
+        file: "ck-basal-worker",
+        description: "Automations script runner",
+        version: env!("CARGO_PKG_VERSION"),
+    });
     println!("cargo:rerun-if-env-changed=CK_BUILD_GIT_SHA");
     println!("cargo:rerun-if-env-changed=CK_BUILD_GIT_DIRTY");
     let revision = std::env::var("CK_BUILD_GIT_SHA").ok().filter(|revision| {

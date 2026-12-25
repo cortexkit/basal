@@ -8,9 +8,17 @@
 //! one, and only an explicit `CK_BUILD_GIT_DIRTY=false` certifies a clean
 //! tree.
 
+use cortexkit_windows_program_info::{Program, embed, module_name};
 use sha2::{Digest, Sha256};
 
 fn main() {
+    // What Windows shows a person in Task Manager, the firewall's question and
+    // the file's properties. Nothing happens for other systems.
+    embed(&Program {
+        file: "ck-basal",
+        description: module_name("basal"),
+        version: env!("CARGO_PKG_VERSION"),
+    });
     println!("cargo:rerun-if-env-changed=CK_BUILD_GIT_SHA");
     println!("cargo:rerun-if-env-changed=CK_BUILD_GIT_DIRTY");
     println!("cargo:rerun-if-changed=../../Cargo.lock");

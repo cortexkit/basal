@@ -71,6 +71,7 @@ basal-launch.workspace = true
 windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
 
 [build-dependencies]
+cortexkit-windows-program-info = "0.1"
 sha2.workspace = true
 
 [dev-dependencies]
@@ -96,6 +97,7 @@ tempfile = "3"
 # tests/store_dacl.rs reads the store directory's and database's security
 # descriptors back to check they are owner-only.
 [target.'cfg(windows)'.dev-dependencies]
+cortexkit-windows-program-info = "0.1"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",

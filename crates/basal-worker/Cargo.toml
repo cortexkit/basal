@@ -59,8 +59,12 @@ basal-testkit = { workspace = true, features = ["test-support"] }
 # the real confinement. Its test variants break one confinement property at a
 # time, for the worker's refusal tests.
 [target.'cfg(windows)'.dev-dependencies]
+cortexkit-windows-program-info = "0.1"
 basal-launch = { workspace = true, features = ["deviations"] }
 
 [[bin]]
 name = "ck-basal-worker"
 path = "src/main.rs"
+
+[build-dependencies]
+cortexkit-windows-program-info = "0.1"
