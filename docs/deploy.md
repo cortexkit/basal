@@ -19,7 +19,14 @@ On macOS, both programs use Developer ID signing with the hardened runtime and n
 
 Releases ship the app. That needs a `BASAL_REQUIRES_CORE` that names a core version that runs a module inside an app as its own: 0.25.37 or newer, for all systems. `script/stage.sh --packages` takes the program out of the app and signs it anew, so staging works with both forms.
 
-Windows archives publish like the others. A tag publishes only when the push CI run for its commit passed the production worker suites on Linux (both architectures) and macOS, and all six native Windows jobs (two suites on each of `windows-latest`, `windows-2022` and `windows-11-arm`). A manual dispatch rehearses the release without publishing. Only a matching `v*` tag on a commit with green push CI can publish, and only after `BASAL_REQUIRES_CORE` is set to the confirmed minimum public core version.
+A version is built once. To release one:
+
+1. **Build:** start the workflow by hand on a commit of `main`. It makes the final packages and publishes nothing. They are the run's `release-assets` artifact.
+2. **Test** exactly those files. Start only one such run for a commit: with two, nobody could tell which files were tested, and the release stops.
+3. **Rehearse (optional):** start the workflow on the same commit with `rehearse_publishing`. It does what a tag does and stops before it publishes.
+4. **Publish:** push the tag `v<version>` on the same commit. It builds nothing. It takes the packages of that run, checks every ZIP, the module page and the manifest against the commit, and publishes them.
+
+A tag publishes only when the push CI run for its commit passed the production worker suites on Linux (both architectures) and macOS, and all six native Windows jobs (two suites on each of `windows-latest`, `windows-2022` and `windows-11-arm`). `BASAL_REQUIRES_CORE` names the oldest public core version that the release works with.
 
 ## Staging
 
