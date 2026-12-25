@@ -4,10 +4,12 @@
 
 use cortexkit_windows_program_info::{Program, check_program};
 
+mod windows_common;
+
 #[test]
 fn windows_shows_the_programs_name_version_and_icon() {
     check_program(
-        env!("CARGO_BIN_EXE_ck-basal-worker").as_ref(),
+        windows_common::dev_binary(env!("CARGO_BIN_EXE_ck-basal-worker")),
         &Program {
             file: "ck-basal-worker",
             description: "Automations script runner",

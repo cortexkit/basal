@@ -7,7 +7,7 @@ use cortexkit_windows_program_info::{Program, check_program, module_name};
 #[test]
 fn windows_shows_the_programs_name_version_and_icon() {
     check_program(
-        env!("CARGO_BIN_EXE_ck-basal").as_ref(),
+        basal_testkit::dev_binary(env!("CARGO_BIN_EXE_ck-basal")).as_ref(),
         &Program {
             file: "ck-basal",
             description: module_name("basal"),
