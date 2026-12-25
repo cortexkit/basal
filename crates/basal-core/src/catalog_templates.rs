@@ -173,6 +173,37 @@ pub(crate) fn clear_last_use(tx: &Transaction<'_>, flow: &str) -> Result<()> {
     Ok(())
 }
 
+const AGENT_INSTANCES: &str = "FROM flows f JOIN template_instances t USING(flow_id)
+    JOIN catalog_installs i ON i.package=f.package AND i.version=t.current_version
+    WHERE f.owner=?1 AND f.removed=0 AND t.expires_at>?2 AND json_type(i.manifest,'$.params')='object'";
+
+pub(crate) fn has_agent_instances(conn: &Connection, agent: &str, now: i64) -> Result<bool> {
+    Ok(conn.query_row(
+        &format!("SELECT EXISTS(SELECT 1 {AGENT_INSTANCES})"),
+        params![agent, now],
+        |r| r.get(0),
+    )?)
+}
+
+/// End every instance of an agent that is gone for good. Returns their flows.
+pub(crate) fn end_agent_instances(
+    tx: &Transaction<'_>,
+    agent: &str,
+    now: i64,
+) -> Result<Vec<String>> {
+    let ids = tx
+        .prepare(&format!(
+            "SELECT f.flow_id {AGENT_INSTANCES} ORDER BY f.flow_id"
+        ))?
+        .query_map(params![agent, now], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in &ids {
+        crate::templates::end(tx, id, now)?;
+        crate::packages::catalog_copies::stop_flow(tx, id)?;
+    }
+    Ok(ids)
+}
+
 pub(crate) fn end_instances(
     tx: &Transaction<'_>,
     package: &str,

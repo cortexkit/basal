@@ -496,6 +496,11 @@ pub(crate) fn settle_local_hold(
     schedule: &SchedulerConfig,
 ) -> crate::Result<bool> {
     finish_deferred_detaches(tx, agent, now)?;
+    if identity::for_agent(tx, agent)?.is_some() {
+        // The agent was retired while the hold kept its flows as they were.
+        identity::end_catalog_flows(tx, agent, now)?;
+        return Ok(false);
+    }
     // Reconcile only serving copies that missed a replacement. A decline
     // clears update_version, so the latest attempt for the target also has
     // to be checked before interpreting a version mismatch as missed work.
@@ -536,18 +541,97 @@ pub(crate) fn release_agent_copies(
             row.get::<_, Option<u32>>(2)?, row.get::<_, Option<String>>(3)?))
     })?.collect::<rusqlite::Result<Vec<_>>>()?;
     for (flow, package, version, grant) in copies {
-        supersede_open(tx, &flow, now)?;
-        if let (Some(version), Some(grant)) = (version, grant) {
-            crate::secret_revocation::retire_catalog_install(tx, &flow, &grant, version, now)?;
-        }
-        tx.execute(
-            "UPDATE catalog_copies SET intent='off',version=NULL,approved_card_id=NULL,serving_install_id=NULL,
-             serving_had_statements=0,update_version=NULL,update_code=NULL,first_use_code=NULL,
-             declined_card_id=NULL,declined_generation=NULL,approved_via=NULL WHERE flow_id=?1",
-            [&flow],
-        )?;
+        release_copy(tx, &flow, version.zip(grant), now)?;
         clear_copy_use(tx, &flow, &package, agent)?;
     }
+    Ok(())
+}
+
+/// `grant` is the approved version and the install id its vault statements name.
+fn release_copy(
+    tx: &Transaction<'_>,
+    flow: &str,
+    grant: Option<(u32, String)>,
+    now: i64,
+) -> crate::Result<()> {
+    supersede_open(tx, flow, now)?;
+    if let Some((version, grant)) = grant {
+        crate::secret_revocation::retire_catalog_install(tx, flow, &grant, version, now)?;
+    }
+    tx.execute(
+        "UPDATE catalog_copies SET intent='off',version=NULL,approved_card_id=NULL,serving_install_id=NULL,
+         serving_had_statements=0,update_version=NULL,update_code=NULL,first_use_code=NULL,
+         declined_card_id=NULL,declined_generation=NULL,approved_via=NULL WHERE flow_id=?1",
+        [flow],
+    )?;
+    Ok(())
+}
+
+// A copy that was turned off keeps its approved version, and with it a vault
+// grant. A copy whose detach is deferred is ended by that detach.
+const OPEN_COPIES: &str = "FROM catalog_copies WHERE agent_id=?1 AND removed_by IS NULL
+    AND detach_generation IS NULL AND (intent='on' OR version IS NOT NULL)";
+
+pub(crate) fn has_open_copies(conn: &Connection, agent: &str) -> crate::Result<bool> {
+    Ok(conn.query_row(
+        &format!("SELECT EXISTS(SELECT 1 {OPEN_COPIES})"),
+        [agent],
+        |row| row.get(0),
+    )?)
+}
+
+/// End every copy of an agent that is gone for good. It leaves what turning the
+/// copy off leaves, and also gives up its approval, because nobody can turn it
+/// on again. Returns the flows that were still there.
+pub(crate) fn end_agent_copies(
+    tx: &Transaction<'_>,
+    agent: &str,
+    now: i64,
+) -> crate::Result<Vec<String>> {
+    let copies = tx
+        .prepare(&format!(
+            "SELECT flow_id,package,version,CASE WHEN serving_had_statements=1 THEN serving_install_id END
+             {OPEN_COPIES} ORDER BY flow_id"
+        ))?
+        .query_map([agent], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<u32>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut ended = Vec::new();
+    for (flow, package, version, grant) in copies {
+        let removed = tx.execute(
+            "UPDATE flows SET removed=1,removed_at=?4 WHERE flow_id=?1 AND package=?2 AND owner=?3 AND removed=0",
+            params![flow, package, agent, now],
+        )? != 0;
+        release_copy(tx, &flow, version.zip(grant), now)?;
+        // An approval on its way can't serve the copy again.
+        tx.execute(
+            "UPDATE catalog_copies SET intent_seq=intent_seq+1 WHERE flow_id=?1",
+            [&flow],
+        )?;
+        if removed {
+            crate::run_removal::capture(tx, &flow, now)?;
+            stop_flow(tx, &flow)?;
+            clear_copy_use(tx, &flow, &package, agent)?;
+            ended.push(flow.clone());
+        }
+        enqueue_copy_changed(tx, &flow, CopyState::NotInstalled, now)?;
+    }
+    Ok(ended)
+}
+
+/// Nothing starts another run of a removed flow.
+pub(crate) fn stop_flow(tx: &Transaction<'_>, flow: &str) -> crate::Result<()> {
+    crate::schedule::table::remove(tx, flow)?;
+    tx.execute(
+        "UPDATE event_receipts SET state='refused' WHERE flow_id=?1 AND state='backlog'",
+        [flow],
+    )?;
     Ok(())
 }
 
@@ -576,11 +660,7 @@ fn detach_copy(
     )? != 0;
     let runs = if had_flow {
         let runs = crate::run_removal::capture_catalog(tx, flow, now, generation)?;
-        crate::schedule::table::remove(tx, flow)?;
-        tx.execute(
-            "UPDATE event_receipts SET state='refused' WHERE flow_id=?1 AND state='backlog'",
-            [flow],
-        )?;
+        stop_flow(tx, flow)?;
         tx.execute("DELETE FROM kv WHERE flow_id=?1", [flow])?;
         runs
     } else {

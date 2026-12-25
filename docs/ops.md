@@ -1614,6 +1614,15 @@ agent. For an operator-installed flow, removal of the retired target from all
 manifest agent fields is sufficient. Changing code while retaining the retired
 owner or target does not clear retirement.
 
+When Entorhinal confirms that an agent was retired or merged, basal also ends
+every copy and template instance the agent has from the Catalog, in the same
+transaction. Core sends no `flow.instance.remove` for them. Each flow is removed,
+its schedule and waiting events are dropped, its live runs end with `error_kind`
+`removed`, its open card is superseded, a vault grant is retired, and the
+package's use is cleared. `flow_copy_changed` reports `not_installed`. For an
+agent that is being moved or is archived, this waits until the move or archive is
+settled. Copies that an earlier version missed are ended after the next start.
+
 ## Moving an agent's flows (`agent-data/v1`)
 
 When Entorhinal moves an agent to another computer, the agent's flows go with
