@@ -8,7 +8,7 @@
 //! - **Reconcile.** A run in `needs_reconcile` gets one card per unknown
 //!   call: leave it (the default), it never ran (send it again), it ran
 //!   (continue with a [`RECONCILED_AS_APPLIED`] rejection), or cancel the
-//!   run.
+//!   run. Without a decision, basal ends the run after a day.
 //! - **Re-enable.** A flow the runtime disabled for sustained saturation
 //!   gets one card per auto-disable episode: keep it disabled (the default)
 //!   or re-enable it.
@@ -77,6 +77,18 @@ pub const KEEP_DISABLED: &str = "keep_disabled";
 /// keeps Automations checking; only "Keep disabled" stops it.
 const GRANT_LOST_NO_ANSWER: &str =
     "If you don't answer, Automations keeps checking in the background and changes nothing.";
+
+/// The reconcile card's no-answer line. Its default leaves the call unresolved,
+/// which doesn't say what happens to the run then.
+const RECONCILE_NO_ANSWER: &str = "If you don't answer within a day, this run ends and the automation goes on with its next one. The interrupted step isn't repeated.";
+
+fn no_answer(kind: DecisionKind) -> Option<&'static str> {
+    match kind {
+        DecisionKind::GrantLost => Some(GRANT_LOST_NO_ANSWER),
+        DecisionKind::Reconcile => Some(RECONCILE_NO_ANSWER),
+        DecisionKind::Reenable => None,
+    }
+}
 
 fn option(id: &str, label: &str, decline: bool) -> DecisionOption {
     DecisionOption {
@@ -262,7 +274,7 @@ impl DecisionRecord {
             version: self.version,
             title: title(flow_name, self.kind),
             prompt: prompt(flow_name, &context, module_name),
-            no_answer: (self.kind == DecisionKind::GrantLost).then(|| GRANT_LOST_NO_ANSWER.into()),
+            no_answer: no_answer(self.kind).map(str::to_owned),
             context,
             args_digest,
             options: options(self.kind),
@@ -654,7 +666,7 @@ pub fn mark_raised(tx: &Transaction, seq: i64, revision: u64, elicitation_id: &s
          raised_revision = MAX(COALESCE(raised_revision, 0), ?2) WHERE seq = ?1",
         params![seq, revision, elicitation_id],
     )?;
-    tx.execute("INSERT OR IGNORE INTO decision_withdrawals SELECT consent_path, ?2 FROM decision_cards WHERE seq=?1 AND kind IN ('grant_lost','reenable') AND state='stale' AND consent_path IS NOT NULL", params![seq,elicitation_id])?;
+    tx.execute("INSERT OR IGNORE INTO decision_withdrawals SELECT consent_path, ?2 FROM decision_cards WHERE seq=?1 AND state='stale' AND consent_path IS NOT NULL", params![seq,elicitation_id])?;
     Ok(())
 }
 
@@ -1012,7 +1024,11 @@ impl Runtime {
                         None
                     },
                 };
-                hosts.answer_decision(path, &answer, now)?;
+                let (answered, _) = hosts.answer_decision(path, &answer, now)?;
+                if matches!(answered, Answered::Now(_)) {
+                    // The run's own time to end depends on the settled card.
+                    self.shared.signal.bump();
+                }
                 return Ok(true);
             }
             return Ok(false);
@@ -1195,18 +1211,36 @@ fn close_stale(tx: &Transaction, kind: DecisionKind, flow_id: &str, now_ms: i64)
         if stands(tx, &card)? {
             continue;
         }
-        // A card with an id was raised on its recorded provider; one without
-        // never reached a provider and has nothing to withdraw.
-        if let (Some(id), Some(path)) = (&card.elicitation_id, &card.consent_path) {
-            tx.execute(
-                "INSERT OR IGNORE INTO decision_withdrawals(consent_path,elicitation_id) VALUES (?1,?2)",
-                params![path.key(), id],
-            )?;
-        }
+        withdraw(tx, &card, now_ms)?;
+    }
+    Ok(())
+}
+
+fn withdraw(tx: &Transaction, card: &DecisionRecord, now_ms: i64) -> Result<()> {
+    // A card with an id was raised on its recorded provider; one without
+    // never reached a provider and has nothing to withdraw.
+    if let (Some(id), Some(path)) = (&card.elicitation_id, &card.consent_path) {
         tx.execute(
-            "UPDATE decision_cards SET state='stale',answered_at=?2 WHERE seq=?1 AND state='open'",
-            params![card.seq, now_ms],
+            "INSERT OR IGNORE INTO decision_withdrawals(consent_path,elicitation_id) VALUES (?1,?2)",
+            params![path.key(), id],
         )?;
+    }
+    tx.execute(
+        "UPDATE decision_cards SET state='stale',answered_at=?2 WHERE seq=?1 AND state='open'",
+        params![card.seq, now_ms],
+    )?;
+    Ok(())
+}
+
+/// Close and withdraw the open cards about calls of a run that ends without a
+/// decision.
+pub(crate) fn withdraw_run_cards(tx: &Transaction, run_id: &str, now_ms: i64) -> Result<()> {
+    for card in select(
+        tx,
+        "WHERE kind='reconcile' AND run_id=?1 AND state='open'",
+        [run_id],
+    )? {
+        withdraw(tx, &card, now_ms)?;
     }
     Ok(())
 }
@@ -1222,19 +1256,26 @@ mod presentation_tests {
     }
 
     #[test]
-    fn grant_lost_no_answer_fits_the_consent_request_contract() {
-        let text = GRANT_LOST_NO_ANSWER;
-        assert_eq!(
-            text,
-            "If you don't answer, Automations keeps checking in the background and changes nothing."
-        );
-        assert!((1..=200).contains(&text.chars().count()));
-        assert_eq!(text, text.trim());
-        assert!(
-            !text
-                .chars()
-                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
-        );
+    fn no_answer_lines_fit_the_consent_request_contract() {
+        for (text, expected) in [
+            (
+                GRANT_LOST_NO_ANSWER,
+                "If you don't answer, Automations keeps checking in the background and changes nothing.",
+            ),
+            (
+                RECONCILE_NO_ANSWER,
+                "If you don't answer within a day, this run ends and the automation goes on with its next one. The interrupted step isn't repeated.",
+            ),
+        ] {
+            assert_eq!(text, expected);
+            assert!((1..=200).contains(&text.chars().count()));
+            assert_eq!(text, text.trim());
+            assert!(
+                !text
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+            );
+        }
     }
 
     #[test]

@@ -395,6 +395,7 @@ impl Projection {
             id,
             history.ended_at,
         )?;
+        let undecided = history.error_kind.as_deref() == Some(crate::undecided::UNDECIDED);
         let mut obligations = Vec::new();
         let mut unobserved = Vec::new();
         for call in self.state.calls.values() {
@@ -454,7 +455,11 @@ impl Projection {
                         Some(sql::Receipt::Value(arrival.value_hash)),
                         Value::Null,
                     ),
-                    None => match crate::closed_obligations::closing(call) {
+                    None => match if undecided {
+                        crate::closed_obligations::closing_undecided(call)
+                    } else {
+                        crate::closed_obligations::closing(call)
+                    } {
                         crate::closed_obligations::Closing::Unobserved(reason) => {
                             unobserved.push((call.identity.position, call.identity.class, reason));
                             (

@@ -1137,7 +1137,8 @@ impl Runtime {
 
     // ---- Slots and deadlines ----------------------------------------------
 
-    /// Fails runs past their deadline, then services durable provider
+    /// Fails runs past their deadline, ends runs whose interrupted change nobody
+    /// decided about, then services durable provider
     /// acknowledgements and retention on the runtime's own cadence.
     pub fn enforce_deadlines(&self) -> Result<Vec<String>> {
         if let Some(error) = lock(&self.shared.close_failure).take() {
@@ -1148,7 +1149,8 @@ impl Runtime {
         let now = self.config.clock.now_ms();
         let retention_due = self.retention_timer_due(now);
         let mut expired = Vec::new();
-        for (id, flow, timer) in self.live_run_timers()? {
+        let timers = self.live_run_timers()?;
+        for (id, flow, timer) in &timers {
             // A run that is closing already may be waiting for a call to
             // return. Every other flow depends on this loop, so it never waits.
             if timer.closing {
@@ -1157,28 +1159,29 @@ impl Runtime {
             if timer.deadline_at.is_some_and(|at| at <= now)
                 && (!timer.close_failed || retention_due)
             {
-                let closed = self.event_body_deadline_failure(&id).and_then(|failure| {
+                let closed = self.event_body_deadline_failure(id).and_then(|failure| {
                     let (kind, detail) = failure.unwrap_or_else(|| {
                         (
                             "deadline".into(),
                             "the run passed its wall-clock deadline".into(),
                         )
                     });
-                    self.staged_finish_deadline(&id, &kind, &detail)
+                    self.staged_finish_deadline(id, &kind, &detail)
                 });
                 match closed {
                     Ok(true) => {
-                        expired.push(id);
-                        self.wake_flow(&flow);
+                        expired.push(id.clone());
+                        self.wake_flow(flow);
                     }
                     Ok(false) => {}
                     Err(error @ (CoreError::Store(_) | CoreError::Cut)) => return Err(error),
                     // Another closer took the run between the check and now.
-                    Err(CoreError::Unavailable(_)) if self.close_in_progress(&id) => {}
-                    Err(error) => self.record_deadline_close_failure(&id, now, &error)?,
+                    Err(CoreError::Unavailable(_)) if self.close_in_progress(id) => {}
+                    Err(error) => self.record_deadline_close_failure(id, now, &error)?,
                 }
             }
         }
+        self.end_undecided_runs(&timers, now, retention_due)?;
         self.flush_refusals()?;
         self.retention_due(now)?;
         self.reap_threads();

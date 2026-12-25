@@ -51,6 +51,17 @@ impl RecoveredHosts {
     ) -> Result<()> {
         *self.decisions.lock().unwrap() = Some(CloseServices { driver, effects });
         for snapshot in self.decision_snapshots()? {
+            let calls = crate::undecided::unknown_calls(&snapshot.state);
+            if let Some(run) = self.registry().get(&snapshot.id)
+                && self
+                    .store
+                    .read(|c| crate::undecided::due(c, run.flow(), &snapshot.id, &calls))?
+                    .is_some_and(|due| due.recorded)
+            {
+                // Nobody decided about this run. The engine's first pass ends
+                // it, when it can ask whether the owner's notice can be sent.
+                continue;
+            }
             for call in snapshot.state.calls.values() {
                 if let Some(resolution) = call.resolutions.last()
                     && resolution.choice == "cancel"
@@ -525,6 +536,27 @@ impl RecoveredHosts {
         actor: &str,
         now: i64,
     ) -> Result<()> {
+        self.close_cancelled(id, now, |terminal, _| {
+            terminal.effects = Arc::new(CancelEffects {
+                inner: terminal.effects.clone(),
+                card: card.cloned(),
+                actor: actor.into(),
+                id: id.into(),
+                position,
+                now,
+            });
+        })
+    }
+
+    /// Closes a run whose log already records the cancellation. `adjust` can
+    /// change the end that is committed, and how long to wait for the run's
+    /// calls; if they take longer, the close goes on without the caller.
+    pub(crate) fn close_cancelled(
+        &self,
+        id: &str,
+        now: i64,
+        adjust: impl FnOnce(&mut Terminal, &mut std::time::Duration),
+    ) -> Result<()> {
         let close =
             self.decisions.lock().unwrap().clone().ok_or_else(|| {
                 CoreError::Unavailable("staged close services are not bound".into())
@@ -537,22 +569,15 @@ impl RecoveredHosts {
             .store
             .read(|c| sql::live(c, id))?
             .ok_or_else(|| CoreError::NoSuchRun(id.into()))?;
-        let effects = Arc::new(CancelEffects {
-            inner: close.effects,
-            card: card.cloned(),
-            actor: actor.into(),
-            id: id.into(),
-            position,
-            now,
-        });
-        let terminal = Terminal::new(
+        let mut terminal = Terminal::new(
             live,
             RunState::Cancelled,
             now,
             self.budgets_for(id)?,
-            effects,
+            close.effects,
         );
-        let patience = close.driver.close_patience();
+        let mut patience = close.driver.close_patience();
+        adjust(&mut terminal, &mut patience);
         terminal
             .close_within(self.registry(), &run, None, close.driver, patience)
             .map(|_| ())
@@ -845,10 +870,12 @@ fn upsert(
             |r| r.get(0),
         )?);
     }
+    // A new attempt is a new question, with its own day to answer it.
     let changed = tx.execute("INSERT INTO decision_cards(dedup_key,kind,flow_id,version,run_id,position,call_key,instance,card,state,created_at)
         SELECT ?1,'reconcile',?2,?3,?4,?5,?6,?7,?8,'open',?9
         WHERE NOT EXISTS(SELECT 1 FROM decision_cards WHERE dedup_key=?1 AND instance=?7 AND state<>'open')
-        ON CONFLICT(dedup_key) WHERE state='open' DO UPDATE SET instance=excluded.instance,card=excluded.card,revision=revision+1
+        ON CONFLICT(dedup_key) WHERE state='open' DO UPDATE SET instance=excluded.instance,card=excluded.card,revision=revision+1,
+            created_at=CASE WHEN instance<>excluded.instance THEN excluded.created_at ELSE created_at END
         WHERE instance<>excluded.instance OR card<>excluded.card", params![dedup, flow, version, id, position, key.unwrap_or(""), instance, body, now])?;
     Ok(changed != 0)
 }

@@ -63,6 +63,20 @@ pub(crate) fn closing(call: &CallState) -> Closing {
     }
 }
 
+/// [`closing`] for a run that ended because nobody decided about it. Its cards
+/// asked about these calls, and are withdrawn; no other answer will come.
+pub(crate) fn closing_undecided(call: &CallState) -> Closing {
+    match closing(call) {
+        Closing::Unknown(_) if call.unknown.is_some() => {
+            Closing::Unobserved(crate::undecided::UNDECIDED.into())
+        }
+        Closing::Unobserved(reason) if reason == OPERATOR_CANCELLED => {
+            Closing::Unobserved(crate::undecided::UNDECIDED.into())
+        }
+        closing => closing,
+    }
+}
+
 fn cancelled(call: &CallState) -> bool {
     call.intent.as_ref().is_some_and(|intent| {
         call.resolutions
