@@ -34,6 +34,14 @@ the same reason. Take only `flow-github-repo-events` from its output:
 script/catalog-packages.sh <out-dir> --package-version github-repo-events=5.2.0
 ```
 
+Released as patches: `board-tidy` 13 as 9.0.4, `review-findings` 4 as 2.0.2, and
+`packages/flow-docs-proposals` 3 as 1.0.2 (that folder isn't built by this
+script; its `ck.json` follows the published one).
+
+Before a release, compare its version with the ranges in `requires.packages` of
+the published `persona-base` and `persona-swe-head`. A version outside the range
+never reaches a new customer.
+
 When signing later, use the integer flow version as the record's `flow_version`.
 
 To regenerate the code hash rows, run the focused test from the repo root:
