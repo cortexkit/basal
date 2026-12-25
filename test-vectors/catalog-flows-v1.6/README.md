@@ -1,4 +1,7 @@
-# Catalog flow replies v1.2
+# Catalog flow replies v1.6
+
+The number skips to v1.6 because the tags up to v1.5 were given to earlier states of
+this repository, before each set had a folder of its own.
 
 `check-reply.json` supersedes v1.1's `check-reply.json` for the current renderer
 only. The v1 and v1.1 captures remain unchanged. Like

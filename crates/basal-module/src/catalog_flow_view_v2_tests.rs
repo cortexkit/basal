@@ -3,7 +3,7 @@ use super::*;
 use crate::ops::OpError;
 
 const VECTOR_DIRECTORY: &str = "catalog-flow-view-v2";
-const UPDATED_VECTOR_DIRECTORY: &str = "catalog-flow-view-v2.1";
+const UPDATED_VECTOR_DIRECTORY: &str = "catalog-flow-view-v2.6";
 
 fn vector(name: &str, reply: &Value) {
     flow_vector_for(VECTOR_DIRECTORY, name, reply);

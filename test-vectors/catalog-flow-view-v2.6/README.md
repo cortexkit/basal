@@ -1,4 +1,7 @@
-# Catalog compact flow views v2.1
+# Catalog compact flow views v2.6
+
+The number skips to v2.6 because the tags up to v2.5 were given to earlier states of
+this repository, before each set had a folder of its own.
 
 These files record the real `catalog_consumer.check` handler through the fake
 Entorhinal transport. They are pretty-printed JSON with a final newline.
@@ -25,7 +28,7 @@ them. The fixtures use the exact published package copies under
 `SHA256SUMS` covers this README and both JSON samples. Verify it with:
 
 ```sh
-(cd test-vectors/catalog-flow-view-v2.1 && shasum -a 256 -c SHA256SUMS)
+(cd test-vectors/catalog-flow-view-v2.6 && shasum -a 256 -c SHA256SUMS)
 ```
 
 The focused tests compare fresh handler results byte-for-byte with these files
@@ -39,6 +42,6 @@ To regenerate into a scratch directory, then review and copy the two JSON files
 here:
 
 ```sh
-BASAL_RECORD_CATALOG_FLOW_VIEW_VECTORS=target/scratch/catalog-flow-view-v2.1 \
+BASAL_RECORD_CATALOG_FLOW_VIEW_VECTORS=target/scratch/catalog-flow-view-v2.6 \
   cargo test --locked -p basal-module --lib catalog_flow_view_compact_v2_
 ```
