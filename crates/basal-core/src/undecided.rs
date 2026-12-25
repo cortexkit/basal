@@ -361,19 +361,19 @@ mod tests {
     use basal_proto::{CallKind, HostCall, JsonText};
     use std::time::{Duration, Instant};
 
-    /// A run whose card expired long ago.
-    fn undecided() -> TestRuntime {
+    /// A run of `flow` whose card expired long ago.
+    fn undecided(flow: &str) -> TestRuntime {
         let f = TestRuntime::new();
         f.rt.store()
             .write(|tx| {
                 tx.execute(
-                    "INSERT INTO flows(flow_id,created_at) VALUES ('flow',0)",
-                    [],
+                    "INSERT INTO flows(flow_id,created_at) VALUES (?1,0)",
+                    [flow],
                 )?;
                 Ok(())
             })
             .unwrap();
-        f.rt.fixture_run("run", "flow", 1, "return 1", "{}", State::new(0))
+        f.rt.fixture_run("run", flow, 1, "return 1", "{}", State::new(0))
             .unwrap();
         let call = HostCall {
             position: 0,
@@ -436,7 +436,7 @@ mod tests {
     #[test]
     fn a_run_ends_without_a_notice_that_prefrontal_cannot_read() {
         let logs = CapturedLogs::all_threads();
-        let f = undecided();
+        let f = undecided("untold");
         pass(&f.rt);
         assert_eq!(
             f.rt.run("run").unwrap().error_kind.as_deref(),
@@ -455,7 +455,10 @@ mod tests {
                 .unwrap()
                 .iter()
                 .filter(|(level, fields)| {
-                    *level == tracing::Level::INFO && fields.contains("its owner isn't told")
+                    // Tests running beside this one log here, too.
+                    *level == tracing::Level::INFO
+                        && fields.contains("its owner isn't told")
+                        && fields.contains("untold")
                 })
                 .count()
         };
@@ -469,7 +472,7 @@ mod tests {
 
     #[test]
     fn a_failed_end_waits_for_retention_instead_of_keeping_the_engine_awake() {
-        let f = undecided();
+        let f = undecided("failed-end");
         let later = f.rt.config.clock.now_ms() + 3_600_000;
         *f.rt.shared.retention_next.lock().unwrap() = Some(later);
         assert_eq!(
