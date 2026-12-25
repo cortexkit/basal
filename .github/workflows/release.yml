@@ -22,7 +22,7 @@ concurrency:
 env:
   # Set to the oldest public core that accepts Basal's registration.
   # The first core that can install the app below.
-  BASAL_REQUIRES_CORE: '0.25.36'
+  BASAL_REQUIRES_CORE: '0.25.37'
   # The Windows archives publish because CI runs the whole suite natively on
   # Windows, and the verify job below requires those runs to have passed on
   # the tagged commit.
