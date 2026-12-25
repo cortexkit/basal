@@ -12,6 +12,7 @@
 
 use std::collections::BTreeMap;
 
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -342,6 +343,56 @@ pub fn render_name(
         }
         Some(assemble(segments))
     })
+}
+
+/// The name the apps show for a flow: a template instance or catalog copy
+/// worded from its package's display patterns and its own values, otherwise
+/// the manifest's title. `None` when neither can be read. Without `agent_name`,
+/// a pattern that names the agent doesn't fit.
+pub(crate) fn stored_name(
+    conn: &rusqlite::Connection,
+    flow_id: &str,
+    agent_name: Option<&str>,
+) -> crate::Result<Option<String>> {
+    let row: Option<(Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT f.package,COALESCE(t.params,f.params) FROM flows f \
+             LEFT JOIN template_instances t USING(flow_id) WHERE f.flow_id=?1 \
+             UNION ALL SELECT package,params FROM catalog_copies WHERE flow_id=?1 \
+             LIMIT 1",
+            [flow_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((package, params)) = row else {
+        return Ok(None);
+    };
+    let text: Option<String> = match &package {
+        Some(package) => conn
+            .query_row(
+                "SELECT manifest FROM package_versions WHERE package=?1 ORDER BY version DESC LIMIT 1",
+                [package],
+                |r| r.get(0),
+            )
+            .optional()?,
+        None => conn
+            .query_row(
+                "SELECT manifest FROM installs WHERE flow_id=?1 ORDER BY version DESC LIMIT 1",
+                [flow_id],
+                |r| r.get(0),
+            )
+            .optional()?,
+    };
+    let Some(manifest) = text.and_then(|t| Manifest::parse_stored(&t).ok()) else {
+        return Ok(None);
+    };
+    let params = params
+        .and_then(|p| serde_json::from_str(&p).ok())
+        .unwrap_or(Value::Null);
+    Ok(render_name(&manifest, &params, agent_name)
+        .map(|name| name.text)
+        .or(manifest.title)
+        .filter(|name| !name.is_empty()))
 }
 
 /// A rendered piece with its UTC text, which is what `text` is built from.

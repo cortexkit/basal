@@ -693,7 +693,8 @@ impl Engine {
             if retries.provider_waits(&path) {
                 continue;
             }
-            let card = match record.to_card(|module| {
+            let name = inner.rt.shown_flow_name(&record.flow_id)?;
+            let card = match record.to_card(&name, |module| {
                 catalog
                     .as_ref()
                     .and_then(|catalog| catalog.module_display_name(module))

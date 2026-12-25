@@ -608,3 +608,49 @@ fn shipped_templates_name_their_copies() {
         );
     }
 }
+
+/// A copy is called what the apps show, with its owner's name if that is known,
+/// and a flow without a package by its own title.
+#[test]
+fn a_stored_flow_has_the_name_that_the_apps_show() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE flows(flow_id,package,params);
+         CREATE TABLE template_instances(flow_id,params);
+         CREATE TABLE catalog_copies(flow_id,package,params);
+         CREATE TABLE package_versions(package,version,manifest);
+         CREATE TABLE installs(flow_id,version,manifest);
+         INSERT INTO flows VALUES ('copy_1','pack',NULL),('own',NULL,NULL),('bare',NULL,NULL);",
+    )
+    .unwrap();
+    let mut package = template();
+    package["title"] = json!("Board reminders");
+    package["display"] = json!({"name":["Board reminders for {agent}"]});
+    let mut own = template();
+    own["title"] = json!("Weekly report");
+    conn.execute(
+        "INSERT INTO package_versions VALUES ('pack',1,?1)",
+        [package.to_string()],
+    )
+    .unwrap();
+    for (flow, manifest) in [("own", own), ("bare", template())] {
+        conn.execute(
+            "INSERT INTO installs VALUES (?1,1,?2)",
+            [flow.to_owned(), manifest.to_string()],
+        )
+        .unwrap();
+    }
+    for (flow, agent, name) in [
+        ("copy_1", Some("Sami"), Some("Board reminders for Sami")),
+        ("copy_1", None, Some("Board reminders")),
+        ("own", Some("Sami"), Some("Weekly report")),
+        ("bare", None, None),
+        ("gone", None, None),
+    ] {
+        assert_eq!(
+            stored_name(&conn, flow, agent).unwrap().as_deref(),
+            name,
+            "{flow} {agent:?}"
+        );
+    }
+}

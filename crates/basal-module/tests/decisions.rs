@@ -424,6 +424,32 @@ fn a_run_in_needs_reconcile_raises_one_card_per_unknown_call_to_the_operator_onl
     assert_eq!(rig.fake.all_decision_cards().len(), 1);
 }
 
+/// A person knows an automation by the name on the Flows page, not by its id.
+#[test]
+fn a_card_calls_the_flow_by_the_name_that_the_apps_show() {
+    let rig = Rig::new("decision-shown-name", None);
+    let mut titled = manifest();
+    titled["title"] = json!("Weekly report");
+    rig.install_with_manifest(POST, titled);
+    let run = rig.lose_post();
+    let cards = rig
+        .fake
+        .decision_cards(&decisions::reconcile_key(FLOW, &run, 0));
+    let request = &cards[0].1[0];
+    assert_eq!(
+        request["title"],
+        "A run of Weekly report may not have finished"
+    );
+    let prompt = request["prompt"].as_str().unwrap();
+    assert!(
+        prompt.starts_with("Weekly report sent a call to "),
+        "{prompt}"
+    );
+    assert!(!prompt.contains(FLOW), "{prompt}");
+    // What identifies the flow is still its id.
+    assert_eq!(request["scope"], json!({"flow_id":FLOW}));
+}
+
 #[test]
 fn each_reconcile_option_and_the_default_on_expiry_apply_through_the_journaled_path() {
     for (choice, state, result, posts, card_state, action) in [
@@ -1496,7 +1522,7 @@ fn check_phone_fixture_vectors(directory: &str, card_capabilities: &[&str]) {
         }
         record.require_presence = consent.supports_card_presence(wire::CONSENT);
         let mut card = record
-            .to_card(|module| {
+            .to_card(&record.flow_id.clone(), |module| {
                 naming_catalog
                     .as_ref()
                     .and_then(|catalog| catalog.module_display_name(module))

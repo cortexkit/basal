@@ -246,7 +246,12 @@ impl DecisionRecord {
     /// The card to raise on the consent plane: the typed context, and the
     /// title and prompt written from it. Core writes the card's facts from
     /// the context itself.
-    pub fn to_card(&self, module_name: impl Fn(&str) -> Option<String>) -> Result<DecisionCard> {
+    /// `flow_name` is what the apps call the flow (see [`Runtime::shown_flow_name`]).
+    pub fn to_card(
+        &self,
+        flow_name: &str,
+        module_name: impl Fn(&str) -> Option<String>,
+    ) -> Result<DecisionCard> {
         let value: Value = serde_json::from_str(&self.card)
             .map_err(|e| CoreError::Corrupt(format!("decision card {}: {e}", self.seq)))?;
         let context = self.context_from_value(&value)?;
@@ -255,8 +260,8 @@ impl DecisionRecord {
             dedup_key: Some(self.dedup_key.clone()),
             flow_id: self.flow_id.clone(),
             version: self.version,
-            title: title(&self.flow_id, self.kind),
-            prompt: prompt(&self.flow_id, &context, module_name),
+            title: title(flow_name, self.kind),
+            prompt: prompt(flow_name, &context, module_name),
             no_answer: (self.kind == DecisionKind::GrantLost).then(|| GRANT_LOST_NO_ANSWER.into()),
             context,
             args_digest,
@@ -385,7 +390,7 @@ fn unit(reason: DisabledReason, limit: u32) -> &'static str {
 }
 
 /// A short title that names the decision and fits on an operator's phone.
-fn title(flow_id: &str, kind: DecisionKind) -> String {
+fn title(flow_name: &str, kind: DecisionKind) -> String {
     const MAX_CHARS: usize = 80;
     let (prefix, suffix) = match kind {
         DecisionKind::Reconcile => ("A run of ", " may not have finished"),
@@ -393,20 +398,20 @@ fn title(flow_id: &str, kind: DecisionKind) -> String {
         DecisionKind::GrantLost => ("", " lost a permission"),
     };
     let available = MAX_CHARS - prefix.chars().count() - suffix.chars().count();
-    let flow_id = if flow_id.chars().count() <= available {
-        flow_id.to_owned()
+    let flow_name = if flow_name.chars().count() <= available {
+        flow_name.to_owned()
     } else {
-        let mut shortened: String = flow_id.chars().take(available - 1).collect();
+        let mut shortened: String = flow_name.chars().take(available - 1).collect();
         shortened.push('…');
         shortened
     };
-    format!("{prefix}{flow_id}{suffix}")
+    format!("{prefix}{flow_name}{suffix}")
 }
 
 /// The card's prompt as one plain paragraph. `module_name` resolves daemon
 /// catalog display names; a missing name leaves the recorded routing id visible.
 pub fn prompt(
-    flow_id: &str,
+    flow_name: &str,
     context: &DecisionContext,
     module_name: impl Fn(&str) -> Option<String>,
 ) -> String {
@@ -418,7 +423,7 @@ pub fn prompt(
         } => {
             let provider = module_name(provider).unwrap_or_else(|| provider.clone());
             format!(
-                "{flow_id} stopped because {provider} refused one of its permissions at {}. Check now tries the permission again. Keep disabled stops checking.",
+                "{flow_name} stopped because {provider} refused one of its permissions at {}. Check now tries the permission again. Keep disabled stops checking.",
                 clock(*refused_at_ms, "%Y-%m-%d %H:%M UTC")
             )
         }
@@ -436,7 +441,7 @@ pub fn prompt(
                 None => op.clone(),
             };
             format!(
-                "{flow_id} sent a call to {call} at {}, and then {}. Automations can't tell whether it took effect.",
+                "{flow_name} sent a call to {call} at {}, and then {}. Automations can't tell whether it took effect.",
                 clock(*run_admitted_at_ms, "%Y-%m-%d %H:%M UTC"),
                 what_happened(*unknown_reason)
             )
@@ -455,7 +460,7 @@ pub fn prompt(
                 format!(" {saturated_windows} times in a row")
             };
             format!(
-                "Automations stopped {flow_id} at {} because it reached its limit of {limit} {limit_unit} per {}{repetition}.",
+                "Automations stopped {flow_name} at {} because it reached its limit of {limit} {limit_unit} per {}{repetition}.",
                 clock(*disabled_at_ms, "%Y-%m-%d %H:%M UTC"),
                 window(*window_ms)
             )
@@ -1068,6 +1073,31 @@ impl Runtime {
             .as_ref()
             .expect("recovered run registry")
             .decisions_due(self.config().clock.now_ms())
+    }
+
+    /// What a card calls a flow: the name the apps show for it, with its
+    /// owner's name where the name has a place for it. Falls back to the
+    /// flow's id. The owner's name is read from another module, so don't call
+    /// this under the store's writer lock.
+    pub fn shown_flow_name(&self, flow_id: &str) -> Result<String> {
+        let owner: Option<String> = self.store().read(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT owner FROM flows WHERE flow_id=?1",
+                    [flow_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten())
+        })?;
+        // A registry that can't be read costs the card the owner's name only.
+        let agent = owner
+            .and_then(|owner| self.catalog().agent_profile(&owner).ok().flatten())
+            .and_then(|profile| profile.name);
+        let name = self
+            .store()
+            .read(|conn| crate::display::stored_name(conn, flow_id, agent.as_deref()))?;
+        Ok(name.unwrap_or_else(|| flow_id.to_owned()))
     }
 
     /// Records that core accepted a card's revision.
