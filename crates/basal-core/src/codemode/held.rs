@@ -159,8 +159,8 @@ pub(super) enum Withdrawal {
 }
 
 /// Takes back a held call. The answer has a short deadline of its own, because
-/// the run is ending or its program waits for it. Retrying these custody
-/// operations never resends the tool action.
+/// the run is ending or its program waits for it. Asking again to take
+/// it back never resends the tool action.
 pub(super) fn withdraw(
     transport: &dyn Transport,
     route: &str,
