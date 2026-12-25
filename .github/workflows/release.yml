@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       macos_app:
-        description: Ship the macOS ck-basal inside CortexKit.app, whatever BASAL_MACOS_APP says
+        description: Ship the macOS ck-basal inside CortexKit.app even if BASAL_MACOS_APP says false
         type: boolean
         default: false
 
@@ -21,16 +21,16 @@ concurrency:
 
 env:
   # Set to the oldest public core that accepts Basal's registration.
-  # The first core that gives a new installation's automations their rights.
-  BASAL_REQUIRES_CORE: '0.25.19'
+  # The first core that can install the app below.
+  BASAL_REQUIRES_CORE: '0.25.36'
   # The Windows archives publish because CI runs the whole suite natively on
   # Windows, and the verify job below requires those runs to have passed on
   # the tagged commit.
   BASAL_PUBLISH_WINDOWS: 'true'
   # true ships the macOS ck-basal inside CortexKit.app instead of as a plain
   # program. An older core can't install an app, so BASAL_REQUIRES_CORE must
-  # name a core that can before a release turns this on.
-  BASAL_MACOS_APP: false
+  # name a core that can.
+  BASAL_MACOS_APP: true
 
 jobs:
   verify:
