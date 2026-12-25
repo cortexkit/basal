@@ -4,6 +4,8 @@ use std::sync::mpsc;
 /// The poller's sleep, on a time that a test moves.
 #[derive(Default)]
 pub(super) struct Waiting {
+    /// Where real time stands still, so that a slow machine changes nothing.
+    pub stopped: Option<Instant>,
     pub skipped: Duration,
     /// What is left of the present sleep.
     pub left: Option<Duration>,
@@ -117,6 +119,7 @@ fn the_wait_grows_to_a_minute_and_a_failed_read_is_retried_soon() {
 fn restarted() -> (CoreConsent, Arc<Wire>, Arc<Sink>) {
     let (wire, sink, _) = setup(true, false);
     let consent = CoreConsent::new(wire.clone()).with_polling();
+    consent.state.waiting.lock().unwrap().stopped = Some(Instant::now());
     consent.attach(sink.clone());
     (consent, wire, sink)
 }
@@ -154,14 +157,12 @@ fn skip(consent: &CoreConsent, time: Duration) {
 }
 
 /// Checks that the poller, which has asked `asked` times, sleeps for `wait`:
-/// it still sleeps a little before that, and asks once more after it.
+/// it still sleeps a millisecond before that, and asks once more after it.
 fn asks_after(consent: &CoreConsent, wire: &Wire, asked: usize, wait: Duration) {
-    // Real time passes as well, so leave it half of the shortest wait.
-    let nearly = wait - Duration::from_millis(2_500);
-    skip(consent, nearly);
-    let left = left_after(consent, wire, asked);
-    assert!(left <= wait - nearly, "{left:?} left of {wait:?}");
-    skip(consent, wait - nearly);
+    let last = Duration::from_millis(1);
+    skip(consent, wait - last);
+    assert_eq!(left_after(consent, wire, asked), last);
+    skip(consent, last);
     left_after(consent, wire, asked + 1);
 }
 

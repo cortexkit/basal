@@ -922,7 +922,10 @@ impl State {
 
     fn now(&self) -> Instant {
         #[cfg(test)]
-        return Instant::now() + self.waiting.lock().unwrap().skipped;
+        {
+            let waiting = self.waiting.lock().unwrap();
+            waiting.stopped.unwrap_or_else(Instant::now) + waiting.skipped
+        }
         #[cfg(not(test))]
         Instant::now()
     }
