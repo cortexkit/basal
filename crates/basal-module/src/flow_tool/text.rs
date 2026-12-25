@@ -53,17 +53,13 @@ fn outcome(run: &Value) -> String {
             .as_str()
             .and_then(|detail| detail.lines().next())
             == Some(capture_error.as_str());
-    let mut text = if let Some(call) = calls
-        .iter()
-        .rev()
-        .find(|call| is_captured(call))
-        .filter(|_| stopped)
-    {
-        format!(
-            "stopped at {}, which the dry run captured and did not execute",
+    if stopped && let Some(call) = calls.iter().rev().find(|call| is_captured(call)) {
+        return format!(
+            "stopped at {}, because a dry run doesn't make that call. What comes after it is untested.",
             short(&call_name(call))
-        )
-    } else if let Some(admission) = run["admission"].as_str() {
+        );
+    }
+    let mut text = if let Some(admission) = run["admission"].as_str() {
         format!("not admitted: {}", short(admission))
     } else {
         let mut text = field(run, "state").to_owned();
@@ -121,7 +117,7 @@ fn outcome(run: &Value) -> String {
         text
     };
     if run["partial"] == true {
-        text.push_str("; partial");
+        text.push_str("; what comes after a call that wasn't executed is untested");
     }
     text.push('.');
     text
@@ -156,34 +152,46 @@ fn dry_run(report: &Value) -> Vec<String> {
     }
     let runs = items(&report["runs"]);
     let window = &report["window"];
+    let tried = |which: String| {
+        let count = runs.len();
+        format!(
+            "{count} run{}{which} {} tried.",
+            plural(count as u64),
+            if count == 1 { "was" } else { "were" }
+        )
+    };
     let description = match window["kind"].as_str() {
         Some("schedule") => {
             let replayed = window["replayed"].as_u64().unwrap_or(runs.len() as u64);
             let due = window["due_times_in_window"].as_u64().unwrap_or(replayed);
             let lower_bound = window["due_times_is_lower_bound"] == true;
-            let mut description = format!(
-                "{replayed} of {}{due} scheduled runs {} replayed. Replay {}capped.",
-                if lower_bound { "at least " } else { "" },
-                span(window),
-                if window["capped"] == true { "" } else { "not " }
-            );
-            if lower_bound {
-                description.push_str(" Schedule scan capped; the due count is a lower bound.");
+            if due == 0 && !lower_bound {
+                format!("no run was due {}.", span(window))
+            } else {
+                format!(
+                    "{replayed} of {}{due} runs due {} {} tried{}.",
+                    if lower_bound { "at least " } else { "the " },
+                    span(window),
+                    if replayed == 1 { "was" } else { "were" },
+                    if window["capped"] == true {
+                        ", because one dry run tries only a few"
+                    } else {
+                        ""
+                    }
+                )
             }
-            description
         }
-        Some("events") => "event window; no events were replayed because event replay needs the event plane. No replay window was covered.".into(),
-        Some("synthetic") => format!("no replay window; {} sample-trigger run{} replayed.", runs.len(), plural(runs.len() as u64)),
-        Some("at") => format!("one-time schedule at {}; {} run{} replayed.", field(window, "at"), runs.len(), plural(runs.len() as u64)),
-        _ => format!("no replay window; {} run{} replayed.", runs.len(), plural(runs.len() as u64)),
+        Some("events") => "it starts on events, so there was no run to try. The action dry_run with a sample trigger tries one.".into(),
+        Some("synthetic") => tried(" with the sample trigger".into()),
+        Some("at") => tried(format!(" for its one time, {},", field(window, "at"))),
+        _ => tried(String::new()),
     };
-    let mut lines = vec![format!(
-        "Dry run ({} mode): {description}",
-        field(report, "mode")
-    )];
-    if report["partial"] == true {
-        lines.push("Partial: captured results may leave later behavior untested.".into());
-    }
+    let mode = match field(report, "mode") {
+        "capture" => "nothing was called or sent".to_owned(),
+        "live" => "only reading calls were made".to_owned(),
+        mode => format!("{mode} mode"),
+    };
+    let mut lines = vec![format!("Dry run, {mode}: {description}")];
     // Run IDs, trigger times and call arguments differ between equivalent outcomes.
     let mut groups: Vec<(String, usize)> = Vec::new();
     for run in runs {
@@ -383,7 +391,7 @@ pub(super) fn summary(action: &str, result: &Value, list_text: &FlowListText) ->
                 // note stands instead of the usual word on its approval.
                 _ if result["state"] == "approved" && note.is_some() => String::new(),
                 _ if result["waiting_on"] == "keys" => {
-                    "Approved by the operator; waiting for the vault to confirm its keys.".into()
+                    "Approved; waiting for the vault to confirm its keys.".into()
                 }
                 _ if result["reason"] == "keys_ended" => {
                     "Declined: the vault did not grant every requested key.".into()
@@ -392,7 +400,7 @@ pub(super) fn summary(action: &str, result: &Value, list_text: &FlowListText) ->
                     "Declined: the deadline passed before the vault confirmed every requested key."
                         .into()
                 }
-                Some(card) => format!("The approval card is on the operator's phone ({card})."),
+                Some(card) => format!("The approval card is waiting in Alfonso ({card})."),
                 None if result["approval"]["kind"] == "policy" => {
                     "Approved by install policy; no approval card is needed.".into()
                 }
