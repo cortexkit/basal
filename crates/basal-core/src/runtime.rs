@@ -1071,15 +1071,9 @@ impl Runtime {
         // `net.fetch` it depends on the method in the arguments. Arguments
         // over the cap are refused before dispatch, so they are not parsed.
         let class = args.and_then(|parsed| basal_host::builtins::class(kind, parsed));
-        match class.unwrap_or_else(|| self.shared.host.classify(kind)) {
-            basal_host::CallClass::Query => StoredClass::Query,
-            basal_host::CallClass::Mutation {
-                honours_idempotency_keys: true,
-            } => StoredClass::KeyedMutation,
-            basal_host::CallClass::Mutation {
-                honours_idempotency_keys: false,
-            } => StoredClass::Mutation,
-        }
+        class
+            .unwrap_or_else(|| self.shared.host.classify(kind))
+            .into()
     }
 
     // ---- Operations --------------------------------------------------------

@@ -83,6 +83,21 @@ pub enum StoredClass {
     KeyedMutation,
 }
 
+impl From<basal_host::CallClass> for StoredClass {
+    fn from(class: basal_host::CallClass) -> Self {
+        use basal_host::CallClass;
+        match class {
+            CallClass::Query => Self::Query,
+            CallClass::Mutation {
+                honours_idempotency_keys: true,
+            } => Self::KeyedMutation,
+            CallClass::Mutation {
+                honours_idempotency_keys: false,
+            } => Self::Mutation,
+        }
+    }
+}
+
 impl StoredClass {
     pub fn as_str(self) -> &'static str {
         match self {

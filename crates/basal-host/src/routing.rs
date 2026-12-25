@@ -325,18 +325,16 @@ impl Host for ModuleOpsHost {
         self.transport.retain_flow_routes(flow_id, live);
     }
     fn classify(&self, kind: &CallKind) -> CallClass {
-        if let CallKind::Op { module, op } | CallKind::OpFor { module, op } = kind
-            && let Some(decl) = self
-                .catalog
-                .resolve_flow_call(module, op)
-                .ok()
-                .and_then(|(decl, _)| decl)
-        {
-            return self.declared_class(module, op, &decl);
-        }
-        CallClass::Mutation {
+        self.known_class(kind).unwrap_or(CallClass::Mutation {
             honours_idempotency_keys: false,
-        }
+        })
+    }
+    fn known_class(&self, kind: &CallKind) -> Option<CallClass> {
+        let (CallKind::Op { module, op } | CallKind::OpFor { module, op }) = kind else {
+            return None;
+        };
+        let (decl, _) = self.catalog.resolve_flow_call(module, op).ok()?;
+        Some(self.declared_class(module, op, &decl?))
     }
     fn dispatch(&self, request: &CallRequest) -> Result<Dispatched, TransportError> {
         self.dispatch_checked(request, None, &request.route_key())
@@ -479,6 +477,10 @@ impl Host for RoutingHost {
     fn classify(&self, kind: &CallKind) -> CallClass {
         self.target(kind)
             .map_or(CallClass::Query, |host| host.classify(kind))
+    }
+    fn known_class(&self, kind: &CallKind) -> Option<CallClass> {
+        self.target(kind)
+            .map_or(Some(CallClass::Query), |host| host.known_class(kind))
     }
     fn dispatch(&self, request: &CallRequest) -> Result<Dispatched, TransportError> {
         match self.target(&request.kind) {

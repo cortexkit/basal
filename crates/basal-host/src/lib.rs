@@ -606,6 +606,14 @@ pub trait Host: Send + Sync {
     /// idempotency keys.
     fn classify(&self, kind: &CallKind) -> CallClass;
 
+    /// [`Self::classify`] without its guess: `None` when nothing says at the
+    /// moment what the call does, because the daemon's catalog can't be read.
+    /// A call is only sent under a class that is known. Recorded as a mutation
+    /// by a guess, a read whose reply is lost would need a person's decision.
+    fn known_class(&self, kind: &CallKind) -> Option<CallClass> {
+        Some(self.classify(kind))
+    }
+
     /// Sends one call. May block until the host answers; the runtime calls it
     /// off the activation's thread.
     fn dispatch(&self, request: &CallRequest) -> Result<Dispatched, TransportError>;

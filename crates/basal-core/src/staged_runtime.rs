@@ -612,7 +612,28 @@ impl run_driver::Services for Services {
         let class = if prepared.classify_cost {
             StoredClass::Mutation
         } else {
-            rt.class_of(&effective_call.kind, prepared.args.as_ref())
+            match &effective_call.kind {
+                CallKind::Op { module, op } | CallKind::OpFor { module, op } => {
+                    if let Some(class) = rt.shared.host.known_class(&effective_call.kind) {
+                        class.into()
+                    } else {
+                        // The operation was found when the call was authorized,
+                        // but the catalog can't be read any more, as when the
+                        // daemon is stopping. The class recorded here decides
+                        // whether a lost reply can be asked for again, so wait
+                        // for the catalog instead of guessing.
+                        prepared.deferred.get_or_insert_with(|| {
+                            basal_host::flow_refusal::FlowRefusal::new(
+                                basal_host::flow_refusal::RefusalReason::CatalogUnavailable,
+                                module,
+                                op,
+                            )
+                        });
+                        rt.class_of(&effective_call.kind, None)
+                    }
+                }
+                kind => rt.class_of(kind, prepared.args.as_ref()),
+            }
         };
         if class != StoredClass::Sync
             && rt

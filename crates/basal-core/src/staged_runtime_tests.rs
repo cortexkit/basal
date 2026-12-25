@@ -37,6 +37,8 @@ struct TestHost {
     revokes: std::sync::atomic::AtomicUsize,
     accept: AtomicBool,
     class_override: Mutex<Option<CallClass>>,
+    /// Whether nothing says any more what an operation does.
+    class_unknown: AtomicBool,
     readiness: Mutex<Option<basal_host::flow_refusal::FlowRefusal>>,
 }
 impl Host for TestHost {
@@ -73,6 +75,9 @@ impl Host for TestHost {
             },
             _ => CallClass::Query,
         }
+    }
+    fn known_class(&self, kind: &CallKind) -> Option<CallClass> {
+        (!self.class_unknown.load(Ordering::SeqCst)).then(|| self.classify(kind))
     }
     fn dispatch(&self, request: &CallRequest) -> std::result::Result<Dispatched, TransportError> {
         self.sent.lock().unwrap().push(request.clone());
@@ -1112,6 +1117,61 @@ fn catalog_readiness_missing_provider_defers_then_succeeds() {
     assert_eq!(f.host.sent.lock().unwrap().len(), 1);
     assert_eq!(catalog_dispatches(&f), 1);
     assert_eq!(f.rt.flow_health().unwrap()[0].consecutive_failures, 0);
+}
+
+/// The daemon can stop between the check of a call and the look at what its
+/// operation does. A read recorded as a mutation then, and cut off, would hold
+/// the flow until a person decides about it.
+#[test]
+fn a_call_waits_when_the_catalog_goes_away_after_its_check() {
+    let f = Fixture::new(true);
+    f.install("catalog-readiness", 1, json!({}));
+    let id = f.admit("catalog-readiness", "first");
+    f.host.class_unknown.store(true, Ordering::SeqCst);
+    // What a guess would record.
+    *f.host.class_override.lock().unwrap() = Some(CallClass::Mutation {
+        honours_idempotency_keys: false,
+    });
+    let mut worker = ScriptedWorker::new(vec![
+        op(0, "query", json!({})),
+        WorkerMessage::Blocked { awaiting: vec![0] },
+        suspended(vec![0]),
+    ]);
+    assert_eq!(
+        f.rt.activate(&id, &mut worker).unwrap(),
+        ActivationEnd::Suspended { awaited: vec![0] }
+    );
+    let state = f.rt.staged_snapshot(&id).unwrap();
+    let call = &state.calls[&0];
+    assert!(call.intent.is_none(), "nothing may be sent under a guess");
+    let deferred = call.deferred.as_ref().unwrap();
+    assert!(deferred.proven_unsent);
+    let cause: basal_host::flow_refusal::FlowRefusal =
+        serde_json::from_str(&deferred.cause).unwrap();
+    assert_eq!(cause.reason.as_str(), "catalog_unavailable");
+    assert!(f.host.sent.lock().unwrap().is_empty());
+
+    f.host.class_unknown.store(false, Ordering::SeqCst);
+    *f.host.class_override.lock().unwrap() = None;
+    f.clock.advance(11);
+    let mut worker = ScriptedWorker::new(vec![
+        WorkerMessage::Blocked { awaiting: vec![0] },
+        WorkerMessage::Finished {
+            activation_id: 0,
+            result: basal_proto::ActivationResult::Failed(basal_proto::Failure::Script {
+                message: "keeps the call's record".into(),
+            }),
+        },
+    ]);
+    f.rt.activate(&id, &mut worker).unwrap();
+    f.rt.quiesce();
+    assert_eq!(f.host.sent.lock().unwrap().len(), 1);
+    let call =
+        f.rt.store()
+            .read(|c| sql::call(c, &id, 0))
+            .unwrap()
+            .unwrap();
+    assert_eq!(call.class, crate::model::StoredClass::Query);
 }
 
 #[test]

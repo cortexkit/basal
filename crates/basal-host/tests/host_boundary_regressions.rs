@@ -73,9 +73,26 @@ fn transient_classification_failure_does_not_finalize_a_query() {
     let host = ModuleOpsHost::new(wire.clone(), Arc::new(SubcCatalog::new(wire)));
     let request = request("mock", "echo");
     let class = host.classify(&request.kind);
+    assert_ne!(
+        class,
+        basal_host::CallClass::Query,
+        "a guess is the strict one"
+    );
     assert!(
         matches!(host.dispatch_classified(&request, class), Ok(basal_host::Dispatched::Completed(outcome)) if outcome.settlement == basal_proto::Settlement::Fulfilled)
     );
+}
+#[test]
+fn the_class_of_an_operation_is_known_only_with_a_readable_catalog() {
+    let wire = Arc::new(Wire::default());
+    wire.catalogs.lock().unwrap().extend([
+        Err(WireError::Unknown("offline".into())),
+        Ok(catalog("mock", "echo")),
+    ]);
+    let host = ModuleOpsHost::new(wire.clone(), Arc::new(SubcCatalog::new(wire)));
+    let kind = request("mock", "echo").kind;
+    assert_eq!(host.known_class(&kind), None);
+    assert_eq!(host.known_class(&kind), Some(basal_host::CallClass::Query));
 }
 #[test]
 fn catalog_unavailability_does_not_become_a_final_core_scope_refusal() {
