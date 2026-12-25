@@ -17,7 +17,7 @@ On macOS, both programs use Developer ID signing with the hardened runtime and n
 - **Plain** (`false`): `ck-basal`, with the signing identifier `ck-basal`, and `THIRD-PARTY-NOTICES.md`.
 - **App** (`true`): only `CortexKit.app`, so that macOS shows the name CortexKit and a reason in its permission windows. The program is `CortexKit.app/Contents/MacOS/ck-basal`, the notices are in `CortexKit.app/Contents/Resources/`, and Apple's notarization ticket is in the app. The signing identifier is `io.cortexkit.projects`. The signature covers the whole app, so the program runs only from inside it: copy the app, never the program alone. The [shared app step](https://github.com/cortexkit/commons/tree/master/.github/actions/macos-module-app) makes the app and checks the finished ZIP.
 
-A release with the app needs a `BASAL_REQUIRES_CORE` that names a core version that can install apps. A manual run can try the app earlier, without publishing:
+A release with the app needs a `BASAL_REQUIRES_CORE` that names a core version that can install apps: 0.25.36 or newer, for all systems. A manual run can try the app earlier, without publishing:
 
 ```sh
 gh workflow run release.yml --repo cortexkit/basal --ref <branch> -f macos_app=true
