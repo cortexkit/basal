@@ -8,7 +8,9 @@ use cortexkit_role_tool_provider::late_results::{
 };
 use cortexkit_role_tool_provider::scope::ScopeIdentity;
 
-pub(super) use basal_host::tool_reply::{Decoded, Reply, classify, decode};
+#[cfg(test)]
+pub(super) use basal_host::tool_reply::classify;
+pub(super) use basal_host::tool_reply::{Decoded, Reply, decode};
 
 #[path = "custody.rs"]
 mod custody;
@@ -146,16 +148,26 @@ pub(super) fn map_entry(
     })
 }
 
-/// Withdrawal is cleanup after a run stops, so it has a short independent
-/// deadline. Retrying these custody operations never resends the tool action.
+/// What a provider says about a held call that is taken back.
+pub(super) enum Withdrawal {
+    /// The call never ran and never will.
+    NotRun,
+    /// The call had already ended with this answer.
+    Completed(Value),
+    /// Nobody can say whether the call ran.
+    Unknown(&'static str),
+}
+
+/// Takes back a held call. The answer has a short deadline of its own, because
+/// the run is ending or its program waits for it. Retrying these custody
+/// operations never resends the tool action.
 pub(super) fn withdraw(
     transport: &dyn Transport,
     route: &str,
     module: &str,
     request: cortexkit_role_tool_provider::withdraw::WithdrawArguments,
     mut options: basal_host::transport::RunToolOptions,
-    format: Option<&cortexkit_role_tool_provider::result::ResultFormat>,
-) -> Mapped {
+) -> Withdrawal {
     use cortexkit_role_tool_provider::withdraw::{CompletedResult, WithdrawAnswer};
     let until = Instant::now() + Duration::from_secs(2);
     let mut backoff = Duration::from_millis(25);
@@ -173,41 +185,16 @@ pub(super) fn withdraw(
                 thread::sleep(backoff);
                 backoff = (backoff * 2).min(Duration::from_millis(200));
             }
-            Ok(value) => match WithdrawAnswer::decode(&value) {
-                Ok(WithdrawAnswer::Completed {
-                    result: CompletedResult::Retained(result),
-                }) => {
-                    return match classify(result, format) {
-                        Reply::Final(result) => map_answer(result),
-                        Reply::Held { .. } => Mapped::rejected(
-                            Outcome::OutcomeUnknown,
-                            "no_outcome",
-                            "completed withdrawal retained an interim reply",
-                        ),
-                    };
-                }
-                Ok(answer) if answer.guarantees_not_run() => {
-                    return Mapped::rejected(
-                        Outcome::Withdrawn,
-                        "withdrawn",
-                        "provider confirmed the action never started",
-                    );
-                }
-                _ => {
-                    return Mapped::rejected(
-                        Outcome::OutcomeUnknown,
-                        "no_outcome",
-                        "provider could not prove the action's outcome",
-                    );
-                }
-            },
-            Err(_) => {
-                return Mapped::rejected(
-                    Outcome::OutcomeUnknown,
-                    "no_outcome",
-                    "withdrawal outcome is unknown",
-                );
+            Ok(value) => {
+                return match WithdrawAnswer::decode(&value) {
+                    Ok(WithdrawAnswer::Completed {
+                        result: CompletedResult::Retained(result),
+                    }) => Withdrawal::Completed(result),
+                    Ok(answer) if answer.guarantees_not_run() => Withdrawal::NotRun,
+                    _ => Withdrawal::Unknown("provider could not prove the action's outcome"),
+                };
             }
+            Err(_) => return Withdrawal::Unknown("withdrawal outcome is unknown"),
         }
     }
 }
