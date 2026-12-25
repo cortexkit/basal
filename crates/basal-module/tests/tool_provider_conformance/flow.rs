@@ -1258,7 +1258,7 @@ async fn instantiate_without_version_refuses_when_no_local_approval_exists() {
     assert!(
         missing
             .message
-            .contains("comes with the package @cortexkit/flow-watch-file"),
+            .contains("it's the package @cortexkit/flow-watch-file,"),
         "{}",
         missing.message
     );
