@@ -1,0 +1,20 @@
+# Catalog flow replies v1.2
+
+`check-reply.json` supersedes v1.1's `check-reply.json` for the current renderer
+only. The v1 and v1.1 captures remain unchanged. Like
+[v1.1](../catalog-flows-v1.1/), this capture records the real
+`catalog_consumer.check` and `catalog_consumer.prefetch` handlers for a flow
+update that adds `net.fetch` access to `example.com` and changes `state_epoch`,
+including the structured web-grant comparison row and the compact `flows`
+entries.
+
+Compared with v1.1, only one line of `card_section` changes: the reset line
+`Upgrade warning: Upgrading clears stored values for every instance whose epoch
+differs.` is now `Before you update: This update clears what copies of the old
+version have stored.`
+
+`SHA256SUMS` covers `check-reply.json`, which is pretty-printed JSON with a final
+newline. The normal `catalog_consumer_records_real_handler_replies_and_generation_read`
+test compares the current handlers with this file and verifies both this checksum
+and the superseded v1 capture's checksum. The other samples in `catalog-flows-v1`
+are unchanged and stay checked there.

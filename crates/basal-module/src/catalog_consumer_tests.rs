@@ -2786,7 +2786,7 @@ fn vector_checksum(directory: &str, name: &str) {
 
 fn vector(name: &str, value: &Value) {
     let directory = if name == "check-reply.json" {
-        "catalog-flows-v1.1"
+        "catalog-flows-v1.2"
     } else {
         "catalog-flows-v1"
     };
