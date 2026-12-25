@@ -21,6 +21,9 @@ mod schedules;
 #[path = "catalog_key_wait_tests.rs"]
 mod key_wait;
 
+#[path = "catalog_retirement_tests.rs"]
+mod retirement;
+
 #[path = "../tests/support/entry_statement_filing.rs"]
 mod entry_statement_filing;
 use entry_statement_filing::FilingSample;
@@ -2895,15 +2898,7 @@ fn catalog_copy_decision_fence_blocks_collision_retirement_and_supersession() {
             f.consent
                 .decide(card, basal_host::consent::CardDecision::Approve, "operator")
         );
-        assert_eq!(
-            read_state(&f.module, card).0,
-            if reason == "retirement" {
-                "refused"
-            } else {
-                "stale"
-            },
-            "{reason}"
-        );
+        assert_eq!(read_state(&f.module, card).0, "stale", "{reason}");
         assert_eq!(count(&f.module, "catalog_use_calls"), 0, "{reason}");
         assert_eq!(count(&f.module, "flows"), i64::from(reason == "collision"));
         if reason == "collision" {

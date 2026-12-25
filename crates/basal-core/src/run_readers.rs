@@ -71,6 +71,8 @@ pub(crate) struct RunTimer {
     /// The run is being closed, perhaps waiting for a call to return. None of
     /// its timers matters any more.
     pub(crate) closing: bool,
+    /// Its calls that wait for a decision; see [`crate::undecided`].
+    pub(crate) unknown: Vec<crate::undecided::UnknownCall>,
 }
 
 impl RunTimer {
@@ -111,6 +113,7 @@ impl RunTimer {
             body_retry_at,
             close_failed,
             closing,
+            unknown: crate::undecided::unknown_calls(state),
         }
     }
 }

@@ -1048,10 +1048,21 @@ The run finish (or rate disable), episode latch and notice enqueue commit in
 one transaction. Episodes use a persistent, per-flow increasing integer;
 auto-disable gets its own episode without clearing an outstanding failing latch.
 
+A run in `needs_reconcile` ends when nobody decides about it. Once the card of
+one of its unknown calls has expired, or was answered with "Leave it unresolved",
+and a day has passed since that card was created, basal cancels the run with
+`error_kind` `undecided` and never sends the call again. An open card keeps the
+run waiting. The end is audited as `reconcile.undecided` by `basal`, and settles
+the run's other unknown calls and withdraws their cards. It is no failure for the
+streak. In the same transaction, basal enqueues `undecided`, once per ended run
+and with its own episode, without touching the failing latch. It does so only
+when prefrontal provides `flow-owner-notice-undecided/v1`; otherwise the run ends
+the same way, and the log says that its owner isn't told.
+
 The outbox publisher sends notices to prefrontal over the bus on
 `ck.<account>.event.basal.flow_owner_notice.v1`, without a reader token.
 The payload contains exactly `notice_id` (`<flow_id>:<episode>:<kind>`), `flow_id`,
-`owner`, `version`, `kind` (`failing|auto_disabled|recovered`), `consecutive_failures`,
+`owner`, `version`, `kind` (`failing|auto_disabled|recovered|undecided`), `consecutive_failures`,
 `error_kind`, `phase`, `failing_since_ms`, `run_id` and `at_ms`. `owner` names the
 flow's owner from basal's own record when the notice is enqueued: `{"kind":"agent","agent_id":"<id>"}`
 for an agent-owned flow, `{"kind":"operator"}` for an operator install, and
@@ -1064,8 +1075,10 @@ body. Times are Unix
 milliseconds. Error kinds contain only an error **code**, never failure
 detail text: it is truncated to 128 bytes and bytes outside `[a-z0-9_.:-]` become
 `_`. `phase` is `preamble` before script activation or `script` afterward; it is
-null for recovery and auto-disable. Recovery has null `error_kind` and zero
-failures, and retains the episode's first-failure time. Auto-disable uses the
+null for recovery, auto-disable and `undecided`. Recovery has null `error_kind` and zero
+failures, and retains the episode's first-failure time. `undecided` has zero
+failures, `error_kind` `undecided`, a null `failing_since_ms`, and the id and
+version of the ended run. Auto-disable uses the
 most recently admitted run's id and version, even when that run is not a counted
 failure; without any admitted run, basal warns and skips the notice instead of
 sending an invalid id. Exact JSON payload vectors live in
@@ -1600,6 +1613,15 @@ owner differs from the retired agent and its manifest no longer names that
 agent. For an operator-installed flow, removal of the retired target from all
 manifest agent fields is sufficient. Changing code while retaining the retired
 owner or target does not clear retirement.
+
+When Entorhinal confirms that an agent was retired or merged, basal also ends
+every copy and template instance the agent has from the Catalog, in the same
+transaction. Core sends no `flow.instance.remove` for them. Each flow is removed,
+its schedule and waiting events are dropped, its live runs end with `error_kind`
+`removed`, its open card is superseded, a vault grant is retired, and the
+package's use is cleared. `flow_copy_changed` reports `not_installed`. For an
+agent that is being moved or is archived, this waits until the move or archive is
+settled. Copies that an earlier version missed are ended after the next start.
 
 ## Moving an agent's flows (`agent-data/v1`)
 

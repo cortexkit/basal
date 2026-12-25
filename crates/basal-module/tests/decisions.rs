@@ -648,6 +648,247 @@ fn an_expiry_is_the_decline_whatever_choice_it_names() {
     );
 }
 
+const DAY: i64 = basal_host::core_consent::DECISION_EXPIRES_IN_MS as i64;
+
+impl Rig {
+    /// Lists prefrontal in the catalog, able to read a notice about a run that
+    /// ended without a decision.
+    fn list_undecided_notices(&self) {
+        self.fake.catalog.lock().unwrap()["modules"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"module_id":"prefrontal","capabilities":{"provides":["flow-owner-notice-undecided/v1"]},"roles":[],"control_ops":[]}));
+    }
+
+    fn set_clock(&self, ms: i64) {
+        self.m().rt.config().clock.set(ms);
+    }
+
+    fn settle(&self, run: &str, choice: Option<&str>) -> String {
+        let key = decisions::reconcile_key(FLOW, run, 0);
+        self.fake.answer_decision(&key, choice);
+        self.poll();
+        self.pass();
+        assert_eq!(self.state(run), RunState::NeedsReconcile);
+        key
+    }
+
+    /// Waits for the end of `run`, which a thread of its own commits.
+    fn ends(&self, run: &str) -> basal_core::Run {
+        basal_testkit::harness::wait_until(
+            std::time::Instant::now() + Duration::from_secs(20),
+            "the run's end",
+            || self.state(run) != RunState::NeedsReconcile,
+        )
+        .unwrap();
+        self.m().rt.run(run).unwrap()
+    }
+
+    fn rows(&self, sql: &str) -> Vec<String> {
+        self.m()
+            .rt
+            .store()
+            .read(|c| {
+                Ok(c.prepare(sql)?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap()
+    }
+
+    fn notices(&self) -> Vec<Value> {
+        self.rows("SELECT body FROM outbox WHERE kind='flow.owner_notice' ORDER BY seq")
+            .iter()
+            .map(|body| serde_json::from_str(body).unwrap())
+            .collect()
+    }
+}
+
+#[test]
+fn a_run_nobody_decides_about_ends_after_the_day_and_the_next_ones_start() {
+    for (choice, card_state) in [
+        (None, CardState::Expired),
+        (Some("leave"), CardState::Declined),
+    ] {
+        let rig = Rig::new("undecided-end", None);
+        rig.list_undecided_notices();
+        let run = rig.lost_post(POST);
+        let key = rig.settle(&run, choice);
+        let waiting = rig.admit("two").expect("admitted behind the first run");
+
+        // The engine sleeps until the next due schedule or the end of the day.
+        rig.set_clock(common::T0 + DAY - 1);
+        rig.pass();
+        assert_eq!(rig.state(&run), RunState::NeedsReconcile, "{choice:?}");
+        assert_eq!(rig.state(&waiting), RunState::Pending);
+        assert_eq!(
+            rig.m().rt.next_flow_wake_at(None).unwrap(),
+            Some(common::T0 + DAY),
+            "{choice:?}"
+        );
+
+        rig.set_clock(common::T0 + DAY);
+        rig.pass();
+        let ended = rig.ends(&run);
+        assert_eq!(ended.state, RunState::Cancelled);
+        assert_eq!(ended.error_kind.as_deref(), Some("undecided"));
+        assert_eq!(
+            ended.error_detail.as_deref(),
+            Some(
+                "Nobody decided within a day whether an interrupted change took effect, so this run ended. Its next run starts at the usual time."
+            )
+        );
+        rig.pass();
+        assert_eq!(rig.state(&waiting), RunState::Succeeded);
+        let scheduled =
+            "SELECT run_id FROM run_history WHERE trigger_kind='schedule' AND state='succeeded'";
+        assert!(!rig.rows(scheduled).is_empty(), "scheduled runs go on");
+
+        // Only the later runs called the module again.
+        let calls = rig.m().rt.fixture_calls(&run).unwrap();
+        assert_eq!((calls.len(), calls[0].attempts), (1, 1));
+        let finished = rig.rows("SELECT run_id FROM run_history WHERE state='succeeded'");
+        assert_eq!(rig.posts(), 1 + finished.len());
+
+        assert_eq!(rig.card(&key).state, card_state);
+        assert_eq!(
+            rig.fake.all_decision_cards().len(),
+            1,
+            "nobody is asked again"
+        );
+        assert!(
+            rig.rows("SELECT run_id FROM obligations WHERE state<>'settled'")
+                .is_empty()
+        );
+        assert_eq!(
+            rig.rows("SELECT actor FROM audit WHERE action='reconcile.undecided'"),
+            ["basal"]
+        );
+        let health = rig.m().rt.flow_health().unwrap();
+        let health = health.iter().find(|f| f.flow_id == FLOW).unwrap();
+        assert_eq!(health.consecutive_failures, 0);
+        assert!(health.needs_reconcile.is_empty());
+        assert_eq!(
+            rig.notices(),
+            [json!({
+                "notice_id": format!("{FLOW}:1:undecided"), "flow_id": FLOW,
+                "owner": {"kind":"operator"}, "version": 1, "kind": "undecided",
+                "consecutive_failures": 0, "error_kind": "undecided", "phase": null,
+                "failing_since_ms": null, "run_id": run, "at_ms": common::T0 + DAY,
+            })]
+        );
+    }
+}
+
+#[test]
+fn an_open_card_keeps_its_run_waiting_however_long_it_takes() {
+    let rig = Rig::new("undecided-open", None);
+    let run = rig.lost_post(POST);
+    rig.set_clock(common::T0 + 3 * DAY);
+    rig.pass();
+    assert_eq!(rig.state(&run), RunState::NeedsReconcile);
+    let key = decisions::reconcile_key(FLOW, &run, 0);
+    assert_eq!(rig.card(&key).state, CardState::Open);
+    // The day has long passed, so the expiry itself ends the run.
+    rig.fake.answer_decision(&key, None);
+    rig.poll();
+    rig.pass();
+    assert_eq!(rig.ends(&run).error_kind.as_deref(), Some("undecided"));
+    // Prefrontal can't read this notice yet.
+    assert!(rig.notices().is_empty());
+}
+
+#[test]
+fn an_undecided_run_ends_once_whenever_basal_restarts() {
+    // Between the settled card and the end, long after the day is over, a
+    // single pass ends the run.
+    let mut rig = Rig::new("undecided-restart", None);
+    rig.list_undecided_notices();
+    let run = rig.lost_post(POST);
+    rig.settle(&run, None);
+    rig.crash();
+    rig.config.runtime.clock.set(common::T0 + 5 * DAY);
+    rig.start(Arc::new(NoHooks));
+    assert_eq!(rig.state(&run), RunState::NeedsReconcile);
+    rig.m().engine.pass().unwrap();
+    assert_eq!(rig.ends(&run).error_kind.as_deref(), Some("undecided"));
+    assert_eq!(rig.notices().len(), 1);
+
+    // Between the recorded cancellation and the end, and right after the end.
+    for point in ["RunStoreBuilt#1", "RunStoreCommitted#1"] {
+        let mut rig = Rig::new("undecided-crash", None);
+        rig.list_undecided_notices();
+        let run = rig.lost_post(POST);
+        rig.settle(&run, None);
+        rig.crash();
+        let probe = Arc::new(Probe::crash_at(Point::parse(point).unwrap()));
+        rig.config.runtime.clock.set(common::T0 + DAY);
+        rig.start(probe.clone());
+        // The crash can already show in the pass that started the end.
+        let _ = rig.m().engine.pass();
+        for _ in 0..2_000 {
+            if probe.fired() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(probe.fired(), "{point}");
+        rig.crash();
+        rig.start(Arc::new(NoHooks));
+        rig.m().engine.pass().unwrap();
+        let ended = rig.ends(&run);
+        assert_eq!(ended.error_kind.as_deref(), Some("undecided"), "{point}");
+        rig.pass();
+        let notices = rig.notices();
+        assert_eq!(notices.len(), 1, "{point}: {notices:?}");
+        assert_eq!(notices[0]["run_id"], run);
+        assert_eq!(
+            rig.rows("SELECT action FROM audit WHERE action='reconcile.undecided'")
+                .len(),
+            1,
+            "{point}"
+        );
+        assert_eq!(rig.m().rt.fixture_calls(&run).unwrap()[0].attempts, 1);
+    }
+}
+
+#[test]
+fn an_undecided_run_settles_its_other_unknown_call_and_withdraws_its_card() {
+    let rig = Rig::new("undecided-two-calls", None);
+    rig.install(
+        "const r = await Promise.allSettled([ops.call('mock','post',{n:1}), \
+         ops.call('mock','post',{n:2})]); return r.map(x => x.status);",
+    );
+    *rig.fake.post_barrier.lock().unwrap() = Some(Arc::new(std::sync::Barrier::new(2)));
+    let lost = || Err(WireError::Unknown("lost".into()));
+    rig.fake.enqueue("post", vec![lost(), lost()]);
+    let run = rig.admit("two").unwrap();
+    rig.pass();
+    *rig.fake.post_barrier.lock().unwrap() = None;
+    assert_eq!(rig.fake.all_decision_cards().len(), 2);
+    let first = rig.settle(&run, None);
+    let second = decisions::reconcile_key(FLOW, &run, 1);
+    assert_eq!(rig.card(&second).state, CardState::Open);
+
+    rig.set_clock(common::T0 + DAY);
+    rig.pass();
+    assert_eq!(rig.ends(&run).error_kind.as_deref(), Some("undecided"));
+    assert_eq!(rig.card(&first).state, CardState::Expired);
+    rig.pass();
+    assert_eq!(rig.card(&second).state, CardState::Stale);
+    assert!(rig.m().rt.decision_withdrawals_on().unwrap().is_empty());
+    assert_eq!(
+        rig.fake.calls_to(wire::CONSENT, "consent.withdraw").len(),
+        1
+    );
+    assert!(rig.fake.decisions.lock().unwrap().open.is_empty());
+    assert_eq!(rig.fake.all_decision_cards().len(), 2);
+    assert!(
+        rig.rows("SELECT run_id FROM obligations WHERE state<>'settled'")
+            .is_empty()
+    );
+}
+
 #[test]
 fn a_duplicate_answer_changes_nothing() {
     for choice in ["not_applied", "leave"] {
@@ -1362,8 +1603,16 @@ fn the_phone_fixture_vectors_with_plain_language_use_the_same_engine_card_builde
     );
 }
 
+#[test]
+fn the_phone_fixture_vectors_with_a_reconcile_no_answer_use_the_same_engine_card_builders() {
+    check_phone_fixture_vectors(
+        "flow-decision-phone-v1.4",
+        &["card-presence/v1", "card-no-answer/v1"],
+    );
+}
+
 fn check_phone_fixture_vectors(directory: &str, card_capabilities: &[&str]) {
-    let pin_historical_text = directory != "flow-decision-phone-v1.3";
+    let pin_historical_text = directory != "flow-decision-phone-v1.4";
     use basal_host::flow_refusal::{FlowRefusal, RefusalReason};
     use sha2::{Digest, Sha256};
 
@@ -1549,19 +1798,25 @@ fn check_phone_fixture_vectors(directory: &str, card_capabilities: &[&str]) {
             request.get("require_presence").and_then(Value::as_bool),
             presence.then_some(true)
         );
-        let expected_no_answer = (no_answer && record.kind == DecisionKind::GrantLost).then(|| {
-            let text = card
-                .no_answer
-                .as_deref()
-                .expect("grant-loss no-answer text");
-            if !pin_historical_text {
-                assert_eq!(
-                    text,
-                    "If you don't answer, Automations keeps checking in the background and changes nothing."
-                );
-            }
-            json!(text)
-        });
+        if !pin_historical_text {
+            assert_eq!(
+                card.no_answer.as_deref(),
+                match record.kind {
+                    DecisionKind::GrantLost => Some(
+                        "If you don't answer, Automations keeps checking in the background and changes nothing."
+                    ),
+                    DecisionKind::Reconcile => Some(
+                        "If you don't answer within a day, this run ends and the automation goes on with its next one. The interrupted step isn't repeated."
+                    ),
+                    DecisionKind::Reenable => None,
+                }
+            );
+        }
+        let expected_no_answer = card
+            .no_answer
+            .as_deref()
+            .filter(|_| no_answer)
+            .map(|text| json!(text));
         assert_eq!(request.get("no_answer"), expected_no_answer.as_ref());
         assert_eq!(request["title"], card.title);
         let expected_title = match record.kind {

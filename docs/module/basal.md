@@ -110,7 +110,9 @@ Automations has no commands of its own. To check it, run `ck doctor` in a termin
 - **Send the call again,** only when you're sure that it didn't happen;
 - **Continue as applied,** when it did happen;
 - **Cancel the run,** to end this one run;
-- **Leave it unresolved,** to decide later. The run waits until then.
+- **Leave it unresolved,** if you don't want to decide. The run waits until the day is over, then it ends.
+
+If you don't answer within a day, the run ends, its Fonso gets a message, and the automation goes on with its next run; the interrupted step isn't repeated.
 
 **An automation doesn't react to GitHub.** Check that:
 

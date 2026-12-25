@@ -1,5 +1,6 @@
 //! When the engine should next wake, read without doing any of the work: the
-//! earliest schedule, run deadline, deferred-call retry, retention pass
+//! earliest schedule, run deadline, end of a run nobody decided about,
+//! deferred-call retry, retention pass
 //! (codemode runs' 24-hour pruning included), install-gate retry or pool
 //! timer, and whether any consent card is open.
 
@@ -44,13 +45,12 @@ impl Runtime {
     /// timer, on the runtime clock. Pending work is signalled separately:
     /// including it here would spin while all activation slots are occupied.
     pub fn next_flow_wake_at(&self, pool_next: Option<i64>) -> Result<Option<i64>> {
-        let timers = self.live_run_timers()?;
+        let runs = self.live_run_timers()?;
         // A failed close is retried by retention, not by that run's stale
         // timers. A close in progress wakes the engine when it is done; until
         // then its passed deadline would keep the engine from ever waiting.
         let timers = || {
-            timers
-                .iter()
+            runs.iter()
                 .map(|(_, _, timer)| timer)
                 .filter(|timer| !timer.close_failed && !timer.closing)
         };
@@ -64,7 +64,8 @@ impl Runtime {
             let expiry: Option<i64> = c.query_row("SELECT MIN(expires_at) FROM template_instances t JOIN flows f USING(flow_id) WHERE f.removed=0 AND t.expiry_notified=0", [], |r| r.get(0))?;
             let codemode = crate::codemode::retention::next_sweep_at(c)?;
             let moved = crate::agent_move::next_check_at(c)?;
-            Ok([schedule, deadline, retry, codemode, expiry, moved]
+            let undecided = crate::undecided::next_at(c, &runs)?;
+            Ok([schedule, deadline, retry, codemode, expiry, moved, undecided]
                 .into_iter()
                 .flatten()
                 .min())

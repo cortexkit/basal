@@ -812,3 +812,220 @@ fn startup_repair_ends_rows_older_closes_left_and_then_finds_nothing() {
     );
     assert_eq!(f.hosts.repair_closed_obligations().unwrap(), 0);
 }
+
+const DAY: i64 = basal_host::core_consent::DECISION_EXPIRES_IN_MS as i64;
+
+/// The run's call is unknown and its card, raised at 100, has expired.
+fn expired(f: &Fixture) {
+    unknown(f);
+    let card = f.hosts.decisions_due(100).unwrap().remove(0);
+    let (path, mut answer) = raised(f, &card, decisions::LEAVE);
+    answer.choice = None;
+    assert_eq!(
+        f.hosts.answer_decision(&path, &answer, 101).unwrap().0,
+        Answered::Now(CardState::Expired)
+    );
+    f.hosts
+        .configure_decisions(Arc::new(Effects), Arc::new(Effects))
+        .unwrap();
+}
+
+fn error_kind(f: &Fixture) -> Option<String> {
+    f.store
+        .read(|c| sql::history(c, &f.live.run_id))
+        .unwrap()
+        .and_then(|history| history.error_kind)
+}
+
+#[test]
+fn an_answer_and_the_undecided_end_have_one_winner() {
+    // Whichever comes first wins.
+    let f = Fixture::new();
+    expired(&f);
+    f.clock.set(100 + DAY - 1);
+    assert!(!f.hosts.end_undecided(&f.live.run_id, false).unwrap());
+    f.clock.set(100 + DAY);
+    let resolve = |f: &Fixture| {
+        f.hosts.resolve(
+            &f.live.run_id,
+            0,
+            Resolution::NotApplied,
+            "operator",
+            None,
+            100 + DAY,
+        )
+    };
+    assert_eq!(resolve(&f).unwrap(), RunState::Pending);
+    assert!(!f.hosts.end_undecided(&f.live.run_id, false).unwrap());
+    assert_eq!(f.state().calls[&0].resolutions.len(), 1);
+
+    let f = Fixture::new();
+    expired(&f);
+    f.clock.set(100 + DAY);
+    assert!(f.hosts.end_undecided(&f.live.run_id, false).unwrap());
+    assert!(resolve(&f).is_err());
+    assert_eq!(error_kind(&f).as_deref(), Some("undecided"));
+    assert_eq!(f.obligation().state, ObligationState::Settled);
+
+    for _ in 0..10 {
+        let f = Fixture::new();
+        expired(&f);
+        f.clock.set(100 + DAY);
+        let (answered, ended) = std::thread::scope(|scope| {
+            let answer = scope.spawn(|| resolve(&f).is_ok());
+            let end = scope.spawn(|| f.hosts.end_undecided(&f.live.run_id, false).unwrap());
+            (answer.join().unwrap(), end.join().unwrap())
+        });
+        assert_ne!(answered, ended, "exactly one of them applies");
+        assert_eq!(
+            error_kind(&f).as_deref(),
+            ended.then_some("undecided"),
+            "answered: {answered}"
+        );
+    }
+}
+
+#[test]
+fn a_recorded_undecided_end_waits_for_the_engine_but_an_operators_cancel_does_not() {
+    for (elicitation_id, undecided) in [("decision-id", true), ("", false)] {
+        let f = Fixture::new();
+        expired(&f);
+        f.clock.set(100 + DAY);
+        f.run()
+            .enter()
+            .unwrap()
+            .finish(|r| {
+                r.append(
+                    1,
+                    Body::Resolution(crate::run_records::Resolution {
+                        position: 0,
+                        attempts: 1,
+                        idempotency_key: None,
+                        choice: "cancel".into(),
+                        observed_outcome: None,
+                        usage: None,
+                        elicitation_id: elicitation_id.into(),
+                    }),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        // An operator's cancellation in progress ends the run itself.
+        assert!(undecided || !f.hosts.end_undecided(&f.live.run_id, false).unwrap());
+        let recovered = RecoveredHosts::recover(
+            f.store.clone(),
+            f.log.clone(),
+            f.log.clone(),
+            &f.log.recovered(),
+            budgets(),
+            Arc::new(NoHooks),
+            f.clock.clone(),
+        )
+        .unwrap();
+        recovered
+            .configure_decisions(Arc::new(Effects), Arc::new(Effects))
+            .unwrap();
+        assert_eq!(
+            recovered.registry().get(&f.live.run_id).is_some(),
+            undecided
+        );
+        if undecided {
+            assert!(recovered.end_undecided(&f.live.run_id, false).unwrap());
+        }
+        assert_eq!(error_kind(&f).as_deref(), undecided.then_some("undecided"));
+        let actions: Vec<(String, String)> = f
+            .store
+            .read(|c| {
+                Ok(c.prepare(
+                    "SELECT actor,action FROM audit WHERE action LIKE 'reconcile.%' ORDER BY seq",
+                )?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap();
+        let expected = if undecided {
+            ("basal", "reconcile.undecided")
+        } else {
+            ("operator", "reconcile.cancel")
+        };
+        assert_eq!(actions, [(expected.0.into(), expected.1.into())]);
+    }
+}
+
+#[test]
+fn a_new_attempt_gets_its_own_day() {
+    let f = Fixture::new();
+    unknown(&f);
+    f.hosts.decisions_due(100).unwrap();
+    // Reconciled without the card, so the open card is updated to ask about
+    // the next attempt.
+    f.hosts
+        .resolve(
+            &f.live.run_id,
+            0,
+            Resolution::NotApplied,
+            "operator",
+            None,
+            101,
+        )
+        .unwrap();
+    f.run()
+        .enter()
+        .unwrap()
+        .finish(|r| {
+            let mut intent = r.state().calls[&0].intent.clone().unwrap();
+            intent.attempts = 2;
+            r.append(1, Body::Intent(intent))?;
+            r.append(
+                1,
+                Body::Unknown {
+                    position: 0,
+                    reason: "basal_restarted".into(),
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let card = f.hosts.decisions_due(100 + DAY).unwrap().remove(0);
+    assert_eq!(card.instance, 2);
+    let (path, answer) = raised(&f, &card, decisions::LEAVE);
+    assert_eq!(
+        f.hosts
+            .answer_decision(&path, &answer, 101 + DAY)
+            .unwrap()
+            .0,
+        Answered::Now(CardState::Declined)
+    );
+    f.hosts
+        .configure_decisions(Arc::new(Effects), Arc::new(Effects))
+        .unwrap();
+    f.clock.set(99 + 2 * DAY);
+    assert!(!f.hosts.end_undecided(&f.live.run_id, false).unwrap());
+    f.clock.set(100 + 2 * DAY);
+    assert!(f.hosts.end_undecided(&f.live.run_id, false).unwrap());
+}
+
+#[test]
+fn a_card_accepted_after_its_run_ended_is_withdrawn() {
+    let f = Fixture::new();
+    unknown(&f);
+    let card = f.hosts.decisions_due(100).unwrap().remove(0);
+    let path = DecisionPath::Consent("consent-provider".into());
+    let withdrawn = f
+        .store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE decision_cards SET consent_path=?2 WHERE seq=?1",
+                params![card.seq, path.key()],
+            )?;
+            decisions::withdraw_run_cards(tx, &f.live.run_id, 101)?;
+            decisions::mark_raised(tx, card.seq, card.revision, "late-card")?;
+            Ok(tx.query_row(
+                "SELECT consent_path,elicitation_id FROM decision_withdrawals",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(withdrawn, (path.key(), "late-card".into()));
+}

@@ -1,11 +1,15 @@
-//! Fences identity-dependent writes and revokes versions of confirmed retired agents.
+//! Fences identity-dependent writes. When an agent's retirement is confirmed,
+//! revokes its versions and ends the flows it got from the Catalog.
 
 use std::collections::BTreeSet;
 
 use basal_host::identity_watch::AgentIdentity;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-use crate::{CoreError, InstallError, Result, Runtime, install};
+use crate::{
+    CoreError, InstallError, Result, Runtime, agent_move, catalog_templates, install,
+    packages::catalog_copies,
+};
 
 const MAX_RECONFIRMS: usize = 3;
 const REASON: &str = "agent_retired";
@@ -94,7 +98,7 @@ pub(crate) fn write<T, E: From<CoreError>>(
         Stale,
         Unknown,
         Retired(String),
-        Confirmed(String, Vec<(String, u32)>),
+        Confirmed(String, Ended),
         Done(T),
     }
     let mut work = Some(work);
@@ -114,14 +118,14 @@ pub(crate) fn write<T, E: From<CoreError>>(
                 return Ok(Attempt::Unknown);
             }
             if let Some((status, merged_into)) = &confirmation {
-                let (detail, revoked) = revoke_agent(
+                let (detail, ended) = revoke_agent(
                     tx,
                     agent,
                     status,
                     merged_into.as_deref(),
                     rt.config().clock.now_ms(),
                 )?;
-                return Ok(Attempt::Confirmed(detail, revoked));
+                return Ok(Attempt::Confirmed(detail, ended));
             }
             Ok(Attempt::Done(work
                 .take()
@@ -133,8 +137,8 @@ pub(crate) fn write<T, E: From<CoreError>>(
             Attempt::Done(result) => return Ok(result),
             Attempt::Unknown => return Err(refuse(Refusal::Unknown)),
             Attempt::Retired(detail) => return Err(refuse(Refusal::Retired(detail))),
-            Attempt::Confirmed(detail, revoked) => {
-                rt.withdraw_retired_routes(revoked);
+            Attempt::Confirmed(detail, ended) => {
+                rt.withdraw_retired_routes(ended)?;
                 return Err(refuse(Refusal::Retired(detail)));
             }
             Attempt::Stale if attempt == MAX_RECONFIRMS => break,
@@ -174,6 +178,7 @@ impl Runtime {
         self.store().read(|conn| {
             let mut stmt = conn.prepare(
                 "WITH candidates(agent_id) AS (SELECT author FROM installs UNION SELECT owner FROM flows WHERE package IS NOT NULL \
+                 UNION SELECT agent_id FROM catalog_copies WHERE intent='on' \
                  UNION SELECT agent_id FROM retired_agent_confirmations) \
                  SELECT c.agent_id,r.agent_id IS NOT NULL FROM candidates c LEFT JOIN retired_agent_confirmations r USING(agent_id) \
                  WHERE c.agent_id IS NOT NULL",
@@ -210,26 +215,77 @@ impl Runtime {
             AgentIdentity::Merged(target) if !target.is_empty() => ("merged", Some(target)),
             AgentIdentity::Merged(_) => return Ok(()),
         };
-        let (_, revoked) = self.store().write(|tx| {
+        // A confirmed agent is asked about again after every start. Usually
+        // everything it had has ended by then, and nothing needs to be written.
+        if self.store().read(|conn| settled(conn, agent, now))? {
+            return Ok(());
+        }
+        let (_, ended) = self.store().write(|tx| {
             // SQLite's update hook doesn't report this table.
             self.store().overview_changes().scope.mark();
             revoke_agent(tx, agent, status, merged_into.as_deref(), now)
         })?;
-        self.withdraw_retired_routes(revoked);
-        Ok(())
+        self.withdraw_retired_routes(ended)
     }
 
-    fn withdraw_retired_routes(&self, revoked: Vec<(String, u32)>) {
-        if revoked.is_empty() {
-            return;
+    fn withdraw_retired_routes(&self, ended: Ended) -> Result<()> {
+        if ended.versions.is_empty() && ended.flows.is_empty() {
+            return Ok(());
         }
+        // The engine ends the captured runs of the removed flows.
         self.shared.signal.bump();
-        for (flow, version) in revoked {
+        for (flow, version) in ended.versions {
             // Route operations are deliberately after commit. The version gate
             // sees the revocation even if a worker still has an admitted run.
             self.configure_flow_version(&flow, version, None);
         }
+        for flow in ended.flows {
+            self.release_unused_flow_routes_for(&flow)?;
+        }
+        Ok(())
     }
+}
+
+/// What a confirmed retirement ended in this transaction.
+struct Ended {
+    versions: Vec<(String, u32)>,
+    flows: Vec<String>,
+}
+
+/// Whether the agent is already confirmed and has nothing left to end.
+fn settled(conn: &Connection, agent: &str, now: i64) -> Result<bool> {
+    Ok(for_agent(conn, agent)?.is_some()
+        && live_versions(conn, agent)?.is_empty()
+        && (keeps_flows(conn, agent)?
+            || !(catalog_copies::has_open_copies(conn, agent)?
+                || catalog_templates::has_agent_instances(conn, agent, now)?)))
+}
+
+/// A move or an archive needs the agent's flow rows as they are. They are
+/// ended when that hold is settled, like the copies of an uninstalled package.
+fn keeps_flows(conn: &Connection, agent: &str) -> Result<bool> {
+    Ok(matches!(
+        agent_move::hold(conn, agent)?,
+        Some(agent_move::Hold::Frozen { .. } | agent_move::Hold::Archived { .. })
+    ))
+}
+
+/// Ends the copies and template instances that a retired agent has from the
+/// Catalog. Core sends no removal for them, and their runs would wait for ever
+/// for an access record. Returns the removed flows.
+pub(crate) fn end_catalog_flows(
+    tx: &Transaction<'_>,
+    agent: &str,
+    now: i64,
+) -> Result<Vec<String>> {
+    if keeps_flows(tx, agent)? {
+        return Ok(Vec::new());
+    }
+    // Copies come last: a copy doesn't clear the use of a package while an
+    // instance of the same package is live.
+    let mut flows = catalog_templates::end_agent_instances(tx, agent, now)?;
+    flows.extend(catalog_copies::end_agent_copies(tx, agent, now)?);
+    Ok(flows)
 }
 
 fn revoke_agent(
@@ -238,28 +294,12 @@ fn revoke_agent(
     status: &str,
     merged_into: Option<&str>,
     now: i64,
-) -> Result<(String, Vec<(String, u32)>)> {
+) -> Result<(String, Ended)> {
     tx.execute("INSERT INTO retired_agent_confirmations(agent_id,status,merged_into,confirmed_at_ms) VALUES(?1,?2,?3,?4) ON CONFLICT(agent_id) DO NOTHING", params![agent,status,merged_into,now])?;
     let retirement = for_agent(tx, agent)?.expect("confirmation inserted or already present");
     // Ownership is checked inside this transaction against the version author
     // or the current instance owner, never against the preceding fleet read.
-    let versions = tx.prepare(
-        "WITH busy(flow_id,version) AS (
-            SELECT flow_id,flow_version FROM live_runs
-            UNION SELECT h.flow_id,h.flow_version FROM run_history h JOIN obligations o USING(run_id) WHERE o.state<>'settled'
-         )
-         SELECT i.flow_id,i.version,COALESCE(f.approved_version=i.version,0)
-         FROM installs i JOIN flows f USING(flow_id)
-         WHERE i.author=?1 AND i.revoked_at IS NULL AND (i.state IN ('validated','approved') OR
-             (i.state='superseded' AND (i.flow_id,i.version) IN (SELECT flow_id,version FROM busy)))
-         UNION ALL
-         SELECT i.flow_id,i.version,COALESCE(f.approved_version=i.version,0)
-         FROM instance_install_ids i JOIN flows f USING(flow_id)
-         WHERE f.package IS NOT NULL AND f.owner=?1 AND (f.approved_version=i.version OR
-             (i.flow_id,i.version) IN (SELECT flow_id,version FROM busy))
-         ORDER BY 1,2",
-    )?.query_map([agent], |r| Ok((r.get::<_,String>(0)?,r.get::<_,u32>(1)?,r.get::<_,bool>(2)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let versions = live_versions(tx, agent)?;
     let mut revoked = Vec::new();
     for (flow, version, approved) in versions {
         if install::revoke(tx, &flow, version, REASON, now)? {
@@ -279,7 +319,37 @@ fn revoke_agent(
             revoked.push((flow, version));
         }
     }
-    Ok((retirement, revoked))
+    let flows = end_catalog_flows(tx, agent, now)?;
+    Ok((
+        retirement,
+        Ended {
+            versions: revoked,
+            flows,
+        },
+    ))
+}
+
+/// The agent's versions that can still run, and whether each is the approved
+/// one of its flow.
+fn live_versions(conn: &Connection, agent: &str) -> Result<Vec<(String, u32, bool)>> {
+    Ok(conn.prepare(
+        "WITH busy(flow_id,version) AS (
+            SELECT flow_id,flow_version FROM live_runs
+            UNION SELECT h.flow_id,h.flow_version FROM run_history h JOIN obligations o USING(run_id) WHERE o.state<>'settled'
+         )
+         SELECT i.flow_id,i.version,COALESCE(f.approved_version=i.version,0)
+         FROM installs i JOIN flows f USING(flow_id)
+         WHERE i.author=?1 AND i.revoked_at IS NULL AND (i.state IN ('validated','approved') OR
+             (i.state='superseded' AND (i.flow_id,i.version) IN (SELECT flow_id,version FROM busy)))
+         UNION ALL
+         SELECT i.flow_id,i.version,COALESCE(f.approved_version=i.version,0)
+         FROM instance_install_ids i JOIN flows f USING(flow_id)
+         WHERE f.package IS NOT NULL AND f.owner=?1 AND (f.approved_version=i.version OR
+             ((i.flow_id,i.version) IN (SELECT flow_id,version FROM busy) AND NOT EXISTS (
+                 SELECT 1 FROM instance_revocations r WHERE r.flow_id=i.flow_id AND r.version=i.version)))
+         ORDER BY 1,2",
+    )?.query_map([agent], |r| Ok((r.get::<_,String>(0)?,r.get::<_,u32>(1)?,r.get::<_,bool>(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 #[cfg(test)]

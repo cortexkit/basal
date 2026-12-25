@@ -262,6 +262,39 @@ pub(crate) fn auto_disabled_committed(tx: &Transaction, flow: &str, now: i64) ->
     )
 }
 
+/// Tells the owner that a run ended because nobody decided about it. Each such
+/// run is an episode of its own. It says nothing about whether the flow fails,
+/// so the failing latch stays as it is.
+pub(crate) fn undecided(tx: &Transaction, run_id: &str, now: i64) -> Result<()> {
+    let (flow, run) = tx.query_row(
+        "SELECT flow_id,flow_version,error_kind,script_started FROM run_history WHERE run_id=?1",
+        [run_id],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                Failure {
+                    run_id: run_id.into(),
+                    version: r.get(1)?,
+                    kind: r.get(2)?,
+                    started: r.get(3)?,
+                },
+            ))
+        },
+    )?;
+    let episode = next_episode(tx, &flow)?;
+    let owner = owner(tx, &flow)?;
+    let body = payload(
+        &flow,
+        episode,
+        crate::undecided::UNDECIDED,
+        &Streak::default(),
+        &run,
+        now,
+        owner,
+    );
+    enqueue(tx, &flow, body, now)
+}
+
 /// Query SQLite for the latest run without accessing a run actor.
 pub(crate) fn auto_disabled(tx: &Transaction, flow: &str, now: i64) -> Result<()> {
     let latest = tx.query_row(
@@ -335,7 +368,18 @@ mod tests {
                 let run = Failure {run_id: if kind == "recovered" { "run-4" } else { "run-3" }.into(),version:2,kind:code.map(str::to_owned),started};
                 let streak = Streak { count:if kind == "recovered" {0} else {3}, since:Some(1000),latest:None};
                 json!({"name":name,"request":payload("flow-example",1,kind,&streak,&run,3000,Some(owner.clone())).to_string()})
-            }).collect::<Vec<_>>();
+            });
+        let undecided = Failure {
+            run_id: "run-5".into(),
+            version: 2,
+            kind: Some("undecided".into()),
+            started: true,
+        };
+        let undecided = [("undecided", Some(owner.clone())), ("undecided-without-owner", None)]
+            .map(|(name, owner)| {
+                json!({"name":name,"request":payload("flow-example",2,"undecided",&Streak::default(),&undecided,86_403_000,owner).to_string()})
+            });
+        let cases = cases.chain(undecided).collect::<Vec<_>>();
         let generated = json!({"schema_version":1,"cases":cases});
         let committed: Value = serde_json::from_str(include_str!(
             "../../../test-vectors/owner-notice/vectors.json"
