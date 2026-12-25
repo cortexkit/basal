@@ -196,7 +196,13 @@ the verified body, since publisher headers can be wrong.
 
 ### What the approval card shows
 
-Core renders the card from the manifest bytes the code hash covers, as for every install card. For a template it shows, besides the usual grants: each parameter with its type, bounds and default, if any; for each placeholder, which grant or event-header filter it narrows (for example "fs.read: one path under ~/Work"); that a `url` parameter narrows to a host, not to that one URL; and `max_per_agent`, `max_live` and `max_lifetime`. One card covers one template version. Catalog reviews also show defaults next to the bounds.
+Core renders the card from the manifest bytes the code hash covers, as for every install card. For a template it shows, besides the usual grants:
+
+- A `Setting: <name>` row for each parameter, with its type, bounds and default, if any.
+- `Copies per Fonso`, `Copies on this computer` and `How long a copy lives` for `max_per_agent`, `max_live` and `max_lifetime`.
+- A `Set for each copy` row for each placeholder in `fs.read`, `fs.write`, `git.read` or `net.fetch[].host`. It says which one file or Git repository the copy may read or write, or which website it may load from. For a website, any page there may be loaded.
+
+Schedule settings (`interval`, `at`, `cron` and `tz`) get no `Set for each copy` row. The **Runs** row says that each Fonso sets them. One card covers one template version. Catalog reviews also show defaults next to the bounds.
 
 ### Wording for the apps
 
@@ -388,8 +394,8 @@ receipts/backlog, deduplication, journals and decision cards survive the reset.
 reset). Core-only `package.get` includes declared `state_epoch` and, if instances
 exist, `instance_state_epochs`, a map of retained instance flow id to recorded
 integer epoch (including ended and expired instances). Without instances the
-map is omitted. Core uses differing epochs to render "Upgrading clears this
-flow's stored values (every instance)" on the version's card.
+map is omitted. Core uses differing epochs to render "Before you update: This
+update clears what copies of the old version have stored." on the version's card.
 
 `flow.dry_run` always returns boolean `state_reset` alongside `summary`: true
 when any retained instance differs from the selected template version's epoch,

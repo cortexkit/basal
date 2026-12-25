@@ -580,7 +580,7 @@ fn compare_vectors<const N: usize>(directory: &str, vectors: [(&str, Value); N])
 
 fn check_template_vector(name: &str, request: Value) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-vectors/basal-flow-install-cards-v1.9");
+        .join("../../test-vectors/basal-flow-install-cards-v1.12");
     let write = std::env::var("BASAL_WRITE_VECTORS").as_deref() == Ok("1");
     let bytes = format!("{}\n", serde_json::to_string_pretty(&request).unwrap());
     write_or_check(&dir.join(name), bytes.as_bytes(), write);

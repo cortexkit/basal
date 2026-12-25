@@ -254,7 +254,7 @@ Bound violations, in evaluation order:
 | `bound_private_content_providers` | Private content providers. |
 | `bound_claims` | Claims. |
 | `bound_facts` | Facts. |
-| `bound_sink_room` | A Room sink. |
+| `bound_sink_room` | A room sink. |
 | `bound_sink_target` | A Digest recipient other than `$self`. |
 | `bound_break_through` | `break_through: true`. |
 | `bound_board_target` | A board entry other than `$self`. |
@@ -1114,7 +1114,8 @@ Core-only `package.get` returns the exact registered bytes plus integer
 recorded integer epoch. Removed, ended and expired instances are included because
 they can still own stored values. No instances means the map is omitted. Core
 compares its values with the declared epoch and renders
-"Upgrading clears this flow's stored values (every instance)" when they differ.
+"Before you update: This update clears what copies of the old version have
+stored." when they differ.
 See [packages](packages.md#package.get).
 
 The version's approval is approval of the reset, not a separate card. Only

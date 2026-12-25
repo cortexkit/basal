@@ -194,7 +194,7 @@ Ordinary manifest validation still applies. To qualify for persona approval:
 - There are no `net`, `fs.write`, `fs.read`, `git.read`, `private_content_providers`,
   `claims`, `destinations`, or `facts` grants. Empty grant objects and lists
   count as absent.
-- There is no Room sink and no `break_through: true`. Every Digest recipient
+- There is no room sink and no `break_through: true`. Every Digest recipient
   and every `board`, `status`, and `board_read` target is `$self`. A Wait sink
   has no recipient.
 - There is no `audience`, and `max_targets` stays at its default.
@@ -259,8 +259,8 @@ manifest integer from 1 to 2147483647, default 1, included in the hashed bytes.
 `instance_state_epochs` maps every retained instance flow id to the epoch its
 `kv` currently belongs to. It includes removed/ended/expired instances with
 retained state, and is omitted when there are no instances. Core compares this
-map to the declaration and renders "Upgrading clears this flow's stored values
-(every instance)" when they differ. Approving the version approves the reset;
+map to the declaration and renders "Before you update: This update clears what
+copies of the old version have stored." when they differ. Approving the version approves the reset;
 there is no separate reset card.
 
 Each instance resets independently at its first admitted run with a differing
