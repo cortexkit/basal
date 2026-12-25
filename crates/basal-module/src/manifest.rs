@@ -427,7 +427,8 @@ fn version_changed_event() -> EventDeclaration {
 
 fn copy_changed_event() -> EventDeclaration {
     let mut event = EventDeclaration::new(basal_core::bus_outbox::FLOW_COPY_CHANGED, 1);
-    event.summary = Some("A catalog flow copy's activation or approval state changed.".into());
+    event.summary =
+        Some("An automation from the Catalog is turned on, turned off or approved.".into());
     event.body_schema = Some(json!({
         "type":"object",
         "required":["flow_id","package","agent_id","state","seq"],

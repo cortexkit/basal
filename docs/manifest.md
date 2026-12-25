@@ -369,6 +369,9 @@ and only queries may retry.
 The **Runs** text on install cards and compact reviews uses the catalog's
 `summary` for each event's exact module, name and version. If that declaration
 has no summary, it shows the module and event names instead.
+A module therefore writes a `summary` that reads well after "When": a whole
+clause in the present tense, such as "A GitHub test job fails.", and not a name
+such as "The daily list".
 
 `match` has at most **8** keys. Keys are header names: **1–64 bytes** of
 `a-z`, `0-9`, or `_`, and must appear in that event version's catalog `headers`
