@@ -401,7 +401,7 @@ fn catalog_flow_view_extra_access_and_template_real_handler_samples() {
         reply.as_object_mut().unwrap().remove("needs"),
         Some(json!([{"provider":"github","package":"@example/flow-watch","version":"1.0.0"}]))
     );
-    flow_vector("extra-access.json", &reply);
+    flow_vector_for(LATEST_VECTOR_DIRECTORY, "extra-access.json", &reply);
 
     let fixture = Fixture::new();
     let mut template = manifest(1);

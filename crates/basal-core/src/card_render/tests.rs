@@ -1095,8 +1095,8 @@ fn missing_events_and_op_effects_come_from_the_daemon_catalog() {
             .as_str()
             .unwrap()
     };
-    assert!(row("Can read").contains("module-1"));
-    assert!(!row("Can read").contains("module-2"));
+    assert!(row("Can read").contains("module 1: "));
+    assert!(!row("Can read").contains("module 2"));
     assert_eq!(row("Can call"), "module 2: list");
 }
 

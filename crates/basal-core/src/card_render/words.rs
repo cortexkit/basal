@@ -50,14 +50,6 @@ pub(super) fn against(version: Option<i64>) -> String {
     }
 }
 
-fn module(name: &str) -> String {
-    if name == CHOSEN_MODULE {
-        "the chosen module".into()
-    } else {
-        name.to_owned()
-    }
-}
-
 /// `15m` → `every 15 minutes`, `1h` → `every hour`. An interval in any other
 /// form is shown as written.
 fn interval(raw: &str) -> String {
@@ -308,17 +300,13 @@ pub(super) fn runs(
     parts
 }
 
-pub(super) fn op(op: &Op) -> String {
-    format!("{} on {}", op.name, module(&op.module))
-}
-
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Keep the first sentence, with an ellipsis if it exceeds 200 characters.
 fn short_description(text: &str) -> String {
-    let text = one_line(text);
+    let text = one_line(&clean(text, false));
     let sentence_end = text.char_indices().find_map(|(at, c)| {
         let next = text[at + c.len_utf8()..].chars().next();
         matches!(c, '.' | '!' | '?')
@@ -344,7 +332,7 @@ fn display_name<'a>(catalog: &'a [Value], module: &str) -> Option<&'a str> {
 }
 
 pub(super) fn module_name(catalog: &[Value], module: &str) -> String {
-    display_name(catalog, module).unwrap_or(module).to_owned()
+    clean(display_name(catalog, module).unwrap_or(module), false)
 }
 
 fn readable_name(name: &str) -> String {
@@ -378,12 +366,41 @@ pub(super) fn operation_lines<'a>(
                 .filter(|text| !text.is_empty())
                 .unwrap_or_else(|| readable_name(&op.name));
             let name = display_name(catalog, module)
-                .map(str::to_owned)
+                .map(|name| clean(name, false))
                 .unwrap_or_else(|| readable_name(module));
             lines.insert(format!("{name}: {description}"));
         }
     }
     lines.into_iter().collect()
+}
+
+/// One operation in its provider's own words, for a reader that checks the text
+/// strictly: one clean line of at most `max` characters. `None` when the catalog
+/// has no description.
+pub(super) fn operation_text(
+    catalog: &[Value],
+    module: &str,
+    op: &str,
+    max: usize,
+) -> Option<String> {
+    let description = short_description(&operation_description(catalog, module, op)?);
+    if description.is_empty() {
+        return None;
+    }
+    // A plugin tool's own line already names the plugin.
+    let text = if dynamic_operation(catalog, module, op).is_some() {
+        description
+    } else {
+        format!("{}: {description}", module_name(catalog, module))
+    };
+    let text = one_line(&clean(&text, false));
+    if text.chars().count() <= max {
+        return Some(text);
+    }
+    let mut cut: String = text.chars().take(max - 1).collect();
+    cut.truncate(cut.trim_end().len());
+    cut.push('…');
+    Some(cut)
 }
 
 fn configured(value: &str) -> String {

@@ -14,6 +14,7 @@ fn sample_directory(name: &str) -> &'static str {
         PREVIOUS_DIRECTORY
     }
 }
+const GROWTH_TEXT_DIRECTORY: &str = "catalog-flow-growth-text-v1";
 const SCRIPT: &str = "return null;";
 const ROOTS_SAMPLE: &str = "roots.json";
 #[cfg(not(windows))]
@@ -365,6 +366,106 @@ fn spend_events_templates() {
             fixture.version(REMINDER, "2.0.0", event, SCRIPT),
         ],
     );
+}
+
+/// The provider's own words for new access go only to a caller that asks.
+#[test]
+fn new_operations_carry_their_providers_words_for_a_caller_that_reads_them() {
+    const PACKAGE: &str = "@example/repository-watch";
+    let description = format!(
+        "Read {} on Example Forge. Technical details follow.",
+        "issues, ".repeat(30)
+    );
+    let fixture = with_install_catalog(
+        Fixture::new(),
+        vec![json!({
+            "module_id":"example-forge", "display_name":"Example Forge",
+            "roles":[{"role":"management_surface","operations":[
+                {"name":"events_get","kind":"query","description":"Read one event."},
+                {"name":"issues.read","kind":"query",
+                 "description":"Read issues\u{202e} and comments\non Example Forge. Uses the module's grants."},
+                {"name":"long_read","kind":"query","description":description},
+                {"name":"plain_read","kind":"query"}
+            ]}]
+        })],
+    );
+    fixture.catalog.mock.set_flow_capable("example-forge", true);
+    for op in ["events_get", "issues.read", "long_read", "plain_read"] {
+        fixture.catalog.mock.set_op(
+            "example-forge",
+            op,
+            OpDecl {
+                kind: Some(OpKind::Query),
+                cause_echo: false,
+                shell_capable: false,
+            },
+        );
+    }
+    let watch = |version, ops: &[&str]| {
+        let ops: Vec<_> = ops
+            .iter()
+            .map(|op| json!({"module":"example-forge","op":op}))
+            .collect();
+        grants(
+            version,
+            "Repository watch",
+            "Watch one repository.",
+            json!({"ops":ops}),
+        )
+    };
+    install_versions(
+        &fixture,
+        vec![fixture.version(PACKAGE, "1.0.0", watch(1, &["events_get"]), SCRIPT)],
+    );
+    let packages = [fixture.version(
+        PACKAGE,
+        "2.0.0",
+        watch(2, &["events_get", "issues.read", "long_read", "plain_read"]),
+        SCRIPT,
+    )];
+    let check = |accepts: Option<Value>| {
+        let mut params = check_params(&packages);
+        params["review"] = json!("compact/v2");
+        if let Some(accepts) = accepts {
+            params["accepts"] = accepts;
+        }
+        fixture
+            .module
+            .handle(&caller(), "catalog_consumer.check", params)
+            .unwrap()
+    };
+    let growth = |reply: &Value| reply["card_facts"][PACKAGE]["update"]["growth"].clone();
+
+    let without = check(None);
+    assert_eq!(
+        growth(&without),
+        json!([
+            {"kind":"op_added","item":"example-forge.issues.read"},
+            {"kind":"op_added","item":"example-forge.long_read"},
+            {"kind":"op_added","item":"example-forge.plain_read"}
+        ])
+    );
+    assert_eq!(check(Some(json!(["something.else"]))), without);
+
+    let with = check(Some(json!(["something.else", "flow.growth_text"])));
+    let entries = growth(&with);
+    assert_eq!(
+        entries[0]["text"],
+        "Example Forge: Read issues and comments on Example Forge."
+    );
+    let long = entries[1]["text"].as_str().unwrap();
+    assert_eq!(long.chars().count(), 200, "{long}");
+    assert!(long.starts_with("Example Forge: Read issues, ") && long.ends_with('…'));
+    assert!(entries[2].get("text").is_none(), "{entries}");
+    // The comparison names an operation as the review's own list does.
+    let rows = with["flows"][0]["flow"]["update"]["rows"].to_string();
+    assert!(
+        rows.contains("Example Forge: Read issues"),
+        "the technical name is still shown: {rows}"
+    );
+    assert!(!rows.contains("issues.read on"), "{rows}");
+    flow_vector_for(GROWTH_TEXT_DIRECTORY, "without-text.json", &without);
+    flow_vector_for(GROWTH_TEXT_DIRECTORY, "with-text.json", &with);
 }
 
 #[test]

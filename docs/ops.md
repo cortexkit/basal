@@ -165,6 +165,16 @@ install review, and `card_facts` keyed by catalog package name. Each facts
 entry includes the `basal_id`, integer `version`, and `code_hash` of the
 exact script and manifest bytes, plus `update` facts when applicable.
 
+A caller that lists `"flow.growth_text"` in the request's `accepts` array also
+gets an optional `text` in `update.growth` entries of the kinds `op_added`,
+`op_mutate`, `op_model_spend` and `delegate_added`: the provider's name and the
+first sentence of its own description of that operation, for example "Service
+Connections: Read issues on GitHub." It has at most 200 characters, no control
+characters and none that change the writing direction. It is the provider's
+wording, so show the exact `item` beside it. It is absent when the provider
+describes nothing or each copy chooses the module. Unknown names in `accepts`
+are ignored.
+
 The reply also includes `flows`, an array of compact review views. Each entry
 has the catalog `name` and `version`, and a `flow` object describing its grants
 and behavior. An oversized compact view is omitted from `flows` without
