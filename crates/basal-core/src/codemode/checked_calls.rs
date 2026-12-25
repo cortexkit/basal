@@ -147,7 +147,17 @@ impl HookCaller for RunHooks {
                 WireError::TimedOut(_) => "timed_out",
                 WireError::Unreadable(_) => "unreadable",
                 WireError::Unknown(_) | WireError::ScopeCut(_) => "connection_lost",
-                WireError::Refused { .. } | WireError::RefusedDetails { .. } => "refused",
+                WireError::Refused { code, .. } | WireError::RefusedDetails { code, .. } => {
+                    // The daemon refuses the route itself in this way, too, and
+                    // then the code is all that says why no check can work.
+                    let code: String = code
+                        .chars()
+                        .take(64)
+                        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                        .collect();
+                    tracing::warn!(provider, code, "a check of tool calls was refused");
+                    "refused"
+                }
                 WireError::Typed(_) | WireError::NeverSent(_) | WireError::RouteRefused { .. } => {
                     "unreachable"
                 }
