@@ -368,7 +368,7 @@ def release_archives(directory):
 
 
 def check_archives(directory, beside=()):
-    """Check that a folder holds every ZIP with its checksum, `beside`, and nothing else."""
+    """Check that a folder holds every ZIP with its checksum, the files named in `beside`, and nothing else."""
     archives = release_archives(directory)
     files = {path.name for path in archives} | {f"{path.name}.sha256" for path in archives} | set(beside)
     actual = {path.name for path in directory.iterdir()}
