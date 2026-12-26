@@ -1223,10 +1223,7 @@ impl Activation {
             if matches!(retry.call.kind, basal_proto::CallKind::OpFor { .. }) {
                 // User arguments, target, approved version and key stay frozen.
                 // `replay` rechecks that core still includes the target in the
-                // flow's audience. The run's deadline moves when the computer
-                // sleeps. With the old one, the access record for this call
-                // would be refused as already ended.
-                let deadline = self.deadline()?;
+                // flow's audience. The send itself sets the run's deadline.
                 let mut envelope: serde_json::Value =
                     serde_json::from_str(retry.frozen_request.as_str())
                         .map_err(|e| CoreError::Corrupt(e.to_string()))?;
@@ -1234,9 +1231,6 @@ impl Activation {
                     .as_object_mut()
                     .ok_or_else(|| CoreError::Corrupt("target envelope is not an object".into()))?;
                 controls.insert("replay".into(), serde_json::Value::Bool(true));
-                if let Some(deadline) = deadline {
-                    controls.insert("expires_at_ms".into(), deadline.into());
-                }
                 retry.frozen_request = JsonText::new(envelope.to_string())
                     .map_err(|e| CoreError::Invalid(e.to_string()))?;
             }

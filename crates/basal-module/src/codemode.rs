@@ -312,8 +312,16 @@ impl Codemode {
                     }
                     stored(completed_invocation());
                 },
-            )
-            .map_err(storage)?;
+            );
+            let admission = match admission {
+                Ok(admission) => admission,
+                Err(error) => {
+                    if worker.is_some() {
+                        self.unfinished_start(&id);
+                    }
+                    return Err(storage(error));
+                }
+            };
             match admission {
                 Admission::Refused(refusal) => {
                     if let Some(capacity) = refusal.capacity {
@@ -357,7 +365,10 @@ impl Codemode {
                                 Some(worker) => self.supervisor.start_with(*run, *start, worker),
                                 None => self.supervisor.start(*run, *start),
                             }
-                            .map_err(storage)?;
+                            .map_err(|error| {
+                                self.unfinished_start(&id);
+                                storage(error)
+                            })?;
                         }
                         if let Some(tracked) = tracked {
                             tracked.hand_off();
@@ -434,6 +445,15 @@ impl Codemode {
     /// From here on, a request that is cut counts as cut by the restart.
     pub(crate) fn expect_restart(&self) {
         self.restart_expected.store(true, Ordering::Release);
+    }
+
+    /// Ends a program that has its row but, after a failure of the store, no
+    /// driver. Its caller may have been told already that it is running, and the
+    /// row would hold its slot until the next start.
+    fn unfinished_start(&self, id: &str) {
+        if let Err(error) = self.abandon(id) {
+            tracing::warn!(run_id = %id, code = %error.code, "a program that could not start keeps its slot until the next start");
+        }
     }
 
     /// Ends a program whose request was cut. The SDK reports a caller's cancel

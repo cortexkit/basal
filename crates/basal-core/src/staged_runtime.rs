@@ -859,7 +859,28 @@ impl run_driver::Services for Services {
     }
     fn dispatch(&self, live: &LiveRun, intent: &Intent) -> Result<Reply> {
         let rt = self.runtime()?;
-        let request = request(live, intent)?;
+        let mut request = request(live, intent)?;
+        if matches!(request.kind, CallKind::OpFor { .. }) {
+            // The computer may have slept since the call was prepared, and the
+            // run's deadline moves with that. An access record for the old one
+            // would be refused as ended.
+            let stored = rt
+                .staged_read(&live.run_id, |s| s.claim.as_ref().map(|c| c.deadline_at))
+                .flatten();
+            if let Some(stored) = stored {
+                let mut envelope: serde_json::Value = serde_json::from_str(request.args.as_str())
+                    .map_err(|e| CoreError::Corrupt(e.to_string()))?;
+                envelope
+                    .as_object_mut()
+                    .ok_or_else(|| CoreError::Corrupt("target envelope is not an object".into()))?
+                    .insert(
+                        "expires_at_ms".into(),
+                        rt.run_deadline(&live.run_id, stored).into(),
+                    );
+                request.args = JsonText::new(envelope.to_string())
+                    .map_err(|e| CoreError::Invalid(e.to_string()))?;
+            }
+        }
         let class = match intent.call.class {
             StoredClass::Query => CallClass::Query,
             class => CallClass::Mutation {
