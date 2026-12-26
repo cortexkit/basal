@@ -583,6 +583,8 @@ pub(crate) fn ask_again(
     // The row id tells the last attempt even if the clock was put back.
     // A superseded card has a successor or isn't wanted any more. Only a new
     // version that was installed during a hold leaves one without a successor.
+    // A refused first use is asked again only for another version, which may not
+    // have what it was refused for. Without a hold, `replace_first_use` does that.
     let copies = tx
         .prepare(
             "SELECT c.flow_id,c.package,c.agent_id,c.intent_seq,a.origin='update'
@@ -596,6 +598,7 @@ pub(crate) fn ask_again(
                AND c.detach_deferred IS NULL AND c.detach_generation IS NULL
                AND (a.state IN ('withdrawn','stale')
                     OR (a.state='superseded' AND ?1 IS NOT NULL)
+                    OR (a.state='refused' AND a.version<>i.version AND ?1 IS NOT NULL)
                     OR (a.state='expired' AND a.had_statements=1))
                AND CASE WHEN f.flow_id IS NULL THEN a.origin<>'update'
                    ELSE a.origin='update' AND a.version=i.version

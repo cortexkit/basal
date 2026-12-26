@@ -982,6 +982,36 @@ fn a_version_installed_during_a_hold_is_asked_for_when_the_hold_ends() {
     );
 }
 
+#[test]
+fn a_refused_first_use_is_asked_again_for_a_version_installed_during_a_hold() {
+    for (version, open) in [(None, 0), (Some(2), 1)] {
+        let f = runtime();
+        let rt = &f.rt;
+        roots(rt, 1, Some((1, 1, false)));
+        pending(rt, 1);
+        rt.store()
+            .write(|tx| {
+                tx.execute_batch(
+                    "UPDATE catalog_copy_cards SET state='refused',decided_at=1;
+                     UPDATE catalog_copies SET first_use_code='connect_ref_required';",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        cut(rt, CUT);
+        if let Some(version) = version {
+            roots(rt, 2, Some((version, 1, false)));
+        }
+        assert_eq!(count(rt, OPEN), 0);
+        end_hold(rt);
+        assert_eq!(count(rt, OPEN), open);
+        if open == 1 {
+            let target = "SELECT version FROM catalog_copy_cards WHERE state='pending'";
+            assert_eq!(count(rt, target), 2);
+        }
+    }
+}
+
 /// The person would otherwise see an approval that changes nothing.
 #[test]
 fn an_update_that_the_catalog_took_back_during_a_hold_is_withdrawn() {
