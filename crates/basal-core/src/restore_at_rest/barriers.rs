@@ -800,14 +800,14 @@ fn held_startup_refuses_admission_and_preserves_the_original_trigger_tombstone()
 }
 
 #[test]
-fn program_recovery_writes_no_end_but_finds_owed_scopes_on_the_prepared_copy() {
-    use crate::codemode::{store, supervisor::Supervisor};
+fn program_recovery_leaves_copied_runs_and_owed_scopes_untouched() {
+    use crate::codemode::{scope, store, supervisor::Supervisor};
 
     for transformed in [true, false] {
         let mut f = rich_fixture("program-probe");
         // Model a crash before either running program registered its scope.
-        // The previously ended program still has a scope that was never closed;
-        // startup must find it without trying to close it during this probe.
+        // The previously ended program still has an owed scope. Ordinary
+        // startup queues it, but a copy must leave it alone to expire.
         f.store()
             .write(|tx| {
                 tx.execute(
@@ -833,7 +833,28 @@ fn program_recovery_writes_no_end_but_finds_owed_scopes_on_the_prepared_copy() {
             crate::authorize::ShellDenylist(vec![]),
         )
         .unwrap();
-        assert_eq!(supervisor.owed_scopes_for_test(), ["prog-done"]);
+        let owed = supervisor.owed_scopes_for_test();
+        if transformed {
+            assert!(
+                owed.is_empty(),
+                "copied scopes must not be queued: {owed:?}"
+            );
+            supervisor.close_leftovers();
+            supervisor.shutdown().unwrap();
+            scope::close(&reopened, &NoIo::default(), "prog-done", NOW).unwrap();
+            let closed: bool = reopened
+                .read(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT closed FROM codemode_scopes WHERE run_id='prog-done'",
+                        [],
+                        |row| row.get(0),
+                    )?)
+                })
+                .unwrap();
+            assert!(!closed, "the copied scope was not closed");
+        } else {
+            assert_eq!(owed, ["prog-done"]);
+        }
         assert_eq!(
             reopened.read(store::running_runs).unwrap(),
             Vec::<String>::new()

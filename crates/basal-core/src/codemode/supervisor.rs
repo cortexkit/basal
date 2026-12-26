@@ -352,6 +352,7 @@ impl Supervisor {
         prelude_hash: PreludeHash,
         _denylist: ShellDenylist,
     ) -> Result<Self> {
+        store::check_restore_binding(&store)?;
         let supervisor = Self(Arc::new(Shared {
             store,
             transport,
@@ -469,8 +470,16 @@ impl Supervisor {
     /// Call it only for a run that has its row: that row holds one of the
     /// slots which keep the number of workers within the pool's limit.
     pub fn start_worker(&self, id: &str) -> StartingWorker {
-        self.reap();
         let mut starting = StartingWorker::not_asked();
+        if !matches!(
+            self.0
+                .store
+                .read(|conn| store::is_restored_program(conn, id)),
+            Ok(false)
+        ) {
+            return starting;
+        }
+        self.reap();
         let (events, _) = starting.events.as_ref().expect("a new channel");
         let mut drivers = self.0.drivers.lock().unwrap();
         // The thread is registered like a driver's, because shutdown must wait
@@ -498,6 +507,13 @@ impl Supervisor {
         start: Start,
         mut starting: StartingWorker,
     ) -> Result<()> {
+        if self
+            .0
+            .store
+            .read(|conn| store::is_restored_program(conn, &run.run_id))?
+        {
+            return Err(CoreError::Invalid("cannot start a restored program".into()));
+        }
         self.reap();
         let mut drivers = self.0.drivers.lock().unwrap();
         if drivers.stopped {
@@ -662,6 +678,7 @@ impl Supervisor {
 
     pub fn result_for(store: &Store, clock: &Clock, id: &str) -> Result<Option<Value>> {
         store.read(|conn| {
+            if store::is_restored_program(conn, id)? { return Ok(None); }
             let Lookup::Found(run) = store::lookup(conn, id)? else { return Ok(None) };
             let calls = store::calls(conn, id)?.into_iter().map(|call| {
                 let mut value = json!({"tool": call.tool, "outcome": call.outcome.as_str(), "waited_on_person": call.waited_on_person});
@@ -787,6 +804,13 @@ impl Supervisor {
 
     /// The run's result, whether a driver had it, and whether this ended it.
     fn end_run(&self, id: &str, ending: Ending) -> Result<(Option<Value>, bool, bool)> {
+        if self
+            .0
+            .store
+            .read(|conn| store::is_restored_program(conn, id))?
+        {
+            return Ok((None, false, false));
+        }
         let active = self.0.active.lock().unwrap();
         let sender = active.get(id).cloned();
         let started = sender.is_some();
@@ -867,7 +891,7 @@ impl Supervisor {
         if !self.0.active.lock().unwrap().is_empty() {
             return Err(CoreError::Invalid("cannot recover live supervisors".into()));
         }
-        let runs = self.0.store.read(store::running_runs)?;
+        let runs = self.0.store.read(store::local_running_runs)?;
         for id in &runs {
             let Lookup::Found(run) = self.0.store.read(|conn| store::lookup(conn, id))? else {
                 continue;

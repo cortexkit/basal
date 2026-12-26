@@ -10,7 +10,7 @@ use std::time::Duration;
 use basal_core::channel::{ChannelError, WorkerChannel, WorkerSource};
 use basal_core::codemode::admission::{self, Admission};
 use basal_core::codemode::supervisor::{Hold, Supervisor};
-use basal_core::codemode::{READ_ON, RESULT_NOT_KEPT};
+use basal_core::codemode::{READ_ON, RESULT_NOT_KEPT, store};
 use basal_core::{Clock, CoreError, Store};
 use basal_host::Host;
 use cortexkit_role_tool_provider::call::ToolCallRequest;
@@ -221,10 +221,9 @@ impl Codemode {
         let read_on = check_pin(request)?;
         let carrier = crate::tool::principal(&context.principal)?;
         let (scope, caller) = runner(context)?;
-        let id = match (&request.call_key, &caller) {
-            (Some(key), Some(agent_id)) => run_id(agent_id, key),
-            (Some(key), None) => worker_run_id(&scope.scope_ref, key),
-            (None, _) => random_id()?,
+        let id = match &request.call_key {
+            Some(key) => keyed_run_id(scope, caller.as_deref(), key),
+            None => random_id()?,
         };
         let deadline = self.admission_changes.now() + admission_wait::WINDOW;
         let slot = self.admissions.key(&id);
@@ -502,6 +501,9 @@ impl Codemode {
         let scope = context.identity();
         let resolution = withdraw::resolve_carrier(&caller, scope.as_ref(), &arguments)
             .map_err(|e| e.error())?;
+        let derived = runner(context)
+            .ok()
+            .map(|(scope, agent)| keyed_run_id(scope, agent.as_deref(), &arguments.call_key));
         let carrier = match &resolution {
             withdraw::CarrierResolution::Carrier(carrier)
             | withdraw::CarrierResolution::OwnerAsCarrier(carrier) => carrier,
@@ -510,12 +512,13 @@ impl Codemode {
         // core and providers, so withdrawals of other calls don't wait.
         let withdrawal = self.withdrawals.key(run_id(carrier, &arguments.call_key));
         let _same_call = withdrawal.lock();
-        let record = self
+        let (record, restored_derived) = self
             .store
             .read(|conn| {
-                Ok(conn
+                let record = conn
                     .query_row(
-                        "SELECT c.run_id,c.scope,c.withdrawal, r.run_id IS NOT NULL
+                        "SELECT c.run_id,c.scope,c.withdrawal,r.run_id IS NOT NULL,
+                                EXISTS (SELECT 1 FROM restored_programs WHERE run_id=c.run_id)
              FROM codemode_tool_calls c LEFT JOIN codemode_runs r USING(run_id)
              WHERE c.carrier=?1 AND c.call_key=?2",
                         rusqlite::params![carrier, arguments.call_key],
@@ -525,14 +528,23 @@ impl Codemode {
                                 row.get::<_, String>(1)?,
                                 row.get::<_, Option<String>>(2)?,
                                 row.get::<_, bool>(3)?,
+                                row.get::<_, bool>(4)?,
                             ))
                         },
                     )
-                    .optional()?)
+                    .optional()?;
+                let restored_derived = derived
+                    .as_deref()
+                    .map(|id| store::is_restored_program(conn, id))
+                    .transpose()?
+                    .unwrap_or(false);
+                Ok((record, restored_derived))
             })
             .map_err(storage)?;
-        let Some((id, record_scope, answer, retained)) = record else {
-            return if matches!(resolution, withdraw::CarrierResolution::OwnerAsCarrier(_)) {
+        let Some((id, record_scope, answer, retained, restored_record)) = record else {
+            return if restored_derived {
+                Ok(pruned_withdrawal())
+            } else if matches!(resolution, withdraw::CarrierResolution::OwnerAsCarrier(_)) {
                 Err(withdraw::CallerProblem::CarrierRequired.error())
             } else {
                 Ok(json!({"answer":"unknown_call"}))
@@ -543,6 +555,9 @@ impl Codemode {
                 .map_err(|e| crate::tool::invalid("scope", e.to_string()))?;
         withdraw::check_record_scope(record_scope.as_ref(), scope.as_ref())
             .map_err(|e| e.error())?;
+        if restored_record || restored_derived {
+            return Ok(pruned_withdrawal());
+        }
         if let Some(answer) = answer {
             let answer: Value = serde_json::from_str(&answer)
                 .map_err(|e| crate::tool::invalid("record", e.to_string()))?;
@@ -625,8 +640,10 @@ impl Codemode {
         let ids = self
             .store
             .read(|conn| {
-                let mut statement = conn
-                    .prepare("SELECT DISTINCT run_id FROM codemode_tool_calls WHERE published=0")?;
+                let mut statement = conn.prepare(
+                    "SELECT DISTINCT run_id FROM codemode_tool_calls WHERE published=0
+                     AND NOT EXISTS (SELECT 1 FROM restored_programs WHERE run_id=codemode_tool_calls.run_id)",
+                )?;
                 Ok(statement
                     .query_map([], |row| row.get::<_, String>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?)
@@ -779,6 +796,17 @@ fn runner(
 
 fn pruned_withdrawal() -> Value {
     json!({"answer":"completed","outcome":"unknown","result_retained":false})
+}
+
+fn keyed_run_id(
+    scope: &subc_protocol::scope::ScopeStamp,
+    agent: Option<&str>,
+    key: &str,
+) -> String {
+    match agent {
+        Some(agent) => run_id(agent, key),
+        None => worker_run_id(&scope.scope_ref, key),
+    }
 }
 
 fn random_id() -> Result<String, ErrorBody> {
@@ -1389,7 +1417,8 @@ fn publish_result(
     record: Option<&CallRecord>,
 ) -> Result<(), ErrorBody> {
     let records = store.read(|conn| {
-        let base = "SELECT carrier,call_key,scope,custodian FROM codemode_tool_calls WHERE run_id=?1 AND published=0";
+        let base = "SELECT carrier,call_key,scope,custodian FROM codemode_tool_calls WHERE run_id=?1 AND published=0
+                    AND NOT EXISTS (SELECT 1 FROM restored_programs WHERE run_id=?1)";
         let row = |row: &rusqlite::Row<'_>| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?));
         Ok(if let Some(record) = record {
             conn.prepare(&format!("{base} AND carrier=?2 AND call_key=?3"))?
@@ -1535,6 +1564,10 @@ mod bus_tests;
 #[cfg(test)]
 #[path = "codemode_tests.rs"]
 mod late_cursor_tests;
+
+#[cfg(test)]
+#[path = "codemode/restore_tests.rs"]
+mod restore_tests;
 
 #[cfg(test)]
 mod tests {

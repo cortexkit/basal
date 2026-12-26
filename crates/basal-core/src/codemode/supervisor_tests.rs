@@ -4011,6 +4011,63 @@ impl Fixture {
 }
 
 #[test]
+fn restore_hold_allows_live_program_delivery_and_stop() {
+    for stop in [false, true] {
+        let f = Fixture::new();
+        let log = f.dir.join("run-log");
+        crate::run_cutover::Migration::new(f.host.store.clone(), &log, Arc::new(crate::NoHooks))
+            .run()
+            .unwrap();
+        std::fs::remove_dir_all(log).unwrap();
+        crate::restore_at_rest::prepare(
+            &f.host.store,
+            crate::restore_at_rest::Inputs {
+                run_id: "copy",
+                this_computer: false,
+                restored_at_ms: f.clock.now_ms(),
+                read_at_ms: f.clock.now_ms(),
+            },
+        )
+        .unwrap();
+        let (call, pull) = f.provider_held();
+        save_core_scope(&f);
+        assert_eq!(f.supervisor.holds("r").len(), 1);
+        if stop {
+            // End the outstanding pull and let the fake provider answer the
+            // subsequent withdrawal without a test thread handling it.
+            f.host.custody_controlled.store(false, Ordering::SeqCst);
+            pull.reply.send(Ok(late_page("i1", 0, vec![]))).unwrap();
+            assert!(f.supervisor.cancel_run("r").unwrap());
+            assert_eq!(f.terminal()["status"], "cancelled");
+        } else {
+            let entry = late_entry(
+                &call.key,
+                "live",
+                json!({
+                    "content":[{"type":"text","text":"approved"}],
+                    "structuredContent":{"answer":42},
+                }),
+            );
+            pull.reply
+                .send(Ok(late_page("i1", 1, vec![entry])))
+                .unwrap();
+            assert_eq!(
+                f.delivery().value,
+                JsonText::new(r#"{"answer":42}"#).unwrap()
+            );
+            f.custody_attempt("late_results.ack")
+                .reply
+                .send(Ok(json!({})))
+                .unwrap();
+            f.finish("42");
+            assert_eq!(f.terminal()["value"], 42);
+        }
+        assert_eq!(*f.host.closes.lock().unwrap(), ["r"]);
+        assert!(scope_closed(&f.host.store));
+    }
+}
+
+#[test]
 fn provider_held_reply_stays_pending_until_late_value_and_counts_person_wait() {
     let f = Fixture::new();
     let (call, pull) = f.provider_held();

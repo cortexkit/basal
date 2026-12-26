@@ -417,7 +417,24 @@ fn run_record(r: &Row) -> rusqlite::Result<(RunRecord, String)> {
     ))
 }
 
-/// The run `run_id` names, if any.
+/// Whether a restore copied this run and excluded it from local execution and
+/// result delivery. Retention of the run and release of the hold do not erase it.
+pub fn is_restored_program(conn: &Connection, run_id: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM restored_programs WHERE run_id = ?1)",
+        [run_id],
+        |r| r.get(0),
+    )?)
+}
+
+pub(super) fn check_restore_binding(store: &crate::Store) -> Result<()> {
+    match store.restore_hold() {
+        crate::RestoreHold::Invalid(reason) => Err(CoreError::Corrupt(reason.to_string())),
+        crate::RestoreHold::Absent | crate::RestoreHold::Held(_) => Ok(()),
+    }
+}
+
+/// The run `run_id` names, if any. This raw lookup also serves store inspection.
 pub fn lookup(conn: &Connection, run_id: &str) -> Result<Lookup> {
     let row = conn
         .query_row(
@@ -447,7 +464,8 @@ pub fn lookup(conn: &Connection, run_id: &str) -> Result<Lookup> {
 pub(super) fn has_ended(conn: &Connection, run_id: &str) -> Result<bool> {
     let status: Option<String> = conn
         .query_row(
-            "SELECT status FROM codemode_runs WHERE run_id = ?1",
+            "SELECT status FROM codemode_runs WHERE run_id = ?1
+             AND NOT EXISTS (SELECT 1 FROM restored_programs WHERE run_id = ?1)",
             [run_id],
             |r| r.get(0),
         )
@@ -548,7 +566,10 @@ pub fn owned_run(
     let (own, key) = owner.rows();
     let row: Option<(String, Option<i64>)> = conn
         .query_row(
-            &format!("SELECT status, ended_at FROM codemode_runs WHERE {own} AND run_id = ?2"),
+            &format!(
+                "SELECT status, ended_at FROM codemode_runs WHERE {own} AND run_id = ?2
+                      AND NOT EXISTS (SELECT 1 FROM restored_programs WHERE run_id = ?2)"
+            ),
             [key, run_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -576,14 +597,25 @@ pub fn running_counts(conn: &Connection, owner: RunOwner<'_>) -> Result<(u64, u6
     Ok((agent.max(0) as u64, total.max(0) as u64))
 }
 
-/// Every run still `running`, oldest first. At startup these are the runs a
-/// previous process left behind.
+/// All runs still `running`, including runs that restore preparation has
+/// added to the exclusion list but still needs to interrupt offline.
 pub fn running_runs(conn: &Connection) -> Result<Vec<String>> {
+    running_runs_including(conn, true)
+}
+
+/// Running programs a previous local process left behind.
+pub(super) fn local_running_runs(conn: &Connection) -> Result<Vec<String>> {
+    running_runs_including(conn, false)
+}
+
+fn running_runs_including(conn: &Connection, include_restored: bool) -> Result<Vec<String>> {
     let mut stmt = conn.prepare(
-        "SELECT run_id FROM codemode_runs WHERE status = 'running' ORDER BY admitted_at, run_id",
+        "SELECT run_id FROM codemode_runs WHERE status = 'running'
+         AND (?1 OR NOT EXISTS (SELECT 1 FROM restored_programs WHERE run_id = codemode_runs.run_id))
+         ORDER BY admitted_at, run_id",
     )?;
     Ok(stmt
-        .query_map([], |r| r.get(0))?
+        .query_map([include_restored], |r| r.get(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?)
 }
 

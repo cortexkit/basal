@@ -256,6 +256,7 @@ pub fn admit(
     _platform: Platform,
     request: &Value,
 ) -> Result<Admission> {
+    store::check_restore_binding(store)?;
     let times = StartTimes::since(Instant::now());
     if let Some(run_id) = request.get("run_id").and_then(Value::as_str)
         && let Some(known) = store.read(|conn| known(conn, run_id))?
@@ -367,14 +368,22 @@ pub fn admit(
 }
 
 fn known(conn: &Connection, run_id: &str) -> Result<Option<Admission>> {
+    if store::is_restored_program(conn, run_id)? {
+        return Ok(Some(unknown_run()));
+    }
+    retained_run(conn, run_id)
+}
+
+fn retained_run(conn: &Connection, run_id: &str) -> Result<Option<Admission>> {
     Ok(match store::lookup(conn, run_id)? {
         Lookup::Found(run) => Some(Admission::Existing(run)),
-        Lookup::Pruned => Some(Admission::Refused(Refusal::new(
-            "unknown_run",
-            "the run was pruned",
-        ))),
+        Lookup::Pruned => Some(unknown_run()),
         Lookup::Unknown => None,
     })
+}
+
+fn unknown_run() -> Admission {
+    Admission::Refused(Refusal::new("unknown_run", "the run was pruned"))
 }
 
 fn scope_shape(request: &Value) -> Checked<FlowScope> {
@@ -1024,6 +1033,25 @@ fn key_collision() -> Admission {
     })
 }
 
+fn known_tool(
+    conn: &Connection,
+    invocation: &ToolInvocation<'_>,
+) -> Result<(bool, Option<Admission>)> {
+    let record = carrier_run(conn, invocation)?;
+    if store::is_restored_program(conn, invocation.run_id)? {
+        return Ok((record.is_some(), Some(unknown_run())));
+    }
+    if let Some(other) = record.as_deref().filter(|id| *id != invocation.run_id) {
+        let refusal = if store::is_restored_program(conn, other)? {
+            unknown_run()
+        } else {
+            key_collision()
+        };
+        return Ok((true, Some(refusal)));
+    }
+    Ok((record.is_some(), retained_run(conn, invocation.run_id)?))
+}
+
 fn attach_carrier(tx: &rusqlite::Transaction<'_>, invocation: &ToolInvocation<'_>) -> Result<()> {
     if let Some(key) = invocation.call_key {
         // A new record owes nothing until the foreground wait returns held.
@@ -1075,25 +1103,13 @@ pub fn admit_tool(
 ) -> Result<Admission> {
     use basal_host::run_scope;
     use serde_json::json;
-    let (record, existing) = store.read(|conn| {
-        Ok((
-            carrier_run(conn, invocation)?,
-            known(conn, invocation.run_id)?,
-        ))
-    })?;
-    if record.as_ref().is_some_and(|id| id != invocation.run_id) {
-        return Ok(key_collision());
-    }
+    store::check_restore_binding(store)?;
+    let (attached, existing) = store.read(|conn| known_tool(conn, invocation))?;
     if let Some(existing) = existing {
-        if matches!(existing, Admission::Existing(_))
-            && invocation.call_key.is_some()
-            && record.is_none()
+        if matches!(existing, Admission::Existing(_)) && invocation.call_key.is_some() && !attached
         {
             return store.write(|tx| {
-                if carrier_run(tx, invocation)?.is_some_and(|id| id != invocation.run_id) {
-                    return Ok(key_collision());
-                }
-                let existing = known(tx, invocation.run_id)?.unwrap_or(existing);
+                let existing = known_tool(tx, invocation)?.1.unwrap_or(existing);
                 if matches!(existing, Admission::Existing(_)) {
                     attach_carrier(tx, invocation)?;
                 }
@@ -1191,10 +1207,7 @@ pub fn admit_tool(
         if (invocation.cancelled)() {
             return Ok(Err(Admission::Refused(Refusal::new("cancelled", "codemode cancelled before admission"))));
         }
-        if carrier_run(tx, invocation)?.is_some_and(|id| id != invocation.run_id) {
-            return Ok(Err(key_collision()));
-        }
-        if let Some(known) = known(tx, invocation.run_id)? {
+        if let Some(known) = known_tool(tx, invocation)?.1 {
             if matches!(known, Admission::Existing(_)) {
                 attach_carrier(tx, invocation)?;
             }

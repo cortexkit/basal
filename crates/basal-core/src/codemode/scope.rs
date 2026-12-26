@@ -30,10 +30,13 @@ pub(super) const STATE: &str = "CASE
         THEN 'expired'
     ELSE 'owed' END";
 
-/// The runs whose scope is still to be closed.
+/// The local runs whose scope is still to be closed. An owed copied scope has
+/// to expire on its own; its authority belongs to the source computer/store.
 pub(super) fn owed(conn: &Connection, now_ms: i64) -> crate::error::Result<Vec<String>> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT run_id FROM codemode_scopes WHERE {STATE}='owed'"
+        "SELECT run_id FROM codemode_scopes WHERE
+         NOT EXISTS (SELECT 1 FROM restored_programs WHERE run_id = codemode_scopes.run_id)
+         AND {STATE}='owed'"
     ))?;
     Ok(stmt
         .query_map(named_params! {":now": now_ms}, |row| row.get(0))?
@@ -47,11 +50,13 @@ pub fn close(
     id: &str,
     now_ms: i64,
 ) -> crate::error::Result<()> {
+    super::store::check_restore_binding(store)?;
     let saved = store.read(|conn| {
         Ok(conn
             .query_row(
                 &format!(
-                    "SELECT request,opened,{STATE}='owed' FROM codemode_scopes WHERE run_id=:run_id"
+                    "SELECT request,opened,{STATE}='owed' FROM codemode_scopes WHERE run_id=:run_id
+                     AND NOT EXISTS (SELECT 1 FROM restored_programs WHERE run_id=:run_id)"
                 ),
                 named_params! {":run_id": id, ":now": now_ms},
                 |row| {
