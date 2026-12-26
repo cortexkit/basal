@@ -1,4 +1,4 @@
-//! The routes that stay open when a run of a flow ends.
+//! What the queries for one flow or one version choose, and what they read.
 use super::*;
 
 /// One flow for each way to hold or to lose a route. Every table that the
@@ -71,6 +71,28 @@ INSERT INTO obligations(run_id,position,state,audit_at,detail,receipt_unknown,se
     ('ended-own-owed',0,'open',0,'{}',0,NULL),('ended-own-settled',0,'settled',0,'{}',1,1);
 "#;
 
+/// 200 more flows of their own, instances and Catalog copies, all with a run.
+const OTHER_FLOWS: &str = r#"
+CREATE TEMP TABLE more AS
+    WITH RECURSIVE more(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM more WHERE n<200) SELECT n FROM more;
+INSERT INTO flows(flow_id,owner,approved_version,created_at,package)
+    SELECT 'more-own-'||n,NULL,1,0,NULL FROM more
+    UNION ALL SELECT 'more-instance-'||n,'A'||n,1,0,'pack' FROM more
+    UNION ALL SELECT 'more-copy-'||n,'A'||n,1,0,'flow' FROM more;
+INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,approval_ref,state,installed_at,approved_at,install_id)
+    SELECT 'more-own-'||n,1,zeroblob(32),'{}','','operator','ref','approved',0,1,'more-own-'||n FROM more;
+INSERT INTO instance_install_ids(flow_id,version,install_id)
+    SELECT 'more-instance-'||n,1,'more-instance-'||n FROM more;
+INSERT INTO catalog_copies(flow_id,package,agent_id,intent,intent_seq,version,approved_via,serving_install_id)
+    SELECT 'more-copy-'||n,'flow','A'||n,'on',0,1,'catalog_install','more-copy-'||n FROM more;
+INSERT INTO live_runs(run_id,flow_id,flow_version,snapshot_id,trigger_id,trigger_kind,trigger,attempt,admitted_at,admit_seq,
+        admit_epoch,admit_segment,admit_offset,deadline_ms,self_input,params_input,grant_guards,end_instance)
+    SELECT 'live-'||flow_id,flow_id,1,1,'t','manual','{}',0,0,100,1,0,0,0,'{}','{}','[]',0
+    FROM flows WHERE flow_id GLOB 'more-*';
+INSERT INTO catalog_run_installs(run_id,flow_id,install_id)
+    SELECT 'live-more-copy-'||n,'more-copy-'||n,'more-copy-'||n FROM more;
+"#;
+
 #[test]
 fn a_flow_keeps_exactly_the_routes_that_the_query_for_all_flows_gives_it() {
     let c = connection();
@@ -127,6 +149,97 @@ fn a_flow_keeps_exactly_the_routes_that_the_query_for_all_flows_gives_it() {
         assert_eq!(kept(11, flow), 0, "{flow}");
     }
     assert_eq!(kept(10, "no-such-flow"), 0);
+}
+
+#[test]
+fn a_version_has_exactly_the_candidate_that_the_query_for_all_flows_gives_it() {
+    let c = connection();
+    c.execute_batch(EVERY_KIND).unwrap();
+    let flows: Vec<String> = c
+        .prepare("SELECT flow_id FROM flows")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    // In the second round, every instance that can expire has expired.
+    for (now, expected) in [(10, 18), (11, 14)] {
+        let all = source::all(&c, now).unwrap();
+        assert_eq!(all.len(), expected);
+        // Each flow is asked for with its own Catalog installs and with those
+        // of others, and without one.
+        let mut installs: Vec<_> = all.iter().filter_map(|a| a.catalog_install()).collect();
+        installs.extend(["off-a", "detached-b", "retired-a", "own-1"]);
+        let installs: Vec<_> = installs.into_iter().map(Some).chain([None]).collect();
+        let mut found = 0;
+        for flow in &flows {
+            for version in 1..=3 {
+                for install in &installs {
+                    let mut same = all.iter().filter(|a| {
+                        a.flow == *flow && a.version == version && a.catalog_install() == *install
+                    });
+                    let one = source::one(&c, now, flow, version, *install).unwrap();
+                    assert_eq!(one.as_ref(), same.next(), "{flow} {version} {install:?}");
+                    assert_eq!(same.next(), None, "{flow} {version} {install:?}");
+                    found += usize::from(one.is_some());
+                }
+            }
+        }
+        assert_eq!(found, all.len(), "every candidate can be asked for");
+    }
+    // A run is served by the install it was admitted under.
+    let run = |run: &str| {
+        source::for_run(&c, 10, "copy-card", 1, run)
+            .unwrap()
+            .map(|candidate| candidate.install)
+    };
+    assert_eq!(run("live-copy-card").as_deref(), Some("card-a"));
+    assert_eq!(run("no-such-run"), None);
+}
+
+/// Counts SQLite's own steps, because the rows that a query throws away
+/// inside SQLite never reach a counter in Rust.
+#[test]
+fn other_flows_add_no_step_to_the_queries_for_one() {
+    let mut c = connection();
+    c.execute_batch(EVERY_KIND).unwrap();
+    let steps = Arc::new(AtomicU64::new(0));
+    let counted = steps.clone();
+    c.progress_handler(
+        1,
+        Some(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+            false
+        }),
+    )
+    .unwrap();
+    let asked = [
+        ("own-replaced", 1, None),
+        ("instance-bound", 1, None),
+        ("template-moved", 1, None),
+        ("copy-card", 1, Some("card-a")),
+    ];
+    let measure = || {
+        asked.map(|(flow, version, install)| {
+            // Once to compile the statements, once to count.
+            [false, true].map(|_| {
+                steps.store(0, Ordering::Relaxed);
+                assert!(
+                    source::one(&c, 10, flow, version, install)
+                        .unwrap()
+                        .is_some()
+                );
+                let one = steps.swap(0, Ordering::Relaxed);
+                assert!(!source::route_keys(&c, 10, flow).unwrap().is_empty());
+                (one, steps.load(Ordering::Relaxed))
+            })[1]
+        })
+    };
+    let few = measure();
+    assert!(few.iter().all(|(one, keys)| *one > 0 && *keys > 0));
+    c.execute_batch(OTHER_FLOWS).unwrap();
+    assert_eq!(source::all(&c, 10).unwrap().len(), 18 + 3 * 200);
+    assert_eq!(measure(), few);
 }
 
 #[test]

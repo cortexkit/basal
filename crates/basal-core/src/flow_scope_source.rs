@@ -15,6 +15,17 @@ use crate::{CoreError, Result};
 // where SQLite can look up that flow's rows. A condition on the result alone
 // would leave it to build the candidates of every flow first.
 macro_rules! candidates {
+    // The plus sign keeps SQLite from going through all finished runs of the
+    // flow in search of open obligations. It starts from the open obligations,
+    // of which there are few, and looks up their runs.
+    (one flow: $columns:literal) => {
+        candidates!(
+            $columns,
+            live: " WHERE l.flow_id=?2",
+            history: " AND +h.flow_id=?2",
+            flow: " AND f.flow_id=?2"
+        )
+    };
     ($columns:literal, live: $live:literal, history: $history:literal, flow: $flow:literal) => {
         concat!("WITH work AS (
     SELECT flow_id,flow_version AS version FROM live_runs l", $live, "
@@ -81,14 +92,12 @@ macro_rules! candidates {
 
 const CANDIDATES: &str = candidates!("*", live: "", history: "", flow: "");
 
-// The plus sign keeps SQLite from going through all finished runs of the flow
-// in search of open obligations. It starts from the open obligations, of which
-// there are few, and looks up their runs.
-pub(super) const FLOW_ROUTES: &str = candidates!(
-    "flow_id,version,install_id,catalog",
-    live: " WHERE l.flow_id=?2",
-    history: " AND +h.flow_id=?2",
-    flow: " AND f.flow_id=?2"
+pub(super) const FLOW_ROUTES: &str = candidates!(one flow: "flow_id,version,install_id,catalog");
+
+const ONE: &str = concat!(
+    candidates!(one flow: "*"),
+    " AND c.version=?3 AND
+      ((?4 IS NULL AND c.catalog=0) OR (c.catalog=1 AND c.install_id=?4))"
 );
 
 #[cfg(test)]
@@ -194,6 +203,8 @@ fn route_key(flow: &str, version: u32, catalog_install: Option<&str>) -> String 
     }
 }
 
+/// The candidate that [`all`] has for this version of the flow, or for this
+/// install of it if a Catalog copy runs it.
 pub(super) fn one(
     conn: &Connection,
     now: i64,
@@ -202,14 +213,8 @@ pub(super) fn one(
     catalog_install: Option<&str>,
 ) -> Result<Option<Candidate>> {
     Ok(conn
-        .query_row(
-            &format!(
-                "{CANDIDATES} AND c.flow_id=?2 AND c.version=?3 AND
-                ((?4 IS NULL AND c.catalog=0) OR (c.catalog=1 AND c.install_id=?4))"
-            ),
-            params![now, flow, version, catalog_install],
-            candidate,
-        )
+        .prepare_cached(ONE)?
+        .query_row(params![now, flow, version, catalog_install], candidate)
         .optional()?)
 }
 
