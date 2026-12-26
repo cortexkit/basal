@@ -54,6 +54,56 @@ async fn v1_and_v2_decode_using_distinct_transport_ids() {
     assert_eq!(v2.digest, ContentDigest::of_bytes(b"{}").to_string());
 }
 
+/// One event in two projects is announced once for each. A flow that takes both
+/// runs once, and one that asks for the second project gets its own.
+#[tokio::test]
+async fn an_event_that_is_announced_for_each_project_starts_a_flow_once() {
+    let server = Server::start().await;
+    let rt = runtime_with_catalog(&server.dir.join("projects.db"), catalog());
+    approve(&rt, "v1");
+    approve_version(&rt, "v2", 2);
+    let key = format!("{:064x}", 12);
+    for (subject, id) in [
+        (SUBJECT, key.clone()),
+        (SUBJECT, format!("{key}.project-b")),
+        (V2_SUBJECT, format!("{key}.v2")),
+        (V2_SUBJECT, format!("{key}.v2.project-b")),
+    ] {
+        publish(&server, subject, &id, Some(&key)).await;
+    }
+    let messages = pull(&bind(&server.bus, STREAM).await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(messages.len(), 4);
+    for message in &messages {
+        assert_eq!(decode(message, rt.catalog()).unwrap().event_key, key);
+    }
+    let report = commit_batch(rt.clone(), &messages, true).await.unwrap();
+    assert_eq!((report.admitted, report.duplicate), (2, 2));
+    assert_eq!(run_count(&rt), 2);
+}
+
+/// Without a header that fits, the message id of version 1 is the key, also when
+/// it has a dot.
+#[tokio::test]
+async fn a_v1_message_id_stays_the_key_unless_the_header_names_its_start() {
+    let server = Server::start().await;
+    let catalog = catalog();
+    for (id, header, expected) in [
+        ("key.one", None, "key.one"),
+        ("key.two", Some("other"), "key.two"),
+        ("key.three", Some("ke"), "key.three"),
+        ("key.four", Some("key"), "key"),
+    ] {
+        publish(&server, SUBJECT, id, header).await;
+        let messages = pull(&bind(&server.bus, STREAM).await.unwrap())
+            .await
+            .unwrap();
+        let decoded = decode(messages.last().unwrap(), &catalog).unwrap();
+        assert_eq!(decoded.event_key, expected);
+    }
+}
+
 async fn malformed(subject: &str, id: &str, key: Option<&str>, reason: &str) {
     let server = Server::start().await;
     let rt = runtime_with_catalog(&server.dir.join("malformed.db"), catalog());
@@ -98,7 +148,14 @@ async fn v2_missing_event_key_is_malformed_and_acked() {
 #[tokio::test]
 async fn v2_mismatched_transport_id_is_malformed_and_acked() {
     let key = format!("{:064x}", 2);
-    malformed(V2_SUBJECT, &key, Some(&key), "transport id").await;
+    for id in [
+        key.clone(),
+        format!("{key}.v2x"),
+        format!("{key}.v2."),
+        format!("{key}.project-b.v2"),
+    ] {
+        malformed(V2_SUBJECT, &id, Some(&key), "transport id").await;
+    }
 }
 
 #[tokio::test]
