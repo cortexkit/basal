@@ -234,8 +234,9 @@ fn a_moved_flow_is_asked_about_once_in_the_name_of_its_fonso() {
     let why = "It came along when its Fonso moved here and doesn't run yet, because its approval card has no answer yet. The person finds the card under Approvals.";
     assert_eq!(listed(&b, "own-review")["disabled"]["reason"], why);
     assert_eq!(listed(&b, "own-review")["disabled"]["by"], "move");
-    // The released apps look for this code to say "Waits for your approval".
-    let waits = json!({"by":"move","reason":"moved_pending_approval"});
+    // Older apps use the reason. The code tells newer apps whether the person
+    // still has to answer or the vault has yet to confirm a key.
+    let waits = json!({"by":"move","code":"waits_for_card","reason":"moved_pending_approval"});
     assert_eq!(shown_disabled(&b, "own-review"), [waits.clone(), waits]);
     let refused = b
         .module
@@ -257,7 +258,7 @@ fn a_moved_flow_is_asked_about_once_in_the_name_of_its_fonso() {
     );
     assert_eq!(reasons(&b), ["own-review:declined"]);
     // Nothing waits for the person now, so the apps get the sentence.
-    let declined = json!({"by":"move","reason":"It came along when its Fonso moved here and doesn't run yet, because the person declined its approval card. If they want it after all, its Fonso has to install a new version of it."});
+    let declined = json!({"by":"move","code":"declined","reason":"It came along when its Fonso moved here and doesn't run yet, because you declined its approval. If you want it after all, ask its Fonso to install a new version of it."});
     assert_eq!(
         shown_disabled(&b, "own-review"),
         [declined.clone(), declined]
