@@ -143,7 +143,7 @@ impl Transport for FakeTransport {
         _: &basal_host::transport::RunToolOptions,
     ) -> std::result::Result<Value, WireError> {
         assert_eq!(run, "codemode:r");
-        assert_eq!(module, "notes");
+        assert!(matches!(module, "notes" | "broca"), "{module}");
         self.custody_count.fetch_add(1, Ordering::SeqCst);
         if self.custody_controlled.load(Ordering::SeqCst) {
             let (reply, done) = mpsc::sync_channel(1);
