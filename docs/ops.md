@@ -1780,6 +1780,11 @@ unsupported. Exclude it from OS-level backups and the ENGRAM backup catalog.
 Back up the SQLite store using its supported backup procedure instead. A SQLite
 restore can leave the log missing, foreign, older or newer than the store. Basal
 then reinitializes the log once and marks previously live runs `history_lost`.
+It also sends every approval and decision card that is open in the restored store
+to Approvals once more, because the person can have answered it since the backup:
+a card that is still open there stays the same card, and any other is asked again.
+The vault prepares the card of an automation with saved secrets for 24 hours
+only. If they are over, the next install files a new card instead.
 A repeated boot must not advance the epoch again. A corrupt retained segment or
 broken link chain is a startup failure, not permission to discard evidence:
 preserve the files and investigate the operator diagnostic. `ck doctor` reports

@@ -1882,6 +1882,42 @@ impl InstallFiler {
         Ok(params)
     }
 
+    /// The cards that the filing worker sends by itself.
+    pub(crate) fn cards_to_send(
+        &self,
+    ) -> basal_core::Result<Vec<(InstallKind, String, u32, String)>> {
+        let mut cards = self.rt.restored_cards_to_send()?;
+        cards.extend(
+            self.rt
+                .catalog_cards_to_file()?
+                .into_iter()
+                .map(|(id, version, card)| (InstallKind::CatalogCopy, id, version, card)),
+        );
+        Ok(cards)
+    }
+
+    pub(crate) fn send_card(
+        &self,
+        kind: InstallKind,
+        id: &str,
+        version: u32,
+        card_id: &str,
+    ) -> Result<(), OpError> {
+        if kind == InstallKind::CatalogCopy {
+            return self.file_catalog_copy(id, version, card_id);
+        }
+        let _serial = basal_proto::util::lock(&self.serial);
+        match self.rt.install_filing(kind, id, version) {
+            // Only the stored request goes out again. An install does the rest.
+            Ok(Filing::Send(attempt)) if attempt.request.is_some() => {
+                self.send_filing(Filing::Send(attempt)).map(drop)
+            }
+            Err(error @ InstallError::Store(_)) => Err(self.filing_error(kind, error)),
+            // The version was approved, replaced or revoked by now.
+            Ok(_) | Err(_) => Ok(()),
+        }
+    }
+
     pub(crate) fn file_catalog_copy(
         &self,
         id: &str,

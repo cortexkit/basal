@@ -1,4 +1,5 @@
-//! Runs the install filer after catalog intent commits, never under its writer.
+//! Runs the install filer after catalog intent commits, never under its writer,
+//! and at the start, for cards that must be sent again.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,9 +35,9 @@ impl Worker {
                 if let Err(error) = filer.rt.replace_expired_catalog_attempts() {
                     tracing::warn!(%error, "replacing catalog cards whose vault statements expired");
                 }
-                let retry = match filer.rt.catalog_cards_to_file() {
+                let retry = match filer.cards_to_send() {
                     Ok(cards) => {
-                        for (id, version, card) in cards {
+                        for (kind, id, version, card) in cards {
                             if stopped.load(Ordering::Acquire) {
                                 return;
                             }
@@ -45,7 +46,7 @@ impl Worker {
                                 Some((_, delay)) => (*delay * 2).min(RETRY_MAX),
                                 None => RETRY_MIN,
                             };
-                            match filer.file_catalog_copy(&id, version, &card) {
+                            match filer.send_card(kind, &id, version, &card) {
                                 Ok(()) => {
                                     scheduled.remove(&card);
                                 }
@@ -57,10 +58,10 @@ impl Worker {
                         }
                         if !scheduled.is_empty() {
                             // Refused or settled attempts do not need a timer.
-                            match filer.rt.catalog_cards_to_file() {
+                            match filer.cards_to_send() {
                                 Ok(cards) => {
                                     let pending: BTreeSet<_> =
-                                        cards.into_iter().map(|(_, _, card)| card).collect();
+                                        cards.into_iter().map(|(_, _, _, card)| card).collect();
                                     scheduled.retain(|key, _| pending.contains(key));
                                 }
                                 Err(error) => {
