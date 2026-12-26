@@ -205,6 +205,91 @@ fn supervised_binary_exits_cleanly_after_daemon_eof() {
     });
 }
 
+/// The service execs a module through an open file (`/proc/<pid>/fd/<n>`), so
+/// Linux names the process `<n>` until subc-client-rs restores `argv[0]`'s name.
+#[cfg(target_os = "linux")]
+#[test]
+fn supervised_binary_restores_its_name_under_a_numeric_launch() {
+    use std::fs::File;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(120), async {
+            let dir = Directory(basal_testkit::harness::scratch("daemon-name"));
+            let binary = basal_testkit::dev_binary(env!("CARGO_BIN_EXE_ck-basal"));
+            let worker = basal_testkit::channel::worker_binary();
+            let (binary, _) = binary_staging::stage_module_worker(&binary, &worker);
+            // Keep this file open in the parent until the child has connected:
+            // the child execs it through the parent's /proc descriptor link.
+            let open_binary = File::open(&binary).unwrap();
+            let exec_path = format!(
+                "/proc/{}/fd/{}",
+                std::process::id(),
+                open_binary.as_raw_fd()
+            );
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let file = dir.0.join("connection.json");
+            let info = ConnectionInfo {
+                schema: SCHEMA_VERSION,
+                wire_version: None,
+                endpoints: vec![Endpoint {
+                    host: "127.0.0.1".into(),
+                    port: listener.local_addr().unwrap().port(),
+                }],
+                key: vec![0x6b; 32],
+                daemon_id: [0x3d; 16],
+                pid: std::process::id(),
+                daemon_ver: "0.44.5".into(),
+            };
+            write_atomic(&file, &info).unwrap();
+            let module = Process(
+                Command::new(&exec_path)
+                    .arg0("/opt/cortexkit/bin/ck-basal")
+                    .args(["--subc".as_ref(), file.as_os_str()])
+                    .env_clear()
+                    .env("SUBC_MODULE_ID", "basal")
+                    .env("SUBC_CONNECTION_FILE", &file)
+                    .env("SUBC_LAUNCH_NONCE", "name-test-nonce")
+                    .env("XDG_DATA_HOME", &dir.0)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::inherit())
+                    .spawn()
+                    .unwrap(),
+            );
+            let (mut stream, _) = listener.accept().await.unwrap();
+            authenticate_server(
+                &mut stream,
+                &info.key,
+                &info.daemon_id,
+                "0.44.5",
+                Duration::from_secs(30),
+            )
+            .await
+            .unwrap();
+            // HELLO is sent from prepare_connection, which runs the SDK's
+            // process-name restore before connecting.
+            let hello = read_frame(&mut stream).await.unwrap().unwrap();
+            assert_eq!(hello.header.ty, FrameType::Hello);
+            let name = std::fs::read_to_string(format!("/proc/{}/comm", module.0.id())).unwrap();
+            assert_eq!(
+                name.trim(),
+                "ck-basal",
+                "process name after a numeric-exec launch was {name:?}"
+            );
+        })
+        .await
+        .expect("fake-daemon process-name check stalled");
+    });
+}
+
 const TRANSACTION_CHILD: &str = "BASAL_EOF_TRANSACTION_CHILD";
 
 #[test]

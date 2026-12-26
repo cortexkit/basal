@@ -197,7 +197,6 @@ pub struct BasalHandler {
     daemon_capabilities: Arc<basal_host::subc_catalog::DaemonCapabilities>,
     install_settings: Arc<basal_host::install_settings::DaemonInstallSettings>,
     install_settings_file: Option<String>,
-    settings_retry: Arc<SettingsRetry>,
     tool_foreground: Duration,
     display: Arc<crate::display::Publisher>,
     on_store_failure: Arc<OnStoreFailure>,
@@ -210,45 +209,6 @@ pub struct BasalHandler {
     /// Set when a drain ran out of time, so the process exits rather than
     /// waiting on the shutdown thread it left running.
     drain_overran: Arc<std::sync::atomic::AtomicBool>,
-}
-
-/// Asks for the settings again after a failed read. The SDK asks at the start
-/// and when somebody changes a setting, so without this a daemon that answers
-/// the first question too late would leave the person's choices unread until
-/// the next restart.
-struct SettingsRetry {
-    ask: Box<dyn Fn() + Send + Sync>,
-    failures: std::sync::atomic::AtomicU32,
-    waiting: std::sync::atomic::AtomicBool,
-}
-
-impl Default for SettingsRetry {
-    fn default() -> Self {
-        Self {
-            ask: Box::new(|| {}),
-            failures: Default::default(),
-            waiting: Default::default(),
-        }
-    }
-}
-
-impl SettingsRetry {
-    /// Asks once more after 5 seconds, then after twice as long each time, up to
-    /// a minute. If that fails as well, the SDK reports it and this runs again.
-    fn failed(self: &Arc<Self>) {
-        use std::sync::atomic::Ordering::SeqCst;
-        if self.waiting.swap(true, SeqCst) {
-            return;
-        }
-        let failures = self.failures.fetch_add(1, SeqCst).min(4);
-        let delay = Duration::from_secs((5 << failures).min(60));
-        let retry = self.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(delay).await;
-            retry.waiting.store(false, SeqCst);
-            (retry.ask)();
-        });
-    }
 }
 
 /// How long basal's drain may take once its daemon connection ends. The
@@ -295,7 +255,6 @@ impl BasalHandler {
             daemon_capabilities: Arc::new(basal_host::subc_catalog::DaemonCapabilities::default()),
             install_settings: Arc::default(),
             install_settings_file: None,
-            settings_retry: Arc::default(),
             tool_foreground: Duration::from_secs(25),
             display: Arc::default(),
             on_store_failure: Arc::new(Box::new(crate::fatal::exit_after_store_failure)),
@@ -309,18 +268,6 @@ impl BasalHandler {
 
     pub fn with_install_settings_file(mut self, path: String) -> Self {
         self.install_settings_file = Some(path);
-        self
-    }
-
-    /// Ask for the settings again over `connection` after a failed read.
-    pub fn with_settings_connection(
-        mut self,
-        connection: crate::scope_connection::ScopeConnection,
-    ) -> Self {
-        self.settings_retry = Arc::new(SettingsRetry {
-            ask: Box::new(move || connection.refresh_config()),
-            ..SettingsRetry::default()
-        });
         self
     }
 
@@ -1058,9 +1005,6 @@ impl ModuleHandler for BasalHandler {
         &self,
         view: subc_client_rs::config::ConfigView,
     ) -> Result<(), Vec<String>> {
-        self.settings_retry
-            .failures
-            .store(0, std::sync::atomic::Ordering::SeqCst);
         self.install_settings
             .apply_view(&view)
             .map_err(|reason| vec![reason])
@@ -1083,7 +1027,6 @@ impl ModuleHandler for BasalHandler {
     async fn on_config_error(&self, error: subc_client_rs::config::ConfigError) {
         self.install_settings.unavailable();
         tracing::warn!(%error, "cannot read daemon install settings");
-        self.settings_retry.failed();
     }
 
     async fn on_hello_ack(&self, ack: &ModuleHelloAckBody) {
@@ -1754,36 +1697,346 @@ mod shutdown_tests {
 }
 
 #[cfg(test)]
-mod settings_retry_tests {
+mod config_retry_tests {
     use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+    use basal_host::install_settings::{InstallMode, InstallSettings};
+    use subc_client_rs::config::{
+        CONFIG_DECLARE_OP, CONFIG_GATE_CAPABILITY, CONFIG_GET_OP, ConfigChanged, ConfigGetReply,
+        ConfigStatus, ConfigView, Layer,
+    };
+    use subc_protocol::{Flags, Frame, FrameType, Priority};
+    use subc_transport::connection_file::{ConnectionInfo, Endpoint, SCHEMA_VERSION, write_atomic};
+    use subc_transport::{authenticate_server, read_frame, write_frame};
+    use tokio::net::TcpStream;
 
-    #[tokio::test(start_paused = true)]
-    async fn settings_that_could_not_be_read_are_asked_for_again() {
-        let asked = Arc::new(AtomicU32::new(0));
-        let count = asked.clone();
-        let retry = Arc::new(SettingsRetry {
-            ask: Box::new(move || {
-                count.fetch_add(1, SeqCst);
-            }),
-            ..SettingsRetry::default()
-        });
-        let after = async |seconds| {
-            tokio::time::sleep(Duration::from_secs(seconds)).await;
-            asked.load(SeqCst)
-        };
-        retry.failed();
-        // A second failure while the first one waits asks no second time.
-        retry.failed();
-        assert_eq!(after(4).await, 0);
-        assert_eq!(after(2).await, 1);
-        assert_eq!(after(60).await, 1);
-        retry.failed();
-        assert_eq!(after(9).await, 1);
-        assert_eq!(after(2).await, 2);
-        for asked_before in 2..8 {
-            retry.failed();
-            assert_eq!(after(61).await, asked_before + 1);
+    /// Runs BasalHandler's real settings hooks over the SDK's serve loop without
+    /// opening a store or starting hosts in `on_hello_ack`.
+    struct SettingsOnly(BasalHandler);
+
+    #[async_trait]
+    impl ModuleHandler for SettingsOnly {
+        async fn handle(&self, _: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
+            HandlerOutcome::Response(body)
         }
+
+        fn config_declaration(&self) -> Option<subc_client_rs::config::ConfigDeclareRequest> {
+            self.0.config_declaration()
+        }
+
+        async fn config_review(
+            &self,
+            request: subc_client_rs::config::ConfigReviewRequest,
+        ) -> subc_client_rs::config::ConfigReviewReply {
+            self.0.config_review(request).await
+        }
+
+        async fn config_apply(
+            &self,
+            view: subc_client_rs::config::ConfigView,
+        ) -> Result<(), Vec<String>> {
+            self.0.config_apply(view).await
+        }
+
+        async fn on_config_state(&self, state: subc_client_rs::config::ConfigState) {
+            self.0.on_config_state(state).await;
+        }
+
+        async fn on_config_error(&self, error: subc_client_rs::config::ConfigError) {
+            self.0.on_config_error(error).await;
+        }
+    }
+
+    fn frame(kind: FrameType, corr: u64, body: impl serde::Serialize) -> Frame {
+        Frame::build(
+            kind,
+            Flags::new(false, Priority::Passive, false),
+            0,
+            0,
+            corr,
+            serde_json::to_vec(&body).unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// Only `persona` comes from the user layer; the rest are schema defaults.
+    fn persona_view(generation: u64, persona: &str) -> ConfigView {
+        let paths = [
+            "/flow_install/self",
+            "/flow_install/workspace",
+            "/flow_install/persona",
+            "/flow_install/net_hosts",
+        ];
+        ConfigView::new(
+            generation,
+            json!({
+                "flow_install": {
+                    "self": "allow",
+                    "workspace": "ask",
+                    "persona": persona,
+                    "net_hosts": [],
+                }
+            }),
+            paths
+                .into_iter()
+                .map(|path| {
+                    let layer = if path == "/flow_install/persona" {
+                        Layer::User
+                    } else {
+                        Layer::Default
+                    };
+                    (path.to_owned(), layer)
+                })
+                .collect(),
+            vec![],
+            ConfigStatus::Active,
+        )
+    }
+
+    fn is_get(frame: &Frame) -> bool {
+        frame.header.ty == FrameType::Request
+            && serde_json::from_slice::<Value>(&frame.body).unwrap()["op"] == json!(CONFIG_GET_OP)
+    }
+
+    /// Waits up to `within_secs` for the next `config.get` on the wire.
+    async fn next_get(stream: &mut TcpStream, within_secs: u64) -> Frame {
+        tokio::time::timeout(Duration::from_secs(within_secs), async {
+            loop {
+                let frame = read_frame(stream).await.unwrap().unwrap();
+                if is_get(&frame) {
+                    break frame;
+                }
+            }
+        })
+        .await
+        .expect("the client did not ask for settings again")
+    }
+
+    /// Whether another `config.get` arrives within `seconds`.
+    async fn gets_within(stream: &mut TcpStream, seconds: u64) -> bool {
+        tokio::time::timeout(Duration::from_secs(seconds), async {
+            loop {
+                let frame = read_frame(stream).await.unwrap().unwrap();
+                if is_get(&frame) {
+                    break;
+                }
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    async fn wait_for_settings(
+        settings: &basal_host::install_settings::DaemonInstallSettings,
+        expected: Option<&InstallSettings>,
+    ) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while settings.read().as_ref() != expected {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("settings did not reach the expected state");
+    }
+
+    async fn answer_get(stream: &mut TcpStream, request: &Frame, view: ConfigView) {
+        write_frame(
+            stream,
+            &frame(
+                FrameType::Response,
+                request.header.corr,
+                serde_json::to_value(ConfigGetReply::new(Some(view), None)).unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn hint_changed(stream: &mut TcpStream, generation: u64) {
+        write_frame(
+            stream,
+            &frame(
+                FrameType::Push,
+                0,
+                serde_json::to_value(ConfigChanged::new(generation, vec![])).unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn unanswered_settings_are_retried_by_the_client_and_applied() {
+        tokio::time::timeout(Duration::from_secs(300), async {
+            let dir = basal_testkit::harness::scratch("config-retry");
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let info = ConnectionInfo {
+                schema: SCHEMA_VERSION,
+                wire_version: None,
+                endpoints: vec![Endpoint {
+                    host: "127.0.0.1".into(),
+                    port: listener.local_addr().unwrap().port(),
+                }],
+                key: vec![0x3c; 32],
+                daemon_id: [0x11; 16],
+                pid: std::process::id(),
+                daemon_ver: "0.52.33".into(),
+            };
+            let file = dir.join("connection.json");
+            write_atomic(&file, &info).unwrap();
+
+            let handler = BasalHandler::new(
+                Box::new(|_| unreachable!("settings test opens no store")),
+                Box::new(|| unreachable!("settings test starts no hosts")),
+            )
+            .with_install_settings_file("/isolated/basal.jsonc".into());
+            let settings = handler.install_settings.clone();
+            let daemon = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                stream.set_nodelay(true).unwrap();
+                authenticate_server(
+                    &mut stream,
+                    &info.key,
+                    &info.daemon_id,
+                    "0.52.33",
+                    Duration::from_secs(30),
+                )
+                .await
+                .unwrap();
+                let hello = read_frame(&mut stream).await.unwrap().unwrap();
+                assert_eq!(hello.header.ty, FrameType::Hello);
+                write_frame(
+                    &mut stream,
+                    &frame(
+                        FrameType::HelloAck,
+                        hello.header.corr,
+                        json!({
+                            "negotiated_ver": subc_protocol::PROTOCOL_VERSION,
+                            "subc_ops": [],
+                            "subc_capabilities": [CONFIG_GATE_CAPABILITY],
+                            "storage": null,
+                        }),
+                    ),
+                )
+                .await
+                .unwrap();
+                stream
+            });
+            let (_, serving) = subc_client_rs::serve_with_handle(
+                &file,
+                crate::manifest::manifest(),
+                SettingsOnly(handler),
+            )
+            .await
+            .unwrap();
+            let serving = tokio::spawn(serving);
+            let mut stream = daemon.await.unwrap();
+
+            // The client declares once and asks for settings; leave the first
+            // answers absent so the client's own timeout-and-backoff path runs.
+            let declare = tokio::time::timeout(Duration::from_secs(30), read_frame(&mut stream))
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&declare.body).unwrap()["op"],
+                json!(CONFIG_DECLARE_OP)
+            );
+            write_frame(
+                &mut stream,
+                &frame(
+                    FrameType::Response,
+                    declare.header.corr,
+                    json!({"op": CONFIG_DECLARE_OP}),
+                ),
+            )
+            .await
+            .unwrap();
+
+            let _first_get = next_get(&mut stream, 20).await;
+            // Each try takes 10s to time out, then the client waits 5s before
+            // the first retry and 10s before the second.
+            let since = Instant::now();
+            let _retry1 = next_get(&mut stream, 25).await;
+            let gap1 = since.elapsed();
+            assert!(
+                (Duration::from_secs(12)..=Duration::from_secs(20)).contains(&gap1),
+                "first retry took {gap1:?}, expected about 15s (10s timeout + 5s wait)"
+            );
+            assert_eq!(settings.read(), None);
+
+            let since = Instant::now();
+            let retry2 = next_get(&mut stream, 30).await;
+            let gap2 = since.elapsed();
+            assert!(
+                (Duration::from_secs(16)..=Duration::from_secs(26)).contains(&gap2),
+                "second retry took {gap2:?}, expected about 20s (10s timeout + 10s wait)"
+            );
+            assert_eq!(settings.read(), None);
+
+            // Answering a retried read applies the user's choice without Basal
+            // sending a refresh of its own.
+            answer_get(&mut stream, &retry2, persona_view(1, "ask")).await;
+            let applied = InstallSettings {
+                persona: Some(InstallMode::Ask),
+                ..Default::default()
+            };
+            wait_for_settings(&settings, Some(&applied)).await;
+            assert_eq!(settings.persona_mode(), InstallMode::Ask);
+            assert!(
+                !gets_within(&mut stream, 25).await,
+                "settings were asked for again after a successful read"
+            );
+
+            // A later unanswered read times out and goes unavailable, keeping
+            // the last persona choice, and the client retries after 5s again
+            // rather than continuing the old backoff.
+            hint_changed(&mut stream, 2).await;
+            let _unanswered = next_get(&mut stream, 20).await;
+            let since = Instant::now();
+            let retry3 = next_get(&mut stream, 25).await;
+            let gap3 = since.elapsed();
+            assert!(
+                (Duration::from_secs(12)..=Duration::from_secs(20)).contains(&gap3),
+                "retry after a success took {gap3:?}, expected about 15s (5s wait restarted)"
+            );
+            assert_eq!(settings.read(), None, "a timed-out read is unavailable");
+            assert_eq!(settings.persona_mode(), InstallMode::Ask);
+            answer_get(&mut stream, &retry3, persona_view(2, "ask")).await;
+            wait_for_settings(&settings, Some(&applied)).await;
+
+            // A refusal is an answer: unavailable handling still runs, and
+            // neither the client nor Basal repeats the question.
+            hint_changed(&mut stream, 3).await;
+            let gated = next_get(&mut stream, 20).await;
+            write_frame(
+                &mut stream,
+                &frame(
+                    FrameType::Error,
+                    gated.header.corr,
+                    json!({"code": "config_gated", "message": "settings need approval"}),
+                ),
+            )
+            .await
+            .unwrap();
+            wait_for_settings(&settings, None).await;
+            assert_eq!(settings.persona_mode(), InstallMode::Ask);
+            assert!(
+                !gets_within(&mut stream, 25).await,
+                "a settings refusal was answered by asking again"
+            );
+
+            drop(stream);
+            tokio::time::timeout(Duration::from_secs(10), serving)
+                .await
+                .expect("serving did not end after disconnect")
+                .unwrap()
+                .unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        })
+        .await
+        .expect("settings retry scenario stalled");
     }
 }
