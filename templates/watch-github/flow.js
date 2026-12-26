@@ -137,22 +137,22 @@ if (trigger?.kind === 'created') {
   switch (code) {
     case 'invalid_request':
       if (lifetimeMs > 30 * 24 * 60 * 60 * 1000) {
-        message = 'Plexus can watch an outside repository for at most 30 days. Start the watch again with expires_in of 30 days or less.';
+        message = 'Service Connections can watch an outside repository for at most 30 days. Start the watch again with expires_in of 30 days or less.';
       } else {
-        message = 'Plexus rejected the watch request. Check the repository, item and expiry before starting the watch again.';
+        message = 'Service Connections rejected the watch request. Check the repository, item and expiry before starting the watch again.';
       }
       break;
     case 'repository_not_public':
-      message = `Plexus could not confirm that ${params.repo} is public. Start the watch again in a public repository.`;
+      message = `Service Connections could not confirm that ${params.repo} is public. Start the watch again in a public repository.`;
       break;
     case 'item_not_found':
-      message = `Plexus could not find the GitHub item in ${params.repo}. Check the item and start the watch again.`;
+      message = `Service Connections could not find the GitHub item in ${params.repo}. Check the item and start the watch again.`;
       break;
     case 'outside_watch_limit':
-      message = 'Plexus reached its limit for outside GitHub watches. End an outside watch or wait for one to expire, then start your watch again.';
+      message = 'Service Connections reached its limit for outside GitHub watches. End an outside watch or wait for one to expire, then start your watch again.';
       break;
     default:
-      message = `Plexus couldn't start watching ${params.repo} right now (${code}). Start the watch again later.`;
+      message = `Service Connections couldn't start watching ${params.repo} right now (${code}). Start the watch again later.`;
   }
   await finishResolvedWatch('GitHub watch could not start', { reason: code }, [], 'failed', message, message);
   return;

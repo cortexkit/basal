@@ -14,6 +14,11 @@ pub struct Module {
     /// The daemon also lists a disabled module here, from its last
     /// registration, so a listed module is not necessarily reachable.
     pub state: Option<subc_client_rs::CatalogState>,
+    /// Whether the entry holds anything the module declared itself. The daemon
+    /// also lists a supervised module that has never registered, with its id
+    /// and state only. Until it registers, nothing is known about what it
+    /// offers.
+    pub registered: bool,
     pub roles: Vec<ProviderRole>,
     pub provides: Vec<String>,
     pub events: Option<Vec<EventDeclaration>>,
@@ -107,6 +112,12 @@ impl CatalogSnapshot {
                         Module {
                             display_name: m.display_name,
                             state: m.state,
+                            // A manifest always has a version. The other
+                            // fields cover daemons that don't pass it on.
+                            registered: m.module_version.is_some()
+                                || !m.roles.is_empty()
+                                || m.capabilities.is_some()
+                                || m.events.is_some(),
                             roles: m.roles,
                             provides: m.capabilities.map(|c| c.provides).unwrap_or_default(),
                             events: m.events,

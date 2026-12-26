@@ -4,6 +4,7 @@ use basal_core::{
     Config, Durability, NoHooks, classify_cost::ToolPolicy, test_support::assert_not_in_store_write,
 };
 use basal_host::catalog::{EventDecl, OpDecl, OpKind};
+use basal_host::flow_refusal::{FlowRefusal, RefusalReason};
 use basal_host::{Catalog, MockCatalog, MockConsent, mock::MockHost};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use cortexkit_bus_trait::Revision;
@@ -150,7 +151,15 @@ impl Catalog for CheckedCatalog {
         name: &str,
         version: u32,
     ) -> Result<Option<EventDecl>, WireError> {
-        self.reach(module)?;
+        // As with the daemon: a module that is off stays listed with its events,
+        // and one that isn't listed is no answer about them.
+        if !self.mock.lists_module(module) {
+            return Err(WireError::Typed(FlowRefusal::new(
+                RefusalReason::ProviderNotCatalogued,
+                module,
+                name,
+            )));
+        }
         Ok(self.event(module, name, version))
     }
     fn supports_flow_calls(&self, module: &str) -> bool {
@@ -2272,6 +2281,110 @@ fn catalog_consumer_bad_generations_have_no_partial_writes_or_ack() {
         json!({"generation":5,"field":"version"})
     );
     assert_eq!(f.count("catalog.ack_activation"), 1);
+}
+
+/// A daemon whose list of modules the test sets.
+#[derive(Default)]
+struct ModuleList(Mutex<Vec<Value>>);
+
+impl Transport for ModuleList {
+    fn catalog(&self) -> Result<Value, WireError> {
+        Ok(json!({"modules":*self.0.lock().unwrap()}))
+    }
+    fn management(&self, module: &str, _: &str, _: Value) -> Result<Value, WireError> {
+        Err(WireError::NeverSent(format!("{module} isn't running")))
+    }
+    fn tool(&self, module: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
+        Err(WireError::NeverSent(format!("{module} isn't running")))
+    }
+}
+
+/// On the first start of a new computer the modules appear one after another,
+/// and Automations can read its packages before the module they listen to has
+/// registered. That must not make the packages count as wrong for good.
+#[test]
+fn catalog_consumer_installs_a_generation_once_its_module_has_registered() {
+    use basal_host::subc_catalog::{DaemonCapabilities, SubcCatalog};
+
+    let f = Fixture::new();
+    let modules = Arc::new(ModuleList::default());
+    let capabilities = Arc::new(DaemonCapabilities::default());
+    let ack = serde_json::from_value(json!({
+        "negotiated_ver": subc_protocol::PROTOCOL_VERSION, "subc_ops": [],
+        "subc_capabilities": [subc_protocol::manifest::CAP_CATALOG_EVENTS_V1],
+        "storage": null, "machine_id": null,
+    }))
+    .unwrap();
+    capabilities.observe_hello_ack(&ack);
+    drop(f.module);
+    let module = Fixture::open(
+        &f.entorhinal.db,
+        Arc::new(SubcCatalog::new(modules.clone()).with_daemon_capabilities(capabilities)),
+        f.entorhinal.clone(),
+        f.consent.clone(),
+    );
+    let f = Fixture { module, ..f };
+
+    let mut on_event = manifest(1);
+    on_event["trigger"] =
+        json!({"events":[{"module":"plexus","name":"github_pr_changed","version":1}]});
+    on_event["ops"] = json!([{"module":"plexus","op":"events_get"}]);
+    let mut by_schedule = manifest(1);
+    by_schedule["ops"] = json!([{"module":"plexus","op":"events_get"}]);
+    let packages = [
+        f.version(NAME, "1.0.0", on_event, "return 1;"),
+        f.version(SECOND, "1.0.0", by_schedule, "return 2;"),
+    ];
+    let check = |package: &Value| {
+        f.module.handle(
+            &caller(),
+            "catalog_consumer.check",
+            check_params(std::slice::from_ref(package)),
+        )
+    };
+    f.generation(1, packages.to_vec());
+    let starting = json!({"module_id":"plexus","state":"starting","ready":false,
+        "roles":[],"control_ops":[]});
+    for listed in [vec![], vec![starting]] {
+        *modules.0.lock().unwrap() = listed.clone();
+        assert!(
+            matches!(f.apply(), Err(Failure::Transient(_))),
+            "{listed:?}"
+        );
+        assert!(f.installed().is_empty());
+        assert_eq!(f.diagnostics(), json!([]));
+        for package in &packages {
+            assert_eq!(check(package).unwrap_err().code, "catalog_unavailable");
+        }
+    }
+
+    let mut registered = json!({"module_id":"plexus","state":"running","module_version":"1.0.0",
+        "capabilities":{"provides":["flow-scopes/v1"]},"control_ops":[],"events":[],
+        "roles":[{"role":"management_surface","operations":[{"name":"events_get","kind":"query"}],
+            "config_schema":{},"observability":[],"identity_scope":[],"concurrency":"serial"}]});
+    *modules.0.lock().unwrap() = vec![registered.clone()];
+    let refused = check(&packages[0]).unwrap();
+    assert_eq!(
+        refused["ok"], false,
+        "a registered module without the event is an answer: {refused}"
+    );
+
+    registered["events"] = json!([{"name":"github_pr_changed","version":1,"headers":["repo"]}]);
+    *modules.0.lock().unwrap() = vec![registered];
+    f.apply().unwrap();
+    assert_eq!(
+        f.installed(),
+        [(wire::map_name(SECOND).unwrap(), 1), (ID.into(), 1)]
+    );
+    assert_eq!(
+        f.module
+            .rt
+            .catalog_progress()
+            .unwrap()
+            .committed_id
+            .as_deref(),
+        Some("generation:install:fixture-1")
+    );
 }
 
 #[test]

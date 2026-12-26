@@ -86,6 +86,8 @@ struct TemplateHost {
     wait_resolve_unsupported: AtomicBool,
     wait_resolve_delay_ms: AtomicU64,
     wait_resolve_deferred: AtomicBool,
+    /// Agent Coordination takes no messages, as while its store is full.
+    digest_deferred: AtomicBool,
 }
 
 impl TemplateHost {
@@ -137,7 +139,7 @@ impl TemplateHost {
             let (expected, reply) = self.github_watches.lock().unwrap().pop_front().unwrap();
             let args: Value = serde_json::from_str(request.args.as_str()).unwrap();
             assert_eq!(args, expected);
-            assert_eq!(request.flow_version, Some(8));
+            assert_eq!(request.flow_version, Some(9));
             return Some(reply);
         }
         if request.kind
@@ -180,16 +182,23 @@ impl Host for TemplateHost {
         request: &CallRequest,
         class: CallClass,
     ) -> Result<Dispatched, TransportError> {
-        if request.kind == CallKind::Primitive(Primitive::SinkWaitResolve)
-            && self.wait_resolve_deferred.load(Ordering::Relaxed)
-        {
-            return Err(TransportError::Refused(
-                basal_host::flow_refusal::FlowRefusal::new(
-                    basal_host::flow_refusal::RefusalReason::SinkStoreFailed,
-                    "prefrontal",
-                    "sink.wait_resolve",
-                ),
-            ));
+        for (primitive, deferred, action) in [
+            (
+                Primitive::SinkWaitResolve,
+                &self.wait_resolve_deferred,
+                "sink.wait_resolve",
+            ),
+            (Primitive::SinkDigest, &self.digest_deferred, "sink.digest"),
+        ] {
+            if request.kind == CallKind::Primitive(primitive) && deferred.load(Ordering::Relaxed) {
+                return Err(TransportError::Refused(
+                    basal_host::flow_refusal::FlowRefusal::new(
+                        basal_host::flow_refusal::RefusalReason::SinkStoreFailed,
+                        "prefrontal",
+                        action,
+                    ),
+                ));
+            }
         }
         if let Some(outcome) = self.answer(request) {
             return Ok(Dispatched::Completed(outcome));
@@ -335,7 +344,7 @@ impl Test {
     fn create(&self, template: &str, params: Value) -> Value {
         let version = match template {
             "watch-github" => 5,
-            "remind-at" => 7,
+            "remind-at" => 8,
             "watch-file" => 7,
             "watch-git" => 8,
             "github-ci-watch" => 5,
@@ -404,6 +413,19 @@ impl Test {
         version: u32,
         body: Value,
     ) -> String {
+        let run = self.admit_event(instance, name, repo, version, body);
+        self.finish(&run);
+        run
+    }
+
+    fn admit_event(
+        &self,
+        instance: &Value,
+        name: &str,
+        repo: &str,
+        version: u32,
+        body: Value,
+    ) -> String {
         let key = if version == 2 {
             body["event_key"].as_str().unwrap().to_owned()
         } else {
@@ -429,7 +451,6 @@ impl Test {
             self.f.module.rt.run(&run).unwrap().flow_id,
             instance["flow_id"].as_str().unwrap()
         );
-        self.finish(&run);
         run
     }
 
@@ -723,7 +744,7 @@ fn published_templates_declare_exact_bounds_and_self_only_grants() {
         assert_eq!(m["id"], name);
         let expected_version = match name {
             "watch-github" => 5,
-            "remind-at" => 7,
+            "remind-at" => 8,
             "github-ci-watch" => 5,
             "watch-git" => 8,
             _ => 7,
@@ -781,6 +802,9 @@ fn published_templates_declare_exact_bounds_and_self_only_grants() {
             json!([{"agent":"$self","digest_max":"wake"}])
         };
         assert_eq!(m["sinks"], expected_sinks);
+        // The current watch-github, checked in its own module, has it too.
+        let deadline = (name == "remind-at").then(|| json!("12h"));
+        assert_eq!(m.get("deadline"), deadline.as_ref());
         assert!(m.get("audience").is_none());
         assert!(m.get("llm").is_none());
         assert!(m.get("net").is_none());
@@ -1294,6 +1318,75 @@ fn reminder_waits_until_due_then_catches_up_once_and_ends() {
     );
 }
 
+/// Starts a reminder that is due while Agent Coordination takes no messages, and
+/// lets eleven hours pass.
+fn reminder_that_nobody_takes() -> (Test, Value, String) {
+    let t = Test::new();
+    let at = jiff::Timestamp::from_millisecond(t.f.clock.now_ms() + 60_000)
+        .unwrap()
+        .to_string();
+    let instance = t.create("remind-at", json!({"at":at,"note":"Check the rollout"}));
+    t.host.digest_deferred.store(true, Ordering::Relaxed);
+    t.f.clock.advance(60_000);
+    let tick = t.f.module.rt.scheduler().unwrap().tick().unwrap();
+    let run = tick.new_runs()[0].to_owned();
+    t.f.module.engine.run_until_idle(100).unwrap();
+    t.f.clock.advance(11 * 3_600_000);
+    t.f.module.engine.run_until_idle(100).unwrap();
+    let waiting = t.f.module.rt.run(&run).unwrap();
+    assert!(!waiting.state.is_terminal(), "{waiting:#?}");
+    assert!(t.items().is_empty());
+    assert!(owner_notices(&t).is_empty());
+    (t, instance, run)
+}
+
+fn owner_notices(t: &Test) -> Vec<Value> {
+    t.f.module
+        .rt
+        .store()
+        .read(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT body FROM outbox WHERE kind='flow.owner_notice' ORDER BY seq")?;
+            Ok(stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?)
+        })
+        .unwrap()
+        .iter()
+        .map(|body| serde_json::from_str(body).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_reminder_still_arrives_when_its_fonso_can_be_reached_hours_later() {
+    let (t, instance, run) = reminder_that_nobody_takes();
+    t.host.digest_deferred.store(false, Ordering::Relaxed);
+    t.f.clock.advance(60_000);
+    t.finish(&run);
+    t.notified(&instance, &run, "Reminder time reached");
+    assert!(owner_notices(&t).is_empty());
+}
+
+#[test]
+fn a_reminder_that_is_given_up_tells_its_fonso() {
+    let (t, instance, run) = reminder_that_nobody_takes();
+    t.f.clock.advance(3_600_000);
+    t.f.module.engine.run_until_idle(100).unwrap();
+    let failed = t.f.module.rt.run(&run).unwrap();
+    assert_eq!(failed.state, RunState::Failed);
+    assert_eq!(failed.error_kind.as_deref(), Some("deadline"));
+    t.live(&instance, false);
+    let notices = owner_notices(&t);
+    assert_eq!(notices.len(), 1, "{notices:#?}");
+    assert_eq!(notices[0]["kind"], "failing");
+    assert_eq!(notices[0]["consecutive_failures"], 1);
+    assert_eq!(notices[0]["run_id"], json!(run));
+    assert_eq!(
+        notices[0]["owner"],
+        json!({"kind":"agent","agent_id":OWNER})
+    );
+}
+
 #[test]
 fn one_shot_helpers_deliver_before_a_deferred_resolution_and_await_it_before_end() {
     let mut previous = None;
@@ -1487,7 +1580,7 @@ fn assert_reminder_param_refusal(
     use subc_protocol::{BindIdentity, Principal};
 
     let t = Test::new();
-    let mut params = json!({"template":"remind-at","version":7,"params":values,"expires_in":"1d"});
+    let mut params = json!({"template":"remind-at","version":8,"params":values,"expires_in":"1d"});
     let error =
         t.f.module
             .handle(&agent(OWNER), "flow.instantiate", params.clone())
@@ -1550,7 +1643,7 @@ fn reminder_past_invalid_or_over_ceiling_timestamp_is_refused_at_creation() {
             .to_string(),
     ] {
         let error = t.f.module.handle(&agent(OWNER), "flow.instantiate", json!({
-            "template":"remind-at","version":7,"params":{"at":at,"note":"Never delivered"},"expires_in":"365d",
+            "template":"remind-at","version":8,"params":{"at":at,"note":"Never delivered"},"expires_in":"365d",
         })).unwrap_err();
         assert_eq!(error.code, "param_out_of_bounds");
         assert_eq!(error.detail.unwrap()["param"], "at");

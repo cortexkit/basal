@@ -18,7 +18,7 @@ fn install_reminder(f: &Fixture, version: u32) -> String {
             include_str!("fixtures/remind-at-v6/manifest.json"),
             include_str!("fixtures/remind-at-v6/flow.js"),
         ),
-        7 => (
+        8 => (
             include_str!("../../../templates/remind-at/manifest.json"),
             include_str!("../../../templates/remind-at/flow.js"),
         ),
@@ -138,7 +138,7 @@ fn catalog_template_version_change_preserves_and_runs_live_reminder() {
     assert_eq!(state_before["kv"], json!({"alreadyRecorded":true}));
     assert!(f.consent.cards().is_empty());
 
-    install_reminder(&f, 7);
+    install_reminder(&f, 8);
 
     let active: u32 = f
         .module
@@ -152,7 +152,7 @@ fn catalog_template_version_change_preserves_and_runs_live_reminder() {
             )?)
         })
         .unwrap();
-    assert_eq!(active, 7);
+    assert_eq!(active, 8);
     assert_eq!(state(), state_before);
     assert_eq!(f.module.rt.live_instances().unwrap(), live_before);
     assert_eq!(
