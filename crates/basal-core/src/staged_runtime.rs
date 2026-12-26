@@ -1434,7 +1434,12 @@ impl Runtime {
                     "the run passed its wall-clock deadline".into(),
                 )
             });
-            self.staged_finish(id, RunState::Failed, Some(&kind), Some(&detail))?;
+            match self.staged_finish(id, RunState::Failed, Some(&kind), Some(&detail)) {
+                // The engine's loop fails overdue runs too, and can be at it
+                // right now. If its close fails, it tries again and reports it.
+                Ok(()) | Err(CoreError::Unavailable(_)) => {}
+                Err(error) => return Err(error),
+            }
             return Ok(Err(ActivationEnd::NotRunnable {
                 state: RunState::Failed,
             }));
