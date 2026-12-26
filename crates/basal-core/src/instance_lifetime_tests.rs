@@ -145,8 +145,13 @@ fn an_unreadable_instance_ends_by_itself_and_stops_nothing_else() {
 
 /// Stores a template with a creation run, which [`create`] starts.
 fn store_template(f: &TestRuntime) {
+    store_version(f, 1, 1);
+}
+
+fn store_version(f: &TestRuntime, version: u32, state_epoch: u32) {
     let manifest = serde_json::json!({
-        "id":"on-create","version":1,"purpose":"Exercise a renewal.",
+        "id":"on-create","version":version,"purpose":"Exercise a renewal.",
+        "changes":"Changes nothing that a test looks at.","state_epoch":state_epoch,
         "trigger":{"on_create":true,"schedule":{"interval":"1h"}},
         "params":{},"template":{"max_per_agent":10,"max_lifetime":"1d"}
     })
@@ -188,6 +193,62 @@ fn a_renewed_instance_starts_although_a_run_of_the_old_lifetime_is_left() {
         let ended = f.rt.run(&old[0]).unwrap();
         assert_eq!(ended.state, crate::RunState::Cancelled);
         assert_eq!(ended.error_kind.as_deref(), Some("removed"));
+    }
+}
+
+/// An expired instance gets no access any more, so a run that waited for access
+/// would stay for good, and an agent with a run can't be moved.
+#[test]
+fn a_run_that_never_started_ends_with_its_instance() {
+    use crate::templates::TemplateError;
+    for under_way in [false, true] {
+        let mut f = runtime();
+        if !under_way {
+            Arc::make_mut(&mut f.rt.config).install_gate = InstallGate::Core;
+        }
+        store_template(&f);
+        let first = create(&f);
+        let run = texts(&f, "SELECT run_id FROM live_runs").remove(0);
+        if under_way {
+            assert!(f.rt.staged_claim(&run).unwrap().is_ok());
+        }
+        let expiry = first["expires_at"].as_i64().unwrap();
+        f.rt.config().clock.set(expiry);
+        tick(&f);
+        let busy = || {
+            f.rt.store()
+                .read(|c| crate::agent_move::cut_busy(c, "BASAL", expiry))
+                .unwrap()
+                .is_some()
+        };
+        assert!(busy());
+        store_version(&f, 2, 2);
+        let renew = || {
+            f.rt.instantiate("on-create", 2, "BASAL", &serde_json::json!({}), "1h")
+        };
+        let Err(TemplateError::Refused(refusal)) = renew() else {
+            panic!("the old run holds the state of the old version");
+        };
+        assert_eq!(refusal.detail, serde_json::json!({"reason":"state_busy"}));
+
+        // A start does this, and so does every pass of the engine.
+        f.rt.resume_run_removals().unwrap();
+        assert_eq!(busy(), under_way);
+        let writes = f.rt.store().write_transactions_for_test();
+        f.rt.resume_run_removals().unwrap();
+        assert_eq!(f.rt.store().write_transactions_for_test(), writes);
+        if under_way {
+            assert_eq!(f.rt.run(&run).unwrap().state, crate::RunState::Running);
+            continue;
+        }
+        let ended = f.rt.run(&run).unwrap();
+        assert_eq!(ended.state, crate::RunState::Cancelled);
+        assert_eq!(ended.error_kind.as_deref(), Some("removed"));
+        renew().unwrap();
+        assert_eq!(
+            texts(&f, "SELECT trigger_id FROM live_runs"),
+            ["created:2"]
+        );
     }
 }
 

@@ -114,7 +114,44 @@ impl Runtime {
     /// call that has not returned ends on a thread of its own, and its row is
     /// settled by a later pass.
     pub(crate) fn resume_run_removals(&self) -> Result<()> {
+        self.capture_never_started()?;
         self.drain_run_removals(None, Duration::ZERO)
+    }
+
+    /// Queue the removal of admitted runs that no longer can start, because
+    /// their instance has expired. An expired instance has no access record, so
+    /// such a run would wait for one for good. It has no deadline before it
+    /// starts, and its agent could never be moved. A run that has started goes
+    /// on to its own end.
+    fn capture_never_started(&self) -> Result<()> {
+        let now = self.config.clock.now_ms();
+        let left: Vec<(String, String)> = self.store().read(|c| {
+            Ok(c.prepare_cached(&format!(
+                "SELECT r.run_id,r.flow_id FROM live_runs r CROSS JOIN template_instances t USING(flow_id)
+                 WHERE t.expires_at<=?1 AND {}
+                   AND NOT EXISTS(SELECT 1 FROM outbox q WHERE q.kind='run.removed' AND q.delivered_at IS NULL
+                       AND CAST(json_extract(q.body,'$.run_id') AS TEXT)=r.run_id)
+                 ORDER BY r.admit_seq,r.run_id",
+                crate::agent_move::not_held("r.flow_id")
+            ))?
+            .query_map([now], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+        })?;
+        // A run's own state is read before the transaction, because a run may
+        // wait for the store while it is locked.
+        let left: Vec<_> = left
+            .into_iter()
+            .filter(|(id, _)| self.staged_read(id, |state| state.claim.is_none()) == Some(true))
+            .collect();
+        if left.is_empty() {
+            return Ok(());
+        }
+        self.store().write(|tx| {
+            for (id, flow) in &left {
+                queue(tx, flow, id, now, None)?;
+            }
+            Ok(())
+        })
     }
 
     /// [`Self::resume_run_removals`] for the request that removed the flow: it
