@@ -1,39 +1,31 @@
 use super::*;
-use basal_core::display::{Name, render_name};
+use basal_core::display::{Name, approved_source, render_name};
 use basal_host::catalog::AgentProfile;
 
-/// Cache the display source for each package within one store snapshot.
+/// Cache the display source for each package, and version approved for a copy
+/// of it, within one store snapshot.
 #[derive(Default)]
-pub(super) struct ApprovedDisplays(BTreeMap<String, Option<Arc<Manifest>>>);
+pub(super) struct ApprovedDisplays(BTreeMap<(String, Option<u32>), Option<Arc<Manifest>>>);
 
 impl ApprovedDisplays {
     pub(super) fn get(
         &mut self,
         conn: &rusqlite::Connection,
         package: &str,
+        version: Option<u32>,
     ) -> basal_core::Result<Option<Arc<Manifest>>> {
-        if let Some(manifest) = self.0.get(package) {
+        let key = (package.to_owned(), version);
+        if let Some(manifest) = self.0.get(&key) {
             return Ok(manifest.clone());
         }
-        // Stale catalog status pauses execution without undoing approval.
-        // Keep showing the wording from that approved version.
-        let text: Option<String> = conn
-            .query_row(
-                "SELECT v.manifest FROM package_versions v JOIN package_approvals a USING(package,version)
-                 WHERE a.package=?1 AND a.state='approved' AND a.code_hash=v.code_hash
-                 ORDER BY a.version DESC LIMIT 1",
-                [package],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let manifest = text
+        let manifest = approved_source(conn, package, version)?
             .as_deref()
             .map(Manifest::parse_stored)
             .transpose()
             .map_err(|e| CoreError::Corrupt(e.to_string()))?
             .filter(|m| m.display.is_some())
             .map(Arc::new);
-        self.0.insert(package.to_owned(), manifest.clone());
+        self.0.insert(key, manifest.clone());
         Ok(manifest)
     }
 }

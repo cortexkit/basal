@@ -561,12 +561,14 @@ pub trait Host: Send + Sync {
     ) -> Result<ScopeDescription, ScopeDescribeError> {
         Err(ScopeDescribeError::Unavailable)
     }
-    /// Read a lost grant only on its flow's scoped route. Hosts without a
+    /// Read a lost grant only on `route`, the key its flow's scope was
+    /// registered under. The caller passes the key because the flow id and
+    /// version don't determine it for a copy from the Catalog. Hosts without a
     /// scoped diagnostic implementation fail closed, never use a carrier route.
     fn grant_would_ask(
         &self,
         _flow_id: &str,
-        _version: u32,
+        _route: &str,
         _agent_id: Option<&str>,
         _provider: &str,
         _grant: &str,

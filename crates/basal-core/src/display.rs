@@ -345,29 +345,62 @@ pub fn render_name(
     })
 }
 
+/// The manifest whose `display` block words a copy of `package`: the package's
+/// newest approved version, even if the copy runs an older one. A version
+/// waiting for approval, or declined, gives no words. A Catalog package is
+/// approved per copy, so its copy takes the words of `version`, the version
+/// approved for that copy. `None` when nothing is approved.
+pub fn approved_source(
+    conn: &rusqlite::Connection,
+    package: &str,
+    version: Option<u32>,
+) -> crate::Result<Option<String>> {
+    // A stale status or a later revocation of a Catalog version stops its
+    // copies, but they keep the name they were approved with.
+    Ok(conn
+        .prepare_cached(
+            "SELECT manifest FROM (
+                SELECT 1 AS registered,a.version AS version,v.manifest AS manifest
+                FROM package_versions v JOIN package_approvals a USING(package,version)
+                WHERE a.package=?1 AND a.state='approved' AND a.code_hash=v.code_hash
+                UNION ALL
+                SELECT 0,version,manifest FROM catalog_installs WHERE package=?1 AND version=?2
+             ) ORDER BY registered DESC,version DESC LIMIT 1",
+        )?
+        .query_row(rusqlite::params![package, version], |r| r.get(0))
+        .optional()?)
+}
+
 /// The name the apps show for a flow: a template instance or catalog copy
-/// worded from its package's display patterns and its own values, otherwise
-/// the manifest's title. `None` when neither can be read. Without `agent_name`,
-/// a pattern that names the agent doesn't fit.
+/// worded from its package's display patterns (see [`approved_source`]) and its
+/// own values, otherwise the manifest's title. A flow without a package has the
+/// title of its approved version. While no version is approved, the newest
+/// stored one gives the words. `None` when neither can be read. Without
+/// `agent_name`, a pattern that names the agent doesn't fit.
 pub(crate) fn stored_name(
     conn: &rusqlite::Connection,
     flow_id: &str,
     agent_name: Option<&str>,
 ) -> crate::Result<Option<String>> {
-    let row: Option<(Option<String>, Option<String>)> = conn
+    let row: Option<(Option<String>, Option<String>, Option<u32>)> = conn
         .query_row(
-            "SELECT f.package,COALESCE(t.params,f.params) FROM flows f \
+            "SELECT f.package,COALESCE(t.params,f.params),f.approved_version FROM flows f \
              LEFT JOIN template_instances t USING(flow_id) WHERE f.flow_id=?1 \
-             UNION ALL SELECT package,params FROM catalog_copies WHERE flow_id=?1 \
+             UNION ALL SELECT package,params,version FROM catalog_copies WHERE flow_id=?1 \
              LIMIT 1",
             [flow_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let Some((package, params)) = row else {
+    let Some((package, params, version)) = row else {
         return Ok(None);
     };
+    let approved = match &package {
+        Some(package) => approved_source(conn, package, version)?,
+        None => None,
+    };
     let text: Option<String> = match &package {
+        _ if approved.is_some() => approved,
         Some(package) => conn
             .query_row(
                 "SELECT manifest FROM package_versions WHERE package=?1 ORDER BY version DESC LIMIT 1",
@@ -377,8 +410,9 @@ pub(crate) fn stored_name(
             .optional()?,
         None => conn
             .query_row(
-                "SELECT manifest FROM installs WHERE flow_id=?1 ORDER BY version DESC LIMIT 1",
-                [flow_id],
+                "SELECT manifest FROM installs WHERE flow_id=?1 \
+                 ORDER BY version IS ?2 DESC,version DESC LIMIT 1",
+                rusqlite::params![flow_id, version],
                 |r| r.get(0),
             )
             .optional()?,

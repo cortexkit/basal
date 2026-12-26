@@ -832,6 +832,7 @@ pub(crate) fn serve(
     }
     crate::attribution::flow_approved(tx, copy.flow, false, now)?;
     arm_copy_schedule(tx, copy.flow, manifest, now, config)?;
+    crate::grant_loss::resume_under_new_approval(tx, copy.flow, now)?;
     if !was_live {
         catalog_use::append(
             tx,

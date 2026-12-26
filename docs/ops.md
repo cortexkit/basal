@@ -777,7 +777,8 @@ reads are integer Unix epoch milliseconds, with `*_at_ms` names
   ensured copy of that package. Plain flows omit it too.
 - Copies also have `icon` when declared and `name: {text, parts}` when a
   display pattern fits. Both come from the newest approved template or package
-  version, even if the copy runs an older version. The patterns use the copy's
+  version, even if the copy runs an older version. A copy from the Catalog
+  takes them from the version approved for it. The patterns use the copy's
   stored `params`. `{agent}` uses the owner's display name, or the stable id
   for a known agent with no display name. If the owner can't be looked up,
   patterns needing `{agent}` are skipped; the read still succeeds. The `text`
@@ -1594,7 +1595,9 @@ Basal module. Unanswered or negative checks back off from one second to a
 one-minute cap on the runtime clock; `yes`
 clears the lost-grant cause. The flow runs again only if no other lost grant,
 stopped restoration, retirement, or operator/owner disable remains. Removal or
-revocation stops polling. Explicit enable clears the pause and permits the
+revocation stops polling, and so does a new version. When a Catalog copy starts
+to run a new version, the pause ends under the same conditions, without a check.
+Explicit enable clears the pause and permits the
 deferred call to retry; a fresh grant refusal can pause it again. Restoring
 access is an operator action outside basal, currently `ck-plexus-admin grant …`.
 Basal does not grant or offer provider access. It raises one open `flow_decision`

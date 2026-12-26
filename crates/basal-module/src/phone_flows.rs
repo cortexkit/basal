@@ -1146,7 +1146,9 @@ fn entries(
                 value["managed_by"] =
                     copy_manager(persona_id, title, maker.as_ref(), package_owner.as_deref());
             }
-            display_cache.get(c, package)?
+            // Before its first approval a copy shows the version it asks for.
+            let version = value["version"].as_u64().filter(|_| approved);
+            display_cache.get(c, package, version.map(|version| version as u32))?
         } else {
             None
         };

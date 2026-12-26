@@ -158,7 +158,7 @@ pub trait Transport: Send + Sync {
     fn grant_would_ask(
         &self,
         _flow: &str,
-        _version: u32,
+        _route: &str,
         _agent: Option<&str>,
         _module: &str,
         _grant: &str,
@@ -1533,7 +1533,7 @@ impl Transport for SubcTransport {
     fn grant_would_ask(
         &self,
         flow: &str,
-        version: u32,
+        route: &str,
         agent: Option<&str>,
         module: &str,
         grant: &str,
@@ -1543,7 +1543,7 @@ impl Transport for SubcTransport {
             params["agent_id"] = json!(agent);
         }
         let reply = self.call_for_flow(
-            &crate::flow_scope::flow_route_key(flow, version),
+            route,
             RouteTarget::ManagementSurface {
                 module_id: module.into(),
             },
@@ -3144,18 +3144,21 @@ pub(crate) mod tests {
     #[test]
     fn grant_polling_never_uses_an_unscoped_route() {
         with_scoped_transport(|transport, opens, calls, _| {
+            // A copy from the Catalog has its install id in the key, so the
+            // ordinary key of the same flow and version finds no route.
+            let route = crate::flow_scope::catalog_flow_route_key("flow-a", 1, "install-a");
             assert!(
                 transport
-                    .grant_would_ask("flow-a", 1, Some("owner"), "mock", "g1.ref")
+                    .grant_would_ask("flow-a", &route, Some("owner"), "mock", "g1.ref")
                     .is_err()
             );
             assert!(opens.lock().unwrap().is_empty());
             let mut scope = registered();
             scope.targets.insert("mock".into());
-            transport.configure_flow(&crate::flow_scope::flow_route_key("flow-a", 1), Some(scope));
+            transport.configure_flow(&route, Some(scope));
             assert!(
                 transport
-                    .grant_would_ask("flow-a", 1, Some("owner"), "mock", "g1.ref")
+                    .grant_would_ask("flow-a", &route, Some("owner"), "mock", "g1.ref")
                     .unwrap()
             );
             let opens = opens.lock().unwrap();

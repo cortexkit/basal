@@ -21,6 +21,9 @@ mod schedules;
 #[path = "catalog_key_wait_tests.rs"]
 mod key_wait;
 
+#[path = "catalog_grant_tests.rs"]
+mod grants;
+
 #[path = "catalog_retirement_tests.rs"]
 mod retirement;
 
