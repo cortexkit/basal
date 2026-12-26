@@ -611,6 +611,17 @@ impl GenerationRead {
             _ => None,
         }
     }
+
+    /// The generation that a refresh of this reply can commit.
+    fn target_id(&self) -> Option<&str> {
+        match self.ready.as_slice() {
+            [] => self
+                .active
+                .as_ref()
+                .map(|active| active.target.generation_id.as_str()),
+            _ => self.ready_id(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -753,8 +764,7 @@ fn retained_flow_ids<'a>(
     Ok(retained)
 }
 
-// Only ready can name an activation Basal still needs to commit. An active
-// target has already received every consumer's acknowledgement.
+// Only ready can name an activation that Basal still has to acknowledge.
 fn target(read: &GenerationRead) -> Result<Option<&Target>, Failure> {
     match read.ready.as_slice() {
         [ready] => Ok(Some(ready)),
@@ -765,6 +775,46 @@ fn target(read: &GenerationRead) -> Result<Option<&Target>, Failure> {
             "install target has multiple ready activations",
         )),
     }
+}
+
+// An active target has every consumer's acknowledgement, so Basal has committed
+// it, unless its store went back to an earlier copy since. Entorhinal builds no
+// new target for that, so take the active one again. Compare its packages and not
+// only its id: when the selection changes, Entorhinal withdraws a ready target
+// that Basal has committed already, and the older active one is all it lists.
+fn unseen_active<'a>(
+    rt: &Runtime,
+    read: &'a GenerationRead,
+    progress: &Progress,
+) -> Result<Option<&'a Target>, Failure> {
+    let Some(active) = &read.active else {
+        return Ok(None);
+    };
+    let target = &active.target;
+    let names_basal = target
+        .consumers
+        .as_ref()
+        .is_some_and(|ids| ids.iter().any(|id| id == MODULE_ID));
+    if !names_basal
+        || !matches!(active.state.as_str(), "active" | "degraded")
+        || progress.committed_id.as_deref() == Some(target.generation_id.as_str())
+        || target.flow_ids().is_err()
+    {
+        return Ok(None);
+    }
+    let flows: Vec<_> = target
+        .entries()?
+        .iter()
+        .filter(|entry| entry["kind"] == "flow")
+        .filter_map(|entry| {
+            Some((
+                entry["name"].as_str()?,
+                entry["version"].as_str()?,
+                entry["archive_sha256"].as_str()?,
+            ))
+        })
+        .collect();
+    Ok(rt.catalog_lacks_any(&flows)?.then_some(target))
 }
 
 fn prepare_generation(
@@ -1040,11 +1090,11 @@ fn refresh(
                             field: refusal.field,
                         },
                     },
-                    reply.ready_id().map(str::to_owned),
+                    reply.target_id().map(str::to_owned),
                 ));
                 return Ok(());
             }
-            Err(error) => return Err(Retry::new(reply.ready_id(), error)),
+            Err(error) => return Err(Retry::new(reply.target_id(), error)),
         }
         if !ack_pending(rt, transport, findings, status_revision, false)? {
             return Ok(());
@@ -1118,8 +1168,12 @@ fn apply_generation(
             }
         }
     }
-    let Some(target) = target(reply)? else {
-        return Ok(false);
+    let (target, acknowledged) = match target(reply)? {
+        Some(ready) => (ready, false),
+        None => match unseen_active(rt, reply, progress)? {
+            Some(active) => (active, true),
+            None => return Ok(false),
+        },
     };
     let id = target.generation_id.as_str();
     let already_bad = findings
@@ -1133,10 +1187,13 @@ fn apply_generation(
     }
     let roots = prepare_generation(rt, transport, reply, target)?;
     let at_ms = rt.config().clock.now_ms();
-    match rt
-        .commit_catalog_generation(progress.committed, id, &roots, &revoked)
-        .map_err(|error| core_failure("", error))?
-    {
+    let commit = if acknowledged {
+        tracing::info!(target: "catalog_consumer", generation_id = id, "installing an active generation that this store doesn't have");
+        rt.commit_active_catalog_generation(progress.committed, id, &roots, &revoked)
+    } else {
+        rt.commit_catalog_generation(progress.committed, id, &roots, &revoked)
+    };
+    match commit.map_err(|error| core_failure("", error))? {
         Commit::Ignored => {}
         Commit::SupersededRead => return Ok(true),
         Commit::Applied {

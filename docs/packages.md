@@ -122,6 +122,13 @@ it includes, including dependencies, before acknowledging it. A ready omission
 by itself does not uninstall a package or detach its running copies and template
 instances.
 
+An active generation was acknowledged before, so Basal has normally committed
+it. If Basal's store went back to an earlier copy since, for example after an
+update was undone, the active generation can name packages or versions that the
+store lacks. When no generation is ready and the active one's `consumers` list
+includes `basal`, Basal installs them from it, without acknowledging it a second
+time.
+
 An active generation can omit Basal's flow packages if it was built while
 Basal was down. If the generation's recorded `consumers` list does not include
 `basal`, Basal ignores omissions from that generation, even after the startup

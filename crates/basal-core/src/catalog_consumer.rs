@@ -554,12 +554,56 @@ impl Runtime {
         })?)
     }
 
+    /// Whether this store lacks a flow package of an active generation, or its
+    /// exact version. `flows` lists catalog names, catalog versions and archive
+    /// digests. A store that has ever committed the generation lacks nothing:
+    /// it keeps the rows of replaced versions, and only an active generation
+    /// without a package removes that.
+    pub fn catalog_lacks_any(&self, flows: &[(&str, &str, &str)]) -> crate::Result<bool> {
+        self.store().read(|conn| {
+            let mut lacks = conn.prepare(
+                "SELECT NOT EXISTS(SELECT 1 FROM catalog_installs WHERE item_id=?1 AND installed=1)
+                     OR NOT EXISTS(SELECT 1 FROM catalog_installs
+                         WHERE item_id=?1 AND catalog_semver=?2 AND archive_sha256=?3)",
+            )?;
+            for (item_id, semver, archive) in flows {
+                if lacks.query_row(params![item_id, semver, archive], |row| row.get(0))? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+    }
+
     pub fn commit_catalog_generation(
         &self,
         expected_committed: i64,
         id: &str,
         roots: &[PreparedRoot],
         revoked_pins: &[RevokedPin<'_>],
+    ) -> Result<Commit, Error> {
+        self.commit_generation(expected_committed, id, roots, revoked_pins, false)
+    }
+
+    /// Commit a generation that is active already. Every consumer has
+    /// acknowledged it, this one too, so no acknowledgement is owed for it.
+    pub fn commit_active_catalog_generation(
+        &self,
+        expected_committed: i64,
+        id: &str,
+        roots: &[PreparedRoot],
+        revoked_pins: &[RevokedPin<'_>],
+    ) -> Result<Commit, Error> {
+        self.commit_generation(expected_committed, id, roots, revoked_pins, true)
+    }
+
+    fn commit_generation(
+        &self,
+        expected_committed: i64,
+        id: &str,
+        roots: &[PreparedRoot],
+        revoked_pins: &[RevokedPin<'_>],
+        acknowledged: bool,
     ) -> Result<Commit, Error> {
         let mut revoked_runs = Vec::new();
         let result = self.store().write(|tx| {
@@ -658,7 +702,7 @@ impl Runtime {
             // With no flows in either the new or previous install set, nothing
             // needs an acknowledgement. Still advance the local sequence so an
             // older in-flight read can't reinstall flows after this commit.
-            let no_ack_needed = roots.is_empty() && previous.is_empty();
+            let no_ack_needed = acknowledged || (roots.is_empty() && previous.is_empty());
             tx.execute("UPDATE catalog_generation SET committed=?1, committed_id=?2,
                 acked=CASE WHEN ?3 THEN ?1 ELSE acked END", params![sequence, id, no_ack_needed])?;
             Ok(Ok(Commit::Applied { observation_changed, reserved_cards, kind_changes }))
@@ -666,6 +710,10 @@ impl Runtime {
         if matches!(result, Commit::Applied { .. }) {
             self.removal_captured(&revoked_runs)?;
             self.shared.signal.bump();
+            // Otherwise the acknowledgement drains these removals.
+            if acknowledged && !revoked_runs.is_empty() {
+                self.drain_catalog_removals(expected_committed + 1)?;
+            }
         }
         Ok(result)
     }

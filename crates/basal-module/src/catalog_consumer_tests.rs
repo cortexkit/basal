@@ -2379,6 +2379,96 @@ fn catalog_consumer_applies_only_an_unambiguous_ready_target() {
     );
 }
 
+fn active_consumers(f: &Fixture, consumers: Value) {
+    f.entorhinal.generation.lock().unwrap()["active"]["consumers"] = consumers;
+}
+
+#[test]
+fn catalog_consumer_takes_an_active_target_that_its_store_lacks() {
+    let f = Fixture::new();
+    f.generation(1, vec![f.version(NAME, "1.0.0", manifest(1), "return 1;")]);
+    f.apply().unwrap();
+    // Basal acknowledged generation 2 before its store went back.
+    f.generation(
+        2,
+        vec![
+            f.version(NAME, "2.0.0", manifest(2), "return 2;"),
+            f.version(SECOND, "1.0.0", manifest(1), "return 1;"),
+        ],
+    );
+    f.activate();
+    for consumers in [Value::Null, json!(["prefrontal"]), json!(["basal", 42])] {
+        active_consumers(&f, consumers.clone());
+        f.apply().unwrap();
+        assert_eq!(f.installed(), [(ID.into(), 1)], "{consumers}");
+    }
+
+    active_consumers(&f, json!(["basal", "prefrontal"]));
+    let before = f.module.rt.catalog_progress().unwrap();
+    f.entorhinal.blob_failures.store(1, Ordering::Release);
+    assert!(matches!(f.apply(), Err(Failure::Read(_))));
+    assert_eq!(f.module.rt.catalog_progress().unwrap(), before);
+
+    f.apply().unwrap();
+    assert_eq!(
+        f.installed(),
+        [("example--flow-note".into(), 1), (ID.into(), 2)]
+    );
+    let progress = f.module.rt.catalog_progress().unwrap();
+    assert_eq!((progress.committed, progress.acked), (2, 2));
+    assert_eq!(
+        progress.committed_id.as_deref(),
+        Some("generation:install:fixture-2")
+    );
+    assert_eq!(f.count("catalog.ack_activation"), 1, "only generation 1");
+
+    let writes = f.module.rt.store().write_transactions_for_test();
+    let blobs = f.count("catalog.read_blob");
+    f.apply().unwrap();
+    assert_eq!(f.module.rt.store().write_transactions_for_test(), writes);
+    assert_eq!(f.count("catalog.read_blob"), blobs);
+    assert_eq!(f.diagnostics(), json!([]));
+}
+
+#[test]
+fn catalog_consumer_unreadable_active_target_changes_nothing() {
+    let f = Fixture::new();
+    f.generation(1, vec![f.version(NAME, "1.0.0", manifest(1), "return 1;")]);
+    f.apply().unwrap();
+    f.generation(
+        2,
+        vec![f.version(SECOND, "1.0.0", manifest(1), "return 1;")],
+    );
+    f.activate();
+    active_consumers(&f, json!(["basal"]));
+    f.entorhinal.generation.lock().unwrap()["active"]["closure"][0]["name"] = json!(42);
+    let writes = f.module.rt.store().write_transactions_for_test();
+    f.apply().unwrap();
+    assert_eq!(f.installed(), [(ID.into(), 1)]);
+    assert_eq!(f.module.rt.store().write_transactions_for_test(), writes);
+    assert_eq!(f.diagnostics(), json!([]));
+}
+
+#[test]
+fn catalog_consumer_keeps_a_committed_target_that_was_withdrawn_before_activation() {
+    let f = Fixture::new();
+    f.generation(1, vec![f.version(NAME, "1.0.0", manifest(1), "return 1;")]);
+    f.apply().unwrap();
+    f.activate();
+    active_consumers(&f, json!(["basal", "prefrontal"]));
+    let older = f.entorhinal.generation.lock().unwrap().clone();
+    f.generation(2, vec![f.version(NAME, "2.0.0", manifest(2), "return 2;")]);
+    f.apply().unwrap();
+    assert_eq!(f.installed(), [(ID.into(), 2)]);
+
+    // Prefrontal hasn't acknowledged generation 2 yet when the selection
+    // changes. Until the next target is ready, only the older one is listed.
+    *f.entorhinal.generation.lock().unwrap() = older;
+    f.apply().unwrap();
+    assert_eq!(f.installed(), [(ID.into(), 2)]);
+    assert_eq!(f.module.rt.catalog_progress().unwrap().committed, 2);
+}
+
 #[test]
 fn catalog_consumer_delayed_read_cannot_reinstall_a_removed_root() {
     for delay_wire_read in [true, false] {
