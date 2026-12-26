@@ -163,7 +163,7 @@ remote_lane() {
             unset BASAL_REQUIRE_VISIBLE_PROC
             echo 'NOTE visible-proc enforcement is CI-only: MOTOR hides other processes in /proc'
             unix_tests linux
-            if rustup toolchain list | grep -q '^1\.89\.0[- ]'; then
+            if rustup toolchain list | grep -q '^1\.91\.0[- ]'; then
                 run rustc +1.91.0 --version
                 run cargo +1.91.0 check --workspace --all-targets --locked
                 run cargo +1.91.0 check --workspace --all-targets --locked --features basal-module/rig-kill-hook
