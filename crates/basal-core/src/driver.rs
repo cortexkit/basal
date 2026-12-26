@@ -51,7 +51,15 @@ impl Runtime {
         Ok(self.drive(lease, worker.as_mut()))
     }
     fn claim(&self, run_id: &str) -> Result<std::result::Result<Lease, ActivationEnd>> {
-        self.staged_claim(run_id)
+        match self.staged_claim(run_id) {
+            // The engine's loop ended the run on another thread in the
+            // meantime, for example at its deadline. There is nothing left to
+            // drive. An id that never named a run stays an error.
+            Err(CoreError::NoSuchRun(_)) => Ok(Err(ActivationEnd::NotRunnable {
+                state: self.run(run_id)?.state,
+            })),
+            claimed => claimed,
+        }
     }
     pub fn drive(&self, lease: Lease, worker: &mut dyn WorkerChannel) -> ActivationEnd {
         self.staged_drive(lease, worker)
