@@ -688,8 +688,9 @@ pub fn collision(conn: &Connection, agent: &str, staged: &Staged) -> Result<Opti
 }
 
 /// Freezes the agent for `cut_id`, rechecking in the same transaction that
-/// none of its flows is busy or has a planned run ([`cut_busy`]). An agent already tombstoned or archived here
-/// keeps that hold (its flows are stopped already).
+/// none of its flows is busy or has a planned run ([`cut_busy`]). An agent
+/// already tombstoned or archived here keeps that hold (its flows are stopped
+/// already).
 pub fn freeze(
     tx: &Transaction,
     agent: &str,
@@ -961,8 +962,8 @@ fn withdrawn_version(conn: &Connection, flow_id: &str) -> Result<Option<Map<Stri
         )
         .optional()?;
     Ok(code.map(|(script, manifest)| {
-        // The approval may be gone because the stored hash didn't match, so
-        // take the hash of the text itself.
+        // The approval may be gone because the stored hash didn't match this
+        // script and manifest. Readers check that it does, so take it from them.
         let hash = stream::hex(&crate::ids::code_hash(&script, &manifest));
         Map::from_iter([
             ("kind".to_owned(), json!("snapshot")),
@@ -1301,8 +1302,8 @@ fn clear_old_copy(tx: &Transaction, flow_id: &str, now_ms: i64) -> Result<()> {
     const SETTLED: &str = "FROM run_history WHERE flow_id=?1 AND NOT EXISTS
         (SELECT 1 FROM obligations o WHERE o.run_id=run_history.run_id AND o.state<>'settled')";
     // The run log keeps a file until each run in it has provably ended, and
-    // without its history a run needs a tombstone for that. A build that wrote
-    // none for a retried run without a write may have ended some of these.
+    // once a run's history is gone, only a tombstone proves it. Earlier builds
+    // ended a retried run that made no write without leaving a tombstone.
     let ended: Vec<(String, String)> = {
         let mut stmt = tx.prepare(&format!(
             "SELECT run_id,trigger_id {SETTLED} ORDER BY admit_seq,run_id"

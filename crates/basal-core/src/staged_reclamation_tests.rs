@@ -246,8 +246,8 @@ fn a_move_that_drops_finished_histories_does_not_stop_log_reclaim() {
     reclaim_after_a_move_drops_histories(false);
 }
 
-/// Builds before this proof existed left a retried run without one. The move
-/// deletes its history, so it has to write what is missing.
+/// Earlier builds ended a retried run that made no write without leaving a
+/// tombstone. The move deletes its history, so it has to write the tombstone.
 #[test]
 fn a_move_that_drops_a_history_without_end_proof_does_not_stop_log_reclaim() {
     reclaim_after_a_move_drops_histories(true);
