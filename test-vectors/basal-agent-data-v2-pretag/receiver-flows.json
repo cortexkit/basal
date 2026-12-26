@@ -1,0 +1,73 @@
+[
+  {
+    "name": "diverged-at-cut",
+    "reply": {
+      "result": {
+        "refs": [
+          {
+            "state": "at_cut"
+          }
+        ]
+      }
+    },
+    "request": {
+      "method": "agent_data.diverged",
+      "params": {
+        "cutId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "refs": [
+          {
+            "ref": "agent_0123456789abcdef",
+            "ref_kind": "agent"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "import-with-drops",
+    "reply": {
+      "result": {
+        "items": [
+          {
+            "digest": "8c6135cec07327fd36e5b0f28de0615b69efdb8c0c7fbf4d4e87263bc6b65acc",
+            "dropped": {
+              "queued_event": 1
+            },
+            "endOffset": 1351,
+            "sessionRef": "d5acbf637b6119cbd2a2b3f32cc6f140"
+          }
+        ]
+      }
+    },
+    "request": {
+      "method": "agent_data.import",
+      "params": {
+        "cutId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "refs": [
+          {
+            "ref": "agent_0123456789abcdef",
+            "ref_kind": "agent"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "activate-with-flows",
+    "reply": {
+      "result": {}
+    },
+    "request": {
+      "method": "agent_data.activate",
+      "params": {
+        "cutId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "refs": [
+          {
+            "ref": "agent_0123456789abcdef",
+            "ref_kind": "agent"
+          }
+        ]
+      }
+    }
+  }
+]

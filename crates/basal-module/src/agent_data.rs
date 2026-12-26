@@ -8,7 +8,7 @@
 //! <agent_id>}` covers every flow that belongs to the agent.
 //!
 //! - **Source:** `prepare` freezes the agent and encodes its flows as a
-//!   `basal-flows/1` stream into a private staging file in the same store
+//!   `basal-flows/2` stream into a private staging file in the same store
 //!   transaction, then admits the bytes through Engram's door. Once the
 //!   door has stored them on this computer the step is done: after
 //!   Entorhinal seals the cut, Engram sends it to the other computer over
@@ -39,6 +39,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
+use basal_core::agent_move::stream::{self, FORMAT_V1, FORMAT_V2};
 use basal_core::agent_move::{self, ActivateRefusal, Cut, DecodeError, FORMAT, Local, STREAM_CAP};
 use basal_core::{CoreError, Runtime};
 use basal_host::door::{CHUNK, Door};
@@ -77,9 +78,8 @@ pub const STORE: &str = "basal-flows";
 pub const STREAM: &str = "reserved:basal";
 
 /// The `describe` reply: one ref kind, one store, archive releases
-/// accepted, and the one format basal writes and reads. The format is the
-/// same string `prepare` puts on each item, [`FORMAT`], so one format never
-/// goes by two names.
+/// accepted, and the supported formats. `prepare` puts the advertised
+/// write format, [`FORMAT`], on each new item.
 pub fn describe() -> DescribeReply {
     DescribeReply::new(
         vec![REF_KIND.into()],
@@ -89,7 +89,7 @@ pub fn describe() -> DescribeReply {
     .with_archive(true)
     .with_formats(Formats::new(
         [(REF_KIND.to_owned(), FORMAT.to_owned())].into(),
-        vec![FORMAT.to_owned()],
+        vec![FORMAT_V1.to_owned(), FORMAT_V2.to_owned()],
     ))
     .with_features(vec![CARRIED_IMPORT.to_owned()])
     .expect("carried_import is a valid feature name")
@@ -866,6 +866,29 @@ impl AgentData {
                 format!("the staged cut is unreadable: {e}"),
             )
         })?;
+        // A prepare resumed after an upgrade may have staged bytes in the old
+        // format. Only an abort may clear that cut; don't upload it as new.
+        let staged_format = match stream::header(&bytes) {
+            Ok(header) => header["format"]
+                .as_str()
+                .expect("header checked")
+                .to_owned(),
+            Err(DecodeError::Incompatible { found }) => found,
+            Err(DecodeError::Damaged(message)) => {
+                return Err(ErrorBody::with_participant_failed_detail(
+                    ParticipantFailedDetail::new("staging_digest_mismatch"),
+                    message,
+                ));
+            }
+        };
+        if staged_format != FORMAT {
+            return Err(ErrorBody::with_participant_failed_detail(
+                ParticipantFailedDetail::new(&staged_format),
+                format!(
+                    "the staged cut uses {staged_format}, not {FORMAT}; abort it before preparing a new cut"
+                ),
+            ));
+        }
         if bytes.len() as u64 != end || hex(&Sha256::digest(&bytes)) != digest {
             return Err(ErrorBody::with_participant_failed_detail(
                 ParticipantFailedDetail::new("staging_digest_mismatch"),

@@ -23,13 +23,13 @@ use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, params_from_iter};
 use serde_json::{Map, Value, json};
 
-use crate::templates::NO_INSTANCE_END;
+use crate::templates::{NO_INSTANCE_END, instance_deadline};
 use crate::{CoreError, Result};
 
 pub const FORMAT_V1: &str = "basal-flows/1";
 pub const FORMAT_V2: &str = "basal-flows/2";
 /// The format written by this build.
-pub const FORMAT: &str = FORMAT_V1;
+pub const FORMAT: &str = FORMAT_V2;
 
 /// The largest stream basal writes or reads. An agent whose flows don't fit
 /// is refused `not_exportable`.
@@ -370,7 +370,17 @@ impl Writer {
     }
 
     pub(crate) fn frame(&mut self, value: &Value) -> std::result::Result<(), String> {
-        let body = canonical(value);
+        let body = if value["kind"] == "instance"
+            && value["expires_at"]
+                .as_i64()
+                .is_some_and(|stored_end| instance_deadline(stored_end).is_none())
+        {
+            let mut record = value.clone();
+            record["expires_at"] = Value::Null;
+            canonical(&record)
+        } else {
+            canonical(value)
+        };
         let total = self.bytes.len() as u64 + 4 + body.len() as u64;
         if total > STREAM_CAP {
             return Err(format!(

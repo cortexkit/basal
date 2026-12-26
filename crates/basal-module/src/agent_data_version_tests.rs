@@ -425,6 +425,71 @@ fn check_moved_lifetime_table(direct: bool) {
 }
 
 #[test]
+fn ongoing_template_moves_on_the_wire_and_runs_after_local_approval() {
+    use basal_core::packages::InstanceMaker;
+    use basal_core::templates::InstanceLifetimeRequest;
+
+    let door = FakeDoor::new();
+    let source = Computer::new("ongoing-wire-source", &door);
+    let receiver = Computer::new("ongoing-wire-receiver", &door);
+    approve_lifetime(&source, 1, "until_stopped");
+    let (reply, _) = source
+        .module
+        .rt
+        .instantiate_selected_with_lifetime(
+            MOVED_TEMPLATE,
+            Some(1),
+            AGENT,
+            &json!({"item":"carried"}),
+            InstanceLifetimeRequest::Omitted {
+                without_end_capability: Some(true),
+            },
+            InstanceMaker::Agent { agent_id: AGENT },
+        )
+        .unwrap();
+    let id = reply["flow_id"].as_str().unwrap();
+
+    let prepared = move_agent(&door, &source, &receiver, CUT);
+    assert_eq!(prepared["items"][0]["format"], "basal-flows/2");
+    let bytes = door.stream(&session_ref(AGENT, CUT));
+    assert_eq!(stream::header(&bytes).unwrap()["format"], "basal-flows/2");
+    let contains = |text: &str| {
+        bytes
+            .windows(text.len())
+            .any(|part| part == text.as_bytes())
+    };
+    assert!(contains(r#""expires_at":null"#));
+    assert!(!contains(&NO_END.to_string()));
+
+    assert_eq!(state(&receiver), HELD);
+    let rt = &receiver.module.rt;
+    rt.config().clock.advance(HOUR);
+    assert!(tick(&receiver).is_empty());
+    approve_lifetime(&receiver, 1, "until_stopped");
+    assert_eq!(rt.check_moved_flows(Some(id)).unwrap().approved, [id]);
+    assert_eq!(state(&receiver), RUNNING);
+    assert_eq!(
+        receiver.sql("SELECT CAST(expires_at AS TEXT) FROM template_instances"),
+        [NO_END.to_string()]
+    );
+    rt.config().clock.advance(366 * DAY);
+    let now = rt.config().clock.now_ms();
+    let due = |ms| jiff::Timestamp::from_millisecond(ms).unwrap();
+    assert_eq!(tick(&receiver), ["1", "1"]);
+    assert_eq!(
+        receiver.sql(
+            "SELECT trigger_kind||'|'||json_extract(trigger,'$.due')||'|'
+                ||COALESCE(json_extract(trigger,'$.catch_up.policy'),'on-time')
+             FROM live_runs ORDER BY admit_seq",
+        ),
+        [
+            format!("schedule|{}|once", due(now - HOUR)),
+            format!("schedule|{}|on-time", due(now)),
+        ]
+    );
+}
+
+#[test]
 fn moved_template_lifetime_is_checked_before_direct_lift() {
     check_moved_lifetime_table(true);
 }

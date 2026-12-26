@@ -1,0 +1,28 @@
+[
+  {
+    "name": "import-without-drops",
+    "reply": {
+      "result": {
+        "items": [
+          {
+            "digest": "108b1871f287489d9ce2da498879b8f0353e3ffa2bd1dee8ede80b0b00473818",
+            "endOffset": 1351,
+            "sessionRef": "fc3fb1c00974ea7fe51224aff64e1596"
+          }
+        ]
+      }
+    },
+    "request": {
+      "method": "agent_data.import",
+      "params": {
+        "cutId": "cccccccccccccccccccccccccccccccc",
+        "refs": [
+          {
+            "ref": "agent_0123456789abcdef",
+            "ref_kind": "agent"
+          }
+        ]
+      }
+    }
+  }
+]
