@@ -276,13 +276,13 @@ impl Host for ModuleOpsHost {
     fn grant_would_ask(
         &self,
         flow_id: &str,
-        version: u32,
+        route: &str,
         agent_id: Option<&str>,
         provider: &str,
         grant: &str,
     ) -> Result<bool, TransportError> {
         self.transport
-            .grant_would_ask(flow_id, version, agent_id, provider, grant)
+            .grant_would_ask(flow_id, route, agent_id, provider, grant)
             .map_err(|e| match e {
                 WireError::Typed(refusal) => TransportError::Refused(refusal),
                 other => TransportError::unsent(format!("grant diagnostic: {other}")),
@@ -438,13 +438,13 @@ impl Host for RoutingHost {
     fn grant_would_ask(
         &self,
         flow_id: &str,
-        version: u32,
+        route: &str,
         agent_id: Option<&str>,
         provider: &str,
         grant: &str,
     ) -> Result<bool, TransportError> {
         self.ops
-            .grant_would_ask(flow_id, version, agent_id, provider, grant)
+            .grant_would_ask(flow_id, route, agent_id, provider, grant)
     }
     fn provider_ready(
         &self,

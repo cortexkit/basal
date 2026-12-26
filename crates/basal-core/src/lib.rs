@@ -113,6 +113,7 @@ pub mod schedule;
 pub mod schema;
 mod secret_install_wait;
 mod secret_revocation;
+mod serving_install;
 mod staged_runtime;
 #[cfg(any(test, feature = "test-support"))]
 pub use staged_runtime::fixtures::CallInspection;

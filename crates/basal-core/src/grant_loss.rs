@@ -6,6 +6,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::serving_install::{self, ServingInstall};
 use crate::{CoreError, Result, Runtime, install};
 
 const RETRY_MS: i64 = 1_000;
@@ -490,12 +491,14 @@ impl Runtime {
             Ok(due)
         })?;
         for loss in &due {
-            let restored = self.probe_grant(loss)?;
-            if !restored {
+            let Some(asked) = self.probe_grant(loss)? else {
                 continue;
-            }
+            };
             self.store().write(|tx| {
                 if !eligible(tx, loss)? { return Ok(()); }
+                // The answer covers only the install it was asked for. Another
+                // one can have replaced it meanwhile, even at the same version.
+                if serving_install::current(tx, &loss.flow_id)?.as_ref() != Some(&asked) { return Ok(()); }
                 let changed = tx.execute("UPDATE flow_grant_losses SET state='restored' WHERE flow_id=?1 AND provider=?2 AND grant_key=?3 AND revision=?4 AND state='polling'", params![loss.flow_id,loss.provider,loss.grant,loss.revision])?;
                 if changed == 0 { return Ok(()); }
                 let remaining: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM flow_grant_losses WHERE flow_id=?1 AND state IN ('polling','stopped'))", [&loss.flow_id], |r| r.get(0))?;
@@ -510,39 +513,38 @@ impl Runtime {
         Ok(due.len())
     }
 
-    fn probe_grant(&self, loss: &GrantLoss) -> Result<bool> {
-        let Some(approved) = self.store().read(|c| install::approved(c, &loss.flow_id))? else {
-            return Ok(false);
+    /// Asks the provider whether the lost permission is back, and returns the
+    /// install it was asked for if so. `None` means not yet: the provider said
+    /// no or can't be asked, or no install serves on a registered route.
+    fn probe_grant(&self, loss: &GrantLoss) -> Result<Option<ServingInstall>> {
+        let (serving, owner) = self.store().read(|c| {
+            Ok((
+                serving_install::current(c, &loss.flow_id)?,
+                install::flow(c, &loss.flow_id)?.and_then(|flow| flow.owner),
+            ))
+        })?;
+        let Some(serving) = serving.filter(|serving| {
+            serving.version == loss.version
+                && !serving.held
+                && !serving.revoked
+                && self.shared.host.flow_head_configured(&serving.route)
+        }) else {
+            return Ok(None);
         };
-        if approved.version != loss.version
-            || self.install_status(&loss.flow_id, Some(loss.version))?["state"] != "active"
-            || !self
-                .shared
-                .host
-                .flow_head_configured(&basal_host::flow_scope::flow_route_key(
-                    &loss.flow_id,
-                    loss.version,
-                ))
-        {
-            return Ok(false);
-        }
-        let flow = self.store().read(|c| install::flow(c, &loss.flow_id))?;
-        let agent = flow
-            .as_ref()
-            .and_then(|f| f.owner.as_deref())
-            .filter(|owner| {
-                *owner != crate::decisions::OPERATOR_ACTOR && *owner != "local:unverified"
-            });
-        Ok(self
+        let agent = owner.as_deref().filter(|owner| {
+            *owner != crate::decisions::OPERATOR_ACTOR && *owner != "local:unverified"
+        });
+        let restored = self
             .shared
             .host
             .grant_would_ask(
                 &loss.flow_id,
-                loss.version,
+                &serving.route,
                 agent,
                 &loss.provider,
                 &loss.grant,
             )
-            .unwrap_or(false))
+            .unwrap_or(false);
+        Ok(restored.then_some(serving))
     }
 }
