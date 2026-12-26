@@ -719,6 +719,32 @@ pub(crate) fn next_sequence(tx: &Transaction<'_>) -> Result<i64> {
     Ok(n)
 }
 
+/// Raises the counter above every planned fire that still waits. Earlier builds
+/// let SQLite number some fires, which left the counter behind the queue. The
+/// next fire to be planned would then get a number that is already taken.
+pub(crate) fn raise_sequence_above_queue(store: &Store) -> Result<()> {
+    let needed = |conn: &Connection| -> Result<Option<i64>> {
+        let highest: Option<i64> =
+            conn.query_row("SELECT MAX(seq) FROM schedule_fires", [], |r| r.get(0))?;
+        let Some(highest) = highest else {
+            return Ok(None);
+        };
+        let next = highest
+            .checked_add(1)
+            .ok_or_else(|| CoreError::Store("admission counter exhausted".into()))?;
+        Ok((next > upcoming_sequence(conn)?).then_some(next))
+    };
+    if store.read(needed)?.is_none() {
+        return Ok(());
+    }
+    store.write(|tx| {
+        if let Some(next) = needed(tx)? {
+            tx.execute("INSERT INTO meta(key,value) VALUES ('next_run',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [next.to_string()])?;
+        }
+        Ok(())
+    })
+}
+
 /// The number is committed with the admission, before the run can write its
 /// first log record. So a log never holds a number its own store has yet to
 /// give out, whatever moment a crash hits; opening the log relies on that.

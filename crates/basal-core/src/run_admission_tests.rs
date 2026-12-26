@@ -820,6 +820,48 @@ fn fires_planned_for_a_replaced_version_keep_their_own_numbers() {
 }
 
 #[test]
+fn a_start_raises_the_counter_above_every_queued_fire() {
+    let mut f = Fixture::new("queue-ahead-of-counter");
+    f.scheduled("flow");
+    let queued = f
+        .store
+        .write(|tx| {
+            // While admission is stopped, planned fires stay queued.
+            admission::set_draining(tx, true)?;
+            // As an earlier build left it: the fire has the number that the
+            // counter gives out next.
+            let seq = upcoming_sequence(tx)?;
+            tx.execute(
+                "INSERT INTO schedule_fires(flow_id,trigger_id,version,due_ms,payload,planned_at,seq)
+                 VALUES ('flow','owed',1,1000,'{}',0,?1)",
+                [seq],
+            )?;
+            Ok(seq)
+        })
+        .unwrap();
+    let dir = f.dir.clone();
+    f.cleanup = false;
+    drop(f);
+
+    let f = Fixture::open(dir);
+    assert_eq!(f.store.read(upcoming_sequence).unwrap(), queued + 1);
+    let report = tick(&f.path(Arc::new(NoHooks)), 61_000).unwrap();
+    assert_eq!((report.planned.len(), report.waiting), (1, 2));
+
+    // A counter that is far enough is neither lowered nor written again.
+    f.store
+        .write(|tx| {
+            tx.execute("UPDATE meta SET value='100' WHERE key='next_run'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let writes = f.store.write_transactions_for_test();
+    raise_sequence_above_queue(&f.store).unwrap();
+    assert_eq!(f.store.write_transactions_for_test(), writes);
+    assert_eq!(f.store.read(upcoming_sequence).unwrap(), 100);
+}
+
+#[test]
 fn draining_and_busy_flows_keep_planned_fires_without_blocking_other_flows() {
     let f = Fixture::new("held-fire");
     f.scheduled("busy");
