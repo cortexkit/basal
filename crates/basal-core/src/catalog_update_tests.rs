@@ -49,7 +49,7 @@ fn catalog_update_reconciles_after_a_local_hold_ends() {
         .unwrap();
 
     store.write(|tx| {
-        assert!(!agent_move::lift_with_schedule(tx, "agent", "cut", 3_000, &schedule)?);
+        agent_move::lift_with_schedule(tx, "agent", "cut", 3_000, &schedule)?;
         assert_eq!(tx.query_row("SELECT c.version,f.approved_version FROM catalog_copies c JOIN flows f USING(flow_id) WHERE flow_id='live'", [], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, u32>(1)?)))?, (2, 2));
         assert_eq!(tx.query_row("SELECT version FROM schedules WHERE flow_id='live' AND state='active'", [], |r| r.get::<_, u32>(0))?, 2);
         assert_eq!(tx.query_row("SELECT via,from_version FROM catalog_copy_history WHERE flow_id='live'", [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?, ("no_growth".into(), 1));

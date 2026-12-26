@@ -743,18 +743,7 @@ fn ending_a_hold_does_not_refile_a_declined_update_but_reserves_a_missed_one() {
     .unwrap();
     answer(rt, &filed(rt, &card, InstallChoice::Declined, false));
     cut(rt, CUT);
-    rt.store()
-        .write(|tx| {
-            assert!(!lift_with_schedule(
-                tx,
-                AGENT,
-                CUT,
-                2000,
-                &rt.config().schedule
-            )?);
-            Ok(())
-        })
-        .unwrap();
+    end_hold(rt);
     assert_eq!(
         count(
             rt,
@@ -774,10 +763,7 @@ fn ending_a_hold_does_not_refile_a_declined_update_but_reserves_a_missed_one() {
     rt.store()
         .write(|tx| {
             archive(tx, AGENT, BACK, "archive", 2000)?;
-            assert_eq!(
-                reopen_with_schedule(tx, AGENT, BACK, 3000, &rt.config().schedule)?,
-                (true, true)
-            );
+            assert!(reopen(tx, AGENT, BACK, 3000)?);
             Ok(())
         })
         .unwrap();

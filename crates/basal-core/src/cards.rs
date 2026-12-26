@@ -1079,7 +1079,7 @@ impl Runtime {
                     finish_attempt(tx, kind, &card, "withdrawn", None, now)?;
                 }
             }
-            crate::catalog_copy_cards::recover(tx, now)?;
+            crate::catalog_copy_cards::recover(tx, None, now)?;
             crate::packages::catalog_copies::ask_again(tx, None, now)?;
             // Pick up cards ended before withdrawals were queued. Restarts within the
             // window can enqueue the same id again; a settled card is a no-op on the provider.

@@ -2810,6 +2810,63 @@ fn catalog_copy_interrupted_ensure_is_refiled_without_another_generation() {
 }
 
 #[test]
+fn the_end_of_a_hold_files_a_card_that_the_hold_interrupted() {
+    use basal_core::agent_move;
+    const CUT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    for preparing in [false, true] {
+        let f = Fixture::new();
+        install_with_stored_secret(&f);
+        let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
+        peer.vault_never_sent.store(usize::MAX, Ordering::Release);
+        let consent = Arc::new(CoreConsent::new(peer.clone()));
+        let f = reopen(f, consent, Arc::new(RevokeHost::default()), false);
+        let pending = ensure(&f.module, ensure_params(1)).unwrap();
+        let card = pending["card_id"].as_str().unwrap();
+        f.module
+            .rt
+            .store()
+            .write(|tx| {
+                agent_move::freeze(tx, AGENT, CUT, 20_000)?.unwrap();
+                Ok(())
+            })
+            .unwrap();
+        // The second pass began after the freeze, so it found nothing to send and
+        // the worker sleeps without a timer.
+        for _ in 0..2 {
+            let passes = f.module.catalog_filer_passes();
+            f.module.wake_catalog_filer();
+            wait_for(|| f.module.catalog_filer_passes() > passes);
+        }
+        peer.vault_never_sent.store(0, Ordering::Release);
+        f.module
+            .rt
+            .store()
+            .write(|tx| {
+                // What the freeze leaves of a preparation that was running.
+                tx.execute(
+                    "UPDATE catalog_copy_cards SET statements_requested=?1",
+                    [preparing],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        f.module
+            .agent_data
+            .handle(
+                &f.module.rt,
+                "agent_data.abort",
+                &json!({"refs":[{"ref_kind":"agent","ref":AGENT}],"cutId":CUT}),
+            )
+            .unwrap();
+        let open = open_card(&f.module);
+        assert_eq!(open != card, preparing);
+        wait_for(|| read_state(&f.module, &open).2);
+        assert_eq!(peer.requests.lock().unwrap().len(), 1);
+    }
+}
+
+#[test]
 fn catalog_copy_records_real_nonretryable_vault_refusal() {
     let f = Fixture::new();
     install_with_stored_secret(&f);

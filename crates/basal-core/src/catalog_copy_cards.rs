@@ -345,13 +345,18 @@ pub(crate) fn expire_retained(
     Ok(true)
 }
 
-pub(crate) fn recover(tx: &Transaction<'_>, now: i64) -> Result<()> {
+/// Replace the attempts whose preparation at the vault was interrupted: by a stop
+/// of basal, or by a hold on their agent. The start looks at every agent, the end
+/// of a hold only at that one. If the preparation is still running then, its
+/// result finds the attempt ended and is revoked.
+pub(crate) fn recover(tx: &Transaction<'_>, only_agent: Option<&str>, now: i64) -> Result<()> {
     let ids = tx
         .prepare(
             "SELECT card_id FROM catalog_copy_cards
-        WHERE state='pending' AND statements_requested=1 AND request IS NULL",
+        WHERE state='pending' AND statements_requested=1 AND request IS NULL
+          AND (?1 IS NULL OR author=?1)",
         )?
-        .query_map([], |r| r.get::<_, String>(0))?
+        .query_map([only_agent], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for id in ids {
         replace_attempt(tx, &id, now)?;

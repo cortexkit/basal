@@ -728,24 +728,26 @@ pub fn freeze(
 /// Lifts the freeze `cut_id` set. A freeze of another cut, or a tombstone,
 /// stays.
 pub fn lift(tx: &Transaction, agent: &str, cut_id: &str, now: i64) -> Result<()> {
-    lift_with_schedule(tx, agent, cut_id, now, &SchedulerConfig::default())?;
-    Ok(())
+    lift_with_schedule(tx, agent, cut_id, now, &SchedulerConfig::default())
 }
 
-/// Like [`lift`], using the runtime's schedule settings. Returns whether a
-/// replacement card was reserved and the filer needs a wake after commit.
+/// Like [`lift`], using the runtime's schedule settings. The filer needs a wake
+/// after commit.
 pub fn lift_with_schedule(
     tx: &Transaction,
     agent: &str,
     cut_id: &str,
     now: i64,
     schedule: &SchedulerConfig,
-) -> Result<bool> {
+) -> Result<()> {
     let lifted = tx.execute(
         "DELETE FROM agent_move_holds WHERE agent_id=?1 AND kind='frozen' AND cut_id=?2",
         params![agent, cut_id],
     )?;
-    Ok(lifted != 0 && catalog_copies::settle_local_hold(tx, agent, now, schedule)?)
+    if lifted != 0 {
+        catalog_copies::settle_local_hold(tx, agent, now, schedule)?;
+    }
+    Ok(())
 }
 
 /// Encodes the agent's live flows as a `basal-flows/1` stream for
@@ -1267,24 +1269,25 @@ pub fn archive(
 /// Returns whether such a hold was there; any other hold stays.
 pub fn reopen(tx: &Transaction, agent: &str, archive_cut: &str, now: i64) -> Result<bool> {
     reopen_with_schedule(tx, agent, archive_cut, now, &SchedulerConfig::default())
-        .map(|(reopened, _)| reopened)
 }
 
-/// Like [`reopen`], using the runtime's schedule settings. The second value
-/// says whether the filer needs a wake after commit.
+/// Like [`reopen`], using the runtime's schedule settings. The filer needs a
+/// wake after commit.
 pub fn reopen_with_schedule(
     tx: &Transaction,
     agent: &str,
     archive_cut: &str,
     now: i64,
     schedule: &SchedulerConfig,
-) -> Result<(bool, bool)> {
+) -> Result<bool> {
     let reopened = tx.execute(
         "DELETE FROM agent_move_holds WHERE agent_id=?1 AND kind='archived' AND cut_id=?2",
         params![agent, archive_cut],
     )? > 0;
-    let reserved = reopened && catalog_copies::settle_local_hold(tx, agent, now, schedule)?;
-    Ok((reopened, reserved))
+    if reopened {
+        catalog_copies::settle_local_hold(tx, agent, now, schedule)?;
+    }
+    Ok(reopened)
 }
 
 /// Why `activate` wrote nothing.

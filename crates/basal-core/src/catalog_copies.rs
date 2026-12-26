@@ -494,12 +494,12 @@ pub(crate) fn settle_local_hold(
     agent: &str,
     now: i64,
     schedule: &SchedulerConfig,
-) -> crate::Result<bool> {
+) -> crate::Result<()> {
     finish_deferred_detaches(tx, agent, now)?;
     if identity::for_agent(tx, agent)?.is_some() {
         // The agent was retired while the hold kept its flows as they were.
         identity::end_catalog_flows(tx, agent, now)?;
-        return Ok(false);
+        return Ok(());
     }
     // Reconcile only serving copies that missed a replacement. A decline
     // clears update_version, so the latest attempt for the target also has
@@ -519,11 +519,11 @@ pub(crate) fn settle_local_hold(
         )?
         .query_map([agent], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut reserved = false;
     for flow in flows {
-        reserved |= reconcile_copy_version(tx, &flow, now, schedule)?;
+        reconcile_copy_version(tx, &flow, now, schedule)?;
     }
-    Ok(reserved | ask_again(tx, Some(agent), now)?)
+    catalog_copy_cards::recover(tx, Some(agent), now)?;
+    ask_again(tx, Some(agent), now)
 }
 
 /// Ask once more about each copy that is still wanted and whose last card ended
@@ -533,12 +533,11 @@ pub(crate) fn settle_local_hold(
 /// the hold ends, for that agent. The start looks at every agent, because earlier
 /// versions left such copies behind. Those wrote `stale` for every answer during
 /// a hold, so a person who declined then is asked once more.
-/// Returns whether a card was reserved.
 pub(crate) fn ask_again(
     tx: &Transaction<'_>,
     only_agent: Option<&str>,
     now: i64,
-) -> crate::Result<bool> {
+) -> crate::Result<()> {
     // A copy that serves can only wait for an update, any other copy only for
     // its first use. Turning a copy off, detaching it and moving it away change
     // its intent or `intent_seq`, so their superseded cards don't match here.
@@ -578,7 +577,6 @@ pub(crate) fn ask_again(
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut reserved = false;
     for (copy, update) in copies {
         let Some(target) = Installed::read(tx, &copy.package)? else {
             continue;
@@ -587,10 +585,10 @@ pub(crate) fn ask_again(
             && catalog_copy_cards::owns_flow_id(tx, &copy.flow, &copy.package, &copy.agent)?
         {
             let origin = if update { "update" } else { "replacement" };
-            reserved |= reserve_without_ensure(tx, &copy, &target, origin, now)?;
+            reserve_without_ensure(tx, &copy, &target, origin, now)?;
         }
     }
-    Ok(reserved)
+    Ok(())
 }
 
 struct WantedCopy {
