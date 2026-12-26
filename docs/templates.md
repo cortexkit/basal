@@ -1,6 +1,6 @@
 # Flow templates and agent-created instances
 
-A template lets an agent say "tell me when X happens" without asking the operator each time. The operator approves a template version once, together with the bounds of what agents may ask it to watch. After that, any agent creates instances of it with its own parameter values, and no approval card is raised.
+A template lets an agent say "tell me when X happens" without asking the operator each time. The operator approves a template version once, together with the bounds of what agents may ask it to watch. Agents can then start copies within those bounds. Bringing back a watch the operator removed requires a separate decision.
 
 Typical templates:
 - a file appears, or contains or lacks some text;
@@ -336,7 +336,11 @@ Reply:
 After a person uninstalls a watch, a new or reopened instance for the same
 owning agent, resolved template, and target also comes back with `paused: true`,
 even if its settings produce a different flow ID. It has no scheduled fires or
-creation run until the person presses **Resume** on that instance. Resuming
+creation run until the person presses **Resume** on that instance. A card shows
+the requesting Fonso and all the new settings. It applies only to this copy,
+version and end date. Declining or not answering leaves the copy paused. A
+repeat request doesn't ask again after a decline. If the end date or version
+changes while the card is open, it replaces the old question. Resuming
 one copy doesn't resume another. The uninstall puts matching requests on hold
 until the original instance itself is resumed. A request to extend a still-live
 copy is unchanged. An ordinary pause, expiry, or end does not put other copies
