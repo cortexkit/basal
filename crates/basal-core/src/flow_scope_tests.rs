@@ -42,6 +42,8 @@ use subc_protocol::scope::{ScopeEnd, ScopeRecord, ScopeRecordResult};
 
 #[path = "flow_scope_route_tests.rs"]
 mod routes;
+#[path = "standing_parity_tests.rs"]
+pub(super) mod standing_parity_tests;
 #[path = "flow_scope_wake_tests.rs"]
 mod wake;
 

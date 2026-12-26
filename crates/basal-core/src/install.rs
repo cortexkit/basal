@@ -1709,35 +1709,7 @@ thread_local! {
 pub fn approved(conn: &Connection, flow_id: &str) -> Result<Option<Approved>> {
     #[cfg(test)]
     APPROVAL_READS.with(|reads| reads.set(reads.get() + 1));
-    if let Some(approved) = crate::packages::approved(conn, flow_id)? {
-        return Ok(Some(approved));
-    }
-    let row: Option<(i64, Vec<u8>, String, String)> = conn
-        .prepare_cached(
-            "SELECT i.version,i.code_hash,i.script,i.manifest FROM flows f
-             JOIN catalog_copies c ON c.flow_id=f.flow_id AND c.package=f.package AND c.agent_id=f.owner
-             JOIN catalog_installs i ON i.package=c.package AND i.version=c.version AND i.version=f.approved_version
-             WHERE f.flow_id=?1 AND c.intent='on' AND c.detach_generation IS NULL AND f.removed=0 AND i.revoked_at IS NULL
-             UNION ALL
-             SELECT i.version, i.code_hash, i.script, i.manifest FROM flows f \
-             JOIN installs i ON i.flow_id = f.flow_id AND i.version = f.approved_version \
-             WHERE f.flow_id = ?1 AND i.state = 'approved'",
-        )?
-        .query_row(
-            [flow_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()?;
-    row.map(|(version, hash, script, manifest)| {
-        Ok(Approved {
-            version: u32::try_from(version)
-                .map_err(|_| CoreError::Corrupt(format!("version {version}")))?,
-            code_hash: crate::model::digest(hash)?,
-            script,
-            manifest,
-        })
-    })
-    .transpose()
+    Ok(crate::standing::serving_approval(conn, flow_id)?.map(|(_, approved)| approved))
 }
 
 /// Why core no longer stands behind `version` of `flow_id`, if basal has

@@ -149,28 +149,6 @@ pub(crate) fn get(conn: &Connection, package: &str, version: u32) -> Result<Opti
     .transpose()
 }
 
-pub(crate) fn approved(
-    conn: &Connection,
-    flow: &str,
-    package: &str,
-    version: u32,
-) -> Result<Option<Approved>> {
-    let serving: bool = conn.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM catalog_installs i JOIN template_instances t ON t.flow_id=?3
-         JOIN instance_install_ids pin ON pin.flow_id=t.flow_id AND pin.version=i.version
-         WHERE i.package=?1 AND i.version=?2 AND t.current_version=i.version AND i.revoked_at IS NULL
-            AND EXISTS(SELECT 1 FROM catalog_installs active WHERE active.package=i.package AND active.installed=1))",
-    )?.query_row(
-        params![package, version, flow],
-        |r| r.get(0),
-    )?;
-    if serving {
-        get(conn, package, version)
-    } else {
-        Ok(None)
-    }
-}
-
 pub(crate) fn live_for(conn: &Connection, package: &str, agent: &str) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM template_instances t JOIN flows f USING(flow_id)
