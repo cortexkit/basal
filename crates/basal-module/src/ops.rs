@@ -932,19 +932,22 @@ impl Module {
         }
     }
 
-    /// The reply of `flow.instantiate`, and whether the call extended a live
-    /// instance without its setup, which only the tool's text says.
+    /// Only the tool's text includes the notes about setup and expiry.
     pub(crate) fn handle_instantiate(
         &self,
         caller: &Caller,
         params: Value,
-    ) -> Result<(Value, bool), OpError> {
+    ) -> Result<(Value, basal_core::templates::InstanceNotes), OpError> {
         let result = self.op_instantiate(caller, params);
         trace_refusal(caller, "flow.instantiate", &result);
         result
     }
 
-    fn op_instantiate(&self, caller: &Caller, params: Value) -> Result<(Value, bool), OpError> {
+    fn op_instantiate(
+        &self,
+        caller: &Caller,
+        params: Value,
+    ) -> Result<(Value, basal_core::templates::InstanceNotes), OpError> {
         if !matches!(
             caller,
             Caller::Operator | Caller::Core | Caller::Agent { .. }

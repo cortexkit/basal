@@ -1110,7 +1110,17 @@ async fn flow_list_hides_ended_remind_at_instances() {
         .to_string();
     let args = |note| json!({"action":"instantiate","template":"remind-at","params":{"note":note,"at":at},"expires_in":"1d"});
     let ended = call(&route, args("older reminder")).await;
-    let pending = call(&route, args("pending reminder")).await;
+    let mut short = args("pending reminder");
+    short["expires_in"] = json!("1h");
+    let pending = call(&route, short).await;
+    for (reply, adjusted) in [(&ended, false), (&pending, true)] {
+        assert_eq!(
+            reply["structuredContent"]["expires_at"],
+            common::T0 + 86_400_000
+        );
+        let text = reply["content"][0]["text"].as_str().unwrap();
+        assert_eq!(text.contains("longer than requested"), adjusted, "{text}");
+    }
     let ended_id = ended["structuredContent"]["flow_id"].as_str().unwrap();
     let pending_id = pending["structuredContent"]["flow_id"].as_str().unwrap();
     let before = call(&route, json!({"action":"list"})).await;

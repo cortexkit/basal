@@ -498,13 +498,13 @@ impl Module {
                 .expect("install arguments");
         }
         let params = Value::Object(params);
-        let mut setup_kept = false;
+        let mut instance = basal_core::templates::InstanceNotes::default();
         let (result, list_text) = if action == "list" {
             self.handle_flow_list(caller, params, true)
         } else if action == "instantiate" {
             self.handle_instantiate(caller, params)
-                .map(|(result, kept)| {
-                    setup_kept = kept;
+                .map(|(result, notes)| {
+                    instance = notes;
                     (result, FlowListText::default())
                 })
         } else {
@@ -517,7 +517,10 @@ impl Module {
             body
         })?;
         let mut summary = text::summary(action, &result, &list_text);
-        if setup_kept {
+        if instance.extended_for_catch_up {
+            summary.push_str(" The lifetime is longer than requested so the run can catch up if the computer is off at the scheduled time.");
+        }
+        if instance.setup_kept {
             summary.push_str(" Its setup ran at the start and isn't repeated.");
         }
         if action == "instantiate" && result["paused"] == true {

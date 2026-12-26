@@ -1464,6 +1464,13 @@ fn creation_refused(
     )
 }
 
+/// Explanations for the tool text, not part of the management reply.
+#[derive(Default)]
+pub struct InstanceNotes {
+    pub setup_kept: bool,
+    pub extended_for_catch_up: bool,
+}
+
 impl crate::Runtime {
     #[cfg(any(test, feature = "test-support"))]
     pub fn instantiate(
@@ -1485,8 +1492,7 @@ impl crate::Runtime {
         .map(|(reply, _)| reply)
     }
 
-    /// The reply, and whether the call extended a live instance whose creation
-    /// run was started before. The second is only for the `flow` tool's text.
+    /// The reply and any changes to the requested setup or lifetime.
     pub fn instantiate_selected(
         &self,
         requested_template: &str,
@@ -1495,7 +1501,7 @@ impl crate::Runtime {
         values: &Value,
         expires_in: &str,
         maker: crate::packages::InstanceMaker<'_>,
-    ) -> Result<(Value, bool), TemplateError> {
+    ) -> Result<(Value, InstanceNotes), TemplateError> {
         self.instantiate_or_resume(
             requested_template,
             version,
@@ -1536,7 +1542,7 @@ impl crate::Runtime {
         expires_in: Option<&str>,
         maker: crate::packages::InstanceMaker<'_>,
         waiting: Option<&crate::agent_move::waiting::Waiting>,
-    ) -> Result<(Value, bool), TemplateError> {
+    ) -> Result<(Value, InstanceNotes), TemplateError> {
         use crate::{agent_retirement as identity, catalog_consumer, catalog_templates, packages};
         use rusqlite::{OptionalExtension, params};
         let made_by = maker.stored();
@@ -1642,7 +1648,7 @@ impl crate::Runtime {
             if moved_to.is_some() {
                 reply["moved_from"] = json!(requested_template);
             }
-            return Ok((reply, false));
+            return Ok((reply, InstanceNotes::default()));
         }
         let seen = identity::before_read(self, agent)?;
         // The registry read pages core's agent list over the network, so it
@@ -1656,6 +1662,7 @@ impl crate::Runtime {
             .then(|| self.read_project_folders())
             .transpose();
         let now = self.config().clock.now_ms();
+        let mut notes = InstanceNotes::default();
         let prepared = (|| -> Result<_, TemplateError> {
             let projects = projects
                 .map_err(|_| project_folders_unavailable())?
@@ -1704,7 +1711,9 @@ impl crate::Runtime {
             // A shorter lifetime is raised instead of refused. The reply and the
             // event name the real end.
             let expires_at = once_at.map_or(expires_at, |at| {
-                expires_at.max(earliest_end(at.as_millisecond(), now, max_lifetime))
+                let minimum = earliest_end(at.as_millisecond(), now, max_lifetime);
+                notes.extended_for_catch_up = expires_in.is_some() && expires_at < minimum;
+                expires_at.max(minimum)
             });
             let stored = canonical_params(&values);
             Ok((
@@ -1719,7 +1728,6 @@ impl crate::Runtime {
         })();
         let mut refusal = None;
         let mut creation = None;
-        let mut setup_kept = false;
         let mut left_over = Vec::new();
         let mut reply = identity::write(
             self,
@@ -1857,6 +1865,9 @@ impl crate::Runtime {
                     .and_then(|e| e.5)
                     .unwrap_or(expires_at)
                     .max(expires_at);
+                // If the previous expiry was later still, keeping it is why the
+                // instance lives longer, not the extra time for a missed run.
+                notes.extended_for_catch_up &= expiry == expires_at;
                 // Record a passed deadline before a renewal can replace it, even if
                 // the scheduler has not yet had a chance to observe the expiry.
                 expire_schedules(tx, now)?;
@@ -1958,7 +1969,7 @@ impl crate::Runtime {
                         params![missing_creation_key(&id), id],
                     )?;
                 } else if has_creation {
-                    setup_kept = creation_admitted(tx, &id)?;
+                    notes.setup_kept = creation_admitted(tx, &id)?;
                 }
                 let next_fire = crate::template_events::next_fire_at_ms(tx, &id, now)?;
                 let mut reply = json!({"flow_id":id,"template":template,"version":version,"agent_id":agent,"params":values,"expires_at":expiry,"new":existing.is_none(),"next_fire_at_ms":next_fire,"fire_is_due":effective_manifest.fire_is_due()});
@@ -1983,7 +1994,7 @@ impl crate::Runtime {
         if moved_to.is_some() {
             reply["moved_from"] = json!(requested_template);
         }
-        Ok((reply, setup_kept))
+        Ok((reply, notes))
     }
 
     /// Gives the copy of `package` that Agent Coordination keeps for `agent` the
