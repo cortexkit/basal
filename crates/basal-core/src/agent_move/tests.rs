@@ -512,6 +512,42 @@ fn release_tombstones_the_agent_and_a_move_back_replaces_it() {
     );
 }
 
+/// The trigger of a lifetime's setup run and the id of a lifecycle event are
+/// made of these numbers, so neither may come twice on one computer.
+#[test]
+fn an_older_cut_never_lowers_an_instances_lifetime_or_event_number() {
+    for (here, incoming, kept) in [
+        ((3, 7), (1, 2), "3:7"),
+        ((1, 2), (3, 7), "3:7"),
+        ((3, 2), (1, 7), "3:7"),
+    ] {
+        let mut conn = migrated();
+        populate(&conn);
+        let numbers = |conn: &Connection, (incarnation, seq): (i64, i64)| {
+            conn.execute(
+                "UPDATE template_instances SET incarnation=?1,seq=?2",
+                [incarnation, seq],
+            )
+            .unwrap();
+        };
+        numbers(&conn, incoming);
+        let staged = staged_from(&conn, BACK);
+        numbers(&conn, here);
+        let t = tx(&mut conn);
+        freeze(&t, AGENT, CUT, 1).unwrap().unwrap();
+        release(&t, AGENT, CUT, "holder-b", 100).unwrap();
+        activate(&t, AGENT, BACK, &staged, 300).unwrap().unwrap();
+        t.commit().unwrap();
+        assert_eq!(
+            rows(
+                &conn,
+                "SELECT incarnation||':'||seq FROM template_instances"
+            ),
+            [kept]
+        );
+    }
+}
+
 #[test]
 fn a_flow_owned_by_someone_else_here_is_a_collision() {
     let source = migrated();
@@ -559,7 +595,7 @@ fn a_live_local_copy_with_new_data_is_a_fork() {
             side: "receiver".into(),
             step: "activated".into(),
             refs: json!([]),
-            session_ref: None,
+            session_ref: Some("0".repeat(32)),
             end_offset: None,
             digest: None,
             fingerprint: Some(fingerprint(&t, AGENT).unwrap()),
@@ -591,6 +627,37 @@ fn a_live_local_copy_with_new_data_is_a_fork() {
 }
 
 #[test]
+fn the_latest_cut_counts_even_if_the_clock_was_put_back_before_it() {
+    let mut conn = migrated();
+    populate(&conn);
+    let t = tx(&mut conn);
+    // The earlier cut has the greater id and the later time on the clock.
+    for (cut_id, fingerprint, now) in [
+        (BACK, "an older state".to_owned(), 5_000),
+        (CUT, fingerprint(&t, AGENT).unwrap(), 1_000),
+    ] {
+        save_cut(
+            &t,
+            &Cut {
+                cut_id: cut_id.into(),
+                agent: Some(AGENT.into()),
+                side: "receiver".into(),
+                step: "activated".into(),
+                refs: json!([]),
+                session_ref: Some("0".repeat(32)),
+                end_offset: None,
+                digest: None,
+                fingerprint: Some(fingerprint),
+                dropped: None,
+            },
+            now,
+        )
+        .unwrap();
+    }
+    assert_eq!(local(&t, AGENT).unwrap(), Local::AtCut);
+}
+
+#[test]
 fn activate_refuses_a_live_run_on_an_at_cut_receiver() {
     let source = migrated();
     populate(&source);
@@ -612,7 +679,7 @@ fn activate_refuses_a_live_run_on_an_at_cut_receiver() {
             side: "receiver".into(),
             step: "activated".into(),
             refs: json!([]),
-            session_ref: None,
+            session_ref: Some("0".repeat(32)),
             end_offset: None,
             digest: None,
             fingerprint: Some(fingerprint(&t, AGENT).unwrap()),

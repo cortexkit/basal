@@ -931,6 +931,75 @@ fn a_moved_catalog_reminder_expires_even_if_its_template_never_arrives() {
     assert_eq!(runs_at(rt, NOW + 26 * 3_600_000), 0);
 }
 
+/// Withdrawing a version clears the approval, not what the instance was made
+/// of. The receiver needs that version when the instance ends.
+#[test]
+fn an_instance_of_a_withdrawn_version_moves_with_that_version_and_no_approval() {
+    let source = clocked();
+    install_reminder(&source.rt, 1);
+    let id = remind(&source.rt, 1)["flow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    source
+        .rt
+        .store()
+        .write(|tx| crate::install::revoke(tx, &id, 1, "withdrawn", NOW))
+        .unwrap();
+    let staged = cut(&source.rt, CUT);
+    let edited = |schedule: bool, snapshots: bool| {
+        let mut staged = staged.clone();
+        for record in staged.records.iter_mut().filter(|r| r["kind"] == "flow") {
+            assert!(record["approved_version"].is_null());
+            if !schedule {
+                record.insert("schedule".into(), Value::Null);
+            }
+        }
+        staged
+            .records
+            .retain(|r| snapshots || r["kind"] != "snapshot");
+        staged
+    };
+    for (staged, version) in [
+        (staged.clone(), "1"),
+        // Without a schedule, as for a template that waits for events.
+        (edited(false, true), "1"),
+        // From an earlier build, which carried no version of its own.
+        (edited(true, false), "1"),
+        (edited(false, false), "-"),
+    ] {
+        let destination = clocked();
+        let rt = &destination.rt;
+        receive(rt, &staged);
+        assert_eq!(
+            text(
+                rt,
+                "SELECT COALESCE(t.current_version,'-')||':'||COALESCE(f.approved_version,'-')
+                 FROM template_instances t JOIN flows f USING(flow_id)"
+            ),
+            [format!("{version}:-")]
+        );
+        assert_eq!(count(rt, "SELECT count(*) FROM agent_move_pending"), 0);
+        assert_eq!(
+            cut(rt, BACK).materialized_version(&id),
+            staged.materialized_version(&id),
+            "the next move says the same"
+        );
+    }
+
+    let destination = clocked();
+    let rt = &destination.rt;
+    receive(rt, &staged);
+    assert_eq!(runs_at(rt, NOW + 25 * 3_600_000), 0);
+    assert_eq!(
+        text(
+            rt,
+            "SELECT event_name||':'||json_extract(body,'$.version') FROM template_event_outbox"
+        ),
+        ["flow_instance_expired:1"]
+    );
+}
+
 #[test]
 fn a_moved_catalog_reminder_whose_code_differs_here_keeps_waiting() {
     let (_source, _, mut staged) = moving_reminder();

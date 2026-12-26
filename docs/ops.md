@@ -1662,15 +1662,20 @@ before its request is read. `describe` declares ref kind `agent` and one store,
 "basal-flows/1"}, reads: ["basal-flows/1"]}`, the same format `prepare`
 names on each item.
 
-- **Source.** `busy` reports `run_active` for a live run, `reconcile_open`
+- **Source.** `busy` reports `run_active` for a live run or a planned run that
+  hasn't started yet, `reconcile_open`
   for an unsettled call outcome or open decision card, and `approval_open` for
   an install card still waiting for an answer (a version's approval can't
-  follow the move). The operator settles these on this computer first.
+  follow the move). The operator settles these on this computer first. A planned
+  run starts by itself within moments, unless basal is being drained: then the
+  move waits until the drain ends. A planned run left behind by a flow that is
+  disabled, removed, expired or unapproved doesn't count.
   `prepare` rechecks that and freezes the agent in one store transaction: its flows admit nothing, due schedule times pass
   unplanned (the schedule's `missed` policy settles them if the move is
   aborted), and matching events wait in the flow's backlog. The flows are
   encoded as a `basal-flows/1` stream (capped at 64 MiB; a larger agent is
-  refused `not_exportable`) and admitted through Engram's session door (the
+  refused `not_exportable`, and so is one whose stream basal can't read back:
+  both lift the freeze) and admitted through Engram's session door (the
   `session-door` internal service of the `engram` module, the only path an
   agent's data takes between computers).
   An agent with nothing here to carry (no flow, instance, `kv` entry, run
@@ -1707,6 +1712,14 @@ names on each item.
   `moved_flows_pending`. Moved runs keep their admission order, and runs
   admitted here afterwards come after them. A flow of the agent here that the
   incoming copy doesn't carry ends removed (`removed_by: "moved:replaced"`).
+  One case is different: the agent moved away while basal was off here, so basal
+  recorded no departure. Then `activate` leaves each flow of the agent that was
+  installed here from its own script and manifest and that the cut doesn't
+  carry: its versions, approval, schedule and enable state stay as they are, and
+  the next move takes it along. This holds for a cut with no basal item too. The
+  agent's unused instances and copies of templates and packages are replaced. If
+  one of its flows ran, stored data or waits on a card since, the cut is refused
+  `local_advanced`.
 - **Archive.** When Entorhinal saves the agent to an archive file, the source
   runs `busy`, `prepare` and `export` as for a move, then the archive form of
   `release` (`{refs, cutId, archive}`). Unlike a move's release, the flows'
@@ -1728,7 +1741,11 @@ names on each item.
   `import` stages as on a move. `activate` with the matching `sourceCutId`
   reopens the retained flows exactly as they were before the archive, with
   approvals intact and nothing waiting for approval, and clears the archived
-  mark. If they changed since the archive, it refuses `local_advanced`. On a
+  mark. If they changed since the archive, it refuses `local_advanced`. A
+  Catalog copy whose package was uninstalled during the archive ends at that
+  point with its `kv` state, even if the package was installed again. The import
+  reply counts it as `"catalog_copy": n`, or basal logs the warning if the
+  uninstall came after `import`. On a
   computer without that retained copy, `activate` writes the cut as on a move:
   approved flows arrive disabled by `move` and wait for this computer's
   approval. `abort` after `import` drops the staging only; the archived rows
