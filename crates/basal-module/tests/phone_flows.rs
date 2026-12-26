@@ -834,6 +834,49 @@ fn phone_uninstall_ends_templates_but_refuses_core_packages() {
     );
 }
 
+/// A Fonso can set up again what the person removed, but only the person's
+/// Resume starts it.
+#[test]
+fn a_removed_template_comes_back_paused_until_the_person_resumes_it() {
+    let f = setup("phone-instance-again");
+    let mut m = manifest("synthetic-again", None);
+    m["sinks"][0]["agent"] = json!("$self");
+    m["trigger"] = json!({"schedule":{"interval":"5m"}});
+    m["params"] = json!({"note":{"type":"string","max_bytes":100}});
+    m["template"] = json!({"max_per_agent":2,"max_lifetime":"1d"});
+    common::register_approved_package(&f, "return 1;", &m);
+    let start = |expires_in: &str| {
+        f.module
+            .handle(
+                &agent(TARGET),
+                "flow.instantiate",
+                json!({"template":"synthetic-again","version":1,"params":{"note":"synthetic"},"expires_in":expires_in}),
+            )
+            .unwrap()
+    };
+    let scheduler = f.module.rt.scheduler().unwrap();
+    let first = start("1h");
+    assert!(first.get("paused").is_none());
+    let flow = json!({"flow_id":first["flow_id"]});
+    op(&f, "flow.uninstall", flow.clone());
+
+    let again = start("2h");
+    assert_eq!(again["flow_id"], first["flow_id"]);
+    assert_eq!(again["paused"], true);
+    assert_eq!(again["next_fire_at_ms"], Value::Null);
+    let details = op(&f, "flow.details", flow.clone());
+    assert_eq!(details["state"], "disabled");
+    assert_eq!(details["allowed_actions"], json!(["resume", "uninstall"]));
+    f.clock.set(T0 + 360_000);
+    assert!(scheduler.tick().unwrap().new_runs().is_empty());
+    assert_eq!(start("3h")["paused"], true, "extending it changes nothing");
+
+    op(&f, "flow.enable", flow.clone());
+    assert!(start("3h").get("paused").is_none());
+    f.clock.set(T0 + 600_000);
+    assert_eq!(scheduler.tick().unwrap().new_runs().len(), 1);
+}
+
 #[test]
 fn phone_ops_refuse_every_non_operator_and_invalid_params() {
     let f = setup("phone-refusals");

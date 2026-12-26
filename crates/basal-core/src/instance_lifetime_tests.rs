@@ -269,3 +269,79 @@ fn an_end_that_passes_during_a_hold_is_handled_once_the_agent_is_back() {
         );
     }
 }
+
+/// Nobody can resume an instance that stays removed or over, so it comes back
+/// paused, and its creation run waits for the person.
+#[test]
+fn a_persons_stop_holds_the_creation_run_back_until_they_resume() {
+    let operator = crate::Actor::Operator("operator".into());
+    for removed in [true, false] {
+        let f = runtime();
+        store_template(&f);
+        let first = create(&f);
+        let flow = first["flow_id"].as_str().unwrap();
+        if removed {
+            f.rt.uninstall_flow(flow).unwrap();
+        } else {
+            f.rt.disable_flow(flow, &operator, "manual stop").unwrap();
+            f.rt.config()
+                .clock
+                .set(first["expires_at"].as_i64().unwrap());
+        }
+        let creations = || {
+            texts(
+                &f,
+                "SELECT trigger_id FROM trigger_inbox WHERE trigger_id LIKE 'created:%' ORDER BY 1",
+            )
+        };
+        assert_eq!(creations(), ["created:1"]);
+
+        for _ in 0..2 {
+            let paused = create(&f);
+            assert_eq!(paused["flow_id"], flow);
+            assert_eq!(paused["paused"], true);
+            assert_eq!(creations(), ["created:1"], "removed={removed}");
+        }
+        assert!(f.rt.paused_words(flow).unwrap().contains(
+            "Ask them to press Resume under Flows, then start it again with the same values"
+        ));
+
+        assert!(f.rt.enable_flow_as(flow, &operator).unwrap());
+        assert_eq!(creations(), ["created:1"], "the next call starts it");
+        for _ in 0..2 {
+            assert!(create(&f).get("paused").is_none());
+            assert_eq!(creations(), ["created:1", "created:2"]);
+        }
+        assert_eq!(
+            texts(&f, "SELECT key FROM meta WHERE key LIKE 'creation_missing:%'"),
+            Vec::<String>::new()
+        );
+    }
+}
+
+#[test]
+fn a_creation_run_refused_for_another_stop_reopens_nothing_and_says_why() {
+    let f = runtime();
+    store_template(&f);
+    let first = create(&f);
+    let flow = first["flow_id"].as_str().unwrap();
+    f.rt.disable_flow(flow, &crate::Actor::Agent("BASAL".into()), "own stop")
+        .unwrap();
+    f.rt.end_instance(flow).unwrap();
+    let Err(crate::templates::TemplateError::Refused(refusal)) =
+        f.rt.instantiate("on-create", 1, "BASAL", &serde_json::json!({}), "1h")
+    else {
+        panic!("expected a creation refusal");
+    };
+    assert_eq!(refusal.code, "on_create_not_admitted");
+    assert_eq!(refusal.detail, serde_json::json!({"reason":"disabled"}));
+    let message = refusal.message.unwrap();
+    assert!(
+        message.contains("because its own Fonso switched it off. Switch it on again"),
+        "{message}"
+    );
+    assert_eq!(
+        texts(&f, "SELECT flow_id FROM flows WHERE package='on-create' AND removed=1"),
+        [flow]
+    );
+}

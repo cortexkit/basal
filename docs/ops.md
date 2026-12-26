@@ -141,7 +141,7 @@ Creates or extends a bounded [template instance](templates.md) of an approved ve
 ```json
 {"template":"string","version?":"integer","params":"object","expires_in":"string","agent_id?":"string"}
 ```
-Agents must not supply `agent_id`. Replies contain `flow_id`, `template`, `version`, `agent_id`, canonical `params`, `expires_at` (Unix milliseconds) and `new`. Same-value calls reuse the id, move its version and extend but never shorten expiry. [Templates](templates.md#refusals) specifies bounds, limits and refusal details.
+Agents must not supply `agent_id`. Replies contain `flow_id`, `template`, `version`, `agent_id`, canonical `params`, `expires_at` (Unix milliseconds) and `new`. Same-value calls reuse the id, move its version and extend but never shorten expiry. `paused: true` is added while the instance is switched off, for example because a person paused it or uninstalled it before: it has its new end, but it runs only once it is switched on again. [Templates](templates.md#refusals) specifies bounds, limits and refusal details.
 
 After `package.supersede`, `flow.instantiate` accepts both the old name (for
 example, `remind-at`) and the catalog id (`cortexkit--flow-remind-at`). It
@@ -151,7 +151,7 @@ the old name.
 
 Both explicit-version `flow.instantiate` and `flow.instance.ensure` refuse `not_found` for an unknown version, `version_revoked` for a revoked version, and `version_not_approved` for a declined or expired version. A pending version refuses `version_pending` with `{"retryable":true}` before any agent registry call. No instance, generation or schedule changes until the named version is approved.
 
-If a template's `on_create` run cannot be admitted, `flow.instantiate` refuses with `on_create_not_admitted` and `detail.reason` (for example `persona_off`, `disabled`, `draining`, or `rate_limited`). The instance is not created or reopened. Try again after the condition clears.
+If a template's `on_create` run cannot be admitted, `flow.instantiate` refuses with `on_create_not_admitted` and `detail.reason` (for example `persona_off`, `disabled`, `draining`, or `rate_limited`). The instance is not created or reopened, except after a stop by a person: see [Creation runs](templates.md#creation-runs). Try again after the condition clears.
 
 ## catalog_consumer.check
 

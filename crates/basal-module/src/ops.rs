@@ -630,6 +630,12 @@ impl InstallFiler {
 }
 
 impl Module {
+    pub(crate) fn paused_words(&self, flow_id: &str) -> Result<String, OpError> {
+        self.rt
+            .paused_words(flow_id)
+            .map_err(|e| self.core_error(e))
+    }
+
     fn core_error(&self, e: CoreError) -> OpError {
         self.install_filer.core_error(e)
     }

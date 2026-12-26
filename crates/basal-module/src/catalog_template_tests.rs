@@ -166,6 +166,51 @@ fn catalog_template_name_creates_the_same_instance_as_the_basal_id() {
     );
 }
 
+#[test]
+fn the_tool_says_why_an_instance_is_paused_and_who_can_resume_it() {
+    let f = Fixture::new();
+    install(&f, 1);
+    let instantiate = || {
+        flow_tool(
+            &f,
+            json!({"action":"instantiate","template":ITEM,"params":{"count":1},"expires_in":"30m"}),
+        )
+        .unwrap()
+    };
+    let started = instantiate();
+    let flow = started["structuredContent"]["flow_id"].clone();
+    for (caller, method, words) in [
+        (
+            Caller::Operator,
+            "flow.uninstall",
+            "It is paused, because the person switched it off or removed it. Ask them to press Resume under Flows; until then it never runs.",
+        ),
+        (
+            Caller::Agent {
+                agent_id: AGENT.into(),
+                scope_ref: "head/fixture".into(),
+                scope_kind: subc_protocol::scope::ScopeKind::Head,
+            },
+            "flow.disable",
+            "It is paused, because its own Fonso switched it off. Switch it on again with the flow tool's enable action; until then it never runs.",
+        ),
+    ] {
+        f.module
+            .handle(&caller, method, json!({"flow_id":flow}))
+            .unwrap();
+        let paused = instantiate();
+        assert_eq!(paused["structuredContent"]["flow_id"], flow);
+        assert_eq!(paused["structuredContent"]["paused"], true);
+        let text = paused["content"][0]["text"].as_str().unwrap();
+        assert!(text.ends_with(words), "{text}");
+        f.module
+            .handle(&Caller::Operator, "flow.enable", json!({"flow_id":flow}))
+            .unwrap();
+        let text = instantiate()["content"][0]["text"].to_string();
+        assert!(!text.contains("paused"), "{text}");
+    }
+}
+
 /// An ensured copy keeps its settings with the flow or the Catalog's record of
 /// the copy, and isn't listed with them. Its name is worded from them all the
 /// same, and from the id of an owner without a name.

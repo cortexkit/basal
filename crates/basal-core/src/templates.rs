@@ -1186,20 +1186,93 @@ fn none_approved(conn: &rusqlite::Connection, template: &str) -> crate::Result<T
     .into())
 }
 
+/// Why `flow` is stopped and what starts it again, both for the agent that owns
+/// it. The first completes "because …", the second is a sentence without its
+/// full stop.
+fn stopped_words(
+    conn: &rusqlite::Connection,
+    flow: &str,
+) -> crate::Result<(&'static str, &'static str)> {
+    use crate::install;
+    let record = install::flow(conn, flow)?;
+    let record = record.as_ref();
+    let by = record.and_then(|flow| flow.disabled_by.as_deref());
+    let reason = record.and_then(|flow| flow.disabled_reason.as_deref());
+    Ok(match by {
+        Some(by) if install::is_operator(by) => (
+            "the person switched it off or removed it",
+            "Ask them to press Resume under Flows",
+        ),
+        Some(by) if by.starts_with("agent:") => (
+            "its own Fonso switched it off",
+            "Switch it on again with the flow tool's enable action",
+        ),
+        Some(install::RUNTIME_ACTOR) => (
+            "it ran far too often",
+            "Find out why, and ask the person to press Resume under Flows",
+        ),
+        Some(by) if install::basal_disable(by) && reason == Some("grant_lost") => (
+            "it lost a permission that it needs",
+            "Ask the person to give the permission back",
+        ),
+        _ if crate::persona_off::instance_is_off(conn, flow)? => (
+            "the persona it belongs to is switched off",
+            "Ask the person to switch that persona on",
+        ),
+        _ => (
+            "Automations stopped it",
+            "Ask the person to look at it under Flows",
+        ),
+    })
+}
+
+/// Where the lifetime of `flow` is noted for which the creation run is still to
+/// be started, because the instance came back stopped by a person.
+fn missing_creation_key(flow: &str) -> String {
+    format!("creation_missing:{flow}")
+}
+
+/// Whether the instance's current lifetime still lacks its creation run.
+fn creation_missing(conn: &rusqlite::Connection, flow: &str) -> crate::Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM meta m JOIN template_instances t ON t.flow_id=?2
+             WHERE m.key=?1 AND m.value=CAST(t.incarnation AS TEXT))",
+        [missing_creation_key(flow).as_str(), flow],
+        |r| r.get(0),
+    )?)
+}
+
 fn creation_refused(
     tx: &rusqlite::Transaction<'_>,
     flow: &str,
     admission: &crate::admission::Admission,
 ) -> crate::Result<Option<TemplateError>> {
     use crate::admission::Admission;
+    let refused = |reason: &str, message: String| {
+        Ok(Some(TemplateError::Refused(Refusal {
+            code: "on_create_not_admitted",
+            message: Some(message),
+            detail: json!({"reason":reason}),
+        })))
+    };
     let (reason, words) = match admission {
         Admission::Admitted { .. } | Admission::Duplicate { .. } | Admission::Tombstoned { .. } => {
             return Ok(None);
         }
-        Admission::Disabled if crate::persona_off::instance_is_off(tx, flow)? => {
-            ("persona_off", "the instance's persona is off")
+        Admission::Disabled => {
+            let (because, advice) = stopped_words(tx, flow)?;
+            let reason = if crate::persona_off::instance_is_off(tx, flow)? {
+                "persona_off"
+            } else {
+                "disabled"
+            };
+            return refused(
+                reason,
+                format!(
+                    "Could not start the instance because {because}. {advice}, then start it again."
+                ),
+            );
         }
-        Admission::Disabled => ("disabled", "the instance is disabled"),
         Admission::Draining => ("draining", "Basal is draining runs"),
         Admission::NotApproved => ("not_approved", "the version is not approved"),
         Admission::RateLimited => ("rate_limited", "the instance reached its run rate limit"),
@@ -1209,13 +1282,10 @@ fn creation_refused(
         ),
         Admission::Frozen => ("frozen", "the instance is held for an agent move"),
     };
-    Ok(Some(TemplateError::Refused(Refusal {
-        code: "on_create_not_admitted",
-        message: Some(format!(
-            "Could not start the instance because {words}. Try again when that changes."
-        )),
-        detail: json!({"reason":reason}),
-    })))
+    refused(
+        reason,
+        format!("Could not start the instance because {words}. Try again when that changes."),
+    )
 }
 
 impl crate::Runtime {
@@ -1460,8 +1530,20 @@ impl crate::Runtime {
                 let created = existing.is_none() || existing.as_ref().is_some_and(|e| e.3);
                 // An expired instance starts over too: whatever its setup
                 // arranged elsewhere may have ended with the old lifetime.
-                let on_create =
-                    (created || reopen) && effective_manifest.trigger.on_create == Some(true);
+                let has_creation = effective_manifest.trigger.on_create == Some(true);
+                // Nobody can resume an instance that is removed or over. If a
+                // person stopped it, it therefore comes back stopped, without
+                // the run, and the first call after they resumed it starts
+                // the run. Any other refusal of the run leaves things as they
+                // were.
+                let stopped_by_person = existing.is_some()
+                    && crate::install::flow(tx, &id)?
+                        .and_then(|flow| flow.disabled_by)
+                        .is_some_and(|by| crate::install::is_operator(&by));
+                let starting = created || reopen;
+                let on_create = has_creation
+                    && !stopped_by_person
+                    && (starting || creation_missing(tx, &id)?);
                 if on_create {
                     // A refused run must leave neither a new instance nor a reopened one.
                     tx.execute_batch("SAVEPOINT template_creation")?;
@@ -1557,12 +1639,23 @@ impl crate::Runtime {
                         return Ok(Value::Null);
                     }
                     tx.execute_batch("RELEASE template_creation")?;
+                    tx.execute("DELETE FROM meta WHERE key=?1", [missing_creation_key(&id)])?;
                     creation = Some(admission);
+                } else if has_creation && starting {
+                    tx.execute(
+                        "INSERT INTO meta(key,value)
+                         SELECT ?1,incarnation FROM template_instances WHERE flow_id=?2
+                         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        params![missing_creation_key(&id), id],
+                    )?;
                 }
                 let next_fire = crate::template_events::next_fire_at_ms(tx, &id, now)?;
                 let mut reply = json!({"flow_id":id,"template":template,"version":version,"agent_id":agent,"params":values,"expires_at":expiry,"new":existing.is_none(),"next_fire_at_ms":next_fire,"fire_is_due":effective_manifest.fire_is_due()});
                 if !warnings.is_empty() {
                     reply["warnings"] = json!(warnings);
+                }
+                if crate::install::is_disabled(tx, &id)? {
+                    reply["paused"] = json!(true);
                 }
                 Ok(reply)
             },
@@ -1584,6 +1677,21 @@ impl crate::Runtime {
             reply["moved_from"] = json!(requested_template);
         }
         Ok(reply)
+    }
+
+    /// What the owner of a paused instance is told: why it is paused and what
+    /// starts it again.
+    pub fn paused_words(&self, flow_id: &str) -> crate::Result<String> {
+        self.store().read(|conn| {
+            let (because, advice) = stopped_words(conn, flow_id)?;
+            Ok(if creation_missing(conn, flow_id)? {
+                format!(
+                    "It is paused, because {because}. {advice}, then start it again with the same values; until then it does nothing."
+                )
+            } else {
+                format!("It is paused, because {because}. {advice}; until then it never runs.")
+            })
+        })
     }
 
     pub fn end_instance(&self, flow_id: &str) -> Result<Value, TemplateError> {
