@@ -27,17 +27,7 @@ impl EchoGuard {
     }
     pub(crate) fn new(key: &[u8]) -> Self {
         let key = key.to_ascii_lowercase();
-        let mut prefix = vec![0; key.len()];
-        for i in 1..key.len() {
-            let mut j = prefix[i - 1];
-            while j > 0 && key[i] != key[j] {
-                j = prefix[j - 1];
-            }
-            if key[i] == key[j] {
-                j += 1;
-            }
-            prefix[i] = j;
-        }
+        let prefix = super::prefix_table(&key);
         Self {
             key,
             prefix,
