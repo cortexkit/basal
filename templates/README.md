@@ -175,7 +175,8 @@ to its GitHub bot. Otherwise Plexus refuses event body fetches with
 `event_not_visible`.
 When the instance is created, it asks Plexus through `github_read` whether
 notices for the repository reach the agent, and wakes the agent with the reason
-if they won't. A refused question is ignored. After that the watch reads only
+if they won't, or with the repository's present name if it was renamed on GitHub.
+A refused question is ignored. After that the watch reads only
 event bodies. It does not write to GitHub. It stays live until expiry or until
 the agent ends it.
 

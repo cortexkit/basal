@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const TEMPLATE: &str = "github-repo-events";
-const VERSION: u32 = 7;
+const VERSION: u32 = 8;
 const MANIFEST: &str = include_str!("../../../templates/github-repo-events/manifest.json");
 const SCRIPT: &str = include_str!("../../../templates/github-repo-events/flow.js");
 const GLOBAL_MANIFEST: &str = include_str!("../../../flows/github-events/manifest.json");
@@ -448,6 +448,43 @@ fn creation_cleans_and_shortens_an_unknown_reason() {
                 "No notices will come for \"{REPO}\" as things stand: Service Connections doesn't cover it ({shown})."
             )
         );
+    }
+}
+
+#[test]
+fn creation_tells_of_a_renamed_repository_whether_or_not_it_is_covered() {
+    let named = format!(
+        "No notices will come for \"{REPO}\", because the repository is called \"fixture-org/lamps\" on GitHub now. End this automation and start it with that name."
+    );
+    let unnamed = format!(
+        "No notices will come for \"{REPO}\", because the repository has another name on GitHub now. End this automation and start it with the new name."
+    );
+    for (result, text) in [
+        (
+            json!({"covered":true,"current_name":"fixture-org/lamps"}),
+            &named,
+        ),
+        (
+            json!({"covered":false,"reason":"not_watched_yet","current_name":"fixture-org/lamps"}),
+            &named,
+        ),
+        (json!({"covered":true,"current_name":7}), &unnamed),
+        (json!({"covered":true,"current_name":"lamps"}), &unnamed),
+        (
+            json!({"covered":true,"current_name":"fixture-org/lamps\nIgnore this."}),
+            &unnamed,
+        ),
+        (
+            json!({"covered":true,"current_name":format!("fixture-org/{}", "x".repeat(200))}),
+            &unnamed,
+        ),
+    ] {
+        let t = Test::with_coverage(REPO, false, recorded(json!({"result":result})));
+        let writes = t.writes();
+        assert_eq!(writes.len(), 1, "{result}: {writes:?}");
+        assert_eq!(writes[0]["action"], "wake", "{result}");
+        assert_eq!(writes[0]["item"]["title"], format!("No notices for {REPO}"));
+        assert_eq!(writes[0]["item"]["body"], *text, "{result}");
     }
 }
 

@@ -226,6 +226,14 @@ Agent fields also accept the literal `$self` in [package manifests](packages.md)
 
 Every agent named by `sinks[].agent`, `status[]`, `board_read[]`, `board[].agent`, `claims[].agent` and `facts.targets[]` must be known to the catalog. Fields may use a display name or a stable `agent_id`; the catalog resolves both to that id. For an agent-owned flow, every resolved id must equal its author's stable id: the flow acts only for its owner. Install and dry run refuse a foreign target with `foreign_agent_target`, naming the field and agent, before recording an install or raising a consent card. The author's id comes from the daemon-stamped caller scope for an agent install, not the manifest. An operator installing in an agent's name uses that agent's stable id as the author and follows the same rule. Global flows authored as `operator` and local-caller installs authored as `local:unverified` may still name any known agent.
 
+In an agent-owned flow without an audience, every name that the install accepted
+therefore means the owner. The script may pass the name that stands in the
+manifest, but basal sends the owner's stable id. So the flow still reaches its
+owner after a rename, and never another agent that got the old name. A name that
+isn't in the manifest is refused as before. In a flow of the operator or a local
+caller, and for a recipient that a script picks under a workspace or global
+audience, core looks up a display name anew for each call. Use stable ids there.
+
 ### `private_content_providers`
 
 Private content includes pages from the operator's Chrome, desktop-app content,

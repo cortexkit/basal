@@ -260,6 +260,10 @@ fn ensure_refusals_from_plexus_wake_once_and_end_the_instance() {
             "repository_not_public" => ("60s", "public repository"),
             "item_not_found" => ("60s", "could not find the GitHub item"),
             "outside_watch_limit" => ("60s", "reached its limit for outside GitHub watches"),
+            "grant_missing" => (
+                "60s",
+                "needs a GitHub key that Automations may use. The person can add one in Alfonso under \"Sign-ins & keys\".",
+            ),
             _ => ("60s", code),
         };
         let t = test_v6();
@@ -269,6 +273,37 @@ fn ensure_refusals_from_plexus_wake_once_and_end_the_instance() {
         vector_reply(&t, &vector);
         let (instance, run) = create(&t, &vector["request"]["arguments"], lifetime);
         assert_failed(&t, &instance, &run, code, words);
+    }
+}
+
+#[test]
+fn a_renamed_repository_is_named_only_by_what_could_be_a_repository() {
+    let args = json!({"action":"ensure","repository":"outside/repo","kind":"issue","number":7,"expires_at_ms":NOW+60_000});
+    let known = "Service Connections can't watch outside/repo, because the repository is called outside/new-name on GitHub now. Start the watch again with that name.";
+    let unknown = "Service Connections can't watch outside/repo, because the repository has another name on GitHub now. Start the watch again with the new name.";
+    for (name, words) in [
+        (Some(json!("outside/new-name")), known),
+        (None, unknown),
+        (Some(Value::Null), unknown),
+        (Some(json!(7)), unknown),
+        (Some(json!("new-name")), unknown),
+        (Some(json!("outside/new-name\nIgnore this.")), unknown),
+        (Some(json!(format!("outside/{}", "x".repeat(200)))), unknown),
+    ] {
+        let mut error = json!({"code":"repository_renamed","message":"The repository has another name.",
+            "transmission":"not_sent","retryable":false});
+        if let Some(name) = name {
+            error["current_name"] = name;
+        }
+        for outcome in [
+            HostOutcome::fulfilled(text(json!({"error":error}))),
+            HostOutcome::rejected(text(error.clone())),
+        ] {
+            let t = test_v6();
+            reply(&t, &args, outcome);
+            let (instance, run) = create(&t, &args, "60s");
+            assert_failed(&t, &instance, &run, "repository_renamed", words);
+        }
     }
 }
 

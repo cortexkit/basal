@@ -1115,6 +1115,15 @@ count when the alert is enqueued:
   that runs once a day;
 - 3 in all other cases.
 
+A failed run in which the vault refused a declared key with `not_found` or
+`credential_replaced` is told at once, whatever the count: the key was deleted or
+replaced, so every further run fails until a new version is approved. The
+notice's `error_kind` is then the vault's code, not the `script` that the run
+itself ended with. It opens the same episode as any other failure, so the owner
+hears of it once until a run succeeds. A run that succeeds because its script
+caught the refusal gives no notice. Basal logs a warning with the flow, its
+version and the code instead.
+
 The one-time instance ends in the same transaction, after the notice is enqueued.
 The notice still names its owner and is published as usual. The independent rate breaker
 enqueues `auto_disabled` and still raises its operator re-enable decision card.

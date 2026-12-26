@@ -55,6 +55,8 @@ struct Pinned {
     /// still has its placeholders here: each call binds them in its own copy,
     /// because the folders it may use depend on the current projects.
     manifest: Manifest,
+    /// See [`CallPreparation::owner`].
+    owner: Option<String>,
     /// Read by the first module operation; other calls don't need them.
     policies: OnceLock<crate::classify_cost::ToolPolicies>,
 }
@@ -65,9 +67,12 @@ impl Services {
         if let Some(pinned) = slot().as_ref().filter(|p| p.run_id == live.run_id) {
             return Ok(pinned.clone());
         }
-        let (code_hash, manifest) = rt
-            .store()
-            .read(|c| crate::run_readers::pinned_manifest(c, &live.run_id))?;
+        let ((code_hash, manifest), owner) = rt.store().read(|c| {
+            Ok((
+                crate::run_readers::pinned_manifest(c, &live.run_id)?,
+                crate::agent_retirement::agent_author(c, &live.flow_id, live.flow_version)?,
+            ))
+        })?;
         let mut manifest =
             Manifest::parse_stored(&manifest).map_err(|e| CoreError::Corrupt(e.to_string()))?;
         if let Some(agent) = live.self_input["agent_id"].as_str() {
@@ -77,6 +82,7 @@ impl Services {
             run_id: live.run_id.clone(),
             code_hash,
             manifest,
+            owner,
             policies: OnceLock::new(),
         });
         *slot() = Some(pinned.clone());
@@ -282,6 +288,8 @@ struct Effects {
     tells_repeats: bool,
     /// See [`woke_a_fonso`].
     delivered: bool,
+    /// See [`key_gone`].
+    key_gone: Option<String>,
     refusals: Vec<String>,
     audit_actor: Option<String>,
 }
@@ -302,6 +310,7 @@ impl TerminalWrite for Effects {
                 self.now,
                 self.tells_repeats,
                 self.delivered,
+                self.key_gone.as_deref(),
             )?;
         }
         for body in &self.refusals {
@@ -339,6 +348,20 @@ impl TerminalEffects for Services {
                     .host
                     .core_capability_at_hand(crate::owner_cards::OWNER_CARDS_V1)
             });
+        let key_gone = key_gone(state);
+        if terminal == RunState::Succeeded
+            && let Some(code) = &key_gone
+        {
+            // The script dealt with the refusal, so its owner gets no notice.
+            tracing::warn!(
+                target: "runtime",
+                flow_id = %live.flow_id,
+                version = live.flow_version,
+                run_id = %live.run_id,
+                %code,
+                "a run succeeded although a key it declares was deleted or replaced; the flow needs a new approved version"
+            );
+        }
         let mut refusals = Vec::new();
         for call in state.calls.values().filter(|c| c.arrival.is_some()) {
             if let (Some(intent), Some(deferred)) = (&call.intent, &call.deferred)
@@ -363,6 +386,7 @@ impl TerminalEffects for Services {
                 }),
             tells_repeats,
             delivered: woke_a_fonso(state),
+            key_gone,
             refusals,
             audit_actor: self.audit_actor.clone(),
         }))
@@ -379,6 +403,24 @@ fn woke_a_fonso(state: &State) -> bool {
                 arrival.settlement == Settlement::Fulfilled
                     && read(&arrival.value).is_some_and(|reply| reply["disposition"] == "stored")
             })
+    })
+}
+
+/// The vault's code if it refused this run a declared key because the key was
+/// deleted or replaced. With several such refusals it is the last one's.
+fn key_gone(state: &State) -> Option<String> {
+    let read = |text: &JsonText| serde_json::from_str::<serde_json::Value>(text.as_str()).ok();
+    state.calls.values().rev().find_map(|call| {
+        if call.identity.kind != CallKind::Primitive(Primitive::NetFetch) {
+            return None;
+        }
+        let arrival = call
+            .arrival
+            .as_ref()
+            .filter(|arrival| arrival.settlement == Settlement::Rejected)?;
+        read(&call.identity.args)?["options"].get("secret")?;
+        let code = read(&arrival.value)?["code"].as_str()?.to_owned();
+        basal_host::secrets::key_gone(&code).then_some(code)
     })
 }
 
@@ -637,6 +679,7 @@ impl run_driver::Services for Services {
             code_hash: &pinned.code_hash,
             deadline_at,
             manifest,
+            owner: pinned.owner.as_deref(),
             tool_policies: pinned.policies.get(),
             view,
         }

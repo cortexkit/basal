@@ -170,15 +170,17 @@ fn next_episode(tx: &Transaction, flow: &str, now: i64) -> Result<i64> {
 
 /// `tells_repeats` says that prefrontal takes the member `repeats`. An older one
 /// refuses a notice with it. `delivered` says that the run got a message through
-/// that wakes a Fonso.
+/// that wakes a Fonso. `key_gone` is the vault's code if it refused the run a
+/// declared key that was deleted or replaced.
 pub(crate) fn finish_run_staged(
     tx: &Transaction,
     run_id: &str,
     now: i64,
     tells_repeats: bool,
     delivered: bool,
+    key_gone: Option<&str>,
 ) -> Result<()> {
-    finish(tx, run_id, now, tells_repeats, delivered)
+    finish(tx, run_id, now, tells_repeats, delivered, key_gone)
 }
 
 fn counted(conn: &Connection, id: &str, state: &str, kind: Option<&str>) -> Result<bool> {
@@ -303,6 +305,7 @@ fn finish(
     now: i64,
     tells_repeats: bool,
     delivered: bool,
+    key_gone: Option<&str>,
 ) -> Result<()> {
     let (flow, state, version, kind): (String, String, u32, Option<String>) = tx.query_row(
         "SELECT flow_id,state,flow_version,error_kind FROM run_history WHERE run_id=?1",
@@ -359,9 +362,20 @@ fn finish(
         // success, so later failures skip the history scan. A flow that keeps
         // failing would otherwise rescan its whole streak on every run, inside
         // the write transaction.
-        if let Some(mut streak) =
-            to_tell(tx, run_id, &flow, &state, kind.as_deref(), now, delivered)?
-        {
+        let told = match key_gone {
+            // No later run can do better until a new version is approved, so
+            // the first one is told. It ended with the script's own error, which
+            // wouldn't name the cause.
+            Some(code) if counted(tx, run_id, &state, kind.as_deref())? => {
+                let mut streak = streak(tx, &flow)?;
+                if let Some(latest) = &mut streak.latest {
+                    latest.kind = Some(code.into());
+                }
+                Some(streak)
+            }
+            _ => to_tell(tx, run_id, &flow, &state, kind.as_deref(), now, delivered)?,
+        };
+        if let Some(mut streak) = told {
             if tells_repeats {
                 streak.repeats = goes_on(tx, run_id, &flow, now)?;
             }

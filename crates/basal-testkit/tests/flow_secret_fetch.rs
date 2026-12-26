@@ -51,6 +51,20 @@ struct Fixture {
 
 impl Fixture {
     fn new(replies: impl IntoIterator<Item = Value>) -> Self {
+        Self::with_script(
+            replies,
+            r#"
+            try {
+                const out = await net.fetch('https://api.test/resource', {method: 'POST', secret: 'key'});
+                return {status: out.status, body: out.body};
+            } catch (error) {
+                return {code: error.code, dataCode: error.data.code, message: error.message};
+            }
+        "#,
+        )
+    }
+
+    fn with_script(replies: impl IntoIterator<Item = Value>, script: &str) -> Self {
         let world = World::new(FLOW);
         let server = TestServer::start(|_| {
             BTreeMap::from([("/resource".into(), Reply::text(200, "resource body"))])
@@ -85,14 +99,6 @@ impl Fixture {
         )
         .unwrap();
         rt.retain_detail_for_test().unwrap();
-        let script = r#"
-            try {
-                const out = await net.fetch('https://api.test/resource', {method: 'POST', secret: 'key'});
-                return {status: out.status, body: out.body};
-            } catch (error) {
-                return {code: error.code, dataCode: error.data.code, message: error.message};
-            }
-        "#;
         world
             .spec_with(
                 &rt,
@@ -135,6 +141,114 @@ impl Fixture {
         let run = self.rt.run(&self.run).unwrap();
         assert_eq!(run.state, RunState::Succeeded, "{run:?}");
         serde_json::from_str(run.result.unwrap().as_str()).unwrap()
+    }
+
+    fn admit(&mut self, trigger: &str) {
+        self.run = self
+            .rt
+            .admit_trigger(FLOW, trigger, JsonText::null())
+            .unwrap()
+            .run_id()
+            .unwrap()
+            .to_owned();
+    }
+
+    /// The owner notices since the last call, sent as the module's publisher does.
+    fn owner_notices(&self) -> Vec<Value> {
+        let mut notices = Vec::new();
+        loop {
+            let events = self.rt.pending_bus_events(10).unwrap();
+            if events.is_empty() {
+                return notices;
+            }
+            for event in events {
+                if event.name == "flow_owner_notice" {
+                    notices.push(serde_json::from_str(&event.body).unwrap());
+                }
+                self.rt.bus_event_published(&event).unwrap();
+            }
+        }
+    }
+}
+
+const KEY_GONE: &str = "the key was deleted or replaced, and this version isn't approved for a new one. Install the automation again as a new version and have it approved";
+
+fn refused(code: &str) -> Value {
+    json!({"result":{"error":{"code":code,"class":"permanent"}}})
+}
+
+#[test]
+fn a_deleted_or_replaced_key_is_told_after_the_first_failed_run_and_once_until_it_works_again() {
+    let mut f = Fixture::with_script(
+        [
+            refused("credential_replaced"),
+            refused("credential_replaced"),
+            released_key(),
+            refused("not_found"),
+        ],
+        "return (await net.fetch('https://api.test/resource', {method: 'POST', secret: 'key'})).status;",
+    );
+    f.activate();
+    let run = f.rt.run(&f.run).unwrap();
+    assert_eq!(run.state, RunState::Failed, "{run:?}");
+    let detail = run.error_detail.unwrap();
+    assert!(detail.contains(KEY_GONE), "{detail}");
+    let notices = f.owner_notices();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0]["kind"], "failing");
+    assert_eq!(notices[0]["error_kind"], "credential_replaced");
+    assert_eq!(notices[0]["consecutive_failures"], 1);
+    assert_eq!(notices[0]["phase"], "script");
+    assert_eq!(notices[0]["run_id"], f.run);
+
+    f.admit("two");
+    f.activate();
+    assert_eq!(f.rt.run(&f.run).unwrap().state, RunState::Failed);
+    assert_eq!(f.owner_notices(), Vec::<Value>::new());
+
+    f.admit("three");
+    f.activate();
+    assert_eq!(f.rt.run(&f.run).unwrap().state, RunState::Succeeded);
+    let notices = f.owner_notices();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0]["kind"], "recovered");
+
+    f.admit("four");
+    f.activate();
+    let notices = f.owner_notices();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0]["error_kind"], "not_found");
+}
+
+#[test]
+fn a_script_that_catches_a_replaced_key_learns_what_to_do_and_only_the_log_tells_of_it() {
+    let logs = basal_host::test_support::logs::CapturedLogs::all_threads();
+    let f = Fixture::new([refused("credential_replaced")]);
+    f.activate();
+    assert_eq!(
+        f.result(),
+        json!({
+            "code":"credential_replaced","dataCode":"credential_replaced","message":KEY_GONE
+        })
+    );
+    assert_eq!(f.owner_notices(), Vec::<Value>::new());
+    let warnings = logs
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, fields)| fields.contains("a run succeeded although a key"))
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let (level, fields) = &warnings[0];
+    assert_eq!(*level, tracing::Level::WARN);
+    for part in [
+        format!("flow_id={FLOW};"),
+        "version=1;".into(),
+        "code=credential_replaced;".into(),
+    ] {
+        assert!(fields.contains(&part), "{fields}");
     }
 }
 

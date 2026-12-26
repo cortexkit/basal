@@ -123,16 +123,17 @@ if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(params.repo)) {
 
 if (trigger?.kind === 'created') {
   const lifetimeMs = trigger.expires_at_ms - Date.now();
-  let code;
+  let refusal;
   try {
     const reply = await ops.call('plexus', 'github_watch', {
       action: 'ensure', ...watch, expires_at_ms: trigger.expires_at_ms,
     });
     if (!reply?.error && (reply?.result?.watch === 'existing' || reply?.result?.watch === 'outside')) return;
-    code = reply?.error?.code;
+    refusal = reply?.error;
   } catch (error) {
-    code = error?.data?.code ?? error?.data?.error?.code;
+    refusal = error?.data?.code != null ? error.data : error?.data?.error;
   }
+  let code = refusal?.code;
   if (typeof code !== 'string' || !/^[a-z0-9_]{1,80}$/.test(code)) code = 'unexpected_reply';
   let message;
   switch (code) {
@@ -152,6 +153,18 @@ if (trigger?.kind === 'created') {
     case 'outside_watch_limit':
       message = 'Service Connections reached its limit for outside GitHub watches. End an outside watch or wait for one to expire, then start your watch again.';
       break;
+    case 'grant_missing':
+      message = `Service Connections couldn't start watching ${params.repo}. This Fonso doesn't hear of this through its own projects. To watch it anyway, this computer needs a GitHub key that Automations may use. The person can add one in Alfonso under "Sign-ins & keys". Then start the watch again.`;
+      break;
+    case 'repository_renamed': {
+      // Another program sent the name: repeat it only if it could be a value of
+      // this template's own repository setting.
+      const name = refusal.current_name;
+      message = typeof name === 'string' && name.length <= 200 && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(name) ?
+        `Service Connections can't watch ${params.repo}, because the repository is called ${name} on GitHub now. Start the watch again with that name.` :
+        `Service Connections can't watch ${params.repo}, because the repository has another name on GitHub now. Start the watch again with the new name.`;
+      break;
+    }
     default:
       message = `Service Connections couldn't start watching ${params.repo} right now (${code}). Start the watch again later.`;
   }

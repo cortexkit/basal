@@ -31,7 +31,7 @@ registered and approved, the agent creates an instance:
 ```json
 {
   "template": "github-repo-events",
-  "version": 6,
+  "version": 8,
   "params": { "repo": "owner/name" },
   "expires_in": "365d"
 }
@@ -42,8 +42,10 @@ case-insensitively. The repository must belong to one of the creating
 agent's projects, or be bound to its GitHub bot; otherwise Plexus refuses event
 body fetches with `event_not_visible`. When the instance is created, it asks
 Plexus once (`github_read` action `github.repository.coverage`) and wakes the
-agent if no notices will come for the repository, with the reason. A refusal of
-that question is ignored, and the watch stays live either way.
+agent if no notices will come for the repository, with the reason. If GitHub has
+the repository under another name now, the message names it (`current_name`) and
+says to start the watch again with it, because notices carry the present name. A
+refusal of that question is ignored, and the watch stays live either way.
 
 The watch uses Plexus v2 issue, pull request and release notices. It wakes the
 agent for newly opened issues and pull requests and comments by people. Pushes,
@@ -262,7 +264,7 @@ Add `"on_create": true` to a template's `trigger` alongside its events or schedu
 
 Basal admits this run in the same transaction as the new or reopened instance and its lifecycle event. Instantiating an expired or ended instance again reopens it. Events that still waited for the old lifetime are discarded, a run that is left from it is cancelled with `error_kind` `removed`, and the reopened instance starts a creation run with the new expiry. Its event is `flow_instance_extended` after an expiry and `flow_instance_created` after an end. If an admission gate refuses it, the instance is not created or reopened and `flow.instantiate` returns `on_create_not_admitted` with the reason. There is one exception: an instance that a person paused or uninstalled is reopened, because nobody can resume an instance that is removed or over. It comes back paused, with `paused: true` in the reply and without its creation run. When the person resumes it, `flow.enable` starts that run in the same transaction, before anything that the schedule starts, and once for this lifetime. If the run can't be admitted then, for example during a drain, the instance is resumed all the same, and the next `flow.instantiate` with the same values starts the run. Repeating or extending a live instance does not start another creation run. A creation run does not consume a one-shot schedule or end its instance by itself.
 
-For example, `watch-github` v9 uses the creation run to ask Plexus to watch one public GitHub item outside the fleet. A successful registration is silent; a failed registration wakes the creating agent, resolves the wait as failed, and ends the instance. Outside watches can start with at most 30 days to expiry. Extending a live template instance does not extend its existing watch in Plexus. The operator must [approve the v9 package version](packages.md#packageregister) separately before agents can create v9 instances.
+For example, `watch-github` v9 uses the creation run to ask Plexus to watch one public GitHub item outside the fleet. A successful registration is silent; a failed registration wakes the creating agent, resolves the wait as failed, and ends the instance. If Plexus answers `grant_missing`, the message says that this computer needs a GitHub key; for `repository_renamed` it gives the repository's present name if Plexus sent it. Outside watches can start with at most 30 days to expiry. Extending a live template instance does not extend its existing watch in Plexus. The operator must [approve the v9 package version](packages.md#packageregister) separately before agents can create v9 instances.
 
 `watch-git` v8 combines a creation run with a schedule: the creation run records the commit the watch begins at, and the schedule compares with it. A Fonso that sets a watch while its creation run can't be admitted reads, for example, "Could not start the instance because Basal is draining runs. Try again when that changes." An instance that can start waits for a free worker like any other run, and that isn't a refusal.
 
