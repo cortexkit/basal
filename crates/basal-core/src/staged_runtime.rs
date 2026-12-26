@@ -650,19 +650,23 @@ impl run_driver::Services for Services {
         if prepared.classify_cost {
             let hosts = rt.shared.staged_hosts.as_ref().unwrap();
             let budgets = hosts.budgets_for(&live.run_id)?;
+            // Whole microdollars, converted as `accounting::check` does. In
+            // floating point 0.10 - 0.09 is a little more than 0.01, and the
+            // check would refuse a reservation of all that seems left.
             let remaining = hosts.registry().accounting_read(&live.flow_id, rt.store(), |conn, runs| {
-                let committed = crate::classify_cost::spent(conn, "flow", &live.run_id)?;
+                let committed = crate::run_driver::accounting::micros(crate::classify_cost::spent(conn, "flow", &live.run_id)?)?;
                 let own: u64 = runs.get(&live.run_id).into_iter().flatten().filter(|r| r.window.0.starts_with("cost:")).map(|r| r.amount).sum();
-                let mut remaining = budgets.cost_micros as f64 / 1_000_000.0 - committed - own as f64 / 1_000_000.0;
+                let mut remaining = budgets.cost_micros.saturating_sub(committed).saturating_sub(own);
                 if let Some((ms, cap)) = budgets.cost_window {
                     let floor = self.now_ms().saturating_sub(ms);
                     let committed: f64 = conn.query_row("SELECT COALESCE(SUM(COALESCE(charged,reserved)),0) FROM classify_costs WHERE kind='flow' AND flow_id=?1 AND created_at>?2", params![live.flow_id,floor], |r| r.get(0))?;
                     let pending: u64 = runs.values().flatten().filter(|r| r.window.0.starts_with("cost:") && r.audit_at > floor).map(|r|r.amount).sum();
-                    remaining = remaining.min(cap as f64 / 1_000_000.0 - committed - pending as f64 / 1_000_000.0);
+                    let committed = crate::run_driver::accounting::micros(committed)?;
+                    remaining = remaining.min(cap.saturating_sub(committed).saturating_sub(pending));
                 }
-                Ok(remaining.max(0.0))
+                Ok(remaining)
             })?;
-            if remaining <= 0.0 {
+            if remaining == 0 {
                 return Ok(Prepared::Refused {
                     class,
                     value: JsonText::new(serde_json::json!({"code":"budget_exhausted","message":"model tool dollar cap exhausted","budget":"model_cost_usd","reason":"model_cost_usd"}).to_string()).expect("bounded model tool refusal"),
@@ -681,7 +685,7 @@ impl run_driver::Services for Services {
                     notify: false,
                 });
             }
-            crate::classify_cost::clamp(&mut input, remaining);
+            crate::classify_cost::clamp(&mut input, remaining as f64 / 1_000_000.0);
             let Some(reserved) = input["max_cost_usd"]
                 .as_f64()
                 .filter(|n| n.is_finite() && *n >= 0.0 && *n * 1_000_000.0 <= u64::MAX as f64)
@@ -696,7 +700,7 @@ impl run_driver::Services for Services {
                     notify: false,
                 });
             };
-            cost_micros = (reserved * 1_000_000.0).ceil() as u64;
+            cost_micros = ((reserved * 1_000_000.0).ceil() as u64).min(remaining);
             prepared.request = Some(crate::run_readers::json(&input)?);
         }
         if let Some(deferred) = prepared.deferred {
