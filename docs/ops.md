@@ -639,7 +639,7 @@ Params:
 ```json
 {"flow_id":"string"}
 ```
-The operator and a daemon-stamped operator app may enable a flow unless it involves a retired agent. Phones may call this operation. An owning agent may undo its own disable, or a `grant_lost` pause after restoration polling was stopped; it cannot undo an operator or automatic disable. An unstamped local caller receives `operator_carrier_required`. Enabling an enabled flow returns `changed:false`. A standing retirement returns the typed `agent_retired` refusal, including retirement evidence in `detail`, even to the operator.
+The operator and a daemon-stamped operator app may enable a flow unless it involves a retired agent. Phones may call this operation. An owning agent may undo its own disable, or a `grant_lost` pause that Basal made and no longer checks; it cannot undo an operator or automatic disable. The answer `keep_disabled` on a `grant_lost` card is an operator disable. An unstamped local caller receives `operator_carrier_required`. Enabling an enabled flow returns `changed:false`. A standing retirement returns the typed `agent_retired` refusal, including retirement evidence in `detail`, even to the operator.
 If the flow's named persona pair is off, enabling is refused with
 `persona_off`, even for the operator and even if the flow has a different
 disable cause. A flow without a named persona is held only when its version
@@ -1609,7 +1609,9 @@ refused_at_ms}`; the run and version remain in basal's durable record, not in
 this body's closed schema. The `grant_lost` card prompt includes the refusal's
 full UTC date and time, so refusals on different days are distinguishable.
 `check_now` schedules an immediate scoped diagnostic; `keep_disabled` stops
-polling for that grant. Expiry or silence applies neither choice and keeps
+polling for that grant, and the flow counts as switched off by the operator from then
+on: the stop moves with the agent, an update or an ensure keeps it, and only the
+operator's `flow.enable` lifts it. Expiry or silence applies neither choice and keeps
 background polling. Once the grant returns, basal marks the card stale and
 durably queues withdrawal on the card's raising provider (`consent.withdraw`),
 retrying while that provider is unavailable. An

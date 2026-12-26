@@ -804,6 +804,34 @@ fn grant_card_expiry_keeps_polling_and_explicit_keep_stops_it() {
 }
 
 #[test]
+fn keeping_a_flow_disabled_is_the_persons_own_stop() {
+    let operator = crate::Actor::Operator("operator".into());
+    for choice in [None, Some("keep_disabled")] {
+        let f = Fixture::new("old-agent");
+        f.lose("run", absence(json!("g1.card")), json!({}));
+        f.rt.answer_decision_on(&cingulate(), &answer_for(&f, choice))
+            .unwrap();
+        let stopped_by = || f.rt.flow("flow").unwrap().unwrap().disabled_by;
+        if choice.is_none() {
+            assert_eq!(stopped_by().as_deref(), Some("basal"));
+            f.approve("old-agent", json!([]));
+            assert_eq!(stopped_by(), None, "a new version ends Basal's own pause");
+            continue;
+        }
+        assert_eq!(stopped_by().as_deref(), Some("operator:operator"));
+        assert!(matches!(
+            f.rt.enable_flow_as("flow", &crate::Actor::Agent("old-agent".into())),
+            Err(crate::InstallError::NotYourDisable { .. })
+        ));
+        f.approve("old-agent", json!([]));
+        assert_eq!(stopped_by().as_deref(), Some("operator:operator"));
+        assert!(f.rt.enable_flow_as("flow", &operator).unwrap());
+        assert!(f.rt.flow("flow").unwrap().unwrap().enabled);
+        assert_eq!(f.rt.grant_losses().unwrap()[0].state, "cleared");
+    }
+}
+
+#[test]
 fn grant_card_check_now_schedules_an_immediate_scoped_read() {
     let f = Fixture::new("old-agent");
     f.lose("run", absence(json!("g1.opaque")), json!({}));

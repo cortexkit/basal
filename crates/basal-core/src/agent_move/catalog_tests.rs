@@ -426,6 +426,76 @@ fn turned_off_copy_moves_back_with_its_kv_epoch_and_next_admission_keeps_values(
     );
 }
 
+/// "Keep disabled" on the card about a lost permission is a stop by the person,
+/// which the copy takes along. The permission itself belongs to one computer.
+#[test]
+fn a_copy_that_a_person_kept_disabled_stays_off_after_a_move() {
+    let source = runtime();
+    let rt = &source.rt;
+    roots(rt, 1, Some((1, 1, false)));
+    approve(rt, 1, false);
+    let flow = instance_id(PACKAGE, AGENT);
+    rt.store()
+        .write(|tx| {
+            crate::install::disable(tx, &flow, &crate::Actor::Core, "grant_lost", 100).unwrap();
+            tx.execute(
+                "INSERT INTO flow_grant_losses(flow_id,provider,grant_key,grant_label,echoable,run_id,version,state,next_poll_at,lost_at)
+                 VALUES (?1,'plexus','g1','Read access',1,'run',1,'polling',0,0)",
+                [&flow],
+            )?;
+            let loss = crate::grant_loss::losses(tx, Some(&flow))?.remove(0);
+            crate::decisions::record_grant_loss(tx, &loss)
+        })
+        .unwrap();
+    let path = basal_host::DecisionPath::Consent(PROVIDER.into());
+    let card = rt.decision_cards().unwrap().remove(0);
+    rt.select_decision_path(card.seq, &path, false).unwrap();
+    rt.decision_raised(card.seq, card.revision, "grant-card")
+        .unwrap();
+    let answered = rt
+        .answer_decision_on(
+            &path,
+            &basal_host::DecisionAnswer {
+                elicitation_id: "grant-card".into(),
+                choice: Some(crate::decisions::KEEP_DISABLED.into()),
+                presence_verified: false,
+                dedup_key: Some(card.dedup_key.clone()),
+                flow_id: flow.clone(),
+                version: 0,
+                decision: basal_host::DecisionKind::GrantLost,
+                run_id: None,
+                call_key: None,
+                grant_context: Some(card.context().unwrap()),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        answered,
+        crate::decisions::Answered::Now(crate::decisions::CardState::Declined)
+    );
+    let staged = cut(rt, CUT);
+
+    let destination = runtime();
+    let rt = &destination.rt;
+    roots(rt, 1, Some((1, 1, false)));
+    receive(rt, &staged);
+    approve(rt, 2, false);
+    let active = "SELECT count(*) FROM schedules WHERE state='active'";
+    assert_eq!(
+        text(
+            rt,
+            "SELECT disabled_by FROM flows WHERE approved_version=1 AND removed=0"
+        ),
+        ["operator:operator"]
+    );
+    assert_eq!(count(rt, active), 0);
+    assert!(
+        rt.enable_flow_as(&flow, &crate::Actor::Operator("operator".into()))
+            .unwrap()
+    );
+    assert_eq!(count(rt, active), 1);
+}
+
 #[test]
 fn first_use_after_move_targets_the_wider_local_version_and_honors_the_answer() {
     let source = runtime();

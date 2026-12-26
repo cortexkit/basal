@@ -833,6 +833,20 @@ pub fn answer_on(
                 unreachable!()
             };
             crate::grant_loss::stop_polling(tx, &card.flow_id, &provider, &grant)?;
+            // The stop is the person's from now on. An update, an ensure and a
+            // move all keep a stop by a person; the record of the lost
+            // permission stays on this computer and ends with the version.
+            install::disable(
+                tx,
+                &card.flow_id,
+                &install::Actor::Operator("operator".into()),
+                "grant_lost",
+                now_ms,
+            )
+            .map_err(|e| match e {
+                install::InstallError::Store(e) => e,
+                other => CoreError::Invalid(other.to_string()),
+            })?;
             audit("grant.keep_disabled", &card.dedup_key)?;
             CardState::Declined
         }
