@@ -381,10 +381,9 @@ fn approve_inner(
     })
 }
 
-/// Stops a flow's schedule. Due times passing while it is disabled never
-/// fire, and fires planned but not yet admitted are deleted without individual
-/// `schedule_dropped` records: the flow's disable explains the discarded work.
-/// Disabling fences new work. Returns whether the flow had a schedule.
+/// Stops a flow's schedule and deletes planned but unadmitted fires without
+/// individual `schedule_dropped` records: the disable explains the discarded
+/// work. Disabled schedules do not tick. Returns whether the flow had a schedule.
 pub fn disable(tx: &Transaction, flow_id: &str, now: Timestamp) -> Result<bool> {
     let changed = tx.execute(
         "UPDATE schedules SET state = 'disabled', updated_at = ?2 WHERE flow_id = ?1",
@@ -394,10 +393,10 @@ pub fn disable(tx: &Transaction, flow_id: &str, now: Timestamp) -> Result<bool> 
     Ok(changed > 0)
 }
 
-/// Starts a disabled schedule again. Its next due time is the first after
-/// `now`: the time it spent disabled is not missed time, so nothing catches
-/// up. An interval keeps its original anchor. Returns whether the flow had
-/// a schedule.
+/// Starts a disabled schedule again at its first due time after `now`, without
+/// catching up. An interval keeps its original anchor. Only an authorized
+/// manual Resume can also use [`resume_reminder`]. Returns whether the flow
+/// had a schedule.
 pub fn enable(tx: &Transaction, flow_id: &str, now: Timestamp) -> Result<bool> {
     let Some(row) = load(tx, flow_id)? else {
         return Ok(false);
@@ -421,6 +420,57 @@ pub fn enable(tx: &Transaction, flow_id: &str, now: Timestamp) -> Result<bool> {
     )?;
     note_start();
     Ok(true)
+}
+
+/// Restores an unfired reminder's original due time after an authorized manual
+/// Resume changed the flow to enabled. An elapsed due time is ready for the
+/// next tick; planning and admission still use the ordinary scheduler path.
+pub(crate) fn resume_reminder(tx: &Transaction, flow_id: &str, now: Timestamp) -> Result<()> {
+    let Some(row) = load(tx, flow_id)? else {
+        return Ok(());
+    };
+    if row.state != ScheduleState::Active || row.spec.at.is_none() {
+        return Ok(());
+    }
+    let live_reminder: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM flows f JOIN template_instances t USING(flow_id)
+         WHERE f.flow_id=?1 AND f.package IN ('remind-at','cortexkit--flow-remind-at')
+           AND f.state='enabled' AND f.removed=0 AND t.expires_at>?2 AND t.expiry_notified=0)",
+        params![flow_id, to_ms(now)],
+        |r| r.get(0),
+    )?;
+    if !live_reminder
+        || !crate::serving_install::current(tx, flow_id)?
+            .is_some_and(|install| !install.revoked && u64::from(install.version) == row.version)
+    {
+        return Ok(());
+    }
+    let super::When::At { at } = row.compiled()?.when else {
+        return Ok(());
+    };
+    // Planning alone sets last_fired_ms, even if a subsequent pause deleted the
+    // queued fire. Only an admission (including a failed run) or its tombstone
+    // means this due time was consumed.
+    let trigger = tick::fire_trigger_id(at);
+    let consumed: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM trigger_inbox WHERE flow_id=?1 AND trigger_id=?2)
+             OR EXISTS(SELECT 1 FROM tombstones WHERE kind='trigger' AND key=?3)",
+        params![
+            flow_id,
+            trigger,
+            crate::admission::trigger_key(flow_id, &trigger)
+        ],
+        |r| r.get(0),
+    )?;
+    let next_due = (!consumed).then_some(at);
+    if next_due != row.next_due {
+        tx.execute(
+            "UPDATE schedules SET next_due_ms=?2, updated_at=?3 WHERE flow_id=?1",
+            params![flow_id, next_due.map(to_ms), to_ms(now)],
+        )?;
+        crate::template_events::enqueue_rescheduled(tx, flow_id, to_ms(now))?;
+    }
+    Ok(())
 }
 
 /// Chooses an active schedule's next due time again, as the first after `now`,
