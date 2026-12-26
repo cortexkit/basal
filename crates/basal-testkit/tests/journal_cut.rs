@@ -12,7 +12,7 @@ use std::sync::Mutex;
 
 use basal_core::Config;
 use basal_testkit::harness::{
-    CUT_PARALLEL, CutRun, Point, REPRESENTATIVE, Summary, World, is_repeat_prone, run_with_cuts,
+    CUT_PARALLEL, CutRun, Point, REPRESENTATIVE, Summary, World, run_with_cuts,
 };
 use serde_json::json;
 
@@ -149,11 +149,9 @@ fn every_cut_recovers_to_the_uncut_state() {
     let points = base.phases[0].clone();
     let results = run_all(points.iter().map(|p| vec![p.clone()]).collect());
     let fired = assert_equivalent(&base.summary, &results);
-    // Every boundary must have been cut, except the few whose number of
-    // occurrences depends on when outcomes arrive.
     let missed: Vec<String> = points
         .iter()
-        .filter(|p| !is_repeat_prone(p) && !fired.contains(&vec![(*p).clone()]))
+        .filter(|p| !fired.contains(&vec![(*p).clone()]))
         .map(Point::render)
         .collect();
     assert!(missed.is_empty(), "cuts that did not land: {missed:?}");
