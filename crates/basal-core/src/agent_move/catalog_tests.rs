@@ -872,6 +872,10 @@ fn ending_a_hold_does_not_refile_a_declined_update_but_reserves_a_missed_one() {
 const ATTEMPTS: &str = "SELECT count(*) FROM catalog_copy_cards";
 const OPEN: &str = "SELECT count(*) FROM catalog_copy_cards WHERE state='pending'";
 
+/// The declines announced to Agent Coordination.
+const DECLINES: &str = "SELECT count(*) FROM outbox WHERE kind='flow_copy_changed.v1'
+    AND json_extract(body,'$.state')='declined'";
+
 fn end_hold(rt: &Runtime) {
     rt.store().write(|tx| lift(tx, AGENT, CUT, 2000)).unwrap();
 }
@@ -908,14 +912,51 @@ fn a_card_that_ended_during_a_hold_is_asked_again_once_unless_it_was_declined() 
             rt.recover_unprepared_install_attempts().unwrap();
             assert_eq!(count(rt, ATTEMPTS), attempts);
 
+            assert_eq!(count(rt, DECLINES), 0);
+
             end_hold(rt);
             assert_eq!(count(rt, OPEN), renewed, "{state}, update: {update}");
+            // Agent Coordination asks for a first use only, not for an update.
+            let announced = i64::from(state == "declined" && !update);
+            assert_eq!(count(rt, DECLINES), announced);
             rt.recover_unprepared_install_attempts().unwrap();
             assert_eq!(count(rt, ATTEMPTS), attempts + renewed);
+            assert_eq!(count(rt, DECLINES), announced);
+            if announced == 1 {
+                let reply = ensure(rt, 1).unwrap();
+                assert_eq!(reply["state"], "declined");
+                assert_eq!(reply["card_id"], card.as_str());
+            }
             let target = "SELECT version FROM catalog_copy_cards ORDER BY rowid DESC LIMIT 1";
             assert_eq!(count(rt, target), if update { 2 } else { 1 });
         }
     }
+}
+
+/// An earlier version ended the hold without telling Agent Coordination.
+#[test]
+fn the_start_announces_a_decline_that_the_end_of_a_hold_left_out() {
+    let f = runtime();
+    let rt = &f.rt;
+    roots(rt, 1, Some((1, 1, false)));
+    let card = pending(rt, 1);
+    let decline = filed(rt, &card, InstallChoice::Declined, false);
+    cut(rt, CUT);
+    answer(rt, &decline);
+    rt.store()
+        .write(|tx| {
+            tx.execute("DELETE FROM agent_move_holds", [])?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(ensure(rt, 1).unwrap()["state"], "pending");
+    for _ in 0..2 {
+        rt.recover_unprepared_install_attempts().unwrap();
+        assert_eq!(count(rt, DECLINES), 1);
+    }
+    let declined = ensure(rt, 1).unwrap();
+    assert_eq!(declined["state"], "declined");
+    assert_eq!(declined["card_id"], card.as_str());
 }
 
 #[test]

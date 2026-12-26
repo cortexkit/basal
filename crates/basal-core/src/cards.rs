@@ -1133,6 +1133,7 @@ impl Runtime {
             }
             crate::catalog_copy_cards::recover(tx, None, now)?;
             crate::packages::catalog_copies::ask_again(tx, None, now)?;
+            crate::packages::catalog_copies::announce_missed_declines(tx, None, now)?;
             // Pick up cards ended before withdrawals were queued. Restarts within the
             // window can enqueue the same id again; a settled card is a no-op on the provider.
             const BACKFILL_MS: i64 = 7 * 24 * 60 * 60 * 1000;

@@ -562,7 +562,8 @@ impl Runtime {
                 // The rows of a copy stay as they are while its agent is
                 // archived or moving, so an approval has no effect then. When
                 // that ends, `ask_again` files a new card unless the person has
-                // declined this one.
+                // declined this one, and `announce_missed_declines` tells
+                // Agent Coordination about the decline.
                 let state = match choice {
                     InstallChoice::Approved => "stale",
                     InstallChoice::Declined => "declined",
@@ -605,21 +606,7 @@ impl Runtime {
                     if copy.origin == "update" {
                         tx.execute("UPDATE catalog_copies SET update_version=NULL,update_code=NULL WHERE flow_id=?1", [&card.flow_id])?;
                     } else {
-                        tx.execute("UPDATE catalog_copies SET declined_card_id=?2,declined_generation=COALESCE(?3,
-                            (SELECT generation FROM catalog_ensure_generations WHERE package=?4 AND agent_id=?5)) WHERE flow_id=?1",
-                             params![card.flow_id,card.card_id,copy.ensure_generation,copy.package,card.author])?;
-                        enqueue_copy_changed(
-                            tx,
-                            &card.flow_id,
-                            CopyState::Declined(&card.card_id),
-                            now,
-                        )?;
-                        crate::packages::catalog_copies::cache_decline_seq(
-                            tx,
-                            &copy.package,
-                            &card.author,
-                            &card.flow_id,
-                        )?;
+                        announce_first_use_decline(tx, &card.card_id, now)?;
                     }
                     finish(tx, &card, "declined", None, now)
                 }
@@ -684,6 +671,30 @@ impl Runtime {
     }
 }
 
+/// Tell Agent Coordination that the person has declined the first use that this
+/// card asks for. From now on, a repeat of the ensure that reserved the card is
+/// answered with `declined`. While the agent is archived or moving, the rows of
+/// its copies must not change, so this waits until that ends.
+pub(crate) fn announce_first_use_decline(
+    tx: &Transaction<'_>,
+    card_id: &str,
+    now: i64,
+) -> Result<()> {
+    let (flow, package, agent): (String, String, String) = tx.query_row(
+        "UPDATE catalog_copies SET declined_card_id=?1,declined_generation=COALESCE(
+             (SELECT ensure_generation FROM catalog_copy_cards WHERE card_id=?1),
+             (SELECT g.generation FROM catalog_ensure_generations g
+              WHERE g.package=catalog_copies.package AND g.agent_id=catalog_copies.agent_id))
+         WHERE flow_id=(SELECT flow_id FROM catalog_copy_cards WHERE card_id=?1)
+         RETURNING flow_id,package,agent_id",
+        [card_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    enqueue_copy_changed(tx, &flow, CopyState::Declined(card_id), now)?;
+    crate::packages::catalog_copies::cache_decline_seq(tx, &package, &agent, &flow)?;
+    Ok(())
+}
+
 enum ApplyError {
     Store(CoreError),
     Identity(identity::Refusal),
@@ -701,7 +712,6 @@ struct Target {
     previous: Option<u32>,
     manifest: String,
     requested_at: i64,
-    ensure_generation: Option<i64>,
     install_id: String,
     had_statements: bool,
 }
@@ -711,7 +721,7 @@ fn target(tx: &Transaction<'_>, card: &CardRecord) -> Result<Option<Target>> {
         .query_row(
             &format!(
                 "SELECT c.package,a.origin,c.version,i.manifest,a.created_at,
-             a.ensure_generation,a.install_id,a.had_statements
+             a.install_id,a.had_statements
             {CURRENT} AND a.card_id=?1"
             ),
             [&card.card_id],
@@ -722,9 +732,8 @@ fn target(tx: &Transaction<'_>, card: &CardRecord) -> Result<Option<Target>> {
                     previous: r.get(2)?,
                     manifest: r.get(3)?,
                     requested_at: r.get(4)?,
-                    ensure_generation: r.get(5)?,
-                    install_id: r.get(6)?,
-                    had_statements: r.get(7)?,
+                    install_id: r.get(5)?,
+                    had_statements: r.get(6)?,
                 })
             },
         )

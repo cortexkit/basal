@@ -389,8 +389,10 @@ computer is off.
 While the agent is being moved or is archived, a card that ends gets no
 successor, and an approval has no effect. When the move is aborted or the agent
 is restored on this computer, Basal files one new card for each copy that still
-wants the installed version, unless the person declined the last one. It also
-looks for such copies at each start.
+wants the installed version, unless the person declined the last one. Then Basal
+announces the decline of a first use, which it held back until now:
+`flow_copy_changed` reports `declined`, and so does a repeat of the ensure. It
+also looks for such copies at each start.
 
 With `require_covered: true`, a covered or already serving copy returns the
 same `ensured` reply it normally would, including its `seq` and any resolved

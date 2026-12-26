@@ -523,7 +523,41 @@ pub(crate) fn settle_local_hold(
         reconcile_copy_version(tx, &flow, now, schedule)?;
     }
     catalog_copy_cards::recover(tx, Some(agent), now)?;
-    ask_again(tx, Some(agent), now)
+    ask_again(tx, Some(agent), now)?;
+    announce_missed_declines(tx, Some(agent), now)
+}
+
+/// Tell Agent Coordination about each first use that the person declined while
+/// the agent was archived or moving. The end of a hold does this for its agent.
+/// The start does it for every agent without a hold, because an earlier version
+/// ended the card without telling. `declined_card_id` shows whether a decline
+/// was announced, so each one is announced once.
+pub(crate) fn announce_missed_declines(
+    tx: &Transaction<'_>,
+    only_agent: Option<&str>,
+    now: i64,
+) -> crate::Result<()> {
+    let cards = tx
+        .prepare(
+            "SELECT a.card_id FROM catalog_copies c
+             JOIN catalog_copy_cards a ON a.rowid=(SELECT MAX(n.rowid) FROM catalog_copy_cards n
+                 WHERE n.flow_id=c.flow_id AND n.intent_seq=c.intent_seq)
+             WHERE (?1 IS NULL OR c.agent_id=?1) AND c.intent='on' AND c.removed_by IS NULL
+               AND c.detach_deferred IS NULL AND c.detach_generation IS NULL
+               AND a.state='declined' AND a.origin<>'update'
+               AND c.declined_card_id IS NOT a.card_id
+               AND NOT EXISTS (SELECT 1 FROM flows f WHERE f.flow_id=c.flow_id AND f.package=c.package
+                   AND f.owner=c.agent_id AND f.removed=0 AND f.approved_version=c.version)
+               AND NOT EXISTS (SELECT 1 FROM agent_move_holds h WHERE h.agent_id=c.agent_id)
+               AND NOT EXISTS (SELECT 1 FROM retired_agent_confirmations r WHERE r.agent_id=c.agent_id)
+             ORDER BY c.flow_id",
+        )?
+        .query_map([only_agent], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for card in cards {
+        catalog_copy_cards::announce_first_use_decline(tx, &card, now)?;
+    }
+    Ok(())
 }
 
 /// Ask once more about each copy that is still wanted and whose last card ended
