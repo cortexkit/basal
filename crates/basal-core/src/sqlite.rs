@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Once;
 use std::sync::atomic::{AtomicI32, Ordering};
 
-use rusqlite::{Connection, OpenFlags, ffi};
+use rusqlite::{Connection, OpenFlags, config::DbConfig, ffi};
 
 static INITIALIZE: Once = Once::new();
 static INIT_CODE: AtomicI32 = AtomicI32::new(ffi::SQLITE_OK);
@@ -33,22 +33,38 @@ pub fn initialize() -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Lets a connection keep its prepared statements. Without this, SQLite marks many
+/// statements with a parameter as outdated as soon as another value is bound, in
+/// case that value allows a better plan, and prepares them again at each use. A
+/// parameter's value then never chooses the plan, also not a partial index:
+/// a query that needs one has to name the index's condition literally.
+pub(crate) fn keep_statements(conn: &Connection) -> rusqlite::Result<()> {
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)
+        .map(drop)
+}
+
 /// Opens a database with rusqlite's default flags after initialization.
 pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Connection> {
     initialize()?;
-    Connection::open(path)
+    let conn = Connection::open(path)?;
+    keep_statements(&conn)?;
+    Ok(conn)
 }
 
 /// Opens a database with the supplied flags after initialization.
 pub fn open_with_flags(path: impl AsRef<Path>, flags: OpenFlags) -> rusqlite::Result<Connection> {
     initialize()?;
-    Connection::open_with_flags(path, flags)
+    let conn = Connection::open_with_flags(path, flags)?;
+    keep_statements(&conn)?;
+    Ok(conn)
 }
 
 /// Opens a private in-memory database after initialization.
 pub fn open_in_memory() -> rusqlite::Result<Connection> {
     initialize()?;
-    Connection::open_in_memory()
+    let conn = Connection::open_in_memory()?;
+    keep_statements(&conn)?;
+    Ok(conn)
 }
 
 #[cfg(test)]
@@ -56,6 +72,33 @@ mod tests {
     use super::*;
     use crate::{Durability, Store};
     use std::process::Command;
+
+    #[test]
+    fn a_prepared_statement_stays_prepared_when_another_value_is_bound() {
+        let root = crate::test_support::timestamp_scratch("sqlite", "keep-statements");
+        let store = Store::open(root.join("store.db"), Durability::throwaway()).unwrap();
+        let check = |conn: &Connection| {
+            conn.execute_batch("CREATE TEMP TABLE t(a,b,PRIMARY KEY(a,b))")
+                .unwrap();
+            let mut stmt = conn
+                .prepare("SELECT b FROM t WHERE a=?1 ORDER BY b")
+                .unwrap();
+            for value in ["one", "two", "three"] {
+                assert!(!stmt.exists([value]).unwrap());
+                stmt.clear_bindings();
+            }
+            assert_eq!(stmt.get_status(rusqlite::StatementStatus::RePrepare), 0);
+        };
+        check(&open_in_memory().unwrap());
+        store
+            .read(|conn| {
+                check(conn);
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn first_open_initializes_sqlite() {

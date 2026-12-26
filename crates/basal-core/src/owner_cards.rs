@@ -1,20 +1,23 @@
-//! Messages to a Fonso about the approvals of its own automations, which Basal
-//! asked for without it. They go through the bus outbox, as owner notices do.
-//! Only codes, ids and names leave Basal, never the detail of a reason.
+//! Messages to a Fonso about the approvals of its own automations. They go
+//! through the bus outbox, as owner notices do. Only codes, ids and names leave
+//! Basal, never the detail of a reason.
 //!
-//! There is one kind so far: what still waits after the Fonso moved to this
-//! computer. Another kind needs its name, a [`Message`] and a call of [`queue`]
-//! in the transaction that decides about it.
+//! One kind says what still waits after the Fonso moved to this computer. The
+//! others say what became of the card of an automation that the Fonso wrote and
+//! installed itself: see [`CardTeller`]. Another kind needs its name, a
+//! [`Message`] and a call of [`queue`] in the transaction that decides about it.
 
 use rusqlite::{Transaction, params};
 use serde::Serialize;
+use serde_json::Value;
 
 use crate::{
     CoreError, Result, Runtime,
     agent_move::{
         LONG_WAIT_MS, waited_long,
-        waiting::{self, Arrival, OTHER_CODE, PACKAGE_MISSING},
+        waiting::{self, Arrival, KEY_MISSING, OTHER_CODE, PACKAGE_MISSING},
     },
+    cards::CardRecord,
     catalog_templates,
 };
 
@@ -30,10 +33,25 @@ pub(crate) const OWNER_CARDS_V1: &str = "flow-owner-cards/v1";
 /// index of the pending bus events doesn't cover this kind, and another version
 /// of that index would keep the released build from opening the store. This
 /// condition matches the index `outbox_waiting` instead.
-pub(crate) const UNSENT: &str =
+const UNSENT: &str =
     "kind='flow.owner_cards' AND delivered_at IS NULL AND bus_published_at IS NULL";
 
+/// A condition on `outbox`: the messages that may go to the bus. While a move is
+/// being prepared, those to its agent wait. If the move goes ahead, what they say
+/// is no longer so on the next computer, and [`drop_unsent`] ends them.
+pub(crate) fn sendable() -> String {
+    format!(
+        "{UNSENT} AND NOT EXISTS (SELECT 1 FROM agent_move_holds hold WHERE hold.kind='frozen'
+           AND hold.agent_id=CASE WHEN json_valid(body) THEN json_extract(body,'$.agent_id') END)"
+    )
+}
+
 const WAITING_AFTER_MOVE: &str = "waiting_after_move";
+const APPROVED: &str = "approved";
+const DECLINED: &str = "declined";
+const CARD_ENDED: &str = "card_ended";
+/// The reason in an `approved` message about an automation that is switched off.
+const PAUSED: &str = "paused";
 /// The most automations that one message names. It counts the rest.
 const MOST_FLOWS: usize = 20;
 /// The largest event body that prefrontal reads from the bus.
@@ -107,7 +125,77 @@ pub(crate) fn drop_unsent(tx: &Transaction<'_>, agent: &str, now: i64) -> Result
     Ok(())
 }
 
-/// `agent_name` is what the name of an automation calls the agent.
+/// The name that the apps show for an automation. `agent_name` is what that name
+/// calls the agent.
+fn title(tx: &Transaction<'_>, flow_id: &str, agent_name: Option<&str>) -> Result<String> {
+    let name = crate::display::stored_name(tx, flow_id, agent_name)?;
+    let title = name.as_deref().unwrap_or(flow_id);
+    Ok(title.chars().take(MOST_TITLE_CHARS).collect())
+}
+
+/// What became of the approval card of an automation.
+#[derive(Clone, Copy)]
+pub(crate) enum CardOutcome {
+    /// The person approved it, and its version serves from this transaction on.
+    Approved,
+    /// The person said no.
+    Declined,
+    /// The person approved it, but the vault didn't grant one of its keys.
+    KeyMissing,
+    /// It ended without an answer, and Basal doesn't ask again by itself.
+    Ended,
+}
+
+/// Tells a Fonso what became of the card of an automation that it wrote and
+/// installed itself.
+pub(crate) struct CardTeller {
+    /// What the name of the automation calls the agent.
+    agent_name: Option<String>,
+}
+
+impl CardTeller {
+    /// Call this in the transaction that ends the card, so that the message goes
+    /// out if and only if the card ended, and once.
+    pub(crate) fn tell(
+        &self,
+        tx: &Transaction<'_>,
+        card: &CardRecord,
+        outcome: CardOutcome,
+        now: i64,
+    ) -> Result<()> {
+        // A version that is asked about again keeps its `card_id`, but every card
+        // has an `install_id` of its own.
+        let Some(install_id) = card.install_id.as_deref() else {
+            return Ok(());
+        };
+        let (kind, reason) = match outcome {
+            CardOutcome::Approved if crate::install::is_disabled(tx, &card.flow_id)? => {
+                (APPROVED, Some(PAUSED))
+            }
+            CardOutcome::Approved => (APPROVED, None),
+            CardOutcome::Declined => (DECLINED, None),
+            CardOutcome::KeyMissing => (DECLINED, Some(KEY_MISSING)),
+            CardOutcome::Ended => (CARD_ENDED, None),
+        };
+        queue(
+            tx,
+            &mut Message {
+                notice_id: format!("{}:{install_id}:{kind}", card.author),
+                agent_id: &card.author,
+                kind,
+                at_ms: now,
+                flows: vec![Flow {
+                    flow_id: &card.flow_id,
+                    title: title(tx, &card.flow_id, self.agent_name.as_deref())?,
+                    reason,
+                    package: None,
+                }],
+                more: 0,
+            },
+        )
+    }
+}
+
 fn waiting_after_move<'a>(
     tx: &Transaction<'_>,
     arrival: &'a Arrival,
@@ -116,11 +204,9 @@ fn waiting_after_move<'a>(
 ) -> Result<Message<'a>> {
     let mut flows = Vec::new();
     for flow in arrival.waiting.iter().take(MOST_FLOWS) {
-        let name = crate::display::stored_name(tx, &flow.flow_id, agent_name)?;
-        let title = name.as_deref().unwrap_or(&flow.flow_id);
         flows.push(Flow {
             flow_id: &flow.flow_id,
-            title: title.chars().take(MOST_TITLE_CHARS).collect(),
+            title: title(tx, &flow.flow_id, agent_name)?,
             reason: Some(&flow.reason.code),
             package: flow
                 .package
@@ -144,6 +230,20 @@ impl Runtime {
     /// daemon, so don't ask under the store's writer lock.
     pub fn reads_owner_cards(&self) -> bool {
         self.shared.host.supports_core_capability(OWNER_CARDS_V1)
+    }
+
+    /// For the card of an automation that a Fonso installed itself, or that Basal
+    /// asked about anew after the Fonso moved here, if prefrontal reads these
+    /// messages. The operator can install in a Fonso's name, so the author of the
+    /// version isn't enough. This can ask other modules, so don't call it under
+    /// the store's writer lock.
+    pub(crate) fn card_teller(&self, card: &CardRecord) -> Option<CardTeller> {
+        let fields: Value = serde_json::from_str(&card.card).ok()?;
+        let author = &fields["wire_author"];
+        let by_agent = author["scope"].is_string() || author["agent_id"].is_string();
+        (by_agent && self.reads_owner_cards()).then(|| CardTeller {
+            agent_name: self.shown_agent_name(&card.author),
+        })
     }
 
     /// Tells the agent of `arrival` which of its automations still wait, and
@@ -254,6 +354,19 @@ pub(crate) mod samples {
     fn the_checksums_name_every_sample() {
         let mut sums = String::new();
         for (name, bytes) in [
+            (
+                "approved.json",
+                &include_bytes!("../../../test-vectors/flow-owner-cards-v1-pretag/approved.json")[..],
+            ),
+            (
+                "card-ended.json",
+                &include_bytes!("../../../test-vectors/flow-owner-cards-v1-pretag/card-ended.json")
+                    [..],
+            ),
+            (
+                "declined.json",
+                &include_bytes!("../../../test-vectors/flow-owner-cards-v1-pretag/declined.json")[..],
+            ),
             (
                 "failing-refused-call.json",
                 &include_bytes!(

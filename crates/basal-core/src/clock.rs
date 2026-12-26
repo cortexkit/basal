@@ -269,8 +269,8 @@ mod tests {
     #[test]
     fn stored_retries_do_not_wait_as_long_as_the_clock_was_put_back() {
         const HOUR: i64 = 3_600_000;
-        let f = crate::runtime_authorization_regressions::TestRuntime::new();
-        f.rt.config().clock.set(0);
+        let mut f = crate::runtime_authorization_regressions::TestRuntime::new();
+        Arc::make_mut(&mut f.rt.config).clock = Clock::manual(0);
         f.rt.store()
             .write(|tx| {
                 // The vault's jobs can't be read, so a look only sets a new time.

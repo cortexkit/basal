@@ -2541,7 +2541,8 @@ impl crate::Runtime {
     /// after a freeze lifts or moved flows arrive, so waiting fires and queued
     /// events are admitted without delay. The overview's watches read again
     /// too, because reopening an archived agent gives its flows their actions
-    /// back.
+    /// back. So does the bus publisher, because messages to the agent waited
+    /// for the end of the freeze.
     pub fn agent_move_changed(&self) {
         if let Err(error) = self.start_owed_creations() {
             // The move has already committed, and the next start tries again.
@@ -2549,6 +2550,7 @@ impl crate::Runtime {
         }
         self.shared.signal.bump();
         self.store().overview_changes().publish();
+        self.store().overview_changes().publish_outbox();
     }
 
     /// Archives the agent's flows under `archive` (see [`archive`]). The
@@ -2569,8 +2571,10 @@ impl crate::Runtime {
             Ok(archived)
         })?;
         // Only the hold changes, and SQLite's update hook, which wakes the
-        // overview's watches, doesn't report a table without row ids.
+        // overview's watches and the bus publisher, doesn't report a table
+        // without row ids.
         self.store().overview_changes().publish();
+        self.store().overview_changes().publish_outbox();
         tracing::info!(
             target: "agent_move",
             agent,

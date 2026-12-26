@@ -1553,7 +1553,7 @@ fn a_model_call_may_spend_exactly_what_is_left_of_the_budget() {
             let run = f.admit(id, &format!("run-{n}"));
             script.push(finished());
             assert!(matches!(
-                f.rt.activate(&run, &mut ScriptedWorker::new(script))
+                f.rt.activate(&run, &mut ScriptedWorker::new(script).answers_first())
                     .unwrap(),
                 ActivationEnd::Succeeded { .. }
             ));

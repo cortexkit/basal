@@ -100,10 +100,14 @@ fn an_unreadable_instance_ends_by_itself_and_stops_nothing_else() {
         ),
     );
     let audits = "SELECT json_extract(detail,'$.flow_id') FROM audit WHERE action='instance.corrupt' ORDER BY 1";
-    let unreadable = ["garbled", "lost", "ownerless", "taken"];
+    let unreadable = ["garbled", "lost", "ownerless"];
 
     tick(&f);
-    assert_eq!(announced(&f), [format!("healthy {NOW}")]);
+    // An event whose number is taken gets another one.
+    assert_eq!(
+        announced(&f),
+        [format!("healthy {NOW}"), format!("taken {NOW}")]
+    );
     assert_eq!(texts(&f, audits), unreadable);
     assert_eq!(
         texts(

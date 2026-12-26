@@ -409,9 +409,9 @@ fn grant_polling_uses_injected_backoff_and_requires_registered_scope() {
 #[test]
 fn a_lost_grant_is_checked_again_after_the_clock_was_put_back() {
     let f = Fixture::new("old-agent");
-    f.rt.config.clock.set(3_600_000);
     f.lose("run", absence(json!("g1.opaque")), json!({}));
     f.configure_head(true);
+    f.rt.config.clock.set(3_600_000);
     assert_eq!(f.rt.poll_lost_grants().unwrap(), 1);
     assert_eq!(f.rt.poll_lost_grants().unwrap(), 0);
     f.rt.config.clock.set(0);

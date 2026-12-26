@@ -23,6 +23,7 @@ use basal_host::consent::InstallKind;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::cards::{self, CardRecord, FilingAttempt};
+use crate::owner_cards::CardOutcome;
 use crate::{Result, Runtime, agent_move};
 
 /// How far back the start looks for cards that ended before this build.
@@ -88,13 +89,15 @@ fn needs_statements(conn: &Connection, flow: &str, version: u32) -> Result<bool>
 }
 
 /// The card expired without a decision. It gets a successor in the same commit
-/// if it carried statements of the vault.
-pub(crate) fn lapse(tx: &Transaction<'_>, card: &CardRecord, now: i64) -> Result<()> {
+/// if it carried statements of the vault. Returns true if the version still has
+/// no decision and is still wanted, but Basal files no other card for it.
+pub(crate) fn lapse(tx: &Transaction<'_>, card: &CardRecord, now: i64) -> Result<bool> {
     cards::finish_attempt(tx, InstallKind::Flow, card, "expired", None, now)?;
     if needs_statements(tx, &card.flow_id, card.version)? {
         renew(tx, &card.flow_id, card.version, now)?;
+        return Ok(false);
     }
-    Ok(())
+    exists(tx, WANTED, &card.flow_id, card.version)
 }
 
 /// Approvals no longer keeps what became of this card. It sends the same short
@@ -377,16 +380,20 @@ impl Runtime {
     /// installs it again.
     pub fn end_flow_card_renewal(&self, attempt: &FilingAttempt, code: &str) -> Result<()> {
         let now = self.config().clock.now_ms();
+        let card = &attempt.card;
+        let teller = self.card_teller(card);
         self.store().write(|tx| {
             if cards::current_attempt(tx, attempt)? {
-                return cards::finish_attempt(
-                    tx,
-                    InstallKind::Flow,
-                    &attempt.card,
-                    "refused",
-                    Some(code),
-                    now,
-                );
+                cards::finish_attempt(tx, InstallKind::Flow, card, "refused", Some(code), now)?;
+                // Nobody told the Fonso when the last card expired, because this
+                // one was to follow. A version that came with a move is submitted
+                // again by the worker for moved flows.
+                if let Some(teller) = &teller
+                    && !agent_move::waiting::came_along(tx, &card.flow_id, card.version)?
+                {
+                    teller.tell(tx, card, CardOutcome::Ended, now)?;
+                }
+                return Ok(());
             }
             give_up(tx, attempt, now)
         })?;

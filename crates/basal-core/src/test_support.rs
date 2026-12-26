@@ -198,6 +198,7 @@ pub struct ScriptedWorker {
     messages: std::collections::VecDeque<basal_proto::WorkerMessage>,
     pending: std::collections::BTreeSet<u64>,
     long_running: std::collections::BTreeSet<u64>,
+    answers_first: bool,
     activation: u64,
     pub sent: Vec<basal_proto::ParentMessage>,
     pub killed: bool,
@@ -216,10 +217,18 @@ impl ScriptedWorker {
             messages: messages.into(),
             pending: Default::default(),
             long_running: Default::default(),
+            answers_first: false,
             activation: 0,
             sent: Vec::new(),
             killed: false,
         }
+    }
+
+    /// Makes each call wait until the calls before it are answered, as a script
+    /// does that awaits one call after the other.
+    pub fn answers_first(mut self) -> Self {
+        self.answers_first = true;
+        self
     }
 }
 
@@ -268,6 +277,16 @@ impl crate::channel::WorkerChannel for ScriptedWorker {
             return Ok(basal_proto::WorkerMessage::Blocked {
                 awaiting: self.pending.iter().copied().collect(),
             });
+        }
+        if self.answers_first
+            && !self.pending.is_empty()
+            && matches!(
+                self.messages.front(),
+                Some(basal_proto::WorkerMessage::HostCall(_))
+            )
+        {
+            std::thread::sleep(timeout.min(std::time::Duration::from_millis(1)));
+            return Err(crate::ChannelError::Timeout);
         }
         let mut message = self
             .messages
