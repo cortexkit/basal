@@ -439,6 +439,30 @@ impl Staged {
             .collect()
     }
 
+    /// The version that the instance `flow_id` was last made of. The stream
+    /// has no member for it, because an older reader refuses one it doesn't
+    /// know. An approved version is on the flow's record. Without an approval,
+    /// the schedule still names the version it belongs to, and otherwise the
+    /// flow's last snapshot does: the sender writes the instance's version after
+    /// those of the runs, and earlier builds wrote the runs' versions in
+    /// ascending order. `None` when the stream says nothing about it.
+    pub(crate) fn materialized_version(&self, flow_id: &str) -> Option<i64> {
+        let of_flow = |r: &&Map<String, Value>| r["flow_id"] == flow_id;
+        let flow = self.of_kind("flow").find(of_flow)?;
+        flow["approved_version"]
+            .as_i64()
+            .or_else(|| flow["schedule"]["version"].as_i64())
+            .or_else(|| {
+                let snapshot = self.of_kind("snapshot").filter(of_flow).last()?;
+                snapshot["flow_version"].as_i64()
+            })
+            .or_else(|| {
+                let versions = flow["versions"].as_array()?;
+                versions.iter().filter_map(|v| v["version"].as_i64()).max()
+            })
+            .filter(|version| (1..=i64::from(u32::MAX)).contains(version))
+    }
+
     /// What the move loses, as the import reply's `dropped` map: queued events
     /// left behind on the source, and `lost_copies` catalog copies whose
     /// package isn't installed on the receiver. Absent when nothing is lost.

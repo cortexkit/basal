@@ -725,6 +725,7 @@ pub fn encode(
         })
         .collect();
     let mut snapshots = BTreeSet::new();
+    let mut withdrawn = Vec::new();
     let mut history = Vec::new();
     for flow in flows {
         let id = flow["flow_id"].as_str().unwrap_or_default().to_owned();
@@ -750,6 +751,7 @@ pub fn encode(
                 }),
             )
         } else {
+            withdrawn.extend(withdrawn_version(conn, &id)?);
             write_flow_frames(conn, &mut writer, &id, flow)?
         };
         if let Err(message) = wrote {
@@ -806,6 +808,15 @@ pub fn encode(
             return Ok(Err(message));
         }
     }
+    // Each of these comes after every other snapshot of its flow, which is how
+    // the receiver knows it: see `Staged::materialized_version`.
+    for snapshot in &withdrawn {
+        snapshots.retain(|(flow_id, version, hash): &(String, i64, String)| {
+            snapshot["flow_id"] != flow_id.as_str()
+                || snapshot["flow_version"] != *version
+                || snapshot["code_hash"] != hash.as_str()
+        });
+    }
     for (flow_id, version, hash) in snapshots {
         let found = rows(
             conn,
@@ -819,6 +830,11 @@ pub fn encode(
             if let Err(message) = writer.frame(&Value::Object(snapshot)) {
                 return Ok(Err(message));
             }
+        }
+    }
+    for snapshot in withdrawn {
+        if let Err(message) = writer.frame(&Value::Object(snapshot)) {
+            return Ok(Err(message));
         }
     }
     for (run_id, hash) in history {
@@ -849,6 +865,49 @@ pub fn encode(
     }
     counts.insert("queued_event".into(), queued_events(conn, agent)?);
     Ok(writer.finish(agent, cut_id, counts))
+}
+
+/// The version of the instance `flow_id` as a run snapshot, when its approval
+/// was withdrawn: the flow's record then names no version. `None` as well when
+/// this computer no longer has that version's code.
+///
+/// Readers have always accepted a snapshot that no run names, while a new
+/// member on the instance's record would make an older one refuse the stream.
+fn withdrawn_version(conn: &Connection, flow_id: &str) -> Result<Option<Map<String, Value>>> {
+    let instance: Option<(Option<String>, i64)> = conn
+        .query_row(
+            "SELECT f.package,t.current_version FROM template_instances t JOIN flows f USING(flow_id)
+             WHERE t.flow_id=?1 AND f.approved_version IS NULL AND t.current_version IS NOT NULL",
+            [flow_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((package, version)) = instance else {
+        return Ok(None);
+    };
+    let code: Option<(String, String)> = conn
+        .query_row(
+            "SELECT script,manifest FROM package_versions WHERE package=?1 AND version=?2
+             UNION ALL SELECT script,manifest FROM catalog_installs WHERE package=?1 AND version=?2
+             UNION ALL SELECT script,manifest FROM run_snapshots WHERE flow_id=?3 AND flow_version=?2
+             LIMIT 1",
+            params![package, version, flow_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(code.map(|(script, manifest)| {
+        // The approval may be gone because the stored hash didn't match, so
+        // take the hash of the text itself.
+        let hash = stream::hex(&crate::ids::code_hash(&script, &manifest));
+        Map::from_iter([
+            ("kind".to_owned(), json!("snapshot")),
+            ("flow_id".to_owned(), json!(flow_id)),
+            ("flow_version".to_owned(), json!(version)),
+            ("code_hash".to_owned(), json!(hash)),
+            ("script".to_owned(), json!(script)),
+            ("manifest".to_owned(), json!(manifest)),
+        ])
+    }))
 }
 
 fn write_catalog_frame(
@@ -1665,14 +1724,9 @@ fn write_staged(
                 }
             }
             let current_version = if kind == "instance" {
-                // Old move streams carry the materialized version on the
-                // flow record rather than the template instance record.
-                let flow_id = record["flow_id"].as_str();
-                let version: Option<i64> = tx.query_row(
-                    "SELECT approved_version FROM flows WHERE flow_id=?1",
-                    [flow_id],
-                    |r| r.get(0),
-                )?;
+                let version = record["flow_id"]
+                    .as_str()
+                    .and_then(|id| staged.materialized_version(id));
                 vec![(
                     "current_version",
                     version.map_or(SqlValue::Null, SqlValue::Integer),
